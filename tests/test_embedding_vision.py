@@ -670,10 +670,12 @@ def npu_refused(f: NpuFiles, out: Path, cause: str, match: str, **kwargs: Any) -
 
 
 def test_google_npu_files_are_pinned_for_every_soc_the_compile_takes():
-    assert sorted(embedding_vision.VISION_NPU_FILES) == sorted(NPU_SOCS)
+    # Every Qualcomm SoC, and Intel PTL: Google publishes no LNL text-vision file.
+    assert sorted(embedding_vision.VISION_NPU_FILES) == sorted((*NPU_SOCS, "PTL"))
     for soc, pinned in embedding_vision.VISION_NPU_FILES.items():
         assert pinned.soc == soc
-        assert pinned.filename == f"embeddinggemma-2-text-vision-440m_Qualcomm_{soc}.litertlm"
+        maker = "Intel" if soc == "PTL" else "Qualcomm"
+        assert pinned.filename == f"embeddinggemma-2-text-vision-440m_{maker}_{soc}.litertlm"
         assert len(pinned.sha256) == 64 and int(pinned.sha256, 16) >= 0
         assert pinned.as_dict()["revision"] == embedding_vision.VISION_REVISION
     # The one hashed from the Hub cache as well as read from the Hub's listing.

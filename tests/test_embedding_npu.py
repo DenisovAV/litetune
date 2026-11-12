@@ -41,7 +41,7 @@ from test_embedding_vision import (
     write,
 )
 
-from litetune import embedding_export, embedding_npu, envs, wheels
+from litetune import embedding_export, embedding_npu, embedding_verify, envs, npu_intel, wheels
 from litetune.checks import Outcome
 from litetune.embedding_export import (
     NPU_NOT_VERIFIED,
@@ -1591,3 +1591,194 @@ def _run_image(tmp_path: Path, **kwargs: Any):
     record = read_embedding_record(model)
     assert record is not None
     return run_embedding_export(request, record)
+
+
+# ---------------------------------------------------------------------------
+# Intel: --npu PTL|LNL --device ssh:<host>
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class FakeIntelCompile:
+    """`npu_intel.compile_for_intel`: records its call, writes `packed`, answers as Intel."""
+
+    calls: list[dict[str, Any]] = field(default_factory=list)
+    causes: dict[str, str] = field(default_factory=dict)
+    packed: bytes | None = None
+    encoder_sha256: str = "cd" * 32
+
+    def __call__(self, target, env, source, soc, output, *, vision=False, **kwargs) -> NpuResult:
+        self.calls.append(
+            {
+                "target": target,
+                "source": Path(source),
+                "soc": soc,
+                "output": Path(output),
+                "vision": vision,
+            }
+        )
+        if soc in self.causes:
+            raise EmbeddingNpuError(self.causes[soc], f"refused for {self.causes[soc]}")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        data = self.packed if self.packed is not None else b"intel " + soc.encode()
+        output.write_bytes(data)
+        report: dict[str, Any] = {
+            "vendor": "Intel",
+            "signatures": {},
+            "ops_per_signature": {k: {"DISPATCH_OP": 1} for k in NPU_SIGNATURES},
+            "partitions": {"every_subgraph_whole": True},
+            "stamp": ["IntelOpenVINO", soc],
+            "compiler": {"ai-edge-litert": "2.3.0", "openvino": "2026.3.1"},
+            "rms_norm": {"rewritten": 776, "inlined": 776, "skipped": 0},
+            "box": {"target": target.text, "cpu": "Intel(R) Core(TM) Ultra X7 358H"},
+        }
+        if vision:
+            report["vision_encoder"] = {"bytes": 2, "rms_norm": {"rewritten": 224}}
+        return NpuResult(
+            soc,
+            output,
+            len(data),
+            hashlib.sha256(data).hexdigest(),
+            237.5,
+            9,
+            self.encoder_sha256,
+            report,
+        )
+
+
+@pytest.fixture
+def intel(monkeypatch) -> FakeIntelCompile:
+    fake = FakeIntelCompile()
+    monkeypatch.setattr(embedding_export, "compile_for_intel", fake)
+    # The Qualcomm host check is not the Intel path's: it must not be asked.
+    monkeypatch.setattr(embedding_export, "host_problem", lambda: "asked the Qualcomm host check")
+    return fake
+
+
+def test_intel_compiles_on_the_device_and_publishes_with_an_intel_report(
+    hub, grafter, intel, tmp_path
+):  # noqa: F811
+    out = tmp_path / "out"
+    args = ["--weights", "int8", "--npu", "PTL", "--device", "ssh:box:C:\\work"]
+    assert _convert(_checkpoint(tmp_path), out, *args) == 0
+    (call,) = intel.calls
+    assert call["source"] == out / "int8" / "model.litertlm" and call["vision"] is False
+    assert call["target"].host == "box" and call["target"].root == "C:\\work"
+    report = _report(out)
+    assert report["npu_published"] is True and report["request"]["device"] == "ssh:box:C:\\work"
+    assert report["request"]["npu_environment"] is None
+    npu_file = out / "int8-npu-PTL" / "model.litertlm"
+    sibling = _report(out, "int8-npu-PTL")
+    assert sibling["npu"]["vendor"] == "Intel" and "qnn_context" not in sibling["npu"]
+    assert sibling["npu"]["device_run"] == npu_intel.DEVICE_RUNS["PTL"]
+    (limitation,) = sibling["limitations"]
+    assert (
+        "verify --backend npu --device ssh:<host>" in limitation
+        and NPU_NOT_VERIFIED not in report["limitations"]
+    )
+    assert npu_target_of(npu_file) == "PTL"
+    # verify reads the weights and the checkpoint from the NPU file's own report.
+    facts, source = embedding_verify.convert_facts(npu_file)
+    assert facts is not None and facts.weights == "int8" and source.endswith(REPORT_NAME)
+    assert facts.checkpoint_sha256 == report["checkpoint"]["sha256"]
+    check = [c for c in report["checks"]["checks"] if c["name"] == "npu PTL"][0]
+    assert "IntelOpenVINO/PTL" in check["detail"] and "776 RMSNorms rewritten" in check["detail"]
+
+
+def test_an_intel_compile_the_box_refuses_publishes_nothing(hub, grafter, intel, tmp_path):  # noqa: F811
+    intel.causes["PTL"] = "device"
+    out = tmp_path / "out"
+    assert (
+        _convert(
+            _checkpoint(tmp_path), out, "--weights", "int8", "--npu", "PTL", "--device", "ssh:box"
+        )
+        != 0
+    )
+    assert not (out / "int8-npu-PTL").exists()
+    check = [c for c in _report(out)["checks"]["checks"] if c["name"] == "npu PTL"][0]
+    assert check["outcome"] == "could_not_check" and "refused for device" in check["detail"]
+
+
+def test_an_image_checkpoint_for_ptl_splices_into_googles_ptl_file(
+    hub,
+    grafter,
+    compiler,
+    image_npu,
+    intel,
+    monkeypatch,
+    tmp_path,  # noqa: F811
+):
+    data = _vision_npu_toml_bytes(tmp_path, "PTL")
+    pinned = VISION_NPU_FILES["PTL"]
+    hub.files[pinned.filename] = data
+    monkeypatch.setitem(
+        VISION_NPU_FILES, "PTL", replace(pinned, sha256=hashlib.sha256(data).hexdigest())
+    )
+    intel.packed = _compiled_bytes(tmp_path)
+    intel.encoder_sha256 = ENCODER_SHA
+    out = tmp_path / "out"
+    assert _convert(_image_checkpoint(tmp_path), out, "--npu", "PTL", "--device", "ssh:box") == 0
+    (call,) = intel.calls
+    assert call["source"] == grafter.calls[0]["out"] and call["vision"] is False
+    assert call["output"].name == embedding_export.COMPILED_NAME
+    _, contents = read(out / "int8-npu-PTL" / "model.litertlm")
+    names = [name for _, name in NPU_VISION_TOML]
+    assert contents == [
+        COMPILED_ENCODER if n == "encoder graph" else f"Google's PTL {n}".encode() for n in names
+    ]
+    sibling = _report(out, "int8-npu-PTL")
+    assert sibling["google_vision_npu_file"]["filename"] == pinned.filename
+    assert sibling["npu"]["device_run"] == npu_intel.IMAGE_DEVICE_RUNS["PTL"]
+    assert (
+        "Google's embeddinggemma-2-text-vision-440m_Intel_PTL.litertlm" in sibling["limitations"][0]
+    )
+
+
+def test_an_image_checkpoint_for_lnl_compiles_both_encoders_from_the_cpu_file(
+    hub,
+    grafter,
+    compiler,
+    image_npu,
+    intel,
+    tmp_path,  # noqa: F811
+):
+    out = tmp_path / "out"
+    assert _convert(_image_checkpoint(tmp_path), out, "--npu", "LNL", "--device", "ssh:box") == 0
+    (call,) = intel.calls
+    assert call["source"] == out / "int8" / "model.litertlm" and call["vision"] is True
+    assert call["output"].name == "model.litertlm"
+    # Nothing of Google's for LNL was asked for: there is none.
+    assert all("Intel" not in f["filename"] for f in hub.asked[0])
+    sibling = _report(out, "int8-npu-LNL")
+    assert sibling["google_vision_npu_file"] is None
+    assert sibling["npu"]["packed_from"]["path"] == str(out / "int8" / "model.litertlm")
+    assert "both encoders compiled by litetune" in sibling["limitations"][0]
+
+
+@pytest.mark.parametrize(
+    ("args", "says"),
+    [
+        (["--npu", "PTL"], "--device ssh:<host>"),
+        (["--npu", "SM8750", "--device", "ssh:box"], "a Qualcomm compile runs on this machine"),
+        (["--npu", "PTL", "--npu", "SM8750", "--device", "ssh:box"], "in two runs"),
+        (["--npu", "PTL", "--device", "box"], "ssh:<host>"),
+        (["--npu", "PTL", "--npu", "PTL", "--device", "ssh:box"], "names a SoC twice"),
+    ],
+)
+def test_an_intel_request_that_cannot_compile_is_refused(tmp_path, args, says):
+    kwargs: dict[str, Any] = {
+        "npu": tuple(a for i, a in enumerate(args) if i and args[i - 1] == "--npu")
+    }
+    if "--device" in args:
+        kwargs["device"] = args[args.index("--device") + 1]
+    with pytest.raises(EmbeddingExportError) as caught:
+        EmbeddingExportRequest(model=tmp_path, output_dir=tmp_path, weights="int8", **kwargs)
+    assert says in str(caught.value)
+
+
+def test_intel_int4_is_refused_with_the_measured_cost(tmp_path):
+    with pytest.raises(EmbeddingExportError) as caught:
+        EmbeddingExportRequest(
+            model=tmp_path, output_dir=tmp_path, weights="int4", npu=("LNL",), device="ssh:box"
+        )
+    assert "needs --weights int8" in str(caught.value) and "0.0096" in str(caught.value)

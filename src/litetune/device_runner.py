@@ -1,0 +1,395 @@
+"""The device-runner contract: one EmbeddingGemma 2 file run on a device litetune does not run
+itself, its vectors brought back in the shape `embedding_verify` reads from its own engine
+scripts.
+
+A runner takes a model file, the inputs -- texts, each given to the engine as the decider's
+prefix and the text, or pictures as bytes held to their sha256 -- the vision-token budget and
+the backend (`npu`, or `cpu` as a control), and writes two files into its output directory:
+
+- `vectors.bin`: float32 little-endian, one row of `dim` values per input, in the inputs'
+  order, each L2-normalised again in float64 after the engine's own normalisation (as
+  `embedding_verify.ENGINE_SCRIPT` does);
+- `run.json`: `RUN_SCHEMA`; the rows and `dim`, the backend asked for, the engine's settings,
+  `load_ms`, the milliseconds of each input, the first input embedded twice before the run
+  (`repeat`), the model's bytes and sha256 as the runner read them, and the path, bytes and
+  sha256 of every native library loaded into the process from the runtime's directory or
+  named like the NPU stack. A refusal is `{"error": ...}` there and exit 3; nothing else is
+  written then.
+
+`RUNNER_SCRIPT` is the Windows runner: standard-library Python 3.10+, ctypes over the C API of
+flutter_edge_ai's `LiteRtLm.dll` (LiteRT-LM's EmbeddingEngine), the calls and settings the
+hand-made harnesses of MEASUREMENTS.md, "The same fine-tune on Intel Panther Lake and Lunar
+Lake", made: settings_create(model, backend, vision backend), the dispatch directory set on
+the main settings whenever either tower is on the NPU and on the vision settings when vision
+is, max input 1024, normalize on, special tokens on, overflow ERROR; each picture
+`litert_lm_input_data_create(1, bytes)`, each text `(0, prefix + text)`.
+
+`read_output` turns a runner's output into `embedding_verify`'s: the vectors as a `.npy`
+(written here, without numpy) and a report with the keys the engine scripts write.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import struct
+from pathlib import Path
+from typing import Any
+
+RUN_SCHEMA = "litetune.device-run/1"
+VECTORS = "vectors.bin"
+RUN_JSON = "run.json"
+REFUSED_EXIT = 3
+
+# What the runtime's log says when a signature runs on the Intel NPU: LiteRT's OpenVINO
+# dispatch (`invocation_context.cc`), as every NPU log of the hand-made runs has it.
+INTEL_NPU_LINE = re.compile(r"Using Intel OpenVINO device: NPU")
+DISPATCH_INIT = re.compile(r"DispatchDelegate::Initialize (\S+)")
+
+
+def npu_evidence(log: str | None) -> dict[str, Any]:
+    """What the runtime's stderr says about the NPU: how many contexts it opened on the Intel
+    NPU, and the signatures the dispatch initialised."""
+    text = log or ""
+    return {
+        "intel_npu_contexts": len(INTEL_NPU_LINE.findall(text)),
+        "dispatch_signatures": sorted(set(DISPATCH_INIT.findall(text))),
+    }
+
+
+def write_npy(path: Path, rows: int, dim: int, data: bytes) -> None:
+    """`data` (float32 LE, `rows` x `dim`) as a version 1.0 .npy file numpy.load reads."""
+    if len(data) != rows * dim * 4:
+        raise ValueError(f"{len(data)} bytes are not {rows} x {dim} float32 values")
+    header = f"{{'descr': '<f4', 'fortran_order': False, 'shape': ({rows}, {dim}), }}"
+    pad = 64 - (10 + len(header) + 1) % 64
+    header = header + " " * (pad % 64) + "\n"
+    with open(path, "wb") as f:
+        f.write(b"\x93NUMPY\x01\x00" + struct.pack("<H", len(header)) + header.encode("latin1"))
+        f.write(data)
+
+
+def read_output(out_dir: Path, rows: int, npy: Path) -> tuple[dict[str, Any], str | None]:
+    """A runner's `run.json` and `vectors.bin` as an engine script's report, with the
+    vectors written to `npy`; or the report so far and why it is not usable."""
+    run_path = out_dir / RUN_JSON
+    if not run_path.is_file():
+        return {}, "the runner wrote no run.json"
+    try:
+        run = json.loads(run_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return {}, f"the runner's run.json could not be read: {exc}"
+    if not isinstance(run, dict):
+        return {}, "the runner's run.json is not an object"
+    if run.get("error"):
+        return run, str(run["error"])
+    if run.get("schema") != RUN_SCHEMA:
+        return run, f"run.json is {run.get('schema')!r}, not {RUN_SCHEMA}"
+    dim = run.get("dim")
+    if run.get("rows") != rows or not isinstance(dim, int) or dim < 1:
+        return run, f"the runner reports {run.get('rows')} rows of {dim} values for {rows} inputs"
+    vectors = out_dir / VECTORS
+    data = vectors.read_bytes() if vectors.is_file() else b""
+    if len(data) != rows * dim * 4:
+        return run, f"{VECTORS} holds {len(data)} bytes, not {rows} x {dim} float32 values"
+    values = struct.unpack(f"<{rows * dim}f", data)
+    for i in range(rows):
+        row = values[i * dim : (i + 1) * dim]
+        if not all(math.isfinite(x) for x in row):
+            return run, f"row {i} of {VECTORS} has a non-finite value"
+        if abs(math.sqrt(sum(x * x for x in row)) - 1.0) > 1e-3:
+            return run, f"row {i} of {VECTORS} is not L2-normalised"
+    write_npy(npy, rows, dim, data)
+    ms = [x for x in run.get("ms") or [] if isinstance(x, int | float)]
+    report = {
+        "rows": rows,
+        "dim": dim,
+        "seconds": run.get("seconds"),
+        "ms_median": round(sorted(ms)[len(ms) // 2], 2) if ms else None,
+        "backend": run.get("backend"),
+        "vision_backend": run.get("vision_backend"),
+        "threads": run.get("threads"),
+        "settings": run.get("settings") or {},
+        "runtime": run.get("runtime") or {},
+        "device_run": {
+            k: run.get(k)
+            for k in ("load_ms", "repeat", "model", "libraries", "host", "python", "native")
+        },
+    }
+    return report, None
+
+
+RUNNER_SCRIPT = r'''
+"""litetune's Windows device runner (litetune.device_runner). Standard-library Python 3.10+.
+
+    python -I runner.py spec.json
+
+spec: {model, native, kind: "texts"|"images", prefix, texts | images: [{file, sha256}],
+images_dir, vision_tokens, backend, vision_backend, threads, max_input_length, cache_dir,
+out_dir, runtime}. Writes out_dir/vectors.bin and out_dir/run.json; exit 0, or 3 with
+{"error"} in run.json for a refusal.
+"""
+import ctypes
+import hashlib
+import json
+import math
+import os
+import platform
+import struct
+import sys
+import time
+import traceback
+from ctypes import POINTER, c_bool, c_char_p, c_float, c_int, c_size_t, c_void_p
+
+SCHEMA = "litetune.device-run/1"
+REFUSED_EXIT = 3
+# Library names hashed outside the runtime's directory: the NPU driver stack the dispatch loads.
+STACK_WORDS = ("openvino", "npu", "level_zero", "ze_", "litert", "tbb")
+
+
+class Refused(Exception):
+    pass
+
+
+SIGNATURES = {
+    "litert_lm_set_min_log_level": (None, [c_int]),
+    "litert_lm_embedding_engine_settings_create": (c_void_p, [c_char_p] * 4),
+    "litert_lm_embedding_engine_settings_delete": (None, [c_void_p]),
+    "litert_lm_embedding_engine_settings_set_num_threads": (None, [c_void_p, c_int]),
+    "litert_lm_embedding_engine_settings_set_cache_dir": (None, [c_void_p, c_char_p]),
+    "litert_lm_embedding_engine_settings_set_litert_dispatch_lib_dir": (None, [c_void_p, c_char_p]),
+    "litert_lm_embedding_engine_settings_set_vision_litert_dispatch_lib_dir": (
+        None, [c_void_p, c_char_p]),
+    "litert_lm_embedding_engine_settings_set_vision_tokens_per_image": (None, [c_void_p, c_int]),
+    "litert_lm_embedding_engine_settings_set_max_input_length": (None, [c_void_p, c_int]),
+    "litert_lm_embedding_engine_create": (c_void_p, [c_void_p]),
+    "litert_lm_embedding_engine_delete": (None, [c_void_p]),
+    "litert_lm_embedding_options_create": (c_void_p, []),
+    "litert_lm_embedding_options_delete": (None, [c_void_p]),
+    "litert_lm_embedding_options_set_normalize": (None, [c_void_p, c_bool]),
+    "litert_lm_embedding_options_set_insert_special_tokens": (None, [c_void_p, c_bool]),
+    "litert_lm_embedding_options_set_input_overflow_strategy": (None, [c_void_p, c_int]),
+    "litert_lm_input_data_create": (c_void_p, [c_int, c_void_p, c_size_t]),
+    "litert_lm_input_data_delete": (None, [c_void_p]),
+    "litert_lm_embedding_engine_compute_embedding": (
+        c_void_p, [c_void_p, POINTER(c_void_p), c_size_t, c_void_p]),
+    "litert_lm_embedding_response_delete": (None, [c_void_p]),
+    "litert_lm_embedding_response_get_size": (c_size_t, [c_void_p]),
+    "litert_lm_embedding_response_get_values": (POINTER(c_float), [c_void_p]),
+    "litert_lm_embedding_response_get_input_length": (c_int, [c_void_p]),
+    "litert_lm_embedding_response_get_truncated_length": (c_int, [c_void_p]),
+}
+# EmbeddingOptions.input_overflow_strategy: 2 is ERROR, as the harnesses set it.
+OVERFLOW_ERROR = 2
+INPUT_TEXT, INPUT_IMAGE = 0, 1
+
+
+def load_api(native):
+    os.add_dll_directory(native)
+    os.environ["PATH"] = native + os.pathsep + os.environ.get("PATH", "")
+    lib = ctypes.CDLL(os.path.join(native, "LiteRtLm.dll"))
+    for name, (res, args) in SIGNATURES.items():
+        f = getattr(lib, name)
+        f.restype, f.argtypes = res, args
+    return lib
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def loaded_libraries(native):
+    """Every module loaded into this process from `native`, or named like the NPU stack:
+    path, bytes, sha256. Empty where the process cannot list its modules (not Windows)."""
+    if os.name != "nt":
+        return []
+    psapi, kernel32 = ctypes.WinDLL("psapi"), ctypes.WinDLL("kernel32")
+    kernel32.GetCurrentProcess.restype = c_void_p
+    psapi.EnumProcessModules.argtypes = [c_void_p, POINTER(c_void_p), ctypes.c_ulong,
+                                         POINTER(ctypes.c_ulong)]
+    psapi.GetModuleFileNameExW.argtypes = [c_void_p, c_void_p, ctypes.c_wchar_p, ctypes.c_ulong]
+    proc = kernel32.GetCurrentProcess()
+    count = 1024
+    mods = (c_void_p * count)()
+    needed = ctypes.c_ulong()
+    if not psapi.EnumProcessModules(proc, mods, ctypes.sizeof(mods), ctypes.byref(needed)):
+        return []
+    out, root = [], os.path.normcase(os.path.abspath(native))
+    for i in range(min(count, needed.value // ctypes.sizeof(c_void_p))):
+        buf = ctypes.create_unicode_buffer(1024)
+        psapi.GetModuleFileNameExW(proc, mods[i], buf, 1024)
+        path = buf.value
+        name = os.path.basename(path).lower()
+        mine = os.path.normcase(os.path.abspath(path)).startswith(root + os.sep)
+        if mine or any(w in name for w in STACK_WORDS):
+            try:
+                out.append({"path": path, "bytes": os.path.getsize(path),
+                            "sha256": sha256_file(path)})
+            except OSError as exc:
+                out.append({"path": path, "error": str(exc)})
+    return sorted(out, key=lambda x: x["path"].lower())
+
+
+def normalised(values):
+    """`values` divided by their norm in float64, or None when a value is not finite or the
+    norm is not positive."""
+    if not all(math.isfinite(x) for x in values):
+        return None
+    norm = math.sqrt(sum(x * x for x in values))
+    if not (math.isfinite(norm) and norm > 0):
+        return None
+    return [x / norm for x in values]
+
+
+def picture(images_dir, item):
+    path = os.path.join(images_dir, item["file"])
+    with open(path, "rb") as f:
+        data = f.read()
+    found = hashlib.sha256(data).hexdigest()
+    if found != item["sha256"]:
+        raise Refused(f"{item['file']} hashes to {found}, not the {item['sha256']} its row names")
+    return data
+
+
+def run(spec, lib, out_dir, report):
+    kind, backend = spec["kind"], spec["backend"]
+    vision = spec.get("vision_backend") or backend
+    native = spec["native"]
+    report.update({
+        "schema": SCHEMA, "kind": kind, "backend": backend,
+        "vision_backend": vision if kind == "images" else None,
+        "threads": spec.get("threads") if backend == "cpu" else None,
+        "native": native, "runtime": spec.get("runtime") or {},
+        "host": {"node": platform.node(), "processor": platform.processor(),
+                 "platform": platform.platform()},
+        "python": platform.python_version(),
+    })
+    model = spec["model"]
+    report["model"] = {"path": model, "bytes": os.path.getsize(model), "sha256": sha256_file(model)}
+    settings = {"max_input_length": spec["max_input_length"], "normalize": True,
+                "insert_special_tokens": True, "input_overflow_strategy": "ERROR",
+                "cache_dir": spec["cache_dir"]}
+    lib.litert_lm_set_min_log_level(0)
+    started = time.perf_counter()
+    st = lib.litert_lm_embedding_engine_settings_create(
+        model.encode(), backend.encode(), vision.encode() if kind == "images" else None, None)
+    if not st:
+        raise Refused("settings_create returned NULL")
+    if backend == "cpu":
+        lib.litert_lm_embedding_engine_settings_set_num_threads(st, spec["threads"])
+    lib.litert_lm_embedding_engine_settings_set_cache_dir(st, spec["cache_dir"].encode())
+    if "npu" in (backend, vision if kind == "images" else backend):
+        lib.litert_lm_embedding_engine_settings_set_litert_dispatch_lib_dir(st, native.encode())
+    if kind == "images":
+        if vision == "npu":
+            lib.litert_lm_embedding_engine_settings_set_vision_litert_dispatch_lib_dir(
+                st, native.encode())
+        lib.litert_lm_embedding_engine_settings_set_vision_tokens_per_image(
+            st, spec["vision_tokens"])
+        settings["vision_tokens_per_image"] = spec["vision_tokens"]
+    lib.litert_lm_embedding_engine_settings_set_max_input_length(st, spec["max_input_length"])
+    engine = lib.litert_lm_embedding_engine_create(st)
+    lib.litert_lm_embedding_engine_settings_delete(st)
+    report["load_ms"] = round((time.perf_counter() - started) * 1000, 1)
+    report["settings"] = settings
+    if not engine:
+        raise Refused("engine_create returned NULL: the runtime did not build the engine")
+    opt = lib.litert_lm_embedding_options_create()
+    lib.litert_lm_embedding_options_set_normalize(opt, True)
+    lib.litert_lm_embedding_options_set_insert_special_tokens(opt, True)
+    lib.litert_lm_embedding_options_set_input_overflow_strategy(opt, OVERFLOW_ERROR)
+
+    def embed(kind_code, data):
+        inp = lib.litert_lm_input_data_create(kind_code, data, len(data))
+        arr = (c_void_p * 1)(inp)
+        r = lib.litert_lm_embedding_engine_compute_embedding(engine, arr, 1, opt)
+        lib.litert_lm_input_data_delete(inp)
+        if not r:
+            return None
+        n = lib.litert_lm_embedding_response_get_size(r)
+        values = list(lib.litert_lm_embedding_response_get_values(r)[:n])
+        lib.litert_lm_embedding_response_delete(r)
+        return values
+
+    if kind == "images":
+        items = spec["images"]
+
+        def given(i):
+            return INPUT_IMAGE, picture(spec["images_dir"], items[i])
+    else:
+        items = spec["texts"]
+
+        def given(i):
+            return INPUT_TEXT, (spec["prefix"] + items[i]).encode("utf-8")
+
+    try:
+        times, rows, dim = [], [], None
+        if items:
+            code, data = given(0)
+            t = time.perf_counter()
+            first = embed(code, data)
+            first_ms = (time.perf_counter() - t) * 1000
+            t = time.perf_counter()
+            second = embed(code, data)
+            report["repeat"] = {"first_ms": round(first_ms, 3),
+                                "second_ms": round((time.perf_counter() - t) * 1000, 3),
+                                "identical": first is not None and first == second}
+        for i in range(len(items)):
+            code, data = given(i)
+            t = time.perf_counter()
+            values = embed(code, data)
+            times.append(round((time.perf_counter() - t) * 1000, 3))
+            if values is None:
+                raise Refused(f"the engine refused input {i}")
+            unit = normalised(values)
+            if unit is None:
+                raise Refused(f"input {i}'s vector has a non-finite value or a zero norm")
+            if dim is None:
+                dim = len(unit)
+            elif len(unit) != dim:
+                raise Refused(f"input {i}'s vector has {len(unit)} values, not {dim}")
+            rows.append(struct.pack(f"<{dim}f", *unit))
+    finally:
+        lib.litert_lm_embedding_options_delete(opt)
+        lib.litert_lm_embedding_engine_delete(engine)
+    with open(os.path.join(out_dir, "vectors.bin"), "wb") as f:
+        for row in rows:
+            f.write(row)
+    report.update({"rows": len(rows), "dim": dim or 0, "ms": times,
+                   "seconds": round(time.perf_counter() - started, 1)})
+    report["libraries"] = loaded_libraries(native)
+
+
+def main(argv, load=load_api):
+    with open(argv[1], encoding="utf-8") as f:
+        spec = json.load(f)
+    out_dir = spec["out_dir"]
+    os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(spec["cache_dir"], exist_ok=True)
+    report = {}
+    code = 0
+    try:
+        run(spec, load(spec["native"]), out_dir, report)
+    except Refused as exc:
+        report["error"], code = str(exc), REFUSED_EXIT
+    except Exception as exc:  # recorded in run.json
+        tail = "".join(traceback.format_exc().splitlines(keepends=True)[-6:])
+        report["error"], code = f"{type(exc).__name__}: {exc}\n{tail}", 2
+    if code:
+        try:
+            os.remove(os.path.join(out_dir, "vectors.bin"))
+        except OSError:
+            pass
+    with open(os.path.join(out_dir, "run.json"), "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=1)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+'''

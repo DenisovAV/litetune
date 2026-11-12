@@ -103,7 +103,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from litetune import devices, envs
+from litetune import devices, envs, npu_intel
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.decisions import Decision, DecisionError, decision_from, read_questions
 from litetune.embedding_export import (
@@ -162,6 +162,7 @@ from litetune.prepare import (
     refuse_image_and_prompt,
     rows_are_images,
 )
+from litetune.ssh_box import SshTarget, parse_device
 from litetune.storage import hash_file
 
 logger = logging.getLogger(__name__)
@@ -272,6 +273,18 @@ GPU_NOT_MEASURED_HERE = (
     "--backend gpu on {platform}: LiteRT-LM's GPU path for an EmbeddingGemma 2 file is read "
     'for GPU work on macOS, Windows and Linux only (MEASUREMENTS.md, "The CPU and the GPU on a '
     'Mac" and "The GPU on Windows and Linux"), so it is refused here'
+)
+NPU_MEASURED = (
+    "the candidate{base} ran on the {soc} NPU of {host} ({cpu}) through flutter_edge_ai's "
+    "{native} Windows libraries (LiteRT-LM's EmbeddingEngine C API, LiteRtLm.dll, called "
+    "from Python with ctypes), in the desktop session through PsExec, the same settings as "
+    "the CPU path; the runtime's log named the Intel NPU {contexts} time(s). That is one "
+    "machine, one driver and one runtime build; an application on another Windows "
+    "installation or another flutter_edge_ai build is not measured here"
+)
+NPU_NOT_REPEATED = (
+    "the runner embedded the first input twice before the run and the two vectors differed: "
+    "the NPU run is not shown repeatable"
 )
 SIDE_BY_SIDE = (
     "the candidate and Google's file were embedded at the same time, each on its own {threads}; "
@@ -389,6 +402,12 @@ class EmbeddingVerify:
     train_env: envs.StageEnv = envs.EMBED_TRAIN
     runtime_env: envs.StageEnv = envs.RUNTIME
     auto_provision: bool = True
+    # `--backend npu`: the machine with the NPU (`ssh:<host>[:<work root>]`), and PsExec's
+    # path there when it is not on that machine's PATH.
+    device: str | None = None
+    psexec: str | None = None
+    # How `npu_intel.run_sides` reaches the box; tests give a stand-in.
+    box_factory: Any = None
 
     @property
     def train_path(self) -> Path:
@@ -1708,17 +1727,32 @@ def convert_facts(model: Path) -> tuple[ConvertFacts | None, str]:
     if not isinstance(report, dict):
         return None, f"{report_path} is not a JSON object"
     graft = report.get("graft")
-    if report.get("schema") != EMBEDDING_CONVERT_SCHEMA or not isinstance(graft, dict):
+    npu = report.get("npu")
+    written: Any
+    if (
+        report.get("schema") == EMBEDDING_CONVERT_SCHEMA
+        and report.get("kind") == "npu"
+        and isinstance(npu, dict)
+    ):
+        # `convert --npu`'s report beside the NPU file: the weights at the top, the
+        # checkpoint as the CPU report's, the file's bare sha256 under `npu`.
+        graft = {"weights": report.get("weights")}
+        written = {"sha256": f"sha256:{npu.get('sha256')}"}
+        modality = report.get("modality", "text")
+        if modality not in ("text", "image"):
+            return None, f"{report_path} records the modality {modality!r}"
+    elif report.get("schema") != EMBEDDING_CONVERT_SCHEMA or not isinstance(graft, dict):
         return None, f"{report_path} is not an embedding convert report with a graft"
-    modality = report.get("modality", "text")
-    if modality == "image":
-        written = report.get("splice")
-        if not isinstance(written, dict):
-            return None, f"{report_path} is an image convert report without a splice"
-    elif modality == "text":
-        written = graft
     else:
-        return None, f"{report_path} records the modality {modality!r}"
+        modality = report.get("modality", "text")
+        if modality == "image":
+            written = report.get("splice")
+            if not isinstance(written, dict):
+                return None, f"{report_path} is an image convert report without a splice"
+        elif modality == "text":
+            written = graft
+        else:
+            return None, f"{report_path} records the modality {modality!r}"
     if written.get("sha256") != hash_file(model):
         return None, f"{report_path} describes another file than {model}"
     checkpoint = _mapping(report.get("checkpoint"))
@@ -2001,10 +2035,29 @@ def verify_embedding(
             "--limit does not apply to an embedding checkpoint: every train and held-out row is "
             "embedded, because the decider is fitted on the training rows",
         )
-    if job.backend not in ("cpu", "gpu"):
+    if job.backend not in ("cpu", "gpu", "npu"):
         return refuse(
             CANDIDATE_CHECK,
-            f"--backend {job.backend}: the embedding path runs on LiteRT-LM's CPU or GPU backend",
+            f"--backend {job.backend}: the embedding path runs on LiteRT-LM's CPU or GPU backend, "
+            "or on an NPU with --device",
+        )
+    on_npu = job.backend == "npu"
+    target: SshTarget | None = None
+    if on_npu:
+        if job.device is None:
+            return refuse(
+                CANDIDATE_CHECK,
+                "--backend npu runs the file on a machine with that NPU: name it with "
+                "--device ssh:<host>[:<work root>] (a Windows machine with an Intel NPU)",
+            )
+        try:
+            target = parse_device(job.device)
+        except ValueError as exc:
+            return refuse(CANDIDATE_CHECK, str(exc))
+    elif job.device is not None or job.psexec is not None:
+        return refuse(
+            CANDIDATE_CHECK,
+            f"--device and --psexec are for --backend npu; --backend {job.backend} runs here",
         )
     if job.backend == "gpu" and not gpu_read_here():
         return refuse(CANDIDATE_CHECK, GPU_NOT_MEASURED_HERE.format(platform=sys.platform))
@@ -2080,13 +2133,35 @@ def verify_embedding(
     if not Path(job.model).is_file():
         return refuse(CANDIDATE_CHECK, f"--model {job.model}: no such file")
     soc = npu_target_of(job.model)
-    if soc is not None:
+    if on_npu:
+        if soc is None:
+            return refuse(
+                CANDIDATE_CHECK,
+                f"--backend npu reads the SoC the file was compiled for from the {REPORT_NAME} "
+                f"`convert --npu` writes beside it, naming its sha256; there is none for "
+                f"{job.model}",
+            )
+        if soc not in npu_intel.INTEL_SOCS:
+            return refuse(
+                CANDIDATE_CHECK,
+                f"--model {job.model} is compiled for a Qualcomm {soc} NPU; --device ssh: runs "
+                f"Intel NPU files ({', '.join(npu_intel.INTEL_SOCS)}), and a Qualcomm phone "
+                "runner is not built yet",
+            )
+    elif soc is not None:
         return refuse(
             CANDIDATE_CHECK,
-            f"--model {job.model} is compiled for a Qualcomm {soc} NPU (the {REPORT_NAME} beside "
-            "it says so and names its sha256); verify runs LiteRT-LM's CPU or GPU, which cannot "
-            "run its DISPATCH_OP. Verify the int8 file it was compiled from, and measure this "
-            "one on a phone with that SoC",
+            f"--model {job.model} is compiled for "
+            f"{'an Intel' if soc in npu_intel.INTEL_SOCS else 'a Qualcomm'} {soc} NPU (the "
+            f"{REPORT_NAME} beside "
+            "it says so and names its sha256); LiteRT-LM's CPU or GPU cannot run its "
+            "DISPATCH_OP. Verify the int8 file it was compiled from"
+            + (
+                f", or this one with --backend npu --device ssh:<host> on a machine with a {soc} "
+                "NPU"
+                if soc in npu_intel.INTEL_SOCS
+                else ", and measure this one on a phone with that SoC"
+            ),
         )
     facts, weights_source = convert_facts(job.model)
     weights = facts.weights if facts is not None else None
@@ -2180,7 +2255,12 @@ def verify_embedding(
     # nothing about repeatability.
     on_gpu = job.backend == "gpu"
     vision_cpu = engine_cpu
-    repeat = images and (on_gpu or (vision_cpu is not None and vision_cpu.reason is not None))
+    # On an NPU the runner embeds its first input twice before the run instead.
+    repeat = (
+        images
+        and not on_npu
+        and (on_gpu or (vision_cpu is not None and vision_cpu.reason is not None))
+    )
     if images:
         try:
             problem = processor_problem(Path(job.reference), record.processor_sha256 or {})
@@ -2297,7 +2377,31 @@ def verify_embedding(
 
     # -- Google's file, when asked for ---------------------------------------------
     google: Path | None = None
-    if job.base_litertlm is not None or job.with_base:
+    google_npu: npu_intel.GoogleIntelFile | None = None
+    if on_npu and job.base_litertlm is not None:
+        return refuse(
+            BASE_CHECK,
+            "--base-litertlm is Google's CPU file; with --backend npu, --with-base runs Google's "
+            "Intel file for the SoC, downloaded on the box and held to its pinned sha256",
+        )
+    if on_npu and job.with_base:
+        assert soc is not None
+        google_npu = npu_intel.google_file("image" if images else "text", soc)
+        if google_npu is None:
+            return refuse(
+                BASE_CHECK,
+                f"Google publishes no {soc} {'text-vision' if images else 'text'} file at the "
+                "revision litetune pins; --with-base has nothing to run on this NPU",
+            )
+        state.add(
+            Check.passed(
+                BASE_CHECK,
+                f"{google_npu.filename} of {google_npu.repo} at {google_npu.revision}, downloaded "
+                f"on the box and held to sha256 {google_npu.sha256[:16]}…",
+            ),
+            events,
+        )
+    elif job.base_litertlm is not None or job.with_base:
         if job.base_litertlm is not None:
             google = Path(job.base_litertlm)
             if not google.is_file():
@@ -2358,6 +2462,7 @@ def verify_embedding(
             engine_sides.append((REPEAT_SIDE, Path(job.model)))
         if google is not None:
             engine_sides.append(("base", google))
+        with_base = google is not None or google_npu is not None
         # One GPU engine at a time: two files on one GPU at once is not measured.
         # Nor two image files: their vision encoders take threads nobody set.
         parallel = (
@@ -2371,7 +2476,7 @@ def verify_embedding(
             (job.train_env, REFERENCE_CHECK),
             (job.runtime_env, CANDIDATE_CHECK),
         ):
-            if not job.auto_provision:
+            if not job.auto_provision or (on_npu and env is job.runtime_env):
                 continue
             try:
                 env.provision(events=events)
@@ -2524,17 +2629,45 @@ def verify_embedding(
 
         names = " and ".join(name for name, _ in engine_sides)
         how = ", side by side" if parallel else ""
-        events.note(f"embedding {len(inputs)} {kind}: {names}{how}", env=job.runtime_env.name)
-        engine_runs, launch_failure = run_engines(
-            job.runtime_env,
-            engine_sides,
-            {**common, "threads": engine_threads},
-            work,
-            parallel,
-            budget if parallel else budget * len(engine_sides),
-            job.backend,
-            IMAGE_ENGINE_SCRIPT if images else ENGINE_SCRIPT,
-        )
+        if on_npu:
+            assert target is not None and soc is not None
+            box_sides: list[tuple[str, Path | npu_intel.GoogleIntelFile]] = [
+                ("candidate", Path(job.model))
+            ]
+            if google_npu is not None:
+                box_sides.append(("base", google_npu))
+            events.note(f"embedding {len(inputs)} {kind} on {target.host}'s {soc} NPU")
+            box_run = npu_intel.run_sides(
+                target,
+                box_sides,
+                {**common, "max_input_length": MAX_INPUT_TOKENS},
+                work,
+                soc,
+                budget * len(box_sides),
+                psexec=job.psexec,
+                events=events,
+                box_factory=job.box_factory,
+            )
+            fields["embedding"]["device"] = box_run.device
+            engine_runs = {
+                name: ScriptRun(report=side.report, failure=side.failure)
+                for name, side in box_run.sides.items()
+            }
+            launch_failure = box_run.failure
+            if launch_failure is None and "candidate" not in engine_runs:
+                launch_failure = "the box reports no candidate run"
+        else:
+            events.note(f"embedding {len(inputs)} {kind}: {names}{how}", env=job.runtime_env.name)
+            engine_runs, launch_failure = run_engines(
+                job.runtime_env,
+                engine_sides,
+                {**common, "threads": engine_threads},
+                work,
+                parallel,
+                budget if parallel else budget * len(engine_sides),
+                job.backend,
+                IMAGE_ENGINE_SCRIPT if images else ENGINE_SCRIPT,
+            )
         if engine_cpu is not None and (said := engine_cpu.limitation("each EmbeddingEngine side")):
             state.limitation(said)
         if launch_failure is not None:
@@ -2546,8 +2679,11 @@ def verify_embedding(
         repeat_text = NOT_REPEATABLE_GPU if on_gpu else NOT_REPEATABLE
         if repeat and (problem := repeat_problem(engine_runs, work, len(inputs), repeat_text)):
             return refuse(CANDIDATE_CHECK, problem)
-        with_base = google is not None
-        if with_base and (problem := accept("base", BASE_EMBED_CHECK, engine_runs["base"])):
+        if with_base and (
+            problem := accept(
+                "base", BASE_EMBED_CHECK, engine_runs.get("base", ScriptRun(failure=STOPPED))
+            )
+        ):
             state.add(Check.unchecked(BASE_EMBED_CHECK, problem), events)
             state.limitation(BASE_FAILED.format(reason=problem))
             with_base = False
@@ -2605,7 +2741,9 @@ def verify_embedding(
             state.limitation(vision_reason)
     fields["measurements"]["candidate"]["engine"] = {
         "engine": "litert-lm",
-        "api": "EmbeddingEngine",
+        "api": "EmbeddingEngine C API (flutter_edge_ai LiteRtLm.dll)"
+        if on_npu
+        else "EmbeddingEngine",
         "backend": job.backend,
         # Whether the GPU work was read (`evaluate.gpu_observed`); False on the CPU.
         "backend_observed": gpu_observed(job.backend, candidate_report.get("device")),
@@ -2634,6 +2772,18 @@ def verify_embedding(
         ),
         ("ms_per_image_median" if images else "ms_per_text_median"): candidate_report.get(
             "ms_median"
+        ),
+        **(
+            {
+                "npu": {
+                    "soc": soc,
+                    **_mapping(_mapping(candidate_report.get("device")).get("npu")),
+                    **_mapping(candidate_report.get("device_run")),
+                },
+                "runtime": _mapping(candidate_report.get("runtime")),
+            }
+            if on_npu
+            else {}
         ),
     }
     fields["quality"] = {
@@ -2665,6 +2815,14 @@ def verify_embedding(
             # Google's file on the same backend; whether the kernel showed its GPU
             # work, as for the candidate.
             "base_backend": job.backend,
+            **(
+                {
+                    "base_file": google_npu.as_dict() if google_npu else None,
+                    "base_ms_median": (harness.get("base") or {}).get("ms_median"),
+                }
+                if on_npu
+                else {}
+            ),
             "base_backend_observed": gpu_observed(
                 job.backend, (harness.get("base") or {}).get("device")
             ),
@@ -2677,7 +2835,28 @@ def verify_embedding(
         {"name": "conversion_cost", "outcome": check.outcome.value, "detail": check.detail}
         | {"threshold": threshold, "mean": round(mean_value(k_costs), 6)}
     )
-    if on_gpu:
+    if on_npu:
+        box = _mapping(_mapping(fields["embedding"].get("device")).get("box"))
+        evidence = _mapping(_mapping(candidate_report.get("device")).get("npu"))
+        state.limitation(
+            NPU_MEASURED.format(
+                base=" and Google's file" if with_base else "",
+                soc=soc,
+                host=target.host if target else "the box",
+                cpu=box.get("cpu") or "an unnamed CPU",
+                native=npu_intel.NATIVE_TAG,
+                contexts=evidence.get("intel_npu_contexts"),
+            )
+        )
+        if images:
+            state.limitation(
+                f"each picture was given at {record.vision_tokens} vision tokens with both "
+                "towers on the NPU"
+            )
+        repeated = _mapping(_mapping(candidate_report.get("device_run")).get("repeat"))
+        if repeated.get("identical") is not True:
+            state.limitation(NPU_NOT_REPEATED)
+    elif on_gpu:
         how = GPU_SEEN if gpu_observed("gpu", candidate_report.get("device")) else GPU_ASKED_FOR
         selected = adapter_selected_note("gpu", candidate_report.get("device"))
         if selected is not None:

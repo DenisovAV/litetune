@@ -108,6 +108,7 @@ from litetune.llm_npu import (
 from litetune.llm_npu import summarise as summarise_llm_npu
 from litetune.manifest import RunStatus
 from litetune.metrics import SCORERS
+from litetune.npu_intel import INTEL_SOCS
 from litetune.prepare import (
     HuggingFaceTokenCounter,
     LengthStats,
@@ -409,7 +410,7 @@ def _add_verify(sub) -> None:
     )
     verify.add_argument(
         "--backend",
-        choices=CANDIDATE_BACKENDS,
+        choices=(*CANDIDATE_BACKENDS, "npu"),
         default="cpu",
         help=(
             "litert-lm backend for the converted model (default cpu). On gpu litetune passes "
@@ -438,8 +439,30 @@ def _add_verify(sub) -> None:
             "runs differ on five more times in a third run, keeping the scores most readings "
             "gave. MEASUREMENTS.md says which of these ran on which machine. Elsewhere both are "
             "refused on gpu, and so is a family that scores each option on an Engine of its own. "
-            "This is not a torch device: the float reference resolves its own"
+            "This is not a torch device: the float reference resolves its own. npu: an "
+            "EmbeddingGemma 2 file `convert --npu PTL|LNL` wrote, run on the machine --device "
+            "names"
         ),
+    )
+    verify.add_argument(
+        "--device",
+        metavar="ssh:HOST[:WORKROOT]",
+        help=(
+            "--backend npu: a Windows x86-64 machine with an Intel NPU of the file's "
+            "generation, reached with this machine's ssh and scp (HOST as ssh takes it). It "
+            "needs Python 3.10 or later and Sysinternals PsExec, and a user logged in at its "
+            "desktop: litetune copies the file, the inputs and a standard-library runner into "
+            "a directory of its own under WORKROOT (default the box's %%TEMP%%), downloads "
+            "flutter_edge_ai's native-v0.18.0-h Windows libraries there (sha256-pinned), runs "
+            "the runner in the desktop session through PsExec, brings the vectors back and "
+            "removes that directory. With --with-base, Google's Intel file for the SoC is "
+            "downloaded on the box and run the same way"
+        ),
+    )
+    verify.add_argument(
+        "--psexec",
+        metavar="PATH",
+        help="--backend npu: PsExec on the box, when it is not on the ssh user's PATH",
     )
     verify.add_argument(
         "--calibration",
@@ -853,7 +876,7 @@ def _add_convert(sub) -> None:
     convert.add_argument(
         "--npu",
         action="append",
-        choices=NPU_SOCS,
+        choices=(*NPU_SOCS, *INTEL_SOCS),
         metavar="SOC",
         help=(
             "on Linux x86-64 (Debian packages libc++1 and libatomic1, and libvulkan1 for an "
@@ -873,9 +896,27 @@ def _add_convert(sub) -> None:
             "embedding checkpoint tuned on images: the same compile, spliced into Google's "
             "text-vision file for the SoC in place of its text encoder, everything else of "
             "that file kept; no such file has run on a device. "
-            f"One of {', '.join(NPU_SOCS)}"
+            f"One of {', '.join(NPU_SOCS)}. PTL or LNL (an embedding checkpoint, with "
+            "--device): the int8 graft's text encoder compiled for that Intel NPU on the "
+            "Windows machine --device names -- RMSNorm rewritten to stay inside float16, "
+            "ai-edge-litert 2.3.0 and ai-edge-litert-sdk-intel 2.3.0 in an environment "
+            "litetune makes there and removes, weight sharing, NPUW_ONLINE_PIPELINE=NONE -- "
+            "brought back and packed here, into <output-dir>/int8-npu-<SOC>/model.litertlm; "
+            "for a checkpoint tuned on images, PTL splices it into Google's PTL text-vision "
+            "file, LNL compiles the vision encoder too. verify --backend npu --device runs it"
         ),
     )
+    convert.add_argument(
+        "--device",
+        metavar="ssh:HOST[:WORKROOT]",
+        help=(
+            "--npu PTL|LNL: the Windows x86-64 machine (Python 3.10 or later, reached with "
+            "this machine's ssh and scp) the Intel compile runs on, in a directory of its own "
+            "under WORKROOT (default the box's %%TEMP%%) that is removed afterwards. It needs no "
+            "NPU of its own"
+        ),
+    )
+
     convert.add_argument(
         "--calibration-data",
         type=Path,
@@ -1229,6 +1270,8 @@ def _verify(args: argparse.Namespace) -> int:
         train_data=args.train_data,
         base_litertlm=args.base_litertlm,
         with_base=args.with_base,
+        device=args.device,
+        psexec=args.psexec,
         # `is not None`, not truthiness: `--max-tokens 0` is a request this
         # cannot honour, and silently substituting the default would report a
         # limit the run did not use.
@@ -1881,9 +1924,10 @@ def _convert(args: argparse.Namespace) -> int:
         args.weights is not None
         or args.base_litertlm is not None
         or args.base_litertlm_440m is not None
+        or args.device is not None
     ):
         raise EmbeddingExportError(
-            "--weights, --base-litertlm and --base-litertlm-440m are for an embedding "
+            "--weights, --base-litertlm, --base-litertlm-440m and --device are for an embedding "
             "checkpoint, one whose "
             f"litetune.json `tune --model {EMBEDDING_MODEL}` wrote; {args.model} is not one"
             f"{model_dir_hint(args.model)}. Pick an LLM's quantization with --recipe"
@@ -1922,6 +1966,7 @@ _NOT_FOR_LLM_NPU = (
     ("weights", "--weights"),
     ("base_litertlm", "--base-litertlm"),
     ("base_litertlm_440m", "--base-litertlm-440m"),
+    ("device", "--device"),
 )
 
 
@@ -1986,6 +2031,7 @@ def _convert_embedding(args: argparse.Namespace, record: EmbeddingRecord) -> int
         base_litertlm_440m=args.base_litertlm_440m,
         npu=tuple(args.npu or ()),
         npu_timeout_s=args.timeout_s if args.timeout_s is not None else NPU_TIMEOUT_S,
+        device=args.device,
         timeout_s=args.timeout_s if args.timeout_s is not None else GRAFT_TIMEOUT_S,
         auto_provision=not args.no_provision,
     )

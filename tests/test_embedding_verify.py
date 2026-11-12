@@ -4173,3 +4173,173 @@ def test_run_script_refuses_a_name_that_shadows_a_standard_module(tmp_path):
     assert not (tmp_path / "json.py").exists()
     with pytest.raises(ValueError, match="shadow the module torch"):
         embedding_verify.run_script(NeverRun(), "", {}, tmp_path, "torch", 1)
+
+
+# -- an Intel NPU file, run on a box (`npu_fakes.FakeBox`) --------------------------------
+
+NPU_NATIVE = b"native archive stand-in"
+NPU_GOOGLE = b"Google's Intel file stand-in"
+
+
+def _npu_vector(data: bytes, kind: int) -> list[float]:
+    """What the fake runtime embeds an input as: its option's axis, a little noise."""
+    label = data.decode().rsplit(" ", 1)[1]
+    seed = int(hashlib.sha256(data).hexdigest()[:8], 16)
+    v = np.eye(6)[OPTIONS.index(label)] + 0.05 * np.random.default_rng(seed).standard_normal(6)
+    return [float(x) for x in v]
+
+
+@pytest.fixture
+def npu_box(monkeypatch, tmp_path):
+    from npu_fakes import FakeBox, FakeLib, fake_box_factory
+
+    from litetune import npu_intel
+    from litetune.ssh_box import SshTarget
+
+    native = npu_intel.Pinned("https://n/native.tar.gz", hashlib.sha256(NPU_NATIVE).hexdigest(), 1)
+    monkeypatch.setattr(npu_intel, "NATIVE", native)
+    files = {
+        key: dataclasses.replace(f, sha256=hashlib.sha256(NPU_GOOGLE).hexdigest())
+        for key, f in npu_intel.GOOGLE_INTEL_FILES.items()
+    }
+    monkeypatch.setattr(npu_intel, "GOOGLE_INTEL_FILES", files)
+    root = tmp_path / "box"
+    root.mkdir()
+    box = FakeBox(
+        SshTarget("box"),
+        transport=None,  # type: ignore[arg-type]
+        root=root,
+        lib_factory=lambda: FakeLib(_npu_vector),
+        downloads={native.url: NPU_NATIVE} | {f.url: NPU_GOOGLE for f in files.values()},
+    )
+    monkeypatch.setattr(npu_intel, "_default_box", fake_box_factory(box))
+    return box
+
+
+def _npu_report(s: Setup, soc: str = "PTL", modality: str = "text") -> None:
+    """convert --npu's report beside `s.model`, as `embedding_export.npu_report` writes it."""
+    report: dict[str, Any] = {
+        "schema": EMBEDDING_CONVERT_SCHEMA,
+        "direction": "embedding",
+        "kind": "npu",
+        "weights": "int8",
+        "npu": {"soc": soc, "sha256": hash_file(s.model).removeprefix("sha256:")},
+        "checkpoint": {
+            "path": str(s.reference),
+            "sha256": hash_file(s.reference / "model.safetensors"),
+            "decision_sha256": _decision().digest(),
+        },
+    }
+    if modality == "image":
+        report |= {"modality": "image", "vision_tokens": IMAGE_TOKENS}
+    (s.model.parent / REPORT_NAME).write_text(json.dumps(report), encoding="utf-8")
+
+
+def _npu(**kwargs: Any) -> dict[str, Any]:
+    return {"backend": "npu", "device": "ssh:box", **kwargs}
+
+
+def test_an_intel_npu_file_is_measured_on_the_box_and_passes(fake, npu_box, tmp_path):
+    s = _setup(tmp_path)
+    _npu_report(s)
+    result = _verify(s, **_npu())
+    m = result.manifest
+    assert result.status is Status.PASSED, m["checks"]
+    # The reference and the evaluation ran here; the candidate on the box, not in RUNTIME.
+    assert fake.runs == [("reference", envs.EMBED_TRAIN.name), ("evaluate", envs.EMBED_TRAIN.name)]
+    assert npu_box.ran == ["candidate"] and npu_box.removed
+    engine = m["measurements"]["candidate"]["engine"]
+    assert engine["backend"] == "npu" and engine["npu"]["soc"] == "PTL"
+    assert engine["npu"]["intel_npu_contexts"] == 1 and engine["npu"]["repeat"]["identical"]
+    assert engine["threads"] is None and engine["ms_per_text_median"] is not None
+    assert m["embedding"]["weights"] == "int8" and _not_tied(m) == []
+    assert m["embedding"]["device"]["box"]["npu_pci_ids"] == ["B03E"]
+    notes = " ".join(m["limitations"])
+    assert "ran on the PTL NPU of box" in notes and "native-v0.18.0-h" in notes
+    assert "CPU backend" not in notes
+
+
+def test_with_base_runs_googles_intel_file_on_the_box_after_the_candidate(fake, npu_box, tmp_path):
+    from litetune import npu_intel
+
+    s = _setup(tmp_path)
+    _npu_report(s)
+    result = _verify(s, **_npu(with_base=True))
+    m = result.manifest
+    assert result.status is Status.PASSED, m["checks"]
+    assert npu_box.ran == ["candidate", "base"]
+    google = npu_intel.GOOGLE_INTEL_FILES[("text", "PTL")]
+    assert google.url in npu_box.fetched
+    assert m["quality"]["gain_over_base"]["base_file"]["filename"] == google.filename
+    assert _checks(m)[BASE_CHECK]["outcome"] == "passed"
+
+
+def test_an_intel_npu_image_file_is_measured_with_both_towers_on_the_npu(fake, npu_box, tmp_path):
+    s = _image_setup(tmp_path, fake)
+    _npu_report(s, modality="image")
+    result = _verify(s, **_npu())
+    m = result.manifest
+    assert result.status is Status.PASSED, m["checks"]
+    assert npu_box.ran == ["candidate"]
+    assert m["measurements"]["candidate"]["engine"]["ms_per_image_median"] is not None
+    assert "at 70 vision tokens with both towers on the NPU" in " ".join(m["limitations"])
+    assert not m["embedding"]["candidate_repeated"]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "report", "says"),
+    [
+        ({"backend": "npu"}, "PTL", "name it with --device"),
+        ({"device": "ssh:box"}, "PTL", "are for --backend npu"),
+        (_npu(device="adb:R5CX"), "PTL", "ssh:<host>"),
+        (_npu(), None, "--backend npu reads the SoC"),
+        (_npu(), "SM8750", "Qualcomm SM8750 NPU"),
+        (_npu(with_base=True), "LNL", "Google publishes no LNL text file"),
+        (_npu(base_litertlm=Path("g.litertlm")), "PTL", "--base-litertlm is Google's CPU file"),
+    ],
+)
+def test_an_npu_request_that_cannot_be_measured_is_refused_before_any_run(
+    fake, npu_box, tmp_path, kwargs, report, says
+):
+    s = _setup(tmp_path)
+    if report is not None:
+        _npu_report(s, soc=report)
+    result = _verify(s, **kwargs)
+    assert result.status is Status.FAILED_HARNESS
+    assert says in " ".join(c["detail"] for c in _failed(result.manifest))
+    assert npu_box.ran == [] and npu_box.puts == []
+
+
+def test_a_box_with_another_npu_generation_is_refused_by_name(fake, npu_box, tmp_path):
+    from npu_fakes import PTL_FACTS
+
+    npu_box.facts_given = dataclasses.replace(PTL_FACTS, npu_pci_ids=("643E",))
+    s = _setup(tmp_path)
+    _npu_report(s)
+    result = _verify(s, **_npu())
+    assert result.status is Status.FAILED_HARNESS
+    assert "compiled for PTL, and box's NPU is LNL" in _failed(result.manifest)[0]["detail"]
+
+
+def test_a_cpu_or_gpu_run_of_an_intel_npu_file_points_at_the_npu_backend(fake, tmp_path):
+    s = _setup(tmp_path)
+    _npu_report(s)
+    result = _verify(s)
+    detail = _failed(result.manifest)[0]["detail"]
+    assert "an Intel PTL NPU" in detail and "--backend npu --device" in detail
+
+
+def test_npu_flags_on_a_checkpoint_that_is_not_an_embedding_one_are_refused(tmp_path):
+    reference = tmp_path / "r"
+    reference.mkdir()
+    result = run_verify(
+        VerifyRequest(
+            model=tmp_path / "m.litertlm",
+            reference=str(reference),
+            data=tmp_path / "d.jsonl",
+            backend="npu",
+            device="ssh:box",
+        )
+    )
+    assert result.status is Status.FAILED_HARNESS
+    assert "--backend npu, --device" in result.manifest["checks"][-1]["detail"]

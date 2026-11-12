@@ -250,6 +250,10 @@ class VerifyRequest:
     train_data: Path | None = None
     base_litertlm: Path | None = None
     with_base: bool = False
+    # `--backend npu` only: the machine with the NPU, `ssh:<host>[:<work root>]`, and
+    # PsExec's path there when it is not on its PATH (`npu_intel`).
+    device: str | None = None
+    psexec: str | None = None
 
     @property
     def embedding_flags(self) -> tuple[str, ...]:
@@ -260,6 +264,9 @@ class VerifyRequest:
                 ("--train-data", self.train_data is not None),
                 ("--base-litertlm", self.base_litertlm is not None),
                 ("--with-base", self.with_base),
+                ("--backend npu", self.backend == "npu"),
+                ("--device", self.device is not None),
+                ("--psexec", self.psexec is not None),
             )
             if given
         )
@@ -1291,6 +1298,8 @@ def _verify_embedding(
         reference_role=request.reference_role.value,
         limit=request.limit,
         not_applicable=not_applicable,
+        device=request.device,
+        psexec=request.psexec,
     )
     status, fields = verify_embedding(job, parsed, events)
     checks = fields.pop("checks")
@@ -1411,6 +1420,19 @@ def run_verify(
     embedding_record = _embedding_record(request.reference)
     if embedding_record is not None:
         return _verify_embedding(request, embedding_record, run, events)
+    npu_flags = [
+        f for f in request.embedding_flags if f in ("--backend npu", "--device", "--psexec")
+    ]
+    if npu_flags:
+        run.record(
+            Check.failed(
+                "request",
+                f"{', '.join(npu_flags)}: an NPU run is measured for an EmbeddingGemma 2 "
+                f"checkpoint only, and {request.reference} records none"
+                f"{model_dir_hint(request.reference)}. Refused rather than ignored",
+            )
+        )
+        return run.finish(Status.FAILED_HARNESS)
     decision_record, unreadable = _decision_record(request.reference)
     if decision_record is not None or request.calibration is not None or request.float_twin:
         return _verify_decision(request, decision_record, unreadable, run, events)

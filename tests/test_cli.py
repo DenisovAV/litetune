@@ -296,7 +296,20 @@ def test_verify_asks_for_the_cpu_backend_unless_told_otherwise(monkeypatch):
 
 def test_verify_refuses_a_backend_it_does_not_offer():
     with pytest.raises(SystemExit):
-        build_parser().parse_args([*_VERIFY_ARGV, "--backend", "npu"])
+        build_parser().parse_args([*_VERIFY_ARGV, "--backend", "tpu"])
+
+
+def test_verify_takes_npu_with_a_device(monkeypatch):
+    request = _captured_request(
+        monkeypatch,
+        "run_verify",
+        [*_VERIFY_ARGV, "--backend", "npu", "--device", "ssh:box", "--psexec", "C:\\t\\PsExec.exe"],
+    )
+    assert (request.backend, request.device, request.psexec) == (
+        "npu",
+        "ssh:box",
+        "C:\\t\\PsExec.exe",
+    )
 
 
 def test_prepare_carries_the_declarations_to_the_request(monkeypatch, tmp_path):

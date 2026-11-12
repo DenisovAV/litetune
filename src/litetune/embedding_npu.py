@@ -180,19 +180,32 @@ class NpuResult:
     # compile's own file, which is not kept.
     image: dict[str, Any] | None = None
 
+    @property
+    def vendor(self) -> str:
+        """`Qualcomm` for this module's compile; `npu_intel.compile_for_intel`'s report says
+        `Intel`."""
+        return str(self.report.get("vendor", "Qualcomm"))
+
     def as_dict(self) -> dict[str, Any]:
         if self.image is not None:
             # DEVICE_RUNS is about the text file, kept apart from what the text-vision file did.
+            text = self._as_dict()
+            if self.vendor == "Qualcomm":
+                image_runs = IMAGE_DEVICE_RUNS
+            else:
+                from litetune import npu_intel
+
+                image_runs = npu_intel.IMAGE_DEVICE_RUNS
             return {
-                **self._as_dict(),
-                "device_run": IMAGE_DEVICE_RUNS.get(self.soc),
-                "text_file_device_run": DEVICE_RUNS.get(self.soc),
+                **text,
+                "device_run": image_runs.get(self.soc),
+                "text_file_device_run": text["device_run"],
                 **self.image,
             }
         return self._as_dict()
 
     def _as_dict(self) -> dict[str, Any]:
-        return {
+        common = {
             "soc": self.soc,
             "output": str(self.output),
             "bytes": self.bytes,
@@ -204,6 +217,22 @@ class NpuResult:
             "ops_per_signature": self.report["ops_per_signature"],
             "partitions": self.report["partitions"],
             "stamp": self.report["stamp"],
+        }
+        if self.vendor != "Qualcomm":
+            from litetune import npu_intel
+
+            return {
+                **common,
+                "vendor": self.vendor,
+                "compiler": self.report["compiler"],
+                "rms_norm": self.report.get("rms_norm"),
+                "cut_encoder": self.report.get("cut_encoder"),
+                "vision_encoder": self.report.get("vision_encoder"),
+                "box": self.report.get("box"),
+                "device_run": npu_intel.DEVICE_RUNS.get(self.soc),
+            }
+        return {
+            **common,
             "qnn_context": self.report["qnn_context"],
             "qairt": self.report["qairt"],
             "compiler": self.report["compiler"],
