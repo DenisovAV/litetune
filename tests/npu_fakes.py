@@ -121,8 +121,13 @@ class FakeBox(WindowsBox):
     lib_factory: Callable[[], FakeLib] | None = None
     # Bytes a download of each URL yields; a URL not here fails as curl would.
     downloads: dict[str, bytes] = field(default_factory=dict)
-    # What the runtime writes to stderr per side; default: the NPU lines.
+    # What the runtime writes to stderr per side; default: the dispatch's NPU lines for every
+    # signature the run uses (`npu_log`).
     runtime_log: dict[str, str] = field(default_factory=dict)
+    # Libraries the runner lists, per side, as (directory, name); default: the three the run
+    # must load, from the native directory (`loaded`). The runner cannot list them off
+    # Windows, so this stands in for its `loaded_libraries`.
+    libraries: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     puts: list[str] = field(default_factory=list)
     fetched: list[str] = field(default_factory=list)
     ran: list[str] = field(default_factory=list)
@@ -198,19 +203,41 @@ class FakeBox(WindowsBox):
             assert self.lib_factory is not None
             lib = self.lib_factory()
             code = ns["main"](["runner.py", str(spec_path)], load=lambda _native, lib=lib: lib)
+            run_path = out / "run.json"
+            run = json.loads(run_path.read_text(encoding="utf-8"))
+            if "error" not in run:
+                run["libraries"] = [
+                    {"path": str(Path(d) / n), "bytes": 1, "sha256": "00"}
+                    for d, n in self.libraries.get(name, loaded(spec["native"]))
+                ]
+                run_path.write_text(json.dumps(run), encoding="utf-8")
+            (out / "runner.out").write_text("", encoding="utf-8")
             (out / "runtime.log").write_text(
-                self.runtime_log.get(
-                    name,
-                    "INFO: DispatchDelegate::Initialize encoder_1x128\n"
-                    "INFO: Using Intel OpenVINO device: NPU\n",
-                ),
-                encoding="utf-8",
+                self.runtime_log.get(name, npu_log(spec)), encoding="utf-8"
             )
             (out / "exit.txt").write_text(str(code), encoding="utf-8")
             if i == 0 and code != 0:
                 break
         (work / "exit.txt").write_text(str(1 if code else 0), encoding="utf-8")
         return 1 if code else 0
+
+
+def loaded(native: str) -> list[tuple[str, str]]:
+    return [(native, n) for n in ("LiteRtLm.dll", "LiteRtDispatch.dll", "openvino.dll")]
+
+
+def npu_log(spec: dict[str, Any], skip: tuple[str, ...] = ()) -> str:
+    """The runtime's stderr for a run of `spec` on the NPU, as the measured logs have it: one
+    Initialize and one OpenVINO NPU context per signature it uses."""
+    signatures = ["encoder_1x128", "encoder_1x256", "encoder_1x512", "encoder_1x1024"]
+    if spec["kind"] == "images":
+        signatures.append(f"vision_{spec['vision_tokens']}")
+    return "".join(
+        f"INFO: [dispatch_delegate.cc:128] DispatchDelegate::Initialize {s}\n"
+        "INFO: [invocation_context.cc:293] Using Intel OpenVINO device: NPU\n"
+        for s in signatures
+        if s not in skip
+    )
 
 
 def fake_box_factory(box: FakeBox) -> Callable[[SshTarget, str | None], FakeBox]:

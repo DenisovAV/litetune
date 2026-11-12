@@ -450,8 +450,10 @@ def _add_verify(sub) -> None:
         help=(
             "--backend npu: a Windows x86-64 machine with an Intel NPU of the file's "
             "generation, reached with this machine's ssh and scp (HOST as ssh takes it). It "
-            "needs Python 3.10 or later and Sysinternals PsExec, and a user logged in at its "
-            "desktop: litetune copies the file, the inputs and a standard-library runner into "
+            "needs Python 3.10 or later (the runner is standard-library Python; measured on "
+            "3.12), network to GitHub and Hugging Face for the pinned files, Sysinternals "
+            "PsExec, and a user logged in at its desktop: litetune copies the file, the inputs "
+            "and a standard-library runner into "
             "a directory of its own under WORKROOT (default the box's %%TEMP%%), downloads "
             "flutter_edge_ai's native-v0.18.0-h Windows libraries there (sha256-pinned), runs "
             "the runner in the desktop session through PsExec, brings the vectors back and "
@@ -910,10 +912,11 @@ def _add_convert(sub) -> None:
         "--device",
         metavar="ssh:HOST[:WORKROOT]",
         help=(
-            "--npu PTL|LNL: the Windows x86-64 machine (Python 3.10 or later, reached with "
-            "this machine's ssh and scp) the Intel compile runs on, in a directory of its own "
-            "under WORKROOT (default the box's %%TEMP%%) that is removed afterwards. It needs no "
-            "NPU of its own"
+            "--npu PTL|LNL: the Windows x86-64 machine (Python 3.12 or later, network to PyPI "
+            "and to OpenVINO's archive, reached with this machine's ssh and scp; WORKROOT of "
+            "letters, digits, spaces and . _ - only) the Intel compile runs on, in a directory "
+            "of its own under WORKROOT (default the box's %%TEMP%%) that is removed afterwards. "
+            "It needs no NPU of its own"
         ),
     )
 

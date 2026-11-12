@@ -368,7 +368,10 @@ def test_the_run_command_runs_the_candidate_first_and_stops_when_it_fails():
     text = npu_intel._run_cmd("C:\\Py\\python.exe", ["candidate", "base"])
     assert text.index("spec-candidate.json") < text.index("spec-base.json")
     assert 'set "TEMP=%~dp0tmp"' in text
-    assert "if errorlevel 1" in text.split("spec-base.json")[0]
+    # The exit code is compared with "0", so a native crash's negative code stops it too.
+    candidate = text.split("spec-base.json")[0]
+    assert 'set "RC=%errorlevel%"' in candidate and 'if not "%RC%"=="0"' in candidate
+    assert "if errorlevel" not in text
     assert text.endswith("\r\n")
 
 
@@ -433,7 +436,8 @@ def test_a_box_run_brings_back_each_sides_vectors_and_removes_its_directory(tmp_
     v = np.load(work / "candidate.npy")
     assert v.shape == (3, 5)
     report = run.sides["candidate"].report
-    assert report["device"]["npu"]["intel_npu_contexts"] == 1
+    assert report["device"]["npu"]["intel_npu_contexts"] == 4
+    assert report["device"]["npu"]["dispatch_signatures"] == sorted(npu_intel.NPU_SIGNATURES)
     assert (
         run.device["models"]["candidate"]["sha256"] == hashlib.sha256(b"our PTL file").hexdigest()
     )
@@ -483,7 +487,7 @@ def test_a_run_the_runtime_log_does_not_place_on_the_npu_fails(tmp_path, native)
         60,
         box_factory=fake_box_factory(box),
     )
-    assert "did not come from the NPU" in (run.sides["candidate"].failure or "")
+    assert "not shown to come from the NPU" in (run.sides["candidate"].failure or "")
 
 
 def test_a_failed_candidate_stops_the_base_and_says_what_the_runtime_said(tmp_path, native):
@@ -634,3 +638,382 @@ def test_the_pins_are_what_the_measurements_ran():
     assert npu_intel.GOOGLE_INTEL_FILES[("text", "PTL")].sha256.startswith("048e219d")
     assert npu_intel.GOOGLE_INTEL_FILES[("image", "PTL")].sha256.startswith("7f4c104b")
     assert "openvino==2026.3.1" in npu_intel.COMPILE_CONSTRAINTS
+
+
+def _one_side(tmp_path, native, **box_kwargs):
+    box = _box(tmp_path, native, **box_kwargs)
+    model = tmp_path / "model.litertlm"
+    model.write_bytes(b"ours")
+    work = tmp_path / "work"
+    work.mkdir()
+    run = npu_intel.run_sides(
+        SshTarget("box"),
+        [("candidate", model)],
+        _texts_common(tmp_path, ["a"]),
+        work,
+        "PTL",
+        60,
+        box_factory=fake_box_factory(box),
+    )
+    return run.sides["candidate"].failure or ""
+
+
+def test_a_run_missing_one_signature_on_the_npu_fails(tmp_path, native):
+    from npu_fakes import npu_log
+
+    log = npu_log({"kind": "texts"}, skip=("encoder_1x512",))
+    failure = _one_side(tmp_path, native, runtime_log={"candidate": log})
+    assert "not for ['encoder_1x512']" in failure
+
+
+def test_a_picture_run_needs_the_vision_signature_at_its_budget(tmp_path, native):
+    from npu_fakes import npu_log
+
+    # The text encoders on the NPU, the vision encoder not: refused.
+    log = npu_log({"kind": "texts"})
+    box = _box(tmp_path, native, runtime_log={"candidate": log})
+    pic = tmp_path / "p.png"
+    pic.write_bytes(b"p0")
+    listing = tmp_path / "images.json"
+    listing.write_text(json.dumps([str(pic)]))
+    model = tmp_path / "model.litertlm"
+    model.write_bytes(b"ours")
+    work = tmp_path / "work"
+    work.mkdir()
+    run = npu_intel.run_sides(
+        SshTarget("box"),
+        [("candidate", model)],
+        {
+            "images": str(listing),
+            "image_sha256": [hashlib.sha256(b"p0").hexdigest()],
+            "vision_tokens": 140,
+        },
+        work,
+        "PTL",
+        60,
+        box_factory=fake_box_factory(box),
+    )
+    assert "not for ['vision_140']" in (run.sides["candidate"].failure or "")
+    assert run.device["expected_signatures"][-1] == "vision_140"
+
+
+@pytest.mark.parametrize(
+    ("libraries", "says"),
+    [
+        (
+            [("NATIVE", "LiteRtLm.dll"), ("NATIVE", "openvino.dll")],
+            "did not list litertdispatch.dll",
+        ),
+        (
+            [
+                ("NATIVE", "LiteRtLm.dll"),
+                ("NATIVE", "LiteRtDispatch.dll"),
+                ("C:/other", "openvino.dll"),
+            ],
+            "from outside the pinned native archive",
+        ),
+        (
+            [
+                ("NATIVE", "LiteRtLm.dll"),
+                ("NATIVE", "LiteRtDispatch.dll"),
+                ("NATIVE", "openvino.dll"),
+                ("C:/Program Files/OV", "openvino_intel_npu_plugin.dll"),
+            ],
+            "openvino_intel_npu_plugin.dll",
+        ),
+    ],
+)
+def test_the_run_must_load_the_runtime_from_the_pinned_archive(tmp_path, native, libraries, says):
+    box = _box(tmp_path, native)
+    native_dir = str(Path(tmp_path / "box" / "litetune-20261112-000000-0000abcd" / "native"))
+    box.libraries = {"candidate": [(native_dir if d == "NATIVE" else d, n) for d, n in libraries]}
+    model = tmp_path / "model.litertlm"
+    model.write_bytes(b"ours")
+    work = tmp_path / "work"
+    work.mkdir()
+    run = npu_intel.run_sides(
+        SshTarget("box"),
+        [("candidate", model)],
+        _texts_common(tmp_path, ["a"]),
+        work,
+        "PTL",
+        60,
+        box_factory=fake_box_factory(box),
+    )
+    assert says in (run.sides["candidate"].failure or "")
+
+
+def test_library_problem_compares_windows_paths_without_case():
+    native = "C:\\w\\run\\native"
+    libs = [
+        {"path": f"c:\\W\\run\\NATIVE\\{n}"}
+        for n in ("LiteRtLm.dll", "LITERTDISPATCH.dll", "openvino.dll")
+    ]
+    assert npu_intel.library_problem(libs, native) is None
+    assert npu_intel.library_problem(None, native) is not None
+
+
+def test_a_side_that_never_ran_says_so(tmp_path):
+    side = npu_intel._side(
+        "base", tmp_path, 1, tmp_path, {}, [], "C:\\n", ["exit.txt (scp: no such file)"]
+    )
+    assert "did not run" in (side.failure or "") and "exit.txt (scp" in (side.failure or "")
+
+
+def test_a_runner_that_exits_nonzero_without_an_error_is_a_failure(tmp_path, native):
+    box = _box(tmp_path, native)
+    real = box.run_console
+
+    def run_console(cmd_file, timeout, what):
+        code = real(cmd_file, timeout, what)
+        (Path(box.remote("out-candidate")) / "exit.txt").write_text("-1073741819")
+        (Path(box.remote("out-candidate")) / "runner.out").write_text("access violation")
+        return code
+
+    box.run_console = run_console
+    model = tmp_path / "model.litertlm"
+    model.write_bytes(b"ours")
+    work = tmp_path / "work"
+    work.mkdir()
+    run = npu_intel.run_sides(
+        SshTarget("box"),
+        [("candidate", model)],
+        _texts_common(tmp_path, ["a"]),
+        work,
+        "PTL",
+        60,
+        box_factory=fake_box_factory(box),
+    )
+    failure = run.sides["candidate"].failure or ""
+    assert "exited -1073741819" in failure and "access violation" in failure
+
+
+def test_no_exit_file_from_the_console_run_reports_what_psexec_said():
+    transport = RecordingTransport(
+        ['LITETUNE-ANSWER {"psexec": -2, "code": null, "said": "Could not start PSEXESVC service"}']
+    )
+    box = WindowsBox(SshTarget("box"), transport=transport)
+    box.facts = PTL_FACTS
+    box.work = None
+    with pytest.raises(BoxError) as caught:
+        box.run_console("C:\\w\\run.cmd", 10, "the NPU run")
+    assert "PSEXESVC" in str(caught.value) and "exited -2" in str(caught.value)
+    assert "2>&1 | Out-String" in transport.scripts[0]
+
+
+@pytest.mark.parametrize(
+    "answer", ['LITETUNE-ANSWER "garbled"', 'LITETUNE-ANSWER {"left": "in use", "exists": true}']
+)
+def test_a_removal_that_is_not_confirmed_is_reported(answer):
+    transport = RecordingTransport([answer])
+    box = WindowsBox(SshTarget("box", "C:\\work"), transport=transport)
+    box.work = "C:\\work\\litetune-20261112-010203-0123abcd"
+    assert "could not be confirmed" in (box.remove_work() or "")
+    assert box.work is not None
+    script = transport.scripts[0]
+    assert "-ErrorAction Stop" in script and "Wait-Process" in script
+
+
+@pytest.mark.parametrize("root", ["C:\\a\nb", "C:\\a%TEMP%", "C:\\a^b", "C:\\a(b)"])
+def test_a_work_root_with_line_breaks_or_shell_characters_is_refused(root):
+    with pytest.raises(ValueError):
+        parse_device(f"ssh:box:{root}")
+
+
+def test_scp_gets_absolute_local_paths(monkeypatch, tmp_path):
+    seen = []
+
+    def run(args, **kwargs):
+        seen.append(args)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(ssh_box.subprocess, "run", run)
+    monkeypatch.chdir(tmp_path)
+    t = ssh_box.SshTransport("box")
+    t.put(Path("-oProxyCommand=x"), "C:\\w\\f", 10)
+    t.get("C:\\w\\f", Path("-oX"), 10)
+    assert seen[0][-2] == str(tmp_path / "-oProxyCommand=x")
+    assert seen[1][-1] == str(tmp_path / "-oX")
+
+
+def test_the_compile_refuses_a_python_below_the_environments_minimum(tmp_path):
+    import dataclasses
+
+    box = FakeBox(
+        SshTarget("box"),
+        transport=None,
+        root=tmp_path,
+        facts_given=dataclasses.replace(PTL_FACTS, python_version=(3, 11, 9)),
+    )
+    with pytest.raises(EmbeddingNpuError) as caught:
+        npu_intel._compile_on_box(
+            SshTarget("box"), None, {}, "PTL", tmp_path, 60, None, fake_box_factory(box)
+        )
+    assert caught.value.cause == "device" and "3.12 or later" in str(caught.value)
+    assert box.work is None and box.puts == [] and box.fetched == []
+
+
+def test_the_pinned_wheels_serve_every_python_the_compile_takes():
+    assert min(npu_intel.COMPILER_WHEELS) == npu_intel.COMPILE_MIN_PYTHON == (3, 12)
+    assert npu_intel.COMPILE_VERSIONS["numpy"] == "2.5.4"
+    assert npu_intel.COMPILE_VERSIONS["ai-edge-litert-sdk-intel"] == "2.3.0"
+    assert set(npu_intel.NPU_COMPILER_DLLS) == {
+        "openvino_intel_npu_compiler.dll",
+        "openvino_intel_npu_compiler_loader.dll",
+    }
+
+
+# -- the compile script, with stand-ins for what it imports -----------------------------
+
+
+@pytest.fixture
+def compile_ns(monkeypatch):
+    import sys
+    import types
+
+    calls: dict[str, Any] = {"raise": None}
+
+    def aot(model, **kwargs):
+        if calls["raise"] is not None:
+            raise calls["raise"]
+        raise AssertionError("not reached in these tests")
+
+    mods = {
+        "ai_edge_litert": types.ModuleType("ai_edge_litert"),
+        "ai_edge_litert.schema_py_generated": types.ModuleType("s"),
+        "ai_edge_litert.aot": types.ModuleType("aot"),
+        "ai_edge_litert.aot.aot_compile": types.SimpleNamespace(aot_compile=aot),
+        "ai_edge_litert.aot.vendors": types.ModuleType("v"),
+        "ai_edge_litert.aot.vendors.intel_openvino": types.ModuleType("io"),
+        "ai_edge_litert.aot.vendors.intel_openvino.target": types.SimpleNamespace(
+            Target=lambda x: x, SocModel=lambda x: x
+        ),
+        "flatbuffers": types.ModuleType("flatbuffers"),
+        "flatbuffers.flexbuffers": types.ModuleType("flexbuffers"),
+    }
+    mods["ai_edge_litert.aot"].aot_compile = mods["ai_edge_litert.aot.aot_compile"]
+    mods["ai_edge_litert.aot.vendors.intel_openvino"].target = mods[
+        "ai_edge_litert.aot.vendors.intel_openvino.target"
+    ]
+    mods["flatbuffers"].flexbuffers = mods["flatbuffers.flexbuffers"]
+    for name, mod in mods.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    ns: dict[str, Any] = {"__name__": "compile"}
+    exec(compile(npu_intel._COMPILE_SCRIPT, "compile.py", "exec"), ns)
+    ns["_calls"] = calls
+    return ns
+
+
+def test_aot_compiles_own_refusal_is_the_compilers(compile_ns, tmp_path):
+    compile_ns["_calls"]["raise"] = RuntimeError("apply_plugin_main exited 1")
+    got = compile_ns["compile_part"](
+        {"model": "m.tflite", "out_dir": str(tmp_path / "o")}, "PTL", {}
+    )
+    assert "aot_compile raised RuntimeError" in got["error"]
+
+
+def test_the_pins_are_checked_before_anything_compiles(compile_ns, monkeypatch, tmp_path):
+    import importlib.metadata
+    import sys
+    import types
+
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "a.dll").write_bytes(b"dll")
+    sdk = types.SimpleNamespace(get_sdk_path=lambda: data)
+    monkeypatch.setitem(sys.modules, "ai_edge_litert_sdk_intel", sdk)
+    versions = {"numpy": "2.5.4", "openvino": "2026.3.0"}
+    monkeypatch.setattr(importlib.metadata, "version", lambda d: versions[d])
+    pins = {
+        "versions": {"numpy": "2.5.4", "openvino": "2026.3.1"},
+        "dlls": {"a.dll": hashlib.sha256(b"other").hexdigest()},
+    }
+    answer = compile_ns["main"](
+        {"pins": pins, "parts": [{"name": "x"}], "soc": "PTL", "options": {}}
+    )
+    assert answer["ok"] is False and answer["cause"] == "run"
+    assert "openvino 2026.3.0, not 2026.3.1" in answer["reason"]
+    assert "a.dll sha256" in answer["reason"]
+    pins["versions"]["openvino"] = "2026.3.0"
+    pins["dlls"]["a.dll"] = hashlib.sha256(b"dll").hexdigest()
+    assert compile_ns["pins_problem"](pins)[0] is None
+
+
+def test_an_error_of_the_compile_script_itself_is_the_scripts(tmp_path):
+    import os
+    import sys
+
+    spec = tmp_path / "spec.json"
+    answer = tmp_path / "answer.json"
+    spec.write_text(json.dumps({"answer": str(answer)}))
+    script = tmp_path / "compile.py"
+    # Without ai_edge_litert importable the script fails at import, before its own handler;
+    # the handler's cause is what this pins, so run main's failure through it.
+    body = (
+        npu_intel._COMPILE_SCRIPT.replace(
+            "from ai_edge_litert import schema_py_generated as s\n", ""
+        )
+        .replace("from ai_edge_litert.aot import aot_compile\n", "")
+        .replace("from ai_edge_litert.aot.vendors.intel_openvino import target as intel\n", "")
+        .replace("from flatbuffers import flexbuffers\n", "")
+    )
+    script.write_text(body)
+    import subprocess as sp
+
+    sp.run([sys.executable, str(script), str(spec)], env={**os.environ}, check=False)
+    got = json.loads(answer.read_text())
+    assert got["cause"] == "script" and "KeyError" in got["reason"]
+
+
+# The file list of the pinned native archive (`npu_intel.NATIVE`, sha256 9b550ad4...), read
+# with `tar tzvf` on 2026-11-12: every file at the top level, name and size.
+NATIVE_ARCHIVE_FILES = {
+    "libwebgpu_dawn.dll": 11906048,
+    "dxil.dll": 1503304,
+    "libGemmaModelConstraintProvider.dll": 12997120,
+    "LiteRtWebGpuAccelerator.dll": 10115584,
+    "webgpu_dawn.dll": 11906048,
+    "StreamProxy.dll": 115712,
+    "LiteRtTopKWebGpuSampler.dll": 9698816,
+    "openvino.dll": 16485640,
+    "dxcompiler.dll": 17951808,
+    "openvino_intel_npu_compiler.dll": 100343560,
+    "LiteRt.dll": 12177408,
+    "libLiteRtWebGpuAccelerator.dll": 10115584,
+    "tbbbind_2_5.dll": 209168,
+    "libLiteRtTopKWebGpuSampler.dll": 9698816,
+    "LiteRtLm.dll": 19565056,
+    "LiteRtDispatch.dll": 208896,
+    "GemmaModelConstraintProvider.dll": 12997120,
+    "openvino_tensorflow_lite_frontend.dll": 1263368,
+    "tbb12.dll": 337160,
+    "tbbmalloc.dll": 119056,
+    "libLiteRt.dll": 12177408,
+    "openvino_intel_npu_vm_runtime.dll": 561928,
+    "openvino_intel_npu_plugin.dll": 7635208,
+    "openvino_intel_npu_compiler_loader.dll": 529672,
+    "tbbmalloc_proxy.dll": 41744,
+}
+
+
+def test_the_runner_and_the_library_check_fit_the_pinned_archive(tmp_path):
+    """The runner loads `<native>/LiteRtLm.dll` and gives `<native>` as the dispatch
+    directory; the check wants `NATIVE_LIBRARIES` there. All of them are top-level files of
+    the archive as pinned."""
+    assert npu_intel.NATIVE.sha256.startswith("9b550ad4")
+    names = {n.lower() for n in NATIVE_ARCHIVE_FILES}
+    assert set(npu_intel.NATIVE_LIBRARIES) <= names
+    assert all("/" not in n for n in NATIVE_ARCHIVE_FILES)
+    assert 'os.path.join(native, "LiteRtLm.dll")' in device_runner.RUNNER_SCRIPT
+    native = "C:\\w\\native"
+    libs = [{"path": f"{native}\\{n}"} for n in NATIVE_ARCHIVE_FILES]
+    assert npu_intel.library_problem(libs, native) is None
+
+
+def test_every_signature_needs_its_own_npu_context(tmp_path, native):
+    from npu_fakes import npu_log
+
+    # Every signature initialised, one OpenVINO NPU context short.
+    log = npu_log({"kind": "texts"}).replace("Using Intel OpenVINO device: NPU\n", "", 1)
+    failure = _one_side(tmp_path, native, runtime_log={"candidate": log})
+    assert "3 'Using Intel OpenVINO device: NPU' line(s) for 4 signature(s)" in failure

@@ -60,8 +60,10 @@ you launch from to put `tune` and the reference on the CPU whatever the
 machine has. Unset, or `auto`, is the order above; any other value is refused
 before anything runs, and when the device came from the variable the report
 says so among its limitations, beside what the probe found. The converted model's backend is chosen separately, by `verify
---backend` (`cpu` unless you say `gpu`), and `LITETUNE_DEVICE` does not reach
-it. CPU alone is workable at 270M and the first thing you will want to change
+--backend` (`cpu` unless you say `gpu`; `npu` for an EmbeddingGemma 2 file
+compiled for an Intel NPU, which runs on the Windows machine `--device` names,
+[below](#on-an-intel-npu-convert---npu-ptllnl---device-and-verify---backend-npu)),
+and `LITETUNE_DEVICE` does not reach it. CPU alone is workable at 270M and the first thing you will want to change
 above about 1B.
 
 Before a training or reference run starts on `mps`, litetune sets torch's MPS
@@ -938,6 +940,56 @@ litetune convert --model ./tuned/model --output-dir ./out --weights int8 --npu S
   against 0.9312 for the float32 reference ([MEASUREMENTS.md](MEASUREMENTS.md#embeddinggemma-2-on-a-qualcomm-npu)).
   No other SoC's file has run on a device.
 
+#### On an Intel NPU: `convert --npu PTL|LNL --device` and `verify --backend npu`
+
+`--npu` takes Intel's Panther Lake (`PTL`) and Lunar Lake (`LNL`) beside the Qualcomm
+SoCs above. The compile and the measurement both run on a Windows machine with that NPU,
+which litetune reaches over `ssh` and `scp` from the machine you run it on:
+
+```
+litetune convert --model ./tuned/model --output-dir ./out --weights int8 \
+  --npu PTL --device ssh:my-ptl-box
+litetune verify --model ./out/int8-npu-PTL/model.litertlm --reference ./tuned/model \
+  --data ./split/heldout.jsonl --backend npu --device ssh:my-ptl-box --with-base
+```
+
+- **The Windows machine** (`ssh:HOST[:WORKROOT]`, HOST as your `ssh` takes it): Windows
+  x86-64; for `convert` Python 3.12 or later on the ssh user's PATH, for `verify` 3.10 or
+  later (the runner is standard-library Python; it was measured on 3.12); for `verify`,
+  Sysinternals PsExec on that PATH or named with `--psexec`, and a user logged in at the
+  desktop, because the NPU run goes to that session through `PsExec -i`, as every Intel
+  NPU measurement did; network access to PyPI and OpenVINO's archive (`convert`) and to
+  GitHub and Hugging Face (`verify`). Each run works in a directory of its own under
+  WORKROOT (letters, digits, spaces and `. _ -` only; default the box's `%TEMP%`) and
+  removes it at the end, with the environment and the OpenVINO weights bank it made there.
+  The compile needs no NPU; the run needs the generation the file was compiled for, read
+  from the NPU's PCI id, and refuses another.
+- **convert** writes `out/int8-npu-<SOC>/model.litertlm` with its own `convert.json`. It
+  cuts the int8 graft's text encoder here, rewrites every RMSNorm to scale its input by
+  1/16 before squaring (the square overflowed float16 inside OpenVINO), compiles on the box
+  with ai-edge-litert 2.3.0 and ai-edge-litert-sdk-intel 2.3.0 (OpenVINO 2026.3.1; weight
+  sharing, `NPUW_ONLINE_PIPELINE=NONE`) in an environment it makes there, and packs and
+  reads back the file here. The wheel and the SDK are pinned by sha256, the other
+  packages by version (checked after the install), the two NPU compiler DLLs the SDK
+  fetches by sha256. Checked: every signature one `DISPATCH_OP`, stamped
+  `IntelOpenVINO/<SOC>`, inputs and outputs unchanged. int8 only. For a checkpoint tuned on
+  images, `PTL` splices the compiled text encoder into Google's
+  `embeddinggemma-2-text-vision-440m_Intel_PTL.litertlm`; Google publishes no Lunar Lake
+  file, so `LNL` compiles the vision encoder too and packs both with the CPU file's other
+  sections.
+- **verify --backend npu** copies the file and the inputs to the box, downloads
+  flutter_edge_ai's `native-v0.18.0-h` Windows libraries there (sha256-pinned), embeds
+  every input through LiteRT-LM's C API (`LiteRtLm.dll`) on the NPU, and brings the vectors
+  back; the decider, the gate and the report are the CPU path's. It fails the run unless
+  the runtime's log shows NPU dispatch for every signature the run uses, the libraries came
+  from that archive, and the first input embedded twice gave the same vector. With
+  `--with-base`, Google's Intel file for the SoC is downloaded on the box and run the same
+  way (PTL only).
+- **Measured once** with these commands, on a Core Ultra X7 358H: the beans image
+  checkpoint's PTL file scored 0.9347 on the 10-shot decider against 0.9287 for the float32
+  reference and 0.8273 for Google's PTL file, 52.3 ms per picture; at 300 held-out pictures
+  the gate was inconclusive. No LNL file has been converted or run by litetune.
+
 #### EmbeddingGemma 2 on images
 
 The same four stages fine-tune a decider whose inputs are pictures. Each row
@@ -1059,6 +1111,8 @@ text to measure.
   encoder there is Google's own NPU build, and the embedder Google's int4 one.
   `verify` refuses it; one such file has run, on a Galaxy S25 Ultra's NPU
   (SM8750), measured in [MEASUREMENTS.md](MEASUREMENTS.md).
+  With `--npu PTL|LNL --device` the Intel files are written as described in *On an
+  Intel NPU* above, and `verify --backend npu` measures them.
 - **verify** embeds every picture with the float32 fine-tune (transformers, on
   the device `tune` would use -- CUDA or MPS when there is one, the CPU with
   `LITETUNE_DEVICE=cpu` -- with the checkpoint's own processor at the tuned

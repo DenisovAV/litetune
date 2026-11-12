@@ -4250,7 +4250,8 @@ def test_an_intel_npu_file_is_measured_on_the_box_and_passes(fake, npu_box, tmp_
     assert npu_box.ran == ["candidate"] and npu_box.removed
     engine = m["measurements"]["candidate"]["engine"]
     assert engine["backend"] == "npu" and engine["npu"]["soc"] == "PTL"
-    assert engine["npu"]["intel_npu_contexts"] == 1 and engine["npu"]["repeat"]["identical"]
+    assert engine["npu"]["intel_npu_contexts"] == 4 and engine["npu"]["repeat"]["identical"]
+    assert engine["npu"]["dispatch_signatures"] == sorted(engine["npu"]["expected_signatures"])
     assert engine["threads"] is None and engine["ms_per_text_median"] is not None
     assert m["embedding"]["weights"] == "int8" and _not_tied(m) == []
     assert m["embedding"]["device"]["box"]["npu_pci_ids"] == ["B03E"]
@@ -4282,7 +4283,9 @@ def test_an_intel_npu_image_file_is_measured_with_both_towers_on_the_npu(fake, n
     assert result.status is Status.PASSED, m["checks"]
     assert npu_box.ran == ["candidate"]
     assert m["measurements"]["candidate"]["engine"]["ms_per_image_median"] is not None
-    assert "at 70 vision tokens with both towers on the NPU" in " ".join(m["limitations"])
+    notes = " ".join(m["limitations"])
+    assert "given at 70 vision tokens; the runtime's log shows NPU dispatch for" in notes
+    assert "vision_70" in m["measurements"]["candidate"]["engine"]["npu"]["dispatch_signatures"]
     assert not m["embedding"]["candidate_repeated"]
 
 
@@ -4343,3 +4346,35 @@ def test_npu_flags_on_a_checkpoint_that_is_not_an_embedding_one_are_refused(tmp_
     )
     assert result.status is Status.FAILED_HARNESS
     assert "--backend npu, --device" in result.manifest["checks"][-1]["detail"]
+
+
+def test_an_npu_image_run_without_the_vision_encoder_on_the_npu_is_refused(fake, npu_box, tmp_path):
+    from npu_fakes import npu_log
+
+    s = _image_setup(tmp_path, fake)
+    _npu_report(s, modality="image")
+    npu_box.runtime_log["candidate"] = npu_log(
+        {"kind": "images", "vision_tokens": IMAGE_TOKENS}, skip=(f"vision_{IMAGE_TOKENS}",)
+    )
+    result = _verify(s, **_npu())
+    assert result.status is Status.FAILED_HARNESS
+    assert f"not for ['vision_{IMAGE_TOKENS}']" in _failed(result.manifest)[0]["detail"]
+
+
+def test_an_npu_run_whose_first_input_did_not_repeat_is_refused(fake, npu_box, tmp_path):
+    from npu_fakes import FakeLib
+
+    calls = {"n": 0}
+
+    def drifting(data: bytes, kind: int) -> list[float]:
+        calls["n"] += 1
+        v = _npu_vector(data, kind)
+        return [v[0] + 1e-3 * calls["n"], *v[1:]]
+
+    npu_box.lib_factory = lambda: FakeLib(drifting)
+    s = _setup(tmp_path)
+    _npu_report(s)
+    result = _verify(s, **_npu())
+    assert result.status is Status.FAILED_HARNESS
+    detail = _failed(result.manifest)[0]["detail"]
+    assert "not shown repeatable" in detail and "'identical': False" in detail

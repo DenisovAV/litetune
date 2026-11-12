@@ -493,7 +493,7 @@ def _npu_request_problem(socs: tuple[str, ...], weights: str, device: str | None
         )
     if device is None:
         return (
-            f"--npu {', '.join(intel)} compiles on a Windows x86-64 machine with Python 3.10 or "
+            f"--npu {', '.join(intel)} compiles on a Windows x86-64 machine with Python 3.12 or "
             "later, reached over ssh: name it with --device ssh:<host>[:<work root>]"
         )
     try:

@@ -283,8 +283,9 @@ NPU_MEASURED = (
     "installation or another flutter_edge_ai build is not measured here"
 )
 NPU_NOT_REPEATED = (
-    "the runner embedded the first input twice before the run and the two vectors differed: "
-    "the NPU run is not shown repeatable"
+    "the runner embedded the first input twice before the run and the two vectors were not the "
+    "same ({repeat}): the NPU run is not shown repeatable, and a measurement of it would not "
+    "describe the file. Every Intel NPU run measured repeated its first input exactly"
 )
 SIDE_BY_SIDE = (
     "the candidate and Google's file were embedded at the same time, each on its own {threads}; "
@@ -1382,7 +1383,8 @@ def _tail(text: str | None, limit: int = 2000) -> str:
 # source's imports).
 SHADOWABLE_MODULES = frozenset(sys.stdlib_module_names) | frozenset(
     {
-        "PIL", "ai_edge_litert", "ai_edge_litert_sdk_qualcomm", "flatbuffers", "google",
+        "PIL", "ai_edge_litert", "ai_edge_litert_sdk_intel", "ai_edge_litert_sdk_qualcomm",
+        "flatbuffers", "google",
         "huggingface_hub", "jinja2", "litert_lm", "litert_lm_builder", "litert_torch",
         "litetune", "numpy", "packaging", "peft", "sentence_transformers", "tomli", "torch",
         "transformers", "yaml",
@@ -2679,6 +2681,13 @@ def verify_embedding(
         repeat_text = NOT_REPEATABLE_GPU if on_gpu else NOT_REPEATABLE
         if repeat and (problem := repeat_problem(engine_runs, work, len(inputs), repeat_text)):
             return refuse(CANDIDATE_CHECK, problem)
+        if on_npu:
+            # As the GPU path refuses a second run that differs: the runner's own repeat.
+            repeated = _mapping(
+                _mapping(engine_runs["candidate"].report.get("device_run")).get("repeat")
+            )
+            if repeated.get("identical") is not True:
+                return refuse(CANDIDATE_CHECK, NPU_NOT_REPEATED.format(repeat=repeated or "none"))
         if with_base and (
             problem := accept(
                 "base", BASE_EMBED_CHECK, engine_runs.get("base", ScriptRun(failure=STOPPED))
@@ -2848,14 +2857,14 @@ def verify_embedding(
                 contexts=evidence.get("intel_npu_contexts"),
             )
         )
-        if images:
-            state.limitation(
-                f"each picture was given at {record.vision_tokens} vision tokens with both "
-                "towers on the NPU"
-            )
-        repeated = _mapping(_mapping(candidate_report.get("device_run")).get("repeat"))
-        if repeated.get("identical") is not True:
-            state.limitation(NPU_NOT_REPEATED)
+        shown = evidence.get("dispatch_signatures") or []
+        state.limitation(
+            (f"each picture was given at {record.vision_tokens} vision tokens; " if images else "")
+            + "the runtime's log shows NPU dispatch for "
+            + ", ".join(map(str, shown))
+            + " -- every signature verify required of the run "
+            + f"({', '.join(map(str, evidence.get('expected_signatures') or []))})"
+        )
     elif on_gpu:
         how = GPU_SEEN if gpu_observed("gpu", candidate_report.get("device")) else GPU_ASKED_FOR
         selected = adapter_selected_note("gpu", candidate_report.get("device"))

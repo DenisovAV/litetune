@@ -37,9 +37,13 @@ ANSWER_MARK = "LITETUNE-ANSWER "
 _HOST = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*")
 # A run directory this module made: the only kind `remove_work` removes.
 _WORK_LEAF = re.compile(r"litetune-\d{8}-\d{6}-[0-9a-f]{8}")
+# A work root: a drive and a path of plain characters. Everything else -- quotes, newlines,
+# %, ^, &, parentheses -- could change the meaning of the cmd and PowerShell lines it goes into.
+_ROOT = re.compile(r"[A-Za-z]:[\\/][A-Za-z0-9 _.\\/-]*")
 # Seconds for one small command on the box; transfers and runs pass their own.
 COMMAND_TIMEOUT_S = 120
-# Python versions the box may run: the runner and the compile need 3.10 at least.
+# The oldest Python the runner (standard library only) is written for; the compile's
+# environment needs more (`npu_intel.COMPILE_MIN_PYTHON`).
 MIN_PYTHON = (3, 10)
 
 
@@ -74,10 +78,10 @@ def parse_device(text: str) -> SshTarget:
     host, _, root = rest.partition(":")
     if not _HOST.fullmatch(host):
         raise ValueError(f"--device {text}: {host!r} is not a host ssh takes")
-    if root and not re.fullmatch(r"[A-Za-z]:[\\/][^\"'`$;&|<>]*", root):
+    if root and not _ROOT.fullmatch(root):
         raise ValueError(
             f"--device {text}: the work root {root!r} is not an absolute Windows path "
-            "(C:\\dir) without quotes or shell characters"
+            "(C:\\dir) of letters, digits, spaces and . _ - only"
         )
     return SshTarget(host=host, root=root.rstrip("\\/") or None)
 
@@ -140,11 +144,12 @@ class SshTransport:
             said = (proc.stderr or "").strip()[-300:] or "no stderr"
             raise BoxError("run", f"scp {source} -> {dest} exited {proc.returncode}: {said}")
 
+    # Local paths go to scp absolute, so a name beginning with "-" cannot read as an option.
     def put(self, local: Path, remote: str, timeout: float) -> None:
-        self._copy(str(local), f"{self.host}:{_scp_path(remote)}", timeout)
+        self._copy(str(Path(local).absolute()), f"{self.host}:{_scp_path(remote)}", timeout)
 
     def get(self, remote: str, local: Path, timeout: float) -> None:
-        self._copy(f"{self.host}:{_scp_path(remote)}", str(local), timeout)
+        self._copy(f"{self.host}:{_scp_path(remote)}", str(Path(local).absolute()), timeout)
 
 
 def ps_quote(text: str) -> str:
@@ -347,19 +352,20 @@ class WindowsBox:
         )
         return path if isinstance(got, dict) and got.get("found") else None
 
-    def python_problem(self, facts: BoxFacts) -> str | None:
+    def python_problem(self, facts: BoxFacts, minimum: tuple[int, int] = MIN_PYTHON) -> str | None:
         if facts.arch.upper() != "AMD64":
             arch = facts.arch or "an unknown architecture"
             return f"{self.target.host} is {arch}, not Windows x86-64"
+        want = ".".join(map(str, minimum))
         if facts.python is None or facts.python_version is None:
             return (
                 f"{self.target.host} has no Python on the ssh user's PATH (python.exe or py.exe, "
-                "not the Microsoft Store alias); install Python 3.10 or later for that user"
+                f"not the Microsoft Store alias); install Python {want} or later for that user"
             )
-        if facts.python_version < MIN_PYTHON:
+        if facts.python_version[:2] < minimum:
             got = ".".join(map(str, facts.python_version))
             return (
-                f"{self.target.host}'s Python is {got} at {facts.python}; 3.10 or later is needed"
+                f"{self.target.host}'s Python is {got} at {facts.python}; {want} or later is needed"
             )
         return None
 
@@ -418,14 +424,15 @@ class WindowsBox:
         script = (
             f"$d = {ps_quote(path)}\n"
             "$like = '*' + $d + '*'\n"
-            "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like $like } | "
-            "ForEach-Object { "
-            "Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\n"
+            "$ids = @(Get-CimInstance Win32_Process | "
+            "Where-Object { $_.CommandLine -like $like } | ForEach-Object { $_.ProcessId })\n"
+            "foreach ($p in $ids) { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue }\n"
+            "if ($ids.Count) { Wait-Process -Id $ids -Timeout 60 -ErrorAction SilentlyContinue }\n"
             "$left = $null\n"
             "foreach ($i in 1..5) {\n"
             "  try { if (Test-Path -LiteralPath $d) { "
-            "Remove-Item -LiteralPath $d -Recurse -Force }; "
-            "$left = $null; break } catch { $left = [string]$_; Start-Sleep -Seconds 2 }\n"
+            "Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction Stop }; "
+            "$left = $null; break } catch { $left = [string]$_; Start-Sleep -Seconds 3 }\n"
             "}\n"
             "$o = [ordered]@{ left = $left; exists = (Test-Path -LiteralPath $d) }\n"
             + _answer("$o")
@@ -434,8 +441,9 @@ class WindowsBox:
             got = self.ps(script, "removing the run directory", timeout=300)
         except BoxError as exc:
             return f"{path} could not be removed: {exc}"
-        if isinstance(got, dict) and got.get("exists"):
-            return f"{path} is still on the box: {got.get('left')}"
+        if not isinstance(got, dict) or got.get("exists") is not False:
+            said = got.get("left") if isinstance(got, dict) else f"the box answered {got!r:.200}"
+            return f"{path} is still on the box, or its removal could not be confirmed: {said}"
         self.work = None
         return None
 
@@ -521,7 +529,8 @@ class WindowsBox:
 
     def run_console(self, cmd_file: str, timeout: float, what: str) -> int:
         """`cmd /c cmd_file` in the desktop session through PsExec -i; the exit code the
-        command file wrote to `exit.txt` beside it, or -1 when it wrote none."""
+        command file wrote to `exit.txt` beside it. A command file that wrote none -- PsExec
+        could not start it, or it died -- is a BoxError with what PsExec said."""
         facts = self.facts
         if facts is None or facts.psexec is None or facts.console_session is None:
             raise BoxError("refused", "the box has no PsExec or no desktop session")
@@ -531,13 +540,14 @@ class WindowsBox:
             got = self.ps(
                 f"$ps = {ps_quote(facts.psexec)}; $w = {ps_quote(work)}\n"
                 f"$c = {ps_quote(cmd_file)}\n"
-                f"& $ps -accepteula -nobanner -i {int(facts.console_session)} -w $w cmd.exe /c $c "
-                "2>&1 | Out-Null\n"
+                f"$said = & $ps -accepteula -nobanner -i {int(facts.console_session)} -w $w "
+                "cmd.exe /c $c 2>&1 | Out-String\n"
                 "$psx = $LASTEXITCODE\n"
                 "$e = Join-Path $w 'exit.txt'\n"
                 "$code = $null; if (Test-Path -LiteralPath $e) { "
-                "$code = [int]((Get-Content -LiteralPath $e -Raw).Trim()) }\n"
-                "$o = [ordered]@{ psexec = $psx; code = $code }\n" + _answer("$o"),
+                "$code = [int](([System.IO.File]::ReadAllText($e)).Trim()) }\n"
+                "$o = [ordered]@{ psexec = $psx; code = $code; said = [string]$said }\n"
+                + _answer("$o"),
                 what,
                 timeout=timeout,
             )
@@ -546,7 +556,13 @@ class WindowsBox:
             raise
         self.timings[what] = round(time.monotonic() - started, 1)
         if not isinstance(got, dict) or not isinstance(got.get("code"), int):
-            return -1
+            said = got.get("said") if isinstance(got, dict) else got
+            psx = got.get("psexec") if isinstance(got, dict) else None
+            text = re.sub(r"\s+", " ", str(said or "")).strip()[-600:] or "nothing"
+            raise BoxError(
+                "run",
+                f"{what}: the command file wrote no exit.txt; PsExec exited {psx} and said: {text}",
+            )
         return int(got["code"])
 
     def _stop_strays(self) -> None:
