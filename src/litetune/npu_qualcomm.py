@@ -32,12 +32,15 @@ import json
 import logging
 import os
 import re
+import secrets
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.request
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
@@ -66,10 +69,16 @@ PACKAGE = "dev.litetune.runner"
 TEST_PACKAGE = f"{PACKAGE}.test"
 TEST_CLASS = f"{PACKAGE}.DeviceRunTest"
 INSTRUMENTATION = f"{TEST_PACKAGE}/androidx.test.runner.AndroidJUnitRunner"
-# Where the inputs go on the phone, as the measured runs put theirs (/data/local/tmp/eg2npu),
-# and where the runner writes: its external files directory, which uninstalling removes.
-DEVICE_DIR = "/data/local/tmp/litetune-verify"
+# Where the inputs go on the phone, under /data/local/tmp as the measured runs put theirs
+# (/data/local/tmp/eg2npu): a directory of each run's own, `DEVICE_PREFIX<run id>`, the only
+# one a run removes. The lock is one per phone: two verifies on one phone would install the
+# same packages over each other. The runner writes into its external files directory, which
+# uninstalling removes.
+DEVICE_ROOT = "/data/local/tmp"
+DEVICE_PREFIX = f"{DEVICE_ROOT}/litetune-verify-"
+LOCK_DIR = f"{DEVICE_ROOT}/litetune-verify.lock"
 OUT_DIR = f"/sdcard/Android/data/{PACKAGE}/files/out"
+_RUN_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{8}")
 SIDE_FILES = ("run.json", "vectors.bin")
 
 # flutter_edge_ai's Android archive of the release the measurements ran, and the three
@@ -122,6 +131,10 @@ REQUIRED_LIBRARIES = (
     "libQnnHtp.so",
     "libQnnSystem.so",
 )
+# The Hexagon version of each SoC's NPU, whose HTP Skel the DSP loads (flutter_edge_ai_litertlm
+# hook/build.dart: "sm8550=V73, sm8650=V75, sm8750=V79, sm8850=V81"); the measured SM8750
+# runs' logcat shows libQnnHtpV79Skel.so opened.
+HEXAGON: dict[str, str] = {"SM8550": "V73", "SM8650": "V75", "SM8750": "V79", "SM8850": "V81"}
 # Seconds for one small adb command; transfers and runs pass their own.
 COMMAND_TIMEOUT_S = 120
 INSTALL_TIMEOUT_S = 600
@@ -203,6 +216,16 @@ def _tail(text: str | None, limit: int = 600) -> str:
     return text if len(text) <= limit else "…" + text[-limit:]
 
 
+def _said_so_far(exc: subprocess.TimeoutExpired) -> str:
+    """What a process that ran out of time had written, stderr then stdout, tails."""
+    parts = []
+    for name, value in (("stderr", exc.stderr), ("stdout", exc.stdout)):
+        text = value.decode("utf-8", "replace") if isinstance(value, bytes) else (value or "")
+        if text.strip():
+            parts.append(f"{name} so far: {_tail(text)}")
+    return "; ".join(parts)
+
+
 @dataclass(frozen=True)
 class PhoneFacts:
     model: str
@@ -255,7 +278,12 @@ class Phone:
                 stdin=subprocess.DEVNULL,
             )
         except subprocess.TimeoutExpired as exc:
-            raise AdbError("run", f"{what}: adb did not finish within {timeout:.0f}s") from exc
+            said = _said_so_far(exc)
+            raise AdbError(
+                "run",
+                f"{what}: adb did not finish within {timeout:.0f}s"
+                + (f" ({said})" if said else ""),
+            ) from exc
         except OSError as exc:
             raise AdbError("run", f"{what}: adb could not be started: {exc}") from exc
         if proc.returncode != 0:
@@ -345,19 +373,64 @@ class Phone:
     def logcat(self) -> str:
         return self.call(["logcat", "-d", "-v", "threadtime"], COMMAND_TIMEOUT_S, "reading logcat")
 
-    def remove_device_dir(self) -> str | None:
-        """Remove `DEVICE_DIR`; why it is still there, or None."""
-        q = shlex.quote(DEVICE_DIR)
+    def installed_packages(self) -> set[str]:
+        """Which of the runner's two packages are installed now."""
+        out = self.shell(
+            f"pm list packages {PACKAGE}", COMMAND_TIMEOUT_S, "listing the installed packages"
+        )
+        listed = {line.strip().removeprefix("package:") for line in out.splitlines()}
+        return listed & {PACKAGE, TEST_PACKAGE}
+
+    def take_lock(self, run_id: str, owner: str) -> str | None:
+        """Take the phone's verify lock for `run_id`: None, or who holds it. `mkdir` either
+        makes the directory or fails, so two runs cannot both take it."""
+        q = shlex.quote(LOCK_DIR)
+        out = self.shell(
+            f"if mkdir {q} 2>/dev/null; then echo {shlex.quote(run_id + ' ' + owner)} > "
+            f"{q}/owner && echo taken; else echo held; cat {q}/owner 2>/dev/null; fi",
+            COMMAND_TIMEOUT_S,
+            "taking the phone's lock",
+        )
+        lines = out.strip().splitlines()
+        if lines[:1] == ["taken"]:
+            return None
+        if lines[:1] == ["held"]:
+            return " ".join(lines[1:]).strip() or "an owner that wrote nothing"
+        raise AdbError("run", f"taking the phone's lock: unexpected answer {_tail(out)}")
+
+    def release_lock(self, run_id: str) -> str | None:
+        """Remove the lock if it is still `run_id`'s; why it was not, or None."""
+        if not _RUN_ID.fullmatch(run_id):
+            raise ValueError(f"{run_id!r} is not a run id")
+        q = shlex.quote(LOCK_DIR)
         try:
-            self.shell(f"rm -r -f {q}", COMMAND_TIMEOUT_S, f"removing {DEVICE_DIR}")
-            left = self.shell(
-                f"if [ -e {q} ]; then echo left; else echo gone; fi",
+            out = self.shell(
+                f"if [ \"$(cut -d ' ' -f 1 {q}/owner 2>/dev/null)\" = {run_id} ]; then "
+                f"rm -r -f {q} && echo released; else echo other; fi",
                 COMMAND_TIMEOUT_S,
-                f"checking {DEVICE_DIR}",
+                "releasing the phone's lock",
             )
         except AdbError as exc:
             return str(exc)
-        return None if left.strip() == "gone" else f"{DEVICE_DIR} is still on the phone"
+        if out.strip() == "released":
+            return None
+        return f"{LOCK_DIR} no longer named this run ({run_id}); it was left as it was"
+
+    def remove_run_dir(self, path: str) -> str | None:
+        """Remove `path`, a run's own directory; why it is still there, or None."""
+        if not path.startswith(DEVICE_PREFIX) or not _RUN_ID.fullmatch(path[len(DEVICE_PREFIX) :]):
+            raise ValueError(f"{path} is not a run directory litetune made")
+        q = shlex.quote(path)
+        try:
+            self.shell(f"rm -r -f {q}", COMMAND_TIMEOUT_S, f"removing {path}")
+            left = self.shell(
+                f"if [ -e {q} ]; then echo left; else echo gone; fi",
+                COMMAND_TIMEOUT_S,
+                f"checking {path}",
+            )
+        except AdbError as exc:
+            return str(exc)
+        return None if left.strip() == "gone" else f"{path} is still on the phone"
 
 
 def phone_problem(facts: PhoneFacts, soc: str, serial: str) -> str | None:
@@ -754,6 +827,11 @@ def find_adb(environ: Mapping[str, str] | None = None) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+def new_run_id() -> str:
+    """A run's own id: the time and eight random hex digits."""
+    return time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(4)
+
+
 def run_sides(
     target: AdbTarget,
     sides: Sequence[tuple[str, Path]],
@@ -767,6 +845,7 @@ def run_sides(
     adb_run: Run | None = None,
     build: Builder | None = None,
     environ: Mapping[str, str] | None = None,
+    run_id: str | None = None,
 ) -> BoxRun:
     """Embed `common`'s inputs with each side's file on the phone's NPU, one `am instrument`
     after another, the candidate first, and write each side's vectors to `work/<name>.npy`.
@@ -774,13 +853,21 @@ def run_sides(
     `common` is `embedding_verify`'s: {"texts": path, "prefix"} or {"images": path,
     "image_sha256", "vision_tokens"}. When the candidate fails the others do not run. Raises
     nothing about the phone: what went wrong is `failure`.
+
+    The run holds the phone's lock (`LOCK_DIR`) from before it installs anything until it
+    has removed what it put there, works in a directory of its own (`DEVICE_PREFIX<run id>`)
+    under names of its own, and accepts a side's output only when the runner says it read
+    this run's spec, byte for byte. A runner package already installed is refused, not
+    removed: litetune uninstalls only what it installed.
     """
+    run_id = run_id or new_run_id()
     device: dict[str, Any] = {
         "target": target.text,
         "vendor": VENDOR,
         "native": {"tag": NATIVE_TAG, **NATIVE.as_dict()},
         "qnn_runtime": {"version": QNN_VERSION, **QNN_RUNTIME.as_dict()},
         "soc": soc,
+        "run_id": run_id,
     }
     adb = find_adb(environ)
     if adb is None:
@@ -804,10 +891,53 @@ def run_sides(
     except RunnerBuildError as exc:
         return BoxRun({}, f"the Android runner could not be built: {exc}", device)
     device["runner"] = apks.as_dict()
-    installed: list[str] = []
+    since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    owner = f"host {socket.gethostname()} pid {os.getpid()} since {since}"
     try:
+        holder = phone.take_lock(run_id, owner)
+    except AdbError as exc:
+        return BoxRun({}, f"the phone's lock could not be taken: {exc}", device)
+    if holder is not None:
+        return BoxRun(
+            {},
+            f"another litetune verify holds {target.serial} ({LOCK_DIR}: run {holder}). Wait "
+            "for it to finish; if none is running, a run that was stopped left the lock, and "
+            f"`adb -s {target.serial} shell rm -r {LOCK_DIR}` removes it",
+            device,
+        )
+    run_dir = f"{DEVICE_PREFIX}{run_id}"
+    installed: list[str] = []
+    made_dir = False
+    try:
+        try:
+            already = phone.installed_packages()
+        except AdbError as exc:
+            return BoxRun({}, str(exc), device)
+        if already:
+            names = sorted(already)
+            return BoxRun(
+                {},
+                f"{', '.join(names)} is already installed on {target.serial}: a run that was "
+                "stopped, or something else, installed it, and litetune removes only what it "
+                "installed itself. If it is not in use: "
+                + "; ".join(f"adb -s {target.serial} uninstall {n}" for n in reversed(names)),
+                device,
+            )
+        made_dir = True
         return _run_on_phone(
-            phone, apks, sides, common, work, timeout, device, installed, described or {}, events
+            phone,
+            apks,
+            sides,
+            common,
+            work,
+            soc,
+            timeout,
+            device,
+            installed,
+            described or {},
+            events,
+            run_id,
+            run_dir,
         )
     finally:
         left: list[str] = []
@@ -816,7 +946,9 @@ def run_sides(
                 phone.uninstall(package)
             except AdbError as exc:
                 left.append(str(exc))
-        if (why := phone.remove_device_dir()) is not None:
+        if made_dir and (why := phone.remove_run_dir(run_dir)) is not None:
+            left.append(why)
+        if (why := phone.release_lock(run_id)) is not None:
             left.append(why)
         device["cleaned"] = not left
         if left:
@@ -825,20 +957,19 @@ def run_sides(
             device["left_on_phone"] = left
 
 
-def _push_if_changed(phone: Phone, local: Path, remote: str, pushed: dict[str, Any]) -> None:
+def _push_checked(phone: Phone, local: Path, remote: str, pushed: dict[str, Any]) -> str:
+    """Push `local` to `remote` and read it back: its sha256, once the phone holds the same
+    bytes."""
     size = local.stat().st_size
     sha = _sha256(local)
-    there = phone.file_digest(remote)
-    if there == (size, sha):
-        pushed[remote] = {"bytes": size, "sha256": sha, "pushed": False}
-        return
     phone.push(local, remote, transfer_timeout(size))
     after = phone.file_digest(remote)
     if after != (size, sha):
         raise AdbError(
             "run", f"{remote} on the phone is {after}, not the {size} bytes, sha256 {sha} pushed"
         )
-    pushed[remote] = {"bytes": size, "sha256": sha, "pushed": True}
+    pushed[remote] = {"bytes": size, "sha256": sha}
+    return sha
 
 
 def _run_on_phone(
@@ -847,25 +978,28 @@ def _run_on_phone(
     sides: Sequence[tuple[str, Path]],
     common: dict[str, Any],
     work: Path,
+    soc: str,
     timeout: int,
     device: dict[str, Any],
     installed: list[str],
     described: Mapping[str, Mapping[str, Any]],
     events: EventStream | None,
+    run_id: str,
+    run_dir: str,
 ) -> BoxRun:
     images = "images" in common
     try:
         for package, apk in ((PACKAGE, apks.app), (TEST_PACKAGE, apks.test)):
-            # Recorded before the attempt: a half-done install is still removed.
-            installed.append(package)
             phone.install(apk)
-        phone.shell(
-            f"mkdir -p {shlex.quote(DEVICE_DIR)}", COMMAND_TIMEOUT_S, "making the directory"
-        )
+            # Recorded once the install succeeded: only what litetune installed is removed.
+            installed.append(package)
+        phone.shell(f"mkdir -p {shlex.quote(run_dir)}", COMMAND_TIMEOUT_S, "making the directory")
+        device["run_dir"] = run_dir
         stage = work / "phone"
         stage.mkdir()
         pushed: dict[str, Any] = {}
         spec: dict[str, Any] = {
+            "run_id": run_id,
             "max_input_length": common.get("max_input_length", 1024),
             "threads": common.get("threads") or 4,
             "runtime": {
@@ -878,7 +1012,7 @@ def _run_on_phone(
         if images:
             paths = json.loads(Path(common["images"]).read_text(encoding="utf-8"))
             listed = _stage_images(paths, common["image_sha256"], stage / "images")
-            remote_images = f"{DEVICE_DIR}/images"
+            remote_images = f"{run_dir}/images"
             phone.shell(
                 f"mkdir -p {shlex.quote(remote_images)}", COMMAND_TIMEOUT_S, "making images/"
             )
@@ -902,24 +1036,28 @@ def _run_on_phone(
             spec |= {"kind": "texts", "texts": texts, "prefix": common["prefix"], "backend": "npu"}
             rows = len(texts)
         models: dict[str, dict[str, Any]] = {}
+        specs: dict[str, tuple[str, str]] = {}
         for name, source in sides:
-            remote = f"{DEVICE_DIR}/{name}.litertlm"
+            remote = f"{run_dir}/{name}.litertlm"
             size = source.stat().st_size
             if events:
-                events.note(f"{phone.serial}: pushing {source.name} ({size:,} bytes) unless there")
-            _push_if_changed(phone, source, remote, pushed)
+                events.note(f"{phone.serial}: pushing {source.name} ({size:,} bytes)")
+            sha = _push_checked(phone, source, remote, pushed)
             models[name] = {
                 **dict(described.get(name, {})),
                 "source": str(source),
                 "bytes": size,
-                "sha256": pushed[remote]["sha256"],
+                "sha256": sha,
             }
             local_spec = stage / f"spec-{name}.json"
             local_spec.write_text(
-                json.dumps({**spec, "model": remote, "out_name": name}, ensure_ascii=False),
+                json.dumps(
+                    {**spec, "model": remote, "out_name": f"{name}-{run_id}"}, ensure_ascii=False
+                ),
                 encoding="utf-8",
             )
-            _push_if_changed(phone, local_spec, f"{DEVICE_DIR}/spec-{name}.json", pushed)
+            remote_spec = f"{run_dir}/spec-{name}.json"
+            specs[name] = (remote_spec, _push_checked(phone, local_spec, remote_spec, pushed))
         device["models"] = models
         device["pushed"] = pushed
         expected = list(NPU_SIGNATURES) + ([f"vision_{common['vision_tokens']}"] if images else [])
@@ -934,7 +1072,8 @@ def _run_on_phone(
             local = work / f"out-{name}"
             local.mkdir()
             phone.logcat_clear()
-            said = phone.instrument(f"{DEVICE_DIR}/spec-{name}.json", timeout)
+            remote_spec, spec_sha = specs[name]
+            said = phone.instrument(remote_spec, timeout)
             (local / "instrument.txt").write_text(said, encoding="utf-8")
             log = phone.logcat()
             (local / "logcat.txt").write_text(log, encoding="utf-8")
@@ -942,14 +1081,26 @@ def _run_on_phone(
             for leaf in SIDE_FILES:
                 try:
                     phone.pull(
-                        f"{OUT_DIR}/{name}/{leaf}",
+                        f"{OUT_DIR}/{name}-{run_id}/{leaf}",
                         local / leaf,
                         transfer_timeout(rows * 768 * 4 if leaf == "vectors.bin" else 0),
                     )
                 except AdbError as exc:
                     missing[leaf] = str(exc)
             out[name] = _side(
-                name, local, rows, work, models[name], expected, apks, said, log, missing
+                name,
+                local,
+                rows,
+                work,
+                models[name],
+                expected,
+                apks,
+                said,
+                log,
+                missing,
+                soc=soc,
+                spec_sha256=spec_sha,
+                run_id=run_id,
             )
         return BoxRun(out, None, device)
     except AdbError as exc:
@@ -986,17 +1137,30 @@ def _side(
     said: str,
     log: str,
     missing: dict[str, str],
+    *,
+    soc: str,
+    spec_sha256: str,
+    run_id: str,
 ) -> SideRun:
     """One side's files, brought back into `local`, as a run or the reason it is not one."""
     not_fetched = "; ".join(f"{leaf}: {why}" for leaf, why in missing.items())
     report, failure = read_output(local, rows, work / f"{name}.npy")
     ran = report.get("device_run") if isinstance(report.get("device_run"), dict) else None
-    pid = (ran or report).get("pid")
+    said_by = ran or report
+    pid = said_by.get("pid")
     evidence = qualcomm_npu_evidence(log, pid)
     report["device"] = {
         "npu": {**evidence, "expected_signatures": list(expected)},
         "not_fetched": missing,
     }
+    # First: an output that is not this run's says nothing about it, its error included.
+    if said_by.get("spec_sha256") != spec_sha256 or said_by.get("run_id") != run_id:
+        return SideRun(
+            report,
+            f"the output pulled for {name} is not this run's: the runner names spec sha256 "
+            f"{said_by.get('spec_sha256')!r} and run {said_by.get('run_id')!r}, this run pushed "
+            f"{spec_sha256} as run {run_id}" + (f"; not fetched: {not_fetched}" if missing else ""),
+        )
     if failure is None and (problem := instrumentation_problem(said)) is not None:
         failure = problem
     if failure is not None:
@@ -1045,7 +1209,60 @@ def _side(
         )
     if problem := library_problem(ran.get("libraries"), native, apks.libraries):
         return SideRun(report, problem)
+    if ran.get("raw_norm_max_deviation") is None:
+        return SideRun(
+            report,
+            "the runner reported no raw norms: whether the engine normalised its vectors is "
+            "not shown",
+        )
+    skel, problem = skel_held(evidence, native, ran.get("native_files"), apks.libraries, soc)
+    report["device"]["skel"] = skel
+    if problem is not None:
+        return SideRun(report, problem)
     return SideRun(report, None)
+
+
+def skel_held(
+    evidence: Mapping[str, Any],
+    native: str,
+    native_files: Any,
+    packaged: Mapping[str, str],
+    soc: str,
+) -> tuple[dict[str, Any], str | None]:
+    """Whether the DSP's HTP Skel is shown to be the APK's: what logcat says it opened and
+    from where, held to `HEXAGON[soc]`, the APK's directory and bytes. No line at all is not a
+    failure -- FastRPC's lines are a vendor's logging -- and `held` False says so; a line
+    that shows another Skel, another directory or other bytes fails the run."""
+    want = f"libQnnHtp{HEXAGON[soc]}Skel.so"
+    files = [str(p) for p in evidence.get("skel_files") or []]
+    opened = sorted(str(n) for n in evidence.get("skel_opened") or [])
+    out: dict[str, Any] = {"expected": want, "files": files, "opened": opened, "held": False}
+    if not files and not opened:
+        return out, None
+    wrong = [n for n in opened if n != want]
+    if wrong:
+        return out, f"the DSP opened {', '.join(wrong)}, not {want}, the {soc}'s HTP Skel"
+    home = native.rstrip("/")
+    for path in files:
+        if PurePosixPath(path).name != want or str(PurePosixPath(path).parent) != home:
+            return out, (
+                f"the DSP's Skel was read from {path}, not {want} in the APK's directory {native}"
+            )
+    if not files:
+        return out, None
+    listed = (
+        {str(x.get("name")): x for x in native_files if isinstance(x, dict)}
+        if isinstance(native_files, list)
+        else {}
+    )
+    found = listed.get(want, {}).get("sha256")
+    if found != packaged.get(want):
+        return out, (
+            f"{want} in the APK's directory on the phone is sha256 {found}, not the "
+            f"{packaged.get(want)} the runner APK carries"
+        )
+    out["held"] = True
+    return out, None
 
 
 def library_problem(libraries: Any, native: str, packaged: Mapping[str, str]) -> str | None:

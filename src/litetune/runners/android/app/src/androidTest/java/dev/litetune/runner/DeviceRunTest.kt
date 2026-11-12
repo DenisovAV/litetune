@@ -30,7 +30,12 @@ import java.security.MessageDigest
  * Writes vectors.bin and run.json into the app's external files directory, out/<out_name>/;
  * a refusal is {"error"} in run.json and no vectors.bin. Every input is embedded with
  * normalize on, special tokens on, overflow ERROR, as litetune's Windows runner and the
- * measured harnesses do; each vector is normalised again in double before it is written.
+ * measured harnesses do; each vector is normalised again in double before it is written, and
+ * the engine's own L2 norm of it is recorded first (`raw_norms`), so the host can tell an engine
+ * that stopped normalising. run.json also carries the sha256 of the spec file as read
+ * (`spec_sha256`) and its `run_id`, so the host accepts only the output of its own spec, and
+ * the name, bytes and sha256 of every file in the app's native directory (`native_files`):
+ * the DSP loads the HTP Skel from there, and no process map of this one lists it.
  */
 @RunWith(AndroidJUnit4::class)
 class DeviceRunTest {
@@ -80,6 +85,28 @@ class DeviceRunTest {
         return out
     }
 
+    /** Every file in the app's native directory: name, bytes, sha256. */
+    private fun nativeFiles(nativeDir: String): JSONArray {
+        val out = JSONArray()
+        for (f in (File(nativeDir).listFiles() ?: emptyArray()).sortedBy { it.name }) {
+            if (!f.isFile) continue
+            val o = JSONObject().put("name", f.name).put("bytes", f.length())
+            try {
+                o.put("sha256", sha256(f))
+            } catch (e: Exception) {
+                o.put("error", e.toString())
+            }
+            out.put(o)
+        }
+        return out
+    }
+
+    private fun rawNorm(values: FloatArray): Double {
+        var sum = 0.0
+        for (v in values) sum += v.toDouble() * v.toDouble()
+        return Math.sqrt(sum)
+    }
+
     private fun normalised(values: FloatArray): DoubleArray? {
         if (values.any { !it.isFinite() }) return null
         var sum = 0.0
@@ -92,11 +119,13 @@ class DeviceRunTest {
     @Test
     fun run() {
         val specPath = args.getString("spec") ?: error("no -e spec")
-        val spec = JSONObject(File(specPath).readText())
+        val specBytes = File(specPath).readBytes()
+        val spec = JSONObject(String(specBytes, Charsets.UTF_8))
         val out = File(ctx.getExternalFilesDir(null), "out/" + spec.getString("out_name"))
         out.deleteRecursively()
         out.mkdirs()
-        val report = JSONObject()
+        val report = JSONObject().put("spec_sha256", sha256(specBytes))
+            .put("run_id", spec.optString("run_id"))
         try {
             run(spec, out, report)
         } catch (e: Refused) {
@@ -170,6 +199,7 @@ class DeviceRunTest {
             embed = { data -> Capi.embed(h, data) }
         }
         val times = JSONArray()
+        val rawNorms = JSONArray()
         var dim = 0
         val vectors = File(out, "vectors.bin")
         try {
@@ -193,6 +223,7 @@ class DeviceRunTest {
                     if (values == null) throw Refused("the engine refused input $i: " + Capi.lastError())
                     val unit = normalised(values)
                         ?: throw Refused("input $i's vector has a non-finite value or a zero norm")
+                    rawNorms.put(rawNorm(values))
                     if (dim == 0) dim = unit.size
                     else if (unit.size != dim) throw Refused("input $i's vector has ${unit.size} values, not $dim")
                     val row = ByteBuffer.allocate(dim * 4).order(ByteOrder.LITTLE_ENDIAN)
@@ -200,10 +231,11 @@ class DeviceRunTest {
                     stream.write(row.array())
                 }
             }
-            report.put("rows", count).put("dim", dim).put("ms", times)
+            report.put("rows", count).put("dim", dim).put("ms", times).put("raw_norms", rawNorms)
                 .put("seconds", Math.round((SystemClock.elapsedRealtimeNanos() - started) / 1e8) / 10.0)
             // While the engine is alive: deleting it may unload the dispatch and QNN libraries.
             report.put("libraries", loadedLibraries(nativeDir))
+            report.put("native_files", nativeFiles(nativeDir))
         } finally {
             Capi.destroy(h)
         }

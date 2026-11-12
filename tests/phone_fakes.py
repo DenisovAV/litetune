@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import shlex
 import shutil
 import struct
@@ -70,11 +71,14 @@ def npu_logcat(
     pid: int = PID,
     skip: tuple[str, ...] = (),
     no_context: tuple[str, ...] = (),
+    skel: str | None = f"{NATIVE_DIR}/./libQnnHtpV79Skel.so",
+    skel_opened: str | None = "libQnnHtpV79Skel.so",
 ) -> str:
     """The logcat lines a run of `spec` on the NPU logs, as the measured runs did: the
     dispatch library loaded from the APK, QNN loaded, the DSP session, then per signature its
     Initialize and a QNN context; plus a line of another process. `skip`: signatures with
-    neither line; `no_context`: signatures with their Initialize and no QNN context."""
+    neither line; `no_context`: signatures with their Initialize and no QNN context; `skel`,
+    `skel_opened`: FastRPC's lines for the HTP Skel the DSP read and opened, None for none."""
     signatures = ["encoder_1x128", "encoder_1x256", "encoder_1x512", "encoder_1x1024"]
     if spec["kind"] == "images":
         signatures.insert(0, f"vision_{spec['vision_tokens']}")
@@ -92,6 +96,21 @@ def npu_logcat(
         "vendor/qcom/proprietary/adsprpc/src/fastrpc_apps_user.c:3948: Created user PD on "
         "domain 3, dbg_trace 0x0",
     )
+    if skel is not None:
+        text += _line(
+            pid,
+            "dev.litetune.runner",
+            "vendor/qcom/proprietary/adsprpc/src/apps_std_imp.c:1160: Successfully opened file "
+            + skel,
+        )
+    if skel_opened is not None:
+        text += _line(
+            pid,
+            "dev.litetune.runner",
+            "vendor/qcom/proprietary/adsprpc/src/fastrpc_apps_user.c:1800: remote_handle64_open: "
+            f"opened handle 0xb40000741c029fd0 (remote 0x2d2f40) for file:///{skel_opened}"
+            "?qnn_2_50_0_skel_handle_invoke",
+        )
     for i, s in enumerate(signatures):
         if s in skip:
             continue
@@ -143,6 +162,12 @@ class FakeAdb:
     # Files whose pull fails, by name.
     fail_pull: set[str] = field(default_factory=set)
     instrument_output: str = "INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\n"
+    # Packages installed on the phone, by name; what `pm list packages` lists.
+    packages: set[str] = field(default_factory=set)
+    # Sides whose engine output is not unit length (the engine stopped normalising).
+    unnormalised: set[str] = field(default_factory=set)
+    # Per side: the native directory's files the runner lists, as (name, sha256).
+    native_files_for: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     _log: str = ""
 
     def path(self, remote: str) -> Path:
@@ -165,9 +190,15 @@ class FakeAdb:
         cmd = args[0]
         if cmd == "install":
             self.installed.append(Path(args[-1]).name)
+            self.packages.add(
+                npu_qualcomm.TEST_PACKAGE
+                if Path(args[-1]).name == "test.apk"
+                else npu_qualcomm.PACKAGE
+            )
             return "Performing Streamed Install\nSuccess\n"
         if cmd == "uninstall":
             self.installed.append(f"-{args[1]}")
+            self.packages.discard(args[1])
             return "Success\n"
         if cmd == "push":
             local, remote = args[1], args[2]
@@ -197,6 +228,26 @@ class FakeAdb:
         raise AssertionError(f"unexpected adb call {args}")
 
     def _shell(self, command: str) -> str:
+        if m := re.match(r"if mkdir (\S+) 2>/dev/null; then echo (.+?) > \S+/owner", command):
+            lock = self.path(shlex.split(m.group(1))[0])
+            if lock.exists():
+                owner = lock / "owner"
+                return "held\n" + (owner.read_text() if owner.is_file() else "")
+            lock.mkdir(parents=True)
+            (lock / "owner").write_text(shlex.split(m.group(2))[0] + "\n")
+            return "taken\n"
+        if m := re.match(
+            r"if \[ \"\$\(cut -d ' ' -f 1 (\S+)/owner 2>/dev/null\)\" = (\S+) \]", command
+        ):
+            lock = self.path(shlex.split(m.group(1))[0])
+            owner = lock / "owner"
+            if owner.is_file() and owner.read_text().split()[0] == m.group(2):
+                shutil.rmtree(lock)
+                return "released\n"
+            return "other\n"
+        if command.startswith("pm list packages "):
+            prefix = command.split()[-1]
+            return "".join(f"package:{p}\n" for p in sorted(self.packages) if p.startswith(prefix))
         words = shlex.split(command.replace(";", " ; "))
         if command.startswith("echo ro."):
             return "".join(f"{p}={self.props.get(p, '')}\n" for p in npu_qualcomm._PROPS)
@@ -222,8 +273,9 @@ class FakeAdb:
             assert words[-1] == npu_qualcomm.INSTRUMENTATION
             assert spec_path is not None
             spec = json.loads(self.path(spec_path).read_text(encoding="utf-8"))
-            self.ran.append(spec["out_name"])
-            self._log += self.logcat_for.get(spec["out_name"], npu_logcat(spec))
+            side = spec["out_name"].rsplit("-", 3)[0]
+            self.ran.append(side)
+            self._log += self.logcat_for.get(side, npu_logcat(spec))
             emulate_runner(self, spec)
             return self.instrument_output
         raise AssertionError(f"unexpected shell command {command!r}")
@@ -235,13 +287,17 @@ class _Failed(Exception):
 
 def emulate_runner(phone: FakeAdb, spec: dict[str, Any]) -> None:
     """What DeviceRunTest writes for `spec`: run.json and vectors.bin in its out directory."""
-    name = spec["out_name"]
-    out = phone.path(f"{npu_qualcomm.OUT_DIR}/{name}")
+    out_name = spec["out_name"]
+    name = out_name.rsplit("-", 3)[0]  # the side: `<side>-<run id>`
+    out = phone.path(f"{npu_qualcomm.OUT_DIR}/{out_name}")
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
     model = phone.path(spec["model"]).read_bytes()
+    spec_path = phone.path(f"{Path(spec['model']).parent}/spec-{name}.json")
     report: dict[str, Any] = {
+        "spec_sha256": hashlib.sha256(spec_path.read_bytes()).hexdigest(),
+        "run_id": spec["run_id"],
         "schema": "litetune.device-run/1",
         "kind": spec["kind"],
         "backend": spec["backend"],
@@ -270,16 +326,27 @@ def emulate_runner(phone: FakeAdb, spec: dict[str, Any]) -> None:
         ]
     else:
         inputs = [(0, (spec["prefix"] + t).encode("utf-8")) for t in spec["texts"]]
-    first = phone.vectors_for(inputs[0][1], inputs[0][0])
+
+    def engine(data: bytes, kind: int) -> list[float]:
+        """What the engine returns: normalised, as it is asked to, unless told otherwise."""
+        v = phone.vectors_for(data, kind)
+        if name in phone.unnormalised:
+            return v
+        norm = math.sqrt(sum(x * x for x in v))
+        return [x / norm for x in v]
+
+    first = engine(inputs[0][1], inputs[0][0])
     second = list(first)
     if name in phone.drift:
         second[0] += 1e-3
     report["repeat"] = {"first_ms": 70.0, "second_ms": 69.0, "identical": first == second}
     rows = b""
     dim = 0
+    raw_norms = []
     for kind, data in inputs:
-        v = phone.vectors_for(data, kind)
+        v = engine(data, kind)
         norm = math.sqrt(sum(x * x for x in v))
+        raw_norms.append(norm)
         dim = len(v)
         rows += struct.pack(f"<{dim}f", *(x / norm for x in v))
     (out / "vectors.bin").write_bytes(rows)
@@ -288,6 +355,11 @@ def emulate_runner(phone: FakeAdb, spec: dict[str, Any]) -> None:
         "dim": dim,
         "ms": [70.0] * len(inputs),
         "seconds": 1.0,
+        "raw_norms": raw_norms,
+        "native_files": [
+            {"name": n, "bytes": 1, "sha256": sha}
+            for n, sha in phone.native_files_for.get(name, list(APK_LIBRARIES.items()))
+        ],
         "libraries": [
             {"path": f"{d}/{n}", "bytes": 1, "sha256": sha}
             for d, n, sha in phone.libraries_for.get(

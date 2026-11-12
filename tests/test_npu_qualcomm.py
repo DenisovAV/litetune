@@ -51,6 +51,18 @@ def test_every_measured_npu_run_shows_each_signature_on_the_npu(name):
     assert e["qnn_loaded"] and e["dsp_session"]
 
 
+@pytest.mark.parametrize("name", sorted(MEASURED))
+def test_every_measured_npu_run_names_the_skel_the_dsp_read_from_the_apk(name):
+    pid, _ = MEASURED[name]
+    e = qualcomm_npu_evidence(_fixture(name), pid)
+    assert e["skel_opened"] == ["libQnnHtpV79Skel.so"]
+    (path,) = e["skel_files"]
+    assert path.startswith("/data/app/") and path.endswith("/lib/arm64/libQnnHtpV79Skel.so")
+    assert "/./" not in path
+    # The Skel the harness read is in the directory its dispatch was loaded from.
+    assert str(Path(path).parent) == str(Path(e["dispatch_library"]).parent)
+
+
 def test_the_measured_cpu_run_shows_no_npu():
     text = _fixture("text-cpu.logcat.txt")
     e = qualcomm_npu_evidence(text, 8259)
@@ -58,6 +70,7 @@ def test_the_measured_cpu_run_shows_no_npu():
     assert e["npu_signatures"] == [] and e["dispatch_signatures"] == []
     assert e["qnn_contexts"] == 0 and e["dispatch_library"] is None
     assert not e["qnn_loaded"] and not e["dsp_session"]
+    assert e["skel_files"] == [] and e["skel_opened"] == []
 
 
 @pytest.mark.parametrize("pid", [2343, 1, None, "16591", 16591.0, 0, -16591])
@@ -593,6 +606,16 @@ def _texts(tmp_path: Path, texts: list[str]) -> dict[str, Any]:
     return {"texts": str(path), "prefix": "task: x | query: ", "max_input_length": 1024}
 
 
+RID = "20261112-120000-0000abcd"
+RUN_DIR = f"{npu_qualcomm.DEVICE_PREFIX}{RID}"
+
+
+def _nothing_left(phone: FakeAdb) -> bool:
+    """No run directory and no lock of litetune's on the phone."""
+    root = phone.path(npu_qualcomm.DEVICE_ROOT)
+    return not root.exists() or not any(p.name.startswith("litetune-") for p in root.iterdir())
+
+
 def _run(phone: FakeAdb, tmp_path: Path, sides, common=None, soc="SM8750", **kwargs):
     work = tmp_path / "work"
     work.mkdir(exist_ok=True)
@@ -603,8 +626,9 @@ def _run(phone: FakeAdb, tmp_path: Path, sides, common=None, soc="SM8750", **kwa
         work,
         soc,
         600,
-        adb_run=phone,
+        adb_run=kwargs.pop("adb_run", phone),
         build=kwargs.pop("build", fake_build(tmp_path / "apks")),
+        run_id=kwargs.pop("run_id", RID),
         **kwargs,
     )
 
@@ -631,8 +655,9 @@ def test_a_run_installs_pushes_runs_pulls_and_removes_everything(phone, tmp_path
         f"-{npu_qualcomm.TEST_PACKAGE}",
         f"-{npu_qualcomm.PACKAGE}",
     ]
-    assert not phone.path(npu_qualcomm.DEVICE_DIR).exists()
+    assert _nothing_left(phone) and phone.packages == set()
     assert run.device["cleaned"] is True and run.device["phone"]["soc_model"] == "SM8750"
+    assert run.device["run_id"] == RID and run.device["run_dir"] == RUN_DIR
     assert run.device["models"]["candidate"]["sha256"] == hashlib.sha256(b"model bytes").hexdigest()
     # logcat cleared right before the run and read right after it.
     words = [c[0] if c[0] != "shell" else c[1].split()[0] for c in phone.calls]
@@ -642,7 +667,11 @@ def test_a_run_installs_pushes_runs_pulls_and_removes_everything(phone, tmp_path
     assert words[0] == "echo"  # the properties before anything is installed
     instrument = phone.calls[i][1]
     assert f"-e class {npu_qualcomm.TEST_CLASS}" in instrument
-    assert f"-e spec {npu_qualcomm.DEVICE_DIR}/spec-candidate.json" in instrument
+    assert f"-e spec {RUN_DIR}/spec-candidate.json" in instrument
+    # The lock before the packages are listed, the packages before anything is installed.
+    lock = next(i for i, w in enumerate(words) if w == "if" and "mkdir" in phone.calls[i][1])
+    listed = words.index("pm")
+    assert lock < listed < words.index("install")
 
 
 def test_the_spec_names_what_the_runner_reads(phone, tmp_path, monkeypatch):
@@ -651,40 +680,146 @@ def test_the_spec_names_what_the_runner_reads(phone, tmp_path, monkeypatch):
 
     def shell(command):
         if command.startswith("am instrument"):
-            spec = phone.path(f"{npu_qualcomm.DEVICE_DIR}/spec-candidate.json")
+            spec = phone.path(f"{RUN_DIR}/spec-candidate.json")
             specs.append(json.loads(spec.read_text(encoding="utf-8")))
         return real(command)
 
     monkeypatch.setattr(phone, "_shell", shell)
     _run(phone, tmp_path, [("candidate", _model(tmp_path))])
     spec = specs[0]
-    assert spec["model"] == f"{npu_qualcomm.DEVICE_DIR}/candidate.litertlm"
-    assert spec["kind"] == "texts" and spec["backend"] == "npu" and spec["out_name"] == "candidate"
+    assert spec["model"] == f"{RUN_DIR}/candidate.litertlm"
+    assert spec["kind"] == "texts" and spec["backend"] == "npu"
+    assert spec["out_name"] == f"candidate-{RID}" and spec["run_id"] == RID
     assert spec["texts"] == ["a", "b", "c"] and spec["prefix"] == "task: x | query: "
     assert spec["max_input_length"] == 1024
     assert spec["runtime"]["native_sha256"] == npu_qualcomm.NATIVE.sha256
     assert spec["runtime"]["qnn_runtime_sha256"] == npu_qualcomm.QNN_RUNTIME.sha256
 
 
-def test_a_model_already_on_the_phone_is_not_pushed_again(phone, tmp_path):
-    model = _model(tmp_path)
-    remote = f"{npu_qualcomm.DEVICE_DIR}/candidate.litertlm"
-    phone.path(remote).parent.mkdir(parents=True)
-    phone.path(remote).write_bytes(b"model bytes")
-    run = _run(phone, tmp_path, [("candidate", model)])
+def test_a_run_works_only_in_its_own_directory_and_leaves_others_alone(phone, tmp_path):
+    other = phone.path(f"{npu_qualcomm.DEVICE_PREFIX}20261111-090000-ffffffff")
+    other.mkdir(parents=True)
+    (other / "candidate.litertlm").write_bytes(b"another run's model")
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
     assert run.sides["candidate"].failure is None
-    assert remote not in phone.pushes
-    assert run.device["pushed"][remote]["pushed"] is False
+    assert all(p.startswith(RUN_DIR + "/") for p in phone.pushes)
+    assert (other / "candidate.litertlm").read_bytes() == b"another run's model"
+    assert run.device["cleaned"] is True
 
 
-def test_a_model_of_the_same_size_and_other_bytes_is_pushed(phone, tmp_path):
-    model = _model(tmp_path)
-    remote = f"{npu_qualcomm.DEVICE_DIR}/candidate.litertlm"
-    phone.path(remote).parent.mkdir(parents=True)
-    phone.path(remote).write_bytes(b"model bytez")
-    run = _run(phone, tmp_path, [("candidate", model)])
-    assert remote in phone.pushes and run.device["pushed"][remote]["pushed"] is True
+def test_a_phone_another_verify_holds_is_refused_and_its_lock_kept(phone, tmp_path):
+    lock = phone.path(npu_qualcomm.LOCK_DIR)
+    lock.mkdir(parents=True)
+    (lock / "owner").write_text("20261112-110000-11111111 host mini pid 42 since now\n")
+    build = fake_build(tmp_path / "apks")
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))], build=build)
+    assert run.failure is not None and "another litetune verify holds R5CX0001" in run.failure
+    assert "20261112-110000-11111111 host mini pid 42" in run.failure
+    assert f"adb -s R5CX0001 shell rm -r {npu_qualcomm.LOCK_DIR}" in run.failure
+    assert phone.installed == [] and phone.pushes == [] and phone.ran == []
+    assert (lock / "owner").read_text().startswith("20261112-110000-11111111")
+
+
+def test_two_runs_on_one_phone_cannot_both_hold_it(phone, tmp_path, monkeypatch):
+    """The second verify starts while the first is embedding: it is refused, and the first
+    finishes with its own output."""
+    second: list[Any] = []
+    real = phone._shell
+
+    def shell(command):
+        if command.startswith("am instrument") and not second:
+            work = tmp_path / "work-2"
+            work.mkdir()
+            second.append(
+                npu_qualcomm.run_sides(
+                    npu_qualcomm.AdbTarget(phone.serial),
+                    [("candidate", _model(tmp_path, "m2.litertlm", b"other model"))],
+                    _texts(tmp_path, ["x"]),
+                    work,
+                    "SM8750",
+                    600,
+                    adb_run=phone,
+                    build=fake_build(tmp_path / "apks2"),
+                    run_id="20261112-120001-0000ffff",
+                )
+            )
+        return real(command)
+
+    monkeypatch.setattr(phone, "_shell", shell)
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    assert "another litetune verify holds" in (second[0].failure or "")
+    assert "left_on_phone" not in second[0].device and phone.ran == ["candidate"]
     assert run.sides["candidate"].failure is None
+    assert _nothing_left(phone)
+
+
+def test_an_output_of_another_spec_is_not_accepted(phone, tmp_path, monkeypatch):
+    from phone_fakes import emulate_runner
+
+    def runner(adb, spec):
+        emulate_runner(adb, spec)
+        out = adb.path(f"{npu_qualcomm.OUT_DIR}/{spec['out_name']}/run.json")
+        run = json.loads(out.read_text(encoding="utf-8"))
+        run["spec_sha256"] = "f" * 64
+        out.write_text(json.dumps(run), encoding="utf-8")
+
+    monkeypatch.setattr("phone_fakes.emulate_runner", runner)
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    failure = run.sides["candidate"].failure
+    assert failure is not None and "is not this run's" in failure and "f" * 64 in failure
+
+
+def test_an_output_of_another_run_is_not_accepted_even_when_it_is_an_error(
+    phone, tmp_path, monkeypatch
+):
+    from phone_fakes import emulate_runner
+
+    def runner(adb, spec):
+        emulate_runner(adb, {**spec, "run_id": "20261112-000000-00000000"})
+
+    phone.runner_error["candidate"] = "another run's refusal"
+    monkeypatch.setattr("phone_fakes.emulate_runner", runner)
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    failure = run.sides["candidate"].failure or ""
+    assert "is not this run's" in failure and "another run's refusal" not in failure
+
+
+@pytest.mark.parametrize("installed", [{"dev.litetune.runner"}, {"dev.litetune.runner.test"}])
+def test_a_runner_already_installed_is_refused_not_removed(phone, tmp_path, installed):
+    phone.packages = set(installed)
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    assert run.failure is not None and "is already installed on R5CX0001" in run.failure
+    for name in installed:
+        assert f"adb -s R5CX0001 uninstall {name}" in run.failure
+    assert phone.packages == installed
+    assert not any(x.startswith("-") for x in phone.installed) and phone.pushes == []
+    assert run.device["cleaned"] is True and _nothing_left(phone)
+
+
+def test_a_failed_install_removes_nothing_it_did_not_install(phone, tmp_path):
+    phone.fail = {"install": "adb: failed to install app.apk: INSTALL_FAILED_UPDATE_INCOMPATIBLE"}
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    assert run.failure is not None and "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in run.failure
+    assert not any(x.startswith("-") for x in phone.installed)
+    assert run.device["cleaned"] is True and "left_on_phone" not in run.device
+
+
+def test_a_failed_second_install_removes_the_first(phone, tmp_path):
+    calls = {"n": 0}
+
+    def call(argv, **kwargs):
+        if argv[3] == "install":
+            calls["n"] += 1
+            if calls["n"] == 2:
+                return subprocess.CompletedProcess(
+                    argv, 1, "", "INSTALL_FAILED_INSUFFICIENT_STORAGE"
+                )
+        return FakeAdb.__call__(phone, argv, **kwargs)
+
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))], adb_run=call)
+    assert run.failure is not None and "INSTALL_FAILED_INSUFFICIENT_STORAGE" in run.failure
+    assert [x for x in phone.installed if x.startswith("-")] == [f"-{npu_qualcomm.PACKAGE}"]
+    assert run.device["cleaned"] is True and phone.packages == set()
 
 
 def test_a_push_that_does_not_land_whole_fails_the_run(phone, tmp_path, monkeypatch):
@@ -699,7 +834,7 @@ def test_a_push_that_does_not_land_whole_fails_the_run(phone, tmp_path, monkeypa
     monkeypatch.setattr(phone, "_answer", answer)
     run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
     assert run.failure is not None and "not the 11 bytes" in run.failure
-    assert phone.ran == [] and not phone.path(npu_qualcomm.DEVICE_DIR).exists()
+    assert phone.ran == [] and _nothing_left(phone)
 
 
 def test_a_phone_with_another_soc_is_refused_before_anything_is_installed(phone, tmp_path):
@@ -714,10 +849,6 @@ def test_a_phone_with_another_soc_is_refused_before_anything_is_installed(phone,
 @pytest.mark.parametrize(
     ("fail", "says"),
     [
-        (
-            {"install": "adb: failed to install app.apk: INSTALL_FAILED_UPDATE_INCOMPATIBLE"},
-            "INSTALL_FAILED_UPDATE_INCOMPATIBLE",
-        ),
         ({"push": "adb: error: failed to copy: No space left on device"}, "No space left"),
         ({"shell:am": "error: closed"}, "error: closed"),
         ({"logcat": "logcat: Unable to open log device"}, "Unable to open log device"),
@@ -727,8 +858,8 @@ def test_an_adb_failure_is_kept_and_the_phone_is_cleaned(phone, tmp_path, fail, 
     phone.fail = fail
     run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
     assert run.failure is not None and says in run.failure and "adb exited 1" in run.failure
-    assert f"-{npu_qualcomm.PACKAGE}" in phone.installed
-    assert not phone.path(npu_qualcomm.DEVICE_DIR).exists()
+    assert f"-{npu_qualcomm.PACKAGE}" in phone.installed and phone.packages == set()
+    assert _nothing_left(phone)
 
 
 def test_a_phone_that_cannot_be_read_says_what_adb_said(phone, tmp_path):
@@ -757,7 +888,7 @@ def test_a_directory_left_on_the_phone_is_recorded(phone, tmp_path, monkeypatch)
     monkeypatch.setattr(phone, "_shell", shell)
     run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
     assert run.device["cleaned"] is False
-    assert f"{npu_qualcomm.DEVICE_DIR} is still on the phone" in run.device["left_on_phone"]
+    assert f"{RUN_DIR} is still on the phone" in run.device["left_on_phone"]
 
 
 def test_no_adb_is_refused(phone, tmp_path, monkeypatch):
@@ -954,7 +1085,7 @@ def test_pictures_go_to_the_phone_as_files_by_row_and_both_towers_must_be_on_the
     assert "vision_70" in side.report["device"]["npu"]["npu_signatures"]
     assert run.device["expected_signatures"][-1] == "vision_70"
     pushed = [c for c in phone.calls if c[0] == "push" and c[1].endswith("/.")]
-    assert pushed and pushed[0][2] == f"{npu_qualcomm.DEVICE_DIR}/images/"
+    assert pushed and pushed[0][2] == f"{RUN_DIR}/images/"
     phone2 = FakeAdb(root=tmp_path / "phone2", vectors_for=_vector)
     phone2.root.mkdir()
     phone2.logcat_for["candidate"] = npu_logcat(
@@ -989,3 +1120,210 @@ def test_a_vectors_row_is_float32_little_endian(phone, tmp_path):
     data = (tmp_path / "work" / "out-candidate" / "vectors.bin").read_bytes()
     first = struct.unpack("<8f", data[:32])
     assert abs(sum(x * x for x in first) - 1) < 1e-5
+
+
+# -- the Skel, the raw norms, timeouts, the lock ---------------------------------------------
+
+SKEL = "libQnnHtpV79Skel.so"
+
+
+def _skel_evidence(files=(f"{NATIVE_DIR}/{SKEL}",), opened=(SKEL,)) -> dict[str, Any]:
+    return {"skel_files": list(files), "skel_opened": list(opened)}
+
+
+def _native_files(sha: str | None = None) -> list[dict[str, Any]]:
+    return [{"name": SKEL, "bytes": 1, "sha256": sha or "a" * 64}]
+
+
+def test_a_skel_from_the_apk_with_its_bytes_is_held():
+    skel, problem = npu_qualcomm.skel_held(
+        _skel_evidence(), NATIVE_DIR, _native_files(), {SKEL: "a" * 64}, "SM8750"
+    )
+    assert problem is None and skel["held"] is True and skel["expected"] == SKEL
+
+
+def test_no_skel_line_is_not_held_and_not_a_failure():
+    skel, problem = npu_qualcomm.skel_held(
+        _skel_evidence((), ()), NATIVE_DIR, _native_files(), {SKEL: "a" * 64}, "SM8750"
+    )
+    assert problem is None and skel["held"] is False
+
+
+@pytest.mark.parametrize(
+    ("evidence", "native_sha", "soc", "says"),
+    [
+        (_skel_evidence(opened=("libQnnHtpV75Skel.so",)), None, "SM8750", "opened libQnnHtpV75"),
+        (_skel_evidence(), None, "SM8650", "not libQnnHtpV75Skel.so"),
+        (_skel_evidence(files=(f"/vendor/dsp/cdsp/{SKEL}",)), None, "SM8750", "/vendor/dsp/cdsp"),
+        (_skel_evidence(files=(f"{NATIVE_DIR}/libQnnHtpV73Skel.so",)), None, "SM8750", "V73"),
+        (_skel_evidence(), "b" * 64, "SM8750", "not the " + "a" * 64),
+        (_skel_evidence(opened=()), "b" * 64, "SM8750", "is sha256 " + "b" * 64),
+    ],
+)
+def test_a_skel_from_elsewhere_or_of_other_bytes_fails(evidence, native_sha, soc, says):
+    packaged = {SKEL: "a" * 64, "libQnnHtpV75Skel.so": "c" * 64}
+    _, problem = npu_qualcomm.skel_held(
+        evidence, NATIVE_DIR, _native_files(native_sha), packaged, soc
+    )
+    assert problem is not None and says in problem
+
+
+def test_a_skel_the_runner_did_not_list_fails():
+    _, problem = npu_qualcomm.skel_held(
+        _skel_evidence(), NATIVE_DIR, None, {SKEL: "a" * 64}, "SM8750"
+    )
+    assert problem is not None and "is sha256 None" in problem
+
+
+def test_the_hexagon_version_is_known_for_every_soc():
+    assert set(npu_qualcomm.HEXAGON) == set(npu_qualcomm.NPU_SOCS)
+
+
+def test_a_dsp_skel_from_elsewhere_fails_the_side(phone, tmp_path):
+    phone.logcat_for["candidate"] = npu_logcat({"kind": "texts"}, skel=f"/vendor/dsp/cdsp/{SKEL}")
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    failure = run.sides["candidate"].failure
+    assert failure is not None and f"/vendor/dsp/cdsp/{SKEL}" in failure
+
+
+def test_a_dsp_skel_of_other_bytes_fails_the_side(phone, tmp_path):
+    phone.native_files_for["candidate"] = [(SKEL, "0" * 64)]
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    failure = run.sides["candidate"].failure
+    assert failure is not None and "not the" in failure and SKEL in failure
+
+
+def test_a_held_skel_is_recorded_on_the_side(phone, tmp_path):
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    assert run.sides["candidate"].report["device"]["skel"]["held"] is True
+
+
+def _output(tmp_path: Path, raw: Any, rows: int = 2) -> tuple[dict[str, Any], str | None]:
+    from litetune.device_runner import read_output
+
+    out = tmp_path / "out"
+    out.mkdir(exist_ok=True)
+    (out / "vectors.bin").write_bytes(struct.pack("<4f", 1, 0, 0, 1))
+    run = {"schema": "litetune.device-run/1", "rows": rows, "dim": 2, "raw_norms": raw}
+    (out / "run.json").write_text(json.dumps(run), encoding="utf-8")
+    return read_output(out, rows, tmp_path / "v.npy")
+
+
+@pytest.mark.parametrize("raw", [[1.0, 1.0], [1.00009, 0.99991], [1, 1]])
+def test_raw_norms_within_the_tolerance_pass(tmp_path, raw):
+    report, failure = _output(tmp_path, raw)
+    assert failure is None
+    assert report["device_run"]["raw_norm_max_deviation"] == pytest.approx(
+        max(abs(x - 1) for x in raw)
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw", "says"),
+    [
+        ([1.0, 1.00011], "input 1 has L2 norm 1.00011"),
+        ([3.7, 1.0], "input 0 has L2 norm 3.7"),
+        ([1.0], "not 2 finite numbers"),
+        ([1.0, "1"], "not 2 finite numbers"),
+        ("1,1", "not 2 finite numbers"),
+    ],
+)
+def test_raw_norms_off_unit_length_or_malformed_fail(tmp_path, raw, says):
+    _, failure = _output(tmp_path, raw)
+    assert failure is not None and says in failure
+
+
+def test_no_raw_norms_is_none_in_the_shared_reader(tmp_path):
+    from litetune.device_runner import read_output
+
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "vectors.bin").write_bytes(struct.pack("<2f", 1, 0))
+    (out / "run.json").write_text(
+        json.dumps({"schema": "litetune.device-run/1", "rows": 1, "dim": 2}), encoding="utf-8"
+    )
+    report, failure = read_output(out, 1, tmp_path / "v.npy")
+    assert failure is None and report["device_run"]["raw_norm_max_deviation"] is None
+
+
+def test_a_phone_side_without_raw_norms_fails(phone, tmp_path, monkeypatch):
+    from phone_fakes import emulate_runner
+
+    def runner(adb, spec):
+        emulate_runner(adb, spec)
+        out = adb.path(f"{npu_qualcomm.OUT_DIR}/{spec['out_name']}/run.json")
+        run = json.loads(out.read_text(encoding="utf-8"))
+        del run["raw_norms"]
+        out.write_text(json.dumps(run), encoding="utf-8")
+
+    monkeypatch.setattr("phone_fakes.emulate_runner", runner)
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    failure = run.sides["candidate"].failure
+    assert failure is not None and "reported no raw norms" in failure
+
+
+@pytest.mark.parametrize("given", ["text", "bytes"])
+def test_a_timeout_keeps_what_adb_had_said(given):
+    def run(argv, **kwargs):
+        out, err = "12 files pushed", "adb: warning: slow transfer"
+        if given == "bytes":
+            raise subprocess.TimeoutExpired(argv, 5, output=out.encode(), stderr=err.encode())
+        raise subprocess.TimeoutExpired(argv, 5, output=out, stderr=err)
+
+    with pytest.raises(npu_qualcomm.AdbError) as err:
+        npu_qualcomm.Phone("s", "adb", run).call(["push", "a", "b"], 5, "pushing a")
+    said = str(err.value)
+    assert "did not finish within 5s" in said
+    assert "stderr so far: adb: warning: slow transfer" in said
+    assert "stdout so far: 12 files pushed" in said
+
+
+def test_a_timeout_with_nothing_said_says_only_the_timeout():
+    def run(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, 5)
+
+    with pytest.raises(npu_qualcomm.AdbError) as err:
+        npu_qualcomm.Phone("s", "adb", run).call(["push", "a", "b"], 5, "pushing a")
+    assert str(err.value) == "pushing a: adb did not finish within 5s"
+
+
+def test_the_lock_is_released_only_by_its_own_run(phone):
+    p = npu_qualcomm.Phone(phone.serial, "adb", phone)
+    assert p.take_lock(RID, "host h pid 1") is None
+    assert p.take_lock("20261112-120001-0000ffff", "host h pid 2") == f"{RID} host h pid 1"
+    left = p.release_lock("20261112-120001-0000ffff")
+    assert left is not None and "no longer named this run" in left
+    assert phone.path(npu_qualcomm.LOCK_DIR).exists()
+    assert p.release_lock(RID) is None and not phone.path(npu_qualcomm.LOCK_DIR).exists()
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        npu_qualcomm.DEVICE_ROOT,
+        npu_qualcomm.LOCK_DIR,
+        f"{npu_qualcomm.DEVICE_PREFIX}x",
+        f"{npu_qualcomm.DEVICE_PREFIX}{RID}/..",
+        "/sdcard",
+    ],
+)
+def test_only_a_run_directory_is_ever_removed(phone, path):
+    p = npu_qualcomm.Phone(phone.serial, "adb", phone)
+    with pytest.raises(ValueError, match="not a run directory"):
+        p.remove_run_dir(path)
+    assert phone.calls == []
+
+
+def test_a_run_id_is_unique_and_of_the_shape_removal_takes():
+    ids = {npu_qualcomm.new_run_id() for _ in range(50)}
+    assert len(ids) == 50
+    assert all(npu_qualcomm._RUN_ID.fullmatch(i) for i in ids)
+
+
+def test_a_skel_opened_without_the_file_it_was_read_from_is_not_held():
+    """The DSP named the right Skel, and no line says which file it came from: not a
+    failure, and not held either."""
+    skel, problem = npu_qualcomm.skel_held(
+        _skel_evidence(files=()), NATIVE_DIR, _native_files(), {SKEL: "a" * 64}, "SM8750"
+    )
+    assert problem is None and skel["held"] is False and skel["opened"] == [SKEL]

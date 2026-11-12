@@ -463,10 +463,12 @@ def _add_verify(sub) -> None:
             "SERIAL; litetune never reserves one. litetune builds its runner APK from "
             "runners/android with Gradle (an Android SDK, ANDROID_HOME, and a JDK 17 to 24; "
             "flutter_edge_ai's native-v0.18.0-h Android libraries and Qualcomm's QNN runtime "
-            "2.50.0, sha256-pinned) once per source and pins, installs it, pushes the file and "
-            "the inputs to /data/local/tmp/litetune-verify (skipping a file already there with "
-            "the same size and sha256), runs it with am instrument, reads where each signature "
-            "ran from logcat, then uninstalls it and removes that directory. With --with-base, "
+            "2.50.0, sha256-pinned) once per source and pins, takes the phone's lock "
+            "(/data/local/tmp/litetune-verify.lock; a phone another verify holds is refused), "
+            "refuses runner packages already installed, installs it, pushes the file and the "
+            "inputs to /data/local/tmp/litetune-verify-<run id>, runs it with am instrument, "
+            "reads where each signature ran from logcat, then uninstalls what it installed, "
+            "removes its own directory and releases the lock. With --with-base, "
             "Google's Qualcomm file for the SoC is downloaded here and run the same way"
         ),
     )

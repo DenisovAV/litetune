@@ -2978,9 +2978,25 @@ def verify_embedding(
             lost = _mapping(_mapping(_mapping(harness.get(side)).get("device")).get("not_fetched"))
             if lost:
                 state.limitation(
-                    f"the {side}'s run on the phone left files that could not be fetched, "
-                    "which the measurement did not need: "
+                    f"adb reported an error pulling the {side}'s "
+                    + ", ".join(lost)
+                    + ", and yet each file arrived whole and was read and checked: "
                     + "; ".join(f"{leaf}: {why}" for leaf, why in lost.items())
+                )
+            skel = _mapping(_mapping(_mapping(harness.get(side)).get("device")).get("skel"))
+            if not skel:
+                continue
+            if skel.get("held"):
+                state.limitation(
+                    f"for the {side}, the DSP opened {skel.get('expected')}, read from the "
+                    "runner APK's directory with the bytes the APK carries, as FastRPC's lines in "
+                    "the runner's logcat show"
+                )
+            else:
+                state.limitation(
+                    f"for the {side}, logcat did not show where the DSP read its HTP Skel "
+                    f"({skel.get('expected')}) from: only the libraries mapped into the runner's "
+                    "own process are held byte for byte to the APK, not what the DSP loaded"
                 )
         left = _mapping(fields["embedding"].get("device")).get("left_on_phone")
         if left:

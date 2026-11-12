@@ -4456,7 +4456,8 @@ def test_a_qualcomm_npu_file_is_measured_on_the_phone_and_passes(fake, npu_phone
     assert result.status is Status.PASSED, m["checks"]
     assert fake.runs == [("reference", envs.EMBED_TRAIN.name), ("evaluate", envs.EMBED_TRAIN.name)]
     assert npu_phone.ran == ["candidate"]
-    assert not npu_phone.path(npu_qualcomm.DEVICE_DIR).exists()
+    root = npu_phone.path(npu_qualcomm.DEVICE_ROOT)
+    assert not [p for p in root.iterdir() if p.name.startswith("litetune-")]
     engine = m["measurements"]["candidate"]["engine"]
     assert engine["backend"] == "npu" and engine["npu"]["soc"] == "SM8750"
     assert engine["api"] == "EmbeddingEngine C API (flutter_edge_ai libLiteRtLm.so)"
@@ -4466,7 +4467,12 @@ def test_a_qualcomm_npu_file_is_measured_on_the_phone_and_passes(fake, npu_phone
     device = m["embedding"]["device"]
     assert device["phone"]["soc_model"] == "SM8750" and device["cleaned"] is True
     assert device["runner"]["libraries"]["libQnnHtp.so"]
+    assert device["run_id"] and engine["npu"]["run_id"] == device["run_id"]
+    assert engine["npu"]["raw_norm_max_deviation"] < 1e-6
     notes = " ".join(m["limitations"])
+    assert "for the candidate, the DSP opened libQnnHtpV79Skel.so, read from the runner APK's" in (
+        notes
+    )
     assert "ran on the SM8750 NPU of R5CX0001 (SM-S938U1, Android API 35)" in notes
     assert "native-v0.18.0-h" in notes and "QNN runtime 2.50.0" in notes
     assert "the runner's logcat shows a QNN context for encoder_1x1024" in notes
@@ -4611,3 +4617,50 @@ def test_what_could_not_be_removed_from_the_phone_is_a_limitation(fake, npu_phon
     notes = " ".join(result.manifest["limitations"])
     assert "could not remove everything it put on the phone" in notes
     assert "DELETE_FAILED_INTERNAL_ERROR" in notes
+
+
+def test_a_phone_run_without_fastrpc_skel_lines_says_only_host_libraries_are_held(
+    fake, npu_phone, tmp_path
+):
+    from phone_fakes import npu_logcat
+
+    npu_phone.logcat_for["candidate"] = npu_logcat({"kind": "texts"}, skel=None, skel_opened=None)
+    s = _setup(tmp_path)
+    _npu_report(s, soc="SM8750")
+    result = _verify(s, **_phone())
+    assert result.status is Status.PASSED, result.manifest["checks"]
+    notes = " ".join(result.manifest["limitations"])
+    assert "logcat did not show where the DSP read its HTP Skel (libQnnHtpV79Skel.so)" in notes
+    assert "only the libraries mapped into the runner's own process are held" in notes
+
+
+def test_a_file_adb_reported_an_error_for_yet_arrived_whole_is_named_so(
+    fake, npu_phone, tmp_path, monkeypatch
+):
+    real = npu_phone._answer
+
+    def answer(args):
+        out = real(args)
+        if args[0] == "pull" and args[1].endswith("run.json"):
+            from phone_fakes import _Failed
+
+            raise _Failed("adb: error: protocol fault (couldn't read status)")
+        return out
+
+    monkeypatch.setattr(npu_phone, "_answer", answer)
+    s = _setup(tmp_path)
+    _npu_report(s, soc="SM8750")
+    result = _verify(s, **_phone())
+    assert result.status is Status.PASSED, result.manifest["checks"]
+    notes = " ".join(result.manifest["limitations"])
+    assert "adb reported an error pulling the candidate's run.json, and yet each file" in notes
+    assert "protocol fault" in notes and "did not need" not in notes
+
+
+def test_an_engine_that_stopped_normalising_fails_the_phone_run(fake, npu_phone, tmp_path):
+    npu_phone.unnormalised = {"candidate"}
+    s = _setup(tmp_path)
+    _npu_report(s, soc="SM8750")
+    result = _verify(s, **_phone())
+    assert result.status is Status.FAILED_HARNESS
+    assert "the engine did not normalise it" in _failed(result.manifest)[0]["detail"]

@@ -72,6 +72,8 @@
 10-31 03:24:18.332  6577  6601 I litert  : [qnn_manager.cc:163] Loading qnn shared library from "/data/app/~~H0R-0cykjU-LkQV_gIkr5w==/dev.litetune.eg2npu-RW2BkIO9711pM_ocIQE__w==/lib/arm64/libQnnHtp.so"
 10-31 03:24:18.332  6577  6601 I litert  : [qnn_manager.cc:200] Loaded qnn shared library
 10-31 03:24:18.361  6577  6601 I dev.litetune.eg2npu: vendor/qcom/proprietary/adsprpc/src/fastrpc_apps_user.c:3948: Created user PD on domain 3, dbg_trace 0x0, enabled attr=> RPC timeout:0, Dbg Mode:N, CRC:N, Unsigned:Y, Signed:N, Adapt QOS:N, PD dump: (Config:N, Dbg:N), Perf: (Kernel:N, DSP:N), Iregion:N, QTF:N, UAF:N userPD initmem len:0x500000, Log pkt: N
+10-31 03:24:18.375  6577  6607 I dev.litetune.eg2npu: vendor/qcom/proprietary/adsprpc/src/apps_std_imp.c:1160: Successfully opened file /data/app/~~H0R-0cykjU-LkQV_gIkr5w==/dev.litetune.eg2npu-RW2BkIO9711pM_ocIQE__w==/lib/arm64/./libQnnHtpV79Skel.so
+10-31 03:24:18.412  6577  6601 I dev.litetune.eg2npu: vendor/qcom/proprietary/adsprpc/src/fastrpc_apps_user.c:1800: remote_handle64_open: opened handle 0xb40000704c766e90 (remote 0x2d2f40) for file:///libQnnHtpV79Skel.so?qnn_2_50_0_skel_handle_invoke&_modver=1.0&_dom=cdsp on domain 3 (spawn time 26469 us, load time 49473 us), refs 1
 10-31 03:24:18.426  6577  6601 I litert  : [compiled_model.cc:1065] Accelerator returned null hooks.
 10-31 03:24:18.426  6577  6601 I litert  : [dispatch_delegate.cc:128] DispatchDelegate::Initialize encoder_1x1024
 10-31 03:24:18.426  6577  6601 I tflite  : Replacing 1 out of 1 node(s) with delegate (DispatchDelegate) node, yielding 1 partitions for subgraph 0 (encoder_1x1024).

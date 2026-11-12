@@ -1028,25 +1028,45 @@ litetune verify --model ./out/int8-npu-SM8750/model.litertlm --reference ./tuned
   `XDG_CACHE_HOME` when set), keyed by the runner's source and every pin, and built
   again only when one of them changes. A build on an Apple M5 Pro took 46 s, the three
   downloads included, with Gradle's own cache already holding the Android plugin.
-- **On the phone**, litetune installs both APKs, pushes the file, a spec and the inputs
-  to `/data/local/tmp/litetune-verify` (a file already there with the same size and
-  sha256 is not pushed again), runs `am instrument` once per file, the candidate first,
-  pulls each run's `vectors.bin` and `run.json`, then uninstalls both packages and
-  removes that directory. Whatever adb says on a failure is kept in the report; a
-  cleanup that did not finish is a limitation.
+- **On the phone**, litetune takes a lock (`/data/local/tmp/litetune-verify.lock`) and
+  refuses a phone another verify holds, saying how to remove a lock a stopped run left;
+  refuses, without touching them, runner packages that are already installed, and says
+  how to uninstall them; installs both APKs; pushes the file, a spec and the inputs to a
+  directory of the run's own, `/data/local/tmp/litetune-verify-<run id>`, and reads each
+  back by size and sha256; runs `am instrument` once per file, the candidate first;
+  pulls each run's `vectors.bin` and `run.json`; then uninstalls the packages it
+  installed, removes its own directory and releases the lock. Whatever adb says on a
+  failure, a timeout included, is kept in the report; a cleanup that did not finish is
+  a limitation.
 - **What it checks:** the decider, the gate and the report are the CPU path's. A run
   counts only when the runner's own logcat lines (its process id) show, for every
   signature the run uses -- the four text encoder signatures, and `vision_<tokens>` for
   pictures -- the dispatch initialising it followed by a QNN context, the Qualcomm
   dispatch loaded from the APK, QNN loaded and a DSP session opened, as every NPU run of
-  the measurements logged them; when the libraries the runner had loaded are the APK's,
-  byte for byte; when the model it read has the sha256 that was pushed; and when its
-  first input, embedded twice, gave the same vector both times. With `--with-base`,
+  the measurements logged them; when the runner says it read this run's spec, byte for
+  byte, so a run never takes another's output; when the libraries mapped into the
+  runner's process are the APK's, byte for byte; when the model it read has the sha256
+  that was pushed; when the engine's own vectors were unit length (within 1e-4; the
+  phone runs measured by hand were all within 1.1e-6), since the runner normalises
+  again before it writes them; and when its first input, embedded twice, gave the same
+  vector both times. The HTP Skel runs on the DSP, which no process map shows: when
+  FastRPC's lines in the runner's logcat name the Skel the DSP opened and the file it
+  read (they did in every measured run), it must be the SoC's (`libQnnHtpV79Skel.so`
+  for SM8750) from the APK's directory with the APK's bytes; when they do not, the
+  report says that only the libraries in the runner's own process were held. With `--with-base`,
   Google's Qualcomm file for the SoC is downloaded here, held to its pinned sha256,
   pushed and run the same way.
-- **Not yet run on a phone by litetune.** The APK builds here and the whole sequence is
-  tested against a stand-in for adb and the phone, the logcat reader on lines the
-  measured runs logged; the first real run is still to come.
+- **Measured once,** on 2026-11-12, with the runner as it was before the lock, the
+  spec digest, the Skel check and the raw-norm check were added: a Galaxy S25 Ultra
+  (SM-S938U1, SM8750, Android API 35) on Google's Developer Device Platform, a
+  picture checkpoint with three options at 70 vision tokens, 2,157 training and 3,386
+  held-out pictures, `--with-base`. The runner's logcat showed a QNN context for
+  `encoder_1x128`, `_256`, `_512`, `_1024` and `vision_70`, for both files. The 10-shot
+  decider scored 0.8679 against 0.8719 for the float32 reference; the five draws' costs,
+  +0.0021 to +0.0059, each ±0.0067 to ±0.0071, straddle the 0.01 threshold, so the gate
+  was inconclusive. Over Google's SM8750 text-vision file the candidate gained +0.3592
+  on the 10-shot decider (mean of five draws) and +0.2250 ±0.0187 on the centroid of
+  every training row. A median of 74.5 ms per picture, Google's file 71.6 ms.
 
 #### EmbeddingGemma 2 on images
 

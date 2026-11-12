@@ -39,7 +39,7 @@ import json
 import math
 import re
 import struct
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 RUN_SCHEMA = "litetune.device-run/1"
@@ -94,6 +94,19 @@ QNN_CONTEXT = re.compile(r"(?:Creating new|Reusing cached) QNN context for bytec
 QUALCOMM_DISPATCH_LOAD = re.compile(r"Loading shared library: (\S*/libLiteRtDispatch_Qualcomm\.so)")
 QNN_LOADED = re.compile(r"Loaded qnn shared library")
 DSP_SESSION = re.compile(r"Created user PD on domain 3\b")
+# Where the DSP's HTP Skel came from: FastRPC serves the DSP's file reads from the app's side
+# ("apps_std_imp.c:1160: Successfully opened file <native dir>/./libQnnHtpV79Skel.so") and
+# names the module it opened ("remote_handle64_open: opened handle ... for
+# file:///libQnnHtpV79Skel.so?..."), both under the app's process in the measured SM8750 runs.
+SKEL_FILE = re.compile(r"apps_std_imp\.c:\d+: Successfully opened file (\S*/libQnnHtpV\d+Skel\.so)")
+SKEL_OPENED = re.compile(
+    r"remote_handle64_open: opened handle .* for file:///(libQnnHtpV\d+Skel\.so)"
+)
+# How far from 1 the engine's own L2 norm of a vector may be. Over the 46,262 vectors the
+# hand-made phone runs wrote as the engine returned them (measurements 2026-10-31-eg2-npu-aot
+# and 2026-11-04-eg2-image-npu, CPU and NPU, ours and Google's) the largest distance was
+# 1.07e-6; a hundred times that still tells a normalised vector from one that is not.
+RAW_NORM_TOLERANCE = 1e-4
 # One line of `logcat -v threadtime`: date, time, pid, tid, level, tag.
 LOGCAT_LINE = re.compile(r"^\d\d-\d\d \d\d:\d\d:\d\d\.\d+\s+(\d+)\s+\d+\s+[VDIWEFS]\s")
 
@@ -120,6 +133,8 @@ def qualcomm_npu_evidence(log: str | None, pid: object) -> dict[str, Any]:
     done: set[str] = set()
     contexts = 0
     dispatch: str | None = None
+    skel_files: list[str] = []
+    skel_opened: set[str] = set()
     for line in lines:
         if (m := DISPATCH_INIT.search(line)) is not None:
             current = m.group(1)
@@ -130,6 +145,11 @@ def qualcomm_npu_evidence(log: str | None, pid: object) -> dict[str, Any]:
                 done.add(current)
         elif dispatch is None and (m := QUALCOMM_DISPATCH_LOAD.search(line)) is not None:
             dispatch = m.group(1)
+        elif (m := SKEL_FILE.search(line)) is not None:
+            if (path := str(PurePosixPath(m.group(1)))) not in skel_files:
+                skel_files.append(path)
+        elif (m := SKEL_OPENED.search(line)) is not None:
+            skel_opened.add(m.group(1))
     return {
         "log_lines": len(lines),
         "qnn_contexts": contexts,
@@ -138,6 +158,8 @@ def qualcomm_npu_evidence(log: str | None, pid: object) -> dict[str, Any]:
         "dispatch_library": dispatch,
         "qnn_loaded": any(QNN_LOADED.search(line) for line in lines),
         "dsp_session": any(DSP_SESSION.search(line) for line in lines),
+        "skel_files": skel_files,
+        "skel_opened": sorted(skel_opened),
     }
 
 
@@ -183,6 +205,22 @@ def read_output(out_dir: Path, rows: int, npy: Path) -> tuple[dict[str, Any], st
             return run, f"row {i} of {VECTORS} has a non-finite value"
         if abs(math.sqrt(sum(x * x for x in row)) - 1.0) > 1e-3:
             return run, f"row {i} of {VECTORS} is not L2-normalised"
+    raw = run.get("raw_norms")
+    worst: float | None = None
+    if raw is not None:
+        if (
+            not isinstance(raw, list)
+            or len(raw) != rows
+            or not all(isinstance(x, int | float) and math.isfinite(x) for x in raw)
+        ):
+            return run, f"run.json's raw_norms are not {rows} finite numbers, one per input"
+        worst = max((abs(x - 1.0) for x in raw), default=0.0)
+        if worst > RAW_NORM_TOLERANCE:
+            i = max(range(rows), key=lambda j: abs(raw[j] - 1.0))
+            return run, (
+                f"the engine's own vector for input {i} has L2 norm {raw[i]}, not 1 within "
+                f"{RAW_NORM_TOLERANCE}: the engine did not normalise it"
+            )
     write_npy(npy, rows, dim, data)
     ms = [x for x in run.get("ms") or [] if isinstance(x, int | float)]
     report = {
@@ -197,8 +235,21 @@ def read_output(out_dir: Path, rows: int, npy: Path) -> tuple[dict[str, Any], st
         "runtime": run.get("runtime") or {},
         "device_run": {
             k: run.get(k)
-            for k in ("load_ms", "repeat", "model", "libraries", "host", "python", "native", "pid")
-        },
+            for k in (
+                "load_ms",
+                "repeat",
+                "model",
+                "libraries",
+                "host",
+                "python",
+                "native",
+                "pid",
+                "spec_sha256",
+                "run_id",
+                "native_files",
+            )
+        }
+        | {"raw_norm_max_deviation": worst},
     }
     return report, None
 

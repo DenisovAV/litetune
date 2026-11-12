@@ -45,7 +45,8 @@ measurements saved (in the project tree, not this repository:
 `measurements/2026-10-31-eg2-npu-aot/device/` and
 `measurements/2026-11-04-eg2-image-npu/device/`, a Galaxy S25 Ultra, SM8750), each
 line byte for byte and in its order: every `litert` and `tflite` line of the
-harness's process, its FastRPC "Created user PD" line, and up to six
+harness's process, its FastRPC "Created user PD" line, its two FastRPC lines that name
+the HTP Skel the DSP read and opened, and up to six
 `ActivityManager` lines of another process. `litetune.device_runner`'s Qualcomm
 log reader is tested on them.
 
