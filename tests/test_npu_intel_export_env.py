@@ -4,6 +4,8 @@ synthetic .litertlm: the cut with its external weights inlined, the RMSNorm rewr
 inlining (checked by LiteRT's interpreter against x * rsqrt(mean(x^2) + 256 eps) * w), and
 the pack read back. Skipped where the export environment has not been provisioned on this
 machine (it is found at import, before the suite isolates the environment directory).
+
+A local check: no CI job provisions the export environment, so CI skips this module.
 """
 
 from __future__ import annotations

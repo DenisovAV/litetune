@@ -275,12 +275,15 @@ def test_npu_evidence_counts_what_the_dispatch_said():
     log = (
         "INFO: [dispatch_delegate.cc:128] DispatchDelegate::Initialize encoder_1x128\n"
         "INFO: [invocation_context.cc:293] Using Intel OpenVINO device: NPU\n"
+        "INFO: [invocation_context.cc:402] Openvino InvocationContext Initialize SUCCESS\n"
         "INFO: [dispatch_delegate.cc:128] DispatchDelegate::Initialize vision_70\n"
         "INFO: [invocation_context.cc:293] Using Intel OpenVINO device: NPU\n"
     )
+    # vision_70's context never reported success: it is not counted as on the NPU.
     assert device_runner.npu_evidence(log) == {
         "intel_npu_contexts": 2,
         "dispatch_signatures": ["encoder_1x128", "vision_70"],
+        "npu_signatures": ["encoder_1x128"],
     }
     assert device_runner.npu_evidence(None)["intel_npu_contexts"] == 0
 
@@ -663,7 +666,7 @@ def test_a_run_missing_one_signature_on_the_npu_fails(tmp_path, native):
 
     log = npu_log({"kind": "texts"}, skip=("encoder_1x512",))
     failure = _one_side(tmp_path, native, runtime_log={"candidate": log})
-    assert "not for ['encoder_1x512']" in failure
+    assert "dispatch of ['encoder_1x512']" in failure
 
 
 def test_a_picture_run_needs_the_vision_signature_at_its_budget(tmp_path, native):
@@ -693,7 +696,7 @@ def test_a_picture_run_needs_the_vision_signature_at_its_budget(tmp_path, native
         60,
         box_factory=fake_box_factory(box),
     )
-    assert "not for ['vision_140']" in (run.sides["candidate"].failure or "")
+    assert "dispatch of ['vision_140']" in (run.sides["candidate"].failure or "")
     assert run.device["expected_signatures"][-1] == "vision_140"
 
 
@@ -753,11 +756,58 @@ def test_library_problem_compares_windows_paths_without_case():
     assert npu_intel.library_problem(None, native) is not None
 
 
+@pytest.mark.parametrize("name", ["tbb12.dll", "LiteRt.dll", "StreamProxy.dll"])
+def test_any_library_of_the_archive_loaded_from_elsewhere_fails(name):
+    native = "C:\\w\\native"
+    libs = [{"path": f"{native}\\{n}"} for n in npu_intel.NATIVE_LIBRARIES]
+    libs.append({"path": f"C:\\Windows\\System32\\{name}"})
+    assert name in (npu_intel.library_problem(libs, native) or "")
+
+
+def test_a_copy_from_the_archive_and_one_from_elsewhere_still_fails():
+    native = "C:\\w\\native"
+    libs = [{"path": f"{native}\\{n}"} for n in npu_intel.NATIVE_LIBRARIES]
+    libs.append({"path": "C:\\other\\openvino.dll"})
+    assert "C:\\other\\openvino.dll" in (npu_intel.library_problem(libs, native) or "")
+
+
+def test_the_runner_is_told_the_archive_names_to_watch(tmp_path, native):
+    _one_side(tmp_path, native)
+    spec = json.loads((tmp_path / "work" / "box" / "spec-candidate.json").read_text())
+    assert spec["native_files"] == sorted(npu_intel.NATIVE_FILES)
+
+
+def test_a_runtime_log_that_could_not_be_fetched_is_said_so(tmp_path, native):
+    failure = _one_side(tmp_path, native, fail_get={"runtime.log"})
+    assert "runtime's log, which shows where each signature ran, could not be fetched" in failure
+    assert "connection reset" in failure
+
+
+def test_a_lost_runner_out_on_a_whole_side_is_kept_in_its_report(tmp_path, native):
+    box = _box(tmp_path, native, fail_get={"runner.out"})
+    model = tmp_path / "model.litertlm"
+    model.write_bytes(b"ours")
+    work = tmp_path / "work"
+    work.mkdir()
+    run = npu_intel.run_sides(
+        SshTarget("box"),
+        [("candidate", model)],
+        _texts_common(tmp_path, ["a"]),
+        work,
+        "PTL",
+        60,
+        box_factory=fake_box_factory(box),
+    )
+    side = run.sides["candidate"]
+    assert side.failure is None
+    assert "connection reset" in side.report["device"]["not_fetched"]["runner.out"]
+
+
 def test_a_side_that_never_ran_says_so(tmp_path):
     side = npu_intel._side(
-        "base", tmp_path, 1, tmp_path, {}, [], "C:\\n", ["exit.txt (scp: no such file)"]
+        "base", tmp_path, 1, tmp_path, {}, [], "C:\\n", {"exit.txt": "scp: no such file"}
     )
-    assert "did not run" in (side.failure or "") and "exit.txt (scp" in (side.failure or "")
+    assert "did not run" in (side.failure or "") and "exit.txt: scp" in (side.failure or "")
 
 
 def test_a_runner_that_exits_nonzero_without_an_error_is_a_failure(tmp_path, native):
@@ -905,6 +955,7 @@ def compile_ns(monkeypatch):
 
 
 def test_aot_compiles_own_refusal_is_the_compilers(compile_ns, tmp_path):
+    compile_ns["load_vendor"]()
     compile_ns["_calls"]["raise"] = RuntimeError("apply_plugin_main exited 1")
     got = compile_ns["compile_part"](
         {"model": "m.tflite", "out_dir": str(tmp_path / "o")}, "PTL", {}
@@ -939,30 +990,21 @@ def test_the_pins_are_checked_before_anything_compiles(compile_ns, monkeypatch, 
     assert compile_ns["pins_problem"](pins)[0] is None
 
 
-def test_an_error_of_the_compile_script_itself_is_the_scripts(tmp_path):
-    import os
+@pytest.mark.parametrize("spec", ['{"answer": "ANSWER"}', "not json"])
+def test_an_error_of_the_compile_script_itself_is_the_scripts(tmp_path, spec):
+    """Run as on the box, without ai_edge_litert importable here: the import fails inside the
+    handler (cause script, an answer written); an unreadable spec is answered beside it."""
     import sys
 
-    spec = tmp_path / "spec.json"
-    answer = tmp_path / "answer.json"
-    spec.write_text(json.dumps({"answer": str(answer)}))
+    answer = tmp_path / "compile_answer.json"
+    spec_path = tmp_path / "compile.json"
+    spec_path.write_text(spec.replace("ANSWER", str(answer).replace("\\", "/")))
     script = tmp_path / "compile.py"
-    # Without ai_edge_litert importable the script fails at import, before its own handler;
-    # the handler's cause is what this pins, so run main's failure through it.
-    body = (
-        npu_intel._COMPILE_SCRIPT.replace(
-            "from ai_edge_litert import schema_py_generated as s\n", ""
-        )
-        .replace("from ai_edge_litert.aot import aot_compile\n", "")
-        .replace("from ai_edge_litert.aot.vendors.intel_openvino import target as intel\n", "")
-        .replace("from flatbuffers import flexbuffers\n", "")
-    )
-    script.write_text(body)
-    import subprocess as sp
-
-    sp.run([sys.executable, str(script), str(spec)], env={**os.environ}, check=False)
+    script.write_text(npu_intel._COMPILE_SCRIPT)
+    done = subprocess.run([sys.executable, "-I", str(script), str(spec_path)], check=False)
+    assert done.returncode == 3
     got = json.loads(answer.read_text())
-    assert got["cause"] == "script" and "KeyError" in got["reason"]
+    assert got["ok"] is False and got["cause"] == "script"
 
 
 # The file list of the pinned native archive (`npu_intel.NATIVE`, sha256 9b550ad4...), read
@@ -1001,6 +1043,7 @@ def test_the_runner_and_the_library_check_fit_the_pinned_archive(tmp_path):
     directory; the check wants `NATIVE_LIBRARIES` there. All of them are top-level files of
     the archive as pinned."""
     assert npu_intel.NATIVE.sha256.startswith("9b550ad4")
+    assert npu_intel.NATIVE_FILES == NATIVE_ARCHIVE_FILES
     names = {n.lower() for n in NATIVE_ARCHIVE_FILES}
     assert set(npu_intel.NATIVE_LIBRARIES) <= names
     assert all("/" not in n for n in NATIVE_ARCHIVE_FILES)
@@ -1016,4 +1059,39 @@ def test_every_signature_needs_its_own_npu_context(tmp_path, native):
     # Every signature initialised, one OpenVINO NPU context short.
     log = npu_log({"kind": "texts"}).replace("Using Intel OpenVINO device: NPU\n", "", 1)
     failure = _one_side(tmp_path, native, runtime_log={"candidate": log})
-    assert "3 'Using Intel OpenVINO device: NPU' line(s) for 4 signature(s)" in failure
+    assert "no NPU context initialised after the dispatch of ['encoder_1x128']" in failure
+
+
+def test_an_extra_context_of_one_signature_does_not_cover_another(tmp_path, native):
+    from npu_fakes import npu_log
+
+    # encoder_1x512 initialised but not on the NPU; encoder_1x256 opened two NPU contexts:
+    # the count matches, the signatures do not.
+    log = npu_log({"kind": "texts"})
+    blocks = log.split("INFO: [dispatch_delegate.cc:128] ")
+    fallback = "DispatchDelegate::Initialize encoder_1x512\nINFO: XNNPACK CPU\n"
+    extra = (
+        "INFO: [invocation_context.cc:293] Using Intel OpenVINO device: NPU\n"
+        "INFO: [invocation_context.cc:402] Openvino InvocationContext Initialize SUCCESS\n"
+    )
+    rebuilt = []
+    for block in blocks[1:]:
+        if block.startswith("DispatchDelegate::Initialize encoder_1x512"):
+            block = fallback
+        elif block.startswith("DispatchDelegate::Initialize encoder_1x256"):
+            block = block + extra
+        rebuilt.append("INFO: [dispatch_delegate.cc:128] " + block)
+    log = "".join(rebuilt)
+    assert log.count("Using Intel OpenVINO device: NPU") == 4
+    failure = _one_side(tmp_path, native, runtime_log={"candidate": log})
+    assert "['encoder_1x512']" in failure
+
+
+def test_the_runner_lists_archive_named_libraries_wherever_they_were_loaded(tmp_path):
+    ns = runner_namespace()
+    native = str(tmp_path / "native")
+    watched = {"dxil.dll"}
+    assert ns["watched_library"](str(tmp_path / "native" / "x.dll"), native, watched)
+    assert ns["watched_library"]("/sys/DXIL.dll", native, watched)
+    assert ns["watched_library"]("/sys/openvino_x.dll", native, watched)
+    assert not ns["watched_library"]("/sys/kernel32.dll", native, watched)

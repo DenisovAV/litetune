@@ -133,6 +133,8 @@ class FakeBox(WindowsBox):
     ran: list[str] = field(default_factory=list)
     removed: bool = False
     fail_put: bool = False
+    # Files (by name) whose fetch from the box fails.
+    fail_get: set[str] = field(default_factory=set)
 
     def probe(self) -> BoxFacts:
         self.facts = self.facts_given
@@ -162,6 +164,8 @@ class FakeBox(WindowsBox):
         shutil.copyfile(local, remote)
 
     def get(self, remote: str, local: Path, timeout: float) -> None:
+        if Path(remote).name in self.fail_get:
+            raise BoxError("run", f"scp {remote}: connection reset")
         if not Path(remote).is_file():
             raise BoxError("run", f"scp: {remote}: No such file")
         shutil.copyfile(remote, local)
@@ -227,14 +231,15 @@ def loaded(native: str) -> list[tuple[str, str]]:
 
 
 def npu_log(spec: dict[str, Any], skip: tuple[str, ...] = ()) -> str:
-    """The runtime's stderr for a run of `spec` on the NPU, as the measured logs have it: one
-    Initialize and one OpenVINO NPU context per signature it uses."""
+    """The runtime's stderr for a run of `spec` on the NPU, as the measured logs have it: per
+    signature it uses, its Initialize, its OpenVINO NPU context, and that context's success."""
     signatures = ["encoder_1x128", "encoder_1x256", "encoder_1x512", "encoder_1x1024"]
     if spec["kind"] == "images":
         signatures.append(f"vision_{spec['vision_tokens']}")
     return "".join(
         f"INFO: [dispatch_delegate.cc:128] DispatchDelegate::Initialize {s}\n"
         "INFO: [invocation_context.cc:293] Using Intel OpenVINO device: NPU\n"
+        "INFO: [invocation_context.cc:402] Openvino InvocationContext Initialize SUCCESS\n"
         for s in signatures
         if s not in skip
     )

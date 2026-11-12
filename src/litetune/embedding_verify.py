@@ -2688,11 +2688,17 @@ def verify_embedding(
             )
             if repeated.get("identical") is not True:
                 return refuse(CANDIDATE_CHECK, NPU_NOT_REPEATED.format(repeat=repeated or "none"))
-        if with_base and (
-            problem := accept(
-                "base", BASE_EMBED_CHECK, engine_runs.get("base", ScriptRun(failure=STOPPED))
-            )
-        ):
+        base_run = engine_runs.get("base", ScriptRun(failure=STOPPED))
+        if on_npu and base_run.failure is None:
+            # Google's file is held to what the candidate is: a first input that does not
+            # repeat makes it a base failure, and no gain is reported from it.
+            base_repeat = _mapping(_mapping(base_run.report.get("device_run")).get("repeat"))
+            if base_repeat.get("identical") is not True:
+                base_run = ScriptRun(
+                    report=base_run.report,
+                    failure=NPU_NOT_REPEATED.format(repeat=base_repeat or "none"),
+                )
+        if with_base and (problem := accept("base", BASE_EMBED_CHECK, base_run)):
             state.add(Check.unchecked(BASE_EMBED_CHECK, problem), events)
             state.limitation(BASE_FAILED.format(reason=problem))
             with_base = False
@@ -2857,7 +2863,15 @@ def verify_embedding(
                 contexts=evidence.get("intel_npu_contexts"),
             )
         )
-        shown = evidence.get("dispatch_signatures") or []
+        for side in ("candidate", "base"):
+            lost = _mapping(_mapping(_mapping(harness.get(side)).get("device")).get("not_fetched"))
+            if lost:
+                state.limitation(
+                    f"the {side}'s run on the box left files that could not be fetched, which "
+                    "the measurement did not need: "
+                    + "; ".join(f"{leaf}: {why}" for leaf, why in lost.items())
+                )
+        shown = evidence.get("npu_signatures") or []
         state.limitation(
             (f"each picture was given at {record.vision_tokens} vision tokens; " if images else "")
             + "the runtime's log shows NPU dispatch for "

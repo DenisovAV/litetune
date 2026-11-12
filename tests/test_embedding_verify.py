@@ -4251,7 +4251,7 @@ def test_an_intel_npu_file_is_measured_on_the_box_and_passes(fake, npu_box, tmp_
     engine = m["measurements"]["candidate"]["engine"]
     assert engine["backend"] == "npu" and engine["npu"]["soc"] == "PTL"
     assert engine["npu"]["intel_npu_contexts"] == 4 and engine["npu"]["repeat"]["identical"]
-    assert engine["npu"]["dispatch_signatures"] == sorted(engine["npu"]["expected_signatures"])
+    assert engine["npu"]["npu_signatures"] == sorted(engine["npu"]["expected_signatures"])
     assert engine["threads"] is None and engine["ms_per_text_median"] is not None
     assert m["embedding"]["weights"] == "int8" and _not_tied(m) == []
     assert m["embedding"]["device"]["box"]["npu_pci_ids"] == ["B03E"]
@@ -4358,7 +4358,7 @@ def test_an_npu_image_run_without_the_vision_encoder_on_the_npu_is_refused(fake,
     )
     result = _verify(s, **_npu())
     assert result.status is Status.FAILED_HARNESS
-    assert f"not for ['vision_{IMAGE_TOKENS}']" in _failed(result.manifest)[0]["detail"]
+    assert f"dispatch of ['vision_{IMAGE_TOKENS}']" in _failed(result.manifest)[0]["detail"]
 
 
 def test_an_npu_run_whose_first_input_did_not_repeat_is_refused(fake, npu_box, tmp_path):
@@ -4378,3 +4378,41 @@ def test_an_npu_run_whose_first_input_did_not_repeat_is_refused(fake, npu_box, t
     assert result.status is Status.FAILED_HARNESS
     detail = _failed(result.manifest)[0]["detail"]
     assert "not shown repeatable" in detail and "'identical': False" in detail
+
+
+def test_googles_file_that_does_not_repeat_is_a_base_failure_and_no_gain(fake, npu_box, tmp_path):
+    from npu_fakes import FakeLib
+
+    libs = {"n": 0}
+
+    def factory() -> FakeLib:
+        libs["n"] += 1
+        if libs["n"] == 1:  # the candidate
+            return FakeLib(_npu_vector)
+        calls = {"n": 0}
+
+        def drifting(data: bytes, kind: int) -> list[float]:
+            calls["n"] += 1
+            v = _npu_vector(data, kind)
+            return [v[0] + 1e-3 * calls["n"], *v[1:]]
+
+        return FakeLib(drifting)
+
+    npu_box.lib_factory = factory
+    s = _setup(tmp_path)
+    _npu_report(s)
+    result = _verify(s, **_npu(with_base=True))
+    m = result.manifest
+    assert result.status is Status.PASSED, m["checks"]
+    assert _checks(m)[BASE_EMBED_CHECK]["outcome"] == "could_not_check"
+    assert "not shown repeatable" in _checks(m)[BASE_EMBED_CHECK]["detail"]
+    assert "gain_over_base" not in m["quality"]
+
+
+def test_a_file_the_box_could_not_send_back_is_a_limitation(fake, npu_box, tmp_path):
+    npu_box.fail_get = {"runner.out"}
+    s = _setup(tmp_path)
+    _npu_report(s)
+    result = _verify(s, **_npu())
+    assert result.status is Status.PASSED
+    assert "runner.out: scp" in " ".join(result.manifest["limitations"])

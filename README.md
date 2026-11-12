@@ -943,8 +943,9 @@ litetune convert --model ./tuned/model --output-dir ./out --weights int8 --npu S
 #### On an Intel NPU: `convert --npu PTL|LNL --device` and `verify --backend npu`
 
 `--npu` takes Intel's Panther Lake (`PTL`) and Lunar Lake (`LNL`) beside the Qualcomm
-SoCs above. The compile and the measurement both run on a Windows machine with that NPU,
-which litetune reaches over `ssh` and `scp` from the machine you run it on:
+SoCs above. Both run on a Windows machine litetune reaches over `ssh` and `scp` from the
+machine you run it on: the compile on any Windows x86-64 machine, no NPU needed; the
+measurement on one with the NPU the file was compiled for:
 
 ```
 litetune convert --model ./tuned/model --output-dir ./out --weights int8 \
@@ -972,7 +973,10 @@ litetune verify --model ./out/int8-npu-PTL/model.litertlm --reference ./tuned/mo
   reads back the file here. The wheel and the SDK are pinned by sha256, the other
   packages by version (checked after the install), the two NPU compiler DLLs the SDK
   fetches by sha256. Checked: every signature one `DISPATCH_OP`, stamped
-  `IntelOpenVINO/<SOC>`, inputs and outputs unchanged. int8 only. For a checkpoint tuned on
+  `IntelOpenVINO/<SOC>`, inputs and outputs unchanged. int8 only. The local half (the
+  cut, the RMSNorm rewrite, the pack) is tested on a synthetic file by
+  `tests/test_npu_intel_export_env.py`, a local check: CI does not provision the export
+  environment it needs and skips it. For a checkpoint tuned on
   images, `PTL` splices the compiled text encoder into Google's
   `embeddinggemma-2-text-vision-440m_Intel_PTL.litertlm`; Google publishes no Lunar Lake
   file, so `LNL` compiles the vision encoder too and packs both with the CPU file's other

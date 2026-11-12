@@ -408,6 +408,7 @@ def _run_on_box(
         box.put(stage / "runner.py", box.remote("runner.py"), COMMAND_PUT_S)
         spec: dict[str, Any] = {
             "native": box.remote("native"),
+            "native_files": sorted(NATIVE_FILES),
             "max_input_length": common.get("max_input_length", 1024),
             "threads": common.get("threads") or 4,
         }
@@ -475,7 +476,7 @@ def _run_on_box(
         for name, _ in sides:
             local = work / f"out-{name}"
             local.mkdir()
-            missing: list[str] = []
+            missing: dict[str, str] = {}
             for leaf in SIDE_FILES:
                 try:
                     box.get(
@@ -484,7 +485,7 @@ def _run_on_box(
                         transfer_timeout(rows * 768 * 4 if leaf == "vectors.bin" else 0),
                     )
                 except BoxError as exc:
-                    missing.append(f"{leaf} ({exc})")
+                    missing[leaf] = str(exc)
             out[name] = _side(
                 name, local, rows, work, models[name], expected, box.remote("native"), missing
             )
@@ -500,6 +501,36 @@ SIDE_FILES = ("exit.txt", "run.json", "vectors.bin", "runtime.log", "runner.out"
 # The libraries the NPU run must load from the pinned native archive and nowhere else: the
 # C API, LiteRT's dispatch and OpenVINO (names compared without case).
 NATIVE_LIBRARIES = ("litertlm.dll", "litertdispatch.dll", "openvino.dll")
+# The pinned archive's files (`NATIVE`), all at its top level, with their sizes: read with
+# `tar tzvf` of the archive of that sha256 on 2026-11-12. A library of one of these names
+# loaded from anywhere but the run's copy of the archive fails the run.
+NATIVE_FILES: dict[str, int] = {
+    "libwebgpu_dawn.dll": 11906048,
+    "dxil.dll": 1503304,
+    "libGemmaModelConstraintProvider.dll": 12997120,
+    "LiteRtWebGpuAccelerator.dll": 10115584,
+    "webgpu_dawn.dll": 11906048,
+    "StreamProxy.dll": 115712,
+    "LiteRtTopKWebGpuSampler.dll": 9698816,
+    "openvino.dll": 16485640,
+    "dxcompiler.dll": 17951808,
+    "openvino_intel_npu_compiler.dll": 100343560,
+    "LiteRt.dll": 12177408,
+    "libLiteRtWebGpuAccelerator.dll": 10115584,
+    "tbbbind_2_5.dll": 209168,
+    "libLiteRtTopKWebGpuSampler.dll": 9698816,
+    "LiteRtLm.dll": 19565056,
+    "LiteRtDispatch.dll": 208896,
+    "GemmaModelConstraintProvider.dll": 12997120,
+    "openvino_tensorflow_lite_frontend.dll": 1263368,
+    "tbb12.dll": 337160,
+    "tbbmalloc.dll": 119056,
+    "libLiteRt.dll": 12177408,
+    "openvino_intel_npu_vm_runtime.dll": 561928,
+    "openvino_intel_npu_plugin.dll": 7635208,
+    "openvino_intel_npu_compiler_loader.dll": 529672,
+    "tbbmalloc_proxy.dll": 41744,
+}
 NATIVE_PREFIXES = ("litertlm", "litertdispatch", "openvino")
 
 
@@ -550,23 +581,29 @@ def _side(
     model: dict[str, Any],
     expected: Sequence[str],
     native: str,
-    missing: Sequence[str] = (),
+    missing: dict[str, str] | None = None,
 ) -> SideRun:
-    """One side's files, brought back into `local`, as a run or the reason it is not one."""
+    """One side's files, brought back into `local`, as a run or the reason it is not one.
+    `missing` names each file that could not be fetched, and why; every one of them is in
+    the failure, or, for a side that is otherwise whole, in its report (`not_fetched`)."""
+    missing = dict(missing or {})
+    not_fetched = "; ".join(f"{leaf}: {why}" for leaf, why in missing.items())
     exit_path = local / "exit.txt"
     if not exit_path.is_file():
         return SideRun(
             {},
             "it did not run: the command file recorded no exit for it (the candidate failed "
-            "first, or the run stopped)"
-            + (f"; not fetched: {'; '.join(missing)}" if missing else ""),
+            "first, or the run stopped)" + (f"; not fetched: {not_fetched}" if missing else ""),
         )
     code_text = exit_path.read_text(encoding="utf-8", errors="replace").strip()
     report, failure = read_output(local, rows, work / f"{name}.npy")
     log_path = local / "runtime.log"
     log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
     evidence = npu_evidence(log)
-    report["device"] = {"npu": {**evidence, "expected_signatures": list(expected)}}
+    report["device"] = {
+        "npu": {**evidence, "expected_signatures": list(expected)},
+        "not_fetched": missing,
+    }
     if failure is None and code_text != "0":
         failure = f"the runner exited {code_text}"
     if failure is not None:
@@ -580,7 +617,7 @@ def _side(
         return SideRun(
             report,
             f"{failure} (exit {code_text})"
-            + (f"; not fetched: {'; '.join(missing)}" if missing else "")
+            + (f"; not fetched: {not_fetched}" if missing else "")
             + (f"; the runner printed: {said}" if said else "")
             + (f"; the runtime's last words: {tail}" if tail else ""),
         )
@@ -591,16 +628,21 @@ def _side(
             report,
             f"the runner read a model of sha256 {read}, not the {model['sha256']} that was sent",
         )
-    absent = [s for s in expected if s not in evidence["dispatch_signatures"]]
-    if absent or evidence["intel_npu_contexts"] < len(expected):
+    if "runtime.log" in missing:
+        return SideRun(
+            report,
+            f"the runtime's log, which shows where each signature ran, could not be fetched: "
+            f"{missing['runtime.log']}",
+        )
+    absent = [s for s in expected if s not in evidence["npu_signatures"]]
+    if absent:
         return SideRun(
             report,
             f"the runtime's log does not show every signature of the run on the Intel NPU: "
-            f"{evidence['intel_npu_contexts']} 'Using Intel OpenVINO device: NPU' line(s) for "
-            f"{len(expected)} signature(s), dispatch initialised for "
-            f"{evidence['dispatch_signatures'] or 'none'}"
-            + (f", not for {absent}" if absent else "")
-            + ": the vectors are not shown to come from the NPU",
+            f"no NPU context initialised after the dispatch of {absent} (dispatch initialised "
+            f"for {evidence['dispatch_signatures'] or 'none'}, on the NPU "
+            f"{evidence['npu_signatures'] or 'none'}): the vectors are not shown to come from "
+            "the NPU",
         )
     if problem := library_problem(_mapping(report.get("device_run")).get("libraries"), native):
         return SideRun(report, problem)
@@ -609,11 +651,13 @@ def _side(
 
 def library_problem(libraries: Any, native: str) -> str | None:
     """Why the libraries the runner listed do not show the run on the pinned native archive:
-    `NATIVE_LIBRARIES` each loaded, and every LiteRT-LM, dispatch and OpenVINO library
-    loaded from `native`, the archive's directory on the box. None when they do."""
+    `NATIVE_LIBRARIES` each loaded, and every library of the archive's file list
+    (`NATIVE_FILES`) or named like LiteRT-LM, its dispatch or OpenVINO loaded from `native`,
+    the archive's directory on the box. None when they do."""
     listed = [x for x in libraries if isinstance(x, dict)] if isinstance(libraries, list) else []
     home = ntpath.normcase(ntpath.normpath(native))
-    names = {ntpath.basename(str(x.get("path", ""))).lower(): x for x in listed}
+    names = {ntpath.basename(str(x.get("path", ""))).lower() for x in listed}
+    archive = {n.lower() for n in NATIVE_FILES}
     lacking = [n for n in NATIVE_LIBRARIES if n not in names]
     if lacking:
         return (
@@ -622,8 +666,11 @@ def library_problem(libraries: Any, native: str) -> str | None:
         )
     stray = [
         str(x.get("path"))
-        for n, x in names.items()
-        if n.startswith(NATIVE_PREFIXES)
+        for x in listed
+        if (
+            (name := ntpath.basename(str(x.get("path", ""))).lower()) in archive
+            or name.startswith(NATIVE_PREFIXES)
+        )
         and ntpath.normcase(ntpath.dirname(ntpath.normpath(str(x.get("path"))))) != home
     ]
     if stray:
@@ -922,10 +969,17 @@ import sys
 import time
 import traceback
 
-from ai_edge_litert import schema_py_generated as s
-from ai_edge_litert.aot import aot_compile
-from ai_edge_litert.aot.vendors.intel_openvino import target as intel
-from flatbuffers import flexbuffers
+# Imported by `load_vendor`, inside the handler that writes the answer: an environment that
+# cannot import them is this script's failure, cause "script", with an answer all the same.
+s = aot_compile = intel = flexbuffers = None
+
+
+def load_vendor():
+    global s, aot_compile, intel, flexbuffers
+    from ai_edge_litert import schema_py_generated as s
+    from ai_edge_litert.aot import aot_compile
+    from ai_edge_litert.aot.vendors.intel_openvino import target as intel
+    from flatbuffers import flexbuffers
 
 
 def describe(path):
@@ -1026,6 +1080,7 @@ def pins_problem(pins):
 
 
 def main(spec):
+    load_vendor()
     problem, found = pins_problem(spec["pins"])
     if problem is not None:
         return {"ok": False, "cause": "run",
@@ -1040,13 +1095,17 @@ def main(spec):
 
 
 if __name__ == "__main__":
-    spec = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+    # The answer goes beside the spec unless the spec names another place: an unreadable
+    # spec is answered too.
+    answer_path = pathlib.Path(sys.argv[1]).with_name("compile_answer.json")
     try:
+        spec = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+        answer_path = pathlib.Path(spec["answer"])
         answer = main(spec)
     except Exception as exc:  # noqa: BLE001 -- this script's own error, not the compiler's
         tail = "".join(traceback.format_exc().splitlines(keepends=True)[-8:])
         answer = {"ok": False, "cause": "script", "reason": f"{type(exc).__name__}: {exc}\n{tail}"}
-    pathlib.Path(spec["answer"]).write_text(json.dumps(answer), encoding="utf-8")
+    answer_path.write_text(json.dumps(answer), encoding="utf-8")
     sys.exit(0 if answer["ok"] else 3)
 '''
 

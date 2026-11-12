@@ -43,18 +43,36 @@ RUN_JSON = "run.json"
 REFUSED_EXIT = 3
 
 # What the runtime's log says when a signature runs on the Intel NPU: LiteRT's OpenVINO
-# dispatch (`invocation_context.cc`), as every NPU log of the hand-made runs has it.
+# dispatch (`dispatch_delegate.cc`, `invocation_context.cc`). In every NPU log of the hand-made
+# runs each signature's lines come together, in this order: "DispatchDelegate::Initialize
+# <signature>", "Using Intel OpenVINO device: NPU", "Openvino InvocationContext Initialize
+# SUCCESS", before the next signature's Initialize.
 INTEL_NPU_LINE = re.compile(r"Using Intel OpenVINO device: NPU")
 DISPATCH_INIT = re.compile(r"DispatchDelegate::Initialize (\S+)")
+CONTEXT_OK = re.compile(r"Openvino InvocationContext Initialize SUCCESS")
 
 
 def npu_evidence(log: str | None) -> dict[str, Any]:
     """What the runtime's stderr says about the NPU: how many contexts it opened on the Intel
-    NPU, and the signatures the dispatch initialised."""
+    NPU, the signatures the dispatch initialised, and `npu_signatures`, those whose own
+    Initialize was followed -- before the next signature's -- by an NPU context and its
+    successful initialisation. A context is counted for the signature it follows only."""
     text = log or ""
+    current: str | None = None
+    on_npu: dict[str, bool] = {}
+    done: set[str] = set()
+    for line in text.splitlines():
+        if (m := DISPATCH_INIT.search(line)) is not None:
+            current = m.group(1)
+            on_npu.setdefault(current, False)
+        elif current is not None and INTEL_NPU_LINE.search(line):
+            on_npu[current] = True
+        elif current is not None and CONTEXT_OK.search(line) and on_npu.get(current):
+            done.add(current)
     return {
         "intel_npu_contexts": len(INTEL_NPU_LINE.findall(text)),
-        "dispatch_signatures": sorted(set(DISPATCH_INIT.findall(text))),
+        "dispatch_signatures": sorted(on_npu),
+        "npu_signatures": sorted(done),
     }
 
 
@@ -203,9 +221,20 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def loaded_libraries(native):
-    """Every module loaded into this process from `native`, or named like the NPU stack:
-    path, bytes, sha256. Empty where the process cannot list its modules (not Windows)."""
+def watched_library(path, native, watched):
+    """Whether a module at `path` is one the run lists: from `native`, named in `watched`
+    (lower case), or named like the NPU stack."""
+    name = os.path.basename(path).lower()
+    root = os.path.normcase(os.path.abspath(native))
+    mine = os.path.normcase(os.path.abspath(path)).startswith(root + os.sep)
+    return mine or name in watched or any(w in name for w in STACK_WORDS)
+
+
+def loaded_libraries(native, watched=()):
+    """Every module loaded into this process from `native`, named like the NPU stack, or
+    named in `watched` (the native archive's files, wherever they were loaded from): path,
+    bytes, sha256. Empty where the process cannot list its modules (not Windows)."""
+    watched = {w.lower() for w in watched}
     if os.name != "nt":
         return []
     psapi, kernel32 = ctypes.WinDLL("psapi"), ctypes.WinDLL("kernel32")
@@ -219,14 +248,12 @@ def loaded_libraries(native):
     needed = ctypes.c_ulong()
     if not psapi.EnumProcessModules(proc, mods, ctypes.sizeof(mods), ctypes.byref(needed)):
         return []
-    out, root = [], os.path.normcase(os.path.abspath(native))
+    out = []
     for i in range(min(count, needed.value // ctypes.sizeof(c_void_p))):
         buf = ctypes.create_unicode_buffer(1024)
         psapi.GetModuleFileNameExW(proc, mods[i], buf, 1024)
         path = buf.value
-        name = os.path.basename(path).lower()
-        mine = os.path.normcase(os.path.abspath(path)).startswith(root + os.sep)
-        if mine or any(w in name for w in STACK_WORDS):
+        if watched_library(path, native, watched):
             try:
                 out.append({"path": path, "bytes": os.path.getsize(path),
                             "sha256": sha256_file(path)})
@@ -362,7 +389,7 @@ def run(spec, lib, out_dir, report):
             f.write(row)
     report.update({"rows": len(rows), "dim": dim or 0, "ms": times,
                    "seconds": round(time.perf_counter() - started, 1)})
-    report["libraries"] = loaded_libraries(native)
+    report["libraries"] = loaded_libraries(native, spec.get("native_files") or ())
 
 
 def main(argv, load=load_api):
