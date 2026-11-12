@@ -1420,19 +1420,6 @@ def run_verify(
     embedding_record = _embedding_record(request.reference)
     if embedding_record is not None:
         return _verify_embedding(request, embedding_record, run, events)
-    npu_flags = [
-        f for f in request.embedding_flags if f in ("--backend npu", "--device", "--psexec")
-    ]
-    if npu_flags:
-        run.record(
-            Check.failed(
-                "request",
-                f"{', '.join(npu_flags)}: an NPU run is measured for an EmbeddingGemma 2 "
-                f"checkpoint only, and {request.reference} records none"
-                f"{model_dir_hint(request.reference)}. Refused rather than ignored",
-            )
-        )
-        return run.finish(Status.FAILED_HARNESS)
     decision_record, unreadable = _decision_record(request.reference)
     if decision_record is not None or request.calibration is not None or request.float_twin:
         return _verify_decision(request, decision_record, unreadable, run, events)

@@ -543,6 +543,33 @@ def test_a_box_that_cannot_run_the_file_is_refused_before_anything_is_copied(
     assert says in (run.failure or "") and box.puts == [] and box.fetched == []
 
 
+def test_a_model_that_arrives_changed_is_not_measured(tmp_path, native):
+    box = _box(tmp_path, native)
+    real_put = box.put
+
+    def put(local: Path, remote: str, timeout: float) -> None:
+        real_put(local, remote, timeout)
+        if remote.endswith(".litertlm"):
+            Path(remote).write_bytes(b"other bytes")
+
+    box.put = put  # type: ignore[method-assign]
+    model = tmp_path / "model.litertlm"
+    model.write_bytes(b"ours")
+    work = tmp_path / "work"
+    work.mkdir()
+    run = npu_intel.run_sides(
+        SshTarget("box"),
+        [("candidate", model)],
+        _texts_common(tmp_path, ["a"]),
+        work,
+        "PTL",
+        60,
+        box_factory=fake_box_factory(box),
+    )
+    assert "not the" in (run.sides["candidate"].failure or "")
+    assert "that was sent" in (run.sides["candidate"].failure or "")
+
+
 def test_a_lost_connection_is_a_failure_and_the_directory_is_still_removed(tmp_path, native):
     box = _box(tmp_path, native, fail_put=True)
     model = tmp_path / "model.litertlm"
