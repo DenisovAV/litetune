@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:label="litetune device runner">
+        <!-- FastRPC to the Hexagon DSP, as the measured harnesses declare it. -->
+        <uses-native-library android:name="libcdsprpc.so" android:required="false"/>
+    </application>
+</manifest>

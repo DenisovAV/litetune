@@ -62,7 +62,9 @@ before anything runs, and when the device came from the variable the report
 says so among its limitations, beside what the probe found. The converted model's backend is chosen separately, by `verify
 --backend` (`cpu` unless you say `gpu`; `npu` for an EmbeddingGemma 2 file
 compiled for an Intel NPU, which runs on the Windows machine `--device` names,
-[below](#on-an-intel-npu-convert---npu-ptllnl---device-and-verify---backend-npu)),
+[below](#on-an-intel-npu-convert---npu-ptllnl---device-and-verify---backend-npu), or
+for a Qualcomm NPU, which runs on the phone `--device` names,
+[below](#on-a-qualcomm-phone-verify---backend-npu---device-adbserial)),
 and `LITETUNE_DEVICE` does not reach it. CPU alone is workable at 270M and the first thing you will want to change
 above about 1B.
 
@@ -931,9 +933,10 @@ litetune convert --model ./tuned/model --output-dir ./out --weights int8 --npu S
   file read back section by section. The size bound is evidence of weight sharing, not
   proof: the int8 graft's context was 1.24x its weights compiled with weight sharing and
   4.29x without.
-- **What it cannot check:** `verify` runs LiteRT-LM's CPU or GPU, which cannot run a
-  `DISPATCH_OP`, and refuses such a file. It needs a phone with that SoC and a
-  LiteRT-LM build with the Qualcomm dispatch and a QAIRT 2.50 runtime; an older runtime
+- **What it cannot check here:** LiteRT-LM's CPU and GPU cannot run a `DISPATCH_OP`,
+  so `verify` on this machine refuses such a file; `verify --backend npu --device
+  adb:<serial>` runs it on a phone with that SoC ([below](#on-a-qualcomm-phone-verify---backend-npu---device-adbserial)),
+  with flutter_edge_ai's LiteRT-LM build and the QAIRT 2.50 runtime; an older runtime
   was not tried.
 - **Measured once:** an SM8750 file of the banking77 fine-tune ran on a Galaxy S25
   Ultra's NPU at a median of 9.6–10.3 ms per text over two runs, and its 10-shot centroid decider scored 0.9316
@@ -993,6 +996,57 @@ litetune verify --model ./out/int8-npu-PTL/model.litertlm --reference ./tuned/mo
   checkpoint's PTL file scored 0.9347 on the 10-shot decider against 0.9287 for the float32
   reference and 0.8273 for Google's PTL file, 52.3 ms per picture; at 300 held-out pictures
   the gate was inconclusive. No LNL file has been converted or run by litetune.
+
+#### On a Qualcomm phone: `verify --backend npu --device adb:<serial>`
+
+A file `convert --npu SM8550|SM8650|SM8750|SM8850` wrote, text or pictures, is measured on
+an Android phone with that SoC, connected to the machine you run litetune on:
+
+```
+litetune verify --model ./out/int8-npu-SM8750/model.litertlm --reference ./tuned/model \
+  --data ./split/heldout.jsonl --backend npu --device adb:R5CX1234567 --with-base
+```
+
+- **What you need here:** an Android SDK (`ANDROID_HOME`, or where Android Studio puts
+  it) and a JDK 17 to 24 (`JAVA_HOME`; on macOS Android Studio's own runtime and
+  Homebrew's `openjdk@21` and `@17` are also looked for), to build the runner; `adb`, on
+  PATH or in the SDK's `platform-tools`; network to GitHub, Maven Central, Google's Maven
+  repository and Gradle's servers for the first build.
+- **The phone:** arm64, Android 12 (API 31) or later, with USB debugging on, its
+  `ro.soc.model` the file's SoC (another is refused before anything is installed), named
+  by its adb serial (`adb devices`; a forwarded `host:port` serial works the same way).
+  Your own, or one a person reserved on Google's Developer Device Platform, which bills
+  per minute: litetune never reserves, books or pays for a device, it only uses the
+  serial it is given.
+- **The runner** is an instrumentation APK built from `runners/android` in litetune's
+  package with Gradle 8.14.3: LiteRT-LM's EmbeddingEngine C API from flutter_edge_ai's
+  `native-v0.18.0-h` Android archive (`libLiteRtLm.so`, `libLiteRtDispatch_Qualcomm.so`)
+  through a JNI shim, and Qualcomm's QNN runtime 2.50.0 from Maven Central. The archive,
+  its three libraries, the QNN runtime and Gradle are each held to a pinned sha256 before
+  the build. It is a port of the harnesses the phone measurements above ran, with their
+  calls and settings. The APKs are kept in `~/.cache/litetune/android-runner` (under
+  `XDG_CACHE_HOME` when set), keyed by the runner's source and every pin, and built
+  again only when one of them changes. A build on an Apple M5 Pro took 46 s, the three
+  downloads included, with Gradle's own cache already holding the Android plugin.
+- **On the phone**, litetune installs both APKs, pushes the file, a spec and the inputs
+  to `/data/local/tmp/litetune-verify` (a file already there with the same size and
+  sha256 is not pushed again), runs `am instrument` once per file, the candidate first,
+  pulls each run's `vectors.bin` and `run.json`, then uninstalls both packages and
+  removes that directory. Whatever adb says on a failure is kept in the report; a
+  cleanup that did not finish is a limitation.
+- **What it checks:** the decider, the gate and the report are the CPU path's. A run
+  counts only when the runner's own logcat lines (its process id) show, for every
+  signature the run uses -- the four text encoder signatures, and `vision_<tokens>` for
+  pictures -- the dispatch initialising it followed by a QNN context, the Qualcomm
+  dispatch loaded from the APK, QNN loaded and a DSP session opened, as every NPU run of
+  the measurements logged them; when the libraries the runner had loaded are the APK's,
+  byte for byte; when the model it read has the sha256 that was pushed; and when its
+  first input, embedded twice, gave the same vector both times. With `--with-base`,
+  Google's Qualcomm file for the SoC is downloaded here, held to its pinned sha256,
+  pushed and run the same way.
+- **Not yet run on a phone by litetune.** The APK builds here and the whole sequence is
+  tested against a stand-in for adb and the phone, the logcat reader on lines the
+  measured runs logged; the first real run is still to come.
 
 #### EmbeddingGemma 2 on images
 
@@ -1113,8 +1167,9 @@ text to measure.
   `embeddinggemma-2-text-vision-440m_Qualcomm_<SoC>.litertlm` (same revision,
   checked by its sha256) with only its compiled text encoder replaced. The vision
   encoder there is Google's own NPU build, and the embedder Google's int4 one.
-  `verify` refuses it; one such file has run, on a Galaxy S25 Ultra's NPU
-  (SM8750), measured in [MEASUREMENTS.md](MEASUREMENTS.md).
+  `verify --backend npu --device adb:<serial>` runs it on a phone with that SoC
+  (*On a Qualcomm phone* above); one such file has run, by hand, on a Galaxy S25
+  Ultra's NPU (SM8750), measured in [MEASUREMENTS.md](MEASUREMENTS.md).
   With `--npu PTL|LNL --device` the Intel files are written as described in *On an
   Intel NPU* above, and `verify --backend npu` measures them.
 - **verify** embeds every picture with the float32 fine-tune (transformers, on

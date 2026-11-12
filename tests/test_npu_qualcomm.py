@@ -1,0 +1,991 @@
+"""The Qualcomm half of `verify --backend npu`: the logcat reader on lines the measured phone
+runs logged, the checks on what the runner reports, the APK build, and the adb sequence
+against a stand-in phone (`phone_fakes`)."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import struct
+import subprocess
+import tarfile
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+from phone_fakes import APK_LIBRARIES, NATIVE_DIR, PID, FakeAdb, fake_build, npu_logcat
+
+from litetune import npu_qualcomm
+from litetune.device_runner import logcat_lines_of, qualcomm_npu_evidence
+
+FIXTURES = Path(__file__).parent / "fixtures" / "qualcomm-npu-logcat"
+ENCODER = ["encoder_1x1024", "encoder_1x128", "encoder_1x256", "encoder_1x512"]
+# The harness's process in each measured run (its "Start proc" line).
+MEASURED = {
+    "text-npu-c4b.logcat.txt": (16591, ENCODER),
+    "text-npu-google.logcat.txt": (6577, ENCODER),
+    "image-npu-ours.logcat.txt": (14250, sorted([*ENCODER, "vision_70"])),
+    "image-npu-google.logcat.txt": (14721, sorted([*ENCODER, "vision_70"])),
+}
+
+
+def _fixture(name: str) -> str:
+    return (FIXTURES / name).read_text(encoding="utf-8")
+
+
+# -- the logcat reader, on the measured runs' own lines --------------------------------------
+
+
+@pytest.mark.parametrize("name", sorted(MEASURED))
+def test_every_measured_npu_run_shows_each_signature_on_the_npu(name):
+    pid, signatures = MEASURED[name]
+    e = qualcomm_npu_evidence(_fixture(name), pid)
+    assert e["npu_signatures"] == signatures
+    assert e["dispatch_signatures"] == signatures
+    assert e["qnn_contexts"] == len(signatures)
+    assert e["dispatch_library"].endswith("/lib/arm64/libLiteRtDispatch_Qualcomm.so")
+    assert e["dispatch_library"].startswith("/data/app/")
+    assert e["qnn_loaded"] and e["dsp_session"]
+
+
+def test_the_measured_cpu_run_shows_no_npu():
+    text = _fixture("text-cpu.logcat.txt")
+    e = qualcomm_npu_evidence(text, 8259)
+    assert e["log_lines"] > 50
+    assert e["npu_signatures"] == [] and e["dispatch_signatures"] == []
+    assert e["qnn_contexts"] == 0 and e["dispatch_library"] is None
+    assert not e["qnn_loaded"] and not e["dsp_session"]
+
+
+@pytest.mark.parametrize("pid", [2343, 1, None, "16591", 16591.0, 0, -16591])
+def test_another_process_or_no_process_reads_as_nothing(pid):
+    e = qualcomm_npu_evidence(_fixture("text-npu-c4b.logcat.txt"), pid)
+    assert e["npu_signatures"] == [] and e["qnn_contexts"] == 0 and not e["dsp_session"]
+
+
+def test_only_the_process_lines_are_read():
+    text = _fixture("text-npu-c4b.logcat.txt")
+    mine = logcat_lines_of(text, 16591)
+    assert mine and all(" 16591 " in line[:30] for line in mine)
+    assert len(logcat_lines_of(text, 2343)) >= 1
+    assert len(mine) + len(logcat_lines_of(text, 2343)) == len(text.splitlines())
+
+
+def _without(text: str, needle: str, after: str) -> str:
+    """`text` without the first line holding `needle` that comes after the line holding
+    `after`."""
+    lines = text.splitlines(keepends=True)
+    start = next(i for i, line in enumerate(lines) if after in line)
+    drop = next(i for i in range(start, len(lines)) if needle in lines[i])
+    return "".join(lines[:drop] + lines[drop + 1 :])
+
+
+def test_a_signature_without_its_own_qnn_context_is_not_on_the_npu():
+    text = _without(
+        _fixture("text-npu-c4b.logcat.txt"),
+        "QNN context for bytecode",
+        "DispatchDelegate::Initialize encoder_1x512",
+    )
+    e = qualcomm_npu_evidence(text, 16591)
+    assert e["dispatch_signatures"] == ENCODER
+    assert "encoder_1x512" not in e["npu_signatures"]
+    assert e["npu_signatures"] == ["encoder_1x1024", "encoder_1x128", "encoder_1x256"]
+
+
+def test_a_vision_signature_without_its_context_is_not_on_the_npu():
+    text = _without(
+        _fixture("image-npu-ours.logcat.txt"),
+        "QNN context for bytecode",
+        "DispatchDelegate::Initialize vision_70",
+    )
+    e = qualcomm_npu_evidence(text, 14250)
+    assert "vision_70" in e["dispatch_signatures"] and "vision_70" not in e["npu_signatures"]
+
+
+# -- the device and the runner's report -------------------------------------------------------
+
+
+@pytest.mark.parametrize("text", ["adb:R5CX0001", "adb:localhost:40123", "adb:emulator-5554"])
+def test_a_serial_is_read(text):
+    assert npu_qualcomm.parse_adb(text).text == text
+
+
+@pytest.mark.parametrize("text", ["adb:", "adb:-s", "adb:a b", "adb:x;rm", "ssh:box", "R5CX"])
+def test_anything_else_is_refused(text):
+    with pytest.raises(ValueError, match="--device"):
+        npu_qualcomm.parse_adb(text)
+
+
+def _facts(**changes: Any) -> npu_qualcomm.PhoneFacts:
+    base: dict[str, Any] = {
+        "model": "SM-S938U1",
+        "soc_manufacturer": "QTI",
+        "soc_model": "SM8750",
+        "abi": "arm64-v8a",
+        "sdk": 35,
+        "fingerprint": "f",
+    }
+    return npu_qualcomm.PhoneFacts(**(base | changes))
+
+
+def test_a_phone_with_the_files_soc_is_accepted():
+    assert npu_qualcomm.phone_problem(_facts(), "SM8750", "s") is None
+
+
+@pytest.mark.parametrize(
+    ("changes", "says"),
+    [
+        ({"soc_model": "SM8650"}, "ro.soc.model is SM8650"),
+        ({"soc_model": ""}, "ro.soc.model is empty"),
+        ({"abi": "x86_64"}, "ABI is x86_64"),
+        ({"sdk": 30}, "API 30"),
+        ({"sdk": None}, "API None"),
+    ],
+)
+def test_a_phone_that_cannot_run_the_file_is_refused_by_name(changes, says):
+    assert says in (npu_qualcomm.phone_problem(_facts(**changes), "SM8750", "s") or "")
+
+
+def _libs(**changes: str | None) -> list[dict[str, Any]]:
+    out = []
+    for name, sha in APK_LIBRARIES.items():
+        where = changes.get(name, NATIVE_DIR)
+        if where is None:
+            continue
+        out.append({"path": f"{where}/{name}", "bytes": 1, "sha256": sha})
+    return out
+
+
+def test_the_apks_libraries_from_its_directory_pass():
+    assert npu_qualcomm.library_problem(_libs(), NATIVE_DIR, APK_LIBRARIES) is None
+    assert npu_qualcomm.library_problem(_libs(), NATIVE_DIR + "/", APK_LIBRARIES) is None
+
+
+@pytest.mark.parametrize("name", npu_qualcomm.REQUIRED_LIBRARIES)
+def test_a_required_library_not_loaded_fails(name):
+    problem = npu_qualcomm.library_problem(_libs(**{name: None}), NATIVE_DIR, APK_LIBRARIES)
+    assert problem is not None and f"did not list {name}" in problem
+
+
+def test_an_apk_library_loaded_from_elsewhere_fails():
+    libs = _libs(**{"libQnnHtp.so": "/vendor/lib64"})
+    problem = npu_qualcomm.library_problem(libs, NATIVE_DIR, APK_LIBRARIES)
+    assert problem is not None and "/vendor/lib64/libQnnHtp.so" in problem
+
+
+def test_a_library_of_other_bytes_fails():
+    libs = _libs()
+    libs[0]["sha256"] = "0" * 64
+    problem = npu_qualcomm.library_problem(libs, NATIVE_DIR, APK_LIBRARIES)
+    assert problem is not None and "not the bytes the runner APK carries" in problem
+
+
+def test_a_library_the_runner_could_not_hash_fails():
+    libs = _libs()
+    del libs[1]["sha256"]
+    libs[1]["error"] = "EACCES"
+    problem = npu_qualcomm.library_problem(libs, NATIVE_DIR, APK_LIBRARIES)
+    assert problem is not None and "EACCES" in problem
+
+
+def test_a_system_library_outside_the_apk_is_listed_but_not_held():
+    libs = [*_libs(), {"path": "/vendor/lib64/libcdsprpc.so", "bytes": 1, "sha256": "ab"}]
+    assert npu_qualcomm.library_problem(libs, NATIVE_DIR, APK_LIBRARIES) is None
+
+
+@pytest.mark.parametrize("libraries", [None, "x", [], [1, "a"]])
+def test_no_library_list_fails(libraries):
+    assert npu_qualcomm.library_problem(libraries, NATIVE_DIR, APK_LIBRARIES) is not None
+
+
+def test_only_a_passing_instrumentation_passes():
+    assert npu_qualcomm.instrumentation_problem("...\nOK (1 test)\n") is None
+    for said in (
+        "INSTRUMENTATION_RESULT: shortMsg=Process crashed.\nINSTRUMENTATION_CODE: 0",
+        "FAILURES!!!\nTests run: 1,  Failures: 1",
+        "",
+        "not OK (1 test)",
+    ):
+        assert npu_qualcomm.instrumentation_problem(said) is not None
+
+
+# -- the APK build -------------------------------------------------------------------------
+
+
+def _source(tmp_path: Path) -> Path:
+    src = tmp_path / "src"
+    (src / "app").mkdir(parents=True)
+    (src / "settings.gradle.kts").write_text("x", encoding="utf-8")
+    (src / "app" / "build.gradle.kts").write_text("y", encoding="utf-8")
+    return src
+
+
+def test_the_key_moves_with_the_source_and_the_pins(tmp_path, monkeypatch):
+    src = _source(tmp_path)
+    key = npu_qualcomm.runner_key(src)
+    assert npu_qualcomm.runner_key(src) == key
+    (src / "app" / "build.gradle.kts").write_text("z", encoding="utf-8")
+    moved = npu_qualcomm.runner_key(src)
+    assert moved != key
+    (src / "app" / "build.gradle.kts").rename(src / "app" / "other.kts")
+    assert npu_qualcomm.runner_key(src) != moved
+    renamed = npu_qualcomm.runner_key(src)
+    monkeypatch.setattr(
+        npu_qualcomm, "QNN_RUNTIME", npu_qualcomm.Pinned("https://q/qnn.aar", "1" * 64, 1)
+    )
+    assert npu_qualcomm.runner_key(src) != renamed
+
+
+def test_the_shipped_source_is_in_the_key():
+    assert (npu_qualcomm.RUNNER_SOURCE / "app" / "build.gradle.kts").is_file()
+    assert (npu_qualcomm.RUNNER_SOURCE / "app" / "src" / "main" / "cpp" / "capi_shim.cpp").is_file()
+    assert len(npu_qualcomm.runner_key()) == 64
+
+
+def _pinned(data: bytes, name: str = "f.bin") -> npu_qualcomm.Pinned:
+    return npu_qualcomm.Pinned(f"https://x/{name}", hashlib.sha256(data).hexdigest(), len(data))
+
+
+def test_a_download_of_other_bytes_is_refused_and_not_kept(tmp_path):
+    pin = _pinned(b"right")
+
+    def fetch(pinned, dest):
+        dest.write_bytes(b"wrong")
+
+    with pytest.raises(npu_qualcomm.RunnerBuildError, match="not the pinned"):
+        npu_qualcomm.fetch_pinned(pin, tmp_path, fetch)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_kept_download_is_not_fetched_again_and_a_changed_one_is(tmp_path):
+    pin = _pinned(b"right")
+    fetched: list[str] = []
+
+    def fetch(pinned, dest):
+        fetched.append(pinned.url)
+        dest.write_bytes(b"right")
+
+    path = npu_qualcomm.fetch_pinned(pin, tmp_path, fetch)
+    assert path.read_bytes() == b"right" and len(fetched) == 1
+    npu_qualcomm.fetch_pinned(pin, tmp_path, fetch)
+    assert len(fetched) == 1
+    path.write_bytes(b"tampered")
+    npu_qualcomm.fetch_pinned(pin, tmp_path, fetch)
+    assert len(fetched) == 2 and path.read_bytes() == b"right"
+
+
+def test_a_failed_download_names_the_url(tmp_path):
+    def fetch(pinned, dest):
+        raise OSError("connection reset")
+
+    with pytest.raises(npu_qualcomm.RunnerBuildError, match="https://x/f.bin.*connection reset"):
+        npu_qualcomm.fetch_pinned(_pinned(b"a"), tmp_path, fetch)
+
+
+def _archive(tmp_path: Path, files: dict[str, bytes]) -> Path:
+    path = tmp_path / "native.tar.gz"
+    with tarfile.open(path, "w:gz") as t:
+        for name, data in files.items():
+            info = tarfile.TarInfo(f"./{name}")
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+    return path
+
+
+def test_the_archives_libraries_are_extracted_only_with_their_pinned_bytes(tmp_path, monkeypatch):
+    files = {name: name.encode() for name in npu_qualcomm.NATIVE_LIBRARIES}
+    monkeypatch.setattr(
+        npu_qualcomm,
+        "NATIVE_LIBRARIES",
+        {n: hashlib.sha256(d).hexdigest() for n, d in files.items()},
+    )
+    dest = tmp_path / "jni"
+    dest.mkdir()
+    npu_qualcomm._extract_libraries(_archive(tmp_path, {**files, "libOther.so": b"o"}), dest)
+    assert sorted(p.name for p in dest.iterdir()) == sorted(files)
+    files["libLiteRtLm.so"] = b"changed"
+    with pytest.raises(npu_qualcomm.RunnerBuildError, match="libLiteRtLm.so in"):
+        npu_qualcomm._extract_libraries(_archive(tmp_path, files), dest)
+    del files["libLiteRtLm.so"]
+    with pytest.raises(npu_qualcomm.RunnerBuildError, match="has no libLiteRtLm.so"):
+        npu_qualcomm._extract_libraries(_archive(tmp_path, files), dest)
+
+
+@pytest.fixture(autouse=True)
+def _no_platform_javas(monkeypatch):
+    """Only the JDKs a test makes: not the ones this machine has."""
+    monkeypatch.setattr(npu_qualcomm, "platform_javas", lambda: [])
+
+
+def _java(tmp_path: Path, name: str) -> Path:
+    home = tmp_path / name
+    (home / "bin").mkdir(parents=True)
+    (home / "bin" / "java").write_text("", encoding="utf-8")
+    return home
+
+
+def _java_says(versions: dict[str, str]):
+    def run(argv, **kwargs):
+        for home, version in versions.items():
+            if argv[0].startswith(home):
+                return subprocess.CompletedProcess(argv, 0, "", f'openjdk version "{version}"')
+        raise AssertionError(argv)
+
+    return run
+
+
+def test_java_home_is_taken_when_gradle_runs_on_it(tmp_path):
+    home = _java(tmp_path, "jdk17")
+    run = _java_says({str(home): "17.0.20.1"})
+    found = npu_qualcomm.find_java({"JAVA_HOME": str(home), "PATH": ""}, run)
+    assert found == (home, 17)
+
+
+@pytest.mark.parametrize(("version", "major"), [("25.0.3", 25), ("16.0.1", 16), ("1.8.0_402", 8)])
+def test_a_java_gradle_does_not_run_on_is_refused_with_what_was_found(tmp_path, version, major):
+    home = _java(tmp_path, "jdk")
+    run = _java_says({str(home): version})
+    with pytest.raises(npu_qualcomm.RunnerBuildError) as err:
+        npu_qualcomm.find_java({"JAVA_HOME": str(home), "PATH": ""}, run)
+    assert f"JAVA_HOME ({home}): Java {major}" in str(err.value)
+    assert "JDK 17 to 24" in str(err.value)
+
+
+@pytest.mark.parametrize(("version", "ok"), [("17", True), ("24.0.1", True), ("24", True)])
+def test_the_ends_of_the_range_are_taken(tmp_path, version, ok):
+    home = _java(tmp_path, "jdk")
+    run = _java_says({str(home): version})
+    assert npu_qualcomm.find_java({"JAVA_HOME": str(home), "PATH": ""}, run)[0] == home
+
+
+def test_no_sdk_is_refused_before_anything_is_downloaded(tmp_path, monkeypatch):
+    monkeypatch.setattr(npu_qualcomm, "android_sdk", lambda env=None: None)
+
+    def fetch(pinned, dest):
+        raise AssertionError("downloaded")
+
+    with pytest.raises(npu_qualcomm.RunnerBuildError, match="needs an Android SDK"):
+        npu_qualcomm.build_runner(environ={}, fetch=fetch, cache=tmp_path, source=_source(tmp_path))
+
+
+def _apk(path: Path, libraries: dict[str, bytes]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("classes.dex", b"dex")
+        for name, data in libraries.items():
+            z.writestr(f"lib/arm64-v8a/{name}", data)
+        z.writestr("lib/x86_64/libLiteRtLm.so", b"other abi")
+
+
+@pytest.fixture
+def buildable(tmp_path, monkeypatch):
+    """Everything `build_runner` downloads, as small stand-ins with their own pins, an SDK and
+    a JDK 17; `gradle` records its call and writes two APKs."""
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    monkeypatch.setattr(npu_qualcomm, "android_sdk", lambda env=None: sdk)
+    jdk = _java(tmp_path, "jdk17")
+    libs = {name: name.encode() for name in npu_qualcomm.NATIVE_LIBRARIES}
+    monkeypatch.setattr(
+        npu_qualcomm,
+        "NATIVE_LIBRARIES",
+        {n: hashlib.sha256(d).hexdigest() for n, d in libs.items()},
+    )
+    archive = _archive(tmp_path, libs).read_bytes()
+    gradle_zip = io.BytesIO()
+    with zipfile.ZipFile(gradle_zip, "w") as z:
+        z.writestr(f"gradle-{npu_qualcomm.GRADLE_VERSION}/bin/gradle", "#!/bin/sh\n")
+    blobs = {
+        "native": archive,
+        "qnn": b"qnn aar",
+        "gradle": gradle_zip.getvalue(),
+    }
+    pins = {
+        "native": npu_qualcomm.Pinned("https://n/native.tar.gz", "", 0),
+        "qnn": npu_qualcomm.Pinned("https://q/qnn-runtime-2.50.0.aar", "", 0),
+        "gradle": npu_qualcomm.Pinned("https://g/gradle-bin.zip", "", 0),
+    }
+    for key, attr in (("native", "NATIVE"), ("qnn", "QNN_RUNTIME"), ("gradle", "GRADLE")):
+        data = blobs[key]
+        pin = npu_qualcomm.Pinned(pins[key].url, hashlib.sha256(data).hexdigest(), len(data))
+        monkeypatch.setattr(npu_qualcomm, attr, pin)
+    by_url = {
+        getattr(npu_qualcomm, a).url: blobs[k]
+        for k, a in (("native", "NATIVE"), ("qnn", "QNN_RUNTIME"), ("gradle", "GRADLE"))
+    }
+    fetched: list[str] = []
+
+    def fetch(pinned, dest):
+        fetched.append(pinned.url)
+        dest.write_bytes(by_url[pinned.url])
+
+    calls: list[dict[str, Any]] = []
+    apk_libs = {
+        **{n: b"stripped " + n.encode() for n in npu_qualcomm.REQUIRED_LIBRARIES},
+        "libQnnHtpV79Skel.so": b"skel",
+    }
+
+    def run(argv, **kwargs):
+        if argv[0].endswith("java"):
+            return subprocess.CompletedProcess(argv, 0, "", 'openjdk version "17.0.20"')
+        project = Path(argv[argv.index("-p") + 1])
+        calls.append(
+            {
+                "argv": argv,
+                "env": kwargs["env"],
+                "jni": sorted(
+                    p.name for p in (project / "app/src/main/jniLibs/arm64-v8a").iterdir()
+                ),
+                "libs": sorted(p.name for p in (project / "app/libs").iterdir()),
+                "source": (project / "settings.gradle.kts").read_text(encoding="utf-8"),
+            }
+        )
+        out = project / "app/build/outputs/apk"
+        _apk(out / "debug/app-debug.apk", apk_libs)
+        _apk(out / "androidTest/debug/app-debug-androidTest.apk", {})
+        return subprocess.CompletedProcess(argv, 0, "BUILD SUCCESSFUL", "")
+
+    env = {"JAVA_HOME": str(jdk), "PATH": ""}
+    return {
+        "tmp": tmp_path,
+        "fetch": fetch,
+        "fetched": fetched,
+        "run": run,
+        "calls": calls,
+        "env": env,
+        "sdk": sdk,
+        "jdk": jdk,
+        "apk_libs": apk_libs,
+    }
+
+
+def test_the_runner_is_built_with_the_pinned_parts_and_then_reused(buildable):
+    b = buildable
+    src = _source(b["tmp"])
+    cache = b["tmp"] / "cache"
+    apks = npu_qualcomm.build_runner(
+        environ=b["env"], run=b["run"], fetch=b["fetch"], cache=cache, source=src
+    )
+    call = b["calls"][0]
+    assert call["argv"][1:3] == ["--no-daemon", "--console=plain"]
+    assert call["argv"][-2:] == ["assembleDebug", "assembleDebugAndroidTest"]
+    assert call["env"]["JAVA_HOME"] == str(b["jdk"]) and call["env"]["ANDROID_HOME"] == str(
+        b["sdk"]
+    )
+    assert call["jni"] == sorted(npu_qualcomm.NATIVE_LIBRARIES)
+    assert call["libs"] == ["qnn-runtime-2.50.0.aar"]
+    assert call["source"] == "x"
+    assert apks.app.is_file() and apks.test.is_file() and apks.info["built_now"]
+    assert apks.libraries == {n: hashlib.sha256(d).hexdigest() for n, d in b["apk_libs"].items()}
+    assert len(b["fetched"]) == 3
+    # The build directory is gone; the APKs and the downloads are kept.
+    assert sorted(p.name for p in cache.iterdir()) == [
+        "apks",
+        "downloads",
+        f"gradle-{npu_qualcomm.GRADLE_VERSION}",
+        f"gradle-{npu_qualcomm.GRADLE_VERSION}.sha256",
+    ]
+    again = npu_qualcomm.build_runner(
+        environ=b["env"], run=b["run"], fetch=b["fetch"], cache=cache, source=src
+    )
+    assert len(b["calls"]) == 1 and again.app == apks.app and not again.info["built_now"]
+    assert again.libraries == apks.libraries
+    # A changed APK in the cache is built again, and so is a changed source.
+    apks.app.write_bytes(b"tampered")
+    npu_qualcomm.build_runner(
+        environ=b["env"], run=b["run"], fetch=b["fetch"], cache=cache, source=src
+    )
+    assert len(b["calls"]) == 2
+    (src / "settings.gradle.kts").write_text("changed", encoding="utf-8")
+    npu_qualcomm.build_runner(
+        environ=b["env"], run=b["run"], fetch=b["fetch"], cache=cache, source=src
+    )
+    assert len(b["calls"]) == 3 and b["calls"][-1]["source"] == "changed"
+    assert len(b["fetched"]) == 3
+
+
+def test_a_failed_gradle_build_keeps_what_gradle_said(buildable):
+    b = buildable
+
+    def run(argv, **kwargs):
+        if argv[0].endswith("java"):
+            return b["run"](argv, **kwargs)
+        return subprocess.CompletedProcess(argv, 1, "> Task :app:compileDebugKotlin FAILED", "boom")
+
+    with pytest.raises(npu_qualcomm.RunnerBuildError) as err:
+        npu_qualcomm.build_runner(
+            environ=b["env"],
+            run=run,
+            fetch=b["fetch"],
+            cache=b["tmp"] / "c",
+            source=_source(b["tmp"]),
+        )
+    assert "Gradle exited 1" in str(err.value) and "compileDebugKotlin FAILED" in str(err.value)
+    assert "boom" in str(err.value)
+    assert not (b["tmp"] / "c" / "apks").exists() or not any((b["tmp"] / "c" / "apks").iterdir())
+
+
+def test_an_apk_without_the_npu_libraries_is_refused(buildable):
+    b = buildable
+    for name in list(b["apk_libs"]):
+        if name == "libQnnHtp.so":
+            del b["apk_libs"][name]
+    with pytest.raises(npu_qualcomm.RunnerBuildError, match="carries no libQnnHtp.so"):
+        npu_qualcomm.build_runner(
+            environ=b["env"],
+            run=b["run"],
+            fetch=b["fetch"],
+            cache=b["tmp"] / "c",
+            source=_source(b["tmp"]),
+        )
+
+
+# A real build, with this machine's Android SDK, a JDK 17-24 and network. Slow (minutes with an
+# empty Gradle cache) and heavy, so it runs only when asked for.
+REAL_BUILD = os.environ.get("LITETUNE_REAL_ANDROID_BUILD")
+
+
+@pytest.mark.skipif(not REAL_BUILD, reason="set LITETUNE_REAL_ANDROID_BUILD=<cache dir> to build")
+def test_the_runner_apks_build_for_real():
+    cache = Path(str(REAL_BUILD))
+    apks = npu_qualcomm.build_runner(cache=cache)
+    assert apks.app.stat().st_size > 10_000_000 and apks.test.stat().st_size > 100_000
+    for name in (*npu_qualcomm.REQUIRED_LIBRARIES, "liblitetune_runner_capi.so"):
+        assert name in apks.libraries, name
+    for soc_stub in (
+        "libQnnHtpV73Stub.so",
+        "libQnnHtpV75Stub.so",
+        "libQnnHtpV79Stub.so",
+        "libQnnHtpV81Stub.so",
+        "libQnnHtpV81Skel.so",
+    ):
+        assert soc_stub in apks.libraries
+    assert "libQnnHtpPrepare.so" not in apks.libraries and "libQnnGpu.so" not in apks.libraries
+    with zipfile.ZipFile(apks.test) as z:
+        assert any(n.endswith(".dex") for n in z.namelist())
+    # The QNN libraries are packaged as the AAR has them; the dispatch is the archive's,
+    # stripped by the Android Gradle plugin, so its bytes are recorded from the APK.
+    assert npu_qualcomm.build_runner(cache=cache).info["built_now"] is False
+
+
+# -- the sequence on the phone -------------------------------------------------------------
+
+
+def _vector(data: bytes, kind: int) -> list[float]:
+    seed = hashlib.sha256(data).digest()
+    return [1.0 + b / 255 for b in seed[:8]]
+
+
+@pytest.fixture
+def phone(tmp_path, monkeypatch):
+    adb = FakeAdb(root=tmp_path / "phone", vectors_for=_vector)
+    adb.root.mkdir()
+    monkeypatch.setattr(npu_qualcomm, "find_adb", lambda env=None: "/sdk/platform-tools/adb")
+    return adb
+
+
+def _texts(tmp_path: Path, texts: list[str]) -> dict[str, Any]:
+    path = tmp_path / "texts.json"
+    path.write_text(json.dumps(texts), encoding="utf-8")
+    return {"texts": str(path), "prefix": "task: x | query: ", "max_input_length": 1024}
+
+
+def _run(phone: FakeAdb, tmp_path: Path, sides, common=None, soc="SM8750", **kwargs):
+    work = tmp_path / "work"
+    work.mkdir(exist_ok=True)
+    return npu_qualcomm.run_sides(
+        npu_qualcomm.AdbTarget(phone.serial),
+        sides,
+        common or _texts(tmp_path, ["a", "b", "c"]),
+        work,
+        soc,
+        600,
+        adb_run=phone,
+        build=kwargs.pop("build", fake_build(tmp_path / "apks")),
+        **kwargs,
+    )
+
+
+def _model(tmp_path: Path, name: str = "m.litertlm", data: bytes = b"model bytes") -> Path:
+    path = tmp_path / name
+    path.write_bytes(data)
+    return path
+
+
+def test_a_run_installs_pushes_runs_pulls_and_removes_everything(phone, tmp_path):
+    model = _model(tmp_path)
+    run = _run(phone, tmp_path, [("candidate", model)])
+    assert run.failure is None, run
+    side = run.sides["candidate"]
+    assert side.failure is None, side.failure
+    assert side.report["rows"] == 3 and side.report["dim"] == 8
+    assert side.report["device"]["npu"]["npu_signatures"] == ENCODER
+    assert (tmp_path / "work" / "candidate.npy").is_file()
+    assert phone.ran == ["candidate"]
+    assert phone.installed == [
+        "app.apk",
+        "test.apk",
+        f"-{npu_qualcomm.TEST_PACKAGE}",
+        f"-{npu_qualcomm.PACKAGE}",
+    ]
+    assert not phone.path(npu_qualcomm.DEVICE_DIR).exists()
+    assert run.device["cleaned"] is True and run.device["phone"]["soc_model"] == "SM8750"
+    assert run.device["models"]["candidate"]["sha256"] == hashlib.sha256(b"model bytes").hexdigest()
+    # logcat cleared right before the run and read right after it.
+    words = [c[0] if c[0] != "shell" else c[1].split()[0] for c in phone.calls]
+    i = words.index("am")
+    assert words[i - 1] == "logcat" and phone.calls[i - 1] == ["logcat", "-c"]
+    assert phone.calls[i + 1] == ["logcat", "-d", "-v", "threadtime"]
+    assert words[0] == "echo"  # the properties before anything is installed
+    instrument = phone.calls[i][1]
+    assert f"-e class {npu_qualcomm.TEST_CLASS}" in instrument
+    assert f"-e spec {npu_qualcomm.DEVICE_DIR}/spec-candidate.json" in instrument
+
+
+def test_the_spec_names_what_the_runner_reads(phone, tmp_path, monkeypatch):
+    specs: list[dict[str, Any]] = []
+    real = phone._shell
+
+    def shell(command):
+        if command.startswith("am instrument"):
+            spec = phone.path(f"{npu_qualcomm.DEVICE_DIR}/spec-candidate.json")
+            specs.append(json.loads(spec.read_text(encoding="utf-8")))
+        return real(command)
+
+    monkeypatch.setattr(phone, "_shell", shell)
+    _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    spec = specs[0]
+    assert spec["model"] == f"{npu_qualcomm.DEVICE_DIR}/candidate.litertlm"
+    assert spec["kind"] == "texts" and spec["backend"] == "npu" and spec["out_name"] == "candidate"
+    assert spec["texts"] == ["a", "b", "c"] and spec["prefix"] == "task: x | query: "
+    assert spec["max_input_length"] == 1024
+    assert spec["runtime"]["native_sha256"] == npu_qualcomm.NATIVE.sha256
+    assert spec["runtime"]["qnn_runtime_sha256"] == npu_qualcomm.QNN_RUNTIME.sha256
+
+
+def test_a_model_already_on_the_phone_is_not_pushed_again(phone, tmp_path):
+    model = _model(tmp_path)
+    remote = f"{npu_qualcomm.DEVICE_DIR}/candidate.litertlm"
+    phone.path(remote).parent.mkdir(parents=True)
+    phone.path(remote).write_bytes(b"model bytes")
+    run = _run(phone, tmp_path, [("candidate", model)])
+    assert run.sides["candidate"].failure is None
+    assert remote not in phone.pushes
+    assert run.device["pushed"][remote]["pushed"] is False
+
+
+def test_a_model_of_the_same_size_and_other_bytes_is_pushed(phone, tmp_path):
+    model = _model(tmp_path)
+    remote = f"{npu_qualcomm.DEVICE_DIR}/candidate.litertlm"
+    phone.path(remote).parent.mkdir(parents=True)
+    phone.path(remote).write_bytes(b"model bytez")
+    run = _run(phone, tmp_path, [("candidate", model)])
+    assert remote in phone.pushes and run.device["pushed"][remote]["pushed"] is True
+    assert run.sides["candidate"].failure is None
+
+
+def test_a_push_that_does_not_land_whole_fails_the_run(phone, tmp_path, monkeypatch):
+    real = phone._answer
+
+    def answer(args):
+        out = real(args)
+        if args[0] == "push" and args[2].endswith(".litertlm"):
+            phone.path(args[2]).write_bytes(b"short")
+        return out
+
+    monkeypatch.setattr(phone, "_answer", answer)
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    assert run.failure is not None and "not the 11 bytes" in run.failure
+    assert phone.ran == [] and not phone.path(npu_qualcomm.DEVICE_DIR).exists()
+
+
+def test_a_phone_with_another_soc_is_refused_before_anything_is_installed(phone, tmp_path):
+    phone.props["ro.soc.model"] = "SM8650"
+    build = fake_build(tmp_path / "apks")
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))], build=build)
+    assert run.failure is not None and "compiled for SM8750" in run.failure
+    assert "ro.soc.model is SM8650" in run.failure
+    assert phone.installed == [] and phone.pushes == [] and build.calls == []
+
+
+@pytest.mark.parametrize(
+    ("fail", "says"),
+    [
+        (
+            {"install": "adb: failed to install app.apk: INSTALL_FAILED_UPDATE_INCOMPATIBLE"},
+            "INSTALL_FAILED_UPDATE_INCOMPATIBLE",
+        ),
+        ({"push": "adb: error: failed to copy: No space left on device"}, "No space left"),
+        ({"shell:am": "error: closed"}, "error: closed"),
+        ({"logcat": "logcat: Unable to open log device"}, "Unable to open log device"),
+    ],
+)
+def test_an_adb_failure_is_kept_and_the_phone_is_cleaned(phone, tmp_path, fail, says):
+    phone.fail = fail
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    assert run.failure is not None and says in run.failure and "adb exited 1" in run.failure
+    assert f"-{npu_qualcomm.PACKAGE}" in phone.installed
+    assert not phone.path(npu_qualcomm.DEVICE_DIR).exists()
+
+
+def test_a_phone_that_cannot_be_read_says_what_adb_said(phone, tmp_path):
+    phone.fail = {"shell:echo": "adb: device 'R5CX0001' not found"}
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    assert run.failure is not None
+    assert "could not be read" in run.failure and "device 'R5CX0001' not found" in run.failure
+
+
+def test_a_cleanup_that_fails_is_recorded_not_hidden(phone, tmp_path):
+    phone.fail = {"uninstall": "Failure [DELETE_FAILED_INTERNAL_ERROR]"}
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    assert run.sides["candidate"].failure is None
+    assert run.device["cleaned"] is False
+    assert any("DELETE_FAILED_INTERNAL_ERROR" in x for x in run.device["left_on_phone"])
+
+
+def test_a_directory_left_on_the_phone_is_recorded(phone, tmp_path, monkeypatch):
+    real = phone._shell
+
+    def shell(command):
+        if command.startswith("rm "):
+            return ""
+        return real(command)
+
+    monkeypatch.setattr(phone, "_shell", shell)
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    assert run.device["cleaned"] is False
+    assert f"{npu_qualcomm.DEVICE_DIR} is still on the phone" in run.device["left_on_phone"]
+
+
+def test_no_adb_is_refused(phone, tmp_path, monkeypatch):
+    monkeypatch.setattr(npu_qualcomm, "find_adb", lambda env=None: None)
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    assert run.failure is not None and "no adb" in run.failure and phone.calls == []
+
+
+def test_a_runner_that_cannot_be_built_installs_nothing(phone, tmp_path):
+    def build(**kwargs):
+        raise npu_qualcomm.RunnerBuildError("Gradle exited 1: boom")
+
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))], build=build)
+    assert run.failure == "the Android runner could not be built: Gradle exited 1: boom"
+    assert [c[1].split()[0] for c in phone.calls] == ["echo"]  # its properties, nothing else
+
+
+def test_a_side_whose_signature_was_not_on_the_npu_fails_by_name(phone, tmp_path):
+    spec = {"kind": "texts"}
+    phone.logcat_for["candidate"] = npu_logcat(spec, skip=("encoder_1x256",))
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    failure = run.sides["candidate"].failure
+    assert (
+        failure is not None and "no QNN context after the dispatch of ['encoder_1x256']" in failure
+    )
+
+
+def test_a_side_logged_by_another_process_fails(phone, tmp_path):
+    phone.logcat_for["candidate"] = npu_logcat({"kind": "texts"}, pid=PID + 1)
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    failure = run.sides["candidate"].failure
+    assert failure is not None and f"no line of the runner's process ({PID})" in failure
+
+
+def test_a_signature_initialised_without_a_qnn_context_fails(phone, tmp_path):
+    phone.logcat_for["candidate"] = npu_logcat({"kind": "texts"}, no_context=("encoder_1x512",))
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    failure = run.sides["candidate"].failure
+    assert (
+        failure is not None and "no QNN context after the dispatch of ['encoder_1x512']" in failure
+    )
+    assert "dispatch initialised for ['encoder_1x1024'" in failure
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "[qnn_manager.cc:300] Failed to create QNN context for bytecode 0x755ee40ed0",
+        "[litert_dispatch_device_context.cc:250] Releasing QNN context",
+    ],
+)
+def test_only_the_measured_context_lines_count(line):
+    """The two lines the measured runs logged for a context are the only ones that count;
+    these are made up, in the same format, and say something else."""
+    text = (
+        "10-31 04:43:15.342 16591 16606 I litert  : [dispatch_delegate.cc:128] "
+        "DispatchDelegate::Initialize encoder_1x128\n"
+        f"10-31 04:43:15.342 16591 16606 I litert  : {line}\n"
+    )
+    e = qualcomm_npu_evidence(text, 16591)
+    assert e["dispatch_signatures"] == ["encoder_1x128"] and e["npu_signatures"] == []
+    assert e["qnn_contexts"] == 0
+
+
+def test_a_failed_install_is_kept_even_when_adb_exits_0(phone, tmp_path, monkeypatch):
+    real = phone._answer
+
+    def answer(args):
+        if args[0] == "install":
+            return "Performing Streamed Install\nFailure [INSTALL_FAILED_INSUFFICIENT_STORAGE]\n"
+        return real(args)
+
+    monkeypatch.setattr(phone, "_answer", answer)
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    assert run.failure is not None and "INSTALL_FAILED_INSUFFICIENT_STORAGE" in run.failure
+    assert phone.ran == []
+
+
+def test_a_failed_uninstall_is_kept_even_when_adb_exits_0(phone, tmp_path, monkeypatch):
+    real = phone._answer
+
+    def answer(args):
+        if args[0] == "uninstall":
+            return "Failure [DELETE_FAILED_INTERNAL_ERROR]\n"
+        return real(args)
+
+    monkeypatch.setattr(phone, "_answer", answer)
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    assert run.device["cleaned"] is False
+    assert any("DELETE_FAILED_INTERNAL_ERROR" in x for x in run.device["left_on_phone"])
+
+
+def test_a_dispatch_loaded_from_elsewhere_fails(phone, tmp_path):
+    phone.logcat_for["candidate"] = npu_logcat({"kind": "texts"}).replace(
+        f"{NATIVE_DIR}/libLiteRtDispatch_Qualcomm.so", "/vendor/lib64/libLiteRtDispatch_Qualcomm.so"
+    )
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    failure = run.sides["candidate"].failure
+    assert failure is not None and "/vendor/lib64/libLiteRtDispatch_Qualcomm.so" in failure
+
+
+@pytest.mark.parametrize("line", ["Loaded qnn shared library", "Created user PD on domain 3"])
+def test_no_qnn_or_no_dsp_session_fails(phone, tmp_path, line):
+    phone.logcat_for["candidate"] = "".join(
+        x for x in npu_logcat({"kind": "texts"}).splitlines(keepends=True) if line not in x
+    )
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    failure = run.sides["candidate"].failure
+    assert failure is not None and "QNN loaded and a DSP session" in failure
+
+
+def test_a_library_from_outside_the_apk_fails(phone, tmp_path):
+    phone.libraries_for["candidate"] = [
+        ("/vendor/lib64" if n == "libQnnHtp.so" else NATIVE_DIR, n, sha)
+        for n, sha in APK_LIBRARIES.items()
+    ]
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    failure = run.sides["candidate"].failure
+    assert failure is not None and "/vendor/lib64/libQnnHtp.so" in failure
+
+
+def test_the_runners_refusal_is_the_failure_and_the_base_does_not_run(phone, tmp_path):
+    phone.runner_error["candidate"] = (
+        "the runtime did not build the engine: engine_create returned NULL"
+    )
+    run = _run(
+        phone, tmp_path, [("candidate", _model(tmp_path)), ("base", _model(tmp_path, "g", b"g"))]
+    )
+    assert "engine_create returned NULL" in (run.sides["candidate"].failure or "")
+    assert run.sides["base"].failure == "it did not run: the candidate failed first"
+    assert phone.ran == ["candidate"]
+
+
+def test_a_crashed_instrumentation_fails_with_its_words(phone, tmp_path):
+    phone.instrument_output = "INSTRUMENTATION_RESULT: shortMsg=Process crashed.\n"
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    failure = run.sides["candidate"].failure
+    assert failure is not None and "Process crashed" in failure
+
+
+def test_a_model_read_as_other_bytes_fails(phone, tmp_path, monkeypatch):
+    from phone_fakes import emulate_runner
+
+    def runner(adb, spec):
+        adb.path(spec["model"]).write_bytes(b"swapped")
+        emulate_runner(adb, spec)
+
+    monkeypatch.setattr("phone_fakes.emulate_runner", runner)
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    failure = run.sides["candidate"].failure
+    assert failure is not None and "not the" in failure and "that was pushed" in failure
+
+
+def test_a_vectors_file_that_could_not_be_pulled_fails_with_why(phone, tmp_path):
+    phone.fail_pull = {"vectors.bin"}
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    failure = run.sides["candidate"].failure
+    assert failure is not None and "vectors.bin: pulling" in failure and "failed to stat" in failure
+
+
+def test_both_sides_run_in_order_each_with_its_own_logcat(phone, tmp_path):
+    base = _model(tmp_path, "google.litertlm", b"google")
+    run = _run(
+        phone,
+        tmp_path,
+        [("candidate", _model(tmp_path)), ("base", base)],
+        described={"base": {"google": {"filename": "g"}}},
+    )
+    assert phone.ran == ["candidate", "base"]
+    assert run.sides["base"].failure is None
+    assert run.device["models"]["base"]["google"] == {"filename": "g"}
+    assert phone.calls.count(["logcat", "-c"]) == 2
+
+
+def test_pictures_go_to_the_phone_as_files_by_row_and_both_towers_must_be_on_the_npu(
+    phone, tmp_path
+):
+    pictures = []
+    for i in range(3):
+        p = tmp_path / f"p{i}.PNG"
+        p.write_bytes(b"png %d" % i)
+        pictures.append(p)
+    listed = tmp_path / "images.json"
+    listed.write_text(json.dumps([str(p) for p in pictures]), encoding="utf-8")
+    common = {
+        "images": str(listed),
+        "image_sha256": [hashlib.sha256(p.read_bytes()).hexdigest() for p in pictures],
+        "vision_tokens": 70,
+        "max_input_length": 1024,
+    }
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))], common=common)
+    side = run.sides["candidate"]
+    assert side.failure is None, side.failure
+    assert "vision_70" in side.report["device"]["npu"]["npu_signatures"]
+    assert run.device["expected_signatures"][-1] == "vision_70"
+    pushed = [c for c in phone.calls if c[0] == "push" and c[1].endswith("/.")]
+    assert pushed and pushed[0][2] == f"{npu_qualcomm.DEVICE_DIR}/images/"
+    phone2 = FakeAdb(root=tmp_path / "phone2", vectors_for=_vector)
+    phone2.root.mkdir()
+    phone2.logcat_for["candidate"] = npu_logcat(
+        {"kind": "images", "vision_tokens": 70}, skip=("vision_70",)
+    )
+    (tmp_path / "work2").mkdir()
+    run2 = npu_qualcomm.run_sides(
+        npu_qualcomm.AdbTarget(phone2.serial),
+        [("candidate", _model(tmp_path))],
+        common,
+        tmp_path / "work2",
+        "SM8750",
+        600,
+        adb_run=phone2,
+        build=fake_build(tmp_path / "apks"),
+    )
+    assert "['vision_70']" in (run2.sides["candidate"].failure or "")
+
+
+def test_the_google_files_are_pinned_for_every_soc_and_kind():
+    for soc in npu_qualcomm.NPU_SOCS:
+        for kind in ("text", "image"):
+            f = npu_qualcomm.google_file(kind, soc)
+            assert f is not None and f.soc == soc and len(f.sha256) == 64 and f.bytes > 1e8
+            assert f"Qualcomm_{soc}" in f.filename
+    assert npu_qualcomm.google_file("text", "PTL") is None
+
+
+def test_a_vectors_row_is_float32_little_endian(phone, tmp_path):
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    assert run.sides["candidate"].failure is None
+    data = (tmp_path / "work" / "out-candidate" / "vectors.bin").read_bytes()
+    first = struct.unpack("<8f", data[:32])
+    assert abs(sum(x * x for x in first) - 1) < 1e-5

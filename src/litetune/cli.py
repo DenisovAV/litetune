@@ -440,15 +440,15 @@ def _add_verify(sub) -> None:
             "gave. MEASUREMENTS.md says which of these ran on which machine. Elsewhere both are "
             "refused on gpu, and so is a family that scores each option on an Engine of its own. "
             "This is not a torch device: the float reference resolves its own. npu: an "
-            "EmbeddingGemma 2 file `convert --npu PTL|LNL` wrote, run on the machine --device "
-            "names"
+            "EmbeddingGemma 2 file `convert --npu` wrote (PTL or LNL, or a Qualcomm SoC), run on "
+            "the machine or phone --device names"
         ),
     )
     verify.add_argument(
         "--device",
-        metavar="ssh:HOST[:WORKROOT]",
+        metavar="ssh:HOST[:WORKROOT] | adb:SERIAL",
         help=(
-            "--backend npu: a Windows x86-64 machine with an Intel NPU of the file's "
+            "--backend npu. ssh: a Windows x86-64 machine with an Intel NPU of the file's "
             "generation, reached with this machine's ssh and scp (HOST as ssh takes it). It "
             "needs Python 3.10 or later (the runner is standard-library Python; measured on "
             "3.12), network to GitHub and Hugging Face for the pinned files, Sysinternals "
@@ -458,7 +458,16 @@ def _add_verify(sub) -> None:
             "flutter_edge_ai's native-v0.18.0-h Windows libraries there (sha256-pinned), runs "
             "the runner in the desktop session through PsExec, brings the vectors back and "
             "removes that directory. With --with-base, Google's Intel file for the SoC is "
-            "downloaded on the box and run the same way"
+            "downloaded on the box and run the same way. adb: an Android phone (arm64, API 31 "
+            "or later) whose ro.soc.model is the file's Qualcomm SoC, reached with adb -s "
+            "SERIAL; litetune never reserves one. litetune builds its runner APK from "
+            "runners/android with Gradle (an Android SDK, ANDROID_HOME, and a JDK 17 to 24; "
+            "flutter_edge_ai's native-v0.18.0-h Android libraries and Qualcomm's QNN runtime "
+            "2.50.0, sha256-pinned) once per source and pins, installs it, pushes the file and "
+            "the inputs to /data/local/tmp/litetune-verify (skipping a file already there with "
+            "the same size and sha256), runs it with am instrument, reads where each signature "
+            "ran from logcat, then uninstalls it and removes that directory. With --with-base, "
+            "Google's Qualcomm file for the SoC is downloaded here and run the same way"
         ),
     )
     verify.add_argument(

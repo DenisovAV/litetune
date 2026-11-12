@@ -250,8 +250,9 @@ class VerifyRequest:
     train_data: Path | None = None
     base_litertlm: Path | None = None
     with_base: bool = False
-    # `--backend npu` only: the machine with the NPU, `ssh:<host>[:<work root>]`, and
-    # PsExec's path there when it is not on its PATH (`npu_intel`).
+    # `--backend npu` only: the machine with the NPU, `ssh:<host>[:<work root>]`
+    # (`npu_intel`) or `adb:<serial>` (`npu_qualcomm`), and PsExec's path on an Intel box
+    # when it is not on its PATH.
     device: str | None = None
     psexec: str | None = None
 

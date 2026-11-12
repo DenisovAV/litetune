@@ -4416,3 +4416,198 @@ def test_a_file_the_box_could_not_send_back_is_a_limitation(fake, npu_box, tmp_p
     result = _verify(s, **_npu())
     assert result.status is Status.PASSED
     assert "runner.out: scp" in " ".join(result.manifest["limitations"])
+
+
+# -- a Qualcomm NPU file, run on a phone (`phone_fakes.FakeAdb`) ----------------------------
+
+
+@pytest.fixture
+def npu_phone(monkeypatch, tmp_path):
+    from phone_fakes import FakeAdb, fake_build
+
+    from litetune import npu_qualcomm
+
+    files = {
+        key: dataclasses.replace(f, sha256=hashlib.sha256(GOOGLE_BYTES).hexdigest())
+        for key, f in npu_qualcomm.GOOGLE_QUALCOMM_FILES.items()
+    }
+    monkeypatch.setattr(npu_qualcomm, "GOOGLE_QUALCOMM_FILES", files)
+    adb = FakeAdb(root=tmp_path / "phone", vectors_for=_npu_vector)
+    adb.root.mkdir()
+    build = fake_build(tmp_path / "apks")
+    monkeypatch.setattr(npu_qualcomm, "build_runner", build)
+    monkeypatch.setattr(npu_qualcomm, "find_adb", lambda env=None: "adb")
+    monkeypatch.setattr(npu_qualcomm, "adb_process", adb)
+    adb.build = build
+    return adb
+
+
+def _phone(**kwargs: Any) -> dict[str, Any]:
+    return {"backend": "npu", "device": "adb:R5CX0001", **kwargs}
+
+
+def test_a_qualcomm_npu_file_is_measured_on_the_phone_and_passes(fake, npu_phone, tmp_path):
+    from litetune import npu_qualcomm
+
+    s = _setup(tmp_path)
+    _npu_report(s, soc="SM8750")
+    result = _verify(s, **_phone())
+    m = result.manifest
+    assert result.status is Status.PASSED, m["checks"]
+    assert fake.runs == [("reference", envs.EMBED_TRAIN.name), ("evaluate", envs.EMBED_TRAIN.name)]
+    assert npu_phone.ran == ["candidate"]
+    assert not npu_phone.path(npu_qualcomm.DEVICE_DIR).exists()
+    engine = m["measurements"]["candidate"]["engine"]
+    assert engine["backend"] == "npu" and engine["npu"]["soc"] == "SM8750"
+    assert engine["api"] == "EmbeddingEngine C API (flutter_edge_ai libLiteRtLm.so)"
+    assert engine["npu"]["qnn_contexts"] == 4 and engine["npu"]["repeat"]["identical"]
+    assert engine["npu"]["npu_signatures"] == sorted(engine["npu"]["expected_signatures"])
+    assert engine["npu"]["pid"] == 16591
+    device = m["embedding"]["device"]
+    assert device["phone"]["soc_model"] == "SM8750" and device["cleaned"] is True
+    assert device["runner"]["libraries"]["libQnnHtp.so"]
+    notes = " ".join(m["limitations"])
+    assert "ran on the SM8750 NPU of R5CX0001 (SM-S938U1, Android API 35)" in notes
+    assert "native-v0.18.0-h" in notes and "QNN runtime 2.50.0" in notes
+    assert "the runner's logcat shows a QNN context for encoder_1x1024" in notes
+    assert "CPU backend" not in notes and "PsExec" not in notes
+
+
+def test_with_base_runs_googles_qualcomm_file_on_the_phone_after_the_candidate(
+    fake, npu_phone, tmp_path
+):
+    from litetune import npu_qualcomm
+
+    s = _setup(tmp_path)
+    _npu_report(s, soc="SM8750")
+    result = _verify(s, **_phone(with_base=True))
+    m = result.manifest
+    assert result.status is Status.PASSED, m["checks"]
+    assert npu_phone.ran == ["candidate", "base"]
+    google = npu_qualcomm.GOOGLE_QUALCOMM_FILES[("text", "SM8750")]
+    assert m["quality"]["gain_over_base"]["base_file"]["filename"] == google.filename
+    assert _checks(m)[BASE_CHECK]["outcome"] == "passed"
+    assert google.filename in _checks(m)[BASE_CHECK]["detail"]
+    assert m["embedding"]["device"]["models"]["base"]["google"]["sha256"] == google.sha256
+
+
+def test_googles_qualcomm_file_of_other_bytes_is_refused(fake, npu_phone, tmp_path, monkeypatch):
+    from litetune import npu_qualcomm
+
+    files = {
+        key: dataclasses.replace(f, sha256="0" * 64)
+        for key, f in npu_qualcomm.GOOGLE_QUALCOMM_FILES.items()
+    }
+    monkeypatch.setattr(npu_qualcomm, "GOOGLE_QUALCOMM_FILES", files)
+    s = _setup(tmp_path)
+    _npu_report(s, soc="SM8750")
+    result = _verify(s, **_phone(with_base=True))
+    assert result.status is Status.FAILED_HARNESS
+    assert (
+        "not Google's embeddinggemma-2-text-270m_Qualcomm_SM8750"
+        in (_failed(result.manifest)[0]["detail"])
+    )
+    assert npu_phone.ran == []
+
+
+def test_a_qualcomm_npu_image_file_is_measured_with_both_towers_on_the_npu(
+    fake, npu_phone, tmp_path
+):
+    s = _image_setup(tmp_path, fake)
+    _npu_report(s, soc="SM8750", modality="image")
+    result = _verify(s, **_phone())
+    m = result.manifest
+    assert result.status is Status.PASSED, m["checks"]
+    assert npu_phone.ran == ["candidate"]
+    assert "vision_70" in m["measurements"]["candidate"]["engine"]["npu"]["npu_signatures"]
+    notes = " ".join(m["limitations"])
+    assert "given at 70 vision tokens; the runner's logcat shows a QNN context for" in notes
+
+
+def test_a_qualcomm_image_run_without_the_vision_encoder_on_the_npu_is_refused(
+    fake, npu_phone, tmp_path
+):
+    from phone_fakes import npu_logcat
+
+    s = _image_setup(tmp_path, fake)
+    _npu_report(s, soc="SM8750", modality="image")
+    npu_phone.logcat_for["candidate"] = npu_logcat(
+        {"kind": "images", "vision_tokens": IMAGE_TOKENS}, skip=(f"vision_{IMAGE_TOKENS}",)
+    )
+    result = _verify(s, **_phone())
+    assert result.status is Status.FAILED_HARNESS
+    assert f"dispatch of ['vision_{IMAGE_TOKENS}']" in _failed(result.manifest)[0]["detail"]
+
+
+def test_a_qualcomm_run_whose_first_input_did_not_repeat_is_refused(fake, npu_phone, tmp_path):
+    npu_phone.drift = {"candidate"}
+    s = _setup(tmp_path)
+    _npu_report(s, soc="SM8750")
+    result = _verify(s, **_phone())
+    assert result.status is Status.FAILED_HARNESS
+    detail = _failed(result.manifest)[0]["detail"]
+    assert "not shown repeatable" in detail and "'identical': False" in detail
+
+
+def test_googles_qualcomm_file_that_does_not_repeat_is_a_base_failure(fake, npu_phone, tmp_path):
+    npu_phone.drift = {"base"}
+    s = _setup(tmp_path)
+    _npu_report(s, soc="SM8750")
+    result = _verify(s, **_phone(with_base=True))
+    m = result.manifest
+    assert result.status is Status.PASSED, m["checks"]
+    assert _checks(m)[BASE_EMBED_CHECK]["outcome"] == "could_not_check"
+    assert "gain_over_base" not in m["quality"]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "report", "says"),
+    [
+        (_phone(), "PTL", "compiled for an Intel PTL NPU; --device adb: runs Qualcomm"),
+        (_npu(), "SM8750", "Run it on a phone with that SoC: --device adb:<serial>"),
+        (_phone(device="adb:-x"), "SM8750", "is not a serial adb takes"),
+        (_phone(psexec="C:\\PsExec.exe"), "SM8750", "--psexec is for an Intel box"),
+        (_phone(base_litertlm=Path("g.litertlm")), "SM8750", "pushed to the phone"),
+        ({"backend": "npu"}, "SM8750", "--device adb:<serial>"),
+        (_npu(device="usb:R5CX"), "SM8750", "a Qualcomm phone as adb:<serial>"),
+    ],
+)
+def test_a_qualcomm_request_that_cannot_be_measured_is_refused_before_any_run(
+    fake, npu_phone, tmp_path, kwargs, report, says
+):
+    s = _setup(tmp_path)
+    _npu_report(s, soc=report)
+    result = _verify(s, **kwargs)
+    assert result.status is Status.FAILED_HARNESS
+    assert says in " ".join(c["detail"] for c in _failed(result.manifest))
+    assert npu_phone.calls == [] and npu_phone.build.calls == []
+
+
+def test_a_phone_with_another_soc_is_refused_by_name(fake, npu_phone, tmp_path):
+    npu_phone.props["ro.soc.model"] = "SM8650"
+    s = _setup(tmp_path)
+    _npu_report(s, soc="SM8750")
+    result = _verify(s, **_phone())
+    assert result.status is Status.FAILED_HARNESS
+    detail = _failed(result.manifest)[0]["detail"]
+    assert "compiled for SM8750" in detail and "ro.soc.model is SM8650" in detail
+    assert npu_phone.installed == []
+
+
+def test_a_cpu_run_of_a_qualcomm_npu_file_points_at_the_phone(fake, tmp_path):
+    s = _setup(tmp_path)
+    _npu_report(s, soc="SM8750")
+    result = _verify(s)
+    detail = _failed(result.manifest)[0]["detail"]
+    assert "a Qualcomm SM8750 NPU" in detail and "--backend npu --device adb:<serial>" in detail
+
+
+def test_what_could_not_be_removed_from_the_phone_is_a_limitation(fake, npu_phone, tmp_path):
+    npu_phone.fail = {"uninstall": "Failure [DELETE_FAILED_INTERNAL_ERROR]"}
+    s = _setup(tmp_path)
+    _npu_report(s, soc="SM8750")
+    result = _verify(s, **_phone())
+    assert result.status is Status.PASSED
+    notes = " ".join(result.manifest["limitations"])
+    assert "could not remove everything it put on the phone" in notes
+    assert "DELETE_FAILED_INTERNAL_ERROR" in notes

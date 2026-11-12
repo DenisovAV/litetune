@@ -1,0 +1,298 @@
+"""Stand-ins for adb, a phone and the runner APK build.
+
+`FakeAdb` is what `npu_qualcomm.Phone` calls instead of `subprocess.run`: it reads the argv
+litetune builds (`adb -s <serial> ...`) and answers as adb does, the phone's storage a local
+directory. `am instrument` runs `emulate_runner`, which writes what the Android runner writes
+(`device_runner`'s contract) and logs, under the runner's process id, the logcat lines the
+measured NPU runs logged for each signature (tests/fixtures/qualcomm-npu-logcat). So the
+commands litetune sends and everything it reads back are the real thing; only adb, the phone
+and the runtime are not.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import shlex
+import shutil
+import struct
+import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from litetune import npu_qualcomm
+
+NATIVE_DIR = "/data/app/~~abc==/dev.litetune.runner-def==/lib/arm64"
+PID = 16591
+
+# The APK's libraries as the fake build reports them; the fake phone loads these bytes.
+APK_LIBRARIES: dict[str, str] = {
+    name: hashlib.sha256(name.encode()).hexdigest()
+    for name in (
+        "libLiteRtLm.so",
+        "libLiteRtDispatch_Qualcomm.so",
+        "libGemmaModelConstraintProvider.so",
+        "libQnnHtp.so",
+        "libQnnSystem.so",
+        "libQnnHtpV79Stub.so",
+        "libQnnHtpV79Skel.so",
+        "liblitetune_runner_capi.so",
+    )
+}
+
+
+def fake_build(root: Path) -> Callable[..., npu_qualcomm.RunnerApks]:
+    """A `build_runner` that writes two stand-in APKs under `root` and counts its calls."""
+    calls: list[int] = []
+
+    def build(**_kwargs: Any) -> npu_qualcomm.RunnerApks:
+        calls.append(1)
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "app.apk").write_bytes(b"app")
+        (root / "test.apk").write_bytes(b"test")
+        return npu_qualcomm.RunnerApks(
+            root / "app.apk", root / "test.apk", "k" * 64, dict(APK_LIBRARIES), {"built_now": True}
+        )
+
+    build.calls = calls  # type: ignore[attr-defined]
+    return build
+
+
+def _line(pid: int, tag: str, message: str) -> str:
+    return f"10-31 04:43:15.342 {pid:5d} {pid + 15:5d} I {tag:<8}: {message}\n"
+
+
+def npu_logcat(
+    spec: dict[str, Any],
+    pid: int = PID,
+    skip: tuple[str, ...] = (),
+    no_context: tuple[str, ...] = (),
+) -> str:
+    """The logcat lines a run of `spec` on the NPU logs, as the measured runs did: the
+    dispatch library loaded from the APK, QNN loaded, the DSP session, then per signature its
+    Initialize and a QNN context; plus a line of another process. `skip`: signatures with
+    neither line; `no_context`: signatures with their Initialize and no QNN context."""
+    signatures = ["encoder_1x128", "encoder_1x256", "encoder_1x512", "encoder_1x1024"]
+    if spec["kind"] == "images":
+        signatures.insert(0, f"vision_{spec['vision_tokens']}")
+    text = _line(2343, "ActivityManager", f"Start proc {pid}:dev.litetune.runner/u0a358")
+    text += _line(
+        pid,
+        "litert",
+        "[litert_dispatch.cc:186] Loading shared library: "
+        f"{NATIVE_DIR}/libLiteRtDispatch_Qualcomm.so",
+    )
+    text += _line(pid, "litert", "[qnn_manager.cc:200] Loaded qnn shared library")
+    text += _line(
+        pid,
+        "dev.litetune.runner",
+        "vendor/qcom/proprietary/adsprpc/src/fastrpc_apps_user.c:3948: Created user PD on "
+        "domain 3, dbg_trace 0x0",
+    )
+    for i, s in enumerate(signatures):
+        if s in skip:
+            continue
+        text += _line(pid, "litert", f"[dispatch_delegate.cc:128] DispatchDelegate::Initialize {s}")
+        if s in no_context:
+            continue
+        how = "Creating new" if i == 0 else "Reusing cached"
+        text += _line(
+            pid,
+            "litert",
+            f"[litert_dispatch_device_context.cc:248] {how} QNN context for bytecode "
+            "0x755ee40ed0 (size 169590784)",
+        )
+    return text
+
+
+@dataclass
+class FakeAdb:
+    """adb and one phone. `root` is the phone's storage."""
+
+    root: Path
+    vectors_for: Callable[[bytes, int], list[float]]
+    serial: str = "R5CX0001"
+    props: dict[str, str] = field(
+        default_factory=lambda: {
+            "ro.product.model": "SM-S938U1",
+            "ro.soc.manufacturer": "QTI",
+            "ro.soc.model": "SM8750",
+            "ro.product.cpu.abi": "arm64-v8a",
+            "ro.build.version.sdk": "35",
+            "ro.build.fingerprint": "samsung/pa3quew/pa3q:15/AP3A/S938U1:user/release-keys",
+        }
+    )
+    # argv (after `adb -s <serial>`) of every call, in order.
+    calls: list[list[str]] = field(default_factory=list)
+    installed: list[str] = field(default_factory=list)
+    pushes: list[str] = field(default_factory=list)
+    ran: list[str] = field(default_factory=list)
+    # Per side (out_name): the logcat the run leaves; default `npu_logcat`.
+    logcat_for: dict[str, str] = field(default_factory=dict)
+    # Per side: libraries the runner lists as (directory, name, sha256); default the APK's.
+    libraries_for: dict[str, list[tuple[str, str, str]]] = field(default_factory=dict)
+    # A first input whose second embedding differs, per side.
+    drift: set[str] = field(default_factory=set)
+    # The runner's own refusal, per side.
+    runner_error: dict[str, str] = field(default_factory=dict)
+    # Calls that fail: the first argv word (or "shell:<first word of the command>") -> stderr.
+    fail: dict[str, str] = field(default_factory=dict)
+    # Files whose pull fails, by name.
+    fail_pull: set[str] = field(default_factory=set)
+    instrument_output: str = "INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\n"
+    _log: str = ""
+
+    def path(self, remote: str) -> Path:
+        return self.root / remote.lstrip("/")
+
+    def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert argv[1:3] == ["-s", self.serial], argv
+        args = list(argv[3:])
+        self.calls.append(args)
+        word = args[0] if args[0] != "shell" else "shell:" + args[1].split()[0]
+        if word in self.fail:
+            return subprocess.CompletedProcess(argv, 1, "", self.fail[word])
+        try:
+            out = self._answer(args)
+        except _Failed as exc:
+            return subprocess.CompletedProcess(argv, 1, "", str(exc))
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+    def _answer(self, args: list[str]) -> str:
+        cmd = args[0]
+        if cmd == "install":
+            self.installed.append(Path(args[-1]).name)
+            return "Performing Streamed Install\nSuccess\n"
+        if cmd == "uninstall":
+            self.installed.append(f"-{args[1]}")
+            return "Success\n"
+        if cmd == "push":
+            local, remote = args[1], args[2]
+            self.pushes.append(remote)
+            if local.endswith("/."):
+                dest = self.path(remote)
+                dest.mkdir(parents=True, exist_ok=True)
+                for f in Path(local[:-2]).iterdir():
+                    shutil.copyfile(f, dest / f.name)
+            else:
+                self.path(remote).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(local, self.path(remote))
+            return "1 file pushed\n"
+        if cmd == "pull":
+            remote, local = args[1], args[2]
+            if Path(remote).name in self.fail_pull or not self.path(remote).is_file():
+                raise _Failed(f"adb: error: failed to stat remote object '{remote}'")
+            shutil.copyfile(self.path(remote), local)
+            return "1 file pulled\n"
+        if cmd == "logcat":
+            if args[1] == "-c":
+                self._log = ""
+                return ""
+            return self._log
+        if cmd == "shell":
+            return self._shell(args[1])
+        raise AssertionError(f"unexpected adb call {args}")
+
+    def _shell(self, command: str) -> str:
+        words = shlex.split(command.replace(";", " ; "))
+        if command.startswith("echo ro."):
+            return "".join(f"{p}={self.props.get(p, '')}\n" for p in npu_qualcomm._PROPS)
+        if words[:2] == ["mkdir", "-p"]:
+            self.path(words[2]).mkdir(parents=True, exist_ok=True)
+            return ""
+        if words[:3] == ["if", "[", "-f"]:
+            p = self.path(words[3])
+            if not p.is_file():
+                return "absent\n"
+            data = p.read_bytes()
+            return f"{len(data)}\n{hashlib.sha256(data).hexdigest()}  {words[3]}\n"
+        if words[:3] == ["if", "[", "-e"]:
+            return "left\n" if self.path(words[3]).exists() else "gone\n"
+        if words[:3] == ["rm", "-r", "-f"]:
+            p = self.path(words[3])
+            if p.exists():
+                shutil.rmtree(p)
+            return ""
+        if words[:2] == ["am", "instrument"]:
+            spec_path = words[words.index("spec") + 1] if "spec" in words else None
+            assert words[words.index("-e") + 1] == "class"
+            assert words[-1] == npu_qualcomm.INSTRUMENTATION
+            assert spec_path is not None
+            spec = json.loads(self.path(spec_path).read_text(encoding="utf-8"))
+            self.ran.append(spec["out_name"])
+            self._log += self.logcat_for.get(spec["out_name"], npu_logcat(spec))
+            emulate_runner(self, spec)
+            return self.instrument_output
+        raise AssertionError(f"unexpected shell command {command!r}")
+
+
+class _Failed(Exception):
+    pass
+
+
+def emulate_runner(phone: FakeAdb, spec: dict[str, Any]) -> None:
+    """What DeviceRunTest writes for `spec`: run.json and vectors.bin in its out directory."""
+    name = spec["out_name"]
+    out = phone.path(f"{npu_qualcomm.OUT_DIR}/{name}")
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    model = phone.path(spec["model"]).read_bytes()
+    report: dict[str, Any] = {
+        "schema": "litetune.device-run/1",
+        "kind": spec["kind"],
+        "backend": spec["backend"],
+        "vision_backend": spec.get("vision_backend"),
+        "threads": None,
+        "native": NATIVE_DIR,
+        "runtime": spec["runtime"],
+        "pid": PID,
+        "host": {"model": phone.props["ro.product.model"], "soc_model": "SM8750"},
+        "model": {
+            "path": spec["model"],
+            "bytes": len(model),
+            "sha256": hashlib.sha256(model).hexdigest(),
+        },
+        "settings": {"max_input_length": spec["max_input_length"]},
+        "load_ms": 1100.0,
+    }
+    if name in phone.runner_error:
+        report["error"] = phone.runner_error[name]
+        (out / "run.json").write_text(json.dumps(report), encoding="utf-8")
+        return
+    if spec["kind"] == "images":
+        inputs = [
+            (1, phone.path(f"{spec['images_dir']}/{item['file']}").read_bytes())
+            for item in spec["images"]
+        ]
+    else:
+        inputs = [(0, (spec["prefix"] + t).encode("utf-8")) for t in spec["texts"]]
+    first = phone.vectors_for(inputs[0][1], inputs[0][0])
+    second = list(first)
+    if name in phone.drift:
+        second[0] += 1e-3
+    report["repeat"] = {"first_ms": 70.0, "second_ms": 69.0, "identical": first == second}
+    rows = b""
+    dim = 0
+    for kind, data in inputs:
+        v = phone.vectors_for(data, kind)
+        norm = math.sqrt(sum(x * x for x in v))
+        dim = len(v)
+        rows += struct.pack(f"<{dim}f", *(x / norm for x in v))
+    (out / "vectors.bin").write_bytes(rows)
+    report |= {
+        "rows": len(inputs),
+        "dim": dim,
+        "ms": [70.0] * len(inputs),
+        "seconds": 1.0,
+        "libraries": [
+            {"path": f"{d}/{n}", "bytes": 1, "sha256": sha}
+            for d, n, sha in phone.libraries_for.get(
+                name, [(NATIVE_DIR, n, sha) for n, sha in APK_LIBRARIES.items()]
+            )
+        ],
+    }
+    (out / "run.json").write_text(json.dumps(report), encoding="utf-8")

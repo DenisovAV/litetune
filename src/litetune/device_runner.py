@@ -24,6 +24,11 @@ the main settings whenever either tower is on the NPU and on the vision settings
 is, max input 1024, normalize on, special tokens on, overflow ERROR; each picture
 `litert_lm_input_data_create(1, bytes)`, each text `(0, prefix + text)`.
 
+The Android runner is an instrumentation APK built from `runners/android` beside this module
+(`npu_qualcomm`): the same calls through a JNI shim over flutter_edge_ai's `libLiteRtLm.so`,
+the same spec and the same two files, plus the process id, whose logcat lines show where each
+signature ran (`qualcomm_npu_evidence`).
+
 `read_output` turns a runner's output into `embedding_verify`'s: the vectors as a `.npy`
 (written here, without numpy) and a report with the keys the engine scripts write.
 """
@@ -73,6 +78,66 @@ def npu_evidence(log: str | None) -> dict[str, Any]:
         "intel_npu_contexts": len(INTEL_NPU_LINE.findall(text)),
         "dispatch_signatures": sorted(on_npu),
         "npu_signatures": sorted(done),
+    }
+
+
+# What logcat says when a signature runs on a Qualcomm NPU: LiteRT's Qualcomm dispatch
+# (`dispatch_delegate.cc`, `litert_dispatch_device_context.cc`). In every NPU logcat of the
+# hand-made runs on a Galaxy S25 Ultra (measurements 2026-10-31-eg2-npu-aot and
+# 2026-11-04-eg2-image-npu), each signature's "DispatchDelegate::Initialize <signature>" is
+# followed, before the next signature's, by "Creating new QNN context for bytecode" or
+# "Reusing cached QNN context for bytecode"; the runs on the CPU have neither line. The same
+# logs load the dispatch library by its path ("Loading shared library: .../
+# libLiteRtDispatch_Qualcomm.so"), QNN ("Loaded qnn shared library"), and open the DSP
+# session ("Created user PD on domain 3", FastRPC's line, under the app's own tag).
+QNN_CONTEXT = re.compile(r"(?:Creating new|Reusing cached) QNN context for bytecode")
+QUALCOMM_DISPATCH_LOAD = re.compile(r"Loading shared library: (\S*/libLiteRtDispatch_Qualcomm\.so)")
+QNN_LOADED = re.compile(r"Loaded qnn shared library")
+DSP_SESSION = re.compile(r"Created user PD on domain 3\b")
+# One line of `logcat -v threadtime`: date, time, pid, tid, level, tag.
+LOGCAT_LINE = re.compile(r"^\d\d-\d\d \d\d:\d\d:\d\d\.\d+\s+(\d+)\s+\d+\s+[VDIWEFS]\s")
+
+
+def logcat_lines_of(log: str | None, pid: int) -> list[str]:
+    """The lines of a `logcat -v threadtime` dump that process `pid` wrote."""
+    out = []
+    for line in (log or "").splitlines():
+        m = LOGCAT_LINE.match(line)
+        if m is not None and int(m.group(1)) == pid:
+            out.append(line)
+    return out
+
+
+def qualcomm_npu_evidence(log: str | None, pid: object) -> dict[str, Any]:
+    """What process `pid`'s lines of a logcat dump say about the Qualcomm NPU: the
+    signatures the dispatch initialised, `npu_signatures` -- those whose own Initialize was
+    followed, before the next signature's, by a QNN context -- how many QNN contexts were
+    created or reused, the dispatch library it loaded, and whether QNN was loaded and a DSP
+    session opened. Nothing for a `pid` that is not an int."""
+    lines = logcat_lines_of(log, pid) if isinstance(pid, int) else []
+    current: str | None = None
+    seen: set[str] = set()
+    done: set[str] = set()
+    contexts = 0
+    dispatch: str | None = None
+    for line in lines:
+        if (m := DISPATCH_INIT.search(line)) is not None:
+            current = m.group(1)
+            seen.add(current)
+        elif QNN_CONTEXT.search(line):
+            contexts += 1
+            if current is not None:
+                done.add(current)
+        elif dispatch is None and (m := QUALCOMM_DISPATCH_LOAD.search(line)) is not None:
+            dispatch = m.group(1)
+    return {
+        "log_lines": len(lines),
+        "qnn_contexts": contexts,
+        "dispatch_signatures": sorted(seen),
+        "npu_signatures": sorted(done),
+        "dispatch_library": dispatch,
+        "qnn_loaded": any(QNN_LOADED.search(line) for line in lines),
+        "dsp_session": any(DSP_SESSION.search(line) for line in lines),
     }
 
 
@@ -132,7 +197,7 @@ def read_output(out_dir: Path, rows: int, npy: Path) -> tuple[dict[str, Any], st
         "runtime": run.get("runtime") or {},
         "device_run": {
             k: run.get(k)
-            for k in ("load_ms", "repeat", "model", "libraries", "host", "python", "native")
+            for k in ("load_ms", "repeat", "model", "libraries", "host", "python", "native", "pid")
         },
     }
     return report, None
