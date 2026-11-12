@@ -4207,7 +4207,7 @@ def npu_box(monkeypatch, tmp_path):
     root.mkdir()
     box = FakeBox(
         SshTarget("box"),
-        transport=None,  # type: ignore[arg-type]
+        transport=None,
         root=root,
         lib_factory=lambda: FakeLib(_npu_vector),
         downloads={native.url: NPU_NATIVE} | {f.url: NPU_GOOGLE for f in files.values()},

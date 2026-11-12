@@ -76,7 +76,7 @@ def test_no_answer_a_failed_command_or_bad_json_is_a_box_error(proc):
 def test_a_box_without_a_usable_python_is_refused_by_name(change, says):
     import dataclasses
 
-    box = WindowsBox(SshTarget("box"), transport=None)  # type: ignore[arg-type]
+    box = WindowsBox(SshTarget("box"), transport=None)
     assert says in (box.python_problem(dataclasses.replace(PTL_FACTS, **change)) or "")
     assert box.python_problem(PTL_FACTS) is None
 
@@ -84,7 +84,7 @@ def test_a_box_without_a_usable_python_is_refused_by_name(change, says):
 def test_a_box_without_psexec_or_a_desktop_is_refused_by_name():
     import dataclasses
 
-    box = WindowsBox(SshTarget("box"), transport=None)  # type: ignore[arg-type]
+    box = WindowsBox(SshTarget("box"), transport=None)
     assert "PsExec" in (box.console_problem(dataclasses.replace(PTL_FACTS, psexec=None)) or "")
     assert "logged in" in (
         box.console_problem(dataclasses.replace(PTL_FACTS, console_session=None)) or ""
@@ -552,7 +552,7 @@ def test_a_model_that_arrives_changed_is_not_measured(tmp_path, native):
         if remote.endswith(".litertlm"):
             Path(remote).write_bytes(b"other bytes")
 
-    box.put = put  # type: ignore[method-assign]
+    box.put = put
     model = tmp_path / "model.litertlm"
     model.write_bytes(b"ours")
     work = tmp_path / "work"
