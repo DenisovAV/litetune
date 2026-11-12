@@ -323,7 +323,11 @@ class Phone:
 
     def install(self, apk: Path) -> None:
         out = self.call(
-            ["install", "-r", "-g", str(apk)], INSTALL_TIMEOUT_S, f"installing {apk.name}"
+            # No -r: a package that appeared since the check fails the install instead of
+            # being replaced, and so is never taken for ours and uninstalled.
+            ["install", "-g", str(apk)],
+            INSTALL_TIMEOUT_S,
+            f"installing {apk.name}",
         )
         if "Success" not in out:
             raise AdbError(
@@ -907,6 +911,8 @@ def run_sides(
         )
     run_dir = f"{DEVICE_PREFIX}{run_id}"
     installed: list[str] = []
+    # Each package this run tried to install, and how that ended.
+    attempts: dict[str, str] = {}
     made_dir = False
     try:
         try:
@@ -938,10 +944,30 @@ def run_sides(
             events,
             run_id,
             run_dir,
+            attempts,
         )
     finally:
         left: list[str] = []
-        for package in reversed(installed):
+        if made_dir:
+            # An install that failed, timed out or lost its answer may still have committed.
+            # The check found neither package and this run holds the lock since, so one there
+            # now was put there by this run: it is removed too, and reported.
+            try:
+                present = phone.installed_packages()
+            except AdbError as exc:
+                left.append(f"which runner packages are installed could not be read: {exc}")
+                present = set()
+            # Only a package this run tried to install, and whose install was not refused
+            # because the package was already there (no -r: then it is someone else's).
+            mine = {p for p, outcome in attempts.items() if outcome != "already there"}
+            unclaimed = sorted((present & mine) - set(installed))
+            if unclaimed:
+                device["installed_without_success"] = unclaimed
+                installed.extend(unclaimed)
+            others = sorted(present - mine - set(installed))
+            if others:
+                device["found_not_ours"] = others
+        for package in sorted(set(installed), key=installed.index, reverse=True):
             try:
                 phone.uninstall(package)
             except AdbError as exc:
@@ -986,11 +1012,19 @@ def _run_on_phone(
     events: EventStream | None,
     run_id: str,
     run_dir: str,
+    attempts: dict[str, str],
 ) -> BoxRun:
     images = "images" in common
     try:
         for package, apk in ((PACKAGE, apks.app), (TEST_PACKAGE, apks.test)):
-            phone.install(apk)
+            attempts[package] = "unknown"
+            try:
+                phone.install(apk)
+            except AdbError as exc:
+                if "INSTALL_FAILED_ALREADY_EXISTS" in str(exc):
+                    attempts[package] = "already there"
+                raise
+            attempts[package] = "installed"
             # Recorded once the install succeeded: only what litetune installed is removed.
             installed.append(package)
         phone.shell(f"mkdir -p {shlex.quote(run_dir)}", COMMAND_TIMEOUT_S, "making the directory")
@@ -1229,10 +1263,11 @@ def skel_held(
     packaged: Mapping[str, str],
     soc: str,
 ) -> tuple[dict[str, Any], str | None]:
-    """Whether the DSP's HTP Skel is shown to be the APK's: what logcat says it opened and
-    from where, held to `HEXAGON[soc]`, the APK's directory and bytes. No line at all is not a
-    failure -- FastRPC's lines are a vendor's logging -- and `held` False says so; a line
-    that shows another Skel, another directory or other bytes fails the run."""
+    """Whether the DSP's HTP Skel is shown to be the APK's: held only when both of FastRPC's
+    lines are there -- the file read for the DSP and the module the DSP opened -- and name
+    `HEXAGON[soc]`'s Skel in the APK's directory, with the APK's bytes. No line, or one of
+    the two, is not a failure -- FastRPC's lines are a vendor's logging -- and `held` False
+    says so; a line that shows another Skel, another directory or other bytes fails the run."""
     want = f"libQnnHtp{HEXAGON[soc]}Skel.so"
     files = [str(p) for p in evidence.get("skel_files") or []]
     opened = sorted(str(n) for n in evidence.get("skel_opened") or [])
@@ -1248,7 +1283,8 @@ def skel_held(
             return out, (
                 f"the DSP's Skel was read from {path}, not {want} in the APK's directory {native}"
             )
-    if not files:
+    if not files or want not in opened:
+        # One of FastRPC's two lines alone does not show which file the DSP ran.
         return out, None
     listed = (
         {str(x.get("name")): x for x in native_files if isinstance(x, dict)}

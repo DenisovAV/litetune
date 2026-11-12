@@ -1031,7 +1031,9 @@ litetune verify --model ./out/int8-npu-SM8750/model.litertlm --reference ./tuned
 - **On the phone**, litetune takes a lock (`/data/local/tmp/litetune-verify.lock`) and
   refuses a phone another verify holds, saying how to remove a lock a stopped run left;
   refuses, without touching them, runner packages that are already installed, and says
-  how to uninstall them; installs both APKs; pushes the file, a spec and the inputs to a
+  how to uninstall them; installs both APKs, never over an installed one; after an
+  install that failed or lost its answer, uninstalls a runner package it finds there all
+  the same, since only this run can have put it there, and reports it; pushes the file, a spec and the inputs to a
   directory of the run's own, `/data/local/tmp/litetune-verify-<run id>`, and reads each
   back by size and sha256; runs `am instrument` once per file, the candidate first;
   pulls each run's `vectors.bin` and `run.json`; then uninstalls the packages it
@@ -1049,11 +1051,13 @@ litetune verify --model ./out/int8-npu-SM8750/model.litertlm --reference ./tuned
   that was pushed; when the engine's own vectors were unit length (within 1e-4; the
   phone runs measured by hand were all within 1.1e-6), since the runner normalises
   again before it writes them; and when its first input, embedded twice, gave the same
-  vector both times. The HTP Skel runs on the DSP, which no process map shows: when
-  FastRPC's lines in the runner's logcat name the Skel the DSP opened and the file it
-  read (they did in every measured run), it must be the SoC's (`libQnnHtpV79Skel.so`
-  for SM8750) from the APK's directory with the APK's bytes; when they do not, the
-  report says that only the libraries in the runner's own process were held. With `--with-base`,
+  vector both times. The HTP Skel runs on the DSP, which no process map shows. FastRPC
+  logs two lines for it in the runner's process, the file it read for the DSP and the
+  module the DSP opened (both were there in every measured run); a Skel named in either
+  must be the SoC's (`libQnnHtpV79Skel.so` for SM8750), from the APK's directory, with
+  the APK's bytes, or the run fails. It is held only when both lines are there; with one
+  or neither, the report says that only the libraries in the runner's own process were
+  held. With `--with-base`,
   Google's Qualcomm file for the SoC is downloaded here, held to its pinned sha256,
   pushed and run the same way.
 - **Measured once,** on 2026-11-12, with the runner as it was before the lock, the

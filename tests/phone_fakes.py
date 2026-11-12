@@ -162,6 +162,8 @@ class FakeAdb:
     # Files whose pull fails, by name.
     fail_pull: set[str] = field(default_factory=set)
     instrument_output: str = "INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\n"
+    # APK paths whose install commits on the phone and then times out on the host.
+    install_then_timeout: set[str] = field(default_factory=set)
     # Packages installed on the phone, by name; what `pm list packages` lists.
     packages: set[str] = field(default_factory=set)
     # Sides whose engine output is not unit length (the engine stopped normalising).
@@ -182,6 +184,8 @@ class FakeAdb:
             return subprocess.CompletedProcess(argv, 1, "", self.fail[word])
         try:
             out = self._answer(args)
+        except _TimedOut as exc:
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 0)) from exc
         except _Failed as exc:
             return subprocess.CompletedProcess(argv, 1, "", str(exc))
         return subprocess.CompletedProcess(argv, 0, out, "")
@@ -189,12 +193,21 @@ class FakeAdb:
     def _answer(self, args: list[str]) -> str:
         cmd = args[0]
         if cmd == "install":
-            self.installed.append(Path(args[-1]).name)
-            self.packages.add(
+            package = (
                 npu_qualcomm.TEST_PACKAGE
                 if Path(args[-1]).name == "test.apk"
                 else npu_qualcomm.PACKAGE
             )
+            if package in self.packages and "-r" not in args:
+                # As `pm install` answers without -r (adb exits 1).
+                raise _Failed(
+                    f"adb: failed to install {args[-1]}: Failure [INSTALL_FAILED_ALREADY_EXISTS: "
+                    f"Attempt to re-install {package} without first uninstalling.]"
+                )
+            self.installed.append(Path(args[-1]).name)
+            self.packages.add(package)
+            if args[-1] in self.install_then_timeout:
+                raise _TimedOut(args[-1])
             return "Performing Streamed Install\nSuccess\n"
         if cmd == "uninstall":
             self.installed.append(f"-{args[1]}")
@@ -282,6 +295,10 @@ class FakeAdb:
 
 
 class _Failed(Exception):
+    pass
+
+
+class _TimedOut(Exception):
     pass
 
 

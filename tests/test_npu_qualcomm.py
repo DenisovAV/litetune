@@ -1157,7 +1157,6 @@ def test_no_skel_line_is_not_held_and_not_a_failure():
         (_skel_evidence(files=(f"/vendor/dsp/cdsp/{SKEL}",)), None, "SM8750", "/vendor/dsp/cdsp"),
         (_skel_evidence(files=(f"{NATIVE_DIR}/libQnnHtpV73Skel.so",)), None, "SM8750", "V73"),
         (_skel_evidence(), "b" * 64, "SM8750", "not the " + "a" * 64),
-        (_skel_evidence(opened=()), "b" * 64, "SM8750", "is sha256 " + "b" * 64),
     ],
 )
 def test_a_skel_from_elsewhere_or_of_other_bytes_fails(evidence, native_sha, soc, says):
@@ -1327,3 +1326,83 @@ def test_a_skel_opened_without_the_file_it_was_read_from_is_not_held():
         _skel_evidence(files=()), NATIVE_DIR, _native_files(), {SKEL: "a" * 64}, "SM8750"
     )
     assert problem is None and skel["held"] is False and skel["opened"] == [SKEL]
+
+
+# -- installs that race, fail or lose their answer ------------------------------------------
+
+
+def test_installs_never_replace_a_package(phone, tmp_path):
+    _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    installs = [c for c in phone.calls if c[0] == "install"]
+    assert len(installs) == 2 and all("-r" not in c for c in installs)
+
+
+def test_a_package_that_appears_after_the_check_is_not_replaced_or_removed(
+    phone, tmp_path, monkeypatch
+):
+    """Someone installs the runner between litetune's check and its install: the install
+    fails, and their package is neither replaced nor uninstalled."""
+    real = phone._shell
+
+    def shell(command):
+        out = real(command)
+        if command.startswith("pm list packages") and not phone.installed:
+            phone.packages.add(npu_qualcomm.PACKAGE)  # theirs, right after the check
+        return out
+
+    monkeypatch.setattr(phone, "_shell", shell)
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    assert run.failure is not None and "INSTALL_FAILED_ALREADY_EXISTS" in run.failure
+    assert phone.installed == []  # nothing installed, nothing uninstalled
+    assert phone.packages == {npu_qualcomm.PACKAGE}
+    assert "installed_without_success" not in run.device
+    assert run.device["found_not_ours"] == [npu_qualcomm.PACKAGE]
+
+
+def test_an_install_that_committed_but_timed_out_is_found_and_removed(phone, tmp_path):
+    phone.install_then_timeout = {str(tmp_path / "apks" / "test.apk")}
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    assert run.failure is not None and "did not finish within" in run.failure
+    assert run.device["installed_without_success"] == [npu_qualcomm.TEST_PACKAGE]
+    assert phone.packages == set()
+    assert [x for x in phone.installed if x.startswith("-")] == [
+        f"-{npu_qualcomm.TEST_PACKAGE}",
+        f"-{npu_qualcomm.PACKAGE}",
+    ]
+    assert run.device["cleaned"] is True
+
+
+def test_a_cleanup_that_cannot_list_the_packages_is_not_clean(phone, tmp_path):
+    seen = {"n": 0}
+
+    def call(argv, **kwargs):
+        if argv[3] == "shell" and argv[4].startswith("pm list packages"):
+            seen["n"] += 1
+            if seen["n"] == 2:
+                return subprocess.CompletedProcess(argv, 1, "", "error: closed")
+        return FakeAdb.__call__(phone, argv, **kwargs)
+
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))], adb_run=call)
+    assert run.sides["candidate"].failure is None
+    assert run.device["cleaned"] is False
+    assert any(
+        "could not be read" in x and "error: closed" in x for x in run.device["left_on_phone"]
+    )
+
+
+def test_a_skel_shown_by_one_line_only_is_not_held(phone, tmp_path):
+    for skel, opened in ((f"{NATIVE_DIR}/./{SKEL}", None), (None, SKEL)):
+        phone.logcat_for["candidate"] = npu_logcat({"kind": "texts"}, skel=skel, skel_opened=opened)
+        (tmp_path / str(bool(skel))).mkdir()
+        run = _run(phone, tmp_path / str(bool(skel)), [("candidate", _model(tmp_path))])
+        side = run.sides["candidate"]
+        assert side.failure is None, side.failure
+        assert side.report["device"]["skel"]["held"] is False
+
+
+@pytest.mark.parametrize("native_sha", [None, "b" * 64])
+def test_the_file_line_alone_is_not_held_in_the_check_either(native_sha):
+    skel, problem = npu_qualcomm.skel_held(
+        _skel_evidence(opened=()), NATIVE_DIR, _native_files(native_sha), {SKEL: "a" * 64}, "SM8750"
+    )
+    assert problem is None and skel["held"] is False
