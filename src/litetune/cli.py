@@ -106,6 +106,14 @@ from litetune.llm_npu import (
     run_llm_npu_export,
 )
 from litetune.llm_npu import summarise as summarise_llm_npu
+from litetune.lora import DEFAULT_SLOT_RANK, SLOT_RANKS, LoraError
+from litetune.lora_export import (
+    BASE_TIMEOUT_S,
+    DEFAULT_KV_CACHE_LENGTH,
+    LoraBaseRequest,
+    convert_adapter,
+    export_lora_base,
+)
 from litetune.manifest import RunStatus
 from litetune.metrics import SCORERS
 from litetune.prepare import (
@@ -180,6 +188,10 @@ REFUSALS = (
     DataError,
     SpecError,
     FileNotFoundError,
+    # A LoRA base or adapter request litetune cannot honour: a family without a
+    # slotted export, a recipe the converter has no counterpart for, an adapter
+    # that is not plain q/k/v/o LoRA or does not fit the base's slots.
+    LoraError,
 )
 
 # `verify` can return all five; the stage commands map an outcome through
@@ -455,6 +467,15 @@ def _add_verify(sub) -> None:
         help=(
             "decision checkpoints: the calibration.jsonl prepare wrote. The temperature and the "
             "abstain threshold are fitted on it, never on --data"
+        ),
+    )
+    verify.add_argument(
+        "--lora-file",
+        type=Path,
+        help=(
+            "decision checkpoints trained with tune --delivery adapter: the .lora.tflite convert "
+            "--adapter wrote. --model is then the base convert --lora-slots exported, and every "
+            "session the runtime opens attaches this file, on LiteRT-LM 0.20.0"
         ),
     )
     verify.add_argument(
@@ -953,6 +974,37 @@ def _add_convert(sub) -> None:
             "minutes and needs the network"
         ),
     )
+    convert.add_argument(
+        "--lora-slots",
+        type=int,
+        metavar="RANK",
+        help=(
+            "export a base for LiteRT-LM's session-level LoRA: --model's weights, with LoRA inputs "
+            "of this rank on prefill and decode (one of "
+            f"{list(SLOT_RANKS)}; {DEFAULT_SLOT_RANK} matches tune's --lora-rank). Exported "
+            "through litert-torch's converter, which export_hf is not; FunctionGemma and Gemma 3 "
+            "270M/1B only. 0: the same converter without slots, the merged twin a base and "
+            "adapter are compared with"
+        ),
+    )
+    convert.add_argument(
+        "--for-base",
+        type=Path,
+        metavar="LITERTLM",
+        help=(
+            "write the adapter in --model (a tune --delivery adapter run's adapter/ directory) as "
+            "the .lora.tflite this base's slots take, checked against its litetune.lora_base "
+            "section"
+        ),
+    )
+    convert.add_argument(
+        "--kv-cache-length",
+        type=int,
+        help=(
+            "with --lora-slots: the KV cache the base is exported with "
+            f"(default {DEFAULT_KV_CACHE_LENGTH})"
+        ),
+    )
     convert.add_argument("--json", action="store_true", help="write the report to stdout")
 
 
@@ -1240,6 +1292,7 @@ def _verify(args: argparse.Namespace) -> int:
         backend=args.backend,
         calibration=args.calibration,
         float_twin=args.float_twin,
+        lora_file=args.lora_file,
         engine_rows=args.engine_rows,
         threads=args.threads,
         train_data=args.train_data,
@@ -1884,7 +1937,89 @@ _LLM_ONLY_CONVERT_FLAGS = (
 )
 
 
+# `convert`'s flags that the session-level LoRA path does not read: it exports
+# through litert-torch's converter, not export_hf, on the CPU/GPU only, and
+# reads the base model from --model itself.
+_NOT_FOR_LORA = (
+    ("train_metrics", "--train-metrics"),
+    ("base_model", "--base-model"),
+    ("externalize_embedder", "--externalize-embedder"),
+    ("flag", "--flag"),
+    ("weights", "--weights"),
+    ("npu", "--npu"),
+    ("calibration_data", "--calibration-data"),
+    ("cache_length", "--cache-length"),
+    ("base_litertlm", "--base-litertlm"),
+    ("base_litertlm_440m", "--base-litertlm-440m"),
+)
+
+
+def _convert_lora(args: argparse.Namespace) -> int:
+    """`convert --lora-slots` and `convert --for-base`: the session-level LoRA path.
+
+    Every flag it does not read is refused by name rather than ignored.
+    """
+    given = [
+        flag
+        for name, flag in _NOT_FOR_LORA
+        # `False` is `--no-externalize-embedder`, given; `[]` is no `--flag`.
+        if getattr(args, name) is not None and getattr(args, name) != []
+    ]
+    if given:
+        raise LoraError(
+            f"{', '.join(given)}: not read with --lora-slots or --for-base, which export through "
+            "litert-torch's converter for LiteRT-LM's CPU and GPU"
+        )
+    events = _stream()
+    if args.for_base is not None:
+        if args.lora_slots is not None or args.recipe:
+            raise LoraError(
+                "--for-base writes an adapter for a base already exported; --lora-slots and "
+                "--recipe are the base's, and were given"
+            )
+        if args.kv_cache_length is not None or args.timeout_s is not None:
+            raise LoraError(
+                "--kv-cache-length and --timeout-s are read with --lora-slots only; --for-base "
+                "writes an adapter, which has neither"
+            )
+        written = convert_adapter(
+            Path(args.model),
+            args.for_base,
+            args.output_dir,
+            auto_provision=not args.no_provision,
+            events=events,
+        )
+        payload = {"checks": written.checks.as_dict(), "adapter": written.record}
+        lines = [f"  {c.outcome.value}: {c.name} — {c.detail}" for c in written.checks.checks]
+        _report(payload, lambda: lines, args.json)
+        return OUTCOME_EXIT_CODES[written.checks.outcome]
+    if not args.recipe:
+        raise NoRecipesRequested("--lora-slots needs --recipe; there is no default recipe")
+    outcomes, records = [], []
+    for recipe in args.recipe:
+        request = LoraBaseRequest(
+            model=args.model,
+            output_dir=args.output_dir,
+            recipe=recipe,
+            rank=args.lora_slots,
+            kv_cache_length=args.kv_cache_length or DEFAULT_KV_CACHE_LENGTH,
+            auto_provision=not args.no_provision,
+            timeout_s=args.timeout_s if args.timeout_s is not None else BASE_TIMEOUT_S,
+        )
+        result = export_lora_base(request, events=events)
+        outcomes.append(result.checks.outcome)
+        records.append({"recipe": recipe, "checks": result.checks.as_dict(), **result.record})
+    lines = [f"  {r['recipe']}: {r['checks']['outcome']} {r.get('artifact', '')}" for r in records]
+    _report({"bases": records}, lambda: lines, args.json)
+    worst = max(outcomes, key=lambda o: OUTCOME_EXIT_CODES[o])
+    return OUTCOME_EXIT_CODES[worst]
+
+
 def _convert(args: argparse.Namespace) -> int:
+    if args.lora_slots is not None or args.for_base is not None:
+        return _convert_lora(args)
+    if args.kv_cache_length is not None:
+        raise LoraError("--kv-cache-length is read only with --lora-slots")
     record = _embedding_record(args.model)
     if record is not None:
         return _convert_embedding(args, record)

@@ -3752,6 +3752,25 @@ RUNTIME = StageEnv(
     system_requirements=("libvulkan1",),
 )
 
+# Session-level LoRA (`verify --lora-file`) only: LiteRT-LM v0.20.0 is the first
+# release whose Python API attaches a text LoRA per session (`LoraRankConfig`,
+# `LoraConfig`, python/litert_lm/interfaces.py at v0.20.0). An environment of
+# its own rather than a bump of RUNTIME, because every merged number in the
+# README was taken on RUNTIME's pin and a bump re-runs them; and the merged
+# twin of an adapter is measured here too, so a comparison of the two
+# deliveries is not also a comparison of two runtimes. Its text LoRA works in
+# the PyPI wheel; the public v0.20.0 source stubs it out
+# (`resource_manager.cc`, "Lora is not supported."), so a runtime built from
+# that source is not what this measures.
+RUNTIME_020 = StageEnv(
+    name="runtime-020",
+    requirements=(
+        "litert-lm==0.20.0",
+        "numpy==2.0.2",
+    ),
+    system_requirements=("libvulkan1",),
+)
+
 # Conversion stays on the 0.10/0.18 line while RUNTIME moved to 0.19.1 and then 0.20.0: a
 # Qwen3.5 bundle exported by litert-torch-nightly 0.11.0.dev20261107 does not
 # load on litert-lm 0.19.1 (it loads on litert-lm-nightly 0.20.0.dev20261107), while bundles
