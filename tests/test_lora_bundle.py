@@ -464,3 +464,21 @@ def test_a_base_model_other_than_the_one_measured_is_refused(
 
 def _must_not_run(*args: Any, **kwargs: Any) -> Any:
     raise AssertionError("bundle_adapter must not run for a refused request")
+
+
+@pytest.mark.parametrize(
+    "task, stem",
+    [
+        ("intent", "intent"),
+        ("../../etc/passwd", "etc_passwd"),
+        ("/abs/path", "abs_path"),
+        ("..", "adapter"),
+        (None, "adapter"),
+        ("a b\\c", "a_b_c"),
+    ],
+)
+def test_a_task_name_from_a_file_never_becomes_a_path(task, stem):
+    """The task comes from the adapter's own metadata, which is data, not a path."""
+    from litetune.lora_export import file_stem
+
+    assert file_stem(task) == stem

@@ -700,7 +700,7 @@ def convert_adapter(
     except (lora.LoraError, OSError, ValueError, KeyError) as exc:
         checks.add(Check.failed(ADAPTER_CHECK, str(exc)))
         return result
-    name = task or adapter_dir.parent.name or "adapter"
+    name = file_stem(task or adapter_dir.parent.name)
     metadata = lora.adapter_metadata(base, peft, task=name)
     output_dir.mkdir(parents=True, exist_ok=True)
     staging = output_dir / f".{name}.staging.lora.tflite"
@@ -743,6 +743,16 @@ def convert_adapter(
 
 
 BUNDLE_CHECK = "adapter bundled with its verified decision"
+
+
+def file_stem(task: object) -> str:
+    """A task name as a file name: letters, digits, `.`, `_` and `-`, never a path."""
+    import re
+
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(task or "")).strip("._")[:64]
+    return cleaned or "adapter"
+
+
 DECISION_STATUSES = ("passed", "inconclusive")
 
 
@@ -859,7 +869,8 @@ def bundle_adapter(
         staging.unlink()
         checks.add(Check.failed(BUNDLE_CHECK, "; ".join(problems[:5])))
         return result, status
-    task = (adapter.metadata or {}).get("task") or "adapter"
+    # From the file's own metadata, which is data: never a path.
+    task = file_stem((adapter.metadata or {}).get("task"))
     final = output_dir / f"{task}.{written.report['sha256'][:8]}.lora.tflite"
     staging.replace(final)
     result.artifact, result.metadata = final, metadata
