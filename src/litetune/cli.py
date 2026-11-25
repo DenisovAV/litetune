@@ -121,7 +121,7 @@ from litetune.recipes import DEFINED_RECIPES
 from litetune.spec import DTYPES, SpecError, mutable_ref_refusal, weak_revision_limitations
 from litetune.towers import TOWER_SECTIONS, TowersError, add_towers, drop_towers
 from litetune.towers import summarise as summarise_towers
-from litetune.tune import METHODS, TuneError, TuneRequest, TuneResult, run_tune, write_report
+from litetune.tune import DELIVERIES, METHODS, TuneError, TuneRequest, TuneResult, run_tune, write_report
 from litetune.verify import EXIT_CODES, ReferenceRole, Status, VerifyRequest, run_verify
 
 logger = logging.getLogger(__name__)
@@ -722,6 +722,14 @@ def _add_tune(sub) -> None:
     tune.add_argument("--lora-rank", type=int, help="default 16")
     tune.add_argument("--lora-alpha", type=int, help="default 32")
     tune.add_argument("--lora-dropout", type=float, help="default 0.05")
+    tune.add_argument(
+        "--delivery",
+        choices=list(DELIVERIES),
+        help=(
+            "default merged. adapter: adapt attention q, k, v and o only and keep the adapter "
+            "for LiteRT-LM's session-level LoRA (convert --lora-slots builds the base)"
+        ),
+    )
     # `choices`, not just a default: spec.py's `DTYPES` excludes float16
     # because a 270M model's loss goes to NaN in it while bfloat16 holds. The
     # spec file was closed and this line was not, so the path everyone actually
@@ -1567,6 +1575,7 @@ _LLM_ONLY_TUNE_FLAGS = (
     ("lora_alpha", "--lora-alpha"),
     ("lora_dropout", "--lora-dropout"),
     ("attn_implementation", "--attn-implementation"),
+    ("delivery", "--delivery"),
 )
 
 # What `TuneRequest` takes for the flags above when they were not given.
@@ -1580,6 +1589,7 @@ _TUNE_DEFAULTED = (
     "lora_alpha",
     "lora_dropout",
     "attn_implementation",
+    "delivery",
 )
 
 

@@ -1617,8 +1617,12 @@ class _Model:
         _log({"event": "save", "tag": self.tag, "path": str(path)})
 
     def merge_and_unload(self):
-        _log({"event": "merge"})
+        _log({"event": "merge", "from": self.tag})
         return _Model("merged")
+
+    def float(self):
+        _log({"event": "float", "tag": self.tag})
+        return self
 
 
 class AutoModelForCausalLM:
@@ -1661,6 +1665,15 @@ def _matches(name, targets):
     if isinstance(targets, str):
         return re.fullmatch(targets, name) is not None
     return any(name.split(".")[-1] == t for t in targets)
+
+
+class PeftModel:
+    @staticmethod
+    def from_pretrained(model, path):
+        model.tag = "reloaded"
+        with open(os.environ["LITETUNE_STUB_LOG"], "a", encoding="utf-8") as log:
+            log.write(__import__("json").dumps({"event": "peft_load", "path": path}) + chr(10))
+        return model
 
 
 def get_peft_model(model, config):
@@ -5564,3 +5577,73 @@ def test_the_real_script_scores_only_the_supervised_positions(request_for, stub_
         assert len(loss["targets"]) == forward["rows"]
         assert all(len(row) == len(forward["kept"]) for row in loss["targets"])
         assert loss["ignore_index"] == -100
+
+
+# ---------------------------------------------------------------------------
+# --delivery adapter: attention only, and a float32 reference
+# ---------------------------------------------------------------------------
+
+
+def test_adapter_delivery_adapts_attention_q_k_v_o_and_nothing_else(request_for):
+    request = request_for(method="lora", delivery="adapter")
+    assert request.lora_targets == ("q_proj", "k_proj", "v_proj", "o_proj")
+    assert request.config(Path("m.json"))["delivery"] == "adapter"
+
+
+def test_adapter_delivery_refuses_a_full_fine_tune_and_other_projections(request_for):
+    with pytest.raises(TuneError, match="--method lora"):
+        request_for(method="full", delivery="adapter")
+    with pytest.raises(TuneError, match="no others"):
+        request_for(method="lora", delivery="adapter", lora_targets=("q_proj", "gate_proj"))
+    with pytest.raises(TuneError, match="delivery must be one of"):
+        request_for(method="lora", delivery="sideloaded")
+
+
+def test_adapter_delivery_is_refused_for_a_family_without_a_slotted_export(
+    trainer, request_for
+):
+    """Refused before provisioning: no base with LoRA slots exists for Qwen3 yet."""
+    result = run_tune(request_for(model="Qwen/Qwen3-0.6B", method="lora", delivery="adapter"))
+
+    check = check_named(result, "the adapter can be delivered at session level")
+    assert check.outcome is Outcome.FAILED
+    assert "--delivery merged" in check.detail
+    assert trainer.calls == []
+
+
+def test_the_adapter_reference_is_the_base_reloaded_in_float32_with_the_adapter(
+    request_for, stub_env
+):
+    """Merging the bf16-trained model would round W + BA to bf16; the slotted
+    base computes the checkpoint's own W plus a float32 BA, so that is what the
+    reference has to be."""
+    request = request_for(method="lora", delivery="adapter")
+    proc = run_real_script(request, stub_env, stub_modules=[
+        "model.layers.0.self_attn.q_proj", "model.layers.0.self_attn.o_proj",
+    ])
+    assert proc.returncode == 0, proc.stderr
+
+    log = stub_log(stub_env)
+    loads = [e for e in log if e["event"] == "load"]
+    assert loads[-1]["kwargs"]["dtype"] == "float32"
+    assert any(e["event"] == "peft_load" for e in log)
+    assert [e["from"] for e in log if e["event"] == "merge"] == ["reloaded"]
+    record = json.loads((request.output_dir / "model" / "litetune.json").read_text("utf-8"))
+    assert record["delivery"] == "adapter"
+    assert record["merge_dtype"] == "float32"
+
+
+def test_a_merged_delivery_merges_the_trained_model_as_before(request_for, stub_env):
+    request = request_for(method="lora")
+    proc = run_real_script(request, stub_env, stub_modules=["model.layers.0.self_attn.q_proj"])
+    assert proc.returncode == 0, proc.stderr
+
+    log = stub_log(stub_env)
+    assert [e["from"] for e in log if e["event"] == "merge"] == ["adapter"]
+    record = json.loads((request.output_dir / "model" / "litetune.json").read_text("utf-8"))
+    assert record["delivery"] == "merged"
+    assert record["merge_dtype"] == record_dtype(request)
+
+
+def record_dtype(request):
+    return request.config(Path("m.json"))["dtype"]
