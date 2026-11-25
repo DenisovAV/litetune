@@ -1,0 +1,589 @@
+"""Session-level LoRA for LiteRT-LM: the slot contract, the adapter file, and identity.
+
+A base `.litertlm` exported with LoRA input slots (`lora_export`) is shared by
+every task; each task ships one adapter file that LiteRT-LM v0.20.0 attaches per
+session (`LoraRankConfig(lora_rank=R)` on the Engine, `LoraConfig(lora_path=...)`
+per session or conversation). This module holds what both sides must agree on,
+in plain Python, so the parent process can check it without a stage environment:
+
+- **The slots.** The runtime recognises a LoRA input by name alone
+  (`kLoRAInputNamePattern`, runtime/util/lora_util.cc at v0.20.0):
+  `lora_atten_{q,k,v,o}_{a,b}_prime_weight_<layer>`. Attention only. It copies
+  each adapter tensor whose name matches an input after checking nothing but
+  its byte size (`LoRA::Init`, runtime/components/lora.cc), and zero-fills, with
+  a WARNING, every input the adapter has no tensor for. A transposed tensor, or
+  an adapter missing half its layers, therefore runs -- as another model. So
+  every shape is checked here, against the base's own slots.
+- **The shapes.** `a_prime` is `(in, R)` and `b_prime` is `(R, out)`:
+  `x @ a_prime @ b_prime` is PEFT's `scale * B(A(x))` with `a_prime = scale *
+  A.T` and `b_prime = B.T`. q's output is every head's (`num_heads * head_dim`),
+  k's and v's every KV group's (`num_kv_heads * head_dim`). litert-torch's own
+  `LoRA._from_tensor_generator` sizes k and v as one group's `head_dim`, which is
+  the same only when there is one group (Gemma 3 270M and 1B).
+- **The rank.** One per base: the engine takes one text rank. An adapter of
+  rank r <= R is zero-padded to R -- zero columns in `a_prime`, zero rows in
+  `b_prime`, an exact identity. LiteRT-LM's wheel refuses an adapter whose
+  `lora_rank` metadata differs from the engine's, and a rank that is not a
+  multiple of 4 (strings in liblitert-lm 0.20.0), so the file says R, not r.
+- **The file.** A TFLite flatbuffer (identifier `TFL3`) with one subgraph of
+  tensors named as the slots, each tensor's `Buffer` giving the `offset` and
+  `size` of its float32 bytes, which follow the flatbuffer from a 64 KiB
+  boundary; `metadata["lora_rank"]` holds R in its `buffer` field, as the
+  runtime reads it (`FlatBufferLoraData::GetLoRARank`, runtime/util/lora_data.cc).
+  The file ends on a 64 KiB boundary: the runtime maps each tensor's page-rounded
+  range and refuses one that runs past the end of the file
+  (`MemoryMappedFile::Create`, support/util/memory_mapped_file_posix.cc), and
+  64 KiB is Windows' allocation granularity, the largest unit any platform uses.
+  litetune's own description travels as `metadata["litetune.adapter"]`, UTF-8
+  JSON held inline in its buffer's `data`; the runtime looks metadata up by name
+  and never reads it.
+- **Identity.** The base carries a `litetune.lora_base` section, the adapter
+  its metadata, and the two match on `slots_digest` (the slots' names, shapes and
+  dtype: every slot is filled, none zero-filled) and `lineage_id` (which
+  checkpoint, revision and rank they were built for). Calibration is pinned
+  further, to the exact quantised base it was verified on, by `weights_digest`.
+  None of it needs the base hashed on a device: an app compares strings it reads
+  from two headers.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import struct
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+BASE_SECTION_NAME = "litetune.lora_base"
+ADAPTER_METADATA_NAME = "litetune.adapter"
+RANK_METADATA_NAME = "lora_rank"
+BASE_FORMAT = "litetune.lora_base"
+ADAPTER_FORMAT = "litetune.lora_adapter"
+FORMAT_VERSION = 1
+
+PROJECTIONS = ("q", "k", "v", "o")
+PEFT_PROJECTIONS = {"q": "q_proj", "k": "k_proj", "v": "v_proj", "o": "o_proj"}
+SLOT_DTYPE = "float32"
+
+# The text part of `kLoRAInputNamePattern`; the GPU-artisan names beside it are
+# another exporter's, which litetune does not produce.
+SLOT_NAME_RE = re.compile(r"lora_atten_(q|k|v|o)_(a|b)_prime_weight_(\d+)")
+
+ALIGNMENT = 64 * 1024
+# The slot ranks a base may be exported with. Multiples of 4, which the wheel
+# requires; 128 is far past anything a 270M-2B model has been measured at.
+SLOT_RANKS = (4, 8, 12, 16, 24, 32, 48, 64, 96, 128)
+DEFAULT_SLOT_RANK = 16
+# The JSON litetune writes into an adapter. A decision's payload is the largest
+# part; CLINC151's, with descriptions, is a few KiB. The cap only keeps a
+# malformed one from growing the header without bound.
+ADAPTER_METADATA_MAX = 1024 * 1024
+# How much of an adapter `read_adapter` reads: the metadata at its cap, plus
+# room for the tables, which take a few KiB even for a 2B model's 200-odd slots.
+HEADER_READ_MAX = ADAPTER_METADATA_MAX + 16 * ALIGNMENT
+
+
+class LoraError(ValueError):
+    """A base, adapter or request that cannot be used, with the reason."""
+
+
+def align_up(n: int, to: int = ALIGNMENT) -> int:
+    return -(-n // to) * to
+
+
+def check_slot_rank(rank: int) -> int:
+    if rank not in SLOT_RANKS:
+        raise LoraError(
+            f"a base's LoRA slot rank must be one of {list(SLOT_RANKS)} (LiteRT-LM requires a "
+            f"multiple of 4), got {rank}"
+        )
+    return rank
+
+
+# ---------------------------------------------------------------------------
+# The slots
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AttentionGeometry:
+    """What the slot shapes depend on, read from a checkpoint's `config.json`."""
+
+    layers: int
+    hidden_size: int
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any]) -> AttentionGeometry:
+        """From a text decoder's `config.json` (a multimodal one's `text_config`)."""
+        nested = config.get("text_config")
+        text: Mapping[str, Any] = nested if isinstance(nested, Mapping) else config
+        try:
+            hidden = int(text["hidden_size"])
+            heads = int(text["num_attention_heads"])
+            layers = int(text["num_hidden_layers"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise LoraError(
+                f"config.json lacks the attention geometry LoRA slots need: {exc}"
+            ) from exc
+        kv = int(text.get("num_key_value_heads") or heads)
+        head_dim = int(text.get("head_dim") or hidden // heads)
+        return cls(layers, hidden, heads, kv, head_dim)
+
+    def as_dict(self) -> dict[str, int]:
+        return {
+            "layers": self.layers,
+            "hidden_size": self.hidden_size,
+            "num_heads": self.num_heads,
+            "num_kv_heads": self.num_kv_heads,
+            "head_dim": self.head_dim,
+        }
+
+
+def slot_name(projection: str, half: str, layer: int) -> str:
+    return f"lora_atten_{projection}_{half}_prime_weight_{layer}"
+
+
+def slot_shapes(geometry: AttentionGeometry, rank: int) -> dict[str, tuple[int, int]]:
+    """Every slot's `(rows, columns)`, layer by layer, in the order q, k, v, o and a, b."""
+    q_out = geometry.num_heads * geometry.head_dim
+    kv_out = geometry.num_kv_heads * geometry.head_dim
+    io = {
+        "q": (geometry.hidden_size, q_out),
+        "k": (geometry.hidden_size, kv_out),
+        "v": (geometry.hidden_size, kv_out),
+        "o": (q_out, geometry.hidden_size),
+    }
+    shapes: dict[str, tuple[int, int]] = {}
+    for layer in range(geometry.layers):
+        for projection in PROJECTIONS:
+            fan_in, fan_out = io[projection]
+            shapes[slot_name(projection, "a", layer)] = (fan_in, rank)
+            shapes[slot_name(projection, "b", layer)] = (rank, fan_out)
+    return shapes
+
+
+def slots_digest(shapes: Mapping[str, Sequence[int]], dtype: str = SLOT_DTYPE) -> str:
+    """sha256 of the slots' names, shapes and dtype, order-independent."""
+    canonical = sorted([name, [int(d) for d in shape], dtype] for name, shape in shapes.items())
+    return "sha256:" + hashlib.sha256(_canonical_json(canonical)).hexdigest()
+
+
+def compare_slots(
+    expected: Mapping[str, Sequence[int]], found: Mapping[str, Sequence[int]]
+) -> list[str]:
+    """What differs between two slot sets, as readable lines; empty when equal."""
+    problems: list[str] = []
+    missing = sorted(set(expected) - set(found))
+    extra = sorted(set(found) - set(expected))
+    if missing:
+        problems.append(f"{len(missing)} slots missing, e.g. {missing[0]}")
+    if extra:
+        problems.append(f"{len(extra)} unexpected slots, e.g. {extra[0]}")
+    for name in sorted(set(expected) & set(found)):
+        if tuple(expected[name]) != tuple(found[name]):
+            problems.append(f"{name} is {list(found[name])}, expected {list(expected[name])}")
+    return problems
+
+
+def lineage_id(
+    base_model: str, revision: str | None, family: str | None, rank: int, layers: int
+) -> str:
+    """Which checkpoint a base was exported from and for which slots.
+
+    No exporter version: a toolchain bump that leaves the weights alone must not
+    orphan every adapter trained for the base. What a toolchain or a recipe does
+    change -- the bytes -- is `weights_digest`'s to pin.
+    """
+    payload = {
+        "base_model": base_model,
+        "revision": revision,
+        "family": family,
+        "rank": rank,
+        "layers": layers,
+        "targets": list(PROJECTIONS),
+        "scale": "alpha/r folded into a_prime",
+    }
+    return "sha256:" + hashlib.sha256(_canonical_json(payload)).hexdigest()
+
+
+def _canonical_json(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+# ---------------------------------------------------------------------------
+# The PEFT adapter a run trained
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PeftAdapter:
+    """What an `adapter_config.json` says, once checked."""
+
+    rank: int
+    alpha: float
+    scale: float
+    base_model: str | None
+
+
+def check_adapter_config(config: Mapping[str, Any], slot_rank: int) -> PeftAdapter:
+    """The adapter's rank and scale, or a refusal naming every reason.
+
+    Only plain LoRA on exactly q, k, v and o converts. Each refusal is a
+    configuration that would load, bind, and compute something else: DoRA
+    rescales the merged weight's columns, rsLoRA's scale is `alpha/sqrt(r)`,
+    `rank_pattern`/`alpha_pattern` give layers ranks and scales one number
+    cannot carry, `modules_to_save` trains whole modules the base would keep.
+    """
+    reasons: list[str] = []
+    if str(config.get("peft_type", "")).upper() != "LORA":
+        reasons.append(f"peft_type is {config.get('peft_type')!r}, not LORA")
+    for flag in ("use_dora", "use_rslora"):
+        if config.get(flag):
+            reasons.append(f"{flag} is set")
+    for pattern in ("rank_pattern", "alpha_pattern"):
+        if config.get(pattern):
+            reasons.append(f"{pattern} is set ({sorted(config[pattern])[:3]})")
+    if config.get("modules_to_save"):
+        reasons.append(f"modules_to_save is {config['modules_to_save']}")
+    if str(config.get("bias", "none")) != "none":
+        reasons.append(f"bias is {config.get('bias')!r}, not 'none'")
+    if config.get("layers_to_transform") or config.get("layers_pattern"):
+        reasons.append("the adapter covers only some layers")
+    targets = config.get("target_modules")
+    wanted = set(PEFT_PROJECTIONS.values())
+    if isinstance(targets, str) or not targets or set(targets) != wanted:
+        reasons.append(f"target_modules is {targets!r}, not exactly {sorted(wanted)}")
+    try:
+        rank = int(config["r"])
+        alpha = float(config["lora_alpha"])
+    except (KeyError, TypeError, ValueError):
+        reasons.append("r or lora_alpha is missing")
+        rank, alpha = 0, 0.0
+    else:
+        if rank > slot_rank:
+            reasons.append(f"rank {rank} is above the base's slot rank {slot_rank}")
+        if rank <= 0:
+            # 0 included: it would otherwise reach `alpha / rank` below.
+            reasons.append(f"rank {rank} is not positive")
+    if reasons:
+        raise LoraError("the adapter cannot be delivered at session level: " + "; ".join(reasons))
+    return PeftAdapter(rank, alpha, alpha / rank, config.get("base_model_name_or_path"))
+
+
+PEFT_KEY_RE = re.compile(
+    r"^(?P<prefix>.*?)\.(?P<layer>\d+)\.self_attn\.(?P<proj>[qkvo])_proj\.lora_(?P<half>[AB])\.weight$"
+)
+
+
+def peft_keys(keys: Sequence[str], layers: int) -> dict[tuple[str, str, int], str]:
+    """Each `(projection, half, layer)` to its safetensors key, or a refusal.
+
+    The set must be exactly layers x 4 projections x {A, B}: a missing layer
+    would be zero-filled by the runtime without complaint.
+    """
+    found: dict[tuple[str, str, int], str] = {}
+    prefixes = set()
+    strays = []
+    for key in keys:
+        match = PEFT_KEY_RE.match(key)
+        if match is None:
+            strays.append(key)
+            continue
+        prefixes.add(match["prefix"])
+        found[(match["proj"], match["half"].lower(), int(match["layer"]))] = key
+    expected = {(p, h, i) for p in PROJECTIONS for h in ("a", "b") for i in range(layers)}
+    problems = []
+    if strays:
+        problems.append(f"{len(strays)} tensors that are not attention LoRA, e.g. {strays[0]}")
+    if len(prefixes) > 1:
+        problems.append(f"layers under more than one prefix: {sorted(prefixes)}")
+    if missing := sorted(expected - set(found)):
+        problems.append(f"{len(missing)} missing, e.g. {missing[0]}")
+    if extra := sorted(set(found) - expected):
+        problems.append(f"{len(extra)} beyond the base's {layers} layers, e.g. {extra[0]}")
+    if problems:
+        raise LoraError("the adapter's tensors do not match the base: " + "; ".join(problems))
+    return found
+
+
+# ---------------------------------------------------------------------------
+# What the base and the adapter say about themselves
+# ---------------------------------------------------------------------------
+
+
+def base_payload(
+    *,
+    base_model: str,
+    revision: str | None,
+    family: str | None,
+    recipe: str,
+    rank: int,
+    geometry: AttentionGeometry,
+    weights_digest: str,
+    exporter: Mapping[str, str],
+) -> dict[str, Any]:
+    """The `litetune.lora_base` section's JSON."""
+    shapes = slot_shapes(geometry, rank)
+    return {
+        "format": BASE_FORMAT,
+        "version": FORMAT_VERSION,
+        "base_model": base_model,
+        "base_model_revision": revision,
+        "family": family,
+        "recipe": recipe,
+        "rank": rank,
+        "targets": list(PROJECTIONS),
+        "geometry": geometry.as_dict(),
+        "slot_dtype": SLOT_DTYPE,
+        "slots_digest": slots_digest(shapes),
+        "lineage_id": lineage_id(base_model, revision, family, rank, geometry.layers),
+        "weights_digest": weights_digest,
+        "exporter": dict(exporter),
+    }
+
+
+def adapter_metadata(
+    base: Mapping[str, Any],
+    adapter: PeftAdapter,
+    *,
+    task: str | None = None,
+    decision: Mapping[str, Any] | None = None,
+    verified_against: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """The adapter's `litetune.adapter` JSON, keyed to the base it was built for."""
+    return {
+        "format": ADAPTER_FORMAT,
+        "version": FORMAT_VERSION,
+        "base_model": base.get("base_model"),
+        "base_model_revision": base.get("base_model_revision"),
+        "family": base.get("family"),
+        "slots_digest": base["slots_digest"],
+        "lineage_id": base["lineage_id"],
+        "rank_slots": base["rank"],
+        "rank_trained": adapter.rank,
+        "alpha": adapter.alpha,
+        "scale_folded": True,
+        "targets": list(PROJECTIONS),
+        "dtype": SLOT_DTYPE,
+        "task": task,
+        # Set by `bundle` from a verify manifest: the exact base the adapter's
+        # calibration was measured on, and what the measurement said.
+        "verified_against": dict(verified_against) if verified_against else None,
+        "decision": dict(decision) if decision else None,
+    }
+
+
+def match(base: Mapping[str, Any], adapter: Mapping[str, Any]) -> list[str]:
+    """Why this adapter cannot be attached to this base; empty when it can."""
+    problems = []
+    if base.get("format") != BASE_FORMAT:
+        problems.append(f"the base's section is {base.get('format')!r}, not {BASE_FORMAT}")
+    if adapter.get("format") != ADAPTER_FORMAT:
+        problems.append(
+            f"the adapter's metadata is {adapter.get('format')!r}, not {ADAPTER_FORMAT}"
+        )
+    for key in ("slots_digest", "lineage_id"):
+        if base.get(key) != adapter.get(key):
+            problems.append(f"{key}: base {base.get(key)}, adapter {adapter.get(key)}")
+    if base.get("rank") != adapter.get("rank_slots"):
+        problems.append(f"rank: base {base.get('rank')}, adapter {adapter.get('rank_slots')}")
+    verified = adapter.get("verified_against") or {}
+    if verified.get("weights_digest") and verified["weights_digest"] != base.get("weights_digest"):
+        problems.append(
+            "the adapter was verified on another build of this base (weights_digest "
+            f"{verified['weights_digest']}, this base {base.get('weights_digest')}): its "
+            "calibration was not measured here"
+        )
+    return problems
+
+
+# ---------------------------------------------------------------------------
+# Reading an adapter file, without flatbuffers
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AdapterTensor:
+    name: str
+    shape: tuple[int, ...]
+    offset: int
+    size: int
+
+
+@dataclass(frozen=True)
+class AdapterFile:
+    """What a LoraData flatbuffer holds, read with `struct` alone."""
+
+    tensors: dict[str, AdapterTensor]
+    rank: int | None
+    metadata: dict[str, Any] | None
+    size: int
+
+    def shapes(self) -> dict[str, tuple[int, ...]]:
+        return {name: t.shape for name, t in self.tensors.items()}
+
+
+class _Table:
+    """One flatbuffer table: field `i` is vtable slot `4 + 2 * i`."""
+
+    def __init__(self, buf: bytes, pos: int) -> None:
+        self.buf = buf
+        self.pos = pos
+        vtable = pos - struct.unpack_from("<i", buf, pos)[0]
+        self.vtable = vtable
+        self.vsize = struct.unpack_from("<H", buf, vtable)[0]
+
+    def _field(self, index: int) -> int | None:
+        slot = 4 + 2 * index
+        if slot >= self.vsize:
+            return None
+        rel = struct.unpack_from("<H", self.buf, self.vtable + slot)[0]
+        return self.pos + rel if rel else None
+
+    def scalar(self, index: int, fmt: str, default: int = 0) -> int:
+        at = self._field(index)
+        return default if at is None else struct.unpack_from("<" + fmt, self.buf, at)[0]
+
+    def _indirect(self, at: int) -> int:
+        return at + struct.unpack_from("<I", self.buf, at)[0]
+
+    def table(self, index: int) -> _Table | None:
+        at = self._field(index)
+        return None if at is None else _Table(self.buf, self._indirect(at))
+
+    def string(self, index: int) -> str | None:
+        raw = self.bytes_(index)
+        return None if raw is None else raw.decode("utf-8")
+
+    def bytes_(self, index: int) -> bytes | None:
+        at = self._field(index)
+        if at is None:
+            return None
+        start = self._indirect(at)
+        length = struct.unpack_from("<I", self.buf, start)[0]
+        if start + 4 + length > len(self.buf):
+            # A slice would quietly come back short instead.
+            raise IndexError(f"a {length}-byte field at {start} runs past the bytes read")
+        return bytes(self.buf[start + 4 : start + 4 + length])
+
+    def vector(self, index: int) -> tuple[int, int]:
+        """(start of the elements, count); (0, 0) when absent."""
+        at = self._field(index)
+        if at is None:
+            return 0, 0
+        start = self._indirect(at)
+        return start + 4, struct.unpack_from("<I", self.buf, start)[0]
+
+    def tables(self, index: int) -> list[_Table]:
+        start, count = self.vector(index)
+        return [_Table(self.buf, self._indirect(start + 4 * i)) for i in range(count)]
+
+    def ints(self, index: int) -> list[int]:
+        start, count = self.vector(index)
+        return list(struct.unpack_from(f"<{count}i", self.buf, start)) if count else []
+
+
+# TFLite schema field indices (tensorflow/compiler/mlir/lite/schema/schema.fbs).
+_MODEL_SUBGRAPHS, _MODEL_BUFFERS, _MODEL_METADATA = 2, 4, 6
+_SUBGRAPH_TENSORS = 0
+_TENSOR_SHAPE, _TENSOR_TYPE, _TENSOR_BUFFER, _TENSOR_NAME = 0, 1, 2, 3
+_BUFFER_DATA, _BUFFER_OFFSET, _BUFFER_SIZE = 0, 1, 2
+_METADATA_NAME, _METADATA_BUFFER = 0, 1
+_TENSOR_TYPE_FLOAT32 = 0
+
+
+def read_adapter(path: Path, header_bytes: int | None = None) -> AdapterFile:
+    """The tensors, rank and litetune metadata of an adapter file.
+
+    Reads only the flatbuffer, which a well-formed adapter keeps in its first
+    64 KiB block or blocks, up to `HEADER_READ_MAX`; the tensor bytes after it
+    are not read.
+    """
+    path = Path(path)
+    size = path.stat().st_size
+    with path.open("rb") as fh:
+        head = fh.read(8)
+        if len(head) < 8 or head[4:8] != b"TFL3":
+            raise LoraError(f"{path} is not a TFLite flatbuffer (no TFL3 identifier)")
+        fh.seek(0)
+        buf = fh.read(header_bytes or min(size, HEADER_READ_MAX))
+    try:
+        model = _Table(buf, struct.unpack_from("<I", buf, 0)[0])
+        buffers = model.tables(_MODEL_BUFFERS)
+        subgraphs = model.tables(_MODEL_SUBGRAPHS)
+        if len(subgraphs) != 1:
+            raise LoraError(f"{path}: {len(subgraphs)} subgraphs, a LoRA file has one")
+        tensors: dict[str, AdapterTensor] = {}
+        for tensor in subgraphs[0].tables(_SUBGRAPH_TENSORS):
+            name = tensor.string(_TENSOR_NAME) or ""
+            if tensor.scalar(_TENSOR_TYPE, "b") != _TENSOR_TYPE_FLOAT32:
+                raise LoraError(f"{path}: tensor {name} is not float32")
+            index = tensor.scalar(_TENSOR_BUFFER, "I")
+            if not 0 < index < len(buffers):
+                raise LoraError(f"{path}: tensor {name} names buffer {index}, out of range")
+            buffer = buffers[index]
+            tensors[name] = AdapterTensor(
+                name,
+                tuple(tensor.ints(_TENSOR_SHAPE)),
+                buffer.scalar(_BUFFER_OFFSET, "Q"),
+                buffer.scalar(_BUFFER_SIZE, "Q"),
+            )
+        rank = None
+        metadata = None
+        for entry in model.tables(_MODEL_METADATA):
+            entry_name = entry.string(_METADATA_NAME)
+            value = entry.scalar(_METADATA_BUFFER, "I")
+            if entry_name == RANK_METADATA_NAME:
+                # The runtime's convention: the rank itself, not a buffer index.
+                rank = value
+            elif entry_name == ADAPTER_METADATA_NAME:
+                if not 0 < value < len(buffers):
+                    raise LoraError(f"{path}: {ADAPTER_METADATA_NAME} names buffer {value}")
+                raw = buffers[value].bytes_(_BUFFER_DATA) or b""
+                metadata = json.loads(raw.decode("utf-8"))
+    except (struct.error, IndexError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise LoraError(f"{path}: not a readable LoRA flatbuffer ({exc})") from exc
+    for placed in tensors.values():
+        if placed.offset + placed.size > size:
+            raise LoraError(f"{path}: tensor {placed.name} runs past the end of the file")
+        expected = 4 * _product(placed.shape)
+        if placed.size != expected:
+            raise LoraError(
+                f"{path}: tensor {placed.name} holds {placed.size} bytes, its shape "
+                f"{list(placed.shape)} needs {expected}"
+            )
+    return AdapterFile(tensors, rank, metadata, size)
+
+
+def _product(shape: Sequence[int]) -> int:
+    n = 1
+    for d in shape:
+        n *= int(d)
+    return n
+
+
+def check_adapter_file(adapter: AdapterFile, base: Mapping[str, Any]) -> list[str]:
+    """Everything that would make the runtime attach this file as another model."""
+    problems = []
+    if adapter.size % ALIGNMENT:
+        problems.append(
+            f"the file is {adapter.size} bytes, not a multiple of {ALIGNMENT}: the runtime maps "
+            "page-rounded ranges and refuses one past the end of the file"
+        )
+    if adapter.rank != base.get("rank"):
+        problems.append(
+            f"lora_rank is {adapter.rank}, the base's slots are rank {base.get('rank')}"
+        )
+    geometry = AttentionGeometry(**base["geometry"])
+    problems += compare_slots(slot_shapes(geometry, int(base["rank"])), adapter.shapes())
+    if adapter.metadata is None:
+        problems.append(f"the file carries no {ADAPTER_METADATA_NAME} metadata")
+    else:
+        problems += match(base, adapter.metadata)
+    return problems

@@ -5599,9 +5599,7 @@ def test_adapter_delivery_refuses_a_full_fine_tune_and_other_projections(request
         request_for(method="lora", delivery="sideloaded")
 
 
-def test_adapter_delivery_is_refused_for_a_family_without_a_slotted_export(
-    trainer, request_for
-):
+def test_adapter_delivery_is_refused_for_a_family_without_a_slotted_export(trainer, request_for):
     """Refused before provisioning: no base with LoRA slots exists for Qwen3 yet."""
     result = run_tune(request_for(model="Qwen/Qwen3-0.6B", method="lora", delivery="adapter"))
 
@@ -5618,9 +5616,14 @@ def test_the_adapter_reference_is_the_base_reloaded_in_float32_with_the_adapter(
     base computes the checkpoint's own W plus a float32 BA, so that is what the
     reference has to be."""
     request = request_for(method="lora", delivery="adapter")
-    proc = run_real_script(request, stub_env, stub_modules=[
-        "model.layers.0.self_attn.q_proj", "model.layers.0.self_attn.o_proj",
-    ])
+    proc = run_real_script(
+        request,
+        stub_env,
+        stub_modules=[
+            "model.layers.0.self_attn.q_proj",
+            "model.layers.0.self_attn.o_proj",
+        ],
+    )
     assert proc.returncode == 0, proc.stderr
 
     log = stub_log(stub_env)

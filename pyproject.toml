@@ -129,6 +129,9 @@ dev = [
     # 12.3.0 there, `envs.EMBED_TRAIN`); the tests run it with the host
     # interpreter, on images they write with it.
     "pillow==12.3.0",
+    # The LoRA adapter script runs inside the export env (flatbuffers 25.12.19
+    # there); the tests run it with the host interpreter.
+    "flatbuffers==25.12.19",
 ]
 
 [project.scripts]
