@@ -302,6 +302,14 @@ def main(spec):
     return {
         "written": True,
         "checkpoint": checkpoint,
+        # The commit a Hub snapshot resolved to: the directory huggingface_hub
+        # names after it. A base exported without a revision still records which
+        # weights it holds, and its lineage says so.
+        "resolved_revision": (
+            os.path.basename(os.path.normpath(checkpoint))
+            if os.path.basename(os.path.dirname(os.path.normpath(checkpoint))) == "snapshots"
+            else None
+        ),
         "config": config,
         "start_token_id": start_id,
         "stop_token_ids": stop_ids,
@@ -503,6 +511,8 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
         report = json.loads(result_path.read_text("utf-8"))
     checks.add(Check.passed(EXPORT_CHECK, f"{artifact.name} ({artifact.stat().st_size} bytes)"))
     geometry = lora.AttentionGeometry.from_config(report["config"])
+    if revision is None:
+        revision = report.get("resolved_revision")
 
     expected = lora.slot_shapes(geometry, request.rank) if request.rank else None
     problems = check_signatures(report["signatures"], expected)
@@ -730,3 +740,150 @@ def convert_adapter(
     )
     events.artifact(str(final), name=final.name, verified=False)
     return result
+
+
+BUNDLE_CHECK = "adapter bundled with its verified decision"
+DECISION_STATUSES = ("passed", "inconclusive")
+
+
+def tensors_sha256(adapter_path: Path, adapter: lora.AdapterFile) -> str:
+    """The digest `ADAPTER_SCRIPT` reports as `tensors_sha256`: names, shapes and bytes."""
+    digest = hashlib.sha256()
+    with Path(adapter_path).open("rb") as fh:
+        for tensor in sorted(adapter.tensors.values(), key=lambda t: t.offset):
+            fh.seek(tensor.offset)
+            digest.update(tensor.name.encode() + b"\0" + json.dumps(list(tensor.shape)).encode())
+            digest.update(fh.read(tensor.size))
+    return digest.hexdigest()
+
+
+def bundle_adapter(
+    base_artifact: Path,
+    lora_file: Path,
+    manifest: dict[str, Any],
+    output_dir: Path,
+    *,
+    env: envs.StageEnv = envs.EXPORT,
+    auto_provision: bool = True,
+    events: EventStream | None = None,
+) -> tuple[AdapterResult, str]:
+    """A copy of `lora_file` carrying the decision verify measured on `base_artifact`.
+
+    The decision travels in the adapter, not the base: the base is shared by
+    every adapter, and could carry one task's question only. It is written
+    only when verify passed or was inconclusive, as `bundle` writes a merged
+    model's section; otherwise the copy carries none, and the verify status is
+    returned for the exit code. The tensors are copied byte for byte from the
+    file verify measured, and their digest is compared before and after.
+    `verified_against` pins the copy to the base build it was measured on.
+    """
+    from litetune import lora_adapter
+    from litetune.storage import hash_file
+
+    events = events or EventStream()
+    checks = CheckSet(name=f"lora-bundle:{lora_file}")
+    result = AdapterResult(checks=checks)
+    status = str(manifest.get("status"))
+    measured = manifest.get("lora") if isinstance(manifest.get("lora"), dict) else None
+    model: dict[str, Any] = manifest["model"] if isinstance(manifest.get("model"), dict) else {}
+    problems = []
+    if measured is None:
+        problems.append("the verify manifest measured no LoRA file (`verify --lora-file`)")
+    else:
+        if hash_file(Path(lora_file)) != measured.get("sha256"):
+            problems.append(f"{lora_file} is not the LoRA file verify measured")
+        on_disk = hash_file(Path(base_artifact)).split(":", 1)[-1]
+        if on_disk != str(model.get("sha256", "")).split(":", 1)[-1]:
+            problems.append(f"{base_artifact} is not the base verify measured")
+    if problems:
+        checks.add(Check.failed(BUNDLE_CHECK, "; ".join(problems)))
+        return result, status
+    assert measured is not None
+    adapter = lora.read_adapter(Path(lora_file))
+    base = measured["base"]
+    # The copy's metadata is rebuilt from `base`, so checking the copy alone
+    # can never catch a file keyed to another lineage: check the measured file.
+    if mismatched := lora.check_adapter_file(adapter, base):
+        checks.add(Check.failed(BUNDLE_CHECK, "; ".join(mismatched[:5])))
+        return result, status
+    peft = lora.PeftAdapter(
+        rank=int(adapter.metadata.get("rank_trained") or base["rank"]) if adapter.metadata else 0,
+        alpha=float((adapter.metadata or {}).get("alpha") or 0.0),
+        scale=0.0,
+        base_model=base.get("base_model"),
+    )
+    section = ((manifest.get("decision") or {}).get("section") or {}).get("payload")
+    with_decision = status in DECISION_STATUSES and section is not None
+    metadata = lora.adapter_metadata(
+        base,
+        peft,
+        task=(adapter.metadata or {}).get("task"),
+        decision=section if with_decision else None,
+        verified_against={
+            "weights_digest": base.get("weights_digest"),
+            "base_sha256": model.get("sha256"),
+            "recipe": base.get("recipe"),
+            "status": status,
+        },
+    )
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    staging = output_dir / f".{Path(lora_file).name}.staging"
+    ordered = sorted(adapter.tensors.values(), key=lambda t: t.offset)
+    spec = {
+        "from_lora": str(Path(lora_file).absolute()),
+        "tensors": [
+            {"name": t.name, "offset": t.offset, "size": t.size, "shape": list(t.shape)}
+            for t in ordered
+        ],
+        "rank_slots": int(base["rank"]),
+        "metadata": json.dumps(
+            metadata, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        ),
+        "output": str(staging),
+    }
+    if auto_provision:
+        env.provision(events=events)
+    written = lora_adapter.write_adapter(spec, env=env, auto_provision=False, events=events)
+    if not written.written:
+        checks.add(Check.failed(BUNDLE_CHECK, written.reason or "not written"))
+        return result, status
+    before = tensors_sha256(Path(lora_file), adapter)
+    copy = lora.read_adapter(staging)
+    after = tensors_sha256(staging, copy)
+    problems = lora.check_adapter_file(copy, base)
+    if before != after:
+        problems.append("the bundled copy's tensors are not the measured file's")
+    if problems:
+        # A copy that failed its own read-back is not left beside the deliverables.
+        staging.unlink()
+        checks.add(Check.failed(BUNDLE_CHECK, "; ".join(problems[:5])))
+        return result, status
+    task = (adapter.metadata or {}).get("task") or "adapter"
+    final = output_dir / f"{task}.{written.report['sha256'][:8]}.lora.tflite"
+    staging.replace(final)
+    result.artifact, result.metadata = final, metadata
+    result.record = {
+        "artifact": str(final),
+        "sha256": written.report["sha256"],
+        "tensors_sha256": after,
+        "measured_lora_file": str(lora_file),
+        "base_artifact": str(base_artifact),
+        "verify_status": status,
+        "decision_written": with_decision,
+        "metadata": metadata,
+    }
+    final.with_suffix(".json").write_text(json.dumps(result.record, indent=2), encoding="utf-8")
+    checks.add(
+        Check.passed(
+            BUNDLE_CHECK,
+            f"{final.name}: the measured tensors, "
+            + (
+                "with the decision and its calibration"
+                if with_decision
+                else f"without a decision (verify's status is {status})"
+            ),
+        )
+    )
+    events.artifact(str(final), name=final.name, verified=with_decision)
+    return result, status

@@ -52,7 +52,7 @@ def main() -> int:
     p.add_argument("--lora-file", type=Path, required=True)
     p.add_argument("--reference", type=Path, required=True, help="the tune output's model/")
     p.add_argument("--data", type=Path, required=True)
-    p.add_argument("--rows", type=int, default=200)
+    p.add_argument("--rows", type=int, default=200, help="0: every row")
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
@@ -60,7 +60,7 @@ def main() -> int:
     record = json.loads((args.reference / "litetune.json").read_text("utf-8"))
     decision = decision_from(record["decision"], "litetune.json")
     rows = read_decision_rows(args.data, decision)
-    picked = spread(len(rows.prompts), args.rows)
+    picked = spread(len(rows.prompts), args.rows) if args.rows else list(range(len(rows.prompts)))
     base = lora_export.read_base_section(args.base)
     if base is None:
         print(f"{args.base} carries no {lora.BASE_SECTION_NAME} section", file=sys.stderr)
@@ -74,7 +74,7 @@ def main() -> int:
     common = {
         "rows": [{"index": j, "prompt": rows.prompts[i]} for j, i in enumerate(picked)],
         "options": list(decision.ids),
-        "terminator": record["turn_terminator"],
+        "terminator": record["turn_terminator"]["text"],
         "threads": threads,
         "targets": "full",
         "mode": "auto",
@@ -106,6 +106,7 @@ def main() -> int:
             return 4
 
     token_diffs, row_max, agree, totals = [], [], 0, {"merged": [], "adapter": []}
+    correct = {"merged": 0, "adapter": 0}
     for j in range(len(picked)):
         m, a = runs["merged"].scores[j], runs["adapter"].scores[j]
         diffs = [
@@ -115,6 +116,9 @@ def main() -> int:
         row_max.append(max(diffs))
         sm, sa = [sum(o) for o in m], [sum(o) for o in a]
         agree += sm.index(max(sm)) == sa.index(max(sa))
+        target = rows.targets[picked[j]]
+        correct["merged"] += sm.index(max(sm)) == target
+        correct["adapter"] += sa.index(max(sa)) == target
         totals["merged"].append(sm)
         totals["adapter"].append(sa)
     out = {
@@ -125,6 +129,8 @@ def main() -> int:
         "mean_token_nats": statistics.fmean(token_diffs),
         "median_row_max_nats": statistics.median(row_max),
         "top_option_agreement": agree / len(picked),
+        # The top option against the row's label: no temperature, no abstention.
+        "top_option_accuracy": {k: v / len(picked) for k, v in correct.items()},
         "base": {"artifact": str(args.base), "recipe": base["recipe"], "rank": base["rank"]},
         "merged": str(args.merged),
         "lora_file": str(args.lora_file),

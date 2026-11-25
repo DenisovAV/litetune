@@ -159,9 +159,30 @@ def build(entries, rank, meta_bytes, data_offset):
     return bytes(b.Output()), placed
 
 
+def from_lora(spec):
+    """The tensors of an adapter file already written, byte for byte, in its own order."""
+    entries = []
+    with open(spec["from_lora"], "rb") as fh:
+        for t in spec["tensors"]:
+            fh.seek(t["offset"])
+            raw = fh.read(t["size"])
+            entries.append((t["name"], np.frombuffer(raw, dtype="<f4").reshape(t["shape"])))
+    return entries
+
+
 def main(spec_path, result_path):
     spec = json.load(open(spec_path, encoding="utf-8"))
-    rank, scale = spec["rank_slots"], spec["scale"]
+    rank = spec["rank_slots"]
+    if spec.get("from_lora"):
+        # `bundle`: the same tensors under new metadata.
+        entries = from_lora(spec)
+    else:
+        entries = from_peft(spec, rank)
+    write(spec, entries, rank, result_path)
+
+
+def from_peft(spec, rank):
+    scale = spec["scale"]
     weights = read_safetensors(spec["safetensors"])
     entries = []
     for slot in spec["slots"]:
@@ -179,6 +200,10 @@ def main(spec_path, result_path):
             raise SystemExit(f"{name}: built {list(out.shape)}, the base's slot is {list(shape)}")
         entries.append((name, np.ascontiguousarray(out, dtype="<f4")))
 
+    return entries
+
+
+def write(spec, entries, rank, result_path):
     meta = spec["metadata"].encode("utf-8")
     data_offset = ALIGN
     header, placed = build(entries, rank, meta, data_offset)

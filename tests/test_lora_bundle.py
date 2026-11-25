@@ -1,0 +1,466 @@
+"""`bundle --lora-file`: the adapter verify measured, rewritten to carry its decision.
+
+The adapter files are real: `lora_adapter.ADAPTER_SCRIPT` run by the host
+interpreter, as `test_lora.py` does, both to write the measured file and to
+rewrite its metadata (`from_lora`). The verify manifest is a dict holding
+only what `bundle_adapter` reads; the base `.litertlm` is a few bytes whose
+digest the manifest records.
+"""
+
+from __future__ import annotations
+
+import functools
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_lora import ALIGNMENT, HostEnv, build_adapter, make_base
+
+from litetune import lora, lora_export
+from litetune.checks import Check, CheckSet, Outcome
+from litetune.cli import main
+from litetune.lora_adapter import write_adapter
+from litetune.lora_export import BUNDLE_CHECK, AdapterResult, bundle_adapter, tensors_sha256
+from litetune.storage import hash_file
+
+DECISION_PAYLOAD: dict[str, Any] = {
+    "labels": ["joy", "fear"],
+    "calibration": {"threshold": 0.42, "k": 2},
+}
+
+
+class ProvisionedHostEnv(HostEnv):
+    """`HostEnv`, already provisioned: `bundle` has no `--no-provision`, so it always asks."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.provisioned = 0
+
+    def provision(self, events=None, force: bool = False):
+        self.provisioned += 1
+        return Path("/nonexistent")
+
+
+def raw_tensors(path: Path, adapter: lora.AdapterFile) -> dict[str, bytes]:
+    with path.open("rb") as fh:
+        out = {}
+        for tensor in adapter.tensors.values():
+            fh.seek(tensor.offset)
+            out[tensor.name] = fh.read(tensor.size)
+    return out
+
+
+def from_lora_spec(source: Path, metadata: dict[str, Any], output: Path) -> dict[str, Any]:
+    adapter = lora.read_adapter(source)
+    ordered = sorted(adapter.tensors.values(), key=lambda t: t.offset)
+    return {
+        "from_lora": str(source),
+        "tensors": [
+            {"name": t.name, "offset": t.offset, "size": t.size, "shape": list(t.shape)}
+            for t in ordered
+        ],
+        "rank_slots": adapter.rank,
+        "metadata": json.dumps(metadata, separators=(",", ":")),
+        "output": str(output),
+    }
+
+
+# ---------------------------------------------------------------------------
+# ADAPTER_SCRIPT's from_lora mode, and tensors_sha256
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "extra", [{}, {"padding": "x" * (100 * 1024)}], ids=["same-block", "next-block"]
+)
+def test_from_lora_keeps_every_tensor_s_bytes_under_new_metadata(tmp_path, extra):
+    source, _, base, _, _ = build_adapter(tmp_path)
+    original = lora.read_adapter(source)
+    assert original.metadata is not None
+    metadata = {**original.metadata, "task": "rewritten", **extra}
+    output = tmp_path / "rewritten.lora"
+
+    written = write_adapter(
+        from_lora_spec(source, metadata, output),
+        env=HostEnv(),
+        auto_provision=False,
+    )
+
+    assert written.written, written.reason
+    copy = lora.read_adapter(output)
+    assert copy.metadata == metadata
+    assert copy.metadata != original.metadata
+    assert copy.rank == original.rank
+    assert copy.shapes() == original.shapes()
+    assert raw_tensors(output, copy) == raw_tensors(source, original)
+    assert tensors_sha256(output, copy) == tensors_sha256(source, original)
+    assert output.stat().st_size % ALIGNMENT == 0
+    assert copy.size == output.stat().st_size
+    assert lora.check_adapter_file(copy, base) == []
+    if extra:
+        # Metadata over one block moves the tensors, and they still read back the same.
+        assert min(t.offset for t in copy.tensors.values()) == 2 * ALIGNMENT
+
+
+def test_tensors_sha256_is_the_digest_the_script_reports(tmp_path):
+    source, written, _, _, _ = build_adapter(tmp_path)
+
+    assert tensors_sha256(source, lora.read_adapter(source)) == written.report["tensors_sha256"]
+
+
+def test_tensors_sha256_changes_with_one_tensor_byte(tmp_path):
+    source, _, _, _, _ = build_adapter(tmp_path)
+    adapter = lora.read_adapter(source)
+    before = tensors_sha256(source, adapter)
+    tensor = adapter.tensors["lora_atten_q_a_prime_weight_0"]
+    data = bytearray(source.read_bytes())
+    data[tensor.offset] ^= 0xFF
+    source.write_bytes(bytes(data))
+
+    assert tensors_sha256(source, adapter) != before
+
+
+# ---------------------------------------------------------------------------
+# bundle_adapter
+# ---------------------------------------------------------------------------
+
+
+def measured(
+    tmp_path: Path, status: str = "passed", *, payload: dict[str, Any] | None = DECISION_PAYLOAD
+) -> tuple[Path, Path, dict[str, Any]]:
+    """A real adapter, a base file, and the manifest verify would have written for them."""
+    where = tmp_path / "measured"
+    where.mkdir()
+    lora_file, _, base, _, _ = build_adapter(where)
+    base_artifact = tmp_path / "base.litertlm"
+    base_artifact.write_bytes(b"the base, as exported")
+    manifest: dict[str, Any] = {
+        "status": status,
+        "model": {"path": str(base_artifact), "sha256": hash_file(base_artifact)},
+        "lora": {"file": str(lora_file), "sha256": hash_file(lora_file), "base": base},
+        "decision": {"section": {"payload": payload}} if payload is not None else {},
+    }
+    return lora_file, base_artifact, manifest
+
+
+def bundle(base_artifact, lora_file, manifest, output_dir, env=None):
+    return bundle_adapter(
+        base_artifact,
+        lora_file,
+        manifest,
+        output_dir,
+        env=env or HostEnv(),
+        auto_provision=False,
+    )
+
+
+@pytest.mark.parametrize("status", ["passed", "inconclusive"])
+def test_a_passed_or_inconclusive_verify_writes_the_decision(tmp_path, status):
+    lora_file, base_artifact, manifest = measured(tmp_path, status)
+    base = manifest["lora"]["base"]
+    out = tmp_path / "out"
+
+    result, returned = bundle(base_artifact, lora_file, manifest, out)
+
+    assert returned == status
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert result.artifact is not None
+    final = result.artifact
+    # Content-addressed: the task, then the copy's own digest.
+    file_hex = hash_file(final).split(":", 1)[1]
+    assert final.name == f"intent.{file_hex[:8]}.lora.tflite"
+    assert final.parent == out
+    copy = lora.read_adapter(final)
+    assert copy.metadata is not None
+    assert copy.metadata["decision"] == DECISION_PAYLOAD
+    assert copy.metadata["task"] == "intent"
+    assert copy.metadata["verified_against"] == {
+        "weights_digest": base["weights_digest"],
+        "base_sha256": manifest["model"]["sha256"],
+        "recipe": base["recipe"],
+        "status": status,
+    }
+    assert lora.check_adapter_file(copy, base) == []
+    original = lora.read_adapter(lora_file)
+    assert raw_tensors(final, copy) == raw_tensors(lora_file, original)
+    # The measured file is untouched.
+    assert hash_file(lora_file) == manifest["lora"]["sha256"]
+
+    sidecar = json.loads(final.with_suffix(".json").read_text(encoding="utf-8"))
+    assert sidecar == result.record
+    assert sidecar["artifact"] == str(final)
+    assert sidecar["sha256"] == file_hex
+    assert sidecar["tensors_sha256"] == tensors_sha256(lora_file, original)
+    assert sidecar["verify_status"] == status
+    assert sidecar["decision_written"] is True
+    assert sidecar["metadata"] == copy.metadata
+    # Nothing else is left beside it: no staging file, no work directory.
+    assert sorted(p.name for p in out.iterdir()) == sorted([final.name, f"{final.stem}.json"])
+
+
+def test_a_failed_gate_writes_the_copy_without_the_decision(tmp_path):
+    lora_file, base_artifact, manifest = measured(tmp_path, "failed_gate")
+
+    result, returned = bundle(base_artifact, lora_file, manifest, tmp_path / "out")
+
+    assert returned == "failed_gate"
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert result.artifact is not None
+    copy = lora.read_adapter(result.artifact)
+    assert copy.metadata is not None
+    assert copy.metadata["decision"] is None
+    assert copy.metadata["verified_against"]["status"] == "failed_gate"
+    assert lora.check_adapter_file(copy, manifest["lora"]["base"]) == []
+    assert result.record["decision_written"] is False
+    assert "without a decision (verify's status is failed_gate)" in (result.checks.checks[0].detail)
+
+
+def test_a_passed_verify_without_a_decision_section_writes_none(tmp_path):
+    lora_file, base_artifact, manifest = measured(tmp_path, payload=None)
+
+    result, returned = bundle(base_artifact, lora_file, manifest, tmp_path / "out")
+
+    assert returned == "passed"
+    assert result.artifact is not None
+    assert result.record["decision_written"] is False
+    assert lora.read_adapter(result.artifact).metadata["decision"] is None
+
+
+def test_bundling_provisions_the_env_when_asked(tmp_path):
+    lora_file, base_artifact, manifest = measured(tmp_path)
+    env = ProvisionedHostEnv()
+
+    result, _ = bundle_adapter(base_artifact, lora_file, manifest, tmp_path / "out", env=env)
+
+    assert result.checks.outcome is Outcome.PASSED
+    assert env.provisioned == 1
+
+
+def refused(result: AdapterResult, tmp_out: Path) -> str:
+    assert result.checks.outcome is Outcome.FAILED
+    assert result.artifact is None
+    assert not tmp_out.exists() or list(tmp_out.iterdir()) == []
+    (check,) = result.checks.checks
+    assert check.name == BUNDLE_CHECK
+    return check.detail
+
+
+def test_a_manifest_that_measured_no_lora_file_is_refused(tmp_path):
+    lora_file, base_artifact, manifest = measured(tmp_path)
+    del manifest["lora"]
+    env = HostEnv()
+
+    result, status = bundle(base_artifact, lora_file, manifest, tmp_path / "out", env)
+
+    assert "measured no LoRA file" in refused(result, tmp_path / "out")
+    assert status == "passed"
+    assert env.calls == []
+
+
+def test_another_lora_file_than_the_one_measured_is_refused(tmp_path):
+    lora_file, base_artifact, manifest = measured(tmp_path)
+    manifest["lora"]["sha256"] = "sha256:" + "0" * 64
+    env = HostEnv()
+
+    result, _ = bundle(base_artifact, lora_file, manifest, tmp_path / "out", env)
+
+    assert "is not the LoRA file verify measured" in refused(result, tmp_path / "out")
+    assert env.calls == []
+
+
+@pytest.mark.parametrize("prefixed", [True, False])
+def test_another_base_than_the_one_measured_is_refused(tmp_path, prefixed):
+    lora_file, base_artifact, manifest = measured(tmp_path)
+    manifest["model"]["sha256"] = ("sha256:" if prefixed else "") + "0" * 64
+    env = HostEnv()
+
+    result, _ = bundle(base_artifact, lora_file, manifest, tmp_path / "out", env)
+
+    assert "is not the base verify measured" in refused(result, tmp_path / "out")
+    assert env.calls == []
+
+
+def test_a_bare_base_digest_in_the_manifest_is_the_same_base(tmp_path):
+    lora_file, base_artifact, manifest = measured(tmp_path)
+    manifest["model"]["sha256"] = manifest["model"]["sha256"].split(":", 1)[1]
+
+    result, _ = bundle(base_artifact, lora_file, manifest, tmp_path / "out")
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+
+
+def test_both_mismatches_are_named_at_once(tmp_path):
+    lora_file, base_artifact, manifest = measured(tmp_path)
+    manifest["lora"]["sha256"] = "sha256:" + "0" * 64
+    manifest["model"]["sha256"] = "sha256:" + "0" * 64
+
+    result, _ = bundle(base_artifact, lora_file, manifest, tmp_path / "out")
+
+    detail = refused(result, tmp_path / "out")
+    assert "not the LoRA file" in detail and "not the base" in detail
+
+
+def test_a_measured_file_of_another_lineage_than_the_base_is_refused(tmp_path):
+    """Regression: the copy's metadata is rebuilt from the manifest's base section.
+
+    Checking only the copy could never fail on lineage or slots digest, so an
+    adapter keyed to another base was re-keyed to this one without a word.
+    """
+    lora_file, base_artifact, manifest = measured(tmp_path)
+    manifest["lora"]["base"] = make_base(revision="other")
+    env = HostEnv()
+    out = tmp_path / "out"
+
+    result, _ = bundle(base_artifact, lora_file, manifest, out, env)
+
+    assert "lineage_id" in refused(result, out)
+    assert env.calls == []
+
+
+def test_a_copy_whose_tensors_differ_is_refused_and_not_left(tmp_path, monkeypatch):
+    lora_file, base_artifact, manifest = measured(tmp_path)
+    digests = iter(["sha256:before", "sha256:after"])
+    monkeypatch.setattr(lora_export, "tensors_sha256", lambda path, adapter: next(digests))
+    out = tmp_path / "out"
+
+    result, _ = bundle(base_artifact, lora_file, manifest, out)
+
+    assert "tensors are not the measured file's" in refused(result, out)
+
+
+# ---------------------------------------------------------------------------
+# The CLI
+# ---------------------------------------------------------------------------
+
+
+def bundle_argv(
+    tmp_path: Path,
+    *extra: str,
+    manifest: Path | None = None,
+    base_model: str = "google/gemma-3-270m",
+    revision: str = "abc123",
+) -> list[str]:
+    argv = [
+        "bundle",
+        "--lora-file",
+        str(tmp_path / "task.lora"),
+        "--model",
+        str(tmp_path / "base.litertlm"),
+        "--output-dir",
+        str(tmp_path / "out"),
+        "--base-model",
+        base_model,
+        "--base-model-revision",
+        revision,
+        "--json",
+        *extra,
+    ]
+    if manifest is not None:
+        argv += ["--verify-manifest", str(manifest)]
+    return argv
+
+
+def write_manifest(tmp_path: Path, manifest: dict[str, Any]) -> Path:
+    path = tmp_path / "verify.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [("passed", 0), ("inconclusive", 2), ("failed_gate", 1), ("unmeasured", 3)],
+)
+def test_the_exit_code_is_verify_s_status_once_the_copy_is_written(
+    tmp_path, monkeypatch, capsys, status, code
+):
+    lora_file, base_artifact, manifest = measured(tmp_path, status)
+    env = ProvisionedHostEnv()
+    monkeypatch.setattr(
+        "litetune.cli.bundle_adapter", functools.partial(lora_export.bundle_adapter, env=env)
+    )
+    argv = bundle_argv(tmp_path, manifest=write_manifest(tmp_path, manifest))
+    argv[argv.index("--lora-file") + 1] = str(lora_file)
+    argv[argv.index("--model") + 1] = str(base_artifact)
+
+    assert main(argv) == code, capsys.readouterr().err
+
+    report = json.loads(capsys.readouterr().out)
+    assert report["adapter"]["verify_status"] == status
+    assert report["adapter"]["decision_written"] is (status in ("passed", "inconclusive"))
+    assert Path(report["adapter"]["artifact"]).is_file()
+    assert env.provisioned == 1
+
+
+def test_a_refused_bundle_exits_on_the_check_not_verify_s_status(tmp_path, monkeypatch, capsys):
+    seen: dict[str, Any] = {}
+
+    def fake_bundle(base_artifact, lora_file, manifest, output_dir, **kwargs):
+        seen.update(kwargs, manifest=manifest)
+        checks = CheckSet(name="lora-bundle")
+        checks.add(Check.failed(BUNDLE_CHECK, "not the base verify measured"))
+        return AdapterResult(checks=checks), "passed"
+
+    monkeypatch.setattr("litetune.cli.bundle_adapter", fake_bundle)
+    manifest = write_manifest(tmp_path, {"status": "passed", "lora": {"base": make_base()}})
+
+    code = main(bundle_argv(tmp_path, manifest=manifest))
+
+    assert code == 1
+    assert seen["manifest"]["status"] == "passed"
+    assert seen["auto_provision"] is True
+    assert json.loads(capsys.readouterr().out)["checks"]["outcome"] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("extra", "said"),
+    [
+        (["--declarations", "d.json"], "--declarations do(es) not apply with --lora-file"),
+        (["--adapter", "adapter"], "--adapter do(es) not apply with --lora-file"),
+        (
+            ["--declarations", "d.json", "--adapter", "adapter"],
+            "--declarations, --adapter do(es) not apply",
+        ),
+    ],
+)
+def test_flags_of_a_merged_bundle_are_refused_with_lora_file(
+    tmp_path, monkeypatch, capsys, extra, said
+):
+    monkeypatch.setattr("litetune.cli.bundle_adapter", _must_not_run)
+    manifest = write_manifest(tmp_path, {"status": "passed"})
+
+    code = main(bundle_argv(tmp_path, *extra, manifest=manifest))
+
+    assert code == 4
+    assert said in capsys.readouterr().err
+
+
+def test_lora_file_without_a_verify_manifest_is_refused(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("litetune.cli.bundle_adapter", _must_not_run)
+
+    code = main(bundle_argv(tmp_path))
+
+    assert code == 4
+    assert "--lora-file needs --verify-manifest" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("base_model", "revision"),
+    [("google/gemma-3-1b-it", "abc123"), ("google/gemma-3-270m", "other")],
+)
+def test_a_base_model_other_than_the_one_measured_is_refused(
+    tmp_path, monkeypatch, capsys, base_model, revision
+):
+    monkeypatch.setattr("litetune.cli.bundle_adapter", _must_not_run)
+    manifest = write_manifest(tmp_path, {"status": "passed", "lora": {"base": make_base()}})
+
+    code = main(bundle_argv(tmp_path, manifest=manifest, base_model=base_model, revision=revision))
+
+    assert code == 4
+    err = capsys.readouterr().err
+    assert f"--base-model {base_model} --base-model-revision {revision}" in err
+    assert "exported from google/gemma-3-270m at abc123" in err
+
+
+def _must_not_run(*args: Any, **kwargs: Any) -> Any:
+    raise AssertionError("bundle_adapter must not run for a refused request")

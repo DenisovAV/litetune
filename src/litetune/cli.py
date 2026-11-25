@@ -111,6 +111,7 @@ from litetune.lora_export import (
     BASE_TIMEOUT_S,
     DEFAULT_KV_CACHE_LENGTH,
     LoraBaseRequest,
+    bundle_adapter,
     convert_adapter,
     export_lora_base,
 )
@@ -1095,6 +1096,16 @@ def _add_bundle(sub) -> None:
         help=(
             "a `litetune verify --json` manifest whose measurements and status "
             "this bundle carries"
+        ),
+    )
+    bundle.add_argument(
+        "--lora-file",
+        type=Path,
+        help=(
+            "the .lora.tflite verify --lora-file measured, with --model the base it was "
+            "measured on: writes a copy of the file carrying the decision and its calibration "
+            "(when verify passed or was inconclusive) and the base build it was verified on. "
+            "The base is not copied: one base serves every adapter"
         ),
     )
     bundle.add_argument("--json", action="store_true", help="write the report to stdout")
@@ -2469,7 +2480,47 @@ def _embedding_bundle_input(model: Path) -> str | None:
     return None
 
 
+def _bundle_lora(args: argparse.Namespace) -> int:
+    """`bundle --lora-file`: the adapter, with the decision verify measured through it."""
+    given = [
+        flag
+        for flag, value in (
+            ("--declarations", args.declarations),
+            ("--adapter", args.adapter),
+        )
+        if value
+    ]
+    if given:
+        raise LoraError(f"{', '.join(given)} do(es) not apply with --lora-file")
+    if args.verify_manifest is None:
+        raise LoraError("--lora-file needs --verify-manifest: the decision it carries is verify's")
+    manifest = json.loads(Path(args.verify_manifest).read_text("utf-8"))
+    measured_base = (manifest.get("lora") or {}).get("base") or {}
+    named = (args.base_model, args.base_model_revision)
+    recorded = (measured_base.get("base_model"), measured_base.get("base_model_revision"))
+    if measured_base and named != recorded:
+        raise LoraError(
+            f"--base-model {named[0]} --base-model-revision {named[1]}, and the base verify "
+            f"measured was exported from {recorded[0]} at {recorded[1]}"
+        )
+    result, status = bundle_adapter(
+        args.model,
+        args.lora_file,
+        manifest,
+        args.output_dir,
+        auto_provision=not getattr(args, "no_provision", False),
+        events=_stream(),
+    )
+    lines = [f"  {c.outcome.value}: {c.name} — {c.detail}" for c in result.checks.checks]
+    _report({"checks": result.checks.as_dict(), "adapter": result.record}, lambda: lines, args.json)
+    if result.checks.outcome is not Outcome.PASSED:
+        return OUTCOME_EXIT_CODES[result.checks.outcome]
+    return EXIT_CODES.get(Status(status), EXIT_CODES[Status.FAILED_HARNESS])
+
+
 def _bundle(args: argparse.Namespace) -> int:
+    if getattr(args, "lora_file", None) is not None:
+        return _bundle_lora(args)
     events = _stream()
 
     if (what := _embedding_bundle_input(args.model)) is not None:
