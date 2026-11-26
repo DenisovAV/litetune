@@ -2040,6 +2040,9 @@ class TuneRequest:
     # base in float32 with the adapter merged in float32, the function the
     # slotted base computes with this adapter attached.
     delivery: str = field(default="merged", kw_only=True)
+    # With `delivery="adapter"`: `attention` adapts q, k, v and o (the slots
+    # LiteRT-LM names); `all` the seven projections, for a base with MLP slots.
+    adapter_targets: str = field(default="attention", kw_only=True)
 
     def __post_init__(self) -> None:
         if self.method not in METHODS:
@@ -2058,7 +2061,17 @@ class TuneRequest:
                     f"{', '.join(ADAPTER_LORA_TARGETS)}: LiteRT-LM has LoRA inputs for those and "
                     f"no others, and {list(self.lora_targets)} was asked"
                 )
-            object.__setattr__(self, "lora_targets", ADAPTER_LORA_TARGETS)
+            if self.adapter_targets not in ("attention", "all"):
+                raise TuneError(
+                    f"adapter_targets must be attention or all, got {self.adapter_targets!r}"
+                )
+            object.__setattr__(
+                self,
+                "lora_targets",
+                DEFAULT_LORA_TARGETS if self.adapter_targets == "all" else ADAPTER_LORA_TARGETS,
+            )
+        elif self.adapter_targets != "attention":
+            raise TuneError("--adapter-targets is read only with --delivery adapter")
         if self.prompt_mode is not None and not isinstance(self.prompt_mode, PromptMode):
             raise TuneError(
                 f"prompt_mode must be a PromptMode, got {self.prompt_mode!r}. The two conventions "

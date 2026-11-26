@@ -336,7 +336,7 @@ def test_peft_keys_refuse_one_missing_tensor():
 def test_peft_keys_refuse_stray_mlp_tensors():
     keys = [*all_peft_keys(2), "base_model.model.model.layers.0.mlp.gate_proj.lora_A.weight"]
 
-    with pytest.raises(LoraError, match="1 tensors that are not attention LoRA"):
+    with pytest.raises(LoraError, match="1 tensors of projections outside"):
         peft_keys(keys, layers=2)
 
 

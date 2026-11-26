@@ -66,6 +66,27 @@ FORMAT_VERSION = 1
 
 PROJECTIONS = ("q", "k", "v", "o")
 PEFT_PROJECTIONS = {"q": "q_proj", "k": "k_proj", "v": "v_proj", "o": "o_proj"}
+
+# MLP slots. The runtime has no name for them: `kLoRAInputNamePattern` admits
+# `lora_atten_{q,k,v,o}_{a,b}_prime_weight_<digits>` and nothing else, and
+# `LoRA::Init` binds an input by that name and its byte size alone -- the layer
+# number is never checked against the model's layers, and the one rule across
+# inputs is a rank dimension they all share. So a base can carry the MLP's
+# gate, up and down projections as `lora_atten_q_{a,b}_prime_weight_<offset +
+# layer>`, offsets far past any layer count, and a stock LiteRT-LM v0.20.0
+# binds them as it binds attention. Undocumented behaviour: the scheme is
+# recorded in `litetune.lora_base` (`mlp_slots`), and a parity check is what
+# says a given runtime still honours it.
+MLP_PROJECTIONS = ("gate", "up", "down")
+PEFT_MLP_PROJECTIONS = {"gate": "gate_proj", "up": "up_proj", "down": "down_proj"}
+MLP_SLOT_OFFSETS = {"gate": 1000, "up": 2000, "down": 3000}
+MLP_SLOT_PROJECTION = "q"
+MLP_SLOT_SCHEME = {
+    "name": "lora_atten_q_{a,b}_prime_weight_<offset + layer>",
+    "offsets": MLP_SLOT_OFFSETS,
+}
+ALL_TARGETS = PROJECTIONS + MLP_PROJECTIONS
+PEFT_NAMES = {**PEFT_PROJECTIONS, **PEFT_MLP_PROJECTIONS}
 SLOT_DTYPE = "float32"
 
 # The text part of `kLoRAInputNamePattern`; the GPU-artisan names beside it are
@@ -117,6 +138,8 @@ class AttentionGeometry:
     num_heads: int
     num_kv_heads: int
     head_dim: int
+    # The MLP's width: needed only for a base with MLP slots.
+    intermediate_size: int | None = None
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> AttentionGeometry:
@@ -133,24 +156,47 @@ class AttentionGeometry:
             ) from exc
         kv = int(text.get("num_key_value_heads") or heads)
         head_dim = int(text.get("head_dim") or hidden // heads)
-        return cls(layers, hidden, heads, kv, head_dim)
+        inter = text.get("intermediate_size")
+        return cls(layers, hidden, heads, kv, head_dim, int(inter) if inter else None)
 
     def as_dict(self) -> dict[str, int]:
-        return {
+        out = {
             "layers": self.layers,
             "hidden_size": self.hidden_size,
             "num_heads": self.num_heads,
             "num_kv_heads": self.num_kv_heads,
             "head_dim": self.head_dim,
         }
+        if self.intermediate_size is not None:
+            out["intermediate_size"] = self.intermediate_size
+        return out
 
 
 def slot_name(projection: str, half: str, layer: int) -> str:
     return f"lora_atten_{projection}_{half}_prime_weight_{layer}"
 
 
-def slot_shapes(geometry: AttentionGeometry, rank: int) -> dict[str, tuple[int, int]]:
-    """Every slot's `(rows, columns)`, layer by layer, in the order q, k, v, o and a, b."""
+def mlp_slot_name(projection: str, half: str, layer: int) -> str:
+    return slot_name(MLP_SLOT_PROJECTION, half, MLP_SLOT_OFFSETS[projection] + layer)
+
+
+def slot_target(name: str) -> tuple[str, str, int]:
+    """`(projection, half, layer)` a slot name stands for, MLP slots included."""
+    found = SLOT_NAME_RE.fullmatch(name)
+    if found is None:
+        raise LoraError(f"{name} is not a LoRA slot name")
+    projection, half, index = found[1], found[2], int(found[3])
+    for mlp, offset in sorted(MLP_SLOT_OFFSETS.items(), key=lambda kv: -kv[1]):
+        if index >= offset and projection == MLP_SLOT_PROJECTION:
+            return mlp, half, index - offset
+    return projection, half, index
+
+
+def slot_shapes(
+    geometry: AttentionGeometry, rank: int, mlp: bool = False
+) -> dict[str, tuple[int, int]]:
+    """Every slot's `(rows, columns)`: attention layer by layer (q, k, v, o; a, b), then the
+    MLP's gate, up and down when `mlp`, under `MLP_SLOT_OFFSETS`."""
     q_out = geometry.num_heads * geometry.head_dim
     kv_out = geometry.num_kv_heads * geometry.head_dim
     io = {
@@ -165,7 +211,21 @@ def slot_shapes(geometry: AttentionGeometry, rank: int) -> dict[str, tuple[int, 
             fan_in, fan_out = io[projection]
             shapes[slot_name(projection, "a", layer)] = (fan_in, rank)
             shapes[slot_name(projection, "b", layer)] = (rank, fan_out)
+    if mlp:
+        if not geometry.intermediate_size:
+            raise LoraError("MLP slots need the model's intermediate_size")
+        inter, hidden = geometry.intermediate_size, geometry.hidden_size
+        mlp_io = {"gate": (hidden, inter), "up": (hidden, inter), "down": (inter, hidden)}
+        for layer in range(geometry.layers):
+            for projection in MLP_PROJECTIONS:
+                fan_in, fan_out = mlp_io[projection]
+                shapes[mlp_slot_name(projection, "a", layer)] = (fan_in, rank)
+                shapes[mlp_slot_name(projection, "b", layer)] = (rank, fan_out)
     return shapes
+
+
+def has_mlp_slots(base: Mapping[str, Any]) -> bool:
+    return "gate" in (base.get("targets") or ())
 
 
 def slots_digest(shapes: Mapping[str, Sequence[int]], dtype: str = SLOT_DTYPE) -> str:
@@ -192,7 +252,12 @@ def compare_slots(
 
 
 def lineage_id(
-    base_model: str, revision: str | None, family: str | None, rank: int, layers: int
+    base_model: str,
+    revision: str | None,
+    family: str | None,
+    rank: int,
+    layers: int,
+    targets: Sequence[str] = PROJECTIONS,
 ) -> str:
     """Which checkpoint a base was exported from and for which slots.
 
@@ -200,15 +265,17 @@ def lineage_id(
     orphan every adapter trained for the base. What a toolchain or a recipe does
     change -- the bytes -- is `weights_digest`'s to pin.
     """
-    payload = {
+    payload: dict[str, Any] = {
         "base_model": base_model,
         "revision": revision,
         "family": family,
         "rank": rank,
         "layers": layers,
-        "targets": list(PROJECTIONS),
+        "targets": list(targets),
         "scale": "alpha/r folded into a_prime",
     }
+    if tuple(targets) != PROJECTIONS:
+        payload["mlp_slots"] = MLP_SLOT_SCHEME
     return "sha256:" + hashlib.sha256(_canonical_json(payload)).hexdigest()
 
 
@@ -229,9 +296,12 @@ class PeftAdapter:
     alpha: float
     scale: float
     base_model: str | None
+    targets: tuple[str, ...] = PROJECTIONS
 
 
-def check_adapter_config(config: Mapping[str, Any], slot_rank: int) -> PeftAdapter:
+def check_adapter_config(
+    config: Mapping[str, Any], slot_rank: int, slot_targets: Sequence[str] = PROJECTIONS
+) -> PeftAdapter:
     """The adapter's rank and scale, or a refusal naming every reason.
 
     Only plain LoRA on exactly q, k, v and o converts. Each refusal is a
@@ -256,9 +326,18 @@ def check_adapter_config(config: Mapping[str, Any], slot_rank: int) -> PeftAdapt
     if config.get("layers_to_transform") or config.get("layers_pattern"):
         reasons.append("the adapter covers only some layers")
     targets = config.get("target_modules")
-    wanted = set(PEFT_PROJECTIONS.values())
-    if isinstance(targets, str) or not targets or set(targets) != wanted:
-        reasons.append(f"target_modules is {targets!r}, not exactly {sorted(wanted)}")
+    # Attention alone fits any base; attention and the MLP need a base with MLP slots.
+    allowed = [set(PEFT_PROJECTIONS.values())]
+    if tuple(slot_targets) == ALL_TARGETS:
+        allowed.append(set(PEFT_NAMES.values()))
+    trained: tuple[str, ...] = PROJECTIONS
+    if isinstance(targets, str) or not targets or set(targets) not in allowed:
+        reasons.append(
+            f"target_modules is {targets!r}, not exactly one of "
+            f"{[sorted(a) for a in allowed]} (the base's slots: {list(slot_targets)})"
+        )
+    elif set(targets) == set(PEFT_NAMES.values()):
+        trained = ALL_TARGETS
     try:
         rank = int(config["r"])
         alpha = float(config["lora_alpha"])
@@ -273,18 +352,21 @@ def check_adapter_config(config: Mapping[str, Any], slot_rank: int) -> PeftAdapt
             reasons.append(f"rank {rank} is not positive")
     if reasons:
         raise LoraError("the adapter cannot be delivered at session level: " + "; ".join(reasons))
-    return PeftAdapter(rank, alpha, alpha / rank, config.get("base_model_name_or_path"))
+    return PeftAdapter(rank, alpha, alpha / rank, config.get("base_model_name_or_path"), trained)
 
 
 PEFT_KEY_RE = re.compile(
-    r"^(?P<prefix>.*?)\.(?P<layer>\d+)\.self_attn\.(?P<proj>[qkvo])_proj\.lora_(?P<half>[AB])\.weight$"
+    r"^(?P<prefix>.*?)\.(?P<layer>\d+)\.(?:self_attn|mlp)\."
+    r"(?P<proj>[qkvo]|gate|up|down)_proj\.lora_(?P<half>[AB])\.weight$"
 )
 
 
-def peft_keys(keys: Sequence[str], layers: int) -> dict[tuple[str, str, int], str]:
+def peft_keys(
+    keys: Sequence[str], layers: int, targets: Sequence[str] = PROJECTIONS
+) -> dict[tuple[str, str, int], str]:
     """Each `(projection, half, layer)` to its safetensors key, or a refusal.
 
-    The set must be exactly layers x 4 projections x {A, B}: a missing layer
+    The set must be exactly layers x `targets` x {A, B}: a missing layer
     would be zero-filled by the runtime without complaint.
     """
     found: dict[tuple[str, str, int], str] = {}
@@ -297,16 +379,21 @@ def peft_keys(keys: Sequence[str], layers: int) -> dict[tuple[str, str, int], st
             continue
         prefixes.add(match["prefix"])
         found[(match["proj"], match["half"].lower(), int(match["layer"]))] = key
-    expected = {(p, h, i) for p in PROJECTIONS for h in ("a", "b") for i in range(layers)}
+    expected = {(p, h, i) for p in targets for h in ("a", "b") for i in range(layers)}
     problems = []
     if strays:
-        problems.append(f"{len(strays)} tensors that are not attention LoRA, e.g. {strays[0]}")
+        problems.append(f"{len(strays)} tensors that are not projection LoRA, e.g. {strays[0]}")
     if len(prefixes) > 1:
         problems.append(f"layers under more than one prefix: {sorted(prefixes)}")
     if missing := sorted(expected - set(found)):
         problems.append(f"{len(missing)} missing, e.g. {missing[0]}")
-    if extra := sorted(set(found) - expected):
-        problems.append(f"{len(extra)} beyond the base's {layers} layers, e.g. {extra[0]}")
+    extra = sorted(set(found) - expected)
+    if outside := [k for k in extra if k[0] not in targets]:
+        problems.append(
+            f"{len(outside)} tensors of projections outside {list(targets)}, e.g. {outside[0]}"
+        )
+    if beyond := [k for k in extra if k[0] in targets]:
+        problems.append(f"{len(beyond)} beyond the base's {layers} layers, e.g. {beyond[0]}")
     if problems:
         raise LoraError("the adapter's tensors do not match the base: " + "; ".join(problems))
     return found
@@ -327,9 +414,11 @@ def base_payload(
     geometry: AttentionGeometry,
     weights_digest: str,
     exporter: Mapping[str, str],
+    mlp: bool = False,
 ) -> dict[str, Any]:
     """The `litetune.lora_base` section's JSON."""
-    shapes = slot_shapes(geometry, rank)
+    shapes = slot_shapes(geometry, rank, mlp)
+    targets = ALL_TARGETS if mlp else PROJECTIONS
     return {
         "format": BASE_FORMAT,
         "version": FORMAT_VERSION,
@@ -338,11 +427,12 @@ def base_payload(
         "family": family,
         "recipe": recipe,
         "rank": rank,
-        "targets": list(PROJECTIONS),
+        "targets": list(targets),
+        "mlp_slots": MLP_SLOT_SCHEME if mlp else None,
         "geometry": geometry.as_dict(),
         "slot_dtype": SLOT_DTYPE,
         "slots_digest": slots_digest(shapes),
-        "lineage_id": lineage_id(base_model, revision, family, rank, geometry.layers),
+        "lineage_id": lineage_id(base_model, revision, family, rank, geometry.layers, targets),
         "weights_digest": weights_digest,
         "exporter": dict(exporter),
     }
@@ -369,7 +459,9 @@ def adapter_metadata(
         "rank_trained": adapter.rank,
         "alpha": adapter.alpha,
         "scale_folded": True,
-        "targets": list(PROJECTIONS),
+        # What the adapter trained; on a base with MLP slots an attention-only
+        # adapter fills the MLP's with zeros.
+        "targets": list(adapter.targets),
         "dtype": SLOT_DTYPE,
         "task": task,
         # Set by `bundle` from a verify manifest: the exact base the adapter's
@@ -581,7 +673,9 @@ def check_adapter_file(adapter: AdapterFile, base: Mapping[str, Any]) -> list[st
             f"lora_rank is {adapter.rank}, the base's slots are rank {base.get('rank')}"
         )
     geometry = AttentionGeometry(**base["geometry"])
-    problems += compare_slots(slot_shapes(geometry, int(base["rank"])), adapter.shapes())
+    problems += compare_slots(
+        slot_shapes(geometry, int(base["rank"]), has_mlp_slots(base)), adapter.shapes()
+    )
     if adapter.metadata is None:
         problems.append(f"the file carries no {ADAPTER_METADATA_NAME} metadata")
     else:

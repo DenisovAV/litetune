@@ -187,6 +187,12 @@ def from_peft(spec, rank):
     entries = []
     for slot in spec["slots"]:
         name, key, half, shape = slot["name"], slot["key"], slot["half"], tuple(slot["shape"])
+        if key is None:
+            # A slot the adapter did not train (an attention-only adapter on a
+            # base with MLP slots): zeros, written rather than left to the
+            # runtime's zero-fill, so every slot of the file is accounted for.
+            entries.append((name, np.zeros(shape, dtype="<f4")))
+            continue
         w = weights[key]
         if half == "a":  # lora_A (r, in) -> (in, R)
             r, fan_in = w.shape
@@ -274,14 +280,16 @@ def adapter_spec(
     geometry = lora.AttentionGeometry(**base["geometry"])
     rank = int(base["rank"])
     slots = []
-    for name, shape in lora.slot_shapes(geometry, rank).items():
-        found = lora.SLOT_NAME_RE.fullmatch(name)
-        assert found is not None
-        projection, half, layer = found[1], found[2], int(found[3])
+    for name, shape in lora.slot_shapes(geometry, rank, lora.has_mlp_slots(base)).items():
+        projection, half, layer = lora.slot_target(name)
+        if projection not in adapter.targets:
+            key = None
+        else:
+            key = keys[(projection, half, layer)]
         slots.append(
             {
                 "name": name,
-                "key": keys[(projection, half, layer)],
+                "key": key,
                 "half": half,
                 "shape": list(shape),
             }

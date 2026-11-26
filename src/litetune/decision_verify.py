@@ -1817,6 +1817,16 @@ def _check_lora(
                     problems.append(f"the float twin's {key} is not the base's")
             if twin.get("recipe") != "none":
                 problems.append(f"the float twin's recipe is {twin.get('recipe')!r}, not none")
+    if lora.has_mlp_slots(base) and job.float_twin is None:
+        # MLP slots rest on undocumented runtime behaviour (`lora.MLP_SLOT_OFFSETS`).
+        # A runtime that stopped binding them would zero-fill them and still
+        # answer -- as the attention-only model. The float twin's per-token
+        # comparison with the reference is what shows they were bound.
+        problems.append(
+            "the base has MLP slots, which LiteRT-LM binds by undocumented behaviour: pass "
+            "--float-twin (the --recipe none export of the same base) so that the runtime is "
+            "shown to bind them on this checkpoint"
+        )
     if problems:
         return Check.failed(LORA_CHECK, "; ".join(problems[:5]), observed={"problems": problems})
     meta = adapter.metadata or {}

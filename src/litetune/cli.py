@@ -753,6 +753,15 @@ def _add_tune(sub) -> None:
     tune.add_argument("--lora-alpha", type=int, help="default 32")
     tune.add_argument("--lora-dropout", type=float, help="default 0.05")
     tune.add_argument(
+        "--adapter-targets",
+        choices=("attention", "all"),
+        help=(
+            "with --delivery adapter: attention (default) trains q, k, v and o, which fit any "
+            "slotted base; all trains the seven projections, for a base exported with "
+            "--lora-slot-targets all"
+        ),
+    )
+    tune.add_argument(
         "--delivery",
         choices=list(DELIVERIES),
         help=(
@@ -986,6 +995,16 @@ def _add_convert(sub) -> None:
             "through litert-torch's converter, which export_hf is not; FunctionGemma and Gemma 3 "
             "270M/1B only. 0: the same converter without slots, the merged twin a base and "
             "adapter are compared with"
+        ),
+    )
+    convert.add_argument(
+        "--lora-slot-targets",
+        choices=("attention", "all"),
+        help=(
+            "with --lora-slots: attention (default) gives q, k, v and o slots, the ones LiteRT-LM "
+            "names; all adds the MLP's gate, up and down under attention slot names with indices "
+            "past the last layer, which a stock LiteRT-LM 0.20.0 binds by name and size "
+            "(undocumented; recorded in the base's litetune.lora_base section)"
         ),
     )
     convert.add_argument(
@@ -1648,6 +1667,7 @@ _LLM_ONLY_TUNE_FLAGS = (
     ("lora_dropout", "--lora-dropout"),
     ("attn_implementation", "--attn-implementation"),
     ("delivery", "--delivery"),
+    ("adapter_targets", "--adapter-targets"),
 )
 
 # What `TuneRequest` takes for the flags above when they were not given.
@@ -1662,6 +1682,7 @@ _TUNE_DEFAULTED = (
     "lora_dropout",
     "attn_implementation",
     "delivery",
+    "adapter_targets",
 )
 
 
@@ -2014,6 +2035,7 @@ def _convert_lora(args: argparse.Namespace) -> int:
             recipe=recipe,
             rank=args.lora_slots,
             kv_cache_length=args.kv_cache_length or DEFAULT_KV_CACHE_LENGTH,
+            mlp=args.lora_slot_targets == "all",
             auto_provision=not args.no_provision,
             timeout_s=args.timeout_s if args.timeout_s is not None else BASE_TIMEOUT_S,
         )
@@ -2027,6 +2049,10 @@ def _convert_lora(args: argparse.Namespace) -> int:
 
 
 def _convert(args: argparse.Namespace) -> int:
+    if args.lora_slot_targets is not None and args.lora_slots is None:
+        # Refused rather than ignored: a plain convert or `--for-base` would
+        # otherwise run as if the MLP slots had been asked for and not given.
+        raise LoraError("--lora-slot-targets is read only with --lora-slots")
     if args.lora_slots is not None or args.for_base is not None:
         return _convert_lora(args)
     if args.kv_cache_length is not None:

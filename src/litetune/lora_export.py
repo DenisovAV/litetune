@@ -95,11 +95,80 @@ sys.modules["tensorflow.lite.python.schema_py_generated"] = _schema
 sys.modules["tensorflow.lite.python"].schema_py_generated = _schema
 
 import torch
+from torch.utils import _pytree as pytree
 from litert_torch.generative.layers import kv_cache as kv_lib
 from litert_torch.generative.layers import lora as lora_utils
 from litert_torch.generative.utilities import converter
 from litert_torch.generative.utilities import litertlm_builder
 from litert_torch.generative.utilities.export_config import ExportConfig
+
+
+MLP_OFFSETS = {"gate": 1000, "up": 2000, "down": 3000}
+
+
+class SlottedLoRA:
+    """Attention LoRA (litert-torch's own entries) and, per layer, the MLP's gate, up, down.
+
+    Flattened under the names the runtime binds: attention as litert-torch names
+    it, the MLP as `atten_q_{a,b}_prime_weight_<offset + layer>` (lora.MLP_SLOT_OFFSETS).
+    """
+
+    def __init__(self, adapters, mlp):
+        self.adapters, self.mlp = tuple(adapters), tuple(mlp)
+
+    def get_rank(self):
+        return self.adapters[0].attention.query.a_prime.shape[1]
+
+
+def _flatten_slotted(obj):
+    flat, (attn_names, _) = lora_utils._flatten_lora(lora_utils.LoRA(obj.adapters))
+    values, names = list(flat), list(attn_names)
+    for layer, weights in enumerate(obj.mlp):
+        for proj, w in zip(("gate", "up", "down"), weights):
+            for half, t in (("a", w.a_prime), ("b", w.b_prime)):
+                values.append(t)
+                names.append(f"atten_q_{half}_prime_weight_{MLP_OFFSETS[proj] + layer}")
+    return values, [names, len(obj.adapters)]
+
+
+def _unflatten_slotted(values, context):
+    names, layers = context
+    n_attn = layers * 8
+    attn = lora_utils._unflatten_lora(list(values[:n_attn]), (names[:n_attn], []))
+    rest = list(values[n_attn:])
+    mlp = []
+    for layer in range(layers):
+        ws = []
+        for _ in range(3):
+            a, b = rest.pop(0), rest.pop(0)
+            ws.append(lora_utils.LoRAWeight(a_prime=a, b_prime=b))
+        mlp.append(tuple(ws))
+    return SlottedLoRA(attn.adapters, mlp)
+
+
+def _flatten_slotted_with_keys(obj):
+    values, (names, _) = _flatten_slotted(obj)
+    return [(pytree.MappingKey(k), v) for k, v in zip(names, values)], names
+
+
+def register_slotted():
+    pytree.register_pytree_node(
+        SlottedLoRA, _flatten_slotted, _unflatten_slotted,
+        flatten_with_keys_fn=_flatten_slotted_with_keys, serialized_type_name="",
+    )
+
+
+def ff_with_lora(ff, x, weights):
+    """Gemma 3's gated feed-forward with LoRA on gate, up and down: PEFT's, term for term."""
+    if not ff.config.use_separate_gating:
+        raise SystemExit("MLP slots need a feed-forward with separate gating")
+    gate_w, up_w, down_w = weights
+    xn = ff.pre_ff_norm(x)
+    gate = ff.w1(xn) + torch.matmul(torch.matmul(xn, gate_w.a_prime), gate_w.b_prime)
+    up = ff.w3(xn) + torch.matmul(torch.matmul(xn, up_w.a_prime), up_w.b_prime)
+    h = ff.act(gate) * up
+    out = ff.w2(h) + torch.matmul(torch.matmul(h, down_w.a_prime), down_w.b_prime)
+    return ff.post_ff_norm(out)
 
 
 def patch_gemma3():
@@ -108,11 +177,13 @@ def patch_gemma3():
     rope_lib, kv_utils = g3.rotary_pos_emb, g3.kv_utils
 
     def block_forward(self, x, rope=None, mask=None, input_pos=None, kv_cache=None, lora=None):
+        attn_lora, mlp_lora = lora if isinstance(lora, tuple) else (lora, None)
         attn_out, kv = self.atten_func(
-            self.pre_atten_norm(x), rope, mask, input_pos, kv_cache, lora
+            self.pre_atten_norm(x), rope, mask, input_pos, kv_cache, attn_lora
         )
         x = x + self.post_atten_norm(attn_out)
-        return x + self.ff(x), kv
+        ff_out = self.ff(x) if mlp_lora is None else ff_with_lora(self.ff, x, mlp_lora)
+        return x + ff_out, kv
 
     def decoder_forward(self, tokens, input_pos, kv_cache, input_embeds=None, mask=None,
                         image_indices=None, lora=None, export_config=None):
@@ -133,8 +204,13 @@ def patch_gemma3():
                  for i in range(self.config.num_layers)]
         x, entries = input_embeds, []
         for i, block in enumerate(self.transformer_blocks):
-            x, kv = block(x, rope[i], masks[i], input_pos, kv_cache.caches[i],
-                          lora=lora.adapters[i] if lora is not None else None)
+            if lora is None:
+                entry = None
+            elif isinstance(lora, SlottedLoRA):
+                entry = (lora.adapters[i], lora.mlp[i])
+            else:
+                entry = lora.adapters[i]
+            x, kv = block(x, rope[i], masks[i], input_pos, kv_cache.caches[i], lora=entry)
             entries.append(kv)
         cache = kv_utils.KVCache(tuple(entries))
         prefill = torch.numel(input_pos) > 1
@@ -147,8 +223,8 @@ def patch_gemma3():
     return g3
 
 
-def patch_slot_shapes():
-    """Size k and v slots for every KV group, q and o for every head."""
+def patch_slot_shapes(mlp=False):
+    """Size k and v slots for every KV group, q and o for every head; and the MLP's."""
     def generator(tensor_generator, rank, config, dtype=torch.float32):
         adapters = []
         for i in range(config.num_layers):
@@ -168,7 +244,24 @@ def patch_slot_shapes():
                 value=w((emb, rank), (rank, kv_out)),
                 output=w((q_out, rank), (rank, emb)),
             )))
-        return lora_utils.LoRA(tuple(adapters))
+        if not mlp:
+            return lora_utils.LoRA(tuple(adapters))
+        layers = []
+        for i in range(config.num_layers):
+            inter = config.block_config(i).ff_config.intermediate_size
+            emb = config.embedding_dim
+
+            def w2(a, b):
+                return lora_utils.LoRAWeight(
+                    a_prime=tensor_generator(a, dtype), b_prime=tensor_generator(b, dtype)
+                )
+
+            layers.append((
+                w2((emb, rank), (rank, inter)),
+                w2((emb, rank), (rank, inter)),
+                w2((inter, rank), (rank, emb)),
+            ))
+        return SlottedLoRA(adapters, layers)
 
     lora_utils.LoRA._from_tensor_generator = classmethod(
         lambda cls, tensor_generator, rank, config, dtype=torch.float32: generator(
@@ -246,7 +339,9 @@ def main(spec):
         from huggingface_hub import snapshot_download
         checkpoint = snapshot_download(checkpoint, revision=spec.get("revision"))
     if spec["rank"]:
-        patch_slot_shapes()
+        if spec.get("mlp"):
+            register_slotted()
+        patch_slot_shapes(bool(spec.get("mlp")))
         patch_signature_names()
     model = build_model(spec, checkpoint)
     ec = ExportConfig()
@@ -400,6 +495,8 @@ class LoraBaseRequest:
     recipe: str
     rank: int = lora.DEFAULT_SLOT_RANK
     revision: str | None = None
+    # Slots for the MLP's gate, up and down too (`lora.MLP_SLOT_OFFSETS`).
+    mlp: bool = False
     prefill_lengths: Sequence[int] = DEFAULT_PREFILL_LENGTHS
     kv_cache_length: int = DEFAULT_KV_CACHE_LENGTH
     env: envs.StageEnv = envs.EXPORT
@@ -409,6 +506,8 @@ class LoraBaseRequest:
     def __post_init__(self) -> None:
         if self.rank:
             lora.check_slot_rank(self.rank)
+        elif self.mlp:
+            raise lora.LoraError("MLP slots need a slot rank; --lora-slots 0 exports none")
         if self.recipe not in LEGACY_RECIPES:
             raise lora.LoraError(
                 f"recipe {self.recipe!r} has no counterpart in litert-torch's converter, which "
@@ -468,7 +567,8 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
 
     out_dir = request.output_dir / request.recipe
     out_dir.mkdir(parents=True, exist_ok=True)
-    stem = Path(base_model).name + (f".lora{request.rank}" if request.rank else ".merged-legacy")
+    slots = f".lora{request.rank}" + ("-mlp" if request.mlp else "")
+    stem = Path(base_model).name + (slots if request.rank else ".merged-legacy")
     artifact = out_dir / f"{stem}.litertlm"
     if request.auto_provision:
         request.env.provision(events=events)
@@ -482,6 +582,7 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
             "revision": revision,
             "builder": rules.lora_slots_exporter,
             "rank": request.rank,
+            "mlp": request.mlp,
             "quantize": LEGACY_RECIPES[request.recipe],
             "prefill_lengths": list(request.prefill_lengths),
             "kv_cache_length": request.kv_cache_length,
@@ -514,7 +615,7 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
     if revision is None:
         revision = report.get("resolved_revision")
 
-    expected = lora.slot_shapes(geometry, request.rank) if request.rank else None
+    expected = lora.slot_shapes(geometry, request.rank, request.mlp) if request.rank else None
     problems = check_signatures(report["signatures"], expected)
     if problems:
         checks.add(
@@ -549,6 +650,7 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
             rank=request.rank,
             geometry=geometry,
             weights_digest=report["weights_digest"],
+            mlp=request.mlp,
             exporter={
                 "converter": "litert_torch.generative.utilities.converter",
                 "quantize": LEGACY_RECIPES[request.recipe],
@@ -685,7 +787,9 @@ def convert_adapter(
                 "with LoRA slots by litetune (`convert --lora-slots`)"
             )
         config = json.loads((adapter_dir / "adapter_config.json").read_text("utf-8"))
-        peft = lora.check_adapter_config(config, int(base["rank"]))
+        peft = lora.check_adapter_config(
+            config, int(base["rank"]), tuple(base.get("targets") or lora.PROJECTIONS)
+        )
         if (
             peft.base_model
             and base.get("base_model")
@@ -696,7 +800,7 @@ def convert_adapter(
             )
         weights = adapter_dir / "adapter_model.safetensors"
         geometry = lora.AttentionGeometry(**base["geometry"])
-        keys = lora.peft_keys(safetensors_keys(weights), geometry.layers)
+        keys = lora.peft_keys(safetensors_keys(weights), geometry.layers, peft.targets)
     except (lora.LoraError, OSError, ValueError, KeyError) as exc:
         checks.add(Check.failed(ADAPTER_CHECK, str(exc)))
         return result
