@@ -298,6 +298,51 @@ September's on both backends, though 4 of 20 GPU rows and 5 of 20 CPU rows retur
 different calls. *First call exact* compares a reply's first call only; comparing every
 call, the `fp32` GPU rows are 13 of 20 exact on 0.18.0 and 14 in September.
 
+### On LiteRT-LM 0.20.0
+
+Measured 2026-11-26 on Linux x86-64 as *On LiteRT-LM 0.19.1* below was, with the same data,
+flags and hardware (`Intel(R) Xeon(R) CPU @ 2.20GHz`, every reference on an NVIDIA
+A100-SXM4-40GB): one checkpoint per row, tuned once by the change that moves `verify` to
+litert-lm 0.20.0, then converted and verified twice -- by litetune 0.9.1 (`verify` on
+litert-lm 0.19.1) and by that change (`verify` on 0.20.0). Both export with the same set,
+`litert-torch-nightly` 0.10.0.dev20260926 and litert-lm-builder 0.18.0.
+
+| model | 0.19.1 (litetune 0.9.1) | 0.20.0 |
+|---|---|---|
+| gemma-3-270m-it | 0.6567 vs 0.6733, +0.0167 (30) | the same |
+| Qwen2.5-0.5B-Instruct | 0.7683 vs 0.7717, +0.0033 (14) | the same |
+| Qwen3-0.6B | 0.7000 vs 0.7000, 0.0000 (20) | the same |
+| Qwen3.5-0.8B | 0.7867 vs 0.7833, −0.0033 (10) | the same |
+| granite-4.1-3b | 0.7933 vs 0.7917, −0.0017 (9) | the same |
+| MiniCPM5-1B | 0.7183 vs 0.7233, +0.0050 (17) | the same |
+| functiongemma-270m-it, tool path | 0.9125 vs 0.9250, +0.0125 (10) | the same |
+| gemma-3-270m-it, decision | mode `plain`: mean KL 4.48e-04, twin 4.20e-05 nats | mode `plain`: the same |
+| Qwen3-0.6B, decision | mode `plain`: mean KL 1.17e-03, twin 1.49e-04 nats | mode `plain`: the same |
+
+The cells read as in the 0.19.1 table. Every run passed on both runtimes, and every value
+the two manifests of a row report under `quality`, `cost`, `gates`, `decision` and
+`liveness` was equal -- 101 to 105 per row. On 0.20.0 the decision self-check says `not
+dropped` and picks mode `plain`, as on 0.19.1. The rows are the same numbers as on 0.19.1
+for each model, so the 0.18.0 and 0.17.1 rows above them still hold for these checkpoints.
+
+**EmbeddingGemma 2 pictures differ.** One int8 file of the three-question fine-tune of
+*EmbeddingGemma 2 on images: several questions*, verified on the steer question's 3,386
+held-out pictures on a Mac mini's CPU (Apple M5 Pro, `--threads 4`): the 10-shot decider
+scored 0.8682 on 0.19.1 and 0.8621 on 0.20.0, against 0.8719 for the float32 fine-tune
+(cost +0.0037 and +0.0098, inconclusive both times; one 0.20.0 draw +0.0133 ± 0.0073). On
+200 of those pictures and 20 texts the same file's text vectors were bit-identical on the
+two runtimes and its picture vectors were not (mean cosine 0.978, lowest 0.652). The
+difference is the runtime's resize: both runtimes resize a 600×180 picture to 720×192 (540
+patches, their own log line), and pictures given already at 768×192, which neither resizes,
+came out bit-identical on 60 of 60. LiteRT-LM 0.20.0 calls the same `stbir_resize` of the
+same stb commit with the same filter, but from a private copy (`stb_resize.cc`,
+`STB_IMAGE_RESIZE_STATIC`, commit 72695230), so that it "neither exports nor clashes with
+the stbir_* symbols of other stb_image_resize (v1 or v2) implementations linked into the
+same binary"; 0.19.1's macOS library carries a stb_image_resize v1 symbol,
+`_stbir__resize_arbitrary`. Which copy ran in 0.19.1 is not established, nor which resize
+is the closer to the processor the fine-tune trained with. Picture vectors from 0.19.1 and
+0.20.0 are not interchangeable.
+
 ### On LiteRT-LM 0.19.1
 
 Measured 2026-11-08 and 2026-11-09 on Linux x86-64: one checkpoint per row, tuned once by the

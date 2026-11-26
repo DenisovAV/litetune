@@ -103,10 +103,10 @@ PROBE_ROWS = 4
 AGREEMENT_FLOOR = 0.95
 TWIN_TOLERANCE = 1e-3
 # The runtime the method was measured correct on, against PyTorch, on a float32
-# bundle: mode `once` on 0.18.0 (2026-10-16), mode `plain` on 0.19.1
-# (MEASUREMENTS.md, "On LiteRT-LM 0.19.1"). On another, only a float twin shows
+# bundle: mode `once` on 0.18.0 (2026-10-16), mode `plain` on 0.19.1 and 0.20.0
+# (MEASUREMENTS.md, "On LiteRT-LM 0.20.0"). On another, only a float twin shows
 # it still is.
-MEASURED_RUNTIME = "0.19.1"
+MEASURED_RUNTIME = "0.20.0"
 
 # Seconds: a start-up allowance, then a budget per row. At 151 options the
 # runtime took 7.2 s a decision on a server CPU; a phone-class CPU is slower.
@@ -137,7 +137,7 @@ NO_TWIN = (
     "no --float-twin was given, so the runtime's per-token scores were not compared with the "
     "reference's on a float32 export of this checkpoint. The method the self-check picked was "
     "measured within 4.2e-5 nats of PyTorch on a Gemma 3 checkpoint's float32 export on "
-    'LiteRT-LM {runtime} (MEASUREMENTS.md, "On LiteRT-LM 0.19.1"); convert with --recipe none '
+    'LiteRT-LM {runtime} (MEASUREMENTS.md, "On LiteRT-LM 0.20.0"); convert with --recipe none '
     "as well and pass that file to check it on this checkpoint"
 )
 TEMPERATURE_CARRIED = (
@@ -941,8 +941,8 @@ def verify_decision(
             "(2026-10-16); this family's load time is not measured"
         )
     # The rewind method was measured against PyTorch on Gemma 3's caches:
-    # mode `once` on 0.18.0 (2026-10-16), mode `plain` on 0.19.1
-    # (MEASUREMENTS.md, "On LiteRT-LM 0.19.1"). On another family only its own
+    # mode `once` on 0.18.0 (2026-10-16), mode `plain` on 0.19.1 and 0.20.0
+    # (MEASUREMENTS.md, "On LiteRT-LM 0.20.0"). On another family only its own
     # float twin shows it holds.
     if job.family != DECISION_FAMILY:
         if job.float_twin is None:

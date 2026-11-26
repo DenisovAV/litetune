@@ -3,6 +3,9 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
+## Unreleased
+- `verify` runs on LiteRT-LM 0.20.0; LLM results are unchanged, EmbeddingGemma 2 picture vectors are not (#PR).
+
 ## 0.9.1 — 2026-11-11
 - `convert` of an EmbeddingGemma 2 checkpoint failed in 0.9.0; it converts again (#127).
 - `tune --tasks` trains several image questions into one EmbeddingGemma 2 fine-tune, and `prepare` rows take a `group` (#128).

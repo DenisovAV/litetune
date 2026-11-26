@@ -13,9 +13,9 @@ only sends text ships the difference for nothing.
 belongs to a tower when its `section_type` is `TFLiteModel` or `TFLiteWeights` (a
 graph and its externalized weights) *and* its `model_type` is one this module
 names for that tower -- values from litert-lm-builder 0.19.1's
-`get_all_tflite_model_types()`, which 0.20.0 returns unchanged; the script refuses a builder whose list differs
-from that one in either direction. A `section_type` alone would match the text
-model too. Any other section is kept.
+`get_all_tflite_model_types()`, which 0.20.0 returns unchanged; the script refuses a
+builder whose list differs from that one in either direction. A `section_type` alone
+would match the text model too. Any other section is kept.
 
 **The header is checked before anything reads by it.** `litertlm_peek` and
 `unpack` read each length the header gives in one call and never compare it with
@@ -100,8 +100,8 @@ logger = logging.getLogger(__name__)
 
 TOWERS_SCHEMA = "litetune.towers/1"
 
-# `get_all_tflite_model_types()` in litert-lm-builder 0.19.1 (0.20.0's is the same), which returns the
-# TF-free names across its per-capability proto enums. The script refuses a
+# `get_all_tflite_model_types()` in litert-lm-builder 0.19.1 (0.20.0's is the same),
+# which returns the TF-free names across its per-capability proto enums. The script refuses a
 # builder whose list is not exactly this one.
 BUILDER_TYPES: tuple[str, ...] = (
     "acoustic", "artisan_text_decoder", "audio_adapter", "audio_encoder",
@@ -1150,9 +1150,9 @@ def main(spec):
     work = Path(spec["work"])
     builder = importlib.metadata.version("litert-lm-builder")
     try:
-        # The type lists were read from builder 0.19.1; 0.20.0's are the same. A builder without one of
-        # its types would leave part of a tower behind; one with a type it lacks
-        # may have one these lists do not name.
+        # The type lists were read from builder 0.19.1; 0.20.0's are the same. A
+        # builder without one of its types would leave part of a tower behind; one
+        # with a type it lacks may have one these lists do not name.
         known = set(lb.get_all_tflite_model_types())
         expected = set(spec["builder_types"])
         differences = []

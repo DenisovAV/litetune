@@ -39,8 +39,8 @@ has what batching changed in time and in the scores.
 session API on the CPU or the GPU, as the flutter_edge_ai design of
 2026-10-16 has its decider do. It renders with
 `Conversation.render_message_to_string`, prefills the prompt, saves a
-checkpoint, and per option scores and rewinds. LiteRT-LM 0.19.1 includes the
-#3561 fix, so its self-check says `not dropped` and selects mode `plain`.
+checkpoint, and per option scores and rewinds. LiteRT-LM 0.19.1 and 0.20.0 include the
+#3561 fix, so their self-check says `not dropped` and selects mode `plain`.
 Mode `once` remains for an older runtime whose self-check says `dropped`:
 0.18.0 scored right after a prefill without the prompt's second-to-last token,
 and prefilling the last token again once per decision restored its scores.
