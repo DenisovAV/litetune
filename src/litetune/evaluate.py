@@ -2653,8 +2653,8 @@ def text_from_conversation(conversation, prompt):
     reasoning at all.
 
     So this mirrors `litert_lm_cli/commands/run.py` as a state machine rather
-    than approximating it, from v0.18.0 through v0.19.1, the version
-    `envs.RUNTIME` pins:
+    than approximating it, from v0.18.0 through v0.20.0, the version
+    `envs.RUNTIME` pins (`run.py` is byte-identical in 0.19.1 and 0.20.0):
     `close_channel` (run.py:54-57 at 0.19.1) writes `" [/name]"` and a newline, and
     run.py:112-127 at 0.19.1 calls it before a chunk whose text is not empty (`text =
     str(chunk)`, the chunk's text parts joined), on a switch between channels,
@@ -2805,8 +2805,8 @@ def score_one(engine, runtime_rendered, index, prompt, out, picture=None, sample
     except Exception as exc:  # noqa: BLE001
         # One prompt, not the rest of the split. The runtime
         # raises `RuntimeError` when rendering, prefill or a decode call
-        # fails (at 0.19.1, prefill raises at `session.py:96-100` and decode
-        # calls `_ffi.create_checked` at `session.py:105-109`) and when a
+        # fails (at 0.20.0, prefill raises at `session.py:93-97` and decode
+        # calls `_ffi.create_checked` at `session.py:102-106`; 0.19.1 the same) and when a
         # streamed send fails (`conversation.py`), and
         # without this the first of those ends the process: every
         # later prompt comes back as "the script exited 1".
