@@ -37,6 +37,21 @@ class Hero extends StatelessComponent {
       'Apache-2.0 · Python 3.10–3.12 · full pipeline on Linux x86_64 and '
       'Apple Silicon macOS · Windows except convert · alpha';
 
+  /// A recorded run of litetune 0.9.1, the same file the README shows. The
+  /// name carries the version because `firebase.json` caches images as
+  /// immutable for a year: a new recording needs a new name.
+  static const demoPath = '/images/litetune-0.9.1-demo.gif';
+  static const demoWidth = 1028;
+  static const demoHeight = 686;
+  static const demoAlt =
+      'Terminal recording: litetune prepare, tune, convert and verify on '
+      'google/gemma-3-270m-it, ending with exact match 0.685 for the float '
+      'model and 0.67 for the converted one';
+  static const demoCaption =
+      'A real run of litetune 0.9.1 on an Apple M5 Pro: google/gemma-3-270m-it, '
+      'LoRA, 2,800 banking77 rows to train on and 200 held out. The commands '
+      'ran for nine and a half minutes; the recording cuts every pause to 1.5 s.';
+
   /// The two ways to install it. `/llms.txt` lists the same commands.
   static const installCommands = [
     'pip install litetune',
@@ -56,6 +71,10 @@ class Hero extends StatelessComponent {
           ]),
       ]),
       p(classes: 'hero-meta', [Component.text(compatibility)]),
+      figure(classes: 'hero-demo', [
+        img(src: demoPath, alt: demoAlt, width: demoWidth, height: demoHeight),
+        figcaption([Component.text(demoCaption)]),
+      ]),
     ]);
   }
 
@@ -115,6 +134,23 @@ class Hero extends StatelessComponent {
       fontSize: 0.8.rem,
       color: Brand.muted,
       margin: Margin.zero,
+    ),
+    css('.hero-demo').styles(margin: Margin.zero),
+    // width and height stay on the element so the browser reserves the box
+    // before the GIF arrives; CSS scales it down on narrow screens.
+    css('.hero-demo img').styles(
+      display: Display.block,
+      width: 100.percent,
+      height: Unit.auto,
+      border: Border.all(color: Brand.line, width: 1.px),
+      radius: BorderRadius.circular(0.5.rem),
+      raw: const {'max-width': '1028px'},
+    ),
+    css('.hero-demo figcaption').styles(
+      fontFamily: Brand.fontMono,
+      fontSize: 0.8.rem,
+      color: Brand.muted,
+      margin: Margin.only(top: 0.6.rem),
     ),
     StyleRule.media(
       query: MediaQuery.screen(maxWidth: 768.px),
