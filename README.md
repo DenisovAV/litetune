@@ -6,6 +6,10 @@
 to `.litertlm` for LiteRT-LM on native devices, and a comparison of the result
 with the model it came from.**
 
+![Terminal recording: litetune prepare, tune, convert and verify on google/gemma-3-270m-it, ending with exact match 0.685 for the float model and 0.67 for the converted one](https://raw.githubusercontent.com/DenisovAV/litetune/main/website/web/images/litetune-0.9.1-demo.gif)
+
+*A real run of litetune 0.9.1 on an Apple M5 Pro: google/gemma-3-270m-it, LoRA, 2,800 banking77 rows to train on and 200 held out. The commands ran for nine and a half minutes; the recording cuts every pause to 1.5 s.*
+
 Getting from a Hugging Face checkpoint to a model that works inside your app is
 a long road — LoRA, merge, export to `.litertlm`, bundle metadata — and a
 mistake at any step produces a file of the right size that loads without error
@@ -40,92 +44,8 @@ each example was right, so it does not know or care which task you brought.
 `litetune env` shows the environments the stages cached, and `--clean` removes
 them.
 
-`tune` and `verify`'s float reference resolve the device once per run, by
-asking the stage environment's own torch, in this order: CUDA if
-`torch.cuda.is_available()`, then Apple's GPU through Metal (`mps`) if
-`torch.backends.mps.is_available()`, then the CPU. A decision's float
-reference does the same, in batches of 64 rows on `mps` instead of 16. Where
-the MPS memory policy is refused, or the reference runs out of MPS memory or
-stops on an operation MPS does not implement, it is scored on the CPU instead,
-and the limitations say so. With `PYTORCH_ENABLE_MPS_FALLBACK=1` set in your
-environment such an operation runs on the CPU inside the MPS run, and the
-limitations say that instead.
-When a Mac lands on the CPU
-the report carries what torch answered for `is_built()` and `is_available()`
-and names no cause beyond them, since `is_available()` gives none. Every run
-records the operating system, its version — macOS's product version on a Mac,
-`platform.release()` elsewhere, which on Linux is the kernel's — the machine
-and, on macOS only, the chip. `convert` currently uses litert-torch's CPU
-export path; the upstream command exposes no host-device flag, and litetune
-hides CUDA and HIP devices so that path also works on a runner with no GPU.
-Set `LITETUNE_DEVICE=cpu` in the shell
-you launch from to put `tune` and the reference on the CPU whatever the
-machine has. Unset, or `auto`, is the order above; any other value is refused
-before anything runs, and when the device came from the variable the report
-says so among its limitations, beside what the probe found. The converted model's backend is chosen separately, by `verify
---backend` (`cpu` unless you say `gpu`), and `LITETUNE_DEVICE` does not reach
-it. CPU alone is workable at 270M and the first thing you will want to change
-above about 1B.
-
-Before a training or reference run starts on `mps`, litetune sets torch's MPS
-allocator limits from the memory the Mac has available at that moment. The
-budget is the smaller of Metal's recommended working set
-(`torch.mps.recommended_max_memory()`) and the larger of 1 GiB and the
-available memory less 3 GiB, where available is the free and the pageable
-external page counts (`vm.page_free_count`, `vm.page_pageable_external_count`) times `hw.pagesize`
-— litetune's own measure, built from two of the counters XNU's jetsam path
-sums (`VM_CHECK_MEMORYSTATUS` in osfmk/vm/vm_page.h), not a figure macOS
-reports; it counts no app's anonymous memory and no page that would have to go
-to swap, but its file-backed pages include those other apps have read, and it
-does not predict which pages the kernel frees first;
-`PYTORCH_MPS_HIGH_WATERMARK_RATIO` is the budget over the working set, rounded
-down to six decimals, `PYTORCH_MPS_LOW_WATERMARK_RATIO` is 0.8 of that, and
-`PYTORCH_ENABLE_MPS_FALLBACK=0` — torch's own default, written out — makes
-an operation MPS does not implement raise instead of running on the CPU. A
-value you set for any of the three is kept and recorded as yours, after a
-check: the ratios must be plain decimals from 0 to 2.0, the low one no higher
-than the high one, and the fallback a plain integer; anything else is refused
-before the run starts. A high ratio you set is the limit, so the two memory
-refusals below (a working set under 1 GiB, under 2 GiB available) do not
-apply to it, though the report says when litetune would have refused; the
-report records litetune's computed budget beside the limit in force, and says
-so when your `0.0` removed the limit or your non-zero fallback let operations
-run on the CPU. When litetune sets the limit, a Metal working set under 1 GiB
-is refused. With a working set of at least 1 GiB and less than 4 GiB
-available, the budget is the 1 GiB floor and everything else keeps less than
-3 GiB: the run starts, and its report says how much was left. Neither this
-margin nor the 3 GiB one has been measured on a run; the narrower one is
-litetune's choice to start more runs, and the run may push other memory into
-swap. Under 2 GiB available, which would leave everything else under 1 GiB,
-the run is refused rather than started: quit what is holding memory, or set
-`LITETUNE_DEVICE=cpu`. A Mac whose `kern.memorystatus_vm_pressure_level` is 4
-(critical) is refused with the same two ways out, and one at a level litetune
-does not know with `LITETUNE_DEVICE=cpu`, whoever set the ratios. The level is
-read once, before the run, and not watched while it goes on. The report of
-every run that starts on `mps` records it; at 2 (warn) the run starts, and its
-limitations say so: no run under warn has been measured. On `mps`, `tune` trains in float32
-unless you pass `--dtype`, pads each batch to a multiple of 32 tokens (never
-past `--max-seq-length`), and defaults to one example per forward pass while
-accumulating the gradients for the `--batch-size` optimiser batch. CPU and
-CUDA keep the previous default of one forward per optimiser batch. Pass
-`--micro-batch-size` to choose another split on any device; it cannot exceed
-`--batch-size`. The report records both sizes and the number of accumulation
-steps. On every device the logits and the loss are computed only at the
-positions whose next token is supervised, and a model of 400 million
-parameters or more trains with gradient checkpointing, which recomputes each
-layer's activations in the backward pass instead of keeping them. Neither
-changes the loss; checkpointing lowers the memory a step needs and makes it
-slower. There is no flag for either, and the metrics record whether
-checkpointing was on and the parameter count that decided it. litetune also records the largest MPS memory counters it sampled. An
-MPS out-of-memory error is reported as the machine's, not the recipe's, and so
-are an operation MPS does not implement, bfloat16 refused before macOS 14 and
-a watermark ratio torch rejected — each with `LITETUNE_DEVICE=cpu` as the way
-forward. PR #63 records one guarded Qwen2.5-0.5B-Instruct training run on MPS
-beside a separate CPU baseline with the same 2,400 examples and 300 optimiser
-steps. That is not a general speed claim or a model-quality result: no score,
-CUDA comparison or completed MPS `verify` run has been measured here. Bring
-your own checkpoint and skip the first two steps, or bring a `.litertlm` and
-its float checkpoint and run only `verify`.
+Bring your own checkpoint and skip the first two steps, or bring a `.litertlm`
+and its float checkpoint and run only `verify`.
 
 > **Alpha.** Measured end to end on twelve models: `google/functiongemma-270m-it`
 > with the tool-call scorer, and `google/gemma-3-270m-it`,
@@ -308,6 +228,95 @@ Up to 0.1.9 the conversion environment pinned `litert-torch-nightly` but not the
 quantizer and converter packages it requires, so it took whichever were newest
 the day it was built; `convert` recorded what it got in its report's
 `toolchain.resolved`.
+
+---
+
+## Which device each stage uses
+
+`tune` and `verify`'s float reference resolve the device once per run, by
+asking the stage environment's own torch, in this order: CUDA if
+`torch.cuda.is_available()`, then Apple's GPU through Metal (`mps`) if
+`torch.backends.mps.is_available()`, then the CPU. A decision's float
+reference does the same, in batches of 64 rows on `mps` instead of 16. Where
+the MPS memory policy is refused, or the reference runs out of MPS memory or
+stops on an operation MPS does not implement, it is scored on the CPU instead,
+and the limitations say so. With `PYTORCH_ENABLE_MPS_FALLBACK=1` set in your
+environment such an operation runs on the CPU inside the MPS run, and the
+limitations say that instead.
+When a Mac lands on the CPU
+the report carries what torch answered for `is_built()` and `is_available()`
+and names no cause beyond them, since `is_available()` gives none. Every run
+records the operating system, its version — macOS's product version on a Mac,
+`platform.release()` elsewhere, which on Linux is the kernel's — the machine
+and, on macOS only, the chip. `convert` currently uses litert-torch's CPU
+export path; the upstream command exposes no host-device flag, and litetune
+hides CUDA and HIP devices so that path also works on a runner with no GPU.
+Set `LITETUNE_DEVICE=cpu` in the shell
+you launch from to put `tune` and the reference on the CPU whatever the
+machine has. Unset, or `auto`, is the order above; any other value is refused
+before anything runs, and when the device came from the variable the report
+says so among its limitations, beside what the probe found. The converted model's backend is chosen separately, by `verify
+--backend` (`cpu` unless you say `gpu`), and `LITETUNE_DEVICE` does not reach
+it. CPU alone is workable at 270M and the first thing you will want to change
+above about 1B.
+
+Before a training or reference run starts on `mps`, litetune sets torch's MPS
+allocator limits from the memory the Mac has available at that moment. The
+budget is the smaller of Metal's recommended working set
+(`torch.mps.recommended_max_memory()`) and the larger of 1 GiB and the
+available memory less 3 GiB, where available is the free and the pageable
+external page counts (`vm.page_free_count`, `vm.page_pageable_external_count`) times `hw.pagesize`
+— litetune's own measure, built from two of the counters XNU's jetsam path
+sums (`VM_CHECK_MEMORYSTATUS` in osfmk/vm/vm_page.h), not a figure macOS
+reports; it counts no app's anonymous memory and no page that would have to go
+to swap, but its file-backed pages include those other apps have read, and it
+does not predict which pages the kernel frees first;
+`PYTORCH_MPS_HIGH_WATERMARK_RATIO` is the budget over the working set, rounded
+down to six decimals, `PYTORCH_MPS_LOW_WATERMARK_RATIO` is 0.8 of that, and
+`PYTORCH_ENABLE_MPS_FALLBACK=0` — torch's own default, written out — makes
+an operation MPS does not implement raise instead of running on the CPU. A
+value you set for any of the three is kept and recorded as yours, after a
+check: the ratios must be plain decimals from 0 to 2.0, the low one no higher
+than the high one, and the fallback a plain integer; anything else is refused
+before the run starts. A high ratio you set is the limit, so the two memory
+refusals below (a working set under 1 GiB, under 2 GiB available) do not
+apply to it, though the report says when litetune would have refused; the
+report records litetune's computed budget beside the limit in force, and says
+so when your `0.0` removed the limit or your non-zero fallback let operations
+run on the CPU. When litetune sets the limit, a Metal working set under 1 GiB
+is refused. With a working set of at least 1 GiB and less than 4 GiB
+available, the budget is the 1 GiB floor and everything else keeps less than
+3 GiB: the run starts, and its report says how much was left. Neither this
+margin nor the 3 GiB one has been measured on a run; the narrower one is
+litetune's choice to start more runs, and the run may push other memory into
+swap. Under 2 GiB available, which would leave everything else under 1 GiB,
+the run is refused rather than started: quit what is holding memory, or set
+`LITETUNE_DEVICE=cpu`. A Mac whose `kern.memorystatus_vm_pressure_level` is 4
+(critical) is refused with the same two ways out, and one at a level litetune
+does not know with `LITETUNE_DEVICE=cpu`, whoever set the ratios. The level is
+read once, before the run, and not watched while it goes on. The report of
+every run that starts on `mps` records it; at 2 (warn) the run starts, and its
+limitations say so: no run under warn has been measured. On `mps`, `tune` trains in float32
+unless you pass `--dtype`, pads each batch to a multiple of 32 tokens (never
+past `--max-seq-length`), and defaults to one example per forward pass while
+accumulating the gradients for the `--batch-size` optimiser batch. CPU and
+CUDA keep the previous default of one forward per optimiser batch. Pass
+`--micro-batch-size` to choose another split on any device; it cannot exceed
+`--batch-size`. The report records both sizes and the number of accumulation
+steps. On every device the logits and the loss are computed only at the
+positions whose next token is supervised, and a model of 400 million
+parameters or more trains with gradient checkpointing, which recomputes each
+layer's activations in the backward pass instead of keeping them. Neither
+changes the loss; checkpointing lowers the memory a step needs and makes it
+slower. There is no flag for either, and the metrics record whether
+checkpointing was on and the parameter count that decided it. litetune also records the largest MPS memory counters it sampled. An
+MPS out-of-memory error is reported as the machine's, not the recipe's, and so
+are an operation MPS does not implement, bfloat16 refused before macOS 14 and
+a watermark ratio torch rejected — each with `LITETUNE_DEVICE=cpu` as the way
+forward. PR #63 records one guarded Qwen2.5-0.5B-Instruct training run on MPS
+beside a separate CPU baseline with the same 2,400 examples and 300 optimiser
+steps. That is not a general speed claim or a model-quality result: no score,
+CUDA comparison or completed MPS `verify` run has been measured here.
 
 ---
 
