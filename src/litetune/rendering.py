@@ -11,7 +11,8 @@ tokens neither template shows.
 So the check compares token ids. For every prompt, a script in `envs.RUNTIME`
 renders it with `Conversation.render_message_to_string`. The 0.20.0 binding
 calls `litert_lm_conversation_render_message_to_string`
-(`python/litert_lm/conversation.py`, L644-L658, as 0.19.1's did); at LiteRT-LM v0.20.0
+(`python/litert_lm/conversation.py`, L644-L658; 0.19.1 has the same code at
+L593-L607); at LiteRT-LM v0.20.0
 that C function calls `RenderMessageIntoString` (`c/conversation.cc`, L751-L770),
 and turns the result into ids the way a first-turn prefill does. A template renders
 single-turn only when its text contains `is_appending_to_prefill`

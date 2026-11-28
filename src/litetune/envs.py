@@ -3738,9 +3738,8 @@ def _macos_cpu_detail(probe: DeviceProbe) -> str:
 RUNTIME = StageEnv(
     name="runtime",
     requirements=(
-        # 0.20.0, the first release with session LoRA in its public build (#1188).
-        # flutter_edge_ai_litertlm 1.20.x still runs 0.19.1 (`native-v0.19.1-*`)
-        # until its 0.20 line ships. Runtimes are not
+        # 0.20.0, the runtime flutter_edge_ai_litertlm 1.22.0 runs (its CHANGELOG:
+        # `litertlm_dart` 0.20.0+2, `native-v0.20.0`). Runtimes are not
         # assumed to reproduce each other's answers -- 0.17.1 did not reproduce
         # 0.16.1's (MEASUREMENTS.md, "Which runtime a number was taken on") --
         # so every number records the one it ran on.

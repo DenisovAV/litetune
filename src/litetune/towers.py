@@ -1097,6 +1097,22 @@ def drop(spec, work):
                    [before_dir], dropped=dropped)
 
 
+def floor_stamped(doc, i):
+    """Why a metadata section's bytes changed, when the builder says so itself:
+    litert-lm-builder 0.20.0 rewrites LlmMetadata and EmbeddingMetadata with
+    `min_runtime_version` 0.19.0 whenever the bundle has a TFLiteWeights section
+    and the metadata names no version at least that high, whatever
+    `weights_in_model_graph` says (`_with_external_weights_min_runtime_version`)."""
+    floor = getattr(lb, "MIN_RUNTIME_VERSION_FOR_EXTERNAL_WEIGHTS", None)
+    kind = doc["section"][i].get("section_type")
+    weights = any(s.get("section_type") == "TFLiteWeights" for s in doc["section"])
+    if not (floor and weights and kind in ("LlmMetadata", "EmbeddingMetadata")):
+        return ""
+    return (f": this litert-lm-builder raises the metadata's min_runtime_version to {floor} "
+            "in any bundle with a TFLiteWeights section, as this one has, so the metadata "
+            "cannot be kept byte for byte")
+
+
 def rebuild(work, doc, sources, scratch, **extra):
     """Pack `doc` and leave it for the parent only if it reads back as asked: the
     same TOML apart from what `pack` regenerates, and every section's raw bytes in
@@ -1107,10 +1123,11 @@ def rebuild(work, doc, sources, scratch, **extra):
     # Weights stay in each model's graph, as every litert-lm-builder before 0.20.0
     # packed them: 0.20.0 moves them into TFLiteWeights sections by default
     # (`DEFAULT_WEIGHTS_IN_MODEL_GRAPH = False`), which would change every section's
-    # bytes. A bundle that already has TFLiteWeights sections still changes: 0.20.0
-    # raises its metadata's `min_runtime_version` to 0.19.0, and the read-back below
-    # refuses it. Earlier builders take no such argument (the EmbeddingGemma 2 splice
-    # runs this under the export environment's 0.18.0).
+    # bytes. A bundle that keeps TFLiteWeights sections still changes: 0.20.0 raises
+    # its metadata's `min_runtime_version` to 0.19.0 when it is unset or lower, and the
+    # read-back below refuses it (`floor_stamped` says why). Earlier builders take no
+    # such argument (the EmbeddingGemma 2 splice runs this under the export
+    # environment's 0.18.0).
     placement = {}
     if "weights_in_model_graph" in inspect.signature(lb.pack).parameters:
         placement["weights_in_model_graph"] = True
@@ -1141,7 +1158,7 @@ def rebuild(work, doc, sources, scratch, **extra):
     for i, (place, (path, span)) in enumerate(zip(places, sources, strict=True)):
         if digest(rebuilt, place) != digest(path, span):
             raise Refused(f"the bytes of section {i} ({label(doc['section'][i])}) changed in "
-                          "the rebuild")
+                          "the rebuild" + floor_stamped(doc, i))
     return report([describe(s, p) for s, p in zip(after["section"], places, strict=True)],
                   rebuilt=str(rebuilt), **extra)
 

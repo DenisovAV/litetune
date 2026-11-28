@@ -302,6 +302,9 @@ def _toml(doc):
     return "\n".join(lines) + "\n"
 
 
+MIN_RUNTIME_VERSION_FOR_EXTERNAL_WEIGHTS = "0.19.0"
+
+
 def pack(toml_path, output_path, jinja_prompt_template_path=None, *,
          weights_in_model_graph=None):
     if PACK_FAILS:
@@ -326,6 +329,17 @@ def pack(toml_path, output_path, jinja_prompt_template_path=None, *,
         s["data_path"] = os.path.basename(s["data_path"])
         if PACK_ALTERS_VALUE and s.get("model_type") == "embedder":
             s["backend_constraint"] = "gpu"
+    # `_with_external_weights_min_runtime_version`: with any TFLiteWeights section
+    # in the result, 0.20.0 re-serializes the metadata with min_runtime_version
+    # 0.19.0, whatever `weights_in_model_graph` says, unless it already names
+    # 0.19.0 or later.
+    if any(s.get("section_type") == "TFLiteWeights" for s in doc.get("section", [])):
+        for i, s in enumerate(doc.get("section", [])):
+            named = re.search(rb'min_runtime_version: "(\d+)\.(\d+)', contents[i])
+            if s.get("section_type") in ("LlmMetadata", "EmbeddingMetadata") and not (
+                named and (int(named[1]), int(named[2])) >= (0, 19)
+            ):
+                contents[i] += b"<min_runtime_version 0.19.0>"
     # `populate_system_metadata`: both regenerated, appended at the end.
     entries = [e for e in doc["system_metadata"]["entries"]
                if e["key"] not in ("uuid", "creation_timestamp")]
@@ -356,9 +370,18 @@ FAKE_BUILDER_018 = FAKE_BUILDER_018.replace(
     """def pack(toml_path, output_path, jinja_prompt_template_path=None, *,
          weights_in_model_graph=None):""",
     "def pack(toml_path, output_path, jinja_prompt_template_path=None):\n"
-    "    weights_in_model_graph = True  # 0.18.0 has no externalization",
+    "    weights_in_model_graph = True  # 0.18.0's pack takes no placement argument",
 )
-assert FAKE_BUILDER_018 != FAKE_BUILDER
+assert "weights_in_model_graph=None" not in FAKE_BUILDER_018
+FAKE_BUILDER_018 = FAKE_BUILDER_018.replace(
+    """    if any(s.get("section_type") == "TFLiteWeights" for s in doc.get("section", [])):""",
+    """    if False:  # 0.18.0 does not raise min_runtime_version""",
+)
+assert "if False:  # 0.18.0" in FAKE_BUILDER_018
+FAKE_BUILDER_018 = FAKE_BUILDER_018.replace(
+    'MIN_RUNTIME_VERSION_FOR_EXTERNAL_WEIGHTS = "0.19.0"\n', ""
+)
+assert "MIN_RUNTIME_VERSION_FOR_EXTERNAL_WEIGHTS" not in FAKE_BUILDER_018
 # `TfLiteModelType` in litert-lm-builder 0.18.0, without its `tf_lite_` prefix.
 BUILDER_018_TYPES: tuple[str, ...] = (
     "artisan_text_decoder", "audio_adapter", "audio_encoder_hw", "audio_frontend", "aux",
@@ -925,6 +948,22 @@ def test_a_towers_externalized_weights_go_with_it(toolchain, tmp_path):
     doc, _ = read_bundle(out)
     assert "TFLiteWeights" not in {s["section_type"] for s in doc["section"]}
     assert "TFLiteWeights" in {d["section_type"] for d in result.dropped}
+
+
+def test_a_bundle_that_keeps_externalized_weights_is_refused_on_builder_020(toolchain, tmp_path):
+    # Dropping audio leaves the vision tower's TFLiteWeights section, and 0.20.0
+    # then rewrites the metadata's min_runtime_version: the read-back refuses the
+    # rebuild instead of writing a file whose metadata changed. Neither of Google's
+    # Gemma 4 E2B bundles litetune was run on (CPU/GPU, SM8750) has such a section.
+    out = tmp_path / "out.litertlm"
+    with pytest.raises(
+        TowersError,
+        match=r"the bytes of section \d+ \(LlmMetadata\) changed in "
+        r"the rebuild: this litert-lm-builder raises the metadata's "
+        r"min_runtime_version to 0\.19\.0",
+    ):
+        drop_towers(gemma4(tmp_path, GEMMA4_E2B_TOML + WEIGHTS), out, ["audio"])
+    assert not out.exists()
 
 
 def test_a_section_is_chosen_by_its_type_and_section_type_together(toolchain, tmp_path):
@@ -1837,8 +1876,12 @@ def test_a_donor_tower_needs_each_graph_once_not_weights_alone(toolchain, tmp_pa
 
 
 def test_the_donors_tower_weights_come_with_its_graphs(toolchain, tmp_path):
+    # Metadata that already names 0.19.0 is not rewritten by builder 0.20.0, so the
+    # donor's whole metadata, taken with --metadata-from-donor, reads back as packed.
     out = tmp_path / "out.litertlm"
-    giver = donor(tmp_path, GEMMA4_E2B_TOML + WEIGHTS)
+    giver = donor(
+        tmp_path, GEMMA4_E2B_TOML + WEIGHTS, meta=GEMMA4_META + 'min_runtime_version: "0.19.0"\n'
+    )
     result = add_towers(sm8850(tmp_path), out, ["vision"], giver, metadata_from_donor=True)
     doc, _ = read_bundle(out)
     assert "TFLiteWeights" in {s["section_type"] for s in doc["section"]}

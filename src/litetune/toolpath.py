@@ -143,11 +143,14 @@ def tokenizer_sections(path):
 
     Read for the grammar: LiteRT-LM builds its constraint only from a
     SentencePiece tokenizer, and where it cannot build one v0.16.1 refused the
-    conversation, v0.17.1 through v0.19.1 log a warning and decode unconstrained, and
-    v0.20.0 refuses it again ("Failed to create the LLGuidance tool call constraint
-    provider", `llg_constraint_provider.cc`, called from `gemma3_data_processor.cc` and
-    `function_gemma_data_processor.cc`). Raises
-    when the header cannot be read.
+    conversation and v0.17.1 through v0.20.0 log a warning ("Constrained decoding is
+    only supported for SentencePiece tokenizer.") and decode unconstrained. In v0.20.0
+    that is the path of the default build, which defines
+    `LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS` (`gemma3_data_processor.cc:128-131`,
+    `function_gemma_data_processor.cc:204-207`); the refusal "Failed to create the
+    LLGuidance tool call constraint provider" (`llg_constraint_provider.cc:288`) is
+    compiled only without it, and the 0.20.0 macOS library carries the warning and
+    not the refusal. Raises when the header cannot be read.
     """
     import io
 
@@ -181,9 +184,8 @@ def grammar_refusal(spec):
     if "SP_Tokenizer" not in found:
         return (
             "the bundle carries no SentencePiece tokenizer (%s), and the runtime's grammar "
-            "was established only with one: v0.17.1 through v0.19.1 decoded without the "
-            "grammar while this mode would be reported as grammar on, and whether v0.20.0 "
-            "builds it from another tokenizer has not been measured"
+            "was established only with one: v0.17.1 through v0.20.0 decode without the "
+            "grammar there while this mode would be reported as grammar on"
             % (", ".join(sorted(found)) or "no tokenizer section")
         )
     return None

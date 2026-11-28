@@ -2806,7 +2806,8 @@ def score_one(engine, runtime_rendered, index, prompt, out, picture=None, sample
         # One prompt, not the rest of the split. The runtime
         # raises `RuntimeError` when rendering, prefill or a decode call
         # fails (at 0.20.0, prefill raises at `session.py:93-97` and decode
-        # calls `_ffi.create_checked` at `session.py:102-106`; 0.19.1 the same) and when a
+        # calls `_ffi.create_checked` at `session.py:102-106`; 0.19.1 has the
+        # same code at L96-100 and L105-109) and when a
         # streamed send fails (`conversation.py`), and
         # without this the first of those ends the process: every
         # later prompt comes back as "the script exited 1".

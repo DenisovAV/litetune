@@ -300,8 +300,8 @@ call, the `fp32` GPU rows are 13 of 20 exact on 0.18.0 and 14 in September.
 
 ### On LiteRT-LM 0.20.0
 
-Measured 2026-11-26 on Linux x86-64 as *On LiteRT-LM 0.19.1* below was, with the same data,
-flags and hardware (`Intel(R) Xeon(R) CPU @ 2.20GHz`, every reference on an NVIDIA
+Measured 2026-11-26 on Linux x86-64 as *On LiteRT-LM 0.19.1* below was, with the same data
+and flags (`Intel(R) Xeon(R) CPU @ 2.20GHz`, every reference on an NVIDIA
 A100-SXM4-40GB): one checkpoint per row, tuned once by the change that moves `verify` to
 litert-lm 0.20.0, then converted and verified twice -- by litetune 0.9.1 (`verify` on
 litert-lm 0.19.1) and by that change (`verify` on 0.20.0). Both export with the same set,
@@ -323,25 +323,39 @@ The cells read as in the 0.19.1 table. Every run passed on both runtimes, and ev
 the two manifests of a row report under `quality`, `cost`, `gates`, `decision` and
 `liveness` was equal -- 101 to 105 per row. On 0.20.0 the decision self-check says `not
 dropped` and picks mode `plain`, as on 0.19.1. The rows are the same numbers as on 0.19.1
-for each model, so the 0.18.0 and 0.17.1 rows above them still hold for these checkpoints.
+for each model; that the 0.18.0 and 0.17.1 rows above them hold for these checkpoints too
+is an inference from that, not a run. Text generation, the tool path and decisions were
+re-measured, on the CPU; Gemma 4 pictures and the GPU were not.
 
 **EmbeddingGemma 2 pictures differ.** One int8 file of the three-question fine-tune of
 *EmbeddingGemma 2 on images: several questions*, verified on the steer question's 3,386
 held-out pictures on a Mac mini's CPU (Apple M5 Pro, `--threads 4`): the 10-shot decider
 scored 0.8682 on 0.19.1 and 0.8621 on 0.20.0, against 0.8719 for the float32 fine-tune
-(cost +0.0037 and +0.0098, inconclusive both times; one 0.20.0 draw +0.0133 ± 0.0073). On
+(cost +0.0037 and +0.0098, both inconclusive against the 0.0100 gate). On 0.20.0 every
+one of the five draws resolved a cost above zero (+0.0077 to +0.0133, each ±0.0069 to
+±0.0076); on 0.19.1 none did. On
 200 of those pictures and 20 texts the same file's text vectors were bit-identical on the
 two runtimes and its picture vectors were not (mean cosine 0.978, lowest 0.652). The
 difference is the runtime's resize: both runtimes resize a 600×180 picture to 720×192 (540
 patches, their own log line), and pictures given already at 768×192, which neither resizes,
 came out bit-identical on 60 of 60. LiteRT-LM 0.20.0 calls the same `stbir_resize` of the
 same stb commit with the same filter, but from a private copy (`stb_resize.cc`,
-`STB_IMAGE_RESIZE_STATIC`, commit 72695230), so that it "neither exports nor clashes with
+`STB_IMAGE_RESIZE_STATIC`, LiteRT-LM commit 72695230), so that it "neither exports nor clashes with
 the stbir_* symbols of other stb_image_resize (v1 or v2) implementations linked into the
 same binary"; 0.19.1's macOS library carries a stb_image_resize v1 symbol,
 `_stbir__resize_arbitrary`. Which copy ran in 0.19.1 is not established, nor which resize
 is the closer to the processor the fine-tune trained with. Picture vectors from 0.19.1 and
 0.20.0 are not interchangeable.
+
+The direction is not the same on every CPU. The same file on the same 3,386 pictures on Linux
+x86-64 (`Intel(R) Xeon(R) CPU @ 2.20GHz`, `--threads 4`, reference on an NVIDIA A100) scored
+0.8652 on 0.19.1 and 0.8667 on 0.20.0 against the same 0.8719 (cost +0.0067 and +0.0051,
+inconclusive both times). On that machine, a fine-tune with the same recipe on pictures
+resized once to 768×192, which neither the processor nor the runtime resizes again, lowered
+the cost on one question and not the other, each against its own float32 fine-tune: on
+steer 0.8538 against 0.8647 (+0.0109, inconclusive), on near's 7,687 held-out pictures
+0.9611 against 0.9627 (+0.0016, passed), where the file trained on the raw pictures scored
+0.9563 against 0.9626 (+0.0063, inconclusive).
 
 ### On LiteRT-LM 0.19.1
 
