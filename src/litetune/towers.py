@@ -13,9 +13,9 @@ only sends text ships the difference for nothing.
 belongs to a tower when its `section_type` is `TFLiteModel` or `TFLiteWeights` (a
 graph and its externalized weights) *and* its `model_type` is one this module
 names for that tower -- values from litert-lm-builder 0.19.1's
-`get_all_tflite_model_types()`; the script refuses a builder whose list differs
-from that one in either direction. A `section_type` alone would match the text
-model too. Any other section is kept.
+`get_all_tflite_model_types()`, which 0.20.0 returns unchanged; the script refuses a
+builder whose list differs from that one in either direction. A `section_type` alone
+would match the text model too. Any other section is kept.
 
 **The header is checked before anything reads by it.** `litertlm_peek` and
 `unpack` read each length the header gives in one call and never compare it with
@@ -67,8 +67,8 @@ field the builder's proto does not declare (Google's E2B metadata carries one,
 `gemma4` field 13). Not checked: other strings in the metadata, the template
 included.
 
-**It runs in the runtime environment**, not the export one: `litert-lm==0.19.1`
-requires `litert-lm-builder==0.19.1`, so `envs.RUNTIME` already carries the
+**It runs in the runtime environment**, not the export one: `litert-lm==0.20.0`
+requires `litert-lm-builder==0.20.0`, so `envs.RUNTIME` already carries the
 builder, and the export environment would add a converter this never calls. The
 scratch directory beside the output holds, at its fullest, the unpacked bundle
 and the result for a drop -- about the bundle's size plus the result's -- and the
@@ -100,8 +100,8 @@ logger = logging.getLogger(__name__)
 
 TOWERS_SCHEMA = "litetune.towers/1"
 
-# `get_all_tflite_model_types()` in litert-lm-builder 0.19.1, which returns the
-# TF-free names across its per-capability proto enums. The script refuses a
+# `get_all_tflite_model_types()` in litert-lm-builder 0.19.1 (0.20.0's is the same),
+# which returns the TF-free names across its per-capability proto enums. The script refuses a
 # builder whose list is not exactly this one.
 BUILDER_TYPES: tuple[str, ...] = (
     "acoustic", "artisan_text_decoder", "audio_adapter", "audio_encoder",
@@ -163,6 +163,7 @@ Reads JSON {mode: "drop"|"add", artifact, work, names: [name, ...], towers: {nam
 import copy
 import hashlib
 import importlib.metadata
+import inspect
 import io
 import json
 import math
@@ -1096,6 +1097,22 @@ def drop(spec, work):
                    [before_dir], dropped=dropped)
 
 
+def floor_stamped(doc, i):
+    """Why a metadata section's bytes changed, when the builder says so itself:
+    litert-lm-builder 0.20.0 rewrites LlmMetadata and EmbeddingMetadata with
+    `min_runtime_version` 0.19.0 whenever the bundle has a TFLiteWeights section
+    and the metadata names no version at least that high, whatever
+    `weights_in_model_graph` says (`_with_external_weights_min_runtime_version`)."""
+    floor = getattr(lb, "MIN_RUNTIME_VERSION_FOR_EXTERNAL_WEIGHTS", None)
+    kind = doc["section"][i].get("section_type")
+    weights = any(s.get("section_type") == "TFLiteWeights" for s in doc["section"])
+    if not (floor and weights and kind in ("LlmMetadata", "EmbeddingMetadata")):
+        return ""
+    return (f": this litert-lm-builder raises the metadata's min_runtime_version to {floor} "
+            "in any bundle with a TFLiteWeights section, as this one has, so the metadata "
+            "cannot be kept byte for byte")
+
+
 def rebuild(work, doc, sources, scratch, **extra):
     """Pack `doc` and leave it for the parent only if it reads back as asked: the
     same TOML apart from what `pack` regenerates, and every section's raw bytes in
@@ -1103,7 +1120,18 @@ def rebuild(work, doc, sources, scratch, **extra):
     toml_path = work / "result.toml"
     write_toml(doc, toml_path)
     rebuilt = work / "rebuilt.litertlm"
-    lb.pack(str(toml_path), str(rebuilt))
+    # Weights stay in each model's graph, as every litert-lm-builder before 0.20.0
+    # packed them: 0.20.0 moves them into TFLiteWeights sections by default
+    # (`DEFAULT_WEIGHTS_IN_MODEL_GRAPH = False`), which would change every section's
+    # bytes. A bundle that keeps TFLiteWeights sections still changes: 0.20.0 raises
+    # its metadata's `min_runtime_version` to 0.19.0 when it is unset or lower, and the
+    # read-back below refuses it (`floor_stamped` says why). Earlier builders take no
+    # such argument (the EmbeddingGemma 2 splice runs this under the export
+    # environment's 0.18.0).
+    placement = {}
+    if "weights_in_model_graph" in inspect.signature(lb.pack).parameters:
+        placement["weights_in_model_graph"] = True
+    lb.pack(str(toml_path), str(rebuilt), **placement)
     # Nothing reads the unpacked inputs again: `sources` are the input files
     # themselves. Removed, they leave room for the read-back.
     for directory in scratch:
@@ -1130,7 +1158,7 @@ def rebuild(work, doc, sources, scratch, **extra):
     for i, (place, (path, span)) in enumerate(zip(places, sources, strict=True)):
         if digest(rebuilt, place) != digest(path, span):
             raise Refused(f"the bytes of section {i} ({label(doc['section'][i])}) changed in "
-                          "the rebuild")
+                          "the rebuild" + floor_stamped(doc, i))
     return report([describe(s, p) for s, p in zip(after["section"], places, strict=True)],
                   rebuilt=str(rebuilt), **extra)
 
@@ -1139,9 +1167,9 @@ def main(spec):
     work = Path(spec["work"])
     builder = importlib.metadata.version("litert-lm-builder")
     try:
-        # The type lists were read from builder 0.19.1. A builder without one of
-        # its types would leave part of a tower behind; one with a type it lacks
-        # may have one these lists do not name.
+        # The type lists were read from builder 0.19.1; 0.20.0's are the same. A
+        # builder without one of its types would leave part of a tower behind; one
+        # with a type it lacks may have one these lists do not name.
         known = set(lb.get_all_tflite_model_types())
         expected = set(spec["builder_types"])
         differences = []

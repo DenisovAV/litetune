@@ -197,7 +197,7 @@ class FakeScoringEnv:
             ]
             report.update(
                 {
-                    "runtime": {"litert-lm": "0.19.1"},
+                    "runtime": {"litert-lm": "0.20.0"},
                     "cpu": "fake CPU",
                     "threads": spec["threads"],
                     "mode": "plain" if spec["mode"] == "auto" else spec["mode"],

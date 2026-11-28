@@ -39,8 +39,8 @@ has what batching changed in time and in the scores.
 session API on the CPU or the GPU, as the flutter_edge_ai design of
 2026-10-16 has its decider do. It renders with
 `Conversation.render_message_to_string`, prefills the prompt, saves a
-checkpoint, and per option scores and rewinds. LiteRT-LM 0.19.1 includes the
-#3561 fix, so its self-check says `not dropped` and selects mode `plain`.
+checkpoint, and per option scores and rewinds. LiteRT-LM 0.19.1 and 0.20.0 include the
+#3561 fix, so their self-check says `not dropped` and selects mode `plain`.
 Mode `once` remains for an older runtime whose self-check says `dropped`:
 0.18.0 scored right after a prefill without the prompt's second-to-last token,
 and prefilling the last token again once per decision restored its scores.
@@ -627,8 +627,8 @@ def main():
             try:
                 rendered = conv.render_message_to_string(prompt)
             except RuntimeError as exc:
-                # The 0.19.1 binding raises from `get_checked` (`_ffi.py:1415`,
-                # through `check_status`, L1315-L1344; `conversation.py`, L593-L607).
+                # The 0.20.0 binding, as 0.19.1's, raises from `get_checked` (`_ffi.py:1426`,
+                # through `check_status`, L1326-L1355; `conversation.py`, L644-L658).
                 raise RuntimeError(f"the runtime could not render the prompt: {exc}") from exc
         # An empty successful rendering tokenises to no ids, which every check below would pass.
         if not rendered:
