@@ -200,6 +200,14 @@ def test_an_adapter_the_tune_run_did_not_merge_is_refused(tmp_path):
     assert "merged sha256:" + "0" * 64 in refusal(result, out)
 
 
+def test_a_tune_record_that_names_no_adapter_digest_is_refused(tmp_path):
+    adapter_dir = tuned(tmp_path, record={"adapter_sha256": None})
+
+    result, out, _ = convert(tmp_path, adapter_dir)
+
+    assert "names no adapter_sha256" in refusal(result, out)
+
+
 def test_an_adapter_without_its_tune_record_is_checked_on_its_config_alone(tmp_path):
     adapter_dir = tuned(tmp_path, with_record=False)
 

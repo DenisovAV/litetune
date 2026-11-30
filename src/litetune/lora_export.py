@@ -857,7 +857,12 @@ def adapter_identity_problems(
             f"{base_revision}"
         )
     recorded = record.get("adapter_sha256")
-    if recorded is not None and recorded != source_sha256:
+    if recorded is None:
+        problems.append(
+            "the tune run's record names no adapter_sha256: which adapter it merged into its "
+            "reference is not established"
+        )
+    elif recorded != source_sha256:
         problems.append(
             f"{adapter_dir / 'adapter_model.safetensors'} is {source_sha256}, and the tune run "
             f"merged {recorded} into its reference"
@@ -1033,7 +1038,7 @@ def bundle_adapter(
         problems.append(
             f"the verify manifest's status is {manifest.get('status')!r}, not one verify writes"
         )
-    elif status in DECISION_STATUSES and section is None:
+    elif status in DECISION_STATUSES and not (isinstance(section, dict) and section):
         problems.append(
             f"verify's status is {status} and its manifest carries no decision section: the "
             "copy would ship as verified without the decision verify measured"

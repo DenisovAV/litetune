@@ -228,10 +228,11 @@ def test_a_failed_gate_writes_the_copy_without_the_decision(tmp_path):
     assert "without a decision (verify's status is failed_gate)" in (result.checks.checks[0].detail)
 
 
+@pytest.mark.parametrize("payload", [None, {}])
 @pytest.mark.parametrize("status", ["passed", "inconclusive"])
-def test_a_verified_manifest_without_a_decision_section_is_refused(tmp_path, status):
+def test_a_verified_manifest_without_a_decision_section_is_refused(tmp_path, status, payload):
     """A copy marked verified must carry what verify measured, not ship without it."""
-    lora_file, base_artifact, manifest = measured(tmp_path, status, payload=None)
+    lora_file, base_artifact, manifest = measured(tmp_path, status, payload=payload)
     env = HostEnv()
     out = tmp_path / "out"
 
