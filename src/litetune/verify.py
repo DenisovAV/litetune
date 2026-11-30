@@ -242,7 +242,7 @@ class VerifyRequest:
     calibration: Path | None = None
     float_twin: Path | None = None
     # A LoRA file for `model`, a base exported with LoRA slots: attached to every
-    # session the runtime opens, on `envs.RUNTIME_020` (`lora_export`).
+    # session the runtime opens (`lora_export`).
     lora_file: Path | None = None
     engine_rows: int = DEFAULT_ENGINE_ROWS
     threads: int = DEFAULT_THREADS
@@ -1353,7 +1353,7 @@ def _verify_decision(
         backend=request.backend,
         reference_role=request.reference_role.value,
         lora_file=request.lora_file,
-        runtime_env=envs.RUNTIME_020 if request.lora_file is not None else envs.RUNTIME,
+        runtime_env=envs.RUNTIME,
         limit=request.limit,
         not_applicable=not_applicable,
         device=device,

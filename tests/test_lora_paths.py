@@ -747,7 +747,7 @@ def test_a_lora_file_runs_decision_verify_on_the_0_20_runtime(tmp_path, captured
     assert result.status is Status.PASSED
     (job,) = captured_job
     assert job.lora_file == lora_file
-    assert job.runtime_env is envs.RUNTIME_020
+    assert job.runtime_env is envs.RUNTIME
 
 
 def test_without_a_lora_file_decision_verify_stays_on_the_pinned_runtime(tmp_path, captured_job):

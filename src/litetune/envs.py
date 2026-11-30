@@ -3739,7 +3739,11 @@ RUNTIME = StageEnv(
     name="runtime",
     requirements=(
         # 0.20.0, the runtime flutter_edge_ai_litertlm 1.22.0 runs (its CHANGELOG:
-        # `litertlm_dart` 0.20.0+2, `native-v0.20.0`). Runtimes are not
+        # `litertlm_dart` 0.20.0+2, `native-v0.20.0`). `verify --lora-file`
+        # attaches a text LoRA per session through its Python API (`LoraRankConfig`,
+        # `LoraConfig`); that works in the 0.20.0 PyPI wheel, while the public
+        # v0.20.0 source stubs it out (`resource_manager.cc`, "Lora is not
+        # supported."). Runtimes are not
         # assumed to reproduce each other's answers -- 0.17.1 did not reproduce
         # 0.16.1's (MEASUREMENTS.md, "Which runtime a number was taken on") --
         # so every number records the one it ran on.
@@ -3749,25 +3753,6 @@ RUNTIME = StageEnv(
     # litert-lm dlopen()s a native library that links vulkan unconditionally,
     # even for the CPU backend. Without it every invocation -- `--help`
     # included -- dies in under a second.
-    system_requirements=("libvulkan1",),
-)
-
-# Session-level LoRA (`verify --lora-file`) only: LiteRT-LM v0.20.0 is the first
-# release whose Python API attaches a text LoRA per session (`LoraRankConfig`,
-# `LoraConfig`, python/litert_lm/interfaces.py at v0.20.0). An environment of
-# its own rather than a bump of RUNTIME, because every merged number in the
-# README was taken on RUNTIME's pin and a bump re-runs them; and the merged
-# twin of an adapter is measured here too, so a comparison of the two
-# deliveries is not also a comparison of two runtimes. Its text LoRA works in
-# the PyPI wheel; the public v0.20.0 source stubs it out
-# (`resource_manager.cc`, "Lora is not supported."), so a runtime built from
-# that source is not what this measures.
-RUNTIME_020 = StageEnv(
-    name="runtime-020",
-    requirements=(
-        "litert-lm==0.20.0",
-        "numpy==2.0.2",
-    ),
     system_requirements=("libvulkan1",),
 )
 

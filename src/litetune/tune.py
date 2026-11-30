@@ -1725,7 +1725,7 @@ def main() -> int:
                 "attn_implementation": spec["attn_implementation"],
                 # How the tuned weights are meant to reach a device, and the
                 # dtype the merge into this checkpoint ran in (`None` for a
-                # full fine-tune, which merges nothing). `convert --adapter`
+                # full fine-tune, which merges nothing). `convert --for-base`
                 # refuses a checkpoint whose delivery is not `adapter`.
                 "delivery": spec.get("delivery", "merged"),
                 "merge_dtype": merge_dtype,

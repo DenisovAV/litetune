@@ -1,6 +1,6 @@
 """Load and switch time of LoRA files on one base, and the memory each one keeps.
 
-Run with the Python of litetune's `runtime-020` environment (litert-lm 0.20.0),
+Run with the Python of litetune's `runtime` environment (litert-lm 0.20.0),
 not with litetune's own: it imports `litert_lm` and nothing of litetune.
 
     <env>/bin/python scripts/lora_switch.py --base B.litertlm --rank 16 \\

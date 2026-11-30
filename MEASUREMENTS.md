@@ -3420,3 +3420,76 @@ text driver passed) writes its GPU caches beside the model, named after the file
   `.vision_encoder_` caches included. That was this measurement's script, not a litetune run.
 - Not run: a cache built on one hardware GPU read on another, Windows and macOS caches,
   litert-lm 0.19.0.
+
+## Decisions as LoRA files on one base
+
+Measured 2026-11-25 to 2026-11-27 on a Mac mini's CPU (Apple M5 Pro), LiteRT-LM 0.20.0 from
+PyPI, with `google/gemma-3-270m-it` (FunctionGemma 270M's architecture). Every adapter is
+rank 16 (alpha 32, one epoch). The base is exported once by `convert --lora-slots 16`
+through litert-torch's converter, and each adapter is written for it by `convert --for-base`.
+"Merged" in the parity rows is the same tuned weights merged and exported by the same
+converter without slots (`convert --lora-slots 0`), so the two differ only in how the adapter
+reaches the runtime.
+
+**Parity: base plus adapter against the merged model**, per-token scores of every option on
+the held-out decision rows:
+
+| task, recipe | rows | max per token | top option agrees | accuracy merged / adapter |
+|---|---|---|---|---|
+| emotion, float32 | 500 | 9.5e-5 nats | 1.000 | 0.864 / 0.864 |
+| emotion, `dynamic_wi8_afp32` | 500 | 2.57 nats | 0.966 | 0.860 / 0.842 |
+| emotion, `dynamic_wi8_afp32`, second run | 1,000 | 3.69 nats | 0.981 | 0.904 / 0.906 |
+| banking77 (77 options), `dynamic_wi8_afp32` | 600 | 16.8 nats | 0.818 | 0.548 / 0.567 |
+| CLINC150 (151 options), `dynamic_wi8_afp32` | 1,500 | 21.1 nats | 0.845 | 0.509 / 0.506 |
+
+In float32 the two are the same function. On an int8 base they are not, by construction: the
+merged model quantises W + BA, the adapter adds a float32 BA to a quantised W. Across the four
+int8 rows the adapter's accuracy is 1.8 points below the merged model's once and within 2 points
+either way otherwise; no difference was tested for significance.
+
+**What the training targets cost.** The runtime names LoRA inputs for attention only
+(`lora_atten_(q|k|v|o)_…`), so an adapter trains q, k, v and o, where litetune's merged path
+trains all seven projections. The float32 reference of each, one seed per arm:
+
+| | emotion | banking77 | CLINC150 |
+|---|---|---|---|
+| reference: merged, seven projections / adapter, q, k, v, o | 0.913 / 0.908 | 0.608 / 0.565 | 0.663 / 0.634 |
+| `verify` on the runtime, int8, 200 rows: merged (litetune 0.9.1, LiteRT-LM 0.19.1) / adapter | 0.890 / 0.895 | 0.565 / 0.500 | 0.615 / 0.622 |
+| `verify` status: merged / adapter | passed / failed_gate | failed_gate / failed_gate | failed_gate / failed_harness |
+
+The failures are the decision gates of *Decisions: a model that chooses among options*, and
+they fail on both paths. On banking77 and CLINC150 the runtime's top option is the reference's
+on fewer than 95 % of the 200 rows either way (merged 0.930 and 0.935, adapter 0.865 and 0.860).
+Emotion's adapter run failed the abstain budget: 7.4 % wrong among 954 answered rows, against 5 %.
+CLINC150's adapter run also failed the harness: its float twin differed from the reference by
+1.18e-3 nats on 4 rows, against a 1e-3 limit. That difference is not diagnosed.
+
+**Size and switching.** The int8 base is 285.3 MB and each adapter 5.96 MB, against 455.8 MB for
+each task's int8 `.litertlm` from litetune's merged path: three tasks are 303 MB one way and
+1.37 GB the other. One base and the three adapters on the CPU, four rounds: the Engine loaded in
+367 ms; a session with an adapter used for the first time took 70 ms (median), with one already
+used 51 ms, the same as a session without one. Peak resident memory rose by 2.6, 5.6 and 6.9 MiB
+as each adapter was first used and did not fall in later rounds.
+
+**Adapters on the MLP too (experimental).** LiteRT-LM 0.20.0 binds a LoRA input by name and
+byte size only and never checks the layer number in its name, so `convert --lora-slot-targets
+all` adds gate, up and down slots named `lora_atten_q_{a,b}_prime_weight_<1000|2000|3000 +
+layer>`, and the PyPI wheel binds them. This is undocumented behaviour (asked upstream as
+google-ai-edge/LiteRT-LM#4827). On emotion, 1,000 rows, a seven-projection adapter against the
+seven-projection merged model: float32 max 5.1e-5 nats, top option identical on every row, accuracy
+0.913 both; int8 top option agrees on 0.990, accuracy 0.915 merged and 0.913 adapter. A q, k, v, o
+adapter on the MLP-slotted base equals the same adapter on an attention-only base (3.2e-5 nats),
+and the base with no adapter equals a plain export (1.7e-4 nats).
+
+What it buys, float32 reference accuracy on 600 held-out rows, rank 16, one epoch, three seeds:
+
+| task | q, k, v, o | all seven projections | difference per seed |
+|---|---|---|---|
+| banking77 | 0.572 (0.565 / 0.550 / 0.600) | 0.619 (0.608 / 0.628 / 0.622) | +4.3 / +7.8 / +2.2 points |
+| CLINC150 | 0.605 (0.615 / 0.619 / 0.582) | 0.657 (0.649 / 0.657 / 0.663) | +3.5 / +3.9 / +8.1 points |
+
+All six pairs favour seven projections; three seeds leave each mean's interval wide.
+
+Not measured: GPU, NPU (a base with slots is not compiled for one), any family other than Gemma 3
+270M, ranks other than 16, and a runtime built from the public LiteRT-LM source, which at v0.20.0
+answers a text LoRA with "Lora is not supported." (`resource_manager.cc`).

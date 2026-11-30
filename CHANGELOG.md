@@ -3,6 +3,10 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
+## Unreleased
+- Decisions can ship as LoRA files on one shared base (experimental): `convert --lora-slots` exports the base, `tune --delivery adapter` trains q, k, v and o, `convert --for-base` writes the file, `verify --lora-file` and `bundle --lora-file` measure it and carry its decision; FunctionGemma and Gemma 3 only, LiteRT-LM 0.20.0's PyPI wheel (#PR).
+- `--adapter-targets all` with `convert --lora-slot-targets all` adds the MLP's projections under attention slot names, which LiteRT-LM 0.20.0 binds without documenting it; `verify` then needs `--float-twin` (#PR).
+
 ## 0.10.0 — 2026-11-28
 - Re-verify EmbeddingGemma 2 picture fine-tunes and re-embed stored picture vectors: `verify` runs on LiteRT-LM 0.20.0, as flutter_edge_ai_litertlm 1.22.0 does, whose picture vectors differ from 0.19.1's; text, tool-call and decision results on the CPU are unchanged (#136).
 - `towers` says why it refuses a bundle that keeps a TFLiteWeights section with no min_runtime_version of 0.19.0 or later: litert-lm-builder 0.20.0 rewrites its metadata (#136).

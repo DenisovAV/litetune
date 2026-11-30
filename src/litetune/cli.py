@@ -475,7 +475,7 @@ def _add_verify(sub) -> None:
         type=Path,
         help=(
             "decision checkpoints trained with tune --delivery adapter: the .lora.tflite convert "
-            "--adapter wrote. --model is then the base convert --lora-slots exported, and every "
+            "--for-base wrote. --model is then the base convert --lora-slots exported, and every "
             "session the runtime opens attaches this file, on LiteRT-LM 0.20.0"
         ),
     )

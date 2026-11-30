@@ -2,7 +2,7 @@
 
 Scores every option of the same held-out decision rows on two bundles, with
 litetune's own runtime scoring script (`decision_scripts.ENGINE_SCRIPT`) in
-`envs.RUNTIME_020`:
+`envs.RUNTIME`:
 
   merged   a checkpoint without slots (`convert --lora-slots 0`, the converter
            the base came through), no LoRA file;
@@ -94,7 +94,7 @@ def main() -> int:
         ),
     ):
         runs[label] = run_script(
-            envs.RUNTIME_020,
+            envs.RUNTIME,
             ENGINE_SCRIPT,
             {**common, **extra},
             timeout=7200,
