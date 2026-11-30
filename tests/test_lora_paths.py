@@ -298,14 +298,18 @@ def test_every_engine_session_and_conversation_gets_the_lora_file(tmp_path, meth
     if method == "fresh_engine":
         assert len(seen["engine"]) > 1
     assert seen["conversation"] and all(path == lora_file for path in seen["conversation"])
-    # Exactly one session without the file: the probe's deliberate "without".
-    assert seen["session"].count(None) == 1
+    # Exactly two sessions without the file: the probe's deliberate "without", twice.
+    assert seen["session"].count(None) == 2
     assert all(path == lora_file for path in seen["session"] if path is not None)
-    assert len(seen["session"]) > 2
+    assert len(seen["session"]) > 3
     said = report["lora"]
     assert (said["file"], said["rank"]) == (lora_file, 16)
-    assert len(said["probe"]["with"]) == len(said["probe"]["without"]) > 0
+    probe = said["probe"]
+    assert len(probe["with"]) == len(probe["without"]) == len(probe["without_again"]) > 0
     assert said["effect_nats"] == pytest.approx(0.25)
+    # The fake runtime is deterministic: two runs without the file agree exactly.
+    assert said["repeat_nats"] == 0.0
+    assert _lora_unbound({"lora": said}, "the runtime") is None
 
 
 def test_a_file_that_changes_nothing_reports_an_effect_of_zero(tmp_path):
@@ -314,7 +318,9 @@ def test_a_file_that_changes_nothing_reports_an_effect_of_zero(tmp_path):
     )
 
     assert report["lora"]["effect_nats"] == 0.0
+    assert report["lora"]["repeat_nats"] == 0.0
     assert report["lora"]["probe"]["with"] == report["lora"]["probe"]["without"]
+    assert _lora_unbound(report, "the runtime") is not None
 
 
 def test_without_a_lora_file_nothing_lora_related_is_passed(tmp_path):
@@ -384,10 +390,18 @@ def lora_job(tmp_path, lora_file, sections, **kwargs) -> DecisionVerify:
     return DecisionVerify(**params)
 
 
-ADAPTER_RECORD = {"delivery": "adapter"}
+def adapter_record(lora_file: Path) -> dict[str, Any]:
+    """The reference's record for the run `build_adapter` wrote `lora_file` from."""
+    weights = Path(lora_file).parent / "adapter_model.safetensors"
+    return {
+        "delivery": "adapter",
+        "adapter_sha256": hash_file(weights) if weights.is_file() else None,
+    }
 
 
-def check_lora(job, record=ADAPTER_RECORD):
+def check_lora(job, record=None):
+    if record is None:
+        record = adapter_record(job.lora_file)
     return _check_lora(job, record, EventStream(echo_json=False))
 
 
@@ -408,6 +422,43 @@ def test_a_file_that_matches_the_base_gives_the_rank_and_the_lora_record(tmp_pat
     assert "decision" not in record["adapter"]
     assert record["sha256"] == hash_file(lora_file)
     assert job.export_env.provisioned == 1
+
+
+def test_a_file_written_from_another_adapter_than_the_reference_merged_is_refused(
+    tmp_path, adapter
+):
+    lora_file, base = adapter
+    job = lora_job(tmp_path, lora_file, [base])
+    other = "sha256:" + "0" * 64
+
+    detail = _refusal(check_lora(job, {"delivery": "adapter", "adapter_sha256": other}))
+
+    assert "the LoRA file was written from the PEFT adapter sha256:" in detail
+    assert f"and the reference merged {other}" in detail
+
+
+def test_a_reference_that_records_no_adapter_digest_is_refused(tmp_path, adapter):
+    lora_file, base = adapter
+
+    detail = _refusal(check_lora(lora_job(tmp_path, lora_file, [base]), {"delivery": "adapter"}))
+
+    assert "records no adapter_sha256" in detail
+
+
+def test_a_file_that_records_no_source_digest_is_refused(tmp_path, adapter, monkeypatch):
+    lora_file, base = adapter
+    real_read = lora.read_adapter
+
+    def without_source(path, header_bytes=None):
+        read = real_read(path, header_bytes)
+        meta = {k: v for k, v in (read.metadata or {}).items() if k != "source_sha256"}
+        return lora.AdapterFile(read.tensors, read.rank, meta, read.size)
+
+    monkeypatch.setattr(lora, "read_adapter", without_source)
+
+    detail = _refusal(check_lora(lora_job(tmp_path, lora_file, [base])))
+
+    assert "records no source_sha256" in detail
 
 
 def test_the_export_env_is_not_provisioned_when_auto_provision_is_off(tmp_path, adapter):
@@ -564,19 +615,45 @@ def test_a_float_twin_of_other_slots_is_refused(tmp_path, adapter):
 # -- _lora_unbound -----------------------------------------------------------
 
 
-@pytest.mark.parametrize("effect", [0.0, None, -0.5, float("nan")])
-def test_a_report_with_no_positive_effect_is_unbound(effect):
-    said = _lora_unbound({"lora": {"file": "f", "rank": 4, "effect_nats": effect}}, "the runtime")
+def probe(effect: Any, repeat: Any = 0.0) -> dict[str, Any]:
+    return {"lora": {"file": "f", "rank": 4, "effect_nats": effect, "repeat_nats": repeat}}
+
+
+@pytest.mark.parametrize(
+    ("effect", "repeat"),
+    [
+        (0.0, 0.0),
+        (-0.5, 0.0),
+        # Positive, and still below the floor: the old `effect > 0` took these as bound.
+        (5e-4, 0.0),
+        (0.05, 0.01),
+        (0.1, 0.01),
+    ],
+)
+def test_an_effect_not_above_the_floor_is_unbound(effect, repeat):
+    said = _lora_unbound(probe(effect, repeat), "the runtime")
 
     assert said is not None
-    assert said.startswith("the runtime scored the same with the LoRA file as without it")
-    assert f"(largest difference {effect})" in said
+    assert said.startswith(f"the runtime scored the probe at most {effect} nats apart")
+    assert "was not shown to be bound" in said
 
 
-def test_a_report_without_an_effect_is_unbound():
-    said = _lora_unbound({"lora": {"file": "f", "rank": 4}}, "the float twin")
+@pytest.mark.parametrize(
+    ("effect", "repeat"),
+    [(None, 0.0), (float("nan"), 0.0), (0.25, None), (0.25, float("inf")), (0.25, -1.0)],
+)
+def test_an_effect_or_repeat_that_is_not_a_number_is_unbound(effect, repeat):
+    said = _lora_unbound(probe(effect, repeat), "the float twin")
 
-    assert said is not None and "(largest difference None)" in said
+    assert said is not None
+    assert said.startswith("the float twin did not report the probe's effect and repeat")
+
+
+def test_a_report_without_a_repeat_is_unbound():
+    """The probe of a runtime script that scored without the file once has no floor."""
+    said = _lora_unbound({"lora": {"effect_nats": 0.25}}, "the runtime")
+
+    assert said is not None and "(effect 0.25, repeat None)" in said
 
 
 @pytest.mark.parametrize("report", [{}, {"lora": None}, {"lora": "yes"}])
@@ -586,15 +663,16 @@ def test_a_report_without_the_lora_record_is_unbound(report):
     )
 
 
-def test_a_report_with_a_positive_effect_is_bound():
-    assert _lora_unbound({"lora": {"effect_nats": 0.25}}, "the runtime") is None
+@pytest.mark.parametrize(("effect", "repeat"), [(0.25, 0.0), (2e-3, 0.0), (0.25, 0.02)])
+def test_an_effect_above_the_floor_is_bound(effect, repeat):
+    assert _lora_unbound(probe(effect, repeat), "the runtime") is None
 
 
 # -- through verify_decision -------------------------------------------------
 
 
 def bound(effect: float | None = 0.25) -> dict[str, Any]:
-    return {"lora": {"file": "f", "rank": 4, "effect_nats": effect}}
+    return probe(effect)
 
 
 def test_a_bound_lora_file_passes_and_reaches_every_engine_spec(split, tmp_path, adapter):
@@ -610,7 +688,7 @@ def test_a_bound_lora_file_passes_and_reaches_every_engine_spec(split, tmp_path,
         runtime_env=runtime,
     )
 
-    status, fields = run(job, {**s["record"], "delivery": "adapter"})
+    status, fields = run(job, {**s["record"], **adapter_record(lora_file)})
 
     assert status == "passed", fields["checks"]
     assert fields["lora"]["rank_slots"] == 4
@@ -629,7 +707,7 @@ def test_a_refused_lora_file_ends_the_run_before_any_scoring(split, tmp_path, ad
     s = split()
     job = job_for(s, tmp_path, lora_file=lora_file, export_env=SectionEnv())
 
-    status, fields = run(job, {**s["record"], "delivery": "adapter"})
+    status, fields = run(job, {**s["record"], **adapter_record(lora_file)})
 
     assert status == "failed_harness"
     assert "carries no litetune.lora_base section" in check(fields, LORA_CHECK)["detail"]
@@ -651,7 +729,7 @@ def test_a_runtime_that_did_not_bind_the_file_is_a_harness_failure(
         runtime_env=FakeScoringEnv("runtime", report_extra=report_extra),
     )
 
-    status, fields = run(job, {**s["record"], "delivery": "adapter"})
+    status, fields = run(job, {**s["record"], **adapter_record(lora_file)})
 
     assert status == "failed_harness"
     assert check(fields, LORA_CHECK)["detail"].startswith("the runtime ")
@@ -681,12 +759,87 @@ def test_a_float_twin_that_did_not_bind_the_file_fails_the_twin_check(split, tmp
         runtime_env=runtime,
     )
 
-    status, fields = run(job, {**s["record"], "delivery": "adapter"})
+    status, fields = run(job, {**s["record"], **adapter_record(lora_file)})
 
     assert status == "failed_harness"
-    assert check(fields, TWIN_CHECK)["detail"].startswith("the float twin scored the same")
+    assert check(fields, TWIN_CHECK)["detail"].startswith("the float twin scored the probe")
     assert runtime.specs[-1]["model"] == str(twin)
     assert runtime.specs[-1]["lora_file"] == str(lora_file.absolute())
+
+
+def test_a_float_twin_that_crashed_is_reported_as_the_crash(split, tmp_path, adapter):
+    """Regression: a crashed twin reports no LoRA record, and was said to be unbound."""
+    lora_file, base = adapter
+    s = split()
+    model = tmp_path / "model.litertlm"
+    twin = tmp_path / "twin.litertlm"
+    twin.write_bytes(b"float")
+    runtime = FakeScoringEnv("runtime", report_extra=bound())
+    real_run = runtime.run
+
+    def crashes_after_the_first(argv, timeout=None, env=None):
+        proc = real_run(argv, timeout, env)
+        runtime.report_extra, runtime.returncode = {}, 1
+        return proc
+
+    runtime.run = crashes_after_the_first
+    job = job_for(
+        s,
+        tmp_path,
+        lora_file=lora_file,
+        float_twin=twin,
+        export_env=SectionEnv({model: [base], twin: [{**base, "recipe": "none"}]}),
+        runtime_env=runtime,
+    )
+
+    status, fields = run(job, {**s["record"], **adapter_record(lora_file)})
+
+    assert status == "failed_harness"
+    detail = check(fields, TWIN_CHECK)["detail"]
+    assert detail.startswith("the script exited 1"), detail
+    assert "LoRA" not in detail
+
+
+def test_a_slotted_base_without_its_lora_file_is_refused(split, tmp_path, adapter):
+    """A base with slots and no file scores every slot zero-filled: the bare base."""
+    lora_file, base = adapter
+    s = split()
+    model = tmp_path / "model.litertlm"
+    job = job_for(s, tmp_path, export_env=SectionEnv({model: [base]}))
+
+    status, fields = run(job, {**s["record"], **adapter_record(lora_file)})
+
+    assert status == "failed_harness"
+    detail = check(fields, LORA_CHECK)["detail"]
+    assert "carries a litetune.lora_base section" in detail
+    assert "--lora-file" in detail
+    assert job.train_env.specs == [] and job.runtime_env.specs == []
+
+
+def test_a_merged_export_of_an_adapter_run_is_verified_without_a_lora_file(
+    split, tmp_path, adapter
+):
+    """The `--lora-slots 0` twin, or a plain convert, of the same checkpoint is a merged model."""
+    lora_file, _ = adapter
+    s = split()
+    export_env = SectionEnv({})
+    job = job_for(s, tmp_path, export_env=export_env)
+
+    status, fields = run(job, {**s["record"], **adapter_record(lora_file)})
+
+    assert status == "passed", fields["checks"]
+    assert export_env.reads == [str((tmp_path / "model.litertlm").absolute())]
+
+
+def test_a_merged_reference_is_not_read_for_slots(split, tmp_path):
+    s = split()
+    export_env = SectionEnv({})
+    job = job_for(s, tmp_path, export_env=export_env)
+
+    status, _ = run(job, s["record"])
+
+    assert status == "passed"
+    assert export_env.reads == [] and export_env.provisioned == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1011,3 +1164,43 @@ def test_read_base_section_reads_the_last_stdout_line(tmp_path):
 
     assert read_base_section(artifact, env=SectionEnv({artifact: [base]})) == base
     assert read_base_section(artifact, env=SectionEnv({})) is None
+
+
+class StuckEnv(SectionEnv):
+    """An export environment whose read either times out or prints `stdout`."""
+
+    def __init__(self, stdout: str | None) -> None:
+        super().__init__()
+        self.stdout = stdout
+
+    def run(
+        self, argv: list[str], timeout: float | None = None, env: Any = None
+    ) -> subprocess.CompletedProcess[str]:
+        if self.stdout is None:
+            raise subprocess.TimeoutExpired(argv, timeout or 0)
+        return subprocess.CompletedProcess(argv, 0, self.stdout, "")
+
+
+@pytest.mark.parametrize(
+    ("stdout", "said"),
+    [
+        (None, "no answer after"),
+        ("", "printed nothing"),
+        ("   \n", "printed nothing"),
+        ("not json\n", "not the JSON list"),
+        ('{"a": 1}\n', "not the JSON list"),
+        ('["{not json"]\n', "section is not JSON"),
+        ('["[1, 2]"]\n', "section is not a JSON object"),
+    ],
+    ids=["timeout", "empty", "blank", "garbage", "not-a-list", "bad-payload", "list-payload"],
+)
+def test_a_read_that_gives_no_answer_is_a_refusal_with_its_reason(tmp_path, stdout, said):
+    with pytest.raises(LoraError, match=said):
+        read_base_section(tmp_path / "base.litertlm", env=StuckEnv(stdout))
+
+
+def test_check_lora_reports_a_read_that_timed_out(tmp_path, adapter):
+    lora_file, _ = adapter
+    job = lora_job(tmp_path, lora_file, [], export_env=StuckEnv(None))
+
+    assert "no answer after" in _refusal(check_lora(job))

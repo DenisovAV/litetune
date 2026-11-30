@@ -332,11 +332,14 @@ class ModelRules:
 
     # Which of litert-torch's authored model builders can export this family's
     # base with LoRA input slots, for `tune --delivery adapter` and `convert
-    # --lora-slots` (`lora_export`). `None` for every family it has not been
-    # measured on. `export_hf`, the exporter everything else uses, has no LoRA
-    # inputs at all; only the older `generative.utilities.converter` path does,
-    # and only for the families it has a builder for. Gemma 3's builder is the
-    # one LiteRT-LM v0.20.0's own FunctionGemma LoRA colab uses.
+    # --lora-slots` (`lora_export`). `None` for every family whose builder is
+    # not Gemma 3's: litetune's base script drives that builder alone, which
+    # builds 270M and 1B (FunctionGemma is the 270M's architecture), and the
+    # export was measured on Gemma 3 270M only. `export_hf`, the exporter everything else
+    # uses, has no LoRA inputs at all; only the older
+    # `generative.utilities.converter` path does, and only for the families it
+    # has a builder for. Gemma 3's builder is the one LiteRT-LM v0.20.0's own
+    # FunctionGemma LoRA colab uses.
     lora_slots_exporter: str | None = None
 
     # The tool path, recorded together because one measurement establishes both:

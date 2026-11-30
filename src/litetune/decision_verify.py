@@ -826,16 +826,46 @@ def _lora_spec(job: DecisionVerify) -> dict[str, Any]:
     return {"lora_file": str(Path(job.lora_file).absolute()), "lora_rank": job.lora_rank}
 
 
+# What the binding probe's effect must exceed: this many times the difference
+# between two scorings of the probe without the file, and never less than the
+# floor. Both are choices, not measurements: a file the runtime bound moves the
+# probe's scores by far more than a repeat does, and one it zero-filled moves
+# them by no more than a repeat.
+LORA_EFFECT_REPEAT_FACTOR = 10.0
+LORA_EFFECT_MIN_NATS = 1e-3
+
+
 def _lora_unbound(report: Mapping[str, Any], label: str) -> str | None:
-    """Why `report` does not show the LoRA file bound, or None when it does."""
+    """Why `report` does not show the LoRA file bound, or None when it does.
+
+    The runtime script scores one probe target three times: with the file,
+    without it, and without it again (`decision_scripts.ENGINE_SCRIPT`). The
+    file is bound when the largest per-token difference between the first two,
+    `effect_nats`, exceeds `LORA_EFFECT_REPEAT_FACTOR` times the largest
+    between the last two, `repeat_nats`, and `LORA_EFFECT_MIN_NATS`.
+    """
     said = report.get("lora")
     if not isinstance(said, dict):
         return f"{label} did not report attaching the LoRA file"
-    effect = said.get("effect_nats")
-    if not isinstance(effect, int | float) or not effect > 0:
+    effect, repeat = said.get("effect_nats"), said.get("repeat_nats")
+    if not (
+        isinstance(effect, int | float)
+        and isinstance(repeat, int | float)
+        and math.isfinite(effect)
+        and math.isfinite(repeat)
+        and repeat >= 0
+    ):
         return (
-            f"{label} scored the same with the LoRA file as without it (largest difference "
-            f"{effect}): the file was not bound, and every score would be the base's"
+            f"{label} did not report the probe's effect and repeat difference as numbers "
+            f"(effect {effect}, repeat {repeat}): whether the LoRA file was bound is unknown"
+        )
+    floor = max(LORA_EFFECT_REPEAT_FACTOR * repeat, LORA_EFFECT_MIN_NATS)
+    if not effect > floor:
+        return (
+            f"{label} scored the probe at most {effect} nats apart with the LoRA file and "
+            f"without it, not above {floor:.3g} ({LORA_EFFECT_REPEAT_FACTOR:g} times the {repeat} "
+            f"nats between two runs without it, and at least {LORA_EFFECT_MIN_NATS:g}): the file "
+            "was not shown to be bound, and every score could be the base's"
         )
     return None
 
@@ -1022,6 +1052,10 @@ def verify_decision(
         if isinstance(checked, Check):
             return refuse(checked.name, checked.detail, checked.observed)
         job.lora_rank, fields["lora"] = checked
+    elif record.get("delivery") == "adapter":
+        slotted = _check_not_slotted(job, events)
+        if slotted is not None:
+            return refuse(slotted.name, slotted.detail, slotted.observed)
     try:
         heldout = read_decision_rows(job.heldout, decision)
         calib = read_decision_rows(job.calibration, decision)
@@ -1732,14 +1766,15 @@ def _twin_check(
     )
     if said := cpu.limitation("the float twin's option scoring"):
         limitations.append(said)
-    if job.lora_file is not None and (unbound := _lora_unbound(twin.report, "the float twin")):
-        return Check.failed(TWIN_CHECK, unbound)
+    # A run that failed reports no probe, so its failure is named before binding.
     if twin.failure or len(twin.scores) < n:
         said = twin.failure or (
             "the float twin left rows unscored"
             + (f": {next(iter(twin.errors.values()))}" if twin.errors else "")
         )
         return Check.failed(TWIN_CHECK, said)
+    if job.lora_file is not None and (unbound := _lora_unbound(twin.report, "the float twin")):
+        return Check.failed(TWIN_CHECK, unbound)
     unusable = _not_finite(twin.scores)
     if unusable is not None:
         return Check.failed(TWIN_CHECK, f"row {unusable} has a twin score that is not finite")
@@ -1756,6 +1791,37 @@ def _twin_check(
     observed = {"max_abs_token": worst, "rows": n, "mode": mode, "cpu_threads": cpu.as_dict()}
     return (Check.passed if worst <= job.twin_tolerance else Check.failed)(
         TWIN_CHECK, detail, observed=observed
+    )
+
+
+def _check_not_slotted(job: DecisionVerify, events: EventStream) -> Check | None:
+    """Why `job.model` cannot be verified without `--lora-file`, or None when it can.
+
+    Asked when the reference records delivery `adapter`. A base with LoRA slots
+    and no file attached runs with every slot zero-filled: the base model,
+    scored against a reference that holds the adapter. A merged export of the
+    same checkpoint carries no `litetune.lora_base` section and is measured as
+    any merged model is.
+    """
+    from litetune import lora, lora_export
+
+    try:
+        if job.auto_provision:
+            job.export_env.provision(events=events)
+        base = lora_export.read_base_section(Path(job.model), env=job.export_env)
+    except (ValueError, OSError) as exc:  # LoraError is a ValueError
+        return Check.failed(
+            LORA_CHECK,
+            f"the reference was tuned with --delivery adapter, and whether --model {job.model} "
+            f"carries LoRA slots could not be read: {exc}",
+        )
+    if base is None:
+        return None
+    return Check.failed(
+        LORA_CHECK,
+        f"--model {job.model} carries a {lora.BASE_SECTION_NAME} section, and no --lora-file "
+        "was given: the base would run with every LoRA slot zero-filled and be measured "
+        "against a reference that holds the adapter. Pass the adapter's file with --lora-file",
     )
 
 
@@ -1808,6 +1874,25 @@ def _check_lora(
             "it must be a base `convert --lora-slots` exported",
         )
     problems = lora.check_adapter_file(adapter, base)
+    # The file must be written from the very adapter the reference merged,
+    # or the reference describes another model than the one scored.
+    merged = record.get("adapter_sha256")
+    source = (adapter.metadata or {}).get("source_sha256")
+    if merged is None:
+        problems.append(
+            "the reference's litetune.json records no adapter_sha256, so which adapter it "
+            "merged is unknown; `tune --delivery adapter` records it"
+        )
+    if source is None:
+        problems.append(
+            "the LoRA file records no source_sha256, so which PEFT adapter it was written from "
+            "is unknown; `convert --for-base` records it"
+        )
+    if merged is not None and source is not None and merged != source:
+        problems.append(
+            f"the LoRA file was written from the PEFT adapter {source}, and the reference "
+            f"merged {merged}"
+        )
     if job.float_twin is not None:
         if twin is None:
             problems.append(f"the float twin carries no {lora.BASE_SECTION_NAME} section")

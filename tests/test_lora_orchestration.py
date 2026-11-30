@@ -1,0 +1,450 @@
+"""`convert --for-base` and `convert --lora-slots`, driven end to end against fake environments.
+
+`convert_adapter` runs the real `ADAPTER_SCRIPT` with the host interpreter, as
+`test_lora.HostEnv` does, and has `READ_SECTION_SCRIPT` answered from a dict of
+payloads. `export_lora_base` gets an environment that answers the four scripts
+it runs -- the converter's `base.py`, the GPU-key `repack.py`, the section
+writer's `section.py` and the section reader's `read.py` -- with the reports
+each one writes, and without litert-torch or the LiteRT-LM builder.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_lora import MHA1, PLAIN_CONFIG, HostEnv, make_base, peft_weights, write_safetensors
+from test_lora_bundle import _staged_then
+from test_lora_mlp import MLP1
+from test_lora_paths import slot_inputs
+
+from litetune import lora
+from litetune.checks import Outcome
+from litetune.lora_export import (
+    ADAPTER_CHECK,
+    EXPORT_CHECK,
+    READ_SECTION_SCRIPT,
+    SECTION_CHECK,
+    SLOTS_CHECK,
+    AdapterResult,
+    LoraBaseRequest,
+    LoraBaseResult,
+    convert_adapter,
+    export_lora_base,
+)
+from litetune.storage import hash_file
+
+# ---------------------------------------------------------------------------
+# convert_adapter
+# ---------------------------------------------------------------------------
+
+
+class ConvertEnv(HostEnv):
+    """`HostEnv`, with `READ_SECTION_SCRIPT` answered from payloads by the artifact's path."""
+
+    def __init__(self, sections: dict[Path, list[dict[str, Any]]]) -> None:
+        super().__init__()
+        self.sections = {str(Path(k).absolute()): v for k, v in sections.items()}
+        self.reads = 0
+
+    def run(self, argv, timeout=None, env=None):
+        if Path(argv[1]).read_text(encoding="utf-8") == READ_SECTION_SCRIPT:
+            self.reads += 1
+            found = [json.dumps(p) for p in self.sections.get(argv[2], [])]
+            return subprocess.CompletedProcess(argv, 0, json.dumps(found) + "\n", "")
+        return super().run(argv, timeout, env)
+
+
+def tuned(
+    tmp_path: Path,
+    *,
+    config: dict[str, Any] | None = None,
+    record: dict[str, Any] | None = None,
+    with_record: bool = True,
+) -> Path:
+    """`<tmp>/tuned/adapter` as `tune --delivery adapter` leaves it, and `model/litetune.json`."""
+    adapter_dir = tmp_path / "tuned" / "adapter"
+    adapter_dir.mkdir(parents=True)
+    weights = adapter_dir / "adapter_model.safetensors"
+    write_safetensors(weights, peft_weights(MHA1, 2), "F32")
+    (adapter_dir / "adapter_config.json").write_text(
+        json.dumps({**PLAIN_CONFIG, "r": 2, **(config or {})}), encoding="utf-8"
+    )
+    if with_record:
+        model_dir = adapter_dir.parent / "model"
+        model_dir.mkdir()
+        full = {
+            "base_model": "google/gemma-3-270m",
+            "base_model_revision": "abc123",
+            "delivery": "adapter",
+            "adapter_sha256": hash_file(weights),
+            **(record or {}),
+        }
+        (model_dir / "litetune.json").write_text(json.dumps(full), encoding="utf-8")
+    return adapter_dir
+
+
+def convert(
+    tmp_path: Path,
+    adapter_dir: Path,
+    sections: list[dict[str, Any]] | None = None,
+    task: str | None = None,
+) -> tuple[AdapterResult, Path, ConvertEnv]:
+    base_artifact = tmp_path / "base.litertlm"
+    base_artifact.write_bytes(b"a slotted base")
+    env = ConvertEnv({base_artifact: [make_base()] if sections is None else sections})
+    out = tmp_path / "adapters"
+    result = convert_adapter(
+        adapter_dir,
+        base_artifact,
+        out,
+        task=task,
+        env=env,  # type: ignore[arg-type]
+        auto_provision=False,
+    )
+    return result, out, env
+
+
+def refusal(result: AdapterResult, out: Path) -> str:
+    """The one failed check's detail, once nothing is left in `out`."""
+    assert result.checks.outcome is Outcome.FAILED
+    assert result.artifact is None
+    assert not out.exists() or sorted(p.name for p in out.iterdir()) == []
+    (check,) = result.checks.checks
+    assert check.name == ADAPTER_CHECK
+    return check.detail
+
+
+@pytest.mark.parametrize(("task", "stem"), [(None, "tuned"), ("intent", "intent")])
+def test_an_adapter_for_its_base_is_written_under_its_content_name(tmp_path, task, stem):
+    adapter_dir = tuned(tmp_path)
+
+    result, out, env = convert(tmp_path, adapter_dir, task=task)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    final = result.artifact
+    assert final is not None
+    file_hex = hash_file(final).split(":", 1)[1]
+    assert re.fullmatch(rf"{stem}\.[0-9a-f]{{8}}\.lora\.tflite", final.name)
+    assert final.name == f"{stem}.{file_hex[:8]}.lora.tflite"
+    sidecar = final.with_suffix(".json")
+    assert json.loads(sidecar.read_text(encoding="utf-8")) == result.record
+    # No staging file, no partial write, no work directory.
+    assert sorted(p.name for p in out.iterdir()) == sorted([final.name, sidecar.name])
+    written = lora.read_adapter(final)
+    assert lora.check_adapter_file(written, make_base()) == []
+    assert written.metadata is not None
+    assert written.metadata["source_sha256"] == hash_file(adapter_dir / "adapter_model.safetensors")
+    assert written.metadata["task"] == stem
+    assert env.reads == 1
+
+
+@pytest.mark.parametrize(
+    "trained_on",
+    # The first ends with the base's name and was accepted by a suffix match.
+    ["someone/gemma-3-270m", "google/gemma-3-270m-it", "google/gemma-3-1b-it"],
+)
+def test_an_adapter_trained_on_another_model_is_refused(tmp_path, trained_on):
+    adapter_dir = tuned(tmp_path, config={"base_model_name_or_path": trained_on})
+
+    result, out, env = convert(tmp_path, adapter_dir)
+
+    detail = refusal(result, out)
+    assert f"the adapter was trained on {trained_on}" in detail
+    assert "exported from google/gemma-3-270m" in detail
+    assert len(env.calls) == 0  # the adapter script never ran
+
+
+def test_an_adapter_that_names_no_base_model_is_refused(tmp_path):
+    adapter_dir = tuned(tmp_path, config={"base_model_name_or_path": None})
+
+    result, out, _ = convert(tmp_path, adapter_dir)
+
+    assert "names no base_model_name_or_path" in refusal(result, out)
+
+
+def test_an_adapter_of_a_merged_delivery_run_is_refused(tmp_path):
+    adapter_dir = tuned(tmp_path, record={"delivery": "merged"})
+
+    result, out, _ = convert(tmp_path, adapter_dir)
+
+    assert "records delivery 'merged'" in refusal(result, out)
+
+
+@pytest.mark.parametrize(
+    ("revision", "said"),
+    [
+        ("def456", "the tune run trained on revision def456, the base was exported from abc123"),
+        (None, "the revision is unknown on one side (tune run None, base abc123)"),
+    ],
+)
+def test_an_adapter_trained_on_another_revision_is_refused(tmp_path, revision, said):
+    adapter_dir = tuned(tmp_path, record={"base_model_revision": revision})
+
+    result, out, _ = convert(tmp_path, adapter_dir)
+
+    assert said in refusal(result, out)
+
+
+def test_an_adapter_the_tune_run_did_not_merge_is_refused(tmp_path):
+    adapter_dir = tuned(tmp_path, record={"adapter_sha256": "sha256:" + "0" * 64})
+
+    result, out, _ = convert(tmp_path, adapter_dir)
+
+    assert "merged sha256:" + "0" * 64 in refusal(result, out)
+
+
+def test_an_adapter_without_its_tune_record_is_checked_on_its_config_alone(tmp_path):
+    adapter_dir = tuned(tmp_path, with_record=False)
+
+    result, _, _ = convert(tmp_path, adapter_dir)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+
+
+def test_a_base_without_the_section_is_refused_before_anything_is_written(tmp_path):
+    adapter_dir = tuned(tmp_path)
+
+    result, out, env = convert(tmp_path, adapter_dir, sections=[])
+
+    assert "carries no litetune.lora_base section" in refusal(result, out)
+    assert env.calls == []
+
+
+def test_a_file_that_fails_its_read_back_is_not_renamed_or_left(tmp_path, monkeypatch):
+    adapter_dir = tuned(tmp_path)
+    monkeypatch.setattr(lora, "check_adapter_file", lambda adapter, base: ["forced problem"])
+
+    result, out, env = convert(tmp_path, adapter_dir)
+
+    assert refusal(result, out) == "forced problem"
+    assert len(env.calls) == 1  # the adapter script ran; its file was removed
+
+
+@pytest.mark.parametrize(
+    ("outcome", "said"), [("failed", "exited 1: boom"), ("unreadable", "TFL3")]
+)
+def test_a_failed_write_leaves_no_staging_behind(tmp_path, monkeypatch, outcome, said):
+    adapter_dir = tuned(tmp_path)
+    monkeypatch.setattr("litetune.lora_adapter.write_adapter", _staged_then(outcome))
+
+    result, out, _ = convert(tmp_path, adapter_dir)
+
+    assert said in refusal(result, out)
+
+
+# ---------------------------------------------------------------------------
+# export_lora_base
+# ---------------------------------------------------------------------------
+
+MODEL = "google/gemma-3-270m-it"
+CONFIG = {
+    "hidden_size": MLP1.hidden_size,
+    "num_attention_heads": MLP1.num_heads,
+    "num_hidden_layers": MLP1.layers,
+    "num_key_value_heads": MLP1.num_kv_heads,
+    "head_dim": MLP1.head_dim,
+    "intermediate_size": MLP1.intermediate_size,
+}
+WEIGHTS = "sha256:" + "7" * 64
+Signatures = dict[str, dict[str, dict[str, Any]]]
+
+
+class BaseEnv:
+    """An export environment that answers the four scripts `export_lora_base` runs.
+
+    `base.py` writes a few bytes where the bundle goes and reports `slot_inputs`
+    of the slots asked for on prefill_128 and decode, after `mutate`;
+    `repack.py` reports the GPU key declared; `section.py` keeps the payload
+    it was handed; `read.py` prints it back, or `read_back` when that is set.
+    """
+
+    name = "export"
+
+    def __init__(
+        self,
+        *,
+        mutate: Callable[[Signatures], None] | None = None,
+        read_back: str | None = None,
+    ) -> None:
+        self.mutate = mutate
+        self.read_back = read_back
+        self.calls: list[str] = []
+        self.specs: dict[str, dict[str, Any]] = {}
+        self.sections: dict[str, str] = {}
+
+    def provision(self, events=None, force: bool = False):
+        raise AssertionError("auto_provision=False must not provision")
+
+    def run(self, argv, timeout=None, env=None):
+        script = Path(argv[1]).name
+        self.calls.append(script)
+        if script == "read.py":
+            if self.read_back is not None:
+                return subprocess.CompletedProcess(argv, 0, self.read_back, "")
+            found = [self.sections[argv[2]]] if argv[2] in self.sections else []
+            return subprocess.CompletedProcess(argv, 0, json.dumps(found) + "\n", "")
+        spec = json.loads(Path(argv[2]).read_text(encoding="utf-8"))
+        self.specs[script] = spec
+        if script == "base.py":
+            report = self._export(spec)
+        elif script == "repack.py":
+            report = {"declared": "f32", "written": True}
+        elif script == "section.py":
+            data = Path(spec["payload"]).read_bytes()
+            self.sections[spec["artifact"]] = data.decode("utf-8")
+            report = {"written": True, "payload_sha256": hashlib.sha256(data).hexdigest()}
+        else:
+            raise AssertionError(f"unexpected script {script}")
+        Path(argv[3]).write_text(json.dumps(report), encoding="utf-8")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def _export(self, spec: dict[str, Any]) -> dict[str, Any]:
+        Path(spec["output"]).write_bytes(b"a bundle from the converter")
+        geometry = lora.AttentionGeometry.from_config(CONFIG)
+        shapes = lora.slot_shapes(geometry, spec["rank"], spec["mlp"]) if spec["rank"] else {}
+        signatures = {"prefill_128": slot_inputs(shapes), "decode": slot_inputs(shapes)}
+        if self.mutate is not None:
+            self.mutate(signatures)
+        return {
+            "written": True,
+            "checkpoint": spec["checkpoint"],
+            "resolved_revision": "abc123",
+            "config": CONFIG,
+            "start_token_id": 2,
+            "stop_token_ids": [1, 106],
+            "template_sha256": None,
+            "signatures": signatures,
+            "weights_digest": WEIGHTS,
+            "tflite_bytes": 27,
+        }
+
+
+def export(
+    tmp_path: Path, env: BaseEnv, *, model: str = MODEL, rank: int = 4, mlp: bool = False
+) -> LoraBaseResult:
+    request = LoraBaseRequest(
+        model=model,
+        output_dir=tmp_path / "bases",
+        recipe="none",
+        rank=rank,
+        mlp=mlp,
+        env=env,  # type: ignore[arg-type]
+        auto_provision=False,
+    )
+    return export_lora_base(request)
+
+
+def expected_payload(mlp: bool) -> dict[str, Any]:
+    return lora.base_payload(
+        base_model=MODEL,
+        revision="abc123",
+        family="gemma-3-text",
+        recipe="none",
+        rank=4,
+        geometry=lora.AttentionGeometry.from_config(CONFIG),
+        weights_digest=WEIGHTS,
+        exporter={"converter": "litert_torch.generative.utilities.converter", "quantize": "none"},
+        mlp=mlp,
+    )
+
+
+def outcome_of(result: LoraBaseResult, name: str) -> tuple[Outcome, str]:
+    check = next(c for c in result.checks.checks if c.name == name)
+    return check.outcome, check.detail
+
+
+@pytest.mark.parametrize("mlp", [False, True], ids=["attention", "mlp"])
+def test_a_passing_export_carries_the_section_base_payload_describes(tmp_path, mlp):
+    env = BaseEnv()
+
+    result = export(tmp_path, env, mlp=mlp)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert result.payload == expected_payload(mlp)
+    assert env.calls == ["base.py", "repack.py", "section.py", "read.py"]
+    assert env.specs["base.py"]["mlp"] is mlp and env.specs["base.py"]["rank"] == 4
+    assert result.payload is not None
+    assert result.payload["targets"] == list(lora.ALL_TARGETS if mlp else lora.PROJECTIONS)
+    assert result.artifact is not None and result.artifact.is_file()
+    stem = "gemma-3-270m-it.lora4" + ("-mlp" if mlp else "")
+    assert result.artifact.name == f"{stem}.litertlm"
+    record = json.loads((result.artifact.parent / f"{stem}.json").read_text(encoding="utf-8"))
+    assert record["lora_base"] == result.payload
+    assert record["base_model_revision"] == "abc123"
+
+
+def _reshape_one_k_slot(signatures: Signatures) -> None:
+    name = lora.slot_name("k", "b", 1)
+    signatures["prefill_128"][name]["shape"] = [4, 8]
+
+
+def test_a_slot_of_the_wrong_shape_fails_the_slot_check_and_leaves_no_base(tmp_path):
+    env = BaseEnv(mutate=_reshape_one_k_slot)
+
+    result = export(tmp_path, env)
+
+    outcome, detail = outcome_of(result, SLOTS_CHECK)
+    assert outcome is Outcome.FAILED
+    assert "prefill_128: lora_atten_k_b_prime_weight_1 is [4, 8], expected [4, 4]" in detail
+    assert result.artifact is None and result.payload is None
+    assert env.calls == ["base.py"]
+    assert not list((tmp_path / "bases" / "none").glob("*.litertlm"))
+
+
+@pytest.mark.parametrize(
+    ("read_back", "said"),
+    [
+        (json.dumps([json.dumps({"format": "another"})]) + "\n", "not the one written"),
+        ("", "printed nothing"),
+    ],
+    ids=["other-payload", "no-answer"],
+)
+def test_a_section_that_does_not_read_back_fails_the_section_check(tmp_path, read_back, said):
+    env = BaseEnv(read_back=read_back)
+
+    result = export(tmp_path, env)
+
+    outcome, detail = outcome_of(result, SECTION_CHECK)
+    assert outcome is Outcome.FAILED
+    assert said in detail
+    assert result.artifact is None
+    assert not list((tmp_path / "bases" / "none").glob("*.litertlm"))
+
+
+def tune_output(tmp_path: Path) -> Path:
+    checkpoint = tmp_path / "tuned" / "model"
+    checkpoint.mkdir(parents=True)
+    record = {"base_model": MODEL, "base_model_revision": "abc123", "delivery": "adapter"}
+    (checkpoint / "litetune.json").write_text(json.dumps(record), encoding="utf-8")
+    return checkpoint
+
+
+def test_slots_on_a_tuned_checkpoint_are_refused(tmp_path):
+    env = BaseEnv()
+
+    result = export(tmp_path, env, model=str(tune_output(tmp_path)))
+
+    outcome, detail = outcome_of(result, EXPORT_CHECK)
+    assert outcome is Outcome.FAILED
+    assert "is a checkpoint `tune` wrote" in detail
+    assert f"export it from {MODEL}" in detail
+    assert env.calls == []
+
+
+def test_a_tuned_checkpoint_exports_as_the_merged_twin_at_rank_zero(tmp_path):
+    env = BaseEnv()
+    checkpoint = tune_output(tmp_path)
+
+    result = export(tmp_path, env, model=str(checkpoint), rank=0)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert env.specs["base.py"]["checkpoint"] == str(checkpoint)
+    assert result.payload is None
+    assert env.calls == ["base.py", "repack.py"]

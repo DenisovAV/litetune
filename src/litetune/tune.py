@@ -485,9 +485,10 @@ def _refuse_adapter_delivery(
         family = rules.family if rules is not None else "no family litetune has a rule for"
         reason = (
             f"{request.model} ({family}): litetune can export a base with LoRA input slots only "
-            "for families it has run that export on (FunctionGemma, Gemma 3 270M and 1B). "
-            "litert-torch's `export_hf` has no LoRA inputs, and its older converter has no "
-            "builder for this family that has been measured here; train with --delivery merged"
+            "for families whose litert-torch builder is Gemma 3's (FunctionGemma, Gemma 3 270M "
+            "and 1B); measured on Gemma 3 270M only. litert-torch's `export_hf` has no LoRA "
+            "inputs, and litetune drives its older converter through Gemma 3's builder alone; "
+            "train with --delivery merged"
         )
     else:
         return None
@@ -589,10 +590,13 @@ DEFAULT_LORA_TARGETS = (
 # checkpoint and `convert` exports it whole, one `.litertlm` per task.
 # `adapter`: the base is exported once with LoRA input slots (`convert
 # --lora-slots`) and this run's adapter is attached per session by LiteRT-LM
-# v0.20.0 (`lora_export`). The runtime has slots for attention q, k, v and o
-# only -- `kLoRAInputNamePattern`, runtime/util/lora_util.cc at v0.20.0 -- so an
-# adapter-delivered run adapts those four and nothing else; an adapter over the
-# MLP would have nowhere to go.
+# v0.20.0 (`lora_export`). The runtime names LoRA inputs for attention q, k, v
+# and o only -- `kLoRAInputNamePattern`, runtime/util/lora_util.cc at v0.20.0 --
+# so an adapter-delivered run adapts those four by default
+# (`ADAPTER_LORA_TARGETS`). With `adapter_targets="all"` it adapts the seven
+# projections, for a base whose MLP slots sit under attention names
+# (`lora.MLP_SLOT_OFFSETS`, `convert --lora-slot-targets all`), which LiteRT-LM
+# 0.20.0 binds by undocumented behaviour.
 DELIVERIES = ("merged", "adapter")
 ADAPTER_LORA_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj")
 
@@ -1622,6 +1626,7 @@ def main() -> int:
 
     model_dir = Path(spec["model_dir"])
     adapter_dir = Path(spec["adapter_dir"]) if spec.get("adapter_dir") else None
+    adapter_sha256 = None
     if spec["method"] == "lora":
         # The adapter is saved before the merge, as an artifact of its own. A
         # merged checkpoint cannot be un-merged, and an adapter that lived only
@@ -1629,12 +1634,22 @@ def main() -> int:
         # a different base, or ship on its own.
         model.save_pretrained(str(adapter_dir))
         if spec.get("delivery") == "adapter":
+            # Which adapter this reference merges, by the digest of the file
+            # `convert --for-base` reads: `verify --lora-file` refuses a LoRA
+            # file written from any other.
+            import hashlib
+
+            adapter_digest = hashlib.sha256()
+            with open(Path(adapter_dir) / "adapter_model.safetensors", "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 24), b""):
+                    adapter_digest.update(chunk)
+            adapter_sha256 = "sha256:" + adapter_digest.hexdigest()
             # The float reference for an adapter delivered at session level is
             # the function the slotted base computes with it attached: the
             # base's own weights and the adapter, both in float32. Merging the
             # model trained above would round W + BA to the training dtype --
-            # bfloat16 by default, a step of about 2^-9 of each weight, the
-            # order of a LoRA delta itself -- and `verify` would then calibrate
+            # bfloat16 by default, which rounds each weight by up to 2^-8 of
+            # its value (a step of 2^-7) -- and `verify` would then calibrate
             # against a model nobody ships. So the base is loaded again from
             # its checkpoint in float32, the saved adapter applied, and merged
             # in float32.
@@ -1726,9 +1741,13 @@ def main() -> int:
                 # How the tuned weights are meant to reach a device, and the
                 # dtype the merge into this checkpoint ran in (`None` for a
                 # full fine-tune, which merges nothing). `convert --for-base`
-                # refuses a checkpoint whose delivery is not `adapter`.
+                # reads this record beside the adapter (`<output>/model/`) and
+                # refuses the adapter when its delivery is not `adapter`.
                 "delivery": spec.get("delivery", "merged"),
                 "merge_dtype": merge_dtype,
+                # With delivery `adapter`: the digest of the adapter merged
+                # here, which a LoRA file carries as `source_sha256`.
+                "adapter_sha256": adapter_sha256,
                 # Rows with a picture only: the budget, the bundle template and
                 # the processor `convert` and `verify` must use (`llm_images`).
                 **({"images": image_record} if image_record is not None else {}),
@@ -2035,10 +2054,10 @@ class TuneRequest:
     # `trains_pictures` when it finds one; the caller does not choose either.
     vision_env: envs.StageEnv = field(default=envs.TRAIN_VISION, kw_only=True)
     trains_pictures: bool = field(default=False, kw_only=True)
-    # See `DELIVERIES`. `adapter` narrows the projection set to
-    # `ADAPTER_LORA_TARGETS` and writes the float reference `verify` needs: the
-    # base in float32 with the adapter merged in float32, the function the
-    # slotted base computes with this adapter attached.
+    # See `DELIVERIES`. `adapter` sets the projection set from `adapter_targets`
+    # (`ADAPTER_LORA_TARGETS`, or all seven) and writes the float reference
+    # `verify` needs: the base in float32 with the adapter merged in float32,
+    # the function the slotted base computes with this adapter attached.
     delivery: str = field(default="merged", kw_only=True)
     # With `delivery="adapter"`: `attention` adapts q, k, v and o (the slots
     # LiteRT-LM names); `all` the seven projections, for a base with MLP slots.
@@ -2057,9 +2076,10 @@ class TuneRequest:
                 )
             if tuple(self.lora_targets) not in (DEFAULT_LORA_TARGETS, ADAPTER_LORA_TARGETS):
                 raise TuneError(
-                    "--delivery adapter adapts exactly "
-                    f"{', '.join(ADAPTER_LORA_TARGETS)}: LiteRT-LM has LoRA inputs for those and "
-                    f"no others, and {list(self.lora_targets)} was asked"
+                    "--delivery adapter adapts "
+                    f"{', '.join(ADAPTER_LORA_TARGETS)} (--adapter-targets attention) or all "
+                    "seven projections (--adapter-targets all), the two sets a base exported "
+                    f"with LoRA slots has inputs for; {list(self.lora_targets)} was asked"
                 )
             if self.adapter_targets not in ("attention", "all"):
                 raise TuneError(

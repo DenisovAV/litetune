@@ -33,7 +33,7 @@ from pathlib import Path
 
 from litetune import devices, envs, lora, lora_export
 from litetune.decision_scripts import ENGINE_SCRIPT
-from litetune.decision_verify import read_decision_rows, run_script
+from litetune.decision_verify import _lora_unbound, read_decision_rows, run_script
 from litetune.decisions import decision_from
 from litetune.events import EventStream
 
@@ -104,6 +104,11 @@ def main() -> int:
         if runs[label].failure:
             print(f"{label}: {runs[label].failure}", file=sys.stderr)
             return 4
+    # A file the runtime did not bind leaves the bare base, and a parity row
+    # measured on it would describe the base, not the adapter: verify's own test.
+    if unbound := _lora_unbound(runs["adapter"].report, "the adapter run"):
+        print(unbound, file=sys.stderr)
+        return 4
 
     token_diffs, row_max, agree, totals = [], [], 0, {"merged": [], "adapter": []}
     correct = {"merged": 0, "adapter": 0}
@@ -135,6 +140,7 @@ def main() -> int:
         "merged": str(args.merged),
         "lora_file": str(args.lora_file),
         "lora_effect_nats": runs["adapter"].report.get("lora", {}).get("effect_nats"),
+        "lora_repeat_nats": runs["adapter"].report.get("lora", {}).get("repeat_nats"),
         "runtime": runs["adapter"].report.get("runtime"),
         "init_seconds": {k: r.report.get("init_seconds") for k, r in runs.items()},
         "ms_per_row_median": {k: statistics.median(r.ms.values()) for k, r in runs.items()},

@@ -784,24 +784,30 @@ def main():
         report["session_prefix"] = session_prefix(engine)
         if lora_file:
             # That the file was bound, read off the scores rather than assumed:
-            # the first option of a fixed message, with the file and without.
-            # An adapter that changed nothing is a session that missed it.
+            # the first option of a fixed message, scored with the file, without
+            # it, and without it once more. `effect_nats` is the largest
+            # per-token difference between the first two, `repeat_nats` between
+            # the last two; the parent requires the effect to stand well above
+            # the repeat (`decision_verify._lora_unbound`).
             with engine.create_conversation(
                 sampler_config=greedy, max_output_tokens=1, **lora_kw
             ) as conv:
                 probe = conv.render_message_to_string(SELFCHECK_MESSAGE)
             probe_target = options[0] + term
             scored = {}
-            for label, flag in (("with", True), ("without", False)):
+            for label, flag in (("with", True), ("without", False), ("without_again", False)):
                 with session(engine, with_lora=flag) as s:
                     s.run_prefill([probe])
                     scored[label] = score(s, probe_target)
+
+            def largest_difference(a, b):
+                if not scored[a] or not scored[b] or len(scored[a]) != len(scored[b]):
+                    return None
+                return max(abs(x - y) for x, y in zip(scored[a], scored[b]))
+
             report["lora"]["probe"] = scored
-            report["lora"]["effect_nats"] = (
-                max(abs(a - b) for a, b in zip(scored["with"], scored["without"]))
-                if scored["with"] and scored["without"]
-                else None
-            )
+            report["lora"]["effect_nats"] = largest_difference("with", "without")
+            report["lora"]["repeat_nats"] = largest_difference("without", "without_again")
         cont_ids = [list(engine.tokenize(o + term)) for o in options]
         report["cont_ids"] = cont_ids
 

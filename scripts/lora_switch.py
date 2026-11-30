@@ -13,6 +13,11 @@ buffers), the later rounds are switches between files already loaded (the
 engine keeps each one until it is deleted, `ResourceManager` at v0.20.0). A
 session with no file is timed the same way, for the base alone. Peak resident
 memory is read after each step (`ru_maxrss`: a high-water mark, never lower).
+
+Every session with a file must score the target differently from the base-only
+session of the same round, by more than `MIN_EFFECT_NATS` on some token;
+otherwise the file was not applied, the timings describe the base alone, and
+the script exits 1 without writing a summary.
 """
 
 from __future__ import annotations
@@ -31,6 +36,9 @@ PROMPT = (
     "<end_of_turn>\n<start_of_turn>model\n"
 )
 TARGET = "joy<end_of_turn>"
+# A chosen floor, as `decision_verify.LORA_EFFECT_MIN_NATS`: an applied adapter
+# moves the target's per-token scores by more than this.
+MIN_EFFECT_NATS = 1e-3
 
 
 def peak_mib() -> float:
@@ -38,15 +46,38 @@ def peak_mib() -> float:
     return rss / (1024 * 1024) if sys.platform == "darwin" else rss / 1024
 
 
-def timed_session(engine, lora: str | None) -> tuple[float, float]:
+def timed_session(engine, lora: str | None) -> tuple[float, float, list[float]]:
     kw = {"lora_config": L.LoraConfig(lora_path=lora)} if lora else {}
     t0 = time.perf_counter()
     with engine.create_session(apply_prompt_template=False, **kw) as s:
         opened = time.perf_counter() - t0
         s.run_prefill([PROMPT])
         r = s.run_text_scoring([TARGET], store_token_lengths=True)
-        _ = list(r.token_scores[0])
-    return opened * 1000, (time.perf_counter() - t0) * 1000
+        scores = [float(x) for x in r.token_scores[0]]
+    return opened * 1000, (time.perf_counter() - t0) * 1000, scores
+
+
+def unapplied(steps: list[dict]) -> list[str]:
+    """Each session with a file that scored the target as its round's base-only session did."""
+    base = {s["round"]: s["scores"] for s in steps if not s["lora"]}
+    problems = []
+    for step in steps:
+        if not step["lora"]:
+            continue
+        alone = base[step["round"]]
+        if len(alone) != len(step["scores"]) or not alone:
+            problems.append(
+                f"round {step['round']}, {step['lora']}: {len(step['scores'])} target tokens "
+                f"scored, the base alone {len(alone)}"
+            )
+            continue
+        effect = max(abs(a - b) for a, b in zip(step["scores"], alone, strict=True))
+        if not effect > MIN_EFFECT_NATS:
+            problems.append(
+                f"round {step['round']}, {step['lora']}: largest per-token difference from the "
+                f"base alone {effect} nats, not above {MIN_EFFECT_NATS}"
+            )
+    return problems
 
 
 def main() -> int:
@@ -60,6 +91,7 @@ def main() -> int:
     args = p.parse_args()
 
     out: dict = {"base": args.base, "rank": args.rank, "loras": args.lora, "steps": []}
+    out["threads"] = args.threads
     out["peak_mib_before_engine"] = peak_mib()
     t0 = time.perf_counter()
     engine = L.Engine(
@@ -73,7 +105,7 @@ def main() -> int:
     with engine:
         for round_ in range(args.rounds):
             for lora in [None, *args.lora]:
-                opened, total = timed_session(engine, lora)
+                opened, total, scores = timed_session(engine, lora)
                 out["steps"].append(
                     {
                         "round": round_,
@@ -81,8 +113,12 @@ def main() -> int:
                         "session_open_ms": opened,
                         "session_total_ms": total,
                         "peak_mib": peak_mib(),
+                        "scores": scores,
                     }
                 )
+    if problems := unapplied(out["steps"]):
+        print("a LoRA file was not applied: " + "; ".join(problems), file=sys.stderr)
+        return 1
     first = [s for s in out["steps"] if s["round"] == 0 and s["lora"]]
     later = [s for s in out["steps"] if s["round"] > 0 and s["lora"]]
     none = [s for s in out["steps"] if s["round"] > 0 and not s["lora"]]

@@ -47,6 +47,7 @@ from litetune.lora import (
     slots_digest,
 )
 from litetune.lora_adapter import adapter_spec, write_adapter
+from litetune.storage import hash_file
 
 # One KV group (Gemma 3 270M's shape, shrunk) and grouped-query attention, where
 # k and v are narrower than q -- the case litert-torch's own sizing gets wrong.
@@ -381,6 +382,30 @@ def test_match_refuses_another_slot_rank():
     assert match(base, adapter) == ["rank: base 4, adapter 8"]
 
 
+@pytest.mark.parametrize(
+    ("base_key", "adapter_key"),
+    [("slots_digest", "slots_digest"), ("lineage_id", "lineage_id"), ("rank", "rank_slots")],
+)
+def test_an_identity_field_missing_on_both_sides_is_not_a_match(base_key, adapter_key):
+    """Two absent values are not an agreement: each side must name the field."""
+    base = make_base()
+    adapter = adapter_meta_for(base)
+    del base[base_key]
+    del adapter[adapter_key]
+
+    problems = match(base, adapter)
+
+    assert problems == [f"{base_key} is missing from the base and the adapter"]
+
+
+def test_an_identity_field_missing_on_one_side_is_named():
+    base = make_base()
+    adapter = adapter_meta_for(base)
+    del adapter["lineage_id"]
+
+    assert match(base, adapter) == ["lineage_id is missing from the adapter"]
+
+
 def test_match_refuses_wrong_formats():
     base = make_base()
     adapter = adapter_meta_for(base)
@@ -484,6 +509,19 @@ def peft_weights(geometry: AttentionGeometry, r: int, seed: int = 0) -> dict[str
     return out
 
 
+def built_metadata(
+    base: dict[str, Any],
+    peft: PeftAdapter,
+    safetensors: Path,
+    decision: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """What `convert --for-base` writes: task `intent`, and the PEFT file's digest."""
+    return {
+        **adapter_metadata(base, peft, task="intent", decision=decision),
+        "source_sha256": hash_file(safetensors),
+    }
+
+
 def build_adapter(
     tmp_path: Path,
     geometry: AttentionGeometry = MHA1,
@@ -510,7 +548,7 @@ def build_adapter(
         keys=peft_keys(list(weights), geometry.layers),
         base=base,
         adapter=peft,
-        metadata=adapter_metadata(base, peft, task="intent", decision=decision),
+        metadata=built_metadata(base, peft, safetensors, decision=decision),
         output=output,
     )
     written = write_adapter(spec, env=HostEnv(), auto_provision=False)  # type: ignore[arg-type]
@@ -538,7 +576,9 @@ def test_the_written_adapter_computes_peft_s_delta(tmp_path, geometry, dtype):
     assert written.report["tensors"] == geometry.layers * 8
     assert adapter.rank == 4
     assert adapter.shapes() == slot_shapes(geometry, 4)
-    assert adapter.metadata == adapter_metadata(base, peft, task="intent")
+    assert adapter.metadata == built_metadata(
+        base, peft, output.parent / "adapter_model.safetensors"
+    )
     assert min(t.offset for t in adapter.tensors.values()) == written.report["data_offset"]
 
     rng = np.random.default_rng(1)
@@ -632,7 +672,11 @@ def test_metadata_at_the_cap_still_reads_back(tmp_path):
     """
     base = make_base()
     peft = check_adapter_config(PLAIN_CONFIG, 4)
-    empty = adapter_metadata(base, peft, task="intent", decision={"labels": ""})
+    empty = {
+        **adapter_metadata(base, peft, task="intent", decision={"labels": ""}),
+        # `build_adapter`'s digest: a different value of the same length.
+        "source_sha256": "sha256:" + "0" * 64,
+    }
     # As `adapter_spec` measures it, so the metadata is exactly at the cap.
     framing = len(json.dumps(empty, ensure_ascii=False, separators=(",", ":")).encode())
     decision = {"labels": "x" * (ADAPTER_METADATA_MAX - framing)}

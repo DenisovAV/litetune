@@ -16,11 +16,12 @@ from typing import Any
 
 import pytest
 from test_lora import ALIGNMENT, HostEnv, build_adapter, make_base
+from test_lora_mlp import build_mlp_adapter
 
 from litetune import lora, lora_export
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.cli import main
-from litetune.lora_adapter import write_adapter
+from litetune.lora_adapter import AdapterWrite, write_adapter
 from litetune.lora_export import BUNDLE_CHECK, AdapterResult, bundle_adapter, tensors_sha256
 from litetune.storage import hash_file
 
@@ -133,6 +134,17 @@ def measured(
     where = tmp_path / "measured"
     where.mkdir()
     lora_file, _, base, _, _ = build_adapter(where)
+    return lora_file, *manifest_for(tmp_path, lora_file, base, status, payload)
+
+
+def manifest_for(
+    tmp_path: Path,
+    lora_file: Path,
+    base: dict[str, Any],
+    status: str | None = "passed",
+    payload: dict[str, Any] | None = DECISION_PAYLOAD,
+) -> tuple[Path, dict[str, Any]]:
+    """A base file, and the manifest verify would have written for it and `lora_file`."""
     base_artifact = tmp_path / "base.litertlm"
     base_artifact.write_bytes(b"the base, as exported")
     manifest: dict[str, Any] = {
@@ -141,7 +153,7 @@ def measured(
         "lora": {"file": str(lora_file), "sha256": hash_file(lora_file), "base": base},
         "decision": {"section": {"payload": payload}} if payload is not None else {},
     }
-    return lora_file, base_artifact, manifest
+    return base_artifact, manifest
 
 
 def bundle(base_artifact, lora_file, manifest, output_dir, env=None):
@@ -216,15 +228,109 @@ def test_a_failed_gate_writes_the_copy_without_the_decision(tmp_path):
     assert "without a decision (verify's status is failed_gate)" in (result.checks.checks[0].detail)
 
 
-def test_a_passed_verify_without_a_decision_section_writes_none(tmp_path):
-    lora_file, base_artifact, manifest = measured(tmp_path, payload=None)
+@pytest.mark.parametrize("status", ["passed", "inconclusive"])
+def test_a_verified_manifest_without_a_decision_section_is_refused(tmp_path, status):
+    """A copy marked verified must carry what verify measured, not ship without it."""
+    lora_file, base_artifact, manifest = measured(tmp_path, status, payload=None)
+    env = HostEnv()
+    out = tmp_path / "out"
 
-    result, returned = bundle(base_artifact, lora_file, manifest, tmp_path / "out")
+    result, _ = bundle(base_artifact, lora_file, manifest, out, env)
 
-    assert returned == "passed"
+    assert "carries no decision section" in refused(result, out)
+    assert env.calls == []
+
+
+@pytest.mark.parametrize("status", [None, "", "done"])
+def test_a_manifest_without_a_status_verify_writes_is_refused(tmp_path, status):
+    lora_file, base_artifact, manifest = measured(tmp_path)
+    if status is None:
+        del manifest["status"]
+    else:
+        manifest["status"] = status
+    env = HostEnv()
+    out = tmp_path / "out"
+
+    result, _ = bundle(base_artifact, lora_file, manifest, out, env)
+
+    assert f"the verify manifest's status is {status!r}" in refused(result, out)
+    assert env.calls == []
+
+
+def test_a_seven_projection_adapter_keeps_its_targets_rank_and_alpha(tmp_path):
+    """Regression: the copy's metadata was rebuilt with q, k, v, o as the targets."""
+    where = tmp_path / "measured"
+    where.mkdir()
+    lora_file, base, _, _ = build_mlp_adapter(where, seven=True, r=2)
+    base_artifact, manifest = manifest_for(tmp_path, lora_file, base)
+
+    result, _ = bundle(base_artifact, lora_file, manifest, tmp_path / "out")
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
     assert result.artifact is not None
-    assert result.record["decision_written"] is False
-    assert lora.read_adapter(result.artifact).metadata["decision"] is None
+    copy = lora.read_adapter(result.artifact).metadata
+    original = lora.read_adapter(lora_file).metadata
+    assert copy is not None and original is not None
+    assert copy["targets"] == list(lora.ALL_TARGETS)
+    for key in ("targets", "rank_trained", "alpha", "source_sha256"):
+        assert copy[key] == original[key], key
+
+
+def test_a_measured_file_without_its_training_record_is_refused(tmp_path, monkeypatch):
+    lora_file, base_artifact, manifest = measured(tmp_path)
+    real_read = lora.read_adapter
+
+    def without_targets(path, header_bytes=None):
+        read = real_read(path, header_bytes)
+        assert read.metadata is not None
+        meta = {k: v for k, v in read.metadata.items() if k != "targets"}
+        return lora.AdapterFile(read.tensors, read.rank, meta, read.size)
+
+    monkeypatch.setattr(lora, "read_adapter", without_targets)
+    out = tmp_path / "out"
+
+    result, _ = bundle(base_artifact, lora_file, manifest, out)
+
+    assert "records no targets" in refused(result, out)
+
+
+def test_metadata_over_the_cap_is_refused_before_anything_is_written(tmp_path):
+    big = {**DECISION_PAYLOAD, "padding": "x" * lora.ADAPTER_METADATA_MAX}
+    lora_file, base_artifact, manifest = measured(tmp_path, payload=big)
+    env = HostEnv()
+    out = tmp_path / "out"
+
+    result, _ = bundle(base_artifact, lora_file, manifest, out, env)
+
+    assert f"over {lora.ADAPTER_METADATA_MAX}" in refused(result, out)
+    assert env.calls == []
+
+
+def _staged_then(outcome: str):
+    """A `write_adapter` that leaves a staged file and a partial write, then ends as told."""
+
+    def write(spec, env=None, auto_provision=True, events=None, timeout=0):
+        output = Path(spec["output"])
+        output.write_bytes(b"not a flatbuffer")
+        Path(f"{output}.partial").write_bytes(b"half")
+        if outcome == "failed":
+            return AdapterWrite(output, False, "the adapter script exited 1: boom", {})
+        return AdapterWrite(output, True, None, {"sha256": "0" * 64})
+
+    return write
+
+
+@pytest.mark.parametrize(
+    ("outcome", "said"), [("failed", "exited 1: boom"), ("unreadable", "TFL3")]
+)
+def test_a_failed_copy_leaves_no_staging_behind(tmp_path, monkeypatch, outcome, said):
+    lora_file, base_artifact, manifest = measured(tmp_path)
+    monkeypatch.setattr("litetune.lora_adapter.write_adapter", _staged_then(outcome))
+    out = tmp_path / "out"
+
+    result, _ = bundle(base_artifact, lora_file, manifest, out)
+
+    assert said in refused(result, out)
 
 
 def test_bundling_provisions_the_env_when_asked(tmp_path):
@@ -433,6 +539,50 @@ def test_flags_of_a_merged_bundle_are_refused_with_lora_file(
 
     assert code == 4
     assert said in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("extra", "flag"),
+    [
+        (["--train-metrics", "metrics.json"], "--train-metrics"),
+        (["--prompt-mode", "prerendered"], "--prompt-mode"),
+        (["--status", "passed"], "--status"),
+        (["--stop-token", "<end_of_turn>"], "--stop-token"),
+        (["--note", "a note"], "--note"),
+        (["--context-length", "2048"], "--context-length"),
+        (["--wire-convention", "declaration_order"], "--wire-convention"),
+    ],
+)
+def test_flags_the_lora_bundle_does_not_read_are_refused_by_name(
+    tmp_path, monkeypatch, capsys, extra, flag
+):
+    monkeypatch.setattr("litetune.cli.bundle_adapter", _must_not_run)
+    manifest = write_manifest(tmp_path, {"status": "passed", "lora": {"base": make_base()}})
+
+    code = main(bundle_argv(tmp_path, *extra, manifest=manifest))
+
+    assert code == 4
+    assert f"{flag} do(es) not apply with --lora-file" in capsys.readouterr().err
+
+
+def test_a_manifest_without_a_status_exits_on_the_refusal_not_a_traceback(
+    tmp_path, monkeypatch, capsys
+):
+    lora_file, base_artifact, manifest = measured(tmp_path)
+    del manifest["status"]
+    monkeypatch.setattr(
+        "litetune.cli.bundle_adapter",
+        functools.partial(lora_export.bundle_adapter, env=ProvisionedHostEnv()),
+    )
+    argv = bundle_argv(tmp_path, manifest=write_manifest(tmp_path, manifest))
+    argv[argv.index("--lora-file") + 1] = str(lora_file)
+    argv[argv.index("--model") + 1] = str(base_artifact)
+
+    assert main(argv) == 1
+
+    report = json.loads(capsys.readouterr().out)
+    assert "the verify manifest's status is None" in report["checks"]["checks"][0]["detail"]
+    assert not (tmp_path / "out").exists() or list((tmp_path / "out").iterdir()) == []
 
 
 def test_lora_file_without_a_verify_manifest_is_refused(tmp_path, monkeypatch, capsys):

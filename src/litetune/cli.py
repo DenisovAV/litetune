@@ -191,7 +191,8 @@ REFUSALS = (
     FileNotFoundError,
     # A LoRA base or adapter request litetune cannot honour: a family without a
     # slotted export, a recipe the converter has no counterpart for, an adapter
-    # that is not plain q/k/v/o LoRA or does not fit the base's slots.
+    # that is not plain LoRA on attention (or on the seven projections, for a
+    # base with MLP slots), or that does not fit the base's slots.
     LoraError,
 )
 
@@ -765,8 +766,10 @@ def _add_tune(sub) -> None:
         "--delivery",
         choices=list(DELIVERIES),
         help=(
-            "default merged. adapter: adapt attention q, k, v and o only and keep the adapter "
-            "for LiteRT-LM's session-level LoRA (convert --lora-slots builds the base)"
+            "default merged. adapter: adapt attention q, k, v and o (or the seven projections "
+            "with --adapter-targets all) and keep the adapter for LiteRT-LM's session-level "
+            "LoRA (convert --lora-slots builds the base). Pass --revision: convert --for-base "
+            "requires the revision the base was exported from"
         ),
     )
     # `choices`, not just a default: spec.py's `DTYPES` excludes float16
@@ -991,10 +994,11 @@ def _add_convert(sub) -> None:
         help=(
             "export a base for LiteRT-LM's session-level LoRA: --model's weights, with LoRA inputs "
             "of this rank on prefill and decode (one of "
-            f"{list(SLOT_RANKS)}; {DEFAULT_SLOT_RANK} matches tune's --lora-rank). Exported "
+            f"{list(SLOT_RANKS)}; {DEFAULT_SLOT_RANK} matches tune's --lora-rank). --model is "
+            "the Hub id the adapters are trained on; a tuned checkpoint is refused. Exported "
             "through litert-torch's converter, which export_hf is not; FunctionGemma and Gemma 3 "
-            "270M/1B only. 0: the same converter without slots, the merged twin a base and "
-            "adapter are compared with"
+            "270M/1B only. 0: the same converter without slots, for a tuned checkpoint too: the "
+            "merged twin a base and adapter are compared with"
         ),
     )
     convert.add_argument(
@@ -1013,8 +1017,9 @@ def _add_convert(sub) -> None:
         metavar="LITERTLM",
         help=(
             "write the adapter in --model (a tune --delivery adapter run's adapter/ directory) as "
-            "the .lora.tflite this base's slots take, checked against its litetune.lora_base "
-            "section"
+            "the <task>.<8hex>.lora.tflite this base's slots take, checked against its "
+            "litetune.lora_base section: the base model the adapter names, and with the tune "
+            "run's model/litetune.json beside it, its revision, delivery and adapter digest"
         ),
     )
     convert.add_argument(
@@ -1970,8 +1975,9 @@ _LLM_ONLY_CONVERT_FLAGS = (
 
 
 # `convert`'s flags that the session-level LoRA path does not read: it exports
-# through litert-torch's converter, not export_hf, on the CPU/GPU only, and
-# reads the base model from --model itself.
+# through litert-torch's converter, not export_hf, has no NPU path, and reads
+# the base model from --model itself. A LoRA file is verified on the CPU only:
+# `verify --lora-file --backend gpu` is refused.
 _NOT_FOR_LORA = (
     ("train_metrics", "--train-metrics"),
     ("base_model", "--base-model"),
@@ -2000,7 +2006,8 @@ def _convert_lora(args: argparse.Namespace) -> int:
     if given:
         raise LoraError(
             f"{', '.join(given)}: not read with --lora-slots or --for-base, which export through "
-            "litert-torch's converter for LiteRT-LM's CPU and GPU"
+            "litert-torch's converter for LiteRT-LM's CPU (verify refuses a LoRA file on the "
+            "GPU, where session-level LoRA is unmeasured)"
         )
     events = _stream()
     if args.for_base is not None:
@@ -2507,14 +2514,25 @@ def _embedding_bundle_input(model: Path) -> str | None:
 
 
 def _bundle_lora(args: argparse.Namespace) -> int:
-    """`bundle --lora-file`: the adapter, with the decision verify measured through it."""
+    """`bundle --lora-file`: the adapter, with the decision verify measured through it.
+
+    Every flag of a merged bundle that this path does not read is refused by name.
+    """
     given = [
         flag
         for flag, value in (
             ("--declarations", args.declarations),
             ("--adapter", args.adapter),
+            ("--train-metrics", args.train_metrics),
+            ("--prompt-mode", args.prompt_mode),
+            ("--status", args.status),
+            ("--stop-token", args.stop_token),
+            ("--note", args.note),
+            ("--context-length", args.context_length),
+            ("--wire-convention", args.wire_convention),
         )
-        if value
+        # `[]` is the default of the repeatable flags: none given.
+        if value is not None and value != []
     ]
     if given:
         raise LoraError(f"{', '.join(given)} do(es) not apply with --lora-file")

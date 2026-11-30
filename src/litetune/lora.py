@@ -22,9 +22,10 @@ in plain Python, so the parent process can check it without a stage environment:
   the same only when there is one group (Gemma 3 270M and 1B).
 - **The rank.** One per base: the engine takes one text rank. An adapter of
   rank r <= R is zero-padded to R -- zero columns in `a_prime`, zero rows in
-  `b_prime`, an exact identity. LiteRT-LM's wheel refuses an adapter whose
-  `lora_rank` metadata differs from the engine's, and a rank that is not a
-  multiple of 4 (strings in liblitert-lm 0.20.0), so the file says R, not r.
+  `b_prime`, an exact identity. The 0.20.0 wheel's library carries error
+  strings for an adapter whose `lora_rank` metadata differs from the engine's
+  and for a rank that is not a multiple of 4 (strings in liblitert-lm 0.20.0;
+  neither refusal has been observed here), so the file says R, not r.
 - **The file.** A TFLite flatbuffer (identifier `TFL3`) with one subgraph of
   tensors named as the slots, each tensor's `Buffer` giving the `offset` and
   `size` of its float32 bytes, which follow the flatbuffer from a 64 KiB
@@ -94,16 +95,16 @@ SLOT_DTYPE = "float32"
 SLOT_NAME_RE = re.compile(r"lora_atten_(q|k|v|o)_(a|b)_prime_weight_(\d+)")
 
 ALIGNMENT = 64 * 1024
-# The slot ranks a base may be exported with. Multiples of 4, which the wheel
-# requires; 128 is far past anything a 270M-2B model has been measured at.
+# The slot ranks a base may be exported with: multiples of 4, as an error string
+# in the 0.20.0 library asks. Only rank 16 has been measured.
 SLOT_RANKS = (4, 8, 12, 16, 24, 32, 48, 64, 96, 128)
 DEFAULT_SLOT_RANK = 16
-# The JSON litetune writes into an adapter. A decision's payload is the largest
-# part; CLINC151's, with descriptions, is a few KiB. The cap only keeps a
-# malformed one from growing the header without bound.
+# The JSON litetune writes into an adapter, of which a decision's payload is
+# the largest part (CLINC150's has 151 options). The cap only keeps a malformed
+# one from growing the header without bound.
 ADAPTER_METADATA_MAX = 1024 * 1024
 # How much of an adapter `read_adapter` reads: the metadata at its cap, plus
-# room for the tables, which take a few KiB even for a 2B model's 200-odd slots.
+# sixteen 64 KiB blocks for the tables.
 HEADER_READ_MAX = ADAPTER_METADATA_MAX + 16 * ALIGNMENT
 
 
@@ -118,8 +119,8 @@ def align_up(n: int, to: int = ALIGNMENT) -> int:
 def check_slot_rank(rank: int) -> int:
     if rank not in SLOT_RANKS:
         raise LoraError(
-            f"a base's LoRA slot rank must be one of {list(SLOT_RANKS)} (LiteRT-LM requires a "
-            f"multiple of 4), got {rank}"
+            f"a base's LoRA slot rank must be one of {list(SLOT_RANKS)} (multiples of 4, as "
+            f"LiteRT-LM 0.20.0's library asks), got {rank}"
         )
     return rank
 
@@ -304,7 +305,8 @@ def check_adapter_config(
 ) -> PeftAdapter:
     """The adapter's rank and scale, or a refusal naming every reason.
 
-    Only plain LoRA on exactly q, k, v and o converts. Each refusal is a
+    Only plain LoRA converts, on exactly q, k, v and o, or on exactly the
+    seven projections when the base has MLP slots. Each refusal is a
     configuration that would load, bind, and compute something else: DoRA
     rescales the merged weight's columns, rsLoRA's scale is `alpha/sqrt(r)`,
     `rank_pattern`/`alpha_pattern` give layers ranks and scales one number
@@ -445,8 +447,15 @@ def adapter_metadata(
     task: str | None = None,
     decision: Mapping[str, Any] | None = None,
     verified_against: Mapping[str, Any] | None = None,
+    source_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """The adapter's `litetune.adapter` JSON, keyed to the base it was built for."""
+    """The adapter's `litetune.adapter` JSON, keyed to the base it was built for.
+
+    `source_sha256` is the digest of the PEFT `adapter_model.safetensors` the
+    file was written from (`storage.hash_file`'s format); `verify` compares it
+    with the adapter its reference merged (`adapter_sha256` in the tune run's
+    `litetune.json`).
+    """
     return {
         "format": ADAPTER_FORMAT,
         "version": FORMAT_VERSION,
@@ -463,6 +472,7 @@ def adapter_metadata(
         # adapter fills the MLP's with zeros.
         "targets": list(adapter.targets),
         "dtype": SLOT_DTYPE,
+        "source_sha256": source_sha256,
         "task": task,
         # Set by `bundle` from a verify manifest: the exact base the adapter's
         # calibration was measured on, and what the measurement said.
@@ -480,11 +490,21 @@ def match(base: Mapping[str, Any], adapter: Mapping[str, Any]) -> list[str]:
         problems.append(
             f"the adapter's metadata is {adapter.get('format')!r}, not {ADAPTER_FORMAT}"
         )
-    for key in ("slots_digest", "lineage_id"):
-        if base.get(key) != adapter.get(key):
-            problems.append(f"{key}: base {base.get(key)}, adapter {adapter.get(key)}")
-    if base.get("rank") != adapter.get("rank_slots"):
-        problems.append(f"rank: base {base.get('rank')}, adapter {adapter.get('rank_slots')}")
+    # A field absent on either side is a problem of its own: two missing values
+    # are not an agreement.
+    for base_key, adapter_key in (
+        ("slots_digest", "slots_digest"),
+        ("lineage_id", "lineage_id"),
+        ("rank", "rank_slots"),
+    ):
+        mine, theirs = base.get(base_key), adapter.get(adapter_key)
+        if mine is None or theirs is None:
+            absent = [
+                side for side, v in (("the base", mine), ("the adapter", theirs)) if v is None
+            ]
+            problems.append(f"{base_key} is missing from {' and '.join(absent)}")
+        elif mine != theirs:
+            problems.append(f"{base_key}: base {mine}, adapter {theirs}")
     verified = adapter.get("verified_against") or {}
     if verified.get("weights_digest") and verified["weights_digest"] != base.get("weights_digest"):
         problems.append(

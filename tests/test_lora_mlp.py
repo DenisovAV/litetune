@@ -21,6 +21,7 @@ from test_lora import (
     PLAIN_CONFIG,
     HostEnv,
     all_peft_keys,
+    built_metadata,
     peft_weights,
     tensor_of,
     write_safetensors,
@@ -127,7 +128,7 @@ def build_mlp_adapter(
         keys=peft_keys(list(weights), MLP1.layers, peft.targets),
         base=base,
         adapter=peft,
-        metadata=adapter_metadata(base, peft, task="intent"),
+        metadata=built_metadata(base, peft, safetensors),
         output=output,
     )
     written = write_adapter(spec, env=HostEnv(), auto_provision=False)  # type: ignore[arg-type]

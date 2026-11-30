@@ -1614,6 +1614,9 @@ class _Model:
     def save_pretrained(self, path):
         Path(path).mkdir(parents=True, exist_ok=True)
         (Path(path) / (self.tag + ".json")).write_text("{}", encoding="utf-8")
+        if self.tag == "adapter":
+            # What peft writes; the script digests it for an adapter delivery.
+            (Path(path) / "adapter_model.safetensors").write_bytes(b"stub adapter weights")
         _log({"event": "save", "tag": self.tag, "path": str(path)})
 
     def merge_and_unload(self):
@@ -5593,7 +5596,7 @@ def test_adapter_delivery_adapts_attention_q_k_v_o_and_nothing_else(request_for)
 def test_adapter_delivery_refuses_a_full_fine_tune_and_other_projections(request_for):
     with pytest.raises(TuneError, match="--method lora"):
         request_for(method="full", delivery="adapter")
-    with pytest.raises(TuneError, match="no others"):
+    with pytest.raises(TuneError, match="the two sets a base exported with LoRA slots"):
         request_for(method="lora", delivery="adapter", lora_targets=("q_proj", "gate_proj"))
     with pytest.raises(TuneError, match="delivery must be one of"):
         request_for(method="lora", delivery="sideloaded")
@@ -5634,6 +5637,9 @@ def test_the_adapter_reference_is_the_base_reloaded_in_float32_with_the_adapter(
     record = json.loads((request.output_dir / "model" / "litetune.json").read_text("utf-8"))
     assert record["delivery"] == "adapter"
     assert record["merge_dtype"] == "float32"
+    # Which adapter the reference merged: what a LoRA file's source_sha256 is checked against.
+    adapter_file = request.output_dir / "adapter" / "adapter_model.safetensors"
+    assert record["adapter_sha256"] == hash_file(adapter_file)
 
 
 def test_a_merged_delivery_merges_the_trained_model_as_before(request_for, stub_env):
@@ -5646,6 +5652,7 @@ def test_a_merged_delivery_merges_the_trained_model_as_before(request_for, stub_
     record = json.loads((request.output_dir / "model" / "litetune.json").read_text("utf-8"))
     assert record["delivery"] == "merged"
     assert record["merge_dtype"] == record_dtype(request)
+    assert record["adapter_sha256"] is None
 
 
 def record_dtype(request):

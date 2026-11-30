@@ -45,6 +45,7 @@ from typing import Any
 from litetune import decision_section, envs, lora, models
 from litetune.checks import Check, CheckSet
 from litetune.events import EventStream
+from litetune.storage import hash_file
 
 logger = logging.getLogger(__name__)
 
@@ -551,14 +552,30 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
     result = LoraBaseResult(request=request, checks=checks)
     base_model, recorded_revision, local = _identity(request.model)
     revision = request.revision or recorded_revision
+    if local is not None and request.rank:
+        # `_identity` accepts a directory only with the litetune.json `tune`
+        # writes, so this is a tuned checkpoint. Its weights already hold one
+        # task's adapter, and every adapter written for the base would add to it.
+        checks.add(
+            Check.failed(
+                EXPORT_CHECK,
+                f"{request.model} is a checkpoint `tune` wrote (its litetune.json names "
+                f"{base_model}): a base with LoRA slots must be the model the adapters were "
+                f"trained on, so export it from {base_model}. A tuned checkpoint exports with "
+                "--lora-slots 0, as the merged model a base plus adapter is compared with",
+                observed={"model": request.model, "base_model": base_model},
+            )
+        )
+        return result
     rules = models.identify(base_model)
     if rules is None or rules.lora_slots_exporter is None:
         family = rules.family if rules is not None else "no family litetune has a rule for"
         checks.add(
             Check.failed(
                 EXPORT_CHECK,
-                f"{base_model} ({family}): litetune exports LoRA slots only for families "
-                "measured on litert-torch's converter (FunctionGemma, Gemma 3 270M and 1B)",
+                f"{base_model} ({family}): litetune exports LoRA slots only for families whose "
+                "litert-torch builder is Gemma 3's (FunctionGemma, Gemma 3 270M and 1B); "
+                "measured on Gemma 3 270M only",
                 observed={"model": base_model},
             )
         )
@@ -621,7 +638,7 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
         checks.add(
             Check.failed(SLOTS_CHECK, "; ".join(problems[:5]), observed={"problems": problems})
         )
-        return result
+        return _discard(result, artifact)
     bound = sorted(k for k in report["signatures"] if k == "decode" or k.startswith("prefill_"))
     checks.add(
         Check.passed(
@@ -638,7 +655,7 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
     result.record["gpu_activation"] = {"declared": repack.declared, "note": repack.note}
     if repack.broken:
         checks.add(Check.failed(EXPORT_CHECK, f"the repacked bundle is unsound: {repack.broken}"))
-        return result
+        return _discard(result, artifact)
 
     payload = None
     if request.rank:
@@ -666,11 +683,15 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
         )
         if not written.written:
             checks.add(Check.failed(SECTION_CHECK, written.reason or "not written"))
-            return result
-        read = read_base_section(artifact, env=request.env)
+            return _discard(result, artifact)
+        try:
+            read = read_base_section(artifact, env=request.env)
+        except lora.LoraError as exc:
+            checks.add(Check.failed(SECTION_CHECK, str(exc)))
+            return _discard(result, artifact)
         if read != payload:
             checks.add(Check.failed(SECTION_CHECK, "the section read back is not the one written"))
-            return result
+            return _discard(result, artifact)
         checks.add(Check.passed(SECTION_CHECK, f"slots_digest {payload['slots_digest']}"))
     result.artifact = artifact
     result.payload = payload
@@ -703,6 +724,13 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
     return result
 
 
+def _discard(result: LoraBaseResult, artifact: Path) -> LoraBaseResult:
+    """`result`, with the exported file removed: a base that failed a check is not left as one."""
+    artifact.unlink(missing_ok=True)
+    result.record["discarded"] = str(artifact)
+    return result
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as fh:
@@ -712,20 +740,48 @@ def _sha256(path: Path) -> str:
 
 
 def read_base_section(artifact: Path, env: envs.StageEnv = envs.EXPORT) -> dict[str, Any] | None:
-    """The `litetune.lora_base` payload of `artifact`, or None when it has none."""
+    """The `litetune.lora_base` payload of `artifact`, or None when it has none.
+
+    Every way the read can end without an answer is a `LoraError` naming it.
+    """
     with tempfile.TemporaryDirectory(prefix=".lora-read-") as tmp:
         script = Path(tmp) / "read.py"
         script.write_text(READ_SECTION_SCRIPT, encoding="utf-8")
-        proc = env.run(
-            ["python", str(script), str(Path(artifact).absolute()), lora.BASE_SECTION_NAME],
-            timeout=READ_TIMEOUT_S,
-        )
+        try:
+            proc = env.run(
+                ["python", str(script), str(Path(artifact).absolute()), lora.BASE_SECTION_NAME],
+                timeout=READ_TIMEOUT_S,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise lora.LoraError(
+                f"reading {artifact}'s sections gave no answer after {READ_TIMEOUT_S} s"
+            ) from exc
     if proc.returncode != 0:
         raise lora.LoraError(f"could not read {artifact}'s sections: {(proc.stderr or '')[-400:]}")
-    found = json.loads(proc.stdout.strip().splitlines()[-1])
+    lines = (proc.stdout or "").strip().splitlines()
+    if not lines:
+        raise lora.LoraError(f"reading {artifact}'s sections printed nothing")
+    not_a_list = (
+        f"reading {artifact}'s sections ended on {lines[-1][:200]!r}, not the JSON list of "
+        "payloads the script prints"
+    )
+    try:
+        found = json.loads(lines[-1])
+    except json.JSONDecodeError as exc:
+        raise lora.LoraError(not_a_list) from exc
+    if not isinstance(found, list) or not all(isinstance(f, str) for f in found):
+        raise lora.LoraError(not_a_list)
     if len(found) > 1:
         raise lora.LoraError(f"{artifact} carries {len(found)} {lora.BASE_SECTION_NAME} sections")
-    return json.loads(found[0]) if found else None
+    if not found:
+        return None
+    try:
+        payload = json.loads(found[0])
+    except json.JSONDecodeError as exc:
+        raise lora.LoraError(f"{artifact}'s {lora.BASE_SECTION_NAME} section is not JSON") from exc
+    if not isinstance(payload, dict):
+        raise lora.LoraError(f"{artifact}'s {lora.BASE_SECTION_NAME} section is not a JSON object")
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -751,6 +807,68 @@ def safetensors_keys(path: Path) -> list[str]:
         (length,) = struct.unpack("<Q", fh.read(8))
         header = json.loads(fh.read(length))
     return [k for k in header if k != "__metadata__"]
+
+
+TUNE_RECORD = Path("model") / "litetune.json"
+
+
+def adapter_identity_problems(
+    adapter_dir: Path, peft: lora.PeftAdapter, base: dict[str, Any], source_sha256: str
+) -> list[str]:
+    """Why the adapter in `adapter_dir` was not trained for the model `base` was exported from.
+
+    The adapter's own `adapter_config.json` must name the base's model id
+    exactly. When the tune run's record is beside the adapter (`tune` writes
+    `<output>/adapter` and `<output>/model/litetune.json`), it must also name
+    the base's revision, record delivery `adapter`, and, when it records the
+    adapter's digest, name this file's.
+    """
+    problems = []
+    if not peft.base_model:
+        problems.append(
+            "adapter_config.json names no base_model_name_or_path, so the model the adapter "
+            "was trained on is unknown"
+        )
+    elif peft.base_model != base.get("base_model"):
+        problems.append(
+            f"the adapter was trained on {peft.base_model}, the base was exported from "
+            f"{base.get('base_model')}"
+        )
+    record_path = adapter_dir.parent / TUNE_RECORD
+    if not record_path.is_file():
+        return problems
+    record = json.loads(record_path.read_text("utf-8"))
+    if record.get("delivery") != "adapter":
+        problems.append(
+            f"{record_path} records delivery {record.get('delivery', 'merged')!r}: its "
+            "reference merged the adapter as trained, not in float32 on the base; tune with "
+            "--delivery adapter"
+        )
+    revision, base_revision = record.get("base_model_revision"), base.get("base_model_revision")
+    if revision is None or base_revision is None:
+        problems.append(
+            f"the revision is unknown on one side (tune run {revision}, base {base_revision}): "
+            "an adapter is written only for the revision it was trained on; tune with "
+            "--revision set to the base's"
+        )
+    elif revision != base_revision:
+        problems.append(
+            f"the tune run trained on revision {revision}, the base was exported from "
+            f"{base_revision}"
+        )
+    recorded = record.get("adapter_sha256")
+    if recorded is not None and recorded != source_sha256:
+        problems.append(
+            f"{adapter_dir / 'adapter_model.safetensors'} is {source_sha256}, and the tune run "
+            f"merged {recorded} into its reference"
+        )
+    return problems
+
+
+def _unlink_staging(staging: Path) -> None:
+    """Remove a staged file and the adapter script's own partial write, if either is there."""
+    for path in (staging, Path(f"{staging}.partial")):
+        path.unlink(missing_ok=True)
 
 
 def convert_adapter(
@@ -790,37 +908,44 @@ def convert_adapter(
         peft = lora.check_adapter_config(
             config, int(base["rank"]), tuple(base.get("targets") or lora.PROJECTIONS)
         )
-        if (
-            peft.base_model
-            and base.get("base_model")
-            and not str(peft.base_model).endswith(str(base["base_model"]).split("/")[-1])
-        ):
-            raise lora.LoraError(
-                f"the adapter was trained on {peft.base_model}, the base is {base['base_model']}"
-            )
         weights = adapter_dir / "adapter_model.safetensors"
+        source_sha256 = hash_file(weights)
+        if problems := adapter_identity_problems(adapter_dir, peft, base, source_sha256):
+            raise lora.LoraError("; ".join(problems))
         geometry = lora.AttentionGeometry(**base["geometry"])
         keys = lora.peft_keys(safetensors_keys(weights), geometry.layers, peft.targets)
     except (lora.LoraError, OSError, ValueError, KeyError) as exc:
         checks.add(Check.failed(ADAPTER_CHECK, str(exc)))
         return result
     name = file_stem(task or adapter_dir.parent.name)
-    metadata = lora.adapter_metadata(base, peft, task=name)
+    metadata = lora.adapter_metadata(base, peft, task=name, source_sha256=source_sha256)
     output_dir.mkdir(parents=True, exist_ok=True)
     staging = output_dir / f".{name}.staging.lora.tflite"
-    spec = lora_adapter.adapter_spec(
-        safetensors=weights, keys=keys, base=base, adapter=peft, metadata=metadata, output=staging
-    )
-    written = lora_adapter.write_adapter(spec, env=env, auto_provision=False, events=events)
-    if not written.written:
-        checks.add(Check.failed(ADAPTER_CHECK, written.reason or "not written"))
+    try:
+        spec = lora_adapter.adapter_spec(
+            safetensors=weights,
+            keys=keys,
+            base=base,
+            adapter=peft,
+            metadata=metadata,
+            output=staging,
+        )
+        written = lora_adapter.write_adapter(spec, env=env, auto_provision=False, events=events)
+        if not written.written:
+            checks.add(Check.failed(ADAPTER_CHECK, written.reason or "not written"))
+            return result
+        problems = lora.check_adapter_file(lora.read_adapter(staging), base)
+        if problems:
+            checks.add(Check.failed(ADAPTER_CHECK, "; ".join(problems[:5])))
+            return result
+        final = output_dir / f"{name}.{written.report['sha256'][:8]}.lora.tflite"
+        staging.replace(final)
+    except lora.LoraError as exc:
+        checks.add(Check.failed(ADAPTER_CHECK, str(exc)))
         return result
-    problems = lora.check_adapter_file(lora.read_adapter(staging), base)
-    if problems:
-        checks.add(Check.failed(ADAPTER_CHECK, "; ".join(problems[:5])))
-        return result
-    final = output_dir / f"{name}.{written.report['sha256'][:8]}.lora.tflite"
-    staging.replace(final)
+    finally:
+        # Whatever did not become the deliverable is not left beside it.
+        _unlink_staging(staging)
     result.artifact, result.metadata = final, metadata
     result.record = {
         "adapter_dir": str(adapter_dir),
@@ -890,9 +1015,11 @@ def bundle_adapter(
     returned for the exit code. The tensors are copied byte for byte from the
     file verify measured, and their digest is compared before and after.
     `verified_against` pins the copy to the base build it was measured on.
+    The copy keeps what the measured file says about its training -- the
+    projections, the rank and alpha, the PEFT adapter it was written from.
     """
     from litetune import lora_adapter
-    from litetune.storage import hash_file
+    from litetune.verify import Status
 
     events = events or EventStream()
     checks = CheckSet(name=f"lora-bundle:{lora_file}")
@@ -900,7 +1027,17 @@ def bundle_adapter(
     status = str(manifest.get("status"))
     measured = manifest.get("lora") if isinstance(manifest.get("lora"), dict) else None
     model: dict[str, Any] = manifest["model"] if isinstance(manifest.get("model"), dict) else {}
+    section = ((manifest.get("decision") or {}).get("section") or {}).get("payload")
     problems = []
+    if status not in {s.value for s in Status}:
+        problems.append(
+            f"the verify manifest's status is {manifest.get('status')!r}, not one verify writes"
+        )
+    elif status in DECISION_STATUSES and section is None:
+        problems.append(
+            f"verify's status is {status} and its manifest carries no decision section: the "
+            "copy would ship as verified without the decision verify measured"
+        )
     if measured is None:
         problems.append("the verify manifest measured no LoRA file (`verify --lora-file`)")
     else:
@@ -920,18 +1057,30 @@ def bundle_adapter(
     if mismatched := lora.check_adapter_file(adapter, base):
         checks.add(Check.failed(BUNDLE_CHECK, "; ".join(mismatched[:5])))
         return result, status
+    source = adapter.metadata or {}
+    rank_trained, alpha, targets = (source.get(k) for k in ("rank_trained", "alpha", "targets"))
+    if rank_trained is None or alpha is None or targets is None:
+        absent = [k for k in ("rank_trained", "alpha", "targets") if source.get(k) is None]
+        checks.add(
+            Check.failed(
+                BUNDLE_CHECK,
+                f"the measured file's metadata records no {', '.join(absent)}, which the copy "
+                "carries over",
+            )
+        )
+        return result, status
     peft = lora.PeftAdapter(
-        rank=int(adapter.metadata.get("rank_trained") or base["rank"]) if adapter.metadata else 0,
-        alpha=float((adapter.metadata or {}).get("alpha") or 0.0),
-        scale=0.0,
+        rank=int(rank_trained),
+        alpha=float(alpha),
+        scale=float(alpha) / int(rank_trained),
         base_model=base.get("base_model"),
+        targets=tuple(targets),
     )
-    section = ((manifest.get("decision") or {}).get("section") or {}).get("payload")
-    with_decision = status in DECISION_STATUSES and section is not None
+    with_decision = status in DECISION_STATUSES
     metadata = lora.adapter_metadata(
         base,
         peft,
-        task=(adapter.metadata or {}).get("task"),
+        task=source.get("task"),
         decision=section if with_decision else None,
         verified_against={
             "weights_digest": base.get("weights_digest"),
@@ -939,7 +1088,18 @@ def bundle_adapter(
             "recipe": base.get("recipe"),
             "status": status,
         },
+        source_sha256=source.get("source_sha256"),
     )
+    text = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    if len(text.encode("utf-8")) > lora.ADAPTER_METADATA_MAX:
+        checks.add(
+            Check.failed(
+                BUNDLE_CHECK,
+                f"the copy's metadata would be {len(text.encode('utf-8'))} bytes, over "
+                f"{lora.ADAPTER_METADATA_MAX}",
+            )
+        )
+        return result, status
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     staging = output_dir / f".{Path(lora_file).name}.staging"
@@ -951,32 +1111,35 @@ def bundle_adapter(
             for t in ordered
         ],
         "rank_slots": int(base["rank"]),
-        "metadata": json.dumps(
-            metadata, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-        ),
+        "metadata": text,
         "output": str(staging),
     }
     if auto_provision:
         env.provision(events=events)
-    written = lora_adapter.write_adapter(spec, env=env, auto_provision=False, events=events)
-    if not written.written:
-        checks.add(Check.failed(BUNDLE_CHECK, written.reason or "not written"))
+    try:
+        written = lora_adapter.write_adapter(spec, env=env, auto_provision=False, events=events)
+        if not written.written:
+            checks.add(Check.failed(BUNDLE_CHECK, written.reason or "not written"))
+            return result, status
+        before = tensors_sha256(Path(lora_file), adapter)
+        copy = lora.read_adapter(staging)
+        after = tensors_sha256(staging, copy)
+        problems = lora.check_adapter_file(copy, base)
+        if before != after:
+            problems.append("the bundled copy's tensors are not the measured file's")
+        if problems:
+            checks.add(Check.failed(BUNDLE_CHECK, "; ".join(problems[:5])))
+            return result, status
+        # From the file's own metadata, which is data: never a path.
+        task = file_stem(source.get("task"))
+        final = output_dir / f"{task}.{written.report['sha256'][:8]}.lora.tflite"
+        staging.replace(final)
+    except lora.LoraError as exc:
+        checks.add(Check.failed(BUNDLE_CHECK, str(exc)))
         return result, status
-    before = tensors_sha256(Path(lora_file), adapter)
-    copy = lora.read_adapter(staging)
-    after = tensors_sha256(staging, copy)
-    problems = lora.check_adapter_file(copy, base)
-    if before != after:
-        problems.append("the bundled copy's tensors are not the measured file's")
-    if problems:
+    finally:
         # A copy that failed its own read-back is not left beside the deliverables.
-        staging.unlink()
-        checks.add(Check.failed(BUNDLE_CHECK, "; ".join(problems[:5])))
-        return result, status
-    # From the file's own metadata, which is data: never a path.
-    task = file_stem((adapter.metadata or {}).get("task"))
-    final = output_dir / f"{task}.{written.report['sha256'][:8]}.lora.tflite"
-    staging.replace(final)
+        _unlink_staging(staging)
     result.artifact, result.metadata = final, metadata
     result.record = {
         "artifact": str(final),
