@@ -409,6 +409,20 @@ litetune bundle --output-dir bundle \
                 --verify-manifest manifest.json
 ```
 
+While step 2 trains, `tune` prints a progress line on stderr, such as
+`epoch 1/2  step 120/350  loss 0.2100  about 14 min of training left`. On a
+terminal the line updates in place; in a log it is printed at most every two
+minutes and at the end of each epoch. The time left is the pace since the most
+recent record at least five steps or a minute back, whichever comes first
+(step records are at least five seconds apart; each epoch end adds one more); until there is one, it is the mean
+over every step so far, the first included. It appears from step 5 or a tenth
+of the steps, whichever is later, and covers the training loop only, not the
+held-out pass, merge or save after it. The loss is
+the epoch's mean so far. The same records are kept in
+`<output-dir>/progress.jsonl`, and `--json` output on stdout does not include
+them. An EmbeddingGemma 2 `tune` shows the same line; on a text split its loss
+is the last step's.
+
 **Step 3 already gives you something shippable** — one `.litertlm` per recipe,
 under `artifacts/<recipe>/`. Steps 1–3 are also the part most tooling makes you
 assemble by hand; see [What it knows](#what-it-knows-that-a-shell-script-does-not)
