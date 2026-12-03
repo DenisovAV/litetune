@@ -414,7 +414,7 @@ While step 2 trains, `tune` prints a progress line on stderr, such as
 terminal the line updates in place; in a log it is printed at most every two
 minutes and at the end of each epoch. The time left is the pace since the most
 recent record at least five steps or a minute back, whichever comes first
-(records are at least five seconds apart); until there is one, it is the mean
+(step records are at least five seconds apart; each epoch end adds one more); until there is one, it is the mean
 over every step so far, the first included. It appears from step 5 or a tenth
 of the steps, whichever is later, and covers the training loop only, not the
 held-out pass, merge or save after it. The loss is
