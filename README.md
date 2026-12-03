@@ -805,8 +805,10 @@ litetune bundle --output-dir bundle --model bases/dynamic_wi8_afp32/<base>.liter
                 --base-model google/gemma-3-270m-it --base-model-revision <revision>
 ```
 
-Each adapter file is named `<task>.<8hex>.lora.tflite`, the hex being the start
-of its sha256, and `bundle` writes its copy under a name of the same form.
+Each adapter file is named `<task>.<8hex>.lora.tflite`: `<task>` is the name of
+the tune run's output directory (`tuned` above, so name it after the task) and
+the hex the start of the file's sha256. `bundle` writes its copy under a name of
+the same form.
 
 - **Training targets.** LiteRT-LM names LoRA inputs for attention only, so
   `--delivery adapter` trains q, k, v and o, where the merged path trains all
