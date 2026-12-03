@@ -589,3 +589,36 @@ def test_on_a_terminal_the_line_is_cut_to_its_width(monkeypatch):
     TerminalRenderer(out, tty=True)(_progress_event(0.0, 1, message="epoch 1/2  step 3/10"))
     # One column short of the width, so the cursor never wraps to a new row.
     assert out.getvalue() == "\r  epoch 1/2"
+
+
+def test_no_stderr_at_all_writes_nothing_to_stdout(monkeypatch, capsys):
+    """Under pythonw there is no stderr; `--json` stdout must stay the report only."""
+    monkeypatch.setattr(sys, "stderr", None)
+    renderer = TerminalRenderer()
+    renderer(Event(kind="note", data={"message": "progress commentary"}))
+    renderer(Event(kind="progress", data={"message": "epoch 1/2  step 3/10"}))
+    assert capsys.readouterr().out == ""
+
+
+def test_a_stream_that_refuses_the_newline_does_not_fail_a_log_call():
+    class Refusing:
+        def isatty(self) -> bool:
+            return True
+
+        def write(self, text: str) -> int:
+            if text == "\n":
+                raise RuntimeError("wrapper rejected write")
+            return len(text)
+
+        def flush(self) -> None:
+            pass
+
+    renderer = TerminalRenderer(Refusing(), tty=True)
+    renderer(Event(kind="progress", data={"message": "step 1"}))
+    handler = logging.StreamHandler(io.StringIO())
+    handler.addFilter(CloseProgressLine())
+    log = logging.getLogger("litetune.test.refusing")
+    log.handlers[:] = [handler]
+    log.propagate = False
+    log.warning("training timed out")  # must not raise
+    assert "training timed out" in handler.stream.getvalue()

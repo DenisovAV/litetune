@@ -25,7 +25,7 @@ import time
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, TextIO
+from typing import Any, TextIO, cast
 
 
 @dataclass
@@ -112,6 +112,19 @@ def _is_terminal(out: TextIO | None) -> bool:
         return False
 
 
+class _NullStream:
+    """A stream that discards what is written, for a process with no stderr."""
+
+    def write(self, text: str) -> int:
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+    def isatty(self) -> bool:
+        return False
+
+
 # Every renderer that may hold a progress line open, for `close_progress_lines`.
 _RENDERERS: weakref.WeakSet[TerminalRenderer] = weakref.WeakSet()
 
@@ -125,10 +138,10 @@ def close_progress_lines() -> None:
     for renderer in list(_RENDERERS):
         try:
             renderer.close_line()
-        except (OSError, ValueError):
-            # That renderer's stream is closed or gone, so there is no line on
-            # it left to end. Not logged: this runs inside a logging filter,
-            # and a raise here would fail the log call that asked for it.
+        except Exception:  # noqa: BLE001
+            # That renderer's stream is closed, gone or refuses the write, so
+            # there is no line on it left to end. Not logged: this runs inside
+            # a logging filter, and a raise here would fail the log call.
             continue
 
 
@@ -173,7 +186,10 @@ class TerminalRenderer:
         tty: bool | None = None,
         plain_progress_every_s: float = PLAIN_PROGRESS_EVERY_S,
     ):
-        self._out = out if out is not None else sys.stderr
+        # No stream at all (`sys.stderr` is None under pythonw): write nowhere.
+        # `print(file=None)` would fall back to stdout, which under `--json`
+        # carries only the report.
+        self._out = out if out is not None else (sys.stderr or cast(TextIO, _NullStream()))
         self._tty = tty if tty is not None else _is_terminal(self._out)
         self._plain_every_s = plain_progress_every_s
         # Width of a progress line on screen without its newline; 0 for none.
