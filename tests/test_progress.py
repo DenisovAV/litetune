@@ -127,6 +127,27 @@ def test_a_resumed_run_estimates_from_the_steps_it_took_itself():
     assert Pace().eta_seconds(ProgressRecord.parse(_line(step=52, from_step=50))) is None
 
 
+def test_how_early_is_counted_from_the_steps_left_at_the_resume():
+    # 200 steps, resumed after 150: a tenth of the 50 left is 5, so ten steps
+    # of this process are enough. A tenth of all 200 would be 20.
+    record = ProgressRecord.parse(_line(step=160, steps=200, from_step=150))
+    assert not record.too_early()
+    assert record.eta_seconds() == pytest.approx(80.0)
+
+
+def test_the_progress_event_carries_the_step_a_resume_started_after(tmp_path):
+    path = tmp_path / "progress.jsonl"
+    path.write_text(_line(step=60, from_step=50), encoding="utf-8")
+    seen: list[Event] = []
+    events = EventStream(echo_json=False)
+    events.subscribe(seen.append)
+
+    ProgressWatcher(path, events).read_new()
+
+    (event,) = [e for e in seen if e.kind == "progress"]
+    assert event.data["from_step"] == 50
+
+
 @pytest.mark.parametrize("from_step", [-1, True, 11, "5"])
 def test_a_from_step_that_is_not_one_before_this_step_is_refused(from_step):
     with pytest.raises(ValueError):

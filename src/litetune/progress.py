@@ -78,8 +78,8 @@ class Progress:
     `epoch` is 1-based. `step` counts optimiser steps over the whole run and
     `steps` is the run's total, so the parent can estimate what is left.
     `start` is the step a resumed run starts after (0 for a fresh one): its
-    records carry it as `from_step`, because `seconds` counts from this
-    process's start and covers only the steps after it.
+    records carry it as `from_step`, because `seconds` counts from when this
+    process created its `Progress` and covers only the steps after `start`.
     `loss` may be a number, None or a callable returning one; a callable is
     only called when a record is written, so a caller can pass `loss.item`
     without a device sync on every step.

@@ -820,12 +820,14 @@ def _add_tune(sub) -> None:
         RESUME_FLAG,
         action="store_true",
         help=(
-            "continue a run that stopped (a crash, a sleep, a kill) from the checkpoint it left "
-            f"in <output-dir>/checkpoint/, written at every epoch end and every "
+            "continue a run that stopped (a crash, a kill, the timeout) from the checkpoint it "
+            f"left in <output-dir>/checkpoint/, written at every epoch end and every "
             f"{CHECKPOINT_EVERY} optimiser steps. Give the stopped run's arguments again: a "
-            "checkpoint written with another model, revision, method, device, dtype, "
-            "hyperparameter, split, litetune version or training script is refused. Without it "
-            "a checkpoint there is refused, not overwritten. LLM runs only"
+            "checkpoint whose run differs in anything that decides training (model and what it "
+            "resolved to, revision, method, device, dtype, hyperparameters, prompt mode, "
+            "declarations or decision, split, litetune version, training script) is refused, "
+            "naming each difference. Without it a checkpoint there is refused, not overwritten. "
+            "LLM runs only"
         ),
     )
     tune.add_argument("--timeout-s", type=int, default=TuneRequest.timeout_s)

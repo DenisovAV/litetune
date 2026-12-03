@@ -622,18 +622,25 @@ DEFAULT_TIMEOUT_S = 6 * 3600
 # `<output-dir>/checkpoint/` at every epoch end and every CHECKPOINT_EVERY
 # optimiser steps between them, and `tune --resume` with the same arguments
 # continues from it. The number is a choice, not a measurement: a stop loses
-# at most that many steps, and a run of a few hundred steps an epoch writes
-# about one extra checkpoint an epoch.
+# at most that many steps, and a run writes about steps-per-epoch /
+# CHECKPOINT_EVERY more checkpoints an epoch than the epoch end's one.
 CHECKPOINT_DIR_NAME = "checkpoint"
 CHECKPOINT_EVERY = 200
 RESUME_FLAG = "--resume"
 RESUME_CHECK = "resumable checkpoint"
 CHECKPOINT_SCHEMA = "litetune.tune-checkpoint/1"
-# The script's files in a checkpoint (`save_checkpoint` in the script).
+# The file in the checkpoint directory naming the snapshot to resume from
+# (`CHECKPOINT_POINTER` in the script), and the files every snapshot holds.
 _CHECKPOINT_POINTER = "LATEST"
-# Config keys that say where files go or what the parent observed about the
-# machine, not what is trained: a resumed run may differ in these. The data
-# is compared by its digest instead of its path.
+_SNAPSHOT_FILES = ("weights.pt", "optimiser.pt", "rng.pt", "state.json", "manifest.json")
+# What the script prints, at the start of a line on stderr, and exits with,
+# when it refuses the checkpoint it was asked to continue from.
+REFUSED_MARKER = "litetune-refused: "
+REFUSED_EXIT = 3
+# Config keys that say where files go, what the parent observed about the
+# machine, or how the checkpoint is kept, not what is trained: a resumed run
+# may differ in these. The data is compared by its digest instead of its
+# path, and the two `_source` keys only explain values compared themselves.
 _NOT_IN_MANIFEST = frozenset(
     {
         "data",
@@ -645,8 +652,19 @@ _NOT_IN_MANIFEST = frozenset(
         "device_probe",
         "host",
         "mps_memory",
+        "dtype_source",
+        "micro_batch_size_source",
     }
 )
+# Manifest fields no argument can bring back into agreement: the checkpoint
+# can only be removed, or continued by the litetune, script or split that
+# wrote it.
+_NOT_AN_ARGUMENT = {
+    "litetune_version": "the litetune that wrote it",
+    "script_sha256": "the litetune that wrote it",
+    "schema": "the litetune that wrote it",
+    "data_sha256": "the split it was written from",
+}
 
 # The default dtype stands, but a CPU run is told what it is paying and which
 # flag buys it back -- before the wait when the device is known early enough,
@@ -825,6 +843,9 @@ _GPU_FAILURE_RE = re.compile(
     r"|CUBLAS_STATUS_ALLOC_FAILED"
     r"|CUDNN_STATUS_ALLOC_FAILED"
     r"|MPS backend out of memory"
+    # A full disk (ENOSPC, worded by strerror), while saving the model or
+    # anything else the script writes: the machine, not the method or data.
+    r"|No space left on device"
     r"|" + "|".join(_MPS_DEVICE_FACTS) + ")",
     re.IGNORECASE,
 )
@@ -930,6 +951,9 @@ CHECKPOINT_FROM_PARAMETERS = 400_000_000
 # Where each step reads torch's MPS counters on mps (`sample_mps_memory`).
 MPS_SAMPLE_POINTS = ("after forward", "after backward", "after optimiser step")
 '''
+    # The line and exit code a refused checkpoint ends the script with, which
+    # the parent reads as a refusal (`_script_refusal`).
+    + f"\nREFUSED_MARKER = {REFUSED_MARKER!r}\nREFUSED_EXIT = {REFUSED_EXIT!r}\n"
     + RENDERING_SOURCE
     + devices.MPS_SCRIPT_SOURCE
     + PROGRESS_SCRIPT_SOURCE
@@ -1408,22 +1432,70 @@ def python_random_state():
     return [version, list(internal), gauss]
 
 
+class CheckpointRefused(Exception):
+    """A checkpoint this run must not continue from. The parent reports it as a refusal."""
+
+
 def rng_states(torch, device):
-    """torch's generators: the CPU one, and the device's where the run is on one."""
+    """torch's generators: the CPU one, and the training device's where it has one."""
     return {
         "cpu": torch.get_rng_state(),
-        "cuda": torch.cuda.get_rng_state_all() if str(device).startswith("cuda") else None,
+        "cuda": torch.cuda.get_rng_state(device) if str(device).startswith("cuda") else None,
         "mps": torch.mps.get_rng_state() if device == "mps" else None,
     }
 
 
 def trainable_weights(model):
-    """What the optimiser changes, by name: a LoRA run's adapter, a full run's every weight."""
+    """What the optimiser changes, by name: a LoRA run's adapter, a full run's every weight.
+
+    Detached, where they are, not copied to the CPU here: `torch.save` moves
+    each storage off the device as it writes it (`torch.serialization._save`),
+    so a full fine-tune on mps is not held twice in unified memory at once.
+    Loading maps them to the CPU.
+    """
     return {
-        name: parameter.detach().to("cpu")
+        name: parameter.detach()
         for name, parameter in model.named_parameters()
         if parameter.requires_grad
     }
+
+
+def file_sha256(path):
+    import hashlib
+
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 24), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def base_identity(model, model_id):
+    """What the base this run loaded resolved to, for a resume to compare.
+
+    A Hub id: the commit transformers loaded (`config._commit_hash`), which a
+    branch such as `main` can move away from between a stop and a resume. A
+    local directory: the sha256 of every file in it, by relative path, which
+    reads the whole directory once per run.
+    """
+    local = Path(model_id)
+    if local.is_dir():
+        files = sorted(p for p in local.rglob("*") if p.is_file())
+        return {
+            "local_files_sha256": {
+                str(p.relative_to(local).as_posix()): file_sha256(p) for p in files
+            }
+        }
+    return {"commit": getattr(getattr(model, "config", None), "_commit_hash", None)}
+
+
+def first_difference(saved, current, path=""):
+    """The first path at which two JSON values differ, and the two values there."""
+    if isinstance(saved, dict) and isinstance(current, dict):
+        for key in sorted(set(saved) | set(current)):
+            if saved.get(key) != current.get(key):
+                return first_difference(saved.get(key), current.get(key), path + "/" + str(key))
+    return path or "/", saved, current
 
 
 def save_checkpoint(root, step, manifest, state, model, optimiser, torch, device):
@@ -1439,67 +1511,100 @@ def save_checkpoint(root, step, manifest, state, model, optimiser, torch, device
     root.mkdir(parents=True, exist_ok=True)
     name = snapshot_name(step)
     work = root / (name + PARTIAL_SUFFIX)
-    if work.exists():
-        shutil.rmtree(work)
-    work.mkdir()
-    durable_write(work / "weights.pt", lambda handle: torch.save(trainable_weights(model), handle))
-    durable_write(work / "optimiser.pt", lambda handle: torch.save(optimiser.state_dict(), handle))
-    durable_write(work / "rng.pt", lambda handle: torch.save(rng_states(torch, device), handle))
-    durable_write(
-        work / "state.json", lambda handle: handle.write(json.dumps(state).encode("utf-8"))
-    )
-    durable_write(
-        work / "manifest.json",
-        lambda handle: handle.write(json.dumps(manifest, indent=2).encode("utf-8")),
-    )
-    sync_directory(work)
-    final = root / name
-    if final.exists():
-        shutil.rmtree(final)
-    os.replace(work, final)
-    sync_directory(root)
     pointer = root / (CHECKPOINT_POINTER + PARTIAL_SUFFIX)
-    durable_write(pointer, lambda handle: handle.write(name.encode("utf-8")))
-    os.replace(pointer, root / CHECKPOINT_POINTER)
-    sync_directory(root)
+    try:
+        if work.exists():
+            shutil.rmtree(work)
+        work.mkdir()
+        durable_write(
+            work / "weights.pt", lambda handle: torch.save(trainable_weights(model), handle)
+        )
+        durable_write(
+            work / "optimiser.pt", lambda handle: torch.save(optimiser.state_dict(), handle)
+        )
+        durable_write(
+            work / "rng.pt", lambda handle: torch.save(rng_states(torch, device), handle)
+        )
+        durable_write(
+            work / "state.json", lambda handle: handle.write(json.dumps(state).encode("utf-8"))
+        )
+        durable_write(
+            work / "manifest.json",
+            lambda handle: handle.write(json.dumps(manifest, indent=2).encode("utf-8")),
+        )
+        sync_directory(work)
+        final = root / name
+        if final.exists():
+            shutil.rmtree(final)
+        os.replace(work, final)
+        sync_directory(root)
+        durable_write(pointer, lambda handle: handle.write(name.encode("utf-8")))
+        os.replace(pointer, root / CHECKPOINT_POINTER)
+        sync_directory(root)
+    except OSError:
+        # The disk filled, or the directory went away. What is half written
+        # goes; the error is the caller's to report, and the snapshot the
+        # pointer names, if any, is still whole.
+        shutil.rmtree(work, ignore_errors=True)
+        pointer.unlink(missing_ok=True)
+        raise
     for entry in root.iterdir():
         if entry.is_dir() and entry.name != name:
             shutil.rmtree(entry)
 
 
-def load_checkpoint(root, manifest, model, optimiser, torch, device):
+SNAPSHOT_FILES = ("weights.pt", "optimiser.pt", "rng.pt", "state.json", "manifest.json")
+
+
+def load_checkpoint(root, manifest, base, model, optimiser, torch, device):
     """Put the run back where the checkpoint under `root` left it; returns the loop's state.
 
-    Refuses a checkpoint whose manifest is not `manifest` -- the parent compares
-    them field by field before it starts this script, so this is the last line,
-    not the message -- and one taken on another device. torch's generators are
+    Raises `CheckpointRefused` for a checkpoint this run must not continue: one
+    missing a file, one whose manifest is not `manifest` (the parent compares
+    them field by field before it starts this script, so this is the last
+    line, not the message), one taken on another device -- which the parent
+    cannot compare when its probe had no answer -- and one whose base resolved
+    to something other than `base` (`base_identity`). torch's generators are
     restored last, after everything that building the model drew from them.
     """
     root = Path(root)
+    remove = "; remove %s to start from the beginning" % root
     pointer = root / CHECKPOINT_POINTER
     if not pointer.is_file():
-        raise ValueError("there is no checkpoint to resume from in %s" % root)
+        raise CheckpointRefused("there is no checkpoint to resume from in %s" % root)
     snapshot = root / pointer.read_text(encoding="utf-8").strip()
+    missing = [n for n in SNAPSHOT_FILES if not (snapshot / n).is_file()]
+    if missing:
+        raise CheckpointRefused(
+            "the checkpoint in %s is missing %s%s" % (snapshot, ", ".join(missing), remove)
+        )
     saved = json.loads((snapshot / "manifest.json").read_text(encoding="utf-8"))
     if saved != manifest:
-        raise ValueError(
-            "the checkpoint in %s was written by a run with other settings than this one"
-            % snapshot
+        raise CheckpointRefused(
+            "the checkpoint in %s was written by a run with other settings than this one%s"
+            % (snapshot, remove)
         )
     state = json.loads((snapshot / "state.json").read_text(encoding="utf-8"))
     if state["device"] != device:
-        raise ValueError(
-            "the checkpoint in %s was taken on %s and this run is on %s"
-            % (snapshot, state["device"], device)
+        raise CheckpointRefused(
+            "the checkpoint in %s was taken on %s and this run is on %s, which would not "
+            "continue the same arithmetic%s" % (snapshot, state["device"], device, remove)
+        )
+    if state.get("base") != base:
+        where, was, now = first_difference(state.get("base"), base)
+        raise CheckpointRefused(
+            "the base model has changed since the checkpoint in %s was written: %s was %s and "
+            "is %s now, so continuing would train a different model%s"
+            % (snapshot, where, json.dumps(was), json.dumps(now), remove)
         )
     weights = torch.load(str(snapshot / "weights.pt"), map_location="cpu", weights_only=True)
     parameters = {
         name: parameter for name, parameter in model.named_parameters() if parameter.requires_grad
     }
     if sorted(weights) != sorted(parameters):
-        raise ValueError(
-            "the checkpoint in %s holds %d trained weights and this model trains %d others"
-            % (snapshot, len(weights), len(parameters))
+        raise CheckpointRefused(
+            "the checkpoint in %s holds %d trained weights and this model trains %d others%s"
+            % (snapshot, len(weights), len(parameters), remove)
         )
     with torch.no_grad():
         for name, parameter in parameters.items():
@@ -1512,7 +1617,7 @@ def load_checkpoint(root, manifest, model, optimiser, torch, device):
     random.setstate((version, tuple(internal), gauss))
     torch.set_rng_state(generators["cpu"])
     if generators.get("cuda") is not None:
-        torch.cuda.set_rng_state_all(generators["cuda"])
+        torch.cuda.set_rng_state(generators["cuda"], device)
     if generators.get("mps") is not None:
         torch.mps.set_rng_state(generators["mps"])
     return state
@@ -1646,6 +1751,8 @@ def main() -> int:
         **from_kwargs
     )
     model.config.use_cache = False
+    # What the base resolved to, which a checkpoint records and a resume compares.
+    base = base_identity(model, spec["model"]) if spec.get("checkpoint") else None
     if images and getattr(getattr(model, "model", None), "vision_tower", None) is None:
         raise ValueError(
             "%s loaded as %s, which has no vision tower: the rows' pictures would reach nothing"
@@ -1754,9 +1861,19 @@ def main() -> int:
     position = None
     checkpoint = spec.get("checkpoint")
     if checkpoint and checkpoint.get("resume"):
-        position = load_checkpoint(
-            checkpoint["dir"], checkpoint.get("manifest"), model, optimiser, torch, device
-        )
+        try:
+            position = load_checkpoint(
+                checkpoint["dir"], checkpoint.get("manifest"), base, model, optimiser, torch,
+                device,
+            )
+        except CheckpointRefused:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a checkpoint that cannot be loaded is
+            # one to remove, and the parent says so rather than "run with --resume".
+            raise CheckpointRefused(
+                "the checkpoint in %s could not be loaded (%s: %s); remove it to start from "
+                "the beginning" % (checkpoint["dir"], type(exc).__name__, exc)
+            ) from exc
         order = position["order"]
         epochs = position["epochs"]
         done = position["step"]
@@ -1764,10 +1881,28 @@ def main() -> int:
         if on_mps and position.get("mps_samples") is not None:
             mps_samples = position["mps_samples"]
 
+    # Why checkpoints stopped, if they did: a checkpoint that cannot be written
+    # (a full disk) never fails a run that would otherwise finish.
+    unkept = {"error": None}
+
     def save(epoch_index, shuffled, running, steps):
         # Only ever between optimiser steps, where the gradients were just
         # zeroed: no microbatch's gradient is part-way through accumulation in
         # a checkpoint, and resuming redoes any step that was interrupted.
+        if unkept["error"] is not None:
+            return
+        try:
+            write_checkpoint(epoch_index, shuffled, running, steps)
+        except OSError as exc:
+            unkept["error"] = "%s: %s" % (type(exc).__name__, exc)
+            print(
+                "checkpoint not written at step %d: %s; training goes on without checkpoints"
+                % (done, unkept["error"]),
+                file=sys.stderr,
+                flush=True,
+            )
+
+    def write_checkpoint(epoch_index, shuffled, running, steps):
         save_checkpoint(
             checkpoint["dir"],
             done,
@@ -1787,6 +1922,8 @@ def main() -> int:
                 "epochs": epochs,
                 "resumes": resumes,
                 "device": device,
+                # What the base resolved to (`base_identity`), compared on resume.
+                "base": base,
                 "python_random": python_random_state(),
                 "mps_samples": mps_samples,
             },
@@ -2153,6 +2290,9 @@ def main() -> int:
                 # run that went through in one go. `None` without checkpoints.
                 "resumed_at_steps": resumes if checkpoint else None,
                 "checkpoint_every": checkpoint["every"] if checkpoint else None,
+                # Why checkpoints stopped part way, when one could not be
+                # written; `None` when every one was.
+                "checkpoint_error": unkept["error"],
                 "model_dir": str(model_dir),
                 "adapter_dir": str(adapter_dir) if adapter_dir else None,
                 # Rows with a picture: what `litetune.json` records, the frozen
@@ -2167,7 +2307,13 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except CheckpointRefused as exc:
+        # One line the parent recognises (`REFUSED_MARKER`) and reports as a
+        # refusal with this reason, not as a training failure.
+        print(REFUSED_MARKER + str(exc), file=sys.stderr, flush=True)
+        sys.exit(REFUSED_EXIT)
 '''
 )
 
@@ -3107,7 +3253,8 @@ def _cuda_oom_advice(stderr: str, request: TuneRequest, micro_batch_size: int) -
     return (
         f" (micro-batch {micro_batch_size}, max_seq_length {request.max_seq_length}: the longest "
         f"training row needs more memory than this GPU has; shorter rows{smaller} or a GPU with "
-        "more memory)"
+        f"more memory. Shorter rows{smaller} make a different run, which cannot continue this "
+        f"one's checkpoint: remove {request.checkpoint_dir} before training again)"
     )
 
 
@@ -3191,8 +3338,22 @@ def _shown(value: object) -> str:
     return text if len(text) <= _SHOWN else text[: _SHOWN - 3] + "..."
 
 
-def manifest_differences(saved: Mapping[str, Any], current: Mapping[str, Any]) -> list[str]:
-    """Each field the two manifests disagree on, as 'name: X in the checkpoint, Y now'."""
+def _first_difference(saved: object, current: object, path: str = "") -> tuple[str, object, object]:
+    """The first sub-path at which two JSON values differ, and the two values there."""
+    if isinstance(saved, dict) and isinstance(current, dict):
+        for key in sorted(set(saved) | set(current), key=str):
+            if saved.get(key) != current.get(key):
+                return _first_difference(saved.get(key), current.get(key), f"{path}/{key}")
+    if isinstance(saved, list) and isinstance(current, list) and len(saved) == len(current):
+        for index, (one, other) in enumerate(zip(saved, current, strict=True)):
+            if one != other:
+                return _first_difference(one, other, f"{path}/{index}")
+    return path, saved, current
+
+
+def _differing_fields(
+    saved: Mapping[str, Any], current: Mapping[str, Any]
+) -> list[tuple[str, object, object]]:
     out = []
     spec_saved = saved.get("spec") or {}
     spec_current = current.get("spec") or {}
@@ -3200,18 +3361,34 @@ def manifest_differences(saved: Mapping[str, Any], current: Mapping[str, Any]) -
     skip = {"spec", "spec_sha256"}
     for key in sorted((set(saved) | set(current)) - skip):
         if saved.get(key) != current.get(key):
-            out.append(_difference(key, saved.get(key), current.get(key)))
+            out.append((key, saved.get(key), current.get(key)))
     for key in sorted(set(spec_saved) | set(spec_current)):
         # The model, method, device and dtype are named once, above.
         if key in saved or key in current:
             continue
         if spec_saved.get(key) != spec_current.get(key):
-            out.append(_difference(key, spec_saved.get(key), spec_current.get(key)))
+            out.append((key, spec_saved.get(key), spec_current.get(key)))
     return out
 
 
+def manifest_differences(saved: Mapping[str, Any], current: Mapping[str, Any]) -> list[str]:
+    """Each field the two manifests disagree on, as 'name: X in the checkpoint, Y now'.
+
+    A dict or list value is shown at the first sub-path that differs
+    ('tools/0/name: ...'). A field no argument can change says so.
+    """
+    return [_difference(key, one, other) for key, one, other in _differing_fields(saved, current)]
+
+
 def _difference(key: str, saved: object, current: object) -> str:
-    return f"{key}: {_shown(saved)} in the checkpoint, {_shown(current)} now"
+    where, one, other = _first_difference(saved, current)
+    text = f"{key}{where}: {_shown(one)} in the checkpoint, {_shown(other)} now"
+    if key in _NOT_AN_ARGUMENT:
+        text += (
+            " (no argument changes this: the checkpoint can only be removed, or continued with "
+            f"{_NOT_AN_ARGUMENT[key]})"
+        )
+    return text
 
 
 def read_checkpoint(root: Path) -> SavedCheckpoint | None:
@@ -3231,29 +3408,45 @@ def read_checkpoint(root: Path) -> SavedCheckpoint | None:
             "while writing its first one leaves this, and so does a directory litetune did not "
             "write. Remove it to start the run from the beginning"
         )
+    remove = f"Remove {root} to start the run from the beginning"
     try:
         name = pointer.read_text(encoding="utf-8").strip()
-        snapshot = root / name
-        named = bool(name) and Path(name).name == name and snapshot.is_dir()
-        if named:
-            manifest = json.loads((snapshot / "manifest.json").read_text(encoding="utf-8"))
-            state = json.loads((snapshot / "state.json").read_text(encoding="utf-8"))
-            step, steps = int(state["step"]), int(state["steps"])
-            index = state.get("epoch_index")
-            epoch = None if index is None else int(index) + 1
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.exception("could not read %s", pointer)
+        raise CheckpointError(
+            f"{pointer} could not be read ({type(exc).__name__}: {exc}). {remove}"
+        ) from exc
+    snapshot = root / name
+    # A bare name in this directory: not `..`, not a path that leaves it.
+    if not name or name in (".", "..") or Path(name).name != name or not snapshot.is_dir():
+        raise CheckpointError(
+            f"{pointer} names {name!r}, which is not a snapshot in {root}. {remove}"
+        )
+    empty = [
+        n
+        for n in _SNAPSHOT_FILES
+        if not (snapshot / n).is_file() or not (snapshot / n).stat().st_size
+    ]
+    if empty:
+        raise CheckpointError(
+            f"the checkpoint in {snapshot} is missing {', '.join(empty)} or has them empty. "
+            f"{remove}"
+        )
+    try:
+        manifest = json.loads((snapshot / "manifest.json").read_text(encoding="utf-8"))
+        state = json.loads((snapshot / "state.json").read_text(encoding="utf-8"))
+        step, steps = int(state["step"]), int(state["steps"])
+        index = state.get("epoch_index")
+        epoch = None if index is None else int(index) + 1
     except (OSError, ValueError, KeyError, TypeError) as exc:
         logger.exception("could not read the checkpoint in %s", root)
         raise CheckpointError(
-            f"the checkpoint in {root} could not be read ({type(exc).__name__}: {exc}). Remove "
-            "it to start the run from the beginning"
+            f"the checkpoint in {root} could not be read ({type(exc).__name__}: {exc}). {remove}"
         ) from exc
-    if not named:
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("spec", {}), dict):
         raise CheckpointError(
-            f"{pointer} names {name!r}, which is not a snapshot in {root}. Remove {root} to start "
-            "the run from the beginning"
+            f"{snapshot / 'manifest.json'} is not a checkpoint manifest. {remove}"
         )
-    if not isinstance(manifest, dict):
-        raise CheckpointError(f"{snapshot / 'manifest.json'} is not a checkpoint manifest")
     return SavedCheckpoint(
         snapshot=snapshot, manifest=manifest, step=step, steps=steps, epoch=epoch
     )
@@ -3302,22 +3495,36 @@ def _resume_check(request: TuneRequest, manifest: Mapping[str, Any]) -> Check:
             f"{RESUME_FLAG}: the checkpoint in {root} is gone",
             observed={"checkpoint": str(root)},
         )
-    differences = manifest_differences(saved.manifest, manifest)
-    if differences:
+    fields = _differing_fields(saved.manifest, manifest)
+    if fields:
+        differences = [_difference(key, one, other) for key, one, other in fields]
+        if all(key in _NOT_AN_ARGUMENT for key, _, _ in fields):
+            advice = f"Remove {root} to start from the beginning"
+        else:
+            advice = (
+                f"Pass the stopped run's arguments again where one differs, or remove {root} to "
+                "start from the beginning"
+            )
         return Check.failed(
             RESUME_CHECK,
             f"the checkpoint in {root} was written by a run that differs from this one, so "
-            f"continuing it would train neither: {'; '.join(differences)}. Pass the stopped "
-            f"run's arguments again, or remove {root} to start from the beginning",
+            f"continuing it would train neither: {'; '.join(differences)}. {advice}",
             observed={"checkpoint": str(saved.snapshot), "differences": differences},
         )
     return Check.passed(
         RESUME_CHECK,
         f"resuming from {saved.describe()}: the checkpoint in {root} was written by a run "
-        "with this model, revision, method, device, dtype, hyperparameters, split, litetune "
-        "version and training script",
+        "with this run's settings, split, litetune version and training script",
         observed={"checkpoint": str(saved.snapshot), "step": saved.step, "steps": saved.steps},
     )
+
+
+def _script_refusal(stderr: str) -> str | None:
+    """The reason the script refused its checkpoint (`REFUSED_MARKER`), or `None`."""
+    for line in (stderr or "").splitlines():
+        if line.startswith(REFUSED_MARKER):
+            return line[len(REFUSED_MARKER) :]
+    return None
 
 
 def _point_at_checkpoint(result: TuneResult, events: EventStream) -> None:
@@ -3328,6 +3535,10 @@ def _point_at_checkpoint(result: TuneResult, events: EventStream) -> None:
         result.limitation(f"the run's checkpoint cannot be resumed: {exc}")
         return
     if saved is None:
+        result.limitation(
+            f"the run stopped before its first checkpoint: no checkpoint was written, so "
+            f"{RESUME_FLAG} has nothing to continue"
+        )
         return
     text = (
         f"a checkpoint at {saved.describe()} is kept in {result.request.checkpoint_dir}: run "
@@ -3347,14 +3558,21 @@ def _remove_checkpoint(result: TuneResult) -> None:
     root = result.request.checkpoint_dir
     if not root.exists():
         return
-    leaked: list[str] = []
-    shutil.rmtree(root, onerror=lambda _fn, path, _exc: leaked.append(str(path)))
+    leaked: list[tuple[str, str]] = []
+    shutil.rmtree(root, onerror=lambda _fn, path, exc: leaked.append((str(path), _exc_text(exc))))
     if leaked:
         logger.warning("%d file(s) left under %s after the run finished", len(leaked), root)
+        shown = "; ".join(f"{path}: {error}" for path, error in leaked[:3])
         result.limitation(
-            f"the finished run's checkpoint could not be removed from {root}; remove it by hand, "
-            f"or the next run into this directory is refused as a run to {RESUME_FLAG}"
+            f"the finished run's checkpoint could not be removed from {root} ({shown}); remove "
+            f"it by hand: until it is gone, the next run into this directory is refused"
         )
+
+
+def _exc_text(info: object) -> str:
+    """`onerror`'s third argument, the `sys.exc_info()` triple, as 'Type: message'."""
+    error = info[1] if isinstance(info, tuple) and len(info) > 1 else info
+    return f"{type(error).__name__}: {error}"
 
 
 def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneResult:
@@ -3967,6 +4185,28 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
             result.limitation(mismatch)
     if metrics_device == "cpu" and dtype.dtype == DEFAULT_DTYPE:
         result.limitation(f"this run trained bfloat16 on the CPU: {BFLOAT16_CPU_HINT}")
+    unkept = result.metrics.raw.get("checkpoint_error") if result.metrics is not None else None
+    if unkept:
+        result.limitation(
+            f"checkpoint not written: {unkept}. The run trained on without checkpoints from "
+            f"there, so a stop after that point would have had nothing newer for {RESUME_FLAG} "
+            "to continue"
+        )
+
+    # -- did the script refuse its checkpoint? ---------------------------------
+    # Refused, not failed: the checkpoint is not this run's to continue (its
+    # base changed, it was taken on another device, a file of it is missing or
+    # unreadable), which says nothing about the method or the data, and
+    # running again with --resume would only be refused again.
+    reason = _script_refusal(result.stderr) if proc.returncode == REFUSED_EXIT else None
+    if reason is not None:
+        return _refused(
+            result,
+            events,
+            Check.failed(
+                RESUME_CHECK, reason, observed={"checkpoint": str(request.checkpoint_dir)}
+            ),
+        )
 
     reading = read_returncode(proc.returncode)
     if not reading.conclusive:

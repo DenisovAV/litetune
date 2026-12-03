@@ -1,7 +1,7 @@
 """A stopped and resumed LoRA run against an uninterrupted one, on real torch.
 
-Opt-in and slow-ish (tens of seconds): it needs an interpreter with the
-training environment's torch, transformers and peft, named by
+Opt-in: it needs an interpreter with the training environment's torch,
+transformers and peft, as `envs.TRAIN` pins them, named by
 `LITETUNE_TRAIN_PYTHON` -- for instance the one `litetune tune` provisioned,
 `<env cache>/train-*/bin/python`. It downloads nothing: the model is a
 two-layer Qwen2 with random weights and the tokenizer a word-level one, both

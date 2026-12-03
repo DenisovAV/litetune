@@ -242,15 +242,19 @@ class FakeTrainer:
         return subprocess.CompletedProcess(args, self.returncode, self.stdout, self.stderr)
 
 
-def leave_checkpoint(root: Path, step: int, manifest: dict | None, steps: int = 10) -> Path:
+def leave_checkpoint(
+    root: Path, step: int, manifest: dict | None, steps: int = 10, epoch_index: int | None = None
+) -> Path:
     """A checkpoint in the training script's layout: a snapshot, and `LATEST` naming it."""
     snapshot = root / f"step-{step:08d}"
     snapshot.mkdir(parents=True, exist_ok=True)
     (snapshot / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    (snapshot / "state.json").write_text(
-        json.dumps({"step": step, "steps": steps}), encoding="utf-8"
-    )
-    (snapshot / "weights.pt").write_bytes(b"weights")
+    state: dict = {"step": step, "steps": steps}
+    if epoch_index is not None:
+        state["epoch_index"] = epoch_index
+    (snapshot / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    for name in ("weights.pt", "optimiser.pt", "rng.pt"):
+        (snapshot / name).write_bytes(name.encode())
     (root / "LATEST").write_text(snapshot.name, encoding="utf-8")
     return snapshot
 
@@ -1601,6 +1605,41 @@ def set_rng_state(state):
     _generator.setstate(state)
 
 
+# Kills between the steps of writing a checkpoint, which the script does with
+# `os.replace` and `open`: LITETUNE_STUB_CRASH_AT_REPLACE ends the process in
+# place of its n-th `os.replace`, LITETUNE_STUB_CRASH_AT_POINTER as it opens
+# the pointer file for the n-th time, before a byte of it is written.
+_os_replace = os.replace
+_counts = {"replace": 0, "pointer": 0}
+
+
+def _replace(src, dst):
+    _counts["replace"] += 1
+    crash = os.environ.get("LITETUNE_STUB_CRASH_AT_REPLACE")
+    if crash and _counts["replace"] == int(crash):
+        os._exit(9)
+    return _os_replace(src, dst)
+
+
+os.replace = _replace
+
+import builtins as _builtins
+
+_open = _builtins.open
+
+
+def _opening(path, *args, **kwargs):
+    if str(path).endswith("LATEST.partial"):
+        _counts["pointer"] += 1
+        crash = os.environ.get("LITETUNE_STUB_CRASH_AT_POINTER")
+        if crash and _counts["pointer"] == int(crash):
+            os._exit(9)
+    return _open(path, *args, **kwargs)
+
+
+_builtins.open = _opening
+
+
 # What `backward` leaves for the next optimiser step: the gradient, as numbers.
 _pending = []
 
@@ -1620,6 +1659,11 @@ def save(obj, handle):
         handle.write(b"half")
         handle.flush()
         os._exit(9)
+    full = os.environ.get("LITETUNE_STUB_DISK_FULL_AT_SAVE")
+    if full and _saves_here >= int(full):
+        # ENOSPC, as the operating system words it.
+        handle.write(b"half")
+        raise OSError(28, "No space left on device")
     pickle.dump(obj, handle)
 
 
@@ -1737,13 +1781,15 @@ class _Cuda:
     def max_memory_reserved(device=None):
         return 9_000
 
+    # The training device's generator: its state is the CPU generator's next
+    # draw at the time, so each checkpoint's differs.
     @staticmethod
-    def get_rng_state_all():
-        return ["cuda generator"]
+    def get_rng_state(device=None):
+        return {"cuda": device, "at": hash(_generator.getstate()) % 1_000_000_007}
 
     @staticmethod
-    def set_rng_state_all(states):
-        _log({"event": "cuda_set_rng_state_all"})
+    def set_rng_state(state, device=None):
+        _log({"event": "cuda_set_rng_state", "state": state, "device": device})
 
 
 cuda = _Cuda()
@@ -1775,10 +1821,10 @@ class _Mps:
         _log({"event": "mps_empty_cache"})
 
     def get_rng_state(self):
-        return "mps generator"
+        return {"mps": True, "at": hash(_generator.getstate()) % 1_000_000_007}
 
     def set_rng_state(self, state):
-        _log({"event": "mps_set_rng_state"})
+        _log({"event": "mps_set_rng_state", "state": state})
 
 
 mps = _Mps()
@@ -1924,6 +1970,11 @@ class _Output:
 
 class _Config:
     use_cache = True
+
+    def __init__(self):
+        # The Hub commit transformers resolved the base to: a branch that moves
+        # between a stop and a resume is a test setting this differently.
+        self._commit_hash = os.environ.get("LITETUNE_STUB_COMMIT", "c0ffee")
 
 
 class _Parameter:
@@ -6206,24 +6257,28 @@ def test_a_resumed_run_trains_the_weights_an_uninterrupted_run_trains(
 
 
 @pytest.mark.parametrize(
-    ("every", "checkpoints"),
+    ("epochs", "every", "checkpoints"),
     [
         # Five steps an epoch, two epochs: the two epoch ends.
-        (0, 2),
+        (2, 0, 2),
         # Step 2, 4, the epoch end at 5, then 6, 8 and the end at 10 -- and
         # not a second one at 10, where the epoch end saves anyway.
-        (2, 6),
+        (2, 2, 6),
         # Every fifth step is an epoch's last: epoch ends only.
-        (5, 2),
+        (2, 5, 2),
+        # 2.5 epochs: five steps, five, then two of the third, which ends on
+        # its step limit rather than its last batch. Every step but the three
+        # epoch ends gets one, and each epoch end one more: 9 + 3.
+        (2.5, 1, 12),
     ],
 )
 def test_checkpoints_are_taken_at_epoch_ends_and_every_few_steps(
-    request_for, stub_env, every, checkpoints
+    request_for, stub_env, epochs, every, checkpoints
 ):
-    request = request_for(method="lora", epochs=2, batch_size=8)
+    request = request_for(method="lora", epochs=epochs, batch_size=8)
     proc = run_real_script(request, stub_env, checkpoint_every=every)
     assert proc.returncode == 0, proc.stderr
-    # Three files a checkpoint: weights, optimiser, generators.
+    # Each checkpoint makes three torch.save calls: weights, optimiser, generators.
     saves = sum(e["event"] == "torch_save" for e in stub_log(stub_env))
     assert saves == 3 * checkpoints
 
@@ -6279,8 +6334,9 @@ def test_a_run_killed_while_writing_a_checkpoint_resumes_from_the_one_before(
     assert run_real_script(whole, stub_env, extra_env=_VARYING_LOSS).returncode == 0
 
     stopped = request_for(output_dir=tmp_path / "stopped", **common)
-    # Three torch.save calls a checkpoint: the fifth is the second file of
-    # step 4's, half written when the process dies.
+    # Each checkpoint makes three torch.save calls (weights, optimiser,
+    # generators): the fifth is the second file of step 4's, half written
+    # when the process dies.
     proc = run_real_script(
         stopped,
         stub_env,
@@ -6364,15 +6420,24 @@ def test_the_script_refuses_a_checkpoint_written_with_other_settings(
     request = request_for(method="lora", epochs=2)
     stop_at(request, stub_env, 3)
     proc = run_real_script(replace(request, resume=True, learning_rate=1e-3), stub_env)
-    assert proc.returncode == 1
+    assert script_refusal(proc).startswith("the checkpoint in ")
     assert "with other settings than this one" in proc.stderr
     assert not (request.output_dir / "metrics.json").exists()
 
 
 def test_the_script_refuses_to_resume_without_a_checkpoint(request_for, stub_env):
     proc = run_real_script(request_for(resume=True), stub_env)
-    assert proc.returncode == 1
-    assert "there is no checkpoint to resume from" in proc.stderr
+    assert "there is no checkpoint to resume from" in script_refusal(proc)
+
+
+def script_refusal(proc: subprocess.CompletedProcess) -> str:
+    """The reason the script refused its checkpoint, asserting that it did."""
+    from litetune.tune import REFUSED_EXIT, _script_refusal
+
+    assert proc.returncode == REFUSED_EXIT, proc.stderr
+    reason = _script_refusal(proc.stderr)
+    assert reason is not None, proc.stderr
+    return reason
 
 
 # -- the parent ---------------------------------------------------------------
@@ -6427,7 +6492,10 @@ def test_a_checkpoint_that_cannot_be_removed_is_said(trainer, request_for, monke
         result = run_tune(request_for())
 
     assert result.ok
-    assert any("could not be removed" in text for text in result.limitations)
+    (said,) = [text for text in result.limitations if "could not be removed" in text]
+    # Which file, and why, and what happens until it is gone.
+    assert f"{result.request.checkpoint_dir}: OSError: busy" in said
+    assert "until it is gone, the next run into this directory is refused" in said
     assert "left under" in caplog.text
 
 
@@ -6645,3 +6713,449 @@ def test_the_cli_refuses_a_checkpoint_then_resumes_it(trainer, train_data, tmp_p
     assert "resumed from a checkpoint after step 5" in shown
     assert [c["checkpoint"]["resume"] for c in trainer.configs] == [False, True]
     assert not (out / CHECKPOINT_DIR_NAME).exists()
+
+
+# -- what the base resolved to, and the script's own refusals -------------------
+
+
+def test_a_base_whose_commit_moved_is_refused_by_the_script(request_for, stub_env):
+    request = request_for(method="lora", epochs=2)
+    stop_at(request, stub_env, 3)
+    snapshot = read_checkpoint(request.checkpoint_dir).snapshot
+    state = json.loads((snapshot / "state.json").read_text(encoding="utf-8"))
+    assert state["base"] == {"commit": "c0ffee"}
+
+    proc = run_real_script(
+        replace(request, resume=True), stub_env, extra_env={"LITETUNE_STUB_COMMIT": "beef"}
+    )
+
+    reason = script_refusal(proc)
+    assert '/commit was "c0ffee" and is "beef" now' in reason
+    assert f"remove {request.checkpoint_dir}" in reason
+    assert not (request.output_dir / "metrics.json").exists()
+
+
+def test_a_local_base_whose_files_changed_is_refused_by_the_script(request_for, stub_env, tmp_path):
+    base = tmp_path / "base"
+    (base / "sub").mkdir(parents=True)
+    (base / "config.json").write_text("{}", encoding="utf-8")
+    (base / "sub" / "weights.bin").write_bytes(b"one")
+    request = request_for(model=str(base), method="lora", epochs=2)
+    stop_at(request, stub_env, 3)
+    (base / "sub" / "weights.bin").write_bytes(b"two")
+
+    reason = script_refusal(run_real_script(replace(request, resume=True), stub_env))
+
+    assert "/local_files_sha256/sub/weights.bin was " in reason
+    # The same files resume.
+    (base / "sub" / "weights.bin").write_bytes(b"one")
+    proc = run_real_script(replace(request, resume=True), stub_env)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_a_device_the_probe_could_not_name_is_compared_by_the_script(request_for, stub_env):
+    # No device from the parent: the script falls back to cuda while there is
+    # one, and to the CPU once there is not. Both manifests say `null`.
+    request = request_for(method="lora", epochs=2)
+    stop_at(request, stub_env, 3, cuda=True)
+    assert read_checkpoint(request.checkpoint_dir).manifest["device"] is None
+
+    reason = script_refusal(run_real_script(replace(request, resume=True), stub_env))
+
+    assert "was taken on cuda and this run is on cpu" in reason
+
+
+def test_a_checkpoint_the_script_cannot_load_is_refused_with_removal_advice(request_for, stub_env):
+    request = request_for(method="lora", epochs=2)
+    stop_at(request, stub_env, 3)
+    snapshot = read_checkpoint(request.checkpoint_dir).snapshot
+    (snapshot / "weights.pt").write_bytes(b"not a pickle")
+
+    reason = script_refusal(run_real_script(replace(request, resume=True), stub_env))
+
+    assert "could not be loaded" in reason
+    assert "remove it to start from the beginning" in reason
+    assert RESUME_FLAG not in reason
+
+
+def test_a_snapshot_missing_a_file_is_refused_by_the_script(request_for, stub_env):
+    request = request_for(method="lora", epochs=2)
+    stop_at(request, stub_env, 3)
+    (read_checkpoint(request.checkpoint_dir).snapshot / "rng.pt").unlink()
+
+    reason = script_refusal(run_real_script(replace(request, resume=True), stub_env))
+
+    assert "is missing rng.pt" in reason
+
+
+def test_the_parent_reports_a_script_refusal_as_a_refusal(trainer, request_for):
+    from litetune.tune import REFUSED_EXIT, REFUSED_MARKER
+
+    trainer.returncode = -9
+    run_tune(request_for())
+    trainer.returncode = REFUSED_EXIT
+    trainer.stderr = f"some log line\n{REFUSED_MARKER}the base model has changed since then\n"
+    trainer.write_model = False
+    trainer.write_metrics = False
+
+    result = run_tune(request_for(resume=True))
+
+    assert result.outcome is Outcome.FAILED
+    resumed = [c for c in result.checks.checks if c.name == RESUME_CHECK]
+    assert [c.outcome for c in resumed] == [Outcome.PASSED, Outcome.FAILED]
+    assert resumed[-1].detail == "the base model has changed since then"
+    assert not [c for c in result.checks.checks if c.name == TRAINING_CHECK]
+    # No advice to run --resume again: it would only be refused again.
+    assert not [t for t in result.limitations if RESUME_FLAG in t]
+
+
+def test_the_marker_without_the_refusal_exit_code_is_a_training_failure(trainer, request_for):
+    from litetune.tune import REFUSED_MARKER
+
+    trainer.returncode = 1
+    trainer.stderr = f"{REFUSED_MARKER}printed by something else\n"
+
+    result = run_tune(request_for())
+
+    assert check_named(result, TRAINING_CHECK).outcome is Outcome.FAILED
+
+
+# -- the parent's own reading of a checkpoint ---------------------------------
+
+
+def test_a_snapshot_with_an_empty_file_is_refused_before_anything_runs(trainer, request_for):
+    request = request_for(resume=True)
+    snapshot = leave_checkpoint(request.checkpoint_dir, 3, {"spec": {}})
+    (snapshot / "optimiser.pt").write_bytes(b"")
+
+    result = run_tune(request)
+
+    check = check_named(result, RESUME_CHECK)
+    assert "missing optimiser.pt or has them empty" in check.detail
+    assert trainer.configs == []
+
+
+@pytest.mark.parametrize("manifest", ["[1, 2]", '{"spec": [1]}'])
+def test_a_manifest_that_is_not_one_is_refused_not_a_crash(trainer, request_for, manifest):
+    request = request_for(resume=True)
+    snapshot = leave_checkpoint(request.checkpoint_dir, 3, {})
+    (snapshot / "manifest.json").write_text(manifest, encoding="utf-8")
+
+    result = run_tune(request)
+
+    assert "is not a checkpoint manifest" in check_named(result, RESUME_CHECK).detail
+    assert trainer.configs == []
+
+
+@pytest.mark.parametrize("name", ["../elsewhere", "..", "a/b"])
+def test_a_pointer_that_leaves_the_directory_is_refused(trainer, request_for, name):
+    request = request_for(resume=True)
+    leave_checkpoint(request.output_dir / "elsewhere", 3, {})
+    request.checkpoint_dir.mkdir(parents=True)
+    (request.checkpoint_dir / "a" / "b").mkdir(parents=True)
+    (request.checkpoint_dir / "LATEST").write_text(name, encoding="utf-8")
+
+    result = run_tune(request)
+
+    assert "which is not a snapshot" in check_named(result, RESUME_CHECK).detail
+    assert trainer.configs == []
+
+
+@pytest.mark.parametrize(
+    ("epoch_index", "step", "described"),
+    [
+        (1, 6, "epoch 2 step 6 of 10"),
+        # Taken at the first epoch's end: the second epoch is next.
+        (1, 5, "epoch 2 step 5 of 10"),
+        (2, 10, "step 10 of 10, after the last epoch"),
+        (None, 6, "step 6 of 10"),
+    ],
+)
+def test_a_checkpoint_is_described_by_the_epoch_it_continues(
+    tmp_path, epoch_index, step, described
+):
+    leave_checkpoint(tmp_path / "c", step, {}, steps=10, epoch_index=epoch_index)
+    assert read_checkpoint(tmp_path / "c").describe() == described
+
+
+def test_a_run_stopped_before_its_first_checkpoint_says_there_is_none(trainer, request_for):
+    trainer.returncode = -9
+    trainer.checkpoint_step = None
+
+    result = run_tune(request_for())
+
+    assert any("no checkpoint was written" in t for t in result.limitations)
+    assert not any("to continue from it" in t for t in result.limitations)
+
+
+def test_a_finished_run_with_no_checkpoint_directory_says_nothing_about_one(trainer, request_for):
+    trainer.checkpoint_step = None
+
+    result = run_tune(request_for())
+
+    assert result.ok
+    assert not [
+        t
+        for t in result.limitations
+        if str(result.request.checkpoint_dir) in t or "no checkpoint was written" in t
+    ]
+
+
+def test_a_full_disk_is_a_machine_failure_not_a_training_one(trainer, request_for):
+    trainer.returncode = 1
+    trainer.stderr = "OSError: [Errno 28] No space left on device"
+
+    result = run_tune(request_for())
+
+    assert check_named(result, TRAINING_CHECK).outcome is Outcome.UNCHECKED
+
+
+def test_a_checkpoint_the_script_could_not_write_is_said(trainer, request_for):
+    trainer.metrics_extra = {"checkpoint_error": "OSError: [Errno 28] No space left on device"}
+
+    result = run_tune(request_for())
+
+    assert result.ok
+    (said,) = [t for t in result.limitations if t.startswith("checkpoint not written")]
+    assert "No space left on device" in said
+
+
+def test_a_full_disk_while_checkpointing_does_not_fail_the_run(request_for, stub_env):
+    request = request_for(method="lora", epochs=2, batch_size=8)
+    # The fourth torch.save is the first file of the second checkpoint, step 4.
+    proc = run_real_script(
+        request,
+        stub_env,
+        checkpoint_every=2,
+        extra_env={"LITETUNE_STUB_DISK_FULL_AT_SAVE": "4"},
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    metrics = run_metrics(request)
+    assert "No space left on device" in metrics["checkpoint_error"]
+    assert proc.stderr.count("checkpoint not written at step 4") == 1
+    # The half-written snapshot went; the one before it is whole and named.
+    root = request.checkpoint_dir
+    assert sorted(p.name for p in root.iterdir()) == ["LATEST", "step-00000002"]
+    # Nothing was tried again after the first failure.
+    assert sum(e["event"] == "torch_save" for e in stub_log(stub_env)) == 4
+    assert [e["epoch"] for e in metrics["epochs"]] == [1, 2]
+
+
+# -- the manifest and its messages ------------------------------------------------
+
+
+def test_a_differing_list_or_dict_is_shown_where_it_differs():
+    tools = [{"function": {"name": "set_colour", "description": "x" * 200}}]
+    other = [{"function": {"name": "set_color", "description": "x" * 200}}]
+    (difference,) = manifest_differences({"spec": {"tools": tools}}, {"spec": {"tools": other}})
+    assert difference == ('tools/0/function/name: "set_colour" in the checkpoint, "set_color" now')
+
+
+@pytest.mark.parametrize("key", ["litetune_version", "script_sha256", "data_sha256"])
+def test_a_field_no_argument_changes_says_so(key):
+    (difference,) = manifest_differences({key: "a", "spec": {}}, {key: "b", "spec": {}})
+    assert "no argument changes this: the checkpoint can only be removed" in difference
+    (other,) = manifest_differences({"spec": {"seed": 0}}, {"spec": {"seed": 1}})
+    assert "no argument" not in other
+
+
+def test_the_explaining_sources_are_not_compared(trainer, request_for):
+    run_tune(request_for())
+    spec = trainer.configs[0]["checkpoint"]["manifest"]["spec"]
+    assert "dtype_source" not in spec
+    assert "micro_batch_size_source" not in spec
+    assert {"dtype", "micro_batch_size"} <= set(spec)
+
+
+def test_out_of_memory_advice_says_a_smaller_run_cannot_continue_the_checkpoint(request_for):
+    from litetune.tune import _cuda_oom_advice
+
+    request = request_for()
+    advice = _cuda_oom_advice("torch.OutOfMemoryError: CUDA out of memory", request, 4)
+    assert "or a smaller --micro-batch-size make a different run" in advice
+    assert f"remove {request.checkpoint_dir}" in advice
+
+
+def test_a_changed_training_script_is_refused_naming_only_that(trainer, request_for, monkeypatch):
+    from litetune import tune as tune_module
+
+    trainer.returncode = -9
+    run_tune(request_for())
+    trainer.returncode = 0
+    monkeypatch.setattr(tune_module, "_TRAIN_SCRIPT", _TRAIN_SCRIPT + "\n# changed\n")
+
+    result = run_tune(request_for(resume=True))
+
+    check = check_named(result, RESUME_CHECK)
+    differences = check.observed["differences"]
+    assert [d.split(":")[0] for d in differences] == ["script_sha256"]
+    # Only a field no argument changes: the advice is to remove it.
+    advice = f"Remove {result.request.checkpoint_dir} to start from the beginning"
+    assert check.detail.endswith(advice)
+    assert "Pass the stopped run's arguments" not in check.detail
+
+
+@pytest.mark.parametrize("ask", ["resume with other arguments", "run without --resume"])
+def test_a_refused_run_leaves_the_stopped_runs_files_as_they_were(trainer, request_for, ask):
+    trainer.returncode = -9
+    stopped = run_tune(request_for())
+    out = stopped.request.output_dir
+    names = ("progress.jsonl", "train_script.py", "train_config.json", "metrics.json")
+    before = {name: (out / name).read_bytes() for name in names}
+    trainer.returncode = 0
+
+    if ask == "run without --resume":
+        result = run_tune(request_for())
+    else:
+        result = run_tune(request_for(resume=True, learning_rate=1e-3))
+
+    assert check_named(result, RESUME_CHECK).outcome is Outcome.FAILED
+    assert {name: (out / name).read_bytes() for name in names} == before
+
+
+def test_a_resume_on_mps_is_not_refused_for_another_memory_reading(
+    trainer, request_for, monkeypatch
+):
+    from litetune import devices
+
+    _mps_trainer(trainer)
+    monkeypatch.setattr(devices, "read_sysctl", fake_sysctl(sysctl_available(16 * 1024**3)))
+    trainer.returncode = -9
+    run_tune(request_for())
+    trainer.returncode = 0
+    monkeypatch.setattr(devices, "read_sysctl", fake_sysctl(sysctl_available(10 * 1024**3)))
+
+    result = run_tune(request_for(resume=True))
+
+    assert check_named(result, RESUME_CHECK).outcome is Outcome.PASSED
+    first, second = trainer.configs
+    assert first["mps_memory"] != second["mps_memory"]
+    assert first["checkpoint"]["manifest"] == second["checkpoint"]["manifest"]
+
+
+# -- the stub script on the accelerators, and at awkward moments ------------------
+
+
+def _saved_generators(request: TuneRequest) -> dict:
+    import pickle
+
+    saved = read_checkpoint(request.checkpoint_dir)
+    assert saved is not None
+    return pickle.loads((saved.snapshot / "rng.pt").read_bytes())  # noqa: S301 - the test's own file
+
+
+@pytest.mark.parametrize("device", ["cuda", "mps"])
+def test_the_training_devices_generator_is_saved_and_restored(
+    request_for, stub_env, tmp_path, device
+):
+    common = {"method": "lora", "epochs": 2, "batch_size": 8}
+    on = {"device": device, "cuda": device == "cuda"}
+    whole = request_for(output_dir=tmp_path / "whole", **common)
+    proc = run_real_script(whole, stub_env, extra_env=_VARYING_LOSS, checkpoint_every=2, **on)
+    assert proc.returncode == 0, proc.stderr
+
+    stopped = request_for(output_dir=tmp_path / "stopped", **common)
+    stop_at(stopped, stub_env, 3, **on)
+    saved = _saved_generators(stopped)
+    other = "mps" if device == "cuda" else "cuda"
+    assert saved[device] is not None
+    assert saved[other] is None
+    proc = run_real_script(
+        replace(stopped, resume=True), stub_env, extra_env=_VARYING_LOSS, checkpoint_every=2, **on
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    log = stub_log(stub_env)
+    (restored,) = [e for e in log if e["event"] == f"{device}_set_rng_state"]
+    assert restored["state"] == saved[device]
+    if device == "cuda":
+        # The training device's own generator, not every device's.
+        assert restored["device"] == "cuda"
+    assert not [e for e in log if e["event"] == f"{other}_set_rng_state"]
+    assert trained_weights(replace(stopped, resume=True)) == trained_weights(whole)
+
+
+def test_mps_memory_samples_continue_across_a_resume(request_for, stub_env, tmp_path):
+    common = {"method": "lora", "epochs": 2, "batch_size": 8}
+    whole = request_for(output_dir=tmp_path / "whole", **common)
+    assert run_real_script(whole, stub_env, device="mps", checkpoint_every=2).returncode == 0
+    stopped = request_for(output_dir=tmp_path / "stopped", **common)
+    stop_at(stopped, stub_env, 3, device="mps")
+
+    proc = run_real_script(
+        replace(stopped, resume=True), stub_env, device="mps", checkpoint_every=2
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    whole_samples = run_metrics(whole)["mps_memory_sampled_max"]["samples"]
+    assert run_metrics(stopped)["mps_memory_sampled_max"]["samples"] == whole_samples
+
+
+@pytest.mark.parametrize(
+    ("crash", "left_over"),
+    [
+        # Killed as it opens the pointer for the second checkpoint: step 4's
+        # snapshot is renamed into place and nothing names it.
+        ({"LITETUNE_STUB_CRASH_AT_POINTER": "2"}, "step-00000004"),
+        # Killed in place of the fourth rename, the second checkpoint's
+        # pointer: written in full, never moved over LATEST.
+        ({"LITETUNE_STUB_CRASH_AT_REPLACE": "4"}, "LATEST.partial"),
+    ],
+)
+def test_a_kill_while_naming_a_checkpoint_leaves_the_one_before_named(
+    request_for, stub_env, tmp_path, crash, left_over
+):
+    common = {"method": "lora", "epochs": 2, "batch_size": 8}
+    whole = request_for(output_dir=tmp_path / "whole", **common)
+    assert run_real_script(whole, stub_env, extra_env=_VARYING_LOSS).returncode == 0
+
+    stopped = request_for(output_dir=tmp_path / "stopped", **common)
+    proc = run_real_script(
+        stopped, stub_env, extra_env={**_VARYING_LOSS, **crash}, checkpoint_every=2
+    )
+    assert proc.returncode == 9, proc.stderr
+    root = stopped.checkpoint_dir
+    assert (root / "LATEST").read_text(encoding="utf-8") == "step-00000002"
+    assert (root / left_over).exists()
+    assert read_checkpoint(root).step == 2
+
+    resumed = replace(stopped, resume=True)
+    proc = run_real_script(resumed, stub_env, extra_env=_VARYING_LOSS, checkpoint_every=2)
+    assert proc.returncode == 0, proc.stderr
+    assert trained_weights(resumed) == trained_weights(whole)
+    assert run_metrics(resumed)["epochs"] == run_metrics(whole)["epochs"]
+    # And the resumed run kept its own checkpoints over what was left behind.
+    assert run_metrics(resumed)["checkpoint_error"] is None
+    assert sorted(p.name for p in root.iterdir()) == ["LATEST", "step-00000010"]
+
+
+@pytest.mark.parametrize(
+    ("every", "crash_at", "resumed_from"),
+    [
+        # 2.5 epochs of 40 rows in batches of 8: five steps, five, then
+        # round(0.5 * 5) = 2. Every step kept: killed in step 12, it resumes
+        # after 11, inside the half epoch.
+        (1, 12, 11),
+        # Every second: killed in step 7, it resumes after 6, in epoch 2.
+        (2, 7, 6),
+    ],
+)
+def test_a_fractional_run_resumes_to_the_same_weights(
+    request_for, stub_env, tmp_path, every, crash_at, resumed_from
+):
+    common = {"method": "lora", "epochs": 2.5, "batch_size": 8}
+    whole = request_for(output_dir=tmp_path / "whole", **common)
+    proc = run_real_script(whole, stub_env, extra_env=_VARYING_LOSS, checkpoint_every=every)
+    assert proc.returncode == 0, proc.stderr
+    assert [e["steps"] for e in run_metrics(whole)["epochs"]] == [5, 5, 2]
+
+    stopped = request_for(output_dir=tmp_path / "stopped", **common)
+    stop_at(stopped, stub_env, crash_at, every)
+    assert read_checkpoint(stopped.checkpoint_dir).step == resumed_from
+    resumed = replace(stopped, resume=True)
+    proc = run_real_script(resumed, stub_env, extra_env=_VARYING_LOSS, checkpoint_every=every)
+    assert proc.returncode == 0, proc.stderr
+
+    assert trained_weights(resumed) == trained_weights(whole)
+    assert run_metrics(resumed)["epochs"] == run_metrics(whole)["epochs"]
