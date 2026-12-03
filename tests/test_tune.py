@@ -1667,8 +1667,15 @@ def save(obj, handle):
     pickle.dump(obj, handle)
 
 
+class OutOfMemoryError(RuntimeError):
+    pass
+
+
 def load(path, map_location=None, weights_only=False):
     _log({"event": "torch_load", "map_location": map_location, "weights_only": weights_only})
+    if os.environ.get("LITETUNE_STUB_OOM_ON_TORCH_LOAD"):
+        # What torch raises when the host cannot hold what it reads.
+        raise RuntimeError("DefaultCPUAllocator: not enough memory: you tried to allocate 8 GB")
     with open(path, "rb") as handle:
         return pickle.load(handle)
 
@@ -1870,6 +1877,9 @@ class _AdamW:
 
     def load_state_dict(self, state):
         _log({"event": "optimiser_load", "steps": state["steps"]})
+        if os.environ.get("LITETUNE_STUB_OOM_ON_OPTIMISER_LOAD"):
+            # AdamW's moments moving to the device, which has no room for them.
+            raise OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 GiB")
         self.steps = state["steps"]
         self.moment = state["moment"]
 
@@ -6773,9 +6783,87 @@ def test_a_checkpoint_the_script_cannot_load_is_refused_with_removal_advice(requ
 
     reason = script_refusal(run_real_script(replace(request, resume=True), stub_env))
 
-    assert "could not be loaded" in reason
-    assert "remove it to start from the beginning" in reason
+    assert "weights.pt could not be read (UnpicklingError" in reason
+    assert f"remove {request.checkpoint_dir} to start from the beginning" in reason
     assert RESUME_FLAG not in reason
+
+
+@pytest.mark.parametrize(
+    ("where", "said"),
+    [
+        # The optimiser's state moving to the device runs out of memory.
+        ("LITETUNE_STUB_OOM_ON_OPTIMISER_LOAD", "OutOfMemoryError: CUDA out of memory"),
+        # Reading a file onto the host does.
+        ("LITETUNE_STUB_OOM_ON_TORCH_LOAD", "DefaultCPUAllocator: not enough memory"),
+    ],
+)
+def test_running_out_of_memory_while_resuming_is_not_a_refusal(request_for, stub_env, where, said):
+    from litetune.tune import REFUSED_EXIT, _script_refusal
+
+    request = request_for(method="lora", epochs=2)
+    stop_at(request, stub_env, 3)
+
+    proc = run_real_script(replace(request, resume=True), stub_env, extra_env={where: "1"})
+
+    # Raised as in training, for the parent's out-of-memory handling; the
+    # checkpoint is fine and is not to be removed.
+    assert proc.returncode not in (0, REFUSED_EXIT), proc.stderr
+    assert _script_refusal(proc.stderr) is None
+    assert said in proc.stderr
+
+
+def test_an_output_directory_inside_a_local_base_does_not_change_its_identity(
+    request_for, stub_env, tmp_path
+):
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "config.json").write_text("{}", encoding="utf-8")
+    request = request_for(model=str(base), method="lora", epochs=2, output_dir=base / "tuned")
+    stop_at(request, stub_env, 3)
+    saved = read_checkpoint(request.checkpoint_dir)
+    assert saved is not None
+    state = json.loads((saved.snapshot / "state.json").read_text(encoding="utf-8"))
+    assert list(state["base"]["local_files_sha256"]) == ["config.json"]
+
+    proc = run_real_script(replace(request, resume=True), stub_env)
+
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize("ending", ["timeout", "killed"])
+def test_checkpointing_that_stopped_is_said_when_the_run_then_stops(
+    trainer, request_for, monkeypatch, ending
+):
+    from litetune.tune import CHECKPOINTS_STOPPED_MARKER
+
+    said = (
+        f"{CHECKPOINTS_STOPPED_MARKER}checkpoint not written at step 400: OSError: [Errno 28] "
+        "No space left on device; training goes on without checkpoints\n"
+    )
+    if ending == "killed":
+        trainer.returncode = -9
+        trainer.stderr = said
+        trainer.checkpoint_step = 200
+        trainer.write_metrics = False
+    else:
+
+        def leave_then_time_out(args, timeout=3600, **kwargs):
+            if FakeTrainer.is_probe(args):
+                return trainer.probe_result(args)
+            config = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+            leave_checkpoint(
+                Path(config["checkpoint"]["dir"]), 200, config["checkpoint"]["manifest"], 1000
+            )
+            # What `StageEnv.run` salvages from the pipes on a timeout.
+            raise subprocess.TimeoutExpired(args, timeout, output="", stderr=said)
+
+        monkeypatch.setattr(envs.StageEnv, "run", staticmethod(leave_then_time_out))
+
+    result = run_tune(request_for())
+
+    (stopped,) = [t for t in result.limitations if t.startswith("checkpointing stopped")]
+    assert "checkpoint not written at step 400: OSError: [Errno 28]" in stopped
+    assert any("a checkpoint at step 200 of" in t for t in result.limitations)
 
 
 def test_a_snapshot_missing_a_file_is_refused_by_the_script(request_for, stub_env):

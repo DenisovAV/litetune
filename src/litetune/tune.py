@@ -637,6 +637,9 @@ _SNAPSHOT_FILES = ("weights.pt", "optimiser.pt", "rng.pt", "state.json", "manife
 # when it refuses the checkpoint it was asked to continue from.
 REFUSED_MARKER = "litetune-refused: "
 REFUSED_EXIT = 3
+# What the script prints, at the start of a line on stderr, when a
+# checkpoint could not be written and it trains on without them.
+CHECKPOINTS_STOPPED_MARKER = "litetune-checkpoints-stopped: "
 # Config keys that say where files go, what the parent observed about the
 # machine, or how the checkpoint is kept, not what is trained: a resumed run
 # may differ in these. The data is compared by its digest instead of its
@@ -954,6 +957,7 @@ MPS_SAMPLE_POINTS = ("after forward", "after backward", "after optimiser step")
     # The line and exit code a refused checkpoint ends the script with, which
     # the parent reads as a refusal (`_script_refusal`).
     + f"\nREFUSED_MARKER = {REFUSED_MARKER!r}\nREFUSED_EXIT = {REFUSED_EXIT!r}\n"
+    + f"CHECKPOINTS_STOPPED_MARKER = {CHECKPOINTS_STOPPED_MARKER!r}\n"
     + RENDERING_SOURCE
     + devices.MPS_SCRIPT_SOURCE
     + PROGRESS_SCRIPT_SOURCE
@@ -1470,17 +1474,23 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
-def base_identity(model, model_id):
+def base_identity(model, model_id, outputs):
     """What the base this run loaded resolved to, for a resume to compare.
 
     A Hub id: the commit transformers loaded (`config._commit_hash`), which a
     branch such as `main` can move away from between a stop and a resume. A
     local directory: the sha256 of every file in it, by relative path, which
-    reads the whole directory once per run.
+    reads the whole directory once per run -- except under `outputs`, this
+    run's output directory, which may sit inside it and changes as it trains.
     """
     local = Path(model_id)
     if local.is_dir():
-        files = sorted(p for p in local.rglob("*") if p.is_file())
+        outputs = Path(outputs).resolve()
+        files = sorted(
+            p
+            for p in local.rglob("*")
+            if p.is_file() and outputs != p.resolve() and outputs not in p.resolve().parents
+        )
         return {
             "local_files_sha256": {
                 str(p.relative_to(local).as_posix()): file_sha256(p) for p in files
@@ -1556,6 +1566,55 @@ def save_checkpoint(root, step, manifest, state, model, optimiser, torch, device
 SNAPSHOT_FILES = ("weights.pt", "optimiser.pt", "rng.pt", "state.json", "manifest.json")
 
 
+def json_file(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def torch_file(torch):
+    def read(path):
+        return torch.load(str(path), map_location="cpu", weights_only=True)
+
+    return read
+
+
+def is_out_of_memory(exc):
+    """torch's out-of-memory errors, on any device or the host: never the file's fault."""
+    text = str(exc).lower()
+    return (
+        isinstance(exc, MemoryError)
+        or "OutOfMemory" in type(exc).__name__
+        or "out of memory" in text
+        or "not enough memory" in text
+    )
+
+
+def read_snapshot_file(path, read, remove):
+    """`read(path)`, onto the CPU, or `CheckpointRefused` when the file cannot be read.
+
+    An unreadable, truncated or foreign file -- what `pickle`, torch's archive
+    reader and `json` raise for one -- is the checkpoint's fault. Running out
+    of memory is not, and is raised as it is.
+    """
+    import pickle
+
+    try:
+        return read(path)
+    except (
+        pickle.UnpicklingError,
+        EOFError,
+        ValueError,
+        KeyError,
+        AttributeError,
+        OSError,
+        RuntimeError,
+    ) as exc:
+        if is_out_of_memory(exc):
+            raise
+        raise CheckpointRefused(
+            "%s could not be read (%s: %s)%s" % (path, type(exc).__name__, exc, remove)
+        ) from exc
+
+
 def load_checkpoint(root, manifest, base, model, optimiser, torch, device):
     """Put the run back where the checkpoint under `root` left it; returns the loop's state.
 
@@ -1578,13 +1637,24 @@ def load_checkpoint(root, manifest, base, model, optimiser, torch, device):
         raise CheckpointRefused(
             "the checkpoint in %s is missing %s%s" % (snapshot, ", ".join(missing), remove)
         )
-    saved = json.loads((snapshot / "manifest.json").read_text(encoding="utf-8"))
+    # Everything is read, onto the CPU, before anything reaches the device:
+    # a file that cannot be read is the checkpoint's fault and refused, while
+    # whatever goes wrong putting it on the device below (out of memory, a
+    # device error) propagates as it would in training.
+    saved = read_snapshot_file(snapshot / "manifest.json", json_file, remove)
+    state = read_snapshot_file(snapshot / "state.json", json_file, remove)
+    weights = read_snapshot_file(snapshot / "weights.pt", torch_file(torch), remove)
+    optimiser_state = read_snapshot_file(snapshot / "optimiser.pt", torch_file(torch), remove)
+    generators = read_snapshot_file(snapshot / "rng.pt", torch_file(torch), remove)
     if saved != manifest:
         raise CheckpointRefused(
             "the checkpoint in %s was written by a run with other settings than this one%s"
             % (snapshot, remove)
         )
-    state = json.loads((snapshot / "state.json").read_text(encoding="utf-8"))
+    if not isinstance(state, dict) or "device" not in state or "python_random" not in state:
+        raise CheckpointRefused(
+            "%s is not a checkpoint's state%s" % (snapshot / "state.json", remove)
+        )
     if state["device"] != device:
         raise CheckpointRefused(
             "the checkpoint in %s was taken on %s and this run is on %s, which would not "
@@ -1597,22 +1667,18 @@ def load_checkpoint(root, manifest, base, model, optimiser, torch, device):
             "is %s now, so continuing would train a different model%s"
             % (snapshot, where, json.dumps(was), json.dumps(now), remove)
         )
-    weights = torch.load(str(snapshot / "weights.pt"), map_location="cpu", weights_only=True)
     parameters = {
         name: parameter for name, parameter in model.named_parameters() if parameter.requires_grad
     }
-    if sorted(weights) != sorted(parameters):
+    if not isinstance(weights, dict) or sorted(weights) != sorted(parameters):
         raise CheckpointRefused(
-            "the checkpoint in %s holds %d trained weights and this model trains %d others%s"
-            % (snapshot, len(weights), len(parameters), remove)
+            "the checkpoint in %s holds other trained weights than the %d this model trains%s"
+            % (snapshot, len(parameters), remove)
         )
     with torch.no_grad():
         for name, parameter in parameters.items():
             parameter.copy_(weights[name])
-    optimiser.load_state_dict(
-        torch.load(str(snapshot / "optimiser.pt"), map_location="cpu", weights_only=True)
-    )
-    generators = torch.load(str(snapshot / "rng.pt"), map_location="cpu", weights_only=True)
+    optimiser.load_state_dict(optimiser_state)
     version, internal, gauss = state["python_random"]
     random.setstate((version, tuple(internal), gauss))
     torch.set_rng_state(generators["cpu"])
@@ -1752,7 +1818,11 @@ def main() -> int:
     )
     model.config.use_cache = False
     # What the base resolved to, which a checkpoint records and a resume compares.
-    base = base_identity(model, spec["model"]) if spec.get("checkpoint") else None
+    base = (
+        base_identity(model, spec["model"], Path(spec["model_dir"]).parent)
+        if spec.get("checkpoint")
+        else None
+    )
     if images and getattr(getattr(model, "model", None), "vision_tower", None) is None:
         raise ValueError(
             "%s loaded as %s, which has no vision tower: the rows' pictures would reach nothing"
@@ -1861,19 +1931,12 @@ def main() -> int:
     position = None
     checkpoint = spec.get("checkpoint")
     if checkpoint and checkpoint.get("resume"):
-        try:
-            position = load_checkpoint(
-                checkpoint["dir"], checkpoint.get("manifest"), base, model, optimiser, torch,
-                device,
-            )
-        except CheckpointRefused:
-            raise
-        except Exception as exc:  # noqa: BLE001 - a checkpoint that cannot be loaded is
-            # one to remove, and the parent says so rather than "run with --resume".
-            raise CheckpointRefused(
-                "the checkpoint in %s could not be loaded (%s: %s); remove it to start from "
-                "the beginning" % (checkpoint["dir"], type(exc).__name__, exc)
-            ) from exc
+        # Refuses a checkpoint that is not this run's or cannot be read;
+        # anything else -- out of memory putting it on the device -- is raised
+        # as it would be in training.
+        position = load_checkpoint(
+            checkpoint["dir"], checkpoint.get("manifest"), base, model, optimiser, torch, device
+        )
         order = position["order"]
         epochs = position["epochs"]
         done = position["step"]
@@ -1895,9 +1958,11 @@ def main() -> int:
             write_checkpoint(epoch_index, shuffled, running, steps)
         except OSError as exc:
             unkept["error"] = "%s: %s" % (type(exc).__name__, exc)
+            # Marked, for the parent to read from stderr on a run that then
+            # stops or times out before its metrics are written.
             print(
-                "checkpoint not written at step %d: %s; training goes on without checkpoints"
-                % (done, unkept["error"]),
+                "%scheckpoint not written at step %d: %s; training goes on without checkpoints"
+                % (CHECKPOINTS_STOPPED_MARKER, done, unkept["error"]),
                 file=sys.stderr,
                 flush=True,
             )
@@ -3519,16 +3584,32 @@ def _resume_check(request: TuneRequest, manifest: Mapping[str, Any]) -> Check:
     )
 
 
-def _script_refusal(stderr: str) -> str | None:
-    """The reason the script refused its checkpoint (`REFUSED_MARKER`), or `None`."""
+def _marked(stderr: str, marker: str) -> str | None:
+    """What follows `marker` on the first stderr line that starts with it, or `None`."""
     for line in (stderr or "").splitlines():
-        if line.startswith(REFUSED_MARKER):
-            return line[len(REFUSED_MARKER) :]
+        if line.startswith(marker):
+            return line[len(marker) :]
     return None
 
 
+def _script_refusal(stderr: str) -> str | None:
+    """The reason the script refused its checkpoint (`REFUSED_MARKER`), or `None`."""
+    return _marked(stderr, REFUSED_MARKER)
+
+
 def _point_at_checkpoint(result: TuneResult, events: EventStream) -> None:
-    """On a run that did not finish: say where its checkpoint is and how to continue."""
+    """On a run that did not finish: say where its checkpoint is and how to continue.
+
+    And whether checkpointing had stopped before the run did, which the
+    script says on stderr (`CHECKPOINTS_STOPPED_MARKER`) when it happens: a
+    run that then times out or is killed writes no metrics to say it.
+    """
+    stopped = _marked(result.stderr, CHECKPOINTS_STOPPED_MARKER)
+    if stopped is not None:
+        result.limitation(
+            f"checkpointing stopped before the run did ({stopped}): any checkpoint kept is "
+            "from before that step, and what was trained after it is lost"
+        )
     try:
         saved = read_checkpoint(result.request.checkpoint_dir)
     except CheckpointError as exc:
@@ -4084,9 +4165,17 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
             proc = request.env.run(
                 ["python", str(script), str(config_path)], timeout=request.timeout_s, env=child_env
             )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as expired:
         seconds = time.perf_counter() - started
         logger.warning("training timed out after %ss", request.timeout_s)
+        # What the script said before it was stopped, where `StageEnv.run`
+        # salvaged it: `_point_at_checkpoint` reads whether checkpointing had
+        # stopped from it. `envs` notes that a timeout on Windows carries no
+        # output, so there this stays empty.
+        salvaged = expired.stderr
+        result.stderr = (
+            salvaged.decode("utf-8", "replace") if isinstance(salvaged, bytes) else salvaged or ""
+        )
         # From out here a hang is indistinguishable from a stalled machine, so
         # it is recorded as not performed rather than as a verdict.
         timeout_detail = (
