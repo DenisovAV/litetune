@@ -423,6 +423,28 @@ the epoch's mean so far. The same records are kept in
 them. An EmbeddingGemma 2 `tune` shows the same line; on a text split its loss
 is the last step's.
 
+If step 2 stops part way — a crash, a kill, the timeout — run the same command
+again with `--resume`. While it trains, `tune`
+keeps a checkpoint in `<output-dir>/checkpoint/` at every epoch end and every
+200 optimiser steps; 200 is a choice, not a measurement, and a stop loses at
+most that many steps. A checkpoint holds the trained weights (the adapter on a
+LoRA run, every weight on a full one, so a full run's checkpoint is the size of
+the model and its optimiser state), the optimiser's state, the random
+generators and the position in the shuffled data, and only the latest is kept.
+`--resume` continues from it and says `resuming from epoch 2 step 400 of 700`;
+`metrics.json` then covers the whole run, the epochs before the stop included,
+and records the steps it resumed after in `resumed_at_steps`, and the progress
+line continues from the saved step, with its estimate taken from the steps
+since the resume. `--resume` refuses a checkpoint written by a run with another
+model, revision, method, device, dtype, hyperparameter, split, litetune version
+or training script, and names what differs; without `--resume`, a checkpoint in
+the output directory is refused rather than overwritten. A finished run removes
+it. On the CPU in float32 a resumed LoRA run trains the same weights, bit for
+bit, as one that was never stopped
+([`tests/test_tune_resume_torch.py`](tests/test_tune_resume_torch.py), a
+two-layer model on torch 2.5.1). EmbeddingGemma 2 runs keep no checkpoint and
+refuse `--resume`.
+
 **Step 3 already gives you something shippable** — one `.litertlm` per recipe,
 under `artifacts/<recipe>/`. Steps 1–3 are also the part most tooling makes you
 assemble by hand; see [What it knows](#what-it-knows-that-a-shell-script-does-not)

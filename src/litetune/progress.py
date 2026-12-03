@@ -77,6 +77,9 @@ class Progress:
 
     `epoch` is 1-based. `step` counts optimiser steps over the whole run and
     `steps` is the run's total, so the parent can estimate what is left.
+    `start` is the step a resumed run starts after (0 for a fresh one): its
+    records carry it as `from_step`, because `seconds` counts from this
+    process's start and covers only the steps after it.
     `loss` may be a number, None or a callable returning one; a callable is
     only called when a record is written, so a caller can pass `loss.item`
     without a device sync on every step.
@@ -88,10 +91,11 @@ class Progress:
     progress: it is commentary, and the run is the result.
     """
 
-    def __init__(self, path, epochs, steps):
+    def __init__(self, path, epochs, steps, start=0):
         self.path = path
         self.epochs = epochs
         self.steps = steps
+        self.start = start
         self.started = _progress_time.monotonic()
         self.last = None
         self.broken = False
@@ -123,6 +127,7 @@ class Progress:
                 "loss": None if value is None else float(value),
                 "seconds": round(now - self.started, 3),
                 "epoch_end": bool(epoch_end),
+                "from_step": int(self.start),
             }
             line = _progress_json.dumps(record) + "\n"
             with open(self.path, "a", encoding="utf-8") as handle:
@@ -153,6 +158,9 @@ class ProgressRecord:
     loss: float | None
     seconds: float
     epoch_end: bool
+    # The step a resumed run started after; `seconds` covers the steps since.
+    # 0 for a run that started at the beginning, and for a record without it.
+    from_step: int = 0
 
     @classmethod
     def parse(cls, line: str) -> ProgressRecord:
@@ -187,6 +195,9 @@ class ProgressRecord:
         epoch_end = data.get("epoch_end", False)
         if not isinstance(epoch_end, bool):
             raise ValueError(f"epoch_end is not a boolean: {epoch_end!r}")
+        from_step = _count(data, "from_step") if "from_step" in data else 0
+        if from_step > counts["step"]:
+            raise ValueError(f"from_step {from_step} is past step {counts['step']}")
         return cls(
             epoch=counts["epoch"],
             epochs=epochs,
@@ -195,20 +206,31 @@ class ProgressRecord:
             loss=loss,
             seconds=seconds,
             epoch_end=epoch_end,
+            from_step=from_step,
         )
+
+    @property
+    def stepped(self) -> int:
+        """Steps this process took: `step` less the step a resumed run started after."""
+        return self.step - self.from_step
+
+    def too_early(self) -> bool:
+        """Whether this process has taken too few steps to estimate from (`estimate_from`)."""
+        return self.stepped < estimate_from(self.steps - self.from_step)
 
     def eta_seconds(self) -> float | None:
         """Seconds of training left at the mean pace so far; None too early to say.
 
-        The mean is over every step so far, so a slow first step weighs on it
-        until later steps outnumber it. `Pace` uses it only until it has a
-        window of recent records. Either way there is none before
-        `estimate_from` steps, and it covers the training loop only, not what
-        the script does after it (a held-out pass, a merge, the save).
+        The mean is over every step this process took, so a slow first step
+        weighs on it until later steps outnumber it. `Pace` uses it only until
+        it has a window of recent records. Either way there is none before
+        `estimate_from` steps of this process, and it covers the training loop
+        only, not what the script does after it (a held-out pass, a merge, the
+        save).
         """
-        if self.step < estimate_from(self.steps) or self.seconds <= 0:
+        if self.too_early() or self.seconds <= 0:
             return None
-        return self.seconds / self.step * (self.steps - self.step)
+        return self.seconds / self.stepped * (self.steps - self.step)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -219,6 +241,7 @@ class ProgressRecord:
             "loss": self.loss,
             "seconds": self.seconds,
             "epoch_end": self.epoch_end,
+            "from_step": self.from_step,
         }
 
 
@@ -277,7 +300,7 @@ class Pace:
     def eta_seconds(self, record: ProgressRecord) -> float | None:
         base = self._window_start(record)
         self._history.append((record.step, record.seconds))
-        if record.step < estimate_from(record.steps):
+        if record.too_early():
             return None
         if base is None:
             return record.eta_seconds()

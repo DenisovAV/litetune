@@ -6,6 +6,7 @@ Newest first. Full notes for each release are on
 ## Unreleased
 - `tune` shows its epoch, step, loss and an estimate of the training time left while it trains, on stderr, for LLM and EmbeddingGemma 2 runs (#141).
 - `verify --dump-rows PATH` writes every scored held-out row, with each side's answer and verdict, to a local JSONL file; the manifest records its path and sha256 (#142).
+- `tune --resume` continues a stopped LLM run from the checkpoint it keeps at every epoch end and every 200 steps, and a checkpoint left in the output directory is refused without it (#PR).
 
 ## 0.10.1 — 2026-12-03
 - Decisions can ship as LoRA files on one shared base (experimental): `convert --lora-slots` exports the base, `tune --delivery adapter` trains q, k, v and o, `convert --for-base` writes the file, `verify --lora-file` and `bundle --lora-file` measure it and carry its decision; FunctionGemma and Gemma 3 270M and 1B only, LiteRT-LM 0.20.0's PyPI wheel (#139).

@@ -20,7 +20,7 @@ import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
 import pytest
@@ -47,6 +47,8 @@ from litetune.tune import (
     _TRAIN_SCRIPT,
     CALL_PROBE_NAME,
     CALLS_CHECK,
+    CHECKPOINT_DIR_NAME,
+    CHECKPOINT_EVERY,
     COMPLETIONS_CHECK,
     DECLARATIONS_CHECK,
     DEFAULT_ATTN_IMPLEMENTATION,
@@ -63,14 +65,19 @@ from litetune.tune import (
     MPS_DTYPE_SOURCE,
     MPS_MICRO_BATCH_SOURCE,
     PROMPT_MODE_CHECK,
+    RESUME_CHECK,
+    RESUME_FLAG,
     TRAINING_CHECK,
     TrainingMetrics,
     TuneError,
     TuneRequest,
+    checkpoint_manifest,
     decide_dtype,
     decide_micro_batch_size,
     decide_prompt_mode,
+    manifest_differences,
     masking_check,
+    read_checkpoint,
     run_tune,
     write_report,
 )
@@ -142,6 +149,12 @@ class FakeTrainer:
     # default `conftest.progress_records` for its epochs at five steps each,
     # as the metrics below say; a string replaces that verbatim, "" writes none.
     progress_text: str | None = None
+    # A step number: the fake leaves a checkpoint taken there in the config's
+    # checkpoint directory, in the layout `read_checkpoint` reads and with the
+    # manifest the config carries, as a script stopped after that step does.
+    # The script always keeps one while it trains, so a finished run leaves
+    # one too until `run_tune` removes it.
+    checkpoint_step: int | None = 5
 
     @staticmethod
     def is_probe(args) -> bool:
@@ -180,6 +193,13 @@ class FakeTrainer:
             if self.progress_text is None
             else self.progress_text,
         )
+        if self.checkpoint_step is not None and config.get("checkpoint"):
+            leave_checkpoint(
+                Path(config["checkpoint"]["dir"]),
+                self.checkpoint_step,
+                config["checkpoint"].get("manifest"),
+                steps=5 * len(self.epoch_losses),
+            )
 
         if self.write_model:
             model_dir = Path(config["model_dir"])
@@ -220,6 +240,19 @@ class FakeTrainer:
             payload.update(self.metrics_extra)
             Path(config["metrics_out"]).write_text(json.dumps(payload), encoding="utf-8")
         return subprocess.CompletedProcess(args, self.returncode, self.stdout, self.stderr)
+
+
+def leave_checkpoint(root: Path, step: int, manifest: dict | None, steps: int = 10) -> Path:
+    """A checkpoint in the training script's layout: a snapshot, and `LATEST` naming it."""
+    snapshot = root / f"step-{step:08d}"
+    snapshot.mkdir(parents=True, exist_ok=True)
+    (snapshot / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (snapshot / "state.json").write_text(
+        json.dumps({"step": step, "steps": steps}), encoding="utf-8"
+    )
+    (snapshot / "weights.pt").write_bytes(b"weights")
+    (root / "LATEST").write_text(snapshot.name, encoding="utf-8")
+    return snapshot
 
 
 @pytest.fixture
@@ -1531,6 +1564,8 @@ def test_a_report_is_written_for_a_failed_run(trainer, request_for):
 _STUB_TORCH = """
 import json
 import os
+import pickle
+import random as _random
 
 bfloat16 = "bfloat16"
 float32 = "float32"
@@ -1543,8 +1578,63 @@ def _log(record):
         sink.write(json.dumps(record) + "\\n")
 
 
+# torch's CPU generator. The stub model draws from it on every forward, the
+# way dropout does, and the draw goes into the gradient: a resume that did not
+# restore it trains different weights, as a real one would.
+_generator = _random.Random(0)
+
+
 def manual_seed(seed):
+    _generator.seed(seed)
     return seed
+
+
+def _draw():
+    return _generator.randrange(1_000_000)
+
+
+def get_rng_state():
+    return _generator.getstate()
+
+
+def set_rng_state(state):
+    _generator.setstate(state)
+
+
+# What `backward` leaves for the next optimiser step: the gradient, as numbers.
+_pending = []
+
+
+# torch.save and torch.load are pickle underneath too; this stub only ever
+# reads back the files the same test's script wrote a moment before.
+_saves_here = 0
+
+
+def save(obj, handle):
+    global _saves_here
+    _saves_here += 1
+    _log({"event": "torch_save"})
+    crash = os.environ.get("LITETUNE_STUB_CRASH_IN_SAVE")
+    if crash and _saves_here == int(crash):
+        # Killed in the middle of writing a checkpoint, half a file written.
+        handle.write(b"half")
+        handle.flush()
+        os._exit(9)
+    pickle.dump(obj, handle)
+
+
+def load(path, map_location=None, weights_only=False):
+    _log({"event": "torch_load", "map_location": map_location, "weights_only": weights_only})
+    with open(path, "rb") as handle:
+        return pickle.load(handle)
+
+
+class no_grad:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
 
 
 class _Tensor(list):
@@ -1573,21 +1663,33 @@ def tensor(values, dtype=None):
 
 
 class _Loss:
-    def __init__(self, value):
+    def __init__(self, value, gradient=0):
         self.value = value
+        # Stands in for what backward would put into the weights' gradients:
+        # a number made from the batch's targets and the forward's draw.
+        self.gradient = gradient
 
     def backward(self):
         _log({"event": "backward"})
+        _pending.append(self.gradient)
 
     def __mul__(self, weight):
         _log({"event": "loss_weight", "weight": weight})
-        return _Loss(self.value * weight)
+        return _Loss(self.value * weight, self.gradient)
 
     def detach(self):
         return self
 
     def __float__(self):
         return self.value
+
+
+def _flat(values):
+    for value in values:
+        if isinstance(value, list):
+            yield from _flat(value)
+        else:
+            yield value
 
 
 class _Functional:
@@ -1603,7 +1705,12 @@ class _Functional:
             "logits_positions": logits.positions,
             "ignore_index": ignore_index,
         })
-        return _Loss(1.45)
+        gradient = sum((i + 1) * int(t) for i, t in enumerate(_flat(list(targets))))
+        gradient += getattr(logits, "draw", 0)
+        # A loss that follows the batch and the draw, for tests that compare
+        # two runs' losses; 1.45 everywhere else.
+        varying = os.environ.get("LITETUNE_STUB_VARYING_LOSS")
+        return _Loss(1 + (gradient % 97) / 100 if varying else 1.45, gradient)
 
 
 class nn:
@@ -1629,6 +1736,14 @@ class _Cuda:
     @staticmethod
     def max_memory_reserved(device=None):
         return 9_000
+
+    @staticmethod
+    def get_rng_state_all():
+        return ["cuda generator"]
+
+    @staticmethod
+    def set_rng_state_all(states):
+        _log({"event": "cuda_set_rng_state_all"})
 
 
 cuda = _Cuda()
@@ -1659,8 +1774,17 @@ class _Mps:
     def empty_cache(self):
         _log({"event": "mps_empty_cache"})
 
+    def get_rng_state(self):
+        return "mps generator"
+
+    def set_rng_state(self, state):
+        _log({"event": "mps_set_rng_state"})
+
 
 mps = _Mps()
+
+# Optimiser steps taken in this process, for LITETUNE_STUB_CRASH_AT_STEP.
+_steps_here = 0
 
 
 class _AdamW:
@@ -1668,17 +1792,40 @@ class _AdamW:
         self.params = list(params)
         self.lr = lr
         self.steps = 0
+        # Stands in for AdamW's moments: state a resume has to restore, or
+        # the weights it trains next differ from an uninterrupted run's.
+        self.moment = 0
         # Logged so a test can assert the model moved to its device *before*
         # this ran: parameters an optimiser is built against, then moved
         # afterwards, silently end up split across two devices.
         _log({"event": "optimiser_init", "n_params": len(self.params)})
 
     def step(self):
+        global _steps_here
+        _steps_here += 1
+        crash = os.environ.get("LITETUNE_STUB_CRASH_AT_STEP")
+        if crash and _steps_here == int(crash):
+            # A kill in the middle of a step: its gradient is computed and
+            # never applied, and nothing gets to clean up.
+            os._exit(9)
         self.steps += 1
+        gradient = sum(_pending)
+        _pending.clear()
+        self.moment = (self.moment * 7 + gradient) % 1_000_003
+        for parameter in self.params:
+            parameter.value = (parameter.value * 31 + self.moment + self.steps) % 1_000_000_007
         _log({"event": "optimiser_step"})
 
     def zero_grad(self, set_to_none=False):
-        pass
+        _pending.clear()
+
+    def state_dict(self):
+        return {"steps": self.steps, "moment": self.moment}
+
+    def load_state_dict(self, state):
+        _log({"event": "optimiser_load", "steps": state["steps"]})
+        self.steps = state["steps"]
+        self.moment = state["moment"]
 
 
 class optim:
@@ -1689,6 +1836,8 @@ _STUB_TRANSFORMERS = """
 import json
 import os
 from pathlib import Path
+
+import torch
 
 
 def _log(record):
@@ -1702,7 +1851,9 @@ class _Tokenizer:
     pad_token_id = 0
 
     def __call__(self, text, add_special_tokens=True):
-        ids = [1000 + i for i, _ in enumerate(text.split())]
+        # One id per word, from the word: rows that differ get different
+        # targets, so the batch order reaches the stub optimiser's gradient.
+        ids = [1000 + sum(map(ord, word)) % 1000 for word in text.split()]
         return {"input_ids": ([2] if add_special_tokens else []) + ids}
 
     def apply_chat_template(
@@ -1776,22 +1927,39 @@ class _Config:
 
 
 class _Parameter:
-    def __init__(self, count):
+    def __init__(self, count, value=1):
         self._count = count
         self.requires_grad = True
+        # The weight, as one number the stub optimiser updates.
+        self.value = value
 
     def numel(self):
         return self._count
 
+    def detach(self):
+        return _Parameter(self._count, self.value)
+
+    def to(self, device):
+        return self
+
+    def copy_(self, other):
+        self.value = other.value
+        return self
+
 
 class _Model:
-    def __init__(self, tag):
+    def __init__(self, tag, parameters=None):
         self.tag = tag
         self.config = _Config()
         self.forwards = 0
+        count = int(os.environ.get("LITETUNE_STUB_PARAMETERS", "1000"))
+        self._parameters = parameters or [("layers.0.weight", _Parameter(count))]
 
     def parameters(self):
-        return [_Parameter(int(os.environ.get("LITETUNE_STUB_PARAMETERS", "1000")))]
+        return [parameter for _, parameter in self._parameters]
+
+    def named_parameters(self):
+        return list(self._parameters)
 
     def train(self):
         return self
@@ -1819,11 +1987,17 @@ class _Model:
             "kept_device": getattr(logits_to_keep, "device", None),
         })
         self.forwards += 1
-        return _Output(_Logits(len(input_ids), len(logits_to_keep or [])), self.forwards)
+        logits = _Logits(len(input_ids), len(logits_to_keep or []))
+        # What dropout would draw from torch's generator on this forward.
+        logits.draw = torch._draw()
+        return _Output(logits, self.forwards)
 
     def save_pretrained(self, path):
         Path(path).mkdir(parents=True, exist_ok=True)
-        (Path(path) / (self.tag + ".json")).write_text("{}", encoding="utf-8")
+        # The weights as trained, so two runs' outputs can be compared.
+        (Path(path) / (self.tag + ".json")).write_text(
+            json.dumps({name: p.value for name, p in self._parameters}), encoding="utf-8"
+        )
         if self.tag == "adapter":
             # What peft writes; the script digests it for an adapter delivery.
             (Path(path) / "adapter_model.safetensors").write_bytes(b"stub adapter weights")
@@ -1831,7 +2005,7 @@ class _Model:
 
     def merge_and_unload(self):
         _log({"event": "merge", "from": self.tag})
-        return _Model("merged")
+        return _Model("merged", self._parameters)
 
     def float(self):
         _log({"event": "float", "tag": self.tag})
@@ -1949,6 +2123,8 @@ def run_real_script(
     extra_env: dict[str, str] | None = None,
     progress_out: Path | None = None,
     script_source: str = _TRAIN_SCRIPT,
+    no_checkpoint: bool = False,
+    checkpoint_every: int | None = None,
     **config_kwargs,
 ) -> subprocess.CompletedProcess:
     """Runs `_TRAIN_SCRIPT` for real, against the stub modules `stub_env` wrote.
@@ -1976,6 +2152,14 @@ def run_real_script(
     )
     if progress_out is not None:
         spec["progress_out"] = str(progress_out)
+    # The manifest `run_tune` adds, which the script writes into its checkpoint;
+    # `no_checkpoint` is a config from before checkpoints, which keeps none.
+    spec["checkpoint"]["manifest"] = checkpoint_manifest(spec, hash_file(request.data))
+    if checkpoint_every is not None:
+        # CHECKPOINT_EVERY is fixed at 200; a few steps here stand in for it.
+        spec["checkpoint"]["every"] = checkpoint_every
+    if no_checkpoint:
+        spec["checkpoint"] = None
     config.write_text(json.dumps(spec), encoding="utf-8")
     return subprocess.run(
         [sys.executable, str(script), str(config)],
@@ -5934,3 +6118,530 @@ def test_a_merged_delivery_merges_the_trained_model_as_before(request_for, stub_
 
 def record_dtype(request):
     return request.config(Path("m.json"))["dtype"]
+
+
+# ---------------------------------------------------------------------------
+# Resuming a stopped run (issue #133)
+# ---------------------------------------------------------------------------
+#
+# The stub optimiser folds every step's gradient -- made from the batch's
+# targets and a draw from the stub torch generator -- into a moment and the
+# weights, so a resume that restored the wrong order, the wrong generator, the
+# wrong optimiser state or the wrong position trains different weights, and
+# `trained_weights` differs.
+
+_VARYING_LOSS = {"LITETUNE_STUB_VARYING_LOSS": "1"}
+
+
+def trained_weights(request: TuneRequest) -> dict:
+    """The stub weights `save_pretrained` wrote, by file: what a run trained."""
+    out = {}
+    for directory in (request.model_dir, request.adapter_dir):
+        if directory is None:
+            continue
+        for name in ("full.json", "adapter.json", "merged.json"):
+            if (directory / name).is_file():
+                out[f"{directory.name}/{name}"] = json.loads((directory / name).read_text("utf-8"))
+    assert out, "the run wrote no weights"
+    return out
+
+
+def run_metrics(request: TuneRequest) -> dict:
+    return json.loads((request.output_dir / "metrics.json").read_text(encoding="utf-8"))
+
+
+def stop_at(request: TuneRequest, stub_env, crash_at: int, every: int = 2, **kwargs) -> None:
+    """Run the script and kill it during its `crash_at`-th optimiser step."""
+    env = {**_VARYING_LOSS, "LITETUNE_STUB_CRASH_AT_STEP": str(crash_at)}
+    proc = run_real_script(request, stub_env, extra_env=env, checkpoint_every=every, **kwargs)
+    assert proc.returncode == 9, proc.stderr
+    assert not (request.output_dir / "metrics.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("method", "every", "crash_at", "resumed_from"),
+    [
+        # Two epochs of five steps. A step checkpoint every two: 2, 4, then
+        # the epoch end at 5, then 6. Killed during step 8, it resumes after
+        # 6, part way into the second epoch.
+        pytest.param("lora", 2, 8, 6, id="lora-mid-epoch-2"),
+        pytest.param("lora", 2, 3, 2, id="lora-mid-epoch-1"),
+        # Epoch ends only: after 5, before the second epoch shuffles.
+        pytest.param("lora", 0, 7, 5, id="lora-epoch-end"),
+        pytest.param("full", 3, 5, 3, id="full-mid-epoch-1"),
+    ],
+)
+def test_a_resumed_run_trains_the_weights_an_uninterrupted_run_trains(
+    request_for, stub_env, tmp_path, method, every, crash_at, resumed_from
+):
+    common = {"method": method, "epochs": 2, "batch_size": 8}
+    whole = request_for(output_dir=tmp_path / "whole", **common)
+    proc = run_real_script(whole, stub_env, extra_env=_VARYING_LOSS, checkpoint_every=every)
+    assert proc.returncode == 0, proc.stderr
+
+    stopped = request_for(output_dir=tmp_path / "stopped", **common)
+    stop_at(stopped, stub_env, crash_at, every)
+    saved = read_checkpoint(stopped.checkpoint_dir)
+    assert saved is not None
+    assert saved.step == resumed_from
+    # Only the latest is kept.
+    assert sorted(p.name for p in stopped.checkpoint_dir.iterdir()) == [
+        "LATEST",
+        f"step-{resumed_from:08d}",
+    ]
+
+    resumed = replace(stopped, resume=True)
+    proc = run_real_script(resumed, stub_env, extra_env=_VARYING_LOSS, checkpoint_every=every)
+    assert proc.returncode == 0, proc.stderr
+
+    assert trained_weights(resumed) == trained_weights(whole)
+    whole_metrics, resumed_metrics = run_metrics(whole), run_metrics(resumed)
+    # Every epoch's loss, those trained before the stop included, to the bit.
+    assert resumed_metrics["epochs"] == whole_metrics["epochs"]
+    assert [e["epoch"] for e in resumed_metrics["epochs"]] == [1, 2]
+    assert resumed_metrics["resumed_at_steps"] == [resumed_from]
+    assert whole_metrics["resumed_at_steps"] == []
+    # The loss does follow the batches: the comparison above is not of constants.
+    assert len({e["loss"] for e in whole_metrics["epochs"]}) == 2
+
+
+@pytest.mark.parametrize(
+    ("every", "checkpoints"),
+    [
+        # Five steps an epoch, two epochs: the two epoch ends.
+        (0, 2),
+        # Step 2, 4, the epoch end at 5, then 6, 8 and the end at 10 -- and
+        # not a second one at 10, where the epoch end saves anyway.
+        (2, 6),
+        # Every fifth step is an epoch's last: epoch ends only.
+        (5, 2),
+    ],
+)
+def test_checkpoints_are_taken_at_epoch_ends_and_every_few_steps(
+    request_for, stub_env, every, checkpoints
+):
+    request = request_for(method="lora", epochs=2, batch_size=8)
+    proc = run_real_script(request, stub_env, checkpoint_every=every)
+    assert proc.returncode == 0, proc.stderr
+    # Three files a checkpoint: weights, optimiser, generators.
+    saves = sum(e["event"] == "torch_save" for e in stub_log(stub_env))
+    assert saves == 3 * checkpoints
+
+
+def test_the_comparison_tells_a_different_run_apart(request_for, stub_env, tmp_path):
+    # The control for the test above: another seed, the same everything else,
+    # trains other weights in this stub.
+    first = request_for(output_dir=tmp_path / "a", method="lora", epochs=2)
+    other = request_for(output_dir=tmp_path / "b", method="lora", epochs=2, seed=1)
+    for request in (first, other):
+        assert run_real_script(request, stub_env).returncode == 0
+    assert trained_weights(first) != trained_weights(other)
+
+
+def test_keeping_checkpoints_changes_nothing_the_run_trains(request_for, stub_env, tmp_path):
+    kept = request_for(output_dir=tmp_path / "kept", method="lora", epochs=2)
+    none = request_for(output_dir=tmp_path / "none", method="lora", epochs=2)
+    proc = run_real_script(kept, stub_env, extra_env=_VARYING_LOSS, checkpoint_every=1)
+    assert proc.returncode == 0, proc.stderr
+    # A config from before checkpoints, which shuffled `examples` itself.
+    proc = run_real_script(none, stub_env, extra_env=_VARYING_LOSS, no_checkpoint=True)
+    assert proc.returncode == 0, proc.stderr
+    assert trained_weights(kept) == trained_weights(none)
+    assert run_metrics(kept)["epochs"] == run_metrics(none)["epochs"]
+    assert run_metrics(none)["resumed_at_steps"] is None
+    assert not none.checkpoint_dir.exists()
+
+
+def test_a_run_stopped_twice_resumes_twice(request_for, stub_env, tmp_path):
+    common = {"method": "lora", "epochs": 2, "batch_size": 8}
+    whole = request_for(output_dir=tmp_path / "whole", **common)
+    assert run_real_script(whole, stub_env, extra_env=_VARYING_LOSS).returncode == 0
+
+    stopped = request_for(output_dir=tmp_path / "stopped", **common)
+    stop_at(stopped, stub_env, 3)
+    resumed = replace(stopped, resume=True)
+    # The second process starts after step 2; its third step is step 5.
+    stop_at(resumed, stub_env, 3)
+    assert read_checkpoint(stopped.checkpoint_dir).step == 4
+    proc = run_real_script(resumed, stub_env, extra_env=_VARYING_LOSS, checkpoint_every=2)
+    assert proc.returncode == 0, proc.stderr
+
+    assert trained_weights(resumed) == trained_weights(whole)
+    assert run_metrics(resumed)["epochs"] == run_metrics(whole)["epochs"]
+    assert run_metrics(resumed)["resumed_at_steps"] == [2, 4]
+
+
+def test_a_run_killed_while_writing_a_checkpoint_resumes_from_the_one_before(
+    request_for, stub_env, tmp_path
+):
+    common = {"method": "lora", "epochs": 2, "batch_size": 8}
+    whole = request_for(output_dir=tmp_path / "whole", **common)
+    assert run_real_script(whole, stub_env, extra_env=_VARYING_LOSS).returncode == 0
+
+    stopped = request_for(output_dir=tmp_path / "stopped", **common)
+    # Three torch.save calls a checkpoint: the fifth is the second file of
+    # step 4's, half written when the process dies.
+    proc = run_real_script(
+        stopped,
+        stub_env,
+        extra_env={**_VARYING_LOSS, "LITETUNE_STUB_CRASH_IN_SAVE": "5"},
+        checkpoint_every=2,
+    )
+    assert proc.returncode == 9, proc.stderr
+    root = stopped.checkpoint_dir
+    assert (root / "LATEST").read_text(encoding="utf-8") == "step-00000002"
+    assert (root / "step-00000004.partial" / "optimiser.pt").read_bytes() == b"half"
+    assert read_checkpoint(root).step == 2
+
+    resumed = replace(stopped, resume=True)
+    proc = run_real_script(resumed, stub_env, extra_env=_VARYING_LOSS, checkpoint_every=2)
+    assert proc.returncode == 0, proc.stderr
+    assert trained_weights(resumed) == trained_weights(whole)
+    # The half-written snapshot went with the next checkpoint; the last one,
+    # the run's end, is what is left for `run_tune` to remove.
+    assert sorted(p.name for p in root.iterdir()) == ["LATEST", "step-00000010"]
+
+
+def test_the_checkpoint_holds_the_position_and_the_state_to_resume(request_for, stub_env, tmp_path):
+    request = request_for(method="lora", epochs=2, batch_size=8)
+    stop_at(request, stub_env, 8)
+    snapshot = read_checkpoint(request.checkpoint_dir).snapshot
+    state = json.loads((snapshot / "state.json").read_text(encoding="utf-8"))
+    assert (state["step"], state["steps"], state["epoch_index"], state["epoch_steps"]) == (
+        6,
+        10,
+        1,
+        1,
+    )
+    assert state["shuffled"] is True
+    assert sorted(state["order"]) == list(range(40))
+    assert [e["epoch"] for e in state["epochs"]] == [1]
+    assert state["device"] == "cpu"
+    assert state["python_random"][0] == 3
+    assert {p.name for p in snapshot.iterdir()} == {
+        "weights.pt",
+        "optimiser.pt",
+        "rng.pt",
+        "state.json",
+        "manifest.json",
+    }
+    manifest = json.loads((snapshot / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["data_sha256"] == hash_file(request.data)
+    assert manifest["method"] == "lora"
+    assert manifest["spec"]["learning_rate"] == request.rate
+    # Read back with torch.load's weights_only, onto the CPU.
+    resumed = replace(request, resume=True)
+    assert run_real_script(resumed, stub_env).returncode == 0
+    loads = [e for e in stub_log(stub_env) if e["event"] == "torch_load"]
+    assert len(loads) == 3
+    assert all(e["weights_only"] is True and e["map_location"] == "cpu" for e in loads)
+    assert [e["steps"] for e in stub_log(stub_env) if e["event"] == "optimiser_load"] == [6]
+
+
+def test_a_resumed_run_continues_the_progress_count(request_for, stub_env, tmp_path):
+    from litetune.progress import ProgressRecord
+
+    request = request_for(method="lora", epochs=2, batch_size=8)
+    stop_at(request, stub_env, 8)
+    progress = request.output_dir / "progress.jsonl"
+    proc = run_real_script(
+        replace(request, resume=True), stub_env, extra_env=_VARYING_LOSS, progress_out=progress
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    records = [ProgressRecord.parse(line) for line in progress.read_text().splitlines()]
+    # The first step this process took is step 7 of 10, in epoch 2, and
+    # every record says the run started this process after step 6.
+    assert (records[0].epoch, records[0].step, records[0].steps) == (2, 7, 10)
+    assert {r.from_step for r in records} == {6}
+    assert [(r.epoch, r.step) for r in records if r.epoch_end] == [(2, 10)]
+    assert records[-1].loss == run_metrics(request)["epochs"][-1]["loss"]
+
+
+def test_the_script_refuses_a_checkpoint_written_with_other_settings(
+    request_for, stub_env, tmp_path
+):
+    request = request_for(method="lora", epochs=2)
+    stop_at(request, stub_env, 3)
+    proc = run_real_script(replace(request, resume=True, learning_rate=1e-3), stub_env)
+    assert proc.returncode == 1
+    assert "with other settings than this one" in proc.stderr
+    assert not (request.output_dir / "metrics.json").exists()
+
+
+def test_the_script_refuses_to_resume_without_a_checkpoint(request_for, stub_env):
+    proc = run_real_script(request_for(resume=True), stub_env)
+    assert proc.returncode == 1
+    assert "there is no checkpoint to resume from" in proc.stderr
+
+
+# -- the parent ---------------------------------------------------------------
+
+
+def test_the_config_carries_the_checkpoint_and_its_manifest(trainer, request_for, train_data):
+    from litetune import __version__
+
+    result = run_tune(request_for())
+
+    assert result.ok
+    checkpoint = trainer.configs[0]["checkpoint"]
+    assert checkpoint["dir"] == str(result.request.output_dir / CHECKPOINT_DIR_NAME)
+    assert (checkpoint["every"], checkpoint["resume"]) == (CHECKPOINT_EVERY, False)
+    assert CHECKPOINT_EVERY == 200
+    manifest = checkpoint["manifest"]
+    assert manifest["data_sha256"] == hash_file(train_data)
+    assert manifest["litetune_version"] == __version__
+    assert manifest["script_sha256"].startswith("sha256:")
+    assert manifest["spec"]["learning_rate"] == result.request.rate
+    # Paths and observations of the machine are not what a run is.
+    for key in ("data", "checkpoint", "metrics_out", "model_dir", "host", "device_probe"):
+        assert key not in manifest["spec"]
+    assert result.as_dict()["request"]["checkpoint"]["every"] == CHECKPOINT_EVERY
+
+
+def test_a_finished_run_removes_its_checkpoint_and_nothing_else(trainer, request_for):
+    request = request_for()
+    beside = request.output_dir / "checkpoint-notes.txt"
+    kept = request.output_dir / "keep" / "file.txt"
+    kept.parent.mkdir(parents=True)
+    beside.write_text("mine", encoding="utf-8")
+    kept.write_text("mine", encoding="utf-8")
+
+    result = run_tune(request)
+
+    assert result.ok
+    assert not request.checkpoint_dir.exists()
+    assert beside.read_text(encoding="utf-8") == "mine"
+    assert kept.read_text(encoding="utf-8") == "mine"
+    assert (request.model_dir / "model.safetensors").is_file()
+
+
+def test_a_checkpoint_that_cannot_be_removed_is_said(trainer, request_for, monkeypatch, caplog):
+    import shutil
+
+    def refuse(path, onerror=None):
+        onerror(None, str(path), (OSError, OSError("busy"), None))
+
+    monkeypatch.setattr(shutil, "rmtree", refuse)
+    with caplog.at_level("WARNING", logger="litetune.tune"):
+        result = run_tune(request_for())
+
+    assert result.ok
+    assert any("could not be removed" in text for text in result.limitations)
+    assert "left under" in caplog.text
+
+
+def test_an_existing_checkpoint_is_refused_without_resume(trainer, request_for):
+    request = request_for()
+    leave_checkpoint(request.checkpoint_dir, 3, {"model": "x"})
+
+    result = run_tune(request)
+
+    assert result.outcome is Outcome.FAILED
+    check = check_named(result, RESUME_CHECK)
+    assert check.outcome is Outcome.FAILED
+    assert RESUME_FLAG in check.detail
+    assert "step 3 of 10" in check.detail
+    assert trainer.configs == []
+    assert (request.checkpoint_dir / "LATEST").is_file()
+
+
+def test_resume_without_a_checkpoint_is_refused(trainer, request_for):
+    result = run_tune(request_for(resume=True))
+
+    assert result.outcome is Outcome.FAILED
+    check = check_named(result, RESUME_CHECK)
+    assert RESUME_FLAG in check.detail
+    assert "there is none" in check.detail
+    assert trainer.calls == []
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_a_checkpoint_directory_without_a_pointer_is_refused_and_left_alone(
+    trainer, request_for, partial
+):
+    request = request_for(resume=partial)
+    stray = request.checkpoint_dir / "step-00000002.partial" / "weights.pt"
+    stray.parent.mkdir(parents=True)
+    stray.write_bytes(b"half")
+
+    result = run_tune(request)
+
+    check = check_named(result, RESUME_CHECK)
+    assert check.outcome is Outcome.FAILED
+    assert "no complete checkpoint" in check.detail
+    assert stray.read_bytes() == b"half"
+    assert trainer.configs == []
+
+
+def test_an_empty_checkpoint_directory_is_no_checkpoint(trainer, request_for):
+    request = request_for()
+    request.checkpoint_dir.mkdir(parents=True)
+    assert run_tune(request).ok
+
+
+def test_an_unreadable_checkpoint_is_refused(trainer, request_for):
+    request = request_for(resume=True)
+    snapshot = leave_checkpoint(request.checkpoint_dir, 3, {})
+    (snapshot / "state.json").write_text("{", encoding="utf-8")
+
+    result = run_tune(request)
+
+    check = check_named(result, RESUME_CHECK)
+    assert "could not be read" in check.detail
+    assert trainer.configs == []
+
+
+def test_a_stopped_run_names_its_checkpoint_and_resume_continues_it(trainer, request_for):
+    trainer.returncode = -9
+    trainer.write_model = False
+    trainer.write_metrics = False
+    trainer.checkpoint_step = 3
+    seen: list = []
+    events = EventStream(echo_json=False)
+    events.subscribe(seen.append)
+
+    stopped = run_tune(request_for(), events=events)
+
+    assert stopped.outcome is Outcome.UNCHECKED
+    (note,) = [t for t in stopped.limitations if RESUME_FLAG in t]
+    assert "step 3 of 5" in note
+    assert any(e.kind == "note" and RESUME_FLAG in e.data["message"] for e in seen)
+    assert (stopped.request.checkpoint_dir / "LATEST").is_file()
+
+    trainer.returncode = 0
+    trainer.write_model = True
+    trainer.write_metrics = True
+    trainer.metrics_extra = {"resumed_at_steps": [3]}
+    resumed = run_tune(request_for(resume=True))
+
+    assert resumed.ok
+    passed = check_named(resumed, RESUME_CHECK)
+    assert passed.outcome is Outcome.PASSED
+    assert "step 3 of 5" in passed.detail
+    assert trainer.configs[-1]["checkpoint"]["resume"] is True
+    assert resumed.metrics.resumed_at_steps == (3,)
+    assert resumed.as_dict()["metrics"]["resumed_at_steps"] == [3]
+    assert not resumed.request.checkpoint_dir.exists()
+
+
+@pytest.mark.parametrize("ending", ["failed", "timeout"])
+def test_a_failed_or_timed_out_run_keeps_its_checkpoint(trainer, request_for, monkeypatch, ending):
+    if ending == "failed":
+        trainer.returncode = 1
+        trainer.stderr = "ValueError: something"
+    else:
+        # The script leaves a checkpoint, then the timeout kills it.
+        def leave_then_time_out(args, timeout=3600, **kwargs):
+            if FakeTrainer.is_probe(args):
+                return trainer.probe_result(args)
+            config = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+            leave_checkpoint(Path(config["checkpoint"]["dir"]), 4, config["checkpoint"]["manifest"])
+            raise subprocess.TimeoutExpired(args, timeout)
+
+        monkeypatch.setattr(envs.StageEnv, "run", staticmethod(leave_then_time_out))
+    request = request_for()
+
+    result = run_tune(request)
+
+    assert not result.ok
+    assert any(RESUME_FLAG in t for t in result.limitations)
+    assert read_checkpoint(request.checkpoint_dir) is not None
+
+
+@pytest.mark.parametrize(
+    ("change", "named"),
+    [
+        ({"learning_rate": 1e-3}, "learning_rate"),
+        ({"epochs": 2.0}, "epochs"),
+        ({"seed": 7}, "seed"),
+        ({"method": "lora"}, "method"),
+        ({"batch_size": 4}, "batch_size"),
+        ({"max_seq_length": 512}, "max_seq_length"),
+    ],
+)
+def test_resume_refuses_a_checkpoint_from_other_arguments(trainer, request_for, change, named):
+    trainer.returncode = -9
+    run_tune(request_for())
+    trainer.returncode = 0
+
+    result = run_tune(request_for(resume=True, **change))
+
+    check = check_named(result, RESUME_CHECK)
+    assert check.outcome is Outcome.FAILED
+    assert named in [d.split(":")[0] for d in check.observed["differences"]]
+    assert f"{named}: " in check.detail
+    assert len(trainer.configs) == 1
+    assert (result.request.checkpoint_dir / "LATEST").is_file()
+
+
+def test_resume_refuses_a_checkpoint_of_other_data(trainer, request_for, train_data):
+    trainer.returncode = -9
+    run_tune(request_for())
+    trainer.returncode = 0
+    with train_data.open("a", encoding="utf-8") as handle:
+        handle.write(train_data.read_text(encoding="utf-8").splitlines()[0] + "\n")
+
+    result = run_tune(request_for(resume=True))
+
+    check = check_named(result, RESUME_CHECK)
+    assert check.outcome is Outcome.FAILED
+    # The digest, and here the prompt-mode evidence, which counts the rows.
+    assert "data_sha256" in [d.split(":")[0] for d in check.observed["differences"]]
+    assert len(trainer.configs) == 1
+
+
+def test_resume_refuses_a_checkpoint_of_another_litetune(trainer, request_for, monkeypatch):
+    from litetune import tune as tune_module
+
+    trainer.returncode = -9
+    run_tune(request_for())
+    trainer.returncode = 0
+    monkeypatch.setattr(tune_module, "__version__", "99.0.0")
+
+    result = run_tune(request_for(resume=True))
+
+    differences = check_named(result, RESUME_CHECK).observed["differences"]
+    assert [d.split(":")[0] for d in differences] == ["litetune_version"]
+
+
+def test_manifest_differences_name_each_field_once():
+    saved = {"model": "a", "method": "lora", "spec": {"model": "a", "seed": 0, "epochs": 1}}
+    current = {"model": "b", "method": "lora", "spec": {"model": "b", "seed": 1, "epochs": 1}}
+    assert manifest_differences(saved, current) == [
+        'model: "a" in the checkpoint, "b" now',
+        "seed: 0 in the checkpoint, 1 now",
+    ]
+    assert manifest_differences(saved, saved) == []
+
+
+def test_the_cli_refuses_a_checkpoint_then_resumes_it(trainer, train_data, tmp_path, capsys):
+    from litetune.cli import main
+
+    out = tmp_path / "tuned"
+    argv = [
+        "tune",
+        "--model",
+        "google/functiongemma-270m-it",
+        "--data",
+        str(train_data),
+        "--output-dir",
+        str(out),
+        "--prompt-mode",
+        "prerendered",
+    ]
+    trainer.returncode = -9
+    assert main(argv) != 0
+    trainer.returncode = 0
+    # Run again without the flag: refused, naming it, and nothing trained.
+    assert main(argv) == OUTCOME_EXIT_CODES[Outcome.FAILED]
+    assert len(trainer.configs) == 1
+    capsys.readouterr()
+    trainer.metrics_extra = {"resumed_at_steps": [5]}
+    assert main([*argv, "--resume"]) == 0
+    captured = capsys.readouterr()
+    shown = captured.out + captured.err
+    assert "resuming from step 5 of 5" in shown
+    assert "resumed from a checkpoint after step 5" in shown
+    assert [c["checkpoint"]["resume"] for c in trainer.configs] == [False, True]
+    assert not (out / CHECKPOINT_DIR_NAME).exists()
