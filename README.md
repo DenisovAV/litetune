@@ -316,8 +316,8 @@ on the CPU; the report's `device` is then `cpu`, and `device_probe` still
 records `mps`. First, what the attempt wrote under `model/` and `adapter/` in
 the output directory is removed: a new file, and also a file that was there
 before and that the attempt changed, which is removed rather than restored.
-Files the attempt did not touch stay. If `model/` or `adapter/` is a symlink,
-or its files cannot be listed before the run or removed after it, there is no
+Files the attempt did not touch stay. If `model/` or `adapter/` is a symlink or
+holds one, or its files cannot be listed before the run or removed after it, there is no
 retry, and the report says why. The CPU run keeps the attempt's dtype and
 micro-batch — float32 and one example per forward unless you passed
 `--dtype` or `--micro-batch-size` — rather than the CPU's defaults. It gets
