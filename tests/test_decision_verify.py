@@ -1684,6 +1684,95 @@ def test_run_verify_measures_a_decision_checkpoint_by_option_scoring(split, tmp_
     assert lines[0] == "status: passed"
     assert any(line.startswith("  decision: choice, 4 options, temperature ") for line in lines)
     assert any(line.startswith("  cost: ") and "mode plain" in line for line in lines)
+    # Per-row answers travel to `verify` beside the fields and never into the
+    # manifest: they carry prompts.
+    assert "rows_file" not in manifest
+    assert "_rows" not in manifest
+    assert "text 0 about" not in json.dumps(manifest)
+
+
+def _verify_decision_through_run_verify(s, tmp_path, monkeypatch, **kwargs):
+    from litetune import envs
+    from litetune.verify import VerifyRequest, run_verify
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "litetune.json").write_text(json.dumps(s["record"]), encoding="utf-8")
+    (checkpoint / "config.json").write_text('{"model_type": "gemma3_text"}', encoding="utf-8")
+    model = tmp_path / "model.litertlm"
+    model.write_bytes(b"bundle")
+    fake = FakeScoringEnv("any")
+    monkeypatch.setattr(
+        envs.StageEnv, "run", lambda self, argv, timeout=None, env=None: fake.run(argv, timeout)
+    )
+    monkeypatch.setattr(envs.StageEnv, "provision", lambda self, events=None, force=False: None)
+    return run_verify(
+        VerifyRequest(
+            model=model,
+            reference=str(checkpoint),
+            data=s["heldout"],
+            calibration=s["calibration"],
+            **kwargs,
+        )
+    )
+
+
+def test_dumped_decision_rows_name_each_sides_option_on_every_heldout_row(
+    split, tmp_path, monkeypatch
+):
+    from litetune.cli import summarise
+
+    s = split()
+    # Not rows.jsonl: the fixture's own source rows are there.
+    dump = tmp_path / "dumped.jsonl"
+
+    result = _verify_decision_through_run_verify(
+        s, tmp_path, monkeypatch, engine_rows=7, dump_rows=dump
+    )
+
+    assert result.status.value == "passed", result.manifest["checks"]
+    held = [json.loads(line) for line in s["heldout"].read_text().splitlines()]
+    lines = [json.loads(line) for line in dump.read_text(encoding="ascii").splitlines()]
+    assert [line["index"] for line in lines] == list(range(len(held)))
+    assert [line["prompt"] for line in lines] == [h["prompt"] for h in held]
+    expected = [h.get("target", h.get("completion")) for h in held]
+    assert [line["target"] for line in lines] == expected
+    # The runtime scored seven rows spread through the file; the rest are null.
+    picked = [((2 * i + 1) * len(held)) // 14 for i in range(7)]
+    assert [line["index"] for line in lines if line["candidate"] is not None] == picked
+    unscored = next(line for line in lines if line["candidate"] is None)
+    assert unscored["candidate_wrong"] is None and unscored["same_verdict"] is None
+    for line in lines:
+        ref = line["reference"]
+        assert ref["top_option"] in s["decision"].ids
+        assert ref["correct"] == (ref["top_option"] == line["target"])
+        assert ref["answer"] in (*s["decision"].ids, None)
+    scored = [line for line in lines if line["candidate"] is not None]
+    for line in scored:
+        assert line["candidate_wrong"] == (line["candidate"]["top_option"] != line["target"])
+    block = result.manifest["rows_file"]
+    assert block["written"] is True
+    assert (block["rows"], block["candidate_scored"]) == (len(held), 7)
+    assert block["candidate_wrong"] == sum(1 for line in scored if line["candidate_wrong"])
+    assert "_rows" not in result.manifest
+    assert held[0]["prompt"] not in json.dumps(result.manifest)
+    pointer = [line for line in summarise(result.manifest) if line.startswith("  rows: ")]
+    assert pointer == [
+        f"  rows: {block['candidate_wrong']} of 7 candidate answers wrong; rows in {dump}"
+    ]
+
+
+def test_a_decision_rows_path_that_exists_is_refused_before_scoring(split, tmp_path, monkeypatch):
+    s = split()
+    dump = tmp_path / "dumped.jsonl"
+    dump.write_text("kept\n", encoding="utf-8")
+
+    result = _verify_decision_through_run_verify(s, tmp_path, monkeypatch, dump_rows=dump)
+
+    assert result.status.value == "failed_harness"
+    assert dump.read_text(encoding="utf-8") == "kept\n"
+    assert "already exists" in result.manifest["rows_file"]["reason"]
+    assert "_rows" not in result.manifest
 
 
 def test_a_checkpoint_with_no_decision_and_no_calibration_is_verified_as_before(tmp_path):

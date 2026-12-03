@@ -98,6 +98,10 @@ METHOD_REWIND = "rewind"
 METHOD_FRESH_ENGINE = "fresh_engine"
 
 DEFAULT_ENGINE_ROWS = 200
+# Where `verify_decision` hands `verify` the per-row answers. `verify` pops it
+# before the fields become the manifest: the rows carry prompts, and go only to
+# the file `verify --dump-rows` names.
+ROWS_FIELD = "_rows"
 DEFAULT_THREADS = 4
 PROBE_ROWS = 4
 AGREEMENT_FLOOR = 0.95
@@ -1470,6 +1474,9 @@ def verify_decision(
     given_ref = [_given(sub_ref, i, fit, none_index) for i in range(n_engine)]
     given_eng = [_given(sub_eng, i, fit, none_index) for i in range(n_engine)]
     answer_agree = sum(a == b for a, b in zip(given_ref, given_eng, strict=True)) / n_engine
+    fields[ROWS_FIELD] = decision_rows(
+        decision, heldout, engine_rows, ref_answers, sub_eng, fit, none_index
+    )
     kl = [_kl(p, q) for p, q in zip(sub_ref.probabilities, sub_eng.probabilities, strict=True)]
     in_scope = [i for i, t in enumerate(targets) if t != none_index]
     ms = [eng.ms[i] for i in range(n_engine)]
@@ -1675,6 +1682,55 @@ def _ids_text(ids: list[int] | None) -> str:
     if ids is None:
         return "no ids"
     return f"{len(ids)} ids, {ids[:6]}{' ...' if len(ids) > 6 else ''}"
+
+
+def decision_rows(
+    decision: Decision,
+    heldout: DecisionRows,
+    engine_rows: Sequence[int],
+    reference: Answers,
+    runtime: Answers,
+    fit: calibration.Fit,
+    none_index: int | None,
+) -> list[dict[str, Any]]:
+    """Every held-out row as `verify --dump-rows` writes it (`verify_rows`).
+
+    `reference` answers every held-out row, `runtime` the `engine_rows` only, in
+    that order; a row the runtime did not score has `candidate: null`. Each side
+    names its top option, the answer an application is given (`null` where it
+    abstains) and whether the top option is the expected one -- what
+    `outcome_metrics` counts as accuracy on an in-scope row; on an out-of-scope
+    row the expected option is the none option.
+    """
+    scored_at = {row: j for j, row in enumerate(engine_rows)}
+
+    def side(answers: Answers, j: int, expected: int) -> dict[str, Any]:
+        given = _given(answers, j, fit, none_index)
+        return {
+            "top_option": decision.ids[answers.choice[j]],
+            "top_probability": answers.top[j],
+            "answer": decision.ids[given] if given is not None else None,
+            "correct": answers.choice[j] == expected,
+        }
+
+    out: list[dict[str, Any]] = []
+    for i, (prompt, expected) in enumerate(zip(heldout.prompts, heldout.targets, strict=True)):
+        ref = side(reference, i, expected)
+        j = scored_at.get(i)
+        cand = side(runtime, j, expected) if j is not None else None
+        out.append(
+            {
+                "index": i,
+                "prompt": prompt,
+                "target": decision.ids[expected],
+                "candidate": cand,
+                "reference": ref,
+                "same_answer": cand["answer"] == ref["answer"] if cand is not None else None,
+                "same_verdict": cand["correct"] == ref["correct"] if cand is not None else None,
+                "candidate_wrong": (not cand["correct"]) if cand is not None else None,
+            }
+        )
+    return out
 
 
 def _given(side: Answers, i: int, fit: calibration.Fit, none_index: int | None) -> int | None:

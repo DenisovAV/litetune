@@ -425,6 +425,29 @@ effects.
 If you already have a `.litertlm` and the checkpoint it came from, step 4 runs on
 its own.
 
+### Which rows were wrong
+
+The manifest carries scores, never your rows. Add `--dump-rows rows.jsonl` to
+step 4 and `verify` also writes every scored held-out row to that file, one JSON
+object per line: `index` (the row's position in `--data`), `prompt`, `target`,
+each side's answer and verdict under `candidate` and `reference` (`text`, and
+for `tool-call` the `call` it was read as and `name_correct`; on the tool path
+also every call the runtime returned and why it gave no reply), `same_answer`,
+`same_verdict` and `candidate_wrong`. The verdicts are the ones the scores were
+counted from. To see the converted model's misses:
+
+```bash
+jq -c 'select(.candidate_wrong)' rows.jsonl
+```
+
+The file stays local: the manifest records its path, sha256 and counts, and the
+summary prints one line pointing at it. A path that already exists is refused
+before anything runs, and the file appears whole or not at all. A decision
+checkpoint writes every held-out row with each side's top option and answer,
+`candidate` null on rows the runtime did not score (`--engine-rows`). An
+EmbeddingGemma 2 checkpoint refuses the flag: its scoring keeps no one answer
+per row.
+
 ### Recipes
 
 The recipes are

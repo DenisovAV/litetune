@@ -768,6 +768,12 @@ class QualityMetrics:
     # needs the pairing to produce an interval sharp enough to resolve the
     # effects this tool reports.
     correct: tuple[bool, ...] = ()
+    # Per example, for a scorer that reads calls: the call each output was read
+    # as (`None` for no single call) and whether its operation name was the
+    # target's. `verify --dump-rows` writes these beside `correct`; a scorer
+    # with no call to read leaves them empty.
+    parsed: tuple[ToolCall | None, ...] = ()
+    name_correct: tuple[bool, ...] = ()
 
     def as_dict(self) -> dict:
         return {
@@ -864,6 +870,8 @@ def score_parsed(targets: Sequence[ToolCall], parsed: Sequence[ToolCall | None])
         argument_accuracy=argument_accuracy,
         exact_match=Proportion.of(n_exact, n),
         correct=tuple(correct),
+        parsed=tuple(parsed),
+        name_correct=tuple(name_hits),
     )
 
 
