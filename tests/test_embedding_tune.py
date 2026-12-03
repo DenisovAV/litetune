@@ -696,6 +696,17 @@ def test_an_llm_flag_is_refused_by_name_not_ignored(dispatched, split, tmp_path,
     assert "measured embedding recipe" in err
 
 
+def test_resume_is_refused_because_an_embedding_run_keeps_no_checkpoint(
+    dispatched, split, tmp_path, capsys
+):
+    code = main(_argv(split, tmp_path, "--resume"))
+    assert code == 4
+    assert dispatched == {}
+    err = capsys.readouterr().err
+    assert "--resume" in err
+    assert "keeps no checkpoint" in err
+
+
 def test_bfloat16_is_refused_and_float32_accepted(dispatched, split, tmp_path, capsys):
     assert main(_argv(split, tmp_path, "--dtype", "bfloat16")) == 4
     assert "bfloat16 was not measured" in capsys.readouterr().err

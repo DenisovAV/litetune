@@ -117,6 +117,53 @@ def test_the_estimate_is_the_pace_so_far_times_what_is_left():
     assert ProgressRecord.parse(_line()).eta_seconds() == pytest.approx(180.0)
 
 
+def test_a_resumed_run_estimates_from_the_steps_it_took_itself():
+    # Resumed after step 50: this process took ten steps in 20 s, forty to go.
+    record = ProgressRecord.parse(_line(step=60, from_step=50))
+    assert record.from_step == 50
+    assert record.eta_seconds() == pytest.approx(80.0)
+    # Two steps of its own are too few, however far into the run they are.
+    assert ProgressRecord.parse(_line(step=52, from_step=50)).eta_seconds() is None
+    assert Pace().eta_seconds(ProgressRecord.parse(_line(step=52, from_step=50))) is None
+
+
+def test_how_early_is_counted_from_the_steps_left_at_the_resume():
+    # 200 steps, resumed after 150: a tenth of the 50 left is 5, so ten steps
+    # of this process are enough. A tenth of all 200 would be 20.
+    record = ProgressRecord.parse(_line(step=160, steps=200, from_step=150))
+    assert not record.too_early()
+    assert record.eta_seconds() == pytest.approx(80.0)
+
+
+def test_the_progress_event_carries_the_step_a_resume_started_after(tmp_path):
+    path = tmp_path / "progress.jsonl"
+    path.write_text(_line(step=60, from_step=50), encoding="utf-8")
+    seen: list[Event] = []
+    events = EventStream(echo_json=False)
+    events.subscribe(seen.append)
+
+    ProgressWatcher(path, events).read_new()
+
+    (event,) = [e for e in seen if e.kind == "progress"]
+    assert event.data["from_step"] == 50
+
+
+@pytest.mark.parametrize("from_step", [-1, True, 11, "5"])
+def test_a_from_step_that_is_not_one_before_this_step_is_refused(from_step):
+    with pytest.raises(ValueError):
+        ProgressRecord.parse(_line(from_step=from_step))
+
+
+def test_the_script_writes_the_step_it_started_after(tmp_path):
+    namespace: dict[str, Any] = {}
+    exec(compile(PROGRESS_SCRIPT_SOURCE, "progress.py", "exec"), namespace)  # noqa: S102
+    path = tmp_path / "progress.jsonl"
+    namespace["Progress"](str(path), 2, 10, 6).epoch_end(2, 10, 0.5)
+    namespace["Progress"](str(path), 2, 10).epoch_end(2, 10, 0.5)
+    first, second = (ProgressRecord.parse(line) for line in path.read_text().splitlines())
+    assert (first.from_step, second.from_step) == (6, 0)
+
+
 def test_there_is_no_estimate_before_a_step():
     assert ProgressRecord.parse(_line(step=0, seconds=0.0)).eta_seconds() is None
 

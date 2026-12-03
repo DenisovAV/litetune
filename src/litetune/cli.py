@@ -136,8 +136,10 @@ from litetune.spec import DTYPES, SpecError, mutable_ref_refusal, weak_revision_
 from litetune.towers import TOWER_SECTIONS, TowersError, add_towers, drop_towers
 from litetune.towers import summarise as summarise_towers
 from litetune.tune import (
+    CHECKPOINT_EVERY,
     DELIVERIES,
     METHODS,
+    RESUME_FLAG,
     TuneError,
     TuneRequest,
     TuneResult,
@@ -814,6 +816,20 @@ def _add_tune(sub) -> None:
         ),
     )
     tune.add_argument("--attn-implementation", help="default eager")
+    tune.add_argument(
+        RESUME_FLAG,
+        action="store_true",
+        help=(
+            "continue a run that stopped (a crash, a kill, the timeout) from the checkpoint it "
+            f"left in <output-dir>/checkpoint/, written at every epoch end and every "
+            f"{CHECKPOINT_EVERY} optimiser steps. Give the stopped run's arguments again: a "
+            "checkpoint whose run differs in anything that decides training (model and what it "
+            "resolved to, revision, method, device, dtype, hyperparameters, prompt mode, "
+            "declarations or decision, split, litetune version, training script) is refused, "
+            "naming each difference. Without it a checkpoint there is refused, not overwritten. "
+            "LLM runs only"
+        ),
+    )
     tune.add_argument("--timeout-s", type=int, default=TuneRequest.timeout_s)
     tune.add_argument(
         "--no-provision",
@@ -1758,6 +1774,7 @@ def _tune(args: argparse.Namespace) -> int:
         decision=args.decision,
         timeout_s=args.timeout_s,
         auto_provision=not args.no_provision,
+        resume=args.resume,
         **given,
     )
     result = run_tune(request, events=events)
@@ -1807,6 +1824,9 @@ def summarise_tune(result: TuneResult) -> list[str]:
             lines.append(
                 f"  final loss {metrics.final_loss:.4f} over {len(metrics.epochs)} epoch(s)"
             )
+        if metrics.resumed_at_steps:
+            after = ", ".join(str(step) for step in metrics.resumed_at_steps)
+            lines.append(f"  resumed from a checkpoint after step {after}")
     if result.model_dir is not None:
         lines.append(f"  checkpoint {result.model_dir}")
     if result.adapter_dir is not None:
@@ -1826,6 +1846,13 @@ def _tune_embedding(args: argparse.Namespace) -> int:
     recipe takes no overrides (`embedding_tune.RECIPE`), and a flag that
     silently changed nothing reads as one that took effect.
     """
+    if args.resume:
+        # Refused by name rather than folded into the list below: it is not a
+        # recipe override, and an embedding run keeps no checkpoint to resume.
+        raise EmbeddingTuneError(
+            f"{RESUME_FLAG}: --model {EMBEDDING_MODEL} keeps no checkpoint while it trains, so "
+            "there is nothing to resume; run it again without the flag to start from the beginning"
+        )
     given = [
         flag for name, flag in _LLM_ONLY_TUNE_FLAGS if getattr(args, name) not in (None, False)
     ]
