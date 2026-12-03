@@ -319,22 +319,34 @@ class Pace:
         return None
 
 
-def describe(record: ProgressRecord, eta_seconds: float | None) -> str:
-    """The line a person reads: epoch, step, loss and, when there is one, what is left."""
+def describe(record: ProgressRecord, eta_seconds: float | None, label: str | None = None) -> str:
+    """The line a person reads: epoch, step, loss and, when there is one, what is left.
+
+    `label`, when given, starts the line: in front, so a terminal too narrow
+    for the whole line still shows it.
+    """
     loss = "n/a" if record.loss is None else f"{record.loss:.4f}"
     # `:g` shows 2.0 as 2 and 2.5 as 2.5; `.4f` shows NaN as nan.
     line = f"epoch {record.epoch}/{record.epochs:g}  step {record.step}/{record.steps}  loss {loss}"
+    if label:
+        line = f"{label}: {line}"
     if record.epoch_end and record.step >= record.steps:
         return f"{line}  training loop done"
     return line if eta_seconds is None else f"{line}  {format_eta(eta_seconds)}"
 
 
-def emit(events: EventStream, record: ProgressRecord, eta_seconds: float | None) -> None:
+def emit(
+    events: EventStream,
+    record: ProgressRecord,
+    eta_seconds: float | None,
+    label: str | None = None,
+) -> None:
     """One `progress` event for one record."""
     events.progress(
-        describe(record, eta_seconds),
+        describe(record, eta_seconds, label),
         **record.as_dict(),
         eta_seconds=None if eta_seconds is None else round(eta_seconds, 1),
+        **({"label": label} if label else {}),
     )
 
 
@@ -376,10 +388,20 @@ class ProgressWatcher:
     a `progress_end` event follows the last record, so a renderer can end a
     line it left open -- unless a subscriber has failed, which ends progress
     without one. `path` None watches nothing (`fresh_progress_file`).
+    `label` starts every line (`describe`): `tune` marks a run retried on the
+    CPU with it.
     """
 
-    def __init__(self, path: Path | None, events: EventStream, poll_s: float = POLL_S) -> None:
+    def __init__(
+        self,
+        path: Path | None,
+        events: EventStream,
+        poll_s: float = POLL_S,
+        *,
+        label: str | None = None,
+    ) -> None:
         self._path = path
+        self._label = label
         self._events = events
         self._poll_s = poll_s
         self._offset = 0
@@ -473,4 +495,4 @@ class ProgressWatcher:
                         )
                     continue
                 self.records += 1
-                emit(self._events, record, self._pace.eta_seconds(record))
+                emit(self._events, record, self._pace.eta_seconds(record), self._label)

@@ -156,6 +156,10 @@ class FakeTrainer:
     # The script always keeps one while it trains, so a finished run leaves
     # one too until `run_tune` removes it.
     checkpoint_step: int | None = 5
+    # Per training run, in order: the fields above that run uses instead, so
+    # an MPS attempt that runs out of memory can be followed by a CPU retry
+    # that does something else. A run past the end uses the fields as set.
+    attempts: list[dict] = field(default_factory=list)
 
     @staticmethod
     def is_probe(args) -> bool:
@@ -183,6 +187,16 @@ class FakeTrainer:
             # Ahead of `raises`, which describes the training run: a test that
             # makes training time out is not also asking the probe to.
             return self.probe_result(args)
+        run = sum(1 for c in self.calls if not self.is_probe(c.argv)) - 1
+        if run < len(self.attempts):
+            # A copy with this run's fields; `calls` and `configs` stay shared.
+            this = replace(self, attempts=[], calls=self.calls, configs=self.configs)
+            for name, value in self.attempts[run].items():
+                setattr(this, name, value)
+            return this._train(args)
+        return self._train(args)
+
+    def _train(self, args) -> subprocess.CompletedProcess:
         if self.raises is not None:
             raise self.raises
         config = json.loads(Path(args[2]).read_text(encoding="utf-8"))
@@ -200,6 +214,9 @@ class FakeTrainer:
                 self.checkpoint_step,
                 config["checkpoint"].get("manifest"),
                 steps=5 * len(self.epoch_losses),
+                # As the script records it: taken by a CPU retry after mps ran
+                # out of memory.
+                cpu_after_mps_oom=config.get("mps_out_of_memory") is not None,
             )
 
         if self.write_model:
@@ -244,13 +261,18 @@ class FakeTrainer:
 
 
 def leave_checkpoint(
-    root: Path, step: int, manifest: dict | None, steps: int = 10, epoch_index: int | None = None
+    root: Path,
+    step: int,
+    manifest: dict | None,
+    steps: int = 10,
+    epoch_index: int | None = None,
+    cpu_after_mps_oom: bool = False,
 ) -> Path:
     """A checkpoint in the training script's layout: a snapshot, and `LATEST` naming it."""
     snapshot = root / f"step-{step:08d}"
     snapshot.mkdir(parents=True, exist_ok=True)
     (snapshot / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    state: dict = {"step": step, "steps": steps}
+    state: dict = {"step": step, "steps": steps, "cpu_after_mps_oom": cpu_after_mps_oom}
     if epoch_index is not None:
         state["epoch_index"] = epoch_index
     (snapshot / "state.json").write_text(json.dumps(state), encoding="utf-8")
@@ -5169,13 +5191,18 @@ def test_an_mps_out_of_memory_under_the_operators_ratio_does_not_blame_litetunes
     monkeypatch.setenv("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.5")
     trainer.returncode = 1
     trainer.write_model = False
-    trainer.stderr = "RuntimeError: MPS backend out of memory (MPS allocated: 7.90 GB)"
+    trainer.attempts = [
+        {"stderr": "RuntimeError: MPS backend out of memory (MPS allocated: 7.90 GB)"}
+    ]
 
-    detail = check_named(run_tune(request_for()), TRAINING_CHECK).detail
+    result = run_tune(request_for())
 
+    (detail,) = [t for t in result.limitations if t.startswith("training on mps ran out")]
     assert "not by litetune" in detail
     assert "budget litetune set" not in detail
-    assert "LITETUNE_DEVICE=cpu" in detail
+    # The CPU run it advises has already happened.
+    assert "LITETUNE_DEVICE=cpu" not in detail
+    assert detail.endswith("raise or unset it, quit what is holding memory")
 
 
 def test_an_mps_run_without_the_memory_is_refused_before_it_starts(
@@ -5296,7 +5323,21 @@ def test_the_report_and_the_script_carry_the_host(trainer, request_for):
     assert trainer.configs[0]["device_probe"]["mps_recommended_max_memory"] == 16 * 1024**3
 
 
-def test_an_mps_out_of_memory_is_the_machine_and_says_what_to_do(trainer, request_for):
+@pytest.fixture
+def no_cpu_retry(monkeypatch):
+    """The one way an MPS out-of-memory ending stays the run's: what the attempt
+    wrote cannot be removed, so the CPU run is not started over it."""
+    from litetune import tune
+
+    def refuse(roots, before, removed):
+        raise PermissionError("not yours")
+
+    monkeypatch.setattr(tune, "_remove_attempt_outputs", refuse)
+
+
+def test_an_mps_out_of_memory_is_the_machine_and_says_what_to_do(
+    trainer, request_for, no_cpu_retry
+):
     _mps_trainer(trainer)
     trainer.returncode = 1
     trainer.write_model = False
@@ -5315,7 +5356,9 @@ def test_an_mps_out_of_memory_is_the_machine_and_says_what_to_do(trainer, reques
     assert "quit what is holding memory" in check.detail
 
 
-def test_an_mps_out_of_memory_behind_the_error_class_still_gets_its_advice(trainer, request_for):
+def test_an_mps_out_of_memory_behind_the_error_class_still_gets_its_advice(
+    trainer, request_for, no_cpu_retry
+):
     """The classifier matches `OutOfMemoryError` first on this line; the
     advice is found by its own search, not read off that match."""
     _mps_trainer(trainer)
@@ -5379,6 +5422,548 @@ def test_a_cuda_out_of_memory_carries_no_mps_advice(trainer, request_for):
     check = check_named(result, TRAINING_CHECK)
     assert check.outcome is Outcome.UNCHECKED
     assert "LITETUNE_DEVICE" not in check.detail
+
+
+# -- an MPS out-of-memory ending is run again on the CPU (#132) ---------------
+
+_MPS_OOM = (
+    "Traceback (most recent call last):\n"
+    "RuntimeError: MPS backend out of memory (MPS allocated: 1.55 GB, other allocations: "
+    "0.00 B, max allowed: 1024.00 MB). Tried to allocate 64.00 MB on private pool."
+)
+# The attempt on mps: out of memory part-way, nothing written but its progress
+# -- no checkpoint either, as before its first.
+_OOM_ATTEMPT = {
+    "returncode": 1,
+    "stderr": _MPS_OOM,
+    "write_model": False,
+    "write_adapter": False,
+    "write_metrics": False,
+    "checkpoint_step": None,
+    "progress_text": progress_records(1, 3, loss=9.0),
+}
+
+
+def _training_calls(trainer: FakeTrainer) -> list[Call]:
+    return [c for c in trainer.calls if not FakeTrainer.is_probe(c.argv)]
+
+
+def test_an_mps_out_of_memory_is_run_again_on_the_cpu(trainer, request_for):
+    _mps_trainer(trainer)
+    trainer.device = "cpu"
+    trainer.attempts = [_OOM_ATTEMPT]
+
+    result, seen = run_with_events(request_for())
+
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    first, second = _training_calls(trainer)
+    # The attempt on mps ran under the memory policy; the CPU run under none.
+    assert first.env is not None and "PYTORCH_MPS_HIGH_WATERMARK_RATIO" in first.env
+    assert second.env is None
+    assert [c["device"] for c in trainer.configs] == ["mps", "cpu"]
+    # The CPU run keeps the attempt's numerics and memory per forward, not
+    # the CPU's bfloat16 and whole-batch defaults.
+    assert [c["dtype"] for c in trainer.configs] == ["float32", "float32"]
+    assert [c["micro_batch_size"] for c in trainer.configs] == [1, 1]
+    kept = "kept from the attempt on mps that ran out of memory: "
+    assert trainer.configs[1]["dtype_source"] == kept + MPS_DTYPE_SOURCE
+    assert trainer.configs[1]["micro_batch_size_source"] == kept + MPS_MICRO_BATCH_SOURCE
+    assert trainer.configs[1]["mps_out_of_memory"]["matched"] == "MPS backend out of memory"
+    assert trainer.configs[0]["mps_out_of_memory"] is None
+    assert result.device == "cpu"
+    assert result.device_probe.device == "mps"
+    assert result.mps_memory is None
+    assert result.dtype.dtype == "float32"
+    report = result.as_dict()
+    assert report["request"]["micro_batch_size"] == 1
+    assert report["request"]["dtype_source"] == kept + MPS_DTYPE_SOURCE
+    record = report["mps_out_of_memory"]
+    assert record["retried_on"] == "cpu"
+    assert record["returncode"] == 1
+    assert record["dtype"] == {"dtype": "float32", "source": MPS_DTYPE_SOURCE}
+    assert record["micro_batch_size"] == 1
+    assert "max allowed: 1024.00 MB" in record["stderr_tail"]
+    assert record["mps_memory"]["computed_budget_bytes"] == 13 * 1024**3
+    assert record["advice"].startswith("torch's MPS allocator ran out of memory under the")
+    assert "LITETUNE_DEVICE" not in record["advice"]
+    assert any(
+        t.startswith("training on mps ran out of memory after") and "on the CPU" in t
+        for t in result.limitations
+    ), result.limitations
+    # Nothing in the report is the attempt on mps's: no check from it, and
+    # none of the mps-only dtype limitation.
+    assert not any(c.observed.get("matched") for c in result.checks.checks)
+    on_mps = "this run trains in float32 because it is on mps"
+    assert not any(t.startswith(on_mps) for t in result.limitations)
+    said = notes(seen)
+    retry = next(i for i, m in enumerate(said) if m.startswith("MPS ran out of memory"))
+    assert said[retry] == (
+        "MPS ran out of memory (MPS backend out of memory); starting again on the CPU from the "
+        "beginning, in float32 with micro-batch 1 as on mps"
+    )
+    assert not [m for m in said if "bfloat16 on the CPU" in m]
+    assert [m for m in said[retry:] if m.startswith("training full on")]
+
+
+def test_a_declared_bfloat16_is_kept_on_the_cpu_and_its_note_given(trainer, request_for):
+    _mps_trainer(trainer)
+    trainer.attempts = [_OOM_ATTEMPT]
+
+    result, seen = run_with_events(request_for(dtype="bfloat16"))
+
+    assert [c["dtype"] for c in trainer.configs] == ["bfloat16", "bfloat16"]
+    assert trainer.configs[1]["dtype_source"] == "declared"
+    said = notes(seen)
+    retry = next(i for i, m in enumerate(said) if m.startswith("MPS ran out of memory"))
+    assert [m for m in said[retry:] if m.startswith("training will run bfloat16 on the CPU")]
+
+
+def test_the_cpu_retry_shows_its_own_progress_under_its_own_label(trainer, request_for, tmp_path):
+    _mps_trainer(trainer)
+    trainer.attempts = [_OOM_ATTEMPT]
+
+    result, seen = run_with_events(request_for())
+
+    assert result.outcome is Outcome.PASSED
+    progress = [e for e in seen if e.kind == "progress"]
+    mps_lines = [e for e in progress if "label" not in e.data]
+    cpu_lines = [e for e in progress if e.data.get("label") == "CPU retry"]
+    assert [e.data["loss"] for e in mps_lines] == [9.0, 9.0]
+    assert cpu_lines and all(e.data["message"].startswith("CPU retry: epoch") for e in cpu_lines)
+    assert len(mps_lines) + len(cpu_lines) == len(progress)
+    # The file holds the CPU run's records only: the attempt's were removed first.
+    kept = (tmp_path / "tuned" / "progress.jsonl").read_text(encoding="utf-8")
+    assert kept == progress_records(1, 5)
+
+
+def test_what_the_mps_attempt_wrote_goes_and_what_was_there_stays(trainer, request_for, tmp_path):
+    _mps_trainer(trainer)
+    model_dir = tmp_path / "tuned" / "model"
+    model_dir.mkdir(parents=True)
+    kept = model_dir / "notes.txt"
+    kept.write_text("mine", encoding="utf-8")
+    # A previous run's file the attempt overwrites is the attempt's afterwards.
+    (model_dir / "config.json").write_text('{"previous": "run"}', encoding="utf-8")
+    # Out of memory in the merge: the adapter and part of the checkpoint are on disk.
+    trainer.attempts = [{**_OOM_ATTEMPT, "write_model": True, "write_adapter": True}]
+    # The CPU run fails before it writes anything.
+    trainer.returncode = 1
+    trainer.stderr = "ValueError: something else entirely"
+    trainer.write_model = False
+    trainer.write_adapter = False
+    trainer.write_metrics = False
+
+    result = run_tune(request_for(method="lora"))
+
+    assert kept.read_text(encoding="utf-8") == "mine"
+    assert not (model_dir / "model.safetensors").exists()
+    assert not (model_dir / "config.json").exists()
+    assert not (tmp_path / "tuned" / "adapter").exists()
+    removed = set(result.mps_out_of_memory.removed)
+    assert removed == {
+        str(model_dir / "model.safetensors"),
+        str(model_dir / "config.json"),
+        str(tmp_path / "tuned" / "adapter" / "adapter_model.safetensors"),
+        str(tmp_path / "tuned" / "adapter"),
+    }
+
+
+def test_a_cpu_retry_that_fails_too_reports_both_endings(trainer, request_for):
+    _mps_trainer(trainer)
+    trainer.attempts = [_OOM_ATTEMPT]
+    trainer.returncode = 1
+    trainer.stderr = "ValueError: the CPU run failed on its own"
+    trainer.write_model = False
+    trainer.write_metrics = False
+
+    result = run_tune(request_for())
+
+    check = check_named(result, TRAINING_CHECK)
+    assert check.outcome is Outcome.FAILED
+    assert [c.name for c in result.checks.checks].count(TRAINING_CHECK) == 1
+    assert "the CPU run failed on its own" in check.detail
+    assert "MPS backend out of memory" not in check.detail
+    assert result.stderr == "ValueError: the CPU run failed on its own"
+    assert "MPS backend out of memory" in result.mps_out_of_memory.stderr_tail
+    assert any(t.startswith("training on mps ran out of memory") for t in result.limitations)
+    assert len(_training_calls(trainer)) == 2
+
+
+def test_a_cpu_retry_runs_once(trainer, request_for):
+    """A CPU run whose stderr also carries the MPS message is not retried again."""
+    _mps_trainer(trainer)
+    trainer.returncode = 1
+    trainer.stderr = _MPS_OOM
+    trainer.write_model = False
+    trainer.write_metrics = False
+
+    result = run_tune(request_for())
+
+    assert len(_training_calls(trainer)) == 2
+    assert result.outcome is Outcome.UNCHECKED
+    assert result.mps_out_of_memory is not None
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{}, {"method": "lora"}, {"dtype": "float32"}, {"micro_batch_size": 2}],
+    ids=["defaults", "lora", "declared-dtype", "declared-microbatch"],
+)
+def test_the_cpu_retry_always_happens(trainer, request_for, kwargs):
+    """No request field or flag turns it off; declared settings are kept on the CPU."""
+    _mps_trainer(trainer)
+    trainer.attempts = [_OOM_ATTEMPT]
+
+    result, seen = run_with_events(request_for(**kwargs))
+
+    assert len(_training_calls(trainer)) == 2
+    assert result.mps_out_of_memory is not None
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert [m for m in notes(seen) if m.startswith("MPS ran out of memory")]
+    assert "cpu_fallback" not in result.as_dict()["request"]
+    for name in ("dtype", "micro_batch_size"):
+        if name in kwargs:
+            assert trainer.configs[1][name] == kwargs[name]
+
+
+def test_a_cuda_out_of_memory_is_not_run_again_on_the_cpu(trainer, request_for):
+    trainer.probe_device = "cuda"
+    trainer.attempts = [{**_OOM_ATTEMPT, "stderr": "torch.OutOfMemoryError: CUDA out of memory."}]
+
+    result = run_tune(request_for())
+
+    assert len(_training_calls(trainer)) == 1
+    assert check_named(result, TRAINING_CHECK).outcome is Outcome.UNCHECKED
+    assert result.mps_out_of_memory is None
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "TypeError: MPS BFloat16 is only supported on MacOS 14 or newer",
+        "ValueError: a bug in the data",
+        # Killed, not out of memory as torch reports it.
+        "",
+    ],
+    ids=["device-fact", "not-a-machine-failure", "no-stderr"],
+)
+def test_other_mps_endings_are_not_run_again_on_the_cpu(trainer, request_for, stderr):
+    _mps_trainer(trainer)
+    trainer.attempts = [{**_OOM_ATTEMPT, "stderr": stderr}]
+
+    result = run_tune(request_for())
+
+    assert len(_training_calls(trainer)) == 1
+    assert result.mps_out_of_memory is None
+    assert result.device == "mps"
+
+
+def test_an_mps_out_of_memory_killed_by_a_signal_is_not_run_again(trainer, request_for):
+    _mps_trainer(trainer)
+    trainer.attempts = [{**_OOM_ATTEMPT, "returncode": -9}]
+
+    result = run_tune(request_for())
+
+    assert len(_training_calls(trainer)) == 1
+    assert result.mps_out_of_memory is None
+
+
+def test_an_mps_out_of_memory_that_cannot_be_cleaned_up_is_not_run_again(
+    trainer, request_for, no_cpu_retry
+):
+    _mps_trainer(trainer)
+    trainer.attempts = [_OOM_ATTEMPT]
+
+    result = run_tune(request_for())
+
+    assert len(_training_calls(trainer)) == 1
+    assert check_named(result, TRAINING_CHECK).observed["matched"] == "MPS backend out of memory"
+    assert any(
+        "was not run again on the CPU" in t and "PermissionError: not yours" in t
+        for t in result.limitations
+    ), result.limitations
+
+
+def test_a_cleanup_that_stops_part_way_names_what_it_removed(
+    trainer, request_for, monkeypatch, tmp_path
+):
+    _mps_trainer(trainer)
+    trainer.attempts = [{**_OOM_ATTEMPT, "write_adapter": True}]
+    real_rmdir = Path.rmdir
+
+    def refuse(self):
+        if self.name == "adapter":
+            raise PermissionError("held open")
+        real_rmdir(self)
+
+    monkeypatch.setattr(Path, "rmdir", refuse)
+
+    result = run_tune(request_for(method="lora"))
+
+    assert len(_training_calls(trainer)) == 1
+    gone = str(tmp_path / "tuned" / "adapter" / "adapter_model.safetensors")
+    assert not Path(gone).exists()
+    check = check_named(result, TRAINING_CHECK)
+    assert check.observed["removed_before_cleanup_failed"] == [gone]
+    assert any(
+        "PermissionError: held open" in t and f"removed before that: {gone}" in t
+        for t in result.limitations
+    ), result.limitations
+
+
+def test_a_symlinked_output_directory_rules_out_the_retry(trainer, request_for, tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    theirs = elsewhere / "theirs.bin"
+    theirs.write_bytes(b"x")
+    (tmp_path / "tuned").mkdir()
+    (tmp_path / "tuned" / "model").symlink_to(elsewhere, target_is_directory=True)
+    _mps_trainer(trainer)
+    trainer.attempts = [_OOM_ATTEMPT]
+
+    result = run_tune(request_for())
+
+    assert len(_training_calls(trainer)) == 1
+    assert result.mps_out_of_memory is None
+    assert theirs.read_bytes() == b"x"
+    assert check_named(result, TRAINING_CHECK).observed["matched"] == "MPS backend out of memory"
+    assert any(
+        "would not have been run again on the CPU" in t and "is a symlink" in t
+        for t in result.limitations
+    ), result.limitations
+
+
+def test_a_symlink_inside_the_adapter_directory_rules_out_the_retry(trainer, request_for, tmp_path):
+    """A write through it leaves the link's own listing unchanged, so the
+    attempt's artifact could not be found to remove, and a retry would write
+    through the link again."""
+    outside = tmp_path / "outside.safetensors"
+    outside.write_bytes(b"before")
+    adapter = tmp_path / "tuned" / "adapter"
+    adapter.mkdir(parents=True)
+    link = adapter / "adapter_model.safetensors"
+    link.symlink_to(outside)
+    _mps_trainer(trainer)
+    trainer.attempts = [{**_OOM_ATTEMPT, "write_adapter": True}]
+
+    result = run_tune(request_for(method="lora"))
+
+    assert len(_training_calls(trainer)) == 1
+    assert result.mps_out_of_memory is None
+    assert os.path.islink(link)
+    assert check_named(result, TRAINING_CHECK).observed["matched"] == "MPS backend out of memory"
+    assert any(
+        "would not have been run again on the CPU" in t and f"{link} is a symlink" in t
+        for t in result.limitations
+    ), result.limitations
+    # Found before the run, not left for the cleanup after it to trip over.
+    assert not any("could not be removed first" in t for t in result.limitations)
+
+
+def test_a_cpu_retry_that_times_out_keeps_nothing_of_the_mps_attempt(trainer, request_for):
+    _mps_trainer(trainer)
+    # The attempt's dict resets `raises`, which it would otherwise copy.
+    trainer.attempts = [{**_OOM_ATTEMPT, "stdout": "mps stdout", "raises": None}]
+    trainer.raises = subprocess.TimeoutExpired(["python"], 5)
+
+    result = run_tune(request_for())
+
+    assert len(_training_calls(trainer)) == 2
+    assert result.mps_out_of_memory is not None
+    assert check_named(result, TRAINING_CHECK).outcome is Outcome.UNCHECKED
+    assert result.returncode is None
+    assert result.stderr == ""
+    assert result.stdout_tail == ""
+
+
+def test_the_mps_attempts_metrics_do_not_survive_into_the_cpu_run(trainer, request_for):
+    _mps_trainer(trainer)
+    trainer.attempts = [{**_OOM_ATTEMPT, "write_metrics": True}]
+    trainer.returncode = 1
+    trainer.stderr = "ValueError: cpu failed"
+    trainer.write_model = False
+    trainer.write_metrics = False
+
+    result = run_tune(request_for())
+
+    assert result.mps_out_of_memory is not None
+    assert result.metrics is None
+    assert result.as_dict()["metrics"] is None
+
+
+def test_the_reports_record_carries_what_was_removed_and_the_policys_limitations(
+    trainer, request_for, monkeypatch, tmp_path
+):
+    from litetune import devices
+
+    _mps_trainer(trainer)
+    monkeypatch.setattr(
+        devices, "read_sysctl", fake_sysctl(sysctl_available(16 * 1024**3, pressure=2))
+    )
+    trainer.attempts = [{**_OOM_ATTEMPT, "write_adapter": True}]
+
+    result = run_tune(request_for(method="lora"))
+
+    record = result.as_dict()["mps_out_of_memory"]
+    adapter = tmp_path / "tuned" / "adapter"
+    assert record["removed"] == [str(adapter / "adapter_model.safetensors"), str(adapter)]
+    assert record["seconds"] == round(result.mps_out_of_memory.seconds, 3)
+    assert any("pressure_level was 2" in t for t in record["mps_limitations"])
+
+
+def test_the_retry_note_says_where_it_goes_and_where_from(trainer, request_for):
+    _mps_trainer(trainer)
+    trainer.attempts = [_OOM_ATTEMPT]
+
+    _, seen = run_with_events(request_for())
+
+    (note,) = [e for e in seen if e.kind == "note" and e.data["message"].startswith("MPS ran out")]
+    assert note.data["device"] == "cpu"
+    assert note.data["retried_from"] == "mps"
+
+
+# -- what a failed attempt wrote, listed and removed --------------------------
+
+
+def test_new_nested_directories_go_deepest_first(tmp_path):
+    from litetune import tune
+
+    root = tmp_path / "r"
+    root.mkdir()
+    before = tune._list_outputs([root])
+    (root / "a" / "b").mkdir(parents=True)
+    (root / "a" / "b" / "f").write_text("x", encoding="utf-8")
+    removed: list = []
+
+    tune._remove_attempt_outputs([root], before, removed)
+
+    assert list(root.iterdir()) == []
+    assert removed == [root / "a" / "b" / "f", root / "a" / "b", root / "a"]
+
+
+def test_a_file_replaced_by_a_directory_goes(tmp_path):
+    from litetune import tune
+
+    root = tmp_path / "r"
+    root.mkdir()
+    (root / "x").write_text("old", encoding="utf-8")
+    before = tune._list_outputs([root])
+    (root / "x").unlink()
+    (root / "x").mkdir()
+
+    tune._remove_attempt_outputs([root], before, [])
+
+    assert not (root / "x").exists()
+
+
+def test_a_symlink_the_attempt_left_refuses_the_cleanup(tmp_path):
+    from litetune import tune
+
+    root = tmp_path / "r"
+    root.mkdir()
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    (target / "theirs").write_text("x", encoding="utf-8")
+    before = tune._list_outputs([root])
+    (root / "new.bin").write_bytes(b"attempt")
+    (root / "link").symlink_to(target, target_is_directory=True)
+    removed: list = []
+
+    with pytest.raises(tune.SymlinkInOutputs, match="is a symlink"):
+        tune._remove_attempt_outputs([root], before, removed)
+
+    # Nothing removed, through the link or beside it.
+    assert removed == []
+    assert os.path.islink(root / "link")
+    assert (root / "new.bin").exists()
+    assert (target / "theirs").read_text(encoding="utf-8") == "x"
+
+
+@pytest.mark.posix
+def test_an_unreadable_subdirectory_refuses_the_listing(tmp_path):
+    from litetune import tune
+
+    root = tmp_path / "r"
+    (root / "locked").mkdir(parents=True)
+    os.chmod(root / "locked", 0)
+    try:
+        with pytest.raises(OSError):
+            tune._list_outputs([root])
+    finally:
+        os.chmod(root / "locked", 0o755)
+
+
+def test_outputs_that_cannot_be_listed_before_the_run_rule_out_the_retry(
+    trainer, request_for, monkeypatch
+):
+    from litetune import tune
+
+    def refuse(roots):
+        raise PermissionError("not listable")
+
+    monkeypatch.setattr(tune, "_list_outputs", refuse)
+    _mps_trainer(trainer)
+    trainer.attempts = [_OOM_ATTEMPT]
+
+    result = run_tune(request_for())
+
+    assert len(_training_calls(trainer)) == 1
+    assert check_named(result, TRAINING_CHECK).observed["matched"] == "MPS backend out of memory"
+    assert any(
+        "would not have been run again on the CPU" in t and "not listable" in t
+        for t in result.limitations
+    ), result.limitations
+    # Nothing was attempted to clean up: there was no list to clean up against.
+    assert not any("could not be removed first" in t for t in result.limitations)
+
+
+def test_outputs_are_listed_for_a_run_on_mps_only(trainer, request_for, monkeypatch):
+    from litetune import tune
+
+    def refuse(roots):
+        raise PermissionError("not listable")
+
+    monkeypatch.setattr(tune, "_list_outputs", refuse)
+    trainer.probe_device = "cuda"
+
+    result = run_tune(request_for())
+
+    assert result.outcome is Outcome.PASSED
+    assert not any("not listable" in t for t in result.limitations)
+
+
+def test_the_memory_policys_limitations_go_with_the_mps_attempt(trainer, request_for, monkeypatch):
+    from litetune import devices
+
+    _mps_trainer(trainer)
+    monkeypatch.setattr(
+        devices, "read_sysctl", fake_sysctl(sysctl_available(16 * 1024**3, pressure=2))
+    )
+    trainer.attempts = [_OOM_ATTEMPT]
+
+    result = run_tune(request_for())
+
+    warn = [t for t in result.mps_out_of_memory.mps_limitations if "pressure_level was 2" in t]
+    assert warn
+    assert not any("pressure_level was 2" in t for t in result.limitations)
+
+
+def test_litetune_device_cpu_has_nothing_to_fall_back_from(trainer, request_for, monkeypatch):
+    _mps_trainer(trainer)
+    monkeypatch.setenv("LITETUNE_DEVICE", "cpu")
+    trainer.returncode = 1
+    trainer.stderr = "ValueError: boom"
+    trainer.write_model = False
+
+    result = run_tune(request_for())
+
+    assert len(_training_calls(trainer)) == 1
+    assert result.mps_out_of_memory is None
+
+
+def test_the_mps_out_of_memory_record_reaches_the_metrics_file_script(trainer, request_for):
+    """The script copies the parent's record into metrics.json."""
+    assert '"mps_out_of_memory": spec.get("mps_out_of_memory")' in _TRAIN_SCRIPT
 
 
 def _cuda_oom_detail(trainer, request_for, **kwargs):
@@ -7378,3 +7963,156 @@ def test_a_readable_but_malformed_snapshot_file_is_refused(request_for, stub_env
 
     assert said in reason
     assert f"remove {request.checkpoint_dir} to start from the beginning" in reason
+
+
+# -- resuming and the CPU retry after an MPS out-of-memory (#143) -------------
+
+
+def _snapshot_bytes(root: Path) -> dict[str, bytes]:
+    return {
+        str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()
+    }
+
+
+def test_the_cpu_retry_removes_the_checkpoints_the_mps_attempt_wrote(trainer, request_for):
+    _mps_trainer(trainer)
+    trainer.device = "cpu"
+    # Out of memory after two checkpoints' worth of steps on mps.
+    trainer.attempts = [{**_OOM_ATTEMPT, "checkpoint_step": 2}]
+    request = request_for()
+
+    result = run_tune(request)
+
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    removed = result.mps_out_of_memory.removed
+    root = request.checkpoint_dir
+    for path in (root / "LATEST", root / "step-00000002" / "weights.pt", root):
+        assert str(path) in removed
+    # The CPU run was not refused for a checkpoint, and kept its own on the CPU.
+    assert not [c for c in result.checks.checks if c.name == RESUME_CHECK]
+    first, second = trainer.configs
+    assert second["checkpoint"]["resume"] is False
+    assert second["checkpoint"]["manifest"]["device"] == "cpu"
+    assert second["checkpoint"]["manifest"]["spec"]["device"] == "cpu"
+    assert "mps_out_of_memory" not in second["checkpoint"]["manifest"]["spec"]
+    # Finished: its checkpoint went too.
+    assert not root.exists()
+
+
+def test_a_resume_on_mps_that_runs_out_of_memory_is_not_retried_on_the_cpu(trainer, request_for):
+    _mps_trainer(trainer)
+    trainer.returncode = -9
+    trainer.write_metrics = False
+    run_tune(request_for())
+    request = request_for(resume=True)
+    before = _snapshot_bytes(request.checkpoint_dir)
+    assert read_checkpoint(request.checkpoint_dir).manifest["device"] == "mps"
+    for name, value in {**_OOM_ATTEMPT, "returncode": 1}.items():
+        setattr(trainer, name, value)
+
+    result = run_tune(request)
+
+    # One more run, on mps, and no retry: the checkpoint was taken on mps.
+    assert [c["device"] for c in trainer.configs] == ["mps", "mps"]
+    assert result.mps_out_of_memory is None
+    training = check_named(result, TRAINING_CHECK)
+    assert training.outcome is Outcome.UNCHECKED
+    assert "MPS backend out of memory" in training.detail
+    (said,) = [t for t in result.limitations if "was not run again on the CPU" in t]
+    assert "was taken on mps, and a run on the CPU cannot continue it" in said
+    assert _snapshot_bytes(request.checkpoint_dir) == before
+
+
+def test_a_resume_on_mps_never_removes_the_checkpoint_it_started_from(trainer, request_for):
+    _mps_trainer(trainer)
+    trainer.returncode = -9
+    trainer.write_metrics = False
+    trainer.checkpoint_step = 3
+    run_tune(request_for())
+    request = request_for(resume=True)
+    old = _snapshot_bytes(request.checkpoint_dir / "step-00000003")
+    # The resumed run writes a newer checkpoint, then runs out of memory.
+    for name, value in {**_OOM_ATTEMPT, "checkpoint_step": 7}.items():
+        setattr(trainer, name, value)
+
+    result = run_tune(request)
+
+    assert len(trainer.configs) == 2
+    assert result.mps_out_of_memory is None
+    assert _snapshot_bytes(request.checkpoint_dir / "step-00000003") == old
+    assert (request.checkpoint_dir / "step-00000007" / "weights.pt").is_file()
+    assert (request.checkpoint_dir / "LATEST").is_file()
+
+
+def test_a_cpu_retrys_checkpoint_resumes_with_litetune_device_cpu(
+    trainer, request_for, monkeypatch
+):
+    from litetune.tune import CPU_RESUME_KEPT_SOURCE
+
+    _mps_trainer(trainer)
+    # Out of memory on mps, then the CPU run is killed after step 3.
+    trainer.attempts = [
+        _OOM_ATTEMPT,
+        {"returncode": -9, "write_model": False, "write_metrics": False, "checkpoint_step": 3},
+    ]
+    stopped = run_tune(request_for())
+    assert stopped.mps_out_of_memory is not None
+    saved = read_checkpoint(request_for().checkpoint_dir)
+    assert saved.cpu_after_mps_oom
+    assert saved.manifest["device"] == "cpu"
+    assert (saved.manifest["dtype"], saved.manifest["spec"]["micro_batch_size"]) == ("float32", 1)
+
+    # On the Mac again, the probe says mps: refused, with the way to continue.
+    refused = run_tune(request_for(resume=True))
+    check = check_named(refused, RESUME_CHECK)
+    assert check.outcome is Outcome.FAILED
+    assert 'device: "cpu" in the checkpoint, "mps" now' in check.detail
+    assert "taken on the CPU, where the run started again after mps ran out of memory" in (
+        check.detail
+    )
+    assert f"LITETUNE_DEVICE=cpu and {RESUME_FLAG}" in check.detail
+    assert len(trainer.configs) == 2
+
+    monkeypatch.setenv("LITETUNE_DEVICE", "cpu")
+    resumed = run_tune(request_for(resume=True))
+
+    assert check_named(resumed, RESUME_CHECK).outcome is Outcome.PASSED
+    assert resumed.ok, resumed.checks.as_dict()
+    last = trainer.configs[-1]
+    assert (last["device"], last["dtype"], last["micro_batch_size"]) == ("cpu", "float32", 1)
+    assert last["dtype_source"] == CPU_RESUME_KEPT_SOURCE
+    assert last["micro_batch_size_source"] == CPU_RESUME_KEPT_SOURCE
+
+
+def test_a_plain_cpu_checkpoint_keeps_the_cpus_own_defaults_on_resume(
+    trainer, request_for, monkeypatch
+):
+    monkeypatch.setenv("LITETUNE_DEVICE", "cpu")
+    trainer.returncode = -9
+    trainer.write_metrics = False
+    run_tune(request_for())
+    trainer.returncode = 0
+    trainer.write_metrics = True
+
+    result = run_tune(request_for(resume=True))
+
+    assert result.ok
+    assert trainer.configs[-1]["dtype"] == "bfloat16"
+    assert trainer.configs[-1]["dtype_source"] != "declared"
+
+
+def test_the_script_records_checkpoints_taken_after_an_mps_out_of_memory(request_for, stub_env):
+    request = request_for(method="lora", epochs=2)
+    after = {"matched": "MPS backend out of memory"}
+    stop_at(request, stub_env, 3, mps_out_of_memory=after)
+    saved = read_checkpoint(request.checkpoint_dir)
+    assert saved is not None and saved.cpu_after_mps_oom
+    # A resume of it, with no attempt on mps of its own, keeps saying so.
+    stop_at(replace(request, resume=True), stub_env, 3)
+    resaved = read_checkpoint(request.checkpoint_dir)
+    assert resaved is not None
+    assert resaved.step == 4 and resaved.cpu_after_mps_oom
+    # And a run that followed no attempt on mps says it did not.
+    plain = request_for(method="lora", epochs=2, output_dir=request.output_dir.parent / "plain")
+    stop_at(plain, stub_env, 3)
+    assert not read_checkpoint(plain.checkpoint_dir).cpu_after_mps_oom

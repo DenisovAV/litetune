@@ -1482,6 +1482,14 @@ def summarise(manifest: dict) -> list[str]:
         return summarise_embedding_verify(manifest) + rows_lines
     status = manifest.get("status")
     lines = [f"status: {status}"]
+    reference_engine = _mapping(
+        _mapping(_mapping(manifest.get("measurements")).get("reference")).get("engine")
+    )
+    if reference_engine.get("mps_out_of_memory") is not None:
+        lines.append(
+            "  float reference: MPS ran out of memory; it was started again on the CPU from "
+            "the first prompt"
+        )
 
     quality = _mapping(manifest.get("quality"))
     if quality.get("available"):
@@ -1796,6 +1804,14 @@ def summarise_tune(result: TuneResult) -> list[str]:
         f"outcome: {result.outcome.value}",
         f"  {request.method} fine-tune at learning rate {request.rate:g} ({source}), {described}",
     ]
+    if result.mps_out_of_memory is not None:
+        # Its own line near the top, not only among the notes: the run the
+        # operator started on Apple's GPU is not the run that is reported.
+        # How the CPU run ended is the outcome line's and the checks'.
+        lines.append(
+            f"  MPS ran out of memory after {result.mps_out_of_memory.seconds:.1f}s; the run "
+            "was started again on the CPU"
+        )
     metrics = result.metrics
     if metrics is not None:
         fraction = metrics.supervised_token_fraction

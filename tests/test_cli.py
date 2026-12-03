@@ -369,6 +369,76 @@ def test_tune_carries_the_decision_to_the_request(monkeypatch, tmp_path):
     assert seen["request"].decision == decision
 
 
+def test_the_tune_summary_says_the_run_moved_to_the_cpu(tmp_path):
+    from litetune.checks import CheckSet
+    from litetune.cli import summarise_tune
+    from litetune.tune import (
+        DtypeDecision,
+        MicroBatchDecision,
+        MpsOutOfMemory,
+        TuneRequest,
+        TuneResult,
+    )
+
+    request = TuneRequest(model="m", data=tmp_path / "d.jsonl", output_dir=tmp_path / "run")
+    plain = TuneResult(request=request, checks=CheckSet(name="train"))
+    retried = TuneResult(
+        request=request,
+        checks=CheckSet(name="train"),
+        mps_out_of_memory=MpsOutOfMemory(
+            returncode=1,
+            seconds=12.5,
+            matched="MPS backend out of memory",
+            stderr_tail="",
+            advice="",
+            mps_memory=None,
+            mps_limitations=(),
+            removed=(),
+            dtype=DtypeDecision("float32", "declared"),
+            micro_batch=MicroBatchDecision(1, "declared"),
+        ),
+    )
+
+    assert not any("MPS ran out of memory" in line for line in summarise_tune(plain))
+    # An attempt, not a result: the CPU run's ending is the outcome line's.
+    assert summarise_tune(retried)[2] == (
+        "  MPS ran out of memory after 12.5s; the run was started again on the CPU"
+    )
+
+
+def test_the_verify_summary_says_the_reference_moved_to_the_cpu():
+    from litetune.cli import summarise
+
+    manifest = {
+        "status": "passed",
+        "measurements": {"reference": {"engine": {"mps_out_of_memory": {"retried_on": "cpu"}}}},
+    }
+
+    lines = summarise(manifest)
+
+    assert lines[1] == (
+        "  float reference: MPS ran out of memory; it was started again on the CPU from the "
+        "first prompt"
+    )
+    assert not any("MPS ran out of memory" in line for line in summarise({"status": "passed"}))
+
+
+def test_there_is_no_switch_for_the_cpu_retry(tmp_path):
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(
+            [
+                "tune",
+                "--model",
+                "m",
+                "--data",
+                str(tmp_path / "d.jsonl"),
+                "--output-dir",
+                str(tmp_path / "run"),
+                "--no-cpu-fallback",
+            ]
+        )
+
+
 @pytest.mark.parametrize(("flags", "expected"), [([], None), (["--dtype", "bfloat16"], "bfloat16")])
 def test_tune_tells_a_declared_dtype_from_the_default(monkeypatch, tmp_path, flags, expected):
     """No `--dtype` is "not declared", which `tune` resolves per device --

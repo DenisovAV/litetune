@@ -302,6 +302,19 @@ def test_an_earlier_epoch_end_says_what_is_left():
     assert describe(last, 0.0).endswith("under a minute of training left")
 
 
+def test_a_label_starts_the_line_and_rides_on_the_event(tmp_path):
+    record = ProgressRecord.parse(_line(seconds=840.0, step=50))
+    assert describe(record, record.eta_seconds(), "CPU retry") == (
+        "CPU retry: epoch 1/2  step 50/100  loss 0.2100  about 14 min of training left"
+    )
+    path = tmp_path / "progress.jsonl"
+    path.write_text(_line(step=1), encoding="utf-8")
+    events, seen = _collect()
+    ProgressWatcher(path, events, label="CPU retry").read_new()
+    assert seen[0].data["label"] == "CPU retry"
+    assert seen[0].data["message"].startswith("CPU retry: epoch 1/2  step 1/100")
+
+
 # -- the reader ---------------------------------------------------------------
 
 
