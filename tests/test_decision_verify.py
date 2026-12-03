@@ -1774,7 +1774,15 @@ def test_dumped_decision_rows_name_each_sides_option_on_every_heldout_row(
     ]
 
 
-def _one_row_dump(expected: str, choice: str, top: float, threshold: float | None):
+def _one_row_dump(
+    expected: str,
+    choice: str,
+    top: float,
+    threshold: float | None,
+    reference: tuple[str, float] | None = None,
+):
+    """One held-out row through `decision_rows`; the reference answers as the
+    runtime does unless `reference` gives its (top option, probability)."""
     from litetune.decision_verify import Answers, DecisionRows, decision_rows
     from litetune.decisions import Decision, Option
 
@@ -1782,6 +1790,10 @@ def _one_row_dump(expected: str, choice: str, top: float, threshold: float | Non
     ids = decision.ids
     held = DecisionRows(Path("heldout.jsonl"), ("a state",), (ids.index(expected),))
     answers = Answers(choice=(ids.index(choice),), top=(top,), probabilities=((top,),))
+    ref_choice, ref_top = reference if reference is not None else (choice, top)
+    ref_answers = Answers(
+        choice=(ids.index(ref_choice),), top=(ref_top,), probabilities=((ref_top,),)
+    )
     fit = calibration.Fit(
         temperature=1.0,
         rule=calibration.C2 if threshold is not None else None,
@@ -1791,8 +1803,89 @@ def _one_row_dump(expected: str, choice: str, top: float, threshold: float | Non
         nll=0.0,
         nll_at_1=0.0,
     )
-    (row,) = decision_rows(decision, held, [0], answers, answers, fit, ids.index("none"))
+    (row,) = decision_rows(decision, held, [0], ref_answers, answers, fit, ids.index("none"))
     return row
+
+
+def test_one_top_option_on_both_sides_across_the_threshold_is_two_answers():
+    """The runtime keeps the reference's top option but falls under the
+    threshold: the application abstains on one side and answers on the other."""
+    row = _one_row_dump("joy", "joy", 0.4, threshold=0.5, reference=("joy", 0.9))
+
+    assert row["candidate"]["top_probability"] == 0.4
+    assert row["reference"]["top_probability"] == 0.9
+    assert row["candidate"]["top_option"] == row["reference"]["top_option"] == "joy"
+    assert (row["candidate"]["answer"], row["reference"]["answer"]) == (None, "joy")
+    assert row["same_answer"] is False
+    assert row["same_verdict"] is False
+    assert row["candidate_wrong"] is True
+
+
+def test_both_sides_answering_alike_agree():
+    row = _one_row_dump("joy", "anger", 0.9, threshold=0.5, reference=("anger", 0.8))
+
+    assert row["same_answer"] is True
+    assert row["same_verdict"] is True
+    assert row["candidate_wrong"] is True
+
+
+def test_a_fault_assembling_decision_rows_never_reaches_a_verify_without_the_flag(
+    split, tmp_path, monkeypatch
+):
+    import litetune.decision_verify as dv
+
+    def broken(*args, **kwargs):
+        raise KeyError("top_option")
+
+    monkeypatch.setattr(dv, "decision_rows", broken)
+    result = _verify_decision_through_run_verify(split(), tmp_path, monkeypatch, engine_rows=7)
+
+    assert result.status.value == "passed", result.manifest["checks"]
+    assert "rows_file" not in result.manifest
+
+
+def test_a_fault_assembling_decision_rows_keeps_the_measured_status(split, tmp_path, monkeypatch):
+    import litetune.decision_verify as dv
+
+    def broken(*args, **kwargs):
+        raise KeyError("top_option")
+
+    monkeypatch.setattr(dv, "decision_rows", broken)
+    dump = tmp_path / "dumped.jsonl"
+    result = _verify_decision_through_run_verify(
+        split(), tmp_path, monkeypatch, engine_rows=7, dump_rows=dump
+    )
+
+    assert result.status.value == "passed", result.manifest["checks"]
+    assert not dump.exists()
+    assert result.manifest["rows_file"]["written"] is False
+    assert "KeyError" in result.manifest["rows_file"]["reason"]
+
+
+def test_a_decision_verify_that_ends_before_scoring_says_why_there_are_no_rows(split, tmp_path):
+    from litetune.verify import VerifyRequest, run_verify
+
+    s = split()
+    cp = _checkpoint(tmp_path, {"base_model": "google/gemma-3-270m-it"})
+    model = tmp_path / "model.litertlm"
+    model.write_bytes(b"bundle")
+    dump = tmp_path / "dumped.jsonl"
+
+    result = run_verify(
+        VerifyRequest(
+            model=model,
+            reference=str(cp),
+            data=s["heldout"],
+            calibration=s["calibration"],
+            dump_rows=dump,
+        )
+    )
+
+    assert result.status.value == "failed_harness"
+    assert not dump.exists()
+    block = result.manifest["rows_file"]
+    assert block["written"] is False
+    assert "failed_harness before both sides were scored" in block["reason"]
 
 
 @pytest.mark.parametrize(

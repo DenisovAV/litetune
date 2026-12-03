@@ -1379,15 +1379,15 @@ def _verify_decision(
         record_error=unreadable,
     )
     status, fields = verify_decision(job, record, events)
-    # The rows carry prompts, so they never reach the manifest: written to
-    # their own file when asked for, dropped otherwise.
-    rows = fields.pop(ROWS_FIELD, None)
+    # The rows carry prompts, so they never reach the manifest: assembled and
+    # written to their own file when asked for, never assembled otherwise.
+    rows_for = fields.pop(ROWS_FIELD, None)
     manifest = run.manifest
     for key in ("harness", "measurements", "quality"):
         manifest.pop(key, None)
     manifest.update(fields)
-    if request.dump_rows is not None and rows is not None:
-        _dump_rows(run, request.dump_rows, lambda: rows)
+    if request.dump_rows is not None and rows_for is not None:
+        _dump_rows(run, request.dump_rows, rows_for)
     _rows_not_reached(request, manifest, status)
     manifest["status"] = status
     events.stage_finished(status)
@@ -2222,8 +2222,8 @@ def run_verify(
         reference_texts = [reference.generations[i].text for i in indices]
         reference_scored = [strip_reasoning(text) for text in reference_texts]
         if pair.candidate.scores_structurally:
-            by_mode, tool_path = _score_tool_path(pair.candidate, targets, indices, run)
-            candidate_metrics = by_mode["unconstrained"]
+            scored, tool_path = _score_tool_path(pair.candidate, targets, indices, run)
+            candidate_metrics = scored["unconstrained"]
             # Label-free agreement compares two texts, and the candidate
             # produced calls. Reporting zero here would read as total
             # disagreement rather than as a question that was never asked.
@@ -2247,7 +2247,7 @@ def run_verify(
                 return verify_rows.tool_path_rows(
                     labelled,
                     tool_rows,
-                    by_mode,
+                    scored,
                     reference_texts,
                     reference_scored,
                     read,

@@ -143,10 +143,13 @@ def test_reasoning_removed_before_scoring_is_shown_beside_the_text(write_split, 
         scorer="exact-text",
     )
 
-    first = _lines(dump)[0]["candidate"]
+    line = _lines(dump)[0]
+    first = line["candidate"]
     assert first["text"] == "<think>hmm</think>label_0"
     assert first["scored_text"] == "label_0"
     assert first["correct"] is True
+    # Compared as scored: the reasoning is not part of the answer.
+    assert line["same_answer"] is True
 
 
 def test_unlabelled_rows_are_not_written(write_split, tmp_path):
@@ -264,6 +267,27 @@ def test_an_existing_path_is_refused_before_anything_runs(write_split, tmp_path)
     (failed,) = [c for c in result.manifest["checks"] if c["outcome"] == "failed"]
     assert f"{dump} already exists" in failed["detail"]
     assert result.manifest["rows_file"]["written"] is False
+    assert "already exists" in result.manifest["rows_file"]["reason"]
+
+
+def test_a_dangling_link_at_the_path_is_refused_before_anything_runs(write_split, tmp_path):
+    rows = text_rows(10)
+    dump = tmp_path / "rows.jsonl"
+    dump.symlink_to(tmp_path / "nowhere.jsonl")
+    candidate = FakeBackend(texts=[r["target"] for r in rows])
+
+    result = _run(
+        write_split,
+        rows,
+        candidate,
+        FakeBackend(model="org/reference", texts=[r["target"] for r in rows]),
+        dump,
+        scorer="exact-text",
+    )
+
+    assert result.status is Status.FAILED_HARNESS
+    assert candidate.prompts_seen == []
+    assert dump.is_symlink() and not (tmp_path / "nowhere.jsonl").exists()
     assert "already exists" in result.manifest["rows_file"]["reason"]
 
 

@@ -98,9 +98,10 @@ METHOD_REWIND = "rewind"
 METHOD_FRESH_ENGINE = "fresh_engine"
 
 DEFAULT_ENGINE_ROWS = 200
-# Where `verify_decision` hands `verify` the per-row answers. `verify` pops it
-# before the fields become the manifest: the rows carry prompts, and go only to
-# the file `verify --dump-rows` names.
+# Where `verify_decision` hands `verify` the per-row answers, as a thunk that
+# assembles them. `verify` pops it before the fields become the manifest, and
+# calls it only for `--dump-rows`, inside the guard that keeps a fault there
+# from touching the verdict: the rows carry prompts, and go only to that file.
 ROWS_FIELD = "_rows"
 DEFAULT_THREADS = 4
 PROBE_ROWS = 4
@@ -1474,7 +1475,7 @@ def verify_decision(
     given_ref = [_given(sub_ref, i, fit, none_index) for i in range(n_engine)]
     given_eng = [_given(sub_eng, i, fit, none_index) for i in range(n_engine)]
     answer_agree = sum(a == b for a, b in zip(given_ref, given_eng, strict=True)) / n_engine
-    fields[ROWS_FIELD] = decision_rows(
+    fields[ROWS_FIELD] = lambda: decision_rows(
         decision, heldout, engine_rows, ref_answers, sub_eng, fit, none_index
     )
     kl = [_kl(p, q) for p, q in zip(sub_ref.probabilities, sub_eng.probabilities, strict=True)]

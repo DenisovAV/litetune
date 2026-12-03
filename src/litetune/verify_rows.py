@@ -7,9 +7,10 @@ model got wrong had to score them again by hand (litetune#135). This writes
 them, one JSON object per line, to a path the caller names, and the manifest
 records only that path, its sha256 and the counts.
 
-What a line holds is what the scorer already decided: the verdicts are read off
-`metrics.QualityMetrics` (`correct`, `parsed`, `name_correct`), not judged a
-second time here, so the file and the scores can never disagree.
+On the text and tool paths a line holds what the scorer already decided: the
+verdicts are read off `metrics.QualityMetrics` (`correct`, `parsed`,
+`name_correct`), not judged a second time here, so the file and the scores
+cannot disagree. A decision row is different; see below.
 
 Each line:
 
@@ -21,11 +22,13 @@ Each line:
 - `candidate` and `reference`: each side's `text` (the generation before
   anything is removed), `scored_text` where reasoning was removed before
   scoring, and `correct`. A call-reading scorer adds `call` (the one call the
-  output was read as, or null) and `name_correct`. On the tool path the
-  candidate adds `calls` (every call the runtime returned, or null for no
-  reply) and `no_reply` (why the runtime gave none, or null), and
-  `candidate_grammar_on` holds the grammar-on run's answer in the same shape
-  when it was measured.
+  output was read as, or null) and `name_correct`. On the tool path both sides
+  add `calls`: for the candidate every call the runtime returned (null for no
+  reply), for the reference every call litetune read from its text the way the
+  runtime reads a reply (null for none read). Only the candidate adds
+  `no_reply` (why the runtime gave none, or null), and `candidate_grammar_on`
+  holds the grammar-on run's answer in the candidate's shape when it was
+  measured.
 - `same_answer`: the two sides gave the same answer -- on the text path the
   comparison `agreement_with_reference` makes (`metrics.comparable_form`), on
   the tool path both sides read as one call and the calls the same answer.
@@ -37,12 +40,13 @@ A decision checkpoint's rows (`decision_verify.decision_rows`) have the same
 top-level keys and `in_scope`; `target` is the expected option's id, and each
 side carries `top_option`, `top_probability`, `answer` (the option an
 application is given, `null` where it abstains), `top_correct` (the top option
-is the target) and `correct`, the application's outcome: on an in-scope row the
-answer is the target; on an out-of-scope row the answer is an abstention or the
-none option, the rows `outcome_metrics` counts as rejected (or, with no fitted
-rule, as sent to the none option). The reference scores every held-out row and
-the runtime `--engine-rows` of them, so `candidate`, `same_answer` and
-`same_verdict` are `null` on the rest.
+is the target, what `accuracy` counts) and `correct`, the application's outcome,
+which is not the counter accuracy is: on an in-scope row the answer is the
+target, so an abstention is not correct; on an out-of-scope row the answer is
+an abstention or the none option, the rows `outcome_metrics` counts as
+rejected (or, with no fitted rule, as sent to the none option). The reference
+scores every held-out row and the runtime `--engine-rows` of them, so
+`candidate`, `same_answer` and `same_verdict` are `null` on the rest.
 
 An embedding checkpoint is refused (`EMBEDDING_REFUSAL`).
 
@@ -75,9 +79,9 @@ FLAG = "--dump-rows"
 _PARTIAL_PREFIX = ".litetune-rows-"
 
 EMBEDDING_REFUSAL = (
-    f"{FLAG} is not written for an embedding checkpoint: its decider is fitted once per draw, "
-    "and the scoring script returns accuracies and per-draw correctness, not the option each "
-    "row was answered with, so there is no one answer per row to write. Run without "
+    f"{FLAG} is not written for an embedding checkpoint: its deciders are fitted once per "
+    "draw and return whether each row was answered correctly, not the option it was answered "
+    "with, so there is no one answer per row to write. Run without "
     f"{FLAG}; refused rather than ignored"
 )
 

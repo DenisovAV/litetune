@@ -2496,3 +2496,68 @@ def test_dumped_rows_leave_out_a_grammar_on_run_that_was_not_measured(tmp_path):
     lines = [json.loads(line) for line in dump.read_text(encoding="ascii").splitlines()]
     assert len(lines) == 8
     assert not [line for line in lines if "candidate_grammar_on" in line]
+
+
+def _reply_with(index: int, color: str) -> dict:
+    return _row(index, calls=[{"name": "change_background_color", "arguments": {"color": color}}])
+
+
+def test_dumped_rows_pair_each_reply_with_its_own_row_after_an_unlabelled_one(tmp_path):
+    """The runtime's replies are kept by position in the split, the scores by
+    position among the labelled rows: an unlabelled first row shifts one
+    against the other, and every reply here is distinct so a shift shows."""
+    rows_ = [{"prompt": "say hello"}, *labelled_rows(8)]
+    off = [_reply_with(0, "unlabelled")] + [
+        _reply_with(p, "off-wrong" if p == 4 else f"c{p - 1}") for p in range(1, 9)
+    ]
+    on = [_reply_with(0, "unlabelled")] + [
+        _reply_with(p, "on-wrong" if p == 6 else f"c{p - 1}") for p in range(1, 9)
+    ]
+    reference = marked([call_text("change_background_color", color="hello")]) + marked(
+        correct_texts(rows_[1:])
+    )
+    dump = tmp_path / "rows.jsonl"
+
+    _verify(
+        tmp_path,
+        rows_,
+        {"constrained": on, "unconstrained": off},
+        reference_texts=reference,
+        request_extra={"dump_rows": dump},
+    )
+
+    lines = {
+        line["index"]: line
+        for line in map(json.loads, dump.read_text(encoding="ascii").splitlines())
+    }
+    assert sorted(lines) == list(range(1, 9))
+    for p, line in lines.items():
+        assert line["target"]["args"] == {"color": f"c{p - 1}"}
+        assert line["prompt"] == rows_[p]["prompt"]
+        off_color = "off-wrong" if p == 4 else f"c{p - 1}"
+        on_color = "on-wrong" if p == 6 else f"c{p - 1}"
+        assert line["candidate"]["call"]["args"] == {"color": off_color}
+        assert line["candidate"]["correct"] is (p != 4)
+        assert line["candidate_grammar_on"]["call"]["args"] == {"color": on_color}
+        assert line["candidate_grammar_on"]["correct"] is (p != 6)
+        assert line["reference"]["call"] == line["target"]
+
+
+def test_two_sides_with_no_single_call_are_not_the_same_answer(tmp_path):
+    rows_ = labelled_rows(8)
+    reference_texts = marked(correct_texts(rows_))
+    reference_texts[5] = "I would rather not"
+    dump = tmp_path / "rows.jsonl"
+
+    _verify(
+        tmp_path,
+        rows_,
+        {"constrained": _rows(rows_, 8), "unconstrained": _rows(rows_, 5, refusals=1)},
+        reference_texts=reference_texts,
+        request_extra={"dump_rows": dump},
+    )
+
+    line = [json.loads(x) for x in dump.read_text(encoding="ascii").splitlines()][5]
+    assert line["candidate"]["call"] is None and line["reference"]["call"] is None
+    assert line["same_answer"] is False
+    assert line["same_verdict"] is True

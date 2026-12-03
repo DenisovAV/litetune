@@ -543,13 +543,14 @@ def _add_verify(sub) -> None:
         metavar="PATH",
         help=(
             "write every scored held-out row to PATH, one JSON object per line: its index, "
-            "prompt and target, each side's answer (the text, and the call it was read as), "
-            "each side's verdict, whether the two agree, and candidate_wrong. The rows stay in "
-            "this file: the manifest records only its path, sha256 and counts, and the summary "
-            "one line. A PATH that exists is refused before anything runs. The candidate's wrong "
-            "rows: jq -c 'select(.candidate_wrong)' PATH. A decision checkpoint writes every "
-            "held-out row, with candidate null where the runtime did not score it (see "
-            "--engine-rows); an embedding checkpoint is refused, having no one answer per row"
+            "prompt and target, each side's answer (the text, and under tool-call the call it "
+            "was read as), each side's verdict, whether the two agree, and candidate_wrong. The "
+            "rows stay in this file: the manifest records only its path, sha256 and counts, and "
+            "the summary one line. A PATH that exists is refused before anything runs. The "
+            "candidate's wrong rows: jq -c 'select(.candidate_wrong)' PATH. A decision "
+            "checkpoint writes every held-out row, with candidate null where the runtime did not "
+            "score it (see --engine-rows); an embedding checkpoint is refused, having no one "
+            "answer per row"
         ),
     )
     verify.add_argument("--json", action="store_true", help="write the manifest to stdout")
