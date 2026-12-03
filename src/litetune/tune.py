@@ -3296,7 +3296,8 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
     # (#132) says running it again with LITETUNE_DEVICE=cpu worked. So it is
     # run again, once, from the start, on the CPU, and the run says so before
     # the retry and in its report -- unless what the attempt writes cannot be
-    # told apart from what was there: `model/` or `adapter/` is a symlink, or
+    # told apart from what was there: `model/` or `adapter/` is or holds a
+    # symlink -- a write through one changes nothing the listing sees -- or
     # its files could not be listed before the run or removed after it. Only
     # out of memory, and only on mps: a CUDA out-of-memory ending keeps its
     # advice and is not retried here, and neither is an MPS device fact (an
@@ -3304,15 +3305,9 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
     retry_from: _Outputs | None = None
     if device == "mps":
         linked = [d for d in _attempt_dirs(request) if d.is_symlink()]
-        if linked:
-            result.limitation(
-                "an MPS out-of-memory ending would not have been run again on the CPU: "
-                f"{', '.join(str(d) for d in linked)} is a symlink, and litetune does not remove "
-                "files through one, so what the attempt wrote could not be cleaned up"
-            )
-        else:
+        if not linked:
             try:
-                retry_from = _list_outputs(_attempt_dirs(request))
+                listed = _list_outputs(_attempt_dirs(request))
             except OSError as exc:
                 logger.exception("could not list what the training run writes before it started")
                 result.limitation(
@@ -3320,6 +3315,11 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
                     f"files under {request.output_dir} could not be listed before the run, so what "
                     f"it wrote could not be told from what was there ({type(exc).__name__}: {exc})"
                 )
+            else:
+                linked = _symlinks(listed)
+                retry_from = None if linked else listed
+        if linked:
+            result.limitation(_symlink_limitation(linked))
     # Where a CPU retry rolls the limitations back to: what the MPS attempt
     # added after this point describes that attempt. It adds no check on the
     # path that returns it (`_train`), so there are none to roll back.
@@ -3433,6 +3433,23 @@ def _list_outputs(roots: Sequence[Path]) -> _Outputs:
     return found
 
 
+class SymlinkInOutputs(OSError):
+    """A symlink under the checkpoint or adapter directory after a training attempt."""
+
+
+def _symlinks(outputs: _Outputs) -> list[Path]:
+    """The symlinks among `outputs`, the roots included."""
+    return [path for path in outputs if path.is_symlink()]
+
+
+def _symlink_limitation(linked: Sequence[Path]) -> str:
+    return (
+        "an MPS out-of-memory ending would not have been run again on the CPU: "
+        f"{', '.join(str(p) for p in linked)} is a symlink, and litetune does not remove files "
+        "through one, so what the attempt wrote could not be cleaned up"
+    )
+
+
 def _remove_attempt_outputs(roots: Sequence[Path], before: _Outputs, removed: list[Path]) -> None:
     """Remove what a failed attempt wrote under `roots`, appending each path to `removed`.
 
@@ -3440,9 +3457,16 @@ def _remove_attempt_outputs(roots: Sequence[Path], before: _Outputs, removed: li
     listed -- a changed one is removed, not restored; a directory is when it
     is new and nothing is left in it. Files that were there and are unchanged
     stay, and nothing is removed recursively. On an `OSError` part-way,
-    `removed` holds what went before it.
+    `removed` holds what went before it. A symlink anywhere under `roots`
+    raises `SymlinkInOutputs` before anything is removed.
     """
     after = _list_outputs(roots)
+    linked = _symlinks(after)
+    if linked:
+        # A write through a symlink leaves the link's own listing unchanged,
+        # so what the attempt wrote cannot be found from here: nothing is
+        # removed, and the caller does not retry.
+        raise SymlinkInOutputs(_symlink_limitation(linked))
     for path, state in after.items():
         if state is not None and before.get(path) != state:
             path.unlink()

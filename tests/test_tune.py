@@ -5463,6 +5463,33 @@ def test_a_symlinked_output_directory_rules_out_the_retry(trainer, request_for, 
     ), result.limitations
 
 
+def test_a_symlink_inside_the_adapter_directory_rules_out_the_retry(trainer, request_for, tmp_path):
+    """A write through it leaves the link's own listing unchanged, so the
+    attempt's artifact could not be found to remove, and a retry would write
+    through the link again."""
+    outside = tmp_path / "outside.safetensors"
+    outside.write_bytes(b"before")
+    adapter = tmp_path / "tuned" / "adapter"
+    adapter.mkdir(parents=True)
+    link = adapter / "adapter_model.safetensors"
+    link.symlink_to(outside)
+    _mps_trainer(trainer)
+    trainer.attempts = [{**_OOM_ATTEMPT, "write_adapter": True}]
+
+    result = run_tune(request_for(method="lora"))
+
+    assert len(_training_calls(trainer)) == 1
+    assert result.mps_out_of_memory is None
+    assert os.path.islink(link)
+    assert check_named(result, TRAINING_CHECK).observed["matched"] == "MPS backend out of memory"
+    assert any(
+        "would not have been run again on the CPU" in t and f"{link} is a symlink" in t
+        for t in result.limitations
+    ), result.limitations
+    # Found before the run, not left for the cleanup after it to trip over.
+    assert not any("could not be removed first" in t for t in result.limitations)
+
+
 def test_a_cpu_retry_that_times_out_keeps_nothing_of_the_mps_attempt(trainer, request_for):
     _mps_trainer(trainer)
     # The attempt's dict resets `raises`, which it would otherwise copy.
@@ -5559,7 +5586,7 @@ def test_a_file_replaced_by_a_directory_goes(tmp_path):
     assert not (root / "x").exists()
 
 
-def test_a_new_symlink_to_a_directory_is_unlinked_not_followed(tmp_path):
+def test_a_symlink_the_attempt_left_refuses_the_cleanup(tmp_path):
     from litetune import tune
 
     root = tmp_path / "r"
@@ -5568,14 +5595,18 @@ def test_a_new_symlink_to_a_directory_is_unlinked_not_followed(tmp_path):
     target.mkdir()
     (target / "theirs").write_text("x", encoding="utf-8")
     before = tune._list_outputs([root])
+    (root / "new.bin").write_bytes(b"attempt")
     (root / "link").symlink_to(target, target_is_directory=True)
     removed: list = []
 
-    tune._remove_attempt_outputs([root], before, removed)
+    with pytest.raises(tune.SymlinkInOutputs, match="is a symlink"):
+        tune._remove_attempt_outputs([root], before, removed)
 
-    assert not os.path.lexists(root / "link")
+    # Nothing removed, through the link or beside it.
+    assert removed == []
+    assert os.path.islink(root / "link")
+    assert (root / "new.bin").exists()
     assert (target / "theirs").read_text(encoding="utf-8") == "x"
-    assert removed == [root / "link"]
 
 
 @pytest.mark.posix
