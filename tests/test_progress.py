@@ -597,6 +597,26 @@ def test_the_width_is_the_renderers_own_terminal(monkeypatch):
     assert out.getvalue() == "\r  epoch 1/2"
 
 
+def test_off_a_terminal_a_second_run_prints_its_first_record_at_once():
+    out = io.StringIO()
+    render = TerminalRenderer(out, tty=False, plain_progress_every_s=60.0)
+    render(_progress_event(0.0, 1))
+    render(Event(kind="progress_end"))
+    render(_progress_event(10.0, 1, message="run two"))
+    assert out.getvalue() == "  step 1\n  run two\n"
+
+
+def test_on_a_narrowed_terminal_the_pad_stays_inside_the_width(monkeypatch):
+    widths = iter([80, 10])
+    monkeypatch.setattr(events_module, "_width", lambda stream: next(widths))
+    out = io.StringIO()
+    render = TerminalRenderer(out, tty=True)
+    render(_progress_event(0.0, 1, message="a long first progress line"))
+    render(_progress_event(1.0, 2, message="ab"))
+    last = out.getvalue().rsplit("\r", 1)[1]
+    assert last == "  ab".ljust(9)
+
+
 def test_off_a_terminal_progress_is_a_plain_line_now_and_then():
     out = io.StringIO()
     render = TerminalRenderer(out, tty=False, plain_progress_every_s=60.0)

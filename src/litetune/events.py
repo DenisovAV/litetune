@@ -231,7 +231,10 @@ class TerminalRenderer:
             self._progress(event)
             return
         self.close_line()
-        if event.kind == "stage_started":
+        if event.kind == "progress_end":
+            # The next training run's first record prints without waiting.
+            self._last_plain = None
+        elif event.kind == "stage_started":
             print(f"→ {event.stage}", file=self._out, flush=True)
         elif event.kind == "stage_finished":
             print(f"  {event.stage}: {d.get('status')}", file=self._out, flush=True)
@@ -258,7 +261,9 @@ class TerminalRenderer:
             text = text[: max(width - 1, 1)]
             # Padded over the previous line rather than cleared with an ANSI
             # escape, which a console without VT processing prints literally.
-            self._out.write("\r" + text.ljust(self._open_width))
+            # The pad is capped at the same width: after the window narrows,
+            # padding to the old line's length would wrap it.
+            self._out.write("\r" + text.ljust(min(self._open_width, max(width - 1, 1))))
             if epoch_end:
                 self._out.write("\n")
                 self._open_width = 0
