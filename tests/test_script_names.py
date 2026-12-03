@@ -56,6 +56,9 @@ def _undefined_globals(source: str, name: str) -> set[str]:
         ("embed_image_train_script.py", _EMBED_IMAGE_SCRIPT),
         ("embed_image_multitask_train_script.py", _EMBED_IMAGE_MULTITASK_SCRIPT),
     ],
+    # Named by the file alone: an id holding the source goes into the
+    # PYTEST_CURRENT_TEST variable, which Windows refuses past 32767 characters.
+    ids=lambda value: value if value.endswith(".py") else "",
 )
 def test_every_global_a_training_script_reads_is_defined(name, source):
     compile(source, name, "exec")
