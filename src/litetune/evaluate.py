@@ -3307,6 +3307,10 @@ class HuggingFaceBackend:
     # Set when what the script read differs from what the memory policy
     # records reaching it (`devices.environment_mismatch`); `verify` records it.
     mps_environment_mismatch: str | None = None
+    # Set when this call's generation on mps ended in torch's MPS out-of-memory
+    # error and was run again, whole, on the CPU: that attempt's ending, the
+    # memory policy it ran under and what to do about it. `verify` records it.
+    mps_out_of_memory: dict[str, Any] | None = None
     # From this call's run report: the checkpoint's generation settings the
     # script left out of `generate` (`GENERATION_SETTINGS_NOT_APPLIED`).
     generation_settings_not_applied: dict[str, Any] | None = None
@@ -3386,6 +3390,9 @@ class HuggingFaceBackend:
             "mps_refusal": self.mps_refusal,
             "mps_memory_sampled_max": self.mps_memory_sampled_max,
             "mps_environment_seen": self.mps_environment_seen,
+            # The attempt on mps that ran out of memory before this reference
+            # was generated on the CPU; `None` when there was none.
+            "mps_out_of_memory": self.mps_out_of_memory,
             "requirements": envs.shown_requirements(self.env.requirements),
             "decode_declared": self.decode.as_dict(),
             "decode_passed_to_runtime": self.decode_enforced,
@@ -3455,6 +3462,62 @@ class HuggingFaceBackend:
                 ]
             child_env = self.mps_memory.child_env
 
+        generations, proc = self._generate_on(prompts, device_for_run, child_env, events)
+        if (
+            proc is not None
+            and device_for_run == "mps"
+            and proc.returncode != 0
+            and read_returncode(proc.returncode).conclusive
+            and devices.MPS_OOM_RE.search(proc.stderr or "")
+        ):
+            # A Mac short of memory for this model still gets a reference, on
+            # the CPU. Only out of memory: the decision reference
+            # (`decision_verify`) also retries on an MPS device fact, this
+            # path does not. All of it, from the first prompt: rows generated
+            # on mps before the error are not mixed into a CPU run's. Rows
+            # with a picture are retried the same way.
+            logger.warning("the reference ran out of memory on mps; generating it on the CPU")
+            self.mps_out_of_memory = {
+                "returncode": proc.returncode,
+                "stderr_tail": (proc.stderr or "")[-2000:],
+                "advice": devices.mps_oom_advice(self.mps_memory, retried_on_cpu=True),
+                "mps_memory": self.mps_memory.as_dict() if self.mps_memory is not None else None,
+                "mps_limitations": (
+                    list(self.mps_memory.limitations) if self.mps_memory is not None else []
+                ),
+                # What the attempt's own run report said, before the CPU run's
+                # replaces it below.
+                "mps_memory_sampled_max": self.mps_memory_sampled_max,
+                "mps_environment_seen": self.mps_environment_seen,
+                "mps_environment_mismatch": self.mps_environment_mismatch,
+                "rows_generated_on_mps": sum(1 for g in generations if g.ran),
+                "retried_on": "cpu",
+            }
+            if events:
+                events.note(
+                    "the float reference ran out of memory on MPS; starting it again on the "
+                    "CPU from the first prompt",
+                    backend=self.name,
+                )
+            # What follows describes the CPU run; the attempt on mps is in
+            # `mps_out_of_memory`, its memory policy with it.
+            self.mps_memory = None
+            self.mps_memory_sampled_max = None
+            self.mps_environment_seen = None
+            self.mps_environment_mismatch = None
+            self.device = "cpu"
+            self.device_observed = False
+            generations, _ = self._generate_on(prompts, "cpu", None, events)
+        return generations
+
+    def _generate_on(
+        self,
+        prompts: Sequence[str],
+        device_for_run: str | None,
+        child_env: dict[str, str] | None,
+        events: EventStream | None,
+    ) -> tuple[list[Generation], subprocess.CompletedProcess | None]:
+        """One run of the generation script; the process too, when it exited."""
         with tempfile.TemporaryDirectory(prefix="litetune-hf-") as tmp:
             work = Path(tmp)
             script = work / "generate.py"
@@ -3519,12 +3582,12 @@ class HuggingFaceBackend:
                 if isinstance(killed, bytes):
                     killed = killed.decode("utf-8", "surrogateescape")
                 texts, faults = read_jsonl_results(results)
-                return salvage_after_kill(prompts, texts, faults, killed[-2000:], reason)
+                return salvage_after_kill(prompts, texts, faults, killed[-2000:], reason), None
             except OSError as exc:
                 logger.exception("could not start the generation script")
                 reason = f"{type(exc).__name__}: {exc}"
                 self.device = None
-                return [Generation(i, p, harness_error=reason) for i, p in enumerate(prompts)]
+                return [Generation(i, p, harness_error=reason) for i, p in enumerate(prompts)], None
 
             texts, faults = read_jsonl_results(results)
             # The script's own answer wins over the probe's prediction. The
@@ -3534,7 +3597,7 @@ class HuggingFaceBackend:
 
         if run_report is not None:
             self._take_run_report(run_report)
-        return assemble_generations(prompts, texts, proc, faults)
+        return assemble_generations(prompts, texts, proc, faults), proc
 
     def _take_run_report(self, run_report: Mapping[str, Any]) -> bool:
         """Record child observations; say whether it confirmed a device."""
@@ -3593,6 +3656,7 @@ class HuggingFaceBackend:
         self.mps_memory_sampled_max = None
         self.mps_environment_seen = None
         self.mps_environment_mismatch = None
+        self.mps_out_of_memory = None
         self.generation_settings_not_applied = None
         # Before provisioning, which costs minutes: a LITETUNE_DEVICE litetune
         # does not accept stops this reference from running at all, rather

@@ -310,10 +310,29 @@ layer's activations in the backward pass instead of keeping them. Neither
 changes the loss; checkpointing lowers the memory a step needs and makes it
 slower. There is no flag for either, and the metrics record whether
 checkpointing was on and the parameter count that decided it. litetune also records the largest MPS memory counters it sampled. An
-MPS out-of-memory error is reported as the machine's, not the recipe's, and so
-are an operation MPS does not implement, bfloat16 refused before macOS 14 and
-a watermark ratio torch rejected — each with `LITETUNE_DEVICE=cpu` as the way
-forward. PR #63 records one guarded Qwen2.5-0.5B-Instruct training run on MPS
+MPS out-of-memory error is reported as the machine's, not the recipe's. When
+`tune`'s run on `mps` ends in one, the run is started again from the beginning
+on the CPU; the report's `device` is then `cpu`, and `device_probe` still
+records `mps`. First, what the attempt wrote under `model/` and `adapter/` in
+the output directory is removed: a new file, and also a file that was there
+before and that the attempt changed, which is removed rather than restored.
+Files the attempt did not touch stay. If `model/` or `adapter/` is a symlink or
+holds one, or its files cannot be listed before the run or removed after it, there is no
+retry, and the report says why. The CPU run keeps the attempt's dtype and
+micro-batch — float32 and one example per forward unless you passed
+`--dtype` or `--micro-batch-size` — rather than the CPU's defaults. It gets
+its own `--timeout-s`, so the two attempts can take up to twice that. Its
+progress line starts with `CPU retry:`, and the report says that MPS ran out
+of memory among its limitations and in `mps_out_of_memory`, which
+`metrics.json` carries too; `tune` says so before the CPU run starts and in
+its summary. There is no switch to turn this off. `verify`'s float reference,
+for rows with a picture as well, is generated again on the CPU the same way,
+from the first prompt, and says so before it starts, in its summary and in
+the manifest. A CUDA
+out-of-memory error is not retried, and neither is an EmbeddingGemma 2 `tune`
+on `mps`. An operation MPS does not implement, bfloat16 refused before macOS 14
+and a watermark ratio torch rejected are the machine's too, each with
+`LITETUNE_DEVICE=cpu` as the way forward. PR #63 records one guarded Qwen2.5-0.5B-Instruct training run on MPS
 beside a separate CPU baseline with the same 2,400 examples and 300 optimiser
 steps. That is not a general speed claim or a model-quality result: no score,
 CUDA comparison or completed MPS `verify` run has been measured here.
