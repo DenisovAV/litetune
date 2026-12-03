@@ -335,7 +335,8 @@ class ModelRules:
     # --lora-slots` (`lora_export`). `None` for every family whose builder is
     # not Gemma 3's: litetune's base script drives that builder alone, which
     # builds 270M and 1B (FunctionGemma is the 270M's architecture), and the
-    # export was measured on Gemma 3 270M only. `export_hf`, the exporter everything else
+    # export was measured on Gemma 3 270M and 1B and FunctionGemma 270M.
+    # `export_hf`, the exporter everything else
     # uses, has no LoRA inputs at all; only the older
     # `generative.utilities.converter` path does, and only for the families it
     # has a builder for. Gemma 3's builder is the one LiteRT-LM v0.20.0's own

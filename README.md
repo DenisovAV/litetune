@@ -780,7 +780,8 @@ through litetune's usual exporter (`export_hf`) is 456 MB; the same weights
 merged through the slotted base's converter (`--lora-slots 0`) are 284.3 MB, so
 the smaller size of one task is the exporter's doing. What LoRA delivery saves
 is every further task's copy of about 285 MB. Accepted for FunctionGemma 270M
-and Gemma 3 270M and 1B, measured on Gemma 3 270M only. Other families are
+and Gemma 3 270M and 1B, and measured on all three (Gemma 3 270M on macOS, the
+other two on Linux). Other families are
 refused by name, since litetune's slotted export has a builder for Gemma 3 only.
 
 ```bash

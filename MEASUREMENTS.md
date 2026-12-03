@@ -3500,6 +3500,30 @@ above:
 
 All six pairs favour seven projections; no interval was computed.
 
-Not measured: GPU, NPU (a base with slots is not compiled for one), any family other than Gemma 3
-270M, ranks other than 16, and a runtime built from the public LiteRT-LM source, which at v0.20.0
-answers a text LoRA with "Lora is not supported." (`resource_manager.cc`).
+**Gemma 3 1B and FunctionGemma 270M, on Linux.** Measured 2026-11-30 to 2026-12-01 with the same
+protocol on Linux x86-64: LiteRT-LM 0.20.0 from PyPI on its CPU (`Intel(R) Xeon(R) CPU @
+2.30GHz`), training and the float32 reference on an NVIDIA T4 in float32. Rank 16, emotion two
+epochs and banking77 one, the splits of the tables above. These are the first runs of the
+adapter path on the Linux wheel; on every row the file changed the scores by 8.5 to 36 nats and
+a second run without it changed nothing (0 nats), so the file was bound.
+
+| model, task | float32: max per token, top option agrees, accuracy merged / adapter | int8: top option agrees, accuracy merged / adapter | `verify` of the adapter |
+|---|---|---|---|
+| Gemma 3 1B, emotion (500 rows) | 5.9e-5 nats, 1.000, 0.916 / 0.916 | 0.986, 0.912 / 0.910 | passed (reference 0.906, runtime 0.885) |
+| Gemma 3 1B, banking77 | 2.8e-4 nats, 1.000, 0.667 / 0.667 (60 rows) | 0.865, 0.585 / 0.570 (200 rows) | failed_gate: top option the reference's on 0.880 of 200 rows |
+| FunctionGemma 270M, emotion (500 rows) | 8.1e-5 nats, 1.000, 0.922 / 0.922 | 0.978, 0.912 / 0.926 | failed_gate: 7.4 % wrong among 959 answered rows, lower bound 0.0606 against 0.05 |
+| FunctionGemma 270M, banking77 | 1.6e-4 nats, 1.000, 0.500 / 0.500 (60 rows) | 0.790, 0.460 / 0.475 (200 rows) | failed_gate: top option the reference's on 0.815 of 200 rows |
+
+The float32 banking77 rows are 60 because a 200-row run of the 1B model through the runtime did
+not finish within the script's two hours. As on Gemma 3 270M, the failed gates are the decision
+gates, and each float twin matched its reference (4.0e-5 to 7.1e-4 nats on the 1B, 6.2e-5 on
+FunctionGemma emotion). Files: the 1B int8 base is 1,026.3 MB and each adapter 12.0 MB, against
+1,025.1 MB for the same weights merged through the same converter; FunctionGemma's int8 base is
+285.3 MB and each adapter 5.96 MB. Switching on that machine, 4 threads: Gemma 3 1B loaded in
+2.95 s and a session took 998 ms with an adapter already used, 997 ms without one; FunctionGemma
+746 ms and 253 ms against 251 ms. Peak resident memory rose by 10.9 and 11.5 MiB (1B) and 5.9 and
+5.8 MiB (FunctionGemma) as each adapter was first used.
+
+Not measured: GPU, NPU (a base with slots is not compiled for one), Gemma 3 1B and FunctionGemma
+on a Mac, ranks other than 16, and a runtime built from the public LiteRT-LM source, which at
+v0.20.0 answers a text LoRA with "Lora is not supported." (`resource_manager.cc`).

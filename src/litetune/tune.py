@@ -486,7 +486,7 @@ def _refuse_adapter_delivery(
         reason = (
             f"{request.model} ({family}): litetune can export a base with LoRA input slots only "
             "for families whose litert-torch builder is Gemma 3's (FunctionGemma, Gemma 3 270M "
-            "and 1B); measured on Gemma 3 270M only. litert-torch's `export_hf` has no LoRA "
+            "and 1B); measured on all three. litert-torch's `export_hf` has no LoRA "
             "inputs, and litetune drives its older converter through Gemma 3's builder alone; "
             "train with --delivery merged"
         )

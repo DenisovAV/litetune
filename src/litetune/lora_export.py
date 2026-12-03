@@ -575,7 +575,7 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
                 EXPORT_CHECK,
                 f"{base_model} ({family}): litetune exports LoRA slots only for families whose "
                 "litert-torch builder is Gemma 3's (FunctionGemma, Gemma 3 270M and 1B); "
-                "measured on Gemma 3 270M only",
+                "measured on Gemma 3 270M and 1B and FunctionGemma 270M",
                 observed={"model": base_model},
             )
         )
