@@ -32,7 +32,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import IO, Any, NoReturn
 
-from litetune import envs, jsonfile, models
+from litetune import envs, jsonfile, models, verify_rows
 from litetune._version import __version__
 from litetune.bundle import (
     BundleError,
@@ -540,6 +540,22 @@ def _add_verify(sub) -> None:
         help=(
             "embedding checkpoints: download Google's file at the pinned revision (the 440m "
             "text-vision file for a checkpoint tuned on images) and measure the gain over it"
+        ),
+    )
+    verify.add_argument(
+        verify_rows.FLAG,
+        type=Path,
+        metavar="PATH",
+        help=(
+            "write every scored held-out row to PATH, one JSON object per line: its index, "
+            "prompt and target, each side's answer (the text, and under tool-call the call it "
+            "was read as), each side's verdict, whether the two agree, and candidate_wrong. The "
+            "rows stay in this file: the manifest records only its path, sha256 and counts, and "
+            "the summary one line. A PATH that exists is refused before anything runs. The "
+            "candidate's wrong rows: jq -c 'select(.candidate_wrong)' PATH. A decision "
+            "checkpoint writes every held-out row, with candidate null where the runtime did not "
+            "score it (see --engine-rows); an embedding checkpoint is refused, having no one "
+            "answer per row"
         ),
     )
     verify.add_argument("--json", action="store_true", help="write the manifest to stdout")
@@ -1338,6 +1354,7 @@ def _verify(args: argparse.Namespace) -> int:
         train_data=args.train_data,
         base_litertlm=args.base_litertlm,
         with_base=args.with_base,
+        dump_rows=args.dump_rows,
         # `is not None`, not truthiness: `--max-tokens 0` is a request this
         # cannot honour, and silently substituting the default would report a
         # limit the run did not use.
@@ -1441,10 +1458,12 @@ def summarise_decision(manifest: dict) -> list[str]:
 
 def summarise(manifest: dict) -> list[str]:
     """The human-readable result. Every number printed carries n and its interval."""
+    rows_line = verify_rows.pointer(manifest.get("rows_file"))
+    rows_lines = [rows_line] if rows_line else []
     if _mapping(manifest.get("scorer")).get("name") == SCORER:
-        return summarise_decision(manifest)
+        return summarise_decision(manifest) + rows_lines
     if _mapping(manifest.get("scorer")).get("name") == EMBEDDING_SCORER:
-        return summarise_embedding_verify(manifest)
+        return summarise_embedding_verify(manifest) + rows_lines
     status = manifest.get("status")
     lines = [f"status: {status}"]
 
@@ -1540,6 +1559,7 @@ def summarise(manifest: dict) -> list[str]:
             )
     if reasoning:
         lines.append(f"  reasoning removed before scoring: {', '.join(reasoning)}")
+    lines.extend(rows_lines)
 
     for limitation in manifest.get("limitations", []):
         lines.append(f"  note: {limitation}")

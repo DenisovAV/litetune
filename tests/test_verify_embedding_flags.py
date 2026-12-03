@@ -165,6 +165,25 @@ def test_a_generative_flag_on_an_embedding_checkpoint_is_refused_by_name(tmp_pat
     assert "not apply to an embedding checkpoint" in _checks_text(result)
 
 
+def test_dump_rows_on_an_embedding_checkpoint_is_refused_and_writes_nothing(tmp_path):
+    from litetune.cli import summarise
+
+    model, heldout = _files(tmp_path)
+    reference = _embedding_checkpoint(tmp_path)
+    dump = tmp_path / "dumped.jsonl"
+
+    result = run_verify(
+        VerifyRequest(model=model, reference=str(reference), data=heldout, dump_rows=dump)
+    )
+
+    assert result.status is Status.FAILED_HARNESS
+    (check,) = _failed_checks(result)
+    assert "--dump-rows is not written for an embedding checkpoint" in check["detail"]
+    assert not dump.exists()
+    assert result.manifest["rows_file"]["written"] is False
+    assert any(line.startswith("  rows: not written -- ") for line in summarise(result.manifest))
+
+
 def test_the_base_flags_name_the_text_vision_file_for_image_checkpoints():
     import argparse
 

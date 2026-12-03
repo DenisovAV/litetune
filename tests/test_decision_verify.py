@@ -1684,6 +1684,256 @@ def test_run_verify_measures_a_decision_checkpoint_by_option_scoring(split, tmp_
     assert lines[0] == "status: passed"
     assert any(line.startswith("  decision: choice, 4 options, temperature ") for line in lines)
     assert any(line.startswith("  cost: ") and "mode plain" in line for line in lines)
+    # Per-row answers travel to `verify` beside the fields and never into the
+    # manifest: they carry prompts.
+    assert "rows_file" not in manifest
+    assert "_rows" not in manifest
+    assert "text 0 about" not in json.dumps(manifest)
+
+
+def _verify_decision_through_run_verify(s, tmp_path, monkeypatch, **kwargs):
+    from litetune import envs
+    from litetune.verify import VerifyRequest, run_verify
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "litetune.json").write_text(json.dumps(s["record"]), encoding="utf-8")
+    (checkpoint / "config.json").write_text('{"model_type": "gemma3_text"}', encoding="utf-8")
+    model = tmp_path / "model.litertlm"
+    model.write_bytes(b"bundle")
+    fake = FakeScoringEnv("any")
+    monkeypatch.setattr(
+        envs.StageEnv, "run", lambda self, argv, timeout=None, env=None: fake.run(argv, timeout)
+    )
+    monkeypatch.setattr(envs.StageEnv, "provision", lambda self, events=None, force=False: None)
+    return run_verify(
+        VerifyRequest(
+            model=model,
+            reference=str(checkpoint),
+            data=s["heldout"],
+            calibration=s["calibration"],
+            **kwargs,
+        )
+    )
+
+
+def test_dumped_decision_rows_name_each_sides_option_on_every_heldout_row(
+    split, tmp_path, monkeypatch
+):
+    from litetune.cli import summarise
+
+    s = split()
+    # Not rows.jsonl: the fixture's own source rows are there.
+    dump = tmp_path / "dumped.jsonl"
+
+    result = _verify_decision_through_run_verify(
+        s, tmp_path, monkeypatch, engine_rows=7, dump_rows=dump
+    )
+
+    assert result.status.value == "passed", result.manifest["checks"]
+    held = [json.loads(line) for line in s["heldout"].read_text().splitlines()]
+    lines = [json.loads(line) for line in dump.read_text(encoding="ascii").splitlines()]
+    assert [line["index"] for line in lines] == list(range(len(held)))
+    assert [line["prompt"] for line in lines] == [h["prompt"] for h in held]
+    expected = [h.get("target", h.get("completion")) for h in held]
+    assert [line["target"] for line in lines] == expected
+    # The runtime scored seven rows spread through the file; the rest are null.
+    picked = [((2 * i + 1) * len(held)) // 14 for i in range(7)]
+    assert [line["index"] for line in lines if line["candidate"] is not None] == picked
+    unscored = next(line for line in lines if line["candidate"] is None)
+    assert unscored["candidate_wrong"] is None and unscored["same_verdict"] is None
+    for line in lines:
+        ref = line["reference"]
+        assert ref["top_option"] in s["decision"].ids
+        assert ref["top_correct"] == (ref["top_option"] == line["target"])
+        assert ref["answer"] in (*s["decision"].ids, None)
+        assert line["in_scope"] == (line["target"] != "none_of_these")
+    # The file agrees with the scores: the reference's in-scope top options are
+    # its accuracy, and its out-of-scope rows judged right are the share the
+    # fitted rule rejected.
+    measured = result.manifest["measurements"]["reference"]
+    inside = [line["reference"] for line in lines if line["in_scope"]]
+    outside = [line["reference"] for line in lines if not line["in_scope"]]
+    assert outside, "the fixture has out-of-scope rows"
+    assert sum(r["top_correct"] for r in inside) / len(inside) == measured["accuracy"]
+    assert sum(r["correct"] for r in outside) / len(outside) == pytest.approx(
+        measured["out_of_scope_rejected"]
+    )
+    scored = [line for line in lines if line["candidate"] is not None]
+    for line in scored:
+        assert line["candidate_wrong"] is (not line["candidate"]["correct"])
+    block = result.manifest["rows_file"]
+    assert block["written"] is True
+    assert (block["rows"], block["candidate_scored"]) == (len(held), 7)
+    assert block["candidate_wrong"] == sum(1 for line in scored if line["candidate_wrong"])
+    assert "_rows" not in result.manifest
+    assert held[0]["prompt"] not in json.dumps(result.manifest)
+    pointer = [line for line in summarise(result.manifest) if line.startswith("  rows: ")]
+    assert pointer == [
+        f"  rows: {block['candidate_wrong']} of 7 candidate answers wrong; rows in {dump}"
+    ]
+
+
+def _one_row_dump(
+    expected: str,
+    choice: str,
+    top: float,
+    threshold: float | None,
+    reference: tuple[str, float] | None = None,
+):
+    """One held-out row through `decision_rows`; the reference answers as the
+    runtime does unless `reference` gives its (top option, probability)."""
+    from litetune.decision_verify import Answers, DecisionRows, decision_rows
+    from litetune.decisions import Decision, Option
+
+    decision = Decision("choice", "Which emotion?", tuple(Option(o) for o in OPTIONS), "none")
+    ids = decision.ids
+    held = DecisionRows(Path("heldout.jsonl"), ("a state",), (ids.index(expected),))
+    answers = Answers(choice=(ids.index(choice),), top=(top,), probabilities=((top,),))
+    ref_choice, ref_top = reference if reference is not None else (choice, top)
+    ref_answers = Answers(
+        choice=(ids.index(ref_choice),), top=(ref_top,), probabilities=((ref_top,),)
+    )
+    fit = calibration.Fit(
+        temperature=1.0,
+        rule=calibration.C2 if threshold is not None else None,
+        abstain_below=threshold,
+        in_scope_rows=1,
+        out_of_scope_rows=1,
+        nll=0.0,
+        nll_at_1=0.0,
+    )
+    (row,) = decision_rows(decision, held, [0], ref_answers, answers, fit, ids.index("none"))
+    return row
+
+
+def test_one_top_option_on_both_sides_across_the_threshold_is_two_answers():
+    """The runtime keeps the reference's top option but falls under the
+    threshold: the application abstains on one side and answers on the other."""
+    row = _one_row_dump("joy", "joy", 0.4, threshold=0.5, reference=("joy", 0.9))
+
+    assert row["candidate"]["top_probability"] == 0.4
+    assert row["reference"]["top_probability"] == 0.9
+    assert row["candidate"]["top_option"] == row["reference"]["top_option"] == "joy"
+    assert (row["candidate"]["answer"], row["reference"]["answer"]) == (None, "joy")
+    assert row["same_answer"] is False
+    assert row["same_verdict"] is False
+    assert row["candidate_wrong"] is True
+
+
+def test_both_sides_answering_alike_agree():
+    row = _one_row_dump("joy", "anger", 0.9, threshold=0.5, reference=("anger", 0.8))
+
+    assert row["same_answer"] is True
+    assert row["same_verdict"] is True
+    assert row["candidate_wrong"] is True
+
+
+def test_a_fault_assembling_decision_rows_never_reaches_a_verify_without_the_flag(
+    split, tmp_path, monkeypatch
+):
+    import litetune.decision_verify as dv
+
+    def broken(*args, **kwargs):
+        raise KeyError("top_option")
+
+    monkeypatch.setattr(dv, "decision_rows", broken)
+    result = _verify_decision_through_run_verify(split(), tmp_path, monkeypatch, engine_rows=7)
+
+    assert result.status.value == "passed", result.manifest["checks"]
+    assert "rows_file" not in result.manifest
+
+
+def test_a_fault_assembling_decision_rows_keeps_the_measured_status(split, tmp_path, monkeypatch):
+    import litetune.decision_verify as dv
+
+    def broken(*args, **kwargs):
+        raise KeyError("top_option")
+
+    monkeypatch.setattr(dv, "decision_rows", broken)
+    dump = tmp_path / "dumped.jsonl"
+    result = _verify_decision_through_run_verify(
+        split(), tmp_path, monkeypatch, engine_rows=7, dump_rows=dump
+    )
+
+    assert result.status.value == "passed", result.manifest["checks"]
+    assert not dump.exists()
+    assert result.manifest["rows_file"]["written"] is False
+    assert "KeyError" in result.manifest["rows_file"]["reason"]
+
+
+def test_a_decision_verify_that_ends_before_scoring_says_why_there_are_no_rows(split, tmp_path):
+    from litetune.verify import VerifyRequest, run_verify
+
+    s = split()
+    cp = _checkpoint(tmp_path, {"base_model": "google/gemma-3-270m-it"})
+    model = tmp_path / "model.litertlm"
+    model.write_bytes(b"bundle")
+    dump = tmp_path / "dumped.jsonl"
+
+    result = run_verify(
+        VerifyRequest(
+            model=model,
+            reference=str(cp),
+            data=s["heldout"],
+            calibration=s["calibration"],
+            dump_rows=dump,
+        )
+    )
+
+    assert result.status.value == "failed_harness"
+    assert not dump.exists()
+    block = result.manifest["rows_file"]
+    assert block["written"] is False
+    assert "failed_harness before both sides were scored" in block["reason"]
+
+
+@pytest.mark.parametrize(
+    ("top", "answer", "correct"),
+    [
+        # Below the threshold the application abstains: the rule rejected the
+        # row, which `out_of_scope_rejected` counts as right.
+        (0.4, None, True),
+        # Above it the application answers a real option: wrong.
+        (0.9, "joy", False),
+    ],
+)
+def test_an_out_of_scope_row_is_judged_by_what_the_application_does(top, answer, correct):
+    row = _one_row_dump("none", "joy", top, threshold=0.5)
+
+    assert row["in_scope"] is False
+    assert row["candidate"]["top_option"] == "joy"
+    assert row["candidate"]["top_correct"] is False
+    assert row["candidate"]["answer"] == answer
+    assert row["candidate"]["correct"] is correct
+    assert row["candidate_wrong"] is (not correct)
+
+
+def test_without_a_rule_an_out_of_scope_row_is_right_when_sent_to_the_none_option():
+    assert _one_row_dump("none", "none", 0.9, threshold=None)["candidate"]["correct"] is True
+    assert _one_row_dump("none", "joy", 0.9, threshold=None)["candidate"]["correct"] is False
+
+
+def test_an_in_scope_row_the_application_abstains_on_is_not_a_right_answer():
+    row = _one_row_dump("joy", "joy", 0.4, threshold=0.5)
+
+    assert row["in_scope"] is True
+    assert row["candidate"]["top_correct"] is True
+    assert row["candidate"]["answer"] is None
+    assert row["candidate"]["correct"] is False
+
+
+def test_a_decision_rows_path_that_exists_is_refused_before_scoring(split, tmp_path, monkeypatch):
+    s = split()
+    dump = tmp_path / "dumped.jsonl"
+    dump.write_text("kept\n", encoding="utf-8")
+
+    result = _verify_decision_through_run_verify(s, tmp_path, monkeypatch, dump_rows=dump)
+
+    assert result.status.value == "failed_harness"
+    assert dump.read_text(encoding="utf-8") == "kept\n"
+    assert "already exists" in result.manifest["rows_file"]["reason"]
+    assert "_rows" not in result.manifest
 
 
 def test_a_checkpoint_with_no_decision_and_no_calibration_is_verified_as_before(tmp_path):
