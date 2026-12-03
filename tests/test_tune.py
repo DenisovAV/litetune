@@ -1057,12 +1057,69 @@ def test_progress_records_reach_the_event_stream_before_the_epoch_losses(trainer
         (2, 8, False),
         (2, 10, True),
     ]
-    assert progress[0]["eta_seconds"] == 7.0
-    assert progress[0]["message"].startswith("epoch 1/2  step 3/10  loss 1.2500")
+    # No estimate before step 5 (`progress.ESTIMATE_AFTER_STEPS`); from then
+    # on, eight steps in 8 s with two to go.
+    assert progress[0]["eta_seconds"] is None
+    assert progress[0]["message"] == "epoch 1/2  step 3/10  loss 1.2500"
+    assert progress[2]["eta_seconds"] == 2.0
     first_loss = next(
         i for i, e in enumerate(seen) if e.kind == "metric" and e.data["name"] == "train.loss"
     )
     assert max(i for i, kind in enumerate(kinds) if kind == "progress") < first_loss
+
+
+def test_a_stale_progress_file_that_cannot_be_removed_turns_progress_off(
+    trainer, request_for, caplog
+):
+    stale = request_for().output_dir / "progress.jsonl"
+    stale.mkdir(parents=True)
+    seen: list = []
+    events = EventStream(echo_json=False)
+    events.subscribe(seen.append)
+
+    with caplog.at_level("WARNING", logger="litetune.progress"):
+        result = run_tune(request_for(), events=events)
+
+    assert result.ok
+    assert trainer.configs[0]["progress_out"] is None
+    assert [e for e in seen if e.kind == "progress"] == []
+    assert "no progress this run" in caplog.text
+
+
+def test_a_renderer_that_fails_on_progress_does_not_fail_the_run(trainer, request_for, caplog):
+    events = EventStream(echo_json=False)
+
+    def closed_stderr(event) -> None:
+        if event.kind.startswith("progress"):
+            raise ValueError("I/O operation on closed file")
+
+    events.subscribe(closed_stderr)
+    with caplog.at_level("WARNING", logger="litetune.progress"):
+        result = run_tune(request_for(), events=events)
+
+    assert result.ok
+    assert "progress reporting stopped" in caplog.text
+
+
+def test_cli_log_records_and_messages_end_an_open_progress_line(capsys):
+    import logging
+
+    from litetune import cli
+    from litetune.events import CloseProgressLine, TerminalRenderer
+
+    handler = logging.StreamHandler()
+    root = logging.getLogger()
+    root.addHandler(handler)
+    try:
+        cli._close_progress_line_before_logs()
+        cli._close_progress_line_before_logs()
+        assert sum(isinstance(f, CloseProgressLine) for f in handler.filters) == 1
+    finally:
+        root.removeHandler(handler)
+    render = TerminalRenderer(sys.stderr, tty=True)
+    render(EventStream(echo_json=False).emit("progress", message="step 1"))
+    cli._say("interrupted")
+    assert capsys.readouterr().err == "\r  step 1\ninterrupted\n"
 
 
 def test_a_run_whose_script_writes_no_progress_finishes_as_before(trainer, request_for):
@@ -1100,7 +1157,8 @@ def test_malformed_progress_is_skipped_and_the_run_finishes(trainer, request_for
 
     assert result.ok
     assert [e.data["step"] for e in seen if e.kind == "progress"] == [5]
-    assert caplog.text.count("skipping a progress record") == 2
+    assert caplog.text.count("skipping a progress record") == 1
+    assert "2 progress records in all did not parse" in caplog.text
     assert "an unfinished progress record" in caplog.text
 
 
@@ -1957,6 +2015,20 @@ def test_the_real_script_appends_progress_the_parent_can_read(request_for, stub_
     assert {(r.epochs, r.steps) for r in records} == {(2, 10)}
     metrics = json.loads((request.output_dir / "metrics.json").read_text())
     assert [r.loss for r in records if r.epoch_end] == [e["loss"] for e in metrics["epochs"]]
+
+
+def test_the_real_script_reports_fractional_epochs_as_requested(request_for, stub_env):
+    from litetune.progress import ProgressRecord, describe
+
+    request = request_for(epochs=1.5, batch_size=8)
+    progress = request.output_dir / "progress.jsonl"
+    proc = run_real_script(request, stub_env, progress_out=progress)
+    assert proc.returncode == 0, proc.stderr
+
+    records = [ProgressRecord.parse(line) for line in progress.read_text().splitlines()]
+    # Five steps, then round(0.5 * 5) = 2 of the second epoch.
+    assert [(r.epoch, r.step) for r in records if r.epoch_end] == [(1, 5), (2, 7)]
+    assert describe(records[-1]).startswith("epoch 2/1.5  step 7/7")
 
 
 def test_the_real_script_trains_on_when_progress_cannot_be_written(request_for, stub_env):

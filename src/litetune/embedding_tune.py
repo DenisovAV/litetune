@@ -90,7 +90,12 @@ from litetune.prepare import (
     refuse_image_and_prompt,
     rows_are_images,
 )
-from litetune.progress import PROGRESS_FILE_NAME, PROGRESS_SCRIPT_SOURCE, ProgressWatcher
+from litetune.progress import (
+    PROGRESS_FILE_NAME,
+    PROGRESS_SCRIPT_SOURCE,
+    ProgressWatcher,
+    fresh_progress_file,
+)
 from litetune.storage import hash_file
 from litetune.tune import (
     _GPU_FAILURE_RE,
@@ -2991,14 +2996,14 @@ def run_embedding_tune(
             metrics_out=metrics_out,
             device=probe.device,
         )
-    # Where the script appends progress while it trains (`litetune.progress`).
-    progress_out = workspace / PROGRESS_FILE_NAME
-    spec = {**spec, "progress_out": str(progress_out)}
+    # Where the script appends progress while it trains (`litetune.progress`),
+    # a previous attempt's records removed; None, and no progress, where they
+    # cannot be.
+    progress_out = fresh_progress_file(workspace / PROGRESS_FILE_NAME)
+    spec = {**spec, "progress_out": str(progress_out) if progress_out is not None else None}
     spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
-    # A previous attempt's metrics would be read as this one's, and its
-    # progress records as this one's progress.
+    # A previous attempt's metrics would be read as this one's.
     metrics_out.unlink(missing_ok=True)
-    progress_out.unlink(missing_ok=True)
     # Likewise a previous run's record: if this run fails after the script
     # overwrote the weights, the old record would sit beside weights it does not describe.
     (request.model_dir / models.PROVENANCE_NAME).unlink(missing_ok=True)

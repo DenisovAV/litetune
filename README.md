@@ -413,7 +413,8 @@ While step 2 trains, `tune` prints a progress line on stderr, such as
 `epoch 1/2  step 120/350  loss 0.2100  about 14 min of training left`. On a
 terminal the line updates in place; in a log it is printed every two minutes
 and at the end of each epoch. The estimate is the pace of the steps so far and
-covers the training loop only, not the merge and save after it. The loss is
+covers the training loop only, not the merge and save after it; it appears
+from step 5 or a tenth of the steps, whichever is later. The loss is
 the epoch's mean so far. The same records are kept in
 `<output-dir>/progress.jsonl`, and `--json` output on stdout does not include
 them. An EmbeddingGemma 2 `tune` shows the same line; on a text split its loss

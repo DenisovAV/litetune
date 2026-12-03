@@ -6,22 +6,34 @@ scripts' other helpers are, and the reader is pointed at files this test writes.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import logging
+import os
+import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from litetune.events import Event, EventStream, TerminalRenderer
+from litetune import events as events_module
+from litetune.events import (
+    CloseProgressLine,
+    Event,
+    EventStream,
+    TerminalRenderer,
+    close_progress_lines,
+)
 from litetune.progress import (
     PROGRESS_SCRIPT_SOURCE,
     ProgressRecord,
     ProgressWatcher,
     describe,
     format_eta,
+    fresh_progress_file,
 )
 
 
@@ -68,7 +80,11 @@ def test_a_record_without_a_loss_yet_parses():
         _line(step=101),
         _line(epoch=3),
         _line(loss="0.2"),
-        _line(loss=float("nan")),
+        _line(loss=True),
+        _line(epochs=0),
+        _line(epochs="2"),
+        _line(epochs=float("inf")),
+        _line(epoch=4, epochs=2.5),
         _line(seconds=-1.0),
         _line(seconds=None),
         _line(epoch_end="yes"),
@@ -80,6 +96,21 @@ def test_anything_else_is_refused(line):
         ProgressRecord.parse(line)
 
 
+@pytest.mark.parametrize(("value", "shown"), [("NaN", "nan"), ("Infinity", "inf")])
+def test_a_diverged_loss_is_a_record_and_is_shown_as_it_is(value, shown):
+    # What `json.dumps` writes for float("nan") and float("inf"): a diverged
+    # run must keep moving its line, not have every record dropped.
+    record = ProgressRecord.parse(_line().replace("0.21", value))
+    assert describe(record).split("  ")[2] == f"loss {shown}"
+
+
+def test_fractional_epochs_are_shown_as_requested():
+    record = ProgressRecord.parse(_line(epoch=3, epochs=2.5, step=90))
+    assert record.epochs == 2.5
+    assert describe(record).startswith("epoch 3/2.5  step 90/100")
+    assert describe(ProgressRecord.parse(_line(epochs=2.0))).startswith("epoch 1/2  ")
+
+
 def test_the_estimate_is_the_pace_so_far_times_what_is_left():
     # Ten steps in 20 s, ninety to go: 180 s.
     assert ProgressRecord.parse(_line()).eta_seconds() == pytest.approx(180.0)
@@ -87,6 +118,25 @@ def test_the_estimate_is_the_pace_so_far_times_what_is_left():
 
 def test_there_is_no_estimate_before_a_step():
     assert ProgressRecord.parse(_line(step=0, seconds=0.0)).eta_seconds() is None
+
+
+@pytest.mark.parametrize(
+    ("steps", "first_estimated"),
+    [
+        # 10% of 136 steps, rounded up, is 14: the gemma-3-270m run whose
+        # 43 s first step made step 1 read "about 1 h 37 min" for a 26 min run.
+        (136, 14),
+        # Never before step 5, however short the run.
+        (10, 5),
+    ],
+)
+def test_there_is_no_estimate_until_a_few_steps_have_passed(steps, first_estimated):
+    before = ProgressRecord.parse(_line(step=first_estimated - 1, steps=steps, seconds=60.0))
+    after = ProgressRecord.parse(_line(step=first_estimated, steps=steps, seconds=60.0))
+    assert before.eta_seconds() is None
+    assert describe(before).endswith(f"step {first_estimated - 1}/{steps}  loss 0.2100")
+    assert after.eta_seconds() is not None
+    assert describe(after).endswith("of training left")
 
 
 @pytest.mark.parametrize(
@@ -137,28 +187,77 @@ def test_only_complete_lines_are_read_and_a_partial_one_waits(tmp_path):
     path = tmp_path / "progress.jsonl"
     events, seen = _collect()
     watcher = ProgressWatcher(path, events)
-    first, second = _line(step=1), _line(step=2)
+    first, second = _line(step=1), _line(step=20)
     path.write_text(first + second[:10], encoding="utf-8")
     watcher.read_new()
     assert [e.data["step"] for e in seen] == [1]
     with path.open("a", encoding="utf-8") as handle:
         handle.write(second[10:])
     watcher.read_new()
-    assert [e.data["step"] for e in seen] == [1, 2]
+    assert [e.data["step"] for e in seen] == [1, 20]
     assert seen[1].kind == "progress"
-    assert seen[1].data["eta_seconds"] == pytest.approx(20.0 / 2 * 98, abs=0.1)
+    assert seen[0].data["eta_seconds"] is None
+    assert seen[1].data["eta_seconds"] == pytest.approx(20.0 / 20 * 80, abs=0.1)
 
 
-def test_a_line_that_does_not_parse_is_logged_and_skipped(tmp_path, caplog):
+def test_lines_that_do_not_parse_are_skipped_and_warned_about_once(tmp_path, caplog):
     path = tmp_path / "progress.jsonl"
-    path.write_bytes(b"garbage\n\xff\xfe\n\n" + _line(step=3).encode())
+    path.write_bytes(b"garbage\n\xff\xfe\n\n" + _line(step=3).encode() + b"[]\n")
     events, seen = _collect()
-    watcher = ProgressWatcher(path, events)
     with caplog.at_level(logging.WARNING, logger="litetune.progress"):
+        with ProgressWatcher(path, events, poll_s=3600) as watcher:
+            watcher.read_new()
+            watcher.read_new()
+    assert [e.data["step"] for e in seen if e.kind == "progress"] == [3]
+    assert (watcher.records, watcher.malformed) == (1, 3)
+    assert caplog.text.count("skipping a progress record") == 1
+    assert "3 progress records in all did not parse" in caplog.text
+
+
+def test_a_subscriber_that_fails_on_the_last_read_does_not_fail_the_block(tmp_path, caplog):
+    path = tmp_path / "progress.jsonl"
+    events = EventStream(echo_json=False)
+
+    def closed_stderr(event: Event) -> None:
+        raise ValueError("I/O operation on closed file")
+
+    events.subscribe(closed_stderr)
+    with caplog.at_level(logging.WARNING, logger="litetune.progress"):
+        with ProgressWatcher(path, events, poll_s=3600):
+            path.write_text(_line(), encoding="utf-8")
+    assert "progress reporting stopped" in caplog.text
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_the_watcher_ends_the_progress_line_however_the_block_ends(tmp_path, raises):
+    path = tmp_path / "progress.jsonl"
+    events, seen = _collect()
+    with pytest.raises(TimeoutError) if raises else contextlib.nullcontext():
+        with ProgressWatcher(path, events, poll_s=0.01) as watcher:
+            path.write_text(_line(), encoding="utf-8")
+            while not watcher.records:
+                time.sleep(0.01)
+            if raises:
+                raise TimeoutError
+    assert [e.kind for e in seen] == ["progress", "progress_end"]
+
+
+def test_a_watcher_with_no_file_does_nothing(tmp_path):
+    events, seen = _collect()
+    with ProgressWatcher(None, events) as watcher:
         watcher.read_new()
-    assert [e.data["step"] for e in seen] == [3]
-    assert (watcher.records, watcher.malformed) == (1, 2)
-    assert caplog.text.count("skipping a progress record") == 2
+    assert seen == []
+
+
+def test_a_stale_file_that_cannot_be_removed_turns_progress_off(tmp_path, caplog):
+    stale = tmp_path / "progress.jsonl"
+    stale.mkdir()
+    with caplog.at_level(logging.WARNING, logger="litetune.progress"):
+        assert fresh_progress_file(stale) is None
+    assert "no progress this run" in caplog.text
+    (tmp_path / "other.jsonl").write_text("old\n", encoding="utf-8")
+    assert fresh_progress_file(tmp_path / "other.jsonl") == tmp_path / "other.jsonl"
+    assert not (tmp_path / "other.jsonl").exists()
 
 
 def test_a_file_that_cannot_be_read_stops_progress_and_says_so(tmp_path, caplog):
@@ -184,7 +283,8 @@ def test_the_watcher_reads_while_the_block_runs_and_drains_at_the_end(tmp_path):
         assert arrived.wait(timeout=10)
         with path.open("a", encoding="utf-8") as handle:
             handle.write(_line(step=2, epoch_end=True))
-    assert [e.data["step"] for e in seen] == [1, 2]
+    assert [e.data.get("step") for e in seen] == [1, 2, None]
+    assert seen[-1].kind == "progress_end"
 
 
 def test_the_watcher_does_not_drain_when_the_block_raised(tmp_path):
@@ -230,6 +330,18 @@ def test_the_script_writes_the_first_step_then_at_most_every_few_seconds(script_
         (4, 0.6, 7.0, True),
     ]
     assert {(r.epochs, r.steps) for r in _written(path)} == {(2, 4)}
+
+
+def test_the_script_writes_fractional_epochs_and_a_diverged_loss_as_they_are(
+    script_progress, tmp_path
+):
+    progress_class, _ = script_progress
+    path = tmp_path / "progress.jsonl"
+    progress = progress_class(str(path), 2.5, 12)
+    progress.epoch_end(3, 12, float("nan"))
+    (record,) = _written(path)
+    assert record.epochs == 2.5
+    assert record.loss is not None and record.loss != record.loss
 
 
 def test_a_callable_loss_is_read_only_when_a_record_is_written(script_progress, tmp_path):
@@ -317,3 +429,69 @@ def test_the_renderer_asks_the_stream_whether_it_is_a_terminal():
     out = Terminal()
     TerminalRenderer(out)(_progress_event(0.0, 1))
     assert out.getvalue() == "\r  step 1"
+
+
+def test_the_end_of_progress_ends_an_open_line_and_only_an_open_one():
+    out = io.StringIO()
+    render = TerminalRenderer(out, tty=True)
+    render(Event(kind="progress_end"))
+    assert out.getvalue() == ""
+    render(_progress_event(0.0, 1))
+    render(Event(kind="progress_end"))
+    render(Event(kind="progress_end"))
+    assert out.getvalue() == "\r  step 1\n"
+
+
+def test_a_log_record_starts_on_its_own_line(caplog):
+    out = io.StringIO()
+    render = TerminalRenderer(out, tty=True)
+    handler = logging.StreamHandler(out)
+    handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+    handler.addFilter(CloseProgressLine())
+    log = logging.getLogger("litetune.test_progress_line")
+    log.addHandler(handler)
+    try:
+        render(_progress_event(0.0, 1))
+        log.warning("training timed out")
+    finally:
+        log.removeHandler(handler)
+    assert out.getvalue() == "\r  step 1\nWARNING training timed out\n"
+
+
+def test_closing_progress_lines_reaches_every_renderer():
+    first, second = io.StringIO(), io.StringIO()
+    renderers = [TerminalRenderer(first, tty=True), TerminalRenderer(second, tty=True)]
+    renderers[0](_progress_event(0.0, 1))
+    close_progress_lines()
+    close_progress_lines()
+    assert (first.getvalue(), second.getvalue()) == ("\r  step 1\n", "")
+
+
+def test_a_stream_without_isatty_or_no_stream_at_all_is_not_a_terminal(monkeypatch):
+    class WriteOnly:
+        def __init__(self) -> None:
+            self.text = ""
+
+        def write(self, text: str) -> int:
+            self.text += text
+            return len(text)
+
+        def flush(self) -> None:
+            pass
+
+    out = WriteOnly()
+    TerminalRenderer(out)(_progress_event(0.0, 1))
+    assert out.text == "  step 1\n"
+    # pythonw: no console, so no sys.stderr.
+    monkeypatch.setattr(sys, "stderr", None)
+    TerminalRenderer()(_progress_event(0.0, 1))
+
+
+def test_on_a_terminal_the_line_is_cut_to_its_width(monkeypatch):
+    monkeypatch.setattr(
+        events_module.shutil, "get_terminal_size", lambda fallback=None: os.terminal_size((12, 24))
+    )
+    out = io.StringIO()
+    TerminalRenderer(out, tty=True)(_progress_event(0.0, 1, message="epoch 1/2  step 3/10"))
+    # One column short of the width, so the cursor never wraps to a new row.
+    assert out.getvalue() == "\r  epoch 1/2"

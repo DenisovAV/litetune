@@ -23,6 +23,7 @@ import json
 import logging
 import math
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -42,6 +43,11 @@ PROGRESS_EVERY_S = 5.0
 
 # How often the parent looks at the file. A choice, like the one above.
 POLL_S = 1.0
+
+# No time estimate before this many optimiser steps, or this fraction of the
+# run's steps if that is more (`estimate_from`). Choices, not measurements.
+ESTIMATE_AFTER_STEPS = 5
+ESTIMATE_AFTER_FRACTION = 0.1
 
 # The script half. Training scripts cannot import litetune, so this text is
 # concatenated into each of them, as `devices.MPS_SCRIPT_SOURCE` is. It uses
@@ -91,9 +97,11 @@ class Progress:
         if self.path is None or self.broken:
             return
         value = loss() if callable(loss) else loss
+        # `epochs` as requested, which may be fractional (2.5); a NaN or
+        # infinite loss is written as JSON's NaN/Infinity, as json.dumps does.
         record = {
             "epoch": int(epoch),
-            "epochs": int(self.epochs),
+            "epochs": self.epochs,
             "step": int(step),
             "steps": int(self.steps),
             "loss": None if value is None else float(value),
@@ -120,7 +128,9 @@ class ProgressRecord:
     """One record a training script appended, checked."""
 
     epoch: int
-    epochs: int
+    # As requested: a fractional number of epochs (`tune.epoch_schedule`)
+    # runs ceil(epochs) of them, the last one partial.
+    epochs: float
     step: int
     steps: int
     loss: float | None
@@ -136,17 +146,24 @@ class ProgressRecord:
             raise ValueError(f"not JSON: {exc}") from exc
         if not isinstance(data, dict):
             raise ValueError(f"not a JSON object: {type(data).__name__}")
-        counts = {name: _count(data, name) for name in ("epoch", "epochs", "step", "steps")}
-        if counts["epoch"] > counts["epochs"]:
-            raise ValueError(f"epoch {counts['epoch']} of {counts['epochs']}")
+        counts = {name: _count(data, name) for name in ("epoch", "step", "steps")}
+        epochs = _finite(data.get("epochs"))
+        if epochs is None or epochs <= 0:
+            raise ValueError(f"epochs is not a positive number: {data.get('epochs')!r}")
+        if counts["epoch"] > math.ceil(epochs):
+            raise ValueError(f"epoch {counts['epoch']} of {epochs:g}")
         if counts["step"] > counts["steps"]:
             raise ValueError(f"step {counts['step']} of {counts['steps']}")
-        # None is a record's way of saying no step has a loss yet; anything
-        # else has to be a finite number.
+        # None is a record's way of saying no step has a loss yet. NaN and
+        # infinity are a diverged run's loss, and are shown as they are: a
+        # record dropped for them would freeze the line on exactly the run
+        # someone needs to see.
         raw_loss = data.get("loss")
-        loss = None if raw_loss is None else _finite(raw_loss)
-        if raw_loss is not None and loss is None:
-            raise ValueError(f"loss is not a finite number: {raw_loss!r}")
+        if raw_loss is not None and (
+            isinstance(raw_loss, bool) or not isinstance(raw_loss, int | float)
+        ):
+            raise ValueError(f"loss is not a number: {raw_loss!r}")
+        loss = None if raw_loss is None else float(raw_loss)
         seconds = _finite(data.get("seconds"))
         if seconds is None or seconds < 0:
             raise ValueError(f"seconds is not a non-negative number: {data.get('seconds')!r}")
@@ -155,7 +172,7 @@ class ProgressRecord:
             raise ValueError(f"epoch_end is not a boolean: {epoch_end!r}")
         return cls(
             epoch=counts["epoch"],
-            epochs=counts["epochs"],
+            epochs=epochs,
             step=counts["step"],
             steps=counts["steps"],
             loss=loss,
@@ -164,27 +181,37 @@ class ProgressRecord:
         )
 
     def eta_seconds(self) -> float | None:
-        """Seconds of training left at the pace so far; None before any step.
+        """Seconds of training left at the pace so far; None too early to say.
 
         The pace is the mean over every step so far, so a slow first step
-        (loading, compiling) weighs on it until later steps outnumber it. It
-        covers the training loop only: the merge and the save that follow are
-        not in it.
+        (loading, compiling) weighs on it until later steps outnumber it --
+        which is why there is none before `estimate_from` steps. It covers
+        the training loop only: the merge and the save that follow are not in
+        it.
         """
-        if self.step <= 0 or self.seconds <= 0:
+        if self.step < estimate_from(self.steps) or self.seconds <= 0:
             return None
         return self.seconds / self.step * (self.steps - self.step)
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "epoch": self.epoch,
-            "epochs": self.epochs,
+            "epochs": int(self.epochs) if self.epochs.is_integer() else self.epochs,
             "step": self.step,
             "steps": self.steps,
             "loss": self.loss,
             "seconds": self.seconds,
             "epoch_end": self.epoch_end,
         }
+
+
+def estimate_from(steps: int) -> int:
+    """The first step with a time estimate: ESTIMATE_AFTER_STEPS, or a tenth of the run.
+
+    A choice: a slow first step weighs on a mean over few steps the most, and
+    an estimate taken there overstates what is left.
+    """
+    return max(ESTIMATE_AFTER_STEPS, math.ceil(steps * ESTIMATE_AFTER_FRACTION))
 
 
 def _count(data: dict[str, Any], name: str) -> int:
@@ -216,16 +243,14 @@ def format_eta(seconds: float | None) -> str:
 
 
 def describe(record: ProgressRecord) -> str:
-    """The line a person reads: epoch, step, loss and what is left."""
+    """The line a person reads: epoch, step, loss and, once it can say, what is left."""
     loss = "n/a" if record.loss is None else f"{record.loss:.4f}"
+    # `:g` shows 2.0 as 2 and 2.5 as 2.5; `.4f` shows NaN as nan.
+    line = f"epoch {record.epoch}/{record.epochs:g}  step {record.step}/{record.steps}  loss {loss}"
     if record.epoch_end and record.step >= record.steps:
-        left = "training loop done"
-    else:
-        left = format_eta(record.eta_seconds())
-    return (
-        f"epoch {record.epoch}/{record.epochs}  step {record.step}/{record.steps}  "
-        f"loss {loss}  {left}"
-    )
+        return f"{line}  training loop done"
+    eta = record.eta_seconds()
+    return line if eta is None else f"{line}  {format_eta(eta)}"
 
 
 def emit(events: EventStream, record: ProgressRecord) -> None:
@@ -238,6 +263,25 @@ def emit(events: EventStream, record: ProgressRecord) -> None:
     )
 
 
+def fresh_progress_file(path: Path) -> Path | None:
+    """`path` with any previous run's records removed; None when they could not be.
+
+    A previous run's records would be read as this run's. When they cannot be
+    removed -- the path is a directory, or Windows holds the file open -- the
+    run goes ahead without progress rather than failing over commentary.
+    """
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        logger.warning(
+            "could not remove the previous progress file %s; no progress this run",
+            path,
+            exc_info=True,
+        )
+        return None
+    return path
+
+
 class ProgressWatcher:
     """Tails a progress file from a thread and emits a `progress` event per record.
 
@@ -247,18 +291,25 @@ class ProgressWatcher:
     order, before anything the caller emits next.
 
     A file that does not exist yet is a script that has not written a record
-    yet. A line that does not parse is logged at warning and skipped. A file
-    that exists but cannot be read is logged at warning and not read again:
-    training goes on, without progress, rather than ending over commentary.
+    yet. The first line that does not parse is logged at warning and the rest
+    are counted, with one summary at the end. A file that exists but cannot be
+    read is logged at warning and not read again.
+
+    Progress must never fail or change a training run. Whatever a subscriber
+    raises -- a renderer writing to a closed stderr -- is logged, ends progress
+    for this watcher, and does not leave `__exit__`. However the block ends,
+    a `progress_end` event follows the last record, so a renderer can end a
+    line it left open. `path` None watches nothing (`fresh_progress_file`).
     """
 
-    def __init__(self, path: Path, events: EventStream, poll_s: float = POLL_S) -> None:
+    def __init__(self, path: Path | None, events: EventStream, poll_s: float = POLL_S) -> None:
         self._path = path
         self._events = events
         self._poll_s = poll_s
         self._offset = 0
         self._pending = b""
         self._unreadable = False
+        self._failed = False
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="litetune-progress", daemon=True)
@@ -266,7 +317,8 @@ class ProgressWatcher:
         self.malformed = 0
 
     def __enter__(self) -> ProgressWatcher:
-        self._thread.start()
+        if self._path is not None:
+            self._thread.start()
         return self
 
     def __exit__(
@@ -276,9 +328,10 @@ class ProgressWatcher:
         tb: TracebackType | None,
     ) -> None:
         self._stop.set()
-        self._thread.join()
+        if self._thread.is_alive():
+            self._thread.join()
         if exc_type is None:
-            self.read_new()
+            self._guarded(self.read_new)
             if self._pending.strip():
                 # A script killed part way through a write leaves this.
                 logger.warning(
@@ -286,20 +339,31 @@ class ProgressWatcher:
                     self._path,
                     self._pending[:200],
                 )
+        if self.malformed > 1:
+            logger.warning("%d progress records in all did not parse", self.malformed)
+        if self.records:
+            self._guarded(self._events.progress_end)
+
+    def _guarded(self, step: Callable[[], None]) -> None:
+        # The boundary between progress and the run: anything a subscriber
+        # raises stops here, logged with its traceback, and progress stops
+        # with it rather than failing the same way on every record.
+        if self._failed:
+            return
+        try:
+            step()
+        except Exception:
+            self._failed = True
+            logger.exception("progress reporting stopped; training continues without it")
 
     def _run(self) -> None:
-        # A thread's top level: an exception escaping here would end progress
-        # with a traceback on stderr mid-run and nothing in the log.
-        try:
-            while not self._stop.wait(self._poll_s):
-                self.read_new()
-        except Exception:
-            logger.exception("progress reporting stopped; training continues without it")
+        while not self._stop.wait(self._poll_s) and not self._failed:
+            self._guarded(self.read_new)
 
     def read_new(self) -> None:
         """Emit every complete record appended since the last read."""
         with self._lock:
-            if self._unreadable:
+            if self._unreadable or self._failed or self._path is None:
                 return
             try:
                 with self._path.open("rb") as handle:
@@ -324,7 +388,12 @@ class ProgressWatcher:
                     record = ProgressRecord.parse(raw.decode("utf-8"))
                 except (UnicodeDecodeError, ValueError) as exc:
                     self.malformed += 1
-                    logger.warning("skipping a progress record that does not parse: %s", exc)
+                    if self.malformed == 1:
+                        logger.warning(
+                            "skipping a progress record that does not parse: %s "
+                            "(later ones are counted, not logged)",
+                            exc,
+                        )
                     continue
                 self.records += 1
                 emit(self._events, record)

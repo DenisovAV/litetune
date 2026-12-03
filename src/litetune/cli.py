@@ -88,7 +88,12 @@ from litetune.embedding_verify import SCORER as EMBEDDING_SCORER
 from litetune.embedding_verify import summarise as summarise_embedding_verify
 from litetune.envs import PROVISION_TIMEOUT_S, cached_environments, env_cache_root, remove_cached
 from litetune.evaluate import CANDIDATE_BACKENDS, GREEDY, DataError
-from litetune.events import EventStream, TerminalRenderer
+from litetune.events import (
+    CloseProgressLine,
+    EventStream,
+    TerminalRenderer,
+    close_progress_lines,
+)
 from litetune.export import (
     MEASURED_RECIPES,
     ExportRequest,
@@ -2896,6 +2901,7 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.DEBUG if args.verbose else logging.WARNING,
         format="%(levelname)s %(name)s: %(message)s",
     )
+    _close_progress_line_before_logs()
     code = _dispatch(args)
     if not _flush_streams():
         # Anything still buffered is aimed at a reader that is gone. Silence
@@ -2985,9 +2991,21 @@ def _dispatch(args: argparse.Namespace) -> int:
         return EXIT_CODES[Status.ERROR]
 
 
+def _close_progress_line_before_logs() -> None:
+    """Have every root handler end an open progress line before writing a record.
+
+    Once per handler: `main` may run more than once in a process.
+    """
+    for handler in logging.getLogger().handlers:
+        if not any(isinstance(f, CloseProgressLine) for f in handler.filters):
+            handler.addFilter(CloseProgressLine())
+
+
 def _say(message: str) -> None:
     """Write to stderr, and do not let a closed pipe replace the verdict."""
     try:
+        # Inside the `try`: ending the line writes to the same stderr.
+        close_progress_lines()
         print(message, file=sys.stderr)
     except (BrokenPipeError, OSError, ValueError):
         logger.debug("could not write to stderr: %s", message)

@@ -89,7 +89,12 @@ from litetune.prepare import (
     refuse_undeclared_tools,
     render_call,
 )
-from litetune.progress import PROGRESS_FILE_NAME, PROGRESS_SCRIPT_SOURCE, ProgressWatcher
+from litetune.progress import (
+    PROGRESS_FILE_NAME,
+    PROGRESS_SCRIPT_SOURCE,
+    ProgressWatcher,
+    fresh_progress_file,
+)
 from litetune.prompt_mode import RENDERING_SOURCE, PromptMode, PromptModeDecision, prompt_evidence
 
 logger = logging.getLogger(__name__)
@@ -1547,7 +1552,8 @@ def main() -> int:
     batches_per_epoch = -(-len(examples) // spec["batch_size"])
     progress = Progress(
         spec.get("progress_out"),
-        len(schedule),
+        # As requested, so 2.5 reads "epoch 3/2.5" and not "epoch 3/3".
+        spec["epochs"],
         sum(min(limit, batches_per_epoch) for _, _, limit in schedule),
     )
     done = 0
@@ -3255,7 +3261,9 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
     script = workspace / "train_script.py"
     script.write_text(_TRAIN_SCRIPT, encoding="utf-8")
     metrics_out = workspace / "metrics.json"
-    progress_out = workspace / PROGRESS_FILE_NAME
+    # A previous attempt's progress records removed, or None -- no progress
+    # for this run -- where they cannot be; never a reason not to train.
+    progress_out = fresh_progress_file(workspace / PROGRESS_FILE_NAME)
     config_path = workspace / "train_config.json"
     config_path.write_text(
         json.dumps(
@@ -3274,17 +3282,15 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
                 ),
                 # Where the script appends progress while it trains
                 # (`litetune.progress`). Not part of what the run is.
-                "progress_out": str(progress_out),
+                "progress_out": str(progress_out) if progress_out is not None else None,
             },
             indent=2,
         ),
         encoding="utf-8",
     )
     # A previous attempt's metrics in place would be read as this attempt's, the
-    # same way `export` refuses to inherit a stale artifact by mtime. Its
-    # progress records likewise.
+    # same way `export` refuses to inherit a stale artifact by mtime.
     metrics_out.unlink(missing_ok=True)
-    progress_out.unlink(missing_ok=True)
 
     events.note(
         f"training {request.method} on {request.data.name}",

@@ -1011,6 +1011,25 @@ def test_a_text_run_with_no_progress_records_finishes_as_before(toolchain, split
     assert [e for e in seen if e.kind == "progress"] == []
 
 
+def test_a_stale_progress_file_that_cannot_be_removed_turns_progress_off(
+    toolchain, split, tmp_path, caplog
+):
+    from litetune.events import EventStream
+
+    (tmp_path / "tuned" / "progress.jsonl").mkdir(parents=True)
+    seen: list = []
+    events = EventStream(echo_json=False)
+    events.subscribe(seen.append)
+
+    with caplog.at_level("WARNING", logger="litetune.progress"):
+        result = run_embedding_tune(_request(split, tmp_path), events=events)
+
+    assert result.ok
+    assert toolchain.specs[0]["progress_out"] is None
+    assert [e for e in seen if e.kind == "progress"] == []
+    assert "no progress this run" in caplog.text
+
+
 def test_a_text_split_runs_the_text_recipe_exactly_as_before_images(toolchain, split, tmp_path):
     """Image tuning added a script, flags and fields; a text split sees none of them."""
     from litetune.embedding_tune import write_report
