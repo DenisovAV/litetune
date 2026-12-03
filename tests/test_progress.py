@@ -29,6 +29,7 @@ from litetune.events import (
 )
 from litetune.progress import (
     PROGRESS_SCRIPT_SOURCE,
+    Pace,
     ProgressRecord,
     ProgressWatcher,
     describe,
@@ -101,14 +102,14 @@ def test_a_diverged_loss_is_a_record_and_is_shown_as_it_is(value, shown):
     # What `json.dumps` writes for float("nan") and float("inf"): a diverged
     # run must keep moving its line, not have every record dropped.
     record = ProgressRecord.parse(_line().replace("0.21", value))
-    assert describe(record).split("  ")[2] == f"loss {shown}"
+    assert describe(record, None).split("  ")[2] == f"loss {shown}"
 
 
 def test_fractional_epochs_are_shown_as_requested():
     record = ProgressRecord.parse(_line(epoch=3, epochs=2.5, step=90))
     assert record.epochs == 2.5
-    assert describe(record).startswith("epoch 3/2.5  step 90/100")
-    assert describe(ProgressRecord.parse(_line(epochs=2.0))).startswith("epoch 1/2  ")
+    assert describe(record, None).startswith("epoch 3/2.5  step 90/100")
+    assert describe(ProgressRecord.parse(_line(epochs=2.0)), None).startswith("epoch 1/2  ")
 
 
 def test_the_estimate_is_the_pace_so_far_times_what_is_left():
@@ -134,9 +135,89 @@ def test_there_is_no_estimate_until_a_few_steps_have_passed(steps, first_estimat
     before = ProgressRecord.parse(_line(step=first_estimated - 1, steps=steps, seconds=60.0))
     after = ProgressRecord.parse(_line(step=first_estimated, steps=steps, seconds=60.0))
     assert before.eta_seconds() is None
-    assert describe(before).endswith(f"step {first_estimated - 1}/{steps}  loss 0.2100")
+    assert Pace().eta_seconds(before) is None
+    assert describe(before, None).endswith(f"step {first_estimated - 1}/{steps}  loss 0.2100")
     assert after.eta_seconds() is not None
-    assert describe(after).endswith("of training left")
+    assert Pace().eta_seconds(after) is not None
+    assert describe(after, after.eta_seconds()).endswith("of training left")
+
+
+def _steady_run(steps: int, first_s: float, step_s: float) -> list[ProgressRecord]:
+    """One record a step: a slow first step, then a steady pace."""
+    return [
+        ProgressRecord.parse(_line(step=step, steps=steps, seconds=first_s + (step - 1) * step_s))
+        for step in range(1, steps + 1)
+    ]
+
+
+def test_the_first_estimate_is_the_steady_pace_not_the_warm_up():
+    # A 136-step run with a 43 s first step, the shape of the run that showed
+    # the mean's overestimate. With 10 s steps after it, step 14 has 122 steps,
+    # 1220 s, left.
+    pace = Pace()
+    run = _steady_run(136, 43.0, 10.0)
+    etas = [pace.eta_seconds(record) for record in run]
+    first = next(i for i, eta in enumerate(etas) if eta is not None)
+    assert first + 1 == 14
+    assert etas[first] == pytest.approx(122 * 10.0)
+    # The mean over every step, step 1 included, says more: what this replaces.
+    mean = run[first].eta_seconds()
+    assert mean is not None and mean > 1.2 * etas[first]
+
+
+def test_the_window_reaches_back_at_least_a_few_steps():
+    pace = Pace()
+    # Step 1 takes 43 s, steps 2 to 15 one second each, then 1, 1, 1, 1, 6:
+    # every window here is well under PACE_WINDOW_S.
+    durations = [43.0] + [1.0] * 14 + [1.0, 1.0, 1.0, 1.0, 6.0]
+    at = 0.0
+    eta = None
+    for step, took in enumerate(durations, start=1):
+        at += took
+        eta = pace.eta_seconds(ProgressRecord.parse(_line(step=step, steps=40, seconds=at)))
+    # The window starts PACE_WINDOW_STEPS (5) back, at step 15: 10 s over five
+    # steps, 2 s a step, twenty steps left. The last step alone would say 6 s
+    # a step, the mean since step 1 about 3.4.
+    assert eta == pytest.approx(20 * 2.0)
+
+
+def test_the_window_reaches_back_a_minute_when_steps_are_slow():
+    pace = Pace()
+    # Step 6 at 100 s, step 8 at 220 s: two steps is under PACE_WINDOW_STEPS,
+    # 120 s is over PACE_WINDOW_S, so the window is these two records.
+    pace.eta_seconds(ProgressRecord.parse(_line(step=6, steps=20, seconds=100.0)))
+    eta = pace.eta_seconds(ProgressRecord.parse(_line(step=8, steps=20, seconds=220.0)))
+    assert eta == pytest.approx(60.0 * 12)
+
+
+def test_a_record_too_close_is_not_a_window():
+    pace = Pace()
+    # Step 9 at 19 s, step 10 at 20 s: one step and one second, under both,
+    # so the estimate is the mean so far.
+    pace.eta_seconds(ProgressRecord.parse(_line(step=9, steps=100, seconds=19.0)))
+    record = ProgressRecord.parse(_line(step=10, steps=100, seconds=20.0))
+    assert pace.eta_seconds(record) == record.eta_seconds()
+
+
+def test_without_a_window_yet_the_estimate_is_the_mean_so_far():
+    record = ProgressRecord.parse(_line(step=10, steps=100, seconds=20.0))
+    assert Pace().eta_seconds(record) == record.eta_seconds()
+
+
+def test_a_repeated_step_is_never_a_window():
+    # An epoch-end record repeats the step of the record before it. Were it a
+    # window's start, the pace would divide by zero steps.
+    pace = Pace()
+    pace.eta_seconds(ProgressRecord.parse(_line(step=10, steps=100, seconds=20.0)))
+    record = ProgressRecord.parse(_line(step=10, steps=100, seconds=90.0, epoch_end=True))
+    assert pace.eta_seconds(record) == record.eta_seconds()
+
+
+def test_time_running_backwards_falls_back_to_the_mean():
+    pace = Pace()
+    pace.eta_seconds(ProgressRecord.parse(_line(step=1, steps=100, seconds=500.0)))
+    record = ProgressRecord.parse(_line(step=10, steps=100, seconds=20.0))
+    assert pace.eta_seconds(record) == record.eta_seconds()
 
 
 @pytest.mark.parametrize(
@@ -156,14 +237,14 @@ def test_the_estimate_is_said_in_rounded_minutes(seconds, text):
 
 def test_the_line_names_epoch_step_loss_and_what_is_left():
     record = ProgressRecord.parse(_line(seconds=840.0, step=50))
-    assert describe(record) == (
+    assert describe(record, record.eta_seconds()) == (
         "epoch 1/2  step 50/100  loss 0.2100  about 14 min of training left"
     )
 
 
 def test_the_last_epoch_end_says_the_loop_is_done():
     record = ProgressRecord.parse(_line(epoch=2, step=100, epoch_end=True))
-    assert describe(record).endswith("training loop done")
+    assert describe(record, 0.0).endswith("training loop done")
 
 
 # -- the reader ---------------------------------------------------------------
@@ -198,6 +279,19 @@ def test_only_complete_lines_are_read_and_a_partial_one_waits(tmp_path):
     assert seen[1].kind == "progress"
     assert seen[0].data["eta_seconds"] is None
     assert seen[1].data["eta_seconds"] == pytest.approx(20.0 / 20 * 80, abs=0.1)
+
+
+def test_the_watcher_estimates_from_the_recent_pace(tmp_path):
+    path = tmp_path / "progress.jsonl"
+    path.write_text(
+        _line(step=1, steps=20, seconds=43.0) + _line(step=6, steps=20, seconds=48.0),
+        encoding="utf-8",
+    )
+    events, seen = _collect()
+    ProgressWatcher(path, events).read_new()
+    # Steps 2 to 6 took a second each; the warm-up in step 1 is not in it.
+    assert [e.data["eta_seconds"] for e in seen] == [None, 14.0]
+    assert seen[1].data["message"].endswith("under a minute of training left")
 
 
 def test_lines_that_do_not_parse_are_skipped_and_warned_about_once(tmp_path, caplog):

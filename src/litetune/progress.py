@@ -23,6 +23,7 @@ import json
 import logging
 import math
 import threading
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +49,17 @@ POLL_S = 1.0
 # run's steps if that is more (`estimate_from`). Choices, not measurements.
 ESTIMATE_AFTER_STEPS = 5
 ESTIMATE_AFTER_FRACTION = 0.1
+
+# The window `Pace` measures over: from the newest record back to the latest
+# earlier one at least this many steps or this many seconds before it. Choices,
+# not measurements: wide enough that one odd step does not swing the estimate,
+# narrow enough that a warm-up drops out of it within a few steps.
+PACE_WINDOW_STEPS = 5
+PACE_WINDOW_S = 60.0
+
+# Records `Pace` keeps. Records come at most every PROGRESS_EVERY_S, so a
+# window of PACE_WINDOW_S spans about a dozen; this leaves room for epoch ends.
+PACE_HISTORY = 64
 
 # The script half. Training scripts cannot import litetune, so this text is
 # concatenated into each of them, as `devices.MPS_SCRIPT_SOURCE` is. It uses
@@ -181,13 +193,13 @@ class ProgressRecord:
         )
 
     def eta_seconds(self) -> float | None:
-        """Seconds of training left at the pace so far; None too early to say.
+        """Seconds of training left at the mean pace so far; None too early to say.
 
-        The pace is the mean over every step so far, so a slow first step
-        (loading, compiling) weighs on it until later steps outnumber it --
-        which is why there is none before `estimate_from` steps. It covers
-        the training loop only: the merge and the save that follow are not in
-        it.
+        The mean is over every step so far, so a slow first step (loading,
+        compiling) weighs on it until later steps outnumber it. `Pace` uses
+        it only until it has a window of recent records. Either way there is
+        none before `estimate_from` steps, and it covers the training loop
+        only: the merge and the save that follow are not in it.
         """
         if self.step < estimate_from(self.steps) or self.seconds <= 0:
             return None
@@ -242,24 +254,59 @@ def format_eta(seconds: float | None) -> str:
     return f"about {hours} h {rest} min of training left"
 
 
-def describe(record: ProgressRecord) -> str:
-    """The line a person reads: epoch, step, loss and, once it can say, what is left."""
+class Pace:
+    """Time left from the recent pace, fed every record in the order they came.
+
+    The pace is the seconds per step between the newest record and the latest
+    earlier one at least PACE_WINDOW_STEPS steps or PACE_WINDOW_S seconds
+    before it. Every record is written after its step, so a window that starts
+    at the step-1 record leaves step 1's own time -- the warm-up -- out. Until
+    there is such a window, or if the clock in the records runs backwards, it
+    is the mean so far (`ProgressRecord.eta_seconds`). Nothing before
+    `estimate_from` steps.
+    """
+
+    def __init__(self) -> None:
+        self._history: deque[tuple[int, float]] = deque(maxlen=PACE_HISTORY)
+
+    def eta_seconds(self, record: ProgressRecord) -> float | None:
+        base = self._window_start(record)
+        self._history.append((record.step, record.seconds))
+        if record.step < estimate_from(record.steps):
+            return None
+        if base is None:
+            return record.eta_seconds()
+        steps = record.step - base[0]
+        seconds = record.seconds - base[1]
+        if seconds <= 0:
+            return record.eta_seconds()
+        return seconds / steps * (record.steps - record.step)
+
+    def _window_start(self, record: ProgressRecord) -> tuple[int, float] | None:
+        for step, seconds in reversed(self._history):
+            if step >= record.step:
+                continue
+            if record.step - step >= PACE_WINDOW_STEPS or record.seconds - seconds >= PACE_WINDOW_S:
+                return step, seconds
+        return None
+
+
+def describe(record: ProgressRecord, eta_seconds: float | None) -> str:
+    """The line a person reads: epoch, step, loss and, when there is one, what is left."""
     loss = "n/a" if record.loss is None else f"{record.loss:.4f}"
     # `:g` shows 2.0 as 2 and 2.5 as 2.5; `.4f` shows NaN as nan.
     line = f"epoch {record.epoch}/{record.epochs:g}  step {record.step}/{record.steps}  loss {loss}"
     if record.epoch_end and record.step >= record.steps:
         return f"{line}  training loop done"
-    eta = record.eta_seconds()
-    return line if eta is None else f"{line}  {format_eta(eta)}"
+    return line if eta_seconds is None else f"{line}  {format_eta(eta_seconds)}"
 
 
-def emit(events: EventStream, record: ProgressRecord) -> None:
+def emit(events: EventStream, record: ProgressRecord, eta_seconds: float | None) -> None:
     """One `progress` event for one record."""
-    eta = record.eta_seconds()
     events.progress(
-        describe(record),
+        describe(record, eta_seconds),
         **record.as_dict(),
-        eta_seconds=None if eta is None else round(eta, 1),
+        eta_seconds=None if eta_seconds is None else round(eta_seconds, 1),
     )
 
 
@@ -310,6 +357,7 @@ class ProgressWatcher:
         self._pending = b""
         self._unreadable = False
         self._failed = False
+        self._pace = Pace()
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="litetune-progress", daemon=True)
@@ -396,4 +444,4 @@ class ProgressWatcher:
                         )
                     continue
                 self.records += 1
-                emit(self._events, record)
+                emit(self._events, record, self._pace.eta_seconds(record))

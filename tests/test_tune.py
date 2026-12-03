@@ -2028,7 +2028,7 @@ def test_the_real_script_reports_fractional_epochs_as_requested(request_for, stu
     records = [ProgressRecord.parse(line) for line in progress.read_text().splitlines()]
     # Five steps, then round(0.5 * 5) = 2 of the second epoch.
     assert [(r.epoch, r.step) for r in records if r.epoch_end] == [(1, 5), (2, 7)]
-    assert describe(records[-1]).startswith("epoch 2/1.5  step 7/7")
+    assert describe(records[-1], None).startswith("epoch 2/1.5  step 7/7")
 
 
 def test_the_real_script_trains_on_when_progress_cannot_be_written(request_for, stub_env):
