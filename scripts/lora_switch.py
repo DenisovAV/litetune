@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import resource
 import statistics
 import sys
 import time
@@ -42,6 +41,11 @@ MIN_EFFECT_NATS = 1e-3
 
 
 def peak_mib() -> float:
+    """Peak resident memory in MiB; NaN on Windows, which has no `resource` module."""
+    try:
+        import resource
+    except ImportError:
+        return float("nan")
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return rss / (1024 * 1024) if sys.platform == "darwin" else rss / 1024
 
