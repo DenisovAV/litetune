@@ -3004,7 +3004,6 @@ def _close_progress_line_before_logs() -> None:
 def _say(message: str) -> None:
     """Write to stderr, and do not let a closed pipe replace the verdict."""
     try:
-        # Inside the `try`: ending the line writes to the same stderr.
         close_progress_lines()
         print(message, file=sys.stderr)
     except (BrokenPipeError, OSError, ValueError):

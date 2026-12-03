@@ -3281,7 +3281,8 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
                     mps_memory=result.mps_memory.as_dict() if result.mps_memory else None,
                 ),
                 # Where the script appends progress while it trains
-                # (`litetune.progress`). Not part of what the run is.
+                # (`litetune.progress`). It changes nothing the script trains
+                # or writes besides that file.
                 "progress_out": str(progress_out) if progress_out is not None else None,
             },
             indent=2,

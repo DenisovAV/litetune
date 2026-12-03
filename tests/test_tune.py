@@ -1101,6 +1101,33 @@ def test_a_renderer_that_fails_on_progress_does_not_fail_the_run(trainer, reques
     assert "progress reporting stopped" in caplog.text
 
 
+def test_cli_main_puts_the_line_closing_filter_on_every_root_handler(monkeypatch):
+    import logging
+
+    from litetune import cli
+    from litetune.events import CloseProgressLine
+
+    monkeypatch.setattr(cli, "_dispatch", lambda args: 0)
+    handlers = [logging.StreamHandler(), logging.StreamHandler()]
+    root = logging.getLogger()
+    for handler in handlers:
+        root.addHandler(handler)
+    try:
+        assert cli.main(["env"]) == 0
+        installed = {
+            id(handler): [f for f in handler.filters if isinstance(f, CloseProgressLine)]
+            for handler in root.handlers
+        }
+    finally:
+        for handler in handlers:
+            root.removeHandler(handler)
+        for handler in root.handlers:
+            for f in [f for f in handler.filters if isinstance(f, CloseProgressLine)]:
+                handler.removeFilter(f)
+    assert all(len(found) == 1 for found in installed.values())
+    assert {id(h) for h in handlers} <= set(installed)
+
+
 def test_cli_log_records_and_messages_end_an_open_progress_line(capsys):
     import logging
 
@@ -1921,6 +1948,7 @@ def run_real_script(
     device: str | None = None,
     extra_env: dict[str, str] | None = None,
     progress_out: Path | None = None,
+    script_source: str = _TRAIN_SCRIPT,
     **config_kwargs,
 ) -> subprocess.CompletedProcess:
     """Runs `_TRAIN_SCRIPT` for real, against the stub modules `stub_env` wrote.
@@ -1929,12 +1957,13 @@ def run_real_script(
     stub lives in its own subprocess and cannot share `conftest.py`'s
     `fake_torch`, but this is the same shape: a boolean parameter, not a
     hardcoded `False` unable to express "there is a GPU". `progress_out` is
-    the config key `run_tune` adds beside `request.config`'s.
+    the config key `run_tune` adds beside `request.config`'s. `script_source`
+    replaces the script, for a test that changes one of its constants.
     """
     stubs, log = stub_env
     request.output_dir.mkdir(parents=True, exist_ok=True)
     script = request.output_dir / "train_script.py"
-    script.write_text(_TRAIN_SCRIPT, encoding="utf-8")
+    script.write_text(script_source, encoding="utf-8")
     config = request.output_dir / "train_config.json"
     spec = request.config(
         request.output_dir / "metrics.json",
@@ -2029,6 +2058,26 @@ def test_the_real_script_reports_fractional_epochs_as_requested(request_for, stu
     # Five steps, then round(0.5 * 5) = 2 of the second epoch.
     assert [(r.epoch, r.step) for r in records if r.epoch_end] == [(1, 5), (2, 7)]
     assert describe(records[-1], None).startswith("epoch 2/1.5  step 7/7")
+
+
+def test_the_real_script_writes_every_step_with_the_epochs_mean_loss(request_for, stub_env):
+    from litetune.progress import PROGRESS_EVERY_S, ProgressRecord
+
+    every_step = _TRAIN_SCRIPT.replace(
+        f"PROGRESS_EVERY_S = {PROGRESS_EVERY_S!r}", "PROGRESS_EVERY_S = 0.0"
+    )
+    assert every_step != _TRAIN_SCRIPT
+    request = request_for(epochs=2, batch_size=8)
+    progress = request.output_dir / "progress.jsonl"
+    proc = run_real_script(request, stub_env, progress_out=progress, script_source=every_step)
+    assert proc.returncode == 0, proc.stderr
+
+    records = [ProgressRecord.parse(line) for line in progress.read_text().splitlines()]
+    steps = [r for r in records if not r.epoch_end]
+    assert [(r.epoch, r.step) for r in steps] == [(1 + (s - 1) // 5, s) for s in range(1, 11)]
+    metrics = json.loads((request.output_dir / "metrics.json").read_text())
+    # The record at each epoch's last step carries the mean its metrics end on.
+    assert [r.loss for r in steps if r.step % 5 == 0] == [e["loss"] for e in metrics["epochs"]]
 
 
 def test_the_real_script_trains_on_when_progress_cannot_be_written(request_for, stub_env):

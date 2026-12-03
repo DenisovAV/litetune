@@ -82,9 +82,10 @@ class Progress:
     without a device sync on every step.
 
     A record is written at most every PROGRESS_EVERY_S seconds from `step`,
-    always for the first step, and always from `epoch_end`. If the file
-    cannot be written, the script says so once on stderr and goes on
-    training without progress: it is commentary, and the run is the result.
+    always for the first step, and always from `epoch_end`. If a record cannot
+    be built or written -- the file, the loss callable, a value that is not a
+    number -- the script says so once on stderr and goes on training without
+    progress: it is commentary, and the run is the result.
     """
 
     def __init__(self, path, epochs, steps):
@@ -108,25 +109,29 @@ class Progress:
         self.last = now
         if self.path is None or self.broken:
             return
-        value = loss() if callable(loss) else loss
-        # `epochs` as requested, which may be fractional (2.5); a NaN or
-        # infinite loss is written as JSON's NaN/Infinity, as json.dumps does.
-        record = {
-            "epoch": int(epoch),
-            "epochs": self.epochs,
-            "step": int(step),
-            "steps": int(self.steps),
-            "loss": None if value is None else float(value),
-            "seconds": round(now - self.started, 3),
-            "epoch_end": bool(epoch_end),
-        }
+        # Everything that can raise is inside the `try`, building the record
+        # as well as writing it: nothing here may end the training run.
         try:
+            value = loss() if callable(loss) else loss
+            # `epochs` as requested, which may be fractional (2.5); a NaN or
+            # infinite loss is written as JSON's NaN/Infinity, as json.dumps does.
+            record = {
+                "epoch": int(epoch),
+                "epochs": self.epochs,
+                "step": int(step),
+                "steps": int(self.steps),
+                "loss": None if value is None else float(value),
+                "seconds": round(now - self.started, 3),
+                "epoch_end": bool(epoch_end),
+            }
+            line = _progress_json.dumps(record) + "\n"
             with open(self.path, "a", encoding="utf-8") as handle:
-                handle.write(_progress_json.dumps(record) + "\n")
-        except OSError as exc:
+                handle.write(line)
+        except Exception as exc:
             self.broken = True
             print(
-                f"progress records stopped: could not write {self.path}: {exc}",
+                f"progress records stopped: could not write {self.path}: "
+                f"{type(exc).__name__}: {exc}",
                 file=_progress_sys.stderr,
                 flush=True,
             )
@@ -195,11 +200,11 @@ class ProgressRecord:
     def eta_seconds(self) -> float | None:
         """Seconds of training left at the mean pace so far; None too early to say.
 
-        The mean is over every step so far, so a slow first step (loading,
-        compiling) weighs on it until later steps outnumber it. `Pace` uses
-        it only until it has a window of recent records. Either way there is
-        none before `estimate_from` steps, and it covers the training loop
-        only: the merge and the save that follow are not in it.
+        The mean is over every step so far, so a slow first step weighs on it
+        until later steps outnumber it. `Pace` uses it only until it has a
+        window of recent records. Either way there is none before
+        `estimate_from` steps, and it covers the training loop only, not what
+        the script does after it (a held-out pass, a merge, the save).
         """
         if self.step < estimate_from(self.steps) or self.seconds <= 0:
             return None
@@ -346,7 +351,8 @@ class ProgressWatcher:
     raises -- a renderer writing to a closed stderr -- is logged, ends progress
     for this watcher, and does not leave `__exit__`. However the block ends,
     a `progress_end` event follows the last record, so a renderer can end a
-    line it left open. `path` None watches nothing (`fresh_progress_file`).
+    line it left open -- unless a subscriber has failed, which ends progress
+    without one. `path` None watches nothing (`fresh_progress_file`).
     """
 
     def __init__(self, path: Path | None, events: EventStream, poll_s: float = POLL_S) -> None:

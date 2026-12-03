@@ -247,6 +247,14 @@ def test_the_last_epoch_end_says_the_loop_is_done():
     assert describe(record, 0.0).endswith("training loop done")
 
 
+def test_an_earlier_epoch_end_says_what_is_left():
+    record = ProgressRecord.parse(_line(epoch=1, step=50, epoch_end=True))
+    assert describe(record, 600.0).endswith("about 10 min of training left")
+    # And the last step without an epoch end is not "done" either.
+    last = ProgressRecord.parse(_line(epoch=2, step=100, epoch_end=False))
+    assert describe(last, 0.0).endswith("under a minute of training left")
+
+
 # -- the reader ---------------------------------------------------------------
 
 
@@ -320,6 +328,30 @@ def test_a_subscriber_that_fails_on_the_last_read_does_not_fail_the_block(tmp_pa
         with ProgressWatcher(path, events, poll_s=3600):
             path.write_text(_line(), encoding="utf-8")
     assert "progress reporting stopped" in caplog.text
+
+
+def test_a_failed_subscriber_is_not_called_again(tmp_path, caplog):
+    path = tmp_path / "progress.jsonl"
+    events = EventStream(echo_json=False)
+    calls: list[str] = []
+
+    def closed_stderr(event: Event) -> None:
+        calls.append(event.kind)
+        raise ValueError("I/O operation on closed file")
+
+    events.subscribe(closed_stderr)
+    with caplog.at_level(logging.WARNING, logger="litetune.progress"):
+        with ProgressWatcher(path, events, poll_s=0.01):
+            path.write_text(_line(step=1), encoding="utf-8")
+            deadline = time.monotonic() + 10
+            while not calls and time.monotonic() < deadline:
+                time.sleep(0.01)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(_line(step=2))
+            # Several polls' worth, then the read on exit and the end event.
+            time.sleep(0.1)
+    assert calls == ["progress"]
+    assert caplog.text.count("progress reporting stopped") == 1
 
 
 @pytest.mark.parametrize("raises", [False, True])
@@ -454,6 +486,28 @@ def test_a_callable_loss_is_read_only_when_a_record_is_written(script_progress, 
     assert _written(tmp_path / "progress.jsonl")[-1].loss is None
 
 
+def test_a_record_that_cannot_be_built_stops_progress_not_training(
+    script_progress, tmp_path, capsys
+):
+    progress_class, _ = script_progress
+
+    def loss() -> float:
+        raise RuntimeError("the device went away")
+
+    # A loss that raises when read, and a step total that is not a number:
+    # either would end the run if the record were built outside the guard.
+    raising = progress_class(str(tmp_path / "a.jsonl"), 1, 2)
+    raising.step(1, 1, loss)
+    raising.epoch_end(1, 2, loss)
+    wrong = progress_class(str(tmp_path / "b.jsonl"), 1, (1, 2))
+    wrong.step(1, 1, 0.5)
+    wrong.epoch_end(1, 2, 0.5)
+    err = capsys.readouterr().err
+    assert err.count("progress records stopped") == 2
+    assert "the device went away" in err
+    assert not (tmp_path / "a.jsonl").exists() and not (tmp_path / "b.jsonl").exists()
+
+
 def test_without_a_path_the_script_writes_nothing(script_progress, tmp_path):
     progress_class, _ = script_progress
     progress = progress_class(None, 1, 1)
@@ -502,6 +556,45 @@ def test_on_a_terminal_an_epoch_end_keeps_its_line():
     render(_progress_event(2.0, 6))
     render(Event(kind="note", data={"message": "next"}))
     assert out.getvalue() == "\r  step 1\r  step 5\n\r  step 6\n  next\n"
+
+
+def test_an_epoch_end_then_the_end_of_progress_prints_no_blank_line():
+    out = io.StringIO()
+    render = TerminalRenderer(out, tty=True)
+    render(_progress_event(0.0, 1))
+    render(_progress_event(1.0, 5, epoch_end=True))
+    render(Event(kind="progress_end"))
+    render(Event(kind="note", data={"message": "next"}))
+    assert out.getvalue() == "\r  step 1\r  step 5\n  next\n"
+
+
+def test_a_closed_stream_is_not_a_terminal_and_does_not_raise():
+    out = io.StringIO()
+    out.close()
+    render = TerminalRenderer(out)
+    assert render._tty is False
+
+
+def test_the_width_is_the_renderers_own_terminal(monkeypatch):
+    # The renderer writes to stderr; shutil.get_terminal_size measures stdout.
+    asked: list[int] = []
+
+    def size_of(fd: int) -> os.terminal_size:
+        asked.append(fd)
+        return os.terminal_size((12, 24))
+
+    class Terminal(io.StringIO):
+        def fileno(self) -> int:
+            return 7
+
+    monkeypatch.setattr(events_module.os, "get_terminal_size", size_of)
+    monkeypatch.setattr(
+        events_module.shutil, "get_terminal_size", lambda fallback=None: os.terminal_size((80, 24))
+    )
+    out = Terminal()
+    TerminalRenderer(out, tty=True)(_progress_event(0.0, 1, message="epoch 1/2  step 3/10"))
+    assert asked == [7]
+    assert out.getvalue() == "\r  epoch 1/2"
 
 
 def test_off_a_terminal_progress_is_a_plain_line_now_and_then():

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import sys
 import threading
@@ -112,6 +113,21 @@ def _is_terminal(out: TextIO | None) -> bool:
         return False
 
 
+def _width(out: TextIO) -> int:
+    """Columns of the terminal `out` writes to.
+
+    Its own descriptor first: `shutil.get_terminal_size` measures stdout,
+    and progress goes to stderr, which may be a terminal while stdout is a
+    file (`--json > report.json`). Where `out` has no descriptor or the
+    descriptor is not a terminal, `shutil`'s answer: COLUMNS, stdout, 80.
+    """
+    try:
+        return os.get_terminal_size(out.fileno()).columns
+    except (OSError, ValueError, AttributeError):
+        # io.UnsupportedOperation is both an OSError and a ValueError.
+        return shutil.get_terminal_size().columns
+
+
 class _NullStream:
     """A stream that discards what is written, for a process with no stderr."""
 
@@ -174,7 +190,7 @@ class TerminalRenderer:
     at all (`sys.stderr` is None under pythonw), is not a terminal.
 
     Events can arrive from `progress.ProgressWatcher`'s thread while the main
-    thread logs, so every write is under one lock.
+    thread logs, so every write this renderer makes is under one lock.
     """
 
     SYMBOL = {"passed": "✓", "failed": "✗", "could_not_check": "?"}
@@ -238,7 +254,7 @@ class TerminalRenderer:
             # One column short of the width: a line that fills it wraps, and a
             # carriage return then rewrites only the last row, leaving a copy
             # above on every update. Asked each time; the window can resize.
-            width = shutil.get_terminal_size().columns
+            width = _width(self._out)
             text = text[: max(width - 1, 1)]
             # Padded over the previous line rather than cleared with an ANSI
             # escape, which a console without VT processing prints literally.
