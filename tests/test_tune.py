@@ -15,6 +15,7 @@ one thing in this tool that failed silently and cost nine times the base score.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -1676,6 +1677,10 @@ def load(path, map_location=None, weights_only=False):
     if os.environ.get("LITETUNE_STUB_OOM_ON_TORCH_LOAD"):
         # What torch raises when the host cannot hold what it reads.
         raise RuntimeError("DefaultCPUAllocator: not enough memory: you tried to allocate 8 GB")
+    errno = os.environ.get("LITETUNE_STUB_LOAD_ERRNO")
+    if errno:
+        # An operating-system error reading the file, by its number alone.
+        raise OSError(int(errno), "stub error " + errno)
     with open(path, "rb") as handle:
         return pickle.load(handle)
 
@@ -1872,10 +1877,20 @@ class _AdamW:
     def zero_grad(self, set_to_none=False):
         _pending.clear()
 
-    def state_dict(self):
-        return {"steps": self.steps, "moment": self.moment}
+    # torch's shape: per-parameter state, and groups that name parameters by
+    # index.
+    @property
+    def param_groups(self):
+        return [{"params": self.params, "lr": self.lr}]
 
-    def load_state_dict(self, state):
+    def state_dict(self):
+        return {
+            "state": {"steps": self.steps, "moment": self.moment},
+            "param_groups": [{"params": list(range(len(self.params))), "lr": self.lr}],
+        }
+
+    def load_state_dict(self, saved):
+        state = saved["state"]
         _log({"event": "optimiser_load", "steps": state["steps"]})
         if os.environ.get("LITETUNE_STUB_OOM_ON_OPTIMISER_LOAD"):
             # AdamW's moments moving to the device, which has no room for them.
@@ -7247,3 +7262,119 @@ def test_a_fractional_run_resumes_to_the_same_weights(
 
     assert trained_weights(resumed) == trained_weights(whole)
     assert run_metrics(resumed)["epochs"] == run_metrics(whole)["epochs"]
+
+
+# -- third review round ------------------------------------------------------
+
+
+def test_an_output_directory_holding_the_local_base_still_digests_the_base(
+    request_for, stub_env, tmp_path
+):
+    # `--model /runs/job/base --output-dir /runs/job`: the output directory
+    # contains the base, and only what the run writes is left out.
+    job = tmp_path / "job"
+    base = job / "base"
+    base.mkdir(parents=True)
+    (base / "config.json").write_text("{}", encoding="utf-8")
+    request = request_for(model=str(base), method="lora", epochs=2, output_dir=job)
+    stop_at(request, stub_env, 3)
+    saved = read_checkpoint(request.checkpoint_dir)
+    assert saved is not None
+    state = json.loads((saved.snapshot / "state.json").read_text(encoding="utf-8"))
+    assert list(state["base"]["local_files_sha256"]) == ["config.json"]
+
+    (base / "config.json").write_text('{"changed": true}', encoding="utf-8")
+    reason = script_refusal(run_real_script(replace(request, resume=True), stub_env))
+    assert "/local_files_sha256/config.json was " in reason
+
+
+def test_a_local_base_with_nothing_to_digest_is_refused(request_for, stub_env, tmp_path):
+    base = tmp_path / "base"
+    base.mkdir()
+    request = request_for(model=str(base), method="lora", epochs=2)
+    stop_at(request, stub_env, 3)
+
+    reason = script_refusal(run_real_script(replace(request, resume=True), stub_env))
+
+    assert "the local base has no files to compare" in reason
+
+
+@pytest.mark.parametrize(
+    ("number", "refused"),
+    [
+        # The machine: raised as they are, for the parent's machine handling.
+        (errno.ENOMEM, False),
+        (errno.ENOSPC, False),
+        (errno.EIO, False),
+        (errno.EMFILE, False),
+        # The file: refused.
+        (errno.EACCES, True),
+    ],
+)
+def test_an_operating_system_error_is_read_by_its_errno(request_for, stub_env, number, refused):
+    from litetune.tune import REFUSED_EXIT, _script_refusal
+
+    request = request_for(method="lora", epochs=2)
+    stop_at(request, stub_env, 3)
+
+    proc = run_real_script(
+        replace(request, resume=True),
+        stub_env,
+        extra_env={"LITETUNE_STUB_LOAD_ERRNO": str(number)},
+    )
+
+    if refused:
+        assert f"could not be read (PermissionError: [Errno {number}]" in script_refusal(proc)
+    else:
+        assert proc.returncode not in (0, REFUSED_EXIT), proc.stderr
+        assert _script_refusal(proc.stderr) is None
+        assert f"[Errno {number}] stub error {number}" in proc.stderr
+
+
+def _rewrite_state(snapshot: Path, change) -> None:
+    state = json.loads((snapshot / "state.json").read_text(encoding="utf-8"))
+    change(state)
+    (snapshot / "state.json").write_text(json.dumps(state), encoding="utf-8")
+
+
+def _pickle(path: Path, value) -> None:
+    # The stub torch.load reads pickle; these are the test's own values.
+    import pickle
+
+    path.write_bytes(pickle.dumps(value))
+
+
+@pytest.mark.parametrize(
+    ("damage", "said"),
+    [
+        (lambda s: _rewrite_state(s, lambda d: d.pop("order")), "it has no 'order'"),
+        (lambda s: _rewrite_state(s, lambda d: d.update(order=[0, 0])), "its 'order'"),
+        (lambda s: _rewrite_state(s, lambda d: d.update(step="6")), "its 'step'"),
+        (lambda s: _rewrite_state(s, lambda d: d.update(epoch_index=9)), "its 'epoch_index'"),
+        (lambda s: _rewrite_state(s, lambda d: d.update(epochs=[{}])), "its 'epochs'"),
+        (
+            lambda s: _rewrite_state(s, lambda d: d["python_random"][1].pop()),
+            "its 'python_random'",
+        ),
+        (lambda s: _pickle(s / "rng.pt", [1]), "rng.pt is not a checkpoint"),
+        (lambda s: _pickle(s / "rng.pt", {"cpu": None, "cuda": None, "mps": None}), "no CPU"),
+        (lambda s: _pickle(s / "optimiser.pt", {"moment": 1}), "not an optimiser's state"),
+        (
+            lambda s: _pickle(
+                s / "optimiser.pt", {"state": {}, "param_groups": [{"params": [0, 1]}]}
+            ),
+            "parameter groups are not this optimiser's",
+        ),
+    ],
+)
+def test_a_readable_but_malformed_snapshot_file_is_refused(request_for, stub_env, damage, said):
+    request = request_for(method="lora", epochs=2)
+    stop_at(request, stub_env, 3)
+    saved = read_checkpoint(request.checkpoint_dir)
+    assert saved is not None
+    damage(saved.snapshot)
+
+    reason = script_refusal(run_real_script(replace(request, resume=True), stub_env))
+
+    assert said in reason
+    assert f"remove {request.checkpoint_dir} to start from the beginning" in reason

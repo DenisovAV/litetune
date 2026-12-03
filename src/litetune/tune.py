@@ -1474,23 +1474,27 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
+def is_within(path, others):
+    """Whether `path` is one of `others` or inside one, comparing absolute paths."""
+    path = Path(os.path.abspath(path))
+    return any(path == other or other in path.parents for other in others)
+
+
 def base_identity(model, model_id, outputs):
     """What the base this run loaded resolved to, for a resume to compare.
 
     A Hub id: the commit transformers loaded (`config._commit_hash`), which a
     branch such as `main` can move away from between a stop and a resume. A
     local directory: the sha256 of every file in it, by relative path, which
-    reads the whole directory once per run -- except under `outputs`, this
-    run's output directory, which may sit inside it and changes as it trains.
+    reads the whole directory once per run -- except the files and directories
+    in `outputs`, what this run writes, which may sit inside it and change as
+    it trains. Only those: an output directory that contains the base (the
+    base in `<output-dir>/base`) excludes nothing of the base's own.
     """
     local = Path(model_id)
     if local.is_dir():
-        outputs = Path(outputs).resolve()
-        files = sorted(
-            p
-            for p in local.rglob("*")
-            if p.is_file() and outputs != p.resolve() and outputs not in p.resolve().parents
-        )
+        written = [Path(os.path.abspath(p)) for p in outputs]
+        files = sorted(p for p in local.rglob("*") if p.is_file() and not is_within(p, written))
         return {
             "local_files_sha256": {
                 str(p.relative_to(local).as_posix()): file_sha256(p) for p in files
@@ -1588,12 +1592,104 @@ def is_out_of_memory(exc):
     )
 
 
+def resource_errnos():
+    """Errnos that say the machine ran short, not that a file is bad: no memory,
+    no space, an I/O error, too many open files."""
+    import errno
+
+    return {errno.ENOMEM, errno.ENOSPC, errno.EIO, errno.ENFILE, errno.EMFILE}
+
+
+def is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def python_random_ok(value):
+    return (
+        isinstance(value, list)
+        and len(value) == 3
+        and is_int(value[0])
+        and isinstance(value[1], list)
+        and len(value[1]) == len(random.getstate()[1])
+        and all(is_int(v) for v in value[1])
+        and (value[2] is None or isinstance(value[2], float))
+    )
+
+
+EPOCH_KEYS = {"epoch", "portion", "loss", "steps"}
+MPS_SAMPLE_KEYS = {"current_allocated_bytes", "driver_allocated_bytes", "samples", "sampled_at"}
+
+
+def state_problem(state, n_examples, n_epochs, total_steps):
+    """What is wrong with a checkpoint's state for this run, or None: every key the
+    loop reads, with the type and range it needs."""
+    if not isinstance(state, dict):
+        return "it is not a JSON object"
+    rules = (
+        ("step", lambda v: is_int(v) and 0 <= v <= total_steps),
+        ("steps", lambda v: v == total_steps),
+        ("epoch_index", lambda v: is_int(v) and 0 <= v <= n_epochs),
+        ("shuffled", lambda v: isinstance(v, bool)),
+        (
+            "order",
+            lambda v: isinstance(v, list)
+            and all(is_int(i) for i in v)
+            and sorted(v) == list(range(n_examples)),
+        ),
+        ("running", is_number),
+        ("epoch_steps", lambda v: is_int(v) and v >= 0),
+        (
+            "epochs",
+            lambda v: isinstance(v, list)
+            and all(isinstance(e, dict) and EPOCH_KEYS <= set(e) for e in v),
+        ),
+        ("resumes", lambda v: isinstance(v, list) and all(is_int(i) for i in v)),
+        ("device", lambda v: v is None or isinstance(v, str)),
+        ("python_random", python_random_ok),
+        ("mps_samples", lambda v: v is None or (isinstance(v, dict) and MPS_SAMPLE_KEYS <= set(v))),
+    )
+    for key, ok in rules:
+        if key not in state:
+            return "it has no %r" % key
+        if not ok(state[key]):
+            return "its %r is not one this run can continue from" % key
+    return None
+
+
+def optimiser_problem(saved, optimiser):
+    """What is wrong with a saved optimiser state for `optimiser`, or None."""
+    if not isinstance(saved, dict) or not isinstance(saved.get("state"), dict):
+        return "it is not an optimiser's state"
+    groups = saved.get("param_groups")
+    if not isinstance(groups, list) or not all(
+        isinstance(g, dict) and isinstance(g.get("params"), list) for g in groups
+    ):
+        return "it has no parameter groups"
+    if [len(g["params"]) for g in groups] != [len(g["params"]) for g in optimiser.param_groups]:
+        return "its parameter groups are not this optimiser's"
+    return None
+
+
+def generators_problem(saved):
+    """What is wrong with saved generator states, or None."""
+    if not isinstance(saved, dict) or not {"cpu", "cuda", "mps"} <= set(saved):
+        return "it does not hold the cpu, cuda and mps generators"
+    if saved["cpu"] is None:
+        return "it holds no CPU generator"
+    return None
+
+
 def read_snapshot_file(path, read, remove):
     """`read(path)`, onto the CPU, or `CheckpointRefused` when the file cannot be read.
 
     An unreadable, truncated or foreign file -- what `pickle`, torch's archive
     reader and `json` raise for one -- is the checkpoint's fault. Running out
-    of memory is not, and is raised as it is.
+    of memory is not, nor is an operating-system error about the machine's
+    resources (`resource_errnos`, by errno): those are raised as they are.
     """
     import pickle
 
@@ -1608,23 +1704,26 @@ def read_snapshot_file(path, read, remove):
         OSError,
         RuntimeError,
     ) as exc:
-        if is_out_of_memory(exc):
+        if is_out_of_memory(exc) or getattr(exc, "errno", None) in resource_errnos():
             raise
         raise CheckpointRefused(
             "%s could not be read (%s: %s)%s" % (path, type(exc).__name__, exc, remove)
         ) from exc
 
 
-def load_checkpoint(root, manifest, base, model, optimiser, torch, device):
+def load_checkpoint(root, manifest, base, model, optimiser, torch, device, shape):
     """Put the run back where the checkpoint under `root` left it; returns the loop's state.
 
     Raises `CheckpointRefused` for a checkpoint this run must not continue: one
-    missing a file, one whose manifest is not `manifest` (the parent compares
-    them field by field before it starts this script, so this is the last
-    line, not the message), one taken on another device -- which the parent
-    cannot compare when its probe had no answer -- and one whose base resolved
-    to something other than `base` (`base_identity`). torch's generators are
-    restored last, after everything that building the model drew from them.
+    missing a file, one with a file that cannot be read or does not hold what
+    the loop reads (`state_problem`, `optimiser_problem`, `generators_problem`;
+    `shape` is this run's examples, epochs and optimiser steps), one whose
+    manifest is not `manifest` (the parent compares them field by field before
+    it starts this script, so this is the last line, not the message), one
+    taken on another device -- which the parent cannot compare when its probe
+    had no answer -- and one whose base resolved to something other than `base`
+    (`base_identity`), or to no files at all. torch's generators are restored
+    last, after everything that building the model drew from them.
     """
     root = Path(root)
     remove = "; remove %s to start from the beginning" % root
@@ -1651,9 +1750,21 @@ def load_checkpoint(root, manifest, base, model, optimiser, torch, device):
             "the checkpoint in %s was written by a run with other settings than this one%s"
             % (snapshot, remove)
         )
-    if not isinstance(state, dict) or "device" not in state or "python_random" not in state:
+    for name, problem in (
+        ("state.json", state_problem(state, *shape)),
+        ("optimiser.pt", optimiser_problem(optimiser_state, optimiser)),
+        ("rng.pt", generators_problem(generators)),
+    ):
+        if problem is not None:
+            raise CheckpointRefused(
+                "%s is not a checkpoint this run can continue: %s%s"
+                % (snapshot / name, problem, remove)
+            )
+    if base is not None and base.get("local_files_sha256") == {}:
+        # Nothing to compare would compare equal to anything.
         raise CheckpointRefused(
-            "%s is not a checkpoint's state%s" % (snapshot / "state.json", remove)
+            "the local base has no files to compare once this run's own outputs are left "
+            "out, so whether it changed since the checkpoint cannot be told%s" % remove
         )
     if state["device"] != device:
         raise CheckpointRefused(
@@ -1818,11 +1929,24 @@ def main() -> int:
     )
     model.config.use_cache = False
     # What the base resolved to, which a checkpoint records and a resume compares.
-    base = (
-        base_identity(model, spec["model"], Path(spec["model_dir"]).parent)
-        if spec.get("checkpoint")
-        else None
-    )
+    # Everything this run writes, which a local base's digest leaves out: the
+    # checkpoint, the model and adapter, the metrics and progress files, this
+    # script and its config, and the report the parent writes beside them.
+    written = [
+        p
+        for p in (
+            spec["model_dir"],
+            spec.get("adapter_dir"),
+            spec["checkpoint"]["dir"] if spec.get("checkpoint") else None,
+            spec["metrics_out"],
+            spec.get("progress_out"),
+            sys.argv[0],
+            sys.argv[1],
+            Path(spec["model_dir"]).parent / "tune.json",
+        )
+        if p
+    ]
+    base = base_identity(model, spec["model"], written) if spec.get("checkpoint") else None
     if images and getattr(getattr(model, "model", None), "vision_tower", None) is None:
         raise ValueError(
             "%s loaded as %s, which has no vision tower: the rows' pictures would reach nothing"
@@ -1935,7 +2059,14 @@ def main() -> int:
         # anything else -- out of memory putting it on the device -- is raised
         # as it would be in training.
         position = load_checkpoint(
-            checkpoint["dir"], checkpoint.get("manifest"), base, model, optimiser, torch, device
+            checkpoint["dir"],
+            checkpoint.get("manifest"),
+            base,
+            model,
+            optimiser,
+            torch,
+            device,
+            (len(examples), len(schedule), total_steps),
         )
         order = position["order"]
         epochs = position["epochs"]
