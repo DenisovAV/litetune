@@ -372,7 +372,13 @@ def test_tune_carries_the_decision_to_the_request(monkeypatch, tmp_path):
 def test_the_tune_summary_says_the_run_moved_to_the_cpu(tmp_path):
     from litetune.checks import CheckSet
     from litetune.cli import summarise_tune
-    from litetune.tune import MpsOutOfMemory, TuneRequest, TuneResult
+    from litetune.tune import (
+        DtypeDecision,
+        MicroBatchDecision,
+        MpsOutOfMemory,
+        TuneRequest,
+        TuneResult,
+    )
 
     request = TuneRequest(model="m", data=tmp_path / "d.jsonl", output_dir=tmp_path / "run")
     plain = TuneResult(request=request, checks=CheckSet(name="train"))
@@ -388,13 +394,15 @@ def test_the_tune_summary_says_the_run_moved_to_the_cpu(tmp_path):
             mps_memory=None,
             mps_limitations=(),
             removed=(),
+            dtype=DtypeDecision("float32", "declared"),
+            micro_batch=MicroBatchDecision(1, "declared"),
         ),
     )
 
-    assert not any("trained on the CPU" in line for line in summarise_tune(plain))
+    assert not any("MPS ran out of memory" in line for line in summarise_tune(plain))
+    # An attempt, not a result: the CPU run's ending is the outcome line's.
     assert summarise_tune(retried)[2] == (
-        "  trained on the CPU: MPS ran out of memory after 12.5s, so the run was started again "
-        "from the beginning on the CPU, which is slower"
+        "  MPS ran out of memory after 12.5s; the run was started again on the CPU"
     )
 
 
@@ -408,8 +416,11 @@ def test_the_verify_summary_says_the_reference_moved_to_the_cpu():
 
     lines = summarise(manifest)
 
-    assert lines[1].startswith("  float reference generated on the CPU: it ran out of memory")
-    assert not any("generated on the CPU" in line for line in summarise({"status": "passed"}))
+    assert lines[1] == (
+        "  float reference: MPS ran out of memory; it was started again on the CPU from the "
+        "first prompt"
+    )
+    assert not any("MPS ran out of memory" in line for line in summarise({"status": "passed"}))
 
 
 def test_there_is_no_switch_for_the_cpu_retry(tmp_path):

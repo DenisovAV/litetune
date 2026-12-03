@@ -2018,11 +2018,15 @@ def run_verify(
         if pair.reference.mps_environment_mismatch is not None:
             run.limitation(pair.reference.mps_environment_mismatch)
         if pair.reference.mps_out_of_memory is not None:
-            # The record itself is in the reference's engine description.
+            # The record itself is in the reference's engine description. A
+            # mismatch goes with the advice: the budget it names may not be
+            # the limit the script ran under.
+            oom = pair.reference.mps_out_of_memory
+            mismatch = oom.get("mps_environment_mismatch")
             run.limitation(
-                "the float reference ran out of memory on mps and was generated again, from the "
-                "first prompt, on the CPU, which is slower. On mps: "
-                f"{pair.reference.mps_out_of_memory['advice']}"
+                "the float reference ran out of memory on mps and was started again, from the "
+                f"first prompt, on the CPU. On mps: {oom['advice']}"
+                + (f". On that attempt, {mismatch}" if mismatch else "")
             )
     # Read off the measurement rather than the backend, like the device: what
     # the manifest records is what the limitation names.

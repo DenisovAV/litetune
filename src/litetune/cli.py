@@ -1471,8 +1471,8 @@ def summarise(manifest: dict) -> list[str]:
     )
     if reference_engine.get("mps_out_of_memory") is not None:
         lines.append(
-            "  float reference generated on the CPU: it ran out of memory on MPS and was "
-            "started again from the first prompt on the CPU, which is slower"
+            "  float reference: MPS ran out of memory; it was started again on the CPU from "
+            "the first prompt"
         )
 
     quality = _mapping(manifest.get("quality"))
@@ -1790,10 +1790,10 @@ def summarise_tune(result: TuneResult) -> list[str]:
     if result.mps_out_of_memory is not None:
         # Its own line near the top, not only among the notes: the run the
         # operator started on Apple's GPU is not the run that is reported.
+        # How the CPU run ended is the outcome line's and the checks'.
         lines.append(
-            "  trained on the CPU: MPS ran out of memory after "
-            f"{result.mps_out_of_memory.seconds:.1f}s, so the run was started again from the "
-            "beginning on the CPU, which is slower"
+            f"  MPS ran out of memory after {result.mps_out_of_memory.seconds:.1f}s; the run "
+            "was started again on the CPU"
         )
     metrics = result.metrics
     if metrics is not None:

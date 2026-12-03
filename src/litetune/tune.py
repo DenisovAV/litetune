@@ -44,7 +44,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from litetune import devices, envs, models
 from litetune.checks import Check, CheckSet, Outcome, guard
@@ -2183,6 +2183,8 @@ class TuneRequest:
         host: Mapping[str, Any] | None = None,
         mps_memory: Mapping[str, Any] | None = None,
         mps_out_of_memory: Mapping[str, Any] | None = None,
+        dtype_decision: DtypeDecision | None = None,
+        micro_batch_decision: MicroBatchDecision | None = None,
     ) -> dict[str, Any]:
         """Everything the generated script needs. Also what the report records.
 
@@ -2207,10 +2209,12 @@ class TuneRequest:
         the script copies them into `metrics.json` unchanged, and
         `mps_out_of_memory` too: on a run retried on the CPU, the attempt on
         mps that ran out of memory (`MpsOutOfMemory`), `None` on every other.
+        `dtype_decision` and `micro_batch_decision`, when given, replace what
+        `device` would decide: the CPU run after that attempt keeps its.
         """
         mode = decision.mode if decision is not None else self.prompt_mode
-        dtype = decide_dtype(self.dtype, device)
-        micro_batch = decide_micro_batch_size(
+        dtype = dtype_decision or decide_dtype(self.dtype, device)
+        micro_batch = micro_batch_decision or decide_micro_batch_size(
             self.micro_batch_size, self.batch_size, device, self.trains_pictures
         )
         return {
@@ -2305,8 +2309,13 @@ class TuneRequest:
         device: str | None = None,
         dtype: DtypeDecision | None = None,
         dtype_undecided: str = DTYPE_UNDECIDED,
+        micro_batch: MicroBatchDecision | None = None,
     ) -> dict[str, Any]:
-        record = self.config(self.output_dir / "metrics.json", device=device)
+        # `micro_batch` is the result's, when the run decided one other than
+        # the device's default: the CPU run after an MPS out-of-memory.
+        record = self.config(
+            self.output_dir / "metrics.json", device=device, micro_batch_decision=micro_batch
+        )
         # The request records what the caller said, with two exceptions it is
         # handed rather than recomputes. The dtype is the result's decision,
         # which depends on the device: `dtype` and `dtype_source` are that
@@ -2596,8 +2605,10 @@ class MpsOutOfMemory:
     """A training attempt on mps that ended in torch's MPS out-of-memory error.
 
     What `run_tune` keeps of it when it runs the training again on the CPU:
-    the attempt's ending, the memory policy it ran under, and which of the
-    files it wrote were removed before the CPU run started.
+    the attempt's ending, the memory policy it ran under, the dtype and
+    micro-batch it trained with (which the CPU run keeps), and the files and
+    directories it created or changed that were removed before the CPU run
+    started.
     """
 
     returncode: int
@@ -2610,6 +2621,8 @@ class MpsOutOfMemory:
     mps_memory: Mapping[str, Any] | None
     mps_limitations: tuple[str, ...]
     removed: tuple[str, ...]
+    dtype: DtypeDecision
+    micro_batch: MicroBatchDecision
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -2621,13 +2634,17 @@ class MpsOutOfMemory:
             "mps_memory": dict(self.mps_memory) if self.mps_memory is not None else None,
             "mps_limitations": list(self.mps_limitations),
             "removed": list(self.removed),
+            "dtype": self.dtype.as_dict(),
+            "micro_batch_size": self.micro_batch.size,
+            "micro_batch_size_source": self.micro_batch.source,
             "retried_on": "cpu",
         }
 
     def limitation(self) -> str:
         return (
             f"training on mps ran out of memory after {self.seconds:.1f}s ({self.matched}) and "
-            "was run again from the start on the CPU, which is slower; the checkpoint, the "
+            "was run again from the start on the CPU, in the attempt's dtype "
+            f"({self.dtype.dtype}) and micro-batch ({self.micro_batch.size}); the checkpoint, the "
             f"metrics and the checks in this report are the CPU run's. On mps: {self.advice}"
         )
 
@@ -2685,6 +2702,9 @@ class TuneResult:
     # Set when the run on mps ran out of memory and was run again on the CPU;
     # `device` is then "cpu", and `device_probe` still what the probe said.
     mps_out_of_memory: MpsOutOfMemory | None = None
+    # The micro-batch the run trained with, decided with the dtype. `None`
+    # before that; the request record then decides it from `device`.
+    micro_batch: MicroBatchDecision | None = None
 
     @property
     def outcome(self) -> Outcome:
@@ -2756,7 +2776,10 @@ class TuneResult:
                 self.mps_out_of_memory.as_dict() if self.mps_out_of_memory else None
             ),
             "request": self.request.as_dict(
-                device=self.device, dtype=self.dtype, dtype_undecided=self.dtype_undecided
+                device=self.device,
+                dtype=self.dtype,
+                dtype_undecided=self.dtype_undecided,
+                micro_batch=self.micro_batch,
             ),
             "metrics": self.metrics.as_dict() if self.metrics else None,
             "model_dir": str(self.model_dir) if self.model_dir else None,
@@ -3269,24 +3292,34 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
 
     # -- the run, and the CPU after an MPS out-of-memory --------------------
     # A run placed on mps that ends in torch's MPS out-of-memory error says
-    # nothing about the method or the data; in the report that asked for this
-    # (#132) the same run finished on the CPU. So it is run again,
-    # once, from the start, on the CPU, always, and the run says so before the
-    # retry and in its report. Only out of memory, and only on mps: a CUDA
-    # out-of-memory ending keeps its advice and is not retried here, and
-    # neither is an MPS device fact (an operator MPS does not implement and
-    # the like).
+    # nothing about the method or the data; the report that asked for this
+    # (#132) says running it again with LITETUNE_DEVICE=cpu worked. So it is
+    # run again, once, from the start, on the CPU, and the run says so before
+    # the retry and in its report -- unless what the attempt writes cannot be
+    # told apart from what was there: `model/` or `adapter/` is a symlink, or
+    # its files could not be listed before the run or removed after it. Only
+    # out of memory, and only on mps: a CUDA out-of-memory ending keeps its
+    # advice and is not retried here, and neither is an MPS device fact (an
+    # operator MPS does not implement and the like).
     retry_from: _Outputs | None = None
     if device == "mps":
-        try:
-            retry_from = _list_outputs(_attempt_dirs(request))
-        except OSError as exc:
-            logger.exception("could not list what the training run writes before it started")
+        linked = [d for d in _attempt_dirs(request) if d.is_symlink()]
+        if linked:
             result.limitation(
-                "an MPS out-of-memory ending would not have been run again on the CPU: the files "
-                f"under {request.output_dir} could not be listed before the run, so what it wrote "
-                f"could not be told from what was there ({type(exc).__name__}: {exc})"
+                "an MPS out-of-memory ending would not have been run again on the CPU: "
+                f"{', '.join(str(d) for d in linked)} is a symlink, and litetune does not remove "
+                "files through one, so what the attempt wrote could not be cleaned up"
             )
+        else:
+            try:
+                retry_from = _list_outputs(_attempt_dirs(request))
+            except OSError as exc:
+                logger.exception("could not list what the training run writes before it started")
+                result.limitation(
+                    "an MPS out-of-memory ending would not have been run again on the CPU: the "
+                    f"files under {request.output_dir} could not be listed before the run, so what "
+                    f"it wrote could not be told from what was there ({type(exc).__name__}: {exc})"
+                )
     # Where a CPU retry rolls the limitations back to: what the MPS attempt
     # added after this point describes that attempt. It adds no check on the
     # path that returns it (`_train`), so there are none to roll back.
@@ -3324,11 +3357,15 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
         out_of_memory.matched,
     )
     events.note(
-        f"MPS ran out of memory ({out_of_memory.matched}); retrying on the CPU from the start — "
-        "this is slower",
+        f"MPS ran out of memory ({out_of_memory.matched}); starting again on the CPU from the "
+        f"beginning, in {out_of_memory.dtype.dtype} with micro-batch "
+        f"{out_of_memory.micro_batch.size} as on mps",
         device="cpu",
         retried_from="mps",
     )
+    # The attempt's dtype and micro-batch, not the CPU's defaults: bfloat16
+    # and the whole optimiser batch per forward would change the numerics
+    # and put back the memory the attempt ran out of.
     _train(
         request,
         result,
@@ -3339,8 +3376,23 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
         declarations=declarations,
         lora_container=lora_container,
         retry_from=None,
+        dtype_decision=_kept(out_of_memory.dtype),
+        micro_batch_decision=_kept(out_of_memory.micro_batch),
     )
     return result
+
+
+# What a decision the CPU run keeps from the attempt on mps says it is.
+CPU_RETRY_KEPT_SOURCE = "kept from the attempt on mps that ran out of memory: {source}"
+
+_D = TypeVar("_D", DtypeDecision, MicroBatchDecision)
+
+
+def _kept(decision: _D) -> _D:
+    """`decision` for the CPU run: a declared one as it is, a default marked as kept."""
+    if decision.source == "declared":
+        return decision
+    return replace(decision, source=CPU_RETRY_KEPT_SOURCE.format(source=decision.source))
 
 
 # Every file and directory under the directories a training run writes, by
@@ -3381,16 +3433,16 @@ def _list_outputs(roots: Sequence[Path]) -> _Outputs:
     return found
 
 
-def _remove_attempt_outputs(roots: Sequence[Path], before: _Outputs) -> list[Path]:
-    """Remove what a failed attempt wrote under `roots`; return what was removed.
+def _remove_attempt_outputs(roots: Sequence[Path], before: _Outputs, removed: list[Path]) -> None:
+    """Remove what a failed attempt wrote under `roots`, appending each path to `removed`.
 
     A file is the attempt's when it is new or changed since `before` was
-    listed; a directory is when it is new and nothing is left in it. Files
-    that were there and are unchanged stay, and nothing is removed
-    recursively.
+    listed -- a changed one is removed, not restored; a directory is when it
+    is new and nothing is left in it. Files that were there and are unchanged
+    stay, and nothing is removed recursively. On an `OSError` part-way,
+    `removed` holds what went before it.
     """
     after = _list_outputs(roots)
-    removed: list[Path] = []
     for path, state in after.items():
         if state is not None and before.get(path) != state:
             path.unlink()
@@ -3404,7 +3456,6 @@ def _remove_attempt_outputs(roots: Sequence[Path], before: _Outputs) -> list[Pat
         if not any(path.iterdir()):
             path.rmdir()
             removed.append(path)
-    return removed
 
 
 def _train(
@@ -3418,29 +3469,36 @@ def _train(
     declarations: list | None,
     lora_container: str | None,
     retry_from: _Outputs | None,
+    dtype_decision: DtypeDecision | None = None,
+    micro_batch_decision: MicroBatchDecision | None = None,
 ) -> MpsOutOfMemory | None:
     """Run the training script once on `device` and record how it ended in `result`.
 
     Returns `None` once `result` holds the run's ending. Returns the attempt
-    instead, with nothing recorded about its ending, when it ran on mps,
-    ended in torch's MPS out-of-memory error, `retry_from` was given, and
-    what the attempt wrote under the checkpoint and adapter directories --
-    the files new or changed since `retry_from` was listed -- has been
-    removed: the caller runs it again on the CPU.
+    instead when it ran on mps, ended in torch's MPS out-of-memory error,
+    `retry_from` was given, and what the attempt wrote under the checkpoint
+    and adapter directories -- the files new or changed since `retry_from`
+    was listed -- has been removed: the caller runs it again on the CPU. No
+    check is recorded for that attempt; `returncode`, `stderr`, `seconds`,
+    the dtype's limitations and the rest it set are the caller's to clear.
+
+    `dtype_decision` and `micro_batch_decision` replace what `device` would
+    decide; the CPU run passes the attempt's.
     """
     # -- what will it train in? --------------------------------------------
     # Decided here, once the device is known and nothing is left to refuse
     # the run before it starts: the dtype's limitations describe a run that
     # trains, and a run refused on mps above does not.
-    dtype = decide_dtype(request.dtype, device)
+    dtype = dtype_decision or decide_dtype(request.dtype, device)
     result.dtype = dtype
     _dtype_limitations(result, dtype)
     if dtype.source == MPS_DTYPE_SOURCE:
         events.note(f"training in {dtype.dtype} on mps: {dtype.source}", dtype=dtype.dtype)
 
-    micro_batch = decide_micro_batch_size(
+    micro_batch = micro_batch_decision or decide_micro_batch_size(
         request.micro_batch_size, request.batch_size, device, request.trains_pictures
     )
+    result.micro_batch = micro_batch
     if micro_batch.size < request.batch_size:
         events.note(
             f"optimiser batch {request.batch_size} as microbatches of {micro_batch.size}: "
@@ -3502,6 +3560,8 @@ def _train(
                     mps_out_of_memory=(
                         result.mps_out_of_memory.as_dict() if result.mps_out_of_memory else None
                     ),
+                    dtype_decision=dtype,
+                    micro_batch_decision=micro_batch,
                 ),
                 # Where the script appends progress while it trains
                 # (`litetune.progress`). It changes nothing the script trains
@@ -3694,21 +3754,29 @@ def _train(
         # them says nothing at all about whether this method on this data
         # would have worked. Same judgement as the killed branch above,
         # arriving through stderr rather than through a signal.
-        # An MPS ending carries the ways forward -- out of memory worded by
-        # who set the limit that ran out -- and every other ending reads as it
-        # always has.
+        # Unless it is retried on the CPU below, an MPS ending carries the ways
+        # forward -- out of memory worded by who set the limit that ran out --
+        # and every other ending reads as it always has.
+        removed: list[Path] = []
+        cleanup_failed = False
         if retry_from is not None and device == "mps" and _MPS_OOM_RE.search(result.stderr):
             # Out of memory on mps, and the caller runs it again on the CPU:
             # first what this attempt wrote goes, so the CPU run's checkpoint
-            # is not a mix of two runs' files.
+            # is not a mix of the MPS attempt's files and its own.
             try:
-                removed = _remove_attempt_outputs(_attempt_dirs(request), retry_from)
+                _remove_attempt_outputs(_attempt_dirs(request), retry_from, removed)
             except OSError as exc:
                 logger.exception("could not remove what the training run on mps wrote")
+                cleanup_failed = True
+                already = (
+                    f"; removed before that: {', '.join(str(p) for p in removed)}"
+                    if removed
+                    else "; nothing was removed"
+                )
                 result.limitation(
                     "training on mps ran out of memory and was not run again on the CPU: what the "
                     f"attempt wrote under {request.output_dir} could not be removed first "
-                    f"({type(exc).__name__}: {exc})"
+                    f"({type(exc).__name__}: {exc}){already}"
                 )
             else:
                 memory = result.mps_memory
@@ -3717,10 +3785,12 @@ def _train(
                     seconds=result.seconds,
                     matched=gpu_failure.group(0),
                     stderr_tail=_tail(result.stderr, 2000),
-                    advice=devices.mps_oom_advice(memory),
+                    advice=devices.mps_oom_advice(memory, retried_on_cpu=True),
                     mps_memory=memory.as_dict() if memory is not None else None,
                     mps_limitations=tuple(memory.limitations) if memory is not None else (),
                     removed=tuple(str(p) for p in removed),
+                    dtype=dtype,
+                    micro_batch=micro_batch,
                 )
         advice = _mps_advice(result.stderr, result.mps_memory) or _cuda_oom_advice(
             result.stderr, request, micro_batch.size
@@ -3736,6 +3806,12 @@ def _train(
                 "matched": gpu_failure.group(0),
                 "device": metrics_device or device,
                 "stderr_tail": _tail(result.stderr, 2000),
+                # Only where a cleanup before a CPU retry stopped part-way.
+                **(
+                    {"removed_before_cleanup_failed": [str(p) for p in removed]}
+                    if cleanup_failed
+                    else {}
+                ),
             },
         )
         result.checks.add(accelerator)

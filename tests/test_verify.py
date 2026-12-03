@@ -2475,18 +2475,27 @@ def _reference_that_fails_on_mps(
     stderr: str = _MPS_OOM,
     probe: str = "mps",
     fails_on: str = "mps",
+    failing_report: dict | None = None,
+    specs: list | None = None,
 ):
     """A `StageEnv.run` double whose generation on `fails_on` writes one row and
     then ends with `returncode` and `stderr`; on any other device it answers
-    every row. `runs` collects each generation's device and child environment."""
+    every row. `runs` collects each generation's device and child environment,
+    `specs` each spec. `failing_report` adds to the failing run's report."""
 
     def fake_run(self, args, timeout=3600, **kwargs):
         if args[1] == "-c":
             return subprocess.CompletedProcess(args, 0, probe_answer(probe), "")
         spec = json.loads(Path(args[2]).read_text())
         runs.append((spec["device"], kwargs.get("env")))
+        if specs is not None:
+            specs.append(spec)
+        # The failing run read none of the MPS variables, so a mismatch is
+        # recorded for it and the CPU run has one to not inherit.
+        extra = {"mps_environment": {}, **(failing_report or {})}
+        extra = extra if spec["device"] == fails_on else {}
         Path(spec["run_report"]).write_text(
-            json.dumps({"device": spec["device"]}), encoding="utf-8"
+            json.dumps({"device": spec["device"], **extra}), encoding="utf-8"
         )
         answered = 1 if spec["device"] == fails_on else len(rows)
         Path(spec["out"]).write_text(
@@ -2548,17 +2557,21 @@ def test_a_reference_out_of_memory_on_mps_is_generated_again_on_the_cpu(
     assert engine["mps_memory"] is None
     record = engine["mps_out_of_memory"]
     assert record["retried_on"] == "cpu"
+    assert record["returncode"] == 1
     assert record["rows_generated_on_mps"] == 1
     assert "max allowed: 1024.00 MB" in record["stderr_tail"]
     assert record["mps_memory"]["computed_budget_bytes"] == 13 * 1024**3
     limitations = result.manifest["limitations"]
     assert any(
-        t.startswith("the float reference ran out of memory on mps and was generated again")
+        t.startswith("the float reference ran out of memory on mps and was started again")
         and "budget litetune set" in t
         for t in limitations
     ), limitations
-    # The CPU run is not held to the MPS variables it was never sent.
-    assert not any("did not see the MPS variables" in t for t in limitations), limitations
+    # The CPU run is not held to the MPS variables it was never sent: the
+    # attempt's mismatch is named only inside the retry's own limitation.
+    assert not any(
+        t.startswith("the reference generation script did not see") for t in limitations
+    ), limitations
 
 
 @pytest.mark.parametrize(
@@ -2589,6 +2602,206 @@ def test_other_reference_endings_on_mps_are_not_generated_again(
     assert backend.mps_out_of_memory is None
     assert backend.describe()["backend"] == "mps"
     assert not all(g.ok for g in generations)
+
+
+def test_the_mps_attempts_own_report_is_kept_and_a_mismatch_qualifies_the_advice(
+    write_split, monkeypatch, tmp_path
+):
+    _ready_train_env(monkeypatch, tmp_path)
+    rows = text_rows(5)
+    runs: list = []
+    seen = {
+        "PYTORCH_MPS_HIGH_WATERMARK_RATIO": None,
+        "PYTORCH_MPS_LOW_WATERMARK_RATIO": None,
+        "PYTORCH_ENABLE_MPS_FALLBACK": None,
+    }
+    sampled = {"bytes": 123, "source": "test"}
+    monkeypatch.setattr(
+        envs.StageEnv,
+        "run",
+        _reference_that_fails_on_mps(
+            rows,
+            runs,
+            failing_report={"mps_environment": seen, "mps_memory_sampled_max": sampled},
+        ),
+    )
+
+    result = verify(
+        write_split,
+        rows,
+        candidate=CpuCandidateBackend(texts=[r["target"] for r in rows]),
+        reference=HuggingFaceBackend(model="org/reference", auto_provision=False),
+        scorer="exact-text",
+    )
+
+    engine = result.manifest["measurements"]["reference"]["engine"]
+    record = engine["mps_out_of_memory"]
+    assert record["mps_environment_seen"] == seen
+    assert record["mps_memory_sampled_max"] == sampled
+    assert "did not see the MPS variables" in record["mps_environment_mismatch"]
+    # The CPU run's own fields describe the CPU run.
+    assert engine["mps_environment_seen"] is None
+    (said,) = [
+        t
+        for t in result.manifest["limitations"]
+        if t.startswith("the float reference ran out of memory on mps")
+    ]
+    assert "LITETUNE_DEVICE" not in said
+    assert "On that attempt, the reference generation script did not see the MPS variables" in said
+
+
+def test_a_picture_reference_out_of_memory_on_mps_is_generated_again_on_the_cpu(
+    monkeypatch, tmp_path
+):
+    _ready_train_env(monkeypatch, tmp_path)
+    rows = text_rows(2)
+    runs: list = []
+    specs: list = []
+    monkeypatch.setattr(envs.StageEnv, "run", _reference_that_fails_on_mps(rows, runs, specs=specs))
+    pictures = (
+        {"path": "/p/a.jpg", "sha256": "a" * 64},
+        {"path": "/p/b.jpg", "sha256": "b" * 64},
+    )
+    backend = HuggingFaceBackend(
+        model="org/reference",
+        auto_provision=False,
+        declared_prompt_mode=PromptMode.RUNTIME_RENDERED,
+        images=pictures,
+        template="{{ messages }}",
+        vision_tokens=70,
+    )
+
+    generations = backend.generate([r["prompt"] for r in rows])
+
+    assert [device for device, _ in runs] == ["mps", "cpu"]
+    assert [s["images"] for s in specs] == [list(pictures), list(pictures)]
+    assert all(g.ok for g in generations)
+    assert backend.mps_out_of_memory["retried_on"] == "cpu"
+    assert backend.describe()["pictures"] == 2
+
+
+def test_the_reference_retry_is_announced_before_it_starts(monkeypatch, tmp_path):
+    from litetune.events import EventStream
+
+    _ready_train_env(monkeypatch, tmp_path)
+    rows = text_rows(3)
+    runs: list = []
+    order: list = []
+    monkeypatch.setattr(envs.StageEnv, "run", _reference_that_fails_on_mps(rows, runs))
+    events = EventStream(echo_json=False)
+    events.subscribe(lambda e: order.append(("note", e.data.get("message"), len(runs))))
+
+    HuggingFaceBackend(model="org/reference", auto_provision=False).generate(
+        [r["prompt"] for r in rows], events=events
+    )
+
+    (note,) = [o for o in order if "ran out of memory" in (o[1] or "")]
+    assert note[1] == (
+        "the float reference ran out of memory on MPS; starting it again on the CPU from the "
+        "first prompt"
+    )
+    # After the attempt on mps, before the CPU run.
+    assert note[2] == 1
+
+
+def _reference_with_reports(rows, runs, *, mps_report, cpu_report, returncode=1):
+    """Generation on mps answers one row and ends with `returncode` and the MPS
+    out-of-memory text; on the CPU it answers every row. A report of `None` is
+    a child that stopped before writing one."""
+
+    def fake_run(self, args, timeout=3600, **kwargs):
+        if args[1] == "-c":
+            return subprocess.CompletedProcess(args, 0, probe_answer("mps"), "")
+        spec = json.loads(Path(args[2]).read_text())
+        runs.append(spec["device"])
+        report = mps_report if spec["device"] == "mps" else cpu_report
+        if report is not None:
+            Path(spec["run_report"]).write_text(json.dumps(report), encoding="utf-8")
+        answered = 1 if spec["device"] == "mps" else len(rows)
+        Path(spec["out"]).write_text(
+            "".join(
+                json.dumps({"index": i, "text": rows[i]["target"] + "<end_of_turn>\n<eos>"}) + "\n"
+                for i in range(answered)
+            ),
+            encoding="utf-8",
+        )
+        if spec["device"] == "mps":
+            return subprocess.CompletedProcess(args, returncode, "", _MPS_OOM)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    return fake_run
+
+
+_MPS_REPORT = {"device": "mps", "mps_environment": {}, "mps_memory_sampled_max": {"x": 1}}
+
+
+def test_a_cpu_reference_that_wrote_no_report_claims_no_observation(monkeypatch, tmp_path):
+    _ready_train_env(monkeypatch, tmp_path)
+    rows = text_rows(3)
+    runs: list = []
+    monkeypatch.setattr(
+        envs.StageEnv,
+        "run",
+        _reference_with_reports(rows, runs, mps_report=_MPS_REPORT, cpu_report=None),
+    )
+    backend = HuggingFaceBackend(model="org/reference", auto_provision=False)
+
+    backend.generate([r["prompt"] for r in rows])
+
+    described = backend.describe()
+    assert runs == ["mps", "cpu"]
+    assert described["backend"] == "cpu"
+    assert described[BACKEND_OBSERVED] is False
+    assert described["mps_memory_sampled_max"] is None
+    assert described["mps_environment_seen"] is None
+    assert backend.mps_environment_mismatch is None
+    # The attempt's own observations are in its record.
+    record = described["mps_out_of_memory"]
+    assert record["mps_memory_sampled_max"] == {"x": 1}
+    assert record["mps_environment_seen"] == {}
+    assert record["mps_environment_mismatch"] is not None
+
+
+def test_a_reference_that_exits_zero_is_not_generated_again(monkeypatch, tmp_path):
+    """Out-of-memory text on a clean exit is not an ending."""
+    _ready_train_env(monkeypatch, tmp_path)
+    rows = text_rows(3)
+    runs: list = []
+    monkeypatch.setattr(
+        envs.StageEnv,
+        "run",
+        _reference_with_reports(
+            rows, runs, mps_report={"device": "mps"}, cpu_report={"device": "cpu"}, returncode=0
+        ),
+    )
+    backend = HuggingFaceBackend(model="org/reference", auto_provision=False)
+
+    backend.generate([r["prompt"] for r in rows])
+
+    assert runs == ["mps"]
+    assert backend.mps_out_of_memory is None
+
+
+def test_the_reference_record_keeps_the_memory_policys_limitations(monkeypatch, tmp_path):
+    from conftest import fake_sysctl, sysctl_available
+
+    from litetune import devices
+
+    _ready_train_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        devices, "read_sysctl", fake_sysctl(sysctl_available(16 * 1024**3, pressure=2))
+    )
+    rows = text_rows(3)
+    runs: list = []
+    monkeypatch.setattr(envs.StageEnv, "run", _reference_that_fails_on_mps(rows, runs))
+    backend = HuggingFaceBackend(model="org/reference", auto_provision=False)
+
+    backend.generate([r["prompt"] for r in rows])
+
+    record = backend.describe()["mps_out_of_memory"]
+    assert record["returncode"] == 1
+    assert any("pressure_level was 2" in t for t in record["mps_limitations"])
+    assert backend.mps_memory is None
 
 
 def test_a_reference_reused_after_a_cpu_retry_starts_clean(monkeypatch, tmp_path):

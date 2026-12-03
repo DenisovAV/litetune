@@ -3470,26 +3470,33 @@ class HuggingFaceBackend:
             and read_returncode(proc.returncode).conclusive
             and devices.MPS_OOM_RE.search(proc.stderr or "")
         ):
-            # As the decision reference does (`decision_verify`): a Mac short of
-            # memory for this model still gets a reference, on the CPU and more
-            # slowly. All of it, from the first prompt: rows generated on mps
-            # before the error are not mixed into a CPU run's.
+            # A Mac short of memory for this model still gets a reference, on
+            # the CPU. Only out of memory: the decision reference
+            # (`decision_verify`) also retries on an MPS device fact, this
+            # path does not. All of it, from the first prompt: rows generated
+            # on mps before the error are not mixed into a CPU run's. Rows
+            # with a picture are retried the same way.
             logger.warning("the reference ran out of memory on mps; generating it on the CPU")
             self.mps_out_of_memory = {
                 "returncode": proc.returncode,
                 "stderr_tail": (proc.stderr or "")[-2000:],
-                "advice": devices.mps_oom_advice(self.mps_memory),
+                "advice": devices.mps_oom_advice(self.mps_memory, retried_on_cpu=True),
                 "mps_memory": self.mps_memory.as_dict() if self.mps_memory is not None else None,
                 "mps_limitations": (
                     list(self.mps_memory.limitations) if self.mps_memory is not None else []
                 ),
+                # What the attempt's own run report said, before the CPU run's
+                # replaces it below.
+                "mps_memory_sampled_max": self.mps_memory_sampled_max,
+                "mps_environment_seen": self.mps_environment_seen,
+                "mps_environment_mismatch": self.mps_environment_mismatch,
                 "rows_generated_on_mps": sum(1 for g in generations if g.ran),
                 "retried_on": "cpu",
             }
             if events:
                 events.note(
-                    "the float reference ran out of memory on MPS; generating it again on the "
-                    "CPU from the first prompt — this is slower",
+                    "the float reference ran out of memory on MPS; starting it again on the "
+                    "CPU from the first prompt",
                     backend=self.name,
                 )
             # What follows describes the CPU run; the attempt on mps is in
