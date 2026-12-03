@@ -89,6 +89,12 @@ from litetune.prepare import (
     refuse_undeclared_tools,
     render_call,
 )
+from litetune.progress import (
+    PROGRESS_FILE_NAME,
+    PROGRESS_SCRIPT_SOURCE,
+    ProgressWatcher,
+    fresh_progress_file,
+)
 from litetune.prompt_mode import RENDERING_SOURCE, PromptMode, PromptModeDecision, prompt_evidence
 
 logger = logging.getLogger(__name__)
@@ -854,7 +860,8 @@ _TRAIN_SCRIPT = (
 """Supervised fine-tuning with the loss masked to the completion.
 
 Reads a config JSON, writes a metrics JSON. Prints nothing: the parent turns the
-metrics file into events.
+metrics file into events, and the progress records appended to the config's
+`progress_out` while the loop runs into progress lines.
 """
 import json
 import random
@@ -886,6 +893,7 @@ MPS_SAMPLE_POINTS = ("after forward", "after backward", "after optimiser step")
 '''
     + RENDERING_SOURCE
     + devices.MPS_SCRIPT_SOURCE
+    + PROGRESS_SCRIPT_SOURCE
     + r'''
 
 
@@ -1541,6 +1549,15 @@ def main() -> int:
     # exists, and when no step ran.
     mps_samples = new_mps_samples(MPS_SAMPLE_POINTS) if on_mps else None
 
+    batches_per_epoch = -(-len(examples) // spec["batch_size"])
+    progress = Progress(
+        spec.get("progress_out"),
+        # As requested, so 2.5 reads "epoch 3/2.5" and not "epoch 3/3".
+        spec["epochs"],
+        sum(min(limit, batches_per_epoch) for _, _, limit in schedule),
+    )
+    done = 0
+
     epochs = []
     for number, portion, limit in schedule:
         random.shuffle(examples)
@@ -1610,6 +1627,9 @@ def main() -> int:
             optimiser.zero_grad(set_to_none=True)
             running += batch_loss
             steps += 1
+            done += 1
+            # The epoch's mean loss so far, the number its metrics entry ends on.
+            progress.step(number, done, running / steps)
         epochs.append(
             {
                 "epoch": number,
@@ -1618,6 +1638,7 @@ def main() -> int:
                 "steps": steps,
             }
         )
+        progress.epoch_end(number, done, epochs[-1]["loss"])
 
     if on_mps:
         # What the allocator cached for the loop goes back before the merge and
@@ -3240,21 +3261,30 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
     script = workspace / "train_script.py"
     script.write_text(_TRAIN_SCRIPT, encoding="utf-8")
     metrics_out = workspace / "metrics.json"
+    # A previous attempt's progress records removed, or None -- no progress
+    # for this run -- where they cannot be; never a reason not to train.
+    progress_out = fresh_progress_file(workspace / PROGRESS_FILE_NAME)
     config_path = workspace / "train_config.json"
     config_path.write_text(
         json.dumps(
-            request.config(
-                metrics_out,
-                device=device,
-                decision=result.prompt_mode_decision,
-                declarations_sha256=result.declarations_sha256,
-                declarations=declarations,
-                trained_decision=result.trained_decision,
-                lora_container=lora_container,
-                device_probe=probe.as_dict(),
-                host=result.host,
-                mps_memory=result.mps_memory.as_dict() if result.mps_memory else None,
-            ),
+            {
+                **request.config(
+                    metrics_out,
+                    device=device,
+                    decision=result.prompt_mode_decision,
+                    declarations_sha256=result.declarations_sha256,
+                    declarations=declarations,
+                    trained_decision=result.trained_decision,
+                    lora_container=lora_container,
+                    device_probe=probe.as_dict(),
+                    host=result.host,
+                    mps_memory=result.mps_memory.as_dict() if result.mps_memory else None,
+                ),
+                # Where the script appends progress while it trains
+                # (`litetune.progress`). It changes nothing the script trains
+                # or writes besides that file.
+                "progress_out": str(progress_out) if progress_out is not None else None,
+            },
             indent=2,
         ),
         encoding="utf-8",
@@ -3271,9 +3301,10 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
     )
     started = time.perf_counter()
     try:
-        proc = request.env.run(
-            ["python", str(script), str(config_path)], timeout=request.timeout_s, env=child_env
-        )
+        with ProgressWatcher(progress_out, events):
+            proc = request.env.run(
+                ["python", str(script), str(config_path)], timeout=request.timeout_s, env=child_env
+            )
     except subprocess.TimeoutExpired:
         seconds = time.perf_counter() - started
         logger.warning("training timed out after %ss", request.timeout_s)

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import mark_provisioned, probe_answer
+from conftest import mark_provisioned, probe_answer, progress_records, write_progress
 
 from litetune import envs
 from litetune.checks import Outcome
@@ -88,6 +88,10 @@ class FakeImageToolchain:
     # The soft tokens the fake processor makes of every picture.
     soft_tokens: int = 63
     metrics_overrides: dict[str, Any] = field(default_factory=dict)
+    # What the fake script appends to `progress_out` while it "trains": by
+    # default `conftest.progress_records` for the recipe's epochs and the
+    # steps the metrics below report; a string replaces that verbatim.
+    progress_text: str | None = None
     specs: list[dict[str, Any]] = field(default_factory=list)
     calls: list[list[str]] = field(default_factory=list)
     scripts: list[str] = field(default_factory=list)
@@ -139,6 +143,12 @@ class FakeImageToolchain:
             pictures = sorted({json.loads(line)["sha256"] for line in train + heldout})
             items = len(train) * (2 if spec["mirror"] else 1)
         steps = spec["recipe"]["epochs"] * -(-items // spec["recipe"]["batch_size"])
+        write_progress(
+            spec,
+            progress_records(spec["recipe"]["epochs"], steps)
+            if self.progress_text is None
+            else self.progress_text,
+        )
         metrics = {
             "base_model": spec["model"],
             "base_model_revision": spec["revision"],
@@ -320,6 +330,24 @@ def test_an_image_run_writes_an_image_record_beside_the_checkpoint(toolchain, sp
     pictures = {r["image_sha256"] for r in _records(split.train) + _records(split.heldout)}
     assert on_disk["soft_tokens"] == dict.fromkeys(sorted(pictures), 63)
     assert record.soft_tokens == on_disk["soft_tokens"]
+
+
+def test_an_image_run_reports_progress_while_it_trains(toolchain, split, tmp_path):
+    from litetune.events import EventStream
+
+    seen: list = []
+    events = EventStream(echo_json=False)
+    events.subscribe(seen.append)
+
+    result = run_embedding_tune(_request(split, tmp_path), events=events)
+
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    (spec,) = toolchain.specs
+    assert spec["progress_out"] == str(tmp_path / "tuned" / "progress.jsonl")
+    progress = [e.data for e in seen if e.kind == "progress"]
+    epochs = IMAGE_RECIPE.epochs
+    assert [d["epoch"] for d in progress if d["epoch_end"]] == list(range(1, epochs + 1))
+    assert progress[-1]["step"] == progress[-1]["steps"]
 
 
 def test_a_group_in_both_splits_is_refused_before_training(toolchain, split, tmp_path):

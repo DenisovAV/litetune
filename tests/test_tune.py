@@ -29,7 +29,9 @@ from conftest import (
     fake_torch,
     mark_provisioned,
     probe_answer,
+    progress_records,
     sysctl_available,
+    write_progress,
 )
 
 from litetune import envs
@@ -136,6 +138,10 @@ class FakeTrainer:
     probe_fields: dict = field(default_factory=dict)
     # Fields the fake script adds to its metrics on top of the usual ones.
     metrics_extra: dict = field(default_factory=dict)
+    # What the fake script appends to `progress_out` while it "trains": by
+    # default `conftest.progress_records` for its epochs at five steps each,
+    # as the metrics below say; a string replaces that verbatim, "" writes none.
+    progress_text: str | None = None
 
     @staticmethod
     def is_probe(args) -> bool:
@@ -167,6 +173,13 @@ class FakeTrainer:
             raise self.raises
         config = json.loads(Path(args[2]).read_text(encoding="utf-8"))
         self.configs.append(config)
+        epochs = len(self.epoch_losses)
+        write_progress(
+            config,
+            progress_records(epochs, 5 * epochs)
+            if self.progress_text is None
+            else self.progress_text,
+        )
 
         if self.write_model:
             model_dir = Path(config["model_dir"])
@@ -1016,6 +1029,203 @@ def test_per_epoch_metrics_reach_the_event_stream(trainer, request_for, capsys):
     assert fraction["expected"] == EXPECTED_SUPERVISED_FRACTION
 
 
+def test_progress_records_reach_the_event_stream_before_the_epoch_losses(trainer, request_for):
+    trainer.epoch_losses = (1.45, 0.98)
+    seen: list = []
+    events = EventStream(echo_json=False)
+    events.subscribe(seen.append)
+    # A previous attempt's record, which this run must not report as its own.
+    stale = request_for().output_dir / "progress.jsonl"
+    stale.parent.mkdir(parents=True)
+    stale.write_text(
+        '{"epoch": 9, "epochs": 9, "step": 1, "steps": 1, "loss": 0.0, "seconds": 1.0}\n',
+        encoding="utf-8",
+    )
+
+    result = run_tune(request_for(epochs=2), events=events)
+
+    assert result.ok
+    config = trainer.configs[0]
+    assert config["progress_out"] == str(stale)
+    kinds = [e.kind for e in seen]
+    progress = [e.data for e in seen if e.kind == "progress"]
+    # `conftest.progress_records`: two epochs of five steps, a record inside
+    # each and one at each end, one second a step.
+    assert [(d["epoch"], d["step"], d["epoch_end"]) for d in progress] == [
+        (1, 3, False),
+        (1, 5, True),
+        (2, 8, False),
+        (2, 10, True),
+    ]
+    # No estimate before step 5 (`progress.ESTIMATE_AFTER_STEPS`); from then
+    # on, eight steps in 8 s with two to go.
+    assert progress[0]["eta_seconds"] is None
+    assert progress[0]["message"] == "epoch 1/2  step 3/10  loss 1.2500"
+    assert progress[2]["eta_seconds"] == 2.0
+    first_loss = next(
+        i for i, e in enumerate(seen) if e.kind == "metric" and e.data["name"] == "train.loss"
+    )
+    assert max(i for i, kind in enumerate(kinds) if kind == "progress") < first_loss
+
+
+def test_a_stale_progress_file_that_cannot_be_removed_turns_progress_off(
+    trainer, request_for, caplog
+):
+    stale = request_for().output_dir / "progress.jsonl"
+    stale.mkdir(parents=True)
+    seen: list = []
+    events = EventStream(echo_json=False)
+    events.subscribe(seen.append)
+
+    with caplog.at_level("WARNING", logger="litetune.progress"):
+        result = run_tune(request_for(), events=events)
+
+    assert result.ok
+    assert trainer.configs[0]["progress_out"] is None
+    assert [e for e in seen if e.kind == "progress"] == []
+    assert "no progress this run" in caplog.text
+
+
+def test_a_renderer_that_fails_on_progress_does_not_fail_the_run(trainer, request_for, caplog):
+    events = EventStream(echo_json=False)
+
+    def closed_stderr(event) -> None:
+        if event.kind.startswith("progress"):
+            raise ValueError("I/O operation on closed file")
+
+    events.subscribe(closed_stderr)
+    with caplog.at_level("WARNING", logger="litetune.progress"):
+        result = run_tune(request_for(), events=events)
+
+    assert result.ok
+    assert "progress reporting stopped" in caplog.text
+
+
+def test_cli_main_puts_the_line_closing_filter_on_every_root_handler(monkeypatch):
+    import logging
+
+    from litetune import cli
+    from litetune.events import CloseProgressLine
+
+    monkeypatch.setattr(cli, "_dispatch", lambda args: 0)
+    handlers = [logging.StreamHandler(), logging.StreamHandler()]
+    root = logging.getLogger()
+    for handler in handlers:
+        root.addHandler(handler)
+    try:
+        assert cli.main(["env"]) == 0
+        installed = {
+            id(handler): [f for f in handler.filters if isinstance(f, CloseProgressLine)]
+            for handler in root.handlers
+        }
+    finally:
+        for handler in handlers:
+            root.removeHandler(handler)
+        for handler in root.handlers:
+            for f in [f for f in handler.filters if isinstance(f, CloseProgressLine)]:
+                handler.removeFilter(f)
+    assert all(len(found) == 1 for found in installed.values())
+    assert {id(h) for h in handlers} <= set(installed)
+
+
+def test_cli_log_records_and_messages_end_an_open_progress_line(capsys):
+    import logging
+
+    from litetune import cli
+    from litetune.events import CloseProgressLine, TerminalRenderer
+
+    handler = logging.StreamHandler()
+    root = logging.getLogger()
+    root.addHandler(handler)
+    try:
+        cli._close_progress_line_before_logs()
+        cli._close_progress_line_before_logs()
+        assert sum(isinstance(f, CloseProgressLine) for f in handler.filters) == 1
+    finally:
+        root.removeHandler(handler)
+    render = TerminalRenderer(sys.stderr, tty=True)
+    render(EventStream(echo_json=False).emit("progress", message="step 1"))
+    cli._say("interrupted")
+    assert capsys.readouterr().err == "\r  step 1\ninterrupted\n"
+
+
+def test_a_run_whose_script_writes_no_progress_finishes_as_before(trainer, request_for):
+    trainer.progress_text = ""
+    seen: list = []
+    events = EventStream(echo_json=False)
+    events.subscribe(seen.append)
+
+    result = run_tune(request_for(), events=events)
+
+    assert result.ok
+    assert [e for e in seen if e.kind == "progress"] == []
+    assert [e for e in seen if e.kind == "metric" and e.data["name"] == "train.loss"]
+
+
+def test_malformed_progress_is_skipped_and_the_run_finishes(trainer, request_for, caplog):
+    good = {
+        "epoch": 1,
+        "epochs": 1,
+        "step": 5,
+        "steps": 5,
+        "loss": 1.0,
+        "seconds": 5.0,
+        "epoch_end": True,
+    }
+    trainer.progress_text = (
+        "not json\n" + json.dumps({**good, "step": 9}) + "\n" + json.dumps(good) + "\n" + '{"ep'
+    )
+    seen: list = []
+    events = EventStream(echo_json=False)
+    events.subscribe(seen.append)
+
+    with caplog.at_level("WARNING", logger="litetune.progress"):
+        result = run_tune(request_for(), events=events)
+
+    assert result.ok
+    assert [e.data["step"] for e in seen if e.kind == "progress"] == [5]
+    assert caplog.text.count("skipping a progress record") == 1
+    assert "2 progress records in all did not parse" in caplog.text
+    assert "an unfinished progress record" in caplog.text
+
+
+def test_tune_json_keeps_stdout_one_document_and_progress_on_stderr(
+    trainer, train_data, tmp_path, capsys
+):
+    from litetune.cli import main
+
+    trainer.epoch_losses = (1.45, 0.98)
+    code = main(
+        [
+            "tune",
+            "--model",
+            "google/functiongemma-270m-it",
+            "--data",
+            str(train_data),
+            "--output-dir",
+            str(tmp_path / "tuned"),
+            "--prompt-mode",
+            "prerendered",
+            "--epochs",
+            "2",
+            "--json",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert isinstance(json.loads(captured.out), dict)
+    # Not a terminal under capsys: plain lines, the first record and each
+    # epoch end, no carriage returns.
+    assert "\r" not in captured.err
+    lines = [line for line in captured.err.splitlines() if "  step " in line]
+    assert [line.split("  loss")[0].strip() for line in lines] == [
+        "epoch 1/2  step 3/10",
+        "epoch 1/2  step 5/10",
+        "epoch 2/2  step 10/10",
+    ]
+
+
 def test_the_dtype_and_attention_the_export_path_uses_are_passed_through(trainer, request_for):
     run_tune(request_for())
 
@@ -1737,6 +1947,8 @@ def run_real_script(
     hide_matched: bool = False,
     device: str | None = None,
     extra_env: dict[str, str] | None = None,
+    progress_out: Path | None = None,
+    script_source: str = _TRAIN_SCRIPT,
     **config_kwargs,
 ) -> subprocess.CompletedProcess:
     """Runs `_TRAIN_SCRIPT` for real, against the stub modules `stub_env` wrote.
@@ -1744,27 +1956,27 @@ def run_real_script(
     `cuda` sets the one flag the stub `torch.cuda.is_available()` reads. The
     stub lives in its own subprocess and cannot share `conftest.py`'s
     `fake_torch`, but this is the same shape: a boolean parameter, not a
-    hardcoded `False` unable to express "there is a GPU".
+    hardcoded `False` unable to express "there is a GPU". `progress_out` is
+    the config key `run_tune` adds beside `request.config`'s. `script_source`
+    replaces the script, for a test that changes one of its constants.
     """
     stubs, log = stub_env
     request.output_dir.mkdir(parents=True, exist_ok=True)
     script = request.output_dir / "train_script.py"
-    script.write_text(_TRAIN_SCRIPT, encoding="utf-8")
+    script.write_text(script_source, encoding="utf-8")
     config = request.output_dir / "train_config.json"
-    config.write_text(
-        json.dumps(
-            request.config(
-                request.output_dir / "metrics.json",
-                decision=decision,
-                declarations_sha256=declarations_sha256,
-                declarations=declarations,
-                lora_container=lora_container,
-                device=device,
-                **config_kwargs,
-            )
-        ),
-        encoding="utf-8",
+    spec = request.config(
+        request.output_dir / "metrics.json",
+        decision=decision,
+        declarations_sha256=declarations_sha256,
+        declarations=declarations,
+        lora_container=lora_container,
+        device=device,
+        **config_kwargs,
     )
+    if progress_out is not None:
+        spec["progress_out"] = str(progress_out)
+    config.write_text(json.dumps(spec), encoding="utf-8")
     return subprocess.run(
         [sys.executable, str(script), str(config)],
         capture_output=True,
@@ -1812,6 +2024,71 @@ def test_the_real_script_writes_metrics_this_module_can_read(request_for, stub_e
     log = stub_log(stub_env)
     assert sum(e["event"] == "forward" for e in log) == 10
     assert sum(e["event"] == "optimiser_step" for e in log) == 10
+
+
+def test_the_real_script_appends_progress_the_parent_can_read(request_for, stub_env):
+    from litetune.progress import ProgressRecord
+
+    request = request_for(epochs=2, batch_size=8)
+    progress = request.output_dir / "progress.jsonl"
+    proc = run_real_script(request, stub_env, progress_out=progress)
+    assert proc.returncode == 0, proc.stderr
+
+    records = [ProgressRecord.parse(line) for line in progress.read_text().splitlines()]
+    # 40 examples in batches of 8: five steps an epoch, ten in all. The first
+    # step and every epoch end are always written; anything between depends
+    # on the clock, so it is only held to order.
+    assert (records[0].epoch, records[0].step, records[0].epoch_end) == (1, 1, False)
+    assert [(r.epoch, r.step) for r in records if r.epoch_end] == [(1, 5), (2, 10)]
+    assert [r.step for r in records] == sorted(r.step for r in records)
+    assert {(r.epochs, r.steps) for r in records} == {(2, 10)}
+    metrics = json.loads((request.output_dir / "metrics.json").read_text())
+    assert [r.loss for r in records if r.epoch_end] == [e["loss"] for e in metrics["epochs"]]
+
+
+def test_the_real_script_reports_fractional_epochs_as_requested(request_for, stub_env):
+    from litetune.progress import ProgressRecord, describe
+
+    request = request_for(epochs=1.5, batch_size=8)
+    progress = request.output_dir / "progress.jsonl"
+    proc = run_real_script(request, stub_env, progress_out=progress)
+    assert proc.returncode == 0, proc.stderr
+
+    records = [ProgressRecord.parse(line) for line in progress.read_text().splitlines()]
+    # Five steps, then round(0.5 * 5) = 2 of the second epoch.
+    assert [(r.epoch, r.step) for r in records if r.epoch_end] == [(1, 5), (2, 7)]
+    assert describe(records[-1], None).startswith("epoch 2/1.5  step 7/7")
+
+
+def test_the_real_script_writes_every_step_with_the_epochs_mean_loss(request_for, stub_env):
+    from litetune.progress import PROGRESS_EVERY_S, ProgressRecord
+
+    every_step = _TRAIN_SCRIPT.replace(
+        f"PROGRESS_EVERY_S = {PROGRESS_EVERY_S!r}", "PROGRESS_EVERY_S = 0.0"
+    )
+    assert every_step != _TRAIN_SCRIPT
+    request = request_for(epochs=2, batch_size=8)
+    progress = request.output_dir / "progress.jsonl"
+    proc = run_real_script(request, stub_env, progress_out=progress, script_source=every_step)
+    assert proc.returncode == 0, proc.stderr
+
+    records = [ProgressRecord.parse(line) for line in progress.read_text().splitlines()]
+    steps = [r for r in records if not r.epoch_end]
+    assert [(r.epoch, r.step) for r in steps] == [(1 + (s - 1) // 5, s) for s in range(1, 11)]
+    metrics = json.loads((request.output_dir / "metrics.json").read_text())
+    # The record at each epoch's last step carries the mean its metrics end on.
+    assert [r.loss for r in steps if r.step % 5 == 0] == [e["loss"] for e in metrics["epochs"]]
+
+
+def test_the_real_script_trains_on_when_progress_cannot_be_written(request_for, stub_env):
+    request = request_for(epochs=1, batch_size=8)
+    # A directory where the file should be: every append fails.
+    blocked = request.output_dir / "progress.jsonl"
+    blocked.mkdir(parents=True)
+    proc = run_real_script(request, stub_env, progress_out=blocked)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stderr.count("progress records stopped") == 1
+    assert (request.output_dir / "metrics.json").is_file()
 
 
 def test_the_real_mps_script_accumulates_without_changing_the_optimiser_batch(

@@ -247,6 +247,43 @@ PROBE_FIELDS = (
 )
 
 
+def progress_records(epochs: int, steps: int, loss: float = 1.25) -> str:
+    """The lines a training script's `Progress` appends over a run of `epochs`.
+
+    Per epoch one record from inside it and one at its end, at a steady
+    second per step. The training fakes write these to the spec's
+    `progress_out` the way the scripts do, so a run through any of them shows
+    progress; `progress_text` on a fake replaces them verbatim.
+    """
+    if epochs <= 0 or steps <= 0:
+        return ""
+    per_epoch = -(-steps // epochs)
+    lines = []
+    for epoch in range(1, epochs + 1):
+        last = min(epoch * per_epoch, steps)
+        middle = max(last - per_epoch // 2, 1)
+        for step, end in ((middle, False), (last, True)):
+            record = {
+                "epoch": epoch,
+                "epochs": epochs,
+                "step": step,
+                "steps": steps,
+                "loss": loss,
+                "seconds": float(step),
+                "epoch_end": end,
+            }
+            lines.append(json.dumps(record) + "\n")
+    return "".join(lines)
+
+
+def write_progress(spec: dict[str, Any], text: str) -> None:
+    """Append `text` to the spec's `progress_out`, as a training script would."""
+    path = spec.get("progress_out")
+    if path is not None and text:
+        with Path(path).open("a", encoding="utf-8") as handle:
+            handle.write(text)
+
+
 def probe_answer(device: str | None = "cpu", **fields: Any) -> str:
     """One line of JSON, the way the device probe prints it.
 
