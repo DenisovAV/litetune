@@ -4,7 +4,7 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
-- `verify --dump-rows PATH` writes every scored held-out row, with each side's answer and verdict, to a local JSONL file; the manifest records its path and sha256 (#PR).
+- `verify --dump-rows PATH` writes every scored held-out row, with each side's answer and verdict, to a local JSONL file; the manifest records its path and sha256 (#142).
 
 ## 0.10.1 — 2026-12-03
 - Decisions can ship as LoRA files on one shared base (experimental): `convert --lora-slots` exports the base, `tune --delivery adapter` trains q, k, v and o, `convert --for-base` writes the file, `verify --lora-file` and `bundle --lora-file` measure it and carry its decision; FunctionGemma and Gemma 3 270M and 1B only, LiteRT-LM 0.20.0's PyPI wheel (#139).
