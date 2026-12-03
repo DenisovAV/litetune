@@ -61,6 +61,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import secrets
 from collections.abc import Mapping, Sequence
@@ -229,13 +230,32 @@ def tool_path_rows(
     return out
 
 
+def _finite(value: Any) -> Any:
+    """`value` with every infinite or NaN float written as a string.
+
+    A call's arguments carry numbers read off model output
+    (`metrics._bare_value` reads `1e999` as `inf`) and off the split
+    (`json.loads` accepts `NaN`). `json.dumps` would write those as
+    `Infinity` and `NaN`, which are not JSON, and `jq` stops at that line.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return "nan" if math.isnan(value) else ("inf" if value > 0 else "-inf")
+    if isinstance(value, Mapping):
+        return {key: _finite(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_finite(item) for item in value]
+    return value
+
+
 def encode(rows: Sequence[Mapping[str, Any]]) -> bytes:
     """The file's bytes: one JSON object per line.
 
     ASCII-escaped, so a generation carrying an undecodable byte (a lone
-    surrogate) is written as its escape rather than failing the encode.
+    surrogate) is written as its escape rather than failing the encode. An
+    infinite or NaN number is written as the string `"inf"`, `"-inf"` or
+    `"nan"` (`_finite`), so every line is JSON.
     """
-    return "".join(json.dumps(row) + "\n" for row in rows).encode("ascii")
+    return "".join(json.dumps(_finite(row), allow_nan=False) + "\n" for row in rows).encode("ascii")
 
 
 def write_rows(path: Path, rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:

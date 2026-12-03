@@ -397,6 +397,25 @@ def test_a_temporary_that_cannot_be_removed_does_not_undo_a_published_file(
     assert any("could not remove the temporary file" in r.message for r in caplog.records)
 
 
+def test_a_number_too_large_for_json_is_written_as_a_string():
+    # A generated call reads `1e999` and a 5,000-digit integer as `inf`.
+    from litetune.metrics import parse_call
+
+    call = parse_call("call:f{x:1e999,y:-1e999,z:1" + "0" * 5000 + "}")
+    assert call is not None
+    rows = [{"index": 0, "call": call.as_dict(), "nested": [{"v": float("nan")}]}]
+
+    line = verify_rows.encode(rows).decode("ascii")
+
+    # Strict JSON, as `jq` reads it: no `Infinity` or `NaN` literal.
+    def refuse(token: str) -> None:
+        raise ValueError(token)
+
+    row = json.loads(line, parse_constant=refuse)
+    assert row["call"]["args"] == {"x": "inf", "y": "-inf", "z": "inf"}
+    assert row["nested"] == [{"v": "nan"}]
+
+
 def test_the_file_appears_whole_under_its_name_and_hashes_to_what_is_recorded(tmp_path):
     dump = tmp_path / "rows.jsonl"
     rows = [{"index": 0, "prompt": "é \udcff", "candidate_wrong": True}]
