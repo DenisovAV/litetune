@@ -2017,6 +2017,13 @@ def run_verify(
                 run.limitation(text)
         if pair.reference.mps_environment_mismatch is not None:
             run.limitation(pair.reference.mps_environment_mismatch)
+        if pair.reference.mps_out_of_memory is not None:
+            # The record itself is in the reference's engine description.
+            run.limitation(
+                "the float reference ran out of memory on mps and was generated again, from the "
+                "first prompt, on the CPU, which is slower. On mps: "
+                f"{pair.reference.mps_out_of_memory['advice']}"
+            )
     # Read off the measurement rather than the backend, like the device: what
     # the manifest records is what the limitation names.
     left_out = _reference_settings_left_out(reference.engine)

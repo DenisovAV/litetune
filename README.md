@@ -310,10 +310,24 @@ layer's activations in the backward pass instead of keeping them. Neither
 changes the loss; checkpointing lowers the memory a step needs and makes it
 slower. There is no flag for either, and the metrics record whether
 checkpointing was on and the parameter count that decided it. litetune also records the largest MPS memory counters it sampled. An
-MPS out-of-memory error is reported as the machine's, not the recipe's, and so
-are an operation MPS does not implement, bfloat16 refused before macOS 14 and
-a watermark ratio torch rejected — each with `LITETUNE_DEVICE=cpu` as the way
-forward. PR #63 records one guarded Qwen2.5-0.5B-Instruct training run on MPS
+MPS out-of-memory error is reported as the machine's, not the recipe's. When
+`tune`'s run on `mps` ends in one, the run is started again from the beginning
+on the CPU, as though `LITETUNE_DEVICE=cpu` had been set. First, what the
+attempt wrote under `model/` and `adapter/` in the output directory is removed;
+files there that it did not write or change stay. The CPU run follows the CPU's
+defaults for whatever you did not pass: without `--dtype` it trains in
+bfloat16, whose matmuls ran single-threaded on the one CPU measured, so
+`--dtype float32` is worth passing on a Mac. It gets its own `--timeout-s`, its
+progress line starts with `CPU retry:`, and the report says that MPS ran out of
+memory among its limitations and in `mps_out_of_memory`, which `metrics.json`
+carries too; `tune` says so before the CPU run starts and in its summary.
+There is no switch to turn this off. `verify`'s float reference for text and
+tool calls is generated again on the CPU the same way, from the first prompt,
+and says so before it starts, in its summary and in the manifest. A CUDA
+out-of-memory error is not retried, and neither is an EmbeddingGemma 2 `tune`
+on `mps`. An operation MPS does not implement, bfloat16 refused before macOS 14
+and a watermark ratio torch rejected are the machine's too, each with
+`LITETUNE_DEVICE=cpu` as the way forward. PR #63 records one guarded Qwen2.5-0.5B-Instruct training run on MPS
 beside a separate CPU baseline with the same 2,400 examples and 300 optimiser
 steps. That is not a general speed claim or a model-quality result: no score,
 CUDA comparison or completed MPS `verify` run has been measured here.
