@@ -90,6 +90,7 @@ from litetune.prepare import (
     refuse_image_and_prompt,
     rows_are_images,
 )
+from litetune.progress import PROGRESS_FILE_NAME, PROGRESS_SCRIPT_SOURCE, ProgressWatcher
 from litetune.storage import hash_file
 from litetune.tune import (
     _GPU_FAILURE_RE,
@@ -363,6 +364,7 @@ from pathlib import Path
 REFUSED_EXIT = 3
 '''
     + devices.MPS_SCRIPT_SOURCE
+    + PROGRESS_SCRIPT_SOURCE
     + r'''
 
 def model_type_refusal(config, expected):
@@ -500,8 +502,10 @@ def main():
     log, step = [], 0
     st.train()
     head.train()
+    progress = Progress(spec.get("progress_out"), recipe["epochs"], steps)
     started = time.time()
     for epoch in range(recipe["epochs"]):
+        last = None
         for batch in epoch_batches(len(rows), recipe["batch_size"], random.shuffle):
             chosen = [rows[j] for j in batch]
             target = torch.tensor([index[r["label"]] for r in chosen], device=device)
@@ -515,6 +519,10 @@ def main():
             optimiser.step()
             scheduler.step()
             step += 1
+            # The last step's loss (cross-entropy + Brier), read only when a
+            # record is written.
+            last = loss.detach()
+            progress.step(epoch + 1, step, last.item)
             if step % 50 == 0:
                 log.append(
                     {
@@ -526,6 +534,7 @@ def main():
                     }
                 )
                 print(json.dumps(log[-1]), flush=True)
+        progress.epoch_end(epoch + 1, step, None if last is None else last.item)
     train_seconds = round(time.time() - started, 1)
 
     st.eval()
@@ -668,6 +677,7 @@ REFUSED_EXIT = 3
 '''
     + devices.MPS_SCRIPT_SOURCE
     + IMAGE_INPUT_SOURCE
+    + PROGRESS_SCRIPT_SOURCE
     + r'''
 
 def model_type_refusal(config, expected):
@@ -1037,9 +1047,11 @@ def main():
     log, epoch_losses, step = [], [], 0
     lm.train()
     head.train()
+    progress = Progress(spec.get("progress_out"), recipe["epochs"], steps)
     started = time.time()
     for epoch in range(recipe["epochs"]):
         total = 0.0
+        seen = 0
         for chosen in epoch_batches(len(items), recipe["batch_size"], rng.permutation):
             vectors = pooled(*batch([items[j][:2] for j in chosen]))
             if vectors.shape[-1] != recipe["embedding_dim"]:
@@ -1058,6 +1070,9 @@ def main():
             optimiser.step()
             step += 1
             total += loss.item() * len(chosen)
+            seen += len(chosen)
+            # The epoch's mean loss per item so far, the number it ends on.
+            progress.step(epoch + 1, step, total / seen)
             if step % 50 == 0:
                 log.append(
                     {
@@ -1070,6 +1085,7 @@ def main():
                 print(json.dumps(log[-1]), flush=True)
         epoch_losses.append(round(total / len(items), 4))
         print(json.dumps({"epoch": epoch, "loss": epoch_losses[-1]}), flush=True)
+        progress.epoch_end(epoch + 1, step, epoch_losses[-1])
     train_seconds = round(time.time() - started, 1)
 
     lm.eval()
@@ -1332,9 +1348,11 @@ def main():
     log, epoch_losses, step = [], [], 0
     lm.train()
     heads.train()
+    progress = Progress(spec.get("progress_out"), recipe["epochs"], steps)
     started = time.time()
     for epoch in range(recipe["epochs"]):
         total = 0.0
+        seen = 0
         for chosen in epoch_batches(len(combined), recipe["batch_size"], rng.permutation):
             selected = [combined[j] for j in chosen]
             keys = [task_runs[t][3]["items"][j][:2] for t, j in selected]
@@ -1359,6 +1377,9 @@ def main():
             optimiser.step()
             step += 1
             total += loss.item() * len(chosen)
+            seen += len(chosen)
+            # The epoch's mean loss per item so far, the number it ends on.
+            progress.step(epoch + 1, step, total / seen)
             if step % 50 == 0:
                 log.append(
                     {
@@ -1371,6 +1392,7 @@ def main():
                 print(json.dumps(log[-1]), flush=True)
         epoch_losses.append(round(total / len(combined), 4))
         print(json.dumps({"epoch": epoch, "loss": epoch_losses[-1]}), flush=True)
+        progress.epoch_end(epoch + 1, step, epoch_losses[-1])
     train_seconds = round(time.time() - started, 1)
 
     lm.eval()
@@ -2969,9 +2991,14 @@ def run_embedding_tune(
             metrics_out=metrics_out,
             device=probe.device,
         )
+    # Where the script appends progress while it trains (`litetune.progress`).
+    progress_out = workspace / PROGRESS_FILE_NAME
+    spec = {**spec, "progress_out": str(progress_out)}
     spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
-    # A previous attempt's metrics would be read as this one's.
+    # A previous attempt's metrics would be read as this one's, and its
+    # progress records as this one's progress.
     metrics_out.unlink(missing_ok=True)
+    progress_out.unlink(missing_ok=True)
     # Likewise a previous run's record: if this run fails after the script
     # overwrote the weights, the old record would sit beside weights it does not describe.
     (request.model_dir / models.PROVENANCE_NAME).unlink(missing_ok=True)
@@ -2997,9 +3024,10 @@ def run_embedding_tune(
     )
     started = time.perf_counter()
     try:
-        proc = request.env.run(
-            ["python", str(script), str(spec_path)], timeout=request.timeout_s, env=child_env
-        )
+        with ProgressWatcher(progress_out, events):
+            proc = request.env.run(
+                ["python", str(script), str(spec_path)], timeout=request.timeout_s, env=child_env
+            )
     except subprocess.TimeoutExpired:
         result.seconds = time.perf_counter() - started
         logger.warning("embedding training timed out after %ss", request.timeout_s)

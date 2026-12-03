@@ -86,17 +86,51 @@ class EventStream:
         """Human-facing commentary. Never used to assert a result."""
         self.emit("note", message=message, **data)
 
+    def progress(self, message: str, **data: Any) -> None:
+        """How far a running stage has got (`litetune.progress`). Commentary, like a note."""
+        self.emit("progress", message=message, **data)
+
+
+# On a stream that is not a terminal -- a log file, CI -- a progress line is
+# printed at most this often, plus one at every epoch end, so a six-hour run
+# leaves a short log. A choice, not a measurement.
+PLAIN_PROGRESS_EVERY_S = 120.0
+
 
 class TerminalRenderer:
-    """Renders an event stream for a person. Subscribe, don't print."""
+    """Renders an event stream for a person. Subscribe, don't print.
+
+    `progress` events on a terminal rewrite one line in place with a carriage
+    return; the line is ended with a newline at an epoch end and before any
+    other event is printed. Off a terminal, a progress line is printed at most
+    every `plain_progress_every_s` seconds and at every epoch end. `tty`
+    overrides what `out.isatty()` says.
+    """
 
     SYMBOL = {"passed": "✓", "failed": "✗", "could_not_check": "?"}
 
-    def __init__(self, out: TextIO | None = None):
+    def __init__(
+        self,
+        out: TextIO | None = None,
+        *,
+        tty: bool | None = None,
+        plain_progress_every_s: float = PLAIN_PROGRESS_EVERY_S,
+    ):
         self._out = out if out is not None else sys.stderr
+        self._tty = tty if tty is not None else self._out.isatty()
+        self._plain_every_s = plain_progress_every_s
+        # Width of a progress line on screen without its newline; 0 for none.
+        self._open_width = 0
+        self._last_plain: float | None = None
 
     def __call__(self, event: Event) -> None:
         d = event.data
+        if event.kind == "progress":
+            self._progress(event)
+            return
+        if self._open_width:
+            print(file=self._out, flush=True)
+            self._open_width = 0
         if event.kind == "stage_started":
             print(f"→ {event.stage}", file=self._out, flush=True)
         elif event.kind == "stage_finished":
@@ -112,3 +146,22 @@ class TerminalRenderer:
             print(f"  {mark} {d.get('name')} — {d.get('detail')}", file=self._out, flush=True)
         elif event.kind == "note":
             print(f"  {d.get('message')}", file=self._out, flush=True)
+
+    def _progress(self, event: Event) -> None:
+        text = f"  {event.data.get('message')}"
+        epoch_end = bool(event.data.get("epoch_end"))
+        if self._tty:
+            # Padded over the previous line rather than cleared with an ANSI
+            # escape, which a console without VT processing prints literally.
+            self._out.write("\r" + text.ljust(self._open_width))
+            if epoch_end:
+                self._out.write("\n")
+                self._open_width = 0
+            else:
+                self._open_width = len(text)
+            self._out.flush()
+            return
+        due = self._last_plain is None or event.ts - self._last_plain >= self._plain_every_s
+        if due or epoch_end:
+            print(text, file=self._out, flush=True)
+            self._last_plain = event.ts

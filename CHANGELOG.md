@@ -3,6 +3,9 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
+## Unreleased
+- `tune` shows its epoch, step, loss and an estimate of the training time left while it trains, on stderr, for LLM and EmbeddingGemma 2 runs (#PR).
+
 ## 0.10.1 — 2026-12-03
 - Decisions can ship as LoRA files on one shared base (experimental): `convert --lora-slots` exports the base, `tune --delivery adapter` trains q, k, v and o, `convert --for-base` writes the file, `verify --lora-file` and `bundle --lora-file` measure it and carry its decision; FunctionGemma and Gemma 3 270M and 1B only, LiteRT-LM 0.20.0's PyPI wheel (#139).
 - `--adapter-targets all` with `convert --lora-slot-targets all` adds the MLP's projections under attention slot names, which relies on undocumented LiteRT-LM 0.20.0 behaviour; `verify` then needs `--float-twin` (#139).
