@@ -241,6 +241,9 @@ class VerifyRequest:
     # the runtime scores; and the runtime's CPU threads.
     calibration: Path | None = None
     float_twin: Path | None = None
+    # A LoRA file for `model`, a base exported with LoRA slots: attached to every
+    # session the runtime opens (`lora_export`).
+    lora_file: Path | None = None
     engine_rows: int = DEFAULT_ENGINE_ROWS
     threads: int = DEFAULT_THREADS
     # An embedding checkpoint (`tune --model google/embeddinggemma-2`) only. The
@@ -1274,6 +1277,7 @@ def _verify_embedding(
             ("the liveness thresholds", request.thresholds != DEFAULT_THRESHOLDS),
             ("--calibration", request.calibration is not None),
             ("--float-twin", request.float_twin is not None),
+            ("--lora-file", request.lora_file is not None),
             ("--engine-rows", request.engine_rows != DEFAULT_ENGINE_ROWS),
         )
         if given
@@ -1348,6 +1352,8 @@ def _verify_decision(
         threads=request.threads,
         backend=request.backend,
         reference_role=request.reference_role.value,
+        lora_file=request.lora_file,
+        runtime_env=envs.RUNTIME,
         limit=request.limit,
         not_applicable=not_applicable,
         device=device,
@@ -1414,6 +1420,15 @@ def run_verify(
     decision_record, unreadable = _decision_record(request.reference)
     if decision_record is not None or request.calibration is not None or request.float_twin:
         return _verify_decision(request, decision_record, unreadable, run, events)
+    if request.lora_file is not None:
+        run.record(
+            Check.failed(
+                "request",
+                f"--lora-file is measured on decision checkpoints, and {request.reference} records "
+                "no decision; a generated answer through a LoRA file is not measured by verify yet",
+            )
+        )
+        return run.finish(Status.FAILED_HARNESS)
     if request.embedding_flags:
         flags = request.embedding_flags
         run.record(

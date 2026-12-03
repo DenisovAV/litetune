@@ -771,6 +771,83 @@ What has and has not been measured:
   used, and another order than the trained one is not measured. Without
   `--questions` the prompt asks a generic question, which is not measured.
 
+### Decisions as LoRA files on one base (experimental)
+
+Instead of one `.litertlm` per task, a decision can ship as a small LoRA file
+that LiteRT-LM 0.20.0 attaches per session to one shared base. On Gemma 3 270M
+at rank 16 the int8 base is 285 MB and each task's file 6 MB. A task merged
+through litetune's usual exporter (`export_hf`) is 456 MB; the same weights
+merged through the slotted base's converter (`--lora-slots 0`) are 284.3 MB, so
+the smaller size of one task is the exporter's doing. What LoRA delivery saves
+is every further task's copy of about 285 MB. Accepted for FunctionGemma 270M
+and Gemma 3 270M and 1B, and measured on all three (Gemma 3 270M on macOS, the
+other two on Linux). Other families are
+refused by name, since litetune's slotted export has a builder for Gemma 3 only.
+
+```bash
+# Once per base model, recipe and rank: a base with LoRA inputs. Its revision
+# is the Hub commit it was exported from, `base_model_revision` in
+# bases/dynamic_wi8_afp32/<base>.json.
+litetune convert --model google/gemma-3-270m-it --lora-slots 16 \
+                 --recipe dynamic_wi8_afp32 --output-dir bases
+
+# Per task: train an adapter on that revision, write it for that base, verify, bundle.
+litetune tune --model google/gemma-3-270m-it --revision <revision> \
+              --data data/train.jsonl --decision data/decision.json \
+              --method lora --delivery adapter --output-dir tuned
+litetune convert --model tuned/adapter --for-base bases/dynamic_wi8_afp32/<base>.litertlm \
+                 --output-dir adapters
+litetune verify --model bases/dynamic_wi8_afp32/<base>.litertlm \
+                --lora-file adapters/<task>.<8hex>.lora.tflite --reference tuned/model \
+                --data data/heldout.jsonl --calibration data/calibration.jsonl --json > manifest.json
+litetune bundle --output-dir bundle --model bases/dynamic_wi8_afp32/<base>.litertlm \
+                --lora-file adapters/<task>.<8hex>.lora.tflite --verify-manifest manifest.json \
+                --base-model google/gemma-3-270m-it --base-model-revision <revision>
+```
+
+Each adapter file is named `<task>.<8hex>.lora.tflite`: `<task>` is the name of
+the tune run's output directory (`tuned` above, so name it after the task) and
+the hex the start of the file's sha256. `bundle` writes its copy under a name of
+the same form.
+
+- **Training targets.** LiteRT-LM names LoRA inputs for attention only, so
+  `--delivery adapter` trains q, k, v and o, where the merged path trains all
+  seven projections. On banking77 and CLINC150 that cost 2 to 8 points of the
+  float32 reference's accuracy. `--adapter-targets all` together with
+  `convert --lora-slot-targets all` adds the MLP's gate, up and down under
+  attention names with indices past the last layer. LiteRT-LM 0.20.0 binds those
+  by name and size, but that is undocumented behaviour, so `verify` then
+  requires `--float-twin`.
+- **Matching.** The base carries a `litetune.lora_base` section and the adapter
+  a `litetune.adapter` entry. `convert --for-base` refuses an adapter whose
+  base model, revision, rank, targets or layers do not fit the base (the
+  revision is read from the tune run's `model/litetune.json` beside the
+  adapter, and a run that recorded none is refused). `verify`
+  and `bundle` refuse a file whose lineage, slots, rank or source run differ
+  (the source run: the PEFT adapter the reference merged), or whose
+  calibration was measured on another build of the base. The runtime checks
+  only each tensor's byte size and the rank, and fills an input the file has
+  no tensor for with zeros.
+- **The decision lives in the adapter.** The base is shared, so `bundle
+  --lora-file` writes the question, the options and the calibration into a copy
+  of the adapter, and only when `verify` passed or was inconclusive.
+- **Same function in float32, not in int8.** In float32, base plus adapter
+  scored as the merged model (9.5e-5 nats). On an int8 base the merged model
+  quantises W + BA, while the adapter adds a float32 BA to a quantised W. Over
+  four int8 comparisons the adapter's accuracy was within 2 points of the
+  merged model's.
+- **Runtime.** The LoRA works in Google's PyPI wheel. An app whose LiteRT-LM
+  is built from the public v0.20.0 source does not get the adapter applied:
+  that source answers a text LoRA with "Lora is not supported."
+  (`resource_manager.cc`). How an app or plugin on such a build surfaces that
+  error has not been checked. CPU only: `verify --lora-file` refuses the GPU,
+  where it is unmeasured, and a base with slots is not compiled for an NPU.
+
+Measured in [MEASUREMENTS.md](MEASUREMENTS.md#decisions-as-lora-files-on-one-base):
+parity, accuracy on three tasks, sizes, and switching between adapters. With
+4 CPU threads, a session that prefills one short prompt and scores one target
+took 51 ms once its adapter had been used.
+
 ### Decisions on EmbeddingGemma 2: an embedding model fine-tuned for your options
 
 The other decider flutter_edge_ai has, `EmbeddingModel.createDecider`, embeds

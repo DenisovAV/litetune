@@ -330,6 +330,19 @@ class ModelRules:
     lora_container: str | None = None
     lora_container_reason: str = ""
 
+    # Which of litert-torch's authored model builders can export this family's
+    # base with LoRA input slots, for `tune --delivery adapter` and `convert
+    # --lora-slots` (`lora_export`). `None` for every family whose builder is
+    # not Gemma 3's: litetune's base script drives that builder alone, which
+    # builds 270M and 1B (FunctionGemma is the 270M's architecture), and the
+    # export was measured on Gemma 3 270M and 1B and FunctionGemma 270M.
+    # `export_hf`, the exporter everything else
+    # uses, has no LoRA inputs at all; only the older
+    # `generative.utilities.converter` path does, and only for the families it
+    # has a builder for. Gemma 3's builder is the one LiteRT-LM v0.20.0's own
+    # FunctionGemma LoRA colab uses.
+    lora_slots_exporter: str | None = None
+
     # The tool path, recorded together because one measurement establishes both:
     # whether this family's serving runtime renders tool declarations into the
     # prompt, and the spelling its calls use. Neither is in `config.json` and
@@ -406,6 +419,7 @@ class ModelRules:
             "stop_token_reason": self.stop_token_reason,
             "lora_container": self.lora_container,
             "lora_container_reason": self.lora_container_reason,
+            "lora_slots_exporter": self.lora_slots_exporter,
             "renders_declarations": self.renders_declarations,
             "wire_format": self.wire_format,
             "tool_path_reason": self.tool_path_reason,
@@ -1143,6 +1157,7 @@ RULES: tuple[ModelRules, ...] = (
     ModelRules(
         family="functiongemma",
         lora_container_reason=_NO_CONTAINER_UPSTREAM,
+        lora_slots_exporter="gemma3",
         patterns=(r"function-?gemma",),
         required_flags=(
             RequiredFlag(
@@ -1165,6 +1180,7 @@ RULES: tuple[ModelRules, ...] = (
     ModelRules(
         family="gemma-3-text",
         lora_container_reason=_NO_CONTAINER_UPSTREAM,
+        lora_slots_exporter="gemma3",
         # After functiongemma, which is also a gemma3_text config and needs a
         # different value. Order in this tuple is the disambiguation.
         #

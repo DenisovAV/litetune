@@ -104,6 +104,7 @@ DECISION_CHECK = "decision"
 CALLS_CHECK = "calls are written as the runtime reads them"
 COMPLETIONS_CHECK = "every row carries its completion"
 IMAGES_CHECK = "rows with a picture"
+DELIVERY_CHECK = "the adapter can be delivered at session level"
 FROZEN_CHECK = "the towers and embeddings are the base's after the merge"
 
 # A name no declaration could plausibly use, rendered only to ask the template how a call ends.
@@ -463,6 +464,37 @@ def _refuse_pictures_here(request: TuneRequest, mode: PromptMode) -> Check | Non
     return Check.failed(IMAGES_CHECK, reason, observed=observed)
 
 
+def _refuse_adapter_delivery(
+    request: TuneRequest, rules: models.ModelRules | None, pictures: bool
+) -> Check | None:
+    """Why this run's adapter could not be delivered at session level, or `None`.
+
+    Asked before anything is provisioned: the adapter is only worth training if
+    a base with LoRA slots can be exported for it, and that is a fact about the
+    family, known now.
+    """
+    if request.delivery != "adapter":
+        return None
+    observed = {"model": request.model, "delivery": request.delivery}
+    if pictures:
+        reason = (
+            "the split's rows carry a picture, and --delivery adapter was asked. LiteRT-LM's "
+            "session-level LoRA is text only; train pictures with --delivery merged"
+        )
+    elif rules is None or rules.lora_slots_exporter is None:
+        family = rules.family if rules is not None else "no family litetune has a rule for"
+        reason = (
+            f"{request.model} ({family}): litetune can export a base with LoRA input slots only "
+            "for families whose litert-torch builder is Gemma 3's (FunctionGemma, Gemma 3 270M "
+            "and 1B); measured on all three. litert-torch's `export_hf` has no LoRA "
+            "inputs, and litetune drives its older converter through Gemma 3's builder alone; "
+            "train with --delivery merged"
+        )
+    else:
+        return None
+    return Check.failed(DELIVERY_CHECK, reason, observed=observed)
+
+
 def _frozen_check(metrics: TrainingMetrics | None) -> Check:
     """Whether the run left every frozen tensor as the base's, from what the script compared."""
     images = metrics.images if metrics is not None else None
@@ -553,6 +585,20 @@ DEFAULT_LORA_TARGETS = (
     "up_proj",
     "down_proj",
 )
+
+# How the tuned weights reach a device. `merged`: the LoRA is merged into the
+# checkpoint and `convert` exports it whole, one `.litertlm` per task.
+# `adapter`: the base is exported once with LoRA input slots (`convert
+# --lora-slots`) and this run's adapter is attached per session by LiteRT-LM
+# v0.20.0 (`lora_export`). The runtime names LoRA inputs for attention q, k, v
+# and o only -- `kLoRAInputNamePattern`, runtime/util/lora_util.cc at v0.20.0 --
+# so an adapter-delivered run adapts those four by default
+# (`ADAPTER_LORA_TARGETS`). With `adapter_targets="all"` it adapts the seven
+# projections, for a base whose MLP slots sit under attention names
+# (`lora.MLP_SLOT_OFFSETS`, `convert --lora-slot-targets all`), which LiteRT-LM
+# 0.20.0 binds by undocumented behaviour.
+DELIVERIES = ("merged", "adapter")
+ADAPTER_LORA_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj")
 
 # A 270M checkpoint over a few thousand examples. High enough that a slow CPU
 # run is not cut off mid-epoch, low enough that a wedged run is a non-result the
@@ -1580,13 +1626,49 @@ def main() -> int:
 
     model_dir = Path(spec["model_dir"])
     adapter_dir = Path(spec["adapter_dir"]) if spec.get("adapter_dir") else None
+    adapter_sha256 = None
     if spec["method"] == "lora":
         # The adapter is saved before the merge, as an artifact of its own. A
         # merged checkpoint cannot be un-merged, and an adapter that lived only
         # in a temp directory is a rank-16 delta nobody can inspect, re-apply to
         # a different base, or ship on its own.
         model.save_pretrained(str(adapter_dir))
-        merged = model.merge_and_unload()
+        if spec.get("delivery") == "adapter":
+            # Which adapter this reference merges, by the digest of the file
+            # `convert --for-base` reads: `verify --lora-file` refuses a LoRA
+            # file written from any other.
+            import hashlib
+
+            adapter_digest = hashlib.sha256()
+            with open(Path(adapter_dir) / "adapter_model.safetensors", "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 24), b""):
+                    adapter_digest.update(chunk)
+            adapter_sha256 = "sha256:" + adapter_digest.hexdigest()
+            # The float reference for an adapter delivered at session level is
+            # the function the slotted base computes with it attached: the
+            # base's own weights and the adapter, both in float32. Merging the
+            # model trained above would round W + BA to the training dtype --
+            # bfloat16 by default, which rounds each weight by up to 2^-8 of
+            # its value (a step of 2^-7) -- and `verify` would then calibrate
+            # against a model nobody ships. So the base is loaded again from
+            # its checkpoint in float32, the saved adapter applied, and merged
+            # in float32.
+            from peft import PeftModel
+
+            del model
+            if on_mps:
+                torch.mps.empty_cache()
+            base = AutoModelForCausalLM.from_pretrained(
+                spec["model"],
+                dtype=torch.float32,
+                attn_implementation=spec["attn_implementation"],
+                **from_kwargs
+            )
+            merged = PeftModel.from_pretrained(base, str(adapter_dir)).float().merge_and_unload()
+            merge_dtype = "float32"
+        else:
+            merged = model.merge_and_unload()
+            merge_dtype = spec["dtype"]
         frozen = None
         if frozen_before is not None:
             frozen_after = frozen_digests(merged, images["frozen_prefixes"], torch)
@@ -1602,6 +1684,7 @@ def main() -> int:
         merged.save_pretrained(str(model_dir))
     else:
         frozen = None
+        merge_dtype = None
         model.save_pretrained(str(model_dir))
     tok.save_pretrained(str(model_dir))
     if processor is not None:
@@ -1655,6 +1738,16 @@ def main() -> int:
                 # Recorded, not used downstream: the checkpoint's config does
                 # not carry it, and nothing after training reads it.
                 "attn_implementation": spec["attn_implementation"],
+                # How the tuned weights are meant to reach a device, and the
+                # dtype the merge into this checkpoint ran in (`None` for a
+                # full fine-tune, which merges nothing). `convert --for-base`
+                # reads this record beside the adapter (`<output>/model/`) and
+                # refuses the adapter when its delivery is not `adapter`.
+                "delivery": spec.get("delivery", "merged"),
+                "merge_dtype": merge_dtype,
+                # With delivery `adapter`: the digest of the adapter merged
+                # here, which a LoRA file carries as `source_sha256`.
+                "adapter_sha256": adapter_sha256,
                 # Rows with a picture only: the budget, the bundle template and
                 # the processor `convert` and `verify` must use (`llm_images`).
                 **({"images": image_record} if image_record is not None else {}),
@@ -1756,6 +1849,8 @@ def main() -> int:
                 # two runs called `lora` are only the same method if this is
                 # the same, and on a multimodal checkpoint it is not derivable
                 # from the model id.
+                "delivery": spec.get("delivery", "merged"),
+                "merge_dtype": merge_dtype,
                 "lora_target_modules": target_modules if spec["method"] == "lora" else None,
                 # And what that request actually matched, which is the fact the
                 # name above sounds like and is not. `None` throughout means no
@@ -1959,10 +2054,44 @@ class TuneRequest:
     # `trains_pictures` when it finds one; the caller does not choose either.
     vision_env: envs.StageEnv = field(default=envs.TRAIN_VISION, kw_only=True)
     trains_pictures: bool = field(default=False, kw_only=True)
+    # See `DELIVERIES`. `adapter` sets the projection set from `adapter_targets`
+    # (`ADAPTER_LORA_TARGETS`, or all seven) and writes the float reference
+    # `verify` needs: the base in float32 with the adapter merged in float32,
+    # the function the slotted base computes with this adapter attached.
+    delivery: str = field(default="merged", kw_only=True)
+    # With `delivery="adapter"`: `attention` adapts q, k, v and o (the slots
+    # LiteRT-LM names); `all` the seven projections, for a base with MLP slots.
+    adapter_targets: str = field(default="attention", kw_only=True)
 
     def __post_init__(self) -> None:
         if self.method not in METHODS:
             raise TuneError(f"method must be one of {list(METHODS)}, got {self.method!r}")
+        if self.delivery not in DELIVERIES:
+            raise TuneError(f"delivery must be one of {list(DELIVERIES)}, got {self.delivery!r}")
+        if self.delivery == "adapter":
+            if self.method != "lora":
+                raise TuneError(
+                    f"--delivery adapter ships a LoRA adapter, and --method {self.method} trains "
+                    "none; pass --method lora"
+                )
+            if tuple(self.lora_targets) not in (DEFAULT_LORA_TARGETS, ADAPTER_LORA_TARGETS):
+                raise TuneError(
+                    "--delivery adapter adapts "
+                    f"{', '.join(ADAPTER_LORA_TARGETS)} (--adapter-targets attention) or all "
+                    "seven projections (--adapter-targets all), the two sets a base exported "
+                    f"with LoRA slots has inputs for; {list(self.lora_targets)} was asked"
+                )
+            if self.adapter_targets not in ("attention", "all"):
+                raise TuneError(
+                    f"adapter_targets must be attention or all, got {self.adapter_targets!r}"
+                )
+            object.__setattr__(
+                self,
+                "lora_targets",
+                DEFAULT_LORA_TARGETS if self.adapter_targets == "all" else ADAPTER_LORA_TARGETS,
+            )
+        elif self.adapter_targets != "attention":
+            raise TuneError("--adapter-targets is read only with --delivery adapter")
         if self.prompt_mode is not None and not isinstance(self.prompt_mode, PromptMode):
             raise TuneError(
                 f"prompt_mode must be a PromptMode, got {self.prompt_mode!r}. The two conventions "
@@ -2070,6 +2199,7 @@ class TuneRequest:
             "lora_alpha": self.lora_alpha,
             "lora_dropout": self.lora_dropout,
             "lora_targets": list(self.lora_targets),
+            "delivery": self.delivery,
             # Which container those projections are restricted to, from the
             # family's rules -- decided in the parent, like the device and the
             # prompt mode, so a run says what it is about to adapt while there
@@ -2777,6 +2907,9 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
             events,
             Check.failed(IMAGES_CHECK, str(exc), observed={"data": str(request.data)}),
         )
+    delivery_refusal = _refuse_adapter_delivery(request, rules, pictures is not None)
+    if delivery_refusal is not None:
+        return _refused(result, events, delivery_refusal)
     if pictures is not None:
         refusal = _refuse_pictures_here(request, decision.mode)
         if refusal is not None:
