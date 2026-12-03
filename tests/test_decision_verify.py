@@ -1745,11 +1745,23 @@ def test_dumped_decision_rows_name_each_sides_option_on_every_heldout_row(
     for line in lines:
         ref = line["reference"]
         assert ref["top_option"] in s["decision"].ids
-        assert ref["correct"] == (ref["top_option"] == line["target"])
+        assert ref["top_correct"] == (ref["top_option"] == line["target"])
         assert ref["answer"] in (*s["decision"].ids, None)
+        assert line["in_scope"] == (line["target"] != "none_of_these")
+    # The file agrees with the scores: the reference's in-scope top options are
+    # its accuracy, and its out-of-scope rows judged right are the share the
+    # fitted rule rejected.
+    measured = result.manifest["measurements"]["reference"]
+    inside = [line["reference"] for line in lines if line["in_scope"]]
+    outside = [line["reference"] for line in lines if not line["in_scope"]]
+    assert outside, "the fixture has out-of-scope rows"
+    assert sum(r["top_correct"] for r in inside) / len(inside) == measured["accuracy"]
+    assert sum(r["correct"] for r in outside) / len(outside) == pytest.approx(
+        measured["out_of_scope_rejected"]
+    )
     scored = [line for line in lines if line["candidate"] is not None]
     for line in scored:
-        assert line["candidate_wrong"] == (line["candidate"]["top_option"] != line["target"])
+        assert line["candidate_wrong"] is (not line["candidate"]["correct"])
     block = result.manifest["rows_file"]
     assert block["written"] is True
     assert (block["rows"], block["candidate_scored"]) == (len(held), 7)
@@ -1760,6 +1772,62 @@ def test_dumped_decision_rows_name_each_sides_option_on_every_heldout_row(
     assert pointer == [
         f"  rows: {block['candidate_wrong']} of 7 candidate answers wrong; rows in {dump}"
     ]
+
+
+def _one_row_dump(expected: str, choice: str, top: float, threshold: float | None):
+    from litetune.decision_verify import Answers, DecisionRows, decision_rows
+    from litetune.decisions import Decision, Option
+
+    decision = Decision("choice", "Which emotion?", tuple(Option(o) for o in OPTIONS), "none")
+    ids = decision.ids
+    held = DecisionRows(Path("heldout.jsonl"), ("a state",), (ids.index(expected),))
+    answers = Answers(choice=(ids.index(choice),), top=(top,), probabilities=((top,),))
+    fit = calibration.Fit(
+        temperature=1.0,
+        rule=calibration.C2 if threshold is not None else None,
+        abstain_below=threshold,
+        in_scope_rows=1,
+        out_of_scope_rows=1,
+        nll=0.0,
+        nll_at_1=0.0,
+    )
+    (row,) = decision_rows(decision, held, [0], answers, answers, fit, ids.index("none"))
+    return row
+
+
+@pytest.mark.parametrize(
+    ("top", "answer", "correct"),
+    [
+        # Below the threshold the application abstains: the rule rejected the
+        # row, which `out_of_scope_rejected` counts as right.
+        (0.4, None, True),
+        # Above it the application answers a real option: wrong.
+        (0.9, "joy", False),
+    ],
+)
+def test_an_out_of_scope_row_is_judged_by_what_the_application_does(top, answer, correct):
+    row = _one_row_dump("none", "joy", top, threshold=0.5)
+
+    assert row["in_scope"] is False
+    assert row["candidate"]["top_option"] == "joy"
+    assert row["candidate"]["top_correct"] is False
+    assert row["candidate"]["answer"] == answer
+    assert row["candidate"]["correct"] is correct
+    assert row["candidate_wrong"] is (not correct)
+
+
+def test_without_a_rule_an_out_of_scope_row_is_right_when_sent_to_the_none_option():
+    assert _one_row_dump("none", "none", 0.9, threshold=None)["candidate"]["correct"] is True
+    assert _one_row_dump("none", "joy", 0.9, threshold=None)["candidate"]["correct"] is False
+
+
+def test_an_in_scope_row_the_application_abstains_on_is_not_a_right_answer():
+    row = _one_row_dump("joy", "joy", 0.4, threshold=0.5)
+
+    assert row["in_scope"] is True
+    assert row["candidate"]["top_correct"] is True
+    assert row["candidate"]["answer"] is None
+    assert row["candidate"]["correct"] is False
 
 
 def test_a_decision_rows_path_that_exists_is_refused_before_scoring(split, tmp_path, monkeypatch):

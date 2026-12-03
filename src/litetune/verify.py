@@ -2357,14 +2357,19 @@ def _dump_rows(run: _Run, path: Path, rows_for: Callable[[], Sequence[Mapping[st
 
     Not a verdict: the measurement is complete by the time this runs, so a file
     that could not be written leaves the status alone and is named in the
-    manifest, in a limitation and in the summary instead.
+    manifest, in a limitation and in the summary instead. Every exception is
+    caught for that reason: whatever a rows file's assembly or write raised,
+    letting it out here would turn a finished measurement into a crash.
     """
     try:
         run.manifest["rows_file"] = verify_rows.write_rows(path, rows_for())
-    except (verify_rows.RowsError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001 - the verdict is already measured; see above
         logger.exception("the rows file %s was not written", path)
-        run.manifest["rows_file"] = verify_rows.not_written(path, str(exc))
-        run.limitation(f"{verify_rows.FLAG} {path} was not written: {exc}")
+        # A `RowsError` names the path itself; anything else is a fault in
+        # assembling the rows, named by its type.
+        reason = str(exc) if isinstance(exc, verify_rows.RowsError) else repr(exc)
+        run.manifest["rows_file"] = verify_rows.not_written(path, reason)
+        run.limitation(f"{verify_rows.FLAG}: the rows file was not written: {reason}")
 
 
 def _trimmed_record(point: MeasurementPoint) -> dict[str, int]:

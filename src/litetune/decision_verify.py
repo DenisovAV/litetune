@@ -1697,20 +1697,31 @@ def decision_rows(
 
     `reference` answers every held-out row, `runtime` the `engine_rows` only, in
     that order; a row the runtime did not score has `candidate: null`. Each side
-    names its top option, the answer an application is given (`null` where it
-    abstains) and whether the top option is the expected one -- what
-    `outcome_metrics` counts as accuracy on an in-scope row; on an out-of-scope
-    row the expected option is the none option.
+    names its top option, the answer an application is given (`_given`: `null`
+    where it abstains), `top_correct` (the top option is the target, what
+    `outcome_metrics` counts as accuracy on an in-scope row) and `correct`, the
+    application's outcome:
+    - an in-scope row (`in_scope`: its target is not the none option) is correct
+      when the answer is the target, so an abstention there is not;
+    - an out-of-scope row is correct when the answer is an abstention or the
+      none option -- with a fitted rule exactly the rows `outcome_metrics`
+      counts in `out_of_scope_rejected`, without one those in
+      `out_of_scope_sent_to_none`.
     """
     scored_at = {row: j for j, row in enumerate(engine_rows)}
 
     def side(answers: Answers, j: int, expected: int) -> dict[str, Any]:
         given = _given(answers, j, fit, none_index)
+        if expected == none_index:
+            correct = given is None or given == none_index
+        else:
+            correct = given == expected
         return {
             "top_option": decision.ids[answers.choice[j]],
             "top_probability": answers.top[j],
             "answer": decision.ids[given] if given is not None else None,
-            "correct": answers.choice[j] == expected,
+            "top_correct": answers.choice[j] == expected,
+            "correct": correct,
         }
 
     out: list[dict[str, Any]] = []
@@ -1723,6 +1734,7 @@ def decision_rows(
                 "index": i,
                 "prompt": prompt,
                 "target": decision.ids[expected],
+                "in_scope": expected != none_index,
                 "candidate": cand,
                 "reference": ref,
                 "same_answer": cand["answer"] == ref["answer"] if cand is not None else None,

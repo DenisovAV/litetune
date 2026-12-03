@@ -429,7 +429,8 @@ its own.
 
 The manifest carries scores, never your rows. Add `--dump-rows rows.jsonl` to
 step 4 and `verify` also writes every scored held-out row to that file, one JSON
-object per line: `index` (the row's position in `--data`), `prompt`, `target`,
+object per line: `index` (0-based, counting the non-blank lines of `--data`;
+the split format has no row id), `prompt`, `target`,
 each side's answer and verdict under `candidate` and `reference` (`text`, and
 for `tool-call` the `call` it was read as and `name_correct`; on the tool path
 also every call the runtime returned and why it gave no reply), `same_answer`,
@@ -441,12 +442,21 @@ jq -c 'select(.candidate_wrong)' rows.jsonl
 ```
 
 The file stays local: the manifest records its path, sha256 and counts, and the
-summary prints one line pointing at it. A path that already exists is refused
-before anything runs, and the file appears whole or not at all. A decision
-checkpoint writes every held-out row with each side's top option and answer,
-`candidate` null on rows the runtime did not score (`--engine-rows`). An
-EmbeddingGemma 2 checkpoint refuses the flag: its scoring keeps no one answer
-per row.
+summary prints one line pointing at it. Before anything runs, `verify` refuses
+a path that already exists or whose directory does not; whether the directory
+can be written is found out only at the end, when the file is published by a
+hard link, so it appears whole or not at all and never over another file. A
+filesystem without hard links refuses it, and the run's verdict stands either
+way, with the reason in the manifest and the summary.
+
+A decision checkpoint writes every held-out row with `in_scope` and each side's
+`top_option`, `answer` (null where it abstains), `top_correct` and `correct`.
+`correct` is what the application does: on an in-scope row the answer is the
+target; on an out-of-scope row the answer is an abstention or the none option,
+the rows the manifest counts as `out_of_scope_rejected` (with a fitted abstain
+rule) or `out_of_scope_sent_to_none` (without one). `candidate` is null on rows the
+runtime did not score (`--engine-rows`). An EmbeddingGemma 2 checkpoint refuses
+the flag: its scoring keeps no one answer per row.
 
 ### Recipes
 

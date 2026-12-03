@@ -285,7 +285,7 @@ def test_a_directory_that_is_not_there_is_refused_before_anything_runs(write_spl
     assert not (tmp_path / "missing").exists()
 
 
-def test_a_file_that_appears_during_the_run_is_not_written_over(write_split, tmp_path):
+def test_a_file_that_appears_during_the_run_is_not_written_over(write_split, tmp_path, caplog):
     rows = text_rows(10)
     dump = tmp_path / "rows.jsonl"
 
@@ -309,21 +309,68 @@ def test_a_file_that_appears_during_the_run_is_not_written_over(write_split, tmp
     block = result.manifest["rows_file"]
     assert block["written"] is False
     assert "appeared while verify ran" in block["reason"]
-    assert any("--dump-rows" in text for text in result.manifest["limitations"])
+    (said,) = [text for text in result.manifest["limitations"] if "--dump-rows" in text]
+    # Named once, by the reason, and logged once.
+    assert said.count(str(dump)) == 1
+    errors = [r for r in caplog.records if r.levelname == "ERROR" and "rows file" in r.message]
+    assert len(errors) == 1 and errors[0].exc_info is not None
     assert sorted(p.name for p in tmp_path.iterdir()) == ["heldout.jsonl", "rows.jsonl"]
 
 
-def test_a_write_that_fails_leaves_neither_the_file_nor_a_partial(tmp_path, monkeypatch):
+def test_a_fault_assembling_the_rows_keeps_the_verdict(write_split, tmp_path, monkeypatch):
+    rows = text_rows(10)
+    dump = tmp_path / "rows.jsonl"
+
+    def broken(*args, **kwargs):
+        raise KeyError("candidate")
+
+    monkeypatch.setattr(verify_rows, "text_rows", broken)
+    result = _run(
+        write_split,
+        rows,
+        FakeBackend(texts=[r["target"] for r in rows]),
+        FakeBackend(model="org/reference", texts=[r["target"] for r in rows]),
+        dump,
+        scorer="exact-text",
+    )
+
+    assert result.status is Status.PASSED
+    assert not dump.exists()
+    assert result.manifest["rows_file"]["written"] is False
+    assert "KeyError" in result.manifest["rows_file"]["reason"]
+
+
+def test_a_filesystem_without_hard_links_is_named_and_leaves_nothing(tmp_path, monkeypatch):
     dump = tmp_path / "rows.jsonl"
 
     def no_links(src, dst):
         raise OSError(1, "Operation not permitted")
 
     monkeypatch.setattr(os, "link", no_links)
-    with pytest.raises(verify_rows.RowsError, match="could not write"):
+    with pytest.raises(verify_rows.RowsError, match="could not hard-link") as raised:
         verify_rows.write_rows(dump, [{"index": 0, "candidate_wrong": False}])
 
+    assert "a filesystem without hard links refuses it" in str(raised.value)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_temporary_that_cannot_be_removed_does_not_undo_a_published_file(
+    tmp_path, monkeypatch, caplog
+):
+    dump = tmp_path / "rows.jsonl"
+    real_unlink = Path.unlink
+
+    def stuck(self, missing_ok=False):
+        if self.name.startswith(".litetune-rows-"):
+            raise PermissionError(13, "Permission denied")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", stuck)
+    block = verify_rows.write_rows(dump, [{"index": 0, "candidate_wrong": True}])
+
+    assert block["written"] is True
+    assert dump.read_bytes() == verify_rows.encode([{"index": 0, "candidate_wrong": True}])
+    assert any("could not remove the temporary file" in r.message for r in caplog.records)
 
 
 def test_the_file_appears_whole_under_its_name_and_hashes_to_what_is_recorded(tmp_path):

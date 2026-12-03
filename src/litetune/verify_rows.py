@@ -34,11 +34,15 @@ Each line:
   decision row the runtime did not score.
 
 A decision checkpoint's rows (`decision_verify.decision_rows`) have the same
-top-level keys; `target` is the expected option's id, and each side carries
-`top_option`, `top_probability`, `answer` (the option an application is given,
-`null` where it abstains) and `correct` (the top option is the expected one).
-The reference scores every held-out row and the runtime `--engine-rows` of
-them, so `candidate`, `same_answer` and `same_verdict` are `null` on the rest.
+top-level keys and `in_scope`; `target` is the expected option's id, and each
+side carries `top_option`, `top_probability`, `answer` (the option an
+application is given, `null` where it abstains), `top_correct` (the top option
+is the target) and `correct`, the application's outcome: on an in-scope row the
+answer is the target; on an out-of-scope row the answer is an abstention or the
+none option, the rows `outcome_metrics` counts as rejected (or, with no fitted
+rule, as sent to the none option). The reference scores every held-out row and
+the runtime `--engine-rows` of them, so `candidate`, `same_answer` and
+`same_verdict` are `null` on the rest.
 
 An embedding checkpoint is refused (`EMBEDDING_REFUSAL`).
 
@@ -250,13 +254,25 @@ def write_rows(path: Path, rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             raise RowsError(
                 f"{path} appeared while verify ran; nothing was written over it"
             ) from None
+        except OSError as exc:
+            raise RowsError(
+                f"could not hard-link the finished file to {path} ({type(exc).__name__}: {exc}). "
+                "The rows file is published only by a hard link, which cannot write over "
+                "another file and never shows half of one; a filesystem without hard links "
+                "refuses it, and the file is not copied there instead. Name a path on another "
+                "filesystem"
+            ) from exc
     except RowsError:
         raise
     except OSError as exc:
-        logger.exception("could not write the rows file %s", path)
         raise RowsError(f"could not write {path}: {type(exc).__name__}: {exc}") from exc
     finally:
-        partial.unlink(missing_ok=True)
+        try:
+            partial.unlink(missing_ok=True)
+        except OSError:
+            # The rows are published, or the reason they are not is already on
+            # its way out; a temporary left behind is named, not raised over it.
+            logger.warning("could not remove the temporary file %s", partial, exc_info=True)
     wrong = sum(1 for row in rows if row.get("candidate_wrong") is True)
     scored = sum(1 for row in rows if row.get("candidate_wrong") is not None)
     return {
