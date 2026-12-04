@@ -21,7 +21,7 @@ import struct
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from litetune import npu_qualcomm
@@ -184,7 +184,8 @@ class FakeAdb:
     _log: str = ""
 
     def path(self, remote: str) -> Path:
-        return self.root / remote.lstrip("/")
+        """Where a path on the phone (POSIX, absolute) is kept under `root` on any host."""
+        return self.root.joinpath(*PurePosixPath(remote).parts[1:])
 
     def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if argv[1:] == ["devices"]:
@@ -340,7 +341,7 @@ def emulate_runner(phone: FakeAdb, spec: dict[str, Any]) -> None:
         shutil.rmtree(out)
     out.mkdir(parents=True)
     model = phone.path(spec["model"]).read_bytes()
-    spec_path = phone.path(f"{Path(spec['model']).parent}/spec-{name}.json")
+    spec_path = phone.path(f"{PurePosixPath(spec['model']).parent}/spec-{name}.json")
     report: dict[str, Any] = {
         "spec_sha256": hashlib.sha256(spec_path.read_bytes()).hexdigest(),
         "run_id": spec["run_id"],

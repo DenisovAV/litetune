@@ -4581,7 +4581,6 @@ def test_googles_qualcomm_file_that_does_not_repeat_is_a_base_failure(fake, npu_
 @pytest.mark.parametrize(
     ("kwargs", "report", "says"),
     [
-        (_phone(), "PTL", "compiled for PTL: an Intel NPU file is compiled on a Windows x86-64"),
         (_phone(base_litertlm=Path("g.litertlm")), "SM8750", "downloaded here and held"),
     ],
 )

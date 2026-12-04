@@ -10,6 +10,7 @@ import json
 import os
 import struct
 import subprocess
+import sys
 import tarfile
 import zipfile
 from pathlib import Path
@@ -325,7 +326,10 @@ def _no_platform_javas(monkeypatch):
 def _java(tmp_path: Path, name: str) -> Path:
     home = tmp_path / name
     (home / "bin").mkdir(parents=True)
-    (home / "bin" / "java").write_text("", encoding="utf-8")
+    # The launcher's name on this host, as `find_java` looks for it.
+    (home / "bin" / ("java.exe" if sys.platform.startswith("win") else "java")).write_text(
+        "", encoding="utf-8"
+    )
     return home
 
 
@@ -399,7 +403,10 @@ def buildable(tmp_path, monkeypatch):
     archive = _archive(tmp_path, libs).read_bytes()
     gradle_zip = io.BytesIO()
     with zipfile.ZipFile(gradle_zip, "w") as z:
+        # Both launchers, as Gradle's distribution has them: `gradle.bat` is the one run on
+        # Windows.
         z.writestr(f"gradle-{npu_qualcomm.GRADLE_VERSION}/bin/gradle", "#!/bin/sh\n")
+        z.writestr(f"gradle-{npu_qualcomm.GRADLE_VERSION}/bin/gradle.bat", "@echo off\r\n")
     blobs = {
         "native": archive,
         "qnn": b"qnn aar",
@@ -431,7 +438,7 @@ def buildable(tmp_path, monkeypatch):
     }
 
     def run(argv, **kwargs):
-        if argv[0].endswith("java"):
+        if argv[0].endswith(("java", "java.exe")):
             return subprocess.CompletedProcess(argv, 0, "", 'openjdk version "17.0.20"')
         project = Path(argv[argv.index("-p") + 1])
         calls.append(
@@ -513,7 +520,7 @@ def test_a_failed_gradle_build_keeps_what_gradle_said(buildable):
     b = buildable
 
     def run(argv, **kwargs):
-        if argv[0].endswith("java"):
+        if argv[0].endswith(("java", "java.exe")):
             return b["run"](argv, **kwargs)
         return subprocess.CompletedProcess(argv, 1, "> Task :app:compileDebugKotlin FAILED", "boom")
 
