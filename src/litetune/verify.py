@@ -34,13 +34,13 @@ import logging
 import os
 import re
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from litetune import devices, envs, llm_images, llm_npu, metrics, models
+from litetune import devices, envs, llm_images, llm_npu, metrics, models, verify_rows
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.decision_verify import DEFAULT_ENGINE_ROWS, DEFAULT_THREADS
 from litetune.declarations import digest_matches, read_declarations, recorded_digest
@@ -241,6 +241,9 @@ class VerifyRequest:
     # the runtime scores; and the runtime's CPU threads.
     calibration: Path | None = None
     float_twin: Path | None = None
+    # A LoRA file for `model`, a base exported with LoRA slots: attached to every
+    # session the runtime opens (`lora_export`).
+    lora_file: Path | None = None
     engine_rows: int = DEFAULT_ENGINE_ROWS
     threads: int = DEFAULT_THREADS
     # An embedding checkpoint (`tune --model google/embeddinggemma-2`) only. The
@@ -255,6 +258,10 @@ class VerifyRequest:
     # when it is not on its PATH.
     device: str | None = None
     psexec: str | None = None
+    # Where every scored row is written, one JSON object per line
+    # (`verify_rows`). Never over an existing file; the manifest records the
+    # path and the file's sha256, never a row.
+    dump_rows: Path | None = None
 
     @property
     def embedding_flags(self) -> tuple[str, ...]:
@@ -412,8 +419,8 @@ def _score_tool_path(
     targets: list,
     indices: list[int],
     run: Any,
-) -> tuple[QualityMetrics, dict[str, Any]]:
-    """Both decoding modes, each scored over every labelled row.
+) -> tuple[dict[str, QualityMetrics], dict[str, Any]]:
+    """Both decoding modes, each scored over every labelled row, by mode.
 
     Two numbers come out of a tool-path run and a third compares them, and they
     answer three questions, so none of them stands in for another.
@@ -512,7 +519,7 @@ def _score_tool_path(
             + f" The conversion cost here is measured with the grammar off; what the grammar "
             f"does is reported apart, as {grammar.detail}."
         )
-    return scored["unconstrained"], reported
+    return scored, reported
 
 
 def _one_call(calls: Sequence[ToolCall] | None) -> ToolCall | None:
@@ -1168,6 +1175,7 @@ class _Run:
         self.manifest["limitations"].append(text)
 
     def finish(self, status: Status) -> VerifyResult:
+        _rows_not_reached(self.request, self.manifest, status.value)
         self.manifest["status"] = status.value
         self.events.stage_finished(status.value)
         return VerifyResult(status=status, manifest=self.manifest)
@@ -1263,6 +1271,14 @@ def _verify_embedding(
     manifest = run.manifest
     for key in ("harness", "measurements", "quality", "gates"):
         manifest.pop(key, None)
+    if request.dump_rows is not None:
+        manifest["rows_file"] = verify_rows.not_written(
+            request.dump_rows, verify_rows.EMBEDDING_REFUSAL
+        )
+        run.record(Check.failed("request", verify_rows.EMBEDDING_REFUSAL))
+        manifest["status"] = Status.FAILED_HARNESS.value
+        events.stage_finished(Status.FAILED_HARNESS.value)
+        return VerifyResult(status=Status.FAILED_HARNESS, manifest=manifest)
     try:
         parsed = EmbeddingRecord.from_dict(record[0], record[1])
     except ValueError as exc:
@@ -1282,6 +1298,7 @@ def _verify_embedding(
             ("the liveness thresholds", request.thresholds != DEFAULT_THRESHOLDS),
             ("--calibration", request.calibration is not None),
             ("--float-twin", request.float_twin is not None),
+            ("--lora-file", request.lora_file is not None),
             ("--engine-rows", request.engine_rows != DEFAULT_ENGINE_ROWS),
         )
         if given
@@ -1318,7 +1335,12 @@ def _verify_decision(
     run: _Run,
     events: EventStream,
 ) -> VerifyResult:
-    from litetune.decision_verify import TWIN_TOLERANCE, DecisionVerify, verify_decision
+    from litetune.decision_verify import (
+        ROWS_FIELD,
+        TWIN_TOLERANCE,
+        DecisionVerify,
+        verify_decision,
+    )
 
     # What a generative run reads and this one does not: refused by name rather
     # than dropped, so that no manifest records a gate or a mode nobody applied.
@@ -1358,6 +1380,8 @@ def _verify_decision(
         threads=request.threads,
         backend=request.backend,
         reference_role=request.reference_role.value,
+        lora_file=request.lora_file,
+        runtime_env=envs.RUNTIME,
         limit=request.limit,
         not_applicable=not_applicable,
         device=device,
@@ -1365,10 +1389,16 @@ def _verify_decision(
         record_error=unreadable,
     )
     status, fields = verify_decision(job, record, events)
+    # The rows carry prompts, so they never reach the manifest: assembled and
+    # written to their own file when asked for, never assembled otherwise.
+    rows_for = fields.pop(ROWS_FIELD, None)
     manifest = run.manifest
     for key in ("harness", "measurements", "quality"):
         manifest.pop(key, None)
     manifest.update(fields)
+    if request.dump_rows is not None and rows_for is not None:
+        _dump_rows(run, request.dump_rows, rows_for)
+    _rows_not_reached(request, manifest, status)
     manifest["status"] = status
     events.stage_finished(status)
     return VerifyResult(status=Status(status), manifest=manifest)
@@ -1421,9 +1451,27 @@ def run_verify(
     embedding_record = _embedding_record(request.reference)
     if embedding_record is not None:
         return _verify_embedding(request, embedding_record, run, events)
+    # -- can the rows file be written where it was asked for? -------------------
+    # Before anything runs: a path that exists, or a directory that does not,
+    # would otherwise surface after the whole measurement.
+    if request.dump_rows is not None:
+        unwritable = verify_rows.destination_refusal(request.dump_rows)
+        if unwritable is not None:
+            run.manifest["rows_file"] = verify_rows.not_written(request.dump_rows, unwritable)
+            run.record(Check.failed("request", unwritable))
+            return run.finish(Status.FAILED_HARNESS)
     decision_record, unreadable = _decision_record(request.reference)
     if decision_record is not None or request.calibration is not None or request.float_twin:
         return _verify_decision(request, decision_record, unreadable, run, events)
+    if request.lora_file is not None:
+        run.record(
+            Check.failed(
+                "request",
+                f"--lora-file is measured on decision checkpoints, and {request.reference} records "
+                "no decision; a generated answer through a LoRA file is not measured by verify yet",
+            )
+        )
+        return run.finish(Status.FAILED_HARNESS)
     if request.embedding_flags:
         flags = request.embedding_flags
         run.record(
@@ -1979,6 +2027,17 @@ def run_verify(
                 run.limitation(text)
         if pair.reference.mps_environment_mismatch is not None:
             run.limitation(pair.reference.mps_environment_mismatch)
+        if pair.reference.mps_out_of_memory is not None:
+            # The record itself is in the reference's engine description. A
+            # mismatch goes with the advice: the budget it names may not be
+            # the limit the script ran under.
+            oom = pair.reference.mps_out_of_memory
+            mismatch = oom.get("mps_environment_mismatch")
+            run.limitation(
+                "the float reference ran out of memory on mps and was started again, from the "
+                f"first prompt, on the CPU. On mps: {oom['advice']}"
+                + (f". On that attempt, {mismatch}" if mismatch else "")
+            )
     # Read off the measurement rather than the backend, like the device: what
     # the manifest records is what the limitation names.
     left_out = _reference_settings_left_out(reference.engine)
@@ -2181,8 +2240,11 @@ def run_verify(
         # tool path to answer on. Scored over the same rows as the candidate,
         # every one of them; on the tool path read as the runtime reads a reply,
         # where a reply with several calls is wrong on both sides.
+        reference_texts = [reference.generations[i].text for i in indices]
+        reference_scored = [strip_reasoning(text) for text in reference_texts]
         if pair.candidate.scores_structurally:
-            candidate_metrics, tool_path = _score_tool_path(pair.candidate, targets, indices, run)
+            scored, tool_path = _score_tool_path(pair.candidate, targets, indices, run)
+            candidate_metrics = scored["unconstrained"]
             # Label-free agreement compares two texts, and the candidate
             # produced calls. Reporting zero here would read as total
             # disagreement rather than as a question that was never asked.
@@ -2191,13 +2253,28 @@ def run_verify(
                 "there is no text-to-text agreement to report. The scored comparison is between "
                 "the call the runtime returned and the call the reference's text parses to"
             )
-            read = _reference_on_the_tool_path([reference.generations[i].text for i in indices])
+            read = _reference_on_the_tool_path(reference_texts)
             # Every target is a call here: a scorer that reads text is refused
             # on the tool path, and a string among them would fail alignment.
             reference_metrics = score_parsed(
                 [t for t in targets if isinstance(t, ToolCall)],
                 [_one_call(calls) for calls in read],
             )
+            # `_score_tool_path` has refused any other backend by now.
+            assert isinstance(pair.candidate, ToolPathBackend)
+            tool_rows = pair.candidate.rows
+
+            def rows_for() -> list[dict[str, Any]]:
+                return verify_rows.tool_path_rows(
+                    labelled,
+                    tool_rows,
+                    scored,
+                    reference_texts,
+                    reference_scored,
+                    read,
+                    reference_metrics,
+                )
+
             tool_path["reference"] = {
                 "of": len(read),
                 "no_reply": sum(1 for calls in read if calls is None),
@@ -2210,16 +2287,26 @@ def run_verify(
             # The same removal on both sides, whatever shape each side's
             # reasoning takes, so an answer is compared with an answer and not
             # with markup.
-            candidate_metrics = scorer(
-                targets, [strip_reasoning(candidate.generations[i].text) for i in indices]
-            )
-            reference_metrics = scorer(
-                targets, [strip_reasoning(reference.generations[i].text) for i in indices]
-            )
+            candidate_texts = [candidate.generations[i].text for i in indices]
+            candidate_scored = [strip_reasoning(text) for text in candidate_texts]
+            candidate_metrics = scorer(targets, candidate_scored)
+            reference_metrics = scorer(targets, reference_scored)
             agreed = agreement(
                 [strip_reasoning(text) for text in candidate.texts],
                 [strip_reasoning(text) for text in reference.texts],
             )
+
+            def rows_for() -> list[dict[str, Any]]:
+                return verify_rows.text_rows(
+                    labelled,
+                    candidate_texts,
+                    candidate_scored,
+                    reference_texts,
+                    reference_scored,
+                    candidate_metrics,
+                    reference_metrics,
+                )
+
         sink.append(
             Check.passed(
                 "quality measured",
@@ -2248,6 +2335,8 @@ def run_verify(
         ),
     }
     _emit_metrics(events, candidate_metrics, reference_metrics)
+    if request.dump_rows is not None:
+        _dump_rows(run, request.dump_rows, rows_for)
 
     if reference_metrics.exact_match.value <= NEAR_ZERO:
         run.limitation(
@@ -2268,6 +2357,40 @@ def run_verify(
             run.limitation(cost.detail)
 
     return run.finish(_gate(run, request, cost))
+
+
+ROWS_NOT_REACHED = (
+    "verification ended {status} before both sides were scored, so there are no scored rows "
+    "to write"
+)
+
+
+def _rows_not_reached(request: VerifyRequest, manifest: dict[str, Any], status: str) -> None:
+    """Record that the rows file was asked for and never reached, unless it was."""
+    if request.dump_rows is not None and "rows_file" not in manifest:
+        manifest["rows_file"] = verify_rows.not_written(
+            request.dump_rows, ROWS_NOT_REACHED.format(status=status)
+        )
+
+
+def _dump_rows(run: _Run, path: Path, rows_for: Callable[[], Sequence[Mapping[str, Any]]]) -> None:
+    """Write the rows file and record it, or record why it was not written.
+
+    Not a verdict: the measurement is complete by the time this runs, so a file
+    that could not be written leaves the status alone and is named in the
+    manifest, in a limitation and in the summary instead. Every exception is
+    caught for that reason: whatever a rows file's assembly or write raised,
+    letting it out here would turn a finished measurement into a crash.
+    """
+    try:
+        run.manifest["rows_file"] = verify_rows.write_rows(path, rows_for())
+    except Exception as exc:  # noqa: BLE001 - the verdict is already measured; see above
+        logger.exception("the rows file %s was not written", path)
+        # A `RowsError` names the path itself; anything else is a fault in
+        # assembling the rows, named by its type.
+        reason = str(exc) if isinstance(exc, verify_rows.RowsError) else repr(exc)
+        run.manifest["rows_file"] = verify_rows.not_written(path, reason)
+        run.limitation(f"{verify_rows.FLAG}: the rows file was not written: {reason}")
 
 
 def _trimmed_record(point: MeasurementPoint) -> dict[str, int]:

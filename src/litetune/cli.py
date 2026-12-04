@@ -32,7 +32,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import IO, Any, NoReturn
 
-from litetune import envs, jsonfile, models
+from litetune import envs, jsonfile, models, verify_rows
 from litetune._version import __version__
 from litetune.bundle import (
     BundleError,
@@ -88,7 +88,12 @@ from litetune.embedding_verify import SCORER as EMBEDDING_SCORER
 from litetune.embedding_verify import summarise as summarise_embedding_verify
 from litetune.envs import PROVISION_TIMEOUT_S, cached_environments, env_cache_root, remove_cached
 from litetune.evaluate import CANDIDATE_BACKENDS, GREEDY, DataError
-from litetune.events import EventStream, TerminalRenderer
+from litetune.events import (
+    CloseProgressLine,
+    EventStream,
+    TerminalRenderer,
+    close_progress_lines,
+)
 from litetune.export import (
     MEASURED_RECIPES,
     ExportRequest,
@@ -106,6 +111,15 @@ from litetune.llm_npu import (
     run_llm_npu_export,
 )
 from litetune.llm_npu import summarise as summarise_llm_npu
+from litetune.lora import DEFAULT_SLOT_RANK, SLOT_RANKS, LoraError
+from litetune.lora_export import (
+    BASE_TIMEOUT_S,
+    DEFAULT_KV_CACHE_LENGTH,
+    LoraBaseRequest,
+    bundle_adapter,
+    convert_adapter,
+    export_lora_base,
+)
 from litetune.manifest import RunStatus
 from litetune.metrics import SCORERS
 from litetune.npu_intel import INTEL_SOCS
@@ -122,7 +136,17 @@ from litetune.recipes import DEFINED_RECIPES
 from litetune.spec import DTYPES, SpecError, mutable_ref_refusal, weak_revision_limitations
 from litetune.towers import TOWER_SECTIONS, TowersError, add_towers, drop_towers
 from litetune.towers import summarise as summarise_towers
-from litetune.tune import METHODS, TuneError, TuneRequest, TuneResult, run_tune, write_report
+from litetune.tune import (
+    CHECKPOINT_EVERY,
+    DELIVERIES,
+    METHODS,
+    RESUME_FLAG,
+    TuneError,
+    TuneRequest,
+    TuneResult,
+    run_tune,
+    write_report,
+)
 from litetune.verify import EXIT_CODES, ReferenceRole, Status, VerifyRequest, run_verify
 
 logger = logging.getLogger(__name__)
@@ -173,6 +197,11 @@ REFUSALS = (
     DataError,
     SpecError,
     FileNotFoundError,
+    # A LoRA base or adapter request litetune cannot honour: a family without a
+    # slotted export, a recipe the converter has no counterpart for, an adapter
+    # that is not plain LoRA on attention (or on the seven projections, for a
+    # base with MLP slots), or that does not fit the base's slots.
+    LoraError,
 )
 
 # `verify` can return all five; the stage commands map an outcome through
@@ -486,6 +515,15 @@ def _add_verify(sub) -> None:
         ),
     )
     verify.add_argument(
+        "--lora-file",
+        type=Path,
+        help=(
+            "decision checkpoints trained with tune --delivery adapter: the .lora.tflite convert "
+            "--for-base wrote. --model is then the base convert --lora-slots exported, and every "
+            "session the runtime opens attaches this file, on LiteRT-LM 0.20.0"
+        ),
+    )
+    verify.add_argument(
         "--float-twin",
         type=Path,
         help=(
@@ -540,6 +578,22 @@ def _add_verify(sub) -> None:
         help=(
             "embedding checkpoints: download Google's file at the pinned revision (the 440m "
             "text-vision file for a checkpoint tuned on images) and measure the gain over it"
+        ),
+    )
+    verify.add_argument(
+        verify_rows.FLAG,
+        type=Path,
+        metavar="PATH",
+        help=(
+            "write every scored held-out row to PATH, one JSON object per line: its index, "
+            "prompt and target, each side's answer (the text, and under tool-call the call it "
+            "was read as), each side's verdict, whether the two agree, and candidate_wrong. The "
+            "rows stay in this file: the manifest records only its path, sha256 and counts, and "
+            "the summary one line. A PATH that exists is refused before anything runs. The "
+            "candidate's wrong rows: jq -c 'select(.candidate_wrong)' PATH. A decision "
+            "checkpoint writes every held-out row, with candidate null where the runtime did not "
+            "score it (see --engine-rows); an embedding checkpoint is refused, having no one "
+            "answer per row"
         ),
     )
     verify.add_argument("--json", action="store_true", help="write the manifest to stdout")
@@ -758,6 +812,25 @@ def _add_tune(sub) -> None:
     tune.add_argument("--lora-rank", type=int, help="default 16")
     tune.add_argument("--lora-alpha", type=int, help="default 32")
     tune.add_argument("--lora-dropout", type=float, help="default 0.05")
+    tune.add_argument(
+        "--adapter-targets",
+        choices=("attention", "all"),
+        help=(
+            "with --delivery adapter: attention (default) trains q, k, v and o, which fit any "
+            "slotted base; all trains the seven projections, for a base exported with "
+            "--lora-slot-targets all"
+        ),
+    )
+    tune.add_argument(
+        "--delivery",
+        choices=list(DELIVERIES),
+        help=(
+            "default merged. adapter: adapt attention q, k, v and o (or the seven projections "
+            "with --adapter-targets all) and keep the adapter for LiteRT-LM's session-level "
+            "LoRA (convert --lora-slots builds the base). Pass --revision: convert --for-base "
+            "requires the revision the base was exported from"
+        ),
+    )
     # `choices`, not just a default: spec.py's `DTYPES` excludes float16
     # because a 270M model's loss goes to NaN in it while bfloat16 holds. The
     # spec file was closed and this line was not, so the path everyone actually
@@ -779,6 +852,20 @@ def _add_tune(sub) -> None:
         ),
     )
     tune.add_argument("--attn-implementation", help="default eager")
+    tune.add_argument(
+        RESUME_FLAG,
+        action="store_true",
+        help=(
+            "continue a run that stopped (a crash, a kill, the timeout) from the checkpoint it "
+            f"left in <output-dir>/checkpoint/, written at every epoch end and every "
+            f"{CHECKPOINT_EVERY} optimiser steps. Give the stopped run's arguments again: a "
+            "checkpoint whose run differs in anything that decides training (model and what it "
+            "resolved to, revision, method, device, dtype, hyperparameters, prompt mode, "
+            "declarations or decision, split, litetune version, training script) is refused, "
+            "naming each difference. Without it a checkpoint there is refused, not overwritten. "
+            "LLM runs only"
+        ),
+    )
     tune.add_argument("--timeout-s", type=int, default=TuneRequest.timeout_s)
     tune.add_argument(
         "--no-provision",
@@ -992,6 +1079,49 @@ def _add_convert(sub) -> None:
             "minutes and needs the network"
         ),
     )
+    convert.add_argument(
+        "--lora-slots",
+        type=int,
+        metavar="RANK",
+        help=(
+            "export a base for LiteRT-LM's session-level LoRA: --model's weights, with LoRA inputs "
+            "of this rank on prefill and decode (one of "
+            f"{list(SLOT_RANKS)}; {DEFAULT_SLOT_RANK} matches tune's --lora-rank). --model is "
+            "the Hub id the adapters are trained on; a tuned checkpoint is refused. Exported "
+            "through litert-torch's converter, which export_hf is not; FunctionGemma and Gemma 3 "
+            "270M/1B only. 0: the same converter without slots, for a tuned checkpoint too: the "
+            "merged twin a base and adapter are compared with"
+        ),
+    )
+    convert.add_argument(
+        "--lora-slot-targets",
+        choices=("attention", "all"),
+        help=(
+            "with --lora-slots: attention (default) gives q, k, v and o slots, the ones LiteRT-LM "
+            "names; all adds the MLP's gate, up and down under attention slot names with indices "
+            "past the last layer, which a stock LiteRT-LM 0.20.0 binds by name and size "
+            "(undocumented; recorded in the base's litetune.lora_base section)"
+        ),
+    )
+    convert.add_argument(
+        "--for-base",
+        type=Path,
+        metavar="LITERTLM",
+        help=(
+            "write the adapter in --model (a tune --delivery adapter run's adapter/ directory) as "
+            "the <task>.<8hex>.lora.tflite this base's slots take, checked against its "
+            "litetune.lora_base section: the base model the adapter names, and with the tune "
+            "run's model/litetune.json beside it, its revision, delivery and adapter digest"
+        ),
+    )
+    convert.add_argument(
+        "--kv-cache-length",
+        type=int,
+        help=(
+            "with --lora-slots: the KV cache the base is exported with "
+            f"(default {DEFAULT_KV_CACHE_LENGTH})"
+        ),
+    )
     convert.add_argument("--json", action="store_true", help="write the report to stdout")
 
 
@@ -1082,6 +1212,16 @@ def _add_bundle(sub) -> None:
         help=(
             "a `litetune verify --json` manifest whose measurements and status "
             "this bundle carries"
+        ),
+    )
+    bundle.add_argument(
+        "--lora-file",
+        type=Path,
+        help=(
+            "the .lora.tflite verify --lora-file measured, with --model the base it was "
+            "measured on: writes a copy of the file carrying the decision and its calibration "
+            "(when verify passed or was inconclusive) and the base build it was verified on. "
+            "The base is not copied: one base serves every adapter"
         ),
     )
     bundle.add_argument("--json", action="store_true", help="write the report to stdout")
@@ -1279,6 +1419,7 @@ def _verify(args: argparse.Namespace) -> int:
         backend=args.backend,
         calibration=args.calibration,
         float_twin=args.float_twin,
+        lora_file=args.lora_file,
         engine_rows=args.engine_rows,
         threads=args.threads,
         train_data=args.train_data,
@@ -1286,6 +1427,7 @@ def _verify(args: argparse.Namespace) -> int:
         with_base=args.with_base,
         device=args.device,
         psexec=args.psexec,
+        dump_rows=args.dump_rows,
         # `is not None`, not truthiness: `--max-tokens 0` is a request this
         # cannot honour, and silently substituting the default would report a
         # limit the run did not use.
@@ -1389,12 +1531,22 @@ def summarise_decision(manifest: dict) -> list[str]:
 
 def summarise(manifest: dict) -> list[str]:
     """The human-readable result. Every number printed carries n and its interval."""
+    rows_line = verify_rows.pointer(manifest.get("rows_file"))
+    rows_lines = [rows_line] if rows_line else []
     if _mapping(manifest.get("scorer")).get("name") == SCORER:
-        return summarise_decision(manifest)
+        return summarise_decision(manifest) + rows_lines
     if _mapping(manifest.get("scorer")).get("name") == EMBEDDING_SCORER:
-        return summarise_embedding_verify(manifest)
+        return summarise_embedding_verify(manifest) + rows_lines
     status = manifest.get("status")
     lines = [f"status: {status}"]
+    reference_engine = _mapping(
+        _mapping(_mapping(manifest.get("measurements")).get("reference")).get("engine")
+    )
+    if reference_engine.get("mps_out_of_memory") is not None:
+        lines.append(
+            "  float reference: MPS ran out of memory; it was started again on the CPU from "
+            "the first prompt"
+        )
 
     quality = _mapping(manifest.get("quality"))
     if quality.get("available"):
@@ -1488,6 +1640,7 @@ def summarise(manifest: dict) -> list[str]:
             )
     if reasoning:
         lines.append(f"  reasoning removed before scoring: {', '.join(reasoning)}")
+    lines.extend(rows_lines)
 
     for limitation in manifest.get("limitations", []):
         lines.append(f"  note: {limitation}")
@@ -1624,6 +1777,8 @@ _LLM_ONLY_TUNE_FLAGS = (
     ("lora_alpha", "--lora-alpha"),
     ("lora_dropout", "--lora-dropout"),
     ("attn_implementation", "--attn-implementation"),
+    ("delivery", "--delivery"),
+    ("adapter_targets", "--adapter-targets"),
 )
 
 # What `TuneRequest` takes for the flags above when they were not given.
@@ -1637,6 +1792,8 @@ _TUNE_DEFAULTED = (
     "lora_alpha",
     "lora_dropout",
     "attn_implementation",
+    "delivery",
+    "adapter_targets",
 )
 
 
@@ -1674,6 +1831,7 @@ def _tune(args: argparse.Namespace) -> int:
         decision=args.decision,
         timeout_s=args.timeout_s,
         auto_provision=not args.no_provision,
+        resume=args.resume,
         **given,
     )
     result = run_tune(request, events=events)
@@ -1703,6 +1861,14 @@ def summarise_tune(result: TuneResult) -> list[str]:
         f"outcome: {result.outcome.value}",
         f"  {request.method} fine-tune at learning rate {request.rate:g} ({source}), {described}",
     ]
+    if result.mps_out_of_memory is not None:
+        # Its own line near the top, not only among the notes: the run the
+        # operator started on Apple's GPU is not the run that is reported.
+        # How the CPU run ended is the outcome line's and the checks'.
+        lines.append(
+            f"  MPS ran out of memory after {result.mps_out_of_memory.seconds:.1f}s; the run "
+            "was started again on the CPU"
+        )
     metrics = result.metrics
     if metrics is not None:
         fraction = metrics.supervised_token_fraction
@@ -1715,6 +1881,9 @@ def summarise_tune(result: TuneResult) -> list[str]:
             lines.append(
                 f"  final loss {metrics.final_loss:.4f} over {len(metrics.epochs)} epoch(s)"
             )
+        if metrics.resumed_at_steps:
+            after = ", ".join(str(step) for step in metrics.resumed_at_steps)
+            lines.append(f"  resumed from a checkpoint after step {after}")
     if result.model_dir is not None:
         lines.append(f"  checkpoint {result.model_dir}")
     if result.adapter_dir is not None:
@@ -1734,6 +1903,13 @@ def _tune_embedding(args: argparse.Namespace) -> int:
     recipe takes no overrides (`embedding_tune.RECIPE`), and a flag that
     silently changed nothing reads as one that took effect.
     """
+    if args.resume:
+        # Refused by name rather than folded into the list below: it is not a
+        # recipe override, and an embedding run keeps no checkpoint to resume.
+        raise EmbeddingTuneError(
+            f"{RESUME_FLAG}: --model {EMBEDDING_MODEL} keeps no checkpoint while it trains, so "
+            "there is nothing to resume; run it again without the flag to start from the beginning"
+        )
     given = [
         flag for name, flag in _LLM_ONLY_TUNE_FLAGS if getattr(args, name) not in (None, False)
     ]
@@ -1923,7 +2099,96 @@ _LLM_ONLY_CONVERT_FLAGS = (
 )
 
 
+# `convert`'s flags that the session-level LoRA path does not read: it exports
+# through litert-torch's converter, not export_hf, has no NPU path, and reads
+# the base model from --model itself. A LoRA file is verified on the CPU only:
+# `verify --lora-file --backend gpu` is refused.
+_NOT_FOR_LORA = (
+    ("train_metrics", "--train-metrics"),
+    ("base_model", "--base-model"),
+    ("externalize_embedder", "--externalize-embedder"),
+    ("flag", "--flag"),
+    ("weights", "--weights"),
+    ("npu", "--npu"),
+    ("calibration_data", "--calibration-data"),
+    ("cache_length", "--cache-length"),
+    ("base_litertlm", "--base-litertlm"),
+    ("base_litertlm_440m", "--base-litertlm-440m"),
+)
+
+
+def _convert_lora(args: argparse.Namespace) -> int:
+    """`convert --lora-slots` and `convert --for-base`: the session-level LoRA path.
+
+    Every flag it does not read is refused by name rather than ignored.
+    """
+    given = [
+        flag
+        for name, flag in _NOT_FOR_LORA
+        # `False` is `--no-externalize-embedder`, given; `[]` is no `--flag`.
+        if getattr(args, name) is not None and getattr(args, name) != []
+    ]
+    if given:
+        raise LoraError(
+            f"{', '.join(given)}: not read with --lora-slots or --for-base, which export through "
+            "litert-torch's converter for LiteRT-LM's CPU (verify refuses a LoRA file on the "
+            "GPU, where session-level LoRA is unmeasured)"
+        )
+    events = _stream()
+    if args.for_base is not None:
+        if args.lora_slots is not None or args.recipe:
+            raise LoraError(
+                "--for-base writes an adapter for a base already exported; --lora-slots and "
+                "--recipe are the base's, and were given"
+            )
+        if args.kv_cache_length is not None or args.timeout_s is not None:
+            raise LoraError(
+                "--kv-cache-length and --timeout-s are read with --lora-slots only; --for-base "
+                "writes an adapter, which has neither"
+            )
+        written = convert_adapter(
+            Path(args.model),
+            args.for_base,
+            args.output_dir,
+            auto_provision=not args.no_provision,
+            events=events,
+        )
+        payload = {"checks": written.checks.as_dict(), "adapter": written.record}
+        lines = [f"  {c.outcome.value}: {c.name} — {c.detail}" for c in written.checks.checks]
+        _report(payload, lambda: lines, args.json)
+        return OUTCOME_EXIT_CODES[written.checks.outcome]
+    if not args.recipe:
+        raise NoRecipesRequested("--lora-slots needs --recipe; there is no default recipe")
+    outcomes, records = [], []
+    for recipe in args.recipe:
+        request = LoraBaseRequest(
+            model=args.model,
+            output_dir=args.output_dir,
+            recipe=recipe,
+            rank=args.lora_slots,
+            kv_cache_length=args.kv_cache_length or DEFAULT_KV_CACHE_LENGTH,
+            mlp=args.lora_slot_targets == "all",
+            auto_provision=not args.no_provision,
+            timeout_s=args.timeout_s if args.timeout_s is not None else BASE_TIMEOUT_S,
+        )
+        result = export_lora_base(request, events=events)
+        outcomes.append(result.checks.outcome)
+        records.append({"recipe": recipe, "checks": result.checks.as_dict(), **result.record})
+    lines = [f"  {r['recipe']}: {r['checks']['outcome']} {r.get('artifact', '')}" for r in records]
+    _report({"bases": records}, lambda: lines, args.json)
+    worst = max(outcomes, key=lambda o: OUTCOME_EXIT_CODES[o])
+    return OUTCOME_EXIT_CODES[worst]
+
+
 def _convert(args: argparse.Namespace) -> int:
+    if args.lora_slot_targets is not None and args.lora_slots is None:
+        # Refused rather than ignored: a plain convert or `--for-base` would
+        # otherwise run as if the MLP slots had been asked for and not given.
+        raise LoraError("--lora-slot-targets is read only with --lora-slots")
+    if args.lora_slots is not None or args.for_base is not None:
+        return _convert_lora(args)
+    if args.kv_cache_length is not None:
+        raise LoraError("--kv-cache-length is read only with --lora-slots")
     record = _embedding_record(args.model)
     if record is not None:
         return _convert_embedding(args, record)
@@ -2376,7 +2641,58 @@ def _embedding_bundle_input(model: Path) -> str | None:
     return None
 
 
+def _bundle_lora(args: argparse.Namespace) -> int:
+    """`bundle --lora-file`: the adapter, with the decision verify measured through it.
+
+    Every flag of a merged bundle that this path does not read is refused by name.
+    """
+    given = [
+        flag
+        for flag, value in (
+            ("--declarations", args.declarations),
+            ("--adapter", args.adapter),
+            ("--train-metrics", args.train_metrics),
+            ("--prompt-mode", args.prompt_mode),
+            ("--status", args.status),
+            ("--stop-token", args.stop_token),
+            ("--note", args.note),
+            ("--context-length", args.context_length),
+            ("--wire-convention", args.wire_convention),
+        )
+        # `[]` is the default of the repeatable flags: none given.
+        if value is not None and value != []
+    ]
+    if given:
+        raise LoraError(f"{', '.join(given)} do(es) not apply with --lora-file")
+    if args.verify_manifest is None:
+        raise LoraError("--lora-file needs --verify-manifest: the decision it carries is verify's")
+    manifest = json.loads(Path(args.verify_manifest).read_text("utf-8"))
+    measured_base = (manifest.get("lora") or {}).get("base") or {}
+    named = (args.base_model, args.base_model_revision)
+    recorded = (measured_base.get("base_model"), measured_base.get("base_model_revision"))
+    if measured_base and named != recorded:
+        raise LoraError(
+            f"--base-model {named[0]} --base-model-revision {named[1]}, and the base verify "
+            f"measured was exported from {recorded[0]} at {recorded[1]}"
+        )
+    result, status = bundle_adapter(
+        args.model,
+        args.lora_file,
+        manifest,
+        args.output_dir,
+        auto_provision=not getattr(args, "no_provision", False),
+        events=_stream(),
+    )
+    lines = [f"  {c.outcome.value}: {c.name} — {c.detail}" for c in result.checks.checks]
+    _report({"checks": result.checks.as_dict(), "adapter": result.record}, lambda: lines, args.json)
+    if result.checks.outcome is not Outcome.PASSED:
+        return OUTCOME_EXIT_CODES[result.checks.outcome]
+    return EXIT_CODES.get(Status(status), EXIT_CODES[Status.FAILED_HARNESS])
+
+
 def _bundle(args: argparse.Namespace) -> int:
+    if getattr(args, "lora_file", None) is not None:
+        return _bundle_lora(args)
     events = _stream()
 
     if (what := _embedding_bundle_input(args.model)) is not None:
@@ -2708,6 +3024,7 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.DEBUG if args.verbose else logging.WARNING,
         format="%(levelname)s %(name)s: %(message)s",
     )
+    _close_progress_line_before_logs()
     code = _dispatch(args)
     if not _flush_streams():
         # Anything still buffered is aimed at a reader that is gone. Silence
@@ -2797,9 +3114,20 @@ def _dispatch(args: argparse.Namespace) -> int:
         return EXIT_CODES[Status.ERROR]
 
 
+def _close_progress_line_before_logs() -> None:
+    """Have every root handler end an open progress line before writing a record.
+
+    Once per handler: `main` may run more than once in a process.
+    """
+    for handler in logging.getLogger().handlers:
+        if not any(isinstance(f, CloseProgressLine) for f in handler.filters):
+            handler.addFilter(CloseProgressLine())
+
+
 def _say(message: str) -> None:
     """Write to stderr, and do not let a closed pipe replace the verdict."""
     try:
+        close_progress_lines()
         print(message, file=sys.stderr)
     except (BrokenPipeError, OSError, ValueError):
         logger.debug("could not write to stderr: %s", message)

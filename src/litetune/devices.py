@@ -634,31 +634,36 @@ MPS_DEVICE_FACTS = (
 MPS_DEVICE_FACT_RE = re.compile("|".join(MPS_DEVICE_FACTS), re.IGNORECASE)
 
 
-def mps_oom_advice(memory: MpsMemory | None) -> str:
-    """What to do about an MPS out-of-memory ending, worded by who set the limit."""
+def mps_oom_advice(memory: MpsMemory | None, *, retried_on_cpu: bool = False) -> str:
+    """What to do about an MPS out-of-memory ending, worded by who set the limit.
+
+    `retried_on_cpu`: litetune has already run it again on the CPU, so the
+    advice leaves out setting `LITETUNE_DEVICE=cpu` to do that.
+    """
     cpu = f"set {DEVICE_VARIABLE}=cpu to run on the CPU"
+    tail = "" if retried_on_cpu else f", or {cpu}"
     if memory is None:
-        return cpu
+        return "no MPS memory policy was recorded" if retried_on_cpu else cpu
     if memory.budget_source == "litetune":
         return (
             f"torch's MPS allocator ran out of memory under the {memory.budget / GIB:.1f} GiB "
             f"budget litetune set from the memory this Mac had available when the run started; "
             f"torch reports that limit, physical memory running out and fragmentation with the "
             f"same message, so which one it was is not known; quit what is holding memory and "
-            f"run again, or {cpu}"
+            f"run again{tail}"
         )
     high = memory.variables[HIGH_WATERMARK]
     if memory.effective_high == "unlimited":
         return (
             f"{HIGH_WATERMARK}={high} was set in this environment, so torch's MPS allocator had "
             f"no upper limit, and it still reported running out of memory; quit what is holding "
-            f"memory, or {cpu}"
+            f"memory{tail}"
         )
     return (
         f"torch's MPS allocator ran out of memory under the high watermark ratio set in this "
         f"environment ({HIGH_WATERMARK}={high}), not by litetune, or under physical memory or "
         f"fragmentation, which torch reports with the same message; raise or unset it, quit "
-        f"what is holding memory, or {cpu}"
+        f"what is holding memory{tail}"
     )
 
 

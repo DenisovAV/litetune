@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import machine, mark_provisioned, probe_answer
+from conftest import machine, mark_provisioned, probe_answer, progress_records, write_progress
 
 from litetune import envs, models, wheels
 from litetune.checks import Outcome
@@ -65,6 +65,10 @@ class FakeEmbedToolchain:
     raises: BaseException | None = None
     head_accuracy: float = 0.75
     metrics_overrides: dict[str, Any] = field(default_factory=dict)
+    # What the fake script appends to `progress_out` while it "trains": by
+    # default `conftest.progress_records` for the recipe's epochs and steps; a
+    # string replaces that verbatim, "" writes none.
+    progress_text: str | None = None
     specs: list[dict[str, Any]] = field(default_factory=list)
     calls: list[list[str]] = field(default_factory=list)
     child_envs: list[dict[str, str] | None] = field(default_factory=list)
@@ -83,6 +87,12 @@ class FakeEmbedToolchain:
         if self.refuse_with is not None:
             out.write_text(json.dumps({"refused": self.refuse_with}), encoding="utf-8")
             return subprocess.CompletedProcess(args, REFUSED_EXIT, "", self.refuse_with)
+        if self.progress_text is None:
+            rows = Path(spec["train_rows"]).read_text(encoding="utf-8").splitlines()
+            batch, epochs = spec["recipe"]["batch_size"], spec["recipe"]["epochs"]
+            write_progress(spec, progress_records(epochs, epochs * -(-len(rows) // batch)))
+        else:
+            write_progress(spec, self.progress_text)
         if self.write_model:
             model_dir = Path(spec["model_dir"])
             model_dir.mkdir(parents=True, exist_ok=True)
@@ -686,6 +696,17 @@ def test_an_llm_flag_is_refused_by_name_not_ignored(dispatched, split, tmp_path,
     assert "measured embedding recipe" in err
 
 
+def test_resume_is_refused_because_an_embedding_run_keeps_no_checkpoint(
+    dispatched, split, tmp_path, capsys
+):
+    code = main(_argv(split, tmp_path, "--resume"))
+    assert code == 4
+    assert dispatched == {}
+    err = capsys.readouterr().err
+    assert "--resume" in err
+    assert "keeps no checkpoint" in err
+
+
 def test_bfloat16_is_refused_and_float32_accepted(dispatched, split, tmp_path, capsys):
     assert main(_argv(split, tmp_path, "--dtype", "bfloat16")) == 4
     assert "bfloat16 was not measured" in capsys.readouterr().err
@@ -950,6 +971,76 @@ def test_a_stale_complete_metrics_file_is_not_read_as_this_run(toolchain, split,
     assert "no metrics file" in _check(result, TRAINING_CHECK).detail
 
 
+def test_a_text_run_reports_progress_while_it_trains(toolchain, split, tmp_path, caplog):
+    from litetune.events import EventStream
+
+    seen: list = []
+    events = EventStream(echo_json=False)
+    events.subscribe(seen.append)
+    # A previous run's last record, which this run must not report as its own.
+    stale = tmp_path / "tuned" / "progress.jsonl"
+    stale.parent.mkdir(parents=True)
+    stale.write_text(
+        json.dumps(
+            {
+                "epoch": 9,
+                "epochs": 9,
+                "step": 1,
+                "steps": 1,
+                "loss": 0.0,
+                "seconds": 1.0,
+                "epoch_end": True,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with caplog.at_level("WARNING", logger="litetune.progress"):
+        result = run_embedding_tune(_request(split, tmp_path), events=events)
+
+    assert result.ok
+    (spec,) = toolchain.specs
+    assert spec["progress_out"] == str(stale)
+    progress = [e.data for e in seen if e.kind == "progress"]
+    assert [d["epoch"] for d in progress if d["epoch_end"]] == list(range(1, RECIPE.epochs + 1))
+    assert progress[-1]["step"] == progress[-1]["steps"]
+    assert "progress" not in caplog.text
+
+
+def test_a_text_run_with_no_progress_records_finishes_as_before(toolchain, split, tmp_path):
+    from litetune.events import EventStream
+
+    toolchain.progress_text = ""
+    seen: list = []
+    events = EventStream(echo_json=False)
+    events.subscribe(seen.append)
+
+    result = run_embedding_tune(_request(split, tmp_path), events=events)
+
+    assert result.ok
+    assert [e for e in seen if e.kind == "progress"] == []
+
+
+def test_a_stale_progress_file_that_cannot_be_removed_turns_progress_off(
+    toolchain, split, tmp_path, caplog
+):
+    from litetune.events import EventStream
+
+    (tmp_path / "tuned" / "progress.jsonl").mkdir(parents=True)
+    seen: list = []
+    events = EventStream(echo_json=False)
+    events.subscribe(seen.append)
+
+    with caplog.at_level("WARNING", logger="litetune.progress"):
+        result = run_embedding_tune(_request(split, tmp_path), events=events)
+
+    assert result.ok
+    assert toolchain.specs[0]["progress_out"] is None
+    assert [e for e in seen if e.kind == "progress"] == []
+    assert "no progress this run" in caplog.text
+
+
 def test_a_text_split_runs_the_text_recipe_exactly_as_before_images(toolchain, split, tmp_path):
     """Image tuning added a script, flags and fields; a text split sees none of them."""
     from litetune.embedding_tune import write_report
@@ -974,6 +1065,7 @@ def test_a_text_split_runs_the_text_recipe_exactly_as_before_images(toolchain, s
         "device",
         "model_dir",
         "metrics_out",
+        "progress_out",
     }
     record = json.loads((out / "model" / "litetune.json").read_text())
     assert "mirror" not in record and "mirror_swap" not in record

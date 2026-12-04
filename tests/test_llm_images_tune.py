@@ -488,8 +488,22 @@ class _Config:
 class _Parameter:
     requires_grad = True
 
+    def __init__(self, value=1):
+        # The weight as one number `test_tune`'s stub optimiser updates.
+        self.value = value
+
     def numel(self):
         return 1000
+
+    def detach(self):
+        return _Parameter(self.value)
+
+    def to(self, device):
+        return self
+
+    def copy_(self, other):
+        self.value = other.value
+        return self
 
 
 def _state(tag):
@@ -522,9 +536,14 @@ class _Model:
         self.tag = tag
         self.config = _Config()
         self.model = _Inner()
+        self._parameter = _Parameter()
 
     def parameters(self):
-        return [_Parameter()]
+        return [self._parameter]
+
+    def named_parameters(self):
+        # What the script's checkpoint saves at every epoch end.
+        return [("weight", self._parameter)]
 
     def train(self):
         return self

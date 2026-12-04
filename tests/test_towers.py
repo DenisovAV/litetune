@@ -1,7 +1,7 @@
 """`towers`: a bundle's vision and audio sections dropped, or taken from another.
 
 The script under test is the real one, run by this interpreter. Only
-`litert_lm_builder` is replaced, by a fake that behaves like 0.19.1's in each
+`litert_lm_builder` is replaced, by a fake that behaves like 0.20.0's in each
 place the script could go wrong unnoticed:
 
   - a bundle is laid out as `_build_sections` lays it out: the header's end at
@@ -17,7 +17,7 @@ place the script could go wrong unnoticed:
   - `pack` checks every `model_type` against `get_all_tflite_model_types`, raising for one it
     does not have, opens every `data_path` as the real `_resolve_path` resolves
     it, and drops and appends again the system `uuid` and `creation_timestamp`;
-  - the package is installed as `litert-lm-builder` 0.19.1, as far as
+  - the package is installed as `litert-lm-builder` 0.20.0, as far as
     `importlib.metadata` can tell.
 
 The TOMLs are the ones `unpack` wrote for Google's Gemma 4 E2B CPU/GPU bundle
@@ -302,9 +302,16 @@ def _toml(doc):
     return "\n".join(lines) + "\n"
 
 
-def pack(toml_path, output_path, jinja_prompt_template_path=None):
+MIN_RUNTIME_VERSION_FOR_EXTERNAL_WEIGHTS = "0.19.0"
+
+
+def pack(toml_path, output_path, jinja_prompt_template_path=None, *,
+         weights_in_model_graph=None):
     if PACK_FAILS:
         raise RuntimeError("pack: boom")
+    # 0.20.0's default: weights move into TFLiteWeights sections, so every graph's
+    # bytes change unless the caller keeps them in the graph.
+    externalizes = weights_in_model_graph is not True
     toml_path = Path(toml_path)
     doc = tomllib.loads(toml_path.read_text(encoding="utf-8"))
     contents = []
@@ -316,10 +323,23 @@ def pack(toml_path, output_path, jinja_prompt_template_path=None):
         data = (path if path.is_absolute() else toml_path.parent / path).read_bytes()
         if PACK_ALTERS_BYTES and s.get("model_type") == "prefill_decode":
             data += b"!"
+        if externalizes and s.get("section_type") == "TFLiteModel":
+            data += b"<weights moved out>"
         contents.append(data)
         s["data_path"] = os.path.basename(s["data_path"])
         if PACK_ALTERS_VALUE and s.get("model_type") == "embedder":
             s["backend_constraint"] = "gpu"
+    # `_with_external_weights_min_runtime_version`: with any TFLiteWeights section
+    # in the result, 0.20.0 re-serializes the metadata with min_runtime_version
+    # 0.19.0, whatever `weights_in_model_graph` says, unless it already names
+    # 0.19.0 or later.
+    if any(s.get("section_type") == "TFLiteWeights" for s in doc.get("section", [])):
+        for i, s in enumerate(doc.get("section", [])):
+            named = re.search(rb'min_runtime_version: "(\d+)\.(\d+)', contents[i])
+            if s.get("section_type") in ("LlmMetadata", "EmbeddingMetadata") and not (
+                named and (int(named[1]), int(named[2])) >= (0, 19)
+            ):
+                contents[i] += b"<min_runtime_version 0.19.0>"
     # `populate_system_metadata`: both regenerated, appended at the end.
     entries = [e for e in doc["system_metadata"]["entries"]
                if e["key"] not in ("uuid", "creation_timestamp")]
@@ -346,7 +366,22 @@ TfLiteModelType = enum.Enum(
 )
 """,
 )
-assert FAKE_BUILDER_018 != FAKE_BUILDER
+FAKE_BUILDER_018 = FAKE_BUILDER_018.replace(
+    """def pack(toml_path, output_path, jinja_prompt_template_path=None, *,
+         weights_in_model_graph=None):""",
+    "def pack(toml_path, output_path, jinja_prompt_template_path=None):\n"
+    "    weights_in_model_graph = True  # 0.18.0's pack takes no placement argument",
+)
+assert "weights_in_model_graph=None" not in FAKE_BUILDER_018
+FAKE_BUILDER_018 = FAKE_BUILDER_018.replace(
+    """    if any(s.get("section_type") == "TFLiteWeights" for s in doc.get("section", [])):""",
+    """    if False:  # 0.18.0 does not raise min_runtime_version""",
+)
+assert "if False:  # 0.18.0" in FAKE_BUILDER_018
+FAKE_BUILDER_018 = FAKE_BUILDER_018.replace(
+    'MIN_RUNTIME_VERSION_FOR_EXTERNAL_WEIGHTS = "0.19.0"\n', ""
+)
+assert "MIN_RUNTIME_VERSION_FOR_EXTERNAL_WEIGHTS" not in FAKE_BUILDER_018
 # `TfLiteModelType` in litert-lm-builder 0.18.0, without its `tf_lite_` prefix.
 BUILDER_018_TYPES: tuple[str, ...] = (
     "artisan_text_decoder", "audio_adapter", "audio_encoder_hw", "audio_frontend", "aux",
@@ -505,7 +540,7 @@ class FakeToolchain:
     pack_alters_value: bool = False
     pack_alters_bytes: bool = False
     known_types: list[str] = field(default_factory=lambda: list(BUILDER_TYPES))
-    builder_version: str = "0.19.1"
+    builder_version: str = "0.20.0"
     # `unpack` cuts its input to this many bytes once it has read it.
     shrink_input: int | None = None
     # Something writes this path while the rebuild runs.
@@ -822,7 +857,7 @@ def test_both_towers_go_and_every_other_section_is_the_inputs_bytes(toolchain, t
     assert result.bytes_before == model.stat().st_size
     assert result.bytes_after == out.stat().st_size
     assert result.sha256 == "sha256:" + hashlib.sha256(out.read_bytes()).hexdigest()
-    assert result.builder == "0.19.1"
+    assert result.builder == "0.20.0"
     assert no_scratch(tmp_path)
 
 
@@ -913,6 +948,22 @@ def test_a_towers_externalized_weights_go_with_it(toolchain, tmp_path):
     doc, _ = read_bundle(out)
     assert "TFLiteWeights" not in {s["section_type"] for s in doc["section"]}
     assert "TFLiteWeights" in {d["section_type"] for d in result.dropped}
+
+
+def test_a_bundle_that_keeps_externalized_weights_is_refused_on_builder_020(toolchain, tmp_path):
+    # Dropping audio leaves the vision tower's TFLiteWeights section, and 0.20.0
+    # then rewrites the metadata's min_runtime_version: the read-back refuses the
+    # rebuild instead of writing a file whose metadata changed. Neither of Google's
+    # Gemma 4 E2B bundles litetune was run on (CPU/GPU, SM8750) has such a section.
+    out = tmp_path / "out.litertlm"
+    with pytest.raises(
+        TowersError,
+        match=r"the bytes of section \d+ \(LlmMetadata\) changed in "
+        r"the rebuild: this litert-lm-builder raises the metadata's "
+        r"min_runtime_version to 0\.19\.0",
+    ):
+        drop_towers(gemma4(tmp_path, GEMMA4_E2B_TOML + WEIGHTS), out, ["audio"])
+    assert not out.exists()
 
 
 def test_a_section_is_chosen_by_its_type_and_section_type_together(toolchain, tmp_path):
@@ -1149,7 +1200,7 @@ def test_a_builder_without_a_tower_type_is_refused(toolchain, tmp_path):
     """The tower lists were read from 0.19.1's type list; a builder that
     renamed one would leave half a tower behind."""
     toolchain.known_types = [t for t in BUILDER_TYPES if t != "end_of_vision"]
-    with pytest.raises(TowersError, match=r"\(0.19.1\) has no model type end_of_vision"):
+    with pytest.raises(TowersError, match=r"\(0.20.0\) has no model type end_of_vision"):
         drop_towers(gemma4(tmp_path), tmp_path / "out.litertlm", ["vision"])
 
 
@@ -1325,7 +1376,7 @@ def test_an_input_that_shrinks_after_its_header_was_read_is_refused(
     """The raw metadata copy, made before the pack, and the read-back's hashes,
     after it, both read the input again."""
     packed = tmp_path / "packed.txt"
-    pack = "def pack(toml_path, output_path, jinja_prompt_template_path=None):\n"
+    pack = "         weights_in_model_graph=None):\n"
     builder_with(monkeypatch, pack, f"    open({str(packed)!r}, 'a').close()\n")
     model = gemma4(tmp_path)
     listed = offsets(model)
@@ -1378,7 +1429,7 @@ def test_towers_are_added_with_the_donors_metadata_and_nothing_else_moves(toolch
     )
     assert result.tokens_checked == 4
     assert result.embedding_width == WIDTH
-    assert result.builder == "0.19.1"
+    assert result.builder == "0.20.0"
     assert result.donor == giver
     assert {d["tower"] for d in result.added} == {"vision", "audio"}
     assert model.read_bytes() == before
@@ -1825,8 +1876,12 @@ def test_a_donor_tower_needs_each_graph_once_not_weights_alone(toolchain, tmp_pa
 
 
 def test_the_donors_tower_weights_come_with_its_graphs(toolchain, tmp_path):
+    # Metadata that already names 0.19.0 is not rewritten by builder 0.20.0, so the
+    # donor's whole metadata, taken with --metadata-from-donor, reads back as packed.
     out = tmp_path / "out.litertlm"
-    giver = donor(tmp_path, GEMMA4_E2B_TOML + WEIGHTS)
+    giver = donor(
+        tmp_path, GEMMA4_E2B_TOML + WEIGHTS, meta=GEMMA4_META + 'min_runtime_version: "0.19.0"\n'
+    )
     result = add_towers(sm8850(tmp_path), out, ["vision"], giver, metadata_from_donor=True)
     doc, _ = read_bundle(out)
     assert "TFLiteWeights" in {s["section_type"] for s in doc["section"]}
@@ -2004,7 +2059,7 @@ def test_drop_writes_the_report_and_exits_0(toolchain, tmp_path, capsys):
     report = json.loads(capsys.readouterr().out)
     assert report["schema"] == "litetune.towers/1" and report["operation"] == "drop"
     assert report["towers"] == ["vision", "audio"] and len(report["dropped"]) == 6
-    assert report["builder"] == "0.19.1"
+    assert report["builder"] == "0.20.0"
 
 
 def test_a_refusal_exits_4_and_says_why(toolchain, tmp_path, capsys):
@@ -2026,7 +2081,7 @@ def test_add_wiring_and_its_refusals(toolchain, tmp_path, capsys):
     assert "added audio: 3 sections" in text
     assert "each added adapter writes 16 values per token, as the bundle's embedder does" in text
     assert "tokenizers agree on the 4 token strings and ids the metadata names as tokens" in text
-    assert "written by litert-lm-builder 0.19.1" in text
+    assert "written by litert-lm-builder 0.20.0" in text
     drop = ["towers", "--model", str(giver), "--drop", "vision", "--output", str(tmp_path / "x")]
     assert main([*drop, "--from", str(giver)]) == 4
     assert "go with --add, not --drop" in capsys.readouterr().err

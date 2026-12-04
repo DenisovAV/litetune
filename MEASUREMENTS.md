@@ -298,6 +298,65 @@ September's on both backends, though 4 of 20 GPU rows and 5 of 20 CPU rows retur
 different calls. *First call exact* compares a reply's first call only; comparing every
 call, the `fp32` GPU rows are 13 of 20 exact on 0.18.0 and 14 in September.
 
+### On LiteRT-LM 0.20.0
+
+Measured 2026-11-26 on Linux x86-64 as *On LiteRT-LM 0.19.1* below was, with the same data
+and flags (`Intel(R) Xeon(R) CPU @ 2.20GHz`, every reference on an NVIDIA
+A100-SXM4-40GB): one checkpoint per row, tuned once by the change that moves `verify` to
+litert-lm 0.20.0, then converted and verified twice -- by litetune 0.9.1 (`verify` on
+litert-lm 0.19.1) and by that change (`verify` on 0.20.0). Both export with the same set,
+`litert-torch-nightly` 0.10.0.dev20260926 and litert-lm-builder 0.18.0.
+
+| model | 0.19.1 (litetune 0.9.1) | 0.20.0 |
+|---|---|---|
+| gemma-3-270m-it | 0.6567 vs 0.6733, +0.0167 (30) | the same |
+| Qwen2.5-0.5B-Instruct | 0.7683 vs 0.7717, +0.0033 (14) | the same |
+| Qwen3-0.6B | 0.7000 vs 0.7000, 0.0000 (20) | the same |
+| Qwen3.5-0.8B | 0.7867 vs 0.7833, −0.0033 (10) | the same |
+| granite-4.1-3b | 0.7933 vs 0.7917, −0.0017 (9) | the same |
+| MiniCPM5-1B | 0.7183 vs 0.7233, +0.0050 (17) | the same |
+| functiongemma-270m-it, tool path | 0.9125 vs 0.9250, +0.0125 (10) | the same |
+| gemma-3-270m-it, decision | mode `plain`: mean KL 4.48e-04, twin 4.20e-05 nats | mode `plain`: the same |
+| Qwen3-0.6B, decision | mode `plain`: mean KL 1.17e-03, twin 1.49e-04 nats | mode `plain`: the same |
+
+The cells read as in the 0.19.1 table. Every run passed on both runtimes, and every value
+the two manifests of a row report under `quality`, `cost`, `gates`, `decision` and
+`liveness` was equal -- 101 to 105 per row. On 0.20.0 the decision self-check says `not
+dropped` and picks mode `plain`, as on 0.19.1. The rows are the same numbers as on 0.19.1
+for each model; that the 0.18.0 and 0.17.1 rows above them hold for these checkpoints too
+is an inference from that, not a run. Text generation, the tool path and decisions were
+re-measured, on the CPU; Gemma 4 pictures and the GPU were not.
+
+**EmbeddingGemma 2 pictures differ.** One int8 file of the three-question fine-tune of
+*EmbeddingGemma 2 on images: several questions*, verified on the steer question's 3,386
+held-out pictures on a Mac mini's CPU (Apple M5 Pro, `--threads 4`): the 10-shot decider
+scored 0.8682 on 0.19.1 and 0.8621 on 0.20.0, against 0.8719 for the float32 fine-tune
+(cost +0.0037 and +0.0098, both inconclusive against the 0.0100 gate). On 0.20.0 every
+one of the five draws resolved a cost above zero (+0.0077 to +0.0133, each ±0.0069 to
+±0.0076); on 0.19.1 none did. On
+200 of those pictures and 20 texts the same file's text vectors were bit-identical on the
+two runtimes and its picture vectors were not (mean cosine 0.978, lowest 0.652). The
+difference is the runtime's resize: both runtimes resize a 600×180 picture to 720×192 (540
+patches, their own log line), and pictures given already at 768×192, which neither resizes,
+came out bit-identical on 60 of 60. LiteRT-LM 0.20.0 calls the same `stbir_resize` of the
+same stb commit with the same filter, but from a private copy (`stb_resize.cc`,
+`STB_IMAGE_RESIZE_STATIC`, LiteRT-LM commit 72695230), so that it "neither exports nor clashes with
+the stbir_* symbols of other stb_image_resize (v1 or v2) implementations linked into the
+same binary"; 0.19.1's macOS library carries a stb_image_resize v1 symbol,
+`_stbir__resize_arbitrary`. Which copy ran in 0.19.1 is not established, nor which resize
+is the closer to the processor the fine-tune trained with. Picture vectors from 0.19.1 and
+0.20.0 are not interchangeable.
+
+The direction is not the same on every CPU. The same file on the same 3,386 pictures on Linux
+x86-64 (`Intel(R) Xeon(R) CPU @ 2.20GHz`, `--threads 4`, reference on an NVIDIA A100) scored
+0.8652 on 0.19.1 and 0.8667 on 0.20.0 against the same 0.8719 (cost +0.0067 and +0.0051,
+inconclusive both times). On that machine, a fine-tune with the same recipe on pictures
+resized once to 768×192, which neither the processor nor the runtime resizes again, lowered
+the cost on one question and not the other, each against its own float32 fine-tune: on
+steer 0.8538 against 0.8647 (+0.0109, inconclusive), on near's 7,687 held-out pictures
+0.9611 against 0.9627 (+0.0016, passed), where the file trained on the raw pictures scored
+0.9563 against 0.9626 (+0.0063, inconclusive).
+
 ### On LiteRT-LM 0.19.1
 
 Measured 2026-11-08 and 2026-11-09 on Linux x86-64: one checkpoint per row, tuned once by the
@@ -1077,7 +1136,7 @@ projections, lr 2e-4, 2 epochs, batch 8; each picture took 256 soft tokens.
 - The bundle declares TOP_P, top_k 64, temperature 1.0; verify sent top_k 1 in its
   place, so these numbers are for an app that passes top_k 1. Its vision encoder and
   adapter are constrained to the CPU (as convert wrote them up to 0.8.0).
-- Not measured: a phone and flutter_edge_ai. Seeds, int4 and the GPU follow.
+- Seeds, int4, the GPU and a phone through flutter_edge_ai follow.
 
 #### Two more seeds, int4, and the GPU
 
@@ -1139,6 +1198,52 @@ that commit; its sha256 is with the run) ran the unconstrained copy.
   runtime each version measures on*).
 - On the Mac the GPU took a median 493 ms per picture and the CPU 1,287 ms, one run
   after the other. The A100's times are not given: a tune ran on the same GPU.
+
+#### On a phone, through flutter_edge_ai
+
+Measured 2026-12-04 on a Galaxy S25 Ultra (`SM-S938U1`, SM8750, Android 15, build
+`AP3A.240905.015.A2`), seed 0's `dynamic_wi8_afp32` bundle above (sha256 `82ba403a…`,
+also computed on the phone) on the same 300 held-out rows. The app was flutter_edge_ai's example
+app at flutter_edge_ai `e07498352`, with flutter_edge_ai_litertlm 1.22.2 and its
+LiteRT-LM native release `native-v0.20.0-a`, and an integration test that calls what an
+app calls: `installModel(modelType: ModelType.gemma4, fileType:
+ModelFileType.litertlm).fromFile(…).install()`, `getActiveModel(maxTokens: 4096,
+preferredBackend: PreferredBackend.cpu` or `.gpu`, `supportImage: true)`, then per
+picture a new `openChat(modelType: ModelType.gemma4, supportImage: true, topK: 1,
+topP: 1.0, temperature: 1.0, randomSeed: 0, maxOutputTokens: 16)` and one
+`Message.withImages` turn, the picture before the text (the package's order for
+Gemma 4). The phone recorded each reply; the host scored them with `verify`'s
+`exact-text` scorer and paired interval. The host rows are the CPU of the
+GPU table's Linux machine, `Intel(R) Xeon(R) CPU @ 2.20GHz`, at 8 threads, through the
+script of that table: on litert-lm 0.18.0 from that run,
+and on litert-lm 0.20.0, the phone's runtime version, added on the same machine.
+
+| where | runtime | text / vision | exact match | same reply as the Xeon on 0.18.0 | on 0.20.0 | median per picture |
+|---|---|---|---|---|---|---|
+| Xeon CPU | litert-lm 0.18.0 | CPU / CPU | 0.8867 | | 294 of 300 | |
+| Xeon CPU | litert-lm 0.20.0 | CPU / CPU | 0.8767 | 294 of 300 | | 3,060 ms |
+| phone, flutter_edge_ai | `native-v0.20.0-a` | CPU / CPU | 0.8833 | 292 of 300 | 292 of 300 | 5,621 ms |
+| phone, flutter_edge_ai | `native-v0.20.0-a` | GPU / CPU | 0.8767 | 291 of 300 | 293 of 300 | 4,738 ms |
+
+- No paired difference resolves. The phone minus the Xeon on 0.20.0 is +0.0067 ±0.0185
+  on the CPU (8 discordant) and 0.0000 ±0.0160 on the GPU (6); minus the Xeon on
+  0.18.0, −0.0033 ±0.0173 (7) and −0.0100 ±0.0173 (7). The phone's GPU minus its own
+  CPU is −0.0067 ±0.0131: 5 different replies, the CPU right on three, the GPU on one. The A100's
+  GPU/CPU run and the phone's GPU gave 297 of 300 equal replies.
+- No reply fell outside the three labels, and no turn returned an error.
+- The backends are what the engine reported after it started
+  (`activeBackend`, `activeVisionBackend`): the vision encoder ran on the CPU in both
+  runs, where the bundle constrains it (above); the test asked for no vision backend.
+  The GPU run did not fall back. For Gemma 4 at `maxTokens` 4096 flutter_edge_ai_litertlm chose float32
+  activations on the GPU and logged why.
+- Latency is the wall clock of one turn, `openChat` to `close`, with the picture's bytes
+  already read; the Xeon's is a conversation's creation to its close. On the phone's CPU
+  the first 50 pictures took a median 4,756 ms, and pictures 51–100, 101–200 and 201–300
+  5,777, 5,629 and 5,493 ms; what changed is not measured. The Xeon's 0.18.0 run is not timed here, for the
+  reason the A100's times are not given above.
+- On the Xeon the int4 bundle (`dynamic_wi4b32_emb8_afp32`) scored 0.7900 on both
+  runtimes, with 295 of 300 equal replies (0.0000 ±0.0131, 4 discordant). Not measured:
+  int4 on the phone, any other phone, the NPU.
 
 ## A fourth family, and the first that is not Gemma
 
@@ -2646,8 +2751,9 @@ The 10-shot draws, the same five for every side, and the paired differences on t
   481.7 ms and Google's 486.7 ms. The reference took 922.5 s (int8 run) and 941.8 s (int4
   run) for the 1,165 pictures. The reference's and Google's accuracies were the same in both
   verify runs, draw for draw.
-- Not measured: 140 vision tokens, mirrored copies, and the spliced file through flutter_edge_ai
-  on any device.
+- Not measured here: 140 vision tokens and mirrored copies. The spliced file through
+  flutter_edge_ai on two phones is below (*The same int8 file through flutter_edge_ai on two
+  phones*).
 
 ### The same int8 file on a Mac's CPU and GPU, and on Windows
 
@@ -2806,6 +2912,120 @@ paired differences are against the CPU on the same machine (`metrics.paired_diff
   against 298.6 on the NPU.
 - Not measured: Google's PTL file on Lunar Lake, peak memory, and any of these files through
   flutter_edge_ai.
+
+### The same int8 file through flutter_edge_ai on two phones
+
+Measured 2026-12-04, once per side, on a Galaxy S25 Ultra (SM-S938U1, SM8750, Android 15)
+and a Pixel 8a (Tensor G3, Android 15): the beans int8 file above (sha256 `36e54790…` on the
+host, 523,173,888 bytes; on each phone only its size was checked, and it matched), unchanged,
+in a release-built app on the published flutter_edge_ai 2.8.0, flutter_edge_ai_litertlm 1.22.2
+and litertlm_dart 0.20.0+4 (LiteRT-LM 0.20.0, `native-v0.20.0-a`). Each picture went in as
+its JPEG bytes at 70 vision tokens, as `verify` gives it. The pictures were the 300 held-out
+ones and the 134 training pictures that verify's five k=10 draws pick, 434 in all, so the
+10-shot decider below is verify's, draw for draw; the other decider columns above need every
+training picture and were not computed.
+
+Two ways in on each phone, and a third on the S25 Ultra only:
+
+- **flutter_edge_ai, CPU:** the public embedding path. `LiteRtEmbeddingBackend(visionTokensPerImage: 70)`,
+  the file installed with `installEmbedder().modelFromFile`, `getActiveEmbedder(preferredBackend:
+  cpu, supportImage: true)`, `embed(EmbeddingInput.image(bytes))`. The engine's default thread
+  count.
+- **flutter_edge_ai, `gpu` asked for** (S25 Ultra, first 20 pictures): the same with
+  `preferredBackend: gpu`. flutter_edge_ai_litertlm 1.22.2 runs EmbeddingGemma 2 on the GPU on
+  Linux x64, Windows x64 and macOS arm64 only (`liteRtLmEmbeddingGpuAbis`); on Android the
+  embedder reported `activeBackend` cpu, and its 20 vectors were byte-identical to the CPU
+  run's.
+- **litertlm_dart, GPU, below flutter_edge_ai's guard:** the internal `LiteRtLmEmbeddingConfig`
+  with `gpu: true, visionTowerOnCpu: true`, the configuration flutter_edge_ai_litertlm builds on
+  its GPU hosts, which its public path does not build on Android. The engine's log shows all
+  1,011 nodes of each text-encoder signature (`encoder_1x128` … `encoder_1x1024`) on the
+  OpenCL delegate (`LITERT_CL`) and the vision encoder and adapter on XNNPACK, on both phones.
+
+The host side is `litetune verify` on the same checkpoint, file and split at litetune 0.10.2,
+on the Mac above (Apple M5 Pro): the float32 reference on MPS, the file through LiteRT-LM
+0.20.0's Python `EmbeddingEngine` on the CPU at one thread (its SME2 rule), embedded twice to
+byte-identical vectors. Its work directory was kept to read the vectors; nothing else was
+changed. "Agrees with the host" counts held-out pictures where the phone's 10-shot decider
+picked the option the host's picked, per draw.
+
+| | k=10 mean | agrees with the host file, per draw (of 300) | agrees with the float32 reference, per draw | cosine to the host file, mean / min | cosine to float32, mean / min | ms per picture, median (p10–p90) | peak RSS |
+|---|---|---|---|---|---|---|---|
+| host: float32 reference | 0.9287 | | | | | | |
+| host: the file, CPU | 0.9247 | | 294, 292, 291, 292, 291 | | 0.9613 / 0.6055 | | |
+| S25 Ultra, flutter_edge_ai, CPU | 0.9247 | 300, 300, 300, 300, 300 | 294, 292, 291, 292, 291 | 1.0000 / 1.0000 | 0.9613 / 0.6055 | 657.7 (485.7–665.6) | 1,312 MiB |
+| S25 Ultra, litertlm_dart, text on the GPU | 0.9253 | 299, 300, 300, 300, 300 | 295, 292, 291, 292, 291 | 0.9994 / 0.9981 | 0.9617 / 0.6145 | 689.6 (554.7–751.9) | 1,067 MiB |
+| Pixel 8a, flutter_edge_ai, CPU | 0.9247 | 300, 300, 300, 300, 300 | 294, 292, 291, 292, 291 | 1.0000 / 1.0000 | 0.9613 / 0.6055 | 807.8 (762.9–828.0) | 995 MiB |
+| Pixel 8a, litertlm_dart, text on the GPU | 0.9253 | 299, 300, 300, 300, 300 | 295, 292, 291, 292, 291 | 0.9994 / 0.9980 | 0.9617 / 0.6161 | 994.9 (920.6–1,094.2) | 2,545 MiB |
+
+The cosines are on the 300 held-out pictures; 60 of them are under 0.95 to float32 on every
+side, the host file's included.
+
+- On the CPU the phones gave the host file's vectors. The S25 Ultra's and the Pixel's were
+  byte-identical to each other, and differed from the host's by at most 1.5e-7 per value as
+  each side stored them (the runtime normalizes in float32, `verify` in float64), 3.1e-8 once
+  both are normalized in float64; the decider agreed on all 300 rows in
+  every draw. Per draw the k=10 accuracy was 0.9233, 0.9233, 0.92, 0.93 and 0.9267 on all three.
+- With the text encoder on the GPU the vectors moved by little (cosine 0.9979 or more to the
+  host file on both phones; S25 against Pixel, mean 0.99996) and one row's answer changed in
+  the first draw. The GPU was not faster: the vision encoder stays on the CPU, and the run took
+  5 % longer per picture on the S25 Ultra and 23 % longer on the Pixel, whose peak memory went
+  from 995 to 2,545 MiB. Nothing crashed on either GPU.
+- On the S25 Ultra's CPU the time per picture rose during the run, from about 440 ms on the
+  first pictures to about 660 ms on the last; the Pixel went from about 710 to 830 ms. Why was
+  not measured. The November C-API harness on the same phone model took a median 844.8 ms at
+  four threads.
+- `getActiveEmbedder` returned after 577 ms (S25 Ultra) and 958 ms (Pixel),
+  the internal GPU engine after 2,586 and 5,454 ms. Each side embedded its first picture twice
+  to the same vector.
+- The file's own accuracy moved between the two Mac runs. `verify` scored the file 0.9333 at
+  `79e2fba` on LiteRT-LM 0.18.0 (above) and 0.9247 at 0.10.2 on 0.20.0 today, with the float32
+  reference at 0.9287 both times; November's S25 Ultra C-API vectors (0.18.0) and the host's 0.20.0
+  vectors, which today's phones match, have mean cosine 0.9823, minimum 0.7577, over the 1,165
+  pictures. What moved them
+  is the runtime's resize of each picture (next section).
+- Not measured: the NPU file through flutter_edge_ai, 140 vision tokens, the vision encoder on
+  a phone GPU, and an Adreno or Mali phone other than these two.
+
+#### What moved the file's accuracy: the runtime's resize
+
+Measured 2026-12-04 on the same Mac (Apple M5 Pro), with the same file (sha256 `36e54790…`) and
+the same 1,165 pictures, one variable at a time. Each run took `verify`'s image engine script, at
+`79e2fba` and at 0.10.2, and ran it unchanged under litetune's own runtime environments for
+litert-lm 0.18.0, 0.19.1 and 0.20.0, as `verify` runs it (one thread for the text tower).
+
+- litetune's side changed nothing. The two scripts give the engine the same bytes (each
+  picture's JPEG, checked against its sha256), the same settings and the same backends. On
+  each runtime they gave byte-identical vectors on 1,165 of 1,165 pictures. The 0.10.2 script on
+  0.20.0 reproduced today's `verify` vectors byte for byte. The `79e2fba` script on 0.18.0
+  reproduced November's five paired differences to the float32 reference digit for digit.
+- 0.18.0 and 0.19.1 gave byte-identical picture vectors; 0.20.0 did not (mean cosine 0.9807,
+  minimum 0.7691, to 0.19.1's). Thirty texts embedded with the same file were byte-identical
+  on all three runtimes.
+- The difference is the resize. Every beans picture is 500×500, and each runtime logs that it
+  resizes it to 384×384 (576 patches). Sixty held-out pictures resized beforehand to 384×384
+  and given as PNG, which no runtime resizes again, came out byte-identical on 0.18.0, 0.19.1
+  and 0.20.0. The same sixty as JPEG differ between 0.18.0 and 0.20.0 (mean cosine 0.9778,
+  minimum 0.7691). This is the mechanism of the picture finding in *On LiteRT-LM 0.20.0*, here
+  on another file and another resize.
+- Neither runtime is closer to float32. Per held-out picture, the cosine to the float32
+  reference on 0.20.0 minus the cosine on 0.19.1 is +0.0011 ±0.0028, and 0.20.0 is closer on 160
+  of 300; over all 1,165 pictures the difference is +0.00003 ±0.0014. The k=10 decider's paired
+  difference, 0.19.1 minus 0.20.0 on the same draws, is +0.0100 ±0.0146, +0.0067 ±0.0131,
+  +0.0133 ±0.0160, +0.0067 ±0.0131 and +0.0067 ±0.0131 (4 to 6 of 300 rows discordant); no draw
+  resolves. 0.9333 and 0.9247 are the same file read through two resizes, and at 300 rows that
+  difference cannot be told from noise. Neither is a regression against the other.
+- On 0.18.0 the phone and the Mac did not agree either: November's S25 Ultra C-API vectors and
+  this Mac's 0.18.0 vectors have mean cosine 0.9799, minimum 0.7171, and scored 0.9300 and
+  0.9333. On 0.20.0 the Mac, the S25 Ultra and the Pixel 8a agree to within 1.5e-7 per value
+  (above). Which resize
+  each 0.18.0 build linked was not established.
+- The reference ran on MPS today and on the CPU in November. On the 300 held-out pictures, the
+  0.18.0 vectors' mean cosine to today's MPS reference is 0.96018, the same figure November's
+  report gives against its CPU reference.
+- Not measured here: which resize is closer to the processor the fine-tune trained with
+  (on 60 pictures resized with PIL's bicubic filter, the mean cosine to float32 was 0.9569,
+  against 0.9585 through 0.18.0's resize and 0.9549 through 0.20.0's: too few rows to rank).
 
 ## EmbeddingGemma 2 on images: several questions
 
@@ -3361,3 +3581,110 @@ text driver passed) writes its GPU caches beside the model, named after the file
   `.vision_encoder_` caches included. That was this measurement's script, not a litetune run.
 - Not run: a cache built on one hardware GPU read on another, Windows and macOS caches,
   litert-lm 0.19.0.
+
+## Decisions as LoRA files on one base
+
+Measured 2026-11-25 to 2026-11-26 on a Mac mini's CPU (Apple M5 Pro), LiteRT-LM 0.20.0 from
+PyPI, with `google/gemma-3-270m-it` (FunctionGemma 270M's architecture). Every adapter is
+rank 16 (alpha 32), trained two epochs on emotion and one on banking77 and CLINC150. The base is exported once by `convert --lora-slots 16`
+through litert-torch's converter, and each adapter is written for it by `convert --for-base`.
+"Merged" in the parity rows is the same tuned weights merged and exported by the same
+converter without slots (`convert --lora-slots 0`), so the two differ only in how the adapter
+reaches the runtime.
+
+**Parity: base plus adapter against the merged model**, per-token scores of every option on
+the held-out decision rows:
+
+| task, recipe | rows | max per token | top option agrees | accuracy merged / adapter |
+|---|---|---|---|---|
+| emotion, float32 | 500 | 9.5e-5 nats | 1.000 | 0.864 / 0.864 |
+| emotion, `dynamic_wi8_afp32` | 500 | 2.57 nats | 0.966 | 0.860 / 0.842 |
+| emotion, `dynamic_wi8_afp32`, second run | 1,000 | 3.69 nats | 0.981 | 0.904 / 0.906 |
+| banking77 (77 options), `dynamic_wi8_afp32` | 600 | 16.8 nats | 0.818 | 0.548 / 0.567 |
+| CLINC150 (151 options), `dynamic_wi8_afp32` | 1,500 | 21.1 nats | 0.845 | 0.509 / 0.506 |
+
+In float32 the two are the same function. On an int8 base they are not, by construction: the
+merged model quantises W + BA, the adapter adds a float32 BA to a quantised W. Across the four
+int8 rows the adapter's accuracy is 1.8 points below the merged model's once and within 2 points
+either way otherwise; no difference was tested for significance.
+
+**What the training targets cost.** The runtime names LoRA inputs for attention only
+(`lora_atten_(q|k|v|o)_…`), so an adapter trains q, k, v and o, where litetune's merged path
+trains all seven projections. The float32 reference of each, one seed per arm:
+
+| | emotion | banking77 | CLINC150 |
+|---|---|---|---|
+| reference: merged, seven projections / adapter, q, k, v, o | 0.913 / 0.908 | 0.608 / 0.565 | 0.663 / 0.634 |
+| `verify` on the runtime, int8, 200 rows: merged (litetune 0.9.1, LiteRT-LM 0.19.1) / adapter | 0.890 / 0.895 | 0.565 / 0.500 | 0.615 / 0.622 |
+| `verify` status: merged / adapter | passed / failed_gate | failed_gate / failed_gate | failed_gate / failed_harness |
+
+The failures are the decision gates of *Decisions: a model that chooses among options*. On
+banking77 and CLINC150 both paths fail, and emotion's merged run passed. On banking77 and
+CLINC150 the runtime's top option is the reference's on fewer than 95 % of the 200 rows either
+way (merged 0.930 and 0.935, adapter 0.865 and 0.860). Emotion's adapter run failed the abstain
+budget: 7.4 % wrong among 954 answered rows, a 95 % lower bound of 0.0609 against the 0.05
+budget (the merged run, 5.76 % wrong, passed with a lower bound of 0.0456).
+CLINC150's adapter run also failed the harness: its float twin differed from the reference by
+1.18e-3 nats on 4 rows, against a 1e-3 limit. That difference is not diagnosed.
+
+**Size and switching.** The int8 base is 285.3 MB and each adapter 5.96 MB, against 455.8 MB for
+each task's int8 `.litertlm` from litetune's merged path (`export_hf`): three tasks are 303 MB
+one way and 1.37 GB the other. The same tuned weights merged through the slotted base's
+converter (`convert --lora-slots 0`) are 284.3 MB, so the smaller size of one task is the
+exporter's; what the adapter path saves is every further task's copy of about 285 MB. One base
+and the three adapters on the CPU, `scripts/lora_switch.py` with 4 threads, four rounds, each
+session one short prefill and one target scored: the Engine loaded in 367 ms; a session with an
+adapter used for the first time took 70 ms (median), with one already used 51 ms, the same as a
+session without one. Peak resident memory (`ru_maxrss`, a high-water mark) rose by 2.6, 5.6 and
+6.9 MiB as each adapter was first used, and did not grow over rounds 1 to 3 (about +0.05 MiB).
+
+**Adapters on the MLP too (experimental).** LiteRT-LM 0.20.0 binds a LoRA input by name and
+byte size only and never checks the layer number in its name, so `convert --lora-slot-targets
+all` adds gate, up and down slots named `lora_atten_q_{a,b}_prime_weight_<1000|2000|3000 +
+layer>`, and the PyPI wheel binds them. This is undocumented behaviour (asked upstream as
+google-ai-edge/LiteRT-LM#4827). On emotion, 1,000 rows, a seven-projection adapter against the
+seven-projection merged model: float32 max 5.1e-5 nats, top option identical on every row, accuracy
+0.913 both; int8 top option agrees on 0.990, accuracy 0.915 merged and 0.913 adapter. On float32
+bases, 40 prompts × 6 options, 520 tokens: a q, k, v, o adapter on the MLP-slotted base equals the
+same adapter on an attention-only base (3.2e-5 nats), and the base with no adapter equals a plain
+export (1.7e-4 nats).
+
+What it buys, float32 reference accuracy on 600 held-out rows, rank 16, one epoch, three seeds.
+CLINC150's accuracy is over the 493 in-scope rows of the 600. These quality runs use a 600-row
+CLINC150 held-out split, not the 1,500-row one above, so seed 0's numbers differ from those
+above:
+
+| task | q, k, v, o | all seven projections | difference per seed |
+|---|---|---|---|
+| banking77 | 0.572 (0.565 / 0.550 / 0.600) | 0.619 (0.608 / 0.628 / 0.622) | +4.3 / +7.8 / +2.2 points |
+| CLINC150 | 0.605 (0.615 / 0.619 / 0.582) | 0.657 (0.649 / 0.657 / 0.663) | +3.4 / +3.9 / +8.1 points |
+
+All six pairs favour seven projections; no interval was computed.
+
+**Gemma 3 1B and FunctionGemma 270M, on Linux.** Measured 2026-11-30 to 2026-12-01 with the same
+protocol on Linux x86-64: LiteRT-LM 0.20.0 from PyPI on its CPU (`Intel(R) Xeon(R) CPU @
+2.30GHz`), training and the float32 reference on an NVIDIA T4 in float32. Rank 16, emotion two
+epochs and banking77 one, the splits of the tables above. These are the first runs of the
+adapter path on the Linux wheel; on every row the file changed the scores by 8.5 to 36 nats and
+a second run without it changed nothing (0 nats), so the file was bound.
+
+| model, task | float32: max per token, top option agrees, accuracy merged / adapter | int8: top option agrees, accuracy merged / adapter | `verify` of the adapter |
+|---|---|---|---|
+| Gemma 3 1B, emotion (500 rows) | 5.9e-5 nats, 1.000, 0.916 / 0.916 | 0.986, 0.912 / 0.910 | passed (reference 0.906, runtime 0.885) |
+| Gemma 3 1B, banking77 | 2.8e-4 nats, 1.000, 0.667 / 0.667 (60 rows) | 0.865, 0.585 / 0.570 (200 rows) | failed_gate: top option the reference's on 0.880 of 200 rows |
+| FunctionGemma 270M, emotion (500 rows) | 8.1e-5 nats, 1.000, 0.922 / 0.922 | 0.978, 0.912 / 0.926 | failed_gate: 7.4 % wrong among 959 answered rows, lower bound 0.0606 against 0.05 |
+| FunctionGemma 270M, banking77 | 1.6e-4 nats, 1.000, 0.500 / 0.500 (60 rows) | 0.790, 0.460 / 0.475 (200 rows) | failed_gate: top option the reference's on 0.815 of 200 rows |
+
+The float32 banking77 rows are 60 because a 200-row run of the 1B model through the runtime did
+not finish within the script's two hours. As on Gemma 3 270M, the failed gates are the decision
+gates, and each float twin matched its reference (4.0e-5 to 7.1e-4 nats on the 1B, 6.2e-5 on
+FunctionGemma emotion). Files: the 1B int8 base is 1,026.3 MB and each adapter 12.0 MB, against
+1,025.1 MB for the same weights merged through the same converter; FunctionGemma's int8 base is
+285.3 MB and each adapter 5.96 MB. Switching on that machine, 4 threads: Gemma 3 1B loaded in
+2.95 s and a session took 998 ms with an adapter already used, 997 ms without one; FunctionGemma
+746 ms and 253 ms against 251 ms. Peak resident memory rose by 10.9 and 11.5 MiB (1B) and 5.9 and
+5.8 MiB (FunctionGemma) as each adapter was first used.
+
+Not measured: GPU, NPU (a base with slots is not compiled for one), Gemma 3 1B and FunctionGemma
+on a Mac, ranks other than 16, and a runtime built from the public LiteRT-LM source, which at
+v0.20.0 answers a text LoRA with "Lora is not supported." (`resource_manager.cc`).

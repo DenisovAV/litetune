@@ -204,10 +204,16 @@ def write_section(
     auto_provision: bool = True,
     events: EventStream | None = None,
     timeout: int = SECTION_TIMEOUT_S,
+    name: str = SECTION_NAME,
 ) -> SectionWrite:
-    """Write the decision section into `artifact` in place, and read it back."""
+    """Write section `name` (the decision's by default) into `artifact` in place; read it back.
+
+    `lora_export` writes `litetune.lora_base` the same way.
+    """
     data = payload_bytes(payload)
-    report, failure = _run_section_script(artifact, data, env, auto_provision, events, timeout)
+    report, failure = _run_section_script(
+        artifact, data, env, auto_provision, events, timeout, name=name
+    )
     if failure is not None:
         return SectionWrite(False, failure, report)
     if not report.get("written"):
@@ -243,6 +249,7 @@ def _run_section_script(
     auto_provision: bool,
     events: EventStream | None,
     timeout: int,
+    name: str = SECTION_NAME,
 ) -> tuple[dict[str, Any], str | None]:
     """Run `SECTION_SCRIPT` on `artifact`: its report, or why there is none.
 
@@ -276,7 +283,7 @@ def _run_section_script(
                 {
                     "artifact": str(artifact),
                     "work": str(work),
-                    "name": SECTION_NAME,
+                    "name": name,
                     "payload": None if data is None else str(work / "payload.json"),
                     "header_max": HEADER_MAX,
                 }

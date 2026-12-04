@@ -255,7 +255,8 @@ NO_BASE = (
 # The precision of every GPU run here, text or image.
 GPU_PRECISION = (
     "The Python EmbeddingEngine takes no activation data type: litert-lm "
-    "0.18.0's embedding_engine.py deletes the keyword arguments it is given, so the GPU computes "
+    "0.18.0's to 0.20.0's embedding_engine.py deletes the keyword arguments it is given, so "
+    "the GPU computes "
     "in the precision the runtime picks -- the file's own prefer_activation_type when it declares "
     "one, F16 otherwise -- which can differ from the application's"
 )
@@ -333,7 +334,7 @@ IMAGE_REFERENCE_ON = (
 )
 VISION_THREADS = (
     "the vision encoder was given the CPU backend with its default thread setting: litert-lm "
-    "0.18.0 sets a thread "
+    "0.18.0 to 0.20.0 set a thread "
     "count for an EmbeddingEngine's main and audio backends only (its Python embedding_engine.py "
     "and its C API), so {threads} applied to the text tower alone, and the candidate and Google's "
     "file were embedded one after the other. Nothing litetune reads shows which device the "

@@ -2425,3 +2425,139 @@ def test_the_tool_path_evidence_names_each_modes_reading_once(tmp_path, monkeypa
     backend.generate([r["prompt"] for r in rows_])
     said = backend.describe()["gpu_evidence"]
     assert "holding 9 MiB" in said and "holding 11 MiB" in said
+
+
+# -- verify --dump-rows on the tool path (litetune#135) ----------------------------------
+
+
+def test_dumped_rows_hold_the_call_the_runtime_returned_in_each_mode(tmp_path):
+    rows_ = labelled_rows(8)
+    reference_texts = marked(correct_texts(rows_))
+    reference_texts[7] = "I would rather not"
+    dump = tmp_path / "rows.jsonl"
+
+    result = _verify(
+        tmp_path,
+        rows_,
+        # Grammar off: five right, one refused, two with the wrong argument.
+        {"constrained": _rows(rows_, 8), "unconstrained": _rows(rows_, 5, refusals=1)},
+        reference_texts=reference_texts,
+        request_extra={"dump_rows": dump},
+    )
+
+    lines = [json.loads(line) for line in dump.read_text(encoding="ascii").splitlines()]
+    assert [line["index"] for line in lines] == list(range(8))
+    assert [line["index"] for line in lines if line["candidate_wrong"]] == [5, 6, 7]
+    right, refused, wrong = lines[0], lines[5], lines[6]
+    assert right["target"] == {"name": "change_background_color", "args": {"color": "c0"}}
+    assert right["candidate"]["calls"] == [right["target"]]
+    assert right["candidate"]["call"] == right["target"]
+    assert right["candidate"]["no_reply"] is None
+    assert right["same_answer"] is True and right["same_verdict"] is True
+    assert refused["candidate"]["calls"] is None
+    assert refused["candidate"]["no_reply"] == "parse"
+    assert refused["candidate"]["correct"] is False
+    assert wrong["candidate"]["call"] == {
+        "name": "change_background_color",
+        "args": {"color": "no"},
+    }
+    assert wrong["candidate"]["name_correct"] is True
+    assert wrong["candidate"]["correct"] is False
+    # The grammar-on run answered every row right, and says so beside it.
+    assert all(line["candidate_grammar_on"]["correct"] for line in lines)
+    # The reference is read as the runtime reads a reply.
+    assert right["reference"]["text"] == reference_texts[0]
+    assert right["reference"]["calls"] == [right["target"]]
+    # Prose: a reply with no call in it, which is not one call.
+    assert lines[7]["reference"]["calls"] == []
+    assert lines[7]["reference"]["call"] is None
+    assert lines[7]["reference"]["correct"] is False
+    assert lines[7]["same_answer"] is False and lines[7]["same_verdict"] is True
+    block = result.manifest["rows_file"]
+    assert (block["rows"], block["candidate_wrong"], block["reference_wrong"]) == (8, 3, 1)
+    assert "set the background" not in json.dumps(result.manifest)
+
+
+def test_dumped_rows_leave_out_a_grammar_on_run_that_was_not_measured(tmp_path):
+    rows_ = labelled_rows(8)
+    dump = tmp_path / "rows.jsonl"
+
+    result = _verify(
+        tmp_path,
+        rows_,
+        {
+            "constrained": _no_reply(rows_, "other", "Failed to create constraint with tools."),
+            "unconstrained": _rows(rows_, 8),
+        },
+        request_extra={"dump_rows": dump},
+    )
+
+    assert result.manifest["tool_path"]["modes"]["constrained"]["available"] is False
+    lines = [json.loads(line) for line in dump.read_text(encoding="ascii").splitlines()]
+    assert len(lines) == 8
+    assert not [line for line in lines if "candidate_grammar_on" in line]
+
+
+def _reply_with(index: int, color: str) -> dict:
+    return _row(index, calls=[{"name": "change_background_color", "arguments": {"color": color}}])
+
+
+def test_dumped_rows_pair_each_reply_with_its_own_row_after_an_unlabelled_one(tmp_path):
+    """The runtime's replies are kept by position in the split, the scores by
+    position among the labelled rows: an unlabelled first row shifts one
+    against the other, and every reply here is distinct so a shift shows."""
+    rows_ = [{"prompt": "say hello"}, *labelled_rows(8)]
+    off = [_reply_with(0, "unlabelled")] + [
+        _reply_with(p, "off-wrong" if p == 4 else f"c{p - 1}") for p in range(1, 9)
+    ]
+    on = [_reply_with(0, "unlabelled")] + [
+        _reply_with(p, "on-wrong" if p == 6 else f"c{p - 1}") for p in range(1, 9)
+    ]
+    reference = marked([call_text("change_background_color", color="hello")]) + marked(
+        correct_texts(rows_[1:])
+    )
+    dump = tmp_path / "rows.jsonl"
+
+    _verify(
+        tmp_path,
+        rows_,
+        {"constrained": on, "unconstrained": off},
+        reference_texts=reference,
+        request_extra={"dump_rows": dump},
+    )
+
+    lines = {
+        line["index"]: line
+        for line in map(json.loads, dump.read_text(encoding="ascii").splitlines())
+    }
+    assert sorted(lines) == list(range(1, 9))
+    for p, line in lines.items():
+        assert line["target"]["args"] == {"color": f"c{p - 1}"}
+        assert line["prompt"] == rows_[p]["prompt"]
+        off_color = "off-wrong" if p == 4 else f"c{p - 1}"
+        on_color = "on-wrong" if p == 6 else f"c{p - 1}"
+        assert line["candidate"]["call"]["args"] == {"color": off_color}
+        assert line["candidate"]["correct"] is (p != 4)
+        assert line["candidate_grammar_on"]["call"]["args"] == {"color": on_color}
+        assert line["candidate_grammar_on"]["correct"] is (p != 6)
+        assert line["reference"]["call"] == line["target"]
+
+
+def test_two_sides_with_no_single_call_are_not_the_same_answer(tmp_path):
+    rows_ = labelled_rows(8)
+    reference_texts = marked(correct_texts(rows_))
+    reference_texts[5] = "I would rather not"
+    dump = tmp_path / "rows.jsonl"
+
+    _verify(
+        tmp_path,
+        rows_,
+        {"constrained": _rows(rows_, 8), "unconstrained": _rows(rows_, 5, refusals=1)},
+        reference_texts=reference_texts,
+        request_extra={"dump_rows": dump},
+    )
+
+    line = [json.loads(x) for x in dump.read_text(encoding="ascii").splitlines()][5]
+    assert line["candidate"]["call"] is None and line["reference"]["call"] is None
+    assert line["same_answer"] is False
+    assert line["same_verdict"] is True

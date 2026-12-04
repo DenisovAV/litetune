@@ -39,8 +39,8 @@ has what batching changed in time and in the scores.
 session API on the CPU or the GPU, as the flutter_edge_ai design of
 2026-10-16 has its decider do. It renders with
 `Conversation.render_message_to_string`, prefills the prompt, saves a
-checkpoint, and per option scores and rewinds. LiteRT-LM 0.19.1 includes the
-#3561 fix, so its self-check says `not dropped` and selects mode `plain`.
+checkpoint, and per option scores and rewinds. LiteRT-LM 0.19.1 and 0.20.0 include the
+#3561 fix, so their self-check says `not dropped` and selects mode `plain`.
 Mode `once` remains for an older runtime whose self-check says `dropped`:
 0.18.0 scored right after a prefill without the prompt's second-to-last token,
 and prefilling the last token again once per decision restored its scores.
@@ -615,20 +615,32 @@ def main():
     def write_report():
         Path(spec["report"]).write_text(json.dumps(report), encoding="utf-8")
 
-    def session(engine):
-        return engine.create_session(apply_prompt_template=False, sampler_config=greedy)
+    # A LoRA file (`verify --lora-file`): the rank on every Engine, the file on
+    # every session and conversation. LiteRT-LM binds zeros to a slotted base's
+    # LoRA inputs when a session names no file, which scores as the base does --
+    # so a session that missed the file would not fail, it would measure the
+    # wrong model. Nothing here opens one without `lora_kw`.
+    lora_file = spec.get("lora_file")
+    lora_kw = {"lora_config": L.LoraConfig(lora_path=lora_file)} if lora_file else {}
+
+    def session(engine, with_lora=True):
+        return engine.create_session(
+            apply_prompt_template=False, sampler_config=greedy, **(lora_kw if with_lora else {})
+        )
 
     def score(s, text):
         r = s.run_text_scoring([text], store_token_lengths=True)
         return [float(v) for v in r.token_scores[0]] if getattr(r, "token_scores", None) else None
 
     def render(engine, prompt):
-        with engine.create_conversation(sampler_config=greedy, max_output_tokens=1) as conv:
+        with engine.create_conversation(
+            sampler_config=greedy, max_output_tokens=1, **lora_kw
+        ) as conv:
             try:
                 rendered = conv.render_message_to_string(prompt)
             except RuntimeError as exc:
-                # The 0.19.1 binding raises from `get_checked` (`_ffi.py:1415`,
-                # through `check_status`, L1315-L1344; `conversation.py`, L593-L607).
+                # The 0.20.0 binding, as 0.19.1's, raises from `get_checked` (`_ffi.py:1426`,
+                # through `check_status`, L1326-L1355; `conversation.py`, L644-L658).
                 raise RuntimeError(f"the runtime could not render the prompt: {exc}") from exc
         # An empty successful rendering tokenises to no ids, which every check below would pass.
         if not rendered:
@@ -654,6 +666,9 @@ def main():
     else:
         kw = {"backend": L.Backend.CPU(thread_count=int(spec["threads"]))}
     kw["cache_dir"] = ":nocache"
+    if lora_file:
+        kw["lora_rank_config"] = L.LoraRankConfig(lora_rank=int(spec["lora_rank"]))
+        report["lora"] = {"file": lora_file, "rank": int(spec["lora_rank"])}
 
     def open_engine():
         report["engine_loads"] += 1
@@ -708,7 +723,9 @@ def main():
         the gap it shows is not measured; only a gap of exactly 0.0 is read as
         dropped.
         """
-        with engine.create_conversation(sampler_config=greedy, max_output_tokens=1) as conv:
+        with engine.create_conversation(
+            sampler_config=greedy, max_output_tokens=1, **lora_kw
+        ) as conv:
             try:
                 a = conv.render_message_to_string(SELFCHECK_MESSAGE)
             except RuntimeError as exc:
@@ -765,6 +782,32 @@ def main():
         report["device"] = device
         # What every session here reads before its prompt's ids, as a first turn.
         report["session_prefix"] = session_prefix(engine)
+        if lora_file:
+            # That the file was bound, read off the scores rather than assumed:
+            # the first option of a fixed message, scored with the file, without
+            # it, and without it once more. `effect_nats` is the largest
+            # per-token difference between the first two, `repeat_nats` between
+            # the last two; the parent requires the effect to stand well above
+            # the repeat (`decision_verify._lora_unbound`).
+            with engine.create_conversation(
+                sampler_config=greedy, max_output_tokens=1, **lora_kw
+            ) as conv:
+                probe = conv.render_message_to_string(SELFCHECK_MESSAGE)
+            probe_target = options[0] + term
+            scored = {}
+            for label, flag in (("with", True), ("without", False), ("without_again", False)):
+                with session(engine, with_lora=flag) as s:
+                    s.run_prefill([probe])
+                    scored[label] = score(s, probe_target)
+
+            def largest_difference(a, b):
+                if not scored[a] or not scored[b] or len(scored[a]) != len(scored[b]):
+                    return None
+                return max(abs(x - y) for x, y in zip(scored[a], scored[b]))
+
+            report["lora"]["probe"] = scored
+            report["lora"]["effect_nats"] = largest_difference("with", "without")
+            report["lora"]["repeat_nats"] = largest_difference("without", "without_again")
         cont_ids = [list(engine.tokenize(o + term)) for o in options]
         report["cont_ids"] = cont_ids
 

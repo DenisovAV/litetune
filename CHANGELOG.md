@@ -3,6 +3,20 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
+## 0.10.2 — 2026-12-03
+- `tune` shows its epoch, step, loss and an estimate of the training time left while it trains, on stderr, for LLM and EmbeddingGemma 2 runs (#141).
+- `verify --dump-rows PATH` writes every scored held-out row, with each side's answer and verdict, to a local JSONL file; the manifest records its path and sha256 (#142).
+- An LLM `tune` that runs out of MPS memory starts again on the CPU after removing what it wrote under `model/` and `adapter/`, and `verify`'s float reference is generated again on the CPU; both say so (#143).
+- `tune --resume` continues a stopped LLM run from the checkpoint it keeps at every epoch end and every 200 steps, and a checkpoint left in the output directory is refused without it (#144).
+
+## 0.10.1 — 2026-12-03
+- Decisions can ship as LoRA files on one shared base (experimental): `convert --lora-slots` exports the base, `tune --delivery adapter` trains q, k, v and o, `convert --for-base` writes the file, `verify --lora-file` and `bundle --lora-file` measure it and carry its decision; FunctionGemma and Gemma 3 270M and 1B only, LiteRT-LM 0.20.0's PyPI wheel (#139).
+- `--adapter-targets all` with `convert --lora-slot-targets all` adds the MLP's projections under attention slot names, which relies on undocumented LiteRT-LM 0.20.0 behaviour; `verify` then needs `--float-twin` (#139).
+
+## 0.10.0 — 2026-11-28
+- Re-verify EmbeddingGemma 2 picture fine-tunes and re-embed stored picture vectors: `verify` runs on LiteRT-LM 0.20.0, as flutter_edge_ai_litertlm 1.22.0 does, whose picture vectors differ from 0.19.1's; text, tool-call and decision results on the CPU are unchanged (#136).
+- `towers` says why it refuses a bundle that keeps a TFLiteWeights section with no min_runtime_version of 0.19.0 or later: litert-lm-builder 0.20.0 rewrites its metadata (#136).
+
 ## 0.9.1 — 2026-11-11
 - `convert` of an EmbeddingGemma 2 checkpoint failed in 0.9.0; it converts again (#127).
 - `tune --tasks` trains several image questions into one EmbeddingGemma 2 fine-tune, and `prepare` rows take a `group` (#128).

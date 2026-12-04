@@ -1,7 +1,14 @@
 # litetune
 
-**Fine-tune a small model, convert it for LiteRT-LM on native devices, and
-compare the result with the model it came from.**
+[litetune.dev](https://litetune.dev) · [Measurements](https://litetune.dev/measurements) · [Models](https://litetune.dev/models)
+
+**Full or LoRA fine-tuning of small models such as Gemma and Qwen, conversion
+to `.litertlm` for LiteRT-LM on native devices, and a comparison of the result
+with the model it came from.**
+
+![Terminal recording: litetune prepare, tune, convert and verify on google/gemma-3-270m-it, ending with exact match 0.685 for the float model and 0.67 for the converted one](https://raw.githubusercontent.com/DenisovAV/litetune/main/website/web/images/litetune-0.9.1-demo.gif)
+
+*A real run of litetune 0.9.1 on an Apple M5 Pro: google/gemma-3-270m-it, LoRA, 2,800 banking77 rows to train on and 200 held out. The commands ran for nine and a half minutes; the recording cuts every pause to 1.5 s.*
 
 Getting from a Hugging Face checkpoint to a model that works inside your app is
 a long road — LoRA, merge, export to `.litertlm`, bundle metadata — and a
@@ -37,96 +44,8 @@ each example was right, so it does not know or care which task you brought.
 `litetune env` shows the environments the stages cached, and `--clean` removes
 them.
 
-`tune` and `verify`'s float reference resolve the device once per run, by
-asking the stage environment's own torch, in this order: CUDA if
-`torch.cuda.is_available()`, then Apple's GPU through Metal (`mps`) if
-`torch.backends.mps.is_available()`, then the CPU. A decision's float
-reference does the same, in batches of 64 rows on `mps` instead of 16. Where
-the MPS memory policy is refused, or the reference runs out of MPS memory or
-stops on an operation MPS does not implement, it is scored on the CPU instead,
-and the limitations say so. With `PYTORCH_ENABLE_MPS_FALLBACK=1` set in your
-environment such an operation runs on the CPU inside the MPS run, and the
-limitations say that instead.
-When a Mac lands on the CPU
-the report carries what torch answered for `is_built()` and `is_available()`
-and names no cause beyond them, since `is_available()` gives none. Every run
-records the operating system, its version — macOS's product version on a Mac,
-`platform.release()` elsewhere, which on Linux is the kernel's — the machine
-and, on macOS only, the chip. `convert` currently uses litert-torch's CPU
-export path; the upstream command exposes no host-device flag, and litetune
-hides CUDA and HIP devices so that path also works on a runner with no GPU.
-Set `LITETUNE_DEVICE=cpu` in the shell
-you launch from to put `tune` and the reference on the CPU whatever the
-machine has. Unset, or `auto`, is the order above; any other value is refused
-before anything runs, and when the device came from the variable the report
-says so among its limitations, beside what the probe found. The converted model's backend is chosen separately, by `verify
---backend` (`cpu` unless you say `gpu`; `npu` for an EmbeddingGemma 2 file
-compiled for an Intel NPU, which runs on the Windows machine `--device` names,
-[below](#on-an-intel-npu-convert---npu-ptllnl---device-and-verify---backend-npu), or
-for a Qualcomm NPU, which runs on the phone `--device` names,
-[below](#on-a-qualcomm-phone-verify---backend-npu---device-adbserial)),
-and `LITETUNE_DEVICE` does not reach it. CPU alone is workable at 270M and the first thing you will want to change
-above about 1B.
-
-Before a training or reference run starts on `mps`, litetune sets torch's MPS
-allocator limits from the memory the Mac has available at that moment. The
-budget is the smaller of Metal's recommended working set
-(`torch.mps.recommended_max_memory()`) and the larger of 1 GiB and the
-available memory less 3 GiB, where available is the free and the pageable
-external page counts (`vm.page_free_count`, `vm.page_pageable_external_count`) times `hw.pagesize`
-— litetune's own measure, built from two of the counters XNU's jetsam path
-sums (`VM_CHECK_MEMORYSTATUS` in osfmk/vm/vm_page.h), not a figure macOS
-reports; it counts no app's anonymous memory and no page that would have to go
-to swap, but its file-backed pages include those other apps have read, and it
-does not predict which pages the kernel frees first;
-`PYTORCH_MPS_HIGH_WATERMARK_RATIO` is the budget over the working set, rounded
-down to six decimals, `PYTORCH_MPS_LOW_WATERMARK_RATIO` is 0.8 of that, and
-`PYTORCH_ENABLE_MPS_FALLBACK=0` — torch's own default, written out — makes
-an operation MPS does not implement raise instead of running on the CPU. A
-value you set for any of the three is kept and recorded as yours, after a
-check: the ratios must be plain decimals from 0 to 2.0, the low one no higher
-than the high one, and the fallback a plain integer; anything else is refused
-before the run starts. A high ratio you set is the limit, so the two memory
-refusals below (a working set under 1 GiB, under 2 GiB available) do not
-apply to it, though the report says when litetune would have refused; the
-report records litetune's computed budget beside the limit in force, and says
-so when your `0.0` removed the limit or your non-zero fallback let operations
-run on the CPU. When litetune sets the limit, a Metal working set under 1 GiB
-is refused. With a working set of at least 1 GiB and less than 4 GiB
-available, the budget is the 1 GiB floor and everything else keeps less than
-3 GiB: the run starts, and its report says how much was left. Neither this
-margin nor the 3 GiB one has been measured on a run; the narrower one is
-litetune's choice to start more runs, and the run may push other memory into
-swap. Under 2 GiB available, which would leave everything else under 1 GiB,
-the run is refused rather than started: quit what is holding memory, or set
-`LITETUNE_DEVICE=cpu`. A Mac whose `kern.memorystatus_vm_pressure_level` is 4
-(critical) is refused with the same two ways out, and one at a level litetune
-does not know with `LITETUNE_DEVICE=cpu`, whoever set the ratios. The level is
-read once, before the run, and not watched while it goes on. The report of
-every run that starts on `mps` records it; at 2 (warn) the run starts, and its
-limitations say so: no run under warn has been measured. On `mps`, `tune` trains in float32
-unless you pass `--dtype`, pads each batch to a multiple of 32 tokens (never
-past `--max-seq-length`), and defaults to one example per forward pass while
-accumulating the gradients for the `--batch-size` optimiser batch. CPU and
-CUDA keep the previous default of one forward per optimiser batch. Pass
-`--micro-batch-size` to choose another split on any device; it cannot exceed
-`--batch-size`. The report records both sizes and the number of accumulation
-steps. On every device the logits and the loss are computed only at the
-positions whose next token is supervised, and a model of 400 million
-parameters or more trains with gradient checkpointing, which recomputes each
-layer's activations in the backward pass instead of keeping them. Neither
-changes the loss; checkpointing lowers the memory a step needs and makes it
-slower. There is no flag for either, and the metrics record whether
-checkpointing was on and the parameter count that decided it. litetune also records the largest MPS memory counters it sampled. An
-MPS out-of-memory error is reported as the machine's, not the recipe's, and so
-are an operation MPS does not implement, bfloat16 refused before macOS 14 and
-a watermark ratio torch rejected — each with `LITETUNE_DEVICE=cpu` as the way
-forward. PR #63 records one guarded Qwen2.5-0.5B-Instruct training run on MPS
-beside a separate CPU baseline with the same 2,400 examples and 300 optimiser
-steps. That is not a general speed claim or a model-quality result: no score,
-CUDA comparison or completed MPS `verify` run has been measured here. Bring
-your own checkpoint and skip the first two steps, or bring a `.litertlm` and
-its float checkpoint and run only `verify`.
+Bring your own checkpoint and skip the first two steps, or bring a `.litertlm`
+and its float checkpoint and run only `verify`.
 
 > **Alpha.** Measured end to end on twelve models: `google/functiongemma-270m-it`
 > with the tool-call scorer, and `google/gemma-3-270m-it`,
@@ -295,6 +214,7 @@ not measured. Off such a CPU nothing changes.
 | 0.7.3 | `litert-lm==0.18.0` | unchanged; `convert --npu` compiles in environments of its own: an EmbeddingGemma 2 encoder with `ai-edge-litert==2.3.0`, `ai-edge-litert-sdk-qualcomm==2.3.0` (its sdist, sha256-pinned), `litert-lm-builder==0.18.0` and `flatbuffers==25.12.19`; an LLM bundle with the conversion pins plus the same SDK and `flatbuffers` | unchanged |
 | 0.8.0 – 0.8.2 | `litert-lm==0.18.0` | unchanged; a Gemma 4 checkpoint tuned on pictures exports with the conversion pins plus `torchvision==0.29.2` | unchanged; a Gemma 4 checkpoint tuned on pictures trains with the training pins plus `torchvision==0.20.1` and `pillow==12.3.0` |
 | 0.9.0 – 0.9.1 | `litert-lm==0.19.1` | unchanged | unchanged |
+| 0.10.0 – 0.10.2 | `litert-lm==0.20.0` | unchanged | unchanged |
 
 To reproduce a published number, install the release that took it: every section
 of MEASUREMENTS.md that `verify` produced on litert-lm 0.16.1 was taken with
@@ -308,6 +228,114 @@ Up to 0.1.9 the conversion environment pinned `litert-torch-nightly` but not the
 quantizer and converter packages it requires, so it took whichever were newest
 the day it was built; `convert` recorded what it got in its report's
 `toolchain.resolved`.
+
+---
+
+## Which device each stage uses
+
+`tune` and `verify`'s float reference resolve the device once per run, by
+asking the stage environment's own torch, in this order: CUDA if
+`torch.cuda.is_available()`, then Apple's GPU through Metal (`mps`) if
+`torch.backends.mps.is_available()`, then the CPU. A decision's float
+reference does the same, in batches of 64 rows on `mps` instead of 16. Where
+the MPS memory policy is refused, or the reference runs out of MPS memory or
+stops on an operation MPS does not implement, it is scored on the CPU instead,
+and the limitations say so. With `PYTORCH_ENABLE_MPS_FALLBACK=1` set in your
+environment such an operation runs on the CPU inside the MPS run, and the
+limitations say that instead.
+When a Mac lands on the CPU
+the report carries what torch answered for `is_built()` and `is_available()`
+and names no cause beyond them, since `is_available()` gives none. Every run
+records the operating system, its version — macOS's product version on a Mac,
+`platform.release()` elsewhere, which on Linux is the kernel's — the machine
+and, on macOS only, the chip. `convert` currently uses litert-torch's CPU
+export path; the upstream command exposes no host-device flag, and litetune
+hides CUDA and HIP devices so that path also works on a runner with no GPU.
+Set `LITETUNE_DEVICE=cpu` in the shell
+you launch from to put `tune` and the reference on the CPU whatever the
+machine has. Unset, or `auto`, is the order above; any other value is refused
+before anything runs, and when the device came from the variable the report
+says so among its limitations, beside what the probe found. The converted model's backend is chosen separately, by `verify
+--backend` (`cpu` unless you say `gpu`), and `LITETUNE_DEVICE` does not reach
+it. CPU alone is workable at 270M and the first thing you will want to change
+above about 1B.
+
+Before a training or reference run starts on `mps`, litetune sets torch's MPS
+allocator limits from the memory the Mac has available at that moment. The
+budget is the smaller of Metal's recommended working set
+(`torch.mps.recommended_max_memory()`) and the larger of 1 GiB and the
+available memory less 3 GiB, where available is the free and the pageable
+external page counts (`vm.page_free_count`, `vm.page_pageable_external_count`) times `hw.pagesize`
+— litetune's own measure, built from two of the counters XNU's jetsam path
+sums (`VM_CHECK_MEMORYSTATUS` in osfmk/vm/vm_page.h), not a figure macOS
+reports; it counts no app's anonymous memory and no page that would have to go
+to swap, but its file-backed pages include those other apps have read, and it
+does not predict which pages the kernel frees first;
+`PYTORCH_MPS_HIGH_WATERMARK_RATIO` is the budget over the working set, rounded
+down to six decimals, `PYTORCH_MPS_LOW_WATERMARK_RATIO` is 0.8 of that, and
+`PYTORCH_ENABLE_MPS_FALLBACK=0` — torch's own default, written out — makes
+an operation MPS does not implement raise instead of running on the CPU. A
+value you set for any of the three is kept and recorded as yours, after a
+check: the ratios must be plain decimals from 0 to 2.0, the low one no higher
+than the high one, and the fallback a plain integer; anything else is refused
+before the run starts. A high ratio you set is the limit, so the two memory
+refusals below (a working set under 1 GiB, under 2 GiB available) do not
+apply to it, though the report says when litetune would have refused; the
+report records litetune's computed budget beside the limit in force, and says
+so when your `0.0` removed the limit or your non-zero fallback let operations
+run on the CPU. When litetune sets the limit, a Metal working set under 1 GiB
+is refused. With a working set of at least 1 GiB and less than 4 GiB
+available, the budget is the 1 GiB floor and everything else keeps less than
+3 GiB: the run starts, and its report says how much was left. Neither this
+margin nor the 3 GiB one has been measured on a run; the narrower one is
+litetune's choice to start more runs, and the run may push other memory into
+swap. Under 2 GiB available, which would leave everything else under 1 GiB,
+the run is refused rather than started: quit what is holding memory, or set
+`LITETUNE_DEVICE=cpu`. A Mac whose `kern.memorystatus_vm_pressure_level` is 4
+(critical) is refused with the same two ways out, and one at a level litetune
+does not know with `LITETUNE_DEVICE=cpu`, whoever set the ratios. The level is
+read once, before the run, and not watched while it goes on. The report of
+every run that starts on `mps` records it; at 2 (warn) the run starts, and its
+limitations say so: no run under warn has been measured. On `mps`, `tune` trains in float32
+unless you pass `--dtype`, pads each batch to a multiple of 32 tokens (never
+past `--max-seq-length`), and defaults to one example per forward pass while
+accumulating the gradients for the `--batch-size` optimiser batch. CPU and
+CUDA keep the previous default of one forward per optimiser batch. Pass
+`--micro-batch-size` to choose another split on any device; it cannot exceed
+`--batch-size`. The report records both sizes and the number of accumulation
+steps. On every device the logits and the loss are computed only at the
+positions whose next token is supervised, and a model of 400 million
+parameters or more trains with gradient checkpointing, which recomputes each
+layer's activations in the backward pass instead of keeping them. Neither
+changes the loss; checkpointing lowers the memory a step needs and makes it
+slower. There is no flag for either, and the metrics record whether
+checkpointing was on and the parameter count that decided it. litetune also records the largest MPS memory counters it sampled. An
+MPS out-of-memory error is reported as the machine's, not the recipe's. When
+`tune`'s run on `mps` ends in one, the run is started again from the beginning
+on the CPU; the report's `device` is then `cpu`, and `device_probe` still
+records `mps`. First, what the attempt wrote under `model/` and `adapter/` in
+the output directory is removed: a new file, and also a file that was there
+before and that the attempt changed, which is removed rather than restored.
+Files the attempt did not touch stay. If `model/` or `adapter/` is a symlink or
+holds one, or its files cannot be listed before the run or removed after it, there is no
+retry, and the report says why. The CPU run keeps the attempt's dtype and
+micro-batch — float32 and one example per forward unless you passed
+`--dtype` or `--micro-batch-size` — rather than the CPU's defaults. It gets
+its own `--timeout-s`, so the two attempts can take up to twice that. Its
+progress line starts with `CPU retry:`, and the report says that MPS ran out
+of memory among its limitations and in `mps_out_of_memory`, which
+`metrics.json` carries too; `tune` says so before the CPU run starts and in
+its summary. There is no switch to turn this off. `verify`'s float reference,
+for rows with a picture as well, is generated again on the CPU the same way,
+from the first prompt, and says so before it starts, in its summary and in
+the manifest. A CUDA
+out-of-memory error is not retried, and neither is an EmbeddingGemma 2 `tune`
+on `mps`. An operation MPS does not implement, bfloat16 refused before macOS 14
+and a watermark ratio torch rejected are the machine's too, each with
+`LITETUNE_DEVICE=cpu` as the way forward. PR #63 records one guarded Qwen2.5-0.5B-Instruct training run on MPS
+beside a separate CPU baseline with the same 2,400 examples and 300 optimiser
+steps. That is not a general speed claim or a model-quality result: no score,
+CUDA comparison or completed MPS `verify` run has been measured here.
 
 ---
 
@@ -400,6 +428,55 @@ litetune bundle --output-dir bundle \
                 --verify-manifest manifest.json
 ```
 
+While step 2 trains, `tune` prints a progress line on stderr, such as
+`epoch 1/2  step 120/350  loss 0.2100  about 14 min of training left`. On a
+terminal the line updates in place; in a log it is printed at most every two
+minutes and at the end of each epoch. The time left is the pace since the most
+recent record at least five steps or a minute back, whichever comes first
+(step records are at least five seconds apart; each epoch end adds one more); until there is one, it is the mean
+over every step so far, the first included. It appears from step 5 or a tenth
+of the steps, whichever is later — after a `--resume`, five steps or a tenth of
+the steps still to go after the resume, whichever is later — and covers the
+training loop only, not the held-out pass, merge or save after it. The loss is
+the epoch's mean so far. The same records are kept in
+`<output-dir>/progress.jsonl`, and `--json` output on stdout does not include
+them. An EmbeddingGemma 2 `tune` shows the same line; on a text split its loss
+is the last step's.
+
+If step 2 stops part way — a crash, a kill, the timeout — run the same command
+again with `--resume`. While it trains, `tune`
+keeps a checkpoint in `<output-dir>/checkpoint/` at every epoch end and every
+200 optimiser steps; 200 is a choice, not a measurement, and a stop loses at
+most that many steps. A checkpoint holds the trained weights (the adapter on a
+LoRA run, every weight on a full one, so a full run's checkpoint is the size of
+the model and its optimiser state), the optimiser's state, the random
+generators and the position in the shuffled data, and only the latest is kept
+— but while one is being written the previous one is still on disk, so a full
+run needs room for two. A checkpoint that cannot be written, on a full disk for
+instance, does not stop the run: it trains on without checkpoints and the
+report says so. `--resume` continues from the checkpoint and says
+`resuming from epoch 2 step 400 of 700`. `metrics.json` then records the steps
+it resumed after in `resumed_at_steps`; of its figures, the per-epoch losses
+(`epochs`) and `mps_memory_sampled_max` cover the whole run, the epochs before
+the stop included, and the CUDA memory peaks cover only the resumed process.
+The progress line continues from the saved step. `--resume` refuses a
+checkpoint whose run differs in anything that decides training (model and what
+it resolved to, revision, method, device, dtype, hyperparameters, prompt mode,
+declarations or decision, split, litetune version, training script), and names
+each difference; without `--resume`, a checkpoint in the output directory is
+refused rather than overwritten. A finished run removes it. When a run on `mps`
+runs out of memory and starts again on the CPU, the checkpoints the `mps`
+attempt wrote go with the rest of what it wrote; a checkpoint the CPU run then
+leaves is continued with `LITETUNE_DEVICE=cpu` and `--resume`, in the dtype and
+micro-batch that run kept from `mps`. A `--resume` on `mps` that runs out of
+memory is not started again on the CPU, which cannot continue a checkpoint
+taken on `mps`, and its checkpoint is kept. On the CPU in
+float32 a resumed LoRA run trains the same weights, bit for bit, as one that was
+never stopped:
+[`tests/test_tune_resume_torch.py`](tests/test_tune_resume_torch.py), an
+opt-in test on a two-layer model with torch as `envs.TRAIN` pins it.
+EmbeddingGemma 2 runs keep no checkpoint and refuse `--resume`.
+
 **Step 3 already gives you something shippable** — one `.litertlm` per recipe,
 under `artifacts/<recipe>/`. Steps 1–3 are also the part most tooling makes you
 assemble by hand; see [What it knows](#what-it-knows-that-a-shell-script-does-not)
@@ -415,6 +492,45 @@ effects.
 
 If you already have a `.litertlm` and the checkpoint it came from, step 4 runs on
 its own.
+
+### Which rows were wrong
+
+The manifest carries scores, never your rows. Add `--dump-rows rows.jsonl` to
+step 4 and `verify` also writes every scored held-out row to that file, one JSON
+object per line: `index` (0-based, counting the non-blank lines of `--data`;
+the split format has no row id), `prompt`, `target`,
+each side's answer and verdict under `candidate` and `reference` (`text`,
+`correct`, and for `tool-call` the `call` it was read as and `name_correct`; on
+the tool path both sides also list `calls` -- what the runtime returned for the
+candidate, what litetune read from the reference's text -- and the candidate
+says why the runtime gave no reply), `same_answer`, `same_verdict` and
+`candidate_wrong`. On the text and tool paths `correct` is the verdict the
+scores were counted from. To see the converted model's misses:
+
+```bash
+jq -c 'select(.candidate_wrong)' rows.jsonl
+```
+
+The file stays local: the manifest records its path, sha256 and counts, and the
+summary prints one line pointing at it. Before anything runs, `verify` refuses
+a path that already exists (a dangling link included) or whose directory does
+not. Whether the directory can be written is found out only at the end, when
+the file is written there under a temporary name; it is then published by a
+hard link, so it appears whole or not at all and never over another file. A
+filesystem without hard links refuses that, and the run's verdict stands either
+way, with the reason in the manifest and the summary.
+
+A decision checkpoint writes every held-out row with `in_scope` and each side's
+`top_option`, `top_probability`, `answer` (null where it abstains),
+`top_correct` and `correct`. `top_correct` is what `accuracy` counts: the top
+option is the target. `correct` is what the application does, which is not the
+same counter: on an in-scope row the answer is the target, so an abstention is
+not correct; on an out-of-scope row the answer is an abstention or the none
+option, the rows the manifest counts as `out_of_scope_rejected` (with a fitted
+abstain rule) or `out_of_scope_sent_to_none` (without one). `candidate` is null
+on rows the runtime did not score (`--engine-rows`). An EmbeddingGemma 2
+checkpoint refuses the flag: its deciders return whether each row was answered
+correctly, not the option it was answered with.
 
 ### Recipes
 
@@ -561,8 +677,8 @@ conversation with constrained decoding on (`lib/src/ffi/litert_lm_client.dart`),
 so the grammar-on number is its path; releases before core 1.8.4 render
 FunctionGemma's declarations in Dart and are not served the way it is measured.
 `flutter_gemma_litertlm` 1.8.0 ships LiteRT-LM 0.17.1; `flutter_edge_ai_litertlm`
-1.20.0 runs LiteRT-LM 0.19 (its CHANGELOG; the native tag is `native-v0.19.0-a`).
-This litetune verifies on 0.19.1, the patch release, not that same runtime.
+1.22.0 runs LiteRT-LM 0.20.0 (its CHANGELOG; the native tag is `native-v0.20.0`), the
+runtime this litetune verifies on.
 
 **`verify` picks the path from the model, not from a flag.** With declarations
 and a family whose runtime renders them, it asks the runtime for a structured
@@ -681,7 +797,7 @@ What each stage does differently for a decision:
   reference's on fewer than 95 % of rows, a float twin whose per-token scores
   differ by more than 1e-3 nats, and a threshold that answers no in-scope row.
   A self-check still distinguishes the old #3561 behavior: on LiteRT-LM 0.19.1
-  it says `not dropped` and selects mode `plain`; on 0.18.0 it says `dropped`
+  and 0.20.0 it says `not dropped` and selects mode `plain`; on 0.18.0 it says `dropped`
   and selects the compatibility mode `once`.
 - **bundle** writes the decision and its calibration into the `.litertlm` as a
   `litetune.decision` section when verify passed or was inconclusive. With any
@@ -742,8 +858,8 @@ What has and has not been measured:
   litert-lm 0.18.0 on both and 0.19.0 on the B390
   ([MEASUREMENTS.md](MEASUREMENTS.md#why-the-decision-failed-on-intel-arc)). It is measured against
   the float reference on LiteRT-LM 0.18.0, on one unreleased nightly with the #3561
-  fix, and in mode `plain` on 0.19.1 only (MEASUREMENTS.md, "On LiteRT-LM
-  0.19.1"). On a Mac CPU with SME2 it scores on one thread
+  fix, and in mode `plain` on 0.19.1 and 0.20.0 only (MEASUREMENTS.md, "On LiteRT-LM
+  0.19.1" and "On LiteRT-LM 0.20.0"). On a Mac CPU with SME2 it scores on one thread
   ([Which runtime each version measures on](#which-runtime-each-version-measures-on)). On another runtime, `verify` needs `--float-twin` to say more than
   "could not check". One phone, a Galaxy S24, scored three bundles on its CPU
   and GPU with a port of verify's runtime scoring: SST-5's agreed with the
@@ -761,6 +877,83 @@ What has and has not been measured:
 - One question per model. The order the app lists the options in is not
   used, and another order than the trained one is not measured. Without
   `--questions` the prompt asks a generic question, which is not measured.
+
+### Decisions as LoRA files on one base (experimental)
+
+Instead of one `.litertlm` per task, a decision can ship as a small LoRA file
+that LiteRT-LM 0.20.0 attaches per session to one shared base. On Gemma 3 270M
+at rank 16 the int8 base is 285 MB and each task's file 6 MB. A task merged
+through litetune's usual exporter (`export_hf`) is 456 MB; the same weights
+merged through the slotted base's converter (`--lora-slots 0`) are 284.3 MB, so
+the smaller size of one task is the exporter's doing. What LoRA delivery saves
+is every further task's copy of about 285 MB. Accepted for FunctionGemma 270M
+and Gemma 3 270M and 1B, and measured on all three (Gemma 3 270M on macOS, the
+other two on Linux). Other families are
+refused by name, since litetune's slotted export has a builder for Gemma 3 only.
+
+```bash
+# Once per base model, recipe and rank: a base with LoRA inputs. Its revision
+# is the Hub commit it was exported from, `base_model_revision` in
+# bases/dynamic_wi8_afp32/<base>.json.
+litetune convert --model google/gemma-3-270m-it --lora-slots 16 \
+                 --recipe dynamic_wi8_afp32 --output-dir bases
+
+# Per task: train an adapter on that revision, write it for that base, verify, bundle.
+litetune tune --model google/gemma-3-270m-it --revision <revision> \
+              --data data/train.jsonl --decision data/decision.json \
+              --method lora --delivery adapter --output-dir tuned
+litetune convert --model tuned/adapter --for-base bases/dynamic_wi8_afp32/<base>.litertlm \
+                 --output-dir adapters
+litetune verify --model bases/dynamic_wi8_afp32/<base>.litertlm \
+                --lora-file adapters/<task>.<8hex>.lora.tflite --reference tuned/model \
+                --data data/heldout.jsonl --calibration data/calibration.jsonl --json > manifest.json
+litetune bundle --output-dir bundle --model bases/dynamic_wi8_afp32/<base>.litertlm \
+                --lora-file adapters/<task>.<8hex>.lora.tflite --verify-manifest manifest.json \
+                --base-model google/gemma-3-270m-it --base-model-revision <revision>
+```
+
+Each adapter file is named `<task>.<8hex>.lora.tflite`: `<task>` is the name of
+the tune run's output directory (`tuned` above, so name it after the task) and
+the hex the start of the file's sha256. `bundle` writes its copy under a name of
+the same form.
+
+- **Training targets.** LiteRT-LM names LoRA inputs for attention only, so
+  `--delivery adapter` trains q, k, v and o, where the merged path trains all
+  seven projections. On banking77 and CLINC150 that cost 2 to 8 points of the
+  float32 reference's accuracy. `--adapter-targets all` together with
+  `convert --lora-slot-targets all` adds the MLP's gate, up and down under
+  attention names with indices past the last layer. LiteRT-LM 0.20.0 binds those
+  by name and size, but that is undocumented behaviour, so `verify` then
+  requires `--float-twin`.
+- **Matching.** The base carries a `litetune.lora_base` section and the adapter
+  a `litetune.adapter` entry. `convert --for-base` refuses an adapter whose
+  base model, revision, rank, targets or layers do not fit the base (the
+  revision is read from the tune run's `model/litetune.json` beside the
+  adapter, and a run that recorded none is refused). `verify`
+  and `bundle` refuse a file whose lineage, slots, rank or source run differ
+  (the source run: the PEFT adapter the reference merged), or whose
+  calibration was measured on another build of the base. The runtime checks
+  only each tensor's byte size and the rank, and fills an input the file has
+  no tensor for with zeros.
+- **The decision lives in the adapter.** The base is shared, so `bundle
+  --lora-file` writes the question, the options and the calibration into a copy
+  of the adapter, and only when `verify` passed or was inconclusive.
+- **Same function in float32, not in int8.** In float32, base plus adapter
+  scored as the merged model (9.5e-5 nats). On an int8 base the merged model
+  quantises W + BA, while the adapter adds a float32 BA to a quantised W. Over
+  four int8 comparisons the adapter's accuracy was within 2 points of the
+  merged model's.
+- **Runtime.** The LoRA works in Google's PyPI wheel. An app whose LiteRT-LM
+  is built from the public v0.20.0 source does not get the adapter applied:
+  that source answers a text LoRA with "Lora is not supported."
+  (`resource_manager.cc`). How an app or plugin on such a build surfaces that
+  error has not been checked. CPU only: `verify --lora-file` refuses the GPU,
+  where it is unmeasured, and a base with slots is not compiled for an NPU.
+
+Measured in [MEASUREMENTS.md](MEASUREMENTS.md#decisions-as-lora-files-on-one-base):
+parity, accuracy on three tasks, sizes, and switching between adapters. With
+4 CPU threads, a session that prefills one short prompt and scores one target
+took 51 ms once its adapter had been used.
 
 ### Decisions on EmbeddingGemma 2: an embedding model fine-tuned for your options
 
@@ -1259,7 +1452,10 @@ What has and has not been measured
   file on a Galaxy S25 Ultra's NPU.
 - Not measured here: 140 vision tokens, mirrored copies (one several-question
   run used them, in [MEASUREMENTS.md](MEASUREMENTS.md#embeddinggemma-2-on-images-several-questions)),
-  and the app's CPU path through flutter_edge_ai on the spliced file.
+  and flutter_edge_ai on the NPU file. Through flutter_edge_ai on a Galaxy S25
+  Ultra's and a Pixel 8a's CPU the int8 file's vectors matched the host's to
+  within 1.5e-7 per value, and the k=10 decider gave the host's answer on every
+  held-out picture in all five draws ([MEASUREMENTS.md](MEASUREMENTS.md#the-same-int8-file-through-flutter_edge_ai-on-two-phones)).
 
 ### A generation bundle for a Qualcomm NPU: `convert --npu`
 
@@ -1344,7 +1540,7 @@ litetune towers --model gemma-4-E2B-it.litertlm --drop vision --drop audio \
 
 A section belongs to a tower by its `section_type` (a TFLite graph or its
 weights) together with a `model_type` litetune assigns to that tower, from the
-names litert-lm-builder 0.19.1's `get_all_tflite_model_types()` lists; every other section is kept. The new file is read back before it
+names litert-lm-builder 0.20.0's `get_all_tflite_model_types()` lists (the same as 0.19.1's); every other section is kept. The new file is read back before it
 is written to `--output`: every section, the metadata included, byte for byte
 against the section it came from. A file its own header does not fit -- cut
 short, or naming sections outside it or overlapping -- what the builder cannot
@@ -1689,7 +1885,7 @@ incompatible dependencies and cannot share an interpreter.
 
 Every converted-model figure in these tables was taken on litert-lm 0.16.1, the
 runtime litetune 0.1.x pins; 0.2.0 – 0.3.0 pin 0.17.1, 0.4.0 – 0.8.2 pin 0.18.0,
-and 0.9.0 – 0.9.1 pin 0.19.1.
+0.9.0 – 0.9.1 pin 0.19.1, and 0.10.0 – 0.10.2 pin 0.20.0.
 [MEASUREMENTS.md](MEASUREMENTS.md#which-runtime-a-number-was-taken-on) has the
 0.17.1 re-measurements beside the originals where there are any, and the same
 again on 0.18.0.

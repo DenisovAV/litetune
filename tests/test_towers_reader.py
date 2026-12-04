@@ -38,6 +38,10 @@ from test_towers import (  # noqa: F401 - toolchain is a fixture
 from litetune.cli import main
 from litetune.towers import BUILDER_TYPES, TowersError, add_towers, drop_towers
 
+# Builder 0.20.0 rewrites metadata that names no min_runtime_version of at least
+# 0.19.0 in a bundle with TFLiteWeights sections; this one names it.
+FLOORED_META = GEMMA4_META + 'min_runtime_version: "0.19.0"\n'
+
 # Every test here runs the rebuild against the fake builder `toolchain` installs.
 pytestmark = pytest.mark.usefixtures("toolchain")
 
@@ -231,7 +235,8 @@ def test_externalized_adapter_weights_are_not_read_as_a_graph(tmp_path):
         '\n[[section]]\nmodel_type = "vision_adapter"\nsection_type = "TFLiteWeights"\n'
         'data_path = "Section12_TFLiteWeights_tf_lite_vision_adapter.bin"\n'
     )
-    giver = donor(tmp_path, GEMMA4_E2B_TOML + weights)
+    # Metadata already naming 0.19.0 is what builder 0.20.0 leaves as it is.
+    giver = donor(tmp_path, GEMMA4_E2B_TOML + weights, meta=FLOORED_META)
     result = add_towers(
         sm8850(tmp_path), tmp_path / "o", ["vision"], giver, metadata_from_donor=True
     )
@@ -247,7 +252,11 @@ def test_externalized_embedder_weights_are_not_a_second_embedder(tmp_path):
     )
     model = bundle(tmp_path / "m.litertlm", toml, BARE_META, PIECES[:-1])
     result = add_towers(
-        model, tmp_path / "o", ["vision"], donor(tmp_path), metadata_from_donor=True
+        model,
+        tmp_path / "o",
+        ["vision"],
+        donor(tmp_path, meta=FLOORED_META),
+        metadata_from_donor=True,
     )
     assert result.embedding_width == WIDTH
 
