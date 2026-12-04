@@ -1152,12 +1152,13 @@ litetune verify --model ./out/int8-npu-PTL/model.litertlm --reference ./tuned/mo
   --data ./split/heldout.jsonl --backend npu --with-base
 ```
 
-- **The machine:** Windows x86-64; Python 3.12 or later for `convert`, whose compile
-  environment pins numpy 2.5.4; network access to PyPI and OpenVINO's archive (`convert`)
-  and to GitHub and Hugging Face (`verify`). Elsewhere both are refused. The run needs the
-  NPU generation the file was compiled for, read from the NPU's PCI id, and refuses
-  another. A session over `ssh` reaches the NPU as a desktop session does: on the Panther
-  Lake laptop below, every signature of Google's PTL file ran on the NPU from one.
+- **The machine:** Windows x86-64; Python 3.12 exactly for `convert`: its compile
+  environment pins numpy 2.5.4, which has no wheel below 3.12, and its pack environment
+  numpy 2.0.2, which has none from 3.13; network access to PyPI and OpenVINO's archive
+  (`convert`) and to GitHub and Hugging Face (`verify`). Elsewhere both are refused. The run
+  needs the NPU generation the file was compiled for, read from the NPU's PCI id, and
+  refuses another. A session over `ssh` reaches the NPU as a desktop session does: on the
+  Panther Lake laptop below, every signature of Google's PTL file ran on the NPU from one.
 - **convert** writes `out/int8-npu-<SOC>/model.litertlm` with its own `convert.json`. It
   cuts the int8 graft's text encoder, rewrites every RMSNorm to scale its input by 1/16
   before squaring (the square overflowed float16 inside OpenVINO), compiles it with
@@ -1206,9 +1207,9 @@ litetune verify --model ./out/int8-npu-SM8750/model.litertlm --reference ./tuned
   repository and Gradle's servers for the first build.
 - **The phone:** arm64, Android 12 (API 31) or later, with USB debugging on, its
   `ro.soc.model` the file's SoC (another is refused before anything is installed). litetune
-  picks it as `adb` does: the one device `adb devices` lists as ready, or with several the
-  one `ANDROID_SERIAL` names (a forwarded `host:port` serial works the same way); none, or
-  several without `ANDROID_SERIAL`, is refused with what `adb devices` listed. Your own, or
+  uses the device `ANDROID_SERIAL` names whenever it is set (a forwarded `host:port` serial
+  works the same way), else the one device `adb devices` lists as ready; none, or several
+  without `ANDROID_SERIAL`, is refused with what `adb devices` listed. Your own, or
   one a person reserved on Google's Developer Device Platform, which bills per minute:
   litetune never reserves, books or pays for a device.
 - **The runner** is an instrumentation APK built from `runners/android` in litetune's

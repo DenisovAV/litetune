@@ -1,6 +1,7 @@
-"""The device-runner contract: one EmbeddingGemma 2 file run on a device litetune does not run
-itself, its vectors brought back in the shape `embedding_verify` reads from its own engine
-scripts.
+"""The device-runner contract: one EmbeddingGemma 2 file run in a process litetune starts for
+it -- a child process on this Windows machine for an Intel NPU, an instrumentation on a phone
+for a Qualcomm one -- its vectors brought back in the shape `embedding_verify` reads from its
+own engine scripts.
 
 A runner takes a model file, the inputs -- texts, each given to the engine as the decider's
 prefix and the text, or pictures as bytes held to their sha256 -- the vision-token budget and
@@ -497,6 +498,9 @@ def run(spec, lib, out_dir, report):
             elif len(unit) != dim:
                 raise Refused(f"input {i}'s vector has {len(unit)} values, not {dim}")
             rows.append(struct.pack(f"<{dim}f", *unit))
+        # While the engine is alive, as the Android runner lists them: deleting it may
+        # unload the dispatch and the NPU stack it loaded.
+        report["libraries"] = loaded_libraries(native, spec.get("native_files") or ())
     finally:
         lib.litert_lm_embedding_options_delete(opt)
         lib.litert_lm_embedding_engine_delete(engine)
@@ -505,7 +509,6 @@ def run(spec, lib, out_dir, report):
             f.write(row)
     report.update({"rows": len(rows), "dim": dim or 0, "ms": times,
                    "seconds": round(time.perf_counter() - started, 1)})
-    report["libraries"] = loaded_libraries(native, spec.get("native_files") or ())
 
 
 def main(argv, load=load_api):

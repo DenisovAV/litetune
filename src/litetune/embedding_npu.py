@@ -228,7 +228,6 @@ class NpuResult:
                 "rms_norm": self.report.get("rms_norm"),
                 "cut_encoder": self.report.get("cut_encoder"),
                 "vision_encoder": self.report.get("vision_encoder"),
-                "box": self.report.get("box"),
                 "device_run": npu_intel.DEVICE_RUNS.get(self.soc),
             }
         return {

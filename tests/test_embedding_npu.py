@@ -1730,6 +1730,19 @@ def test_an_intel_convert_off_windows_is_refused_before_the_graft(  # noqa: F811
     assert grafter.calls == [] and intel.calls == []
 
 
+def test_an_intel_environment_that_refuses_this_machine_stops_before_the_graft(  # noqa: F811
+    hub, grafter, intel, monkeypatch, tmp_path
+):
+    def refusal(self) -> str | None:
+        return "numpy==2.5.4 has no wheel for this Python" if self.name == "npu-intel" else None
+
+    monkeypatch.setattr(envs.StageEnv, "refusal", refusal)
+    out = tmp_path / "out"
+    assert _convert(_checkpoint(tmp_path), out, "--weights", "int8", "--npu", "PTL") != 0
+    assert grafter.calls == [] and intel.calls == []
+    assert not (out / "int8").exists()
+
+
 def test_an_image_checkpoint_for_ptl_splices_into_googles_ptl_file(
     hub,
     grafter,

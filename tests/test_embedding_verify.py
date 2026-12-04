@@ -4204,6 +4204,7 @@ def npu_box(monkeypatch, tmp_path):
     monkeypatch.setattr(npu_intel, "host_problem", lambda *_: None)
     runner = FakeRunner(lambda: FakeLib(_npu_vector))
     monkeypatch.setattr(npu_intel, "process", runner)
+    monkeypatch.setattr(npu_intel, "start_runner", runner.start)
     return runner
 
 
@@ -4264,6 +4265,10 @@ def test_with_base_runs_googles_intel_file_after_the_candidate(fake, npu_box, tm
     google = npu_intel.GOOGLE_INTEL_FILES[("text", "PTL")]
     assert m["quality"]["gain_over_base"]["base_file"]["filename"] == google.filename
     assert _checks(m)[BASE_CHECK]["outcome"] == "passed"
+    # The base side ran the file downloaded as Google's, not the candidate again.
+    models = m["embedding"]["device"]["models"]
+    assert models["base"]["sha256"] == hashlib.sha256(GOOGLE_BYTES).hexdigest()
+    assert models["base"]["sha256"] != models["candidate"]["sha256"]
 
 
 def test_an_intel_npu_image_file_is_measured_with_both_towers_on_the_npu(fake, npu_box, tmp_path):
@@ -4331,12 +4336,16 @@ def test_an_intel_npu_file_off_windows_is_refused_before_any_run(fake, monkeypat
     monkeypatch.setattr(npu_intel, "host_problem", lambda *_: real("darwin", "arm64"))
     runner = FakeRunner(lambda: FakeLib(_npu_vector))
     monkeypatch.setattr(npu_intel, "process", runner)
+    monkeypatch.setattr(npu_intel, "start_runner", runner.start)
     s = _setup(tmp_path)
     _npu_report(s)
     result = _verify(s, **_npu())
     assert result.status is Status.FAILED_HARNESS
     detail = " ".join(c["detail"] for c in _failed(result.manifest))
-    assert "compiled for PTL: an Intel NPU file is compiled and run on the Windows x86-64" in detail
+    assert (
+        "compiled for PTL: an Intel NPU file is compiled on a Windows x86-64 machine and run "
+        "on one with that NPU"
+    ) in detail
     assert runner.calls == []
 
 
@@ -4494,6 +4503,10 @@ def test_with_base_runs_googles_qualcomm_file_on_the_phone_after_the_candidate(
     assert _checks(m)[BASE_CHECK]["outcome"] == "passed"
     assert google.filename in _checks(m)[BASE_CHECK]["detail"]
     assert m["embedding"]["device"]["models"]["base"]["google"]["sha256"] == google.sha256
+    # The base side pushed and ran the file downloaded as Google's, not the candidate again.
+    models = m["embedding"]["device"]["models"]
+    assert models["base"]["sha256"] == hashlib.sha256(GOOGLE_BYTES).hexdigest()
+    assert models["base"]["sha256"] != models["candidate"]["sha256"]
 
 
 def test_googles_qualcomm_file_of_other_bytes_is_refused(fake, npu_phone, tmp_path, monkeypatch):
@@ -4568,7 +4581,7 @@ def test_googles_qualcomm_file_that_does_not_repeat_is_a_base_failure(fake, npu_
 @pytest.mark.parametrize(
     ("kwargs", "report", "says"),
     [
-        (_phone(), "PTL", "compiled for PTL: an Intel NPU file is compiled and run on the Windows"),
+        (_phone(), "PTL", "compiled for PTL: an Intel NPU file is compiled on a Windows x86-64"),
         (_phone(base_litertlm=Path("g.litertlm")), "SM8750", "downloaded here and held"),
     ],
 )
@@ -4692,3 +4705,123 @@ def test_an_engine_that_stopped_normalising_fails_the_phone_run(fake, npu_phone,
     result = _verify(s, **_phone())
     assert result.status is Status.FAILED_HARNESS
     assert "the engine did not normalise it" in _failed(result.manifest)[0]["detail"]
+
+
+# -- what an NPU run carries whatever its outcome -------------------------------------------
+
+
+def test_each_intel_runner_gets_the_whole_budget(fake, npu_box, monkeypatch, tmp_path):
+    from litetune import npu_intel
+
+    real = npu_intel.run_sides
+    seen: dict[str, int] = {}
+
+    def run_sides(sides, common, work, soc, timeout, **kwargs):
+        seen["timeout"] = timeout
+        seen["rows"] = len(json.loads(Path(common["texts"]).read_text(encoding="utf-8")))
+        return real(sides, common, work, soc, timeout, **kwargs)
+
+    monkeypatch.setattr(npu_intel, "run_sides", run_sides)
+    s = _setup(tmp_path)
+    _npu_report(s)
+    result = _verify(s, **_npu(with_base=True))
+    assert result.status is Status.PASSED, result.manifest["checks"]
+    budget = embedding_verify.STARTUP_TIMEOUT_S + embedding_verify.ROW_TIMEOUT_S * seen["rows"]
+    assert seen["timeout"] == budget
+    # One runner process per side, each with the whole budget.
+    started = [kw["timeout"] for argv, kw in npu_box.calls if argv[0] != "powershell"]
+    assert started == [budget, budget]
+
+
+def test_the_intel_limitation_names_the_runners_host_and_processor(
+    fake, npu_box, monkeypatch, tmp_path
+):
+    import platform
+
+    # What the runner reads of the machine it runs on (it runs in this process here).
+    monkeypatch.setattr(platform, "node", lambda: "PTL-LAPTOP")
+    monkeypatch.setattr(platform, "processor", lambda: "Intel64 Family 6 Model 204")
+    s = _setup(tmp_path)
+    _npu_report(s)
+    result = _verify(s, **_npu())
+    assert result.status is Status.PASSED, result.manifest["checks"]
+    notes = " ".join(result.manifest["limitations"])
+    assert "ran on the PTL NPU of PTL-LAPTOP (Intel64 Family 6 Model 204)" in notes
+
+
+def _swap_candidate_before_the_run(monkeypatch, module) -> None:
+    """The NPU file replaced after verify read its report and before the run hashed it."""
+    real = module.run_sides
+
+    def run_sides(sides, *args, **kwargs):
+        Path(sides[0][1]).write_bytes(b"another compiled file")
+        return real(sides, *args, **kwargs)
+
+    monkeypatch.setattr(module, "run_sides", run_sides)
+
+
+def test_an_intel_run_of_another_file_than_the_report_binds_fails(
+    fake, npu_box, monkeypatch, tmp_path
+):
+    from litetune import npu_intel
+
+    _swap_candidate_before_the_run(monkeypatch, npu_intel)
+    s = _setup(tmp_path)
+    _npu_report(s)
+    bound = hash_file(s.model).removeprefix("sha256:")
+    result = _verify(s, **_npu())
+    assert result.status is Status.FAILED_HARNESS
+    (failed,) = _failed(result.manifest)
+    other = hashlib.sha256(b"another compiled file").hexdigest()
+    assert failed["name"] == CANDIDATE_CHECK
+    assert f"a candidate of sha256 {other}, not the {bound} the {REPORT_NAME}" in (failed["detail"])
+
+
+def test_a_qualcomm_run_of_another_file_than_the_report_binds_fails(
+    fake, npu_phone, monkeypatch, tmp_path
+):
+    from litetune import npu_qualcomm
+
+    _swap_candidate_before_the_run(monkeypatch, npu_qualcomm)
+    s = _setup(tmp_path)
+    _npu_report(s, soc="SM8750")
+    bound = hash_file(s.model).removeprefix("sha256:")
+    result = _verify(s, **_phone())
+    assert result.status is Status.FAILED_HARNESS
+    (failed,) = _failed(result.manifest)
+    other = hashlib.sha256(b"another compiled file").hexdigest()
+    assert failed["name"] == CANDIDATE_CHECK
+    assert f"a candidate of sha256 {other}, not the {bound} the {REPORT_NAME}" in (failed["detail"])
+
+
+def test_what_a_failed_phone_run_left_on_the_phone_is_a_limitation(fake, npu_phone, tmp_path):
+    npu_phone.runner_error["candidate"] = "engine_create returned NULL"
+    npu_phone.fail = {"uninstall": "Failure [DELETE_FAILED_INTERNAL_ERROR]"}
+    s = _setup(tmp_path)
+    _npu_report(s, soc="SM8750")
+    result = _verify(s, **_phone())
+    assert result.status is Status.FAILED_HARNESS
+    assert "engine_create returned NULL" in _failed(result.manifest)[0]["detail"]
+    notes = " ".join(result.manifest["limitations"])
+    assert "could not remove everything it put on the phone" in notes
+    assert "DELETE_FAILED_INTERNAL_ERROR" in notes
+
+
+def test_what_a_run_that_failed_before_any_side_left_behind_is_a_limitation(
+    fake, npu_box, monkeypatch, tmp_path
+):
+    from litetune import npu_intel
+
+    def run_sides(*args, **kwargs):
+        return npu_intel.DeviceRun(
+            {}, "the run stopped", {"vendor": "Intel", "left_on_phone": ["x is still there"]}
+        )
+
+    monkeypatch.setattr(npu_intel, "run_sides", run_sides)
+    s = _setup(tmp_path)
+    _npu_report(s)
+    result = _verify(s, **_npu())
+    assert result.status is Status.FAILED_HARNESS
+    assert _failed(result.manifest)[0]["detail"] == "the run stopped"
+    notes = " ".join(result.manifest["limitations"])
+    assert "could not remove everything it put on the phone: x is still there" in notes

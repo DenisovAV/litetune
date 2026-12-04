@@ -954,6 +954,15 @@ def test_android_serial_naming_a_device_not_ready_is_refused(phone, state):
     assert f"R5CX0002, which adb lists as {state}" in str(exc.value)
 
 
+def test_a_listed_serial_litetune_does_not_take_is_named_in_the_refusal(phone):
+    phone.listed = {"-rf": "device"}
+    with pytest.raises(npu_qualcomm.AdbError) as exc:
+        npu_qualcomm.pick_phone(ADB, phone, {})
+    assert exc.value.cause == "refused"
+    assert "(nothing)" not in str(exc.value)
+    assert "'-rf' (device; not a serial litetune takes)" in str(exc.value)
+
+
 @pytest.mark.parametrize(
     ("listed", "shown"),
     [({}, "nothing"), ({"R5CX0001": "unauthorized"}, "R5CX0001 (unauthorized)")],
@@ -1183,6 +1192,21 @@ def test_a_crashed_instrumentation_fails_with_its_words(phone, tmp_path):
     run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
     failure = run.sides["candidate"].failure
     assert failure is not None and "Process crashed" in failure
+
+
+def test_a_runner_that_crashed_before_writing_fails_with_the_instrumentations_words(
+    phone, tmp_path
+):
+    phone.silent = {"candidate"}
+    phone.instrument_output = (
+        "INSTRUMENTATION_RESULT: shortMsg=Process crashed.\nINSTRUMENTATION_CODE: 0\n"
+    )
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    failure = run.sides["candidate"].failure or ""
+    assert failure.startswith("the runner wrote no run.json; not fetched: run.json: ")
+    assert "the instrumentation said: INSTRUMENTATION_RESULT: shortMsg=Process crashed." in failure
+    # Not mistaken for another run's output: there is no output to bind.
+    assert "not this run's" not in failure
 
 
 def test_a_model_read_as_other_bytes_fails(phone, tmp_path, monkeypatch):

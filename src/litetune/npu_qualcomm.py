@@ -23,8 +23,8 @@ only when its process's logcat lines show every signature of the run on the NPU
 libraries the runner lists are the APK's, byte for byte.
 
 litetune never reserves a phone: a person connects one (their own, or one they reserved on
-Google's Developer Device Platform). With one attached, that one is used; with several, the one
-`ANDROID_SERIAL` names, as adb itself does.
+Google's Developer Device Platform). When `ANDROID_SERIAL` is set, the device it names is used;
+otherwise the one device `adb devices` lists as ready.
 """
 
 from __future__ import annotations
@@ -422,6 +422,12 @@ class Phone:
 def attached(adb: str, run: Run) -> dict[str, str]:
     """`adb devices`: every serial adb lists, with its state (`device` for one ready to use;
     `unauthorized`, `offline` and others for one that is not). Raises AdbError."""
+    return _devices(adb, run)[0]
+
+
+def _devices(adb: str, run: Run) -> tuple[dict[str, str], list[tuple[str, str]]]:
+    """`attached`, and the (serial, state) lines of `adb devices` whose serial does not match
+    `_SERIAL`, which litetune does not take (one starting with a dash, say)."""
     try:
         proc = run(
             [adb, "devices"],
@@ -440,20 +446,32 @@ def attached(adb: str, run: Run) -> dict[str, str]:
         said = _tail((proc.stderr or "") + (proc.stdout or ""))
         raise AdbError("run", f"`adb devices` exited {proc.returncode}: {said}")
     found: dict[str, str] = {}
+    skipped: list[tuple[str, str]] = []
     for line in (proc.stdout or "").splitlines():
         serial, sep, state = line.strip().partition("\t")
-        if sep and _SERIAL.fullmatch(serial):
+        if not sep:
+            continue
+        if _SERIAL.fullmatch(serial):
             found[serial] = state.strip()
-    return found
+        else:
+            skipped.append((serial, state.strip()))
+    return found, skipped
 
 
 def pick_phone(adb: str, run: Run, environ: Mapping[str, str] | None = None) -> str:
-    """The serial of the phone to use, as adb picks one: the device `ANDROID_SERIAL` names
-    when it is set, else the one device attached. Raises AdbError (`refused`) naming what adb
-    lists when that is not exactly one phone ready to use."""
+    """The serial of the phone to use: the device `ANDROID_SERIAL` names whenever it is set,
+    else the one device `adb devices` lists as ready. Raises AdbError (`refused`) naming what
+    adb lists, a line whose serial litetune does not take included, when that is not exactly
+    one phone ready to use."""
     env = os.environ if environ is None else environ
-    listed = attached(adb, run)
-    shown = ", ".join(f"{serial} ({state})" for serial, state in listed.items()) or "nothing"
+    listed, skipped = _devices(adb, run)
+    shown = (
+        ", ".join(
+            [f"{serial} ({state})" for serial, state in listed.items()]
+            + [f"{serial!r} ({state}; not a serial litetune takes)" for serial, state in skipped]
+        )
+        or "nothing"
+    )
     wanted = (env.get("ANDROID_SERIAL") or "").strip()
     if wanted:
         state = listed.get(wanted)
@@ -481,7 +499,7 @@ def pick_phone(adb: str, run: Run, environ: Mapping[str, str] | None = None) -> 
     raise AdbError(
         "refused",
         f"adb lists several phones ready to use ({', '.join(ready)}); set ANDROID_SERIAL to "
-        "the one to run on, as adb itself takes it",
+        "the one to run on",
     )
 
 
@@ -1232,6 +1250,9 @@ def _side(
     """One side's files, brought back into `local`, as a run or the reason it is not one."""
     not_fetched = "; ".join(f"{leaf}: {why}" for leaf, why in missing.items())
     report, failure = read_output(local, rows, work / f"{name}.npy")
+    # No run.json, or none that reads: nothing binds it to a run, and what the
+    # instrumentation said (a crash, say) is the account there is.
+    unread = not report
     ran = report.get("device_run") if isinstance(report.get("device_run"), dict) else None
     said_by = ran or report
     pid = said_by.get("pid")
@@ -1240,6 +1261,13 @@ def _side(
         "npu": {**evidence, "expected_signatures": list(expected)},
         "not_fetched": missing,
     }
+    if unread and failure is not None:
+        return SideRun(
+            report,
+            failure
+            + (f"; not fetched: {not_fetched}" if missing else "")
+            + (f"; the instrumentation said: {_tail(said, 300)}" if said.strip() else ""),
+        )
     # First: an output that is not this run's says nothing about it, its error included.
     if said_by.get("spec_sha256") != spec_sha256 or said_by.get("run_id") != run_id:
         return SideRun(

@@ -4,6 +4,7 @@ and `compile_for_intel` over stand-in environments."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import io
@@ -155,13 +156,22 @@ def archive(monkeypatch) -> Archive:
     files = {n: (len(d), hashlib.sha256(d).hexdigest()) for n, d in _DLLS.items()}
     monkeypatch.setattr(npu_intel, "NATIVE_FILES", files)
     data = _tar({**_DLLS, "README.txt": b"not one of the files"})
-    pinned = npu_intel.Pinned("https://n/native.tar.gz", hashlib.sha256(data).hexdigest(), 1)
+    pinned = _pin(data)
     monkeypatch.setattr(npu_intel, "NATIVE", pinned)
     return Archive(data, pinned)
 
 
+def _pin(data: bytes) -> npu_intel.Pinned:
+    return npu_intel.Pinned("https://n/native.tar.gz", hashlib.sha256(data).hexdigest(), len(data))
+
+
 def _cache(tmp_path: Path) -> dict[str, str]:
     return {"XDG_CACHE_HOME": str(tmp_path / "xdg")}
+
+
+def _left(root: Path) -> list[str]:
+    """What is in the cache's `intel-native` directory but the lock files."""
+    return sorted(p.name for p in root.iterdir() if not p.name.endswith(".lock"))
 
 
 def _home(tmp_path: Path) -> Path:
@@ -182,7 +192,7 @@ def test_the_native_files_are_downloaded_once_into_the_xdg_cache(tmp_path, archi
     # A whole cache is used as it is.
     assert npu_intel.native_dir(_cache(tmp_path), fetch=archive.fetch) == home
     assert len(archive.fetched) == 1
-    assert [p.name for p in home.parent.iterdir()] == [home.name]
+    assert _left(home.parent) == [home.name]
 
 
 @pytest.mark.parametrize(
@@ -202,11 +212,20 @@ def test_a_missing_or_changed_native_file_is_downloaded_again(tmp_path, archive,
 
 
 def test_a_download_of_other_bytes_is_refused_and_leaves_nothing(tmp_path, archive):
-    archive.data = archive.data + b"\0"
-    with pytest.raises(npu_intel.NativeError, match="not the pinned"):
+    archive.data = archive.data[:-1] + bytes([archive.data[-1] ^ 1])
+    with pytest.raises(npu_intel.NativeError, match="downloaded as sha256 .*, not the pinned"):
         npu_intel.native_dir(_cache(tmp_path), fetch=archive.fetch)
-    root = _home(tmp_path).parent
-    assert list(root.iterdir()) == []
+    assert _left(_home(tmp_path).parent) == []
+
+
+def test_a_download_of_another_size_is_refused_by_its_size_first(tmp_path, archive):
+    whole = len(archive.data)
+    archive.data = archive.data[: whole // 2]
+    with pytest.raises(npu_intel.NativeError) as caught:
+        npu_intel.native_dir(_cache(tmp_path), fetch=archive.fetch)
+    assert f"downloaded {whole // 2:,} of {whole:,} bytes" in str(caught.value)
+    assert "sha256" not in str(caught.value)
+    assert _left(_home(tmp_path).parent) == []
 
 
 def test_a_download_that_fails_is_a_native_error_and_leaves_no_part_file(tmp_path, archive):
@@ -216,29 +235,100 @@ def test_a_download_that_fails_is_a_native_error_and_leaves_no_part_file(tmp_pat
 
     with pytest.raises(npu_intel.NativeError, match="reset by peer"):
         npu_intel.native_dir(_cache(tmp_path), fetch=fetch)
-    assert list(_home(tmp_path).parent.iterdir()) == []
+    assert _left(_home(tmp_path).parent) == []
+
+
+def test_a_download_the_http_client_gives_up_on_is_a_native_error(tmp_path, archive):
+    import http.client
+
+    def fetch(pinned: npu_intel.Pinned, dest: Path) -> None:
+        dest.write_bytes(b"half")
+        raise http.client.IncompleteRead(b"half", 100)
+
+    with pytest.raises(npu_intel.NativeError, match="could not be downloaded: IncompleteRead"):
+        npu_intel.native_dir(_cache(tmp_path), fetch=fetch)
+    assert _left(_home(tmp_path).parent) == []
+
+
+def test_each_download_goes_to_a_part_file_of_its_own(tmp_path, archive):
+    """Two runs at once (as two processes would be) must not write one part file."""
+    parts: list[Path] = []
+
+    def fetch(pinned: npu_intel.Pinned, dest: Path) -> None:
+        parts.append(dest)
+        archive.fetch(pinned, dest)
+
+    home = npu_intel.native_dir(_cache(tmp_path), fetch=fetch)
+    (home / "openvino.dll").unlink()
+    npu_intel.native_dir(_cache(tmp_path), fetch=fetch)
+    assert len(parts) == 2 and parts[0] != parts[1]
+    assert all(p.parent == home.parent and p.name.endswith(".part") for p in parts)
+
+
+def test_the_download_holds_a_lock_and_a_run_that_waited_reuses_what_it_found(
+    tmp_path, archive, monkeypatch
+):
+    from litetune import envs
+
+    taken: list[Path] = []
+    real = envs._provision_lock
+
+    @contextlib.contextmanager
+    def lock(path: Path, timeout: float):
+        taken.append(path)
+        with real(path, timeout):
+            # Another run finished while this one waited for the lock.
+            if len(taken) == 1:
+                npu_intel.native_dir(_cache(tmp_path / "other"), fetch=archive.fetch)
+                other = _home(tmp_path / "other")
+                target = _home(tmp_path)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                other.rename(target)
+            yield
+
+    monkeypatch.setattr(envs, "_provision_lock", lock)
+    fetched_before = len(archive.fetched)
+    home = npu_intel.native_dir(_cache(tmp_path), fetch=archive.fetch)
+    assert taken[0] == _home(tmp_path)
+    # Only the other run downloaded: this one found its result under the lock.
+    assert len(archive.fetched) == fetched_before + 1
+    assert {p.name: p.read_bytes() for p in home.iterdir()} == _DLLS
+
+
+def test_a_lock_another_run_keeps_is_a_native_error(tmp_path, archive, monkeypatch):
+    from litetune import envs
+
+    @contextlib.contextmanager
+    def lock(path: Path, timeout: float):
+        raise RuntimeError(f"waited {timeout}s for another process")
+        yield
+
+    monkeypatch.setattr(envs, "_provision_lock", lock)
+    with pytest.raises(npu_intel.NativeError, match="held by another run: waited"):
+        npu_intel.native_dir(_cache(tmp_path), fetch=archive.fetch)
+    assert archive.fetched == []
 
 
 def test_an_archive_with_a_native_file_below_its_top_level_is_refused(
     tmp_path, archive, monkeypatch
 ):
     data = _tar({"LiteRtLm.dll": _DLLS["LiteRtLm.dll"], "sub/openvino.dll": _DLLS["openvino.dll"]})
-    pinned = npu_intel.Pinned(archive.pinned.url, hashlib.sha256(data).hexdigest(), 1)
+    pinned = _pin(data)
     monkeypatch.setattr(npu_intel, "NATIVE", pinned)
     archive.data, archive.pinned = data, pinned
     with pytest.raises(npu_intel.NativeError, match="sub/openvino.dll below its top level"):
         npu_intel.native_dir(_cache(tmp_path), fetch=archive.fetch)
-    assert list(_home(tmp_path).parent.iterdir()) == []
+    assert _left(_home(tmp_path).parent) == []
 
 
 def test_an_archive_lacking_a_native_file_is_refused(tmp_path, archive, monkeypatch):
     data = _tar({"LiteRtLm.dll": _DLLS["LiteRtLm.dll"]})
-    pinned = npu_intel.Pinned(archive.pinned.url, hashlib.sha256(data).hexdigest(), 1)
+    pinned = _pin(data)
     monkeypatch.setattr(npu_intel, "NATIVE", pinned)
     archive.data, archive.pinned = data, pinned
     with pytest.raises(npu_intel.NativeError, match="openvino.dll is missing"):
         npu_intel.native_dir(_cache(tmp_path), fetch=archive.fetch)
-    assert list(_home(tmp_path).parent.iterdir()) == []
+    assert _left(_home(tmp_path).parent) == []
 
 
 def test_the_cache_is_under_home_without_xdg_cache_home():
@@ -549,6 +639,7 @@ def _run_sides(
         "PTL",
         60,
         run=runner,
+        start=runner.start,
         probe=probe,
         native=native or native_home,
         system=system,
@@ -594,9 +685,12 @@ def test_the_runner_is_started_with_this_python_isolated_and_a_temp_of_its_own(t
         str(stage / "spec-candidate.json"),
     ]
     assert (stage / "runner.py").read_text(encoding="utf-8") == device_runner.RUNNER_SCRIPT
-    assert kwargs["env"]["TEMP"] == kwargs["env"]["TMP"] == str(stage / "tmp-candidate")
+    assert kwargs["variables"] == {
+        "TEMP": str(stage / "tmp-candidate"),
+        "TMP": str(stage / "tmp-candidate"),
+    }
     assert (stage / "tmp-candidate").is_dir()
-    assert kwargs["timeout"] == 60 and kwargs["stdin"] is subprocess.DEVNULL
+    assert kwargs["timeout"] == 60
     assert (stage / "out-candidate" / "runtime.log").read_text() == npu_log({"kind": "texts"})
     spec = run.spec()
     assert spec["native"] == str(tmp_path / "native")
@@ -1028,6 +1122,12 @@ def test_the_pins_are_checked_before_anything_compiles(compile_ns, monkeypatch, 
     (data / "a.dll").write_bytes(b"dll")
     sdk = types.SimpleNamespace(get_sdk_path=lambda: data)
     monkeypatch.setitem(sys.modules, "ai_edge_litert_sdk_intel", sdk)
+    # openvino/libs, where the SDK's import copies the DLLs and the NPU plugin loads them.
+    libs = tmp_path / "site" / "openvino" / "libs"
+    libs.mkdir(parents=True)
+    (libs / "a.dll").write_bytes(b"dll")
+    openvino = types.SimpleNamespace(__file__=str(libs.parent / "__init__.py"))
+    monkeypatch.setitem(sys.modules, "openvino", openvino)
     versions = {"numpy": "2.5.4", "openvino": "2026.3.0"}
     monkeypatch.setattr(importlib.metadata, "version", lambda d: versions[d])
     pins = {
@@ -1042,7 +1142,18 @@ def test_the_pins_are_checked_before_anything_compiles(compile_ns, monkeypatch, 
     assert "a.dll sha256" in answer["reason"]
     pins["versions"]["openvino"] = "2026.3.0"
     pins["dlls"]["a.dll"] = hashlib.sha256(b"dll").hexdigest()
-    assert compile_ns["pins_problem"](pins)[0] is None
+    problem, found = compile_ns["pins_problem"](pins)
+    assert problem is None
+    assert found["openvino_libs_dlls"]["a.dll"]["path"] == str(libs / "a.dll")
+    # The copy OpenVINO loads, of other bytes (or absent), fails the pins though the SDK's
+    # own is right.
+    (libs / "a.dll").write_bytes(b"old")
+    problem, _ = compile_ns["pins_problem"](pins)
+    assert problem == f"openvino/libs/a.dll sha256 {hashlib.sha256(b'old').hexdigest()}, not " + (
+        hashlib.sha256(b"dll").hexdigest()
+    )
+    (libs / "a.dll").unlink()
+    assert "openvino/libs/a.dll sha256 None" in (compile_ns["pins_problem"](pins)[0] or "")
 
 
 @pytest.mark.parametrize("spec", ['{"answer": "ANSWER"}', "not json"])
@@ -1074,6 +1185,8 @@ class FakeScripts:
     changed_after_compile: dict[str, bytes] = field(default_factory=dict)
     pack_ok: bool = True
     calls: list[tuple[str, str, dict[str, str] | None]] = field(default_factory=list)
+    # (script, timeout) of every run, in order.
+    timeouts: list[tuple[str, int]] = field(default_factory=list)
     temp_existed: bool | None = None
     output_existed_at_pack: bool | None = None
     specs: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -1157,6 +1270,7 @@ class FakeEnv:
     def run(
         self, args: list[str], timeout: int = 3600, env: dict[str, str] | None = None
     ) -> subprocess.CompletedProcess[str]:
+        self.scripts.timeouts.append((Path(args[1]).stem, timeout))
         code = self.scripts.answer(self.name, args, None if env is None else dict(env))
         return subprocess.CompletedProcess(args, code, "", "")
 
@@ -1169,7 +1283,12 @@ def windows(monkeypatch):
 
 
 def _compile(
-    tmp_path: Path, scripts: FakeScripts, *, vision: bool = False, soc: str | None = None
+    tmp_path: Path,
+    scripts: FakeScripts,
+    *,
+    vision: bool = False,
+    soc: str | None = None,
+    **kwargs: Any,
 ) -> NpuResult:
     source = tmp_path / "graft.litertlm"
     source.write_bytes(b"int8 graft")
@@ -1182,6 +1301,7 @@ def _compile(
         soc or scripts.soc,
         output,
         vision=vision,
+        **kwargs,
     )
 
 
@@ -1277,3 +1397,173 @@ def test_compile_writes_over_no_file(tmp_path, windows):
     with pytest.raises(EmbeddingNpuError) as caught:
         _compile(tmp_path, FakeScripts())
     assert caught.value.cause == "input" and output.read_bytes() == b"theirs"
+
+
+def test_compile_gives_its_timeout_to_every_script(tmp_path, windows):
+    scripts = FakeScripts()
+    _compile(tmp_path, scripts, timeout=1234)
+    assert scripts.timeouts == [("cut", 1234), ("compile", 1234), ("pack", 1234)]
+
+
+# -- run_local_script and the answer it reads ---------------------------------------------
+
+
+@dataclass
+class ScriptEnv:
+    """A `StageEnv` whose `run` raises `raises`, or exits `code` after writing `answer` (a
+    JSON value, or None for no file) where the spec says."""
+
+    raises: BaseException | None = None
+    code: int = 0
+    answer: Any = None
+    stderr: str = ""
+    name: str = "embed-export"
+
+    def run(
+        self, args: list[str], timeout: int = 3600, env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        if self.raises is not None:
+            raise self.raises
+        spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+        if self.answer is not None:
+            Path(spec["answer"]).write_text(json.dumps(self.answer), encoding="utf-8")
+        return subprocess.CompletedProcess(args, self.code, "", self.stderr)
+
+
+@pytest.mark.parametrize(
+    ("env", "says"),
+    [
+        (
+            ScriptEnv(raises=subprocess.TimeoutExpired("python", 7)),
+            "the cut did not finish within 7s",
+        ),
+        (ScriptEnv(raises=PermissionError("denied")), "the cut could not be started: denied"),
+        (ScriptEnv(code=1, stderr="Traceback: boom"), "the cut exited 1"),
+        (ScriptEnv(answer=["ok"]), "the cut's answer is not an object"),
+        (
+            ScriptEnv(answer={"ok": True}, code=5, stderr="late"),
+            "the cut answered ok but exited 5: late",
+        ),
+    ],
+)
+def test_a_script_that_did_not_answer_ok_is_a_run_failure_naming_why(tmp_path, env, says):
+    with pytest.raises(EmbeddingNpuError) as caught:
+        npu_intel.run_local_script(env, "pass", "cut", {}, tmp_path, 7)
+    assert caught.value.cause == "run" and says in str(caught.value)
+    if env.stderr == "Traceback: boom":
+        assert "Traceback: boom" in str(caught.value)
+
+
+def test_a_script_that_answered_ok_and_exited_0_is_its_answer(tmp_path):
+    env = ScriptEnv(answer={"ok": True, "parts": {}})
+    got = npu_intel.run_local_script(env, "pass", "cut", {"a": 1}, tmp_path, 7)
+    assert got == {"ok": True, "parts": {}}
+
+
+# -- the runner: libraries, the query, the cache directory -----------------------------------
+
+
+def test_the_runner_lists_its_libraries_while_the_engine_is_alive(tmp_path):
+    lib = FakeLib(_vec)
+    ns = runner_namespace()
+    seen: list[list[str]] = []
+
+    def listing(native: str, watched: Any = ()) -> list[dict[str, Any]]:
+        seen.append(list(lib.calls))
+        return [{"path": "x", "bytes": 1, "sha256": "00"}]
+
+    ns["loaded_libraries"] = listing
+    spec = _texts_spec(tmp_path, ["a", "b"])
+    assert ns["main"](["r", str(spec)], load=lambda _n: lib) == 0
+    (calls,) = seen
+    assert "litert_lm_embedding_engine_compute_embedding" in calls
+    assert "litert_lm_embedding_engine_delete" not in calls
+    assert "litert_lm_embedding_options_delete" not in calls
+    run = json.loads((tmp_path / "out" / "run.json").read_text())
+    assert run["libraries"] == [{"path": "x", "bytes": 1, "sha256": "00"}]
+
+
+# The query as measured on the Panther Lake laptop (2026-12-04), with Intel's PCI vendor id
+# added to the match.
+MEASURED_QUERY = (
+    "try { $d = @(Get-PnpDevice -PresentOnly -Class ComputeAccelerator -ErrorAction Stop) } "
+    "catch { if ($_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*') { exit 0 }; "
+    "[Console]::Error.WriteLine($_.ToString()); exit 3 }; $d | ForEach-Object { if "
+    "($_.InstanceId -match 'VEN_8086&DEV_([0-9A-Fa-f]{4})') { $Matches[1].ToUpper() + "
+    '"`t" + $_.FriendlyName } }'
+)
+
+
+def test_read_npu_asks_the_measured_query_for_intels_devices_only():
+    seen: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(argv)
+        return _proc("")
+
+    # A class with no device: exit 0 and nothing printed, which is no NPU, not a failure.
+    assert npu_intel.read_npu(run) == NpuFacts((), ())
+    assert seen[0] == ["powershell", "-NoProfile", "-NonInteractive", "-Command", MEASURED_QUERY]
+
+
+def test_read_npu_fails_with_what_powershell_wrote_when_the_query_errs():
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return _proc("", code=3, stderr="The term 'Get-PnpDevice' is not recognized")
+
+    with pytest.raises(npu_intel.NpuProbeError) as caught:
+        npu_intel.read_npu(run)
+    assert "exited 3" in str(caught.value) and "not recognized" in str(caught.value)
+
+
+def test_a_library_of_another_name_loaded_from_the_cache_directory_fails():
+    native = "C:\\w\\native"
+    libs = [_lib(native, n) for n in npu_intel.NATIVE_LIBRARIES]
+    libs.append({"path": f"{native}\\planted.dll", "sha256": "ab" * 32})
+    problem = npu_intel.library_problem(libs, native) or ""
+    assert f"{native}\\planted.dll" in problem and "holds no file of that name" in problem
+
+
+def test_the_runner_is_started_guarded_by_default():
+    assert npu_intel.start_runner is envs._run_guarded
+
+
+def test_a_runner_that_times_out_keeps_what_it_had_said(tmp_path):
+    def start(argv: Any, timeout: float, variables: Any = None) -> Any:
+        raise subprocess.TimeoutExpired(
+            argv, timeout, output="half way", stderr=b"DispatchDelegate"
+        )
+
+    runner = FakeRunner(lambda: FakeLib(_vec))
+    work = tmp_path / "work"
+    work.mkdir()
+    (tmp_path / "native").mkdir()
+    result = npu_intel.run_sides(
+        [("candidate", _model(tmp_path))],
+        _texts_common(tmp_path, ["one"]),
+        work,
+        "PTL",
+        60,
+        run=runner,
+        start=start,
+        native=lambda: tmp_path / "native",
+        system="win32",
+        machine="AMD64",
+    )
+    failure = result.sides["candidate"].failure or ""
+    assert failure.startswith("the runner did not finish within 60s;")
+    # The reason is said once, with no "(exit ...)" made of it.
+    assert "(exit" not in failure and failure.count("did not finish") == 1
+    assert "the runner printed: half way" in failure
+    assert "the runtime's last words: DispatchDelegate" in failure
+
+
+def test_a_native_file_that_vanishes_while_read_counts_as_not_whole(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+
+    def gone(home: Path) -> str | None:
+        raise FileNotFoundError(2, "No such file or directory", str(home / "LiteRtLm.dll"))
+
+    monkeypatch.setattr(npu_intel, "_native_problem", gone)
+    problem = npu_intel._native_whole(home)
+    assert problem is not None and "could not be read whole" in problem

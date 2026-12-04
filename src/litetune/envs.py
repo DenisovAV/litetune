@@ -3989,13 +3989,16 @@ NPU_LLM = StageEnv(
 # the towers, Google's file fetched, an image checkpoint's splice, and an Intel NPU compile's
 # cut and pack (`npu_intel`). Its own, without EXPORT's litert-torch, because litert-torch
 # requires litert-converter, which publishes no Windows wheel (`wheels`), and the Intel compile
-# runs on the Windows machine with the NPU. Nothing here imports litert-torch: the scripts
+# runs on Windows x86-64 (it needs no NPU). Nothing here imports litert-torch: the scripts
 # import numpy, huggingface_hub and litert_lm_builder, and the Intel cut ai_edge_litert's
 # schema and flatbuffers. The versions are the ones EXPORT resolved to for those packages
-# (`pip freeze` of its environment on this project's Mac, 2026-12-04), so a file written here
-# is the file EXPORT wrote; protobuf is pinned because litert_lm_builder serialises the
-# metadata with it. ai-edge-litert 2.3.0 rather than EXPORT's nightly: its schema module is the
-# one the Intel compile environment (`NPU_INTEL`) reads the cut with.
+# (`pip freeze` of its environment on this project's Mac, 2026-12-04); on one banking77 text
+# checkpoint (2026-12-04) the int8 and int4 files written here equalled EXPORT's section by
+# section, the headers differing only in the uuid and creation_timestamp litert-lm-builder
+# stamps on every pack. numpy 2.0.2 has no wheel for Python 3.13 or later (`wheels`), so this
+# environment installs on 3.12 at the newest. protobuf is pinned because litert_lm_builder
+# serialises the metadata with it. ai-edge-litert 2.3.0 rather than EXPORT's nightly: its
+# schema module is the one the Intel compile environment (`NPU_INTEL`) reads the cut with.
 EMBED_EXPORT = StageEnv(
     name="embed-export",
     requirements=(
@@ -4010,8 +4013,9 @@ EMBED_EXPORT = StageEnv(
 
 # `convert --npu PTL|LNL` (npu_intel): LiteRT's AOT compiler with the Intel OpenVINO plugin, on
 # the Windows x86-64 machine litetune runs on. The versions are the `pip freeze` of the
-# environment the 2026-11-01 compiles measured in MEASUREMENTS.md ran in; numpy 2.5.4 requires
-# Python 3.12 or later.
+# environment the 2026-11-01 compiles measured in MEASUREMENTS.md ran in. numpy 2.5.4 has no
+# wheel below Python 3.12 (`wheels`), and EMBED_EXPORT's numpy 2.0.2 none from 3.13: the Intel
+# convert, which needs both, runs on Python 3.12 exactly.
 #
 # ai-edge-litert-sdk-intel 2.3.0 is published as a source distribution only. Its setup.py
 # downloads OpenVINO 2026.3.1's Windows archive while it builds and copies the two NPU compiler

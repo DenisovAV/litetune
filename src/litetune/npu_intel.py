@@ -3,7 +3,9 @@
 
 Every step here is one the hand-made measurements took (MEASUREMENTS.md, "The same fine-tune
 on Intel Panther Lake and Lunar Lake"; measurements/2026-11-01-eg2-lunar-lake and
-2026-11-05-eg2-image-intel in the project tree), ported, not changed:
+2026-11-05-eg2-image-intel in the project tree), ported with one change: the measured runs
+started the runner through PsExec in the desktop session, and verify starts it here as a
+local child process of litetune's:
 
 **convert** (`compile_for_intel`):
   1. in `envs.EMBED_EXPORT`: the int8 graft's text encoder cut out with its weights inline and
@@ -22,20 +24,25 @@ on Intel Panther Lake and Lunar Lake"; measurements/2026-11-01-eg2-lunar-lake an
      `NPUW_ONLINE_PIPELINE=NONE` (`COMPILE_OPTIONS`) -- without the latter NPUW split each
      signature into ~30 compiled pieces, the file 911.9 MB and 20.6 ms per text on PTL
      against 635.2 MB and 12.3 ms;
-  3. in `envs.EMBED_EXPORT`: every signature one DISPATCH_OP, the stamp `IntelOpenVINO`/<SoC>,
-     every signature's inputs and outputs as cut; the compiled encoder packed with the
-     graft's metadata, tokenizer and embedder (Google's Qualcomm section order, as
-     `embedding_npu`) and read back. An image checkpoint's PTL file is then Google's
-     `embeddinggemma-2-text-vision-440m_Intel_PTL.litertlm` with its text encoder replaced
-     (`embedding_vision.splice_npu`); Google publishes no LNL text-vision file, so an LNL
-     file packs both compiled encoders with the CPU text-vision file's other sections.
+  3. the compiled file read in `envs.NPU_INTEL` (the compile script's `describe`) and checked
+     in litetune's own process (`check_compiled`): every signature one DISPATCH_OP, the stamp
+     `IntelOpenVINO`/<SoC>, every signature's inputs and outputs as cut; then, in
+     `envs.EMBED_EXPORT`, the compiled encoder packed with the graft's metadata, tokenizer and
+     embedder (Google's Qualcomm section order, as `embedding_npu`) and read back. An image
+     checkpoint's PTL file is then Google's `embeddinggemma-2-text-vision-440m_Intel_PTL.litertlm`
+     with its text encoder replaced (`embedding_vision.splice_npu`); Google publishes no LNL
+     text-vision file, so an LNL file packs both compiled encoders with the CPU text-vision
+     file's other sections.
 
-The compile needs no NPU of its own; the AOT compiler ships for Windows x86-64 only.
+The compile needs no NPU of its own; litetune runs the compile on Windows x86-64 only, the
+setup it was measured on.
 
 **verify** (`run_sides`): flutter_edge_ai's Windows native archive (`NATIVE`) is downloaded
 into litetune's cache once, held to its sha256, and each of its files to its own
 (`NATIVE_FILES`); `device_runner`'s runner then embeds every input in a process of its own,
-started with the Python running litetune, one side after another, and writes the vectors as
+started with the Python running litetune as a guarded stage (`envs._run_guarded`: on Windows
+in a job object, so whatever ends litetune ends it too), one side after another, and writes
+the vectors as
 `embedding_verify`'s engine scripts write them. Google's Intel file for the SoC
 (`GOOGLE_INTEL_FILES`) is the base for `--with-base`. An ssh session reaches the NPU as a
 desktop session does: on the Panther Lake laptop of the measurements, all four signatures of
@@ -48,7 +55,9 @@ PTL file on LNL: "Encountered unresolved custom op: DISPATCH_OP").
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import http.client
 import json
 import logging
 import ntpath
@@ -123,9 +132,6 @@ NATIVE = Pinned(
     "9b550ad40c5ef33346596d21df9498217eb96662a7bd457272b6c5e6742d5d59",
     104_948_433,
 )
-# The oldest Python the compile environment installs on: numpy 2.5.4 (`envs.NPU_INTEL`)
-# requires 3.12 (PyPI, read 2026-11-12).
-COMPILE_MIN_PYTHON = (3, 12)
 # What the compile environment must hold before it compiles, checked by the compile itself
 # (`_COMPILE_SCRIPT`'s `pins_problem`): `envs.NPU_INTEL`'s pins, and the sha256 of the two NPU
 # compiler DLLs the SDK's setup.py extracts from OpenVINO 2026.3.1's Windows archive
@@ -249,8 +255,8 @@ def host_problem(system: str | None = None, machine: str | None = None) -> str |
     if system == "win32" and machine in ("amd64", "x86_64"):
         return None
     return (
-        f"an Intel NPU file is compiled and run on the Windows x86-64 machine with that NPU "
-        f"(this is {system} {machine}): run litetune there"
+        f"an Intel NPU file is compiled on a Windows x86-64 machine and run on one with that "
+        f"NPU (this is {system} {machine}): run litetune there"
     )
 
 
@@ -259,14 +265,29 @@ def host_problem(system: str | None = None, machine: str | None = None) -> str |
 # ---------------------------------------------------------------------------
 
 Run = Callable[..., "subprocess.CompletedProcess[str]"]
-# How `run_sides` starts the runner and `read_npu` asks PowerShell, when given nothing else;
-# tests replace it.
+# How `read_npu` asks PowerShell, when given nothing else; tests replace it.
 process: Run = subprocess.run
+# How `run_sides` starts the runner, when given nothing else: (argv, timeout, variables set
+# over the host's environment), the output captured. Guarded as `StageEnv.run` guards a
+# stage (`envs._run_guarded`; on Windows a job object): Ctrl-Break, a closed console or
+# litetune's own end take the runner with it. Tests replace it.
+Start = Callable[
+    [Sequence[str], float, Mapping[str, str] | None], "subprocess.CompletedProcess[str]"
+]
+start_runner: Start = envs._run_guarded
 
-# PnP's present compute accelerators: one line per device, its PCI device id and its name.
+# PnP's present compute accelerators of Intel's PCI vendor id (8086): one line per device, its
+# PCI device id and its name. Measured on the Panther Lake laptop on 2026-12-04 (without the
+# VEN_8086 part, which was added after): the ComputeAccelerator class exits 0 and prints
+# `B03E<tab>Intel(R) NPU`; a class with no device exits 0 and prints nothing; an unknown
+# cmdlet exits 3 with the error on stderr. The earlier `-ErrorAction SilentlyContinue` form
+# exited 1 with an empty stderr when no device matched, so "no NPU" read as PowerShell
+# failing.
 _NPU_QUERY = (
-    "Get-PnpDevice -PresentOnly -Class ComputeAccelerator -ErrorAction SilentlyContinue | "
-    "ForEach-Object { if ($_.InstanceId -match 'DEV_([0-9A-Fa-f]{4})') "
+    "try { $d = @(Get-PnpDevice -PresentOnly -Class ComputeAccelerator -ErrorAction Stop) } "
+    "catch { if ($_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*') { exit 0 }; "
+    "[Console]::Error.WriteLine($_.ToString()); exit 3 }; "
+    "$d | ForEach-Object { if ($_.InstanceId -match 'VEN_8086&DEV_([0-9A-Fa-f]{4})') "
     '{ $Matches[1].ToUpper() + "`t" + $_.FriendlyName } }'
 )
 PROBE_TIMEOUT_S = 60
@@ -453,7 +474,15 @@ def cache_root(environ: Mapping[str, str] | None = None) -> Path:
 
 
 def _native_whole(home: Path) -> str | None:
-    """Why `home` is not every file of `NATIVE_FILES` at its size and sha256, or None."""
+    """Why `home` is not every file of `NATIVE_FILES` at its size and sha256, or None. A file
+    that goes while it is read (another run replacing the directory) is a reason too."""
+    try:
+        return _native_problem(home)
+    except OSError as exc:
+        return f"{home} could not be read whole: {exc}"
+
+
+def _native_problem(home: Path) -> str | None:
     for name, (size, sha) in NATIVE_FILES.items():
         path = home / name
         if not path.is_file():
@@ -467,19 +496,44 @@ def _native_whole(home: Path) -> str | None:
 
 def native_dir(environ: Mapping[str, str] | None = None, fetch: Fetch = download) -> Path:
     """The pinned archive's files under litetune's cache, each held to its size and sha256 on
-    every call; downloaded and extracted when they are not all there. Raises NativeError."""
+    every call; downloaded and extracted when they are not all there. Two runs at once
+    serialise on a file lock beside the directory, and one that waited uses what the other
+    published. Raises NativeError."""
     root = cache_root(environ) / "intel-native"
     home = root / f"{NATIVE_TAG}-{NATIVE.sha256[:16]}"
     if home.is_dir() and _native_whole(home) is None:
         return home
     root.mkdir(parents=True, exist_ok=True)
-    part = root / f"{NATIVE.name}.part"
+    # An allowance, not a measurement: another run's download and extraction.
+    wait = 2 * transfer_timeout(NATIVE.bytes)
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(envs._provision_lock(home, wait))
+        except RuntimeError as exc:
+            raise NativeError(f"the native libraries' cache is held by another run: {exc}") from exc
+        if home.is_dir() and _native_whole(home) is None:
+            return home
+        _fetch_native(root, home, fetch)
+    return home
+
+
+def _fetch_native(root: Path, home: Path, fetch: Fetch) -> None:
+    """Download `NATIVE` into a part file of this call's own under `root`, hold it to its size
+    and sha256, extract `NATIVE_FILES` and publish them as `home`. Raises NativeError."""
+    handle, part_name = tempfile.mkstemp(prefix=f".{NATIVE.name}.", suffix=".part", dir=root)
+    os.close(handle)
+    part = Path(part_name)
     try:
         fetch(NATIVE, part)
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         part.unlink(missing_ok=True)
         raise NativeError(f"{NATIVE.url} could not be downloaded: {exc}") from exc
     try:
+        size = part.stat().st_size
+        if size != NATIVE.bytes:
+            raise NativeError(
+                f"{NATIVE.url} downloaded {size:,} of {NATIVE.bytes:,} bytes: not the pinned file"
+            )
         found = _sha256(part)
         if found != NATIVE.sha256:
             raise NativeError(
@@ -508,7 +562,6 @@ def native_dir(environ: Mapping[str, str] | None = None, fetch: Fetch = download
                 shutil.rmtree(staging, ignore_errors=True)
     finally:
         part.unlink(missing_ok=True)
-    return home
 
 
 # ---------------------------------------------------------------------------
@@ -542,6 +595,7 @@ def run_sides(
     *,
     events: EventStream | None = None,
     run: Run | None = None,
+    start: Start | None = None,
     probe: Callable[[], NpuFacts] | None = None,
     native: Callable[[], Path] | None = None,
     system: str | None = None,
@@ -628,7 +682,7 @@ def run_sides(
         spec_path.write_text(json.dumps(side_spec, ensure_ascii=False), encoding="utf-8")
         if events:
             events.note(f"npu {soc}: embedding {rows} inputs with the {name}")
-        code = _run_runner(run, runner, spec_path, side_dir, tmp, timeout)
+        code = _run_runner(start or start_runner, runner, spec_path, side_dir, tmp, timeout)
         out[name] = _side(name, side_dir, rows, work, models[name], expected, str(home), code)
         if out[name].failure is not None and name == sides[0][0]:
             break
@@ -637,31 +691,40 @@ def run_sides(
 
 
 def _run_runner(
-    run: Run, runner: Path, spec: Path, out_dir: Path, tmp: Path, timeout: int
+    start: Start, runner: Path, spec: Path, out_dir: Path, tmp: Path, timeout: int
 ) -> int | str:
-    """The runner on `spec` with the Python running litetune, isolated (`-I`); its stdout to
-    `out_dir/runner.out`, the runtime's stderr to `out_dir/runtime.log`, %TEMP% in `tmp` (the
-    OpenVINO dispatch stages its weights bank there). Its exit code, or why there is none."""
+    """The runner on `spec` with the Python running litetune, isolated (`-I`), started by
+    `start`; what it wrote to stdout kept as `out_dir/runner.out`, the runtime's stderr as
+    `out_dir/runtime.log` (on a timeout too, as far as it came), %TEMP% in `tmp` (the
+    OpenVINO dispatch stages its weights bank there). Its exit code, or why there is none.
+
+    The output is held in memory until the runner ends. The runtime logs per engine, not per
+    input: on the Panther Lake laptop (2026-12-04) the runner's stderr was 13,497 bytes for 3
+    texts and for 300 alike."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, "TEMP": str(tmp), "TMP": str(tmp)}
-    with (
-        (out_dir / "runner.out").open("w", encoding="utf-8") as stdout,
-        (out_dir / "runtime.log").open("w", encoding="utf-8") as stderr,
-    ):
-        try:
-            proc = run(
-                [sys.executable, "-I", str(runner), str(spec)],
-                stdout=stdout,
-                stderr=stderr,
-                stdin=subprocess.DEVNULL,
-                env=env,
-                timeout=timeout,
-            )
-        except subprocess.TimeoutExpired:
-            return f"did not finish within {timeout}s"
-        except OSError as exc:
-            return f"could not be started: {exc}"
+    try:
+        proc = start(
+            [sys.executable, "-I", str(runner), str(spec)],
+            timeout,
+            {"TEMP": str(tmp), "TMP": str(tmp)},
+        )
+    except subprocess.TimeoutExpired as exc:
+        _keep_output(out_dir, exc.output, exc.stderr)
+        return f"did not finish within {timeout}s"
+    except OSError as exc:
+        _keep_output(out_dir, None, None)
+        return f"could not be started: {exc}"
+    _keep_output(out_dir, proc.stdout, proc.stderr)
     return int(proc.returncode)
+
+
+def _keep_output(out_dir: Path, stdout: str | bytes | None, stderr: str | bytes | None) -> None:
+    """The runner's stdout and stderr as `runner.out` and `runtime.log` in `out_dir`. Bytes a
+    guarded stage could not decode as UTF-8 come back as surrogates, and are written back as
+    the bytes they were."""
+    for name, text in (("runner.out", stdout), ("runtime.log", stderr)):
+        data = text if isinstance(text, bytes) else (text or "").encode("utf-8", "surrogateescape")
+        (out_dir / name).write_bytes(data)
 
 
 def _stage_images(paths: Sequence[str], digests: Sequence[str], dest: Path) -> list[dict[str, str]]:
@@ -706,7 +769,8 @@ def _side(
         tail = log.strip()[-600:]
         return SideRun(
             report,
-            f"{failure} (exit {code})"
+            failure
+            + (f" (exit {code})" if isinstance(code, int) else "")
             + (f"; the runner printed: {said}" if said else "")
             + (f"; the runtime's last words: {tail}" if tail else ""),
         )
@@ -736,8 +800,8 @@ def library_problem(libraries: Any, native: str) -> str | None:
     """Why the libraries the runner listed do not show the run on the pinned native archive:
     `NATIVE_LIBRARIES` each loaded, every library of the archive's file list (`NATIVE_FILES`)
     or named like LiteRT-LM, its dispatch or OpenVINO loaded from `native`, the archive's
-    directory, and every one of the archive's files the bytes pinned for it. None when they
-    do."""
+    directory, every library loaded from that directory one of the archive's files, and
+    every one of the archive's files the bytes pinned for it. None when they do."""
     listed = [x for x in libraries if isinstance(x, dict)] if isinstance(libraries, list) else []
     home = ntpath.normcase(ntpath.normpath(native))
     names = {ntpath.basename(str(x.get("path", ""))).lower() for x in listed}
@@ -749,20 +813,29 @@ def library_problem(libraries: Any, native: str) -> str | None:
             "run is not shown on the pinned native archive"
         )
     stray = []
+    foreign = []
     changed = []
     for x in listed:
         path = str(x.get("path", ""))
         name = ntpath.basename(path).lower()
-        if name not in archive and not name.startswith(NATIVE_PREFIXES):
+        in_home = ntpath.normcase(ntpath.dirname(ntpath.normpath(path))) == home
+        if in_home and name not in archive:
+            foreign.append(path)
+        elif name not in archive and not name.startswith(NATIVE_PREFIXES):
             continue
-        if ntpath.normcase(ntpath.dirname(ntpath.normpath(path))) != home:
+        elif not in_home:
             stray.append(path)
-        elif name in archive and x.get("sha256") != archive[name]:
+        elif x.get("sha256") != archive[name]:
             changed.append(f"{path} (sha256 {x.get('sha256') or x.get('error') or 'unread'})")
     if stray:
         return (
             f"the run loaded {', '.join(stray)} from outside the pinned native archive's "
             f"directory {native}"
+        )
+    if foreign:
+        return (
+            f"the run loaded {', '.join(foreign)} from the pinned native archive's directory "
+            f"{native}, and the archive holds no file of that name"
         )
     if changed:
         return f"the run loaded {', '.join(changed)}, not the pinned archive's bytes"
@@ -1143,8 +1216,14 @@ def compile_part(part, soc, options):
 
 def pins_problem(pins):
     """Why the environment is not the pinned one -- a distribution of another version, an
-    NPU compiler DLL of another sha256 -- or None. Also returns what was found."""
-    found = {"versions": {}, "dlls": {}}
+    NPU compiler DLL of another sha256, in the SDK's `data` directory or in openvino/libs --
+    or None. Also returns what was found.
+
+    Importing the SDK copies the two DLLs from its `data` directory into openvino/libs, where
+    OpenVINO's NPU plugin loads them from, and skips a file already there at the same size
+    (ai_edge_litert_sdk_intel 2.3.0, `_ensure_compiler_in_openvino_libs`); so both copies
+    are held to the pins."""
+    found = {"versions": {}, "dlls": {}, "openvino_libs_dlls": {}}
     wrong = []
     for dist, want in pins["versions"].items():
         try:
@@ -1155,15 +1234,18 @@ def pins_problem(pins):
         if got != want:
             wrong.append(f"{dist} {got}, not {want}")
     import ai_edge_litert_sdk_intel
+    import openvino
 
     sdk = ai_edge_litert_sdk_intel.get_sdk_path()
-    for name, want in pins["dlls"].items():
-        path = pathlib.Path(sdk) / name if sdk else None
-        got = (hashlib.sha256(path.read_bytes()).hexdigest()
-               if path is not None and path.is_file() else None)
-        found["dlls"][name] = {"path": str(path) if path else None, "sha256": got}
-        if got != want:
-            wrong.append(f"{name} sha256 {got}, not {want}")
+    libs = pathlib.Path(openvino.__file__).parent / "libs"
+    for key, where, folder in (("dlls", "", sdk), ("openvino_libs_dlls", "openvino/libs/", libs)):
+        for name, want in pins["dlls"].items():
+            path = pathlib.Path(folder) / name if folder else None
+            got = (hashlib.sha256(path.read_bytes()).hexdigest()
+                   if path is not None and path.is_file() else None)
+            found[key][name] = {"path": str(path) if path else None, "sha256": got}
+            if got != want:
+                wrong.append(f"{where}{name} sha256 {got}, not {want}")
     return ("; ".join(wrong) or None), found
 
 
@@ -1179,7 +1261,8 @@ def main(spec):
         if "error" in got:
             return {"ok": False, "cause": "compile", "reason": f"{part['name']}: {got['error']}"}
         parts[part["name"]] = got
-    return {"ok": True, "parts": parts, "versions": found["versions"], "dlls": found["dlls"]}
+    return {"ok": True, "parts": parts, "versions": found["versions"], "dlls": found["dlls"],
+            "openvino_libs_dlls": found["openvino_libs_dlls"]}
 
 
 if __name__ == "__main__":
@@ -1524,6 +1607,7 @@ def compile_for_intel(
             "options": COMPILE_OPTIONS,
             "environment": {"name": npu_env.name, "identity": npu_env.identity},
             "npu_compiler_dlls": answer.get("dlls") or {},
+            "npu_compiler_dlls_openvino_libs": answer.get("openvino_libs_dlls") or {},
             "wall_s": compile_wall_s,
         },
         "rms_norm": cut["text_encoder"]["rms_norm"],

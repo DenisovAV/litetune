@@ -166,6 +166,8 @@ class FakeAdb:
     drift: set[str] = field(default_factory=set)
     # The runner's own refusal, per side.
     runner_error: dict[str, str] = field(default_factory=dict)
+    # Sides whose runner process dies before it writes anything.
+    silent: set[str] = field(default_factory=set)
     # Calls that fail: the first argv word (or "shell:<first word of the command>") -> stderr.
     fail: dict[str, str] = field(default_factory=dict)
     # Files whose pull fails, by name.
@@ -315,7 +317,8 @@ class FakeAdb:
             side = spec["out_name"].rsplit("-", 3)[0]
             self.ran.append(side)
             self._log += self.logcat_for.get(side, npu_logcat(spec))
-            emulate_runner(self, spec)
+            if side not in self.silent:
+                emulate_runner(self, spec)
             return self.instrument_output
         raise AssertionError(f"unexpected shell command {command!r}")
 

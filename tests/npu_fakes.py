@@ -1,10 +1,10 @@
 """Stand-ins for the process `npu_intel.run_sides` starts and the C API the device runner calls.
 
-`FakeRunner` takes the place of `npu_intel.process` (`subprocess.run`): asked the PowerShell
-NPU query, it answers with `npu_answer`; asked to start the runner, it runs the real
-`device_runner.RUNNER_SCRIPT` on the spec it was given, in this process, over `FakeLib`
-instead of LiteRtLm.dll, and writes to the `stdout=`/`stderr=` handles it is passed what the
-process would: what the runner printed to runner.out, the runtime's log to runtime.log. So
+`FakeRunner` takes the place of `npu_intel.process` (`subprocess.run`), which answers the
+PowerShell NPU query with `npu_answer`, and its `start` that of `npu_intel.start_runner`
+(`envs._run_guarded`): it runs the real `device_runner.RUNNER_SCRIPT` on the spec it was
+given, in this process, over `FakeLib` instead of LiteRtLm.dll, and returns as captured
+output what the process would print: the runner's stdout, the runtime's log on stderr. So
 everything litetune writes for the runner and reads back from it is the real thing; only the
 process and the runtime are not.
 
@@ -16,10 +16,10 @@ from __future__ import annotations
 
 import json
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Any
+from typing import Any
 
 from litetune import npu_intel
 from litetune.device_runner import RUNNER_SCRIPT
@@ -168,19 +168,24 @@ class FakeRunner:
 
     def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         self.calls.append((list(argv), kwargs))
-        if argv[0] == "powershell":
-            return subprocess.CompletedProcess(argv, 0, npu_answer(self.facts), "")
+        assert argv[0] == "powershell", argv
+        return subprocess.CompletedProcess(argv, 0, npu_answer(self.facts), "")
+
+    def start(
+        self, argv: Sequence[str], timeout: float, variables: Mapping[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        """`npu_intel.start_runner`: (argv, timeout, variables), the output captured."""
+        self.calls.append((list(argv), {"timeout": timeout, "variables": variables}))
         spec_path = Path(argv[-1])
         name = spec_path.stem.removeprefix("spec-")
         self.ran.append(name)
         if name in self.raises:
             raise self.raises[name]
-        stdout: IO[str] = kwargs["stdout"]
-        stderr: IO[str] = kwargs["stderr"]
-        stdout.write(self.printed.get(name, ""))
+        printed = self.printed.get(name, "")
         if name in self.crash:
-            stderr.write(self.runtime_log.get(name, ""))
-            return subprocess.CompletedProcess(argv, self.crash[name])
+            return subprocess.CompletedProcess(
+                list(argv), self.crash[name], printed, self.runtime_log.get(name, "")
+            )
         spec = json.loads(spec_path.read_text(encoding="utf-8"))
         given = spec_path
         if name in self.model_bytes:
@@ -202,5 +207,9 @@ class FakeRunner:
                 for d, n in self.libraries.get(name, loaded(spec["native"]))
             ]
             run_path.write_text(json.dumps(run), encoding="utf-8")
-        stderr.write(self.runtime_log.get(name, npu_log(spec)))
-        return subprocess.CompletedProcess(argv, self.exit_code.get(name, code))
+        return subprocess.CompletedProcess(
+            list(argv),
+            self.exit_code.get(name, code),
+            printed,
+            self.runtime_log.get(name, npu_log(spec)),
+        )

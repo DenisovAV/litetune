@@ -1390,7 +1390,8 @@ SHADOWABLE_MODULES = frozenset(sys.stdlib_module_names) | frozenset(
         "PIL", "ai_edge_litert", "ai_edge_litert_sdk_intel", "ai_edge_litert_sdk_qualcomm",
         "flatbuffers", "google",
         "huggingface_hub", "jinja2", "litert_lm", "litert_lm_builder", "litert_torch",
-        "litetune", "numpy", "packaging", "peft", "sentence_transformers", "tomli", "torch",
+        "litetune", "numpy", "openvino", "packaging", "peft", "sentence_transformers", "tomli",
+        "torch",
         "transformers", "yaml",
         # Standard from 3.11, so not in 3.10's stdlib_module_names; the scripts
         # fall back to tomli there.
@@ -1796,6 +1797,13 @@ def convert_facts(model: Path) -> tuple[ConvertFacts | None, str]:
 def npu_target_of(model: Path) -> str | None:
     """The SoC `model` was compiled for, when the report beside it is `convert --npu`'s
     and names this file's sha256; else None."""
+    bound = npu_binding_of(model)
+    return bound[0] if bound is not None else None
+
+
+def npu_binding_of(model: Path) -> tuple[str, str] | None:
+    """The SoC `model` was compiled for and the bare sha256 `convert --npu`'s report beside
+    it binds, when that report names this file's sha256; else None."""
     report_path = Path(model).parent / REPORT_NAME
     try:
         report = json.loads(report_path.read_text(encoding="utf-8"))
@@ -1806,10 +1814,11 @@ def npu_target_of(model: Path) -> str | None:
     npu = report.get("npu")
     if report.get("kind") != "npu" or not isinstance(npu, dict):
         return None
-    if f"sha256:{npu.get('sha256')}" != hash_file(model):
+    sha = npu.get("sha256")
+    if not isinstance(sha, str) or f"sha256:{sha}" != hash_file(model):
         return None
     soc = npu.get("soc")
-    return soc if isinstance(soc, str) else None
+    return (soc, sha) if isinstance(soc, str) else None
 
 
 def weights_of(model: Path) -> tuple[str | None, str]:
@@ -2121,7 +2130,8 @@ def verify_embedding(
         )
     if not Path(job.model).is_file():
         return refuse(CANDIDATE_CHECK, f"--model {job.model}: no such file")
-    soc = npu_target_of(job.model)
+    bound = npu_binding_of(job.model)
+    soc = bound[0] if bound is not None else None
     # On a phone (a Qualcomm SoC) or on this machine (an Intel one), read from the report.
     on_phone = False
     if on_npu:
@@ -2663,10 +2673,16 @@ def verify_embedding(
                 )
             else:
                 events.note(f"embedding {len(inputs)} {kind} on this machine's {soc} NPU")
+                # The budget is each runner process's, one side after another.
                 device_run = npu_intel.run_sides(
-                    npu_sides, npu_common, work, soc, budget * len(npu_sides), events=events
+                    npu_sides, npu_common, work, soc, budget, events=events
                 )
             fields["embedding"]["device"] = device_run.device
+            # Whatever the run's outcome: what it could not take off the phone stays there.
+            if left := device_run.device.get("left_on_phone"):
+                state.limitation(
+                    "litetune could not remove everything it put on the phone: " + "; ".join(left)
+                )
             engine_runs = {
                 name: ScriptRun(report=side.report, failure=side.failure)
                 for name, side in device_run.sides.items()
@@ -2674,6 +2690,16 @@ def verify_embedding(
             launch_failure = device_run.failure
             if launch_failure is None and "candidate" not in engine_runs:
                 launch_failure = "the NPU run reports no candidate run"
+            if launch_failure is None:
+                # The file the run embedded with is the one `convert --npu` compiled: the
+                # sha256 the run recorded for it against the one its report binds.
+                assert bound is not None
+                ran = _mapping(_mapping(device_run.device.get("models")).get("candidate"))
+                if ran.get("sha256") != bound[1]:
+                    launch_failure = (
+                        f"the NPU run embedded with a candidate of sha256 {ran.get('sha256')}, "
+                        f"not the {bound[1]} the {REPORT_NAME} beside it binds"
+                    )
         else:
             events.note(f"embedding {len(inputs)} {kind}: {names}{how}", env=job.runtime_env.name)
             engine_runs, launch_failure = run_engines(
@@ -2909,11 +2935,6 @@ def verify_embedding(
                     f"({skel.get('expected')}) from: only the libraries mapped into the runner's "
                     "own process are held byte for byte to the APK, not what the DSP loaded"
                 )
-        left = _mapping(fields["embedding"].get("device")).get("left_on_phone")
-        if left:
-            state.limitation(
-                "litetune could not remove everything it put on the phone: " + "; ".join(left)
-            )
         shown = evidence.get("npu_signatures") or []
         state.limitation(
             (f"each picture was given at {record.vision_tokens} vision tokens; " if images else "")

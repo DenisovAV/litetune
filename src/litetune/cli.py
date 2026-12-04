@@ -471,10 +471,10 @@ def _add_verify(sub) -> None:
             "This is not a torch device: the float reference resolves its own. npu: an "
             "EmbeddingGemma 2 file `convert --npu` wrote, on the NPU it was compiled for: a PTL "
             "or LNL file on this Windows machine's Intel NPU; a Qualcomm SoC's file on the phone "
-            "adb reaches -- the one attached, or with several the one ANDROID_SERIAL names, as "
-            "adb takes it. litetune never reserves a phone. A phone run builds litetune's runner "
-            "APK from runners/android with Gradle (an Android SDK and a JDK 17 to 24), installs "
-            "it, runs it with am instrument and removes what it put there"
+            "adb reaches -- the one ANDROID_SERIAL names when it is set, else the one device "
+            "adb lists as ready. litetune never reserves a phone. A phone run builds litetune's "
+            "runner APK from runners/android with Gradle (an Android SDK and a JDK 17 to 24), "
+            "installs it, runs it with am instrument and removes what it put there"
         ),
     )
     verify.add_argument(
@@ -968,7 +968,7 @@ def _add_convert(sub) -> None:
             "text-vision file for the SoC in place of its text encoder, everything else of "
             "that file kept; no such file has run on a device. "
             f"One of {', '.join(NPU_SOCS)}. PTL or LNL (an embedding checkpoint, on Windows "
-            "x86-64 with Python 3.12 or later): the int8 graft's text encoder compiled for that "
+            "x86-64 with Python 3.12 exactly): the int8 graft's text encoder compiled for that "
             "Intel NPU -- RMSNorm rewritten to stay inside float16, ai-edge-litert 2.3.0 and "
             "ai-edge-litert-sdk-intel 2.3.0 in a stage environment of their own, weight "
             "sharing, NPUW_ONLINE_PIPELINE=NONE -- and packed into "
