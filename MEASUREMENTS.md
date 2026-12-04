@@ -2879,7 +2879,7 @@ ones and the 134 training pictures that verify's five k=10 draws pick, 434 in al
 10-shot decider below is verify's, draw for draw; the other decider columns above need every
 training picture and were not computed.
 
-Three ways in, on each phone:
+Two ways in on each phone, and a third on the S25 Ultra only:
 
 - **flutter_edge_ai, CPU:** the public embedding path. `LiteRtEmbeddingBackend(visionTokensPerImage: 70)`,
   the file installed with `installEmbedder().modelFromFile`, `getActiveEmbedder(preferredBackend:
