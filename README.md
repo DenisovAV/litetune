@@ -1210,9 +1210,8 @@ litetune verify --model ./out/int8-npu-SM8750/model.litertlm --reference ./tuned
   `ro.soc.model` the file's SoC (another is refused before anything is installed). litetune
   uses the device `ANDROID_SERIAL` names whenever it is set (a forwarded `host:port` serial
   works the same way), else the one device `adb devices` lists as ready; none, or several
-  without `ANDROID_SERIAL`, is refused with what `adb devices` listed. Your own, or
-  one a person reserved on Google's Developer Device Platform, which bills per minute:
-  litetune never reserves, books or pays for a device.
+  without `ANDROID_SERIAL`, is refused with what `adb devices` listed. litetune only uses
+  a phone `adb` already reaches; it never reserves one.
 - **The runner** is an instrumentation APK built from `runners/android` in litetune's
   package with Gradle 8.14.3: LiteRT-LM's EmbeddingEngine C API from flutter_edge_ai's
   `native-v0.18.0-h` Android archive (`libLiteRtLm.so`, `libLiteRtDispatch_Qualcomm.so`)
@@ -1257,13 +1256,13 @@ litetune verify --model ./out/int8-npu-SM8750/model.litertlm --reference ./tuned
   pushed and run the same way.
 - **Measured once,** on 2026-11-12, with the runner as it was before the lock, the
   spec digest, the Skel check and the raw-norm check were added: a Galaxy S25 Ultra
-  (SM-S938U1, SM8750, Android API 35) on Google's Developer Device Platform, a
-  picture checkpoint with three options at 70 vision tokens, 2,157 training and 3,386
-  held-out pictures, `--with-base`. The runner's logcat showed a QNN context for
-  `encoder_1x128`, `_256`, `_512`, `_1024` and `vision_70`, for both files. The 10-shot
-  decider scored 0.8679 against 0.8719 for the float32 reference; the five draws' costs,
-  +0.0021 to +0.0059, each ±0.0067 to ±0.0071, straddle the 0.01 threshold, so the gate
-  was inconclusive. Over Google's SM8750 text-vision file the candidate gained +0.3592
+  (SM-S938U1, SM8750, Android API 35) reached through `adb`, a picture checkpoint with
+  three options at 70 vision tokens, 2,157 training and 3,386 held-out pictures,
+  `--with-base`. The runner's logcat showed a QNN context for `encoder_1x128`, `_256`,
+  `_512`, `_1024` and `vision_70`, for both files. The 10-shot decider scored 0.8679
+  against 0.8719 for the float32 reference; the five draws' costs, +0.0021 to +0.0059,
+  each ±0.0067 to ±0.0071, straddle the 0.01 threshold, so the gate was inconclusive.
+  Over Google's SM8750 text-vision file the candidate gained +0.3592
   on the 10-shot decider (mean of five draws) and +0.2250 ±0.0187 on the centroid of
   every training row. A median of 74.5 ms per picture, Google's file 71.6 ms.
 

@@ -22,9 +22,8 @@ only when its process's logcat lines show every signature of the run on the NPU
 (`device_runner.qualcomm_npu_evidence`), the dispatch library loaded from the APK, and the
 libraries the runner lists are the APK's, byte for byte.
 
-litetune never reserves a phone: a person connects one (their own, or one they reserved on
-Google's Developer Device Platform). When `ANDROID_SERIAL` is set, the device it names is used;
-otherwise the one device `adb devices` lists as ready.
+litetune never reserves a phone: it uses one that adb already reaches. When `ANDROID_SERIAL` is
+set, the device it names is used; otherwise the one device `adb devices` lists as ready.
 """
 
 from __future__ import annotations
