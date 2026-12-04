@@ -1319,7 +1319,9 @@ What has and has not been measured
   file on a Galaxy S25 Ultra's NPU.
 - Not measured here: 140 vision tokens, mirrored copies (one several-question
   run used them, in [MEASUREMENTS.md](MEASUREMENTS.md#embeddinggemma-2-on-images-several-questions)),
-  and the app's CPU path through flutter_edge_ai on the spliced file.
+  and flutter_edge_ai on the NPU file. Through flutter_edge_ai on a Galaxy S25
+  Ultra's and a Pixel 8a's CPU the int8 file gave the host's vectors and the
+  host's answer on every held-out picture ([MEASUREMENTS.md](MEASUREMENTS.md#the-same-int8-file-through-flutter_edge_ai-on-two-phones)).
 
 ### A generation bundle for a Qualcomm NPU: `convert --npu`
 

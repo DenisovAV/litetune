@@ -2705,8 +2705,9 @@ The 10-shot draws, the same five for every side, and the paired differences on t
   481.7 ms and Google's 486.7 ms. The reference took 922.5 s (int8 run) and 941.8 s (int4
   run) for the 1,165 pictures. The reference's and Google's accuracies were the same in both
   verify runs, draw for draw.
-- Not measured: 140 vision tokens, mirrored copies, and the spliced file through flutter_edge_ai
-  on any device.
+- Not measured here: 140 vision tokens and mirrored copies. The spliced file through
+  flutter_edge_ai on two phones is below (*The same int8 file through flutter_edge_ai on two
+  phones*).
 
 ### The same int8 file on a Mac's CPU and GPU, and on Windows
 
@@ -2865,6 +2866,78 @@ paired differences are against the CPU on the same machine (`metrics.paired_diff
   against 298.6 on the NPU.
 - Not measured: Google's PTL file on Lunar Lake, peak memory, and any of these files through
   flutter_edge_ai.
+
+### The same int8 file through flutter_edge_ai on two phones
+
+Measured 2026-12-04, once per side, on a Galaxy S25 Ultra (SM-S938U1, SM8750, Android 15)
+and a Pixel 8a (Tensor G3, Android 15) reserved on Google's Developer Device Platform: the
+beans int8 file above (sha256 `36e54790…`, 523,173,888 bytes), unchanged, in a release-built
+Flutter 3.47.5 app on the published flutter_edge_ai 2.8.0, flutter_edge_ai_litertlm 1.22.2
+and litertlm_dart 0.20.0+4 (LiteRT-LM 0.20.0, `native-v0.20.0-a`). Each picture went in as
+its JPEG bytes at 70 vision tokens, as `verify` gives it. The pictures were the 300 held-out
+ones and the 134 training pictures that verify's five k=10 draws pick, 434 in all, so the
+10-shot decider below is verify's, draw for draw; the other decider columns above need every
+training picture and were not computed.
+
+Three ways in, on each phone:
+
+- **flutter_edge_ai, CPU:** the public embedding path. `LiteRtEmbeddingBackend(visionTokensPerImage: 70)`,
+  the file installed with `installEmbedder().modelFromFile`, `getActiveEmbedder(preferredBackend:
+  cpu, supportImage: true)`, `embed(EmbeddingInput.image(bytes))`. The engine's default thread
+  count.
+- **flutter_edge_ai, `gpu` asked for** (S25 Ultra, first 20 pictures): the same with
+  `preferredBackend: gpu`. flutter_edge_ai_litertlm 1.22.2 runs EmbeddingGemma 2 on the GPU on
+  Linux x64, Windows x64 and macOS arm64 only (`liteRtLmEmbeddingGpuAbis`); on Android the
+  embedder reported `activeBackend` cpu, and its 20 vectors were byte-identical to the CPU
+  run's.
+- **litertlm_dart, GPU, below flutter_edge_ai's guard:** the internal `LiteRtLmEmbeddingConfig`
+  with `gpu: true, visionTowerOnCpu: true`, the configuration flutter_edge_ai_litertlm builds on
+  its GPU hosts, which its public path does not build on Android. The engine's log shows all
+  1,011 nodes of each text-encoder signature (`encoder_1x128` … `encoder_1x1024`) on the
+  OpenCL delegate (`LITERT_CL`) and the vision encoder and adapter on XNNPACK, on both phones.
+
+The host side is `litetune verify` on the same checkpoint, file and split at litetune 0.10.2,
+on the Mac above (Apple M5 Pro): the float32 reference on MPS, the file through LiteRT-LM
+0.20.0's Python `EmbeddingEngine` on the CPU at one thread (its SME2 rule), embedded twice to
+byte-identical vectors. Its work directory was kept to read the vectors; nothing else was
+changed. "Agrees with the host" counts held-out pictures where the phone's 10-shot decider
+picked the option the host's picked, per draw.
+
+| | k=10 mean | agrees with the host file, per draw (of 300) | agrees with the float32 reference, per draw | cosine to the host file, mean / min | cosine to float32, mean / min | ms per picture, median (p10–p90) | peak RSS |
+|---|---|---|---|---|---|---|---|
+| host: float32 reference | 0.9287 | | | | | | |
+| host: the file, CPU | 0.9247 | | 294, 292, 291, 292, 291 | | 0.9613 / 0.6055 | | |
+| S25 Ultra, flutter_edge_ai, CPU | 0.9247 | 300, 300, 300, 300, 300 | 294, 292, 291, 292, 291 | 1.0000 / 1.0000 | 0.9613 / 0.6055 | 657.7 (485.7–665.6) | 1,312 MiB |
+| S25 Ultra, litertlm_dart, text on the GPU | 0.9253 | 299, 300, 300, 300, 300 | 295, 292, 291, 292, 291 | 0.9994 / 0.9981 | 0.9617 / 0.6145 | 689.6 (554.7–751.9) | 1,067 MiB |
+| Pixel 8a, flutter_edge_ai, CPU | 0.9247 | 300, 300, 300, 300, 300 | 294, 292, 291, 292, 291 | 1.0000 / 1.0000 | 0.9613 / 0.6055 | 807.8 (762.9–828.0) | 995 MiB |
+| Pixel 8a, litertlm_dart, text on the GPU | 0.9253 | 299, 300, 300, 300, 300 | 295, 292, 291, 292, 291 | 0.9994 / 0.9980 | 0.9617 / 0.6161 | 994.9 (920.6–1,094.2) | 2,545 MiB |
+
+The cosines are on the 300 held-out pictures; 60 of them are under 0.95 to float32 on every
+side, the host file's included.
+
+- On the CPU the phones gave the host file's vectors. The S25 Ultra's and the Pixel's were
+  byte-identical to each other, and differed from the host's by at most 3e-8 per value (the
+  runtime normalizes in float32, `verify` in float64); the decider agreed on all 300 rows in
+  every draw. Per draw the k=10 accuracy was 0.9233, 0.9233, 0.92, 0.93 and 0.9267 on all three.
+- With the text encoder on the GPU the vectors moved by little (cosine 0.998 or more to the
+  host file on both phones; S25 against Pixel, mean 0.99996) and one row's answer changed in
+  the first draw. The GPU was not faster: the vision encoder stays on the CPU, and the run took
+  5 % longer per picture on the S25 Ultra and 23 % longer on the Pixel, whose peak memory went
+  from 995 to 2,545 MiB. Nothing crashed on either GPU.
+- On the S25 Ultra's CPU the time per picture rose during the run, from about 440 ms on the
+  first pictures to about 660 ms on the last; the Pixel went from about 710 to 830 ms. Why was
+  not measured. The November C-API harness on the same phone model took a median 844.8 ms at
+  four threads.
+- `getActiveEmbedder` returned after 577 ms (S25 Ultra) and 958 ms (Pixel) on a fresh install,
+  the internal GPU engine after 2,586 and 5,454 ms. Each side embedded its first picture twice
+  to the same vector.
+- The file's own accuracy moved between the two Mac runs. `verify` scored the file 0.9333 at
+  `79e2fba` on LiteRT-LM 0.18.0 (above) and 0.9247 at 0.10.2 on 0.20.0 today, with the float32
+  reference at 0.9287 both times; the phone C-API run of November (0.18.0) and today's S25 Ultra CPU run
+  (0.20.0) gave vectors of mean cosine 0.9811, minimum 0.7577, to each other. What moved them
+  was not measured, and no paired difference was computed.
+- Not measured: the NPU file through flutter_edge_ai, 140 vision tokens, the vision encoder on
+  a phone GPU, and an Adreno or Mali phone other than these two.
 
 ## EmbeddingGemma 2 on images: several questions
 
