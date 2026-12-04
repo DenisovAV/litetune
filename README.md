@@ -1157,8 +1157,9 @@ litetune verify --model ./out/int8-npu-PTL/model.litertlm --reference ./tuned/mo
   numpy 2.0.2, which has none from 3.13; network access to PyPI and OpenVINO's archive
   (`convert`) and to GitHub and Hugging Face (`verify`). Elsewhere both are refused. The run
   needs the NPU generation the file was compiled for, read from the NPU's PCI id, and
-  refuses another. A session over `ssh` reaches the NPU as a desktop session does: on the
-  Panther Lake laptop below, every signature of Google's PTL file ran on the NPU from one.
+  refuses another. litetune started from a session over `ssh` reached the NPU on
+  a Panther Lake and a Lunar Lake laptop
+  ([MEASUREMENTS.md](MEASUREMENTS.md#embeddinggemma-2-convert---npu-and-verify---backend-npu-with-no-device-flags)).
 - **convert** writes `out/int8-npu-<SOC>/model.litertlm` with its own `convert.json`. It
   cuts the int8 graft's text encoder, rewrites every RMSNorm to scale its input by 1/16
   before squaring (the square overflowed float16 inside OpenVINO), compiles it with

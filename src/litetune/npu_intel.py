@@ -44,9 +44,9 @@ started with the Python running litetune as a guarded stage (`envs._run_guarded`
 in a job object, so whatever ends litetune ends it too), one side after another, and writes
 the vectors as
 `embedding_verify`'s engine scripts write them. Google's Intel file for the SoC
-(`GOOGLE_INTEL_FILES`) is the base for `--with-base`. An ssh session reaches the NPU as a
-desktop session does: on the Panther Lake laptop of the measurements, all four signatures of
-Google's PTL text file ran on the NPU from an ssh session (2026-12-04).
+(`GOOGLE_INTEL_FILES`) is the base for `--with-base`. litetune started from an ssh
+session ran every signature on the NPU on a Panther Lake and a Lunar Lake laptop (MEASUREMENTS.md,
+"`convert --npu` and `verify --backend npu` with no device flags").
 
 The machine's NPU generation is read from the PCI device id of its compute accelerator
 (`NPU_PCI_IDS`): an Intel NPU file runs on the generation it was compiled for only (Google's
