@@ -256,7 +256,11 @@ you launch from to put `tune` and the reference on the CPU whatever the
 machine has. Unset, or `auto`, is the order above; any other value is refused
 before anything runs, and when the device came from the variable the report
 says so among its limitations, beside what the probe found. The converted model's backend is chosen separately, by `verify
---backend` (`cpu` unless you say `gpu`), and `LITETUNE_DEVICE` does not reach
+--backend` (`cpu` unless you say `gpu`; `npu` for an EmbeddingGemma 2 file compiled for
+an Intel NPU, run on that Windows machine
+([below](#on-an-intel-npu-convert---npu-ptllnl-and-verify---backend-npu)), or for a
+Qualcomm NPU, run on the phone `adb` reaches
+([below](#on-a-qualcomm-phone-verify---backend-npu))), and `LITETUNE_DEVICE` does not reach
 it. CPU alone is workable at 270M and the first thing you will want to change
 above about 1B.
 
@@ -1127,8 +1131,8 @@ litetune convert --model ./tuned/model --output-dir ./out --weights int8 --npu S
   proof: the int8 graft's context was 1.24x its weights compiled with weight sharing and
   4.29x without.
 - **What it cannot check here:** LiteRT-LM's CPU and GPU cannot run a `DISPATCH_OP`,
-  so `verify` on this machine refuses such a file; `verify --backend npu --device
-  adb:<serial>` runs it on a phone with that SoC ([below](#on-a-qualcomm-phone-verify---backend-npu---device-adbserial)),
+  so `verify` on this machine refuses such a file; `verify --backend npu` runs it on a
+  phone with that SoC ([below](#on-a-qualcomm-phone-verify---backend-npu)),
   with flutter_edge_ai's LiteRT-LM build and the QAIRT 2.50 runtime; an older runtime
   was not tried.
 - **Measured once:** an SM8750 file of the banking77 fine-tune ran on a Galaxy S25
@@ -1136,68 +1140,63 @@ litetune convert --model ./tuned/model --output-dir ./out --weights int8 --npu S
   against 0.9312 for the float32 reference ([MEASUREMENTS.md](MEASUREMENTS.md#embeddinggemma-2-on-a-qualcomm-npu)).
   No other SoC's file has run on a device.
 
-#### On an Intel NPU: `convert --npu PTL|LNL --device` and `verify --backend npu`
+#### On an Intel NPU: `convert --npu PTL|LNL` and `verify --backend npu`
 
 `--npu` takes Intel's Panther Lake (`PTL`) and Lunar Lake (`LNL`) beside the Qualcomm
-SoCs above. Both run on a Windows machine litetune reaches over `ssh` and `scp` from the
-machine you run it on: the compile on any Windows x86-64 machine, no NPU needed; the
-measurement on one with the NPU the file was compiled for:
+SoCs above. Both run on the Windows x86-64 machine you run litetune on: the compile on any
+such machine, no NPU needed; the measurement on one with the NPU the file was compiled for:
 
 ```
-litetune convert --model ./tuned/model --output-dir ./out --weights int8 \
-  --npu PTL --device ssh:my-ptl-box
+litetune convert --model ./tuned/model --output-dir ./out --weights int8 --npu PTL
 litetune verify --model ./out/int8-npu-PTL/model.litertlm --reference ./tuned/model \
-  --data ./split/heldout.jsonl --backend npu --device ssh:my-ptl-box --with-base
+  --data ./split/heldout.jsonl --backend npu --with-base
 ```
 
-- **The Windows machine** (`ssh:HOST[:WORKROOT]`, HOST as your `ssh` takes it): Windows
-  x86-64; for `convert` Python 3.12 or later on the ssh user's PATH, for `verify` 3.10 or
-  later (the runner is standard-library Python; it was measured on 3.12); for `verify`,
-  Sysinternals PsExec on that PATH or named with `--psexec`, and a user logged in at the
-  desktop, because the NPU run goes to that session through `PsExec -i`, as every Intel
-  NPU measurement did; network access to PyPI and OpenVINO's archive (`convert`) and to
-  GitHub and Hugging Face (`verify`). Each run works in a directory of its own under
-  WORKROOT (letters, digits, spaces and `. _ -` only; default the box's `%TEMP%`) and
-  removes it at the end, with the environment and the OpenVINO weights bank it made there.
-  The compile needs no NPU; the run needs the generation the file was compiled for, read
-  from the NPU's PCI id, and refuses another.
+- **The machine:** Windows x86-64; Python 3.12 or later for `convert`, whose compile
+  environment pins numpy 2.5.4; network access to PyPI and OpenVINO's archive (`convert`)
+  and to GitHub and Hugging Face (`verify`). Elsewhere both are refused. The run needs the
+  NPU generation the file was compiled for, read from the NPU's PCI id, and refuses
+  another. A session over `ssh` reaches the NPU as a desktop session does: on the Panther
+  Lake laptop below, every signature of Google's PTL file ran on the NPU from one.
 - **convert** writes `out/int8-npu-<SOC>/model.litertlm` with its own `convert.json`. It
-  cuts the int8 graft's text encoder here, rewrites every RMSNorm to scale its input by
-  1/16 before squaring (the square overflowed float16 inside OpenVINO), compiles on the box
-  with ai-edge-litert 2.3.0 and ai-edge-litert-sdk-intel 2.3.0 (OpenVINO 2026.3.1; weight
-  sharing, `NPUW_ONLINE_PIPELINE=NONE`) in an environment it makes there, and packs and
-  reads back the file here. The wheel and the SDK are pinned by sha256, the other
-  packages by version (checked after the install), the two NPU compiler DLLs the SDK
-  fetches by sha256. Checked: every signature one `DISPATCH_OP`, stamped
+  cuts the int8 graft's text encoder, rewrites every RMSNorm to scale its input by 1/16
+  before squaring (the square overflowed float16 inside OpenVINO), compiles it with
+  ai-edge-litert 2.3.0 and ai-edge-litert-sdk-intel 2.3.0 (OpenVINO 2026.3.1; weight
+  sharing, `NPUW_ONLINE_PIPELINE=NONE`) in a stage environment of its own (`npu-intel`),
+  and packs and reads back the file. The SDK's source distribution is pinned by sha256,
+  every other package by version (checked again before the compile), the two NPU compiler
+  DLLs the SDK fetches by sha256. Checked: every signature one `DISPATCH_OP`, stamped
   `IntelOpenVINO/<SOC>`, inputs and outputs unchanged. int8 only. The local half (the
   cut, the RMSNorm rewrite, the pack) is tested on a synthetic file by
-  `tests/test_npu_intel_export_env.py`, a local check: CI does not provision the export
+  `tests/test_npu_intel_export_env.py`, a local check: CI does not provision the
   environment it needs and skips it. For a checkpoint tuned on
   images, `PTL` splices the compiled text encoder into Google's
   `embeddinggemma-2-text-vision-440m_Intel_PTL.litertlm`; Google publishes no Lunar Lake
   file, so `LNL` compiles the vision encoder too and packs both with the CPU file's other
   sections.
-- **verify --backend npu** copies the file and the inputs to the box, downloads
-  flutter_edge_ai's `native-v0.18.0-h` Windows libraries there (sha256-pinned), embeds
-  every input through LiteRT-LM's C API (`LiteRtLm.dll`) on the NPU, and brings the vectors
-  back; the decider, the gate and the report are the CPU path's. It fails the run unless
-  the runtime's log shows NPU dispatch for every signature the run uses, the libraries came
-  from that archive, and the first input embedded twice gave the same vector. With
-  `--with-base`, Google's Intel file for the SoC is downloaded on the box and run the same
-  way (PTL only).
-- **Measured once** with these commands, on a Core Ultra X7 358H: the beans image
+- **verify --backend npu** downloads flutter_edge_ai's `native-v0.18.0-h` Windows
+  libraries once into `~/.cache/litetune/intel-native` (under `XDG_CACHE_HOME` when set),
+  each file held to a pinned sha256 on every run, and embeds every input through
+  LiteRT-LM's C API (`LiteRtLm.dll`) on the NPU, in a process of its own; the decider, the
+  gate and the report are the CPU path's. It fails the run unless the runtime's log shows
+  NPU dispatch for every signature the run uses, the libraries were loaded from that
+  directory with their pinned bytes, and the first input embedded twice gave the same
+  vector. With `--with-base`, Google's Intel file for the SoC is downloaded and run the
+  same way (PTL only).
+- **Measured once**, by an earlier version of these commands that reached the machine over
+  `ssh`, on a Core Ultra X7 358H: the beans image
   checkpoint's PTL file scored 0.9347 on the 10-shot decider against 0.9287 for the float32
   reference and 0.8273 for Google's PTL file, 52.3 ms per picture; at 300 held-out pictures
   the gate was inconclusive. No LNL file has been converted or run by litetune.
 
-#### On a Qualcomm phone: `verify --backend npu --device adb:<serial>`
+#### On a Qualcomm phone: `verify --backend npu`
 
 A file `convert --npu SM8550|SM8650|SM8750|SM8850` wrote, text or pictures, is measured on
-an Android phone with that SoC, connected to the machine you run litetune on:
+an Android phone with that SoC that `adb` reaches from the machine you run litetune on:
 
 ```
 litetune verify --model ./out/int8-npu-SM8750/model.litertlm --reference ./tuned/model \
-  --data ./split/heldout.jsonl --backend npu --device adb:R5CX1234567 --with-base
+  --data ./split/heldout.jsonl --backend npu --with-base
 ```
 
 - **What you need here:** an Android SDK (`ANDROID_HOME`, or where Android Studio puts
@@ -1206,11 +1205,12 @@ litetune verify --model ./out/int8-npu-SM8750/model.litertlm --reference ./tuned
   PATH or in the SDK's `platform-tools`; network to GitHub, Maven Central, Google's Maven
   repository and Gradle's servers for the first build.
 - **The phone:** arm64, Android 12 (API 31) or later, with USB debugging on, its
-  `ro.soc.model` the file's SoC (another is refused before anything is installed), named
-  by its adb serial (`adb devices`; a forwarded `host:port` serial works the same way).
-  Your own, or one a person reserved on Google's Developer Device Platform, which bills
-  per minute: litetune never reserves, books or pays for a device, it only uses the
-  serial it is given.
+  `ro.soc.model` the file's SoC (another is refused before anything is installed). litetune
+  picks it as `adb` does: the one device `adb devices` lists as ready, or with several the
+  one `ANDROID_SERIAL` names (a forwarded `host:port` serial works the same way); none, or
+  several without `ANDROID_SERIAL`, is refused with what `adb devices` listed. Your own, or
+  one a person reserved on Google's Developer Device Platform, which bills per minute:
+  litetune never reserves, books or pays for a device.
 - **The runner** is an instrumentation APK built from `runners/android` in litetune's
   package with Gradle 8.14.3: LiteRT-LM's EmbeddingEngine C API from flutter_edge_ai's
   `native-v0.18.0-h` Android archive (`libLiteRtLm.so`, `libLiteRtDispatch_Qualcomm.so`)
@@ -1384,10 +1384,10 @@ text to measure.
   `embeddinggemma-2-text-vision-440m_Qualcomm_<SoC>.litertlm` (same revision,
   checked by its sha256) with only its compiled text encoder replaced. The vision
   encoder there is Google's own NPU build, and the embedder Google's int4 one.
-  `verify --backend npu --device adb:<serial>` runs it on a phone with that SoC
+  `verify --backend npu` runs it on a phone with that SoC
   (*On a Qualcomm phone* above); one such file has run, by hand, on a Galaxy S25
   Ultra's NPU (SM8750), measured in [MEASUREMENTS.md](MEASUREMENTS.md).
-  With `--npu PTL|LNL --device` the Intel files are written as described in *On an
+  With `--npu PTL|LNL` the Intel files are written as described in *On an
   Intel NPU* above, and `verify --backend npu` measures them.
 - **verify** embeds every picture with the float32 fine-tune (transformers, on
   the device `tune` would use -- CUDA or MPS when there is one, the CPU with

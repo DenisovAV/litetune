@@ -1,10 +1,12 @@
-"""Stand-ins for the Windows NPU box and the C API the device runner calls.
+"""Stand-ins for the process `npu_intel.run_sides` starts and the C API the device runner calls.
 
-`FakeBox` is `ssh_box.WindowsBox` with the box a local directory: its "remote" paths are local
-ones, a download writes the bytes it is told to, and `run_console` runs the real
-`device_runner.RUNNER_SCRIPT` for each side the command file names, in this process, over
-`FakeLib` instead of LiteRtLm.dll. So everything litetune writes for the box and reads back
-from it is the real thing; only ssh, PsExec and the runtime are not.
+`FakeRunner` takes the place of `npu_intel.process` (`subprocess.run`): asked the PowerShell
+NPU query, it answers with `npu_answer`; asked to start the runner, it runs the real
+`device_runner.RUNNER_SCRIPT` on the spec it was given, in this process, over `FakeLib`
+instead of LiteRtLm.dll, and writes to the `stdout=`/`stderr=` handles it is passed what the
+process would: what the runner printed to runner.out, the runtime's log to runtime.log. So
+everything litetune writes for the runner and reads back from it is the real thing; only the
+process and the runtime are not.
 
 `FakeLib` answers the C API calls the runner makes with vectors from `vectors_for(input)`,
 where an input is a text (prefix included) or a picture's bytes.
@@ -12,31 +14,25 @@ where an input is a text (prefix included) or a picture's bytes.
 
 from __future__ import annotations
 
-import hashlib
 import json
-import re
-import shutil
-import tarfile
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
+from litetune import npu_intel
 from litetune.device_runner import RUNNER_SCRIPT
-from litetune.ssh_box import BoxError, BoxFacts, SshTarget, WindowsBox
+from litetune.npu_intel import NpuFacts
 
-PTL_FACTS = BoxFacts(
-    os="Microsoft Windows 11 Pro",
-    arch="AMD64",
-    cpu="Intel(R) Core(TM) Ultra X7 358H",
-    temp="C:\\Users\\u\\AppData\\Local\\Temp",
-    python="C:\\Python312\\python.exe",
-    python_version=(3, 12, 10),
-    psexec="C:\\tools\\PsExec64.exe",
-    console_session=1,
-    npu_pci_ids=("B03E",),
-    npu_names=("Intel(R) NPU",),
-)
+# What PnP lists on the Panther Lake laptop of the measurements, as `read_npu` reads it.
+PTL_FACTS = NpuFacts(pci_ids=("B03E",), names=("Intel(R) AI Boost",))
+LNL_FACTS = NpuFacts(pci_ids=("643E",), names=("Intel(R) AI Boost",))
+
+
+def npu_answer(facts: NpuFacts) -> str:
+    """The PowerShell query's stdout for `facts`: one `<pci id>\\t<name>` line per device."""
+    return "".join(f"{i}\t{n}\r\n" for i, n in zip(facts.pci_ids, facts.names, strict=True))
 
 
 class _Values(list):
@@ -112,122 +108,16 @@ def runner_namespace() -> dict[str, Any]:
     return namespace
 
 
-@dataclass
-class FakeBox(WindowsBox):
-    """A `WindowsBox` whose remote side is `root`, a local directory."""
-
-    root: Path = Path()
-    facts_given: BoxFacts = PTL_FACTS
-    lib_factory: Callable[[], FakeLib] | None = None
-    # Bytes a download of each URL yields; a URL not here fails as curl would.
-    downloads: dict[str, bytes] = field(default_factory=dict)
-    # What the runtime writes to stderr per side; default: the dispatch's NPU lines for every
-    # signature the run uses (`npu_log`).
-    runtime_log: dict[str, str] = field(default_factory=dict)
-    # Libraries the runner lists, per side, as (directory, name); default: the three the run
-    # must load, from the native directory (`loaded`). The runner cannot list them off
-    # Windows, so this stands in for its `loaded_libraries`.
-    libraries: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
-    puts: list[str] = field(default_factory=list)
-    fetched: list[str] = field(default_factory=list)
-    ran: list[str] = field(default_factory=list)
-    removed: bool = False
-    fail_put: bool = False
-    # Files (by name) whose fetch from the box fails.
-    fail_get: set[str] = field(default_factory=set)
-
-    def probe(self) -> BoxFacts:
-        self.facts = self.facts_given
-        return self.facts
-
-    def make_work(self) -> str:
-        work = self.root / "litetune-20261112-000000-0000abcd"
-        (work / "tmp").mkdir(parents=True)
-        self.work = str(work)
-        return self.work
-
-    def remove_work(self) -> str | None:
-        if self.work is not None:
-            shutil.rmtree(self.work)
-            self.removed = True
-            self.work = None
-        return None
-
-    def remote(self, *parts: str) -> str:
-        assert self.work is not None
-        return str(Path(self.work, *parts))
-
-    def put(self, local: Path, remote: str, timeout: float) -> None:
-        if self.fail_put:
-            raise BoxError("run", "scp exited 1: lost connection")
-        self.puts.append(Path(remote).name)
-        shutil.copyfile(local, remote)
-
-    def get(self, remote: str, local: Path, timeout: float) -> None:
-        if Path(remote).name in self.fail_get:
-            raise BoxError("run", f"scp {remote}: connection reset")
-        if not Path(remote).is_file():
-            raise BoxError("run", f"scp: {remote}: No such file")
-        shutil.copyfile(remote, local)
-
-    def fetch(self, url: str, sha256: str, dest: str, timeout: float) -> dict[str, Any]:
-        self.fetched.append(url)
-        data = self.downloads.get(url)
-        if data is None:
-            raise BoxError("run", f"the box could not download {url}")
-        if hashlib.sha256(data).hexdigest() != sha256:
-            raise BoxError("refused", f"{url} downloaded as another sha256")
-        Path(dest).write_bytes(data)
-        return {"url": url, "sha256": sha256, "bytes": len(data)}
-
-    def untar(self, archive: str, dest: str, timeout: float = 600) -> None:
-        Path(dest).mkdir(parents=True, exist_ok=True)
-        try:
-            with tarfile.open(archive) as t:
-                t.extractall(dest, filter="data")
-        except tarfile.ReadError:
-            pass  # the native archive stand-in is not a tar
-
-    def read_text(self, path: str, limit: int = 200_000) -> str | None:
-        p = Path(path)
-        return p.read_text(encoding="utf-8") if p.is_file() else None
-
-    def run_console(self, cmd_file: str, timeout: float, what: str) -> int:
-        text = Path(cmd_file).read_text(encoding="utf-8")
-        names = re.findall(r'spec-(\w+(?:-\w+)*)\.json"', text)
-        ns = runner_namespace()
-        work = Path(cmd_file).parent
-        code = 0
-        for i, name in enumerate(names):
-            self.ran.append(name)
-            spec_path = work / f"spec-{name}.json"
-            spec = json.loads(spec_path.read_text(encoding="utf-8"))
-            out = Path(spec["out_dir"])
-            out.mkdir(parents=True, exist_ok=True)
-            assert self.lib_factory is not None
-            lib = self.lib_factory()
-            code = ns["main"](["runner.py", str(spec_path)], load=lambda _native, lib=lib: lib)
-            run_path = out / "run.json"
-            run = json.loads(run_path.read_text(encoding="utf-8"))
-            if "error" not in run:
-                run["libraries"] = [
-                    {"path": str(Path(d) / n), "bytes": 1, "sha256": "00"}
-                    for d, n in self.libraries.get(name, loaded(spec["native"]))
-                ]
-                run_path.write_text(json.dumps(run), encoding="utf-8")
-            (out / "runner.out").write_text("", encoding="utf-8")
-            (out / "runtime.log").write_text(
-                self.runtime_log.get(name, npu_log(spec)), encoding="utf-8"
-            )
-            (out / "exit.txt").write_text(str(code), encoding="utf-8")
-            if i == 0 and code != 0:
-                break
-        (work / "exit.txt").write_text(str(1 if code else 0), encoding="utf-8")
-        return 1 if code else 0
-
-
 def loaded(native: str) -> list[tuple[str, str]]:
+    """The libraries the NPU run must load, as (directory, name), from `native`."""
     return [(native, n) for n in ("LiteRtLm.dll", "LiteRtDispatch.dll", "openvino.dll")]
+
+
+def pinned_sha256(name: str) -> str:
+    """The sha256 `npu_intel.NATIVE_FILES` pins for a file of that name (without case), or a
+    stand-in for a name the archive does not hold."""
+    pins = {n.lower(): sha for n, (_, sha) in npu_intel.NATIVE_FILES.items()}
+    return pins.get(name.lower(), "00")
 
 
 def npu_log(spec: dict[str, Any], skip: tuple[str, ...] = ()) -> str:
@@ -245,10 +135,72 @@ def npu_log(spec: dict[str, Any], skip: tuple[str, ...] = ()) -> str:
     )
 
 
-def fake_box_factory(box: FakeBox) -> Callable[[SshTarget, str | None], FakeBox]:
-    def factory(target: SshTarget, psexec: str | None) -> FakeBox:
-        box.target = target
-        box.psexec_override = psexec
-        return box
+@dataclass
+class FakeRunner:
+    """`npu_intel.process` for one `run_sides`: every setting below is per side name (the
+    `<name>` of the `spec-<name>.json` it is started on)."""
 
-    return factory
+    lib_factory: Callable[[], FakeLib]
+    # The PowerShell NPU query's answer.
+    facts: NpuFacts = PTL_FACTS
+    # What the runtime writes to stderr; default: the dispatch's NPU lines for every
+    # signature the run uses (`npu_log`).
+    runtime_log: dict[str, str] = field(default_factory=dict)
+    # What the runner prints to stdout; default nothing.
+    printed: dict[str, str] = field(default_factory=dict)
+    # Libraries the runner lists, as (directory, name); default: `loaded(native)`. The runner
+    # cannot list them off Windows, so this stands in for its `loaded_libraries`.
+    libraries: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    # The sha256 a listed library reads as, by name (without case); default `pinned_sha256`.
+    library_sha256: dict[str, str] = field(default_factory=dict)
+    # Bytes the runner reads as the model instead of the file it was given.
+    model_bytes: dict[str, bytes] = field(default_factory=dict)
+    # The exit code the process returns instead of the runner's.
+    exit_code: dict[str, int] = field(default_factory=dict)
+    # Sides whose process dies before the runner writes anything, with that exit code.
+    crash: dict[str, int] = field(default_factory=dict)
+    # What starting the side's process raises (subprocess.TimeoutExpired, OSError).
+    raises: dict[str, BaseException] = field(default_factory=dict)
+    # Side names in the order they were started.
+    ran: list[str] = field(default_factory=list)
+    # Every call: its argv and keyword arguments.
+    calls: list[tuple[list[str], dict[str, Any]]] = field(default_factory=list)
+
+    def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        self.calls.append((list(argv), kwargs))
+        if argv[0] == "powershell":
+            return subprocess.CompletedProcess(argv, 0, npu_answer(self.facts), "")
+        spec_path = Path(argv[-1])
+        name = spec_path.stem.removeprefix("spec-")
+        self.ran.append(name)
+        if name in self.raises:
+            raise self.raises[name]
+        stdout: IO[str] = kwargs["stdout"]
+        stderr: IO[str] = kwargs["stderr"]
+        stdout.write(self.printed.get(name, ""))
+        if name in self.crash:
+            stderr.write(self.runtime_log.get(name, ""))
+            return subprocess.CompletedProcess(argv, self.crash[name])
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        given = spec_path
+        if name in self.model_bytes:
+            other = spec_path.with_name(f"other-{name}.litertlm")
+            other.write_bytes(self.model_bytes[name])
+            given = spec_path.with_name(f"given-{name}.json")
+            given.write_text(json.dumps({**spec, "model": str(other)}), encoding="utf-8")
+        lib = self.lib_factory()
+        code = runner_namespace()["main"](["runner.py", str(given)], load=lambda _native: lib)
+        run_path = Path(spec["out_dir"]) / "run.json"
+        run = json.loads(run_path.read_text(encoding="utf-8"))
+        if "error" not in run:
+            run["libraries"] = [
+                {
+                    "path": str(Path(d) / n),
+                    "bytes": 1,
+                    "sha256": self.library_sha256.get(n.lower(), pinned_sha256(n)),
+                }
+                for d, n in self.libraries.get(name, loaded(spec["native"]))
+            ]
+            run_path.write_text(json.dumps(run), encoding="utf-8")
+        stderr.write(self.runtime_log.get(name, npu_log(spec)))
+        return subprocess.CompletedProcess(argv, self.exit_code.get(name, code))

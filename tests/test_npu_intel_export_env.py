@@ -1,11 +1,12 @@
 # ruff: noqa: E501 -- the two scripts below build and read a model; their lines are kept whole.
-"""The Intel convert's local scripts, run for real in the export environment on a small
-synthetic .litertlm: the cut with its external weights inlined, the RMSNorm rewrite and
-inlining (checked by LiteRT's interpreter against x * rsqrt(mean(x^2) + 256 eps) * w), and
-the pack read back. Skipped where the export environment has not been provisioned on this
-machine (it is found at import, before the suite isolates the environment directory).
+"""The Intel convert's local scripts, run for real in the embed-export environment
+(`envs.EMBED_EXPORT`) on a small synthetic .litertlm: the cut with its external weights
+inlined, the RMSNorm rewrite and inlining (checked by LiteRT's interpreter against
+x * rsqrt(mean(x^2) + 256 eps) * w), and the pack read back. Skipped where that environment
+has not been provisioned on this machine (it is found at import, before the suite isolates
+the environment directory).
 
-A local check: no CI job provisions the export environment, so CI skips this module.
+A local check: no CI job provisions the embed-export environment, so CI skips this module.
 """
 
 from __future__ import annotations
@@ -19,11 +20,11 @@ import pytest
 
 from litetune import envs, npu_intel
 
-_ENV = envs.EXPORT.path
+_ENV = envs.EMBED_EXPORT.path
 _PYTHON = _ENV / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
 
 pytestmark = pytest.mark.skipif(
-    not _PYTHON.is_file(), reason=f"the export environment is not provisioned at {_ENV}"
+    not _PYTHON.is_file(), reason=f"the embed-export environment is not provisioned at {_ENV}"
 )
 
 # A text encoder of one signature, encoder_1x3: one odml.rms_norm composite over x with its

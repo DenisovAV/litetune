@@ -1,12 +1,12 @@
 """Stand-ins for adb, a phone and the runner APK build.
 
-`FakeAdb` is what `npu_qualcomm.Phone` calls instead of `subprocess.run`: it reads the argv
-litetune builds (`adb -s <serial> ...`) and answers as adb does, the phone's storage a local
-directory. `am instrument` runs `emulate_runner`, which writes what the Android runner writes
-(`device_runner`'s contract) and logs, under the runner's process id, the logcat lines the
-measured NPU runs logged for each signature (tests/fixtures/qualcomm-npu-logcat). So the
-commands litetune sends and everything it reads back are the real thing; only adb, the phone
-and the runtime are not.
+`FakeAdb` is what `npu_qualcomm` calls instead of `subprocess.run`: it reads the argv
+litetune builds (`adb devices`, `adb -s <serial> ...`) and answers as adb does, the phone's
+storage a local directory. `am instrument` runs `emulate_runner`, which writes what the
+Android runner writes (`device_runner`'s contract) and logs, under the runner's process id,
+the logcat lines the measured NPU runs logged for each signature
+(tests/fixtures/qualcomm-npu-logcat). So the commands litetune sends and everything it reads
+back are the real thing; only adb, the phone and the runtime are not.
 """
 
 from __future__ import annotations
@@ -129,11 +129,20 @@ def npu_logcat(
 
 @dataclass
 class FakeAdb:
-    """adb and one phone. `root` is the phone's storage."""
+    """adb and one phone. `root` is the phone's storage; `serial` is the phone every
+    `adb -s` call must name."""
 
     root: Path
     vectors_for: Callable[[bytes, int], list[float]]
     serial: str = "R5CX0001"
+    # What `adb devices` lists, serial -> state; None lists only `serial`, ready to use.
+    listed: dict[str, str] | None = None
+    # Lines `adb devices` prints before its list (adb's daemon notices).
+    devices_notice: str = ""
+    # Raised by `adb devices` instead of answering (a timeout, adb not starting).
+    devices_raise: BaseException | None = None
+    # How many times `adb devices` was run.
+    device_lists: int = 0
     props: dict[str, str] = field(
         default_factory=lambda: {
             "ro.product.model": "SM-S938U1",
@@ -176,6 +185,8 @@ class FakeAdb:
         return self.root / remote.lstrip("/")
 
     def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if argv[1:] == ["devices"]:
+            return self._devices(argv)
         assert argv[1:3] == ["-s", self.serial], argv
         args = list(argv[3:])
         self.calls.append(args)
@@ -189,6 +200,21 @@ class FakeAdb:
         except _Failed as exc:
             return subprocess.CompletedProcess(argv, 1, "", str(exc))
         return subprocess.CompletedProcess(argv, 0, out, "")
+
+    def _devices(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
+        """`adb devices`, in adb's own output format."""
+        self.device_lists += 1
+        if self.devices_raise is not None:
+            raise self.devices_raise
+        if "devices" in self.fail:
+            return subprocess.CompletedProcess(argv, 1, "", self.fail["devices"])
+        listed = {self.serial: "device"} if self.listed is None else self.listed
+        out = (
+            self.devices_notice
+            + "List of devices attached\n"
+            + "".join(f"{s}\t{st}\n" for s, st in listed.items())
+        )
+        return subprocess.CompletedProcess(argv, 0, out + "\n", "")
 
     def _answer(self, args: list[str]) -> str:
         cmd = args[0]

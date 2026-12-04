@@ -253,11 +253,6 @@ class VerifyRequest:
     train_data: Path | None = None
     base_litertlm: Path | None = None
     with_base: bool = False
-    # `--backend npu` only: the machine with the NPU, `ssh:<host>[:<work root>]`
-    # (`npu_intel`) or `adb:<serial>` (`npu_qualcomm`), and PsExec's path on an Intel box
-    # when it is not on its PATH.
-    device: str | None = None
-    psexec: str | None = None
     # Where every scored row is written, one JSON object per line
     # (`verify_rows`). Never over an existing file; the manifest records the
     # path and the file's sha256, never a row.
@@ -273,8 +268,6 @@ class VerifyRequest:
                 ("--base-litertlm", self.base_litertlm is not None),
                 ("--with-base", self.with_base),
                 ("--backend npu", self.backend == "npu"),
-                ("--device", self.device is not None),
-                ("--psexec", self.psexec is not None),
             )
             if given
         )
@@ -1316,8 +1309,6 @@ def _verify_embedding(
         reference_role=request.reference_role.value,
         limit=request.limit,
         not_applicable=not_applicable,
-        device=request.device,
-        psexec=request.psexec,
     )
     status, fields = verify_embedding(job, parsed, events)
     checks = fields.pop("checks")

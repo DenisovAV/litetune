@@ -469,42 +469,13 @@ def _add_verify(sub) -> None:
             "gave. MEASUREMENTS.md says which of these ran on which machine. Elsewhere both are "
             "refused on gpu, and so is a family that scores each option on an Engine of its own. "
             "This is not a torch device: the float reference resolves its own. npu: an "
-            "EmbeddingGemma 2 file `convert --npu` wrote (PTL or LNL, or a Qualcomm SoC), run on "
-            "the machine or phone --device names"
+            "EmbeddingGemma 2 file `convert --npu` wrote, on the NPU it was compiled for: a PTL "
+            "or LNL file on this Windows machine's Intel NPU; a Qualcomm SoC's file on the phone "
+            "adb reaches -- the one attached, or with several the one ANDROID_SERIAL names, as "
+            "adb takes it. litetune never reserves a phone. A phone run builds litetune's runner "
+            "APK from runners/android with Gradle (an Android SDK and a JDK 17 to 24), installs "
+            "it, runs it with am instrument and removes what it put there"
         ),
-    )
-    verify.add_argument(
-        "--device",
-        metavar="ssh:HOST[:WORKROOT] | adb:SERIAL",
-        help=(
-            "--backend npu. ssh: a Windows x86-64 machine with an Intel NPU of the file's "
-            "generation, reached with this machine's ssh and scp (HOST as ssh takes it). It "
-            "needs Python 3.10 or later (the runner is standard-library Python; measured on "
-            "3.12), network to GitHub and Hugging Face for the pinned files, Sysinternals "
-            "PsExec, and a user logged in at its desktop: litetune copies the file, the inputs "
-            "and a standard-library runner into "
-            "a directory of its own under WORKROOT (default the box's %%TEMP%%), downloads "
-            "flutter_edge_ai's native-v0.18.0-h Windows libraries there (sha256-pinned), runs "
-            "the runner in the desktop session through PsExec, brings the vectors back and "
-            "removes that directory. With --with-base, Google's Intel file for the SoC is "
-            "downloaded on the box and run the same way. adb: an Android phone (arm64, API 31 "
-            "or later) whose ro.soc.model is the file's Qualcomm SoC, reached with adb -s "
-            "SERIAL; litetune never reserves one. litetune builds its runner APK from "
-            "runners/android with Gradle (an Android SDK, ANDROID_HOME, and a JDK 17 to 24; "
-            "flutter_edge_ai's native-v0.18.0-h Android libraries and Qualcomm's QNN runtime "
-            "2.50.0, sha256-pinned) once per source and pins, takes the phone's lock "
-            "(/data/local/tmp/litetune-verify.lock; a phone another verify holds is refused), "
-            "refuses runner packages already installed, installs it, pushes the file and the "
-            "inputs to /data/local/tmp/litetune-verify-<run id>, runs it with am instrument, "
-            "reads where each signature ran from logcat, then uninstalls what it installed, "
-            "removes its own directory and releases the lock. With --with-base, "
-            "Google's Qualcomm file for the SoC is downloaded here and run the same way"
-        ),
-    )
-    verify.add_argument(
-        "--psexec",
-        metavar="PATH",
-        help="--backend npu: PsExec on the box, when it is not on the ssh user's PATH",
     )
     verify.add_argument(
         "--calibration",
@@ -996,28 +967,17 @@ def _add_convert(sub) -> None:
             "embedding checkpoint tuned on images: the same compile, spliced into Google's "
             "text-vision file for the SoC in place of its text encoder, everything else of "
             "that file kept; no such file has run on a device. "
-            f"One of {', '.join(NPU_SOCS)}. PTL or LNL (an embedding checkpoint, with "
-            "--device): the int8 graft's text encoder compiled for that Intel NPU on the "
-            "Windows machine --device names -- RMSNorm rewritten to stay inside float16, "
-            "ai-edge-litert 2.3.0 and ai-edge-litert-sdk-intel 2.3.0 in an environment "
-            "litetune makes there and removes, weight sharing, NPUW_ONLINE_PIPELINE=NONE -- "
-            "brought back and packed here, into <output-dir>/int8-npu-<SOC>/model.litertlm; "
-            "for a checkpoint tuned on images, PTL splices it into Google's PTL text-vision "
-            "file, LNL compiles the vision encoder too. verify --backend npu --device runs it"
+            f"One of {', '.join(NPU_SOCS)}. PTL or LNL (an embedding checkpoint, on Windows "
+            "x86-64 with Python 3.12 or later): the int8 graft's text encoder compiled for that "
+            "Intel NPU -- RMSNorm rewritten to stay inside float16, ai-edge-litert 2.3.0 and "
+            "ai-edge-litert-sdk-intel 2.3.0 in a stage environment of their own, weight "
+            "sharing, NPUW_ONLINE_PIPELINE=NONE -- and packed into "
+            "<output-dir>/int8-npu-<SOC>/model.litertlm; the machine needs no NPU of its own. "
+            "For a checkpoint tuned on images, PTL splices it into Google's PTL text-vision "
+            "file, LNL compiles the vision encoder too. verify --backend npu runs it on the "
+            "Windows machine with that NPU"
         ),
     )
-    convert.add_argument(
-        "--device",
-        metavar="ssh:HOST[:WORKROOT]",
-        help=(
-            "--npu PTL|LNL: the Windows x86-64 machine (Python 3.12 or later, network to PyPI "
-            "and to OpenVINO's archive, reached with this machine's ssh and scp; WORKROOT of "
-            "letters, digits, spaces and . _ - only) the Intel compile runs on, in a directory "
-            "of its own under WORKROOT (default the box's %%TEMP%%) that is removed afterwards. "
-            "It needs no NPU of its own"
-        ),
-    )
-
     convert.add_argument(
         "--calibration-data",
         type=Path,
@@ -1425,8 +1385,6 @@ def _verify(args: argparse.Namespace) -> int:
         train_data=args.train_data,
         base_litertlm=args.base_litertlm,
         with_base=args.with_base,
-        device=args.device,
-        psexec=args.psexec,
         dump_rows=args.dump_rows,
         # `is not None`, not truthiness: `--max-tokens 0` is a request this
         # cannot honour, and silently substituting the default would report a
@@ -2203,10 +2161,9 @@ def _convert(args: argparse.Namespace) -> int:
         args.weights is not None
         or args.base_litertlm is not None
         or args.base_litertlm_440m is not None
-        or args.device is not None
     ):
         raise EmbeddingExportError(
-            "--weights, --base-litertlm, --base-litertlm-440m and --device are for an embedding "
+            "--weights, --base-litertlm and --base-litertlm-440m are for an embedding "
             "checkpoint, one whose "
             f"litetune.json `tune --model {EMBEDDING_MODEL}` wrote; {args.model} is not one"
             f"{model_dir_hint(args.model)}. Pick an LLM's quantization with --recipe"
@@ -2245,7 +2202,6 @@ _NOT_FOR_LLM_NPU = (
     ("weights", "--weights"),
     ("base_litertlm", "--base-litertlm"),
     ("base_litertlm_440m", "--base-litertlm-440m"),
-    ("device", "--device"),
 )
 
 
@@ -2310,7 +2266,6 @@ def _convert_embedding(args: argparse.Namespace, record: EmbeddingRecord) -> int
         base_litertlm_440m=args.base_litertlm_440m,
         npu=tuple(args.npu or ()),
         npu_timeout_s=args.timeout_s if args.timeout_s is not None else NPU_TIMEOUT_S,
-        device=args.device,
         timeout_s=args.timeout_s if args.timeout_s is not None else GRAFT_TIMEOUT_S,
         auto_provision=not args.no_provision,
     )

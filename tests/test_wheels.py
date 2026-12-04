@@ -27,6 +27,8 @@ STAGES = (
     envs.TRAIN_VISION,
     envs.EMBED_TRAIN,
     envs.NPU_QUALCOMM,
+    envs.EMBED_EXPORT,
+    envs.NPU_INTEL,
 )
 
 

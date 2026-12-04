@@ -163,7 +163,6 @@ from litetune.prepare import (
     refuse_image_and_prompt,
     rows_are_images,
 )
-from litetune.ssh_box import SshTarget, parse_device
 from litetune.storage import hash_file
 
 logger = logging.getLogger(__name__)
@@ -279,8 +278,8 @@ GPU_NOT_MEASURED_HERE = (
 NPU_MEASURED = (
     "the candidate{base} ran on the {soc} NPU of {host} ({cpu}) through flutter_edge_ai's "
     "{native} Windows libraries (LiteRT-LM's EmbeddingEngine C API, LiteRtLm.dll, called "
-    "from Python with ctypes), in the desktop session through PsExec, the same settings as "
-    "the CPU path; the runtime's log named the Intel NPU {contexts} time(s). That is one "
+    "from Python with ctypes in a process of its own), the same settings as the CPU path; the "
+    "runtime's log named the Intel NPU {contexts} time(s). That is one "
     "machine, one driver and one runtime build; an application on another Windows "
     "installation or another flutter_edge_ai build is not measured here"
 )
@@ -414,12 +413,6 @@ class EmbeddingVerify:
     train_env: envs.StageEnv = envs.EMBED_TRAIN
     runtime_env: envs.StageEnv = envs.RUNTIME
     auto_provision: bool = True
-    # `--backend npu`: the machine with the NPU (`ssh:<host>[:<work root>]`), and PsExec's
-    # path there when it is not on that machine's PATH.
-    device: str | None = None
-    psexec: str | None = None
-    # How `npu_intel.run_sides` reaches the box; tests give a stand-in.
-    box_factory: Any = None
 
     @property
     def train_path(self) -> Path:
@@ -2052,38 +2045,9 @@ def verify_embedding(
         return refuse(
             CANDIDATE_CHECK,
             f"--backend {job.backend}: the embedding path runs on LiteRT-LM's CPU or GPU backend, "
-            "or on an NPU with --device",
+            "or on an NPU",
         )
     on_npu = job.backend == "npu"
-    target: SshTarget | None = None
-    phone: npu_qualcomm.AdbTarget | None = None
-    if on_npu:
-        if job.device is None:
-            return refuse(
-                CANDIDATE_CHECK,
-                "--backend npu runs the file on a machine with that NPU: name it with "
-                "--device ssh:<host>[:<work root>] (a Windows machine with an Intel NPU) or "
-                "--device adb:<serial> (an Android phone with a Qualcomm NPU)",
-            )
-        try:
-            if job.device.startswith(npu_qualcomm.SCHEME):
-                phone = npu_qualcomm.parse_adb(job.device)
-            else:
-                target = parse_device(job.device)
-        except ValueError as exc:
-            return refuse(
-                CANDIDATE_CHECK,
-                f"{exc}; a Qualcomm phone as {npu_qualcomm.SCHEME}<serial>"
-                if not job.device.startswith(npu_qualcomm.SCHEME)
-                else str(exc),
-            )
-        if phone is not None and job.psexec is not None:
-            return refuse(CANDIDATE_CHECK, "--psexec is for an Intel box (--device ssh:)")
-    elif job.device is not None or job.psexec is not None:
-        return refuse(
-            CANDIDATE_CHECK,
-            f"--device and --psexec are for --backend npu; --backend {job.backend} runs here",
-        )
     if job.backend == "gpu" and not gpu_read_here():
         return refuse(CANDIDATE_CHECK, GPU_NOT_MEASURED_HERE.format(platform=sys.platform))
     if job.not_applicable:
@@ -2158,6 +2122,8 @@ def verify_embedding(
     if not Path(job.model).is_file():
         return refuse(CANDIDATE_CHECK, f"--model {job.model}: no such file")
     soc = npu_target_of(job.model)
+    # On a phone (a Qualcomm SoC) or on this machine (an Intel one), read from the report.
+    on_phone = False
     if on_npu:
         if soc is None:
             return refuse(
@@ -2166,21 +2132,9 @@ def verify_embedding(
                 f"`convert --npu` writes beside it, naming its sha256; there is none for "
                 f"{job.model}",
             )
-        if soc not in npu_intel.INTEL_SOCS and phone is None:
-            return refuse(
-                CANDIDATE_CHECK,
-                f"--model {job.model} is compiled for a Qualcomm {soc} NPU; --device ssh: runs "
-                f"Intel NPU files ({', '.join(npu_intel.INTEL_SOCS)}). Run it on a phone with "
-                f"that SoC: --device {npu_qualcomm.SCHEME}<serial>",
-            )
-        if soc in npu_intel.INTEL_SOCS and phone is not None:
-            return refuse(
-                CANDIDATE_CHECK,
-                f"--model {job.model} is compiled for an Intel {soc} NPU; --device "
-                f"{npu_qualcomm.SCHEME} runs Qualcomm NPU files "
-                f"({', '.join(npu_qualcomm.NPU_SOCS)}). Run it on a Windows machine with that "
-                "NPU: --device ssh:<host>",
-            )
+        on_phone = soc not in npu_intel.INTEL_SOCS
+        if not on_phone and (problem := npu_intel.host_problem()) is not None:
+            return refuse(CANDIDATE_CHECK, f"--model {job.model} is compiled for {soc}: {problem}")
     elif soc is not None:
         return refuse(
             CANDIDATE_CHECK,
@@ -2190,11 +2144,9 @@ def verify_embedding(
             "it says so and names its sha256); LiteRT-LM's CPU or GPU cannot run its "
             "DISPATCH_OP. Verify the int8 file it was compiled from"
             + (
-                f", or this one with --backend npu --device ssh:<host> on a machine with a {soc} "
-                "NPU"
+                f", or this one with --backend npu on the Windows machine with a {soc} NPU"
                 if soc in npu_intel.INTEL_SOCS
-                else f", or this one with --backend npu --device {npu_qualcomm.SCHEME}<serial> "
-                f"on a phone with a {soc}"
+                else f", or this one with --backend npu and a phone with a {soc} that adb reaches"
             ),
         )
     facts, weights_source = convert_facts(job.model)
@@ -2412,22 +2364,18 @@ def verify_embedding(
     # -- Google's file, when asked for ---------------------------------------------
     google: Path | None = None
     google_npu: npu_intel.GoogleIntelFile | None = None
-    # On a phone: Google's Qualcomm file, downloaded here and pushed with the candidate.
-    google_phone: Path | None = None
+    # On an NPU: Google's NPU file for the SoC, downloaded here.
+    google_device: Path | None = None
     if on_npu and job.base_litertlm is not None:
         return refuse(
             BASE_CHECK,
             "--base-litertlm is Google's CPU file; with --backend npu, --with-base runs Google's "
-            "NPU file for the SoC, held to its pinned sha256"
-            + (
-                ", downloaded here and pushed to the phone"
-                if phone is not None
-                else ", downloaded on the box"
-            ),
+            "NPU file for the SoC, downloaded here and held to its pinned sha256",
         )
-    if on_npu and job.with_base and phone is not None:
+    if on_npu and job.with_base:
         assert soc is not None
-        google_npu = npu_qualcomm.google_file("image" if images else "text", soc)
+        google_for = npu_qualcomm.google_file if on_phone else npu_intel.google_file
+        google_npu = google_for("image" if images else "text", soc)
         if google_npu is None:
             return refuse(
                 BASE_CHECK,
@@ -2444,42 +2392,25 @@ def verify_embedding(
                     f"the {job.train_env.name} environment could not be provisioned: {exc}",
                 )
         try:
-            google_phone = download(
+            google_device = download(
                 job.train_env,
                 [HubFile(google_npu.repo, google_npu.filename, google_npu.revision)],
             )[0]
         except (DownloadFailed, RuntimeError, OSError) as exc:
-            logger.exception("could not fetch Google's Qualcomm file")
+            logger.exception("could not fetch Google's %s file", soc)
             return refuse(BASE_CHECK, f"Google's {soc} file could not be fetched: {exc}")
-        found = hash_file(google_phone)
+        found = hash_file(google_device)
         if found != f"sha256:{google_npu.sha256}":
             return refuse(
                 BASE_CHECK,
-                f"{google_phone} is {found}, not Google's {google_npu.filename} "
+                f"{google_device} is {found}, not Google's {google_npu.filename} "
                 f"(sha256:{google_npu.sha256})",
             )
         state.add(
             Check.passed(
                 BASE_CHECK,
                 f"{google_npu.filename} of {google_npu.repo} at {google_npu.revision}, "
-                f"{google_phone}, held to sha256 {google_npu.sha256[:16]}…",
-            ),
-            events,
-        )
-    elif on_npu and job.with_base:
-        assert soc is not None
-        google_npu = npu_intel.google_file("image" if images else "text", soc)
-        if google_npu is None:
-            return refuse(
-                BASE_CHECK,
-                f"Google publishes no {soc} {'text-vision' if images else 'text'} file at the "
-                "revision litetune pins; --with-base has nothing to run on this NPU",
-            )
-        state.add(
-            Check.passed(
-                BASE_CHECK,
-                f"{google_npu.filename} of {google_npu.repo} at {google_npu.revision}, downloaded "
-                f"on the box and held to sha256 {google_npu.sha256[:16]}…",
+                f"{google_device}, held to sha256 {google_npu.sha256[:16]}…",
             ),
             events,
         )
@@ -2711,59 +2642,38 @@ def verify_embedding(
 
         names = " and ".join(name for name, _ in engine_sides)
         how = ", side by side" if parallel else ""
-        if on_npu and phone is not None:
+        if on_npu:
             assert soc is not None
-            phone_sides: list[tuple[str, Path]] = [("candidate", Path(job.model))]
+            npu_sides: list[tuple[str, Path]] = [("candidate", Path(job.model))]
             described: dict[str, dict[str, Any]] = {}
-            if google_phone is not None and google_npu is not None:
-                phone_sides.append(("base", google_phone))
+            if google_device is not None and google_npu is not None:
+                npu_sides.append(("base", google_device))
                 described["base"] = {"google": google_npu.as_dict()}
-            events.note(f"embedding {len(inputs)} {kind} on {phone.serial}'s {soc} NPU")
-            phone_run = npu_qualcomm.run_sides(
-                phone,
-                phone_sides,
-                {**common, "max_input_length": MAX_INPUT_TOKENS},
-                work,
-                soc,
-                budget,
-                described=described,
-                events=events,
-            )
-            fields["embedding"]["device"] = phone_run.device
+            npu_common = {**common, "max_input_length": MAX_INPUT_TOKENS}
+            if on_phone:
+                events.note(f"embedding {len(inputs)} {kind} on a phone's {soc} NPU")
+                device_run = npu_qualcomm.run_sides(
+                    npu_sides,
+                    npu_common,
+                    work,
+                    soc,
+                    budget,
+                    described=described,
+                    events=events,
+                )
+            else:
+                events.note(f"embedding {len(inputs)} {kind} on this machine's {soc} NPU")
+                device_run = npu_intel.run_sides(
+                    npu_sides, npu_common, work, soc, budget * len(npu_sides), events=events
+                )
+            fields["embedding"]["device"] = device_run.device
             engine_runs = {
                 name: ScriptRun(report=side.report, failure=side.failure)
-                for name, side in phone_run.sides.items()
+                for name, side in device_run.sides.items()
             }
-            launch_failure = phone_run.failure
+            launch_failure = device_run.failure
             if launch_failure is None and "candidate" not in engine_runs:
-                launch_failure = "the phone reports no candidate run"
-        elif on_npu:
-            assert target is not None and soc is not None
-            box_sides: list[tuple[str, Path | npu_intel.GoogleIntelFile]] = [
-                ("candidate", Path(job.model))
-            ]
-            if google_npu is not None:
-                box_sides.append(("base", google_npu))
-            events.note(f"embedding {len(inputs)} {kind} on {target.host}'s {soc} NPU")
-            box_run = npu_intel.run_sides(
-                target,
-                box_sides,
-                {**common, "max_input_length": MAX_INPUT_TOKENS},
-                work,
-                soc,
-                budget * len(box_sides),
-                psexec=job.psexec,
-                events=events,
-                box_factory=job.box_factory,
-            )
-            fields["embedding"]["device"] = box_run.device
-            engine_runs = {
-                name: ScriptRun(report=side.report, failure=side.failure)
-                for name, side in box_run.sides.items()
-            }
-            launch_failure = box_run.failure
-            if launch_failure is None and "candidate" not in engine_runs:
-                launch_failure = "the box reports no candidate run"
+                launch_failure = "the NPU run reports no candidate run"
         else:
             events.note(f"embedding {len(inputs)} {kind}: {names}{how}", env=job.runtime_env.name)
             engine_runs, launch_failure = run_engines(
@@ -2864,7 +2774,7 @@ def verify_embedding(
         "engine": "litert-lm",
         "api": (
             "EmbeddingEngine C API (flutter_edge_ai libLiteRtLm.so)"
-            if phone is not None
+            if on_phone
             else "EmbeddingEngine C API (flutter_edge_ai LiteRtLm.dll)"
         )
         if on_npu
@@ -2960,16 +2870,16 @@ def verify_embedding(
         {"name": "conversion_cost", "outcome": check.outcome.value, "detail": check.detail}
         | {"threshold": threshold, "mean": round(mean_value(k_costs), 6)}
     )
-    if on_npu and phone is not None:
-        on_phone = _mapping(_mapping(fields["embedding"].get("device")).get("phone"))
+    if on_npu and on_phone:
+        phone = _mapping(_mapping(fields["embedding"].get("device")).get("phone"))
         evidence = _mapping(_mapping(candidate_report.get("device")).get("npu"))
         state.limitation(
             NPU_MEASURED_PHONE.format(
                 base=" and Google's file" if with_base else "",
                 soc=soc,
-                serial=phone.serial,
-                model=on_phone.get("model") or "an unnamed phone",
-                sdk=on_phone.get("sdk"),
+                serial=_mapping(fields["embedding"].get("device")).get("serial"),
+                model=phone.get("model") or "an unnamed phone",
+                sdk=phone.get("sdk"),
                 native=npu_qualcomm.NATIVE_TAG,
                 qnn=npu_qualcomm.QNN_VERSION,
                 contexts=evidence.get("qnn_contexts"),
@@ -3013,26 +2923,18 @@ def verify_embedding(
             + f"({', '.join(map(str, evidence.get('expected_signatures') or []))})"
         )
     elif on_npu:
-        box = _mapping(_mapping(fields["embedding"].get("device")).get("box"))
+        host = _mapping(_mapping(candidate_report.get("device_run")).get("host"))
         evidence = _mapping(_mapping(candidate_report.get("device")).get("npu"))
         state.limitation(
             NPU_MEASURED.format(
                 base=" and Google's file" if with_base else "",
                 soc=soc,
-                host=target.host if target else "the box",
-                cpu=box.get("cpu") or "an unnamed CPU",
+                host=host.get("node") or "this machine",
+                cpu=host.get("processor") or "an unnamed CPU",
                 native=npu_intel.NATIVE_TAG,
                 contexts=evidence.get("intel_npu_contexts"),
             )
         )
-        for side in ("candidate", "base"):
-            lost = _mapping(_mapping(_mapping(harness.get(side)).get("device")).get("not_fetched"))
-            if lost:
-                state.limitation(
-                    f"the {side}'s run on the box left files that could not be fetched, which "
-                    "the measurement did not need: "
-                    + "; ".join(f"{leaf}: {why}" for leaf, why in lost.items())
-                )
         shown = evidence.get("npu_signatures") or []
         state.limitation(
             (f"each picture was given at {record.vision_tokens} vision tokens; " if images else "")

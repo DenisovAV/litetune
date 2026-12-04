@@ -1,5 +1,6 @@
-"""EmbeddingGemma 2 on a Qualcomm phone NPU: `verify --backend npu --device adb:<serial>` for a
-file `convert --npu SM8550|SM8650|SM8750|SM8850` wrote (`embedding_npu`), text or pictures.
+"""EmbeddingGemma 2 on a Qualcomm phone NPU: `verify --backend npu` for a file
+`convert --npu SM8550|SM8650|SM8750|SM8850` wrote (`embedding_npu`), text or pictures, on the
+phone adb reaches (`pick_phone`).
 
 The candidate runs in litetune's Android device runner, an instrumentation APK built here
 from `runners/android` beside this module: LiteRT-LM's EmbeddingEngine C API from
@@ -10,10 +11,10 @@ the Qualcomm measurements ran (measurements/2026-10-31-eg2-npu-aot/harness, text
 2026-11-04-eg2-image-npu/harness, pictures; MEASUREMENTS.md), with the same calls, settings
 and libraries, writing `device_runner`'s contract: vectors.bin and run.json.
 
-`run_sides`, as `npu_intel.run_sides` does for an Intel box: read the phone over adb
-(`adb -s <serial>`) and refuse one whose `ro.soc.model` is not the file's SoC; build (or
-reuse) the APKs; install both; push the model, the inputs and a spec per side into `DEVICE_DIR`
-(a file already there with the same size and sha256 is not pushed again); run
+`run_sides`, as `npu_intel.run_sides` does for an Intel NPU: find the phone (`pick_phone`),
+read it over adb (`adb -s <serial>`) and refuse one whose `ro.soc.model` is not the file's SoC;
+build (or reuse) the APKs; install both; push the model, the inputs and a spec per side into
+`DEVICE_DIR` (a file already there with the same size and sha256 is not pushed again); run
 `am instrument` once per side, the candidate first, with logcat cleared before each run and
 dumped after it; pull each side's run.json and vectors.bin; then uninstall both packages and
 remove `DEVICE_DIR`. Every adb failure is kept with what adb said. A side's vectors count
@@ -22,7 +23,8 @@ only when its process's logcat lines show every signature of the run on the NPU
 libraries the runner lists are the APK's, byte for byte.
 
 litetune never reserves a phone: a person connects one (their own, or one they reserved on
-Google's Developer Device Platform) and names its adb serial.
+Google's Developer Device Platform). With one attached, that one is used; with several, the one
+`ANDROID_SERIAL` names, as adb itself does.
 """
 
 from __future__ import annotations
@@ -53,13 +55,12 @@ from litetune.embedding_convert import GOOGLE_REPO
 from litetune.embedding_npu import NPU_SIGNATURES, NPU_SOCS
 from litetune.embedding_vision import VISION_NPU_FILES, VISION_REPO, VISION_REVISION
 from litetune.events import EventStream
-from litetune.npu_intel import BoxRun, Pinned, SideRun, transfer_timeout
+from litetune.npu_intel import DeviceRun, Pinned, SideRun, transfer_timeout
 from litetune.npu_intel import GoogleIntelFile as GoogleFile
 
 logger = logging.getLogger(__name__)
 
 VENDOR = "Qualcomm"
-SCHEME = "adb:"
 # A serial as adb takes it: a USB serial, or host:port for a forwarded device. No leading
 # dash, so it cannot be an option.
 _SERIAL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
@@ -176,25 +177,6 @@ def google_file(kind: str, soc: str) -> GoogleFile | None:
 # ---------------------------------------------------------------------------
 # The device
 # ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class AdbTarget:
-    serial: str
-
-    @property
-    def text(self) -> str:
-        return f"{SCHEME}{self.serial}"
-
-
-def parse_adb(text: str) -> AdbTarget:
-    """`adb:<serial>`. Raises ValueError naming what is wrong."""
-    if not text.startswith(SCHEME):
-        raise ValueError(f"--device {text}: a phone is named as adb:<serial>")
-    serial = text[len(SCHEME) :]
-    if not _SERIAL.fullmatch(serial):
-        raise ValueError(f"--device {text}: {serial!r} is not a serial adb takes")
-    return AdbTarget(serial)
 
 
 class AdbError(Exception):
@@ -435,6 +417,72 @@ class Phone:
         except AdbError as exc:
             return str(exc)
         return None if left.strip() == "gone" else f"{path} is still on the phone"
+
+
+def attached(adb: str, run: Run) -> dict[str, str]:
+    """`adb devices`: every serial adb lists, with its state (`device` for one ready to use;
+    `unauthorized`, `offline` and others for one that is not). Raises AdbError."""
+    try:
+        proc = run(
+            [adb, "devices"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=COMMAND_TIMEOUT_S,
+            stdin=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AdbError("run", f"`adb devices` did not finish within {COMMAND_TIMEOUT_S}s") from exc
+    except OSError as exc:
+        raise AdbError("run", f"adb could not be started: {exc}") from exc
+    if proc.returncode != 0:
+        said = _tail((proc.stderr or "") + (proc.stdout or ""))
+        raise AdbError("run", f"`adb devices` exited {proc.returncode}: {said}")
+    found: dict[str, str] = {}
+    for line in (proc.stdout or "").splitlines():
+        serial, sep, state = line.strip().partition("\t")
+        if sep and _SERIAL.fullmatch(serial):
+            found[serial] = state.strip()
+    return found
+
+
+def pick_phone(adb: str, run: Run, environ: Mapping[str, str] | None = None) -> str:
+    """The serial of the phone to use, as adb picks one: the device `ANDROID_SERIAL` names
+    when it is set, else the one device attached. Raises AdbError (`refused`) naming what adb
+    lists when that is not exactly one phone ready to use."""
+    env = os.environ if environ is None else environ
+    listed = attached(adb, run)
+    shown = ", ".join(f"{serial} ({state})" for serial, state in listed.items()) or "nothing"
+    wanted = (env.get("ANDROID_SERIAL") or "").strip()
+    if wanted:
+        state = listed.get(wanted)
+        if state is None:
+            raise AdbError(
+                "refused",
+                f"ANDROID_SERIAL is {wanted}, and adb lists no such device (it lists {shown})",
+            )
+        if state != "device":
+            raise AdbError(
+                "refused",
+                f"ANDROID_SERIAL is {wanted}, which adb lists as {state}, not ready to use",
+            )
+        return wanted
+    ready = [serial for serial, state in listed.items() if state == "device"]
+    if len(ready) == 1:
+        return ready[0]
+    if not ready:
+        raise AdbError(
+            "refused",
+            f"--backend npu runs a Qualcomm NPU file on a phone adb reaches, and adb lists none "
+            f"ready to use ({shown}). Connect the phone with that SoC (an unauthorized one "
+            "needs its USB debugging prompt accepted)",
+        )
+    raise AdbError(
+        "refused",
+        f"adb lists several phones ready to use ({', '.join(ready)}); set ANDROID_SERIAL to "
+        "the one to run on, as adb itself takes it",
+    )
 
 
 def phone_problem(facts: PhoneFacts, soc: str, serial: str) -> str | None:
@@ -837,7 +885,6 @@ def new_run_id() -> str:
 
 
 def run_sides(
-    target: AdbTarget,
     sides: Sequence[tuple[str, Path]],
     common: dict[str, Any],
     work: Path,
@@ -850,9 +897,10 @@ def run_sides(
     build: Builder | None = None,
     environ: Mapping[str, str] | None = None,
     run_id: str | None = None,
-) -> BoxRun:
-    """Embed `common`'s inputs with each side's file on the phone's NPU, one `am instrument`
-    after another, the candidate first, and write each side's vectors to `work/<name>.npy`.
+) -> DeviceRun:
+    """Embed `common`'s inputs with each side's file on the NPU of the phone adb reaches
+    (`pick_phone`), one `am instrument` after another, the candidate first, and write each
+    side's vectors to `work/<name>.npy`.
 
     `common` is `embedding_verify`'s: {"texts": path, "prefix"} or {"images": path,
     "image_sha256", "vision_tokens"}. When the candidate fails the others do not run. Raises
@@ -866,7 +914,6 @@ def run_sides(
     """
     run_id = run_id or new_run_id()
     device: dict[str, Any] = {
-        "target": target.text,
         "vendor": VENDOR,
         "native": {"tag": NATIVE_TAG, **NATIVE.as_dict()},
         "qnn_runtime": {"version": QNN_VERSION, **QNN_RUNTIME.as_dict()},
@@ -875,38 +922,44 @@ def run_sides(
     }
     adb = find_adb(environ)
     if adb is None:
-        return BoxRun(
+        return DeviceRun(
             {},
             "no adb: it is neither on PATH nor in the Android SDK's platform-tools",
             device,
         )
-    phone = Phone(target.serial, adb, adb_run or adb_process)
+    run = adb_run or adb_process
+    try:
+        serial = pick_phone(adb, run, environ)
+    except AdbError as exc:
+        return DeviceRun({}, str(exc), device)
+    device["serial"] = serial
+    phone = Phone(serial, adb, run)
     try:
         facts = phone.facts()
     except AdbError as exc:
-        return BoxRun({}, f"the phone could not be read: {exc}", device)
+        return DeviceRun({}, f"the phone could not be read: {exc}", device)
     device["phone"] = facts.as_dict()
-    if (problem := phone_problem(facts, soc, target.serial)) is not None:
-        return BoxRun({}, problem, device)
+    if (problem := phone_problem(facts, soc, serial)) is not None:
+        return DeviceRun({}, problem, device)
     # The phone first: a phone that cannot run the file is refused before a build that can
     # take minutes.
     try:
         apks = (build or build_runner)(events=events, environ=environ)
     except RunnerBuildError as exc:
-        return BoxRun({}, f"the Android runner could not be built: {exc}", device)
+        return DeviceRun({}, f"the Android runner could not be built: {exc}", device)
     device["runner"] = apks.as_dict()
     since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     owner = f"host {socket.gethostname()} pid {os.getpid()} since {since}"
     try:
         holder = phone.take_lock(run_id, owner)
     except AdbError as exc:
-        return BoxRun({}, f"the phone's lock could not be taken: {exc}", device)
+        return DeviceRun({}, f"the phone's lock could not be taken: {exc}", device)
     if holder is not None:
-        return BoxRun(
+        return DeviceRun(
             {},
-            f"another litetune verify holds {target.serial} ({LOCK_DIR}: run {holder}). Wait "
+            f"another litetune verify holds {serial} ({LOCK_DIR}: run {holder}). Wait "
             "for it to finish; if none is running, a run that was stopped left the lock, and "
-            f"`adb -s {target.serial} shell rm -r {LOCK_DIR}` removes it",
+            f"`adb -s {serial} shell rm -r {LOCK_DIR}` removes it",
             device,
         )
     run_dir = f"{DEVICE_PREFIX}{run_id}"
@@ -918,15 +971,15 @@ def run_sides(
         try:
             already = phone.installed_packages()
         except AdbError as exc:
-            return BoxRun({}, str(exc), device)
+            return DeviceRun({}, str(exc), device)
         if already:
             names = sorted(already)
-            return BoxRun(
+            return DeviceRun(
                 {},
-                f"{', '.join(names)} is already installed on {target.serial}: a run that was "
+                f"{', '.join(names)} is already installed on {serial}: a run that was "
                 "stopped, or something else, installed it, and litetune removes only what it "
                 "installed itself. If it is not in use: "
-                + "; ".join(f"adb -s {target.serial} uninstall {n}" for n in reversed(names)),
+                + "; ".join(f"adb -s {serial} uninstall {n}" for n in reversed(names)),
                 device,
             )
         made_dir = True
@@ -1013,7 +1066,7 @@ def _run_on_phone(
     run_id: str,
     run_dir: str,
     attempts: dict[str, str],
-) -> BoxRun:
+) -> DeviceRun:
     images = "images" in common
     try:
         for package, apk in ((PACKAGE, apks.app), (TEST_PACKAGE, apks.test)):
@@ -1136,9 +1189,9 @@ def _run_on_phone(
                 spec_sha256=spec_sha,
                 run_id=run_id,
             )
-        return BoxRun(out, None, device)
+        return DeviceRun(out, None, device)
     except AdbError as exc:
-        return BoxRun({}, str(exc), device)
+        return DeviceRun({}, str(exc), device)
 
 
 def _stage_images(paths: Sequence[str], digests: Sequence[str], dest: Path) -> list[dict[str, str]]:

@@ -121,17 +121,6 @@ def test_a_vision_signature_without_its_context_is_not_on_the_npu():
 # -- the device and the runner's report -------------------------------------------------------
 
 
-@pytest.mark.parametrize("text", ["adb:R5CX0001", "adb:localhost:40123", "adb:emulator-5554"])
-def test_a_serial_is_read(text):
-    assert npu_qualcomm.parse_adb(text).text == text
-
-
-@pytest.mark.parametrize("text", ["adb:", "adb:-s", "adb:a b", "adb:x;rm", "ssh:box", "R5CX"])
-def test_anything_else_is_refused(text):
-    with pytest.raises(ValueError, match="--device"):
-        npu_qualcomm.parse_adb(text)
-
-
 def _facts(**changes: Any) -> npu_qualcomm.PhoneFacts:
     base: dict[str, Any] = {
         "model": "SM-S938U1",
@@ -620,7 +609,6 @@ def _run(phone: FakeAdb, tmp_path: Path, sides, common=None, soc="SM8750", **kwa
     work = tmp_path / "work"
     work.mkdir(exist_ok=True)
     return npu_qualcomm.run_sides(
-        npu_qualcomm.AdbTarget(phone.serial),
         sides,
         common or _texts(tmp_path, ["a", "b", "c"]),
         work,
@@ -629,6 +617,7 @@ def _run(phone: FakeAdb, tmp_path: Path, sides, common=None, soc="SM8750", **kwa
         adb_run=kwargs.pop("adb_run", phone),
         build=kwargs.pop("build", fake_build(tmp_path / "apks")),
         run_id=kwargs.pop("run_id", RID),
+        environ=kwargs.pop("environ", {}),
         **kwargs,
     )
 
@@ -732,7 +721,6 @@ def test_two_runs_on_one_phone_cannot_both_hold_it(phone, tmp_path, monkeypatch)
             work.mkdir()
             second.append(
                 npu_qualcomm.run_sides(
-                    npu_qualcomm.AdbTarget(phone.serial),
                     [("candidate", _model(tmp_path, "m2.litertlm", b"other model"))],
                     _texts(tmp_path, ["x"]),
                     work,
@@ -741,6 +729,7 @@ def test_two_runs_on_one_phone_cannot_both_hold_it(phone, tmp_path, monkeypatch)
                     adb_run=phone,
                     build=fake_build(tmp_path / "apks2"),
                     run_id="20261112-120001-0000ffff",
+                    environ={},
                 )
             )
         return real(command)
@@ -808,7 +797,7 @@ def test_a_failed_second_install_removes_the_first(phone, tmp_path):
     calls = {"n": 0}
 
     def call(argv, **kwargs):
-        if argv[3] == "install":
+        if argv[3:4] == ["install"]:
             calls["n"] += 1
             if calls["n"] == 2:
                 return subprocess.CompletedProcess(
@@ -895,6 +884,173 @@ def test_no_adb_is_refused(phone, tmp_path, monkeypatch):
     monkeypatch.setattr(npu_qualcomm, "find_adb", lambda env=None: None)
     run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
     assert run.failure is not None and "no adb" in run.failure and phone.calls == []
+
+
+# -- which phone ------------------------------------------------------------------------------
+
+ADB = "/sdk/platform-tools/adb"
+
+
+def test_attached_reads_every_serial_with_its_state(phone):
+    phone.listed = {"R5CX0001": "device", "R5CX0002": "unauthorized", "emulator-5554": "offline"}
+    assert npu_qualcomm.attached(ADB, phone) == phone.listed
+    assert phone.device_lists == 1 and phone.calls == []
+
+
+def test_attached_skips_adb_notices_and_a_serial_that_would_be_an_option(phone):
+    phone.devices_notice = (
+        "* daemon not running; starting now at tcp:5037\n* daemon started successfully\n"
+    )
+    phone.listed = {"R5CX0001": "device", "-rf": "device", "a b": "device"}
+    assert npu_qualcomm.attached(ADB, phone) == {"R5CX0001": "device"}
+
+
+@pytest.mark.parametrize(
+    "listed",
+    [
+        {"R5CX0001": "device"},
+        {"R5CX0002": "unauthorized", "R5CX0001": "device", "emulator-5554": "offline"},
+    ],
+)
+def test_the_one_phone_ready_to_use_is_used(phone, listed):
+    phone.listed = listed
+    assert npu_qualcomm.pick_phone(ADB, phone, {}) == "R5CX0001"
+
+
+def test_several_phones_without_android_serial_are_refused_by_name(phone):
+    phone.listed = {"R5CX0001": "device", "R5CX0002": "device"}
+    with pytest.raises(npu_qualcomm.AdbError) as exc:
+        npu_qualcomm.pick_phone(ADB, phone, {})
+    assert exc.value.cause == "refused"
+    assert "R5CX0001, R5CX0002" in str(exc.value) and "ANDROID_SERIAL" in str(exc.value)
+
+
+def test_android_serial_picks_among_several(phone):
+    phone.listed = {"R5CX0001": "device", "R5CX0002": "device"}
+    assert npu_qualcomm.pick_phone(ADB, phone, {"ANDROID_SERIAL": "R5CX0002"}) == "R5CX0002"
+
+
+def test_android_serial_is_read_from_the_process_environment_by_default(phone, monkeypatch):
+    phone.listed = {"R5CX0001": "device", "R5CX0002": "device"}
+    monkeypatch.setenv("ANDROID_SERIAL", "R5CX0002")
+    assert npu_qualcomm.pick_phone(ADB, phone) == "R5CX0002"
+
+
+def test_android_serial_naming_an_unlisted_device_is_refused(phone):
+    phone.listed = {"R5CX0001": "device"}
+    with pytest.raises(npu_qualcomm.AdbError) as exc:
+        npu_qualcomm.pick_phone(ADB, phone, {"ANDROID_SERIAL": "R5CX0009"})
+    assert exc.value.cause == "refused"
+    assert "ANDROID_SERIAL is R5CX0009" in str(exc.value) and "no such device" in str(exc.value)
+    assert "R5CX0001 (device)" in str(exc.value)
+
+
+@pytest.mark.parametrize("state", ["unauthorized", "offline"])
+def test_android_serial_naming_a_device_not_ready_is_refused(phone, state):
+    phone.listed = {"R5CX0001": "device", "R5CX0002": state}
+    with pytest.raises(npu_qualcomm.AdbError) as exc:
+        npu_qualcomm.pick_phone(ADB, phone, {"ANDROID_SERIAL": "R5CX0002"})
+    assert exc.value.cause == "refused"
+    assert f"R5CX0002, which adb lists as {state}" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("listed", "shown"),
+    [({}, "nothing"), ({"R5CX0001": "unauthorized"}, "R5CX0001 (unauthorized)")],
+)
+def test_no_phone_ready_to_use_is_refused(phone, listed, shown):
+    phone.listed = listed
+    with pytest.raises(npu_qualcomm.AdbError) as exc:
+        npu_qualcomm.pick_phone(ADB, phone, {})
+    assert exc.value.cause == "refused"
+    assert "adb lists none ready to use" in str(exc.value) and f"({shown})" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("given", "says"),
+    [
+        ({"fail": {"devices": "adb: cannot connect to daemon"}}, "`adb devices` exited 1"),
+        (
+            {"devices_raise": subprocess.TimeoutExpired([ADB, "devices"], 120)},
+            "`adb devices` did not finish within",
+        ),
+        ({"devices_raise": FileNotFoundError(2, "No such file", ADB)}, "could not be started"),
+    ],
+)
+def test_adb_devices_failing_is_a_run_error(phone, given, says):
+    for name, value in given.items():
+        setattr(phone, name, value)
+    with pytest.raises(npu_qualcomm.AdbError) as exc:
+        npu_qualcomm.pick_phone(ADB, phone, {})
+    assert exc.value.cause == "run" and says in str(exc.value)
+    if "fail" in given:
+        assert "cannot connect to daemon" in str(exc.value)
+
+
+def _serials_used(phone: FakeAdb) -> tuple[Any, list[str]]:
+    """`phone` as `adb_run`, and the serial each `adb -s` call named."""
+    serials: list[str] = []
+
+    def call(argv, **kwargs):
+        if argv[1:2] == ["-s"]:
+            serials.append(argv[2])
+        return FakeAdb.__call__(phone, argv, **kwargs)
+
+    return call, serials
+
+
+def test_the_run_uses_the_phone_android_serial_picks_for_every_call(phone, tmp_path):
+    phone.serial = "R5CX0002"
+    phone.listed = {"R5CX0001": "device", "R5CX0002": "device"}
+    call, serials = _serials_used(phone)
+    run = _run(
+        phone,
+        tmp_path,
+        [("candidate", _model(tmp_path))],
+        adb_run=call,
+        environ={"ANDROID_SERIAL": "R5CX0002"},
+    )
+    assert run.failure is None and run.sides["candidate"].failure is None, run
+    assert run.device["serial"] == "R5CX0002" and "target" not in run.device
+    assert phone.device_lists == 1 and serials and set(serials) == {"R5CX0002"}
+    assert len(serials) == len(phone.calls) and run.device["cleaned"] is True
+
+
+def test_the_one_attached_phone_is_recorded(phone, tmp_path):
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    assert run.failure is None and run.device["serial"] == "R5CX0001"
+
+
+@pytest.mark.parametrize(
+    ("listed", "environ", "says"),
+    [
+        (
+            {"R5CX0001": "device", "R5CX0002": "device"},
+            {},
+            "several phones ready to use (R5CX0001, R5CX0002); set ANDROID_SERIAL",
+        ),
+        ({"R5CX0001": "device"}, {"ANDROID_SERIAL": "R5CX0009"}, "no such device"),
+        ({"R5CX0001": "unauthorized"}, {"ANDROID_SERIAL": "R5CX0001"}, "as unauthorized"),
+        ({"R5CX0001": "offline"}, {}, "none ready to use"),
+        ({}, {}, "none ready to use (nothing)"),
+    ],
+)
+def test_a_phone_that_cannot_be_picked_is_refused_before_anything_runs_on_it(
+    phone, tmp_path, listed, environ, says
+):
+    phone.listed = listed
+    build = fake_build(tmp_path / "apks")
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))], build=build, environ=environ)
+    assert run.failure is not None and says in run.failure
+    assert run.sides == {} and "serial" not in run.device
+    assert phone.device_lists == 1 and phone.calls == [] and build.calls == []
+
+
+def test_adb_devices_failing_fails_the_run_before_anything_runs_on_the_phone(phone, tmp_path):
+    phone.fail = {"devices": "adb: cannot connect to daemon"}
+    run = _run(phone, tmp_path, [("candidate", _model(tmp_path))])
+    assert run.failure is not None and "`adb devices` exited 1" in run.failure
+    assert "cannot connect to daemon" in run.failure and phone.calls == []
 
 
 def test_a_runner_that_cannot_be_built_installs_nothing(phone, tmp_path):
@@ -1093,7 +1249,6 @@ def test_pictures_go_to_the_phone_as_files_by_row_and_both_towers_must_be_on_the
     )
     (tmp_path / "work2").mkdir()
     run2 = npu_qualcomm.run_sides(
-        npu_qualcomm.AdbTarget(phone2.serial),
         [("candidate", _model(tmp_path))],
         common,
         tmp_path / "work2",
@@ -1101,6 +1256,7 @@ def test_pictures_go_to_the_phone_as_files_by_row_and_both_towers_must_be_on_the
         600,
         adb_run=phone2,
         build=fake_build(tmp_path / "apks"),
+        environ={},
     )
     assert "['vision_70']" in (run2.sides["candidate"].failure or "")
 
@@ -1376,7 +1532,7 @@ def test_a_cleanup_that_cannot_list_the_packages_is_not_clean(phone, tmp_path):
     seen = {"n": 0}
 
     def call(argv, **kwargs):
-        if argv[3] == "shell" and argv[4].startswith("pm list packages"):
+        if argv[3:4] == ["shell"] and argv[4].startswith("pm list packages"):
             seen["n"] += 1
             if seen["n"] == 2:
                 return subprocess.CompletedProcess(argv, 1, "", "error: closed")

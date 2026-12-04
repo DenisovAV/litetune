@@ -4175,10 +4175,7 @@ def test_run_script_refuses_a_name_that_shadows_a_standard_module(tmp_path):
         embedding_verify.run_script(NeverRun(), "", {}, tmp_path, "torch", 1)
 
 
-# -- an Intel NPU file, run on a box (`npu_fakes.FakeBox`) --------------------------------
-
-NPU_NATIVE = b"native archive stand-in"
-NPU_GOOGLE = b"Google's Intel file stand-in"
+# -- an Intel NPU file, run on this machine (`npu_fakes.FakeRunner`) ---------------------
 
 
 def _npu_vector(data: bytes, kind: int) -> list[float]:
@@ -4191,29 +4188,23 @@ def _npu_vector(data: bytes, kind: int) -> list[float]:
 
 @pytest.fixture
 def npu_box(monkeypatch, tmp_path):
-    from npu_fakes import FakeBox, FakeLib, fake_box_factory
+    """This machine as a Windows x86-64 one with a PTL NPU: the runner process faked."""
+    from npu_fakes import FakeLib, FakeRunner
 
     from litetune import npu_intel
-    from litetune.ssh_box import SshTarget
 
-    native = npu_intel.Pinned("https://n/native.tar.gz", hashlib.sha256(NPU_NATIVE).hexdigest(), 1)
-    monkeypatch.setattr(npu_intel, "NATIVE", native)
     files = {
-        key: dataclasses.replace(f, sha256=hashlib.sha256(NPU_GOOGLE).hexdigest())
+        key: dataclasses.replace(f, sha256=hashlib.sha256(GOOGLE_BYTES).hexdigest())
         for key, f in npu_intel.GOOGLE_INTEL_FILES.items()
     }
     monkeypatch.setattr(npu_intel, "GOOGLE_INTEL_FILES", files)
-    root = tmp_path / "box"
-    root.mkdir()
-    box = FakeBox(
-        SshTarget("box"),
-        transport=None,
-        root=root,
-        lib_factory=lambda: FakeLib(_npu_vector),
-        downloads={native.url: NPU_NATIVE} | {f.url: NPU_GOOGLE for f in files.values()},
-    )
-    monkeypatch.setattr(npu_intel, "_default_box", fake_box_factory(box))
-    return box
+    native = tmp_path / "native"
+    native.mkdir()
+    monkeypatch.setattr(npu_intel, "native_dir", lambda: native)
+    monkeypatch.setattr(npu_intel, "host_problem", lambda *_: None)
+    runner = FakeRunner(lambda: FakeLib(_npu_vector))
+    monkeypatch.setattr(npu_intel, "process", runner)
+    return runner
 
 
 def _npu_report(s: Setup, soc: str = "PTL", modality: str = "text") -> None:
@@ -4236,31 +4227,32 @@ def _npu_report(s: Setup, soc: str = "PTL", modality: str = "text") -> None:
 
 
 def _npu(**kwargs: Any) -> dict[str, Any]:
-    return {"backend": "npu", "device": "ssh:box", **kwargs}
+    return {"backend": "npu", **kwargs}
 
 
-def test_an_intel_npu_file_is_measured_on_the_box_and_passes(fake, npu_box, tmp_path):
+def test_an_intel_npu_file_is_measured_on_this_machine_and_passes(fake, npu_box, tmp_path):
     s = _setup(tmp_path)
     _npu_report(s)
     result = _verify(s, **_npu())
     m = result.manifest
     assert result.status is Status.PASSED, m["checks"]
-    # The reference and the evaluation ran here; the candidate on the box, not in RUNTIME.
+    # The reference and the evaluation ran in their environments; the candidate in the runner.
     assert fake.runs == [("reference", envs.EMBED_TRAIN.name), ("evaluate", envs.EMBED_TRAIN.name)]
-    assert npu_box.ran == ["candidate"] and npu_box.removed
+    assert npu_box.ran == ["candidate"]
     engine = m["measurements"]["candidate"]["engine"]
     assert engine["backend"] == "npu" and engine["npu"]["soc"] == "PTL"
     assert engine["npu"]["intel_npu_contexts"] == 4 and engine["npu"]["repeat"]["identical"]
     assert engine["npu"]["npu_signatures"] == sorted(engine["npu"]["expected_signatures"])
     assert engine["threads"] is None and engine["ms_per_text_median"] is not None
     assert m["embedding"]["weights"] == "int8" and _not_tied(m) == []
-    assert m["embedding"]["device"]["box"]["npu_pci_ids"] == ["B03E"]
+    assert m["embedding"]["device"]["machine"]["npu_pci_ids"] == ["B03E"]
     notes = " ".join(m["limitations"])
-    assert "ran on the PTL NPU of box" in notes and "native-v0.18.0-h" in notes
+    assert "ran on the PTL NPU of " in notes and "native-v0.18.0-h" in notes
+    assert "PsExec" not in notes
     assert "CPU backend" not in notes
 
 
-def test_with_base_runs_googles_intel_file_on_the_box_after_the_candidate(fake, npu_box, tmp_path):
+def test_with_base_runs_googles_intel_file_after_the_candidate(fake, npu_box, tmp_path):
     from litetune import npu_intel
 
     s = _setup(tmp_path)
@@ -4270,7 +4262,6 @@ def test_with_base_runs_googles_intel_file_on_the_box_after_the_candidate(fake, 
     assert result.status is Status.PASSED, m["checks"]
     assert npu_box.ran == ["candidate", "base"]
     google = npu_intel.GOOGLE_INTEL_FILES[("text", "PTL")]
-    assert google.url in npu_box.fetched
     assert m["quality"]["gain_over_base"]["base_file"]["filename"] == google.filename
     assert _checks(m)[BASE_CHECK]["outcome"] == "passed"
 
@@ -4292,11 +4283,7 @@ def test_an_intel_npu_image_file_is_measured_with_both_towers_on_the_npu(fake, n
 @pytest.mark.parametrize(
     ("kwargs", "report", "says"),
     [
-        ({"backend": "npu"}, "PTL", "name it with --device"),
-        ({"device": "ssh:box"}, "PTL", "are for --backend npu"),
-        (_npu(device="adb:R5CX"), "PTL", "ssh:<host>"),
         (_npu(), None, "--backend npu reads the SoC"),
-        (_npu(), "SM8750", "Qualcomm SM8750 NPU"),
         (_npu(with_base=True), "LNL", "Google publishes no LNL text file"),
         (_npu(base_litertlm=Path("g.litertlm")), "PTL", "--base-litertlm is Google's CPU file"),
     ],
@@ -4310,18 +4297,20 @@ def test_an_npu_request_that_cannot_be_measured_is_refused_before_any_run(
     result = _verify(s, **kwargs)
     assert result.status is Status.FAILED_HARNESS
     assert says in " ".join(c["detail"] for c in _failed(result.manifest))
-    assert npu_box.ran == [] and npu_box.puts == []
+    assert npu_box.ran == [] and npu_box.calls == []
 
 
-def test_a_box_with_another_npu_generation_is_refused_by_name(fake, npu_box, tmp_path):
-    from npu_fakes import PTL_FACTS
+def test_a_machine_with_another_npu_generation_is_refused_by_name(fake, npu_box, tmp_path):
+    from npu_fakes import LNL_FACTS
 
-    npu_box.facts_given = dataclasses.replace(PTL_FACTS, npu_pci_ids=("643E",))
+    npu_box.facts = LNL_FACTS
     s = _setup(tmp_path)
     _npu_report(s)
     result = _verify(s, **_npu())
     assert result.status is Status.FAILED_HARNESS
-    assert "compiled for PTL, and box's NPU is LNL" in _failed(result.manifest)[0]["detail"]
+    assert (
+        "compiled for PTL, and this machine's NPU is LNL" in _failed(result.manifest)[0]["detail"]
+    )
 
 
 def test_a_cpu_or_gpu_run_of_an_intel_npu_file_points_at_the_npu_backend(fake, tmp_path):
@@ -4329,7 +4318,26 @@ def test_a_cpu_or_gpu_run_of_an_intel_npu_file_points_at_the_npu_backend(fake, t
     _npu_report(s)
     result = _verify(s)
     detail = _failed(result.manifest)[0]["detail"]
-    assert "an Intel PTL NPU" in detail and "--backend npu --device" in detail
+    assert "an Intel PTL NPU" in detail
+    assert "--backend npu on the Windows machine with a PTL NPU" in detail
+
+
+def test_an_intel_npu_file_off_windows_is_refused_before_any_run(fake, monkeypatch, tmp_path):
+    from npu_fakes import FakeLib, FakeRunner
+
+    from litetune import npu_intel
+
+    real = npu_intel.host_problem
+    monkeypatch.setattr(npu_intel, "host_problem", lambda *_: real("darwin", "arm64"))
+    runner = FakeRunner(lambda: FakeLib(_npu_vector))
+    monkeypatch.setattr(npu_intel, "process", runner)
+    s = _setup(tmp_path)
+    _npu_report(s)
+    result = _verify(s, **_npu())
+    assert result.status is Status.FAILED_HARNESS
+    detail = " ".join(c["detail"] for c in _failed(result.manifest))
+    assert "compiled for PTL: an Intel NPU file is compiled and run on the Windows x86-64" in detail
+    assert runner.calls == []
 
 
 def test_npu_flags_on_a_checkpoint_that_is_not_an_embedding_one_are_refused(tmp_path):
@@ -4341,11 +4349,10 @@ def test_npu_flags_on_a_checkpoint_that_is_not_an_embedding_one_are_refused(tmp_
             reference=str(reference),
             data=tmp_path / "d.jsonl",
             backend="npu",
-            device="ssh:box",
         )
     )
     assert result.status is Status.FAILED_HARNESS
-    assert "--backend npu, --device" in result.manifest["checks"][-1]["detail"]
+    assert "--backend npu" in result.manifest["checks"][-1]["detail"]
 
 
 def test_an_npu_image_run_without_the_vision_encoder_on_the_npu_is_refused(fake, npu_box, tmp_path):
@@ -4409,15 +4416,6 @@ def test_googles_file_that_does_not_repeat_is_a_base_failure_and_no_gain(fake, n
     assert "gain_over_base" not in m["quality"]
 
 
-def test_a_file_the_box_could_not_send_back_is_a_limitation(fake, npu_box, tmp_path):
-    npu_box.fail_get = {"runner.out"}
-    s = _setup(tmp_path)
-    _npu_report(s)
-    result = _verify(s, **_npu())
-    assert result.status is Status.PASSED
-    assert "runner.out: scp" in " ".join(result.manifest["limitations"])
-
-
 # -- a Qualcomm NPU file, run on a phone (`phone_fakes.FakeAdb`) ----------------------------
 
 
@@ -4438,12 +4436,13 @@ def npu_phone(monkeypatch, tmp_path):
     monkeypatch.setattr(npu_qualcomm, "build_runner", build)
     monkeypatch.setattr(npu_qualcomm, "find_adb", lambda env=None: "adb")
     monkeypatch.setattr(npu_qualcomm, "adb_process", adb)
+    monkeypatch.delenv("ANDROID_SERIAL", raising=False)
     adb.build = build
     return adb
 
 
 def _phone(**kwargs: Any) -> dict[str, Any]:
-    return {"backend": "npu", "device": "adb:R5CX0001", **kwargs}
+    return {"backend": "npu", **kwargs}
 
 
 def test_a_qualcomm_npu_file_is_measured_on_the_phone_and_passes(fake, npu_phone, tmp_path):
@@ -4569,13 +4568,8 @@ def test_googles_qualcomm_file_that_does_not_repeat_is_a_base_failure(fake, npu_
 @pytest.mark.parametrize(
     ("kwargs", "report", "says"),
     [
-        (_phone(), "PTL", "compiled for an Intel PTL NPU; --device adb: runs Qualcomm"),
-        (_npu(), "SM8750", "Run it on a phone with that SoC: --device adb:<serial>"),
-        (_phone(device="adb:-x"), "SM8750", "is not a serial adb takes"),
-        (_phone(psexec="C:\\PsExec.exe"), "SM8750", "--psexec is for an Intel box"),
-        (_phone(base_litertlm=Path("g.litertlm")), "SM8750", "pushed to the phone"),
-        ({"backend": "npu"}, "SM8750", "--device adb:<serial>"),
-        (_npu(device="usb:R5CX"), "SM8750", "a Qualcomm phone as adb:<serial>"),
+        (_phone(), "PTL", "compiled for PTL: an Intel NPU file is compiled and run on the Windows"),
+        (_phone(base_litertlm=Path("g.litertlm")), "SM8750", "downloaded here and held"),
     ],
 )
 def test_a_qualcomm_request_that_cannot_be_measured_is_refused_before_any_run(
@@ -4587,6 +4581,39 @@ def test_a_qualcomm_request_that_cannot_be_measured_is_refused_before_any_run(
     assert result.status is Status.FAILED_HARNESS
     assert says in " ".join(c["detail"] for c in _failed(result.manifest))
     assert npu_phone.calls == [] and npu_phone.build.calls == []
+
+
+@pytest.mark.parametrize(
+    ("listed", "serial", "says"),
+    [
+        ({}, None, "adb lists none ready to use (nothing)"),
+        ({"R5CX0001": "device", "R5CX0002": "device"}, None, "set ANDROID_SERIAL"),
+        ({"R5CX0001": "unauthorized"}, None, "R5CX0001 (unauthorized)"),
+        ({"R5CX0001": "device"}, "R5CX0009", "ANDROID_SERIAL is R5CX0009"),
+    ],
+)
+def test_a_phone_adb_cannot_pick_fails_the_run_before_anything_is_built(
+    fake, npu_phone, monkeypatch, tmp_path, listed, serial, says
+):
+    npu_phone.listed = listed
+    if serial is not None:
+        monkeypatch.setenv("ANDROID_SERIAL", serial)
+    s = _setup(tmp_path)
+    _npu_report(s, soc="SM8750")
+    result = _verify(s, **_phone())
+    assert result.status is Status.FAILED_HARNESS
+    assert says in " ".join(c["detail"] for c in _failed(result.manifest))
+    assert npu_phone.calls == [] and npu_phone.build.calls == []
+
+
+def test_android_serial_picks_the_phone_among_several(fake, npu_phone, monkeypatch, tmp_path):
+    npu_phone.listed = {"R5CX0009": "device", npu_phone.serial: "device"}
+    monkeypatch.setenv("ANDROID_SERIAL", npu_phone.serial)
+    s = _setup(tmp_path)
+    _npu_report(s, soc="SM8750")
+    result = _verify(s, **_phone())
+    assert result.status is Status.PASSED, result.manifest["checks"]
+    assert result.manifest["embedding"]["device"]["serial"] == npu_phone.serial
 
 
 def test_a_phone_with_another_soc_is_refused_by_name(fake, npu_phone, tmp_path):
@@ -4605,7 +4632,8 @@ def test_a_cpu_run_of_a_qualcomm_npu_file_points_at_the_phone(fake, tmp_path):
     _npu_report(s, soc="SM8750")
     result = _verify(s)
     detail = _failed(result.manifest)[0]["detail"]
-    assert "a Qualcomm SM8750 NPU" in detail and "--backend npu --device adb:<serial>" in detail
+    assert "a Qualcomm SM8750 NPU" in detail
+    assert "--backend npu and a phone with a SM8750 that adb reaches" in detail
 
 
 def test_what_could_not_be_removed_from_the_phone_is_a_limitation(fake, npu_phone, tmp_path):

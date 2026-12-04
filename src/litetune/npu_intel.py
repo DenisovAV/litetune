@@ -1,12 +1,12 @@
 """EmbeddingGemma 2 on an Intel NPU (Panther Lake, Lunar Lake): `convert --npu PTL|LNL` and
-`verify --backend npu`, both through a Windows machine with that NPU over ssh (`ssh_box`).
+`verify --backend npu`, both on the Windows x86-64 machine litetune runs on.
 
 Every step here is one the hand-made measurements took (MEASUREMENTS.md, "The same fine-tune
 on Intel Panther Lake and Lunar Lake"; measurements/2026-11-01-eg2-lunar-lake and
 2026-11-05-eg2-image-intel in the project tree), ported, not changed:
 
 **convert** (`compile_for_intel`):
-  1. here, in `envs.EXPORT`: the int8 graft's text encoder cut out with its weights inline and
+  1. in `envs.EMBED_EXPORT`: the int8 graft's text encoder cut out with its weights inline and
      only `NPU_SIGNATURES` (as for Qualcomm), and every `odml.rms_norm` composite of its
      signatures replaced by its decomposition with x scaled by 1/16 before it is squared,
      `RMS_NORM_SCALE` -- the square of the int8 graft overflowed float16 inside OpenVINO's
@@ -14,33 +14,34 @@ on Intel Panther Lake and Lunar Lake"; measurements/2026-11-01-eg2-lunar-lake an
      composite itself, so the decomposition must be inlined to be seen. For a checkpoint tuned
      on images and compiled for LNL, the vision encoder the same way (`VISION_SIGNATURES`,
      the CPU file's order: LiteRT-LM 0.18.0 refused every picture with `vision_70` first);
-  2. on the box, Python 3.12 or later: a private environment in the run's directory. What is
-     pinned, and how: the ai-edge-litert 2.3.0 wheel and the ai-edge-litert-sdk-intel 2.3.0
-     source distribution by sha256, downloaded on the box and hashed there before pip sees them
-     (`COMPILER_WHEELS`, `INTEL_SDK`); every other distribution by version only, through a pip
-     constraints file (`COMPILE_CONSTRAINTS`; openvino 2026.3.1 among them), and the installed
-     versions are compared with `COMPILE_VERSIONS` before anything compiles; the two NPU
-     compiler DLLs the SDK's build downloads from OpenVINO's archive by sha256
-     (`NPU_COMPILER_DLLS`), compared after the install. A mismatch compiles nothing. Then
-     LiteRT's `aot_compile` for the SoC with weight
-     sharing and `NPUW_ONLINE_PIPELINE=NONE` (`COMPILE_OPTIONS`) -- without the latter NPUW
-     split each signature into ~30 compiled pieces, the file 911.9 MB and 20.6 ms per text on
-     PTL against 635.2 MB and 12.3 ms;
-  3. here: every signature one DISPATCH_OP, the stamp `IntelOpenVINO`/<SoC>, every
-     signature's inputs and outputs as cut; the compiled encoder packed with the graft's
-     metadata, tokenizer and embedder (Google's Qualcomm section order, as `embedding_npu`)
-     and read back. An image checkpoint's PTL file is then Google's
+  2. in `envs.NPU_INTEL` (ai-edge-litert 2.3.0, ai-edge-litert-sdk-intel 2.3.0 from its sdist
+     by sha256, OpenVINO 2026.3.1 and the rest of the measured compile environment by version):
+     the installed versions compared with `COMPILE_VERSIONS` and the two NPU compiler DLLs the
+     SDK's build downloads with `NPU_COMPILER_DLLS` before anything compiles; a mismatch
+     compiles nothing. Then LiteRT's `aot_compile` for the SoC with weight sharing and
+     `NPUW_ONLINE_PIPELINE=NONE` (`COMPILE_OPTIONS`) -- without the latter NPUW split each
+     signature into ~30 compiled pieces, the file 911.9 MB and 20.6 ms per text on PTL
+     against 635.2 MB and 12.3 ms;
+  3. in `envs.EMBED_EXPORT`: every signature one DISPATCH_OP, the stamp `IntelOpenVINO`/<SoC>,
+     every signature's inputs and outputs as cut; the compiled encoder packed with the
+     graft's metadata, tokenizer and embedder (Google's Qualcomm section order, as
+     `embedding_npu`) and read back. An image checkpoint's PTL file is then Google's
      `embeddinggemma-2-text-vision-440m_Intel_PTL.litertlm` with its text encoder replaced
      (`embedding_vision.splice_npu`); Google publishes no LNL text-vision file, so an LNL
      file packs both compiled encoders with the CPU text-vision file's other sections.
 
-**verify** (`run_sides`): the file and the inputs are copied to the box, flutter_edge_ai's
-Windows native archive (`NATIVE`, sha256-pinned) is downloaded there, `device_runner`'s
-runner embeds every input in the desktop session through PsExec, and the vectors come back
-as `embedding_verify`'s engine scripts write them. Google's Intel file for the SoC
-(`GOOGLE_INTEL_FILES`) is downloaded on the box for `--with-base`.
+The compile needs no NPU of its own; the AOT compiler ships for Windows x86-64 only.
 
-The box's NPU generation is read from the PCI device id of its compute accelerator
+**verify** (`run_sides`): flutter_edge_ai's Windows native archive (`NATIVE`) is downloaded
+into litetune's cache once, held to its sha256, and each of its files to its own
+(`NATIVE_FILES`); `device_runner`'s runner then embeds every input in a process of its own,
+started with the Python running litetune, one side after another, and writes the vectors as
+`embedding_verify`'s engine scripts write them. Google's Intel file for the SoC
+(`GOOGLE_INTEL_FILES`) is the base for `--with-base`. An ssh session reaches the NPU as a
+desktop session does: on the Panther Lake laptop of the measurements, all four signatures of
+Google's PTL text file ran on the NPU from an ssh session (2026-12-04).
+
+The machine's NPU generation is read from the PCI device id of its compute accelerator
 (`NPU_PCI_IDS`): an Intel NPU file runs on the generation it was compiled for only (Google's
 PTL file on LNL: "Encountered unresolved custom op: DISPATCH_OP").
 """
@@ -51,13 +52,18 @@ import hashlib
 import json
 import logging
 import ntpath
+import os
+import platform
+import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable, Sequence
+import urllib.request
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from litetune import envs
@@ -66,7 +72,6 @@ from litetune.embedding_convert import GOOGLE_REPO
 from litetune.embedding_npu import NPU_SIGNATURES, EmbeddingNpuError, NpuResult
 from litetune.events import EventStream
 from litetune.exits import read_returncode
-from litetune.ssh_box import BoxError, SshTarget, WindowsBox
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +79,7 @@ VENDOR = "Intel"
 INTEL_SOCS: tuple[str, ...] = ("PTL", "LNL")
 # The PCI device id of each generation's NPU: Linux's ivpu driver
 # (drivers/accel/ivpu/ivpu_drv.h, PCI_DEVICE_ID_PTL 0xb03e, PCI_DEVICE_ID_LNL 0x643e). The
-# Panther Lake box measured on (Core Ultra X7 358H) lists its NPU as PCI\VEN_8086&DEV_B03E.
+# Panther Lake laptop measured on (Core Ultra X7 358H) lists its NPU as PCI\VEN_8086&DEV_B03E.
 NPU_PCI_IDS: dict[str, str] = {"B03E": "PTL", "643E": "LNL"}
 # The stamp the Intel plugin writes, manufacturer then model, as on every compiled section
 # of the measurements.
@@ -87,11 +92,10 @@ COMPILE_OPTIONS: dict[str, Any] = {
     "intel_openvino_enable_weight_sharing": True,
     "intel_openvino_configs_map": "NPUW_ONLINE_PIPELINE=NONE",
 }
-# An allowance for one SoC's compile and the box's environment, not a measurement: the
-# compiles took 114-148 s on the laptops measured.
+# An allowance for one SoC's compile, not a measurement: the compiles took 114-148 s on the
+# laptops measured.
 INTEL_TIMEOUT_S = 3600
-# Seconds a transfer may take per MB, and at least: the transfers measured from this
-# project's Mac to the PTL box ran at about 1 MB/s.
+# Seconds a download may take per MB, and at least: an allowance, not a measurement.
 TRANSFER_S_PER_MB = 10
 TRANSFER_MIN_S = 600
 
@@ -119,62 +123,16 @@ NATIVE = Pinned(
     "9b550ad40c5ef33346596d21df9498217eb96662a7bd457272b6c5e6742d5d59",
     104_948_433,
 )
-# The oldest Python the compile environment installs on: numpy 2.5.4 (`COMPILE_CONSTRAINTS`)
+# The oldest Python the compile environment installs on: numpy 2.5.4 (`envs.NPU_INTEL`)
 # requires 3.12 (PyPI, read 2026-11-12).
 COMPILE_MIN_PYTHON = (3, 12)
-# ai-edge-litert 2.3.0's Windows wheels for 3.12 and later, from PyPI's JSON for the release
-# (read 2026-11-12): the compiles measured ran the cp312 one.
-_WHEELS = "https://files.pythonhosted.org/packages/"
-COMPILER_WHEELS: dict[tuple[int, int], Pinned] = {
-    (3, 12): Pinned(
-        _WHEELS + "3e/f6/529d465a222282252226d272325d85bcbcf33e618eb3fc241d18f1a645a5/"
-        "ai_edge_litert-2.3.0-cp312-cp312-win_amd64.whl",
-        "b33b039667da6c57815f88d4709c1b31890375fa2cd35f165a3bf9dfd36f23a3",
-        20_670_680,
-    ),
-    (3, 13): Pinned(
-        _WHEELS + "74/67/2cba4e358d8acdf0953e132a5fb2618c5f7944a1b82b0fa0247133d2592e/"
-        "ai_edge_litert-2.3.0-cp313-cp313-win_amd64.whl",
-        "c61e7bfe1938f94f2de7062e580b95f141157220af46c59c65fac8dd72d426b0",
-        20_670_587,
-    ),
-    (3, 14): Pinned(
-        _WHEELS + "4b/e6/71e7c3164c7c4c3d3e06e224ba54559b7f5730fa4527fda5a48bf59d3ed0/"
-        "ai_edge_litert-2.3.0-cp314-cp314-win_amd64.whl",
-        "08cec0910d071345743379c9bac1b1d76f5050d9dd2d525e2300826ba132e89c",
-        21_401_139,
-    ),
-}
-# A source distribution: building it downloads OpenVINO 2026.3.1's Windows archive for the
-# NPU compiler DLLs the openvino wheel lacks (its setup.py).
-INTEL_SDK = Pinned(
-    _WHEELS + "0a/0e/8fe2dbf979f2be7397739100915577b8dc00a44882a3a1051be07949e9d9/"
-    "ai_edge_litert_sdk_intel-2.3.0.tar.gz",
-    "906b408dfa4942f90ef2fdbb83b7f488f411745b2f748b1a706e1eeff9d7daa7",
-    6_986,
-)
-# The rest of the compile environment, as `pip freeze` listed it in the environment the
-# 2026-11-01 compiles ran in.
-COMPILE_CONSTRAINTS: tuple[str, ...] = (
-    "openvino==2026.3.1",
-    "openvino-telemetry==2025.2.0",
-    "flatbuffers==25.12.19",
-    "numpy==2.5.4",
-    "ml_dtypes==0.6.0",
-    "protobuf==7.36.2",
-    "backports.strenum==1.2.8",
-    "tqdm==4.70.1",
-    "typing_extensions==4.16.0",
-)
-# What the box's compile environment must hold before it compiles, checked there
-# (`_COMPILE_SCRIPT`'s `pins_problem`): every version above and the two 2.3.0 packages, and
-# the sha256 of the two NPU compiler DLLs the SDK's setup.py extracts from OpenVINO 2026.3.1's
-# Windows archive (`runtime/bin/intel64/Release/`, hashed from that archive 2026-11-12) into
-# its `data` directory.
+# What the compile environment must hold before it compiles, checked by the compile itself
+# (`_COMPILE_SCRIPT`'s `pins_problem`): `envs.NPU_INTEL`'s pins, and the sha256 of the two NPU
+# compiler DLLs the SDK's setup.py extracts from OpenVINO 2026.3.1's Windows archive
+# (`runtime/bin/intel64/Release/`, hashed from that archive 2026-11-12) into its `data`
+# directory.
 COMPILE_VERSIONS: dict[str, str] = {
-    "ai-edge-litert": "2.3.0",
-    "ai-edge-litert-sdk-intel": "2.3.0",
-    **dict(c.split("==") for c in COMPILE_CONSTRAINTS),
+    name: version for name, _, version in (r.partition("==") for r in envs.NPU_INTEL.requirements)
 }
 NPU_COMPILER_DLLS: dict[str, str] = {
     "openvino_intel_npu_compiler.dll": (
@@ -262,8 +220,8 @@ IMAGE_DEVICE_RUNS: dict[str, str] = {
 }
 
 
-def soc_of(facts_ids: Sequence[str]) -> str | None:
-    found = {NPU_PCI_IDS[i] for i in facts_ids if i in NPU_PCI_IDS}
+def soc_of(pci_ids: Sequence[str]) -> str | None:
+    found = {NPU_PCI_IDS[i] for i in pci_ids if i in NPU_PCI_IDS}
     return found.pop() if len(found) == 1 else None
 
 
@@ -283,293 +241,438 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-BoxFactory = Callable[[SshTarget, "str | None"], WindowsBox]
-
-
-def _default_box(target: SshTarget, psexec: str | None) -> WindowsBox:
-    return WindowsBox.over_ssh(target, psexec=psexec)
+def host_problem(system: str | None = None, machine: str | None = None) -> str | None:
+    """Why this machine cannot compile or run an Intel NPU file, or None: both happen on
+    Windows x86-64 only (the AOT compiler and the native archive are Windows x86-64 builds)."""
+    system = system if system is not None else sys.platform
+    machine = (machine if machine is not None else platform.machine()).lower()
+    if system == "win32" and machine in ("amd64", "x86_64"):
+        return None
+    return (
+        f"an Intel NPU file is compiled and run on the Windows x86-64 machine with that NPU "
+        f"(this is {system} {machine}): run litetune there"
+    )
 
 
 # ---------------------------------------------------------------------------
-# verify: the runner on the box
+# The machine's NPU
+# ---------------------------------------------------------------------------
+
+Run = Callable[..., "subprocess.CompletedProcess[str]"]
+# How `run_sides` starts the runner and `read_npu` asks PowerShell, when given nothing else;
+# tests replace it.
+process: Run = subprocess.run
+
+# PnP's present compute accelerators: one line per device, its PCI device id and its name.
+_NPU_QUERY = (
+    "Get-PnpDevice -PresentOnly -Class ComputeAccelerator -ErrorAction SilentlyContinue | "
+    "ForEach-Object { if ($_.InstanceId -match 'DEV_([0-9A-Fa-f]{4})') "
+    '{ $Matches[1].ToUpper() + "`t" + $_.FriendlyName } }'
+)
+PROBE_TIMEOUT_S = 60
+
+
+@dataclass(frozen=True)
+class NpuFacts:
+    """The machine's compute accelerators as PnP lists them."""
+
+    pci_ids: tuple[str, ...]
+    names: tuple[str, ...]
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"npu_pci_ids": list(self.pci_ids), "npu_names": list(self.names)}
+
+
+class NpuProbeError(Exception):
+    pass
+
+
+def read_npu(run: Run | None = None) -> NpuFacts:
+    """This machine's compute accelerators, through Windows PowerShell's Get-PnpDevice. Raises
+    NpuProbeError with what PowerShell said when it could not be asked."""
+    try:
+        proc = (run or process)(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", _NPU_QUERY],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=PROBE_TIMEOUT_S,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise NpuProbeError(f"PowerShell could not list the compute accelerators: {exc}") from exc
+    if proc.returncode != 0:
+        said = (proc.stderr or proc.stdout or "").strip()[-400:]
+        raise NpuProbeError(f"PowerShell exited {proc.returncode} listing them: {said}")
+    ids, names = [], []
+    for line in (proc.stdout or "").splitlines():
+        pci, sep, name = line.strip().partition("\t")
+        if sep and len(pci) == 4:
+            ids.append(pci.upper())
+            names.append(name.strip())
+    return NpuFacts(tuple(ids), tuple(names))
+
+
+def npu_problem(facts: NpuFacts, soc: str) -> str | None:
+    """Why this machine's NPU cannot run a file compiled for `soc`, or None."""
+    found = soc_of(facts.pci_ids)
+    known = sorted({NPU_PCI_IDS[i] for i in facts.pci_ids if i in NPU_PCI_IDS})
+    if len(known) > 1:
+        return (
+            f"this machine lists Intel NPUs of {len(known)} generations ({', '.join(known)}; "
+            f"PCI ids {', '.join(facts.pci_ids)}), and litetune cannot tell which one runs the file"
+        )
+    if found is None:
+        listed = ", ".join(facts.pci_ids) or "none"
+        return (
+            f"this machine has no Intel NPU litetune knows (compute accelerator PCI ids: "
+            f"{listed}; known: {', '.join(f'{k} {v}' for k, v in NPU_PCI_IDS.items())})"
+        )
+    if found != soc:
+        return (
+            f"the file is compiled for {soc}, and this machine's NPU is {found} (PCI id "
+            f"{', '.join(facts.pci_ids)}): an Intel NPU file runs on the generation it was "
+            "compiled for only"
+        )
+    return None
+
+
+# ---------------------------------------------------------------------------
+# The pinned native archive, in litetune's cache
+# ---------------------------------------------------------------------------
+
+# The pinned archive's files (`NATIVE`), all at its top level, with their sizes and sha256:
+# read from the archive of that sha256 on 2026-12-04. A library of one of these names loaded
+# from anywhere but the cache's copy of the archive, or with other bytes, fails the run.
+NATIVE_FILES: dict[str, tuple[int, str]] = {
+    "GemmaModelConstraintProvider.dll": (
+        12997120,
+        "373d666c3afb9541763b49b193e867c997b53844763d3fb51cddf1b884661f1a",
+    ),
+    "LiteRt.dll": (12177408, "d027bceb59db9402abe3b20f61e3e6eab329b4f7c5665e7228b64871e7164c8a"),
+    "LiteRtDispatch.dll": (
+        208896,
+        "e97826e1523e9ff4a5fad85f766d4a0e2d70592b84fdcf8a428757fa14b1fa13",
+    ),
+    "LiteRtLm.dll": (19565056, "938ec7575dea5f3146e04a6c15200720343576b67723f179dc8243f01426b423"),
+    "LiteRtTopKWebGpuSampler.dll": (
+        9698816,
+        "aa00fe38deb625aa984eab8c7e5ae1d1de752130e4809f6abe02b2dc0210092f",
+    ),
+    "LiteRtWebGpuAccelerator.dll": (
+        10115584,
+        "2fb3583681ffb28d2fa8c08803445839e579a8e67417bde480415a4360e18ed0",
+    ),
+    "StreamProxy.dll": (115712, "8432f6853059ccfe8d60e0b195333df63e1914fe01cab329f5c478131f7dd965"),
+    "dxcompiler.dll": (
+        17951808,
+        "b86a738ece4c05dbe2d9bbb29668a2ccb28a0740773c9b027cdc61e8d07b4d75",
+    ),
+    "dxil.dll": (1503304, "058f2f52a680c38b223a5615b7df969def21f77e577562e5099d971dede992de"),
+    "libGemmaModelConstraintProvider.dll": (
+        12997120,
+        "373d666c3afb9541763b49b193e867c997b53844763d3fb51cddf1b884661f1a",
+    ),
+    "libLiteRt.dll": (
+        12177408,
+        "d027bceb59db9402abe3b20f61e3e6eab329b4f7c5665e7228b64871e7164c8a",
+    ),
+    "libLiteRtTopKWebGpuSampler.dll": (
+        9698816,
+        "aa00fe38deb625aa984eab8c7e5ae1d1de752130e4809f6abe02b2dc0210092f",
+    ),
+    "libLiteRtWebGpuAccelerator.dll": (
+        10115584,
+        "2fb3583681ffb28d2fa8c08803445839e579a8e67417bde480415a4360e18ed0",
+    ),
+    "libwebgpu_dawn.dll": (
+        11906048,
+        "3b16ef13395e1b1885384f21f09f5f338089cb0465c17313842152d413a1bb8d",
+    ),
+    "openvino.dll": (16485640, "a4ea3aa9dc4dc5136aa9d2abd94edafa67d7e0798829a0b93e5f289b9ee36892"),
+    "openvino_intel_npu_compiler.dll": (
+        100343560,
+        "ac888208cf84081acf6e88edabcc32b56f6b0d5840f1ea6db17d1bd2b7112ce7",
+    ),
+    "openvino_intel_npu_compiler_loader.dll": (
+        529672,
+        "8a6523265e229f53531e68ddbbb631763445c7d61e64284247c9e2940e8c1002",
+    ),
+    "openvino_intel_npu_plugin.dll": (
+        7635208,
+        "6155f114669572df0ff6650f216b2c040a8569769dfa1a9888f6d15add08ecb5",
+    ),
+    "openvino_intel_npu_vm_runtime.dll": (
+        561928,
+        "05c9b2d2c7d17bdaec45b37da84ec880a084f9470f87ea6ee9146e4ae25f82b1",
+    ),
+    "openvino_tensorflow_lite_frontend.dll": (
+        1263368,
+        "e35d9dbe1b621d373140ee1cd5635f88ae78a8d89566a0c6790a31d34369b1f8",
+    ),
+    "tbb12.dll": (337160, "d7603904d45426c05db2d5cb5541aaa861ad36dc481c7fbf3befd11acd596343"),
+    "tbbbind_2_5.dll": (209168, "9a54a33b5c33866c3846e7b8939609dd08449f9037cff568d92dae88baad01dc"),
+    "tbbmalloc.dll": (119056, "ef627edf5b1c19ead180f8fdf027b5800c4ffdfbfcc00d67c7e66df7d62b4f92"),
+    "tbbmalloc_proxy.dll": (
+        41744,
+        "eeb7a129d60a9b700cf4236dfc198bf596b391f6151db126749a6fb4bcf819d8",
+    ),
+    "webgpu_dawn.dll": (
+        11906048,
+        "3b16ef13395e1b1885384f21f09f5f338089cb0465c17313842152d413a1bb8d",
+    ),
+}
+# The libraries the NPU run must load, each from the cache's copy of the archive: the C API,
+# LiteRT's dispatch and OpenVINO (names compared without case).
+NATIVE_LIBRARIES = ("litertlm.dll", "litertdispatch.dll", "openvino.dll")
+NATIVE_PREFIXES = ("litertlm", "litertdispatch", "openvino")
+
+
+class NativeError(Exception):
+    pass
+
+
+Fetch = Callable[[Pinned, Path], None]
+
+
+def download(pinned: Pinned, dest: Path) -> None:
+    """`pinned`'s URL to `dest`. Raises OSError."""
+    with (
+        urllib.request.urlopen(pinned.url, timeout=transfer_timeout(pinned.bytes)) as response,
+        dest.open("wb") as f,
+    ):
+        shutil.copyfileobj(response, f, 1 << 20)
+
+
+def cache_root(environ: Mapping[str, str] | None = None) -> Path:
+    """litetune's download cache: `$XDG_CACHE_HOME/litetune`, else `~/.cache/litetune`."""
+    env = os.environ if environ is None else environ
+    base = env.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "litetune"
+
+
+def _native_whole(home: Path) -> str | None:
+    """Why `home` is not every file of `NATIVE_FILES` at its size and sha256, or None."""
+    for name, (size, sha) in NATIVE_FILES.items():
+        path = home / name
+        if not path.is_file():
+            return f"{path} is missing"
+        if path.stat().st_size != size:
+            return f"{path} is {path.stat().st_size:,} bytes, not {size:,}"
+        if _sha256(path) != sha:
+            return f"{path} is not the pinned file (sha256 {sha[:16]}…)"
+    return None
+
+
+def native_dir(environ: Mapping[str, str] | None = None, fetch: Fetch = download) -> Path:
+    """The pinned archive's files under litetune's cache, each held to its size and sha256 on
+    every call; downloaded and extracted when they are not all there. Raises NativeError."""
+    root = cache_root(environ) / "intel-native"
+    home = root / f"{NATIVE_TAG}-{NATIVE.sha256[:16]}"
+    if home.is_dir() and _native_whole(home) is None:
+        return home
+    root.mkdir(parents=True, exist_ok=True)
+    part = root / f"{NATIVE.name}.part"
+    try:
+        fetch(NATIVE, part)
+    except OSError as exc:
+        part.unlink(missing_ok=True)
+        raise NativeError(f"{NATIVE.url} could not be downloaded: {exc}") from exc
+    try:
+        found = _sha256(part)
+        if found != NATIVE.sha256:
+            raise NativeError(
+                f"{NATIVE.url} downloaded as sha256 {found}, not the pinned {NATIVE.sha256}"
+            )
+        staging = Path(tempfile.mkdtemp(prefix=".extract-", dir=root))
+        try:
+            with tarfile.open(part) as t:
+                for member in t.getmembers():
+                    name = PurePosixPath(member.name).name
+                    if not member.isfile() or name not in NATIVE_FILES:
+                        continue
+                    if PurePosixPath(member.name).parent not in (PurePosixPath("."),):
+                        raise NativeError(f"{NATIVE.name} holds {member.name} below its top level")
+                    source = t.extractfile(member)
+                    assert source is not None
+                    with (staging / name).open("wb") as out:
+                        shutil.copyfileobj(source, out, 1 << 20)
+            if (problem := _native_whole(staging)) is not None:
+                raise NativeError(f"{NATIVE.name} is not the pinned archive's files: {problem}")
+            if home.exists():
+                shutil.rmtree(home)
+            os.replace(staging, home)
+        finally:
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+    finally:
+        part.unlink(missing_ok=True)
+    return home
+
+
+# ---------------------------------------------------------------------------
+# verify: the runner here
 # ---------------------------------------------------------------------------
 
 
 @dataclass
 class SideRun:
-    """One side's run on the box: its report as an engine script's, or why there is none."""
+    """One side's run: its report as an engine script's, or why there is none."""
 
     report: dict[str, Any]
     failure: str | None
 
 
 @dataclass
-class BoxRun:
+class DeviceRun:
     sides: dict[str, SideRun]
     # Why nothing usable came back, before any side ran; None when the sides did run.
     failure: str | None
-    # What the box was and what was done there, for the manifest.
+    # What the device was and what was done there, for the manifest.
     device: dict[str, Any]
 
 
-def box_problem_for_run(box: WindowsBox, soc: str) -> str | None:
-    """Why `box` cannot run an NPU file for `soc`, from its probe, or None."""
-    facts = box.facts
-    if facts is None:
-        return "the box was not probed"
-    problem = box.python_problem(facts) or box.console_problem(facts)
-    if problem:
-        return problem
-    found = soc_of(facts.npu_pci_ids)
-    if found is None:
-        listed = ", ".join(facts.npu_pci_ids) or "none"
-        return (
-            f"{box.target.host} has no Intel NPU litetune knows (compute accelerator PCI ids: "
-            f"{listed}; known: {', '.join(f'{k} {v}' for k, v in NPU_PCI_IDS.items())})"
-        )
-    if found != soc:
-        return (
-            f"the file is compiled for {soc}, and {box.target.host}'s NPU is {found} "
-            f"(PCI id {', '.join(facts.npu_pci_ids)}): an Intel NPU file runs on the generation "
-            "it was compiled for only"
-        )
-    return None
-
-
 def run_sides(
-    target: SshTarget,
-    sides: Sequence[tuple[str, Path | GoogleIntelFile]],
+    sides: Sequence[tuple[str, Path]],
     common: dict[str, Any],
     work: Path,
     soc: str,
     timeout: int,
     *,
-    psexec: str | None = None,
     events: EventStream | None = None,
-    box_factory: BoxFactory | None = None,
-) -> BoxRun:
-    """Embed `common`'s inputs with each side's file on the box's NPU, one after another in
-    one desktop session, and write each side's vectors to `work/<name>.npy`.
+    run: Run | None = None,
+    probe: Callable[[], NpuFacts] | None = None,
+    native: Callable[[], Path] | None = None,
+    system: str | None = None,
+    machine: str | None = None,
+) -> DeviceRun:
+    """Embed `common`'s inputs with each side's file on this machine's Intel NPU, one runner
+    process after another, the candidate first, and write each side's vectors to
+    `work/<name>.npy`.
 
     `common` is `embedding_verify`'s: {"texts": path, "prefix"} or {"images": path,
-    "image_sha256", "vision_tokens"}. The first side is the candidate; when it fails the
-    others do not run. Raises nothing about the box: what went wrong is `failure`.
+    "image_sha256", "vision_tokens"}. When the candidate fails the others do not run. Raises
+    nothing about the machine: what went wrong is `failure`.
     """
+    run = run or process
     device: dict[str, Any] = {
-        "target": target.text,
+        "vendor": VENDOR,
         "native": {"tag": NATIVE_TAG, **NATIVE.as_dict()},
         "soc": soc,
     }
+    if (problem := host_problem(system, machine)) is not None:
+        return DeviceRun({}, problem, device)
     try:
-        box = (box_factory or _default_box)(target, psexec)
-    except BoxError as exc:
-        return BoxRun({}, str(exc), device)
+        facts = (probe or (lambda: read_npu(run)))()
+    except NpuProbeError as exc:
+        return DeviceRun({}, f"this machine's NPU could not be read: {exc}", device)
+    device["machine"] = facts.as_dict()
+    if (problem := npu_problem(facts, soc)) is not None:
+        return DeviceRun({}, problem, device)
+    if events:
+        events.note(f"npu {soc}: the pinned {NATIVE_TAG} Windows libraries")
     try:
-        facts = box.probe()
-    except BoxError as exc:
-        return BoxRun({}, f"the box could not be probed: {exc}", device)
-    device["box"] = facts.as_dict()
-    if (problem := box_problem_for_run(box, soc)) is not None:
-        return BoxRun({}, problem, device)
-    try:
-        return _run_on_box(box, sides, common, work, timeout, device, events)
-    finally:
-        left = box.remove_work()
-        device["timings_s"] = dict(box.timings)
-        device["work_removed"] = left is None
-        if left is not None:
-            logger.warning("%s", left)
-            device["work_left"] = left
-
-
-def _run_on_box(
-    box: WindowsBox,
-    sides: Sequence[tuple[str, Path | GoogleIntelFile]],
-    common: dict[str, Any],
-    work: Path,
-    timeout: int,
-    device: dict[str, Any],
-    events: EventStream | None,
-) -> BoxRun:
-    assert box.facts is not None and box.facts.python is not None
+        home = (native or native_dir)()
+    except (NativeError, OSError) as exc:
+        return DeviceRun({}, f"the pinned native libraries could not be had: {exc}", device)
+    device["native"]["dir"] = str(home)
     images = "images" in common
-    try:
-        remote = box.make_work()
-        device["work"] = remote
-        if events:
-            events.note(f"{box.target.host}: fetching {NATIVE_TAG} on the box")
-        box.fetch(
-            NATIVE.url, NATIVE.sha256, box.remote("native.tar.gz"), transfer_timeout(NATIVE.bytes)
-        )
-        box.untar(box.remote("native.tar.gz"), box.remote("native"))
-        stage = work / "box"
-        stage.mkdir()
-        (stage / "runner.py").write_text(RUNNER_SCRIPT, encoding="utf-8")
-        box.put(stage / "runner.py", box.remote("runner.py"), COMMAND_PUT_S)
-        spec: dict[str, Any] = {
-            "native": box.remote("native"),
-            "native_files": sorted(NATIVE_FILES),
-            "max_input_length": common.get("max_input_length", 1024),
-            "threads": common.get("threads") or 4,
+    stage = work / "npu"
+    stage.mkdir()
+    runner = stage / "runner.py"
+    runner.write_text(RUNNER_SCRIPT, encoding="utf-8")
+    spec: dict[str, Any] = {
+        "native": str(home),
+        "native_files": sorted(NATIVE_FILES),
+        "max_input_length": common.get("max_input_length", 1024),
+        "threads": common.get("threads") or 4,
+    }
+    if images:
+        paths = json.loads(Path(common["images"]).read_text(encoding="utf-8"))
+        listed = _stage_images(paths, common["image_sha256"], stage / "images")
+        spec |= {
+            "kind": "images",
+            "images": listed,
+            "images_dir": str(stage / "images"),
+            "vision_tokens": common["vision_tokens"],
+            "backend": "npu",
+            "vision_backend": "npu",
         }
-        if images:
-            paths = json.loads(Path(common["images"]).read_text(encoding="utf-8"))
-            digests = common["image_sha256"]
-            listed = _pack_images(paths, digests, stage / "images.tar")
-            box.put(
-                stage / "images.tar",
-                box.remote("images.tar"),
-                transfer_timeout((stage / "images.tar").stat().st_size),
-            )
-            box.untar(box.remote("images.tar"), box.remote("images"))
-            spec |= {
-                "kind": "images",
-                "images": listed,
-                "images_dir": box.remote("images"),
-                "vision_tokens": common["vision_tokens"],
-                "backend": "npu",
-                "vision_backend": "npu",
-            }
-            rows = len(listed)
-        else:
-            texts = json.loads(Path(common["texts"]).read_text(encoding="utf-8"))
-            spec |= {"kind": "texts", "texts": texts, "prefix": common["prefix"], "backend": "npu"}
-            rows = len(texts)
-        models: dict[str, dict[str, Any]] = {}
-        for name, source in sides:
-            target_path = box.remote(f"{name}.litertlm")
-            if isinstance(source, GoogleIntelFile):
-                if events:
-                    events.note(f"{box.target.host}: downloading {source.filename} on the box")
-                box.fetch(source.url, source.sha256, target_path, transfer_timeout(source.bytes))
-                models[name] = {"source": "downloaded on the box", **source.as_dict()}
-            else:
-                size = source.stat().st_size
-                if events:
-                    events.note(f"{box.target.host}: copying {source.name} ({size:,} bytes)")
-                box.put(source, target_path, transfer_timeout(size))
-                models[name] = {"source": str(source), "bytes": size, "sha256": _sha256(source)}
-            side_spec = {
-                **spec,
-                "model": target_path,
-                "cache_dir": box.remote(f"cache-{name}"),
-                "out_dir": box.remote(f"out-{name}"),
-                "runtime": {"flutter_edge_ai_native": NATIVE_TAG, "native_sha256": NATIVE.sha256},
-            }
-            local_spec = stage / f"spec-{name}.json"
-            local_spec.write_text(json.dumps(side_spec, ensure_ascii=False), encoding="utf-8")
-            box.put(local_spec, box.remote(f"spec-{name}.json"), COMMAND_PUT_S)
-        device["models"] = models
-        cmd = stage / "run.cmd"
-        cmd.write_text(_run_cmd(box.facts.python, [name for name, _ in sides]), encoding="utf-8")
-        box.put(cmd, box.remote("run.cmd"), COMMAND_PUT_S)
+        rows = len(listed)
+    else:
+        texts = json.loads(Path(common["texts"]).read_text(encoding="utf-8"))
+        spec |= {"kind": "texts", "texts": texts, "prefix": common["prefix"], "backend": "npu"}
+        rows = len(texts)
+    expected = list(NPU_SIGNATURES) + ([f"vision_{common['vision_tokens']}"] if images else [])
+    device["expected_signatures"] = expected
+    models: dict[str, dict[str, Any]] = {}
+    out: dict[str, SideRun] = {}
+    for name, source in sides:
+        models[name] = {
+            "source": str(source),
+            "bytes": source.stat().st_size,
+            "sha256": _sha256(source),
+        }
+        side_dir = stage / f"out-{name}"
+        tmp = stage / f"tmp-{name}"
+        tmp.mkdir()
+        side_spec = {
+            **spec,
+            "model": str(source),
+            "cache_dir": str(stage / f"cache-{name}"),
+            "out_dir": str(side_dir),
+            "runtime": {"flutter_edge_ai_native": NATIVE_TAG, "native_sha256": NATIVE.sha256},
+        }
+        spec_path = stage / f"spec-{name}.json"
+        spec_path.write_text(json.dumps(side_spec, ensure_ascii=False), encoding="utf-8")
         if events:
-            events.note(
-                f"{box.target.host}: embedding {rows} inputs on the NPU, "
-                f"{' then '.join(name for name, _ in sides)}"
+            events.note(f"npu {soc}: embedding {rows} inputs with the {name}")
+        code = _run_runner(run, runner, spec_path, side_dir, tmp, timeout)
+        out[name] = _side(name, side_dir, rows, work, models[name], expected, str(home), code)
+        if out[name].failure is not None and name == sides[0][0]:
+            break
+    device["models"] = models
+    return DeviceRun(out, None, device)
+
+
+def _run_runner(
+    run: Run, runner: Path, spec: Path, out_dir: Path, tmp: Path, timeout: int
+) -> int | str:
+    """The runner on `spec` with the Python running litetune, isolated (`-I`); its stdout to
+    `out_dir/runner.out`, the runtime's stderr to `out_dir/runtime.log`, %TEMP% in `tmp` (the
+    OpenVINO dispatch stages its weights bank there). Its exit code, or why there is none."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, "TEMP": str(tmp), "TMP": str(tmp)}
+    with (
+        (out_dir / "runner.out").open("w", encoding="utf-8") as stdout,
+        (out_dir / "runtime.log").open("w", encoding="utf-8") as stderr,
+    ):
+        try:
+            proc = run(
+                [sys.executable, "-I", str(runner), str(spec)],
+                stdout=stdout,
+                stderr=stderr,
+                stdin=subprocess.DEVNULL,
+                env=env,
+                timeout=timeout,
             )
-        code = box.run_console(box.remote("run.cmd"), timeout, "the NPU run")
-        device["exit"] = code
-        expected = list(NPU_SIGNATURES) + ([f"vision_{common['vision_tokens']}"] if images else [])
-        device["expected_signatures"] = expected
-        out: dict[str, SideRun] = {}
-        for name, _ in sides:
-            local = work / f"out-{name}"
-            local.mkdir()
-            missing: dict[str, str] = {}
-            for leaf in SIDE_FILES:
-                try:
-                    box.get(
-                        box.remote(f"out-{name}", leaf),
-                        local / leaf,
-                        transfer_timeout(rows * 768 * 4 if leaf == "vectors.bin" else 0),
-                    )
-                except BoxError as exc:
-                    missing[leaf] = str(exc)
-            out[name] = _side(
-                name, local, rows, work, models[name], expected, box.remote("native"), missing
-            )
-        return BoxRun(out, None, device)
-    except BoxError as exc:
-        return BoxRun({}, str(exc), device)
+        except subprocess.TimeoutExpired:
+            return f"did not finish within {timeout}s"
+        except OSError as exc:
+            return f"could not be started: {exc}"
+    return int(proc.returncode)
 
 
-COMMAND_PUT_S = 300
-# What each side leaves in its out directory on the box: the contract's two files, the
-# runtime's stderr, the runner's stdout, and the exit code the command file recorded.
-SIDE_FILES = ("exit.txt", "run.json", "vectors.bin", "runtime.log", "runner.out")
-# The libraries the NPU run must load from the pinned native archive and nowhere else: the
-# C API, LiteRT's dispatch and OpenVINO (names compared without case).
-NATIVE_LIBRARIES = ("litertlm.dll", "litertdispatch.dll", "openvino.dll")
-# The pinned archive's files (`NATIVE`), all at its top level, with their sizes: read with
-# `tar tzvf` of the archive of that sha256 on 2026-11-12. A library of one of these names
-# loaded from anywhere but the run's copy of the archive fails the run.
-NATIVE_FILES: dict[str, int] = {
-    "libwebgpu_dawn.dll": 11906048,
-    "dxil.dll": 1503304,
-    "libGemmaModelConstraintProvider.dll": 12997120,
-    "LiteRtWebGpuAccelerator.dll": 10115584,
-    "webgpu_dawn.dll": 11906048,
-    "StreamProxy.dll": 115712,
-    "LiteRtTopKWebGpuSampler.dll": 9698816,
-    "openvino.dll": 16485640,
-    "dxcompiler.dll": 17951808,
-    "openvino_intel_npu_compiler.dll": 100343560,
-    "LiteRt.dll": 12177408,
-    "libLiteRtWebGpuAccelerator.dll": 10115584,
-    "tbbbind_2_5.dll": 209168,
-    "libLiteRtTopKWebGpuSampler.dll": 9698816,
-    "LiteRtLm.dll": 19565056,
-    "LiteRtDispatch.dll": 208896,
-    "GemmaModelConstraintProvider.dll": 12997120,
-    "openvino_tensorflow_lite_frontend.dll": 1263368,
-    "tbb12.dll": 337160,
-    "tbbmalloc.dll": 119056,
-    "libLiteRt.dll": 12177408,
-    "openvino_intel_npu_vm_runtime.dll": 561928,
-    "openvino_intel_npu_plugin.dll": 7635208,
-    "openvino_intel_npu_compiler_loader.dll": 529672,
-    "tbbmalloc_proxy.dll": 41744,
-}
-NATIVE_PREFIXES = ("litertlm", "litertdispatch", "openvino")
-
-
-def _run_cmd(python: str, names: Sequence[str]) -> str:
-    """The command file the desktop session runs: each side in turn, the candidate first;
-    the runtime's stderr to each side's runtime.log, %TEMP% inside the run directory (the
-    OpenVINO dispatch stages its weights bank there)."""
-    lines = [
-        "@echo off",
-        'set "W=%~dp0"',
-        'set "TEMP=%~dp0tmp"',
-        'set "TMP=%~dp0tmp"',
-        f'set "PY={python}"',
-    ]
-    # The exit code is kept in RC at once and compared with "0": a native crash exits with a
-    # negative code, which `if errorlevel 1` does not see.
-    for i, name in enumerate(names):
-        lines += [
-            f'mkdir "%W%out-{name}" 2>nul',
-            f'"%PY%" -I "%W%runner.py" "%W%spec-{name}.json" > "%W%out-{name}\\runner.out" '
-            f'2> "%W%out-{name}\\runtime.log"',
-            'set "RC=%errorlevel%"',
-            f'> "%W%out-{name}\\exit.txt" echo %RC%',
-        ]
-        if i == 0:
-            lines.append('if not "%RC%"=="0" (> "%W%exit.txt" echo 1 & exit /b 1)')
-    lines.append('> "%W%exit.txt" echo 0')
-    return "\r\n".join(lines) + "\r\n"
-
-
-def _pack_images(paths: Sequence[str], digests: Sequence[str], tar: Path) -> list[dict[str, str]]:
-    """The pictures, by row, into one tar as `<row>.<suffix>`; what the runner reads."""
+def _stage_images(paths: Sequence[str], digests: Sequence[str], dest: Path) -> list[dict[str, str]]:
+    """The pictures, by row, copied into `dest` as `<row>.<suffix>`; what the runner reads."""
+    dest.mkdir()
     listed = []
-    with tarfile.open(tar, "w") as t:
-        for i, (path, digest) in enumerate(zip(paths, digests, strict=True)):
-            suffix = "".join(c for c in Path(path).suffix.lower() if c.isalnum() or c == ".")[:8]
-            name = f"{i}{suffix}"
-            t.add(path, arcname=name)
-            listed.append({"file": name, "sha256": digest})
+    for i, (path, digest) in enumerate(zip(paths, digests, strict=True)):
+        suffix = "".join(c for c in Path(path).suffix.lower() if c.isalnum() or c == ".")[:8]
+        name = f"{i}{suffix}"
+        shutil.copyfile(path, dest / name)
+        listed.append({"file": name, "sha256": digest})
     return listed
 
 
@@ -581,58 +684,38 @@ def _side(
     model: dict[str, Any],
     expected: Sequence[str],
     native: str,
-    missing: dict[str, str] | None = None,
+    code: int | str,
 ) -> SideRun:
-    """One side's files, brought back into `local`, as a run or the reason it is not one.
-    `missing` names each file that could not be fetched, and why; every one of them is in
-    the failure, or, for a side that is otherwise whole, in its report (`not_fetched`)."""
-    missing = dict(missing or {})
-    not_fetched = "; ".join(f"{leaf}: {why}" for leaf, why in missing.items())
-    exit_path = local / "exit.txt"
-    if not exit_path.is_file():
-        return SideRun(
-            {},
-            "it did not run: the command file recorded no exit for it (the candidate failed "
-            "first, or the run stopped)" + (f"; not fetched: {not_fetched}" if missing else ""),
-        )
-    code_text = exit_path.read_text(encoding="utf-8", errors="replace").strip()
+    """One side's output in `local`, as a run or the reason it is not one."""
     report, failure = read_output(local, rows, work / f"{name}.npy")
     log_path = local / "runtime.log"
     log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
     evidence = npu_evidence(log)
-    report["device"] = {
-        "npu": {**evidence, "expected_signatures": list(expected)},
-        "not_fetched": missing,
-    }
-    if failure is None and code_text != "0":
-        failure = f"the runner exited {code_text}"
+    report["device"] = {"npu": {**evidence, "expected_signatures": list(expected)}}
+    if isinstance(code, str):
+        failure = f"the runner {code}"
+    elif failure is None and code != 0:
+        failure = f"the runner {read_returncode(code).describe('the runner')}"
     if failure is not None:
         out_path = local / "runner.out"
         said = (
             out_path.read_text(encoding="utf-8", errors="replace").strip()[-300:]
-            if (out_path.is_file())
+            if out_path.is_file()
             else ""
         )
         tail = log.strip()[-600:]
         return SideRun(
             report,
-            f"{failure} (exit {code_text})"
-            + (f"; not fetched: {not_fetched}" if missing else "")
+            f"{failure} (exit {code})"
             + (f"; the runner printed: {said}" if said else "")
             + (f"; the runtime's last words: {tail}" if tail else ""),
         )
     ran = _mapping(report.get("device_run"))
     read = _mapping(ran.get("model")).get("sha256")
-    if model.get("sha256") and read != model["sha256"]:
+    if read != model["sha256"]:
         return SideRun(
             report,
-            f"the runner read a model of sha256 {read}, not the {model['sha256']} that was sent",
-        )
-    if "runtime.log" in missing:
-        return SideRun(
-            report,
-            f"the runtime's log, which shows where each signature ran, could not be fetched: "
-            f"{missing['runtime.log']}",
+            f"the runner read a model of sha256 {read}, not the {model['sha256']} it was given",
         )
     absent = [s for s in expected if s not in evidence["npu_signatures"]]
     if absent:
@@ -644,40 +727,45 @@ def _side(
             f"{evidence['npu_signatures'] or 'none'}): the vectors are not shown to come from "
             "the NPU",
         )
-    if problem := library_problem(_mapping(report.get("device_run")).get("libraries"), native):
+    if problem := library_problem(ran.get("libraries"), native):
         return SideRun(report, problem)
     return SideRun(report, None)
 
 
 def library_problem(libraries: Any, native: str) -> str | None:
     """Why the libraries the runner listed do not show the run on the pinned native archive:
-    `NATIVE_LIBRARIES` each loaded, and every library of the archive's file list
-    (`NATIVE_FILES`) or named like LiteRT-LM, its dispatch or OpenVINO loaded from `native`,
-    the archive's directory on the box. None when they do."""
+    `NATIVE_LIBRARIES` each loaded, every library of the archive's file list (`NATIVE_FILES`)
+    or named like LiteRT-LM, its dispatch or OpenVINO loaded from `native`, the archive's
+    directory, and every one of the archive's files the bytes pinned for it. None when they
+    do."""
     listed = [x for x in libraries if isinstance(x, dict)] if isinstance(libraries, list) else []
     home = ntpath.normcase(ntpath.normpath(native))
     names = {ntpath.basename(str(x.get("path", ""))).lower() for x in listed}
-    archive = {n.lower() for n in NATIVE_FILES}
+    archive = {n.lower(): sha for n, (_, sha) in NATIVE_FILES.items()}
     lacking = [n for n in NATIVE_LIBRARIES if n not in names]
     if lacking:
         return (
             f"the runner did not list {', '.join(lacking)} among the libraries it loaded: the "
             "run is not shown on the pinned native archive"
         )
-    stray = [
-        str(x.get("path"))
-        for x in listed
-        if (
-            (name := ntpath.basename(str(x.get("path", ""))).lower()) in archive
-            or name.startswith(NATIVE_PREFIXES)
-        )
-        and ntpath.normcase(ntpath.dirname(ntpath.normpath(str(x.get("path"))))) != home
-    ]
+    stray = []
+    changed = []
+    for x in listed:
+        path = str(x.get("path", ""))
+        name = ntpath.basename(path).lower()
+        if name not in archive and not name.startswith(NATIVE_PREFIXES):
+            continue
+        if ntpath.normcase(ntpath.dirname(ntpath.normpath(path))) != home:
+            stray.append(path)
+        elif name in archive and x.get("sha256") != archive[name]:
+            changed.append(f"{path} (sha256 {x.get('sha256') or x.get('error') or 'unread'})")
     if stray:
         return (
             f"the run loaded {', '.join(stray)} from outside the pinned native archive's "
             f"directory {native}"
         )
+    if changed:
+        return f"the run loaded {', '.join(changed)}, not the pinned archive's bytes"
     return None
 
 
@@ -686,10 +774,10 @@ def _mapping(value: object) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# convert: cut here, compile on the box, pack here
+# convert: cut, compile, pack
 # ---------------------------------------------------------------------------
 
-# Runs in envs.EXPORT. Ported from the measurements' make_encoder_tflite.py and
+# Runs in envs.EMBED_EXPORT. Ported from the measurements' make_encoder_tflite.py and
 # safe_rmsnorm.py --inline.
 _CUT_SCRIPT = r'''
 """Cut encoders out of an EmbeddingGemma 2 .litertlm for an Intel NPU compile.
@@ -951,7 +1039,7 @@ if __name__ == "__main__":
     sys.exit(0 if answer["ok"] else 3)
 '''
 
-# Runs on the box in its own environment. Ported from the measurements' compile_intel.py.
+# Runs in envs.NPU_INTEL. Ported from the measurements' compile_intel.py.
 _COMPILE_SCRIPT = r'''
 """AOT-compile cut encoders for an Intel NPU with ai_edge_litert.aot.aot_compile.
 
@@ -1109,7 +1197,7 @@ if __name__ == "__main__":
     sys.exit(0 if answer["ok"] else 3)
 '''
 
-# Runs in envs.EXPORT. Ported from the measurements' repack_npu.py and pack_npu_440m.py.
+# Runs in envs.EMBED_EXPORT. Ported from the measurements' repack_npu.py and pack_npu_440m.py.
 _PACK_SCRIPT = r'''
 """Pack compiled encoders with a .litertlm's other sections, and read the result back.
 
@@ -1229,14 +1317,22 @@ if __name__ == "__main__":
 
 
 def run_local_script(
-    env: envs.StageEnv, source: str, name: str, spec: dict[str, Any], work: Path, timeout: int
+    env: envs.StageEnv,
+    source: str,
+    name: str,
+    spec: dict[str, Any],
+    work: Path,
+    timeout: int,
+    *,
+    variables: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """One of the scripts above in `env`; its answer when ok, else EmbeddingNpuError."""
+    """One of the scripts above in `env`, with `variables` set for it; its answer when ok,
+    else EmbeddingNpuError."""
     script, spec_path, answer = work / f"{name}.py", work / f"{name}.json", work / f"{name}.out"
     script.write_text(source, encoding="utf-8")
     spec_path.write_text(json.dumps({**spec, "answer": str(answer)}), encoding="utf-8")
     try:
-        proc = env.run(["python", str(script), str(spec_path)], timeout=timeout)
+        proc = env.run(["python", str(script), str(spec_path)], timeout=timeout, env=variables)
     except subprocess.TimeoutExpired as exc:
         raise EmbeddingNpuError("run", f"the {name} did not finish within {timeout}s") from exc
     except OSError as exc:
@@ -1317,67 +1413,30 @@ def partition_summary(stats: Any, signatures: int) -> dict[str, Any]:
     }
 
 
-def _setup_cmd(python: str, wheel: str, sdk: str) -> str:
-    return (
-        "\r\n".join(
-            [
-                "@echo off",
-                'set "W=%~dp0"',
-                'set "TEMP=%~dp0tmp"',
-                'set "TMP=%~dp0tmp"',
-                "set PIP_NO_CACHE_DIR=1",
-                "set PIP_DISABLE_PIP_VERSION_CHECK=1",
-                f'"{python}" -m venv "%W%env" > "%W%setup.log" 2>&1',
-                'if errorlevel 1 (echo 11 > "%W%setup_exit.txt" & exit /b 11)',
-                f'"%W%env\\Scripts\\python.exe" -m pip install --no-input "%W%{wheel}" "%W%{sdk}" '
-                '-c "%W%constraints.txt" >> "%W%setup.log" 2>&1',
-                'echo %errorlevel% > "%W%setup_exit.txt"',
-            ]
-        )
-        + "\r\n"
-    )
-
-
-def _compile_cmd() -> str:
-    return (
-        "\r\n".join(
-            [
-                "@echo off",
-                'set "W=%~dp0"',
-                'set "TEMP=%~dp0tmp"',
-                'set "TMP=%~dp0tmp"',
-                '"%W%env\\Scripts\\python.exe" -I "%W%compile.py" "%W%compile.json" '
-                '> "%W%compile.log" 2>&1',
-                'echo %errorlevel% > "%W%compile_exit.txt"',
-            ]
-        )
-        + "\r\n"
-    )
-
-
 def compile_for_intel(
-    target: SshTarget,
     export_env: envs.StageEnv,
+    npu_env: envs.StageEnv,
     source: Path,
     soc: str,
     output: Path,
     *,
     vision: bool = False,
-    psexec: str | None = None,
     events: EventStream | None = None,
     timeout: int = INTEL_TIMEOUT_S,
-    box_factory: BoxFactory | None = None,
 ) -> NpuResult:
-    """`source`'s text encoder (and, with `vision`, its vision encoder) compiled for `soc` on
-    the box, packed with `source`'s other sections at `output`.
+    """`source`'s text encoder (and, with `vision`, its vision encoder) compiled for `soc` in
+    `npu_env`, packed with `source`'s other sections at `output`. `npu_env` must be
+    provisioned already.
 
     `source` is the int8 graft (text only), or with `vision` the CPU text-vision file
     `convert` wrote. Its working directory is a temporary one beside `output`. Raises
-    EmbeddingNpuError: cause `device` for a box that cannot compile, `run` for a failure of
-    ssh or a step, anything else for what the compiled file lacked.
+    EmbeddingNpuError: cause `device` for a machine that cannot compile, `run` or `script`
+    for a step that failed, anything else for what the compiled file lacked.
     """
     if soc not in INTEL_SOCS:
         raise EmbeddingNpuError("input", f"{soc}: one of {', '.join(INTEL_SOCS)}")
+    if (problem := host_problem()) is not None:
+        raise EmbeddingNpuError("device", problem)
     if output.exists() or output.is_symlink():
         raise EmbeddingNpuError("input", f"{output} already exists; nothing is written over a file")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -1395,7 +1454,7 @@ def compile_for_intel(
     with tempfile.TemporaryDirectory(prefix=".litetune-intel-", dir=output.parent) as tmp:
         work = Path(tmp)
         if events:
-            events.note(f"npu {soc}: cutting {', '.join(str(p['name']) for p in parts)} here")
+            events.note(f"npu {soc}: cutting {', '.join(str(p['name']) for p in parts)}")
         cut = run_local_script(
             export_env,
             _CUT_SCRIPT,
@@ -1404,20 +1463,49 @@ def compile_for_intel(
             work,
             timeout,
         )["parts"]
-        compiled, box_report = _compile_on_box(
-            target, psexec, cut, soc, work, timeout, events, box_factory
+        if events:
+            events.note(f"npu {soc}: compiling in {npu_env.name}")
+        (work / "tmp").mkdir()
+        started = time.monotonic()
+        answer = run_local_script(
+            npu_env,
+            _COMPILE_SCRIPT,
+            "compile",
+            {
+                "soc": soc,
+                "options": COMPILE_OPTIONS,
+                "pins": {"versions": COMPILE_VERSIONS, "dlls": NPU_COMPILER_DLLS},
+                "parts": [
+                    {"name": n, "model": part["path"], "out_dir": str(work / f"out-{n}")}
+                    for n, part in cut.items()
+                ],
+            },
+            work,
+            timeout,
+            # The OpenVINO compiler writes its temporary files under %TEMP%.
+            variables={"TEMP": str(work / "tmp"), "TMP": str(work / "tmp")},
         )
+        compile_wall_s = round(time.monotonic() - started, 1)
+        compiled = answer["parts"]
+        for name in cut:
+            found = _sha256(Path(compiled[name]["path"]))
+            if found != compiled[name]["sha256"]:
+                raise EmbeddingNpuError(
+                    "run",
+                    f"the compiled {name} is sha256 {found}, not the {compiled[name]['sha256']} "
+                    "the compile read",
+                )
         facts = {name: check_compiled(name, compiled[name], cut[name], soc) for name in cut}
         if events:
-            events.note(f"npu {soc}: packing here")
+            events.note(f"npu {soc}: packing")
         packed = run_local_script(
             export_env,
             _PACK_SCRIPT,
             "pack",
             {
                 "base": str(source),
-                "text": compiled["text_encoder"]["local"],
-                "vision": compiled["vision_encoder"]["local"] if vision else None,
+                "text": compiled["text_encoder"]["path"],
+                "vision": compiled["vision_encoder"]["path"] if vision else None,
                 "out": str(work / "packed.litertlm"),
             },
             work,
@@ -1431,10 +1519,15 @@ def compile_for_intel(
         "ops_per_signature": facts["text_encoder"]["ops_per_signature"],
         "partitions": partition_summary(text.get("partitions"), len(NPU_SIGNATURES)),
         "stamp": facts["text_encoder"]["stamp"],
-        "compiler": {**box_report.pop("versions"), "options": COMPILE_OPTIONS},
+        "compiler": {
+            **(answer.get("versions") or {}),
+            "options": COMPILE_OPTIONS,
+            "environment": {"name": npu_env.name, "identity": npu_env.identity},
+            "npu_compiler_dlls": answer.get("dlls") or {},
+            "wall_s": compile_wall_s,
+        },
         "rms_norm": cut["text_encoder"]["rms_norm"],
         "cut_encoder": {k: cut["text_encoder"][k] for k in ("bytes", "sha256", "weights_bytes")},
-        "box": box_report,
     }
     if vision:
         v = compiled["vision_encoder"]
@@ -1456,141 +1549,3 @@ def compile_for_intel(
         encoder_sha256=str(text["sha256"]),
         report=report,
     )
-
-
-def _compile_on_box(
-    target: SshTarget,
-    psexec: str | None,
-    cut: dict[str, Any],
-    soc: str,
-    work: Path,
-    timeout: int,
-    events: EventStream | None,
-    box_factory: BoxFactory | None,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """The cut parts compiled on the box and brought back into `work`; each part's answer
-    with `local`, its path here, and what the box was and took."""
-    try:
-        box = (box_factory or _default_box)(target, psexec)
-        facts = box.probe()
-    except BoxError as exc:
-        raise EmbeddingNpuError("run", f"the box could not be reached: {exc}") from None
-    report: dict[str, Any] = {"target": target.text, **facts.as_dict()}
-    problem = box.python_problem(facts, COMPILE_MIN_PYTHON)
-    if problem is None and facts.python_version is not None:
-        if facts.python_version[:2] not in COMPILER_WHEELS:
-            problem = (
-                f"{target.host}'s Python {'.'.join(map(str, facts.python_version))} has no "
-                f"ai-edge-litert 2.3.0 Windows wheel litetune pins "
-                f"({', '.join('.'.join(map(str, v)) for v in COMPILER_WHEELS)})"
-            )
-    if problem is not None:
-        raise EmbeddingNpuError("device", problem)
-    assert facts.python is not None and facts.python_version is not None
-    wheel = COMPILER_WHEELS[facts.python_version[:2]]
-    try:
-        try:
-            box.make_work()
-            report["work"] = box.work
-            if events:
-                events.note(f"npu {soc}: preparing the compile environment on {target.host}")
-            for pinned in (wheel, INTEL_SDK):
-                box.fetch(
-                    pinned.url,
-                    pinned.sha256,
-                    box.remote(pinned.name),
-                    transfer_timeout(pinned.bytes),
-                )
-            stage = work / "box"
-            stage.mkdir()
-            files = {
-                "constraints.txt": "\n".join(COMPILE_CONSTRAINTS) + "\n",
-                "setup.cmd": _setup_cmd(facts.python, wheel.name, INTEL_SDK.name),
-                "compile.py": _COMPILE_SCRIPT,
-                "compile.cmd": _compile_cmd(),
-                "compile.json": json.dumps(
-                    {
-                        "soc": soc,
-                        "options": COMPILE_OPTIONS,
-                        "pins": {"versions": COMPILE_VERSIONS, "dlls": NPU_COMPILER_DLLS},
-                        "parts": [
-                            {
-                                "name": n,
-                                "model": box.remote(f"{n}.tflite"),
-                                "out_dir": box.remote(f"out-{n}"),
-                            }
-                            for n in cut
-                        ],
-                        "answer": box.remote("compile_answer.json"),
-                    }
-                ),
-            }
-            for leaf, content in files.items():
-                (stage / leaf).write_text(content, encoding="utf-8")
-                box.put(stage / leaf, box.remote(leaf), COMMAND_PUT_S)
-            for name, part in cut.items():
-                path = Path(part["path"])
-                if events:
-                    events.note(f"npu {soc}: copying the cut {name} ({part['bytes']:,} bytes)")
-                box.put(path, box.remote(f"{name}.tflite"), transfer_timeout(part["bytes"]))
-            code = box.run_plain(box.remote("setup.cmd"), timeout, "the compile environment")
-            setup_code = _int(box.read_text(box.remote("setup_exit.txt")))
-            if code != 0 or setup_code != 0:
-                log = (box.read_text(box.remote("setup.log")) or "").strip()[-800:]
-                raise EmbeddingNpuError(
-                    "run",
-                    f"the compile environment did not install on the box (exit "
-                    f"{setup_code}): {log}",
-                )
-            if events:
-                events.note(f"npu {soc}: compiling on {target.host}")
-            started = time.monotonic()
-            box.run_plain(box.remote("compile.cmd"), timeout, "the compile")
-            report["compile_wall_s"] = round(time.monotonic() - started, 1)
-            answer_local = stage / "compile_answer.json"
-            try:
-                box.get(box.remote("compile_answer.json"), answer_local, COMMAND_PUT_S)
-            except BoxError:
-                log = (box.read_text(box.remote("compile.log")) or "").strip()[-800:]
-                raise EmbeddingNpuError("run", f"the compile wrote no answer: {log}") from None
-            got = json.loads(answer_local.read_text(encoding="utf-8"))
-            if not isinstance(got, dict) or not got.get("ok"):
-                cause = str(got.get("cause", "compile")) if isinstance(got, dict) else "run"
-                reason = got.get("reason") if isinstance(got, dict) else got
-                raise EmbeddingNpuError(cause, f"the compile on the box refused: {reason}")
-            parts = got["parts"]
-            for name in cut:
-                local = work / f"{name}_compiled.tflite"
-                if events:
-                    events.note(
-                        f"npu {soc}: bringing back the compiled {name} "
-                        f"({parts[name]['bytes']:,} bytes)"
-                    )
-                box.get(parts[name]["path"], local, transfer_timeout(parts[name]["bytes"]))
-                found = _sha256(local)
-                if found != parts[name]["sha256"]:
-                    raise EmbeddingNpuError(
-                        "run",
-                        f"the compiled {name} arrived as sha256 {found}, not the box's "
-                        f"{parts[name]['sha256']}",
-                    )
-                parts[name]["local"] = str(local)
-            report["versions"] = got.get("versions") or {}
-            report["npu_compiler_dlls"] = got.get("dlls") or {}
-            return parts, report
-        except BoxError as exc:
-            raise EmbeddingNpuError("run", f"on {target.host}: {exc}") from None
-    finally:
-        left = box.remove_work()
-        report["timings_s"] = dict(box.timings)
-        report["work_removed"] = left is None
-        if left is not None:
-            logger.warning("%s", left)
-            report["work_left"] = left
-
-
-def _int(text: str | None) -> int | None:
-    try:
-        return int((text or "").strip())
-    except ValueError:
-        return None

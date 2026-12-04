@@ -7,7 +7,7 @@ finds its three inputs and writes its report:
 
 - **Google's file**, `embedding_convert.GOOGLE_FILE` of
   `embedding_convert.GOOGLE_REPO` at `GOOGLE_REVISION`, downloaded through
-  `huggingface_hub` inside `envs.EXPORT`, or `--base-litertlm PATH`. Either way
+  `huggingface_hub` inside `envs.EMBED_EXPORT`, or `--base-litertlm PATH`. Either way
   its sha256 must be `embedding_convert.GOOGLE_SHA256`;
 - **the base checkpoint**, `BASE_FILE` of `embedding_convert.BASE_MODEL` at
   `embedding_convert.BASE_REVISION`, downloaded the same way; its sha256 must be
@@ -109,7 +109,7 @@ from litetune.exits import read_returncode
 from litetune.npu_intel import DEVICE_RUNS as INTEL_DEVICE_RUNS
 from litetune.npu_intel import IMAGE_DEVICE_RUNS as INTEL_IMAGE_DEVICE_RUNS
 from litetune.npu_intel import INTEL_SOCS, compile_for_intel
-from litetune.ssh_box import parse_device
+from litetune.npu_intel import host_problem as intel_host_problem
 from litetune.storage import hash_file
 
 logger = logging.getLogger(__name__)
@@ -218,18 +218,17 @@ NPU_NOT_VERIFIED = (
     "the NPU file was compiled, checked (one DISPATCH_OP per signature over one QNN context "
     "no larger than twice the encoder's weights, stamped for its SoC, signatures unchanged) "
     "and read back section by section; "
-    "what it embeds has not been measured, and `litetune verify` cannot measure it: "
-    "LiteRT-LM's CPU and GPU do not run a DISPATCH_OP. It needs a phone with that SoC and a "
-    "LiteRT-LM build with the Qualcomm dispatch and a QAIRT 2.50 runtime"
+    "what it embeds has not been measured by this convert: LiteRT-LM's CPU and GPU do not "
+    "run a DISPATCH_OP. `litetune verify --backend npu` measures it on a phone with that SoC "
+    "that adb reaches"
 )
 
 
 INTEL_NOT_VERIFIED = (
-    "the {soc} NPU file was compiled on the box, checked (one DISPATCH_OP per signature, "
-    "stamped IntelOpenVINO/{soc}, signatures unchanged) and read back section by section: "
-    "{how}. What it embeds has not been measured by this convert; `litetune verify --backend "
-    "npu --device ssh:<host>` measures it on a Windows machine with that NPU. Measured before, "
-    "by hand: {measured}"
+    "the {soc} NPU file was compiled, checked (one DISPATCH_OP per signature, stamped "
+    "IntelOpenVINO/{soc}, signatures unchanged) and read back section by section: {how}. What "
+    "it embeds has not been measured by this convert; `litetune verify --backend npu` measures "
+    "it on a Windows machine with that NPU. Measured before, by hand: {measured}"
 )
 
 
@@ -391,17 +390,16 @@ class EmbeddingExportRequest:
     # An image checkpoint's: a local copy of Google's text-vision file; `None` downloads it.
     base_litertlm_440m: Path | None = None
     timeout_s: int = GRAFT_TIMEOUT_S
-    env: envs.StageEnv = envs.EXPORT
+    env: envs.StageEnv = envs.EMBED_EXPORT
     auto_provision: bool = True
     # `--npu`: Qualcomm SoCs to compile the int8 graft's text encoder for (embedding_npu).
     npu: tuple[str, ...] = ()
     npu_env: envs.StageEnv = envs.NPU_QUALCOMM
+    # `--npu PTL|LNL`: the Intel compile's environment, on the Windows machine litetune runs on.
+    intel_env: envs.StageEnv = envs.NPU_INTEL
     # Seconds each NPU compile may run; the NPU environment's provision has its own
     # budget, `envs.PROVISION_TIMEOUT_S`.
     npu_timeout_s: int = NPU_TIMEOUT_S
-    # `--npu PTL|LNL`: the Windows machine the Intel compile runs on, `ssh:<host>[:<root>]`
-    # (`ssh_box.parse_device`). The compile needs no desktop session, so no PsExec.
-    device: str | None = None
 
     def __post_init__(self) -> None:
         if self.weights not in WEIGHT_MODES:
@@ -415,7 +413,7 @@ class EmbeddingExportRequest:
                 f"npu_timeout_s must be at least 1, got {self.npu_timeout_s}"
             )
         object.__setattr__(self, "npu", tuple(self.npu))
-        problem = _npu_request_problem(self.npu, self.weights, self.device)
+        problem = _npu_request_problem(self.npu, self.weights)
         if problem is not None:
             raise EmbeddingExportError(problem)
         object.__setattr__(self, "model", Path(self.model))
@@ -429,6 +427,11 @@ class EmbeddingExportRequest:
     def intel(self) -> bool:
         """Whether `--npu` names Intel SoCs (one vendor per request)."""
         return bool(self.npu) and all(soc in INTEL_SOCS for soc in self.npu)
+
+    @property
+    def npu_environment(self) -> envs.StageEnv:
+        """The environment `--npu`'s SoCs compile in."""
+        return self.intel_env if self.intel else self.npu_env
 
     @property
     def tuned_safetensors(self) -> Path:
@@ -456,29 +459,23 @@ class EmbeddingExportRequest:
             "npu": list(self.npu),
             "npu_timeout_s": self.npu_timeout_s if self.npu else None,
             "npu_environment": (
-                {"name": self.npu_env.name, "identity": self.npu_env.identity}
-                if self.npu and not self.intel
+                {"name": self.npu_environment.name, "identity": self.npu_environment.identity}
+                if self.npu
                 else None
             ),
-            "device": self.device,
         }
 
 
-def _npu_request_problem(socs: tuple[str, ...], weights: str, device: str | None) -> str | None:
-    """Why `--npu` with these SoCs, weights and `--device` is refused, or None."""
+def _npu_request_problem(socs: tuple[str, ...], weights: str) -> str | None:
+    """Why `--npu` with these SoCs and weights is refused, or None."""
     intel = [s for s in socs if s in INTEL_SOCS]
     qualcomm = [s for s in socs if s not in INTEL_SOCS]
     if intel and qualcomm:
         return (
             f"--npu {', '.join(socs)}: Qualcomm and Intel SoCs are compiled in different places "
-            "(Linux x86-64 here, a Windows machine over --device); convert them in two runs"
+            "(Linux x86-64, Windows x86-64); convert them in two runs"
         )
     if not intel:
-        if device is not None:
-            return (
-                f"--device {device} is the Windows machine an Intel NPU compile runs on "
-                f"(--npu {' or '.join(INTEL_SOCS)}); a Qualcomm compile runs on this machine"
-            )
         unknown = [s for s in socs if s not in NPU_SOCS]
         if unknown:
             return f"--npu {', '.join(unknown)}: one of {', '.join(NPU_SOCS + INTEL_SOCS)}"
@@ -491,15 +488,6 @@ def _npu_request_problem(socs: tuple[str, ...], weights: str, device: str | None
             "was measured on the int8 graft with RMSNorm rewritten, and int4 cost 0.0096 on a "
             "Lunar Lake NPU (resolved)"
         )
-    if device is None:
-        return (
-            f"--npu {', '.join(intel)} compiles on a Windows x86-64 machine with Python 3.12 or "
-            "later, reached over ssh: name it with --device ssh:<host>[:<work root>]"
-        )
-    try:
-        parse_device(device)
-    except ValueError as exc:
-        return str(exc)
     return None
 
 
@@ -637,8 +625,11 @@ def _refuse_request(request: EmbeddingExportRequest, record: EmbeddingRecord) ->
         raise EmbeddingExportError(
             f"--base-litertlm-440m {request.base_litertlm_440m}: no such file"
         )
-    if request.npu and not request.intel:
-        problem = host_problem() or request.npu_env.refusal()
+    if request.npu:
+        if request.intel:
+            problem = intel_host_problem() or request.intel_env.refusal()
+        else:
+            problem = host_problem() or request.npu_env.refusal()
         if problem is not None:
             raise EmbeddingExportError(problem)
     for target in [request.output] + [dir_for(request.output_dir, soc) for soc in request.npu]:
@@ -989,23 +980,19 @@ def _compile_npus(
     """Every `--npu` SoC compiled into a staging directory beside the outputs; when all of
     them compiled, each published into a directory of its own with its report
     (`_publish_npus`). Nothing published is ever removed or moved again."""
-    if request.intel:
-        # The Intel compile's environment is made on the box by the compile itself.
-        _stage_npus(request, result, events, grafted)
-        return
+    npu_env = request.npu_environment
     with guard(NPU_ENV_CHECK) as sink:
         if request.auto_provision:
-            request.npu_env.provision(events=events)
+            npu_env.provision(events=events)
         sink.append(
             Check.passed(
                 NPU_ENV_CHECK,
-                f"{request.npu_env.name} ({request.npu_env.identity}) ready at "
-                f"{request.npu_env.path}",
+                f"{npu_env.name} ({npu_env.identity}) ready at {npu_env.path}",
             )
-            if request.npu_env.ready
+            if npu_env.ready
             else Check.unchecked(
                 NPU_ENV_CHECK,
-                f"environment {request.npu_env.name!r} {request.npu_env.unready_detail}",
+                f"environment {npu_env.name!r} {npu_env.unready_detail}",
             )
         )
     if not _add(result, events, sink[0]).conclusive:
@@ -1198,10 +1185,9 @@ def _compile_npu(
     both = image and soc in INTEL_SOCS and soc not in VISION_NPU_FILES
     try:
         if soc in INTEL_SOCS:
-            assert request.device is not None
             compiled = compile_for_intel(
-                parse_device(request.device),
                 request.env,
+                request.intel_env,
                 request.output if both else grafted,
                 soc,
                 stage / soc / (COMPILED_NAME if image and not both else ARTIFACT_NAME),
@@ -1242,7 +1228,6 @@ def _compile_npu(
             f"compiled in {compiled.compile_s:.0f} s, read back"
         )
     else:
-        box = compiled.report.get("box") or {}
         versions = compiled.report.get("compiler") or {}
         vision = compiled.report.get("vision_encoder")
         detail = (
@@ -1255,8 +1240,8 @@ def _compile_npu(
                 if vision
                 else ""
             )
-            + f"; compiled on {box.get('target')} ({box.get('cpu')}) with ai-edge-litert "
-            f"{versions.get('ai-edge-litert')} and OpenVINO {versions.get('openvino')} in "
+            + f"; compiled with ai-edge-litert {versions.get('ai-edge-litert')} and OpenVINO "
+            f"{versions.get('openvino')} in "
             f"{compiled.compile_s:.0f} s; read back"
         )
     _add(
