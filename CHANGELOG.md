@@ -3,7 +3,7 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
-## Unreleased
+## 0.10.2 — 2026-12-03
 - `tune` shows its epoch, step, loss and an estimate of the training time left while it trains, on stderr, for LLM and EmbeddingGemma 2 runs (#141).
 - `verify --dump-rows PATH` writes every scored held-out row, with each side's answer and verdict, to a local JSONL file; the manifest records its path and sha256 (#142).
 - An LLM `tune` that runs out of MPS memory starts again on the CPU after removing what it wrote under `model/` and `adapter/`, and `verify`'s float reference is generated again on the CPU; both say so (#143).
