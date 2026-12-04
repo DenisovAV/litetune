@@ -1136,7 +1136,7 @@ projections, lr 2e-4, 2 epochs, batch 8; each picture took 256 soft tokens.
 - The bundle declares TOP_P, top_k 64, temperature 1.0; verify sent top_k 1 in its
   place, so these numbers are for an app that passes top_k 1. Its vision encoder and
   adapter are constrained to the CPU (as convert wrote them up to 0.8.0).
-- Not measured: a phone and flutter_edge_ai. Seeds, int4 and the GPU follow.
+- Seeds, int4, the GPU and a phone through flutter_edge_ai follow.
 
 #### Two more seeds, int4, and the GPU
 
@@ -1198,6 +1198,52 @@ that commit; its sha256 is with the run) ran the unconstrained copy.
   runtime each version measures on*).
 - On the Mac the GPU took a median 493 ms per picture and the CPU 1,287 ms, one run
   after the other. The A100's times are not given: a tune ran on the same GPU.
+
+#### On a phone, through flutter_edge_ai
+
+Measured 2026-12-04 on a Galaxy S25 Ultra (`SM-S938U1`, SM8750, Android 15, build
+`AP3A.240905.015.A2`), seed 0's `dynamic_wi8_afp32` bundle above (sha256 `82ba403a…`,
+also computed on the phone) on the same 300 held-out rows. The app was flutter_edge_ai's example
+app at flutter_edge_ai `e07498352`, with flutter_edge_ai_litertlm 1.22.2 and its
+LiteRT-LM native release `native-v0.20.0-a`, and an integration test that calls what an
+app calls: `installModel(modelType: ModelType.gemma4, fileType:
+ModelFileType.litertlm).fromFile(…).install()`, `getActiveModel(maxTokens: 4096,
+preferredBackend: PreferredBackend.cpu` or `.gpu`, `supportImage: true)`, then per
+picture a new `openChat(modelType: ModelType.gemma4, supportImage: true, topK: 1,
+topP: 1.0, temperature: 1.0, randomSeed: 0, maxOutputTokens: 16)` and one
+`Message.withImages` turn, the picture before the text (the package's order for
+Gemma 4). The phone recorded each reply; the host scored them with `verify`'s
+`exact-text` scorer and paired interval. The host rows are the CPU of the
+GPU table's Linux machine, `Intel(R) Xeon(R) CPU @ 2.20GHz`, at 8 threads, through the
+script of that table: on litert-lm 0.18.0 from that run,
+and on litert-lm 0.20.0, the phone's runtime version, added on the same machine.
+
+| where | runtime | text / vision | exact match | same reply as the Xeon on 0.18.0 | on 0.20.0 | median per picture |
+|---|---|---|---|---|---|---|
+| Xeon CPU | litert-lm 0.18.0 | CPU / CPU | 0.8867 | | 294 of 300 | |
+| Xeon CPU | litert-lm 0.20.0 | CPU / CPU | 0.8767 | 294 of 300 | | 3,060 ms |
+| phone, flutter_edge_ai | `native-v0.20.0-a` | CPU / CPU | 0.8833 | 292 of 300 | 292 of 300 | 5,621 ms |
+| phone, flutter_edge_ai | `native-v0.20.0-a` | GPU / CPU | 0.8767 | 291 of 300 | 293 of 300 | 4,738 ms |
+
+- No paired difference resolves. The phone minus the Xeon on 0.20.0 is +0.0067 ±0.0185
+  on the CPU (8 discordant) and 0.0000 ±0.0160 on the GPU (6); minus the Xeon on
+  0.18.0, −0.0033 ±0.0173 (7) and −0.0100 ±0.0173 (7). The phone's GPU minus its own
+  CPU is −0.0067 ±0.0131: 5 different replies, the CPU right on three, the GPU on one. The A100's
+  GPU/CPU run and the phone's GPU gave 297 of 300 equal replies.
+- No reply fell outside the three labels, and no turn returned an error.
+- The backends are what the engine reported after it started
+  (`activeBackend`, `activeVisionBackend`): the vision encoder ran on the CPU in both
+  runs, where the bundle constrains it (above); the test asked for no vision backend.
+  The GPU run did not fall back. For Gemma 4 at `maxTokens` 4096 flutter_edge_ai_litertlm chose float32
+  activations on the GPU and logged why.
+- Latency is the wall clock of one turn, `openChat` to `close`, with the picture's bytes
+  already read; the Xeon's is a conversation's creation to its close. On the phone's CPU
+  the first 50 pictures took a median 4,756 ms, and pictures 51–100, 101–200 and 201–300
+  5,777, 5,629 and 5,493 ms; what changed is not measured. The Xeon's 0.18.0 run is not timed here, for the
+  reason the A100's times are not given above.
+- On the Xeon the int4 bundle (`dynamic_wi4b32_emb8_afp32`) scored 0.7900 on both
+  runtimes, with 295 of 300 equal replies (0.0000 ±0.0131, 4 discordant). Not measured:
+  int4 on the phone, any other phone, the NPU.
 
 ## A fourth family, and the first that is not Gemma
 
