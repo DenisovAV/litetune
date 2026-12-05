@@ -386,6 +386,7 @@ def test_the_tool_path_runs_both_modes_and_reads_the_calls(phone, tmp_path):
         ({"name": "f", "arguments": "[1]"}, "f", {}),
         ({"name": "f", "arguments": "not json"}, "f", {}),
         ({"arguments": {"a": 1}}, "", {"a": 1}),
+        ({"name": None, "arguments": {}}, None, {}),
     ],
 )
 def test_calls_are_rebuilt_as_the_cpu_paths_binding_rebuilds_them(function, name, arguments):
@@ -725,7 +726,8 @@ def _limitations(bundle, backend) -> list[str]:
 
 
 def test_only_prompts_longer_than_the_calibration_are_counted(phone, tmp_path):
-    longest = len(fake_ids(fake_render("Card lost")))
+    # As the calibration counts it: the rendered text's tokens, the session's start token not.
+    longest = len(fake_ids(fake_render("Card lost"))) - 1
     bundle = _bundle(tmp_path, longest_calibrated_tokens=longest)
     backend = llm_npu_verify.NpuTextBackend(phone=_generation(phone, tmp_path, bundle=bundle))
     backend.generate(PROMPTS)

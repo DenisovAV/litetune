@@ -333,6 +333,7 @@ class DeviceRunTest {
             val prefix = if (bos >= 0 && bosText != null && bosText.isNotEmpty()) intArrayOf(bos)
                 else IntArray(0)
             report.put("start_token", if (bos >= 0) bos else JSONObject.NULL)
+                .put("session_prefix_tokens", prefix.size)
             val messages = Array(prompts.length()) { i ->
                 JSONObject().put("role", "user").put("content", prompts.getString(i)).toString()
                     .toByteArray(Charsets.UTF_8)

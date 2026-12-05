@@ -444,8 +444,8 @@ def normalised_calls(reply: Mapping[str, Any]) -> dict[str, Any]:
     """`reply` with its `tool_calls` rebuilt as the CPU path's runtime binding rebuilds them
     before `toolpath.calls_of` reads them (litert-lm 0.18.0 `_messages.py`,
     `_parse_json_fields`): `arguments` given as a JSON string holding an object become that
-    object, any other non-object `{}`; a missing name `""`; a call whose `function` is not a
-    mapping is dropped."""
+    object, any other non-object `{}`; a missing name `""`, an explicit null kept; a call whose
+    `function` is not a mapping is dropped."""
     calls = []
     for entry in reply.get("tool_calls") or []:
         if not isinstance(entry, dict):
@@ -461,15 +461,12 @@ def normalised_calls(reply: Mapping[str, Any]) -> dict[str, Any]:
                 arguments = {}
         if not isinstance(arguments, dict):
             arguments = {}
-        name = function.get("name")
+        # `fn.get("name", "")`, as the binding reads it: an explicit null stays null, and
+        # `ToolPathRow.read` refuses it as it does on the CPU path.
         calls.append(
             {
                 **entry,
-                "function": {
-                    **function,
-                    "name": "" if name is None else name,
-                    "arguments": arguments,
-                },
+                "function": {**function, "name": function.get("name", ""), "arguments": arguments},
             }  # fmt: skip
         )
     return {**reply, "tool_calls": calls}

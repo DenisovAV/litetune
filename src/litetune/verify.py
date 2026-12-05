@@ -1017,13 +1017,17 @@ def _limit_npu(run: Any, bundle: llm_npu.NpuBundle, candidate: GenerationBackend
                 'where the float model answered (MEASUREMENTS.md, "LLMs on a Qualcomm NPU")'
             )
         else:
-            longer = [r.index for r in rows if len(r.ids) > longest]
+            # The calibration counts the rendered text's tokens; the runtime's ids also hold
+            # the start token a session puts first, which the runner counts for us.
+            ran = (phone.mode(mode).report or {}).get("device_run") or {}
+            prefix = ran.get("session_prefix_tokens") if isinstance(ran, dict) else None
+            prefix = prefix if isinstance(prefix, int) and not isinstance(prefix, bool) else 0
+            longer = [r.index for r in rows if len(r.ids) - prefix > longest]
             if longer:
                 run.limitation(
                     f"{len(longer)} of {len(rows)} prompts are longer than the {longest} tokens "
-                    f"the bundle's longest calibration prompt held (its {llm_npu.REPORT_NAME}; "
-                    "the runtime's count here includes the start token a session adds, the "
-                    "calibration's does not): on SM8750 a prompt past the longest calibration "
+                    f"the bundle's longest calibration prompt held (its {llm_npu.REPORT_NAME}): "
+                    "on SM8750 a prompt past the longest calibration "
                     "prompt turned into repetition where the float model answered "
                     '(MEASUREMENTS.md, "LLMs on a Qualcomm NPU"), so these rows hold that as well '
                     "as the conversion"

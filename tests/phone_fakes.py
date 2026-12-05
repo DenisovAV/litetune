@@ -499,6 +499,9 @@ def emulate_generate(phone: FakeAdb, spec: dict[str, Any]) -> str:
         },
         "settings": {"max_num_tokens": spec["max_num_tokens"]},
         "load_ms": 900.0,
+        # `fake_ids` puts the start token 2 first, as a session does.
+        "start_token": 2,
+        "session_prefix_tokens": 1,
     }
     if name in phone.runner_error or name in phone.conversation_refused:
         if name in phone.conversation_refused:
