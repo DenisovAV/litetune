@@ -958,15 +958,24 @@ the same form.
   quantises W + BA, while the adapter adds a float32 BA to a quantised W. Over
   four int8 comparisons the adapter's accuracy was within 2 points of the
   merged model's.
-- **Runtime.** The LoRA works in Google's PyPI wheel. An app whose LiteRT-LM
-  is built from the public v0.20.0 source does not get the adapter applied:
-  that source answers a text LoRA with "Lora is not supported."
-  (`resource_manager.cc`). How an app or plugin on such a build surfaces that
-  error has not been checked. CPU only: `verify --lora-file` refuses the GPU,
-  where it is unmeasured, and a base with slots is not compiled for an NPU.
+- **Runtime.** The LoRA works in Google's PyPI wheel and in litertlm_dart
+  0.20.1, whose native libraries carry a backport that loads a text LoRA
+  (`ConversationConfig.loraConfig`, `EngineConfig.loraRank`). Through
+  litertlm_dart, in a plain Dart program on a Mac's CPU and in a Flutter app on
+  a Galaxy S25 Ultra's CPU and GPU, base plus adapter scored as the merged model
+  in float32 (within 7.1e-5 nats), and on the CPU gave the same answers on every
+  row. The GPU writes its weight cache beside the model by default, so a model
+  in a directory the app cannot write needs `EngineConfig.cacheDir`. An app
+  whose LiteRT-LM is built from the public v0.20.0 source does not get the
+  adapter applied: that source answers a text LoRA with "Lora is not
+  supported." (`resource_manager.cc`). How an app or plugin on such a build
+  surfaces that error has not been checked. `verify --lora-file` runs on the
+  CPU only and refuses the GPU, and a base with slots is not compiled for an
+  NPU.
 
 Measured in [MEASUREMENTS.md](MEASUREMENTS.md#decisions-as-lora-files-on-one-base):
-parity, accuracy on three tasks, sizes, and switching between adapters. With
+parity, accuracy on three tasks, sizes, switching between adapters, and the
+same files through litertlm_dart on a Mac and a phone. With
 4 CPU threads, a session that prefills one short prompt and scores one target
 took 51 ms once its adapter had been used.
 
