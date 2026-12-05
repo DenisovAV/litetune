@@ -1170,8 +1170,7 @@ def _through_export_hf(
                     observed=observed,
                 )
             )
-            if one is not None and one.artifact is not None:
-                one.artifact.unlink(missing_ok=True)
+            # Whatever it wrote is under `work`, removed with it.
             return None
         shutil.move(str(one.artifact), artifact)
         try:
