@@ -3,7 +3,7 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
-## Unreleased
+## 0.10.4 — 2026-12-05
 - `verify --backend npu` runs an LLM bundle `convert --npu` compiled for a Qualcomm SoC on a phone found through adb, scored against the float reference; a decision checkpoint is refused there (#151).
 
 ## 0.10.3 — 2026-12-05
