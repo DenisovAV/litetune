@@ -20,7 +20,8 @@ import java.security.MessageDigest
  * litetune's Android device runner (litetune.device_runner's contract, schema
  * `litetune.device-run/1`): one EmbeddingGemma 2 file, the inputs a spec names, LiteRT-LM's
  * EmbeddingEngine C API from flutter_edge_ai's native-v0.18.0-h libLiteRtLm.so on the phone's
- * CPU or Qualcomm NPU.
+ * CPU or Qualcomm NPU; or, with spec kind "generate", an LLM file `convert --npu` wrote, through
+ * the same library's Engine and Conversation C API (`generate`, below).
  *
  *     am instrument -w -e class dev.litetune.runner.DeviceRunTest -e spec <spec.json> \
  *         dev.litetune.runner.test/androidx.test.runner.AndroidJUnitRunner
@@ -127,14 +128,18 @@ class DeviceRunTest {
         val report = JSONObject().put("spec_sha256", sha256(specBytes))
             .put("run_id", spec.optString("run_id"))
         try {
-            run(spec, out, report)
+            if (spec.getString("kind") == "generate") generate(spec, out, report)
+            else run(spec, out, report)
         } catch (e: Refused) {
             report.put("error", e.message)
         } catch (e: Throwable) {
             Log.e(TAG, "run failed", e)
             report.put("error", e.toString() + "\n" + Log.getStackTraceString(e).take(1500))
         }
-        if (report.has("error")) File(out, "vectors.bin").delete()
+        if (report.has("error")) {
+            File(out, "vectors.bin").delete()
+            File(out, GENERATIONS).delete()
+        }
         File(out, "run.json").writeText(report.toString(1))
         Log.i(TAG, "run.json written: error=" + report.optString("error", "none"))
     }
@@ -241,7 +246,142 @@ class DeviceRunTest {
         }
     }
 
+    /** `text` tokenized the way prefill tokenizes it: a leading start-token string becomes the
+     * start token's id (rendering.py's `prefill_ids`, mirrored on the same runtime). */
+    private fun prefillIds(h: Long, bos: Int, bosText: ByteArray?, text: ByteArray): IntArray {
+        if (bos >= 0 && bosText != null && bosText.isNotEmpty() && text.size >= bosText.size &&
+            text.copyOfRange(0, bosText.size).contentEquals(bosText)) {
+            val rest = Llm.tokenize(h, text.copyOfRange(bosText.size, text.size))
+                ?: throw Refused("the runtime did not tokenize a rendering: " + Llm.lastError())
+            return intArrayOf(bos) + rest
+        }
+        return Llm.tokenize(h, text)
+            ?: throw Refused("the runtime did not tokenize a rendering: " + Llm.lastError())
+    }
+
+    /**
+     * An LLM bundle on the NPU (spec kind "generate"): {model, prompts, tools (a JSON array or
+     * null), constrained, max_num_tokens, max_output_tokens, mark, out_name, run_id, runtime}.
+     *
+     * First every prompt is rendered through the bundle's template as a first turn and
+     * tokenized the way prefill does, on one conversation, as litetune's host rendering check
+     * does (rendering.py, `runtime_ids`). Then each prompt gets a conversation of its own and
+     * is sent once, greedy, with `max_output_tokens`, the declarations and constrained decoding
+     * as given; the reply is the runtime's JSON of the message, kept whole for the host to
+     * read. Before and after each send a logcat line "<mark> started|finished prompt <i>",
+     * so the host can read the runtime's own lines about one prompt. Writes generations.jsonl,
+     * one row per prompt in order: {index, rendered, ids, reply (null: the runtime gave none),
+     * conversation_error, ms, benchmark}; and run.json.
+     */
+    private fun generate(spec: JSONObject, out: File, report: JSONObject) {
+        val backend = spec.getString("backend")
+        val nativeDir = ctx.applicationInfo.nativeLibraryDir
+        report.put("schema", SCHEMA).put("kind", "generate").put("backend", backend)
+            .put("native", nativeDir).put("runtime", spec.optJSONObject("runtime") ?: JSONObject())
+            .put("pid", Process.myPid())
+            .put("host", JSONObject().put("manufacturer", Build.MANUFACTURER).put("model", Build.MODEL)
+                .put("device", Build.DEVICE).put("soc_manufacturer", Build.SOC_MANUFACTURER)
+                .put("soc_model", Build.SOC_MODEL).put("sdk", Build.VERSION.SDK_INT)
+                .put("fingerprint", Build.FINGERPRINT))
+        val model = File(spec.getString("model"))
+        report.put("model", JSONObject().put("path", model.path).put("bytes", model.length())
+            .put("sha256", sha256(model)))
+        val maxNumTokens = spec.getInt("max_num_tokens")
+        val maxOut = spec.getInt("max_output_tokens")
+        val tools = spec.optJSONArray("tools")?.toString()?.toByteArray(Charsets.UTF_8)
+        val constrained = spec.optBoolean("constrained", false)
+        val mark = spec.getString("mark")
+        val prompts = spec.getJSONArray("prompts")
+        val cache = File(ctx.cacheDir, "litetune-" + spec.getString("out_name")).apply {
+            deleteRecursively(); mkdirs()
+        }
+        report.put("settings", JSONObject().put("max_num_tokens", maxNumTokens)
+            .put("max_output_tokens", maxOut).put("sampler", "TOP_K, top_k 1")
+            .put("tools", tools != null).put("constrained", constrained).put("cache_dir", cache.path))
+        val started = SystemClock.elapsedRealtimeNanos()
+        val h = Llm.create("$nativeDir/libLiteRtLm.so", model.path, backend, nativeDir, cache.path,
+            maxNumTokens)
+        report.put("load_ms", Math.round((SystemClock.elapsedRealtimeNanos() - started) / 1e5) / 10.0)
+        if (h == 0L) throw Refused("the runtime did not build the engine: " + Llm.lastError())
+        // The lines that show where each signature runs are written while the engine is
+        // built. From here on only warnings and errors: a run of hundreds of prompts would
+        // otherwise push those lines out of logcat's ring buffer before the host reads it.
+        Llm.setLogLevel(3)
+        try {
+            val bos = Llm.startToken(h)
+            val bosText = if (bos >= 0) Llm.detokenize(h, intArrayOf(bos)) else null
+            // A session puts the start token first on a first turn when it is a valid id
+            // (rendering.py's `session_prefix`).
+            val prefix = if (bos >= 0 && bosText != null && bosText.isNotEmpty()) intArrayOf(bos)
+                else IntArray(0)
+            report.put("start_token", if (bos >= 0) bos else JSONObject.NULL)
+            val messages = Array(prompts.length()) { i ->
+                JSONObject().put("role", "user").put("content", prompts.getString(i)).toString()
+                    .toByteArray(Charsets.UTF_8)
+            }
+            // Rendering reads the conversation's history and never adds to it, so one
+            // conversation renders every prompt as the first turn it would be.
+            val renderer = Llm.conversation(h, tools, constrained, 1)
+            if (renderer == 0L) {
+                throw Refused("the runtime did not create a conversation: " + Llm.lastError())
+            }
+            val rendered = ArrayList<ByteArray>()
+            val ids = ArrayList<IntArray>()
+            try {
+                for (m in messages) {
+                    val r = Llm.render(renderer, m)
+                    rendered.add(r)
+                    ids.add(if (r.isEmpty()) IntArray(0) else prefix + prefillIds(h, bos, bosText, r))
+                }
+            } finally {
+                Llm.closeConversation(renderer)
+            }
+            val generated = File(out, GENERATIONS)
+            val times = JSONArray()
+            FileOutputStream(generated).bufferedWriter(Charsets.UTF_8).use { writer ->
+                for (i in messages.indices) {
+                    Log.i(TAG, "$mark started prompt $i")
+                    val t = SystemClock.elapsedRealtimeNanos()
+                    val conv = Llm.conversation(h, tools, constrained, maxOut)
+                    var reply: ByteArray? = null
+                    var bench = "{}"
+                    var convError: String? = null
+                    if (conv == 0L) {
+                        convError = Llm.lastError()
+                    } else {
+                        try {
+                            reply = Llm.send(conv, messages[i])
+                            bench = Llm.benchmark(conv)
+                        } finally {
+                            Llm.closeConversation(conv)
+                        }
+                    }
+                    val ms = (SystemClock.elapsedRealtimeNanos() - t) / 1e6
+                    Log.i(TAG, "$mark finished prompt $i")
+                    times.put(ms)
+                    val row = JSONObject().put("index", i)
+                        .put("rendered", String(rendered[i], Charsets.UTF_8))
+                        .put("ids", JSONArray(ids[i].toList()))
+                        .put("reply", reply?.let { String(it, Charsets.UTF_8) } ?: JSONObject.NULL)
+                        .put("conversation_error", convError ?: JSONObject.NULL)
+                        .put("ms", ms)
+                        .put("benchmark", runCatching { JSONObject(bench) }.getOrDefault(JSONObject()))
+                    writer.write(row.toString())
+                    writer.write("\n")
+                }
+            }
+            report.put("rows", messages.size).put("ms", times)
+                .put("seconds", Math.round((SystemClock.elapsedRealtimeNanos() - started) / 1e8) / 10.0)
+            // While the engine is alive: deleting it may unload the dispatch and QNN libraries.
+            report.put("libraries", loadedLibraries(nativeDir))
+            report.put("native_files", nativeFiles(nativeDir))
+        } finally {
+            Llm.destroy(h)
+        }
+    }
+
     companion object {
+        const val GENERATIONS = "generations.jsonl"
         const val SCHEMA = "litetune.device-run/1"
         const val TAG = "litetune-runner"
     }

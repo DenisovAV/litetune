@@ -40,7 +40,16 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from litetune import devices, envs, llm_images, llm_npu, metrics, models, verify_rows
+from litetune import (
+    devices,
+    envs,
+    llm_images,
+    llm_npu,
+    llm_npu_verify,
+    metrics,
+    models,
+    verify_rows,
+)
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.decision_verify import DEFAULT_ENGINE_ROWS, DEFAULT_THREADS
 from litetune.declarations import digest_matches, read_declarations, recorded_digest
@@ -888,6 +897,47 @@ def _limit_gpu_reading(run: Any, engine: dict[str, Any]) -> None:
     )
 
 
+NPU_DECISION_REFUSAL = (
+    f"--backend npu measures generation only: {llm_npu.ROLLBACK_REASON}. Verify a decision "
+    "checkpoint with --backend cpu or gpu"
+)
+NPU_NOT_ASKED = (
+    "--model {model} is compiled for a Qualcomm {soc} NPU (the {report} beside it says so and "
+    "names its sha256); LiteRT-LM's CPU and GPU cannot run its DISPATCH_OPs. Pass --backend "
+    "npu to measure it on the NPU of a phone with that SoC that adb reaches, or verify the "
+    "CPU/GPU bundle of the same checkpoint"
+)
+NPU_PROMPT_MODE = (
+    "--backend npu measures prompts the runtime renders through the bundle's template "
+    "({runtime}); the prompt mode here is {mode}, which the NPU path does not send"
+)
+NPU_PICTURES = (
+    "--backend npu measures text: the held-out rows carry pictures, and `convert --npu` "
+    "compiles no vision encoder"
+)
+
+
+def _npu_llm_refusal(request: VerifyRequest, bundle: llm_npu.NpuBundle) -> str | None:
+    """Why `bundle`, a file `convert --npu` wrote, cannot be verified as asked; None when it
+    can be, on the phone."""
+    if request.backend != "npu":
+        return NPU_NOT_ASKED.format(model=request.model, soc=bundle.soc, report=llm_npu.REPORT_NAME)
+    if _embedding_record(request.reference) is not None:
+        return (
+            f"--model {request.model} is an LLM file `convert --npu` wrote, and "
+            f"{request.reference} is an embedding checkpoint: the two are not the same model"
+        )
+    if (
+        _decision_record(request.reference)[0] is not None
+        or request.calibration is not None
+        or request.float_twin is not None
+    ):
+        return NPU_DECISION_REFUSAL
+    if request.lora_file is not None:
+        return "--lora-file is not measured on the NPU: `convert --npu` compiles no LoRA slots"
+    return None
+
+
 def build_backends(
     request: VerifyRequest,
     declarations: list | None = None,
@@ -912,6 +962,8 @@ def build_backends(
     """
     chosen, _ = _tool_path_reason(request, declarations)
     rendered = declarations if chosen else None
+    if request.backend == "npu":
+        return _npu_backends(request, rendered)
     # Rows with a picture: the reference and the rendering check's tokenizer in
     # the environment that has the image processor, each given the pictures and
     # the bundle template; the candidate the pictures' bytes.
@@ -935,6 +987,71 @@ def build_backends(
             reference_env=reference_env,
             images=pictures.images if pictures is not None else None,
             template=pictures.template if pictures is not None else None,
+        ),
+    )
+
+
+def _limit_npu(run: Any, bundle: llm_npu.NpuBundle, candidate: GenerationBackend) -> None:
+    """What an NPU number holds that its score does not show: prompts past the longest the
+    bundle was calibrated on, and how long a reply held on a device for this family."""
+    phone = getattr(candidate, "phone", None)
+    if isinstance(phone, llm_npu_verify.PhoneGeneration) and bundle.max_prompt_tokens:
+        rows = phone.mode(
+            "unconstrained" if candidate.scores_structurally else llm_npu_verify.TEXT_MODE
+        ).rows
+        longer = [r.index for r in rows or () if len(r.ids) > bundle.max_prompt_tokens]
+        if longer:
+            run.limitation(
+                f"{len(longer)} of {len(rows or ())} prompts are longer than the "
+                f"{bundle.max_prompt_tokens} tokens the bundle's calibration reached (its "
+                f"{llm_npu.REPORT_NAME}): on SM8750 a prompt past the longest calibration prompt "
+                "turned into repetition where the float model answered (MEASUREMENTS.md, "
+                '"LLMs on a Qualcomm NPU"), so these rows hold that as well as the conversion'
+            )
+    measured = llm_npu.REPLY_MEASURED.get(bundle.family or "")
+    if measured:
+        run.limitation(f"what a reply held to on a device before this run: {measured}")
+
+
+def _npu_backends(request: VerifyRequest, declarations: list | None) -> BackendPair:
+    """The phone's NPU as the candidate and the rendering check's runtime side, both from one
+    run on the phone (`llm_npu_verify.PhoneGeneration`); the reference as on every path."""
+    bundle = llm_npu.npu_bundle(Path(request.model))
+    if bundle is None:
+        raise ValueError(f"{request.model} is not a file `convert --npu` wrote")
+    tools = declarations is not None
+    phone = llm_npu_verify.PhoneGeneration(
+        bundle=bundle,
+        modes=llm_npu_verify.TOOL_MODES if tools else ((llm_npu_verify.TEXT_MODE, False),),
+        max_tokens=request.decode.max_tokens,
+        declarations=declarations,
+    )
+    candidate: GenerationBackend = (
+        llm_npu_verify.NpuToolPathBackend(
+            model=request.model,
+            declarations=list(declarations or []),
+            decode=request.decode,
+            backend_flag="npu",
+            phone=phone,
+        )
+        if tools
+        else llm_npu_verify.NpuTextBackend(phone=phone, decode=request.decode)
+    )
+    return BackendPair(
+        candidate=candidate,
+        reference=HuggingFaceBackend(
+            model=request.reference,
+            decode=request.decode,
+            env=envs.TRAIN,
+            declared_prompt_mode=request.prompt_mode,
+            declarations=declarations,
+        ),
+        rendering=llm_npu_verify.NpuRenderingProbe(
+            model=request.model,
+            reference=request.reference,
+            declarations=declarations,
+            phone=phone,
+            mode="unconstrained" if tools else llm_npu_verify.TEXT_MODE,
         ),
     )
 
@@ -1416,23 +1533,24 @@ def run_verify(
     events.stage_started("verify", model=str(request.model), reference=request.reference)
     run = _Run(request=request, events=events)
 
-    # -- an LLM bundle compiled for an NPU cannot run here ------------------------
+    # -- an LLM bundle compiled for an NPU runs on a phone's NPU, or not at all ---
     # First, before any routing by the reference: a decision or an embedding reference would
     # otherwise take the file to a path that only fails once it tries to run it.
     # `convert --npu` writes one with a convert.json naming its sha256; LiteRT-LM's CPU and
-    # GPU have no kernel for its DISPATCH_OPs, so a generation run would fail minutes in.
-    npu_soc = llm_npu.npu_target_of(Path(request.model))
-    if npu_soc is not None:
-        run.record(
-            Check.failed(
-                "candidate",
-                f"--model {request.model} is compiled for a Qualcomm {npu_soc} NPU (the "
-                f"{llm_npu.REPORT_NAME} beside it says so and names its sha256); verify runs "
-                "LiteRT-LM's CPU or GPU, which cannot run its DISPATCH_OPs. Verify the CPU/GPU "
-                "bundle of the same checkpoint, and measure this one on a phone with that SoC",
-            )
-        )
-        return run.finish(Status.FAILED_HARNESS)
+    # GPU have no kernel for its DISPATCH_OPs, so it is measured only with --backend npu, on
+    # the phone adb reaches (`llm_npu_verify`).
+    npu_bundle = llm_npu.npu_bundle(Path(request.model))
+    if npu_bundle is not None:
+        npu_refusal = _npu_llm_refusal(request, npu_bundle)
+        if npu_refusal is not None:
+            run.record(Check.failed("candidate", npu_refusal))
+            return run.finish(Status.FAILED_HARNESS)
+        run.manifest["harness"]["npu"] = {
+            "soc": npu_bundle.soc,
+            "cache_length": npu_bundle.cache_length,
+            "max_prompt_tokens": npu_bundle.max_prompt_tokens,
+            "family": npu_bundle.family,
+        }
 
     # -- a decision checkpoint is measured by option scoring --------------------
     # Before anything generative: such a model never generates in use, and the
@@ -1453,6 +1571,9 @@ def run_verify(
             return run.finish(Status.FAILED_HARNESS)
     decision_record, unreadable = _decision_record(request.reference)
     if decision_record is not None or request.calibration is not None or request.float_twin:
+        if request.backend == "npu":
+            run.record(Check.failed("request", NPU_DECISION_REFUSAL))
+            return run.finish(Status.FAILED_HARNESS)
         return _verify_decision(request, decision_record, unreadable, run, events)
     if request.lora_file is not None:
         run.record(
@@ -1463,15 +1584,25 @@ def run_verify(
             )
         )
         return run.finish(Status.FAILED_HARNESS)
-    if request.embedding_flags:
-        flags = request.embedding_flags
+    flags = tuple(
+        f for f in request.embedding_flags if not (npu_bundle is not None and f == "--backend npu")
+    )
+    if flags:
         run.record(
             Check.failed(
                 "request",
                 f"{', '.join(flags)} {'does' if len(flags) == 1 else 'do'} not apply here: "
                 "they are for an embedding checkpoint, one whose litetune.json "
                 f"`tune --model {EMBEDDING_MODEL}` wrote, and {request.reference} records "
-                f"none{model_dir_hint(request.reference)}. Refused rather than ignored",
+                f"none{model_dir_hint(request.reference)}"
+                + (
+                    f"; --backend npu also runs an LLM file `convert --npu` wrote, and "
+                    f"{request.model} has no {llm_npu.REPORT_NAME} of that convert beside it "
+                    "naming its sha256"
+                    if "--backend npu" in flags
+                    else ""
+                )
+                + ". Refused rather than ignored",
             )
         )
         return run.finish(Status.FAILED_HARNESS)
@@ -1508,6 +1639,9 @@ def run_verify(
         return run.finish(Status.ERROR)
 
     run.manifest["data"] = split.as_dict()
+    if npu_bundle is not None and split.images:
+        run.record(Check.failed("candidate", NPU_PICTURES))
+        return run.finish(Status.FAILED_HARNESS)
     if split.n < MIN_HELDOUT_EXAMPLES:
         run.limitation(
             f"held-out split has {split.n} examples, below {MIN_HELDOUT_EXAMPLES}: intervals here "
@@ -1556,6 +1690,16 @@ def run_verify(
     if decision.inferred:
         run.limitation(INFERRED_PROMPT_MODE.format(evidence=decision.evidence))
     request = replace(request, prompt_mode=decision.mode)
+    if npu_bundle is not None and decision.mode is not PromptMode.RUNTIME_RENDERED:
+        run.record(
+            Check.failed(
+                CONTRACT_CHECK,
+                NPU_PROMPT_MODE.format(
+                    runtime=PromptMode.RUNTIME_RENDERED.value, mode=decision.mode.value
+                ),
+            )
+        )
+        return run.finish(Status.FAILED_HARNESS)
 
     # -- are these the declarations the checkpoint trained against? ---------
     # Before the backends, for the same reason the mode is: a model measured
@@ -1749,6 +1893,8 @@ def run_verify(
         run.record(sink[0])
         return run.finish(Status.FAILED_HARNESS)
     run.manifest["measurements"]["candidate"] = candidate.as_dict()
+    if npu_bundle is not None:
+        _limit_npu(run, npu_bundle, pair.candidate)
     if pictures is not None:
         given_vision = candidate.engine.get("vision_backend")
         constraints = candidate.engine.get("vision_backend_constraints")
