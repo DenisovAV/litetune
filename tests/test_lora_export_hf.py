@@ -721,7 +721,7 @@ def test_a_fetch_that_did_not_run_is_unchecked_within_the_request_s_timeout(
         output_dir=tmp_path / "bases",
         recipe="none",
         rank=4,
-        env=env,  # type: ignore[arg-type]
+        env=env,
         auto_provision=False,
         timeout_s=30,
     )

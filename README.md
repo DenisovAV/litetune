@@ -902,9 +902,14 @@ through litetune's usual exporter (`export_hf`) is 456 MB; the same weights
 merged through the slotted base's converter (`--lora-slots 0`) are 284.3 MB, so
 the smaller size of one task is the exporter's doing. What LoRA delivery saves
 is every further task's copy of about 285 MB. Accepted for FunctionGemma 270M
-and Gemma 3 270M and 1B, and measured on all three (Gemma 3 270M on macOS, the
-other two on Linux). Other families are
-refused by name, since litetune's slotted export has a builder for Gemma 3 only.
+and Gemma 3 270M and 1B, exported through litert-torch's Gemma 3 builder, and
+for Qwen 3, Qwen 2.5 and MiniCPM5, exported through `export_hf` as `convert`
+exports them. `export_hf` has no LoRA inputs in the litert-torch litetune pins,
+so litetune adds them in the exporter's process, the way
+google-ai-edge/litert-torch#1321 (not yet merged) does, and refuses to when the
+installed litert-torch is not the one that was written against. Other families
+are refused by name: Qwen 3.5's linear-attention layers have no q, k, v and o
+projections, and Gemma 4 has not been exported with slots.
 
 ```bash
 # Once per base model, recipe and rank: a base with LoRA inputs. Its revision
