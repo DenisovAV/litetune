@@ -87,7 +87,7 @@ brew install DenisovAV/tap/litetune
 ```
 
 **Linux, macOS on Apple Silicon or Windows on x64**, Python 3.10–3.12 — with
-`convert` needing Linux x86_64 or an Apple Silicon Mac, for the reason below.
+an LLM's `convert` needing Linux x86_64 or an Apple Silicon Mac, for the reason below.
 The pinned wheels set the minimums. On Linux: glibc 2.27 for `convert`,
 `verify` and `towers` (`litert-lm-api` and `litert-converter` are
 `manylinux_2_27`); for `tune`, glibc 2.17 on Python 3.10–3.12, where it pins
@@ -116,10 +116,17 @@ sudo apt-get install -y libvulkan1     # Debian/Ubuntu
 
 macOS needs nothing extra; Colab works out of the box.
 
-**Windows runs everything but `convert`.** `prepare`, `tune`, `verify` and
-`bundle` install and run on Windows x64: every pin in those environments has a
+**Windows runs everything but an LLM's `convert`.** `prepare`, `tune`, `verify`
+and `bundle` install and run on Windows x64: every pin in those environments has a
 wheel that installs there — `win_amd64` for the ones with native code,
-`litert-lm-api` included, and `py3-none-any` for the rest. `convert` cannot,
+`litert-lm-api` included, and `py3-none-any` for the rest. So does `convert` for an
+EmbeddingGemma 2 checkpoint, `--npu PTL|LNL` included (Python 3.12 exactly there),
+because its environment does not install `litert-torch`: on a Panther Lake and a
+Lunar Lake laptop under Windows 11 with Python 3.12, `convert --weights int8 --npu`
+wrote a text checkpoint's file
+([MEASUREMENTS.md](MEASUREMENTS.md#embeddinggemma-2-convert---npu-and-verify---backend-npu-with-no-device-flags));
+a run without `--npu`, or of an image checkpoint, has not been made there.
+An LLM's `convert` cannot,
 because [`litert-converter`](https://pypi.org/project/litert-converter/) — the
 MLIR converter `litert-torch` depends on — has never published a Windows wheel
 or a source distribution, so `convert` refuses there before installing anything
