@@ -38,8 +38,9 @@ to the prompt once per option, and the NPU executor rolls back one token only
 Linux x86-64 wheels only, and the QAIRT SDK it loads is downloaded when
 ai-edge-litert-sdk-qualcomm is built (`envs.NPU_LLM`).
 
-**What a device does with the file is not checked here**, and `litetune verify` refuses it:
-LiteRT-LM's CPU and GPU cannot run its `DISPATCH_OP`s. `DEVICE_RUNS` says what ran where.
+**What a device does with the file is not checked here.** LiteRT-LM's CPU and GPU cannot run
+its `DISPATCH_OP`s; `litetune verify --backend npu` runs it on the NPU of a phone with its SoC
+that adb reaches (`llm_npu_verify`). `DEVICE_RUNS` says what ran where.
 """
 
 from __future__ import annotations
@@ -159,8 +160,10 @@ DEVICE_RUNS: dict[str, str] = {
         "(cache_length 1024), against float32 references: gemma-3-270m-it, Qwen3-0.6B and "
         "MiniCPM5-1B on needle prompts of two prefill chunks and up to the longest calibration "
         "prompt and on replies of up to 128 tokens; a banking77 fine-tune of "
-        "Qwen2.5-0.5B-Instruct on 100 intent labels only. What this family's replies held to is "
-        "among the limitations; MEASUREMENTS.md has the numbers"
+        "Qwen2.5-0.5B-Instruct on 100 intent labels only; on 2026-12-05, `verify --backend npu` "
+        "measured a banking77 fine-tune of each of the four families on that phone's NPU against "
+        "its float32 model. What this family's replies held to is among the limitations; "
+        "MEASUREMENTS.md has the numbers"
     ),
 }
 # What a reply held to on that device, per family: put in every report, so that the 128 tokens
@@ -194,14 +197,16 @@ NOT_RUN_SOC = (
     "{soc}: compiled, never run on a device; the calibration and prompt-length rules were "
     "measured on SM8750 (Hexagon V79) only"
 )
-DECISION_REFUSAL = (
+# Why a decision checkpoint cannot run on the NPU: `convert --npu` and `verify --backend npu`
+# both refuse one with it.
+ROLLBACK_REASON = (
     "a decision checkpoint is scored option by option: the decider prefills the prompt, "
     "saves a checkpoint and rewinds to it after each option, and LiteRT-LM's NPU executor "
     "rolls back one token only (v0.18.0 runtime/executor/"
     "llm_litert_npu_compiled_model_executor.cc:2139, SetCurrentStep: \"NPU executor's "
-    'SetCurrentStep only supports rolling back one token at the end of decode."). '
-    "Convert it without --npu"
+    'SetCurrentStep only supports rolling back one token at the end of decode.")'
 )
+DECISION_REFUSAL = f"{ROLLBACK_REASON}. Convert it without --npu"
 # The keys a successful answer must carry.
 ANSWER_KEYS: tuple[str, ...] = ("calibration", "socs", "versions", "stage_s", "dead_kv")
 # The keys each SoC's entry must carry (`check_compiled`'s facts and the staged file).
@@ -213,8 +218,9 @@ NPU_DATA_CHECK = "npu calibration data"
 NPU_COMPILE_CHECK = "npu compile"
 NPU_PUBLISH_CHECK = "npu publish"
 NOT_VERIFIED = (
-    "the NPU bundle is not verified: litetune verify runs LiteRT-LM's CPU or GPU, which "
-    "cannot run its DISPATCH_OPs. Measure it on a phone with that SoC"
+    "the NPU bundle is not verified here: LiteRT-LM's CPU and GPU cannot run its DISPATCH_OPs. "
+    "`litetune verify --backend npu` measures it on the NPU of a phone with that SoC that adb "
+    "reaches"
 )
 # A cause in an answer that says the run itself failed, not the model or the data.
 RUN_CAUSES = ("run", "script")
@@ -981,9 +987,30 @@ def _write_run_report(request: LlmNpuRequest, result: LlmNpuResult, events: Even
         result.limitations.append(f"the run report {path} was not written: {exc}")
 
 
-def npu_target_of(model: Path) -> str | None:
-    """The SoC `model` was compiled for, when the report beside it is this module's and names
-    this file's sha256; else None."""
+@dataclass(frozen=True)
+class NpuBundle:
+    """A file this module wrote, as its report beside it describes it."""
+
+    path: Path
+    soc: str
+    sha256: str
+    # The KV-cache length it was exported with; None when the report names no positive one.
+    cache_length: int | None
+    # The longest calibration prompt, in tokens of the rendered text (`calibration_plan`);
+    # None when the report names none.
+    longest_calibrated_tokens: int | None
+    family: str | None
+    prompt_mode: str | None
+    report: dict[str, Any]
+
+
+def _count(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def npu_bundle(model: Path) -> NpuBundle | None:
+    """`model` as the report beside it describes it, when that report is this module's and
+    names this file's sha256; else None."""
     report_path = Path(model).parent / REPORT_NAME
     try:
         report = json.loads(report_path.read_text(encoding="utf-8"))
@@ -1000,7 +1027,27 @@ def npu_target_of(model: Path) -> str | None:
     except OSError:
         return None
     soc = npu.get("soc")
-    return soc if isinstance(soc, str) else None
+    if not isinstance(soc, str):
+        return None
+    family = report.get("family")
+    mode = report.get("prompt_mode")
+    return NpuBundle(
+        path=Path(model),
+        soc=soc,
+        sha256=str(npu["sha256"]),
+        cache_length=_count(report.get("cache_length")),
+        longest_calibrated_tokens=_count(report.get("longest_calibrated_tokens")),
+        family=family if isinstance(family, str) else None,
+        prompt_mode=mode if isinstance(mode, str) else None,
+        report=report,
+    )
+
+
+def npu_target_of(model: Path) -> str | None:
+    """The SoC `model` was compiled for, when the report beside it is this module's and names
+    this file's sha256; else None."""
+    bundle = npu_bundle(model)
+    return bundle.soc if bundle is not None else None
 
 
 def summarise(result: LlmNpuResult) -> list[str]:

@@ -927,7 +927,52 @@ def run_sides(
     has removed what it put there, works in a directory of its own (`DEVICE_PREFIX<run id>`)
     under names of its own, and accepts a side's output only when the runner says it read
     this run's spec, byte for byte. A runner package already installed is refused, not
-    removed: litetune uninstalls only what it installed.
+    removed: litetune uninstalls only what it installed (`phone_session`).
+    """
+    return phone_session(
+        soc,
+        lambda session: _run_on_phone(
+            session, sides, common, work, soc, timeout, described or {}, events
+        ),
+        events=events,
+        adb_run=adb_run,
+        build=build,
+        environ=environ,
+        run_id=run_id,
+    )
+
+
+@dataclass
+class PhoneSession:
+    """What `phone_session` hands its body: the phone, the runner installed on it, this run's
+    id and its directory there (made), and the device's record, which the body adds to."""
+
+    phone: Phone
+    apks: RunnerApks
+    device: dict[str, Any]
+    run_id: str
+    run_dir: str
+
+
+def phone_session(
+    soc: str,
+    body: Callable[[PhoneSession], DeviceRun],
+    *,
+    events: EventStream | None = None,
+    adb_run: Run | None = None,
+    build: Builder | None = None,
+    environ: Mapping[str, str] | None = None,
+    run_id: str | None = None,
+) -> DeviceRun:
+    """Run `body` on the phone adb reaches (`pick_phone`) once that phone is shown to be a
+    `soc`, the runner is built (or reused), this run holds the phone's lock (`LOCK_DIR`), both
+    runner packages are installed and this run's directory (`DEVICE_PREFIX<run id>`) is made;
+    then uninstall what this run installed, remove the directory and release the lock,
+    whatever `body` did. Raises nothing about the phone: what went wrong is the `DeviceRun`'s
+    `failure`, and what could not be removed is `device["left_on_phone"]`.
+
+    A runner package already installed is refused, not removed: litetune uninstalls only what
+    it installed.
     """
     run_id = run_id or new_run_id()
     device: dict[str, Any] = {
@@ -1000,22 +1045,15 @@ def run_sides(
                 device,
             )
         made_dir = True
-        return _run_on_phone(
-            phone,
-            apks,
-            sides,
-            common,
-            work,
-            soc,
-            timeout,
-            device,
-            installed,
-            described or {},
-            events,
-            run_id,
-            run_dir,
-            attempts,
-        )
+        try:
+            _install(phone, apks, installed, attempts)
+            phone.shell(
+                f"mkdir -p {shlex.quote(run_dir)}", COMMAND_TIMEOUT_S, "making the directory"
+            )
+        except AdbError as exc:
+            return DeviceRun({}, str(exc), device)
+        device["run_dir"] = run_dir
+        return body(PhoneSession(phone, apks, device, run_id, run_dir))
     finally:
         left: list[str] = []
         if made_dir:
@@ -1068,37 +1106,38 @@ def _push_checked(phone: Phone, local: Path, remote: str, pushed: dict[str, Any]
     return sha
 
 
+def _install(
+    phone: Phone, apks: RunnerApks, installed: list[str], attempts: dict[str, str]
+) -> None:
+    """Install both runner packages, recording each attempt's outcome in `attempts` and each
+    package installed in `installed`."""
+    for package, apk in ((PACKAGE, apks.app), (TEST_PACKAGE, apks.test)):
+        attempts[package] = "unknown"
+        try:
+            phone.install(apk)
+        except AdbError as exc:
+            if "INSTALL_FAILED_ALREADY_EXISTS" in str(exc):
+                attempts[package] = "already there"
+            raise
+        attempts[package] = "installed"
+        # Recorded once the install succeeded: only what litetune installed is removed.
+        installed.append(package)
+
+
 def _run_on_phone(
-    phone: Phone,
-    apks: RunnerApks,
+    session: PhoneSession,
     sides: Sequence[tuple[str, Path]],
     common: dict[str, Any],
     work: Path,
     soc: str,
     timeout: int,
-    device: dict[str, Any],
-    installed: list[str],
     described: Mapping[str, Mapping[str, Any]],
     events: EventStream | None,
-    run_id: str,
-    run_dir: str,
-    attempts: dict[str, str],
 ) -> DeviceRun:
+    phone, apks, device = session.phone, session.apks, session.device
+    run_id, run_dir = session.run_id, session.run_dir
     images = "images" in common
     try:
-        for package, apk in ((PACKAGE, apks.app), (TEST_PACKAGE, apks.test)):
-            attempts[package] = "unknown"
-            try:
-                phone.install(apk)
-            except AdbError as exc:
-                if "INSTALL_FAILED_ALREADY_EXISTS" in str(exc):
-                    attempts[package] = "already there"
-                raise
-            attempts[package] = "installed"
-            # Recorded once the install succeeded: only what litetune installed is removed.
-            installed.append(package)
-        phone.shell(f"mkdir -p {shlex.quote(run_dir)}", COMMAND_TIMEOUT_S, "making the directory")
-        device["run_dir"] = run_dir
         stage = work / "phone"
         stage.mkdir()
         pushed: dict[str, Any] = {}
@@ -1247,8 +1286,56 @@ def _side(
     run_id: str,
 ) -> SideRun:
     """One side's files, brought back into `local`, as a run or the reason it is not one."""
-    not_fetched = "; ".join(f"{leaf}: {why}" for leaf, why in missing.items())
     report, failure = read_output(local, rows, work / f"{name}.npy")
+
+    def raw_norms(ran: Mapping[str, Any]) -> str | None:
+        if ran.get("raw_norm_max_deviation") is None:
+            return (
+                "the runner reported no raw norms: whether the engine normalised its vectors is "
+                "not shown"
+            )
+        return None
+
+    return checked_side(
+        name,
+        report,
+        failure,
+        model,
+        expected,
+        apks,
+        said,
+        log,
+        missing,
+        soc=soc,
+        spec_sha256=spec_sha256,
+        run_id=run_id,
+        extra=raw_norms,
+    )
+
+
+def checked_side(
+    name: str,
+    report: dict[str, Any],
+    failure: str | None,
+    model: Mapping[str, Any],
+    expected: Sequence[str],
+    apks: RunnerApks,
+    said: str,
+    log: str,
+    missing: dict[str, str],
+    *,
+    soc: str,
+    spec_sha256: str,
+    run_id: str,
+    extra: Callable[[Mapping[str, Any]], str | None] | None = None,
+) -> SideRun:
+    """A run's report as read back (`report`, and `failure` when reading it failed), held to
+    what shows it is this run's and ran on the NPU: the runner read this run's spec and the
+    model pushed, the instrumentation passed, logcat shows every `expected` signature on the
+    Qualcomm NPU with the dispatch, QNN and DSP session of the APK's own libraries, and the
+    HTP Skel is the APK's where FastRPC says which it was (`skel_held`). `extra` is the kind's
+    own check of the runner's report, made before the Skel's."""
+    not_fetched = "; ".join(f"{leaf}: {why}" for leaf, why in missing.items())
     # No run.json, or none that reads: nothing binds it to a run, and what the
     # instrumentation said (a crash, say) is the account there is.
     unread = not report
@@ -1304,7 +1391,7 @@ def _side(
             f"the runner's logcat does not show every signature of the run on the Qualcomm NPU: "
             f"no QNN context after the dispatch of {absent} (dispatch initialised for "
             f"{evidence['dispatch_signatures'] or 'none'}, on the NPU "
-            f"{evidence['npu_signatures'] or 'none'}): the vectors are not shown to come from "
+            f"{evidence['npu_signatures'] or 'none'}): the output is not shown to come from "
             "the NPU",
         )
     native = str(ran.get("native") or "")
@@ -1323,12 +1410,8 @@ def _side(
         )
     if problem := library_problem(ran.get("libraries"), native, apks.libraries):
         return SideRun(report, problem)
-    if ran.get("raw_norm_max_deviation") is None:
-        return SideRun(
-            report,
-            "the runner reported no raw norms: whether the engine normalised its vectors is "
-            "not shown",
-        )
+    if extra is not None and (problem := extra(ran)) is not None:
+        return SideRun(report, problem)
     skel, problem = skel_held(evidence, native, ran.get("native_files"), apks.libraries, soc)
     report["device"]["skel"] = skel
     if problem is not None:

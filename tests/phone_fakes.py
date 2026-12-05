@@ -80,6 +80,28 @@ def npu_logcat(
     neither line; `no_context`: signatures with their Initialize and no QNN context; `skel`,
     `skel_opened`: FastRPC's lines for the HTP Skel the DSP read and opened, None for none."""
     signatures = ["encoder_1x128", "encoder_1x256", "encoder_1x512", "encoder_1x1024"]
+    # An LLM bundle `convert --npu` wrote, in the order a measured phone run logged them
+    # (docs/research/2026-11-01-npu-all-models, litetune-r4): four signatures on the NPU, the
+    # rope and cache-update ones initialised with no QNN context.
+    on_cpu: tuple[str, ...] = ()
+    if spec["kind"] == "generate":
+        signatures = [
+            "prefill_128",
+            "decode",
+            "prefill_rope_128",
+            "decode_rope",
+            "prefill_mask_128",
+            "decode_mask",
+            "prefill_cache_update_128",
+            "decode_cache_update",
+        ]
+        on_cpu = (
+            "prefill_rope_128",
+            "decode_rope",
+            "prefill_cache_update_128",
+            "decode_cache_update",
+        )
+        no_context = (*no_context, *on_cpu)
     if spec["kind"] == "images":
         signatures.insert(0, f"vision_{spec['vision_tokens']}")
     text = _line(2343, "ActivityManager", f"Start proc {pid}:dev.litetune.runner/u0a358")
@@ -181,6 +203,23 @@ class FakeAdb:
     unnormalised: set[str] = field(default_factory=set)
     # Per side: the native directory's files the runner lists, as (name, sha256).
     native_files_for: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    # An LLM run (`generate`): the reply message to a prompt, or None for no reply, given the
+    # mode's constrained flag; and what the runtime logs while it fails to reply.
+    reply_for: Callable[[str, bool], dict[str, Any] | None] | None = None
+    no_reply_log: str = "E0000 00:00:00.000000 1 conversation.cc:1] Failed to parse tool calls"
+    # Per side: the runtime refuses to create any conversation, with this reason (the runner
+    # then refuses the run); per (side, prompt): it refuses that prompt's conversation only.
+    conversation_refused: dict[str, str] = field(default_factory=dict)
+    prompt_conversation_refused: dict[tuple[str, int], str] = field(default_factory=dict)
+    # Per side: the run.json and generations.jsonl rewritten before litetune pulls them.
+    report_hook: dict[str, Callable[[dict[str, Any]], None]] = field(default_factory=dict)
+    rows_hook: dict[str, Callable[[list[dict[str, Any]]], None]] = field(default_factory=dict)
+    # Per side: the benchmark the runtime gives for every prompt; default one prefill turn.
+    benchmark_for: dict[str, Any] = field(default_factory=dict)
+    # Every `am instrument` timeout litetune passed, in order.
+    instrument_timeouts: list[Any] = field(default_factory=list)
+    # Per side: tokens the runtime prefilled beyond the rendering's own (a BOS it added).
+    extra_prefill: dict[str, int] = field(default_factory=dict)
     _log: str = ""
 
     def path(self, remote: str) -> Path:
@@ -193,6 +232,8 @@ class FakeAdb:
         assert argv[1:3] == ["-s", self.serial], argv
         args = list(argv[3:])
         self.calls.append(args)
+        if args[0] == "shell" and args[1].startswith("am instrument"):
+            self.instrument_timeouts.append(kwargs.get("timeout"))
         word = args[0] if args[0] != "shell" else "shell:" + args[1].split()[0]
         if word in self.fail:
             return subprocess.CompletedProcess(argv, 1, "", self.fail[word])
@@ -319,7 +360,10 @@ class FakeAdb:
             self.ran.append(side)
             self._log += self.logcat_for.get(side, npu_logcat(spec))
             if side not in self.silent:
-                emulate_runner(self, spec)
+                if spec["kind"] == "generate":
+                    self._log += emulate_generate(self, spec)
+                else:
+                    emulate_runner(self, spec)
             return self.instrument_output
         raise AssertionError(f"unexpected shell command {command!r}")
 
@@ -415,3 +459,118 @@ def emulate_runner(phone: FakeAdb, spec: dict[str, Any]) -> None:
         ],
     }
     (out / "run.json").write_text(json.dumps(report), encoding="utf-8")
+
+
+def fake_render(prompt: str) -> str:
+    """The rendering the fake runtime gives a first turn: a template around the text."""
+    return f"<bos><start_of_turn>user\n{prompt}<end_of_turn>\n<start_of_turn>model\n"
+
+
+def fake_ids(rendered: str) -> list[int]:
+    """The fake tokenizer: one id per whitespace-separated word, after the BOS id 2."""
+    return [2, *(len(word) for word in rendered.removeprefix("<bos>").split())]
+
+
+def emulate_generate(phone: FakeAdb, spec: dict[str, Any]) -> str:
+    """What DeviceRunTest's `generate` writes for `spec`: run.json and generations.jsonl in its
+    out directory. Returns the logcat lines the runner writes around each prompt."""
+    out_name = spec["out_name"]
+    name = out_name.rsplit("-", 3)[0]
+    out = phone.path(f"{npu_qualcomm.OUT_DIR}/{out_name}")
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    model = phone.path(spec["model"]).read_bytes()
+    spec_path = phone.path(f"{PurePosixPath(spec['model']).parent}/spec-{name}.json")
+    report: dict[str, Any] = {
+        "spec_sha256": hashlib.sha256(spec_path.read_bytes()).hexdigest(),
+        "run_id": spec["run_id"],
+        "schema": "litetune.device-run/1",
+        "kind": "generate",
+        "backend": spec["backend"],
+        "native": NATIVE_DIR,
+        "runtime": spec["runtime"],
+        "pid": PID,
+        "host": {"model": phone.props["ro.product.model"], "soc_model": "SM8750"},
+        "model": {
+            "path": spec["model"],
+            "bytes": len(model),
+            "sha256": hashlib.sha256(model).hexdigest(),
+        },
+        "settings": {"max_num_tokens": spec["max_num_tokens"]},
+        "load_ms": 900.0,
+        # `fake_ids` puts the start token 2 first, as a session does.
+        "start_token": 2,
+        "session_prefix_tokens": 1,
+    }
+    if name in phone.runner_error or name in phone.conversation_refused:
+        if name in phone.conversation_refused:
+            report["conversation_refused"] = phone.conversation_refused[name]
+            report["error"] = (
+                "the runtime did not create a conversation: " + phone.conversation_refused[name]
+            )
+        else:
+            report["error"] = phone.runner_error[name]
+        (out / "run.json").write_text(json.dumps(report), encoding="utf-8")
+        return ""
+    assert isinstance(spec["constrained"], bool)
+    tools = None if spec["tools_json"] is None else json.loads(spec["tools_json"])
+    assert tools is None or isinstance(tools, list)
+    log = ""
+    rows = []
+    for i, prompt in enumerate(spec["prompts"]):
+        rendered = fake_render(prompt)
+        ids = fake_ids(rendered)
+        log += _line(PID, "litetune-runner", f"{spec['mark']} started prompt {i}")
+        refused = phone.prompt_conversation_refused.get((name, i))
+        reply = (
+            None
+            if refused
+            else (phone.reply_for or (lambda p, c: None))(prompt, spec["constrained"])
+        )
+        if reply is None and not refused:
+            log += _line(PID, "litert", phone.no_reply_log)
+        log += _line(PID, "litetune-runner", f"{spec['mark']} finished prompt {i}")
+        prefill = len(ids) + phone.extra_prefill.get(name, 0)
+        rows.append(
+            {
+                "index": i,
+                "rendered": rendered,
+                "ids": ids,
+                "render_error": None,
+                "reply": None if reply is None else json.dumps(reply),
+                "conversation_error": refused,
+                "send_error": None
+                if refused or reply is not None
+                else "send_message returned NULL",
+                "ms": 100.0 + i,
+                "benchmark": None
+                if refused
+                else phone.benchmark_for.get(name, {"prefill": [{"tokens": prefill, "tps": 1.0}]}),
+                "benchmark_error": None,
+            }
+        )
+    if name in phone.rows_hook:
+        phone.rows_hook[name](rows)
+    (out / "generations.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
+    )
+    report |= {
+        "rows": len(rows),
+        "ms": [r["ms"] for r in rows],
+        "seconds": 1.0,
+        "native_files": [
+            {"name": n, "bytes": 1, "sha256": sha}
+            for n, sha in phone.native_files_for.get(name, list(APK_LIBRARIES.items()))
+        ],
+        "libraries": [
+            {"path": f"{d}/{n}", "bytes": 1, "sha256": sha}
+            for d, n, sha in phone.libraries_for.get(
+                name, [(NATIVE_DIR, n, sha) for n, sha in APK_LIBRARIES.items()]
+            )
+        ],
+    }
+    if name in phone.report_hook:
+        phone.report_hook[name](report)
+    (out / "run.json").write_text(json.dumps(report), encoding="utf-8")
+    return log

@@ -24,7 +24,8 @@ the file directly if you only want to try it on a device. Web exists as a
 text-only preview that supports neither function calling nor LoRA, so a
 tuned tool-calling model is native-only for now. `convert --npu` also compiles a
 generation bundle for a Qualcomm NPU, for the families that have run on one
-([below](#a-generation-bundle-for-a-qualcomm-npu-convert---npu)); an Intel Lunar
+([below](#a-generation-bundle-for-a-qualcomm-npu-convert---npu)), and `verify --backend
+npu` measures it on a phone with that SoC; an Intel Lunar
 Lake NPU ran single-chunk prompts of a hand-compiled one. The conditions are under
 [Limitations](#limitations).
 
@@ -268,7 +269,9 @@ says so among its limitations, beside what the probe found. The converted model'
 an Intel NPU, run on that Windows machine
 ([below](#on-an-intel-npu-convert---npu-ptllnl-and-verify---backend-npu)), or for a
 Qualcomm NPU, run on the phone `adb` reaches
-([below](#on-a-qualcomm-phone-verify---backend-npu))), and `LITETUNE_DEVICE` does not reach
+([below](#on-a-qualcomm-phone-verify---backend-npu)), and for an LLM file compiled for a
+Qualcomm NPU, on the same kind of phone
+([below](#measuring-it-on-the-phone-verify---backend-npu))), and `LITETUNE_DEVICE` does not reach
 it. CPU alone is workable at 270M and the first thing you will want to change
 above about 1B.
 
@@ -1529,12 +1532,48 @@ litetune convert --model ./tuned/model --output-dir ./out --npu SM8750 \
   tokenizer, chat template and stop tokens are the file's before the compile; every KV
   input is INT16 with one quantization across graphs. A compiled file that fails any of
   these, or cannot be read, fails the run.
-- **What it cannot check:** `verify` refuses the file — LiteRT-LM's CPU and GPU cannot run
-  its `DISPATCH_OP`s. On a device, only SM8750 has run such bundles: one Galaxy S25 Ultra,
-  bundles of all four families built by this path
+- **What it cannot check:** what a device does with the file — LiteRT-LM's CPU and GPU
+  cannot run its `DISPATCH_OP`s. `verify --backend npu` measures it on a phone (below). On a
+  device, only SM8750 has run such bundles: one Galaxy S25 Ultra, bundles of all four
+  families built by this path, and a banking77 fine-tune of each measured by `verify`
   ([MEASUREMENTS.md](MEASUREMENTS.md#llms-on-a-qualcomm-npu)). For SM8550, SM8650 and
   SM8850 the compiled files were only compared, in structure, with Google's gemma-3-270m-it
   NPU files; none has run, and each of those bundles says so in its report.
+
+#### Measuring it on the phone: `verify --backend npu`
+
+```
+litetune verify --model ./out/npu-SM8750/model.litertlm --reference ./tuned/model \
+  --data ./prepared/heldout.jsonl --scorer exact-text --backend npu
+```
+
+The phone, the runner build and the clean-up are those of
+[the EmbeddingGemma 2 phone path](#on-a-qualcomm-phone-verify---backend-npu): a phone with
+the file's SoC that `adb` reaches, the runner APK built from `runners/android`, a directory
+of the run's own on the phone and nothing left there afterwards (what could not be removed
+is a limitation of the run). The runner drives LiteRT-LM 0.18.0's Engine and Conversation C
+API from the same `native-v0.18.0-h` archive; the float reference runs here, as it does for
+`--backend cpu`, and both are scored the same way, with the same paired interval.
+
+- **Every prompt, twice on the phone:** first rendered through the bundle's template and
+  tokenized as prefill tokenizes it, for the rendering check, which compares those ids and
+  the prefill count the runtime reports with the reference's on every prompt; then sent on
+  a conversation of its own with `top_k` 1 and the decoding cap. With declarations the tool
+  path runs both decoding modes, constrained decoding off and on, as on the CPU.
+- **Proof it ran on the NPU:** the runner's logcat must show `prefill_128`, `decode` and
+  both mask signatures each initialised with a QNN context, with the dispatch, QNN and the
+  HTP Skel from the runner's own APK; otherwise the run is not scored.
+- **Per row:** the manifest records milliseconds per prompt on the phone, from creating
+  its conversation to closing it.
+- **Refused before the phone is used:** a decision checkpoint (option scoring rewinds to
+  the prompt, and the NPU executor rolls back one token only), rows with pictures,
+  pre-rendered prompts and `--lora-file`. A prompt longer than the bundle's longest
+  calibration prompt is a limitation of the run.
+- **Measured:** banking77 fine-tunes of gemma-3-270m-it, Qwen3-0.6B, Qwen2.5-0.5B-Instruct
+  and MiniCPM5-1B on one Galaxy S25 Ultra (SM8750), 600 held-out rows each
+  ([MEASUREMENTS.md](MEASUREMENTS.md#verify---backend-npu-on-sm8750-a-banking77-fine-tune-of-each-family-2026-12-05)).
+  The tool path's two modes ran on that phone's NPU; no tool-calling model was measured
+  there.
 
 ### Gemma 4 towers: drop them, or take them from another bundle
 

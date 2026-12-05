@@ -3287,6 +3287,58 @@ through this toolchain (FunctionGemma ran on SM8750 on the earlier one, see *Lim
 `cache_length` other than 1024; decisions, which the NPU executor cannot score (it rolls
 back one token only).
 
+### `verify --backend npu` on SM8750: a banking77 fine-tune of each family (2026-12-05)
+
+Each family's model fine-tuned by litetune and measured by litetune end to end: `tune`,
+`convert --npu SM8750`, then `verify --backend npu` against the same fine-tune in float32.
+One Galaxy S25 Ultra (SM-S938U1, SM8750, Android 15), reached through adb.
+
+- **Data:** `mteb/banking77`, the 3,000-row file of the earlier banking77 sections split by
+  `litetune prepare --heldout-size 600 --context-length 512` into 2,400 training and 600
+  held-out rows; the same split for every family.
+- **Fine-tune:** `litetune tune --method lora --max-seq-length 256 --dtype float32` from
+  each Hugging Face checkpoint (gemma-3-270m-it `ac82b4e`, Qwen3-0.6B `c1899de`,
+  Qwen2.5-0.5B-Instruct `7ae5576`, MiniCPM5-1B `87179e5`) with litetune's defaults: LoRA rank
+  16, alpha 32, on the seven projections, learning rate 2e-4, one epoch, batch 8 (300 steps),
+  seed 0, `runtime_rendered` (inferred: the prompts are bare text). On the CPU of a 32-vCPU
+  x86-64 Linux machine: 6, 20, 14 and 20 minutes.
+- **Convert:** `litetune convert --npu SM8750 --calibration-data train.jsonl` on the same
+  machine, `cache_length` 1024; every check of *What it checks* passed, and on all four the
+  last layer's two prefill KV inputs were retyped from FLOAT32 to INT16. tune and convert
+  ran litetune at 9e016b9.
+- **Verify:** `litetune verify --model npu-SM8750/model.litertlm --reference tuned/model
+  --data heldout.jsonl --scorer exact-text --backend npu`, all 600 held-out rows, greedy, 256
+  output tokens at most, from the branch that adds the LLM path. The candidate ran in
+  litetune's Android runner (LiteRT-LM 0.18.0's C API from flutter_edge_ai's
+  `native-v0.18.0-h`, QNN runtime 2.50.0); the float32 reference in transformers on a Mac's
+  GPU (MPS), so each conversion cost also carries that hardware difference, as every manifest
+  says.
+
+| fine-tune | bundle bytes | longest calibration prompt | NPU exact match | float32 | conversion cost, paired (95%) | discordant | ms per row, median / mean |
+|---|---|---|---|---|---|---|---|
+| gemma-3-270m-it | 460,113,711 | 891 | 0.6317 ±0.0386 | 0.6433 ±0.0383 | +0.0117 ±0.0238, not resolved | 53 | 69.8 / 74.0 |
+| Qwen3-0.6B | 781,897,619 | 890 | 0.6900 ±0.0370 | 0.7083 ±0.0364 | +0.0183 ±0.0163, resolved | 25 | 321.2 / 327.8 |
+| Qwen2.5-0.5B-Instruct | 655,380,179 | 896 | 0.7567 ±0.0343 | 0.7800 ±0.0331 | +0.0233 ±0.0173, resolved | 28 | 155.3 / 156.3 |
+| MiniCPM5-1B | 1,107,809,689 | 896 | 0.6800 ±0.0373 | 0.6867 ±0.0371 | +0.0067 ±0.0146, not resolved | 20 | 234.6 / 237.0 |
+
+A positive cost means the NPU file scores below its float32 model. ms per row is measured on
+the phone, from creating the prompt's conversation to closing it; loading the bundle took
+858, 447, 408 and 389 ms on top.
+
+- **Rendering:** on all four, the phone's runtime rendered every one of the 600 prompts to
+  the same token ids as the reference, and the prefill count it reported when the prompt
+  was sent equalled the reference's id count on all 600.
+- **On the NPU:** in every run the runner's logcat showed `prefill_128`, `decode`,
+  `prefill_mask_128` and `decode_mask` each initialised with a QNN context, the Qualcomm
+  dispatch, QNN and the HTP V79 Skel loaded from the runner's own APK, and a DSP session.
+  600 of 600 prompts answered on each.
+- **Calibration length:** no held-out prompt was longer than its bundle's longest
+  calibration prompt (verify would have said so).
+- **Tool path, mechanics only:** the Qwen3-0.6B bundle above, given one declared function,
+  ran five prompts with constrained decoding off and on, both on the NPU; this fine-tune
+  answered with intent labels and no calls in both. No tool-calling model was measured on
+  the NPU.
+
 ## The CPU and the GPU on a Mac
 
 Each path was run through the script `verify` runs for it, unchanged except for
