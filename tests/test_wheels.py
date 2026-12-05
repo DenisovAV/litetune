@@ -27,6 +27,8 @@ STAGES = (
     envs.TRAIN_VISION,
     envs.EMBED_TRAIN,
     envs.NPU_QUALCOMM,
+    envs.EMBED_EXPORT,
+    envs.NPU_INTEL,
 )
 
 
@@ -160,6 +162,15 @@ def test_every_release_on_record_is_the_one_it_names(release: Release):
         # Intel macOS: neither the runtime's native library nor torch.
         (envs.RUNTIME, "macosx_x86_64", 12, ["litert-lm-api==0.20.0"]),
         (envs.TRAIN, "macosx_x86_64", 12, ["torch==2.5.1"]),
+        # The Intel NPU convert on Windows x64 needs both of its environments, and they meet
+        # at 3.12 only: embed-export's numpy 2.0.2 has no wheel from 3.13, npu-intel's numpy
+        # 2.5.4 none below 3.12. The Intel SDK is a source distribution built for Windows.
+        (envs.EMBED_EXPORT, "win_amd64", 12, []),
+        (envs.EMBED_EXPORT, "win_amd64", 13, ["numpy==2.0.2"]),
+        (envs.NPU_INTEL, "win_amd64", 11, ["numpy==2.5.4"]),
+        (envs.NPU_INTEL, "win_amd64", 12, []),
+        (envs.NPU_INTEL, "win_amd64", 13, []),
+        (envs.NPU_INTEL, "linux_x86_64", 12, ["ai-edge-litert-sdk-intel==2.3.0"]),
     ],
 )
 def test_which_pins_stop_which_stage_where(env, name, minor, blocking):

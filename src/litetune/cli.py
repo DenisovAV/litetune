@@ -122,6 +122,7 @@ from litetune.lora_export import (
 )
 from litetune.manifest import RunStatus
 from litetune.metrics import SCORERS
+from litetune.npu_intel import INTEL_SOCS
 from litetune.prepare import (
     HuggingFaceTokenCounter,
     LengthStats,
@@ -438,7 +439,7 @@ def _add_verify(sub) -> None:
     )
     verify.add_argument(
         "--backend",
-        choices=CANDIDATE_BACKENDS,
+        choices=(*CANDIDATE_BACKENDS, "npu"),
         default="cpu",
         help=(
             "litert-lm backend for the converted model (default cpu). On gpu litetune passes "
@@ -467,7 +468,13 @@ def _add_verify(sub) -> None:
             "runs differ on five more times in a third run, keeping the scores most readings "
             "gave. MEASUREMENTS.md says which of these ran on which machine. Elsewhere both are "
             "refused on gpu, and so is a family that scores each option on an Engine of its own. "
-            "This is not a torch device: the float reference resolves its own"
+            "This is not a torch device: the float reference resolves its own. npu: an "
+            "EmbeddingGemma 2 file `convert --npu` wrote, on the NPU it was compiled for: a PTL "
+            "or LNL file on this Windows machine's Intel NPU; a Qualcomm SoC's file on the phone "
+            "adb reaches -- the one ANDROID_SERIAL names when it is set, else the one device "
+            "adb lists as ready. litetune never reserves a phone. A phone run builds litetune's "
+            "runner APK from runners/android with Gradle (an Android SDK and a JDK 17 to 24), "
+            "installs it, runs it with am instrument and removes what it put there"
         ),
     )
     verify.add_argument(
@@ -940,7 +947,7 @@ def _add_convert(sub) -> None:
     convert.add_argument(
         "--npu",
         action="append",
-        choices=NPU_SOCS,
+        choices=(*NPU_SOCS, *INTEL_SOCS),
         metavar="SOC",
         help=(
             "on Linux x86-64 (Debian packages libc++1 and libatomic1, and libvulkan1 for an "
@@ -960,7 +967,15 @@ def _add_convert(sub) -> None:
             "embedding checkpoint tuned on images: the same compile, spliced into Google's "
             "text-vision file for the SoC in place of its text encoder, everything else of "
             "that file kept; no such file has run on a device. "
-            f"One of {', '.join(NPU_SOCS)}"
+            f"One of {', '.join(NPU_SOCS)}. PTL or LNL (an embedding checkpoint, on Windows "
+            "x86-64 with Python 3.12 exactly): the int8 graft's text encoder compiled for that "
+            "Intel NPU -- RMSNorm rewritten to stay inside float16, ai-edge-litert 2.3.0 and "
+            "ai-edge-litert-sdk-intel 2.3.0 in a stage environment of their own, weight "
+            "sharing, NPUW_ONLINE_PIPELINE=NONE -- and packed into "
+            "<output-dir>/int8-npu-<SOC>/model.litertlm; the machine needs no NPU of its own. "
+            "For a checkpoint tuned on images, PTL splices it into Google's PTL text-vision "
+            "file, LNL compiles the vision encoder too. verify --backend npu runs it on the "
+            "Windows machine with that NPU"
         ),
     )
     convert.add_argument(

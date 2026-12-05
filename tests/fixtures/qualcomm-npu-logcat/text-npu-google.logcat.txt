@@ -1,0 +1,124 @@
+10-31 03:24:17.953  2573  7641 I ActivityManager: Force stopping dev.litetune.eg2npu appid=10358 user=0: start instr
+10-31 03:24:17.963  2573  2824 I ActivityManager: Start proc 6577:dev.litetune.eg2npu/u0a358 for added application dev.litetune.eg2npu
+10-31 03:24:18.057  2573  7641 I ActivityManager: Changes in 10358 19 to 4, 0 to 62
+10-31 03:24:18.321  6577  6601 I litert  : [environment.cc:36] Creating LiteRT environment with options
+10-31 03:24:18.321  6577  6601 I litert  : [accelerator_registry.cc:54] RegisterAccelerator: ptr=0xb400006f6c6b1f70, name=NpuAccelerator
+10-31 03:24:18.321  6577  6601 I litert  : [npu_registry.cc:30] NPU accelerator registered.
+10-31 03:24:18.321  6577  6601 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtGpuAccelerator.so).
+10-31 03:24:18.321  6577  6601 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtClGlAccelerator.so).
+10-31 03:24:18.322  6577  6601 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtOpenClAccelerator.so).
+10-31 03:24:18.322  6577  6601 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtWebGpuAccelerator.so).
+10-31 03:24:18.322  6577  6601 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtVulkanAccelerator.so).
+10-31 03:24:18.323  6577  6601 W litert  : [gpu_registry.cc:179] GPU accelerator could not be loaded and registered.
+10-31 03:24:18.323  6577  6601 I litert  : [accelerator_registry.cc:54] RegisterAccelerator: ptr=0xb400006f6c6ae070, name=CpuAccelerator
+10-31 03:24:18.323  6577  6601 I litert  : [cpu_registry.cc:75] XNNPACK CPU accelerator registered.
+10-31 03:24:18.323  6577  6601 I litert  : [environment.cc:36] Creating LiteRT environment with options
+10-31 03:24:18.323  6577  6601 W litert  : [npu_registry.cc:34] NPU accelerator could not be loaded and registered: kLiteRtStatusErrorNotFound.
+10-31 03:24:18.323  6577  6601 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtGpuAccelerator.so).
+10-31 03:24:18.323  6577  6601 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtClGlAccelerator.so).
+10-31 03:24:18.323  6577  6601 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtOpenClAccelerator.so).
+10-31 03:24:18.324  6577  6601 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtWebGpuAccelerator.so).
+10-31 03:24:18.324  6577  6601 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtVulkanAccelerator.so).
+10-31 03:24:18.324  6577  6601 W litert  : [gpu_registry.cc:179] GPU accelerator could not be loaded and registered.
+10-31 03:24:18.324  6577  6601 I litert  : [accelerator_registry.cc:54] RegisterAccelerator: ptr=0xb400006f6c6b2f30, name=CpuAccelerator
+10-31 03:24:18.324  6577  6601 I litert  : [cpu_registry.cc:75] XNNPACK CPU accelerator registered.
+10-31 03:24:18.325  6577  6601 W litert  : [compiled_model.cc:1393] Failed to apply compiler plugins: No compiler plugin found
+10-31 03:24:18.325  6577  6601 I litert  : [compiled_model.cc:829] Flatbuffer model initialized directly from incoming litert model.
+10-31 03:24:18.325  6577  6601 I tflite  : Initialized TensorFlow Lite runtime.
+10-31 03:24:18.330  6577  6601 I tflite  : Created TensorFlow Lite XNNPACK delegate for CPU.
+10-31 03:24:18.330  6577  6601 I tflite  : Replacing 2 out of 8 node(s) with delegate (TfLiteXNNPackDelegate) node, yielding 2 partitions for subgraph 0 (main).
+10-31 03:24:18.330  6577  6601 W litert  : [compiled_model.cc:815] Compiler plugin path is provided in the environment, but the model is pre-compiled. Plugins won't be applied.
+10-31 03:24:18.330  6577  6601 I litert  : [compiled_model.cc:829] Flatbuffer model initialized directly from incoming litert model.
+10-31 03:24:18.330  6577  6601 I litert  : [dispatch_delegate.cc:98] DispatchDelegate::DispatchDelegate
+10-31 03:24:18.330  6577  6601 I litert  : [dispatch_accelerator.cc:138] Dispatch delegate getting hooks.
+10-31 03:24:18.330  6577  6601 I litert  : [dispatch_delegate.cc:187] Lazy initializing Dispatch API for GetHooks.
+10-31 03:24:18.330  6577  6601 I litert  : [dynamic_loading.cc:83] Found shared library: /data/app/~~H0R-0cykjU-LkQV_gIkr5w==/dev.litetune.eg2npu-RW2BkIO9711pM_ocIQE__w==/lib/arm64/libLiteRtDispatch_Qualcomm.so
+10-31 03:24:18.330  6577  6601 I litert  : [litert_dispatch.cc:186] Loading shared library: /data/app/~~H0R-0cykjU-LkQV_gIkr5w==/dev.litetune.eg2npu-RW2BkIO9711pM_ocIQE__w==/lib/arm64/libLiteRtDispatch_Qualcomm.so
+10-31 03:24:18.331  6577  6601 I litert  : [common.h:179] 
+10-31 03:24:18.331  6577  6601 I litert  : 
+10-31 03:24:18.331  6577  6601 I litert  : +------------------------------------------+
+10-31 03:24:18.331  6577  6601 I litert  : |              ::qnn::Options              |
+10-31 03:24:18.331  6577  6601 I litert  : +------------------------------------------+
+10-31 03:24:18.331  6577  6601 I litert  : [GENERAL]
+10-31 03:24:18.331  6577  6601 I litert  :   LogLevel                 : Off(0)
+10-31 03:24:18.331  6577  6601 I litert  :   BackendType              : Htp(2)
+10-31 03:24:18.331  6577  6601 I litert  :   Profiling                : Off(0)
+10-31 03:24:18.331  6577  6601 I litert  :   QnnLibDir                :
+10-31 03:24:18.331  6577  6601 I litert  :   DspSkelDir               :
+10-31 03:24:18.331  6577  6601 I litert  :   UseInt64BiasAsInt32      : true
+10-31 03:24:18.331  6577  6601 I litert  :   EnableWeightSharing      : false
+10-31 03:24:18.331  6577  6601 I litert  :   EnableJustInTime         : false
+10-31 03:24:18.331  6577  6601 I litert  :   GraphPriority            : Default(0)
+10-31 03:24:18.331  6577  6601 I litert  :   GraphIOTensorMemType     : MemHandle(1)
+10-31 03:24:18.331  6577  6601 I litert  :   CustomOpPackage          :
+10-31 03:24:18.331  6577  6601 I litert  :     name                   :
+10-31 03:24:18.331  6577  6601 I litert  :     interface_provider     :
+10-31 03:24:18.331  6577  6601 I litert  :     compile_package_path   :
+10-31 03:24:18.331  6577  6601 I litert  :     dispatch_package_path  :
+10-31 03:24:18.331  6577  6601 I litert  :     target                 :
+10-31 03:24:18.331  6577  6601 I litert  :     GraphTransform         :
+10-31 03:24:18.331  6577  6601 I litert  : [HTP]
+10-31 03:24:18.331  6577  6601 I litert  :   UseConvHMX               : true
+10-31 03:24:18.331  6577  6601 I litert  :   UseFoldReLU              : true
+10-31 03:24:18.331  6577  6601 I litert  :   HtpDlbc                  : false
+10-31 03:24:18.331  6577  6601 I litert  :   HtpDlbcWeights           : false
+10-31 03:24:18.331  6577  6601 I litert  :   HtpPPoint                : 0
+10-31 03:24:18.331  6577  6601 I litert  :   HtpPerformanceMode       : Burst(2)
+10-31 03:24:18.331  6577  6601 I litert  :   HtpPerfCtrlMode          : Manual(0)
+10-31 03:24:18.331  6577  6601 I litert  :   HtpPdSession             : Unsigned(0)
+10-31 03:24:18.331  6577  6601 I litert  :   VtcmSize   
+10-31 03:24:18.331  6577  6601 I litert  : [qnn_manager.cc:508] Configuring ADSP_LIBRARY_PATH with dir: /data/app/~~H0R-0cykjU-LkQV_gIkr5w==/dev.litetune.eg2npu-RW2BkIO9711pM_ocIQE__w==/lib/arm64
+10-31 03:24:18.331  6577  6601 I litert  : [qnn_manager.cc:163] Loading qnn shared library from "/data/app/~~H0R-0cykjU-LkQV_gIkr5w==/dev.litetune.eg2npu-RW2BkIO9711pM_ocIQE__w==/lib/arm64/libQnnSystem.so"
+10-31 03:24:18.332  6577  6601 I litert  : [qnn_manager.cc:163] Loading qnn shared library from "/data/app/~~H0R-0cykjU-LkQV_gIkr5w==/dev.litetune.eg2npu-RW2BkIO9711pM_ocIQE__w==/lib/arm64/libQnnHtp.so"
+10-31 03:24:18.332  6577  6601 I litert  : [qnn_manager.cc:200] Loaded qnn shared library
+10-31 03:24:18.361  6577  6601 I dev.litetune.eg2npu: vendor/qcom/proprietary/adsprpc/src/fastrpc_apps_user.c:3948: Created user PD on domain 3, dbg_trace 0x0, enabled attr=> RPC timeout:0, Dbg Mode:N, CRC:N, Unsigned:Y, Signed:N, Adapt QOS:N, PD dump: (Config:N, Dbg:N), Perf: (Kernel:N, DSP:N), Iregion:N, QTF:N, UAF:N userPD initmem len:0x500000, Log pkt: N
+10-31 03:24:18.375  6577  6607 I dev.litetune.eg2npu: vendor/qcom/proprietary/adsprpc/src/apps_std_imp.c:1160: Successfully opened file /data/app/~~H0R-0cykjU-LkQV_gIkr5w==/dev.litetune.eg2npu-RW2BkIO9711pM_ocIQE__w==/lib/arm64/./libQnnHtpV79Skel.so
+10-31 03:24:18.412  6577  6601 I dev.litetune.eg2npu: vendor/qcom/proprietary/adsprpc/src/fastrpc_apps_user.c:1800: remote_handle64_open: opened handle 0xb40000704c766e90 (remote 0x2d2f40) for file:///libQnnHtpV79Skel.so?qnn_2_50_0_skel_handle_invoke&_modver=1.0&_dom=cdsp on domain 3 (spawn time 26469 us, load time 49473 us), refs 1
+10-31 03:24:18.426  6577  6601 I litert  : [compiled_model.cc:1065] Accelerator returned null hooks.
+10-31 03:24:18.426  6577  6601 I litert  : [dispatch_delegate.cc:128] DispatchDelegate::Initialize encoder_1x1024
+10-31 03:24:18.426  6577  6601 I tflite  : Replacing 1 out of 1 node(s) with delegate (DispatchDelegate) node, yielding 1 partitions for subgraph 0 (encoder_1x1024).
+10-31 03:24:18.427  6577  6601 W litert  : [context_binary_info.cc:227] Context binary (2.49.0) is older than the current SDK (2.50.0). Consider regenerating it for optimal performance and compatibility.
+10-31 03:24:18.427  6577  6601 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_0
+10-31 03:24:18.427  6577  6601 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_1
+10-31 03:24:18.427  6577  6601 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_2
+10-31 03:24:18.427  6577  6601 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_3
+10-31 03:24:18.427  6577  6601 I litert  : [litert_dispatch_device_context.cc:248] Creating new QNN context for bytecode 0x6d394a2ef0 (size 112578560)
+10-31 03:24:18.685  6577  6601 I litert  : [dispatch_delegate.cc:128] DispatchDelegate::Initialize encoder_1x128
+10-31 03:24:18.685  6577  6601 I tflite  : Replacing 1 out of 1 node(s) with delegate (DispatchDelegate) node, yielding 1 partitions for subgraph 1 (encoder_1x128).
+10-31 03:24:18.685  6577  6601 W litert  : [context_binary_info.cc:227] Context binary (2.49.0) is older than the current SDK (2.50.0). Consider regenerating it for optimal performance and compatibility.
+10-31 03:24:18.685  6577  6601 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_0
+10-31 03:24:18.685  6577  6601 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_1
+10-31 03:24:18.685  6577  6601 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_2
+10-31 03:24:18.685  6577  6601 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_3
+10-31 03:24:18.685  6577  6601 I litert  : [litert_dispatch_device_context.cc:243] Reusing cached QNN context for bytecode 0x6d394a2ef0 (size 112578560)
+10-31 03:24:18.685  6577  6601 I litert  : [dispatch_delegate.cc:128] DispatchDelegate::Initialize encoder_1x256
+10-31 03:24:18.685  6577  6601 I tflite  : Replacing 1 out of 1 node(s) with delegate (DispatchDelegate) node, yielding 1 partitions for subgraph 2 (encoder_1x256).
+10-31 03:24:18.685  6577  6601 W litert  : [context_binary_info.cc:227] Context binary (2.49.0) is older than the current SDK (2.50.0). Consider regenerating it for optimal performance and compatibility.
+10-31 03:24:18.685  6577  6601 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_0
+10-31 03:24:18.685  6577  6601 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_1
+10-31 03:24:18.685  6577  6601 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_2
+10-31 03:24:18.685  6577  6601 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_3
+10-31 03:24:18.685  6577  6601 I litert  : [litert_dispatch_device_context.cc:243] Reusing cached QNN context for bytecode 0x6d394a2ef0 (size 112578560)
+10-31 03:24:18.685  6577  6601 I litert  : [dispatch_delegate.cc:128] DispatchDelegate::Initialize encoder_1x512
+10-31 03:24:18.685  6577  6601 I tflite  : Replacing 1 out of 1 node(s) with delegate (DispatchDelegate) node, yielding 1 partitions for subgraph 3 (encoder_1x512).
+10-31 03:24:18.686  6577  6601 W litert  : [context_binary_info.cc:227] Context binary (2.49.0) is older than the current SDK (2.50.0). Consider regenerating it for optimal performance and compatibility.
+10-31 03:24:18.686  6577  6601 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_0
+10-31 03:24:18.686  6577  6601 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_1
+10-31 03:24:18.686  6577  6601 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_2
+10-31 03:24:18.686  6577  6601 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_3
+10-31 03:24:18.686  6577  6601 I litert  : [litert_dispatch_device_context.cc:243] Reusing cached QNN context for bytecode 0x6d394a2ef0 (size 112578560)
+10-31 03:24:18.891  6577  6601 I litert  : [environment.cc:36] Creating LiteRT environment with options
+10-31 03:24:18.891  6577  6601 W litert  : [npu_registry.cc:34] NPU accelerator could not be loaded and registered: kLiteRtStatusErrorNotFound.
+10-31 03:24:18.891  6577  6601 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtGpuAccelerator.so).
+10-31 03:24:18.892  6577  6601 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtClGlAccelerator.so).
+10-31 03:24:18.892  6577  6601 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtOpenClAccelerator.so).
+10-31 03:24:18.893  6577  6601 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtWebGpuAccelerator.so).
+10-31 03:24:18.893  6577  6601 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtVulkanAccelerator.so).
+10-31 03:24:18.893  6577  6601 W litert  : [gpu_registry.cc:179] GPU accelerator could not be loaded and registered.
+10-31 03:24:18.893  6577  6601 I litert  : [accelerator_registry.cc:54] RegisterAccelerator: ptr=0xb400006f6c6a4ec0, name=CpuAccelerator
+10-31 03:24:18.893  6577  6601 I litert  : [cpu_registry.cc:75] XNNPACK CPU accelerator registered.
+10-31 03:24:44.965  2573  3591 D ActivityManager: freezing 21536 com.samsung.android.app.omcagent
+10-31 03:25:06.071  6577  6601 I litert  : [accelerator_registry.cc:43] DestroyAccelerator: ptr=0xb400006f6c6ae070, name=CpuAccelerator
+10-31 03:25:06.071  6577  6601 I litert  : [accelerator_registry.cc:43] DestroyAccelerator: ptr=0xb400006f6c6b1f70, name=NpuAccelerator
+10-31 03:25:06.079  2573  4772 I ActivityManager: Force stopping dev.litetune.eg2npu appid=10358 user=0: finished inst
+10-31 03:25:06.081  2573  4772 I ActivityManager: Killing 6577:dev.litetune.eg2npu/u0a358 (adj 0): stop dev.litetune.eg2npu due to finished inst

@@ -244,8 +244,9 @@ def model_type(section):
 
 def builder_model_types():
     """The TF-free model types this builder can write back. 0.19 lists them
-    (`get_all_tflite_model_types`); 0.18.0, which `envs.EXPORT` pins and the
-    EmbeddingGemma 2 grafts run this script under, has only `TfLiteModelType`,
+    (`get_all_tflite_model_types`); 0.18.0, which `envs.EXPORT` and
+    `envs.EMBED_EXPORT` pin and the EmbeddingGemma 2 grafts run this script under (in
+    `envs.EMBED_EXPORT`), has only `TfLiteModelType`,
     whose `get_enum_from_tf_free_value` accepts exactly these values."""
     if hasattr(lb, "get_all_tflite_model_types"):
         return set(lb.get_all_tflite_model_types())

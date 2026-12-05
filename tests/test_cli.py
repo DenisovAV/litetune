@@ -296,7 +296,26 @@ def test_verify_asks_for_the_cpu_backend_unless_told_otherwise(monkeypatch):
 
 def test_verify_refuses_a_backend_it_does_not_offer():
     with pytest.raises(SystemExit):
-        build_parser().parse_args([*_VERIFY_ARGV, "--backend", "npu"])
+        build_parser().parse_args([*_VERIFY_ARGV, "--backend", "tpu"])
+
+
+def test_verify_takes_npu_and_no_device_flags(monkeypatch, capsys):
+    from litetune import cli
+
+    request = _captured_request(monkeypatch, "run_verify", [*_VERIFY_ARGV, "--backend", "npu"])
+    assert request.backend == "npu"
+    assert not hasattr(request, "device") and not hasattr(request, "psexec")
+    for flag in ("--device", "--psexec"):
+        assert cli.main([*_VERIFY_ARGV, "--backend", "npu", flag, "x"]) != 0
+        assert f"unrecognized arguments: {flag} x" in capsys.readouterr().err
+
+
+def test_convert_takes_no_device_flag(capsys):
+    from litetune import cli
+
+    argv = ["convert", "--model", "m", "--output-dir", "o", "--npu", "PTL", "--device", "x"]
+    assert cli.main(argv) != 0
+    assert "unrecognized arguments: --device x" in capsys.readouterr().err
 
 
 def test_prepare_carries_the_declarations_to_the_request(monkeypatch, tmp_path):

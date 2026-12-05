@@ -7,7 +7,7 @@ finds its three inputs and writes its report:
 
 - **Google's file**, `embedding_convert.GOOGLE_FILE` of
   `embedding_convert.GOOGLE_REPO` at `GOOGLE_REVISION`, downloaded through
-  `huggingface_hub` inside `envs.EXPORT`, or `--base-litertlm PATH`. Either way
+  `huggingface_hub` inside `envs.EMBED_EXPORT`, or `--base-litertlm PATH`. Either way
   its sha256 must be `embedding_convert.GOOGLE_SHA256`;
 - **the base checkpoint**, `BASE_FILE` of `embedding_convert.BASE_MODEL` at
   `embedding_convert.BASE_REVISION`, downloaded the same way; its sha256 must be
@@ -106,6 +106,10 @@ from litetune.embedding_vision import (
 )
 from litetune.events import EventStream
 from litetune.exits import read_returncode
+from litetune.npu_intel import DEVICE_RUNS as INTEL_DEVICE_RUNS
+from litetune.npu_intel import IMAGE_DEVICE_RUNS as INTEL_IMAGE_DEVICE_RUNS
+from litetune.npu_intel import INTEL_SOCS, compile_for_intel
+from litetune.npu_intel import host_problem as intel_host_problem
 from litetune.storage import hash_file
 
 logger = logging.getLogger(__name__)
@@ -197,7 +201,7 @@ def npu_image_not_verified(soc: str, filename: str) -> str:
 
 # Causes that say nothing about the model or the compiler: the run itself, and an error
 # in litetune's own script.
-NPU_RUN_CAUSES = ("run", "script")
+NPU_RUN_CAUSES = ("run", "script", "device")
 NPU_PUBLISH_CHECK = "npu files"
 
 
@@ -214,9 +218,17 @@ NPU_NOT_VERIFIED = (
     "the NPU file was compiled, checked (one DISPATCH_OP per signature over one QNN context "
     "no larger than twice the encoder's weights, stamped for its SoC, signatures unchanged) "
     "and read back section by section; "
-    "what it embeds has not been measured, and `litetune verify` cannot measure it: "
-    "LiteRT-LM's CPU and GPU do not run a DISPATCH_OP. It needs a phone with that SoC and a "
-    "LiteRT-LM build with the Qualcomm dispatch and a QAIRT 2.50 runtime"
+    "what it embeds has not been measured by this convert: LiteRT-LM's CPU and GPU do not "
+    "run a DISPATCH_OP. `litetune verify --backend npu` measures it on a phone with that SoC "
+    "that adb reaches"
+)
+
+
+INTEL_NOT_VERIFIED = (
+    "the {soc} NPU file was compiled, checked (one DISPATCH_OP per signature, stamped "
+    "IntelOpenVINO/{soc}, signatures unchanged) and read back section by section: {how}. What "
+    "it embeds has not been measured by this convert; `litetune verify --backend npu` measures "
+    "it on a Windows machine with that NPU. Measured before, by hand: {measured}"
 )
 
 
@@ -378,11 +390,13 @@ class EmbeddingExportRequest:
     # An image checkpoint's: a local copy of Google's text-vision file; `None` downloads it.
     base_litertlm_440m: Path | None = None
     timeout_s: int = GRAFT_TIMEOUT_S
-    env: envs.StageEnv = envs.EXPORT
+    env: envs.StageEnv = envs.EMBED_EXPORT
     auto_provision: bool = True
     # `--npu`: Qualcomm SoCs to compile the int8 graft's text encoder for (embedding_npu).
     npu: tuple[str, ...] = ()
     npu_env: envs.StageEnv = envs.NPU_QUALCOMM
+    # `--npu PTL|LNL`: the Intel compile's environment, on the Windows machine litetune runs on.
+    intel_env: envs.StageEnv = envs.NPU_INTEL
     # Seconds each NPU compile may run; the NPU environment's provision has its own
     # budget, `envs.PROVISION_TIMEOUT_S`.
     npu_timeout_s: int = NPU_TIMEOUT_S
@@ -399,7 +413,7 @@ class EmbeddingExportRequest:
                 f"npu_timeout_s must be at least 1, got {self.npu_timeout_s}"
             )
         object.__setattr__(self, "npu", tuple(self.npu))
-        problem = request_problem(self.npu, self.weights)
+        problem = _npu_request_problem(self.npu, self.weights)
         if problem is not None:
             raise EmbeddingExportError(problem)
         object.__setattr__(self, "model", Path(self.model))
@@ -408,6 +422,16 @@ class EmbeddingExportRequest:
             object.__setattr__(self, "base_litertlm", Path(self.base_litertlm))
         if self.base_litertlm_440m is not None:
             object.__setattr__(self, "base_litertlm_440m", Path(self.base_litertlm_440m))
+
+    @property
+    def intel(self) -> bool:
+        """Whether `--npu` names Intel SoCs (one vendor per request)."""
+        return bool(self.npu) and all(soc in INTEL_SOCS for soc in self.npu)
+
+    @property
+    def npu_environment(self) -> envs.StageEnv:
+        """The environment `--npu`'s SoCs compile in."""
+        return self.intel_env if self.intel else self.npu_env
 
     @property
     def tuned_safetensors(self) -> Path:
@@ -435,9 +459,36 @@ class EmbeddingExportRequest:
             "npu": list(self.npu),
             "npu_timeout_s": self.npu_timeout_s if self.npu else None,
             "npu_environment": (
-                {"name": self.npu_env.name, "identity": self.npu_env.identity} if self.npu else None
+                {"name": self.npu_environment.name, "identity": self.npu_environment.identity}
+                if self.npu
+                else None
             ),
         }
+
+
+def _npu_request_problem(socs: tuple[str, ...], weights: str) -> str | None:
+    """Why `--npu` with these SoCs and weights is refused, or None."""
+    intel = [s for s in socs if s in INTEL_SOCS]
+    qualcomm = [s for s in socs if s not in INTEL_SOCS]
+    if intel and qualcomm:
+        return (
+            f"--npu {', '.join(socs)}: Qualcomm and Intel SoCs are compiled in different places "
+            "(Linux x86-64, Windows x86-64); convert them in two runs"
+        )
+    if not intel:
+        unknown = [s for s in socs if s not in NPU_SOCS]
+        if unknown:
+            return f"--npu {', '.join(unknown)}: one of {', '.join(NPU_SOCS + INTEL_SOCS)}"
+        return request_problem(socs, weights)
+    if len(set(intel)) != len(intel):
+        return f"--npu names a SoC twice: {', '.join(socs)}"
+    if weights != "int8":
+        return (
+            f"--npu {', '.join(intel)} needs --weights int8, not {weights}: the Intel compile "
+            "was measured on the int8 graft with RMSNorm rewritten, and int4 cost 0.0096 on a "
+            "Lunar Lake NPU (resolved)"
+        )
+    return None
 
 
 @dataclass
@@ -533,7 +584,9 @@ class EmbeddingExportResult:
 
 
 def _refuse_request(request: EmbeddingExportRequest, record: EmbeddingRecord) -> None:
-    unpinned = [soc for soc in request.npu if soc not in VISION_NPU_FILES]
+    # An Intel LNL image file compiles both encoders (Google publishes no LNL text-vision
+    # file); every other SoC splices into Google's file for it.
+    unpinned = [soc for soc in request.npu if soc not in VISION_NPU_FILES and soc not in INTEL_SOCS]
     if record.is_image and unpinned:
         raise EmbeddingExportError(
             NPU_IMAGE_SOC_REFUSED.format(
@@ -573,7 +626,10 @@ def _refuse_request(request: EmbeddingExportRequest, record: EmbeddingRecord) ->
             f"--base-litertlm-440m {request.base_litertlm_440m}: no such file"
         )
     if request.npu:
-        problem = host_problem() or request.npu_env.refusal()
+        if request.intel:
+            problem = intel_host_problem() or request.intel_env.refusal()
+        else:
+            problem = host_problem() or request.npu_env.refusal()
         if problem is not None:
             raise EmbeddingExportError(problem)
     for target in [request.output] + [dir_for(request.output_dir, soc) for soc in request.npu]:
@@ -658,7 +714,11 @@ def _run(
     wanted = [] if request.base_litertlm else [GOOGLE_HUB_FILE]
     if image and request.base_litertlm_440m is None:
         wanted.append(VISION_HUB_FILE)
-    npu_files = {soc: vision_npu_hub_file(soc) for soc in request.npu} if image else {}
+    npu_files = (
+        {soc: vision_npu_hub_file(soc) for soc in request.npu if soc in VISION_NPU_FILES}
+        if image
+        else {}
+    )
     wanted.extend(npu_files.values())
     wanted.append(BASE_HUB_FILE)
     try:
@@ -920,24 +980,33 @@ def _compile_npus(
     """Every `--npu` SoC compiled into a staging directory beside the outputs; when all of
     them compiled, each published into a directory of its own with its report
     (`_publish_npus`). Nothing published is ever removed or moved again."""
+    npu_env = request.npu_environment
     with guard(NPU_ENV_CHECK) as sink:
         if request.auto_provision:
-            request.npu_env.provision(events=events)
+            npu_env.provision(events=events)
         sink.append(
             Check.passed(
                 NPU_ENV_CHECK,
-                f"{request.npu_env.name} ({request.npu_env.identity}) ready at "
-                f"{request.npu_env.path}",
+                f"{npu_env.name} ({npu_env.identity}) ready at {npu_env.path}",
             )
-            if request.npu_env.ready
+            if npu_env.ready
             else Check.unchecked(
                 NPU_ENV_CHECK,
-                f"environment {request.npu_env.name!r} {request.npu_env.unready_detail}",
+                f"environment {npu_env.name!r} {npu_env.unready_detail}",
             )
         )
     if not _add(result, events, sink[0]).conclusive:
         result.limitations.append(f"no NPU file was compiled: {sink[0].detail}")
         return
+    _stage_npus(request, result, events, grafted)
+
+
+def _stage_npus(
+    request: EmbeddingExportRequest,
+    result: EmbeddingExportResult,
+    events: EventStream,
+    grafted: GraftResult,
+) -> None:
     request.output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".litetune-npu-stage-", dir=request.output_dir) as tmp:
         staged = [
@@ -1024,12 +1093,8 @@ def _npus_on_disk(
     for npu in published:
         events.artifact(str(npu.output), name=npu_artifact_name(npu.soc), verified=False)
         events.artifact(str(npu.output.parent / REPORT_NAME), name=f"{REPORT_NAME} (npu {npu.soc})")
-    for npu in published:
-        if npu.image is not None:
-            pinned = npu.image["google_vision_npu_file"]["filename"]
-            result.limitations.append(npu_image_not_verified(npu.soc, pinned))
-    if any(npu.image is None for npu in published):
-        result.limitations.append(NPU_NOT_VERIFIED)
+    for text in dict.fromkeys(npu_limitation(npu) for npu in published):
+        result.limitations.append(text)
     if result.npu_publish_error is None and not partial:
         if published:
             _add(result, events, Check.passed(NPU_PUBLISH_CHECK, f"{len(published)} published"))
@@ -1073,16 +1138,32 @@ def npu_report(result: EmbeddingExportResult, npu: NpuResult) -> dict[str, Any]:
         "request": result.request.as_dict(),
         "limitations": [NPU_NOT_VERIFIED],
     }
+    report["limitations"] = [npu_limitation(npu)]
     if npu.image is not None:
         report |= {
             "modality": result.record.modality,
             "vision_tokens": result.record.vision_tokens,
-            "google_vision_npu_file": npu.image["google_vision_npu_file"],
-            "limitations": [
-                npu_image_not_verified(npu.soc, npu.image["google_vision_npu_file"]["filename"])
-            ],
+            "google_vision_npu_file": npu.image.get("google_vision_npu_file"),
         }
     return report
+
+
+def npu_limitation(npu: NpuResult) -> str:
+    """What is not known of one published NPU file."""
+    if npu.vendor == "Qualcomm":
+        if npu.image is not None:
+            return npu_image_not_verified(npu.soc, npu.image["google_vision_npu_file"]["filename"])
+        return NPU_NOT_VERIFIED
+    runs = INTEL_IMAGE_DEVICE_RUNS if npu.image is not None else INTEL_DEVICE_RUNS
+    how = (
+        f"Google's {npu.image['google_vision_npu_file']['filename']} with the compiled text "
+        "encoder spliced in; its vision encoder is Google's NPU build"
+        if npu.image is not None and npu.image.get("google_vision_npu_file")
+        else "both encoders compiled by litetune, packed with the CPU file's other sections"
+        if npu.image is not None
+        else "the compiled text encoder packed with the graft's other sections"
+    )
+    return INTEL_NOT_VERIFIED.format(soc=npu.soc, how=how, measured=runs.get(npu.soc, "none"))
 
 
 def _compile_npu(
@@ -1099,16 +1180,31 @@ def _compile_npu(
     check (`_spliced_npu`)."""
     name = npu_check(soc)
     image = result.record.is_image
+    # An Intel image file for a SoC Google has no text-vision file for: both encoders
+    # compiled from the CPU file and packed, nothing spliced.
+    both = image and soc in INTEL_SOCS and soc not in VISION_NPU_FILES
     try:
-        compiled = compile_for_npu(
-            request.npu_env,
-            grafted,
-            soc,
-            stage / soc / (COMPILED_NAME if image else ARTIFACT_NAME),
-            events=events,
-            auto_provision=False,
-            timeout=request.npu_timeout_s,
-        )
+        if soc in INTEL_SOCS:
+            compiled = compile_for_intel(
+                request.env,
+                request.intel_env,
+                request.output if both else grafted,
+                soc,
+                stage / soc / (COMPILED_NAME if image and not both else ARTIFACT_NAME),
+                vision=both,
+                events=events,
+                timeout=request.npu_timeout_s,
+            )
+        else:
+            compiled = compile_for_npu(
+                request.npu_env,
+                grafted,
+                soc,
+                stage / soc / (COMPILED_NAME if image else ARTIFACT_NAME),
+                events=events,
+                auto_provision=False,
+                timeout=request.npu_timeout_s,
+            )
     except EmbeddingNpuError as exc:
         logger.error("the %s compile stopped (%s): %s", soc, exc.cause, exc)
         make = Check.unchecked if exc.cause in NPU_RUN_CAUSES else Check.failed
@@ -1122,20 +1218,48 @@ def _compile_npu(
             Check.unchecked(name, f"run: {type(exc).__name__}: {exc}", observed={"cause": "run"}),
         )
         return None
-    context = compiled.report["qnn_context"]
-    _add(
-        result,
-        events,
-        Check.passed(
-            name,
+    if compiled.vendor == "Qualcomm":
+        context = compiled.report["qnn_context"]
+        detail = (
             f"{compiled.bytes:,} bytes; the text encoder ({compiled.encoder_bytes:,} bytes) one "
             f"DISPATCH_OP per signature over one {context['bytecode_size']:,}-byte QNN context, "
             f"{context['to_weights']}x the encoder's weight bytes (gate: {context['gate']}), "
             f"stamped for {'/'.join(compiled.report['stamp'])}, QAIRT {compiled.report['qairt']}; "
-            f"compiled in {compiled.compile_s:.0f} s, read back",
-            observed={"sha256": compiled.sha256, "bytes": compiled.bytes},
-        ),
+            f"compiled in {compiled.compile_s:.0f} s, read back"
+        )
+    else:
+        versions = compiled.report.get("compiler") or {}
+        vision = compiled.report.get("vision_encoder")
+        detail = (
+            f"{compiled.bytes:,} bytes; the text encoder ({compiled.encoder_bytes:,} bytes) one "
+            f"DISPATCH_OP per signature, stamped {'/'.join(compiled.report['stamp'])}, "
+            f"{compiled.report['rms_norm']['rewritten']} RMSNorms rewritten"
+            + (
+                f"; the vision encoder ({vision['bytes']:,} bytes) likewise, "
+                f"{vision['rms_norm']['rewritten']} RMSNorms rewritten"
+                if vision
+                else ""
+            )
+            + f"; compiled with ai-edge-litert {versions.get('ai-edge-litert')} and OpenVINO "
+            f"{versions.get('openvino')} in "
+            f"{compiled.compile_s:.0f} s; read back"
+        )
+    _add(
+        result,
+        events,
+        Check.passed(name, detail, observed={"sha256": compiled.sha256, "bytes": compiled.bytes}),
     )
+    if both:
+        return replace(
+            compiled,
+            image={
+                "google_vision_npu_file": None,
+                "packed_from": {
+                    "path": str(request.output),
+                    "sha256": result.splice.sha256 if result.splice else None,
+                },
+            },
+        )
     if image:
         return _spliced_npu(request, result, events, compiled)
     return compiled

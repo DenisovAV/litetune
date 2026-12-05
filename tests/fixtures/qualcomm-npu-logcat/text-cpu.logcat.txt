@@ -1,0 +1,147 @@
+10-31 03:36:06.821  2573  7641 I ActivityManager: Force stopping dev.litetune.eg2npu appid=10358 user=0: start instr
+10-31 03:36:06.835  2573  2824 I ActivityManager: Start proc 8259:dev.litetune.eg2npu/u0a358 for added application dev.litetune.eg2npu
+10-31 03:36:06.983  2573  4776 I ActivityManager: Changes in 10358 19 to 4, 0 to 62
+10-31 03:36:07.352  8259  8272 I litert  : [environment.cc:36] Creating LiteRT environment with options
+10-31 03:36:07.352  8259  8272 W litert  : [npu_registry.cc:34] NPU accelerator could not be loaded and registered: kLiteRtStatusErrorNotFound.
+10-31 03:36:07.352  8259  8272 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtGpuAccelerator.so).
+10-31 03:36:07.353  8259  8272 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtClGlAccelerator.so).
+10-31 03:36:07.353  8259  8272 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtOpenClAccelerator.so).
+10-31 03:36:07.354  8259  8272 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtWebGpuAccelerator.so).
+10-31 03:36:07.354  8259  8272 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtVulkanAccelerator.so).
+10-31 03:36:07.355  8259  8272 W litert  : [gpu_registry.cc:179] GPU accelerator could not be loaded and registered.
+10-31 03:36:07.355  8259  8272 I litert  : [accelerator_registry.cc:54] RegisterAccelerator: ptr=0xb400006f6c6b2ad0, name=CpuAccelerator
+10-31 03:36:07.355  8259  8272 I litert  : [cpu_registry.cc:75] XNNPACK CPU accelerator registered.
+10-31 03:36:07.356  8259  8272 I litert  : [environment.cc:36] Creating LiteRT environment with options
+10-31 03:36:07.356  8259  8272 W litert  : [npu_registry.cc:34] NPU accelerator could not be loaded and registered: kLiteRtStatusErrorNotFound.
+10-31 03:36:07.356  8259  8272 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtGpuAccelerator.so).
+10-31 03:36:07.356  8259  8272 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtClGlAccelerator.so).
+10-31 03:36:07.357  8259  8272 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtOpenClAccelerator.so).
+10-31 03:36:07.357  8259  8272 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtWebGpuAccelerator.so).
+10-31 03:36:07.358  8259  8272 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtVulkanAccelerator.so).
+10-31 03:36:07.358  8259  8272 W litert  : [gpu_registry.cc:179] GPU accelerator could not be loaded and registered.
+10-31 03:36:07.358  8259  8272 I litert  : [accelerator_registry.cc:54] RegisterAccelerator: ptr=0xb400006f6c6ae770, name=CpuAccelerator
+10-31 03:36:07.358  8259  8272 I litert  : [cpu_registry.cc:75] XNNPACK CPU accelerator registered.
+10-31 03:36:07.485  8259  8272 I litert  : [compiled_model.cc:829] Flatbuffer model initialized directly from incoming litert model.
+10-31 03:36:07.486  8259  8272 I tflite  : Initialized TensorFlow Lite runtime.
+10-31 03:36:07.493  8259  8272 I tflite  : Created TensorFlow Lite XNNPACK delegate for CPU.
+10-31 03:36:07.493  8259  8272 I tflite  : Replacing 2 out of 8 node(s) with delegate (TfLiteXNNPackDelegate) node, yielding 2 partitions for subgraph 0 (main).
+10-31 03:36:07.493  8259  8272 I litert  : [compiled_model.cc:829] Flatbuffer model initialized directly from incoming litert model.
+10-31 03:36:07.546  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.546  8259  8272 I tflite  : XNNPack weight cache build for '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache' started.
+10-31 03:36:07.553  8259  8272 I tflite  : Replacing 765 out of 1011 node(s) with delegate (TfLiteXNNPackDelegate) node, yielding 339 partitions for subgraph 0 (encoder_1x1024).
+10-31 03:36:07.582  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.587  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.590  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.604  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.607  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.612  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.614  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.629  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.631  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.637  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.641  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.655  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.658  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.663  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.665  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.679  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.682  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.687  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.690  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.704  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.707  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.714  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.719  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.733  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.736  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.741  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.743  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.758  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.760  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.765  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.767  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.781  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.783  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.788  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.791  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.805  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.807  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.812  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.814  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.829  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.831  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.836  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.839  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.853  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.856  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.863  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.868  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.882  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.884  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.889  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.892  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.906  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.908  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.913  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.916  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.930  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.932  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.937  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.940  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.955  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.957  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.962  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.965  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.980  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.982  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.987  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:07.990  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.004  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.007  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.014  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.019  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.034  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.036  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.042  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.044  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.058  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.060  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.065  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.068  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.081  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.084  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.089  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.092  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.105  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.108  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.113  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.115  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.129  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.132  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.137  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.139  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.153  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.156  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.163  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.168  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.182  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.184  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.186  8259  8272 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-cpu_ft4/ft_int4_cpu.litertlm_1793438995_164626432.text_encoder.xnnpack_cache'.
+10-31 03:36:08.194  8259  8272 I tflite  : Replacing 765 out of 1011 node(s) with delegate (TfLiteXNNPackDelegate) node, yielding 339 partitions for subgraph 1 (encoder_1x128).
+10-31 03:36:08.219  8259  8272 I tflite  : Replacing 765 out of 1011 node(s) with delegate (TfLiteXNNPackDelegate) node, yielding 339 partitions for subgraph 3 (encoder_1x256).
+10-31 03:36:08.244  8259  8272 I tflite  : Replacing 765 out of 1011 node(s) with delegate (TfLiteXNNPackDelegate) node, yielding 339 partitions for subgraph 4 (encoder_1x512).
+10-31 03:36:08.269  8259  8272 I litert  : [environment.cc:36] Creating LiteRT environment with options
+10-31 03:36:08.269  8259  8272 W litert  : [npu_registry.cc:34] NPU accelerator could not be loaded and registered: kLiteRtStatusErrorNotFound.
+10-31 03:36:08.269  8259  8272 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtGpuAccelerator.so).
+10-31 03:36:08.270  8259  8272 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtClGlAccelerator.so).
+10-31 03:36:08.270  8259  8272 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtOpenClAccelerator.so).
+10-31 03:36:08.271  8259  8272 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtWebGpuAccelerator.so).
+10-31 03:36:08.271  8259  8272 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtVulkanAccelerator.so).
+10-31 03:36:08.272  8259  8272 W litert  : [gpu_registry.cc:179] GPU accelerator could not be loaded and registered.
+10-31 03:36:08.272  8259  8272 I litert  : [accelerator_registry.cc:54] RegisterAccelerator: ptr=0xb400006f6c71ca20, name=CpuAccelerator
+10-31 03:36:08.272  8259  8272 I litert  : [cpu_registry.cc:75] XNNPACK CPU accelerator registered.
+10-31 03:36:08.311  8259  8272 I tflite  : Replacing 2649 out of 2749 node(s) with delegate (TfLiteXNNPackDelegate) node, yielding 3 partitions for subgraph 1 (encoder_1x128).
+10-31 03:36:12.208  2573  7007 I ActivityManager: Process com.samsung.euicc (pid 7891) has died: fg  SVC (2391,4556)
+10-31 03:36:34.979  8259  8272 I litert  : [accelerator_registry.cc:43] DestroyAccelerator: ptr=0xb400006f6c6b2ad0, name=CpuAccelerator
+10-31 03:36:34.986  2573  2687 I ActivityManager: Force stopping dev.litetune.eg2npu appid=10358 user=0: finished inst
+10-31 03:36:34.987  2573  2687 I ActivityManager: Killing 8259:dev.litetune.eg2npu/u0a358 (adj 0): stop dev.litetune.eg2npu due to finished inst

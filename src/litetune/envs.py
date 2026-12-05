@@ -2916,6 +2916,8 @@ def cached_environments() -> list[CachedEnv]:
             EMBED_TRAIN,
             NPU_QUALCOMM,
             NPU_LLM,
+            EMBED_EXPORT,
+            NPU_INTEL,
         )
     }
     out = [
@@ -3981,4 +3983,84 @@ NPU_LLM = StageEnv(
     pip_options=("--no-cache-dir",),
     provision_variables=NPU_QUALCOMM.provision_variables,
     installed_files=NPU_QUALCOMM.installed_files,
+)
+
+# The environment `convert` writes an EmbeddingGemma 2 file in (`embedding_export`): the graft,
+# the towers, Google's file fetched, an image checkpoint's splice, and an Intel NPU compile's
+# cut and pack (`npu_intel`). Its own, without EXPORT's litert-torch, because litert-torch
+# requires litert-converter, which publishes no Windows wheel (`wheels`), and the Intel compile
+# runs on Windows x86-64 (it needs no NPU). Nothing here imports litert-torch: the scripts
+# import numpy, huggingface_hub and litert_lm_builder, and the Intel cut ai_edge_litert's
+# schema and flatbuffers. The versions are the ones EXPORT resolved to for those packages
+# (`pip freeze` of its environment on this project's Mac, 2026-12-04); on one banking77 text
+# checkpoint (2026-12-04) the int8 and int4 files written here equalled EXPORT's section by
+# section, the headers differing only in the uuid and creation_timestamp litert-lm-builder
+# stamps on every pack. numpy 2.0.2 has no wheel for Python 3.13 or later (`wheels`), so this
+# environment installs on 3.12 at the newest. protobuf is pinned because litert_lm_builder
+# serialises the metadata with it. ai-edge-litert 2.3.0 rather than EXPORT's nightly: its
+# schema module is the one the Intel compile environment (`NPU_INTEL`) reads the cut with.
+EMBED_EXPORT = StageEnv(
+    name="embed-export",
+    requirements=(
+        "litert-lm-builder==0.18.0",
+        "numpy==2.0.2",
+        "huggingface-hub==1.33.0",
+        "protobuf==7.36.2",
+        "flatbuffers==25.12.19",
+        "ai-edge-litert==2.3.0",
+    ),
+)
+
+# `convert --npu PTL|LNL` (npu_intel): LiteRT's AOT compiler with the Intel OpenVINO plugin, on
+# the Windows x86-64 machine litetune runs on. The versions are the `pip freeze` of the
+# environment the 2026-11-01 compiles measured in MEASUREMENTS.md ran in. numpy 2.5.4 has no
+# wheel below Python 3.12 (`wheels`), and EMBED_EXPORT's numpy 2.0.2 none from 3.13: the Intel
+# convert, which needs both, runs on Python 3.12 exactly.
+#
+# ai-edge-litert-sdk-intel 2.3.0 is published as a source distribution only. Its setup.py
+# downloads OpenVINO 2026.3.1's Windows archive while it builds and copies the two NPU compiler
+# DLLs the openvino wheel lacks into its `data` directory; it skips the download when
+# SKIP_SDK_DOWNLOAD is set, and takes another archive when LITERT_OV_OS_ID names one. Both
+# are cleared for the install, pip keeps no wheel it built (`--no-cache-dir`), the two DLLs
+# must be there afterwards (`installed_files`), and the compile compares their sha256 with
+# `npu_intel.NPU_COMPILER_DLLS` before it compiles anything. The sdist is installed from its
+# exact file by sha256; everything else must come as a wheel.
+INTEL_SDK_SDIST_SHA256 = "906b408dfa4942f90ef2fdbb83b7f488f411745b2f748b1a706e1eeff9d7daa7"
+INTEL_SDK_SDIST_URL = (
+    "https://files.pythonhosted.org/packages/0a/0e/"
+    "8fe2dbf979f2be7397739100915577b8dc00a44882a3a1051be07949e9d9/"
+    "ai_edge_litert_sdk_intel-2.3.0.tar.gz"
+)
+_INTEL_SDK_DATA = "Lib/site-packages/ai_edge_litert_sdk_intel/data"
+NPU_INTEL = StageEnv(
+    name="npu-intel",
+    requirements=(
+        "ai-edge-litert==2.3.0",
+        "ai-edge-litert-sdk-intel==2.3.0",
+        "openvino==2026.3.1",
+        "openvino-telemetry==2025.2.0",
+        "flatbuffers==25.12.19",
+        "numpy==2.5.4",
+        "ml-dtypes==0.6.0",
+        "protobuf==7.36.2",
+        "backports-strenum==1.2.8",
+        "tqdm==4.70.1",
+        "typing-extensions==4.16.0",
+    ),
+    install_as=(
+        (
+            "ai-edge-litert-sdk-intel==2.3.0",
+            f"ai-edge-litert-sdk-intel @ {INTEL_SDK_SDIST_URL}#sha256={INTEL_SDK_SDIST_SHA256}",
+        ),
+    ),
+    pip_options=(
+        "--no-cache-dir",
+        "--only-binary=:all:",
+        "--no-binary=ai-edge-litert-sdk-intel",
+    ),
+    provision_variables=(("SKIP_SDK_DOWNLOAD", ""), ("LITERT_OV_OS_ID", "")),
+    installed_files=(
+        f"{_INTEL_SDK_DATA}/openvino_intel_npu_compiler.dll",
+        f"{_INTEL_SDK_DATA}/openvino_intel_npu_compiler_loader.dll",
+    ),
 )

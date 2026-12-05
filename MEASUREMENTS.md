@@ -2687,6 +2687,37 @@ CPU file on the same texts: cosine 0.787 (mean). Loading took 0.67 s on the NPU 
 1.0 s on the phone's CPU; the peak resident memory was 421–423 MiB on the NPU and 511 MiB on
 the CPU. No text was longer than 105 tokens, so only the 128-token signature ran.
 
+## EmbeddingGemma 2: `convert --npu` and `verify --backend npu` with no device flags
+
+Measured 2026-12-04, once each, to show that the commands run where they are documented to:
+litetune itself on the Windows machine with the Intel NPU, and on a Mac with a Qualcomm phone
+that `adb` reaches. The task is small on purpose: six banking77 intents (1,018 rows; 712
+training, 204 held out), on which every side scores 0.9902, so the table shows that each
+file ran whole on its NPU, not how well a decider does.
+
+- **Panther Lake** (Core Ultra X7 358H, Windows 11, Python 3.12): `prepare`, `tune` (on the
+  CPU), `convert --weights int8 --npu PTL` and `verify --backend npu --with-base`, all in one
+  litetune install on that laptop, started from a session over `ssh`. The compile took 249 s
+  and wrote a 697,597,952-byte file.
+- **Lunar Lake** (Core Ultra 7 258V, Windows 11, Python 3.12): `convert --weights int8 --npu
+  LNL` and `verify --backend npu` of a checkpoint tuned on a Mac, likewise over `ssh`. The
+  compile took 342 s; the file is 693,714,944 bytes. Google publishes no LNL file to compare.
+- **SM8750**: the same Mac checkpoint, `convert --weights int8 --npu SM8750` on a Linux x86-64
+  machine (one DISPATCH_OP per signature over one QNN context 1.241x the encoder's weights;
+  311,721,984 bytes), then `verify --backend npu --with-base` on a Mac with a Galaxy S25
+  Ultra (SM-S938U1, Android 15) attached through `adb` beside another phone, picked by
+  `ANDROID_SERIAL`. The phone was left with neither runner package nor the run's directory.
+
+| NPU | candidate, k=10 | cost | cosine to float32, mean / min | ms per text | Google's NPU file, k=10 |
+|---|---|---|---|---|---|
+| Panther Lake | 0.9902 | 0.0000 | 0.99919 / 0.98739 | 12.1 | 0.9951 |
+| Lunar Lake | 0.9902 | 0.0000 | 0.99918 / 0.98635 | 14.07 | — |
+| SM8750 | 0.9902 | 0.0000 | 0.99967 / 0.99757 | 9.54 | 0.9951 |
+
+On every NPU the runtime showed all four encoder signatures on the NPU and the first text
+embedded twice gave the same vector. On Panther Lake the same int8 file on that laptop's CPU
+(`verify` without `--backend npu`) took 78.73 ms per text.
+
 ## EmbeddingGemma 2 on images: beans
 
 Measured 2026-11-04, once: litetune's own stages, `prepare` → `tune` → `convert`

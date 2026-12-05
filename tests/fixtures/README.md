@@ -39,3 +39,21 @@ were never trained.
 |---|---|---|---|
 | `abcd` (state, option ids and descriptions) | `asappresearch/abcd` (GitHub), `data/abcd_v1.1.json.gz` | `6b8700ce67c6b37b062dd7a60abc76d7ef832a97` | MIT |
 | `clinc151 in scope`, `clinc151 out of scope` (states and intent ids) | `clinc/clinc_oos` (Hugging Face), config `plus` | `155b9c710419136e17307b80d0a13e68cd46b4ec` | CC BY 3.0 (Larson et al., 2019) |
+
+`qualcomm-npu-logcat/` holds lines of the logcat dumps the hand-made Qualcomm NPU
+measurements saved (in the project tree, not this repository:
+`measurements/2026-10-31-eg2-npu-aot/device/` and
+`measurements/2026-11-04-eg2-image-npu/device/`, a Galaxy S25 Ultra, SM8750), each
+line byte for byte and in its order: every `litert` and `tflite` line of the
+harness's process, its FastRPC "Created user PD" line, its two FastRPC lines that name
+the HTP Skel the DSP read and opened, and up to six
+`ActivityManager` lines of another process. `litetune.device_runner`'s Qualcomm
+log reader is tested on them.
+
+| file | measured run |
+|---|---|
+| `text-npu-c4b.logcat.txt` | `2026-10-31-eg2-npu-aot/device/pa3q-35-c4b/npu_lt_c4b.logcat.txt` |
+| `text-npu-google.logcat.txt` | `2026-10-31-eg2-npu-aot/device/pa3q-35/npu_google.logcat.txt` |
+| `text-cpu.logcat.txt` | `2026-10-31-eg2-npu-aot/device/pa3q-35/cpu_ft4.logcat.txt` |
+| `image-npu-ours.logcat.txt` | `2026-11-04-eg2-image-npu/device/ours_npu.logcat.txt` |
+| `image-npu-google.logcat.txt` | `2026-11-04-eg2-image-npu/device/google_npu.logcat.txt` |

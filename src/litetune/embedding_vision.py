@@ -88,7 +88,7 @@ TEXT_KINDS: tuple[str, ...] = ("TFLiteModel", "TFLiteWeights")
 
 @dataclass(frozen=True)
 class GoogleNpuFile:
-    """One of Google's Qualcomm builds of the text-vision file, at `VISION_REVISION`."""
+    """One of Google's NPU builds of the text-vision file, at `VISION_REVISION`."""
 
     soc: str
     filename: str
@@ -133,6 +133,19 @@ VISION_NPU_FILES: dict[str, GoogleNpuFile] = {
         ("SM8850", "661369235aa9fc23cf04a213d4e445c4634073832279f5a261ed22650a8ebc5b", 462_536_704),
     )
 }
+# Google's Intel Panther Lake build of the same file, at the same revision (the Hub's LFS
+# sha256 and size, listed 2026-11-05). Its splice on 2026-11-05 read seven sections: the
+# metadata, the tokenizer, the embedder graph (no weights section), and the text encoder,
+# vision encoder, vision adapter and end_of_vision graphs; the vision encoder is one
+# DISPATCH_OP per signature. The splice measured on a PTL NPU replaced its text encoder this
+# way (MEASUREMENTS.md, "The same fine-tune on Intel Panther Lake and Lunar Lake"). There is
+# no Lunar Lake build at this revision.
+VISION_NPU_FILES["PTL"] = GoogleNpuFile(
+    "PTL",
+    "embeddinggemma-2-text-vision-440m_Intel_PTL.litertlm",
+    "7f4c104b30ea6185516439aef534b84d9e7066366112506d5d8843e350fd08c9",
+    752_061_108,
+)
 # What the NPU splice takes from the compile: the compiled text encoder, which has no
 # weights section; the embedder and every other section stay Google's.
 NPU_PARTS: tuple[str, ...] = ("text_encoder",)

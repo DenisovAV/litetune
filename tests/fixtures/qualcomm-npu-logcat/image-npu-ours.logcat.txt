@@ -1,0 +1,165 @@
+11-04 16:20:00.827  2576  5007 I ActivityManager: Force stopping dev.litetune.eg2npu appid=10349 user=0: start instr
+11-04 16:20:00.844  2576  2868 I ActivityManager: Start proc 14250:dev.litetune.eg2npu/u0a349 for added application dev.litetune.eg2npu
+11-04 16:20:00.943  2576  5026 I ActivityManager: Changes in 10349 19 to 4, 0 to 62
+11-04 16:20:01.118 14250 14266 I litert  : [environment.cc:36] Creating LiteRT environment with options
+11-04 16:20:01.118 14250 14266 I litert  : [accelerator_registry.cc:54] RegisterAccelerator: ptr=0xb4000074abf65de0, name=NpuAccelerator
+11-04 16:20:01.118 14250 14266 I litert  : [npu_registry.cc:30] NPU accelerator registered.
+11-04 16:20:01.118 14250 14266 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtGpuAccelerator.so).
+11-04 16:20:01.118 14250 14266 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtClGlAccelerator.so).
+11-04 16:20:01.118 14250 14266 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtOpenClAccelerator.so).
+11-04 16:20:01.119 14250 14266 I litert  : [accelerator_registry.cc:54] RegisterAccelerator: ptr=0xb4000074abf65830, name=GPU OpenCL
+11-04 16:20:01.119 14250 14266 I litert  : [tensor_buffer_registry.cc:54] Custom tensor buffer handler is registered for buffer type OpenClBuffer
+11-04 16:20:01.119 14250 14266 I litert  : [tensor_buffer_registry.cc:54] Custom tensor buffer handler is registered for buffer type OpenClBufferFp16
+11-04 16:20:01.119 14250 14266 I litert  : [tensor_buffer_registry.cc:54] Custom tensor buffer handler is registered for buffer type OpenClTexture
+11-04 16:20:01.119 14250 14266 I litert  : [tensor_buffer_registry.cc:54] Custom tensor buffer handler is registered for buffer type OpenClTextureFp16
+11-04 16:20:01.119 14250 14266 I litert  : [tensor_buffer_registry.cc:54] Custom tensor buffer handler is registered for buffer type OpenClBufferPacked
+11-04 16:20:01.119 14250 14266 I litert  : [tensor_buffer_registry.cc:54] Custom tensor buffer handler is registered for buffer type OpenClImageBuffer
+11-04 16:20:01.119 14250 14266 I litert  : [tensor_buffer_registry.cc:54] Custom tensor buffer handler is registered for buffer type OpenClImageBufferFp16
+11-04 16:20:01.119 14250 14266 I litert  : [gpu_registry.cc:150] Dynamically loaded GPU accelerator(libLiteRtOpenClAccelerator.so) registered.
+11-04 16:20:01.119 14250 14266 I litert  : [accelerator_registry.cc:54] RegisterAccelerator: ptr=0xb4000074abf65ec0, name=CpuAccelerator
+11-04 16:20:01.119 14250 14266 I litert  : [cpu_registry.cc:75] XNNPACK CPU accelerator registered.
+11-04 16:20:01.119 14250 14266 I litert  : [environment.cc:36] Creating LiteRT environment with options
+11-04 16:20:01.119 14250 14266 W litert  : [npu_registry.cc:34] NPU accelerator could not be loaded and registered: kLiteRtStatusErrorNotFound.
+11-04 16:20:01.119 14250 14266 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtGpuAccelerator.so).
+11-04 16:20:01.120 14250 14266 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtClGlAccelerator.so).
+11-04 16:20:01.120 14250 14266 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtOpenClAccelerator.so).
+11-04 16:20:01.120 14250 14266 I litert  : [accelerator_registry.cc:54] RegisterAccelerator: ptr=0xb4000074abf6ecf0, name=GPU OpenCL
+11-04 16:20:01.120 14250 14266 I litert  : [tensor_buffer_registry.cc:54] Custom tensor buffer handler is registered for buffer type OpenClBuffer
+11-04 16:20:01.120 14250 14266 I litert  : [tensor_buffer_registry.cc:54] Custom tensor buffer handler is registered for buffer type OpenClBufferFp16
+11-04 16:20:01.120 14250 14266 I litert  : [tensor_buffer_registry.cc:54] Custom tensor buffer handler is registered for buffer type OpenClTexture
+11-04 16:20:01.120 14250 14266 I litert  : [tensor_buffer_registry.cc:54] Custom tensor buffer handler is registered for buffer type OpenClTextureFp16
+11-04 16:20:01.120 14250 14266 I litert  : [tensor_buffer_registry.cc:54] Custom tensor buffer handler is registered for buffer type OpenClBufferPacked
+11-04 16:20:01.120 14250 14266 I litert  : [tensor_buffer_registry.cc:54] Custom tensor buffer handler is registered for buffer type OpenClImageBuffer
+11-04 16:20:01.120 14250 14266 I litert  : [tensor_buffer_registry.cc:54] Custom tensor buffer handler is registered for buffer type OpenClImageBufferFp16
+11-04 16:20:01.120 14250 14266 I litert  : [gpu_registry.cc:150] Dynamically loaded GPU accelerator(libLiteRtOpenClAccelerator.so) registered.
+11-04 16:20:01.120 14250 14266 I litert  : [accelerator_registry.cc:54] RegisterAccelerator: ptr=0xb4000074abf67580, name=CpuAccelerator
+11-04 16:20:01.120 14250 14266 I litert  : [cpu_registry.cc:75] XNNPACK CPU accelerator registered.
+11-04 16:20:01.120 14250 14266 W litert  : [compiled_model.cc:815] Compiler plugin path is provided in the environment, but the model is pre-compiled. Plugins won't be applied.
+11-04 16:20:01.120 14250 14266 I litert  : [compiled_model.cc:829] Flatbuffer model initialized directly from incoming litert model.
+11-04 16:20:01.121 14250 14266 I tflite  : Initialized TensorFlow Lite runtime.
+11-04 16:20:01.121 14250 14266 I litert  : [dispatch_delegate.cc:98] DispatchDelegate::DispatchDelegate
+11-04 16:20:01.121 14250 14266 I litert  : [dispatch_accelerator.cc:138] Dispatch delegate getting hooks.
+11-04 16:20:01.121 14250 14266 I litert  : [dispatch_delegate.cc:187] Lazy initializing Dispatch API for GetHooks.
+11-04 16:20:01.121 14250 14266 I litert  : [dynamic_loading.cc:83] Found shared library: /data/app/~~fR_iBIq7DdwA9ce5EBgGOA==/dev.litetune.eg2npu-9iozx0K5uiOU1FOR8gAgqg==/lib/arm64/libLiteRtDispatch_Qualcomm.so
+11-04 16:20:01.121 14250 14266 I litert  : [litert_dispatch.cc:186] Loading shared library: /data/app/~~fR_iBIq7DdwA9ce5EBgGOA==/dev.litetune.eg2npu-9iozx0K5uiOU1FOR8gAgqg==/lib/arm64/libLiteRtDispatch_Qualcomm.so
+11-04 16:20:01.121 14250 14266 I litert  : [common.h:179] 
+11-04 16:20:01.121 14250 14266 I litert  : 
+11-04 16:20:01.121 14250 14266 I litert  : +------------------------------------------+
+11-04 16:20:01.121 14250 14266 I litert  : |              ::qnn::Options              |
+11-04 16:20:01.121 14250 14266 I litert  : +------------------------------------------+
+11-04 16:20:01.121 14250 14266 I litert  : [GENERAL]
+11-04 16:20:01.121 14250 14266 I litert  :   LogLevel                 : Off(0)
+11-04 16:20:01.121 14250 14266 I litert  :   BackendType              : Htp(2)
+11-04 16:20:01.121 14250 14266 I litert  :   Profiling                : Off(0)
+11-04 16:20:01.121 14250 14266 I litert  :   QnnLibDir                :
+11-04 16:20:01.121 14250 14266 I litert  :   DspSkelDir               :
+11-04 16:20:01.121 14250 14266 I litert  :   UseInt64BiasAsInt32      : true
+11-04 16:20:01.121 14250 14266 I litert  :   EnableWeightSharing      : false
+11-04 16:20:01.121 14250 14266 I litert  :   EnableJustInTime         : false
+11-04 16:20:01.121 14250 14266 I litert  :   GraphPriority            : Default(0)
+11-04 16:20:01.121 14250 14266 I litert  :   GraphIOTensorMemType     : MemHandle(1)
+11-04 16:20:01.121 14250 14266 I litert  :   CustomOpPackage          :
+11-04 16:20:01.121 14250 14266 I litert  :     name                   :
+11-04 16:20:01.121 14250 14266 I litert  :     interface_provider     :
+11-04 16:20:01.121 14250 14266 I litert  :     compile_package_path   :
+11-04 16:20:01.121 14250 14266 I litert  :     dispatch_package_path  :
+11-04 16:20:01.121 14250 14266 I litert  :     target                 :
+11-04 16:20:01.121 14250 14266 I litert  :     GraphTransform         :
+11-04 16:20:01.121 14250 14266 I litert  : [HTP]
+11-04 16:20:01.121 14250 14266 I litert  :   UseConvHMX               : true
+11-04 16:20:01.121 14250 14266 I litert  :   UseFoldReLU              : true
+11-04 16:20:01.121 14250 14266 I litert  :   HtpDlbc                  : false
+11-04 16:20:01.121 14250 14266 I litert  :   HtpDlbcWeights           : false
+11-04 16:20:01.121 14250 14266 I litert  :   HtpPPoint                : 0
+11-04 16:20:01.121 14250 14266 I litert  :   HtpPerformanceMode       : Burst(2)
+11-04 16:20:01.121 14250 14266 I litert  :   HtpPerfCtrlMode          : Manual(0)
+11-04 16:20:01.121 14250 14266 I litert  :   HtpPdSession             : Unsigned(0)
+11-04 16:20:01.121 14250 14266 I litert  :   VtcmSize   
+11-04 16:20:01.121 14250 14266 I litert  : [qnn_manager.cc:508] Configuring ADSP_LIBRARY_PATH with dir: /data/app/~~fR_iBIq7DdwA9ce5EBgGOA==/dev.litetune.eg2npu-9iozx0K5uiOU1FOR8gAgqg==/lib/arm64
+11-04 16:20:01.121 14250 14266 I litert  : [qnn_manager.cc:163] Loading qnn shared library from "/data/app/~~fR_iBIq7DdwA9ce5EBgGOA==/dev.litetune.eg2npu-9iozx0K5uiOU1FOR8gAgqg==/lib/arm64/libQnnSystem.so"
+11-04 16:20:01.123 14250 14266 I litert  : [qnn_manager.cc:163] Loading qnn shared library from "/data/app/~~fR_iBIq7DdwA9ce5EBgGOA==/dev.litetune.eg2npu-9iozx0K5uiOU1FOR8gAgqg==/lib/arm64/libQnnHtp.so"
+11-04 16:20:01.123 14250 14266 I litert  : [qnn_manager.cc:200] Loaded qnn shared library
+11-04 16:20:01.165 14250 14266 I dev.litetune.eg2npu: vendor/qcom/proprietary/adsprpc/src/fastrpc_apps_user.c:3948: Created user PD on domain 3, dbg_trace 0x0, enabled attr=> RPC timeout:0, Dbg Mode:N, CRC:N, Unsigned:Y, Signed:N, Adapt QOS:N, PD dump: (Config:N, Dbg:N), Perf: (Kernel:N, DSP:N), Iregion:N, QTF:N, UAF:N userPD initmem len:0x500000, Log pkt: N
+11-04 16:20:01.178 14250 14271 I dev.litetune.eg2npu: vendor/qcom/proprietary/adsprpc/src/apps_std_imp.c:1160: Successfully opened file /data/app/~~fR_iBIq7DdwA9ce5EBgGOA==/dev.litetune.eg2npu-9iozx0K5uiOU1FOR8gAgqg==/lib/arm64/./libQnnHtpV79Skel.so
+11-04 16:20:01.216 14250 14266 I dev.litetune.eg2npu: vendor/qcom/proprietary/adsprpc/src/fastrpc_apps_user.c:1800: remote_handle64_open: opened handle 0xb40000741c029fd0 (remote 0x2d2f40) for file:///libQnnHtpV79Skel.so?qnn_2_50_0_skel_handle_invoke&_modver=1.0&_dom=cdsp on domain 3 (spawn time 31499 us, load time 48150 us), refs 1
+11-04 16:20:01.234 14250 14266 I litert  : [compiled_model.cc:1065] Accelerator returned null hooks.
+11-04 16:20:01.234 14250 14266 I litert  : [dispatch_delegate.cc:128] DispatchDelegate::Initialize vision_70
+11-04 16:20:01.234 14250 14266 I tflite  : Replacing 1 out of 1 node(s) with delegate (DispatchDelegate) node, yielding 1 partitions for subgraph 1 (vision_70).
+11-04 16:20:01.234 14250 14266 I litert  : [context_binary_info.cc:231] Context binary SDK version matches current SDK: 2.50.0
+11-04 16:20:01.234 14250 14266 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_0
+11-04 16:20:01.234 14250 14266 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_1
+11-04 16:20:01.234 14250 14266 I litert  : [litert_dispatch_device_context.cc:248] Creating new QNN context for bytecode 0x71e68ccbc0 (size 257392640)
+11-04 16:20:01.627 14250 14266 I tflite  : Created TensorFlow Lite XNNPACK delegate for CPU.
+11-04 16:20:01.627 14250 14266 I litert  : [compiled_model.cc:1393] Failed to apply compiler plugins: No compiler plugin found
+11-04 16:20:01.627 14250 14266 I litert  : [compiled_model.cc:829] Flatbuffer model initialized directly from incoming litert model.
+11-04 16:20:01.628 14250 14266 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-ours_npu/beans_int8_SM8750.litertlm_1793803689_503611392.vision_adapter.xnnpack_cache'.
+11-04 16:20:01.628 14250 14266 I tflite  : XNNPack weight cache build for '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-ours_npu/beans_int8_SM8750.litertlm_1793803689_503611392.vision_adapter.xnnpack_cache' started.
+11-04 16:20:01.628 14250 14266 I tflite  : Replacing 1 out of 3 node(s) with delegate (TfLiteXNNPackDelegate) node, yielding 2 partitions for subgraph 1 (vision_adapter_70).
+11-04 16:20:01.630 14250 14266 I tflite  : XNNPack weight cache: written to '/data/user/0/dev.litetune.eg2npu/cache/eg2npu-ours_npu/beans_int8_SM8750.litertlm_1793803689_503611392.vision_adapter.xnnpack_cache'.
+11-04 16:20:01.631 14250 14266 W litert  : [compiled_model.cc:1393] Failed to apply compiler plugins: No compiler plugin found
+11-04 16:20:01.631 14250 14266 I litert  : [compiled_model.cc:829] Flatbuffer model initialized directly from incoming litert model.
+11-04 16:20:01.633 14250 14266 I tflite  : Replacing 2 out of 8 node(s) with delegate (TfLiteXNNPackDelegate) node, yielding 2 partitions for subgraph 0 (main).
+11-04 16:20:01.633 14250 14266 W litert  : [compiled_model.cc:1393] Failed to apply compiler plugins: No compiler plugin found
+11-04 16:20:01.633 14250 14266 I litert  : [compiled_model.cc:829] Flatbuffer model initialized directly from incoming litert model.
+11-04 16:20:01.633 14250 14266 I litert  : [compiled_model.cc:1856] Tracked constant output tensor eoi_embedding with locked address
+11-04 16:20:01.633 14250 14266 W litert  : [compiled_model.cc:815] Compiler plugin path is provided in the environment, but the model is pre-compiled. Plugins won't be applied.
+11-04 16:20:01.633 14250 14266 I litert  : [compiled_model.cc:829] Flatbuffer model initialized directly from incoming litert model.
+11-04 16:20:01.633 14250 14266 I litert  : [dispatch_delegate.cc:98] DispatchDelegate::DispatchDelegate
+11-04 16:20:01.633 14250 14266 I litert  : [dispatch_accelerator.cc:138] Dispatch delegate getting hooks.
+11-04 16:20:01.633 14250 14266 I litert  : [dispatch_delegate.cc:187] Lazy initializing Dispatch API for GetHooks.
+11-04 16:20:01.633 14250 14266 I litert  : [compiled_model.cc:1065] Accelerator returned null hooks.
+11-04 16:20:01.634 14250 14266 I litert  : [dispatch_delegate.cc:128] DispatchDelegate::Initialize encoder_1x128
+11-04 16:20:01.634 14250 14266 I tflite  : Replacing 1 out of 1 node(s) with delegate (DispatchDelegate) node, yielding 1 partitions for subgraph 0 (encoder_1x128).
+11-04 16:20:01.634 14250 14266 I litert  : [context_binary_info.cc:231] Context binary SDK version matches current SDK: 2.50.0
+11-04 16:20:01.634 14250 14266 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_0
+11-04 16:20:01.634 14250 14266 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_1
+11-04 16:20:01.634 14250 14266 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_2
+11-04 16:20:01.634 14250 14266 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_3
+11-04 16:20:01.634 14250 14266 I litert  : [litert_dispatch_device_context.cc:248] Creating new QNN context for bytecode 0x71f5e45ed0 (size 169582592)
+11-04 16:20:01.947 14250 14266 I litert  : [dispatch_delegate.cc:128] DispatchDelegate::Initialize encoder_1x256
+11-04 16:20:01.947 14250 14266 I tflite  : Replacing 1 out of 1 node(s) with delegate (DispatchDelegate) node, yielding 1 partitions for subgraph 1 (encoder_1x256).
+11-04 16:20:01.947 14250 14266 I litert  : [context_binary_info.cc:231] Context binary SDK version matches current SDK: 2.50.0
+11-04 16:20:01.947 14250 14266 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_0
+11-04 16:20:01.947 14250 14266 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_1
+11-04 16:20:01.947 14250 14266 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_2
+11-04 16:20:01.947 14250 14266 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_3
+11-04 16:20:01.947 14250 14266 I litert  : [litert_dispatch_device_context.cc:243] Reusing cached QNN context for bytecode 0x71f5e45ed0 (size 169582592)
+11-04 16:20:01.947 14250 14266 I litert  : [dispatch_delegate.cc:128] DispatchDelegate::Initialize encoder_1x512
+11-04 16:20:01.947 14250 14266 I tflite  : Replacing 1 out of 1 node(s) with delegate (DispatchDelegate) node, yielding 1 partitions for subgraph 2 (encoder_1x512).
+11-04 16:20:01.947 14250 14266 I litert  : [context_binary_info.cc:231] Context binary SDK version matches current SDK: 2.50.0
+11-04 16:20:01.947 14250 14266 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_0
+11-04 16:20:01.947 14250 14266 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_1
+11-04 16:20:01.947 14250 14266 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_2
+11-04 16:20:01.948 14250 14266 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_3
+11-04 16:20:01.948 14250 14266 I litert  : [litert_dispatch_device_context.cc:243] Reusing cached QNN context for bytecode 0x71f5e45ed0 (size 169582592)
+11-04 16:20:01.948 14250 14266 I litert  : [dispatch_delegate.cc:128] DispatchDelegate::Initialize encoder_1x1024
+11-04 16:20:01.948 14250 14266 I tflite  : Replacing 1 out of 1 node(s) with delegate (DispatchDelegate) node, yielding 1 partitions for subgraph 3 (encoder_1x1024).
+11-04 16:20:01.948 14250 14266 I litert  : [context_binary_info.cc:231] Context binary SDK version matches current SDK: 2.50.0
+11-04 16:20:01.948 14250 14266 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_0
+11-04 16:20:01.948 14250 14266 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_1
+11-04 16:20:01.948 14250 14266 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_2
+11-04 16:20:01.948 14250 14266 I litert  : [context_binary_info.cc:112] Found qnn graph: qnn_partition_3
+11-04 16:20:01.948 14250 14266 I litert  : [litert_dispatch_device_context.cc:243] Reusing cached QNN context for bytecode 0x71f5e45ed0 (size 169582592)
+11-04 16:20:02.169 14250 14266 I litert  : [environment.cc:36] Creating LiteRT environment with options
+11-04 16:20:02.169 14250 14266 W litert  : [npu_registry.cc:34] NPU accelerator could not be loaded and registered: kLiteRtStatusErrorNotFound.
+11-04 16:20:02.169 14250 14266 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtGpuAccelerator.so).
+11-04 16:20:02.170 14250 14266 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtClGlAccelerator.so).
+11-04 16:20:02.170 14250 14266 I litert  : [gpu_registry.cc:142] Attempting to load GPU accelerator(libLiteRtOpenClAccelerator.so).
+11-04 16:20:02.170 14250 14266 I litert  : [accelerator_registry.cc:54] RegisterAccelerator: ptr=0xb4000074abf748d0, name=GPU OpenCL
+11-04 16:20:02.170 14250 14266 I litert  : [tensor_buffer_registry.cc:54] Custom tensor buffer handler is registered for buffer type OpenClBuffer
+11-04 16:20:02.170 14250 14266 I litert  : [tensor_buffer_registry.cc:54] Custom tensor buffer handler is registered for buffer type OpenClBufferFp16
+11-04 16:20:02.170 14250 14266 I litert  : [tensor_buffer_registry.cc:54] Custom tensor buffer handler is registered for buffer type OpenClTexture
+11-04 16:20:02.170 14250 14266 I litert  : [tensor_buffer_registry.cc:54] Custom tensor buffer handler is registered for buffer type OpenClTextureFp16
+11-04 16:20:02.170 14250 14266 I litert  : [tensor_buffer_registry.cc:54] Custom tensor buffer handler is registered for buffer type OpenClBufferPacked
+11-04 16:20:02.170 14250 14266 I litert  : [tensor_buffer_registry.cc:54] Custom tensor buffer handler is registered for buffer type OpenClImageBuffer
+11-04 16:20:02.170 14250 14266 I litert  : [tensor_buffer_registry.cc:54] Custom tensor buffer handler is registered for buffer type OpenClImageBufferFp16
+11-04 16:20:02.170 14250 14266 I litert  : [gpu_registry.cc:150] Dynamically loaded GPU accelerator(libLiteRtOpenClAccelerator.so) registered.
+11-04 16:20:02.170 14250 14266 I litert  : [accelerator_registry.cc:54] RegisterAccelerator: ptr=0xb4000074abf74630, name=CpuAccelerator
+11-04 16:20:02.170 14250 14266 I litert  : [cpu_registry.cc:75] XNNPACK CPU accelerator registered.
+11-04 16:20:02.231 14250 14266 I tflite  : Replacing 13 out of 13 node(s) with delegate (TfLiteXNNPackDelegate) node, yielding 1 partitions for subgraph 1 (vision_adapter_70).
+11-04 16:20:38.460  2576  3466 W ActivityManager: Unable to start service Intent { flg=0x4 cmp=com.wssyncmldm/com.idm.fotaagent.restapi.registration.context.SchedulableRegistration$RegistrationJobService } U=0: not found
+11-04 16:20:38.460  2576  3466 W ActivityManager: Unbind failed: could not find connection for android.app.LoadedApk$ServiceDispatcher$InnerConnection@4183b90
+11-04 16:20:38.460  2576  3466 W ActivityManager: Unable to start service Intent { flg=0x4 cmp=com.google.android.configupdater/.MainJobService } U=0: not found
+11-04 16:21:25.543 14250 14266 I litert  : [accelerator_registry.cc:43] DestroyAccelerator: ptr=0xb4000074abf65ec0, name=CpuAccelerator
+11-04 16:21:25.543 14250 14266 I litert  : [accelerator_registry.cc:43] DestroyAccelerator: ptr=0xb4000074abf65830, name=GPU OpenCL
+11-04 16:21:25.543 14250 14266 I litert  : [accelerator_registry.cc:43] DestroyAccelerator: ptr=0xb4000074abf65de0, name=NpuAccelerator

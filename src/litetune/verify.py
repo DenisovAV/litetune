@@ -267,6 +267,7 @@ class VerifyRequest:
                 ("--train-data", self.train_data is not None),
                 ("--base-litertlm", self.base_litertlm is not None),
                 ("--with-base", self.with_base),
+                ("--backend npu", self.backend == "npu"),
             )
             if given
         )
