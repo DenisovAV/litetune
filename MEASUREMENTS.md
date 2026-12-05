@@ -3771,3 +3771,67 @@ FunctionGemma emotion). Files: the 1B int8 base is 1,026.3 MB and each adapter 1
 Not measured: GPU, NPU (a base with slots is not compiled for one), Gemma 3 1B and FunctionGemma
 on a Mac, ranks other than 16, and a runtime built from the public LiteRT-LM source, which at
 v0.20.0 answers a text LoRA with "Lora is not supported." (`resource_manager.cc`).
+
+**In an app, through litertlm_dart 0.20.1.** Measured 2026-12-05. litertlm_dart 0.20.1 from
+pub.dev fetches the native build `native-v0.20.1`: LiteRT-LM v0.20.1 with that package's
+patches, among them a backport of LiteRT-LM PR #2508 that loads a text LoRA. litetune 0.10.3
+built the files, Gemma 3 270M on emotion as above: slotted bases at rank 16 in float32 and
+`dynamic_wi8_afp32`, one adapter (q, k, v, o, two epochs) written by `convert --for-base` for the
+int8 base and used on both, and the merged twins (`convert --lora-slots 0`, both recipes). Each
+run went two ways on the package's native library:
+
+- scores, the protocol of the parity table above: litetune's runtime scoring sequence (the prompt
+  rendered by a conversation, prefilled in a session without a prompt template, a checkpoint,
+  each option and the end of turn scored, a rewind) through the package's raw C API bindings,
+  the file on every session and the rank on the engine;
+- answers, as an app gets them through the public API: `EngineConfig(loraRank: 16)`, per row a
+  new `Conversation` with `ConversationConfig(loraConfig: LoraConfig(loraPath: …))` and a greedy
+  sampler, `sendMessage`, at most 16 output tokens.
+
+The desktop is a plain Dart program (`dart run`) on a Mac mini's CPU (Apple M5 Pro, 4 threads),
+500 held-out rows. The phone is the same code as a Flutter app's integration test on a Galaxy S25
+Ultra (SM-S938U1), 200 rows. Both row sets are spread through the 1,000 held-out rows as
+`scripts/lora_parity.py` spreads them.
+
+**The file is bound.** On the first row a session with the file scored up to 17.95 nats (float32
+base) and 20.65 nats (int8 base) away from a session without it on the same engine, on the Mac and
+on the phone's CPU alike, and a second session without it was 0 nats from the first. Without the
+file the base answered in sentences ("The answer is **sadness**.", "The emotion expressed is
+**sadness**."): none of 500 answers on the Mac was an option's id, on either base. With it, all
+500 were. On the CPU no call refused the file and none raised an error.
+
+| where, recipe | rows | scores: max per token, top option agrees, accuracy merged / adapter | answers: identical, accuracy merged / adapter |
+|---|---|---|---|
+| Mac CPU, float32 | 500 | 7.1e-5 nats, 1.000, 0.924 / 0.924 | 1.000, 0.924 / 0.924 |
+| Mac CPU, int8 | 500 | 2.38 nats, 0.982, 0.910 / 0.912 | 0.982, 0.910 / 0.912 |
+| Galaxy S25 Ultra CPU, float32 | 200 | 6.9e-5 nats, 1.000, 0.895 / 0.895 | 1.000, 0.895 / 0.895 |
+| Galaxy S25 Ultra CPU, int8 | 200 | 2.00 nats, 0.975, 0.890 / 0.885 | 0.975, 0.890 / 0.885 |
+| Galaxy S25 Ultra GPU, float32 | 200 | 5.9e-5 nats, 1.000, 0.895 / 0.895 | not run |
+| Galaxy S25 Ultra GPU, int8 | 200 | 1.84 nats, 0.975, 0.905 / 0.890 | 0.975, 0.905 / 0.890 |
+
+The same files through Google's LiteRT-LM 0.20.0 wheel on another machine, whose CPU the run did
+not record (`scripts/lora_parity.py`, the same 500 rows): float32 6.2e-5 nats, top option agrees
+on every row, 0.924 both; int8 2.76 nats, 0.982, 0.906 merged and 0.912 adapter. Each option's
+total score on the Mac through litertlm_dart against the wheel: in float32 within 1.0e-4 nats,
+top option the same on all 500 rows, merged and adapter; in int8 up to 2.16 nats apart, top
+option the same on 0.992 (merged) and 0.980 (adapter) of rows. This run does not separate the
+machine from the runtime version (0.20.1 against 0.20.0) in that int8 difference.
+
+On the phone's GPU (OpenCL, Adreno) the scores ran with float32 activations and no weight cache,
+as litetune's runtime script asks; the file moved the first row by 17.95 nats (float32 base) and
+20.00 nats (int8 base), and a second session without it by 0. GPU float32 scores were within
+1.1e-4 nats per token of the phone's CPU, top option the same on all 200 rows. The answers'
+engine on the GPU first failed to start ("Failed to modify graph with delegate"), with and
+without the adapter: by default the GPU writes its weight cache beside the model, and the app
+could not write in the directory the test had put the models in (`Permission denied` on the
+`…mldrift_weight_cache.bin` file). With `EngineConfig.cacheDir` set to the app's own temporary
+directory, int8 answers ran, identical with the runtime's default activations and with float32.
+
+Per row on the phone, int8, answers took 188 ms (adapter) and 185 ms (merged) on the CPU, and
+232 ms and 251 ms with the adapter on the GPU (float32 and default activations).
+
+This run adds a phone's GPU to what the paragraph before it lists as not measured. Still not
+measured: the NPU and a runtime built from the public source (both as that paragraph says;
+litertlm_dart 0.20.1 also refuses an adapter on an NPU engine before any native call), iOS,
+litertlm_dart on Windows or Linux, a Mac's GPU, Gemma 3 1B and FunctionGemma on a Mac or through
+litertlm_dart, float32 answers on a phone's GPU, and ranks other than 16.
