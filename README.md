@@ -963,9 +963,10 @@ the same form.
   (`ConversationConfig.loraConfig`, `EngineConfig.loraRank`). Through
   litertlm_dart, in a plain Dart program on a Mac's CPU and in a Flutter app on
   a Galaxy S25 Ultra's CPU and GPU, base plus adapter scored as the merged model
-  in float32 (within 7.1e-5 nats), and on the CPU gave the same answers on every
-  row. The GPU writes its weight cache beside the model by default, so a model
-  in a directory the app cannot write needs `EngineConfig.cacheDir`. An app
+  in float32 (within 7.1e-5 nats), and in float32 on the CPU gave the same
+  answers on every row. On that phone's GPU litertlm_dart 0.20.1 wrote its
+  weight cache beside the model, so a model in a directory the app cannot write
+  needed `EngineConfig.cacheDir`. An app
   whose LiteRT-LM is built from the public v0.20.0 source does not get the
   adapter applied: that source answers a text LoRA with "Lora is not
   supported." (`resource_manager.cc`). How an app or plugin on such a build
