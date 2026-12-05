@@ -1304,12 +1304,13 @@ _WORK_PATH_KEYS = ("artifact", "companions", "sha256", "path")
 
 
 def _export_record(ran: Any) -> dict[str, Any]:
-    """`run_export`'s record, without the bundle's and template's paths and digests.
+    """`run_export`'s record, without the bundle's path and digest and the template's path.
 
     Those name files in the working directory, removed once the base is in
     place, and the digest is of the bundle before the `litetune.lora_base`
     section was written: kept, either would be mistaken for the base's own
-    (the record's top-level `artifact` and `sha256`). The command line and the
+    (the record's top-level `artifact` and `sha256`). The template's digests stay:
+    they are of the template the bundle carries. The command line and the
     request still name the working directory, as where the export ran.
     """
     record: dict[str, Any] = ran.as_dict()
