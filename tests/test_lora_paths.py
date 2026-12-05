@@ -185,6 +185,16 @@ def test_a_recipe_export_hf_does_not_take_is_refused_for_its_family(tmp_path):
         LoraBaseRequest(model="Qwen/Qwen3-0.6B", output_dir=tmp_path, recipe="dynamic_int8")
 
 
+@pytest.mark.parametrize("recipe", ["dynamic_wi4_afp32", "dynamic_wi4b32_emb8_afp32"])
+def test_an_unknown_family_takes_either_exporter_s_recipe_until_its_family_is_known(
+    tmp_path, recipe
+):
+    """`export_lora_base` refuses the family itself, with its reason."""
+    request = LoraBaseRequest(model="someone/unknown-7b", output_dir=tmp_path, recipe=recipe)
+
+    assert request.recipe == recipe
+
+
 def test_a_recipe_neither_exporter_takes_is_refused_for_an_unknown_family(tmp_path):
     with pytest.raises(LoraError, match="'fp16' is neither one"):
         LoraBaseRequest(model="someone/unknown-7b", output_dir=tmp_path, recipe="fp16")

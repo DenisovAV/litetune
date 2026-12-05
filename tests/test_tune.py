@@ -6731,7 +6731,7 @@ def test_adapter_delivery_is_refused_for_a_family_without_a_slotted_export(train
     check = check_named(result, "the adapter can be delivered at session level")
     assert check.outcome is Outcome.FAILED
     assert "--delivery merged" in check.detail
-    assert "qwen-3, qwen-2.5, minicpm5" in check.detail
+    assert "functiongemma, gemma-3-text, qwen-3, qwen-2.5, minicpm5" in check.detail
     assert trainer.calls == []
 
 
@@ -6745,6 +6745,20 @@ def test_adapter_delivery_trains_a_family_exported_through_export_hf(trainer, re
     names = [c.name for c in result.checks.checks]
     assert "the adapter can be delivered at session level" not in names
     assert trainer.calls != []
+
+
+def test_mlp_adapter_delivery_is_refused_for_a_family_without_mlp_slots(trainer, request_for):
+    """A base with MLP slots comes from Gemma 3's builder only: refused before training."""
+    request = request_for(
+        model="Qwen/Qwen3-0.6B", method="lora", delivery="adapter", adapter_targets="all"
+    )
+
+    result = run_tune(request)
+
+    check = check_named(result, "the adapter can be delivered at session level")
+    assert check.outcome is Outcome.FAILED
+    assert "--adapter-targets attention" in check.detail
+    assert trainer.calls == []
 
 
 def test_the_adapter_reference_is_the_base_reloaded_in_float32_with_the_adapter(

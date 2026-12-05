@@ -127,8 +127,17 @@ class HfEnv:
 class FakeRunExport:
     """`export.run_export`: keeps the plan, writes a bundle unless told the export failed."""
 
-    def __init__(self, failed: str | None = None):
+    def __init__(
+        self,
+        failed: str | None = None,
+        unchecked: str | None = None,
+        refused: bool = False,
+        limitations: tuple[str, ...] = (),
+    ):
         self.failed = failed
+        self.unchecked = unchecked
+        self.refused = refused
+        self.limitations = list(limitations)
         self.plans: list[export.ExportRequest] = []
         self.written: list[Path] = []
 
@@ -141,17 +150,44 @@ class FakeRunExport:
         artifact = out / "model.litertlm"
         artifact.write_bytes(b"a bundle from export_hf")
         self.written.append(artifact)
-        if self.failed:
+        produced: Path | None = artifact
+        if self.unchecked:
+            checks.add(Check.unchecked(f"export {recipe}", self.unchecked))
+            artifact.unlink()
+            produced = None
+        elif self.failed:
             checks.add(Check.failed(f"export {recipe}", self.failed))
+            if self.refused:
+                artifact.rename(artifact.with_name(artifact.name + ".refused"))
+                produced = None
         else:
             checks.add(Check.passed(f"export {recipe}", "model.litertlm"))
-        one = SimpleNamespace(artifact=artifact, gpu_activation="fp32", gpu_activation_note=None)
+        one = SimpleNamespace(
+            artifact=produced,
+            gpu_activation="fp32",
+            gpu_activation_note=None,
+            bundle_template=SimpleNamespace(text="{{ messages }}"),
+        )
+        work_path = str(artifact)
         return SimpleNamespace(
             checks=checks,
             exports=[one],
-            limitations=[],
+            limitations=list(self.limitations),
+            recommendations=[],
             chat_template=SimpleNamespace(composed_sha256="c" * 64),
-            as_dict=lambda: {"argv": request.argv(recipe, Path("template.jinja"))},
+            as_dict=lambda: {
+                "argv": request.argv(recipe, Path("template.jinja")),
+                "exports": [
+                    {
+                        "recipe": recipe,
+                        "artifact": work_path,
+                        "sha256": "f" * 64,
+                        "companions": [],
+                        "check": {"observed": {"artifact": work_path, "sha256": "f" * 64}},
+                    }
+                ],
+                "chat_template": {"path": work_path + ".jinja", "composed_sha256": "c" * 64},
+            },
         )
 
 
@@ -233,7 +269,12 @@ def test_a_passing_base_is_exported_through_export_hf_and_carries_its_section(tm
     assert record["exporter"] == "export_hf"
     assert record["base_model_revision"] == REVISION
     assert record["gpu_activation"] == {"declared": "fp32", "note": None}
-    assert record["template_sha256"] == "c" * 64
+    assert record["template_sha256"] == hashlib.sha256(b"{{ messages }}").hexdigest()
+    # run_export's own record keeps no path or digest of the removed working directory.
+    (entry,) = record["export"]["exports"]
+    assert "artifact" not in entry and "sha256" not in entry and "companions" not in entry
+    assert entry["check"]["observed"] == {}
+    assert "path" not in record["export"]["chat_template"]
     assert record["lora_base"] == expected
     # Nothing is left of the export's own working directory.
     assert sorted(p.name for p in (tmp_path / "bases" / "none").iterdir()) == [
@@ -427,6 +468,30 @@ def test_the_script_refuses_a_litert_torch_whose_sources_differ(tmp_path):
         assert f"{rel}: sha256 " in proc.stderr
 
 
+def test_the_script_refuses_a_litert_torch_missing_a_pinned_file(tmp_path):
+    package = tmp_path / "site"
+    missing = sorted(HF_PATCHED_SOURCES)[0]
+    for rel in HF_PATCHED_SOURCES:
+        path = package / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if rel != missing:
+            path.write_text("# not the pinned source\n", encoding="utf-8")
+    (package / "litert_torch" / "__init__.py").write_text("", encoding="utf-8")
+    script = tmp_path / "slots.py"
+    script.write_text(HF_SLOTS_SCRIPT, encoding="utf-8")
+
+    proc = subprocess.run(
+        [sys.executable, str(script), "16", "--", "litert-torch", "export_hf"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(package)},
+        timeout=60,
+    )
+
+    assert proc.returncode == 1
+    assert f"{missing}: [Errno 2]" in proc.stderr
+
+
 def test_the_script_passes_its_source_check_on_matching_files(tmp_path):
     """The check alone: files whose digests are the ones expected get past it, to the imports."""
     package = tmp_path / "site"
@@ -451,8 +516,9 @@ def test_the_script_passes_its_source_check_on_matching_files(tmp_path):
         timeout=60,
     )
 
+    # Past the check, the script fails on its next import, which the host lacks.
+    assert proc.returncode != 0
     assert "not the one litetune's LoRA slot patch" not in proc.stderr
-    assert "ai_edge_litert" in proc.stderr  # the next import, absent from the host
 
 
 HOOK_DRIVER = textwrap.dedent(
@@ -565,3 +631,135 @@ def test_the_hooks_add_the_bound_adapter_as_merged_weights_would(tmp_path):
     assert out["unbound_after"] == 0.0
     assert "1 of 8 hooked projections never received the bound LoRA weights" in out["bypassed"]
     assert "was traced without its LoRA inputs" in out["without"]
+
+
+def test_an_export_that_did_not_run_to_an_answer_is_unchecked_not_failed(tmp_path, monkeypatch):
+    fake = FakeRunExport(unchecked="litert-torch was killed by signal 9")
+    monkeypatch.setattr(export, "run_export", fake)
+    env = HfEnv(snapshot_dir(tmp_path), [decoder_section(4)])
+
+    result = export_base(tmp_path, env)
+
+    outcome, detail = outcome_of(result, EXPORT_CHECK)
+    assert outcome is Outcome.UNCHECKED
+    assert "killed by signal 9" in detail
+    assert result.checks.outcome is Outcome.UNCHECKED
+    assert result.artifact is None
+
+
+def test_a_refused_bundle_is_kept_beside_where_the_base_would_be(tmp_path, monkeypatch):
+    fake = FakeRunExport(failed="the bundle's template answers one message only", refused=True)
+    monkeypatch.setattr(export, "run_export", fake)
+    env = HfEnv(snapshot_dir(tmp_path), [decoder_section(4)])
+
+    result = export_base(tmp_path, env)
+
+    kept = tmp_path / "bases" / "none" / "Qwen3-0.6B.lora4.litertlm.refused"
+    outcome, detail = outcome_of(result, EXPORT_CHECK)
+    assert outcome is Outcome.FAILED
+    assert f"the refused bundle is kept at {kept}" in detail
+    assert kept.read_bytes() == b"a bundle from export_hf"
+
+
+def test_the_export_s_limitations_reach_the_result_and_its_record(tmp_path, monkeypatch):
+    fake = FakeRunExport(limitations=("llm_activation_type could not be written",))
+    monkeypatch.setattr(export, "run_export", fake)
+    env = HfEnv(snapshot_dir(tmp_path), [decoder_section(4), embedder_section()])
+
+    result = export_base(tmp_path, env)
+
+    assert result.limitations == ["llm_activation_type could not be written"]
+    assert result.record["limitations"] == ["llm_activation_type could not be written"]
+
+
+@pytest.mark.parametrize("fails", ["export", "slots"])
+def test_a_failed_run_leaves_no_earlier_base_in_place(tmp_path, monkeypatch, fails):
+    out = tmp_path / "bases" / "none"
+    out.mkdir(parents=True)
+    (out / "Qwen3-0.6B.lora4.litertlm").write_bytes(b"an earlier run's base")
+    (out / "Qwen3-0.6B.lora4.json").write_text("{}", encoding="utf-8")
+    fake = FakeRunExport(failed="exited 1" if fails == "export" else None)
+    monkeypatch.setattr(export, "run_export", fake)
+    section = decoder_section(4)
+    if fails == "slots":
+        del section["signatures"]["decode"][lora.slot_name("q", "a", 0)]
+    env = HfEnv(snapshot_dir(tmp_path), [section, embedder_section()])
+
+    result = export_base(tmp_path, env)
+
+    assert result.artifact is None
+    assert not (out / "Qwen3-0.6B.lora4.litertlm").exists()
+    assert not (out / "Qwen3-0.6B.lora4.json").exists()
+
+
+class SilentEnv(HfEnv):
+    def __init__(self, snapshot: Path, error: BaseException):
+        super().__init__(snapshot)
+        self.error = error
+
+    def run(self, argv, timeout=None, env=None):
+        self.calls.append(Path(argv[1]).name)
+        self.argv[Path(argv[1]).name] = list(argv)
+        self.timeout = timeout
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    ("error", "said"),
+    [
+        (subprocess.TimeoutExpired(["python"], 30), "gave no answer after 30 s"),
+        (FileNotFoundError("no python in the environment"), "could not run the fetch"),
+    ],
+    ids=["timeout", "no-environment"],
+)
+def test_a_fetch_that_did_not_run_is_unchecked_within_the_request_s_timeout(
+    tmp_path, run_export, error, said
+):
+    env = SilentEnv(snapshot_dir(tmp_path), error)
+    request = LoraBaseRequest(
+        model=MODEL,
+        output_dir=tmp_path / "bases",
+        recipe="none",
+        rank=4,
+        env=env,  # type: ignore[arg-type]
+        auto_provision=False,
+        timeout_s=30,
+    )
+
+    result = export_lora_base(request)
+
+    outcome, detail = outcome_of(result, EXPORT_CHECK)
+    assert outcome is Outcome.UNCHECKED
+    assert said in detail
+    assert env.timeout == 30
+    assert run_export.plans == []
+
+
+def test_a_tuned_checkpoint_whose_record_cannot_be_read_is_refused_by_name(tmp_path):
+    checkpoint = tuned_checkpoint(tmp_path)
+    (checkpoint / "litetune.json").write_text("{not json", encoding="utf-8")
+
+    with pytest.raises(lora.LoraError, match="litetune.json cannot be read"):
+        export_lora_base(
+            LoraBaseRequest(
+                model=str(checkpoint), output_dir=tmp_path / "bases", recipe="none", rank=0
+            )
+        )
+
+
+def test_a_signature_read_that_fails_leaves_no_unchecked_base(tmp_path, run_export):
+    class Unreadable(HfEnv):
+        def run(self, argv, timeout=None, env=None):
+            if Path(argv[1]).name == "signatures.py":
+                self.calls.append("signatures.py")
+                return subprocess.CompletedProcess(argv, 1, "", "Traceback: flatbuffer")
+            return super().run(argv, timeout, env)
+
+    env = Unreadable(snapshot_dir(tmp_path))
+
+    result = export_base(tmp_path, env)
+
+    outcome, detail = outcome_of(result, SLOTS_CHECK)
+    assert outcome is Outcome.FAILED
+    assert "could not read" in detail and "flatbuffer" in detail
+    assert not list((tmp_path / "bases" / "none").glob("*.litertlm"))
