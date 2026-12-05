@@ -222,6 +222,7 @@ not measured. Off such a CPU nothing changes.
 | 0.8.0 – 0.8.2 | `litert-lm==0.18.0` | unchanged; a Gemma 4 checkpoint tuned on pictures exports with the conversion pins plus `torchvision==0.29.2` | unchanged; a Gemma 4 checkpoint tuned on pictures trains with the training pins plus `torchvision==0.20.1` and `pillow==12.3.0` |
 | 0.9.0 – 0.9.1 | `litert-lm==0.19.1` | unchanged | unchanged |
 | 0.10.0 – 0.10.2 | `litert-lm==0.20.0` | unchanged | unchanged |
+| 0.10.3 | `litert-lm==0.20.0` | unchanged for an LLM; an EmbeddingGemma 2 checkpoint converts in an environment of its own, without `litert-torch`: `litert-lm-builder==0.18.0`, `numpy==2.0.2`, `huggingface-hub==1.33.0`, `protobuf==7.36.2`, `flatbuffers==25.12.19` and `ai-edge-litert==2.3.0`; `convert --npu PTL|LNL` compiles with `ai-edge-litert==2.3.0`, `ai-edge-litert-sdk-intel==2.3.0`, `openvino==2026.3.1` and the versions `envs.NPU_INTEL` pins beside them | unchanged |
 
 To reproduce a published number, install the release that took it: every section
 of MEASUREMENTS.md that `verify` produced on litert-lm 0.16.1 was taken with
@@ -1893,7 +1894,7 @@ incompatible dependencies and cannot share an interpreter.
 
 Every converted-model figure in these tables was taken on litert-lm 0.16.1, the
 runtime litetune 0.1.x pins; 0.2.0 – 0.3.0 pin 0.17.1, 0.4.0 – 0.8.2 pin 0.18.0,
-0.9.0 – 0.9.1 pin 0.19.1, and 0.10.0 – 0.10.2 pin 0.20.0.
+0.9.0 – 0.9.1 pin 0.19.1, and 0.10.0 – 0.10.3 pin 0.20.0.
 [MEASUREMENTS.md](MEASUREMENTS.md#which-runtime-a-number-was-taken-on) has the
 0.17.1 re-measurements beside the originals where there are any, and the same
 again on 0.18.0.
