@@ -3,7 +3,7 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
-## Unreleased
+## 0.10.3 — 2026-12-05
 - `convert --npu PTL|LNL` and `verify --backend npu` run on an Intel NPU on the Windows machine litetune runs on, and `verify --backend npu` on a Qualcomm phone found through adb (`ANDROID_SERIAL` when several are attached); EmbeddingGemma 2's convert now runs in an environment of its own, `embed-export` (#148).
 
 ## 0.10.2 — 2026-12-03
