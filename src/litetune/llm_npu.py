@@ -160,8 +160,10 @@ DEVICE_RUNS: dict[str, str] = {
         "(cache_length 1024), against float32 references: gemma-3-270m-it, Qwen3-0.6B and "
         "MiniCPM5-1B on needle prompts of two prefill chunks and up to the longest calibration "
         "prompt and on replies of up to 128 tokens; a banking77 fine-tune of "
-        "Qwen2.5-0.5B-Instruct on 100 intent labels only. What this family's replies held to is "
-        "among the limitations; MEASUREMENTS.md has the numbers"
+        "Qwen2.5-0.5B-Instruct on 100 intent labels only; on 2026-12-05, `verify --backend npu` "
+        "measured a banking77 fine-tune of each of the four families on that phone's NPU against "
+        "its float32 model. What this family's replies held to is among the limitations; "
+        "MEASUREMENTS.md has the numbers"
     ),
 }
 # What a reply held to on that device, per family: put in every report, so that the 128 tokens

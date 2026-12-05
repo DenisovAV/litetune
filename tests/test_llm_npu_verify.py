@@ -234,6 +234,16 @@ def test_rows_that_do_not_line_up_with_the_prompts_fail_the_run(phone, tmp_path,
     assert all(g.harness_error for g in out)
 
 
+def test_a_generations_file_shorter_than_the_runners_count_fails(phone, tmp_path):
+    phone.rows_hook[llm_npu_verify.TEXT_MODE] = lambda rows: rows.pop()
+    phone.report_hook[llm_npu_verify.TEXT_MODE] = lambda report: report.update(rows=3)
+    gen = _generation(phone, tmp_path)
+    gen.run(PROMPTS)
+    assert (
+        "generations.jsonl holds 2 rows for 3 prompts" in gen.mode(llm_npu_verify.TEXT_MODE).failure
+    )
+
+
 @pytest.mark.parametrize(
     "change, says",
     [
@@ -288,6 +298,8 @@ def test_rows_read_only_the_lines_between_their_own_marks():
     assert spans[0].endswith("zero") and "another" not in spans[0] and "between" not in spans[0]
     assert spans[1].endswith("one started prompt 0")
     assert llm_npu_verify.row_logs(log, PID, "not hex") == {}
+    # A mark that is not one of this run's would read any prompt's lines.
+    assert llm_npu_verify.row_logs(log, PID, "") == {}
     assert llm_npu_verify.row_logs(log, "x", mark) == {}
     assert llm_npu_verify.row_logs(log, True, mark) == {}
 
@@ -438,6 +450,7 @@ def test_a_row_whose_conversation_was_refused_leaves_the_mode_unscored(phone, tm
     out = backend.generate(PROMPTS)
     assert all(g.ok for g in out)
     assert "constrained" in backend.unavailable and sorted(backend.rows) == ["unconstrained"]
+    assert "no conversation was created: no memory" in backend.unavailable["constrained"]
 
 
 def test_an_unread_reason_ends_the_grammar_off_run(phone, tmp_path):
@@ -502,6 +515,12 @@ def test_a_rendering_the_runtime_returned_none_for_is_unrendered_with_its_reason
     (first,) = comparison.mismatches
     assert first.kind == "unrendered" and "returned NULL" in first.render_error
     assert comparison.prefill_sent == 3
+
+
+def test_a_prompt_with_no_conversation_is_not_counted_as_sent(phone, tmp_path):
+    phone.prompt_conversation_refused[(llm_npu_verify.TEXT_MODE, 1)] = "no memory"
+    comparison = _probe(phone, tmp_path, _reference).observe(PROMPTS)
+    assert comparison.prefill_sent == 2 and len(comparison.prefill) == 2
 
 
 def test_a_failed_phone_run_is_a_rendering_probe_error(phone, tmp_path):
@@ -709,6 +728,16 @@ def test_verify_scores_a_wrong_answer_on_the_phone_as_wrong(phone, tmp_path):
 def test_what_was_left_on_the_phone_is_a_limitation(phone, tmp_path):
     phone.fail["uninstall"] = "Failure [DELETE_FAILED_INTERNAL_ERROR]"
     result, _ = _verify_with(phone, tmp_path, [f"intent:{len(p)}" for p in PROMPTS])
+    assert any(
+        t.startswith("litetune could not remove everything") for t in result.manifest["limitations"]
+    )
+
+
+def test_what_was_left_on_the_phone_is_said_when_the_rendering_check_fails(phone, tmp_path):
+    phone.fail["uninstall"] = "Failure [DELETE_FAILED_INTERNAL_ERROR]"
+    phone.extra_prefill[llm_npu_verify.TEXT_MODE] = 1
+    result, _ = _verify_with(phone, tmp_path, [f"intent:{len(p)}" for p in PROMPTS])
+    assert result.status is Status.FAILED_HARNESS
     assert any(
         t.startswith("litetune could not remove everything") for t in result.manifest["limitations"]
     )
