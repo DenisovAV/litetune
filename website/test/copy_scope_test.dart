@@ -48,7 +48,7 @@ void main() {
     expect(WhatItDoes.prepareDescription, isNot(contains('drops')));
     expect(WhatItDoes.convertDescription, contains('LiteRT-LM'));
     expect(Hero.description, contains('supported native devices'));
-    expect(Hero.compatibility, contains('Windows except convert'));
+    expect(Hero.compatibility, contains("Windows except an LLM's convert"));
     expect(kOperatingSystems, contains('Windows'));
     expect(WhereToRun.galleryNote, contains('Android, iOS and macOS'));
   });
