@@ -991,12 +991,19 @@ class NpuBundle:
 
     path: Path
     soc: str
-    cache_length: int
-    # The longest prompt, in tokens, the calibration reached; None in a report without it.
-    max_prompt_tokens: int | None
+    sha256: str
+    # The KV-cache length it was exported with; None when the report names no positive one.
+    cache_length: int | None
+    # The longest calibration prompt, in tokens of the rendered text (`calibration_plan`);
+    # None when the report names none.
+    longest_calibrated_tokens: int | None
     family: str | None
     prompt_mode: str | None
     report: dict[str, Any]
+
+
+def _count(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
 def npu_bundle(model: Path) -> NpuBundle | None:
@@ -1020,15 +1027,14 @@ def npu_bundle(model: Path) -> NpuBundle | None:
     soc = npu.get("soc")
     if not isinstance(soc, str):
         return None
-    cache = report.get("cache_length")
-    longest = report.get("max_prompt_tokens")
     family = report.get("family")
     mode = report.get("prompt_mode")
     return NpuBundle(
         path=Path(model),
         soc=soc,
-        cache_length=cache if isinstance(cache, int) and cache > 0 else DEFAULT_CACHE_LENGTH,
-        max_prompt_tokens=longest if isinstance(longest, int) else None,
+        sha256=str(npu["sha256"]),
+        cache_length=_count(report.get("cache_length")),
+        longest_calibrated_tokens=_count(report.get("longest_calibrated_tokens")),
         family=family if isinstance(family, str) else None,
         prompt_mode=mode if isinstance(mode, str) else None,
         report=report,

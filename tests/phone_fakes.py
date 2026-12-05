@@ -207,8 +207,17 @@ class FakeAdb:
     # mode's constrained flag; and what the runtime logs while it fails to reply.
     reply_for: Callable[[str, bool], dict[str, Any] | None] | None = None
     no_reply_log: str = "E0000 00:00:00.000000 1 conversation.cc:1] Failed to parse tool calls"
-    # Per side: the runtime refuses to create a conversation, with this reason.
+    # Per side: the runtime refuses to create any conversation, with this reason (the runner
+    # then refuses the run); per (side, prompt): it refuses that prompt's conversation only.
     conversation_refused: dict[str, str] = field(default_factory=dict)
+    prompt_conversation_refused: dict[tuple[str, int], str] = field(default_factory=dict)
+    # Per side: the run.json and generations.jsonl rewritten before litetune pulls them.
+    report_hook: dict[str, Callable[[dict[str, Any]], None]] = field(default_factory=dict)
+    rows_hook: dict[str, Callable[[list[dict[str, Any]]], None]] = field(default_factory=dict)
+    # Per side: the benchmark the runtime gives for every prompt; default one prefill turn.
+    benchmark_for: dict[str, Any] = field(default_factory=dict)
+    # Every `am instrument` timeout litetune passed, in order.
+    instrument_timeouts: list[Any] = field(default_factory=list)
     # Per side: tokens the runtime prefilled beyond the rendering's own (a BOS it added).
     extra_prefill: dict[str, int] = field(default_factory=dict)
     _log: str = ""
@@ -223,6 +232,8 @@ class FakeAdb:
         assert argv[1:3] == ["-s", self.serial], argv
         args = list(argv[3:])
         self.calls.append(args)
+        if args[0] == "shell" and args[1].startswith("am instrument"):
+            self.instrument_timeouts.append(kwargs.get("timeout"))
         word = args[0] if args[0] != "shell" else "shell:" + args[1].split()[0]
         if word in self.fail:
             return subprocess.CompletedProcess(argv, 1, "", self.fail[word])
@@ -489,17 +500,26 @@ def emulate_generate(phone: FakeAdb, spec: dict[str, Any]) -> str:
         "settings": {"max_num_tokens": spec["max_num_tokens"]},
         "load_ms": 900.0,
     }
-    if name in phone.runner_error:
-        report["error"] = phone.runner_error[name]
+    if name in phone.runner_error or name in phone.conversation_refused:
+        if name in phone.conversation_refused:
+            report["conversation_refused"] = phone.conversation_refused[name]
+            report["error"] = (
+                "the runtime did not create a conversation: " + phone.conversation_refused[name]
+            )
+        else:
+            report["error"] = phone.runner_error[name]
         (out / "run.json").write_text(json.dumps(report), encoding="utf-8")
         return ""
+    assert isinstance(spec["constrained"], bool)
+    tools = None if spec["tools_json"] is None else json.loads(spec["tools_json"])
+    assert tools is None or isinstance(tools, list)
     log = ""
     rows = []
     for i, prompt in enumerate(spec["prompts"]):
         rendered = fake_render(prompt)
         ids = fake_ids(rendered)
         log += _line(PID, "litetune-runner", f"{spec['mark']} started prompt {i}")
-        refused = phone.conversation_refused.get(name)
+        refused = phone.prompt_conversation_refused.get((name, i))
         reply = (
             None
             if refused
@@ -514,12 +534,21 @@ def emulate_generate(phone: FakeAdb, spec: dict[str, Any]) -> str:
                 "index": i,
                 "rendered": rendered,
                 "ids": ids,
+                "render_error": None,
                 "reply": None if reply is None else json.dumps(reply),
                 "conversation_error": refused,
+                "send_error": None
+                if refused or reply is not None
+                else "send_message returned NULL",
                 "ms": 100.0 + i,
-                "benchmark": {} if refused else {"prefill": [{"tokens": prefill, "tps": 1.0}]},
+                "benchmark": None
+                if refused
+                else phone.benchmark_for.get(name, {"prefill": [{"tokens": prefill, "tps": 1.0}]}),
+                "benchmark_error": None,
             }
         )
+    if name in phone.rows_hook:
+        phone.rows_hook[name](rows)
     (out / "generations.jsonl").write_text(
         "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
     )
@@ -538,5 +567,7 @@ def emulate_generate(phone: FakeAdb, spec: dict[str, Any]) -> str:
             )
         ],
     }
+    if name in phone.report_hook:
+        phone.report_hook[name](report)
     (out / "run.json").write_text(json.dumps(report), encoding="utf-8")
     return log

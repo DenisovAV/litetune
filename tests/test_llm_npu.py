@@ -836,6 +836,12 @@ def test_a_bundle_is_published_with_its_report(monkeypatch, tmp_path, ready_env)
         assert report["npu"]["stamp"] == ["Qualcomm", soc] and report["npu"]["qairt"]
         assert f"sha256:{report['npu']['sha256']}" == hash_file(model)
         assert npu_target_of(model) == soc
+        # What `verify --backend npu` reads back from the report convert wrote.
+        bundle = llm_npu.npu_bundle(model)
+        assert bundle is not None and bundle.soc == soc and bundle.cache_length == 1024
+        assert bundle.longest_calibrated_tokens == 890 and bundle.family == "gemma-3-text"
+        assert bundle.prompt_mode == "runtime_rendered"
+        assert f"sha256:{bundle.sha256}" == hash_file(model)
     sm8650 = json.loads((tmp_path / "out" / "npu-SM8650" / REPORT_NAME).read_text())
     assert any(t.startswith("SM8650: compiled, never run") for t in sm8650["limitations"])
     assert sm8650["npu"]["device_run"] is None

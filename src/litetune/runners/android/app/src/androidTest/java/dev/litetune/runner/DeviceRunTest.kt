@@ -14,6 +14,8 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 
 /**
@@ -246,6 +248,16 @@ class DeviceRunTest {
         }
     }
 
+    /** `bytes` as UTF-8, or null when they are not valid UTF-8 (no replacement characters). */
+    private fun utf8(bytes: ByteArray): String? = try {
+        Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+            .decode(ByteBuffer.wrap(bytes)).toString()
+    } catch (e: CharacterCodingException) {
+        null
+    }
+
     /** `text` tokenized the way prefill tokenizes it: a leading start-token string becomes the
      * start token's id (rendering.py's `prefill_ids`, mirrored on the same runtime). */
     private fun prefillIds(h: Long, bos: Int, bosText: ByteArray?, text: ByteArray): IntArray {
@@ -260,18 +272,20 @@ class DeviceRunTest {
     }
 
     /**
-     * An LLM bundle on the NPU (spec kind "generate"): {model, prompts, tools (a JSON array or
-     * null), constrained, max_num_tokens, max_output_tokens, mark, out_name, run_id, runtime}.
+     * An LLM bundle on the NPU (spec kind "generate"): {model, prompts, tools_json (the
+     * declarations as the host serialised them, or null), constrained, max_num_tokens,
+     * max_output_tokens, mark, out_name, run_id, runtime}.
      *
      * First every prompt is rendered through the bundle's template as a first turn and
      * tokenized the way prefill does, on one conversation, as litetune's host rendering check
      * does (rendering.py, `runtime_ids`). Then each prompt gets a conversation of its own and
-     * is sent once, greedy, with `max_output_tokens`, the declarations and constrained decoding
-     * as given; the reply is the runtime's JSON of the message, kept whole for the host to
-     * read. Before and after each send a logcat line "<mark> started|finished prompt <i>",
+     * is sent once, with top_k 1, `max_output_tokens`, the declarations and constrained
+     * decoding as given; the reply is the runtime's JSON of the message, kept whole for the host
+     * to read. Before and after each send a logcat line "<mark> started|finished prompt <i>",
      * so the host can read the runtime's own lines about one prompt. Writes generations.jsonl,
-     * one row per prompt in order: {index, rendered, ids, reply (null: the runtime gave none),
-     * conversation_error, ms, benchmark}; and run.json.
+     * one row per prompt in order: {index, rendered, render_error, ids, reply (null: none),
+     * conversation_error, send_error, benchmark, benchmark_error, ms}; and run.json, which
+     * carries `conversation_refused` when the runtime would not create a conversation at all.
      */
     private fun generate(spec: JSONObject, out: File, report: JSONObject) {
         val backend = spec.getString("backend")
@@ -288,8 +302,9 @@ class DeviceRunTest {
             .put("sha256", sha256(model)))
         val maxNumTokens = spec.getInt("max_num_tokens")
         val maxOut = spec.getInt("max_output_tokens")
-        val tools = spec.optJSONArray("tools")?.toString()?.toByteArray(Charsets.UTF_8)
-        val constrained = spec.optBoolean("constrained", false)
+        val tools = if (spec.isNull("tools_json")) null
+            else spec.getString("tools_json").toByteArray(Charsets.UTF_8)
+        val constrained = spec.getBoolean("constrained")
         val mark = spec.getString("mark")
         val prompts = spec.getJSONArray("prompts")
         val cache = File(ctx.cacheDir, "litetune-" + spec.getString("out_name")).apply {
@@ -303,13 +318,16 @@ class DeviceRunTest {
             maxNumTokens)
         report.put("load_ms", Math.round((SystemClock.elapsedRealtimeNanos() - started) / 1e5) / 10.0)
         if (h == 0L) throw Refused("the runtime did not build the engine: " + Llm.lastError())
-        // The lines that show where each signature runs are written while the engine is
-        // built. From here on only warnings and errors: a run of hundreds of prompts would
-        // otherwise push those lines out of logcat's ring buffer before the host reads it.
+        // From here on LiteRT-LM logs warnings and errors only, so that a run of hundreds of
+        // prompts is less likely to push the lines written while the engine was built out of
+        // logcat's ring buffer before the host reads it.
         Llm.setLogLevel(3)
         try {
             val bos = Llm.startToken(h)
-            val bosText = if (bos >= 0) Llm.detokenize(h, intArrayOf(bos)) else null
+            val bosText = if (bos >= 0) {
+                Llm.detokenize(h, intArrayOf(bos))
+                    ?: throw Refused("the runtime did not detokenize its start token: " + Llm.lastError())
+            } else null
             // A session puts the start token first on a first turn when it is a valid id
             // (rendering.py's `session_prefix`).
             val prefix = if (bos >= 0 && bosText != null && bosText.isNotEmpty()) intArrayOf(bos)
@@ -323,15 +341,24 @@ class DeviceRunTest {
             // conversation renders every prompt as the first turn it would be.
             val renderer = Llm.conversation(h, tools, constrained, 1)
             if (renderer == 0L) {
-                throw Refused("the runtime did not create a conversation: " + Llm.lastError())
+                val why = Llm.lastError()
+                report.put("conversation_refused", why)
+                throw Refused("the runtime did not create a conversation: $why")
             }
-            val rendered = ArrayList<ByteArray>()
+            val rendered = ArrayList<String>()
+            val renderErrors = ArrayList<String?>()
             val ids = ArrayList<IntArray>()
             try {
                 for (m in messages) {
                     val r = Llm.render(renderer, m)
-                    rendered.add(r)
-                    ids.add(if (r.isEmpty()) IntArray(0) else prefix + prefillIds(h, bos, bosText, r))
+                    val text = r?.let { utf8(it) }
+                    renderErrors.add(when {
+                        r == null -> Llm.lastError()
+                        text == null -> "the rendering is not valid UTF-8"
+                        else -> null
+                    })
+                    rendered.add(text ?: "")
+                    ids.add(if (r == null || r.isEmpty()) IntArray(0) else prefix + prefillIds(h, bos, bosText, r))
                 }
             } finally {
                 Llm.closeConversation(renderer)
@@ -343,15 +370,20 @@ class DeviceRunTest {
                     Log.i(TAG, "$mark started prompt $i")
                     val t = SystemClock.elapsedRealtimeNanos()
                     val conv = Llm.conversation(h, tools, constrained, maxOut)
-                    var reply: ByteArray? = null
-                    var bench = "{}"
+                    var reply: String? = null
+                    var bench: String? = null
                     var convError: String? = null
+                    var sendError: String? = null
+                    var benchError: String? = null
                     if (conv == 0L) {
                         convError = Llm.lastError()
                     } else {
                         try {
-                            reply = Llm.send(conv, messages[i])
+                            val raw = Llm.send(conv, messages[i])
+                            if (raw == null) sendError = Llm.lastError()
+                            else reply = utf8(raw) ?: run { sendError = "the reply is not valid UTF-8"; null }
                             bench = Llm.benchmark(conv)
+                            if (bench == null) benchError = Llm.lastError()
                         } finally {
                             Llm.closeConversation(conv)
                         }
@@ -359,13 +391,21 @@ class DeviceRunTest {
                     val ms = (SystemClock.elapsedRealtimeNanos() - t) / 1e6
                     Log.i(TAG, "$mark finished prompt $i")
                     times.put(ms)
+                    val benchJson = bench?.let {
+                        try { JSONObject(it) } catch (e: Exception) {
+                            benchError = "the benchmark is not JSON: $e"; null
+                        }
+                    }
                     val row = JSONObject().put("index", i)
-                        .put("rendered", String(rendered[i], Charsets.UTF_8))
+                        .put("rendered", rendered[i])
+                        .put("render_error", renderErrors[i] ?: JSONObject.NULL)
                         .put("ids", JSONArray(ids[i].toList()))
-                        .put("reply", reply?.let { String(it, Charsets.UTF_8) } ?: JSONObject.NULL)
+                        .put("reply", reply ?: JSONObject.NULL)
                         .put("conversation_error", convError ?: JSONObject.NULL)
+                        .put("send_error", sendError ?: JSONObject.NULL)
+                        .put("benchmark", benchJson ?: JSONObject.NULL)
+                        .put("benchmark_error", benchError ?: JSONObject.NULL)
                         .put("ms", ms)
-                        .put("benchmark", runCatching { JSONObject(bench) }.getOrDefault(JSONObject()))
                     writer.write(row.toString())
                     writer.write("\n")
                 }

@@ -935,6 +935,16 @@ def _npu_llm_refusal(request: VerifyRequest, bundle: llm_npu.NpuBundle) -> str |
         return NPU_DECISION_REFUSAL
     if request.lora_file is not None:
         return "--lora-file is not measured on the NPU: `convert --npu` compiles no LoRA slots"
+    if bundle.cache_length is None:
+        return (
+            f"the {llm_npu.REPORT_NAME} beside {request.model} names no cache length, which the "
+            "phone's engine must be given as the bundle's: convert it again"
+        )
+    if bundle.prompt_mode != PromptMode.RUNTIME_RENDERED.value:
+        return NPU_PROMPT_MODE.format(
+            runtime=PromptMode.RUNTIME_RENDERED.value,
+            mode=f"{bundle.prompt_mode!r} by the bundle's {llm_npu.REPORT_NAME}",
+        )
     return None
 
 
@@ -995,22 +1005,44 @@ def _limit_npu(run: Any, bundle: llm_npu.NpuBundle, candidate: GenerationBackend
     """What an NPU number holds that its score does not show: prompts past the longest the
     bundle was calibrated on, and how long a reply held on a device for this family."""
     phone = getattr(candidate, "phone", None)
-    if isinstance(phone, llm_npu_verify.PhoneGeneration) and bundle.max_prompt_tokens:
-        rows = phone.mode(
-            "unconstrained" if candidate.scores_structurally else llm_npu_verify.TEXT_MODE
-        ).rows
-        longer = [r.index for r in rows or () if len(r.ids) > bundle.max_prompt_tokens]
-        if longer:
+    if isinstance(phone, llm_npu_verify.PhoneGeneration):
+        mode = "unconstrained" if candidate.scores_structurally else llm_npu_verify.TEXT_MODE
+        rows = phone.mode(mode).rows or []
+        longest = bundle.longest_calibrated_tokens
+        if longest is None:
             run.limitation(
-                f"{len(longer)} of {len(rows or ())} prompts are longer than the "
-                f"{bundle.max_prompt_tokens} tokens the bundle's calibration reached (its "
-                f"{llm_npu.REPORT_NAME}): on SM8750 a prompt past the longest calibration prompt "
-                "turned into repetition where the float model answered (MEASUREMENTS.md, "
-                '"LLMs on a Qualcomm NPU"), so these rows hold that as well as the conversion'
+                f"the bundle's {llm_npu.REPORT_NAME} names no longest calibration prompt, so "
+                "whether these prompts are longer than what it was calibrated on is not known: "
+                "on SM8750 a prompt past the longest calibration prompt turned into repetition "
+                'where the float model answered (MEASUREMENTS.md, "LLMs on a Qualcomm NPU")'
             )
+        else:
+            longer = [r.index for r in rows if len(r.ids) > longest]
+            if longer:
+                run.limitation(
+                    f"{len(longer)} of {len(rows)} prompts are longer than the {longest} tokens "
+                    f"the bundle's longest calibration prompt held (its {llm_npu.REPORT_NAME}; "
+                    "the runtime's count here includes the start token a session adds, the "
+                    "calibration's does not): on SM8750 a prompt past the longest calibration "
+                    "prompt turned into repetition where the float model answered "
+                    '(MEASUREMENTS.md, "LLMs on a Qualcomm NPU"), so these rows hold that as well '
+                    "as the conversion"
+                )
     measured = llm_npu.REPLY_MEASURED.get(bundle.family or "")
     if measured:
         run.limitation(f"what a reply held to on a device before this run: {measured}")
+
+
+def _limit_phone_left(run: Any, candidate: GenerationBackend) -> None:
+    """Say so when the phone run left something on the phone it could not remove."""
+    phone = getattr(candidate, "phone", None)
+    if not isinstance(phone, llm_npu_verify.PhoneGeneration):
+        return
+    left = phone.device.get("left_on_phone")
+    if left:
+        run.limitation(
+            "litetune could not remove everything it put on the phone: " + "; ".join(map(str, left))
+        )
 
 
 def _npu_backends(request: VerifyRequest, declarations: list | None) -> BackendPair:
@@ -1548,7 +1580,7 @@ def run_verify(
         run.manifest["harness"]["npu"] = {
             "soc": npu_bundle.soc,
             "cache_length": npu_bundle.cache_length,
-            "max_prompt_tokens": npu_bundle.max_prompt_tokens,
+            "longest_calibrated_tokens": npu_bundle.longest_calibrated_tokens,
             "family": npu_bundle.family,
         }
 
@@ -1862,6 +1894,7 @@ def run_verify(
             if run.record(sink[0]).outcome is not Outcome.PASSED:
                 # Could not look, or looked and found the sides differ. Neither is
                 # a verdict about the model, and neither leaves anything to score.
+                _limit_phone_left(run, pair.candidate)
                 return run.finish(Status.FAILED_HARNESS)
     else:
         run.manifest["harness"]["rendering_check"] = {
@@ -1875,6 +1908,7 @@ def run_verify(
     # it did not, and that is `could not check`, not a verdict.
     with guard("run candidate model") as sink:
         candidate = evaluate(pair.candidate, split, label="candidate", events=events)
+    _limit_phone_left(run, pair.candidate)
     if sink:
         if pictures is not None:
             # The driver writes its vision choice before constructing the

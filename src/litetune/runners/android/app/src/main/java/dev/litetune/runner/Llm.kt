@@ -9,7 +9,8 @@ object Llm {
     @JvmStatic external fun create(lib: String, model: String, backend: String, dispatchDir: String,
                                    cacheDir: String, maxNumTokens: Int): Long
     @JvmStatic external fun destroy(handle: Long)
-    /** LiteRT-LM's minimum log severity: 0 VERBOSE, 2 INFO, 3 WARNING, 4 ERROR. */
+    /** LiteRT-LM's minimum log severity, numbered as litert_lm/_ffi.py's LogSeverity:
+     * 0 VERBOSE, 1 DEBUG, 2 INFO, 3 WARNING, 4 ERROR, 5 FATAL, 1000 SILENT. */
     @JvmStatic external fun setLogLevel(level: Int)
     /** The start token's id, or -1. */
     @JvmStatic external fun startToken(handle: Long): Int
@@ -19,8 +20,10 @@ object Llm {
     @JvmStatic external fun conversation(handle: Long, tools: ByteArray?, constrained: Boolean,
                                          maxOutputTokens: Int): Long
     @JvmStatic external fun closeConversation(conversation: Long)
-    @JvmStatic external fun render(conversation: Long, message: ByteArray): ByteArray
+    /** null when the runtime returned none. */
+    @JvmStatic external fun render(conversation: Long, message: ByteArray): ByteArray?
     /** The reply message's JSON, or null when the runtime gave none. */
     @JvmStatic external fun send(conversation: Long, message: ByteArray): ByteArray?
-    @JvmStatic external fun benchmark(conversation: Long): String
+    /** null when the runtime gave no benchmark. */
+    @JvmStatic external fun benchmark(conversation: Long): String?
 }

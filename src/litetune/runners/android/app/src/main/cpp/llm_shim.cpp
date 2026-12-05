@@ -2,15 +2,17 @@
 // flutter_edge_ai's native-v0.18.0-h libLiteRtLm.so: the generation side of litetune's
 // Android device runner, for an LLM bundle `convert --npu` compiled for a Qualcomm SoC.
 //
-// Ported from the hand-made harness the LLM NPU measurements ran (lora_project
-// spike/npuprobe018, capi_shim.cpp: engine, conversation, send, benchmark), with the
-// rendering calls litetune's host rendering check makes (rendering.py, `runtime_ids`):
-// render_message_to_string, the start token and tokenize. Every signature below is the one
-// the litert-lm 0.18.0 Python wheel declares for the same C library (litert_lm/_ffi.py).
+// The calls the November 2026 SM8750 measurements made through a hand-made harness
+// (MEASUREMENTS.md, "LLMs on a Qualcomm NPU"; the harness is not in this repository): engine,
+// conversation, send, benchmark; with the rendering calls litetune's host rendering check
+// makes (rendering.py, `runtime_ids`): render_message_to_string, the start token and
+// tokenize. Every signature below is the one the litert-lm 0.18.0 Python wheel declares for
+// the same C API (litert_lm/_ffi.py).
 #include <dlfcn.h>
 #include <jni.h>
 #include <android/log.h>
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -158,6 +160,7 @@ std::string str(JNIEnv* env, jstring s) {
 // so text crosses as bytes.
 jbyteArray bytes(JNIEnv* env, const std::string& s) {
   jbyteArray out = env->NewByteArray(static_cast<jsize>(s.size()));
+  if (!out) return nullptr;  // an OutOfMemoryError is pending in Java
   env->SetByteArrayRegion(out, 0, static_cast<jsize>(s.size()),
                           reinterpret_cast<const jbyte*>(s.data()));
   return out;
@@ -196,7 +199,7 @@ Java_dev_litetune_runner_Llm_create(JNIEnv* env, jclass, jstring lib, jstring mo
   return reinterpret_cast<jlong>(new Handle{e});
 }
 
-// LiteRT-LM's minimum log severity (litert_lm/_ffi.py's LogSeverity: 0 VERBOSE .. 4 ERROR).
+// LiteRT-LM's minimum log severity, as litert_lm/_ffi.py's LogSeverity numbers it.
 extern "C" JNIEXPORT void JNICALL
 Java_dev_litetune_runner_Llm_setLogLevel(JNIEnv*, jclass, jint level) {
   if (g.set_min_log_level) g.set_min_log_level(level);
@@ -220,6 +223,7 @@ Java_dev_litetune_runner_Llm_startToken(JNIEnv*, jclass, jlong h) {
     int* ids = nullptr;
     size_t n = 0;
     if (g.union_ids(u, &ids, &n) == 0 && n > 0) id = ids[0];
+    else g_error = "token_union_get_ids failed on the start token";
   }
   g.union_delete(u);
   return id;
@@ -233,6 +237,7 @@ Java_dev_litetune_runner_Llm_tokenize(JNIEnv* env, jclass, jlong h, jbyteArray t
   if (!r) { g_error = "tokenize returned NULL"; return nullptr; }
   size_t n = g.tokenize_count(r);
   jintArray out = env->NewIntArray(static_cast<jsize>(n));
+  if (!out) { g.tokenize_delete(r); return nullptr; }
   env->SetIntArrayRegion(out, 0, static_cast<jsize>(n), reinterpret_cast<const jint*>(g.tokenize_tokens(r)));
   g.tokenize_delete(r);
   return out;
@@ -252,16 +257,16 @@ Java_dev_litetune_runner_Llm_detokenize(JNIEnv* env, jclass, jlong h, jintArray 
   return out;
 }
 
-// A conversation with greedy sampling (top_k 1), `maxOutputTokens`, and the declarations
-// JSON (`tools`, empty for none) with constrained decoding as asked. The sampler type is
-// TOP_K (1), as the measured harness gave its NPU runs; its comment there: "the NPU executor
-// ignores the params and argmaxes". 0 on failure.
+// A conversation with top_k 1 sampling, `maxOutputTokens`, and the declarations JSON
+// (`tools`, empty for none) with constrained decoding as asked. The sampler type is TOP_K
+// (1), the one the SM8750 measurements gave their NPU runs. 0 on failure.
 extern "C" JNIEXPORT jlong JNICALL
 Java_dev_litetune_runner_Llm_conversation(JNIEnv* env, jclass, jlong h, jbyteArray tools,
                                           jboolean constrained, jint maxOutputTokens) {
   SessionConfig* sc = g.session_config_create();
   if (!sc) { g_error = "session_config_create returned NULL"; return 0; }
   Sampler* sp = g.sampler_create(1);
+  if (!sp) { g.session_config_delete(sc); g_error = "sampler_params_create returned NULL"; return 0; }
   g.sampler_set_top_k(sp, 1);
   g.sampler_set_top_p(sp, 1.0f);
   g.sampler_set_temperature(sp, 1.0f);
@@ -287,13 +292,15 @@ Java_dev_litetune_runner_Llm_closeConversation(JNIEnv*, jclass, jlong c) {
   if (c) g.conv_delete(reinterpret_cast<Conv*>(c));
 }
 
-// The message JSON rendered through the bundle's template as a first turn; "" when the
-// runtime returned none (the 0.18.0 wheel reads a NULL as "" too, and frees nothing).
+// The message JSON rendered through the bundle's template as a first turn, or null when the
+// runtime returned NULL. The string is the conversation's, valid until the next render (the
+// v0.18.0 c/engine.h comment on render_message_to_string), so it is copied at once.
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_dev_litetune_runner_Llm_render(JNIEnv* env, jclass, jlong c, jbyteArray message) {
   std::string m = fromBytes(env, message);
   const char* s = g.conv_render(reinterpret_cast<Conv*>(c), m.c_str());
-  return bytes(env, s ? s : "");
+  if (!s) { g_error = "render_message_to_string returned NULL"; return nullptr; }
+  return bytes(env, s);
 }
 
 // Blocking send: the runtime's JSON of the reply message (UTF-8), or null when it gave no
@@ -311,23 +318,29 @@ Java_dev_litetune_runner_Llm_send(JNIEnv* env, jclass, jlong c, jbyteArray messa
   return out;
 }
 
-// The conversation's benchmark counters: {ttft_s, prefill: [{tokens, tps}], decode: [...]}.
+namespace {
+// A JSON number, or null for a value JSON cannot hold (a rate over a zero duration).
+std::string num(double v) { return std::isfinite(v) ? std::to_string(v) : "null"; }
+}  // namespace
+
+// The conversation's benchmark counters: {ttft_s, prefill: [{tokens, tps}], decode: [...]},
+// or null when the runtime gave none (lastError() says so).
 extern "C" JNIEXPORT jstring JNICALL
 Java_dev_litetune_runner_Llm_benchmark(JNIEnv* env, jclass, jlong c) {
   Benchmark* bi = g.conv_benchmark(reinterpret_cast<Conv*>(c));
-  if (!bi) return env->NewStringUTF("{}");
+  if (!bi) { g_error = "conversation_get_benchmark_info returned NULL"; return nullptr; }
   int np = g.bench_num_prefill(bi), nd = g.bench_num_decode(bi);
-  std::string j = "{\"ttft_s\":" + std::to_string(g.bench_ttft(bi)) + ",\"prefill\":[";
+  std::string j = "{\"ttft_s\":" + num(g.bench_ttft(bi)) + ",\"prefill\":[";
   for (int i = 0; i < np; ++i) {
     if (i) j += ",";
     j += "{\"tokens\":" + std::to_string(g.bench_prefill_tokens_at(bi, i)) +
-         ",\"tps\":" + std::to_string(g.bench_prefill_tps_at(bi, i)) + "}";
+         ",\"tps\":" + num(g.bench_prefill_tps_at(bi, i)) + "}";
   }
   j += "],\"decode\":[";
   for (int i = 0; i < nd; ++i) {
     if (i) j += ",";
     j += "{\"tokens\":" + std::to_string(g.bench_decode_tokens_at(bi, i)) +
-         ",\"tps\":" + std::to_string(g.bench_decode_tps_at(bi, i)) + "}";
+         ",\"tps\":" + num(g.bench_decode_tps_at(bi, i)) + "}";
   }
   j += "]}";
   g.benchmark_delete(bi);
