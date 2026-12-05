@@ -1049,10 +1049,11 @@ def _add_convert(sub) -> None:
             "export a base for LiteRT-LM's session-level LoRA: --model's weights, with LoRA inputs "
             "of this rank on prefill and decode (one of "
             f"{list(SLOT_RANKS)}; {DEFAULT_SLOT_RANK} matches tune's --lora-rank). --model is "
-            "the Hub id the adapters are trained on; a tuned checkpoint is refused. Exported "
-            "through litert-torch's converter, which export_hf is not; FunctionGemma and Gemma 3 "
-            "270M/1B only. 0: the same converter without slots, for a tuned checkpoint too: the "
-            "merged twin a base and adapter are compared with"
+            "the Hub id the adapters are trained on; a tuned checkpoint is refused. FunctionGemma "
+            "and Gemma 3 270M/1B export through litert-torch's Gemma 3 builder; Qwen 3, Qwen 2.5 "
+            "and MiniCPM5 through export_hf, as convert does, with the slots added in its "
+            "process. 0: the same exporter without slots, for a tuned checkpoint too: the merged "
+            "twin a base and adapter are compared with"
         ),
     )
     convert.add_argument(
@@ -2090,9 +2091,9 @@ def _convert_lora(args: argparse.Namespace) -> int:
     ]
     if given:
         raise LoraError(
-            f"{', '.join(given)}: not read with --lora-slots or --for-base, which export through "
-            "litert-torch's converter for LiteRT-LM's CPU (verify refuses a LoRA file on the "
-            "GPU, where session-level LoRA is unmeasured)"
+            f"{', '.join(given)}: not read with --lora-slots or --for-base, which export with the "
+            "family's own settings for LiteRT-LM's CPU (verify refuses a LoRA file on the GPU, "
+            "where session-level LoRA is unmeasured)"
         )
     events = _stream()
     if args.for_base is not None:

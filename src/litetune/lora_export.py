@@ -28,6 +28,22 @@ signature's LoRA inputs against `lora.slot_shapes`: every name, shape and
 float32 dtype on `prefill_*` and `decode`, no LoRA input on any other signature,
 no quantization on any of them. The parent then writes the GPU activation key as
 `export` does (`export.repack_bundle`) and the `litetune.lora_base` section.
+
+Every other family with a rule here (`models.ModelRules.lora_slots_exporter ==
+"export_hf"`) exports through `export_hf`, the exporter `convert` uses, run by
+`export.run_export` with the family's own plan, so a merged twin at rank 0 is
+exactly what `convert` writes. `export_hf` has no LoRA inputs in the pinned
+litert-torch; google-ai-edge/litert-torch#1321 adds them and is not in any
+release or nightly (read 2026-12-05 up to litert-torch-nightly
+0.11.0.dev20261205). `HF_SLOTS_SCRIPT` applies that pull request's mechanism in
+the exporter's own process: a forward hook on each attention layer's q, k, v
+and o projection adds `(x @ A) @ B` when weights are bound, and the prefill and
+decode modules take a `lora` keyword that binds them. Unlike the pull request it
+gives the LoRA inputs to the `prefill_*` and `decode` signatures themselves
+rather than to `*_lora_r<rank>` copies, since those two are the names the runtime
+binds. It refuses to run unless the installed files it reaches into are the
+ones it was written against (`HF_PATCHED_SOURCES`), and unless every hooked
+projection received bound weights while each signature was traced.
 """
 
 from __future__ import annotations
@@ -35,6 +51,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import shutil
 import subprocess
 import tempfile
 from collections.abc import Sequence
@@ -42,8 +59,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from litetune import decision_section, envs, lora, models
-from litetune.checks import Check, CheckSet
+from litetune import decision_section, envs, export, lora, models
+from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.storage import hash_file
 
@@ -54,7 +71,7 @@ READ_TIMEOUT_S = 600
 STDERR_TAIL_CHARS = 2000
 
 SLOTS_CHECK = "LoRA input slots match the runtime's contract"
-EXPORT_CHECK = "base exported through litert-torch's converter"
+EXPORT_CHECK = "base exported"
 SECTION_CHECK = "litetune.lora_base section written and read back"
 
 # litetune's recipe names, as the converter's `quantize` flag spells them
@@ -69,6 +86,37 @@ LEGACY_RECIPES = {
 }
 DEFAULT_PREFILL_LENGTHS = (128,)
 DEFAULT_KV_CACHE_LENGTH = 2048
+
+# The two exporters a family's rule can name (`models.ModelRules.lora_slots_exporter`).
+LEGACY_BUILDER = "gemma3"
+EXPORT_HF = "export_hf"
+# `export_hf`'s name for no quantization (`export_lib.maybe_quantize_model`): the
+# float32 base and twin the parity check compares.
+FLOAT_RECIPE = "none"
+
+# sha256 of every installed litert-torch file whose internals `HF_SLOTS_SCRIPT`
+# relies on, as litert-torch-nightly 0.10.0.dev20260926 (EXPORT's pin) ships
+# them: `export_lib` for `get_prefill_decode_exportable_cls` and the loop that
+# traces each module's `get_sample_inputs`, the three module files for the
+# `forward` keywords the wrapper passes through, `layers/lora.py` for
+# `apply_lora`, the `LoRA` classes and the input names its pytree flattens to.
+HF_PATCHED_SOURCES = {
+    "litert_torch/generative/export_hf/core/export_lib.py": (
+        "79a45c55ab190dcedd5a1918b46cfde1bd7d81ce92cee102b436c011cf307467"
+    ),
+    "litert_torch/generative/export_hf/core/exportable_module.py": (
+        "0e007883fb60697087e4f142a8b2c1b08c48e75534ea89a99631b30dfce48403"
+    ),
+    "litert_torch/generative/export_hf/core/external_emb/exportable_module.py": (
+        "4fa695bc1e054530a981b234b16d0ca14c0a8a21a78bc79c9d76fb553749a82f"
+    ),
+    "litert_torch/generative/export_hf/core/split_cache/exportable_module.py": (
+        "7c17f0367139d003e75db3de209361369566eeefd4a7c74a635dbc6466647f9f"
+    ),
+    "litert_torch/generative/layers/lora.py": (
+        "cac78195a8db1eb8de4c3decd9c17b3da5a9e5a5438b2606a8b83983fa5a47cb"
+    ),
+}
 
 
 BASE_SCRIPT = r'''
@@ -443,6 +491,241 @@ for i in range(secs.ObjectsLength() if secs else 0):
 print(json.dumps(found))
 '''
 
+_HF_SLOTS_TEMPLATE = r'''
+"""`litert-torch export_hf` with LoRA input slots. argv: rank -- litert-torch export_hf FLAGS...
+
+The mechanism of google-ai-edge/litert-torch#1321, applied in this process.
+"""
+import hashlib
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import types
+
+EXPECTED = __EXPECTED_SOURCES__
+
+
+def check_sources():
+    root = os.path.dirname(os.path.dirname(importlib.util.find_spec("litert_torch").origin))
+    wrong = []
+    for rel, digest in sorted(EXPECTED.items()):
+        path = os.path.join(root, rel)
+        try:
+            with open(path, "rb") as fh:
+                found = hashlib.sha256(fh.read()).hexdigest()
+        except OSError as exc:
+            wrong.append(f"{rel}: {exc}")
+            continue
+        if found != digest:
+            wrong.append(f"{rel}: sha256 {found}, expected {digest}")
+    if wrong:
+        raise SystemExit(
+            "the installed litert-torch is not the one litetune's LoRA slot patch was written "
+            "against, so it was not applied: " + "; ".join(wrong)
+        )
+
+
+check_sources()
+
+# litert_torch.generative.layers.lora imports TensorFlow's flatbuffer schema
+# module; ai_edge_litert ships the same generated module.
+from ai_edge_litert import schema_py_generated as _schema
+
+for _name in ("tensorflow", "tensorflow.lite", "tensorflow.lite.python"):
+    _mod = sys.modules.setdefault(_name, types.ModuleType(_name))
+    _mod.__spec__ = importlib.machinery.ModuleSpec(_name, None, is_package=True)
+    _mod.__path__ = []
+sys.modules["tensorflow.lite.python.schema_py_generated"] = _schema
+sys.modules["tensorflow.lite.python"].schema_py_generated = _schema
+
+import torch
+from torch import nn
+from litert_torch.generative.export_hf.core import export_lib
+from litert_torch.generative.layers import lora as lora_utils
+
+ATTR = "_litetune_lora_weight"
+PROJECTIONS = (("query", "q_proj"), ("key", "k_proj"), ("value", "v_proj"), ("output", "o_proj"))
+FIRED = set()
+HOOKED = {}
+
+
+def attention_modules(model):
+    """Every decoder layer's attention, in order; refused unless each has q, k, v and o."""
+    for cand in (model, getattr(model, "model", None), getattr(model, "language_model", None)):
+        layers = getattr(cand, "layers", None)
+        if isinstance(layers, nn.ModuleList) and len(layers):
+            attns = [getattr(layer, "self_attn", None) for layer in layers]
+            missing = [
+                i for i, a in enumerate(attns)
+                if a is None
+                or not all(isinstance(getattr(a, p, None), nn.Linear) for _, p in PROJECTIONS)
+            ]
+            if missing:
+                raise SystemExit(
+                    f"layers {missing[:5]} of {len(layers)} have no self_attn with linear "
+                    "q_proj, k_proj, v_proj and o_proj; LoRA slots need all four in every layer"
+                )
+            return attns
+    raise SystemExit("no decoder layers found under the model, .model or .language_model")
+
+
+def hook(module, args, out):
+    weight = module.__dict__.get(ATTR)
+    if weight is None:
+        return out
+    FIRED.add(id(module))
+    return out + lora_utils.apply_lora(args[0], weight, shape=out.shape)
+
+
+def slots_for(model, rank):
+    """Hook every projection once per model; the zero LoRA its signatures are traced with."""
+    if id(model) not in HOOKED:
+        attns = attention_modules(model)
+        for attn in attns:
+            for _, proj in PROJECTIONS:
+                module = getattr(attn, proj)
+                module.__dict__[ATTR] = None
+                module.register_forward_hook(hook)
+        dtype = next(model.parameters()).dtype
+        adapters = tuple(
+            lora_utils.LoRAEntry(attention=lora_utils.AttentionLoRA(**{
+                field: lora_utils.LoRAWeight(
+                    a_prime=torch.zeros((getattr(attn, proj).in_features, rank), dtype=dtype),
+                    b_prime=torch.zeros((rank, getattr(attn, proj).out_features), dtype=dtype),
+                )
+                for field, proj in PROJECTIONS
+            }))
+            for attn in attns
+        )
+        HOOKED[id(model)] = (attns, lora_utils.LoRA(adapters))
+    return HOOKED[id(model)]
+
+
+def bind(attns, lora):
+    for i, attn in enumerate(attns):
+        entry = lora.adapters[i].attention if lora is not None else None
+        for field, proj in PROJECTIONS:
+            weight = getattr(entry, field) if entry is not None else None
+            getattr(attn, proj).__dict__[ATTR] = weight
+
+
+def with_lora(cls, rank):
+    class WithLoRA(cls):
+        def __init__(self, model, *args, **kwargs):
+            super().__init__(model, *args, **kwargs)
+            self._lora_attns, self._lora_zero = slots_for(model, rank)
+
+        def forward(self, *args, lora=None, **kwargs):
+            if lora is None:
+                raise SystemExit(f"{cls.__name__} was traced without its LoRA inputs")
+            FIRED.clear()
+            bind(self._lora_attns, lora)
+            try:
+                out = super().forward(*args, **kwargs)
+            finally:
+                bind(self._lora_attns, None)
+            expected = {id(getattr(a, p)) for a in self._lora_attns for _, p in PROJECTIONS}
+            if FIRED != expected:
+                raise SystemExit(
+                    f"{cls.__name__}: {len(expected - FIRED)} of {len(expected)} hooked "
+                    "projections never received the bound LoRA weights while traced, so their "
+                    "slots would be inputs the graph does not use"
+                )
+            return out
+
+        def get_sample_inputs(self, model_config, **kwargs):
+            out = {}
+            samples = super().get_sample_inputs(model_config, **kwargs)
+            for name, (inputs, dynamic) in samples.items():
+                out[name] = (
+                    {**inputs, "lora": self._lora_zero},
+                    {**dynamic, "lora": None} if dynamic else dynamic,
+                )
+            return out
+
+    WithLoRA.__name__ = cls.__name__
+    WithLoRA.__qualname__ = cls.__qualname__
+    return WithLoRA
+
+
+def main():
+    split = sys.argv.index("--")
+    rank = int(sys.argv[1])
+    if rank <= 0:
+        raise SystemExit(f"rank {rank}: a base without slots is exported by litert-torch alone")
+    original = export_lib.get_prefill_decode_exportable_cls
+    export_lib.get_prefill_decode_exportable_cls = lambda *a, **k: tuple(
+        with_lora(c, rank) for c in original(*a, **k)
+    )
+    from litert_torch.cli import main as cli_main
+
+    sys.argv = sys.argv[split + 1:]
+    return cli_main()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+HF_SLOTS_SCRIPT = _HF_SLOTS_TEMPLATE.replace(
+    "__EXPECTED_SOURCES__", json.dumps(HF_PATCHED_SOURCES, indent=4, sort_keys=True)
+)
+
+READ_SIGNATURES_SCRIPT = r'''
+"""Each TFLite section of the .litertlm argv[1]: sha256 and signature inputs, as JSON."""
+import hashlib
+import io
+import json
+import sys
+
+from ai_edge_litert.interpreter import Interpreter
+from litert_lm_builder import litertlm_peek
+
+path = sys.argv[1]
+md = litertlm_peek.read_litertlm_header(path, io.StringIO())
+secs = md.SectionMetadata()
+found = []
+with open(path, "rb") as fh:
+    for i in range(secs.ObjectsLength() if secs else 0):
+        obj = secs.Objects(i)
+        fh.seek(obj.BeginOffset())
+        if fh.read(8)[4:8] != b"TFL3":
+            continue
+        fh.seek(obj.BeginOffset())
+        data = fh.read(obj.EndOffset() - obj.BeginOffset())
+        it = Interpreter(model_content=data)
+        signatures = {}
+        for key in it.get_signature_list():
+            inputs = {}
+            for name, d in it.get_signature_runner(key).get_input_details().items():
+                q = d.get("quantization_parameters") or {}
+                inputs[name] = {
+                    "shape": [int(x) for x in d["shape"]],
+                    "dtype": str(getattr(d["dtype"], "__name__", d["dtype"])),
+                    "quantized": bool(len(q.get("scales", [])) or len(q.get("zero_points", []))),
+                }
+            signatures[key] = inputs
+        found.append({
+            "section": i,
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "bytes": len(data),
+            "signatures": signatures,
+        })
+        del it, data
+print(json.dumps(found))
+'''
+
+RESOLVE_SCRIPT = r'''
+"""The local snapshot of Hub id argv[1] at revision argv[2] ('' for the default branch)."""
+import json
+import sys
+
+from huggingface_hub import snapshot_download
+
+print(json.dumps({"path": snapshot_download(sys.argv[1], revision=sys.argv[2] or None)}))
+'''
+
 
 # ---------------------------------------------------------------------------
 # The slot check, on the signatures the script read back
@@ -509,12 +792,43 @@ class LoraBaseRequest:
             lora.check_slot_rank(self.rank)
         elif self.mlp:
             raise lora.LoraError("MLP slots need a slot rank; --lora-slots 0 exports none")
-        if self.recipe not in LEGACY_RECIPES:
+        exporter = _exporter_of(self.model)
+        if exporter == LEGACY_BUILDER and self.recipe not in LEGACY_RECIPES:
             raise lora.LoraError(
                 f"recipe {self.recipe!r} has no counterpart in litert-torch's converter, which "
-                f"exports LoRA slots; one of {sorted(LEGACY_RECIPES)}"
+                f"exports this family's LoRA slots; one of {sorted(LEGACY_RECIPES)}"
+            )
+        if exporter == EXPORT_HF and self.recipe not in export_hf_recipes():
+            raise lora.LoraError(
+                f"recipe {self.recipe!r} is not one `export_hf` takes here, which exports this "
+                f"family's LoRA slots; one of {sorted(export_hf_recipes())}"
+            )
+        if exporter is None and self.recipe not in {*LEGACY_RECIPES, *export_hf_recipes()}:
+            raise lora.LoraError(
+                f"recipe {self.recipe!r} is neither one litert-torch's converter has a "
+                f"counterpart for ({sorted(LEGACY_RECIPES)}) nor one `export_hf` takes "
+                f"({sorted(export_hf_recipes())})"
             )
         object.__setattr__(self, "output_dir", Path(self.output_dir))
+
+
+def _exporter_of(model: str) -> str | None:
+    """`lora_slots_exporter` of the family `model` belongs to; None when that is not known yet.
+
+    A directory without the litetune.json `tune` writes is not known here:
+    `export_lora_base` refuses it with the reason.
+    """
+    try:
+        base_model = _identity(model)[0]
+    except (lora.LoraError, OSError, ValueError):
+        return None
+    rules = models.identify(base_model)
+    return rules.lora_slots_exporter if rules is not None else None
+
+
+def export_hf_recipes() -> tuple[str, ...]:
+    """The recipes `export_hf` takes for a slotted base: `convert`'s known ones, and float32."""
+    return (FLOAT_RECIPE, *export.KNOWN_RECIPES)
 
 
 @dataclass
@@ -545,8 +859,6 @@ def _identity(model: str) -> tuple[str, str | None, Path | None]:
 
 def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None) -> LoraBaseResult:
     """Export, check the slots, repack, write and read back the section."""
-    from litetune.export import repack_bundle
-
     events = events or EventStream()
     checks = CheckSet(name=f"lora-base:{request.model}")
     result = LoraBaseResult(request=request, checks=checks)
@@ -573,67 +885,29 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
         checks.add(
             Check.failed(
                 EXPORT_CHECK,
-                f"{base_model} ({family}): litetune exports LoRA slots only for families whose "
-                "litert-torch builder is Gemma 3's (FunctionGemma, Gemma 3 270M and 1B); "
-                "measured on Gemma 3 270M and 1B and FunctionGemma 270M",
+                f"{base_model} ({family}): litetune exports LoRA slots only for "
+                f"{', '.join(models.lora_slot_families())}",
                 observed={"model": base_model},
             )
         )
         return result
-    template = Path(models.functiongemma_template()) if rules.family == "functiongemma" else None
-
-    out_dir = request.output_dir / request.recipe
-    out_dir.mkdir(parents=True, exist_ok=True)
-    slots = f".lora{request.rank}" + ("-mlp" if request.mlp else "")
-    stem = Path(base_model).name + (slots if request.rank else ".merged-legacy")
-    artifact = out_dir / f"{stem}.litertlm"
-    if request.auto_provision:
-        request.env.provision(events=events)
-    with tempfile.TemporaryDirectory(prefix=".lora-base-", dir=out_dir) as tmp:
-        work = Path(tmp)
-        script, spec_path, result_path = work / "base.py", work / "spec.json", work / "result.json"
-        script.write_text(BASE_SCRIPT, encoding="utf-8")
-        spec = {
-            "work": str(work),
-            "checkpoint": str(local) if local is not None else base_model,
-            "revision": revision,
-            "builder": rules.lora_slots_exporter,
-            "rank": request.rank,
-            "mlp": request.mlp,
-            "quantize": LEGACY_RECIPES[request.recipe],
-            "prefill_lengths": list(request.prefill_lengths),
-            "kv_cache_length": request.kv_cache_length,
-            "model_type": "function_gemma" if rules.family == "functiongemma" else "gemma3",
-            "template": str(template) if template else None,
-            "stop_tokens": list(rules.extra_stop_tokens),
-            "output": str(artifact),
-        }
-        spec_path.write_text(json.dumps(spec), encoding="utf-8")
-        try:
-            proc = request.env.run(
-                ["python", str(script), str(spec_path), str(result_path)], timeout=request.timeout_s
-            )
-        except subprocess.TimeoutExpired:
-            checks.add(Check.unchecked(EXPORT_CHECK, f"no result after {request.timeout_s} s"))
-            return result
-        if proc.returncode != 0 or not result_path.is_file():
-            tail = (proc.stderr or "").strip()[-STDERR_TAIL_CHARS:]
-            checks.add(
-                Check.failed(
-                    EXPORT_CHECK,
-                    f"the converter exited {proc.returncode}",
-                    observed={"stderr": tail},
-                )
-            )
-            return result
-        report = json.loads(result_path.read_text("utf-8"))
-    checks.add(Check.passed(EXPORT_CHECK, f"{artifact.name} ({artifact.stat().st_size} bytes)"))
-    geometry = lora.AttentionGeometry.from_config(report["config"])
+    if rules.lora_slots_exporter == EXPORT_HF:
+        exported = _through_export_hf(request, rules, base_model, revision, local, events, checks)
+    else:
+        exported = _through_builder(request, rules, base_model, revision, local, events, checks)
+    if exported is None:
+        return result
+    artifact, report = exported.artifact, exported.report
     if revision is None:
         revision = report.get("resolved_revision")
+    geometry = lora.AttentionGeometry.from_config(report["config"])
 
     expected = lora.slot_shapes(geometry, request.rank, request.mlp) if request.rank else None
     problems = check_signatures(report["signatures"], expected)
+    for other in report.get("other_sections", ()):
+        problems += [
+            f"section {other['section']}: {p}" for p in check_signatures(other["signatures"], None)
+        ]
     if problems:
         checks.add(
             Check.failed(SLOTS_CHECK, "; ".join(problems[:5]), observed={"problems": problems})
@@ -651,11 +925,16 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
         )
     )
 
-    repack = repack_bundle(artifact, request.env)
-    result.record["gpu_activation"] = {"declared": repack.declared, "note": repack.note}
-    if repack.broken:
-        checks.add(Check.failed(EXPORT_CHECK, f"the repacked bundle is unsound: {repack.broken}"))
-        return _discard(result, artifact)
+    if exported.gpu_activation is None:
+        repack = export.repack_bundle(artifact, request.env)
+        result.record["gpu_activation"] = {"declared": repack.declared, "note": repack.note}
+        if repack.broken:
+            checks.add(
+                Check.failed(EXPORT_CHECK, f"the repacked bundle is unsound: {repack.broken}")
+            )
+            return _discard(result, artifact)
+    else:
+        result.record["gpu_activation"] = exported.gpu_activation
 
     payload = None
     if request.rank:
@@ -668,10 +947,7 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
             geometry=geometry,
             weights_digest=report["weights_digest"],
             mlp=request.mlp,
-            exporter={
-                "converter": "litert_torch.generative.utilities.converter",
-                "quantize": LEGACY_RECIPES[request.recipe],
-            },
+            exporter=exported.exporter,
         )
         written = decision_section.write_section(
             artifact,
@@ -702,8 +978,9 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
             "base_model": base_model,
             "base_model_revision": revision,
             "family": rules.family,
+            "exporter": rules.lora_slots_exporter,
             "recipe": request.recipe,
-            "quantize": LEGACY_RECIPES[request.recipe],
+            "quantize": exported.exporter.get("quantize"),
             "rank": request.rank,
             "prefill_lengths": list(request.prefill_lengths),
             "kv_cache_length": request.kv_cache_length,
@@ -712,16 +989,314 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
             "bytes": artifact.stat().st_size,
             "weights_digest": report["weights_digest"],
             "lora_base": payload,
-            "start_token_id": report["start_token_id"],
-            "stop_token_ids": report["stop_token_ids"],
+            "start_token_id": report.get("start_token_id"),
+            "stop_token_ids": report.get("stop_token_ids"),
             "stop_tokens": list(rules.extra_stop_tokens),
-            "template_sha256": report["template_sha256"],
+            "template_sha256": report.get("template_sha256"),
             "checks": checks.as_dict(),
         }
     )
-    (out_dir / f"{stem}.json").write_text(json.dumps(result.record, indent=2), encoding="utf-8")
+    if exported.export_record is not None:
+        result.record["export"] = exported.export_record
+    artifact.with_suffix(".json").write_text(json.dumps(result.record, indent=2), encoding="utf-8")
     events.artifact(str(artifact), name=artifact.name, verified=False)
     return result
+
+
+@dataclass(frozen=True)
+class _Exported:
+    """A bundle one of the two exporters wrote, and what the slot check and the record read."""
+
+    artifact: Path
+    # config, signatures, weights_digest; resolved_revision, start/stop ids, template_sha256
+    report: dict[str, Any]
+    # The `litetune.lora_base` section's `exporter` entry.
+    exporter: dict[str, str]
+    # What `export.run_export`'s repack declared; None when the bundle still needs one.
+    gpu_activation: dict[str, Any] | None = None
+    # `export.run_export`'s own report, for a base exported through it.
+    export_record: dict[str, Any] | None = None
+
+
+def _stem(base_model: str, request: LoraBaseRequest, merged: str) -> str:
+    slots = f".lora{request.rank}" + ("-mlp" if request.mlp else "")
+    return Path(base_model).name + (slots if request.rank else merged)
+
+
+def _through_builder(
+    request: LoraBaseRequest,
+    rules: models.ModelRules,
+    base_model: str,
+    revision: str | None,
+    local: Path | None,
+    events: EventStream,
+    checks: CheckSet,
+) -> _Exported | None:
+    """Gemma 3: `BASE_SCRIPT`, through litert-torch's authored-model builder and converter."""
+    template = Path(models.functiongemma_template()) if rules.family == "functiongemma" else None
+
+    out_dir = request.output_dir / request.recipe
+    out_dir.mkdir(parents=True, exist_ok=True)
+    artifact = out_dir / f"{_stem(base_model, request, '.merged-legacy')}.litertlm"
+    if request.auto_provision:
+        request.env.provision(events=events)
+    with tempfile.TemporaryDirectory(prefix=".lora-base-", dir=out_dir) as tmp:
+        work = Path(tmp)
+        script, spec_path, result_path = work / "base.py", work / "spec.json", work / "result.json"
+        script.write_text(BASE_SCRIPT, encoding="utf-8")
+        spec = {
+            "work": str(work),
+            "checkpoint": str(local) if local is not None else base_model,
+            "revision": revision,
+            "builder": rules.lora_slots_exporter,
+            "rank": request.rank,
+            "mlp": request.mlp,
+            "quantize": LEGACY_RECIPES[request.recipe],
+            "prefill_lengths": list(request.prefill_lengths),
+            "kv_cache_length": request.kv_cache_length,
+            "model_type": "function_gemma" if rules.family == "functiongemma" else "gemma3",
+            "template": str(template) if template else None,
+            "stop_tokens": list(rules.extra_stop_tokens),
+            "output": str(artifact),
+        }
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
+        try:
+            proc = request.env.run(
+                ["python", str(script), str(spec_path), str(result_path)], timeout=request.timeout_s
+            )
+        except subprocess.TimeoutExpired:
+            checks.add(Check.unchecked(EXPORT_CHECK, f"no result after {request.timeout_s} s"))
+            return None
+        if proc.returncode != 0 or not result_path.is_file():
+            tail = (proc.stderr or "").strip()[-STDERR_TAIL_CHARS:]
+            checks.add(
+                Check.failed(
+                    EXPORT_CHECK,
+                    f"the converter exited {proc.returncode}",
+                    observed={"stderr": tail},
+                )
+            )
+            return None
+        report = json.loads(result_path.read_text("utf-8"))
+    checks.add(Check.passed(EXPORT_CHECK, f"{artifact.name} ({artifact.stat().st_size} bytes)"))
+    return _Exported(
+        artifact=artifact,
+        report=report,
+        exporter={
+            "converter": "litert_torch.generative.utilities.converter",
+            "quantize": LEGACY_RECIPES[request.recipe],
+        },
+    )
+
+
+def _through_export_hf(
+    request: LoraBaseRequest,
+    rules: models.ModelRules,
+    base_model: str,
+    revision: str | None,
+    local: Path | None,
+    events: EventStream,
+    checks: CheckSet,
+) -> _Exported | None:
+    """Every other family: `export.run_export` on its plan, slots added by `HF_SLOTS_SCRIPT`.
+
+    At rank 0 nothing is added and the bundle is what `convert` writes from the
+    same checkpoint with the same recipe, prefill and cache lengths.
+    """
+    observed = {"model": base_model, "family": rules.family}
+    if request.mlp:
+        checks.add(
+            Check.failed(
+                EXPORT_CHECK,
+                f"{base_model} ({rules.family}): MLP slots are exported only through Gemma 3's "
+                "builder; this family's base is exported through export_hf, which gets "
+                "attention slots alone",
+                observed=observed,
+            )
+        )
+        return None
+    out_dir = request.output_dir / request.recipe
+    out_dir.mkdir(parents=True, exist_ok=True)
+    artifact = out_dir / f"{_stem(base_model, request, '.merged')}.litertlm"
+    if request.auto_provision:
+        request.env.provision(events=events)
+    with tempfile.TemporaryDirectory(prefix=".lora-base-", dir=out_dir) as tmp:
+        work = Path(tmp)
+        if local is not None:
+            checkpoint = local
+        else:
+            # `export_hf` takes no revision: the snapshot is fetched here, at the
+            # revision asked for, and exported from its directory.
+            try:
+                checkpoint = _snapshot(base_model, revision, request.env, work)
+            except lora.LoraError as exc:
+                checks.add(Check.failed(EXPORT_CHECK, str(exc), observed=observed))
+                return None
+        flags = (
+            f"{export.PREFILL_FLAG}={','.join(str(n) for n in request.prefill_lengths)}",
+            f"--cache_length={request.kv_cache_length}",
+        )
+        common: dict[str, Any] = {
+            "model": str(checkpoint),
+            "output_dir": work / "export",
+            "recipes": (request.recipe,),
+            "extra_flags": flags,
+            "env": request.env,
+            "auto_provision": False,
+            "timeout_s": request.timeout_s,
+        }
+        if local is None:
+            common["base_model"] = base_model
+        if request.rank:
+            script = work / "slots.py"
+            script.write_text(HF_SLOTS_SCRIPT, encoding="utf-8")
+            plan: export.ExportRequest = SlottedExportRequest(
+                **common, slot_rank=request.rank, slots_script=script
+            )
+        else:
+            plan = export.ExportRequest(**common)
+        ran = export.run_export(plan, events=events)
+        record = ran.as_dict()
+        for check in ran.checks.checks:
+            checks.add(check)
+        one = ran.exports[0] if ran.exports else None
+        failing = next((c for c in ran.checks.checks if c.outcome is Outcome.FAILED), None)
+        if one is None or one.artifact is None or failing is not None:
+            reason = failing.detail if failing is not None else "; ".join(ran.limitations)
+            checks.add(
+                Check.failed(
+                    EXPORT_CHECK,
+                    f"export_hf did not give a usable bundle: {reason or 'no reason recorded'}",
+                    observed=observed,
+                )
+            )
+            if one is not None and one.artifact is not None:
+                one.artifact.unlink(missing_ok=True)
+            return None
+        shutil.move(str(one.artifact), artifact)
+        try:
+            config = json.loads((Path(checkpoint) / "config.json").read_text("utf-8"))
+        except (OSError, ValueError) as exc:
+            checks.add(
+                Check.failed(EXPORT_CHECK, f"{checkpoint}/config.json: {exc}", observed=observed)
+            )
+            return _discard_none(artifact)
+    try:
+        sections = read_signatures(artifact, request.env)
+    except lora.LoraError as exc:
+        checks.add(Check.failed(SLOTS_CHECK, str(exc), observed=observed))
+        return _discard_none(artifact)
+    # The decoder is the section with a `decode` signature. An externalized
+    # embedder is a section of its own whose signatures are named
+    # `prefill_embedder_<n>` and `decode_embedder`, which the runtime binds no
+    # adapter to: it must carry no LoRA input, and is checked for that alone.
+    decoders = [s for s in sections if "decode" in s["signatures"]]
+    if len(decoders) != 1:
+        checks.add(
+            Check.failed(
+                SLOTS_CHECK,
+                f"{len(decoders)} TFLite sections of {artifact.name} carry a decode signature; "
+                "the slots are checked on exactly one",
+                observed={"sections": [s["section"] for s in sections]},
+            )
+        )
+        return _discard_none(artifact)
+    others = [
+        {"section": s["section"], "signatures": s["signatures"]}
+        for s in sections
+        if s is not decoders[0]
+    ]
+    checks.add(Check.passed(EXPORT_CHECK, f"{artifact.name} ({artifact.stat().st_size} bytes)"))
+    resolved = None
+    if local is None:
+        name = Path(checkpoint).name
+        resolved = name if Path(checkpoint).parent.name == "snapshots" else None
+    return _Exported(
+        artifact=artifact,
+        report={
+            "config": config,
+            "signatures": decoders[0]["signatures"],
+            "other_sections": others,
+            "weights_digest": "sha256:" + decoders[0]["sha256"],
+            "resolved_revision": resolved,
+            "template_sha256": (
+                ran.chat_template.composed_sha256 if ran.chat_template is not None else None
+            ),
+        },
+        exporter={
+            "converter": "litert_torch.generative.export_hf",
+            "quantize": request.recipe,
+            "slots": "litetune HF_SLOTS_SCRIPT" if request.rank else "none",
+        },
+        gpu_activation={"declared": one.gpu_activation, "note": one.gpu_activation_note},
+        export_record=record,
+    )
+
+
+@dataclass(frozen=True)
+class SlottedExportRequest(export.ExportRequest):
+    """`export_hf`'s command line as `convert` builds it, run through `HF_SLOTS_SCRIPT`."""
+
+    slot_rank: int = field(default=lora.DEFAULT_SLOT_RANK, kw_only=True)
+    slots_script: Path = field(default=Path("slots.py"), kw_only=True)
+
+    def argv(self, recipe: str, chat_template: Path | None = None) -> list[str]:
+        exporter = super().argv(recipe, chat_template)
+        return ["python", str(self.slots_script), str(self.slot_rank), "--", *exporter]
+
+
+def _snapshot(model: str, revision: str | None, env: envs.StageEnv, work: Path) -> Path:
+    """The local directory of `model`'s Hub snapshot at `revision`, fetched in `env`."""
+    script = work / "resolve.py"
+    script.write_text(RESOLVE_SCRIPT, encoding="utf-8")
+    try:
+        proc = env.run(["python", str(script), model, revision or ""], timeout=READ_TIMEOUT_S)
+    except subprocess.TimeoutExpired as exc:
+        raise lora.LoraError(f"fetching {model} gave no answer after {READ_TIMEOUT_S} s") from exc
+    lines = (proc.stdout or "").strip().splitlines()
+    if proc.returncode != 0 or not lines:
+        tail = (proc.stderr or "").strip()[-400:]
+        raise lora.LoraError(f"could not fetch {model}@{revision or 'main'}: {tail or 'no stderr'}")
+    try:
+        path = Path(json.loads(lines[-1])["path"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise lora.LoraError(f"fetching {model} ended on {lines[-1][:200]!r}") from exc
+    if not path.is_dir():
+        raise lora.LoraError(f"fetching {model} named {path}, which is not a directory")
+    return path
+
+
+def read_signatures(artifact: Path, env: envs.StageEnv = envs.EXPORT) -> list[dict[str, Any]]:
+    """Each TFLite section of `artifact`: `section`, `sha256`, `bytes` and `signatures`."""
+    with tempfile.TemporaryDirectory(prefix=".lora-sigs-") as tmp:
+        script = Path(tmp) / "signatures.py"
+        script.write_text(READ_SIGNATURES_SCRIPT, encoding="utf-8")
+        try:
+            proc = env.run(
+                ["python", str(script), str(Path(artifact).absolute())], timeout=READ_TIMEOUT_S
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise lora.LoraError(
+                f"reading {artifact}'s signatures gave no answer after {READ_TIMEOUT_S} s"
+            ) from exc
+    lines = (proc.stdout or "").strip().splitlines()
+    if proc.returncode != 0 or not lines:
+        tail = (proc.stderr or "").strip()[-400:]
+        raise lora.LoraError(f"could not read {artifact}'s signatures: {tail or 'no stderr'}")
+    try:
+        sections = json.loads(lines[-1])
+    except json.JSONDecodeError as exc:
+        raise lora.LoraError(
+            f"reading {artifact}'s signatures ended on {lines[-1][:200]!r}, not JSON"
+        ) from exc
+    if not isinstance(sections, list) or not sections:
+        raise lora.LoraError(f"{artifact} has no TFLite section the signatures could be read from")
+    return sections
+
+
+def _discard_none(artifact: Path) -> None:
+    artifact.unlink(missing_ok=True)
+    return None
 
 
 def _discard(result: LoraBaseResult, artifact: Path) -> LoraBaseResult:
