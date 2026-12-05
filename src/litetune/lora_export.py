@@ -1304,18 +1304,28 @@ _WORK_PATH_KEYS = ("artifact", "companions", "sha256", "path")
 
 
 def _export_record(ran: Any) -> dict[str, Any]:
-    """`run_export`'s record, without the paths and digests of files in the removed work dir.
+    """`run_export`'s record, without the bundle's and template's paths and digests.
 
-    The digest it took is of the bundle before the `litetune.lora_base` section
-    was written; the base's own is the record's top-level `sha256`.
+    Those name files in the working directory, removed once the base is in
+    place, and the digest is of the bundle before the `litetune.lora_base`
+    section was written: kept, either would be mistaken for the base's own
+    (the record's top-level `artifact` and `sha256`). The command line and the
+    request still name the working directory, as where the export ran.
     """
     record: dict[str, Any] = ran.as_dict()
+    observed = [
+        entry["check"].get("observed")
+        for entry in record.get("exports") or ()
+        if isinstance(entry.get("check"), dict)
+    ]
+    observed += [c.get("observed") for c in (record.get("checks") or {}).get("checks") or ()]
     for entry in record.get("exports") or ():
         for key in _WORK_PATH_KEYS:
             entry.pop(key, None)
-        if isinstance(entry.get("check"), dict):
-            (entry["check"].get("observed") or {}).pop("artifact", None)
-            (entry["check"].get("observed") or {}).pop("sha256", None)
+    for found in observed:
+        if isinstance(found, dict):
+            found.pop("artifact", None)
+            found.pop("sha256", None)
     if isinstance(record.get("chat_template"), dict):
         record["chat_template"].pop("path", None)
     return record

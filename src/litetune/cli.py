@@ -2137,7 +2137,15 @@ def _convert_lora(args: argparse.Namespace) -> int:
         )
         result = export_lora_base(request, events=events)
         outcomes.append(result.checks.outcome)
-        records.append({"recipe": recipe, "checks": result.checks.as_dict(), **result.record})
+        records.append(
+            {
+                "recipe": recipe,
+                "checks": result.checks.as_dict(),
+                **result.record,
+                # Read from the result: a run that stopped early wrote no record.
+                "limitations": list(result.limitations),
+            }
+        )
     lines = []
     for r in records:
         lines.append(f"  {r['recipe']}: {r['checks']['outcome']} {r.get('artifact', '')}")

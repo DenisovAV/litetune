@@ -187,6 +187,7 @@ class FakeRunExport:
                     }
                 ],
                 "chat_template": {"path": work_path + ".jinja", "composed_sha256": "c" * 64},
+                "checks": {"checks": [{"observed": {"artifact": work_path, "sha256": "f" * 64}}]},
             },
         )
 
@@ -275,6 +276,8 @@ def test_a_passing_base_is_exported_through_export_hf_and_carries_its_section(tm
     assert "artifact" not in entry and "sha256" not in entry and "companions" not in entry
     assert entry["check"]["observed"] == {}
     assert "path" not in record["export"]["chat_template"]
+    for check in record["export"]["checks"]["checks"]:
+        assert "artifact" not in check["observed"] and "sha256" not in check["observed"]
     assert record["lora_base"] == expected
     # Nothing is left of the export's own working directory.
     assert sorted(p.name for p in (tmp_path / "bases" / "none").iterdir()) == [
@@ -763,3 +766,41 @@ def test_a_signature_read_that_fails_leaves_no_unchecked_base(tmp_path, run_expo
     assert outcome is Outcome.FAILED
     assert "could not read" in detail and "flatbuffer" in detail
     assert not list((tmp_path / "bases" / "none").glob("*.litertlm"))
+
+
+def test_limitations_of_an_export_that_stopped_early_reach_the_cli(tmp_path, monkeypatch, capsys):
+    from litetune.cli import main
+
+    fake = FakeRunExport(unchecked="killed by signal 9", limitations=("toolchain unresolved",))
+    monkeypatch.setattr(export, "run_export", fake)
+    env = HfEnv(snapshot_dir(tmp_path), [decoder_section(4)])
+    monkeypatch.setattr(lora_export.LoraBaseRequest, "__post_init__", _with_env(env))
+
+    main(
+        [
+            "convert",
+            "--model",
+            MODEL,
+            "--lora-slots",
+            "4",
+            "--recipe",
+            "none",
+            "--output-dir",
+            str(tmp_path / "bases"),
+            "--no-provision",
+        ]
+    )
+
+    out = capsys.readouterr().out
+    assert "limitation: toolchain unresolved" in out
+    assert "could_not_check: base exported — export_hf gave no bundle: killed by signal 9" in out
+
+
+def _with_env(env):
+    original = lora_export.LoraBaseRequest.__post_init__
+
+    def post_init(self):
+        original(self)
+        object.__setattr__(self, "env", env)
+
+    return post_init
