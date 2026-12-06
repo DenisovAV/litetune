@@ -123,6 +123,18 @@ from litetune.lora_export import (
 from litetune.manifest import RunStatus
 from litetune.metrics import SCORERS
 from litetune.npu_intel import INTEL_SOCS
+from litetune.onnx_convert import (
+    DEFAULT_TIMEOUT_S as ONNX_TIMEOUT_S,
+)
+from litetune.onnx_convert import (
+    RECIPES as ONNX_RECIPES,
+)
+from litetune.onnx_convert import (
+    OnnxConvertError,
+    OnnxExportRequest,
+    run_onnx_export,
+)
+from litetune.onnx_convert import summarise as summarise_onnx
 from litetune.prepare import (
     HuggingFaceTokenCounter,
     LengthStats,
@@ -188,6 +200,8 @@ REFUSALS = (
     # `convert` of an embedding checkpoint with an LLM flag, or `--weights` for
     # an LLM; a malformed embedding record; an output already there.
     EmbeddingExportError,
+    # `convert --format onnx` with a flag it does not read or a recipe it does not build.
+    OnnxConvertError,
     PrepareError,
     TowersError,
     # A declarations file the runtime or the reference template would render
@@ -348,7 +362,16 @@ def _add_verify(sub) -> None:
             f"data. {EXIT_CODE_HELP}"
         ),
     )
-    verify.add_argument("--model", required=True, type=Path, help="path to the .litertlm artifact")
+    verify.add_argument(
+        "--model",
+        required=True,
+        type=Path,
+        help=(
+            "path to the .litertlm artifact, or to a folder onnxruntime-genai loads (one holding "
+            "genai_config.json, as `convert --format onnx` writes): measured on the CPU through "
+            "onnxruntime-genai"
+        ),
+    )
     verify.add_argument(
         "--reference",
         required=True,
@@ -873,6 +896,20 @@ def _add_convert(sub) -> None:
     convert.add_argument("--model", required=True, help="HF id or path of the checkpoint")
     convert.add_argument("--output-dir", required=True, type=Path, help="one directory per recipe")
     convert.add_argument(
+        "--format",
+        choices=("litertlm", "onnx"),
+        default="litertlm",
+        help=(
+            "litertlm (default): the .litertlm bundles described above. onnx: a local checkpoint "
+            "directory of Gemma 3 270M/1B, Qwen 3 or Qwen 2.5 as the folder onnxruntime-genai "
+            "loads (genai_config.json, model.onnx, the tokenizer files and a convert.json), one "
+            "per --recipe, built by onnxruntime-genai 0.20.0's model builder for the CPU. "
+            "--format onnx reads --model, --output-dir, --recipe, --base-model, "
+            "--train-metrics, --timeout-s, --no-provision and --json, and refuses the rest. "
+            "verify --model <folder> measures it"
+        ),
+    )
+    convert.add_argument(
         "--train-metrics",
         type=Path,
         help=(
@@ -901,6 +938,8 @@ def _add_convert(sub) -> None:
             + "; ".join(
                 f"{r.name} ({r.describes})".replace("%", "%%") for r in DEFINED_RECIPES.values()
             )
+            + f". With --format onnx: {' or '.join(ONNX_RECIPES)}; int4 is refused, its builder "
+            "default having cost a tuned gemma-3-270m-it 0.2583 exact match"
         ),
     )
     convert.add_argument(
@@ -1036,7 +1075,8 @@ def _add_convert(sub) -> None:
         "--no-provision",
         action="store_true",
         help=(
-            "do not build the pinned export environment (and, with --npu, the npu-qualcomm one); "
+            "do not build the pinned export environment (and, with --npu, the npu-qualcomm one; "
+            "with --format onnx, the onnx-export one); "
             "use them as they are. Without it the first run installs the toolchain, which takes "
             "minutes and needs the network"
         ),
@@ -2160,7 +2200,59 @@ def _convert_lora(args: argparse.Namespace) -> int:
     return OUTCOME_EXIT_CODES[worst]
 
 
+# `convert`'s flags that `--format onnx` does not read: the builder takes the checkpoint and a
+# precision, and nothing of the .litertlm exporter's, the NPU paths', the embedding graft's or
+# the session-level LoRA path's.
+_NOT_FOR_ONNX = (
+    ("externalize_embedder", "--externalize-embedder"),
+    ("flag", "--flag"),
+    ("weights", "--weights"),
+    ("npu", "--npu"),
+    ("calibration_data", "--calibration-data"),
+    ("cache_length", "--cache-length"),
+    ("base_litertlm", "--base-litertlm"),
+    ("base_litertlm_440m", "--base-litertlm-440m"),
+    ("lora_slots", "--lora-slots"),
+    ("lora_slot_targets", "--lora-slot-targets"),
+    ("for_base", "--for-base"),
+    ("kv_cache_length", "--kv-cache-length"),
+)
+
+
+def _convert_onnx(args: argparse.Namespace) -> int:
+    """`convert --format onnx`: one onnxruntime-genai folder per recipe, nothing else.
+
+    Every flag it does not read is refused by name rather than ignored, before anything runs.
+    """
+    given = [
+        flag
+        for name, flag in _NOT_FOR_ONNX
+        # `False` is `--no-externalize-embedder`, given; `[]` is no `--flag`.
+        if getattr(args, name) is not None and getattr(args, name) != []
+    ]
+    if given:
+        raise OnnxConvertError(
+            f"{', '.join(given)}: not read with --format onnx, which builds the checkpoint with "
+            "onnxruntime-genai's model builder and reads only --model, --output-dir, --recipe, "
+            "--base-model, --train-metrics, --timeout-s, --no-provision and --json"
+        )
+    request = OnnxExportRequest(
+        model=args.model,
+        output_dir=args.output_dir,
+        recipes=tuple(args.recipe or ()),
+        base_model=args.base_model or _read_base_model(args.train_metrics),
+        timeout_s=args.timeout_s if args.timeout_s is not None else ONNX_TIMEOUT_S,
+        auto_provision=not args.no_provision,
+    )
+    result = run_onnx_export(request, events=_stream())
+    if not _report(result.as_dict(), lambda: summarise_onnx(result), args.json):
+        return EXIT_CODES[Status.ERROR]
+    return OUTCOME_EXIT_CODES[result.outcome]
+
+
 def _convert(args: argparse.Namespace) -> int:
+    if args.format == "onnx":
+        return _convert_onnx(args)
     if args.lora_slot_targets is not None and args.lora_slots is None:
         # Refused rather than ignored: a plain convert or `--for-base` would
         # otherwise run as if the MLP slots had been asked for and not given.

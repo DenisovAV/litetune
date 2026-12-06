@@ -178,6 +178,12 @@ class FakeToolchain:
         # llm_npu's script is not one this fake knows, and answering it as an export would
         # read as a success; tests/test_llm_npu.py's FakeRun drives it.
         assert not (len(args) > 1 and str(args[1]).endswith("npu_llm.py")), args
+        # Nor are `convert --format onnx`'s builder and scripts, or verify's for an ONNX
+        # folder; tests/test_onnx_convert.py and tests/test_onnx_verify.py drive them.
+        assert not (len(args) > 2 and args[2] == "onnxruntime_genai.models.builder"), args
+        assert not (
+            len(args) > 1 and str(args[1]).endswith(("onnx_probe.py", "onnx_runtime.py"))
+        ), args
         if args[0] == "pip":
             return subprocess.CompletedProcess(args, self.pip_returncode, self.pip_stdout, "")
         if args[0] == "python" and str(args[1]).endswith("repack.py"):

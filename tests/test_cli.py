@@ -687,6 +687,12 @@ class FakeToolchain:
         # llm_npu's script is not one this fake knows, and answering it as an export would
         # read as a success; tests/test_llm_npu.py's FakeRun drives it.
         assert not (len(args) > 1 and str(args[1]).endswith("npu_llm.py")), args
+        # Nor are `convert --format onnx`'s builder and scripts, or verify's for an ONNX
+        # folder; tests/test_onnx_convert.py and tests/test_onnx_verify.py drive them.
+        assert not (len(args) > 2 and args[2] == "onnxruntime_genai.models.builder"), args
+        assert not (
+            len(args) > 1 and str(args[1]).endswith(("onnx_probe.py", "onnx_runtime.py"))
+        ), args
         if args[0] == "pip":
             return subprocess.CompletedProcess(args, 0, self.pip_stdout, "")
         if args[0] == "python" and str(args[1]).endswith(
@@ -766,6 +772,95 @@ def test_convert_sweeps_the_recipes_it_was_given(toolchain, tmp_path, capsys):
     # Export establishes that a file exists and nothing else.
     assert "produced, not verified" in captured.out
     assert "export" in captured.err
+
+
+def test_convert_writes_litertlm_unless_another_format_is_asked_for():
+    args = build_parser().parse_args(["convert", "--model", "m", "--output-dir", "o"])
+    assert args.format == "litertlm"
+    args = build_parser().parse_args(
+        ["convert", "--model", "m", "--output-dir", "o", "--format", "onnx"]
+    )
+    assert args.format == "onnx"
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(
+            ["convert", "--model", "m", "--output-dir", "o", "--format", "gguf"]
+        )
+
+
+# Each flag `--format onnx` does not read, as a command line gives it.
+_ONNX_REFUSED_FLAGS = [
+    ("--externalize-embedder", ["--externalize-embedder"]),
+    ("--externalize-embedder", ["--no-externalize-embedder"]),
+    ("--flag", ["--flag=--x=1"]),
+    ("--weights", ["--weights", "int8"]),
+    ("--npu", ["--npu", "SM8750"]),
+    ("--calibration-data", ["--calibration-data", "train.jsonl"]),
+    ("--cache-length", ["--cache-length", "1024"]),
+    ("--base-litertlm", ["--base-litertlm", "g.litertlm"]),
+    ("--base-litertlm-440m", ["--base-litertlm-440m", "g.litertlm"]),
+    ("--lora-slots", ["--lora-slots", "16"]),
+    ("--lora-slot-targets", ["--lora-slot-targets", "all"]),
+    ("--for-base", ["--for-base", "base"]),
+    ("--kv-cache-length", ["--kv-cache-length", "1024"]),
+]
+
+
+@pytest.mark.parametrize(
+    "flag, given", _ONNX_REFUSED_FLAGS, ids=[" ".join(g) for _, g in _ONNX_REFUSED_FLAGS]
+)
+def test_convert_onnx_refuses_each_flag_it_does_not_read_by_name(
+    toolchain, tmp_path, capsys, flag, given
+):
+    code = main(
+        [
+            "convert",
+            "--format",
+            "onnx",
+            "--model",
+            str(tmp_path),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--recipe",
+            "int8",
+            *given,
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 4
+    assert flag in captured.err
+    assert "--format onnx" in captured.err
+    assert toolchain.calls == []
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    "recipes, said",
+    [
+        ([], "needs --recipe"),
+        (["--recipe", "int4"], "0.2583"),
+        (["--recipe", "dynamic_wi8_afp32"], "'dynamic_wi8_afp32' is not one of them"),
+        (["--recipe", "fp32", "--recipe", "fp16"], "'fp16' is not one of them"),
+    ],
+)
+def test_convert_onnx_refuses_a_recipe_it_does_not_build(
+    toolchain, tmp_path, capsys, recipes, said
+):
+    code = main(
+        [
+            "convert",
+            "--format",
+            "onnx",
+            "--model",
+            str(tmp_path),
+            "--output-dir",
+            str(tmp_path / "o"),
+        ]
+        + recipes
+    )
+    captured = capsys.readouterr()
+    assert code == 4
+    assert said in captured.err
+    assert toolchain.calls == []
 
 
 def test_convert_without_a_recipe_refuses_rather_than_choosing_one(tmp_path, capsys):
