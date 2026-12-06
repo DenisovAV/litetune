@@ -1143,3 +1143,24 @@ def test_a_report_parse_that_raises_anyway_is_not_trusted(tmp_path, monkeypatch)
     monkeypatch.setattr(OnnxFolderReport, "parse", staticmethod(boom))
     found = onnx_folder(folder)
     assert found is not None and found.report is None and "deep" in (found.report_problem or "")
+
+
+@pytest.mark.parametrize(
+    "code, raised",
+    [("EACCES", PermissionError), ("ENOTEMPTY", FileExistsError), ("EEXIST", FileExistsError)],
+)
+def test_a_failure_of_the_primitive_is_not_papered_over_by_the_fallback(
+    tmp_path, monkeypatch, code, raised
+):
+    import errno
+
+    def native(src, dst):
+        raise OSError(getattr(errno, code), code)
+
+    monkeypatch.setattr(onnx_convert, "_native_rename_no_replace", native)
+    monkeypatch.setattr(onnx_convert.sys, "platform", "linux")
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    with pytest.raises(raised):
+        onnx_convert.rename_no_replace(src, dst)
+    assert src.is_dir() and not dst.exists()
