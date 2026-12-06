@@ -839,6 +839,14 @@ def test_another_commands_format_flag_gets_no_convert_hint(capsys, argv):
     assert "litetune convert" not in err and "is gone" not in err
 
 
+@pytest.mark.parametrize("fmt", ["litertlm", "onnx"])
+def test_a_usage_error_after_the_format_does_not_ask_for_one(toolchain, capsys, fmt):
+    assert main(["convert", fmt, "--model", "m"]) == 4
+    err = capsys.readouterr().err
+    assert "--output-dir" in err
+    assert "convert needs a format" not in err and "is gone" not in err
+
+
 def test_convert_has_two_subcommands_and_no_third():
     for value in ("litertlm", "onnx"):
         args = build_parser().parse_args(["convert", value, "--model", "m", "--output-dir", "o"])
