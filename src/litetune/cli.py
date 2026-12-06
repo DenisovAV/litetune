@@ -267,6 +267,12 @@ def _positive(text: str) -> int:
     return value
 
 
+CONVERT_FORMAT_REQUIRED = (
+    "convert needs --format: --format litertlm for the .litertlm bundles LiteRT-LM loads, or "
+    "--format onnx for the folder onnxruntime-genai loads"
+)
+
+
 class _Parser(argparse.ArgumentParser):
     """An argument parser whose usage errors do not collide with a verdict.
 
@@ -300,6 +306,14 @@ class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         self.print_usage(sys.stderr)
         self.exit(EXIT_CODES[Status.ERROR], f"{self.prog}: error: {message}\n")
+
+    def parse_known_args(self, args=None, namespace=None):
+        parsed, extra = super().parse_known_args(args, namespace)
+        # `convert` writes two formats and takes neither by default: a usage error, said here
+        # so it leaves through argparse's own path and exit code.
+        if getattr(parsed, "command", None) == "convert" and getattr(parsed, "format", "") is None:
+            self.error(CONVERT_FORMAT_REQUIRED)
+        return parsed, extra
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -901,9 +915,9 @@ def _add_convert(sub) -> None:
     convert.add_argument(
         "--format",
         choices=("litertlm", "onnx"),
-        default="litertlm",
+        default=None,
         help=(
-            "litertlm (default): the .litertlm bundles described above. onnx: a local checkpoint "
+            "required. litertlm: the .litertlm bundles described above. onnx: a local checkpoint "
             f"directory of {ONNX_ACCEPTED} as the folder onnxruntime-genai "
             "loads (genai_config.json, model.onnx, the tokenizer files and a convert.json), one "
             "per --recipe, built by onnxruntime-genai 0.20.0's model builder for the CPU. "

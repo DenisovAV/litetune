@@ -421,7 +421,7 @@ litetune tune --model google/functiongemma-270m-it --data data/train.jsonl \
               --output-dir tuned --method lora --prompt-mode prerendered
 
 # 3. Convert, sweeping recipes rather than trusting a default.
-litetune convert --model tuned/model --output-dir artifacts \
+litetune convert --format litertlm --model tuned/model --output-dir artifacts \
                  --recipe dynamic_wi8_afp32 --recipe weight_only_wi8_afp32
 
 # 4. Compare the converted model with its float twin.
@@ -767,7 +767,7 @@ litetune tune --model google/gemma-3-270m-it --data data/train.jsonl \
               --decision data/decision.json --output-dir tuned --method lora \
               --epochs 2 --prompt-mode runtime_rendered --max-seq-length 2048
 
-litetune convert --model tuned/model --train-metrics tuned/metrics.json \
+litetune convert --format litertlm --model tuned/model --train-metrics tuned/metrics.json \
                  --output-dir artifacts --recipe dynamic_wi8_afp32 --recipe none
 
 litetune verify --model artifacts/dynamic_wi8_afp32/<name>.litertlm \
@@ -916,14 +916,14 @@ projections, and Gemma 4 has not been exported with slots.
 # Once per base model, recipe and rank: a base with LoRA inputs. Its revision
 # is the Hub commit it was exported from, `base_model_revision` in
 # bases/dynamic_wi8_afp32/<base>.json.
-litetune convert --model google/gemma-3-270m-it --lora-slots 16 \
+litetune convert --format litertlm --model google/gemma-3-270m-it --lora-slots 16 \
                  --recipe dynamic_wi8_afp32 --output-dir bases
 
 # Per task: train an adapter on that revision, write it for that base, verify, bundle.
 litetune tune --model google/gemma-3-270m-it --revision <revision> \
               --data data/train.jsonl --decision data/decision.json \
               --method lora --delivery adapter --output-dir tuned
-litetune convert --model tuned/adapter --for-base bases/dynamic_wi8_afp32/<base>.litertlm \
+litetune convert --format litertlm --model tuned/adapter --for-base bases/dynamic_wi8_afp32/<base>.litertlm \
                  --output-dir adapters
 litetune verify --model bases/dynamic_wi8_afp32/<base>.litertlm \
                 --lora-file adapters/<task>.<8hex>.lora.tflite --reference tuned/model \
@@ -1005,7 +1005,7 @@ litetune prepare --data rows.jsonl --questions questions.json --output-dir data 
 litetune tune --model google/embeddinggemma-2 --data data/train.jsonl \
               --decision data/decision.json --output-dir tuned
 
-litetune convert --model tuned/model --output-dir artifacts            # int4, Google's size
+litetune convert --format litertlm --model tuned/model --output-dir artifacts            # int4, Google's size
 
 litetune verify --model artifacts/int4/model.litertlm --reference tuned/model \
                 --data data/heldout.jsonl --with-base --json > manifest.json
@@ -1133,7 +1133,7 @@ the graft has nothing to rewrite in them. `--npu` compiles the int8 graft's enco
 instead, once per SoC, and keeps everything else of the graft:
 
 ```
-litetune convert --model ./tuned/model --output-dir ./out --weights int8 --npu SM8750
+litetune convert --format litertlm --model ./tuned/model --output-dir ./out --weights int8 --npu SM8750
 ```
 
 - **Writes** `out/int8/model.litertlm` (the CPU/GPU file, as without `--npu`) and
@@ -1174,7 +1174,7 @@ SoCs above. Both run on the Windows x86-64 machine you run litetune on: the comp
 such machine, no NPU needed; the measurement on one with the NPU the file was compiled for:
 
 ```
-litetune convert --model ./tuned/model --output-dir ./out --weights int8 --npu PTL
+litetune convert --format litertlm --model ./tuned/model --output-dir ./out --weights int8 --npu PTL
 litetune verify --model ./out/int8-npu-PTL/model.litertlm --reference ./tuned/model \
   --data ./split/heldout.jsonl --backend npu --with-base
 ```
@@ -1326,7 +1326,7 @@ litetune prepare --data rows.jsonl --questions questions.json --output-dir data 
 litetune tune --model google/embeddinggemma-2 --data data/train.jsonl \
               --decision data/decision.json --vision-tokens 70 --output-dir tuned
 
-litetune convert --model tuned/model --output-dir artifacts            # int8 for images
+litetune convert --format litertlm --model tuned/model --output-dir artifacts            # int8 for images
 
 litetune verify --model artifacts/int8/model.litertlm --reference tuned/model \
                 --data data/heldout.jsonl --with-base --json > manifest.json
@@ -1488,7 +1488,7 @@ What has and has not been measured
 ### A generation bundle for a Qualcomm NPU: `convert --npu`
 
 ```
-litetune convert --model ./tuned/model --output-dir ./out --npu SM8750 \
+litetune convert --format litertlm --model ./tuned/model --output-dir ./out --npu SM8750 \
                  --calibration-data ./prepared/train.jsonl
 ```
 
@@ -1670,7 +1670,7 @@ it, PNG or JPEG:
 ```bash
 litetune prepare --data rows.jsonl --output-dir split --base-model google/gemma-4-E2B-it
 litetune tune --model google/gemma-4-E2B-it --data split/train.jsonl --output-dir run
-litetune convert --model run/model --recipe dynamic_wi8_afp32 --output-dir conv
+litetune convert --format litertlm --model run/model --recipe dynamic_wi8_afp32 --output-dir conv
 litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/model \
                 --data split/heldout.jsonl --scorer exact-text
 ```

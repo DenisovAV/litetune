@@ -779,6 +779,8 @@ def test_limitations_of_an_export_that_stopped_early_reach_the_cli(tmp_path, mon
     main(
         [
             "convert",
+            "--format",
+            "litertlm",
             "--model",
             MODEL,
             "--lora-slots",

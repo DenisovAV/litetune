@@ -954,6 +954,8 @@ def test_convert_for_base_with_a_recipe_is_refused(tmp_path, capsys):
     code = main(
         [
             "convert",
+            "--format",
+            "litertlm",
             "--model",
             str(tmp_path / "adapter"),
             "--for-base",
@@ -973,6 +975,8 @@ def test_kv_cache_length_without_lora_slots_is_refused(tmp_path, capsys):
     code = main(
         [
             "convert",
+            "--format",
+            "litertlm",
             "--model",
             "google/gemma-3-270m",
             "--recipe",
@@ -992,6 +996,8 @@ def test_lora_slots_without_a_recipe_is_refused(tmp_path, capsys):
     code = main(
         [
             "convert",
+            "--format",
+            "litertlm",
             "--model",
             "google/gemma-3-270m",
             "--lora-slots",
@@ -1009,6 +1015,8 @@ def test_lora_slots_with_a_recipe_the_converter_lacks_is_refused_by_name(tmp_pat
     code = main(
         [
             "convert",
+            "--format",
+            "litertlm",
             "--model",
             "google/gemma-3-270m",
             "--lora-slots",
@@ -1028,6 +1036,8 @@ def test_lora_slots_of_a_rank_the_runtime_lacks_is_refused(tmp_path, capsys):
     code = main(
         [
             "convert",
+            "--format",
+            "litertlm",
             "--model",
             "google/gemma-3-270m",
             "--lora-slots",
@@ -1054,7 +1064,16 @@ def test_lora_slots_of_a_rank_the_runtime_lacks_is_refused(tmp_path, capsys):
 )
 def test_flags_the_lora_path_does_not_read_are_refused_not_ignored(tmp_path, capsys, extra):
     code = main(
-        ["convert", "--model", "google/gemma-3-270m", "--output-dir", str(tmp_path), *extra]
+        [
+            "convert",
+            "--format",
+            "litertlm",
+            "--model",
+            "google/gemma-3-270m",
+            "--output-dir",
+            str(tmp_path),
+            *extra,
+        ]
     )
 
     assert code == 4
@@ -1066,6 +1085,8 @@ def test_for_base_refuses_the_base_export_s_flags(tmp_path, capsys, extra):
     code = main(
         [
             "convert",
+            "--format",
+            "litertlm",
             "--model",
             str(tmp_path / "adapter"),
             "--for-base",
@@ -1095,6 +1116,8 @@ def test_for_base_honours_no_provision(tmp_path, monkeypatch, capsys):
     code = main(
         [
             "convert",
+            "--format",
+            "litertlm",
             "--model",
             str(adapter_dir),
             "--for-base",
@@ -1126,6 +1149,8 @@ def test_lora_slots_hands_every_recipe_its_request(tmp_path, monkeypatch, capsys
     code = main(
         [
             "convert",
+            "--format",
+            "litertlm",
             "--model",
             "google/gemma-3-270m",
             "--lora-slots",

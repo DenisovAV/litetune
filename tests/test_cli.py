@@ -313,7 +313,19 @@ def test_verify_takes_npu_and_no_device_flags(monkeypatch, capsys):
 def test_convert_takes_no_device_flag(capsys):
     from litetune import cli
 
-    argv = ["convert", "--model", "m", "--output-dir", "o", "--npu", "PTL", "--device", "x"]
+    argv = [
+        "convert",
+        "--format",
+        "litertlm",
+        "--model",
+        "m",
+        "--output-dir",
+        "o",
+        "--npu",
+        "PTL",
+        "--device",
+        "x",
+    ]
     assert cli.main(argv) != 0
     assert "unrecognized arguments: --device x" in capsys.readouterr().err
 
@@ -761,6 +773,8 @@ def test_convert_sweeps_the_recipes_it_was_given(toolchain, tmp_path, capsys):
     code = main(
         [
             "convert",
+            "--format",
+            "litertlm",
             "--model",
             "google/functiongemma-270m-it",
             "--output-dir",
@@ -780,13 +794,27 @@ def test_convert_sweeps_the_recipes_it_was_given(toolchain, tmp_path, capsys):
     assert "export" in captured.err
 
 
-def test_convert_writes_litertlm_unless_another_format_is_asked_for():
-    args = build_parser().parse_args(["convert", "--model", "m", "--output-dir", "o"])
-    assert args.format == "litertlm"
-    args = build_parser().parse_args(
-        ["convert", "--model", "m", "--output-dir", "o", "--format", "onnx"]
+def test_convert_names_its_format_or_does_not_run(toolchain, tmp_path, capsys):
+    code = main(
+        [
+            "convert",
+            "--model",
+            "m",
+            "--output-dir",
+            str(tmp_path / "o"),
+            "--recipe",
+            "x",
+        ]
     )
-    assert args.format == "onnx"
+    err = capsys.readouterr().err
+    assert code == 4
+    assert "--format litertlm" in err and "--format onnx" in err
+    assert toolchain.calls == [] and not (tmp_path / "o").exists()
+    for value in ("litertlm", "onnx"):
+        args = build_parser().parse_args(
+            ["convert", "--model", "m", "--output-dir", "o", "--format", value]
+        )
+        assert args.format == value
     with pytest.raises(SystemExit):
         build_parser().parse_args(
             ["convert", "--model", "m", "--output-dir", "o", "--format", "gguf"]
@@ -870,7 +898,9 @@ def test_convert_onnx_refuses_a_recipe_it_does_not_build(
 
 
 def test_convert_without_a_recipe_refuses_rather_than_choosing_one(tmp_path, capsys):
-    code = main(["convert", "--model", "org/m", "--output-dir", str(tmp_path)])
+    code = main(
+        ["convert", "--format", "litertlm", "--model", "org/m", "--output-dir", str(tmp_path)]
+    )
     captured = capsys.readouterr()
     assert code == 4
     # The refusal carries the measurement that justifies it.
@@ -882,6 +912,8 @@ def test_convert_refuses_the_model_type_override(tmp_path, capsys):
     code = main(
         [
             "convert",
+            "--format",
+            "litertlm",
             "--model",
             "google/gemma-4-E2B-it",
             "--output-dir",
@@ -902,6 +934,8 @@ def test_convert_auto_corrects_a_gemma4_export_and_prints_the_reason(toolchain, 
     code = main(
         [
             "convert",
+            "--format",
+            "litertlm",
             "--model",
             "google/gemma-4-E2B-it",
             "--output-dir",
@@ -932,6 +966,8 @@ def test_convert_will_not_guess_a_gemma4_template_and_exits_could_not_check(
     code = main(
         [
             "convert",
+            "--format",
+            "litertlm",
             "--model",
             "google/gemma-4-it",
             "--output-dir",
@@ -951,6 +987,8 @@ def test_convert_hands_a_qwen_export_the_composed_template(toolchain, tmp_path, 
     code = main(
         [
             "convert",
+            "--format",
+            "litertlm",
             "--model",
             "Qwen/Qwen3-0.6B",
             "--output-dir",
@@ -977,6 +1015,8 @@ def test_convert_of_a_qwen_checkpoint_with_no_template_exits_failed(toolchain, t
     code = main(
         [
             "convert",
+            "--format",
+            "litertlm",
             "--model",
             "Qwen/Qwen3-0.6B",
             "--output-dir",
@@ -995,6 +1035,8 @@ def test_convert_of_a_qwen_checkpoint_with_no_template_exits_failed(toolchain, t
     assert build_parser().parse_args(
         [
             "convert",
+            "--format",
+            "litertlm",
             "--model",
             "m",
             "--output-dir",
@@ -1010,6 +1052,8 @@ def test_convert_json_writes_the_report_to_stdout(toolchain, tmp_path, capsys):
     main(
         [
             "convert",
+            "--format",
+            "litertlm",
             "--model",
             "google/functiongemma-270m-it",
             "--output-dir",
@@ -1042,6 +1086,8 @@ def test_convert_on_windows_is_refused_by_the_converter_and_says_so(tmp_path, ca
     code = main(
         [
             "convert",
+            "--format",
+            "litertlm",
             "--model",
             str(model),
             "--base-model",
@@ -2537,6 +2583,8 @@ def test_convert_names_the_gpu_state_of_every_artifact(toolchain, tmp_path, caps
     code = main(
         [
             "convert",
+            "--format",
+            "litertlm",
             "--model",
             "google/functiongemma-270m-it",
             "--output-dir",
@@ -2556,6 +2604,8 @@ def test_convert_json_records_gpu_activation(toolchain, tmp_path, capsys):
     code = main(
         [
             "convert",
+            "--format",
+            "litertlm",
             "--model",
             "google/functiongemma-270m-it",
             "--output-dir",

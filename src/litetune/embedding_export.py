@@ -1,7 +1,7 @@
 """`convert` for an embedding checkpoint: Google's EmbeddingGemma 2 file, with the fine-tune in it.
 
-`litetune convert --model <dir>` lands here instead of `export.run_export` when
-the checkpoint's `litetune.json` is an embedding record (`embedding_tune`,
+`litetune convert --format litertlm --model <dir>` lands here instead of `export.run_export`
+when the checkpoint's `litetune.json` is an embedding record (`embedding_tune`,
 `"direction": "embedding"`). The work is `embedding_convert.graft`; this stage
 finds its three inputs and writes its report:
 
