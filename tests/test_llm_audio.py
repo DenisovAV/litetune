@@ -92,7 +92,9 @@ def test_a_split_mixing_kinds_of_rows_is_refused_naming_the_row(tmp_path, kinds,
 
 def test_a_clip_that_changed_after_prepare_is_refused(tmp_path):
     path = _split(tmp_path, ["audio", "audio"])
-    ref = split_media(path)[1]  # type: ignore[index]
+    found = split_media(path)
+    assert found is not None
+    ref = found[1]
     ref.file.write_bytes(b"changed")
     with pytest.raises(ImageRowError, match=r"train.jsonl:2: the audio .* hashes to"):
         split_media(path)
@@ -248,7 +250,7 @@ def _tiny_model(implementation: str) -> Any:
     """A random Gemma 4 audio tower, small enough for a test, inside a model-shaped object."""
     torch = pytest.importorskip("torch")
     gemma4 = pytest.importorskip("transformers.models.gemma4.modeling_gemma4")
-    from transformers import Gemma4AudioConfig
+    Gemma4AudioConfig = pytest.importorskip("transformers").Gemma4AudioConfig
 
     torch.manual_seed(0)
     config = Gemma4AudioConfig(
@@ -281,7 +283,7 @@ def test_an_eager_audio_tower_is_refused_and_the_fixed_one_passes():
     check pass, the tower cast back to the dtype it was in.
     """
     model = _tiny_model("eager")
-    import torch
+    torch = pytest.importorskip("torch")
 
     guard = _guard()
     features, mask = _clip(torch)
@@ -302,7 +304,7 @@ def test_an_eager_audio_tower_is_refused_and_the_fixed_one_passes():
 def test_the_padding_check_alone_catches_an_inverted_mask():
     """A tower handed the inverted mask is refused by its output, whatever the mask's dtype."""
     model = _tiny_model("eager")
-    import torch
+    torch = pytest.importorskip("torch")
 
     source = llm_audio.AUDIO_ATTENTION_SOURCE.replace(
         "if received is None or received.dtype != torch.bool:", "if False:"
