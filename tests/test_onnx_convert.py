@@ -632,3 +632,41 @@ def test_the_cli_exits_1_when_a_build_failed(run, tmp_path):
         + ["--recipe", "fp32"]
     )
     assert code == 1
+
+
+def test_an_output_folder_that_cannot_be_made_is_could_not_check(run, tmp_path):
+    model = _checkpoint(tmp_path, _record())
+    blocker = tmp_path / "file"
+    blocker.write_text("not a folder")
+    result = run_onnx_export(
+        OnnxExportRequest(model=str(model), output_dir=blocker / "out", recipes=("fp32",))
+    )
+    assert result.outcome is Outcome.UNCHECKED
+    assert run.builds == []
+
+
+def test_a_folder_whose_files_cannot_be_read_is_still_recognised(tmp_path, monkeypatch):
+    folder = tmp_path / "f"
+    folder.mkdir()
+    (folder / GENAI_CONFIG).write_text("{}")
+
+    def unreadable(path, needles=()):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(onnx_convert, "folder_digests", unreadable)
+    found = onnx_folder(folder)
+    assert found is not None and not found.convert_json_matches
+    assert "could not be read" in (found.report_problem or "")
+
+
+def test_a_folder_the_run_cannot_read_back_is_could_not_check_not_a_crash(
+    run, tmp_path, monkeypatch
+):
+    def unreadable(path, needles=()):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(onnx_convert, "folder_digests", unreadable)
+    model = _checkpoint(tmp_path, _record())
+    result = run_onnx_export(_request(model, tmp_path))
+    assert _names(result)["onnx folder fp32"] == "could_not_check"
+    assert list((tmp_path / "out").iterdir()) == []

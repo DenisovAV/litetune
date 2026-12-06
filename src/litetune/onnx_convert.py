@@ -430,7 +430,17 @@ def run_onnx_export(
             f"{toolchain.unresolved_reason}"
         )
 
-    request.output_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        request.output_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        logger.exception("could not make %s", request.output_dir)
+        _add(
+            result,
+            events,
+            Check.unchecked(REQUEST_CHECK, f"{request.output_dir} could not be made: {exc}"),
+        )
+        events.stage_finished(result.outcome.value, attempted=0)
+        return result
     attempted = 0
     for recipe in request.recipes:
         attempted += 1
@@ -489,6 +499,17 @@ def _build_one(
         _publish(request, result, events, recipe, staging, files, report)
     except _RecipeStopped:
         pass
+    except OSError as exc:
+        # A file the run itself writes or reads could not be: nothing about the model.
+        logger.exception("building %s stopped", recipe)
+        _add(
+            result,
+            events,
+            Check.unchecked(
+                FOLDER_CHECK.format(recipe=recipe),
+                f"{type(exc).__name__}: {exc}; nothing published",
+            ),
+        )
     finally:
         _remove_staging(result, staging)
 
@@ -968,7 +989,16 @@ def onnx_folder(path: Path) -> OnnxFolder | None:
     not one (`is_onnx_folder`)."""
     if not is_onnx_folder(path):
         return None
-    files, _ = folder_digests(path)
+    try:
+        files, _ = folder_digests(path)
+    except OSError as exc:
+        logger.exception("could not read the files of %s", path)
+        return OnnxFolder(
+            path=path,
+            report=None,
+            report_problem=f"its files could not be read ({type(exc).__name__}: {exc})",
+            files={},
+        )
     report_path = path / REPORT_NAME
     report: dict[str, Any] | None = None
     problem: str | None = None

@@ -301,6 +301,9 @@ def test_the_token_cap_is_enforced_in_the_loop_and_the_stop_recorded(runs, tmp_p
     assert gens[0].text == "t7 t7 t7 t7 t7"
     assert backend.describe()["stops"] == {"max_tokens": 1}
     assert backend.describe()["generated_tokens"] == 5
+    assert backend.describe()["per_row"] == [
+        {"index": 0, "stop": "max_tokens", "prompt_tokens": 8, "generated_tokens": 5}
+    ]
 
 
 def test_max_length_covers_a_long_prompt_and_the_cap(runs, tmp_path):

@@ -133,6 +133,10 @@ def read_row_stats(path: Path) -> dict[str, Any]:
         "stops": stops,
         "prompt_tokens": _count(rows, "prompt_tokens"),
         "generated_tokens": _count(rows, "generated_tokens"),
+        "per_row": [
+            {k: row.get(k) for k in ("index", "stop", "prompt_tokens", "generated_tokens")}
+            for row in rows
+        ],
     }
 
 
@@ -195,6 +199,7 @@ class OnnxTextBackend:
             "stops": (self.stats or {}).get("stops"),
             "prompt_tokens": (self.stats or {}).get("prompt_tokens"),
             "generated_tokens": (self.stats or {}).get("generated_tokens"),
+            "per_row": (self.stats or {}).get("per_row"),
             "prompt_mode": self.prompt_mode.value,
             "prompt_mode_declared": True,
             "decode_declared": self.decode.as_dict(),
