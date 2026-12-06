@@ -21,7 +21,7 @@ from typing import Any
 
 import pytest
 from conftest import FakeBackend
-from llm_audio_fixtures import write_audio_checkpoint, write_wav
+from llm_audio_fixtures import attention_ok, write_audio_checkpoint, write_wav
 from llm_image_fixtures import TEMPLATE, pin_template, write_checkpoint
 
 from litetune import envs, llm_audio, verify_rows
@@ -42,12 +42,12 @@ from litetune.prompt_mode import PromptMode
 from litetune.rendering import (
     _REFERENCE_SCRIPT,
     _RUNTIME_SCRIPT,
-    AUDIO_ENCODER_SECTION,
     RENDERING_CHECK,
     RenderingComparison,
     RenderingProbe,
 )
 from litetune.verify import (
+    AUDIO_ATTENTION_CHECK,
     AUDIO_CHECK,
     AUDIO_ENCODER_CPU,
     AUDIO_PREFILL_UNCHECKED,
@@ -116,12 +116,15 @@ def _request(tmp_path: Path, reference: Path | str | None = None, **kwargs: Any)
 
 
 def _pair(reference_describe: dict[str, Any] | None = None) -> BackendPair:
+    """A candidate and a reference that agree; the reference reports what the attention fix
+    and the padding check returned, as `HuggingFaceBackend` does, unless told otherwise."""
     texts = [LABELS[i % 2] for i in range(12)]
     mode = PromptMode.RUNTIME_RENDERED
+    described = {"audio_attention": attention_ok()} | (reference_describe or {})
 
     class Reference(FakeBackend):
         def describe(self) -> dict[str, Any]:
-            return super().describe() | (reference_describe or {})
+            return super().describe() | described
 
     return BackendPair(
         candidate=FakeBackend(texts=texts, prompt_mode=mode, decode_enforced=False),
@@ -145,22 +148,27 @@ def _check(result, name) -> _Seen:
 # ---------------------------------------------------------------------------
 
 
+def _load(path: Path, limit: int | None = None) -> Any:
+    """`load_split` as `verify` calls it for a reference of Gemma 4 E2B's family."""
+    return load_split(path, limit, media=llm_audio.FAMILY_MEDIA)
+
+
 def test_a_split_with_audio_carries_each_rows_clip_into_its_id(tmp_path):
-    with_audio = load_split(_split(tmp_path))
+    with_audio = _load(_split(tmp_path))
     assert with_audio.audio_clips is not None and with_audio.images is None
     assert all(e.image is None for e in with_audio.examples)
     clips = [e.audio for e in with_audio.examples]
     assert all(c is not None and c.kind == "audio" for c in clips)
     names = sorted(p.name for p in (tmp_path / "split" / "audio").iterdir())
     assert sorted(f"{c.sha256}.wav" for c in clips if c is not None) == names
-    text = load_split(_split(tmp_path / "text", clips=False))
+    text = _load(_split(tmp_path / "text", clips=False))
     assert text.audio_clips is None
     # The same prompts and targets are another sample once the clips differ.
     assert with_audio.id != text.id
 
 
 def test_the_split_id_of_an_audio_split_names_each_clips_digest(tmp_path):
-    split = load_split(_split(tmp_path))
+    split = _load(_split(tmp_path))
     payload = json.dumps(
         [
             {"prompt": e.prompt, "target": e.target, "audio_sha256": e.audio.sha256}
@@ -202,7 +210,30 @@ def test_a_changed_clip_is_refused_by_the_split(tmp_path):
     path = _split(tmp_path)
     next((path.parent / "audio").iterdir()).write_bytes(b"swapped")
     with pytest.raises(DataError, match="changed after `prepare` wrote the split"):
-        load_split(path)
+        _load(path)
+
+
+def test_unless_asked_for_the_split_reads_no_audio(tmp_path):
+    """Its id and examples are a text split's, as before audio rows."""
+    path = _split(tmp_path)
+    plain = load_split(path)
+    assert plain.audio_clips is None and all(e.audio is None for e in plain.examples)
+    text = load_split(_split(tmp_path / "text", clips=False))
+    assert plain.id == text.id
+
+
+def test_a_reference_outside_the_family_measures_an_audio_column_as_text(tmp_path):
+    reference = tmp_path / "gemma3"
+    reference.mkdir()
+    (reference / "litetune.json").write_text(
+        json.dumps({"base_model": "google/gemma-3-270m-it", "prompt_mode": "runtime_rendered"}),
+        encoding="utf-8",
+    )
+    result = run_verify(_request(tmp_path, reference=reference), backends=_pair())
+    names = [c["name"] for c in result.manifest["checks"]]
+    assert AUDIO_CHECK not in names and AUDIO_ATTENTION_CHECK not in names
+    assert "audio" not in result.manifest["harness"]
+    assert result.status is not Status.FAILED_HARNESS, result.manifest["checks"]
 
 
 # ---------------------------------------------------------------------------
@@ -243,13 +274,27 @@ def test_the_reference_attention_checks_reach_the_manifest(tmp_path):
     attention = {"mask_dtype_after": "torch.bool", "padding": {"padding_drift": 1e-7}}
     result = run_verify(_request(tmp_path), backends=_pair({"audio_attention": attention}))
     assert result.manifest["harness"]["audio"]["reference_attention"] == attention
-    assert not any("reported no audio attention" in t for t in result.manifest["limitations"])
+    assert _check(result, AUDIO_ATTENTION_CHECK).outcome is Outcome.PASSED
+    assert result.status is not Status.FAILED_HARNESS
 
 
-def test_a_reference_that_reports_no_attention_check_is_said(tmp_path):
-    result = run_verify(_request(tmp_path), backends=_pair())
-    assert result.manifest["harness"]["audio"]["reference_attention"] is None
-    assert any("reported no audio attention" in t for t in result.manifest["limitations"])
+@pytest.mark.parametrize(
+    ("attention", "said"),
+    [
+        (None, "'audio_attention' is None"),
+        ({**attention_ok(), "mask_dtype_after": "torch.float32"}, "with a bool attention mask"),
+        ({**attention_ok(), "padding": {"padding_drift": 0.04}}, "unmoved by padding"),
+        ({**attention_ok(), "padding": None}, "'audio_attention.padding' is None"),
+    ],
+)
+def test_a_reference_that_does_not_show_a_working_mask_fails_the_run(tmp_path, attention, said):
+    """What `tune`'s record is held to, the reference's run report is too: a reference whose
+    audio tower is not shown to have heard the clips is no reference."""
+    result = run_verify(_request(tmp_path), backends=_pair({"audio_attention": attention}))
+    assert result.status is Status.FAILED_HARNESS
+    failed = _check(result, AUDIO_ATTENTION_CHECK)
+    assert failed.outcome is Outcome.FAILED and said in failed.detail
+    assert result.manifest["harness"]["audio"]["reference_attention"] == attention
 
 
 @pytest.mark.parametrize(
@@ -345,6 +390,22 @@ def test_a_clip_prepare_would_not_have_accepted_is_refused(tmp_path):
     assert pair.candidate.prompts_seen == []
 
 
+def test_a_clip_cut_short_after_its_header_is_refused(tmp_path):
+    path = _split(tmp_path, n=12)
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    cut = write_wav(tmp_path / "staged" / "cut.wav", seed=40)
+    data = cut.read_bytes()[:-1]
+    (path.parent / "audio" / f"{_sha(data)}.wav").write_bytes(data)
+    rows[4] |= {"audio": f"audio/{_sha(data)}.wav", "audio_sha256": _sha(data)}
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    pair = _pair()
+    result = run_verify(_request(tmp_path, data=path), backends=pair)
+    assert result.status is Status.FAILED_HARNESS
+    refused = _check(result, AUDIO_CHECK)
+    assert "declares 16000 samples, 32000 bytes, and holds 31999" in refused.detail
+    assert pair.candidate.prompts_seen == []
+
+
 @pytest.mark.parametrize(
     ("threads", "said"),
     [
@@ -380,7 +441,7 @@ def test_the_audio_encoder_backend_is_said_with_its_threads(tmp_path, threads, s
 def test_rows_with_audio_are_refused_on_the_npu(tmp_path):
     from test_llm_npu_verify import _verify
 
-    result = _verify(tmp_path, data=_split(tmp_path, n=1))
+    result = _verify(tmp_path, data=_split(tmp_path, n=1), reference=_checkpoint(tmp_path))
     assert result.status is Status.FAILED_HARNESS
     assert next(c["detail"] for c in result.manifest["checks"] if c["name"] == "candidate") == (
         NPU_AUDIO
@@ -506,11 +567,43 @@ def test_a_candidate_given_the_wrong_number_of_clips_runs_nothing():
 def test_a_gpu_candidate_with_clips_runs_nothing():
     env = SpecEnv()
     backend = LiteRtLmBackend(
-        model=Path("m"), env=env, auto_provision=False, backend_flag="gpu", audio=CLIPS
+        model=Path("m"),
+        env=env,
+        auto_provision=False,
+        backend_flag="gpu",
+        declared_prompt_mode=PromptMode.RUNTIME_RENDERED,
+        audio=CLIPS,
     )
     generations = backend.generate(["one", "two"])
     assert env.specs == []
     assert all("CPU" in g.harness_error for g in generations)
+
+
+def test_a_candidate_not_runtime_rendered_runs_no_clip():
+    """A session takes text alone: the clips would be dropped and the text scored."""
+    env = SpecEnv()
+    backend = LiteRtLmBackend(
+        model=Path("m"),
+        env=env,
+        auto_provision=False,
+        declared_prompt_mode=PromptMode.PRERENDERED,
+        audio=CLIPS,
+    )
+    generations = backend.generate(["one", "two"])
+    assert env.specs == []
+    assert all("the prompt mode is prerendered" in g.harness_error for g in generations)
+
+
+def test_the_driver_refuses_a_clip_outside_the_runtime_rendered_mode(tmp_path):
+    class Engine:
+        def create_session(self, **kwargs: Any) -> Any:
+            pytest.fail("a session would drop the clip")
+
+    with (tmp_path / "rows.jsonl").open("w", encoding="utf-8") as sink:
+        with pytest.raises(ValueError, match="prompt 0 carries an audio clip"):
+            _litertlm_script()["score_one"](
+                Engine(), False, 0, "q", sink, None, None, {"path": "x", "sha256": "0" * 64}
+            )
 
 
 def test_the_reference_is_given_the_clips_and_the_template(monkeypatch):
@@ -529,11 +622,6 @@ def test_the_reference_is_given_the_clips_and_the_template(monkeypatch):
     assert spec["template"] == TEMPLATE
     assert spec["audio_token"] == llm_audio.AUDIO_TOKEN
     assert spec["max_audio_tokens"] == llm_audio.MAX_AUDIO_TOKENS
-    assert spec["audio_format"] == {
-        "channels": llm_audio.CHANNELS,
-        "sample_width": llm_audio.SAMPLE_WIDTH,
-        "sample_rate": llm_audio.SAMPLE_RATE,
-    }
     assert "images" not in spec and "vision_tokens" not in spec
     described = backend.describe()
     assert described["audio_clips"] == 2
@@ -733,9 +821,6 @@ def _hf_namespace() -> dict[str, Any]:
     return namespace
 
 
-AUDIO_FORMAT = {"channels": 1, "sample_width": 2, "sample_rate": 16_000}
-
-
 def test_the_reference_script_carries_the_audio_attention_source():
     namespace = _hf_namespace()
     assert callable(namespace["fix_audio_attention"])
@@ -761,12 +846,12 @@ def test_the_reference_renders_a_clip_row_text_then_audio_with_the_bundle_templa
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(16_000)
-        w.writeframes(b"".join(v.to_bytes(2, "little", signed=True) for v in (0, 16384, -32768)))
+        values = (0, 16384, -32768) + (0,) * 197
+        w.writeframes(b"".join(v.to_bytes(2, "little", signed=True) for v in values))
     data = clip.read_bytes()
     _hf_namespace()["audio_inputs"](
-        Tokenizer(), Processor(), "q", {"path": str(clip), "sha256": _sha(data)}, TEMPLATE,
-        AUDIO_FORMAT,
-    )  # fmt: skip
+        Tokenizer(), Processor(), "q", {"path": str(clip), "sha256": _sha(data)}, TEMPLATE
+    )
     assert calls[0]["messages"] == [
         {"role": "user", "content": [{"type": "text", "text": "q"}, {"type": "audio"}]}
     ]
@@ -776,20 +861,19 @@ def test_the_reference_renders_a_clip_row_text_then_audio_with_the_bundle_templa
     assert given["text"] == "<bos>rendered" and given["add_special_tokens"] is False
     (samples,) = given["audio"]
     assert str(samples.dtype) == "float32"
-    assert samples.tolist() == [0.0, 0.5, -1.0]
-    with pytest.raises(ValueError, match="is not the one the split names"):
+    assert samples.tolist() == [0.0, 0.5, -1.0] + [0.0] * 197
+    with pytest.raises(ValueError, match="not the 0{64} the split names"):
         _hf_namespace()["audio_inputs"](
-            Tokenizer(), Processor(), "q", {"path": str(clip), "sha256": "0" * 64}, TEMPLATE,
-            AUDIO_FORMAT,
-        )  # fmt: skip
+            Tokenizer(), Processor(), "q", {"path": str(clip), "sha256": "0" * 64}, TEMPLATE
+        )
 
 
 def test_the_reference_refuses_a_clip_of_another_format(tmp_path):
-    clip = write_wav(tmp_path / "a.wav", samples=10, rate=8_000)
+    clip = write_wav(tmp_path / "a.wav", samples=400, rate=8_000)
     data = clip.read_bytes()
     with pytest.raises(ValueError, match="8000 Hz"):
         _hf_namespace()["audio_inputs"](
-            None, None, "q", {"path": str(clip), "sha256": _sha(data)}, TEMPLATE, AUDIO_FORMAT
+            None, None, "q", {"path": str(clip), "sha256": _sha(data)}, TEMPLATE
         )
 
 
@@ -874,7 +958,7 @@ def _run_reference_main(tmp_path, monkeypatch, *, tower=True, soft_tokens=25):
     transformers.AutoProcessor = types.SimpleNamespace(from_pretrained=lambda model: Processor())
     for name, module in (("torch", torch), ("transformers", transformers)):
         monkeypatch.setitem(sys.modules, name, module)
-    clip = write_wav(tmp_path / "a.wav", samples=160)
+    clip = write_wav(tmp_path / "a.wav", samples=1_600)
     spec = tmp_path / "spec.json"
     out = tmp_path / "out.jsonl"
     run = tmp_path / "run.json"
@@ -891,7 +975,6 @@ def _run_reference_main(tmp_path, monkeypatch, *, tower=True, soft_tokens=25):
                 "template": TEMPLATE,
                 "audio_token": llm_audio.AUDIO_TOKEN,
                 "max_audio_tokens": llm_audio.MAX_AUDIO_TOKENS,
-                "audio_format": AUDIO_FORMAT,
                 "out": str(out),
                 "run_report": str(run),
             }
@@ -971,6 +1054,25 @@ def test_a_bundle_without_an_audio_encoder_fails_the_rendering_check():
     assert check.name == RENDERING_CHECK and check.outcome is Outcome.FAILED
     assert "the bundle has no audio encoder" in check.detail
     assert "vision_encoder, embedder, prefill_decode" in check.detail
+
+
+@pytest.mark.parametrize("dropped", llm_audio.AUDIO_SECTIONS)
+def test_a_bundle_missing_any_audio_section_fails_the_rendering_check(dropped):
+    sections = tuple(s for s in llm_audio.AUDIO_SECTIONS if s != dropped) + ("prefill_decode",)
+    check = RenderingComparison(compared=3, audio_sections=sections).check()
+    assert check.outcome is Outcome.FAILED
+    assert f"carries no {dropped} " in check.detail
+
+
+@pytest.mark.parametrize("dropped", llm_audio.AUDIO_SECTIONS)
+def test_the_probe_stops_at_a_bundle_missing_any_audio_section(dropped):
+    sections = [s for s in llm_audio.AUDIO_SECTIONS if s != dropped]
+    runtime = ScriptEnv("runtime", [], sections)
+    reference = ScriptEnv("reference", [])
+    comparison = _probe(runtime, reference, audio=CLIPS[:1], template=TEMPLATE).observe(["q"])
+    assert comparison.check().outcome is Outcome.FAILED
+    assert reference.specs == []
+    assert runtime.specs[0]["audio_sections"] == list(llm_audio.AUDIO_SECTIONS)
 
 
 def test_a_bundle_with_one_is_judged_on_its_ids():
@@ -1100,7 +1202,7 @@ def _render_spec(tmp_path: Path, clip: Path, **extra: Any) -> Path:
                 "prompts": ["q"],
                 "prefill_sample": 0,
                 "audio": [{"path": str(clip), "sha256": _sha(clip.read_bytes())}],
-                "audio_encoder": AUDIO_ENCODER_SECTION,
+                "audio_sections": list(llm_audio.AUDIO_SECTIONS),
                 "sections_out": str(tmp_path / "sections.json"),
                 "out": str(tmp_path / "rows.json"),
                 **extra,
@@ -1137,6 +1239,22 @@ def test_the_rendering_main_reads_the_sections_before_any_audio_engine(tmp_path,
     namespace = _render_namespace(monkeypatch, built, [], "")
     # A bundle with a vision encoder and no audio one is not sent a clip.
     namespace["section_types"] = lambda path: ["vision_encoder", "prefill_decode"]
+    clip = tmp_path / "a.wav"
+    clip.write_bytes(b"wav")
+    monkeypatch.setattr(sys, "argv", ["render", str(_render_spec(tmp_path, clip))])
+    assert namespace["main"]() == 0
+    assert built == []
+    assert json.loads((tmp_path / "rows.json").read_text()) == []
+
+
+@pytest.mark.parametrize("dropped", llm_audio.AUDIO_SECTIONS)
+def test_the_rendering_main_opens_no_audio_engine_on_a_bundle_missing_any_audio_section(
+    tmp_path, monkeypatch, dropped
+):
+    built: list[dict] = []
+    namespace = _render_namespace(monkeypatch, built, [], "")
+    sections = [s for s in llm_audio.AUDIO_SECTIONS if s != dropped] + ["prefill_decode"]
+    namespace["section_types"] = lambda path: sections
     clip = tmp_path / "a.wav"
     clip.write_bytes(b"wav")
     monkeypatch.setattr(sys, "argv", ["render", str(_render_spec(tmp_path, clip))])
@@ -1206,3 +1324,18 @@ def test_the_device_runner_refuses_a_kind_it_does_not_embed(tmp_path):
     namespace = runner_namespace()
     with pytest.raises(namespace["Refused"], match="'audio'"):
         namespace["run"]({"kind": "audio", "backend": "cpu"}, None, str(tmp_path), {})
+
+
+def test_the_npu_backend_help_says_audio_clips_are_not_measured_there():
+    from litetune.cli import build_parser
+
+    parser = build_parser()
+    verify_parser = next(
+        action.choices["verify"]
+        for action in parser._actions
+        if isinstance(getattr(action, "choices", None), dict) and "verify" in action.choices
+    )
+    (backend,) = [a for a in verify_parser._actions if "--backend" in a.option_strings]
+    assert backend.help is not None
+    help_text = " ".join(backend.help.split())
+    assert "no decision checkpoint, pictures, audio clips or LoRA file" in help_text

@@ -11,7 +11,7 @@ from typing import Any
 
 from llm_image_fixtures import TEMPLATE, frozen_ok, sha
 
-from litetune.llm_audio import RECORD_KEY
+from litetune.llm_audio import AUDIO_ORDER, MAX_AUDIO_TOKENS, RECORD_KEY
 from litetune.llm_images import PROCESSOR_FILES, TEMPLATE_FILE, processor_digests
 
 
@@ -70,6 +70,8 @@ def write_audio_checkpoint(
     (model / TEMPLATE_FILE).write_bytes(template.encode())
     (model / "config.json").write_text("{}", encoding="utf-8")
     body = {
+        "max_audio_tokens": MAX_AUDIO_TOKENS,
+        "order": AUDIO_ORDER,
         "template_sha256": sha(trained_template.encode()),
         "processor_sha256": processor_digests(model),
         "frozen": frozen_ok(),

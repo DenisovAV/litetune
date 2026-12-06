@@ -87,6 +87,7 @@ from litetune.llm_audio import (
     AUDIO_DIR,
     AUDIO_MODEL,
     CLIP_TOKENS,
+    FAMILY_MEDIA,
     MAX_AUDIO_TOKENS,
     has_audio,
     in_audio_family,
@@ -102,6 +103,7 @@ from litetune.llm_images import (
     has_image,
     in_image_family,
     is_image_model,
+    media_mix_problem,
     sha256_hex,
 )
 from litetune.metrics import (
@@ -1075,7 +1077,8 @@ def rows_are_images(path: Path, objects: Sequence[tuple[int, dict[str, Any]]]) -
 
 
 def _image_path(data: Path, value: str) -> Path:
-    """An image row's `image`: absolute as given, or relative to the rows file's directory."""
+    """A row's `image` or `audio` path: absolute as given, or relative to the rows file's
+    directory."""
     given = Path(value)
     return given if given.is_absolute() else data.parent / given
 
@@ -1407,7 +1410,16 @@ LLM_AUDIO_ROWS_FOR = f"rows with an 'audio' are read as audio clips for --base-m
 AUDIO_IGNORED = (
     "{count} row(s) carry an 'audio', which this split leaves out: " + LLM_AUDIO_ROWS_FOR + ", "
     "and this run named {model}. The split prepare wrote carries no audio clip and each row is "
-    "trained as its text alone; a split that does carry one is refused by `tune` for this model"
+    "trained as its text alone, as before litetune read audio clips"
+)
+
+# EmbeddingGemma 2's rows are a text or a picture (`embedding_tune`): an `audio`
+# is not one of its fields, and its split is written without it.
+AUDIO_IGNORED_EMBEDDING = (
+    "{count} row(s) carry an 'audio', which this split leaves out: "
+    + EMBEDDING_MODEL
+    + " rows are a text or a picture, and "
+    + LLM_AUDIO_ROWS_FOR
 )
 
 AUDIO_WITHOUT_A_MODEL = (
@@ -1485,31 +1497,13 @@ def _audio_stats(rows: Sequence[Row]) -> AudioStats:
 def refuse_mixed_media(path: Path, objects: Sequence[tuple[int, dict[str, Any]]]) -> None:
     """Refuse, naming the row, a row giving both a picture and a clip, or a file of both kinds.
 
-    Called for the one model that reads both, before either is read: a row is
-    trained with its picture or its clip, never both, and a split carries one
-    kind of media, the rule `llm_images.split_media` holds `tune` and `verify` to.
+    Called for the one model that reads both, before either is read, with the
+    rule `llm_images.split_media` holds `tune` and `verify` to
+    (`llm_images.media_mix_problem`).
     """
-    first: dict[str, int] = {}
-    for lineno, obj in objects:
-        kinds = [kind for kind, given in (("image", has_image(obj)), ("audio", has_audio(obj)))
-                 if given]  # fmt: skip
-        if len(kinds) == 2:
-            raise PrepareError(
-                f"{path}:{lineno}: this row gives both an 'image' and an 'audio'. litetune trains "
-                "a row with one or the other: LiteRT-LM 0.18.0 answered a turn carrying both for "
-                "the picture alone, with Google's own Gemma 4 bundles too"
-            )
-        for kind in kinds:
-            first.setdefault(kind, lineno)
-    if len(first) == 2:
-        later = max(first, key=lambda kind: first[kind])
-        noun, other = ("a picture", "an audio clip") if later == "image" else (
-            "an audio clip", "a picture")  # fmt: skip
-        earlier = first["audio" if later == "image" else "image"]
-        raise PrepareError(
-            f"{path}:{first[later]}: this row gives {noun}, and line {earlier} {other}. A rows "
-            "file carries one kind of media; put the rows of each in a file of their own"
-        )
+    mixed = media_mix_problem(objects, FAMILY_MEDIA)
+    if mixed is not None:
+        raise PrepareError(f"{path}:{mixed[0]}: {mixed[1]}")
 
 
 def locate_llm_audio(
@@ -2209,8 +2203,9 @@ def measure_lengths(
 ) -> LengthStats:
     """Token statistics for the split, and every row that will not fit.
 
-    `picture_tokens` is added to each row's prompt: the most its picture becomes,
-    for rows that carry one, counted before the pictures are opened.
+    `picture_tokens` is added to each row's prompt: the most its picture or its
+    audio clip becomes, for rows that carry one, counted before the pictures are
+    opened (`llm_images.PICTURE_TOKENS`, `llm_audio.CLIP_TOKENS`).
     """
     prompts = [row.prompt for row in rows]
     completions = [row.completion for row in rows]
@@ -2689,7 +2684,9 @@ class PrepareResult:
                 else "text"
             ),
             "images": self.images.as_dict() if self.images is not None else None,
-            "audio": self.audio.as_dict() if self.audio is not None else None,
+            # Only for a split of rows with an audio clip, so a text or picture
+            # report reads as it always did.
+            **({"audio": self.audio.as_dict()} if self.audio is not None else {}),
             "checks": self.checks.as_dict() | {"skipped": [s.as_dict() for s in self.skipped]},
             "limitations": list(self.limitations),
             "spec_fragment": self.spec_fragment(),
@@ -3065,6 +3062,12 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
         and any(has_audio(obj) for _, obj in objects)
     )
     ignored_audio = 0 if llm_audio else sum(1 for _, obj in objects if has_audio(obj))
+    if ignored_audio and embedding:
+        ignored_note = AUDIO_IGNORED_EMBEDDING.format(count=ignored_audio)
+    else:
+        ignored_note = AUDIO_IGNORED.format(
+            count=ignored_audio, model=request.base_model or "no model"
+        )
     if ignored_audio and request.base_model is None:
         raise PrepareError(AUDIO_WITHOUT_A_MODEL.format(count=ignored_audio))
     if ignored_audio and in_audio_family(request.base_model):
@@ -3242,9 +3245,7 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
         if request.tokens is not None:
             result.limitation(LLM_IMAGE_LENGTHS)
     if ignored_audio:
-        result.limitation(
-            AUDIO_IGNORED.format(count=ignored_audio, model=request.base_model or "no model")
-        )
+        result.limitation(ignored_note)
     if audio_stats is not None:
         result.limitation(LLM_AUDIO_READ)
         if request.tokens is not None:
@@ -3333,8 +3334,9 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
         )
     elif llm_audio and heldout_n >= 1:
         # By clip, as pictures are: rows giving the same bytes go to one side.
-        # Rows of one speaker are kept apart from the others' by the `group`
-        # their file gives, which `_split_pictures` honours.
+        # Rows of one speaker stay on one side only when the file gives them
+        # one `group`, which `_split_pictures` honours; nothing else here knows
+        # who is speaking.
         halves, _ = _split_pictures(
             result,
             rows,

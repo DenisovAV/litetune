@@ -3875,8 +3875,11 @@ TRAIN_VISION = StageEnv(
 # (`modeling_gemma4.py:1975-1982`), which raises "Using or_mask_function or
 # and_mask_function arguments require torch>=2.6" on TRAIN's torch 2.5.1. A spike
 # outside litetune (2026-12-06, Gemma 4 E2B on Speech Commands) hit that raise on
-# the first forward with audio and trained in exactly this set instead: torch
-# 2.9.1, torchvision 0.24.1, transformers 5.16.1, peft 0.20.0, pillow 12.3.0.
+# the first forward with audio and trained in this set instead: torch 2.9.1,
+# torchvision 0.24.1, transformers 5.16.1, peft 0.20.0, pillow 12.3.0
+# (`res/freeze.vtrain29.txt` in `measurements/2026-12-06-g4-audio-spike/`).
+# TRAIN_AUDIO also carries TRAIN's sentencepiece pins, which that set did not
+# have.
 # torchvision stays for audio rows: `AutoProcessor` builds `Gemma4Processor`,
 # whose image processor imports it (TRAIN_VISION above). 0.24.1 is the
 # torchvision whose metadata requires torch==2.9.1

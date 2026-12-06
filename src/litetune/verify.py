@@ -871,9 +871,9 @@ AUDIO_TOKENS_DIFFER = (
 )
 
 AUDIO_ENCODER_CPU = (
-    "the audio encoder was given the CPU backend, the only one litetune measured rows with an "
-    "audio clip on; {threads}. Nothing litetune reads establishes which device ran the audio "
-    "encoder itself"
+    "the audio encoder was given the CPU backend: the audio spike (2026-12-06, outside "
+    "litetune) measured the CPU audio backend only; {threads}. Nothing litetune reads "
+    "establishes which device ran the audio encoder itself"
 )
 
 AUDIO_PREFILL_UNCHECKED = (
@@ -883,9 +883,12 @@ AUDIO_PREFILL_UNCHECKED = (
     "would not show here"
 )
 
-AUDIO_ATTENTION_UNREPORTED = (
-    "the reference reported no audio attention check: nothing in this manifest shows its audio "
-    "tower ran with the attention mask `llm_audio.fix_audio_attention` gives it"
+AUDIO_ATTENTION_CHECK = "the reference's audio tower ran with a working attention mask"
+
+AUDIO_ATTENTION_UNSHOWN = (
+    "the reference's run report does not show its audio tower ran with the attention mask "
+    "`llm_audio.fix_audio_attention` gives it, so the reference is not the model `tune` trained: "
+    "{problem}"
 )
 
 
@@ -935,8 +938,8 @@ def _audio_inputs(request: VerifyRequest, split: Split) -> tuple[Check | None, A
         return refused(
             f"the held-out rows carry audio clips, and --backend {request.backend} was asked. "
             f"litetune measures them with LiteRT-LM's {AUDIO_BACKEND.upper()} backend for both "
-            "the text and the audio encoder, the only one it has measured them on; pass "
-            f"--backend {AUDIO_BACKEND}"
+            "the text and the audio encoder: the audio spike (2026-12-06, outside litetune) "
+            f"measured the CPU audio backend only; pass --backend {AUDIO_BACKEND}"
         )
     try:
         mismatch = llm_images.processor_mismatch(request.reference, record, llm_audio.AUDIO_MEDIA)
@@ -1960,7 +1963,14 @@ def run_verify(
 
     # -- the split ---------------------------------------------------------
     with guard("held-out data") as sink:
-        split = load_split(request.data, limit=request.limit)
+        # A row's audio clip is read only when the reference is of Gemma 4
+        # E2B's family, the one family litetune trains on audio: for any other,
+        # an `audio` column is not a clip, as before audio rows.
+        split = load_split(
+            request.data,
+            limit=request.limit,
+            media=llm_audio.split_media_for(request.reference),
+        )
         sink.append(
             Check.passed(
                 "held-out data",
@@ -2525,10 +2535,29 @@ def run_verify(
         return run.finish(Status.FAILED_HARNESS)
     run.manifest["measurements"]["reference"] = reference.as_dict()
     if audio is not None:
+        # The rule `tune`'s record is held to (`llm_audio.attention_problem`):
+        # a reference whose audio tower is not shown to have run with a working
+        # mask measured something else, so nothing is compared against it.
         attention = reference.engine.get("audio_attention")
         run.manifest["harness"]["audio"]["reference_attention"] = attention
-        if not isinstance(attention, Mapping):
-            run.limitation(AUDIO_ATTENTION_UNREPORTED)
+        problem = llm_audio.attention_problem(attention, "audio_attention")
+        if problem is not None:
+            run.record(
+                Check.failed(
+                    AUDIO_ATTENTION_CHECK,
+                    AUDIO_ATTENTION_UNSHOWN.format(problem=problem),
+                    observed={"audio_attention": attention},
+                )
+            )
+            return run.finish(Status.FAILED_HARNESS)
+        run.record(
+            Check.passed(
+                AUDIO_ATTENTION_CHECK,
+                "the reference's audio tower ran with a bool attention mask, and its output at "
+                "a clip's frames did not move when padding was added",
+                observed={"audio_attention": attention},
+            )
+        )
     # `tune.py` records a limitation when the training side's own device probe
     # could not answer, and another when a CUDA build sees no device -- see
     # `run_tune`. The reference side asks the identical question through the

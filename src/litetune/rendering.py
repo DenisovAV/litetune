@@ -45,7 +45,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
-from litetune import devices, envs
+from litetune import devices, envs, llm_audio
 from litetune.checks import Check
 from litetune.events import EventStream
 from litetune.exits import read_returncode
@@ -53,10 +53,6 @@ from litetune.prompt_mode import RENDERING_SOURCE
 
 RENDERING_CHECK = "runtime and reference render the same prompt tokens"
 
-# The section a bundle must carry for rows with an audio clip to reach it: the
-# audio encoder, as `litert-lm-builder unpack` names its `model_type`
-# (`towers.TOWER_SECTIONS`). Without it the clip has nowhere to go.
-AUDIO_ENCODER_SECTION = "audio_encoder_hw"
 
 # How many prompts are also sent, to compare the runtime's own prefill count.
 # A parameter, not a derived number: every prompt's ids are compared regardless,
@@ -131,6 +127,9 @@ TEMPLATE_FAILURE = "Failed to apply template: "
 _RUNTIME_SCRIPT = (
     _RUNTIME_SCRIPT_HEAD
     + SESSION_IDS_SOURCE
+    # `audio_message`, the turn the candidate is sent for a row with an audio
+    # clip, as its driver sends it.
+    + llm_audio.AUDIO_MESSAGE_SOURCE
     + r'''
 
 def section_types(path):
@@ -169,30 +168,6 @@ def picture_message(prompt, picture):
         "content": [
             {"type": "image", "blob": base64.b64encode(data).decode("ascii")},
             {"type": "text", "text": prompt},
-        ],
-    }
-
-
-def audio_message(prompt, clip):
-    """The user turn the candidate is sent: the text, then the clip's bytes, base64.
-
-    The bytes are checked against the digest the split's row names, as the
-    candidate's driver checks them.
-    """
-    import base64
-    import hashlib
-
-    data = Path(clip["path"]).read_bytes()
-    if hashlib.sha256(data).hexdigest() != clip["sha256"]:
-        raise ValueError(
-            "the audio clip %s is not the one the split names (sha256 %s)"
-            % (clip["path"], clip["sha256"])
-        )
-    return {
-        "role": "user",
-        "content": [
-            {"type": "text", "text": prompt},
-            {"type": "audio", "blob": base64.b64encode(data).decode("ascii")},
         ],
     }
 
@@ -261,8 +236,8 @@ def main():
         # that encoder.
         sections = section_types(spec["model"])
         Path(spec["sections_out"]).write_text(json.dumps(sections), encoding="utf-8")
-        needed = "vision_encoder" if pictures else spec["audio_encoder"]
-        if needed not in sections:
+        needed = ["vision_encoder"] if pictures else spec["audio_sections"]
+        if any(section not in sections for section in needed):
             Path(spec["out"]).write_text("[]", encoding="utf-8")
             return 0
     if pictures:
@@ -341,6 +316,9 @@ import sys
 from pathlib import Path
 '''
     + RENDERING_SOURCE
+    # `audio_turn`, the turn `tune` and the reference render for a row with an
+    # audio clip.
+    + llm_audio.AUDIO_CLIP_SOURCE
     + r"""
 
 def main():
@@ -356,10 +334,9 @@ def main():
             # A row with an audio clip, as `tune` renders it: one user turn, the
             # text and then the clip, in the bundle's template. Its audio
             # placeholder stays one token here; the processor expands it.
-            messages = [{"role": "user", "content": [
-                {"type": "text", "text": prompt}, {"type": "audio"}]}]
             text = tok.apply_chat_template(
-                messages, chat_template=template, tokenize=False, add_generation_prompt=True
+                audio_turn(prompt), chat_template=template, tokenize=False,
+                add_generation_prompt=True,
             )
             add_special = False
         elif template is not None:
@@ -496,11 +473,18 @@ class RenderingComparison:
                 "litetune, which exports its vision encoder",
                 observed=self.as_dict(),
             )
-        if self.audio_sections is not None and AUDIO_ENCODER_SECTION not in self.audio_sections:
+        missing = [
+            section
+            for section in llm_audio.AUDIO_SECTIONS
+            if self.audio_sections is not None and section not in self.audio_sections
+        ]
+        if missing:
+            assert self.audio_sections is not None
             return Check.failed(
                 RENDERING_CHECK,
-                "the held-out rows carry audio clips, and the bundle has no audio encoder (its "
-                f"sections: {', '.join(self.audio_sections) or 'none read'}), so it cannot be "
+                "the held-out rows carry audio clips, and the bundle has no audio encoder: it "
+                f"carries no {', '.join(missing)} (its sections: "
+                f"{', '.join(self.audio_sections) or 'none read'}), so it cannot be "
                 "sent one. Convert the checkpoint `tune` trained on these clips with this "
                 "litetune, which exports its audio encoder",
                 observed=self.as_dict(),
@@ -733,7 +717,7 @@ class RenderingProbe:
     # "sha256"}`, sent as its bytes after the text and only rendered, and the
     # reference's tokenizer rendering the same turn with `template`, the audio
     # placeholder one token on both sides. The bundle must carry
-    # `AUDIO_ENCODER_SECTION`. `None` for text and pictures.
+    # every `llm_audio.AUDIO_SECTIONS`. `None` for text and pictures.
     audio: tuple[Mapping[str, str], ...] | None = None
 
     def observe(
@@ -758,7 +742,7 @@ class RenderingProbe:
             runtime_spec["audio"] = [
                 {"path": str(c["path"]), "sha256": str(c["sha256"])} for c in self.audio or ()
             ]
-            runtime_spec["audio_encoder"] = AUDIO_ENCODER_SECTION
+            runtime_spec["audio_sections"] = list(llm_audio.AUDIO_SECTIONS)
         runtime_rows, sections = self._run(
             self.runtime_env, _RUNTIME_SCRIPT, runtime_spec, events, sections=pictures or clips
         )
@@ -769,7 +753,7 @@ class RenderingProbe:
             return RenderingComparison(
                 compared=0, prefill_sent=0, cpu_threads=threads, vision_sections=vision
             )
-        if audio is not None and AUDIO_ENCODER_SECTION not in audio:
+        if audio is not None and any(s not in audio for s in llm_audio.AUDIO_SECTIONS):
             return RenderingComparison(
                 compared=0, prefill_sent=0, cpu_threads=threads, audio_sections=audio
             )

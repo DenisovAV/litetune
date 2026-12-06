@@ -51,6 +51,7 @@ from litetune.exits import read_returncode
 from litetune.export import GPU_ACTIVATION
 from litetune.llm_images import (
     CANDIDATE_SAMPLER,
+    PICTURE_MEDIA,
     VISION_BACKEND_SOURCE,
     ImageRef,
     ImageRowError,
@@ -213,8 +214,15 @@ class Split:
         }
 
 
-def load_split(path: Path, limit: int | None = None) -> Split:
-    """Read held-out JSONL. Raises `DataError` naming the offending line."""
+def load_split(
+    path: Path, limit: int | None = None, media: tuple[str, ...] = PICTURE_MEDIA
+) -> Split:
+    """Read held-out JSONL. Raises `DataError` naming the offending line.
+
+    `media` is what `split_media` reads of the rows: pictures unless the caller
+    names more, as `verify` does for a reference of Gemma 4 E2B's family
+    (`llm_audio.split_media_for`).
+    """
     text = path.read_text(encoding="utf-8")
     examples: list[Example] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
@@ -238,16 +246,16 @@ def load_split(path: Path, limit: int | None = None) -> Split:
     # A row's picture or audio clip is part of what it asks, so it is part of
     # the split's id; a text split's payload, and so its id, is what it always was.
     try:
-        media = split_media(path, limit=limit)
+        found = split_media(path, limit=limit, media=media)
     except ImageRowError as exc:
         raise DataError(str(exc)) from exc
-    if media is not None:
+    if found is not None:
         # The same rows, the same limit: `split_media` refuses a split where any
         # row lacks the kind of media the first one carries, so the two are one
         # for one.
         examples = [
             replace(example, image=ref) if ref.kind == "image" else replace(example, audio=ref)
-            for example, ref in zip(examples, media, strict=True)
+            for example, ref in zip(examples, found, strict=True)
         ]
 
     payload = json.dumps(
@@ -1006,10 +1014,16 @@ class LiteRtLmBackend:
                 f"{len(self.audio)} audio clips were given for {len(prompts)} prompts; each "
                 "prompt of a split with audio is sent with its own"
             )
+        if blocked is None and self.audio is not None and not self.uses_template:
+            blocked = (
+                "rows with an audio clip reach the model through the template the runtime "
+                f"renders, and the prompt mode is {self.prompt_mode.value}"
+            )
         if blocked is None and self.audio is not None and self.backend_flag != AUDIO_BACKEND:
             blocked = (
                 f"rows with an audio clip are measured on the {AUDIO_BACKEND.upper()} backend "
-                f"only, the one litetune measured them on; --backend {self.backend_flag} was asked"
+                "only: the audio spike (2026-12-06, outside litetune) measured the CPU audio "
+                f"backend only; --backend {self.backend_flag} was asked"
             )
         if blocked is not None:
             return [Generation(i, p, harness_error=blocked) for i, p in enumerate(prompts)]
@@ -2680,6 +2694,8 @@ from pathlib import Path
     + RUNTIME_ENGINE_SOURCE
     + "\n"
     + VISION_BACKEND_SOURCE
+    # `audio_message`, the turn a row with an audio clip is sent as.
+    + llm_audio.AUDIO_MESSAGE_SOURCE
     + r'''
 
 def text_from_session(session, prompt):
@@ -2790,32 +2806,6 @@ def picture_message(prompt, picture):
     }
 
 
-def audio_message(prompt, clip):
-    """One user turn as flutter_edge_ai sends it to Gemma 4: the text, then the clip's bytes.
-
-    The order is the app's for Gemma 4 (`multimodal_order.dart:35-46`, audio
-    after the text) and the part its client builds (`message.dart:238-245`).
-    The bytes are the file's, base64, checked against the digest the split's
-    row names; a clip that changed since is refused for that row.
-    """
-    import base64
-    import hashlib
-
-    data = Path(clip["path"]).read_bytes()
-    if hashlib.sha256(data).hexdigest() != clip["sha256"]:
-        raise ValueError(
-            "the audio clip %s is not the one the split names (sha256 %s)"
-            % (clip["path"], clip["sha256"])
-        )
-    return {
-        "role": "user",
-        "content": [
-            {"type": "text", "text": prompt},
-            {"type": "audio", "blob": base64.b64encode(data).decode("ascii")},
-        ],
-    }
-
-
 def bundle_sampler(path):
     """The sampler a bundle's LlmMetadata declares, as `export.vision_in` reads it; or None."""
     import io
@@ -2871,6 +2861,14 @@ def score_one(engine, runtime_rendered, index, prompt, out, picture=None, sample
     # first still in context -- the CLI started a process per
     # prompt and could not get this wrong; this script can, and a
     # split scored with drifting context looks like nothing.
+    if clip is not None and not runtime_rendered:
+        # A session renders no template and takes text alone: the clip would
+        # be dropped and the text scored as the row. The parent never asks
+        # this (`LiteRtLmBackend.generate`); a run that did is stopped.
+        raise ValueError(
+            "prompt %d carries an audio clip, which reaches the model only through the "
+            "template the runtime renders, and this run is not runtime-rendered" % index
+        )
     try:
         if runtime_rendered:
             message = prompt
@@ -3047,9 +3045,10 @@ def _litertlm_script() -> dict[str, Any]:
     return namespace
 
 
-# Runs inside envs.TRAIN, which is the only environment with torch and
-# transformers in it. Written to a temp file rather than passed with `-c` so
-# that a traceback carries usable line numbers.
+# Runs inside envs.TRAIN, or for rows with a picture or an audio clip inside
+# envs.TRAIN_VISION or envs.TRAIN_AUDIO (`verify.build_backends`): the
+# environments with torch and transformers in them. Written to a temp file
+# rather than passed with `-c` so that a traceback carries usable line numbers.
 _HF_GENERATE_SCRIPT = (
     r'''
 """Greedy generation for one split. Writes JSONL: {"index": int, "text": str}."""
@@ -3063,8 +3062,10 @@ MPS_SAMPLE_POINTS = ("after each generate call",)
     + RENDERING_SOURCE
     + devices.MPS_SCRIPT_SOURCE
     # `fix_audio_attention` and `check_audio_padding`, which a reference for
-    # rows with an audio clip calls; defined, and not called, for any other.
+    # rows with an audio clip calls, and the clip reader `tune` trained with;
+    # defined, and not called, for any other.
     + llm_audio.AUDIO_ATTENTION_SOURCE
+    + llm_audio.AUDIO_CLIP_SOURCE
     + r'''
 
 
@@ -3224,44 +3225,20 @@ def picture_inputs(tok, processor, prompt, picture, template):
     return processor(text=text, images=[image], return_tensors="pt", add_special_tokens=False)
 
 
-def audio_inputs(tok, processor, prompt, clip, template, audio_format):
+def audio_inputs(tok, processor, prompt, clip, template):
     """The processor's inputs for one user turn: the text, then the clip, in `template`.
 
     The same rendering `tune` trains rows with an audio clip on: the bundle's
     template, the text before the audio part as flutter_edge_ai orders them for
-    Gemma 4, and the processor's expansion of its audio placeholder. The clip is
-    read from its file's bytes, checked against its digest, with the standard
-    library's `wave`, and its 16-bit samples become float32 by / 32768, as the
-    audio spike read them (its `common.py`, `read_wav`). The feature extractor
-    takes samples and reads no sampling rate (`feature_extraction_gemma4.py:227-295`
-    in transformers 5.16.1), so a clip of another format is refused here.
+    Gemma 4 (`audio_turn`), and the processor's expansion of its audio
+    placeholder. The clip is read by `clip_samples` (`llm_audio.AUDIO_CLIP_SOURCE`),
+    the reader `tune` trained with, which checks its digest and refuses what
+    `prepare` would: the feature extractor takes samples and reads no sampling
+    rate (`feature_extraction_gemma4.py:227-295` in transformers 5.16.1).
     """
-    import hashlib
-    import io
-    import wave
-
-    import numpy as np
-
-    data = Path(clip["path"]).read_bytes()
-    if hashlib.sha256(data).hexdigest() != clip["sha256"]:
-        raise ValueError(
-            "the audio clip %s is not the one the split names (sha256 %s)"
-            % (clip["path"], clip["sha256"])
-        )
-    with wave.open(io.BytesIO(data), "rb") as handle:
-        found = (handle.getnchannels(), handle.getsampwidth(), handle.getframerate())
-        frames = handle.readframes(handle.getnframes())
-    wanted = (audio_format["channels"], audio_format["sample_width"], audio_format["sample_rate"])
-    if found != wanted:
-        raise ValueError(
-            "the audio clip %s is %d channel(s) of %d-byte samples at %d Hz, not %d channel(s) "
-            "of %d-byte samples at %d Hz" % ((clip["path"],) + found + wanted)
-        )
-    samples = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
-    messages = [{"role": "user", "content": [
-        {"type": "text", "text": prompt}, {"type": "audio"}]}]
+    samples = clip_samples(clip["path"], clip["sha256"])
     text = tok.apply_chat_template(
-        messages, chat_template=template, tokenize=False, add_generation_prompt=True
+        audio_turn(prompt), chat_template=template, tokenize=False, add_generation_prompt=True
     )
     return processor(text=text, audio=[samples], return_tensors="pt", add_special_tokens=False)
 
@@ -3351,7 +3328,7 @@ def main() -> int:
         # frames added after them must leave the tower's output where it was.
         audio_id = tok.convert_tokens_to_ids(spec["audio_token"])
         first = audio_inputs(
-            tok, processor, spec["prompts"][0], clips[0], spec["template"], spec["audio_format"]
+            tok, processor, spec["prompts"][0], clips[0], spec["template"]
         ).to(device)
         audio_attention["padding"] = check_audio_padding(
             model, first["input_features"], first["input_features_mask"], torch
@@ -3372,9 +3349,7 @@ def main() -> int:
                 enc = enc.to(device)
                 enc["pixel_values"] = enc["pixel_values"].to(torch.float32)
             elif clips:
-                enc = audio_inputs(
-                    tok, processor, prompt, clips[i], spec["template"], spec["audio_format"]
-                )
+                enc = audio_inputs(tok, processor, prompt, clips[i], spec["template"])
                 report["audio_soft_tokens"].append(
                     audio_soft_tokens(enc, audio_id, spec["max_audio_tokens"])
                 )
@@ -3414,7 +3389,9 @@ if __name__ == "__main__":
 
 @dataclass
 class HuggingFaceBackend:
-    """Float reference generation through `transformers`, inside `envs.TRAIN`.
+    """Float reference generation through `transformers`, inside `envs.TRAIN` unless the caller
+    gives another environment (`verify.build_backends`: `envs.TRAIN_VISION` for rows with a
+    picture, `envs.TRAIN_AUDIO` for rows with an audio clip).
 
     The whole split runs in one process, so a checkpoint is loaded once rather
     than once per prompt. What that saves is not measured anywhere here, and
@@ -3778,11 +3755,6 @@ class HuggingFaceBackend:
                                 "template": self.template,
                                 "audio_token": llm_audio.AUDIO_TOKEN,
                                 "max_audio_tokens": llm_audio.MAX_AUDIO_TOKENS,
-                                "audio_format": {
-                                    "channels": llm_audio.CHANNELS,
-                                    "sample_width": llm_audio.SAMPLE_WIDTH,
-                                    "sample_rate": llm_audio.SAMPLE_RATE,
-                                },
                             }
                             if self.audio is not None
                             else {}

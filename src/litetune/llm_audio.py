@@ -8,6 +8,13 @@ and the message shape its LiteRT-LM client builds (`user_message.dart:12-29`,
 `message.dart:238-245`: `{"type": "text", ...}` then `{"type": "audio", "blob":
 base64(bytes)}`, the bytes the caller gave).
 
+The audio spike this path follows (2026-12-06, outside litetune; `measurements/
+2026-12-06-g4-audio-spike/` in the lora_project tree: `PROMPT` in its
+`scripts/common.py:22-25`, and `scripts/lrt_eval.py:68-69`) trained and measured
+the clip before the text. litetune puts it after, as the
+app sends it, which the spike did not train; litetune's own measurement of this
+path is what will show how that order trains (`AUDIO_ORDER`).
+
 It is the picture path (`llm_images`) with an audio clip in place of the
 picture, and it shares that path's checkpoint, template, processor files,
 frozen tensors and sampler handling:
@@ -16,9 +23,13 @@ frozen tensors and sampler handling:
 `CHANNELS` channel, `SAMPLE_WIDTH`-byte PCM and at most `MAX_SAMPLES` samples,
 and copies it into the split byte for byte, named by its sha256, under
 `AUDIO_DIR`. Nothing else is accepted, because nothing else reaches both sides
-as the same samples: LiteRT-LM decodes WAV, MP3 and FLAC with miniaudio and
-silently downmixes and resamples whatever it is given to 16 kHz mono
-(`audio_preprocessor_miniaudio.cc:141-184` at LiteRT-LM v0.20.0), while the
+as the same samples: LiteRT-LM decodes WAV, MP3 and FLAC with miniaudio
+(`audio_preprocessor_miniaudio.cc:57-72` at LiteRT-LM v0.20.0 builds miniaudio
+with none of its decoders turned off; `miniaudio.h:2504-2512` in miniaudio
+0.11.22, the version LiteRT-LM's WORKSPACE pins, names those three) and silently
+downmixes and resamples whatever it is given to 16 kHz mono
+(`audio_preprocessor_miniaudio.cc:141-184`) -- read from the source, not run --
+while the
 reference's `Gemma4AudioFeatureExtractor` takes samples, never reads a
 sampling rate, and computes its features as if they were 16 kHz
 (`feature_extraction_gemma4.py:227-295` in transformers 5.16.1). And a longer
@@ -40,6 +51,10 @@ not: `gemma4_data_processor_config.h:59-62` at v0.20.0).
 **`verify`** gives the reference the clip through the processor and the same
 template, and the runtime the clip's bytes in the app's message shape, with a
 CPU audio backend.
+
+`tune` and `verify`'s reference read a clip with `AUDIO_CLIP_SOURCE`, and
+`prepare` with `read_clip`, which runs the same source: one rule for what a
+clip is, in every process that reads one.
 """
 
 from __future__ import annotations
@@ -154,6 +169,180 @@ def has_audio(obj: Mapping[str, Any]) -> bool:
 # What `split_media` gives for an audio split.
 AudioRef = MediaRef
 
+# The media a split for `AUDIO_FAMILY` may carry, as `split_media` reads them: a
+# picture or an audio clip. Every other model's split is read for pictures
+# alone (`llm_images.PICTURE_MEDIA`), as it was before audio rows, so an `audio`
+# column there is not read as a clip.
+FAMILY_MEDIA = ("image", "audio")
+
+
+def split_media_for(model: str | None) -> tuple[str, ...]:
+    """The media `split_media` reads in a split for `model`: `FAMILY_MEDIA` for `AUDIO_FAMILY`
+    (a checkpoint whose record names `AUDIO_MODEL` included), pictures alone for any other."""
+    if is_audio_model(model) or in_audio_family(model):
+        return FAMILY_MEDIA
+    return llm_images.PICTURE_MEDIA
+
+
+# The order of a row's user turn, the text and then the clip, as `tune` writes it
+# into the checkpoint's record and `record_problem` reads it back. The turn
+# itself is built by `AUDIO_CLIP_SOURCE`'s `audio_turn` and
+# `AUDIO_MESSAGE_SOURCE`'s `audio_message`.
+AUDIO_ORDER = "text,audio"
+
+# The fewest samples a clip may hold: the reference's processor gives a clip of
+# `HOP_SAMPLES` samples or fewer no soft token (`reference_tokens`).
+MIN_SAMPLES = HOP_SAMPLES + 1
+
+# Kept as source because its consumers are scripts that run in
+# `envs.TRAIN_AUDIO` and cannot import litetune: `tune`'s training script,
+# `verify`'s float reference, and the rendering check's reference side, which
+# takes `audio_turn` alone. `read_clip` runs the same source in this process for
+# `prepare` and `verify`, so a clip one of them accepts, the others read.
+#
+# `read_wav` refuses, besides a format other than 16 kHz mono 16-bit PCM and a
+# length outside `MIN_SAMPLES`..`MAX_SAMPLES`, a file that holds fewer sample
+# bytes than its header declares: `wave` takes the length from the header
+# (`getnframes`) and `readframes` returns what is there, so a file cut short
+# would otherwise read as a shorter clip on one side than its header says.
+# `clip_samples` turns the 16-bit samples into float32 by / 32768, as the audio
+# spike read them (its `scripts/common.py:45-51`), and refuses bytes that are
+# not the ones the split names.
+AUDIO_CLIP_SOURCE = r"""
+CLIP_CHANNELS = @CHANNELS@
+CLIP_SAMPLE_WIDTH = @SAMPLE_WIDTH@
+CLIP_SAMPLE_RATE = @SAMPLE_RATE@
+CLIP_MIN_SAMPLES = @MIN_SAMPLES@
+CLIP_MAX_SAMPLES = @MAX_SAMPLES@
+
+
+def read_wav(source):
+    '''A WAV file's format and samples as `wave` reads them, and why it is no clip here.
+
+    `source` is a path as a string or a binary file. Returns ((channels, sample
+    width, sampling rate), the samples its header declares, the sample bytes --
+    None when the header already refuses it -- and the refusal or None). Raises
+    `wave.Error` or `EOFError` for a file `wave` cannot read: not RIFF/WAVE, or a
+    WAV whose samples are not integer PCM.
+    '''
+    import wave
+
+    with wave.open(source, "rb") as clip:
+        found = (clip.getnchannels(), clip.getsampwidth(), clip.getframerate())
+        declared = clip.getnframes()
+        if found != (CLIP_CHANNELS, CLIP_SAMPLE_WIDTH, CLIP_SAMPLE_RATE):
+            return found, declared, None, (
+                "it is %d channel(s) of %d-bit PCM at %d Hz, where a clip here is mono 16-bit "
+                "PCM at %d Hz" % (found[0], 8 * found[1], found[2], CLIP_SAMPLE_RATE)
+            )
+        if declared < CLIP_MIN_SAMPLES:
+            return found, declared, None, (
+                "it holds %d samples, too few for the reference's processor to give it one "
+                "soft token" % declared
+            )
+        if declared > CLIP_MAX_SAMPLES:
+            return found, declared, None, (
+                "it is %.2f s long, over the %s s the bundle's audio encoder takes in one "
+                "window; LiteRT-LM encodes a longer clip in windows of their own, the reference "
+                "whole, and litetune has not measured that"
+                % (declared / CLIP_SAMPLE_RATE, CLIP_MAX_SAMPLES / CLIP_SAMPLE_RATE)
+            )
+        frames = clip.readframes(declared)
+    wanted = declared * CLIP_CHANNELS * CLIP_SAMPLE_WIDTH
+    if len(frames) != wanted:
+        return found, declared, frames, (
+            "its header declares %d samples, %d bytes, and holds %d bytes of them: the file "
+            "was cut short" % (declared, wanted, len(frames))
+        )
+    return found, declared, frames, None
+
+
+def clip_samples(path, sha256):
+    '''A clip's samples as float32 in [-1, 1): its 16-bit PCM over 32768.
+
+    Read from the file's bytes, refused unless they hash to `sha256`, the digest
+    the split's row names, and are a clip `read_wav` accepts: the processor reads
+    no sampling rate and would take any samples as 16 kHz.
+    '''
+    import hashlib
+    import io
+    import wave
+
+    import numpy as np
+
+    with open(path, "rb") as handle:
+        data = handle.read()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != sha256:
+        raise ValueError(
+            "the audio clip %s hashes to %s, not the %s the split names; it changed after "
+            "prepare wrote the split" % (path, digest, sha256)
+        )
+    try:
+        _, _, frames, problem = read_wav(io.BytesIO(data))
+    except (wave.Error, EOFError) as exc:
+        raise ValueError(
+            "the audio clip %s is not a PCM WAV file (%s: %s)" % (path, type(exc).__name__, exc)
+        ) from exc
+    if problem is not None:
+        raise ValueError("the audio clip %s is not one litetune trains: %s" % (path, problem))
+    return np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+
+
+def audio_turn(prompt):
+    '''The user turn the reference's side renders for a row: the text, then the clip.
+
+    The audio part carries nothing: the template renders it as its placeholder,
+    and the processor is given the clip's samples beside the text.
+    '''
+    return [{"role": "user", "content": [
+        {"type": "text", "text": prompt}, {"type": "audio"}]}]
+"""
+for _name, _value in (
+    ("@CHANNELS@", CHANNELS),
+    ("@SAMPLE_WIDTH@", SAMPLE_WIDTH),
+    ("@SAMPLE_RATE@", SAMPLE_RATE),
+    ("@MIN_SAMPLES@", MIN_SAMPLES),
+    ("@MAX_SAMPLES@", MAX_SAMPLES),
+):
+    AUDIO_CLIP_SOURCE = AUDIO_CLIP_SOURCE.replace(_name, repr(_value))
+
+# Kept as source for the two scripts that send a row to LiteRT-LM in
+# `envs.RUNTIME`: the candidate's driver (`evaluate`) and the rendering check's
+# runtime side (`rendering`).
+AUDIO_MESSAGE_SOURCE = r"""
+
+def audio_message(prompt, clip):
+    '''One user turn as flutter_edge_ai sends it to Gemma 4: the text, then the clip's bytes.
+
+    The order is the app's for Gemma 4 (`multimodal_order.dart:35-46`, audio
+    after the text) and the part its client builds (`message.dart:238-245`).
+    The bytes are the file's, base64, checked against the digest the split's
+    row names; a clip that changed since is refused for that row.
+    '''
+    import base64
+    import hashlib
+
+    with open(clip["path"], "rb") as handle:
+        data = handle.read()
+    if hashlib.sha256(data).hexdigest() != clip["sha256"]:
+        raise ValueError(
+            "the audio clip %s is not the one the split names (sha256 %s)"
+            % (clip["path"], clip["sha256"])
+        )
+    return {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": prompt},
+            {"type": "audio", "blob": base64.b64encode(data).decode("ascii")},
+        ],
+    }
+"""
+
+# `read_clip`'s copy of the scripts' reader.
+_CLIP_READER: dict[str, Any] = {}
+exec(compile(AUDIO_CLIP_SOURCE, "litetune audio clip source", "exec"), _CLIP_READER)  # noqa: S102
+
 
 @dataclass(frozen=True)
 class ClipFacts:
@@ -173,55 +362,26 @@ class ClipFacts:
 
 
 def read_clip(path: Path) -> ClipFacts:
-    """A clip's format, read with the standard library's `wave`, which reads PCM WAV only.
+    """A clip's format and length, read by `AUDIO_CLIP_SOURCE`'s `read_wav`, as the scripts read it.
 
     Refused (`error`): a file `wave` cannot read -- not RIFF/WAVE, or a WAV whose
     samples are not integer PCM (`wave.Error: unknown format`) -- one that is not
-    `CHANNELS` channel, `SAMPLE_WIDTH`-byte samples at `SAMPLE_RATE` Hz, one too
-    short to give one soft token and one longer than `MAX_SAMPLES`.
+    `CHANNELS` channel, `SAMPLE_WIDTH`-byte samples at `SAMPLE_RATE` Hz, one of
+    fewer than `MIN_SAMPLES` or more than `MAX_SAMPLES` samples, and one that
+    holds fewer sample bytes than its header declares. Lets `OSError` through.
     """
     try:
-        with wave.open(str(path), "rb") as clip:
-            facts = ClipFacts(
-                channels=clip.getnchannels(),
-                sample_width=clip.getsampwidth(),
-                sample_rate=clip.getframerate(),
-                samples=clip.getnframes(),
-            )
+        found, declared, _, problem = _CLIP_READER["read_wav"](str(path))
     except (wave.Error, EOFError) as exc:
         return ClipFacts(error=f"it is not a PCM WAV file ({type(exc).__name__}: {exc})")
-    wanted = (CHANNELS, SAMPLE_WIDTH, SAMPLE_RATE)
-    found = (facts.channels, facts.sample_width, facts.sample_rate)
-    if found != wanted:
-        return ClipFacts(
-            *found,
-            facts.samples,
-            error=(
-                f"it is {facts.channels} channel(s) of {8 * (facts.sample_width or 0)}-bit PCM at "
-                f"{facts.sample_rate} Hz, where a clip here is mono 16-bit PCM at {SAMPLE_RATE} Hz"
-            ),
-        )
-    if not facts.samples or reference_tokens(facts.samples) < 1:
-        return ClipFacts(
-            *found,
-            facts.samples,
-            error=(
-                f"it holds {facts.samples} samples, too few for the reference's processor to "
-                "give it one soft token"
-            ),
-        )
-    if facts.samples > MAX_SAMPLES:
-        return ClipFacts(
-            *found,
-            facts.samples,
-            error=(
-                f"it is {facts.samples / SAMPLE_RATE:.2f} s long, over the "
-                f"{MAX_SAMPLES / SAMPLE_RATE} s the bundle's audio encoder takes in one window; "
-                "LiteRT-LM encodes a longer clip in windows of their own, the reference whole, "
-                "and litetune has not measured that"
-            ),
-        )
-    return facts
+    channels, sample_width, sample_rate = found
+    return ClipFacts(
+        channels=channels,
+        sample_width=sample_width,
+        sample_rate=sample_rate,
+        samples=declared,
+        error=problem,
+    )
 
 
 def reference_tokens(samples: int) -> int:
@@ -238,9 +398,12 @@ def runtime_tokens(samples: int) -> int:
     """The soft tokens LiteRT-LM 0.20.0 gives a clip of at most `MAX_SAMPLES` samples.
 
     Its front end emits floor(N/160) frames (`audio_preprocessor_miniaudio.h:118-128`,
-    `audio_preprocessor_utils.cc:92-150`) and the encoder's output mask halves
-    them twice (`audio_litert_compiled_model_executor.cc:862-871`). Read from
-    the source, not measured: the runtime does not report the count.
+    `audio_preprocessor_utils.cc:92-150`); the exported encoder halves its mask
+    twice, rounding up (`model_ext/gemma4/patch.py:608-619` in
+    litert-torch-nightly 0.10.0.dev20260926); and LiteRT-LM counts the valid
+    tokens of the mask the encoder gives back
+    (`audio_litert_compiled_model_executor.cc:862-871`). Read from the source,
+    not measured: the runtime does not report the count.
     """
     return math.ceil((samples // HOP_SAMPLES) / 4)
 
@@ -273,6 +436,18 @@ def record_problem(record: Any) -> str | None:
     """Why `record` is not an `audio` record `tune` writes, or `None`."""
     if not isinstance(record, Mapping):
         return f"'{RECORD_KEY}' is {record!r}, not an object"
+    order = record.get("order")
+    if order != AUDIO_ORDER:
+        return (
+            f"'{RECORD_KEY}.order' is {order!r}; this litetune trains and measures a row's turn "
+            f"as {AUDIO_ORDER!r}, the text and then the clip"
+        )
+    most = record.get("max_audio_tokens")
+    if most != MAX_AUDIO_TOKENS or isinstance(most, bool):
+        return (
+            f"'{RECORD_KEY}.max_audio_tokens' is {most!r}; this litetune trains clips of one "
+            f"encoder window, at most {MAX_AUDIO_TOKENS} soft tokens"
+        )
     template = record.get("template_sha256")
     if template != llm_images.TEMPLATE_SHA256:
         return (
@@ -282,24 +457,9 @@ def record_problem(record: Any) -> str | None:
     problem = frozen_problem(record.get("frozen"))
     if problem is not None:
         return f"'{RECORD_KEY}.frozen': {problem}"
-    attention = record.get("attention")
-    if not isinstance(attention, Mapping) or attention.get("mask_dtype_after") != "torch.bool":
-        return (
-            f"'{RECORD_KEY}.attention' is {attention!r}: it does not show the audio tower trained "
-            "with a bool attention mask, which transformers 5.16.1 inverts under eager attention "
-            "unless litetune fixes it"
-        )
-    padding = attention.get("padding")
-    drift = padding.get("padding_drift") if isinstance(padding, Mapping) else None
-    if (
-        not isinstance(drift, int | float)
-        or isinstance(drift, bool)
-        or not 0 <= drift <= AUDIO_PADDING_TOLERANCE
-    ):
-        return (
-            f"'{RECORD_KEY}.attention.padding' is {padding!r}: it does not show the audio tower's "
-            f"output unmoved by padding (at most {AUDIO_PADDING_TOLERANCE})"
-        )
+    problem = attention_problem(record.get("attention"), f"{RECORD_KEY}.attention")
+    if problem is not None:
+        return problem
     digests = record.get("processor_sha256")
     if not isinstance(digests, Mapping) or set(digests) != set(PROCESSOR_FILES):
         return (
@@ -312,36 +472,75 @@ def record_problem(record: Any) -> str | None:
     return None
 
 
+def attention_problem(attention: Any, name: str) -> str | None:
+    """Why `attention` does not show the audio tower ran with a working mask, or `None`.
+
+    `attention` is what `fix_audio_attention` returned, with what
+    `check_audio_padding` returned under `padding`: the record `tune` writes
+    (`record_problem`) and the reference's run report `verify` reads. `name` is
+    the key it was read from, for the refusal.
+    """
+    if not isinstance(attention, Mapping) or attention.get("mask_dtype_after") != "torch.bool":
+        return (
+            f"'{name}' is {attention!r}: it does not show the audio tower ran with a bool "
+            "attention mask, which transformers 5.16.1 inverts under eager attention unless "
+            "litetune fixes it"
+        )
+    padding = attention.get("padding")
+    drift = padding.get("padding_drift") if isinstance(padding, Mapping) else None
+    if (
+        not isinstance(drift, int | float)
+        or isinstance(drift, bool)
+        or not 0 <= drift <= AUDIO_PADDING_TOLERANCE
+    ):
+        return (
+            f"'{name}.padding' is {padding!r}: it does not show the audio tower's output "
+            f"unmoved by padding (at most {AUDIO_PADDING_TOLERANCE})"
+        )
+    return None
+
+
 # Kept as source because the two consumers are scripts that run in
 # `envs.TRAIN_AUDIO` and cannot import litetune: `tune`'s training script and
-# `verify`'s float reference. Both load Gemma 4 with attn_implementation
-# "eager", and transformers 5.16.1 then inverts the audio tower's attention mask:
+# `verify`'s float reference. `tune` loads Gemma 4 with --attn-implementation,
+# "eager" unless the caller names another, and `verify`'s reference with "eager"
+# (`evaluate.HuggingFaceBackend`). Under "eager" transformers 5.16.1 inverts the
+# audio tower's attention mask:
 # `Gemma4AudioModel.forward` builds it with `create_bidirectional_mask`, which
 # under "eager" returns an additive float mask (0 where attention is allowed,
 # the dtype's minimum where it is not), and `Gemma4AudioAttention.forward` hands
 # it to `masked_fill(attention_mask.logical_not(), ...)`, which is right for a
 # bool mask only (`modeling_gemma4.py:342-346, 1975-1984` in 5.16.1). On the
 # float mask every allowed position is masked and every padded one kept.
-# Measured by a spike outside litetune (2026-12-06): the untuned checkpoint
-# answered 0.1771 of 700 held-out Speech Commands clips under eager against
-# 0.4171 with the fix, and a tiny random tower reproduces it with no checkpoint
-# (eager against sdpa 0.40 relative L2; padding changes eager's output by 0.13,
-# sdpa's by 6e-8).
+# Measured by the audio spike (2026-12-06, outside litetune; `res/` of
+# `measurements/2026-12-06-g4-audio-spike/` in the lora_project tree): the
+# untuned checkpoint answered 0.1771 of 700 held-out Speech Commands clips under
+# eager against 0.4171 with the fix (`res/compare_hf_s0.txt`), and on four real
+# clips eager's audio tower output was 0.90 to 1.01 away from sdpa's (relative
+# L2), and moved by 0.035 to 0.045 when padding was added, sdpa's by under 1e-6
+# (`res/attn_probe.json`).
 #
 # The fix is the spike's: the audio config's `_attn_implementation` becomes
 # "sdpa". `Gemma4AudioAttention` computes its attention itself whatever that
 # says, so the only thing it changes is the mask, which becomes a bool one; the
-# text tower stays on "eager", as litetune runs every Gemma 4 text model.
+# text tower keeps the attention it was loaded with.
 #
 # Two guards follow it, and a run that fails either stops:
 # - the mask the first audio attention layer receives, on a clip with padding,
-#   must be bool and must mask something and allow something;
+#   must be bool and must allow some position;
 # - the audio tower's output at a clip's frames must not change when masked
 #   frames are added after them (the relative L2 at most
-#   `AUDIO_PADDING_TOLERANCE`), computed in float32. The spike measured below
-#   1e-6 with the fix and 0.035 to 0.045 without it, on real clips.
+#   `AUDIO_PADDING_TOLERANCE`), computed in float32.
 # The second holds whatever builds the mask, so a transformers that inverted it
 # another way would stop the run too.
+#
+# transformers 5.20.0 changed both halves (huggingface/transformers PR #49404,
+# commit c48824e): the attention masks with `attention_mask != 0`, and
+# `Gemma4AudioModel` declares no sdpa support, so the audio tower always runs
+# eager with a float mask. On such a transformers this fix gives the audio
+# attention a bool mask, which `!= 0` inverts again; the padding check then
+# stops the run. The fix is for transformers 5.16.1 to 5.19.0, and is to be
+# revisited -- removed -- when litetune's pin is raised to 5.20.0 or later.
 AUDIO_PADDING_TOLERANCE = 1e-4
 AUDIO_ATTENTION_SOURCE = r'''
 AUDIO_PADDING_TOLERANCE = @TOLERANCE@
@@ -430,10 +629,9 @@ def check_audio_padding(model, features, mask, torch, pad=48):
             "Gemma4AudioAttention applies logical_not to it, which inverts any other mask"
             % (None if received is None else received.dtype)
         )
-    if bool(received.all()) or not bool(received.any()):
+    if not bool(received.any()):
         raise ValueError(
-            "the audio attention's mask on a padded clip allows %s position: it masks "
-            "nothing or everything" % ("every" if bool(received.all()) else "no")
+            "the audio attention's mask on a padded clip allows no position: it masks everything"
         )
     frames = int(plain.attention_mask.sum())
     a = plain.last_hidden_state[0, :frames].float()

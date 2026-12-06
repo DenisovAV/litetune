@@ -16,7 +16,7 @@ from llm_audio_fixtures import write_float_wav, write_wav
 from test_embedding_prepare_images import _fake_image, _records, _rows_file
 
 from litetune.checks import Outcome
-from litetune.llm_audio import AUDIO_MODEL, CLIP_TOKENS
+from litetune.llm_audio import AUDIO_MODEL, CLIP_TOKENS, FAMILY_MEDIA
 from litetune.llm_images import split_media
 from litetune.prepare import (
     AUDIO_IGNORED,
@@ -91,7 +91,7 @@ def test_rows_with_clips_keep_prompt_completion_and_the_copied_clip(tmp_path):
         assert (split / record["audio"]).read_bytes() == given[record["audio_sha256"]].read_bytes()
         assert given[record["audio_sha256"]].name.startswith(record["completion"] + "-")
     # The split's own reader finds every clip and its digest, as clips.
-    found = split_media(split / "train.jsonl")
+    found = split_media(split / "train.jsonl", media=FAMILY_MEDIA)
     assert found is not None and len(found) == result.train.n
     assert {ref.kind for ref in found} == {"audio"}
     assert not (split / "images").exists()
@@ -252,18 +252,75 @@ def test_a_row_with_both_a_picture_and_a_clip_is_refused(tmp_path):
     rows = _rows(tmp_path)
     _fake_image(tmp_path / "pics" / "leaf.jpg", fmt="JPEG")
     rows[7]["image"] = "pics/leaf.jpg"
-    with pytest.raises(PrepareError, match=r":8: this row gives both an 'image' and an 'audio'"):
+    with pytest.raises(PrepareError, match=r":8: this row gives both a picture and an audio clip"):
         prepare(_request(tmp_path, rows))
 
 
-def test_a_file_of_picture_rows_and_clip_rows_is_refused(tmp_path):
+@pytest.mark.parametrize(
+    ("first", "said"),
+    [
+        ("audio", r":8: this row gives a picture, and line 1 an audio clip\. A split carries"),
+        ("image", r":8: this row gives an audio clip, and line 1 a picture\. A split carries"),
+    ],
+)
+def test_a_file_of_picture_rows_and_clip_rows_is_refused(tmp_path, first, said):
+    """Whichever kind comes first, the later row is named with what it gives, as `tune` and
+    `verify` name it (`llm_images.media_mix_problem`)."""
     rows = _rows(tmp_path)
     _fake_image(tmp_path / "pics" / "leaf.jpg", fmt="JPEG")
-    rows[7] = {"prompt": QUESTION, "completion": "yes", "image": "pics/leaf.jpg"}
+    picture = {"prompt": QUESTION, "completion": "yes", "image": "pics/leaf.jpg"}
+    if first == "audio":
+        rows[7] = picture
+    else:
+        rows = [picture] * 7 + rows[7:]
+    with pytest.raises(PrepareError, match=said):
+        prepare(_request(tmp_path, rows))
+
+
+def test_a_clip_cut_short_after_its_header_is_refused(tmp_path):
+    rows = _rows(tmp_path)
+    cut = write_wav(tmp_path / "clips" / "cut.wav", samples=16_000, seed=77)
+    cut.write_bytes(cut.read_bytes()[:-2])
+    rows[3]["audio"] = "clips/cut.wav"
     with pytest.raises(
-        PrepareError, match=r":8: this row gives a picture, and line 1 an audio clip"
+        PrepareError, match=r":4: .*cut\.wav is not a clip litetune trains: its header declares"
     ):
         prepare(_request(tmp_path, rows))
+
+
+def test_a_clip_that_cannot_be_read_is_refused_naming_the_row(tmp_path, monkeypatch):
+    from litetune import prepare as prepare_module
+
+    def unreadable(path: Path) -> Any:
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(prepare_module, "read_clip", unreadable)
+    with pytest.raises(PrepareError, match=r":1: .*yes-0\.wav could not be read: .*denied"):
+        prepare(_request(tmp_path))
+
+
+def test_preparing_again_into_the_same_directory_replaces_the_clips(tmp_path):
+    """The audio directory is written as the images one is (`images.write_images`): a second
+    run leaves exactly its own clips, and removes what a stopped run left beside them."""
+    prepare(_request(tmp_path))
+    split = tmp_path / "split"
+    first = sorted(p.name for p in (split / "audio").iterdir())
+    staging = split / ".audio-0123456789abcdef"
+    staging.mkdir()
+    (staging / "half.wav").write_bytes(b"x")
+    retired = split / ".audio-old-fedcba9876543210" / "audio"
+    retired.mkdir(parents=True)
+    (retired / "old.wav").write_bytes(b"x")
+    rows = _rows(tmp_path / "again", per_label=12)
+    for row in rows:
+        row["audio"] = f"again/{row['audio']}"
+    rows = rows[:30]
+    prepare(_request(tmp_path, rows))
+    second = sorted(p.name for p in (split / "audio").iterdir())
+    assert second != first and len(second) == 30
+    assert sorted(p.name for p in split.iterdir() if p.name.startswith(".")) == []
+    for row in _records(split / "train.jsonl") + _records(split / "heldout.jsonl"):
+        assert (split / row["audio"]).is_file()
 
 
 def test_a_tool_call_target_with_a_clip_is_refused(tmp_path):
@@ -294,6 +351,12 @@ def test_prerendered_prompts_with_clips_are_refused(tmp_path):
         row["prompt"] = "<|turn>user\n" + row["prompt"] + "<turn|>\n<|turn>model\n"
     with pytest.raises(PrepareError, match=r"give audio clips, and their prompts already carry"):
         prepare(_request(tmp_path, rows))
+
+
+def test_the_ignored_audio_note_claims_no_refusal_tune_does_not_make():
+    """A split for another model with an `audio` column is trained as text by `tune` and
+    measured as text by `verify` (`llm_audio.split_media_for`); nothing refuses it."""
+    assert "refused" not in AUDIO_IGNORED
 
 
 def test_another_family_ignores_an_audio_and_says_so(tmp_path):
@@ -378,5 +441,40 @@ def test_a_picture_split_for_gemma_4_has_no_audio_in_its_report(tmp_path):
     result = prepare(_request(tmp_path, rows, images=FakeImageInspector()))
     report = json.loads((tmp_path / "split" / "prepare.json").read_text())
     assert report["modality"] == "image"
-    assert report["audio"] is None
+    assert "audio" not in report
     assert result.audio is None
+
+
+def test_a_text_split_has_no_audio_in_its_report(tmp_path):
+    rows = [{"prompt": f"q{i}", "completion": "a"} for i in range(40)]
+    prepare(_request(tmp_path, rows, base_model="Qwen/Qwen3-0.6B"))
+    report = json.loads((tmp_path / "split" / "prepare.json").read_text())
+    assert report["modality"] == "text"
+    assert "audio" not in report
+
+
+def test_an_audio_split_reports_its_clips(tmp_path):
+    prepare(_request(tmp_path))
+    report = json.loads((tmp_path / "split" / "prepare.json").read_text())
+    assert report["modality"] == "audio"
+    assert report["audio"]["files"] == 36
+
+
+def test_embeddinggemma_2_says_it_leaves_an_audio_out_without_naming_tune(tmp_path):
+    from test_embedding_prepare import OPTIONS, _data
+    from test_embedding_prepare import _request as embedding_request
+
+    from litetune.prepare import AUDIO_IGNORED_EMBEDDING
+
+    rows = [
+        {"prompt": f"message {i} about {option}", "label": option, "audio": "clips/x.wav"}
+        for option in OPTIONS
+        for i in range(12)
+    ]
+    result = prepare(embedding_request(tmp_path, data=_data(tmp_path, rows, "audio.jsonl")))
+    said = AUDIO_IGNORED_EMBEDDING.format(count=len(rows))
+    assert said in result.limitations
+    assert "tune" not in said
+    assert [t for t in result.limitations if "carry an 'audio'" in t] == [said]
+    written = list((tmp_path / "out").glob("*.jsonl"))
+    assert written and all("audio" not in r for path in written for r in _records(path))

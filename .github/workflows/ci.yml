@@ -58,6 +58,28 @@ jobs:
           pytest -q -rs tests/test_decision_verify.py -k "tiny or batch or batches or alone or positions" | tee /tmp/out.txt
           ! grep -q "SKIPPED" /tmp/out.txt
 
+  # The audio attention fix and padding check (`llm_audio.AUDIO_ATTENTION_SOURCE`)
+  # run on a small random Gemma 4 audio tower the tests build, and the clip
+  # reader on transformers' own feature extractor, which the fakes above cannot
+  # run: those tests skip without torch and transformers in the interpreter
+  # pytest runs in. This job gives it `envs.TRAIN_AUDIO`'s torch, torchvision,
+  # transformers and pillow. Every test in the file runs, and a skip fails the
+  # job.
+  audio-attention-on-a-tower:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install --index-url https://download.pytorch.org/whl/cpu torch==2.9.1 torchvision==0.24.1
+      - run: pip install -e ".[dev]" transformers==5.16.1 pillow==12.3.0
+      # `shell: bash` sets pipefail, so a failing pytest is not hidden by tee.
+      - shell: bash
+        run: |
+          pytest -q -rs tests/test_llm_audio.py | tee /tmp/out.txt
+          ! grep -q "SKIPPED" /tmp/out.txt
+
   # Stage environments are virtualenvs of whatever interpreter litetune runs
   # under, and nothing above runs on macOS or on a uv-managed Python. The
   # CPython 3.11.14 uv 0.10.6 installs on macOS finds libpython by a path

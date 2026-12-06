@@ -22,6 +22,7 @@ from conftest import mark_provisioned
 from llm_audio_fixtures import attention_ok, write_wav
 from llm_image_fixtures import frozen_ok, pin_template
 from test_llm_images_tune import _STUB_HUB, _STUB_TORCH_IMAGES
+from test_llm_images_tune import _split as picture_split
 from test_tune import _STUB_PEFT, FakeTrainer, check_named, run_real_script, stub_log
 
 from litetune import envs
@@ -63,9 +64,6 @@ AUDIO_SPEC = {
     "max_audio_tokens": MAX_AUDIO_TOKENS,
     "order": "text,audio",
     "audio_token": "<|audio|>",
-    "sample_rate": 16_000,
-    "channels": 1,
-    "sample_width": 2,
     "template_repo": TEMPLATE_REPO,
     "template_revision": TEMPLATE_REVISION,
     "template_file": TEMPLATE_FILE,
@@ -164,11 +162,62 @@ def test_a_split_with_clips_trains_in_train_audio_with_the_audio_spec(trainer, t
 
 
 def test_text_and_picture_runs_carry_no_audio_spec(trainer, tmp_path):
-    result = run_tune(_request(tmp_path, data=_text_split(tmp_path)))
-    assert result.request.env is envs.TRAIN
-    assert not result.request.trains_audio
-    assert trainer.configs[0]["audio"] is None
+    """Not even a null: a text or picture run's spec and report are what they were."""
+    text = run_tune(_request(tmp_path / "t", data=_text_split(tmp_path)))
+    assert text.request.env is envs.TRAIN
+    assert not text.request.trains_audio
+    pictures = run_tune(_request(tmp_path / "p", data=picture_split(tmp_path)))
+    assert pictures.request.env is envs.TRAIN_VISION
+    for result, config in zip((text, pictures), trainer.configs, strict=True):
+        assert "audio" not in config
+        assert "audio" not in result.as_dict()["request"]
+        assert not any(c.name == AUDIO_CHECK for c in result.checks.checks)
+
+
+def _metrics_payload() -> dict[str, Any]:
+    return {
+        "n_examples": 8,
+        "supervised_tokens": 8,
+        "total_tokens": 80,
+        "masked_tokens": 72,
+        "supervised_token_fraction": 0.1,
+        "epochs": [],
+    }
+
+
+def test_metrics_without_an_audio_record_say_nothing_of_audio():
+    shown = tune_module.TrainingMetrics.from_dict(_metrics_payload()).as_dict()
+    assert "audio" not in shown
+    record = _audio_metrics()["audio"]
+    with_audio = tune_module.TrainingMetrics.from_dict({**_metrics_payload(), "audio": record})
+    assert with_audio.as_dict()["audio"] == record
+
+
+def test_a_picture_refusal_outside_the_family_is_named_for_pictures(trainer, tmp_path):
+    """A row's `audio` is not read there, so it does not name the refusal either."""
+    data = tmp_path / "rows.jsonl"
+    rows = [
+        {"prompt": "p", "completion": "c", "audio": "audio/x.wav"},
+        {"prompt": "p", "completion": "c", "image": "images/x.jpg", "image_sha256": "0" * 64},
+    ]
+    data.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    result = run_tune(_request(tmp_path, model="google/gemma-3-270m-it", data=data))
+    refused = check_named(result, tune_module.IMAGES_CHECK)
+    assert refused.outcome is Outcome.FAILED and "gives no picture" in refused.detail
     assert not any(c.name == AUDIO_CHECK for c in result.checks.checks)
+    assert trainer.calls == []
+
+
+@pytest.mark.parametrize("model", ["google/gemma-3-270m-it", "google/gemma-4-E4B-it"])
+def test_an_audio_column_is_text_to_a_model_outside_the_family(trainer, tmp_path, model):
+    """Only Gemma 4 E2B's family reads a row's `audio`; for every other model the split is
+    trained as text, as before audio rows."""
+    result = run_tune(_request(tmp_path, model=model))
+    assert not result.request.trains_audio
+    assert result.request.env is not envs.TRAIN_AUDIO
+    assert not any(c.name == AUDIO_CHECK for c in result.checks.checks)
+    (config,) = trainer.configs
+    assert "audio" not in config
 
 
 def test_one_clip_per_forward_unless_one_was_declared():
@@ -184,8 +233,7 @@ def test_one_clip_per_forward_unless_one_was_declared():
 @pytest.mark.parametrize(
     ("kwargs", "said"),
     [
-        ({"model": "google/gemma-3-270m-it"}, "is not google/gemma-4-E2B-it, the one model"),
-        ({"model": "google/gemma-4-E4B-it"}, "is not google/gemma-4-E2B-it, the one model"),
+        ({"model": "google/gemma-4-E2B"}, "is not google/gemma-4-E2B-it, the one model"),
         ({"model": "google/gemma-4-E2B"}, "name it as --model google/gemma-4-E2B-it"),
         ({"method": "full"}, "--method full was asked"),
         (
@@ -269,6 +317,8 @@ def test_a_split_of_clips_and_pictures_is_refused(trainer, tmp_path):
 
 def _audio_metrics(**changes: Any) -> dict[str, Any]:
     record = {
+        "max_audio_tokens": MAX_AUDIO_TOKENS,
+        "order": "text,audio",
         "template_sha256": tune_module.TEMPLATE_SHA256,
         "processor_sha256": {name: "a" * 64 for name in PROCESSOR_FILES},
         "frozen": frozen_ok(),
@@ -740,13 +790,13 @@ def test_the_attention_is_fixed_and_checked_after_the_load_and_before_training(
     assert checked["mask"] == [[True, True, False]]
 
 
-def test_the_float32_reload_is_fixed_too(tmp_path, audio_stubs):
-    # The parent refuses an adapter delivery for audio rows; the script still
-    # fixes every model it loads for them.
+def test_only_the_training_load_is_fixed(tmp_path, audio_stubs):
+    """The float32 reload belongs to adapter delivery, which the parent refuses for audio
+    rows (`_refuse_adapter_delivery`); nothing there runs the audio tower."""
     request, proc = _run(tmp_path, audio_stubs, delivery="adapter")
     assert proc.returncode == 0, proc.stderr
     tags = [e["tag"] for e in stub_log(audio_stubs) if e["event"] == "fix_audio_attention"]
-    assert tags == ["full", "float32"]
+    assert tags == ["full"]
 
 
 @pytest.mark.parametrize(
@@ -850,7 +900,35 @@ def test_a_clip_of_another_format_stops_training(tmp_path, audio_stubs):
     data.write_text("".join(json.dumps(r) + "\n" for r in lines), encoding="utf-8")
     _, proc = _run(tmp_path, audio_stubs, data=data)
     assert proc.returncode != 0
-    assert "source line 3 is 2 channel(s) of 16-bit PCM at 16000 Hz" in proc.stderr
+    assert "source line 3: the audio clip" in proc.stderr
+    assert "is not one litetune trains: it is 2 channel(s) of 16-bit PCM at 16000 Hz" in (
+        proc.stderr
+    )
+
+
+@pytest.mark.parametrize(
+    ("shape", "cut", "said"),
+    [
+        ({}, 1, "declares 16000 samples, 32000 bytes, and holds 31999"),
+        ({"samples": 130_720}, 0, "8.17 s long, over the 8.16 s"),
+    ],
+)
+def test_a_clip_prepare_would_refuse_stops_training(tmp_path, audio_stubs, shape, cut, said):
+    """A clip cut short after its header, and one over the encoder's window that still gives
+    204 soft tokens, are refused by the reader `prepare` uses, not by a token count."""
+    data = _split(tmp_path)
+    lines = [json.loads(line) for line in data.read_text(encoding="utf-8").splitlines()]
+    clip = write_wav(tmp_path / "odd.wav", **shape)
+    if cut:
+        clip.write_bytes(clip.read_bytes()[:-cut])
+    sha = hashlib.sha256(clip.read_bytes()).hexdigest()
+    (data.parent / "audio" / f"{sha}.wav").write_bytes(clip.read_bytes())
+    lines[1].update(audio=f"audio/{sha}.wav", audio_sha256=sha)
+    data.write_text("".join(json.dumps(r) + "\n" for r in lines), encoding="utf-8")
+    _, proc = _run(tmp_path, audio_stubs, data=data)
+    assert proc.returncode != 0
+    assert "source line 2: the audio clip" in proc.stderr
+    assert said in proc.stderr
 
 
 @pytest.mark.parametrize("soft", ["0", str(MAX_AUDIO_TOKENS + 1)])
