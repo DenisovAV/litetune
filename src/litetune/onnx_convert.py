@@ -1411,15 +1411,21 @@ def _native_rename_no_replace(src: Path, dst: Path) -> str | None:
         call = getattr(libc, "renamex_np", None)
         if call is None:
             return None
-        result, method = call(old, new, ctypes.c_uint(_RENAME_EXCL)), RENAME_EXCL_METHOD
-    elif sys.platform.startswith("linux"):
+        result = call(old, new, ctypes.c_uint(_RENAME_EXCL))
+        return _renamed_or_raise(result, dst, RENAME_EXCL_METHOD)
+    if sys.platform.startswith("linux"):
         call = getattr(libc, "renameat2", None)
         if call is None:  # glibc before 2.28
             return None
         result = call(_AT_FDCWD, old, _AT_FDCWD, new, ctypes.c_uint(_RENAME_NOREPLACE))
-        method = RENAME_NOREPLACE_METHOD
-    else:
-        return None
+        return _renamed_or_raise(result, dst, RENAME_NOREPLACE_METHOD)
+    return None
+
+
+def _renamed_or_raise(result: int, dst: Path, method: str) -> str:
+    """The method's name when the system call returned 0; otherwise its errno as `OSError`."""
+    import ctypes
+
     if result != 0:
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code), str(dst))
