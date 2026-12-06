@@ -818,6 +818,8 @@ def test_convert_names_its_format_as_a_subcommand_or_does_not_run(
     [
         ["convert", "litertlm", "--format", "litertlm", "--model", "m", "--output-dir", "o"],
         ["convert", "--format", "onnx", "--model", "m", "--output-dir", "o"],
+        ["convert", "--format=onnx", "--model", "m", "--output-dir", "o"],
+        ["convert", "litertlm", "--format=litertlm", "--model", "m", "--output-dir", "o"],
     ],
 )
 def test_the_old_format_flag_is_said_to_be_gone(toolchain, capsys, argv):

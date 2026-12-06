@@ -287,7 +287,8 @@ def _convert_hint(message: str) -> str | None:
     command = next((a for a in argv if not a.startswith("-")), None)
     if command != "convert" or CONVERT_FORMAT_REQUIRED in message or FORMAT_FLAG_GONE in message:
         return None
-    return FORMAT_FLAG_GONE if "--format" in argv else CONVERT_FORMAT_REQUIRED
+    old_flag = any(a == "--format" or a.startswith("--format=") for a in argv)
+    return FORMAT_FLAG_GONE if old_flag else CONVERT_FORMAT_REQUIRED
 
 
 class _Parser(argparse.ArgumentParser):

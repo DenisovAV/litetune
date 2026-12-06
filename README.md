@@ -24,7 +24,7 @@ the file directly if you only want to try it on a device. Web exists as a
 text-only preview that supports neither function calling nor LoRA, so a
 tuned tool-calling model is native-only for now. `convert litertlm --npu` also compiles a
 generation bundle for a Qualcomm NPU, for the families that have run on one
-([below](#a-generation-bundle-for-a-qualcomm-npu-convert---npu)), and `verify --backend
+([below](#a-generation-bundle-for-a-qualcomm-npu-convert-litertlm---npu)), and `verify --backend
 npu` measures it on a phone with that SoC; an Intel Lunar
 Lake NPU ran single-chunk prompts of a hand-compiled one. The conditions are under
 [Limitations](#limitations).
@@ -267,7 +267,7 @@ before anything runs, and when the device came from the variable the report
 says so among its limitations, beside what the probe found. The converted model's backend is chosen separately, by `verify
 --backend` (`cpu` unless you say `gpu`; `npu` for an EmbeddingGemma 2 file compiled for
 an Intel NPU, run on that Windows machine
-([below](#on-an-intel-npu-convert---npu-ptllnl-and-verify---backend-npu)), or for a
+([below](#on-an-intel-npu-convert-litertlm---npu-ptllnl-and-verify---backend-npu)), or for a
 Qualcomm NPU, run on the phone `adb` reaches
 ([below](#on-a-qualcomm-phone-verify---backend-npu)), and for an LLM file compiled for a
 Qualcomm NPU, on the same kind of phone
