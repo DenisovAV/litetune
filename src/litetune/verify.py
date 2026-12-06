@@ -43,6 +43,7 @@ from typing import Any
 from litetune import (
     devices,
     envs,
+    llm_audio,
     llm_images,
     llm_npu,
     llm_npu_verify,
@@ -59,6 +60,7 @@ from litetune.devices import DEVICE_VARIABLE, DeviceSettingError, device_setting
 from litetune.embedding_tune import DIRECTION as EMBEDDING_DIRECTION
 from litetune.embedding_tune import EMBEDDING_MODEL, model_dir_hint
 from litetune.evaluate import (
+    AUDIO_BACKEND,
     GENERATION_SETTINGS_NOT_APPLIED,
     GPU_IDLE_READING,
     GREEDY,
@@ -823,8 +825,152 @@ def _picture_inputs(
     )
 
 
+@dataclass(frozen=True)
+class AudioInputs:
+    """What both sides need for rows with an audio clip: the clips and the template."""
+
+    clips: tuple[dict[str, str], ...]
+    template: str
+    template_sha256: str
+    # The clips whose soft-token count the reference's processor and LiteRT-LM
+    # 0.20.0 give differently, by `llm_audio.reference_tokens` and
+    # `llm_audio.runtime_tokens`: read from both sides' source, not measured.
+    tokens_differ: int
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "clips": len(self.clips),
+            "distinct": len({c["sha256"] for c in self.clips}),
+            "template_sha256": self.template_sha256,
+            "audio_backend": AUDIO_BACKEND,
+            "tokens_differ": self.tokens_differ,
+            "reference_environment": envs.TRAIN_AUDIO.name,
+            # What the reference's script returned from `fix_audio_attention`
+            # and `check_audio_padding`; filled in once the reference has run.
+            "reference_attention": None,
+        }
+
+
+AUDIO_CHECK = "rows with an audio clip can be compared"
+
+AUDIO_COMPARED = (
+    "the held-out rows carry audio clips. The reference reads each with the standard library's "
+    "`wave` as 16-bit samples scaled to float32 and gives them to the checkpoint's own processor "
+    "with the bundle's template, the text before the clip; the candidate is sent the clip's "
+    "bytes after the text, and LiteRT-LM decodes them with miniaudio and computes its own "
+    "features. The two sides do not decode a clip or compute its features with the same code, "
+    "so a difference here holds that as well as the conversion. The rendering check compares "
+    "the text around each clip's placeholder as token ids"
+)
+
+AUDIO_TOKENS_DIFFER = (
+    "the runtime does not report how many soft tokens it gives a clip. Read from the two sides' "
+    "source (`llm_audio.reference_tokens` and `runtime_tokens`), {differ} of the {clips} clips "
+    "get one soft token more from LiteRT-LM than from the reference's processor, which counts "
+    "one mel frame fewer at some lengths; that was not measured"
+)
+
+AUDIO_ENCODER_CPU = (
+    "the audio encoder was given the CPU backend, the only one litetune measured rows with an "
+    "audio clip on; {threads}. Nothing litetune reads establishes which device ran the audio "
+    "encoder itself"
+)
+
+AUDIO_PREFILL_UNCHECKED = (
+    "the rendering check's second half, the runtime's own prefill count against the "
+    "reference's, was not run for rows with an audio clip: the runtime counts a clip's soft "
+    "tokens itself and does not report how many, so tokens it adds outside the rendered text "
+    "would not show here"
+)
+
+AUDIO_ATTENTION_UNREPORTED = (
+    "the reference reported no audio attention check: nothing in this manifest shows its audio "
+    "tower ran with the attention mask `llm_audio.fix_audio_attention` gives it"
+)
+
+
+def _audio_inputs(request: VerifyRequest, split: Split) -> tuple[Check | None, AudioInputs | None]:
+    """Why the split's audio clips cannot be compared, or what both sides are given for them."""
+    clips = split.audio_clips or ()
+
+    def refused(reason: str) -> tuple[Check, None]:
+        return (
+            Check.failed(
+                AUDIO_CHECK,
+                reason,
+                observed={"reference": request.reference, "clips": len(clips)},
+            ),
+            None,
+        )
+
+    try:
+        record = llm_audio.audio_record(request.reference)
+    except (llm_images.ImageRowError, OSError, ValueError) as exc:
+        return refused(f"the reference's record of its audio could not be read: {exc}")
+    if record is None:
+        return refused(
+            f"the held-out rows carry audio clips, and {request.reference} records no training "
+            "on audio: the reference is the checkpoint `tune` trained on rows like these, whose "
+            "litetune.json names the processor and the template they were trained through"
+            f"{model_dir_hint(request.reference)}"
+        )
+    if request.declarations is not None:
+        return refused(
+            "the held-out rows carry audio clips, and declarations were given. litetune trains "
+            "Gemma 4 on audio with text answers only"
+        )
+    if request.prompt_mode is not PromptMode.RUNTIME_RENDERED:
+        mode = request.prompt_mode.value if request.prompt_mode is not None else "not known"
+        return refused(
+            f"the held-out rows carry audio clips, and the prompt mode is {mode}. A clip reaches "
+            "the model through the template the runtime renders: "
+            f"{PromptMode.RUNTIME_RENDERED.value} only"
+        )
+    if request.scorer == "tool-call":
+        return refused(
+            "the held-out rows carry audio clips, and --scorer tool-call was asked. Their "
+            "answers are text; pass --scorer exact-text"
+        )
+    if request.backend != AUDIO_BACKEND:
+        return refused(
+            f"the held-out rows carry audio clips, and --backend {request.backend} was asked. "
+            f"litetune measures them with LiteRT-LM's {AUDIO_BACKEND.upper()} backend for both "
+            "the text and the audio encoder, the only one it has measured them on; pass "
+            f"--backend {AUDIO_BACKEND}"
+        )
+    try:
+        mismatch = llm_images.processor_mismatch(request.reference, record, llm_audio.AUDIO_MEDIA)
+    except (OSError, ValueError) as exc:
+        return refused(
+            "the reference's processor files could not be compared with the ones `tune` "
+            f"recorded ({type(exc).__name__}: {exc})"
+        )
+    if mismatch is not None:
+        return refused(mismatch)
+    try:
+        template = llm_images.checked_template(request.reference, record, llm_audio.AUDIO_MEDIA)
+    except llm_images.ImageRowError as exc:
+        return refused(str(exc))
+    differ = 0
+    for clip in clips:
+        facts = llm_audio.read_clip(clip.file)
+        if facts.error is not None or facts.samples is None:
+            return refused(f"{clip.relative}: {facts.error}; `prepare` accepts no such clip")
+        if llm_audio.reference_tokens(facts.samples) != llm_audio.runtime_tokens(facts.samples):
+            differ += 1
+    return None, AudioInputs(
+        clips=tuple({"path": str(c.file), "sha256": c.sha256} for c in clips),
+        template=template,
+        template_sha256=str(record["template_sha256"]),
+        tokens_differ=differ,
+    )
+
+
 def _candidate_backend(
-    request: VerifyRequest, declarations: list | None, pictures: PictureInputs | None = None
+    request: VerifyRequest,
+    declarations: list | None,
+    pictures: PictureInputs | None = None,
+    audio: AudioInputs | None = None,
 ) -> GenerationBackend:
     chosen, _ = _tool_path_reason(request, declarations)
     if chosen:
@@ -842,6 +988,7 @@ def _candidate_backend(
         backend_flag=request.backend,
         engine_per_prompt_reason=rules.engine_per_prompt_reason if rules else "",
         images=pictures.images if pictures is not None else None,
+        audio=audio.clips if audio is not None else None,
     )
 
 
@@ -917,6 +1064,14 @@ NPU_PICTURES = (
     "--backend npu measures text: the held-out rows carry pictures, and `convert litertlm --npu` "
     "compiles no vision encoder"
 )
+ONNX_AUDIO = (
+    "an ONNX folder is measured on text: the held-out rows carry audio clips, and "
+    "`convert onnx` builds no audio encoder"
+)
+NPU_AUDIO = (
+    "--backend npu measures text: the held-out rows carry audio clips, and `convert --npu` "
+    "compiles no audio encoder"
+)
 
 
 def _npu_llm_refusal(request: VerifyRequest, bundle: llm_npu.NpuBundle) -> str | None:
@@ -957,6 +1112,7 @@ def build_backends(
     request: VerifyRequest,
     declarations: list | None = None,
     pictures: PictureInputs | None = None,
+    audio: AudioInputs | None = None,
 ) -> BackendPair:
     """The real backends. Tests pass their own pair to `run_verify` instead.
 
@@ -984,9 +1140,15 @@ def build_backends(
     # Rows with a picture: the reference and the rendering check's tokenizer in
     # the environment that has the image processor, each given the pictures and
     # the bundle template; the candidate the pictures' bytes.
+    # Rows with an audio clip likewise, in the environment `tune` trained them in.
     reference_env = envs.TRAIN_VISION if pictures is not None else envs.TRAIN
+    template = pictures.template if pictures is not None else None
+    if audio is not None:
+        reference_env = envs.TRAIN_AUDIO
+        template = audio.template
+    clips = audio.clips if audio is not None else None
     return BackendPair(
-        candidate=_candidate_backend(request, declarations, pictures),
+        candidate=_candidate_backend(request, declarations, pictures, audio),
         reference=HuggingFaceBackend(
             model=request.reference,
             decode=request.decode,
@@ -994,8 +1156,9 @@ def build_backends(
             declared_prompt_mode=request.prompt_mode,
             declarations=rendered,
             images=pictures.images if pictures is not None else None,
-            template=pictures.template if pictures is not None else None,
+            template=template,
             vision_tokens=pictures.vision_tokens if pictures is not None else None,
+            audio=clips,
         ),
         rendering=RenderingProbe(
             model=request.model,
@@ -1003,7 +1166,8 @@ def build_backends(
             declarations=rendered,
             reference_env=reference_env,
             images=pictures.images if pictures is not None else None,
-            template=pictures.template if pictures is not None else None,
+            template=template,
+            audio=clips,
         ),
     )
 
@@ -1814,6 +1978,12 @@ def run_verify(
     if onnx is not None and split.images:
         run.record(Check.failed("candidate", onnx_verify.PICTURES_REFUSAL))
         return run.finish(Status.FAILED_HARNESS)
+    if onnx is not None and split.audio_clips:
+        run.record(Check.failed("candidate", ONNX_AUDIO))
+        return run.finish(Status.FAILED_HARNESS)
+    if npu_bundle is not None and split.audio_clips:
+        run.record(Check.failed("candidate", NPU_AUDIO))
+        return run.finish(Status.FAILED_HARNESS)
     if split.n < MIN_HELDOUT_EXAMPLES:
         run.limitation(
             f"held-out split has {split.n} examples, below {MIN_HELDOUT_EXAMPLES}: intervals here "
@@ -1958,6 +2128,32 @@ def run_verify(
         run.limitation(PICTURES_COMPARED.format(tokens=pictures.vision_tokens))
         run.limitation(PICTURE_PREFILL_UNCHECKED)
 
+    # -- rows with an audio clip -----------------------------------------------
+    # The same, for clips: the record, the processor and the template `tune`
+    # trained them through, and the backends it measured them on.
+    audio: AudioInputs | None = None
+    if split.audio_clips is not None:
+        refusal, audio = _audio_inputs(request, split)
+        if refusal is not None:
+            run.record(refusal)
+            return run.finish(Status.FAILED_HARNESS)
+        assert audio is not None
+        run.record(
+            Check.passed(
+                AUDIO_CHECK,
+                f"{len(audio.clips)} rows with an audio clip; the reference's processor files "
+                f"and the bundle template (sha256 {audio.template_sha256[:12]}) are the ones "
+                "`tune` recorded",
+                observed=audio.as_dict(),
+            )
+        )
+        run.manifest["harness"]["audio"] = audio.as_dict()
+        run.limitation(AUDIO_COMPARED)
+        run.limitation(AUDIO_PREFILL_UNCHECKED)
+        run.limitation(
+            AUDIO_TOKENS_DIFFER.format(differ=audio.tokens_differ, clips=len(audio.clips))
+        )
+
     # Immediately before the generative candidate can open its GPU engine. The
     # decision path above disables caching instead, and never reaches here.
     if request.backend == "gpu":
@@ -1967,11 +2163,14 @@ def run_verify(
 
     # A text split calls it as it always has, so a stand-in that takes two
     # arguments still stands in for it.
-    pair = backends or (
-        build_backends(request, declarations)
-        if pictures is None
-        else build_backends(request, declarations, pictures)
-    )
+    if backends is not None:
+        pair = backends
+    elif pictures is not None:
+        pair = build_backends(request, declarations, pictures)
+    elif audio is not None:
+        pair = build_backends(request, declarations, audio=audio)
+    else:
+        pair = build_backends(request, declarations)
     if pictures is not None:
         inspect_backend = getattr(pair.candidate, "picture_backend_problem", None)
         if callable(inspect_backend):
@@ -2237,6 +2436,18 @@ def run_verify(
             run.limitation(PICTURE_THREADS.format(text=text))
         elif candidate.engine.get("vision_backend") is None:
             run.limitation(PICTURE_BACKEND_UNKNOWN)
+    if audio is not None:
+        threads = candidate.engine.get("cpu_threads") or {}
+        used = threads.get("threads") if isinstance(threads, Mapping) else None
+        run.limitation(
+            AUDIO_ENCODER_CPU.format(
+                threads=(
+                    f"it was given the text backend's {used} thread(s)"
+                    if used
+                    else "it was left at the runtime's default thread count, as the text backend"
+                )
+            )
+        )
 
     # Check 5 (divergence) is deferred: the caller decides whether it applies,
     # and generating the reference before the candidate is known alive would pay
@@ -2313,6 +2524,11 @@ def run_verify(
         run.record(sink[0])
         return run.finish(Status.FAILED_HARNESS)
     run.manifest["measurements"]["reference"] = reference.as_dict()
+    if audio is not None:
+        attention = reference.engine.get("audio_attention")
+        run.manifest["harness"]["audio"]["reference_attention"] = attention
+        if not isinstance(attention, Mapping):
+            run.limitation(AUDIO_ATTENTION_UNREPORTED)
     # `tune.py` records a limitation when the training side's own device probe
     # could not answer, and another when a CUDA build sees no device -- see
     # `run_tune`. The reference side asks the identical question through the
