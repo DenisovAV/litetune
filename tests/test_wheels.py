@@ -25,6 +25,7 @@ STAGES = (
     envs.EXPORT_VISION,
     envs.TRAIN,
     envs.TRAIN_VISION,
+    envs.TRAIN_AUDIO,
     envs.EMBED_TRAIN,
     envs.NPU_QUALCOMM,
     envs.EMBED_EXPORT,
@@ -339,6 +340,34 @@ def test_the_onnx_export_environment_is_the_runtime_one_plus_the_builder_toolcha
         "onnx-ir": "1.1.0",
         "onnxscript": "0.7.2",
     }
+
+
+def test_train_audio_is_train_vision_on_the_torch_the_audio_tower_needs():
+    """TRAIN and TRAIN_VISION keep the identity every text and picture run was measured in."""
+    torch_free = tuple(r for r in envs.TRAIN.requirements if not r.startswith("torch=="))
+    assert envs.TRAIN_AUDIO.requirements == (
+        "torch==2.9.1",
+        *torch_free,
+        "torchvision==0.24.1",
+        "pillow==12.3.0",
+    )
+    assert envs.TRAIN_AUDIO.identity not in (envs.TRAIN.identity, envs.TRAIN_VISION.identity)
+    # torchvision 0.24.1 is the release built against torch 2.9.1.
+    assert PUBLISHED["torchvision==0.24.1"].requires == ("torch==2.9.1",)
+
+
+def test_train_audio_installs_on_the_machines_its_comment_says_and_not_on_the_others():
+    """The floors `envs.TRAIN_AUDIO`'s comment states, from the files on record."""
+    for name, minor in (
+        ("linux_x86_64", 10),
+        ("linux_aarch64", 12),
+        ("macosx_arm64", 12),
+        ("linux_x86_64", 13),
+    ):
+        assert _blocking(envs.TRAIN_AUDIO, name, minor) == [], (name, minor)
+    torch_pair = ["torch==2.9.1", "torchvision==0.24.1"]
+    assert _blocking(envs.TRAIN_AUDIO, "macosx_x86_64", 12) == torch_pair
+    assert _blocking(envs.TRAIN_AUDIO, "linux_x86_64_glibc_2_27", 12) == torch_pair
 
 
 def test_train_vision_has_no_python_3_13_wheel_for_torchvision():

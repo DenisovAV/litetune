@@ -2911,6 +2911,7 @@ def cached_environments() -> list[CachedEnv]:
             RUNTIME,
             TRAIN,
             TRAIN_VISION,
+            TRAIN_AUDIO,
             EXPORT,
             EXPORT_VISION,
             EMBED_TRAIN,
@@ -3859,6 +3860,38 @@ TRAIN_VISION = StageEnv(
     requirements=(
         *TRAIN.requirements,
         "torchvision==0.20.1",
+        "pillow==12.3.0",
+    ),
+)
+
+# TRAIN_VISION on torch 2.9.1: the environment `tune` trains Gemma 4 E2B on rows
+# that carry an audio clip in, `verify`'s float reference for those rows runs in.
+# Its own, so that a text run's and a picture run's environments -- the ones
+# every measured LLM and picture baseline was trained in -- stay the ones they
+# were.
+#
+# torch 2.9.1 because transformers 5.16.1's Gemma 4 audio tower builds its mask
+# with `create_bidirectional_mask(..., and_mask_function=...)`
+# (`modeling_gemma4.py:1975-1982`), which raises "Using or_mask_function or
+# and_mask_function arguments require torch>=2.6" on TRAIN's torch 2.5.1. A spike
+# outside litetune (2026-12-06, Gemma 4 E2B on Speech Commands) hit that raise on
+# the first forward with audio and trained in exactly this set instead: torch
+# 2.9.1, torchvision 0.24.1, transformers 5.16.1, peft 0.20.0, pillow 12.3.0.
+# torchvision stays for audio rows: `AutoProcessor` builds `Gemma4Processor`,
+# whose image processor imports it (TRAIN_VISION above). 0.24.1 is the
+# torchvision whose metadata requires torch==2.9.1
+# (https://pypi.org/pypi/torchvision/0.24.1/json), as EMBED_TRAIN pins them.
+#
+# Floors come with the pins, readable in `wheels.PUBLISHED`: torch 2.9.1 and
+# torchvision 0.24.1 publish Linux wheels as `manylinux_2_28` only and a macOS
+# wheel for arm64 only, so this environment does not install on Intel macOS or
+# on a glibc older than 2.28. Unlike TRAIN_VISION it installs on CPython 3.13.
+TRAIN_AUDIO = StageEnv(
+    name="train-audio",
+    requirements=(
+        "torch==2.9.1",
+        *(r for r in TRAIN.requirements if not r.startswith("torch==")),
+        "torchvision==0.24.1",
         "pillow==12.3.0",
     ),
 )
