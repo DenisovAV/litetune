@@ -336,7 +336,9 @@ class ModelRules:
     # (`lora_export.BASE_SCRIPT`, measured on Gemma 3 270M and 1B and
     # FunctionGemma 270M; the builder LiteRT-LM v0.20.0's own FunctionGemma LoRA
     # colab uses), or "export_hf", through the exporter `convert` uses, with the
-    # slots added in its process (`lora_export.HF_SLOTS_SCRIPT`). `None` where
+    # slots added in its process (`lora_export.HF_SLOTS_SCRIPT`; measured on
+    # Qwen3-0.6B, Qwen2.5-0.5B-Instruct and MiniCPM5-1B, one size each, in
+    # MEASUREMENTS.md; the other sizes these rules claim were not run). `None` where
     # neither has been measured: a family whose layers do not all carry q, k, v
     # and o projections (Qwen 3.5's linear-attention layers), or whose export
     # has not been run with slots.

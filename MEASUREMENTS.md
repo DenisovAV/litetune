@@ -3768,6 +3768,40 @@ FunctionGemma emotion). Files: the 1B int8 base is 1,026.3 MB and each adapter 1
 746 ms and 253 ms against 251 ms. Peak resident memory rose by 10.9 and 11.5 MiB (1B) and 5.9 and
 5.8 MiB (FunctionGemma) as each adapter was first used.
 
+**Qwen 3, Qwen 2.5 and MiniCPM5, through `export_hf`.** Measured 2026-12-05 to 2026-12-06 with the
+protocol of the Linux paragraph above, on the same kind of machine (LiteRT-LM 0.20.0 from PyPI on an
+`Intel(R) Xeon(R) CPU @ 2.30GHz`, training and the float32 reference on an NVIDIA T4 in float32), from a
+wheel of the branch's first commit; the commits after it change what a failed or interrupted run
+reports, not what an export writes. Rank 16, emotion two epochs and banking77 one. These bases are
+exported through `export_hf` with the slots added in its process, and the merged twin is the same
+tuned weights through the same exporter without them (`convert --lora-slots 0`). On every row the file
+changed the scores by 2.3 to 34.5 nats, and a second run without it changed nothing (0 nats), so the
+file was bound.
+
+| model, task | float32: max per token, top option agrees, accuracy merged / adapter | int8: max per token, top option agrees, accuracy merged / adapter | `verify` of the adapter |
+|---|---|---|---|
+| Qwen3-0.6B, emotion (500 rows) | 9.0e-5 nats, 1.000, 0.898 / 0.898 | 2.47 nats, 0.976, 0.906 / 0.908 | failed_gate: answers, abstentions included, the reference's on 0.935 of 200 rows |
+| Qwen3-0.6B, banking77 | 1.1e-4 nats, 1.000, 0.700 / 0.700 (60 rows) | 4.24 nats, 0.905, 0.690 / 0.680 (200 rows) | failed_gate: answers the reference's on 0.945 of 200 rows |
+| Qwen2.5-0.5B-Instruct, emotion (500 rows) | 1.5e-4 nats, 1.000, 0.906 / 0.906 | 2.07 nats, 0.988, 0.904 / 0.902 | failed_gate: 7.2 % wrong among 915 answered rows, lower bound 0.0586 against 0.05 |
+| Qwen2.5-0.5B-Instruct, banking77 | 2.7e-4 nats, 1.000, 0.667 / 0.667 (60 rows) | 4.62 nats, 0.900, 0.695 / 0.680 (200 rows) | failed_gate: top option the reference's on 0.920 of 200 rows |
+| MiniCPM5-1B, emotion (500 rows) | 8.3e-5 nats, 1.000, 0.916 / 0.916 | 1.56 nats, 0.986, 0.918 / 0.920 | failed_gate: 6.6 % wrong among 893 answered rows, lower bound 0.0529 against 0.05 |
+
+As before, the failed gates are the decision gates; each float twin matched its reference (7.7e-5 to
+5.3e-4 nats). MiniCPM5 ran on emotion only, at the Hub revision its base was exported from
+(ac83f81): a first adapter, trained on the revision the run had pinned (87179e5), was refused by
+`convert --for-base` because the base had been exported from a newer `main`.
+Files, int8: Qwen3-0.6B's base is 771.0 MB and each adapter 18.4 MB, against 771.1 MB for
+the same weights merged; Qwen2.5-0.5B-Instruct's 647.6 MB and 8.7 MB, against 647.4 MB. MiniCPM5-1B's
+1,098.3 MB and 16.6 MB, against 1,098.2 MB. Switching on that machine, 4 threads, `scripts/lora_switch.py`
+(its fixed prompt, four rounds): Qwen3-0.6B loaded in 4.34 s and a session took 1,061 ms with an adapter
+already used, 1,063 ms without one; Qwen2.5-0.5B-Instruct 3.45 s and 589 ms against 592 ms; MiniCPM5-1B
+(one adapter) 2.00 s and 1,121 ms against 1,117 ms. Peak resident memory rose by 17.9 and 17.6 MiB
+(Qwen3), 8.6 and 8.4 MiB (Qwen2.5) and 14.5 MiB (MiniCPM5) as each adapter was first used, and not at
+all over the later rounds.
+
+Not measured for these families: a size other than the one in the table, GPU, NPU, and MLP slots,
+which only Gemma 3's builder exports.
+
 Not measured: GPU, NPU (a base with slots is not compiled for one), Gemma 3 1B and FunctionGemma
 on a Mac, ranks other than 16, and a runtime built from the public LiteRT-LM source, which at
 v0.20.0 answers a text LoRA with "Lora is not supported." (`resource_manager.cc`).

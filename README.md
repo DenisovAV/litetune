@@ -904,7 +904,8 @@ the smaller size of one task is the exporter's doing. What LoRA delivery saves
 is every further task's copy of about 285 MB. Accepted for FunctionGemma 270M
 and Gemma 3 270M and 1B, exported through litert-torch's Gemma 3 builder, and
 for Qwen 3, Qwen 2.5 and MiniCPM5, exported through `export_hf` as `convert`
-exports them. `export_hf` has no LoRA inputs in the litert-torch litetune pins,
+exports them (measured on Qwen3-0.6B, Qwen2.5-0.5B-Instruct and MiniCPM5-1B on
+Linux: float32 parity within 2.7e-4 nats, as for Gemma 3). `export_hf` has no LoRA inputs in the litert-torch litetune pins,
 so litetune adds them in the exporter's process, the way
 google-ai-edge/litert-torch#1321 (not yet merged) does, and refuses to when the
 installed litert-torch is not the one that was written against. Other families
