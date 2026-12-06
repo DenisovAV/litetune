@@ -176,7 +176,7 @@ def shim(tmp_path) -> Path:
     root = tmp_path / "shim"
     for package, source in (("onnxruntime_genai", _FAKE_OG), ("transformers", _FAKE_TRANSFORMERS)):
         (root / package).mkdir(parents=True)
-        (root / package / "__init__.py").write_text(source)
+        (root / package / "__init__.py").write_text(source, encoding="utf-8")
     return root
 
 
@@ -213,7 +213,7 @@ def _options(tmp_path: Path) -> list[dict[str, Any]]:
     log = tmp_path / "og.log"
     if not log.exists():
         return []
-    return [json.loads(line)["options"] for line in log.read_text().splitlines()]
+    return [json.loads(line)["options"] for line in log.read_text(encoding="utf-8").splitlines()]
 
 
 def _folder(
@@ -229,9 +229,9 @@ def _folder(
     if eos is not None:
         model["eos_token_id"] = list(eos)
     config = {"model": model, "search": search if search is not None else GEMMA_SEARCH}
-    (folder / GENAI_CONFIG).write_text(json.dumps(config))
+    (folder / GENAI_CONFIG).write_text(json.dumps(config), encoding="utf-8")
     (folder / "model.onnx").write_bytes(b"graph")
-    (folder / "tokenizer.json").write_text("{}")
+    (folder / "tokenizer.json").write_text("{}", encoding="utf-8")
     if report:
         files, _ = real_folder_digests(folder)
         written = OnnxFolderReport(
@@ -252,26 +252,32 @@ def _folder(
             probe={},
             limitations=(),
         )
-        (folder / REPORT_NAME).write_text(json.dumps(written.as_dict()))
+        (folder / REPORT_NAME).write_text(json.dumps(written.as_dict()), encoding="utf-8")
     return folder
 
 
 def _reference(tmp_path: Path, eos: Any = (1, EOS), **record: Any) -> Path:
     ref = tmp_path / "ref"
     ref.mkdir(exist_ok=True)
-    (ref / "config.json").write_text(json.dumps({"model_type": "gemma3_text"}))
+    (ref / "config.json").write_text(json.dumps({"model_type": "gemma3_text"}), encoding="utf-8")
     if eos is not None:
-        (ref / "generation_config.json").write_text(json.dumps({"eos_token_id": list(eos)}))
+        (ref / "generation_config.json").write_text(
+            json.dumps({"eos_token_id": list(eos)}), encoding="utf-8"
+        )
     (ref / "litetune.json").write_text(
         json.dumps(
             {"base_model": "google/gemma-3-270m-it", "prompt_mode": "runtime_rendered", **record}
-        )
+        ),
+        encoding="utf-8",
     )
     return ref
 
 
 def _rows(path: Path, prompts=PROMPTS, target: str = "t10.") -> Path:
-    path.write_text("".join(json.dumps({"prompt": p, "target": target}) + "\n" for p in prompts))
+    path.write_text(
+        "".join(json.dumps({"prompt": p, "target": target}) + "\n" for p in prompts),
+        encoding="utf-8",
+    )
     return path
 
 
@@ -338,7 +344,7 @@ def test_every_search_setting_reaches_the_runtime_at_its_greedy_value(runs, tmp_
 def test_a_folder_whose_search_cannot_be_read_says_so(runs, tmp_path):
     folder = _folder(tmp_path)
     _, backend = _generate(folder, ["hi"])
-    (folder / GENAI_CONFIG).write_text("{broken")
+    (folder / GENAI_CONFIG).write_text("{broken", encoding="utf-8")
     assert any("is not known" in t for t in onnx_verify.limitations(backend))
 
 
@@ -383,9 +389,9 @@ def test_max_length_covers_a_long_prompt_and_the_cap(runs, tmp_path):
 
 def test_a_window_larger_than_the_floor_raises_the_floor(runs, tmp_path):
     folder = _folder(tmp_path)
-    config = json.loads((folder / GENAI_CONFIG).read_text())
+    config = json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8"))
     config["model"]["decoder"]["sliding_window"]["window_size"] = 2048
-    (folder / GENAI_CONFIG).write_text(json.dumps(config))
+    (folder / GENAI_CONFIG).write_text(json.dumps(config), encoding="utf-8")
     _generate(folder, ["hi"])
     assert _options(tmp_path)[0]["max_length"] == 2048
 
@@ -407,7 +413,7 @@ def test_rows_are_parsed_strictly(tmp_path):
         {"index": 4, "ids": [2], "stop": "eos", "prompt_tokens": 3},
         {"index": True, "ids": [1], "stop": "eos", "prompt_tokens": 3},
     ]
-    path.write_text("\n".join(json.dumps(x) for x in lines) + "\nnot json\n")
+    path.write_text("\n".join(json.dumps(x) for x in lines) + "\nnot json\n", encoding="utf-8")
     rows, faults = onnx_verify.parse_rows(path)
     assert list(rows) == [0]
     assert sorted(faults) == [1, 2, 3, 4]
@@ -504,14 +510,14 @@ def test_eos_ids_are_compared_with_the_reference(tmp_path):
     assert onnx_verify.eos_comparison(folder, str(_reference(tmp_path))) == (None, None)
     other = tmp_path / "other"
     other.mkdir()
-    (other / "generation_config.json").write_text(json.dumps({"eos_token_id": 1}))
+    (other / "generation_config.json").write_text(json.dumps({"eos_token_id": 1}), encoding="utf-8")
     problem, _ = onnx_verify.eos_comparison(folder, str(other))
     assert problem is not None and "[1, 106]" in problem
 
 
 def test_the_reference_config_stands_in_for_a_generation_config_without_eos(tmp_path):
     ref = _reference(tmp_path, eos=None)
-    (ref / "config.json").write_text(json.dumps({"eos_token_id": [1, EOS]}))
+    (ref / "config.json").write_text(json.dumps({"eos_token_id": [1, EOS]}), encoding="utf-8")
     assert onnx_verify.eos_comparison(_folder(tmp_path), str(ref)) == (None, None)
 
 
@@ -574,7 +580,7 @@ def test_verify_measures_an_onnx_folder_against_the_reference(runs, tmp_path, mo
     assert "litert-lm's GPU backend" not in limitations
     assert "eos" not in limitations
     assert manifest["rows_file"]["path"] == str(rows)
-    assert len(rows.read_text().splitlines()) == 3
+    assert len(rows.read_text(encoding="utf-8").splitlines()) == 3
     assert "  onnx folder: gemma-3-text, fp32" in cli.summarise(manifest)
 
 
@@ -707,7 +713,8 @@ def test_a_split_with_pictures_is_refused(tmp_path):
         json.dumps(
             {"prompt": "what is it", "target": "x", "image": "p.png", "image_sha256": digest}
         )
-        + "\n"
+        + "\n",
+        encoding="utf-8",
     )
     result = run_verify(_request(tmp_path, data=data), EventStream())
     assert result.status is Status.FAILED_HARNESS
@@ -724,7 +731,7 @@ def test_a_prerendered_measurement_is_refused(tmp_path):
 def test_a_malformed_report_is_not_trusted_and_the_folder_is_still_measured(runs, tmp_path):
     folder, reference = _folder(tmp_path), _reference(tmp_path)
     path = folder / REPORT_NAME
-    path.write_text(json.dumps({**json.loads(path.read_text()), "limitations": 1}))
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "limitations": 1}))
     pair = _pair(folder, reference, ["t10.<end_of_turn>"] * 3)
     result = run_verify(
         _request(tmp_path, model=folder, reference=reference), EventStream(), backends=pair

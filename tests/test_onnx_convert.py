@@ -73,14 +73,17 @@ def _checkpoint(
     tokenizer_config.json naming its tokenizer.model by absolute path."""
     model = tmp_path / name
     model.mkdir(parents=True)
-    (model / "config.json").write_text(json.dumps(config or GEMMA_CONFIG))
-    (model / "generation_config.json").write_text(json.dumps({"top_k": 64, "top_p": 0.95}))
+    (model / "config.json").write_text(json.dumps(config or GEMMA_CONFIG), encoding="utf-8")
+    (model / "generation_config.json").write_text(
+        json.dumps({"top_k": 64, "top_p": 0.95}), encoding="utf-8"
+    )
     if record is not None:
-        (model / "litetune.json").write_text(json.dumps(record))
+        (model / "litetune.json").write_text(json.dumps(record), encoding="utf-8")
     (model / "tokenizer_config.json").write_text(
         json.dumps(
             {"bos_token": "<bos>", "vocab_file": str((model / "tokenizer.model").absolute())}
-        )
+        ),
+        encoding="utf-8",
     )
     return model
 
@@ -140,25 +143,29 @@ class FakeRun:
             }
             if self.builder_extra:
                 config["model"]["note"] = self.builder_extra
-            (out / GENAI_CONFIG).write_text(json.dumps(config, indent=4))
+            (out / GENAI_CONFIG).write_text(json.dumps(config, indent=4), encoding="utf-8")
             (out / "model.onnx").write_bytes(b"graph" * 100)
             (out / "model.onnx.data").write_bytes(b"\x01" * 4096)
-            (out / "tokenizer.json").write_text("{}")
-            (out / "chat_template.jinja").write_text("{{ messages }}")
+            (out / "tokenizer.json").write_text("{}", encoding="utf-8")
+            (out / "chat_template.jinja").write_text("{{ messages }}", encoding="utf-8")
             # The builder re-saves the tokenizer (`save_pretrained`): a new file, the source's
             # keys kept, `vocab_file` among them, and model_max_length set to the context.
-            source = json.loads((Path(flags["-i"]) / "tokenizer_config.json").read_text())
+            source = json.loads(
+                (Path(flags["-i"]) / "tokenizer_config.json").read_text(encoding="utf-8")
+            )
             saved = {**source, "model_max_length": 32768}
-            (out / "tokenizer_config.json").write_text(json.dumps(saved, indent=2))
+            (out / "tokenizer_config.json").write_text(
+                json.dumps(saved, indent=2), encoding="utf-8"
+            )
             if self.on_build is not None:
                 self.on_build(out)
         return subprocess.CompletedProcess(args, self.builder_returncode, "", "builder said no")
 
     def _probe(self, args) -> subprocess.CompletedProcess:
-        spec = json.loads(Path(args[2]).read_text())
+        spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
         answer = OK_PROBE if self.probe_answer is None else self.probe_answer
         if self.probe_writes and self.probe_returncode >= 0:
-            Path(spec["answer"]).write_text(json.dumps(answer))
+            Path(spec["answer"]).write_text(json.dumps(answer), encoding="utf-8")
         return subprocess.CompletedProcess(args, self.probe_returncode, "", "")
 
     @property
@@ -223,7 +230,7 @@ def _last(result) -> str:
 
 
 def _report(tmp_path: Path, recipe: str = "fp32", out: str = "out") -> tuple[dict[str, Any], str]:
-    text = (tmp_path / out / recipe / REPORT_NAME).read_text()
+    text = (tmp_path / out / recipe / REPORT_NAME).read_text(encoding="utf-8")
     return json.loads(text), text
 
 
@@ -293,13 +300,18 @@ def test_each_recipe_is_built_scrubbed_and_published_with_its_report(run, tmp_pa
             "-c": "<cache>",
         }
         assert str(tmp_path) not in text
-        tokenizer_config = json.loads((folder / "tokenizer_config.json").read_text())
+        tokenizer_config = json.loads(
+            (folder / "tokenizer_config.json").read_text(encoding="utf-8")
+        )
         assert "vocab_file" not in tokenizer_config and tokenizer_config["bos_token"] == "<bos>"
         assert report["scrubbed"] == {"tokenizer_config.json": ["vocab_file"]}
         assert report["files"] == folder_digests(folder)[0].as_dict()
         assert REPORT_NAME not in report["files"]
         assert report["shipped_bytes"] == sum(f["bytes"] for f in report["files"].values())
-        assert json.loads((folder / GENAI_CONFIG).read_text())["search"] == GEMMA_SEARCH
+        assert (
+            json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8"))["search"]
+            == GEMMA_SEARCH
+        )
         assert report["sampling_defaults"] == GEMMA_SEARCH
         assert report["settings_not_applied"] == {"do_sample": True, "top_k": 64, "top_p": 0.95}
         assert any("do_sample=true" in t for t in report["limitations"])
@@ -328,7 +340,9 @@ def test_a_qwen_folder_carries_no_gemma_note(run, tmp_path):
 def test_where_the_search_block_differs_from_the_generation_config_is_named(run, tmp_path):
     run.search = {**GEMMA_SEARCH, "do_sample": False, "num_beams": 4, "repetition_penalty": 1.0}
     model = _checkpoint(tmp_path, _record())
-    (model / "generation_config.json").write_text(json.dumps({"repetition_penalty": 1.1}))
+    (model / "generation_config.json").write_text(
+        json.dumps({"repetition_penalty": 1.1}), encoding="utf-8"
+    )
     run_onnx_export(_request(model, tmp_path))
     report, _ = _report(tmp_path)
     assert report["generation_config_differences"] == {
@@ -372,7 +386,7 @@ def test_a_report_this_module_did_not_write_is_not_taken(run, tmp_path, edit, sa
     model = _checkpoint(tmp_path, _record())
     run_onnx_export(_request(model, tmp_path))
     path = tmp_path / "out" / "fp32" / REPORT_NAME
-    path.write_text(json.dumps(edit(json.loads(path.read_text()))))
+    path.write_text(json.dumps(edit(json.loads(path.read_text(encoding="utf-8")))))
     folder = onnx_folder(tmp_path / "out" / "fp32")
     assert folder is not None and folder.report is None and said in (folder.report_problem or "")
 
@@ -380,8 +394,8 @@ def test_a_report_this_module_did_not_write_is_not_taken(run, tmp_path, edit, sa
 def test_an_unreadable_report_is_named(tmp_path):
     folder = tmp_path / "f"
     folder.mkdir()
-    (folder / GENAI_CONFIG).write_text("{}")
-    (folder / REPORT_NAME).write_text("{not json")
+    (folder / GENAI_CONFIG).write_text("{}", encoding="utf-8")
+    (folder / REPORT_NAME).write_text("{not json", encoding="utf-8")
     found = onnx_folder(folder)
     assert found is not None and "cannot be read" in (found.report_problem or "")
 
@@ -389,7 +403,7 @@ def test_an_unreadable_report_is_named(tmp_path):
 def test_a_folder_whose_files_cannot_be_read_is_still_recognised(tmp_path, monkeypatch):
     folder = tmp_path / "f"
     folder.mkdir()
-    (folder / GENAI_CONFIG).write_text("{}")
+    (folder / GENAI_CONFIG).write_text("{}", encoding="utf-8")
 
     def unreadable(path, needles=()):
         raise PermissionError("denied")
@@ -472,7 +486,9 @@ def test_the_home_folder_is_a_needle(run, tmp_path):
 
 
 def test_the_staging_folder_is_a_needle(run, tmp_path):
-    run.on_build = lambda out: (out / "note.txt").write_text(str(out.parent / "cache"))
+    run.on_build = lambda out: (out / "note.txt").write_text(
+        str(out.parent / "cache"), encoding="utf-8"
+    )
     result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
     assert _checks(result)["onnx folder fp32"] == "failed"
     assert list((tmp_path / "out").iterdir()) == []
@@ -539,7 +555,7 @@ def test_a_checkpoint_this_folder_would_not_serve_as_trained_is_refused(
 
 def test_a_lora_adapter_directory_is_refused(run, tmp_path):
     model = _checkpoint(tmp_path, _record())
-    (model / "adapter_config.json").write_text("{}")
+    (model / "adapter_config.json").write_text("{}", encoding="utf-8")
     _refused(run, run_onnx_export(_request(model, tmp_path)), "LoRA adapter")
 
 
@@ -656,7 +672,7 @@ def test_a_provisioning_that_raises_is_could_not_check(tmp_path, monkeypatch):
 def test_an_output_folder_that_cannot_be_made_is_could_not_check(run, tmp_path):
     model = _checkpoint(tmp_path, _record())
     blocker = tmp_path / "file"
-    blocker.write_text("not a folder")
+    blocker.write_text("not a folder", encoding="utf-8")
     result = run_onnx_export(
         OnnxExportRequest(model=str(model), output_dir=blocker / "out", recipes=("fp32",))
     )
@@ -793,12 +809,15 @@ def test_probe_verdict_passes_only_a_whole_agreeing_answer():
 
 def test_scrub_removes_the_key_and_reports_its_name_not_its_value(tmp_path):
     (tmp_path / "tokenizer_config.json").write_text(
-        json.dumps({"vocab_file": "/home/someone/tokenizer.model", "pad_token": "<pad>"})
+        json.dumps({"vocab_file": "/home/someone/tokenizer.model", "pad_token": "<pad>"}),
+        encoding="utf-8",
     )
     assert scrub_vocab_file(tmp_path) == {"tokenizer_config.json": ["vocab_file"]}
-    assert json.loads((tmp_path / "tokenizer_config.json").read_text()) == {"pad_token": "<pad>"}
+    assert json.loads((tmp_path / "tokenizer_config.json").read_text(encoding="utf-8")) == {
+        "pad_token": "<pad>"
+    }
     assert scrub_vocab_file(tmp_path) == {}
-    (tmp_path / "tokenizer_config.json").write_text("[]")
+    (tmp_path / "tokenizer_config.json").write_text("[]", encoding="utf-8")
     with pytest.raises(ValueError, match="not an object"):
         scrub_vocab_file(tmp_path)
 
@@ -878,15 +897,18 @@ def _run_probe(tmp_path: Path, folder: str = "f", checkpoint: str = "c", suffix:
     shim = tmp_path / "shim"
     (shim / "onnxruntime_genai").mkdir(parents=True, exist_ok=True)
     (shim / "onnxruntime_genai" / "__init__.py").write_text(
-        f"RENDER_SUFFIX = {suffix!r}\n" + _FAKE_OG
+        f"RENDER_SUFFIX = {suffix!r}\n" + _FAKE_OG, encoding="utf-8"
     )
     (shim / "transformers").mkdir(exist_ok=True)
-    (shim / "transformers" / "__init__.py").write_text(_FAKE_TRANSFORMERS)
+    (shim / "transformers" / "__init__.py").write_text(_FAKE_TRANSFORMERS, encoding="utf-8")
     script = tmp_path / PROBE_SCRIPT_NAME
-    script.write_text(onnx_convert._PROBE_SCRIPT)
+    script.write_text(onnx_convert._PROBE_SCRIPT, encoding="utf-8")
     answer = tmp_path / "answer.json"
     spec = tmp_path / "spec.json"
-    spec.write_text(json.dumps({"folder": folder, "checkpoint": checkpoint, "answer": str(answer)}))
+    spec.write_text(
+        json.dumps({"folder": folder, "checkpoint": checkpoint, "answer": str(answer)}),
+        encoding="utf-8",
+    )
     proc = subprocess.run(
         [sys.executable, str(script), str(spec)],
         capture_output=True,
@@ -895,7 +917,7 @@ def _run_probe(tmp_path: Path, folder: str = "f", checkpoint: str = "c", suffix:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    return json.loads(answer.read_text())
+    return json.loads(answer.read_text(encoding="utf-8"))
 
 
 @pytest.mark.parametrize("suffix, same", [("|", True), ("|x", False)])
@@ -916,20 +938,24 @@ def test_the_probe_script_names_the_phase_it_stopped_at(tmp_path, folder, checkp
 
 def test_the_probe_script_says_an_import_it_could_not_make(tmp_path):
     script = tmp_path / PROBE_SCRIPT_NAME
-    script.write_text(onnx_convert._PROBE_SCRIPT)
+    script.write_text(onnx_convert._PROBE_SCRIPT, encoding="utf-8")
     answer = tmp_path / "answer.json"
     spec = tmp_path / "spec.json"
-    spec.write_text(json.dumps({"folder": "f", "checkpoint": "c", "answer": str(answer)}))
+    spec.write_text(
+        json.dumps({"folder": "f", "checkpoint": "c", "answer": str(answer)}), encoding="utf-8"
+    )
     empty = tmp_path / "empty"
     (empty / "onnxruntime_genai").mkdir(parents=True)
-    (empty / "onnxruntime_genai" / "__init__.py").write_text("raise ImportError('no og here')\n")
+    (empty / "onnxruntime_genai" / "__init__.py").write_text(
+        "raise ImportError('no og here')\n", encoding="utf-8"
+    )
     subprocess.run(
         [sys.executable, str(script), str(spec)],
         capture_output=True,
         env={**os.environ, "PYTHONPATH": str(empty)},
         check=False,
     )
-    got = json.loads(answer.read_text())
+    got = json.loads(answer.read_text(encoding="utf-8"))
     assert got["ok"] is False and got["phase"] == "import" and "no og here" in got["reason"]
     assert probe_verdict("p", got).outcome is Outcome.UNCHECKED
 
@@ -961,7 +987,7 @@ def test_the_cli_passes_its_timeout(run, tmp_path):
 def test_the_cli_reads_the_base_model_from_train_metrics(run, tmp_path, capsys):
     model = _checkpoint(tmp_path, None)
     metrics = tmp_path / "metrics.json"
-    metrics.write_text(json.dumps({"base_model": GEMMA}))
+    metrics.write_text(json.dumps({"base_model": GEMMA}), encoding="utf-8")
     code = _cli(model, tmp_path / "out", "--recipe", "fp32", "--train-metrics", str(metrics))
     assert code == 0, capsys.readouterr()
 
@@ -994,7 +1020,7 @@ def test_the_folder_reports_outcome_is_its_checks_outcome(tmp_path):
     export.checks.add(Check.unchecked("onnx probe fp32", "stood"))
     staging = onnx_convert._Staging(tmp_path / "staging")
     staging.out.mkdir(parents=True)
-    (staging.out / GENAI_CONFIG).write_text(json.dumps({"search": {}}))
+    (staging.out / GENAI_CONFIG).write_text(json.dumps({"search": {}}), encoding="utf-8")
     files, _ = folder_digests(staging.out)
     report = onnx_convert._folder_report(request, result, export, staging, files, {}, {}, [])
     assert report.outcome == "could_not_check"
@@ -1050,7 +1076,7 @@ def test_publishing_moves_the_finished_folder_in_one_rename(run, tmp_path, monke
 def test_no_replace_rename_refuses_an_existing_target_and_keeps_the_source(tmp_path):
     src, dst = tmp_path / "src", tmp_path / "dst"
     src.mkdir()
-    (src / "f").write_text("x")
+    (src / "f").write_text("x", encoding="utf-8")
     dst.mkdir()
     with pytest.raises(FileExistsError):
         onnx_convert.rename_no_replace(src, dst)
@@ -1122,14 +1148,14 @@ def _malformed_cases() -> list[tuple[str, Any]]:
 def test_a_malformed_report_field_is_a_problem_not_an_exception(run, tmp_path, field_name, value):
     run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
     path = tmp_path / "out" / "fp32" / REPORT_NAME
-    report = json.loads(path.read_text())
+    report = json.loads(path.read_text(encoding="utf-8"))
     if value == "<missing>":
         report.pop(field_name)
     else:
         report[field_name] = value
     parsed, problem = OnnxFolderReport.parse(report)
     assert parsed is None and problem is not None and field_name in problem
-    path.write_text(json.dumps(report))
+    path.write_text(json.dumps(report), encoding="utf-8")
     folder = onnx_folder(tmp_path / "out" / "fp32")
     assert folder is not None and folder.report is None and folder.report_problem
 
@@ -1137,8 +1163,8 @@ def test_a_malformed_report_field_is_a_problem_not_an_exception(run, tmp_path, f
 def test_a_report_parse_that_raises_anyway_is_not_trusted(tmp_path, monkeypatch):
     folder = tmp_path / "f"
     folder.mkdir()
-    (folder / GENAI_CONFIG).write_text("{}")
-    (folder / REPORT_NAME).write_text("{}")
+    (folder / GENAI_CONFIG).write_text("{}", encoding="utf-8")
+    (folder / REPORT_NAME).write_text("{}", encoding="utf-8")
 
     def boom(value):
         raise RecursionError("deep")
