@@ -2918,6 +2918,8 @@ def cached_environments() -> list[CachedEnv]:
             NPU_LLM,
             EMBED_EXPORT,
             NPU_INTEL,
+            ONNX_RUNTIME,
+            ONNX_EXPORT,
         )
     }
     out = [
@@ -4062,5 +4064,40 @@ NPU_INTEL = StageEnv(
     installed_files=(
         f"{_INTEL_SDK_DATA}/openvino_intel_npu_compiler.dll",
         f"{_INTEL_SDK_DATA}/openvino_intel_npu_compiler_loader.dll",
+    ),
+)
+
+# `verify` of a folder `convert --format onnx` wrote (`onnx_verify`): onnxruntime-genai's
+# Python runtime on the CPU. 0.20.0 and onnxruntime 1.32.0 are the versions flutter_edge_ai's
+# ONNX package runs (docs/research/2026-12-06-onnx-convert.md, section 5.1). tokenizers decodes
+# the generated ids, because `og.Tokenizer.decode` drops special tokens (`onnx_verify`); 0.23.3
+# is the release transformers 5.26.0 accepts (`<0.24.0,>=0.23.1`, its PyPI metadata). numpy
+# 2.4.6 is what `uv pip compile` resolved for these pins on Python 3.11 (2026-12-06; on 3.12 it
+# picks 2.5.5, which has no cp311 wheel), so the environment installs where onnxruntime does:
+# Python 3.11 and later, by `wheels`.
+ONNX_RUNTIME = StageEnv(
+    name="onnx-runtime",
+    requirements=(
+        "onnxruntime-genai==0.20.0",
+        "onnxruntime==1.32.0",
+        "numpy==2.4.6",
+        "tokenizers==0.23.3",
+    ),
+)
+
+# `convert --format onnx` (`onnx_convert`): onnxruntime-genai's model builder, and the runtime
+# its probe loads the result with. The builder's own toolchain at the versions the research
+# exported and scored with (docs/research/2026-12-06-onnx-convert.md, section 0); the builder ran
+# on gemma-3-270m-it and Qwen2.5-0.5B-Instruct checkpoints with nothing else installed than these
+# and what they require (`uv pip install` of exactly this list, 2026-12-06).
+ONNX_EXPORT = StageEnv(
+    name="onnx-export",
+    requirements=(
+        *ONNX_RUNTIME.requirements,
+        "torch==2.15.0",
+        "transformers==5.26.0",
+        "onnx==1.23.2",
+        "onnx-ir==1.1.0",
+        "onnxscript==0.7.2",
     ),
 )
