@@ -568,12 +568,17 @@ def template_file(model_dir: str | Path) -> Path:
     return Path(model_dir) / TEMPLATE_FILE
 
 
-def checked_template(model_dir: str | Path, record: Mapping[str, Any]) -> str:
-    """The template `tune` trained with, refused unless its bytes are the recorded ones."""
+def checked_template(
+    model_dir: str | Path, record: Mapping[str, Any], media: str = "pictures"
+) -> str:
+    """The template `tune` trained with, refused unless its bytes are the recorded ones.
+
+    `media` names what the rows carried, "pictures" or "audio clips", for the refusal.
+    """
     file = template_file(model_dir)
     if not file.is_file():
         raise ImageRowError(
-            f"{file} is not there: `tune` keeps the bundle template it trained the pictures on "
+            f"{file} is not there: `tune` keeps the bundle template it trained the {media} on "
             "beside the checkpoint, and without it nothing says which one the bundle must carry"
         )
     found = sha256_hex(file)
@@ -585,15 +590,20 @@ def checked_template(model_dir: str | Path, record: Mapping[str, Any]) -> str:
     return file.read_text(encoding="utf-8")
 
 
-def processor_mismatch(model_dir: str | Path, record: Mapping[str, Any]) -> str | None:
-    """Which processor file differs from the one `tune` recorded, said as a refusal; or `None`."""
+def processor_mismatch(
+    model_dir: str | Path, record: Mapping[str, Any], media: str = "pictures"
+) -> str | None:
+    """Which processor file differs from the one `tune` recorded, said as a refusal; or `None`.
+
+    `media` names what the rows carried, "pictures" or "audio clips", for the refusal.
+    """
     found = processor_digests(Path(model_dir))
     recorded = record["processor_sha256"]
     for name in PROCESSOR_FILES:
         if found[name] != recorded[name]:
             return (
                 f"{Path(model_dir) / name} hashes to {found[name]}, and the checkpoint records "
-                f"{recorded[name]}: the processor the pictures were trained through is not the "
+                f"{recorded[name]}: the processor the {media} were trained through is not the "
                 "one here"
             )
     return None

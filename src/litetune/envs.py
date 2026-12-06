@@ -3897,7 +3897,10 @@ TRAIN_AUDIO = StageEnv(
 )
 
 # EXPORT, plus torchvision: the environment `convert` exports a Gemma 4 checkpoint
-# tuned on images in, with its vision encoder. litert-torch's `image_text_to_text`
+# tuned on images in, with its vision encoder, and one tuned on audio clips in,
+# with its audio encoder (`llm_audio.EXPORT_FLAGS`). A spike outside litetune
+# (2026-12-06) exported Gemma 4 E2B's audio encoder with exactly these pins; plain
+# EXPORT, without torchvision, was not tried for audio. litert-torch's `image_text_to_text`
 # task loads `transformers.AutoImageProcessor` for the vision export
 # (`generative/export_hf/core/export_lib.py:369-376` in litert-torch-nightly
 # 0.10.0.dev20260926). In the spike above that raised `ImportError:

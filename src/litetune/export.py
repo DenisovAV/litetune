@@ -39,7 +39,7 @@ from typing import Any
 
 from packaging.requirements import InvalidRequirement, Requirement
 
-from litetune import envs, llm_images, models, template_checks, wheels
+from litetune import envs, llm_audio, llm_images, models, template_checks, wheels
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.events import EventStream
 from litetune.exits import read_returncode
@@ -479,9 +479,10 @@ class ExportRequest:
     env: envs.StageEnv = envs.EXPORT
     auto_provision: bool = True
     hash_artifacts: bool = True
-    # Where a checkpoint `tune` trained on pictures exports, with its vision
-    # encoder: EXPORT plus torchvision (`envs.EXPORT_VISION`). `__post_init__`
-    # puts it in `env` for such a checkpoint; for any other it is unused.
+    # Where a checkpoint `tune` trained on pictures or on audio exports, with its
+    # vision or audio encoder: EXPORT plus torchvision (`envs.EXPORT_VISION`).
+    # `__post_init__` puts it in `env` for such a checkpoint; for any other it is
+    # unused.
     vision_env: envs.StageEnv = field(default=envs.EXPORT_VISION, kw_only=True)
 
     def __post_init__(self) -> None:
@@ -533,7 +534,7 @@ class ExportRequest:
         # are litetune's for it: a caller's own setting of one is refused, since
         # the bundle would then not be the model that was trained.
         images, images_problem = _recorded_images(self.model)
-        picture_flags: dict[str, str] = {}
+        media_flags: dict[str, str] = {}
         if images is not None:
             try:
                 caller_set = models.parse_exporter_flags(self.model, requested)
@@ -555,13 +556,46 @@ class ExportRequest:
             template = llm_images.template_file(self.model).absolute()
             ours = f"{models.TEMPLATE_FLAG}={template}"
             requested += [*llm_images.EXPORT_FLAGS, ours]
-            picture_flags[ours] = (
+            media_flags[ours] = (
                 "the bundle template this checkpoint was trained on pictures with, kept beside it "
                 "by `tune`"
             )
             object.__setattr__(self, "env", self.vision_env)
         object.__setattr__(self, "_images", images)
         object.__setattr__(self, "_images_problem", images_problem)
+        # A checkpoint trained on audio, the same way: its audio encoder, from
+        # the template it trained on, in the same environment (`llm_audio`).
+        # `llm_audio.audio_record` refuses a checkpoint that records both, so
+        # at most one of these two branches adds flags.
+        audio, audio_problem = _recorded_audio(self.model)
+        if audio is not None:
+            try:
+                caller_set = models.parse_exporter_flags(self.model, requested)
+            except models.FlagRefused:
+                caller_set = {}
+            owned = [*llm_audio.EXPORT_FLAGS, models.TEMPLATE_FLAG]
+            taken = [
+                caller_set[models.flag_key(flag.split("=", 1)[0])].token
+                for flag in owned
+                if models.flag_key(flag.split("=", 1)[0]) in caller_set
+            ]
+            if taken:
+                raise models.FlagRefused(
+                    f"{self.model}: litetune refuses {', '.join(taken)}: this checkpoint was "
+                    "trained on audio, and convert sets "
+                    f"{', '.join(owned)} for it itself, so that the bundle carries the audio "
+                    "encoder and the template the audio was trained with"
+                )
+            template = llm_images.template_file(self.model).absolute()
+            ours = f"{models.TEMPLATE_FLAG}={template}"
+            requested += [*llm_audio.EXPORT_FLAGS, ours]
+            media_flags[ours] = (
+                "the bundle template this checkpoint was trained on audio with, kept beside it "
+                "by `tune`"
+            )
+            object.__setattr__(self, "env", self.vision_env)
+        object.__setattr__(self, "_audio", audio)
+        object.__setattr__(self, "_audio_problem", audio_problem)
         # `convert`'s own option is the caller's setting, so it enters the table
         # the plan reads like any `--flag=`: an opt-out a family cannot export
         # without is then refused by the plan, not overridden by its rule.
@@ -593,7 +627,7 @@ class ExportRequest:
             )
         )
         object.__setattr__(self, "_identity_conflict", conflict)
-        plan = models.plan_export(identity, requested, self.recipes, litetune_flags=picture_flags)
+        plan = models.plan_export(identity, requested, self.recipes, litetune_flags=media_flags)
         flags = list(plan.flags)
         # Read off the plan's table, as the exporter will read it: a caller's
         # `--noexternalize_embedder` or `--externalize-embedder=False` is theirs,
@@ -621,6 +655,16 @@ class ExportRequest:
     def images_problem(self) -> str | None:
         """Why the checkpoint's picture record or template cannot be exported from."""
         return self._images_problem  # type: ignore[attr-defined]
+
+    @property
+    def audio(self) -> dict[str, Any] | None:
+        """The checkpoint's `llm_audio` record, when `tune` trained it on audio."""
+        return self._audio  # type: ignore[attr-defined]
+
+    @property
+    def audio_problem(self) -> str | None:
+        """Why the checkpoint's audio record or template cannot be exported from."""
+        return self._audio_problem  # type: ignore[attr-defined]
 
     def decision_record(self) -> dict[str, Any] | None:
         """The decision the checkpoint records, and the prefill lengths it was exported with."""
@@ -724,7 +768,7 @@ class ExportRequest:
         return tuple(r for r in self.recipes if r not in KNOWN_RECIPES and r not in DEFINED_RECIPES)
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        shown = {
             "model": self.model,
             "base_model": self.base_model,
             "output_dir": str(self.output_dir),
@@ -745,6 +789,11 @@ class ExportRequest:
                 "system_requirements": list(self.env.system_requirements_on()),
             },
         }
+        # Only for an audio checkpoint, so that a text or picture report is the
+        # one it was before audio rows existed.
+        if self.audio is not None:
+            shown["audio"] = self.audio
+        return shown
 
 
 # ---------------------------------------------------------------------------
@@ -772,8 +821,8 @@ def _recorded_images(model: str) -> tuple[dict[str, Any] | None, str | None]:
         if llm_images.template_file(model).is_file():
             return None, (
                 f"{model} keeps {llm_images.TEMPLATE_FILE}, which `tune` writes for a run on "
-                f"pictures, and its litetune.json cannot be read ({exc}), so how it was trained "
-                "on them is unknown"
+                f"pictures or audio, and its litetune.json cannot be read ({exc}), so how it was "
+                "trained on them is unknown"
             )
         return None, None
     if record is None:
@@ -784,6 +833,39 @@ def _recorded_images(model: str) -> tuple[dict[str, Any] | None, str | None]:
         return record, str(exc)
     try:
         mismatch = llm_images.processor_mismatch(model, record)
+    except (OSError, ValueError) as exc:
+        return record, (
+            f"{model}: its processor files could not be compared with the ones `tune` recorded "
+            f"({type(exc).__name__}: {exc})"
+        )
+    if mismatch is not None:
+        return record, mismatch
+    return record, None
+
+
+def _recorded_audio(model: str) -> tuple[dict[str, Any] | None, str | None]:
+    """The checkpoint's audio record, and why it cannot be exported from (`None`: it can).
+
+    As `_recorded_images`, with `llm_audio.audio_record`, which also refuses a
+    checkpoint that records both pictures and audio. An unreadable
+    `litetune.json` is left to `_recorded_images`, which refuses it when the
+    checkpoint keeps the bundle template, and to the identity otherwise: one
+    refusal, not two.
+    """
+    try:
+        record = llm_audio.audio_record(model)
+    except llm_audio.AudioRowError as exc:
+        return None, str(exc)
+    except (OSError, ValueError):
+        return None, None
+    if record is None:
+        return None, None
+    try:
+        llm_images.checked_template(model, record, llm_audio.AUDIO_MEDIA)
+    except llm_images.ImageRowError as exc:
+        return record, str(exc)
+    try:
+        mismatch = llm_images.processor_mismatch(model, record, llm_audio.AUDIO_MEDIA)
     except (OSError, ValueError) as exc:
         return record, (
             f"{model}: its processor files could not be compared with the ones `tune` recorded "
@@ -852,6 +934,9 @@ class RecipeExport:
     # for them -- its vision sections, budget, sampler and template digest.
     # `None` for every other bundle.
     vision: dict[str, Any] | None = None
+    # The same for a checkpoint trained on audio: its sections, Gemma 4's audio
+    # markers, sampler and template digest. `None` for every other bundle.
+    audio: dict[str, Any] | None = None
 
     @property
     def ok(self) -> bool:
@@ -881,7 +966,7 @@ class RecipeExport:
         return False
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        shown = {
             "recipe": self.recipe,
             "recipe_source": self.recipe_source,
             "recipe_definition": self.recipe_definition,
@@ -905,6 +990,10 @@ class RecipeExport:
             "conversation": self.conversation.as_dict() if self.conversation else None,
             "vision": self.vision,
         }
+        # Only for an audio bundle: a text or picture record stays as it was.
+        if self.audio is not None:
+            shown["audio"] = self.audio
+        return shown
 
 
 def check_name(recipe: str) -> str:
@@ -2020,6 +2109,7 @@ def chat_template_in(directory, doc):
         "template": meta.jinja_prompt_template if present else None,
         "start_token": start,
         "vision": vision_in(doc, meta),
+        "audio": audio_in(doc, meta),
     }
 
 
@@ -2067,6 +2157,29 @@ def vision_in(doc, meta):
             "end_of_image_token": token_of(g, "end_of_image_token"),
             "max_num_patches": int(g.max_num_patches) if has(g, "max_num_patches") else None,
         }
+    return {
+        "section_types": types,
+        "constraints": constraints,
+        "gemma4": gemma4,
+        "sampler": sampler_in(meta),
+    }
+
+
+def audio_in(doc, meta):
+    """What the bundle carries for audio: section types, Gemma 4's audio markers, sampler."""
+    types = sorted({section_type_of(s) for s in doc.get("section", []) if s.get("model_type")})
+    gemma4 = None
+    if has(meta, "llm_model_type") and has(meta.llm_model_type, "gemma4"):
+        g = meta.llm_model_type.gemma4
+        gemma4 = {
+            "start_of_audio_token": token_of(g, "start_of_audio_token"),
+            "end_of_audio_token": token_of(g, "end_of_audio_token"),
+        }
+    return {"section_types": types, "gemma4": gemma4, "sampler": sampler_in(meta)}
+
+
+def sampler_in(meta):
+    """The sampler the LlmMetadata declares, or None."""
     sampler = None
     if has(meta, "sampler_params"):
         p = meta.sampler_params
@@ -2083,12 +2196,7 @@ def vision_in(doc, meta):
             "p": float(p.p),
             "temperature": float(p.temperature),
         }
-    return {
-        "section_types": types,
-        "constraints": constraints,
-        "gemma4": gemma4,
-        "sampler": sampler,
-    }
+    return sampler
 
 
 def report(declared=None, written=False, reason=None, broken=None):
@@ -2263,6 +2371,9 @@ class BundleTemplate:
     # read it: section types, Gemma 4's media fields, the sampler. `None` when
     # the reading did not say.
     vision: dict[str, Any] | None = None
+    # What it carries for audio, as `_REPACK_SCRIPT`'s `audio_in` read it:
+    # section types, Gemma 4's audio markers, the sampler.
+    audio: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -2420,11 +2531,13 @@ def _bundle_template(path: Path | None, note: str | None) -> BundleTemplate:
     if not (start is None or isinstance(start, str) or isinstance(start, list)):
         return BundleTemplate(unread=f"the repack script's reading is not one this reads: {data!r}")
     vision = data.get("vision")
+    audio = data.get("audio")
     return BundleTemplate(
         text=text if data.get("present") else None,
         sections=sections,
         start_token=start,
         vision=vision if isinstance(vision, dict) else None,
+        audio=audio if isinstance(audio, dict) else None,
     )
 
 
@@ -2586,6 +2699,81 @@ def _vision_carried(
         problem = (
             f"carries a template with sha256 {template_sha256}, not the "
             f"{record['template_sha256']} the pictures were trained with"
+        )
+    if problem is not None:
+        return Check.failed(name, f"{artifact.name} {problem}", observed=observed), None
+    return None, facts
+
+
+def _audio_carried(
+    name: str, artifact: Path, record: dict[str, Any], carried: BundleTemplate | None
+) -> tuple[Check | None, dict[str, Any] | None]:
+    """Refuse a bundle that does not take audio the way its checkpoint was trained on it.
+
+    `(None, facts)` when it does. Read back from the bundle itself: it must
+    carry every `llm_audio.AUDIO_SECTIONS`, a Gemma 4 model type, Gemma 4's
+    audio markers where it names them, and as its template the bytes `tune`
+    trained with.
+
+    The markers are checked only when named. litert-torch's Gemma 4 metadata
+    builder writes them from the tokenizer's `boa_token` and `eoa_token` when it
+    exports the audio encoder (`model_ext/gemma4/metadata_builder.py:78-88` in
+    litert-torch-nightly 0.10.0.dev20260926), and LiteRT-LM reads them only when
+    set (`model_data_processor_factory_common.cc:122-129` at v0.20.0), keeping
+    its own `<|audio>` and `<audio|>` otherwise (`gemma4_data_processor_config.h:59-62`),
+    which are `llm_audio.START_OF_AUDIO` and `END_OF_AUDIO`. Both are read only
+    from a Gemma 4 model type (`model_data_processor_factory_common.cc:107-111`).
+    """
+    observed: dict[str, Any] = {"artifact": str(artifact)}
+    if carried is None or carried.audio is None:
+        why = carried.unread if carried is not None and carried.unread else "it was not read"
+        return (
+            Check.unchecked(
+                name,
+                f"{artifact.name}: what it carries for audio could not be read back ({why}), "
+                "so nothing shows it takes it",
+                observed=observed,
+            ),
+            None,
+        )
+    audio = carried.audio
+    types = list(audio.get("section_types") or [])
+    gemma4 = audio.get("gemma4")
+    markers = gemma4 if isinstance(gemma4, dict) else {}
+    template_sha256 = (
+        hashlib.sha256(carried.text.encode("utf-8")).hexdigest() if carried.text else None
+    )
+    facts = {
+        "section_types": types,
+        "start_of_audio_token": markers.get("start_of_audio_token"),
+        "end_of_audio_token": markers.get("end_of_audio_token"),
+        "sampler": audio.get("sampler"),
+        "template_sha256": template_sha256,
+    }
+    observed |= facts
+    missing = [section for section in llm_audio.AUDIO_SECTIONS if section not in types]
+    named = (facts["start_of_audio_token"], facts["end_of_audio_token"])
+    wanted = (llm_audio.START_OF_AUDIO, llm_audio.END_OF_AUDIO)
+    problem = None
+    if missing:
+        problem = (
+            f"carries no {', '.join(missing)} section, so it cannot take audio; it has "
+            f"{', '.join(types) or 'no sections'}"
+        )
+    elif not isinstance(gemma4, dict):
+        problem = (
+            "names no Gemma 4 model type in its LlmMetadata, so LiteRT-LM does not prepare "
+            "its audio as Gemma 4's"
+        )
+    elif any(f is not None and f != w for f, w in zip(named, wanted, strict=True)):
+        problem = (
+            f"names {named[0]!r} and {named[1]!r} as its start and end of audio, where the "
+            f"processor puts {wanted[0]!r} and {wanted[1]!r} around a clip"
+        )
+    elif template_sha256 != record["template_sha256"]:
+        problem = (
+            f"carries a template with sha256 {template_sha256}, not the "
+            f"{record['template_sha256']} the audio was trained with"
         )
     if problem is not None:
         return Check.failed(name, f"{artifact.name} {problem}", observed=observed), None
@@ -2973,6 +3161,9 @@ def export_recipe(
     vision = None
     if refused is None and request.images is not None:
         refused, vision = _vision_carried(name, artifact, request.images, repack.template)
+    audio = None
+    if refused is None and request.audio is not None:
+        refused, audio = _audio_carried(name, artifact, request.audio, repack.template)
     if refused is not None:
         # Not handed on as an artifact, and not left where one would be.
         return RecipeExport(**base, check=_set_aside(refused, artifact))
@@ -2996,6 +3187,7 @@ def export_recipe(
         gpu_activation_note=gpu_note,
         bundle_template=repack.template,
         vision=vision,
+        audio=audio,
         check=Check.passed(
             name,
             f"{artifact.name}: {artifact_bytes:,} bytes in {seconds:.1f}s exported on cpu; "
@@ -3011,6 +3203,16 @@ def export_recipe(
                 if vision is not None
                 else ""
             )
+            + (
+                "; takes audio"
+                + (
+                    "; " + llm_images.sampler_note(audio["sampler"])
+                    if audio["sampler"] is not None
+                    else ""
+                )
+                if audio is not None
+                else ""
+            )
             + " — produced, not verified",
             observed=observed
             | {
@@ -3022,7 +3224,8 @@ def export_recipe(
                 "gpu_activation_note": gpu_note,
                 "vision": vision,
                 "verified": False,
-            },
+            }
+            | ({"audio": audio} if audio is not None else {}),
         ),
     )
 
@@ -3281,6 +3484,19 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
             Check.failed(
                 "pictures",
                 f"{request.images_problem}; nothing was exported",
+                observed={"model": request.model},
+            )
+        )
+        result.not_attempted = tuple(request.recipes)
+        events.stage_finished(result.outcome.value, attempted=0)
+        return result
+
+    # The same for a checkpoint trained on audio.
+    if request.audio_problem:
+        result.checks.add(
+            Check.failed(
+                "audio",
+                f"{request.audio_problem}; nothing was exported",
                 observed={"model": request.model},
             )
         )

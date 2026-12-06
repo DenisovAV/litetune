@@ -33,7 +33,9 @@ towers left as the base's (`llm_images.FROZEN_PREFIXES`).
 
 **`convert`** exports with litert-torch's `multimodal_lm` task and the audio
 encoder (`EXPORT_FLAGS`), in `envs.EXPORT_VISION`, and reads the bundle back:
-it must carry `AUDIO_SECTIONS` and Gemma 4's audio markers.
+it must carry `AUDIO_SECTIONS`, and Gemma 4's audio markers where its metadata
+names them (LiteRT-LM uses its own defaults, the same markers, for one that does
+not: `gemma4_data_processor_config.h:59-62` at v0.20.0).
 
 **`verify`** gives the reference the clip through the processor and the same
 template, and the runtime the clip's bytes in the app's message shape, with a
@@ -67,6 +69,9 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 # processor and towers the spike measured.
 AUDIO_FAMILY = IMAGE_FAMILY
 AUDIO_MODEL = IMAGE_MODEL
+
+# What refusals call the rows' media (`llm_images.checked_template`).
+AUDIO_MEDIA = "audio clips"
 
 # Where `prepare` copies the clips, beside the split.
 AUDIO_DIR = "audio"
