@@ -146,7 +146,7 @@ jobs:
           mkdir ../tiny
           printf '{"model_type": "gemma3_text"}' > ../tiny/config.json
           set +e
-          ../fresh/Scripts/litetune.exe convert --model ../tiny \
+          ../fresh/Scripts/litetune.exe convert litertlm --model ../tiny \
             --base-model google/gemma-3-270m-it --output-dir ../tiny-out \
             --recipe dynamic_wi8_afp32 --json > ../convert.json
           code=$?
@@ -156,6 +156,20 @@ jobs:
           grep -q "litert-converter==0.4.0 publishes no wheel for win_amd64" ../convert.json
           test "$(ls ../tiny)" = "config.json"
           test ! -e ../tiny-out
+      # `convert onnx` from the same wheel, refused before it provisions anything: a Hub id is
+      # not a local checkpoint directory (`onnx_convert.run_onnx_export`). On 3.10 the
+      # environment's own wheels refuse first, which is could-not-check as well.
+      - name: convert onnx refuses a checkpoint that is not a local directory
+        run: |
+          set +e
+          ../fresh/Scripts/litetune.exe convert onnx --model google/gemma-3-270m-it \
+            --output-dir ../onnx-out --recipe fp32 --json > ../convert-onnx.json
+          code=$?
+          set -e
+          cat ../convert-onnx.json
+          test "$code" -eq 4
+          grep -q '"outcome": "could_not_check"' ../convert-onnx.json
+          test ! -e ../onnx-out
 
   # An editable install is not the artifact anyone receives. `src/` layout plus
   # a dynamic hatch version plus `license-files` is exactly the surface where
