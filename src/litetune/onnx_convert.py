@@ -50,7 +50,7 @@ import subprocess
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NoReturn, TypedDict
 
@@ -1059,7 +1059,7 @@ def _remove_staging(result: OnnxExportResult, staging: _Staging) -> None:
         result.limitations.append(f"the staging folder {staging.root} was not removed: {exc}")
 
 
-def builder_argv(model: Path, out: Path, cache: Path, recipe: str) -> list[str]:
+def builder_argv(model: PurePath, out: PurePath, cache: PurePath, recipe: str) -> list[str]:
     """The builder's command line inside the environment."""
     return [
         "python",
@@ -1079,8 +1079,13 @@ def builder_argv(model: Path, out: Path, cache: Path, recipe: str) -> list[str]:
 
 
 def recorded_argv(recipe: str) -> list[str]:
-    """`builder_argv` as the report records it: no local path."""
-    return builder_argv(Path("<checkpoint>"), Path(f"<output>/{recipe}"), Path("<cache>"), recipe)
+    """`builder_argv` as the report records it: no local path, and the same text on every system."""
+    return builder_argv(
+        PurePosixPath("<checkpoint>"),
+        PurePosixPath("<output>", recipe),
+        PurePosixPath("<cache>"),
+        recipe,
+    )
 
 
 def _stop(checks: CheckSet, events: EventStream, check: Check) -> NoReturn:
