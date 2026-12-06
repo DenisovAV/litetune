@@ -1639,7 +1639,15 @@ litetune verify --model ./onnx/int8 --reference ./tuned/model --data ./prepared/
   held-out rows: fp32 gave the reference's text on every row, int8's cost did not resolve
   on either ([MEASUREMENTS.md](MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).
   gemma-3-1b, Qwen 3 and Qwen2.5-1.5B were not measured on this path.
-- **Windows:** WINDOWS_NOTE
+- **Windows:** `convert onnx` and `verify` of its folders run on Windows x64, unlike
+  `convert litertlm`: every pin of both environments installs there. On a Panther Lake
+  laptop under Windows 11 with Python 3.12, a tuned gemma-3-270m-it converted at fp32 and
+  int8 and both folders verified on 20 held-out rows
+  ([MEASUREMENTS.md](MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)). The folder is
+  not byte-identical to one built on a Mac: the rotary tables the builder computes differ
+  by at most one float32 step, and 146 of an int8 folder's 435,814,400 quantized weight
+  bytes by one quantization step. On those 20 rows the Windows int8 folder answered one
+  row differently from the Mac's.
 
 ### Gemma 4 towers: drop them, or take them from another bundle
 

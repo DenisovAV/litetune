@@ -3875,9 +3875,10 @@ litertlm_dart, float32 answers on a phone's GPU, and ranks other than 16.
 
 ## The same checkpoints as ONNX folders
 
-`convert --format onnx` and `verify` of the folders it wrote, on 2026-12-06, at commit
-08f9506 of the branch that adds them (it reports 0.10.4; the commits after it change how a
-folder is published and how a folder's `convert.json` is read, not what is built or measured).
+`convert onnx` and `verify` of the folders it wrote, on 2026-12-06, at commit 08f9506 of the
+branch that adds them, where the command was still spelled `convert --format onnx` (it
+reports 0.10.4; the commits after it change the command's spelling, how a folder is published
+and how a folder's `convert.json` is read, not what is built or measured).
 
 Two checkpoints were trained for this, with that same code: `google/gemma-3-270m-it` @
 `ac82b4e8` and `Qwen/Qwen2.5-0.5B-Instruct` @ `7ae55760`, LoRA α32, rank 16, lr 2e-4, one
@@ -3918,7 +3919,32 @@ checkpoint's `generation_config.json` says 1.1. onnxruntime-genai's own decoder 
 tokens (`[236812, 106]` decodes to `4` there and to `4<end_of_turn>` through transformers), so
 verify decodes the generated ids with the reference's transformers call.
 
-WINDOWS_SECTION
+**On Windows.** A wheel of the branch at commit cf8dd63 (and earlier at 988ee1e and
+8c86cbc, with the same scores) installed on a Panther Lake laptop under Windows 11 with
+Python 3.12. `convert onnx` converted the tuned gemma-3-270m-it above at fp32 and int8,
+publishing each folder with `os.rename`, and a second run into the same folder was refused;
+`convert litertlm` refused there before installing anything, as before. Both folders were
+verified on the first 20 held-out rows, the reference on the same CPU:
+
+| 20 rows | float reference | candidate | same text | cost |
+|---|---|---|---|---|
+| fp32, Windows | 0.80 | 0.80 | 20/20 | 0.0000 |
+| int8, Windows | 0.80 | 0.75 | 18/20 | +0.0500 ±0.0980 *(unresolved, 1 discordant)* |
+| int8, Mac | 0.80 | 0.80 | 18/20 | 0.0000 ±0.1388 *(unresolved)* |
+
+The int8 folder answered one row differently on Windows than on the Mac; 20 rows resolve
+nothing either way, and neither recipe was run over 600 rows there. The two machines'
+folders are not byte-identical, though the checkpoint was (its `model.safetensors` has the
+same sha256 on both):
+
+- `model.onnx` is identical in both recipes, and so is every fp32 weight.
+- The four rotary tables the builder computes itself (`cos_cache_*`, `sin_cache_*`) differ in
+  21–31 % of their entries, by at most one float32 step (1.19e-7).
+- The int8 folder's quantized weights (the 74 `*_Q8` tensors, 435,814,400 bytes) differ in
+  146 bytes, each by one quantization step; their scales are identical. A value on a rounding
+  boundary rounds one way on one machine and the other way on the other, which is a likely
+  source of the one row, not a shown one.
+- The text files carry CRLF line endings on Windows.
 
 Not measured: gemma-3-1b-it, Qwen 3 and Qwen2.5-1.5B through this path, either recipe on
 Windows over 600 rows, a folder in flutter_edge_ai itself, any execution provider but the
