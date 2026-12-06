@@ -3771,8 +3771,8 @@ FunctionGemma emotion). Files: the 1B int8 base is 1,026.3 MB and each adapter 1
 **Qwen 3, Qwen 2.5 and MiniCPM5, through `export_hf`.** Measured 2026-12-05 to 2026-12-06 with the
 protocol of the Linux paragraph above, on the same kind of machine (LiteRT-LM 0.20.0 from PyPI on an
 `Intel(R) Xeon(R) CPU @ 2.30GHz`, training and the float32 reference on an NVIDIA T4 in float32), from a
-wheel of the branch's first commit; the commits after it change what a failed or interrupted run
-reports, not what an export writes. Rank 16, emotion two epochs and banking77 one. These bases are
+wheel of the branch's first commit; the commits after it change refusals, reports and the JSON
+record beside a base, not the exporter's command line or the slots script's code. Rank 16, emotion two epochs and banking77 one. These bases are
 exported through `export_hf` with the slots added in its process, and the merged twin is the same
 tuned weights through the same exporter without them (`convert --lora-slots 0`). On every row the file
 changed the scores by 2.3 to 34.5 nats, and a second run without it changed nothing (0 nats), so the
