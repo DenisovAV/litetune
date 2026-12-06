@@ -319,28 +319,53 @@ def sha256_hex(path: Path) -> str:
     return digest.hexdigest()
 
 
+# The media a Gemma 4 row may carry, as the key that names its file, and what a
+# message says it is. A row carries one of them or none (`split_media`).
+MEDIA = {"image": "picture", "audio": "audio clip"}
+
+
+def _a(noun: str) -> str:
+    return f"an {noun}" if noun[0] in "aeiou" else f"a {noun}"
+
+
 @dataclass(frozen=True)
-class ImageRef:
-    """A split row's picture: as the row names it, its digest, and the file it resolves to."""
+class MediaRef:
+    """A split row's picture or audio clip: as the row names it, its digest, the file it resolves
+    to, and which of `MEDIA` it is."""
 
     relative: str
     sha256: str
     file: Path
+    kind: str = "image"
 
     def as_dict(self) -> dict[str, Any]:
-        return {"image": self.relative, "image_sha256": self.sha256}
+        return {self.kind: self.relative, f"{self.kind}_sha256": self.sha256}
 
 
-def split_images(path: Path, limit: int | None = None) -> tuple[ImageRef, ...] | None:
-    """Each row's picture, in row order, checked against its digest; `None` for text rows.
+# What the picture path has always called a row's picture.
+ImageRef = MediaRef
 
-    The one reader of an image split's pictures, for `tune` and for `verify`.
-    Refused, naming the row: a split mixing rows with and without a picture, an
-    `image` that is not a relative path inside the split's directory once every
-    link is resolved, a file that is not there, and bytes whose sha256 is not
-    the row's `image_sha256` -- the picture changed after `prepare` wrote it --
-    and a line that is not a JSON object. With `limit`, only the first `limit`
-    rows are read, as `evaluate.load_split` reads them.
+
+def _kind_of(obj: Mapping[str, Any]) -> str | None:
+    """Which of `MEDIA` a row carries, `None` for none; "both" when it gives more than one."""
+    found = [key for key in MEDIA if obj.get(key) is not None]
+    return found[0] if len(found) == 1 else ("both" if found else None)
+
+
+def split_media(path: Path, limit: int | None = None) -> tuple[MediaRef, ...] | None:
+    """Each row's picture or audio clip, in row order, checked against its digest; `None` for
+    text rows.
+
+    The one reader of a Gemma 4 split's media, for `tune` and for `verify`.
+    Refused, naming the row: a row giving both a picture and an audio clip -- a
+    turn that LiteRT-LM 0.18.0 answered for the picture alone, through Google's
+    own Gemma 4 bundles too (MEASUREMENTS.md, *Towers grafted into an SM8850 NPU
+    bundle*) -- a split mixing rows of different kinds
+    (picture, audio clip, neither), a file that is not a relative path inside
+    the split's directory once every link is resolved, a file that is not there,
+    bytes whose sha256 is not the row's `<kind>_sha256` -- the file changed after
+    `prepare` wrote it -- and a line that is not a JSON object. With `limit`,
+    only the first `limit` rows are read, as `evaluate.load_split` reads them.
     """
     path = Path(path)
     root = path.parent.resolve()
@@ -357,26 +382,44 @@ def split_images(path: Path, limit: int | None = None) -> tuple[ImageRef, ...] |
         objects.append((lineno, obj))
         if limit is not None and len(objects) >= limit:
             break
-    with_image = [lineno for lineno, obj in objects if has_image(obj)]
-    if not with_image:
+    for lineno, obj in objects:
+        if _kind_of(obj) == "both":
+            raise ImageRowError(
+                f"{path}:{lineno}: this row gives both a picture and an audio clip. litetune "
+                "trains a row with one or the other: LiteRT-LM 0.18.0 answered a turn carrying "
+                "both for the picture alone, with Google's own Gemma 4 bundles too"
+            )
+    with_media = [(lineno, _kind_of(obj)) for lineno, obj in objects if _kind_of(obj)]
+    if not with_media:
         return None
-    if len(with_image) != len(objects):
-        without = next(lineno for lineno, obj in objects if not has_image(obj))
+    first_line, kind = with_media[0]
+    assert kind is not None
+    noun = MEDIA[kind]
+    for lineno, obj in objects:
+        found = _kind_of(obj)
+        if found == kind:
+            continue
+        if found is None:
+            raise ImageRowError(
+                f"{path}:{lineno}: this row gives no {noun}, and line {first_line} does. A split "
+                f"is all rows with {_a(noun)} or all text rows; `prepare` writes one of the two"
+            )
         raise ImageRowError(
-            f"{path}:{without}: this row gives no picture, and line {with_image[0]} does. A split "
-            "is all image rows or all text rows; `prepare` writes one of the two"
+            f"{path}:{lineno}: this row gives {_a(MEDIA[found])}, and line {first_line} "
+            f"{_a(noun)}. A split carries one kind of media; `prepare` writes one of the two"
         )
     digests: dict[Path, str] = {}
-    out: list[ImageRef] = []
+    out: list[MediaRef] = []
     for lineno, obj in objects:
         where = f"{path}:{lineno}"
-        value, expected = obj.get("image"), obj.get("image_sha256")
+        digest_key = f"{kind}_sha256"
+        value, expected = obj.get(kind), obj.get(digest_key)
         if not isinstance(value, str) or not value:
-            raise ImageRowError(f"{where}: 'image' must be the picture's path in the split")
+            raise ImageRowError(f"{where}: '{kind}' must be the {noun}'s path in the split")
         if not isinstance(expected, str) or not _SHA256.fullmatch(expected):
             raise ImageRowError(
-                f"{where}: 'image_sha256' is {expected!r}, not a sha256. Use the split `prepare` "
-                "wrote, whose rows carry the digest of their picture"
+                f"{where}: '{digest_key}' is {expected!r}, not a sha256. Use the split `prepare` "
+                f"wrote, whose rows carry the digest of their {noun}"
             )
         relative = PurePosixPath(value)
         # `prepare` writes forward-slash paths relative to the split. A drive, an
@@ -385,20 +428,31 @@ def split_images(path: Path, limit: int | None = None) -> tuple[ImageRef, ...] |
         file = (root / relative).resolve()
         if absolute or not file.is_relative_to(root):
             raise ImageRowError(
-                f"{where}: the image {value!r} is not inside the split's directory {root}; "
-                "`prepare` copies every picture into it"
+                f"{where}: the {kind} {value!r} is not inside the split's directory {root}; "
+                f"`prepare` copies every {noun} into it"
             )
         if not file.is_file():
-            raise ImageRowError(f"{where}: the image {value!r} does not exist ({file})")
+            raise ImageRowError(f"{where}: the {kind} {value!r} does not exist ({file})")
         if file not in digests:
             digests[file] = sha256_hex(file)
         if digests[file] != expected:
             raise ImageRowError(
-                f"{where}: the image {value!r} hashes to {digests[file]}, not the {expected} its "
-                "row names; the picture changed after `prepare` wrote the split. Run prepare again"
+                f"{where}: the {kind} {value!r} hashes to {digests[file]}, not the {expected} its "
+                f"row names; the {noun} changed after `prepare` wrote the split. Run prepare again"
             )
-        out.append(ImageRef(value, expected, file))
+        out.append(MediaRef(value, expected, file, kind))
     return tuple(out)
+
+
+def split_images(path: Path, limit: int | None = None) -> tuple[ImageRef, ...] | None:
+    """Each row's picture (`split_media`); `None` for text rows. An audio split is refused: it
+    is not a split of text rows, which is what `None` would tell the caller."""
+    found = split_media(path, limit)
+    if found is not None and found[0].kind != "image":
+        raise ImageRowError(
+            f"{path}: the rows carry an audio clip, not a picture; read them with `split_media`"
+        )
+    return found
 
 
 # The one key of `tokenizer_config.json` left out of its digest: `vocab_file`, a
