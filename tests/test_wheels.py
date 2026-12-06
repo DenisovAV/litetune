@@ -315,7 +315,7 @@ _ONNX_FLOOR = ["numpy==2.4.6", "onnxruntime-genai==0.20.0", "onnxruntime==1.32.0
 @pytest.mark.parametrize("minor", [11, 12, 13, 14])
 def test_the_onnx_environments_install_from_python_3_11(env, name, minor):
     """onnxruntime 1.32.0 and onnxruntime-genai 0.20.0 publish cp311 to cp314 wheels for these
-    three, and numpy 2.4.6 is the newest numpy with a cp311 wheel among them."""
+    three, and numpy 2.4.6 has cp311 to cp314 wheels for them."""
     assert _blocking(env, name, minor) == []
 
 

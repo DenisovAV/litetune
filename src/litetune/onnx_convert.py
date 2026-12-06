@@ -3,150 +3,233 @@
 onnxruntime-genai's model builder (`python -m onnxruntime_genai.models.builder`, in
 `envs.ONNX_EXPORT`) writes one flat folder per recipe: `genai_config.json`, `model.onnx` and
 `model.onnx.data`, and the tokenizer files. That folder is what an app hands
-`og.Model(folder)`; flutter_edge_ai's ONNX package loads exactly that layout, on the CPU.
+`og.Model(folder)`; flutter_edge_ai's ONNX package loads that layout, on the CPU.
 
-What was measured, 2026-12-06 on an Apple M5 Pro CPU, onnxruntime-genai 0.20.0 (every number
-below is from that work, on banking77 with 600 held-out rows, against litetune's float
-reference):
+What was measured before this module existed, 2026-12-06, with onnxruntime-genai 0.20.0 and a
+script re-implementing verify's float reference, on banking77 with 600 held-out rows:
 
-- **fp32** reproduced the reference word for word on all 600 rows for a gemma-3-270m-it and a
+- **fp32**: the same text as the reference on every row for a gemma-3-270m-it and a
   Qwen2.5-0.5B-Instruct tuned by litetune, and the runtime's own template and tokenizer gave the
   reference's ids on every row;
 - **int8** (the builder's `-p int8`): cost -0.0017 (gemma) and +0.0017 (Qwen), both unresolved;
 - **int4** (the builder's default, RTN block 32) cost gemma-3-270m-it 0.2583, resolved, and is
   refused here (`REFUSED_RECIPES`).
 
-**Families** (`FAMILIES`): Gemma 3 text, Qwen 3 and Qwen 2.5. The others are refused with the
-reason that applies (`REFUSED_FAMILIES`), as are decision, embedding and tool-calling
-checkpoints and LoRA adapters: none of them is served by this folder the way it was trained.
+**Scope** (`SIZES`): the sizes litetune's family rules claim for Gemma 3 text, Qwen 3 and
+Qwen 2.5, each checked against the checkpoint's own config.json. Other families are refused
+with the reason that applies (`REFUSED_FAMILIES`), as are decision, embedding and
+tool-calling checkpoints, LoRA adapters, and a checkpoint trained on prompts other than
+runtime-rendered ones: none of them is served by this folder the way it was trained.
 
-**What reaches the folder.** The builder copies `tokenizer_config.json` from the checkpoint,
-and a checkpoint `tune` wrote carries an absolute `vocab_file` there (`export.repair_vocab_file`
-says why): it is removed (`scrub_vocab_file`), and the published folder is then searched for
-the checkpoint's and the staging folder's absolute paths, which fails the recipe if found. The
-builder also copies the checkpoint's sampling defaults into `genai_config.json`'s `search`
-block; they stay, since that is what an app reads, and the report names them.
+**What reaches the folder.** The builder re-saves the tokenizer with `AutoTokenizer.
+save_pretrained`, and the `vocab_file` a tuned checkpoint's tokenizer_config.json can carry (a
+tuned gemma-3-270m-it did; `export.repair_vocab_file` says why `tune` writes it) survived that
+as an absolute path (2026-12-06): it is removed (`scrub_vocab_file`), and every published file,
+the report included, is searched for the local paths this run knows (`local_paths`). The
+builder writes a `search` block into genai_config.json; it stays, since that is what an app
+reads, and the report names the settings in it that verify does not apply.
 
-Each recipe is built into a staging folder beside its destination and renamed into place only
-when its probe and its checks passed; nothing is written over an existing folder. Nothing here
-says the folder is right: `litetune verify --model <folder>` measures it (`onnx_verify`).
+Each recipe is built into a staging folder beside its destination. When its checks passed, the
+destination is created with `mkdir` -- which fails if anything is there, so nothing is written
+into a folder this run did not create -- and the staged files are moved into it, convert.json
+last. Nothing here says the folder is right: `litetune verify --model <folder>` measures it.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, NoReturn
+from types import MappingProxyType
+from typing import Any, Final, NoReturn, TypedDict
 
 from litetune import envs, models
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
-from litetune.prompt_mode import RENDERING_SOURCE
+from litetune.prompt_mode import RENDERING_SOURCE, PromptMode
 
 logger = logging.getLogger(__name__)
 
-ONNX_SCHEMA = "litetune.convert.onnx/1"
-REPORT_NAME = "convert.json"
-GENAI_CONFIG = "genai_config.json"
-TOKENIZER_CONFIG = "tokenizer_config.json"
-BUILDER_MODULE = "onnxruntime_genai.models.builder"
-EXECUTION_PROVIDER = "cpu"
-# The builder took 5 to 32 s per export of a checkpoint of 1B parameters or fewer on an Apple
-# M5 Pro (2026-12-06); the budget is for slower machines and larger sizes of the same families,
-# and the probe gets its own.
-DEFAULT_TIMEOUT_S = 3600
-PROBE_TIMEOUT_S = 900
+ONNX_SCHEMA: Final = "litetune.convert.onnx/1"
+REPORT_NAME: Final = "convert.json"
+GENAI_CONFIG: Final = "genai_config.json"
+TOKENIZER_CONFIG: Final = "tokenizer_config.json"
+BUILDER_MODULE: Final = "onnxruntime_genai.models.builder"
+PROBE_SCRIPT_NAME: Final = "onnx_probe.py"
+EXECUTION_PROVIDER: Final = "cpu"
+# The builder took 5 to 32 s per export of a checkpoint of 1B parameters or fewer on the Mac it
+# was first run on (2026-12-06); the budget is for slower machines, and the probe gets its own.
+DEFAULT_TIMEOUT_S: Final = 3600
+PROBE_TIMEOUT_S: Final = 900
 
 # The recipe names `--recipe` takes, and the builder's `-p` for each.
-RECIPES: dict[str, str] = {"fp32": "fp32", "int8": "int8"}
-REFUSED_RECIPES: dict[str, str] = {
-    "int4": (
-        "int4 is refused: the builder's default int4 (RTN, block 32) cost a tuned "
-        "gemma-3-270m-it 0.2583 exact match against its float reference on 600 banking77 "
-        "held-out rows, resolved (measured 2026-12-06). Use fp32 or int8"
-    ),
-}
+RECIPES: Final[Mapping[str, str]] = MappingProxyType({"fp32": "fp32", "int8": "int8"})
+REFUSED_RECIPES: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "int4": (
+            "int4 is refused: the builder's default int4 (RTN, block 32) cost a tuned "
+            "gemma-3-270m-it 0.2583 exact match against its float reference on 600 banking77 "
+            "held-out rows, resolved (measured 2026-12-06). Use fp32 or int8"
+        ),
+    }
+)
 
-# What was measured for each family on this path (2026-12-06, onnxruntime-genai 0.20.0).
-FAMILIES: dict[str, str] = {
-    "gemma-3-text": (
-        "gemma-3-270m-it tuned on banking77, 600 held-out rows: fp32 identical to the float "
-        "reference on 600 of 600, int8 cost -0.0017, unresolved; gemma-3-1b-it was not "
-        "measured on this path"
-    ),
-    "qwen-2.5": (
-        "Qwen2.5-0.5B-Instruct tuned on banking77, 600 held-out rows: fp32 identical to the "
-        "float reference on 600 of 600, int8 cost +0.0017, unresolved; no other size was "
-        "measured on this path"
-    ),
-    "qwen-3": (
-        "Qwen3-0.6B: the runtime's template and ids matched transformers on one smoke prompt "
-        "(an int4 build); fp32 and int8 were not measured on this path"
-    ),
-}
-REFUSED_FAMILIES: dict[str, str] = {
-    "minicpm5": (
-        "onnxruntime-genai 0.20.0's tokenizer refuses MiniCPM5's (`Invalid regex: \\p{N}+`, "
-        "measured 2026-12-06), and an app tokenizes with it"
-    ),
-    "functiongemma": (
-        "onnxruntime-genai 0.20.0's template engine fails on FunctionGemma's template given "
-        "tools (`Trying to access property 'name' on null!`, measured 2026-12-06), so the tool "
-        "path cannot be served from this folder"
-    ),
-    "qwen-3.5": (
-        "Qwen 3.5 was built and generated on one smoke prompt only, and its template renders "
-        "a later turn with an empty <think> block the first turn's rendering lacks (measured "
-        "with onnxruntime-genai 0.20.0, 2026-12-06)"
-    ),
-    "gemma3-text-unidentified": (
-        "config.json says gemma3_text, which FunctionGemma and Gemma 3 share, and nothing "
-        "names which this is: pass --base-model"
-    ),
-}
-GEMMA4_REFUSAL = (
+
+@dataclass(frozen=True)
+class Size:
+    """One checkpoint size this path takes: the name litetune's family rule claims it by, and
+    what its config.json says."""
+
+    family: str
+    name: str
+    pattern: str
+    model_type: str
+    hidden_size: int
+    num_hidden_layers: int
+
+
+# Each claimed by `models.RULES`'s patterns for its family. The shapes are from config.json of:
+# google/gemma-3-270m-it (ac82b4e), a gemma-3-1b-it tuned by litetune (the run MEASUREMENTS.md
+# reports for Gemma 3 1B), Qwen/Qwen3-0.6B (c1899de), Qwen/Qwen3-1.7B (70d244c),
+# Qwen/Qwen2.5-0.5B-Instruct (7ae5576) and Qwen/Qwen2.5-1.5B-Instruct (main, read 2026-12-06).
+SIZES: Final[tuple[Size, ...]] = (
+    Size("gemma-3-text", "gemma-3-270m", r"gemma-?3-270m", "gemma3_text", 640, 18),
+    Size("gemma-3-text", "gemma-3-1b", r"gemma-?3-1b", "gemma3_text", 1152, 26),
+    Size("qwen-3", "Qwen3-0.6B", r"qwen-?3-0-6b", "qwen3", 1024, 28),
+    Size("qwen-3", "Qwen3-1.7B", r"qwen-?3-1-7b", "qwen3", 2048, 28),
+    Size("qwen-2.5", "Qwen2.5-0.5B-Instruct", r"qwen-?2-5-0-5b-instruct", "qwen2", 896, 24),
+    Size("qwen-2.5", "Qwen2.5-1.5B-Instruct", r"qwen-?2-5-1-5b-instruct", "qwen2", 1536, 28),
+)
+ACCEPTED: Final = (
+    "gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B, "
+    "Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct"
+)
+# A family named, at a size `SIZES` does not hold.
+FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "gemma-3-text": r"gemma-?3(?![\d])",
+        "qwen-3": r"qwen-?3(?!-?5(?![\d]))(?![\d])",
+        "qwen-2.5": r"qwen-?2-5",
+    }
+)
+
+# What was measured for each family on this path.
+FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "gemma-3-text": (
+            "measured with onnxruntime-genai 0.20.0's builder and runtime (2026-12-06): a "
+            "gemma-3-270m-it tuned on banking77, 600 held-out rows, fp32 the same text as the "
+            "float reference on every row, int8 cost -0.0017, unresolved; gemma-3-1b-it was not "
+            "measured on this path"
+        ),
+        "qwen-2.5": (
+            "measured with onnxruntime-genai 0.20.0's builder and runtime (2026-12-06): a "
+            "Qwen2.5-0.5B-Instruct tuned on banking77, 600 held-out rows, fp32 the same text as "
+            "the float reference on every row, int8 cost +0.0017, unresolved; the 1.5B was not "
+            "measured on this path"
+        ),
+        "qwen-3": (
+            "measured with onnxruntime-genai 0.20.0's builder and runtime (2026-12-06): "
+            "Qwen3-0.6B built at fp32 and int4, and its template and ids matched transformers on "
+            "one prompt; no conversion cost was measured on this path"
+        ),
+    }
+)
+REFUSED_FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "minicpm5": (
+            "onnxruntime-genai 0.20.0's tokenizer refuses MiniCPM5's (`Invalid regex: "
+            "\\p{N}+`, measured 2026-12-06), and an app tokenizes with it"
+        ),
+        "functiongemma": (
+            "onnxruntime-genai 0.20.0's template engine fails on FunctionGemma's template given "
+            "tools (`Trying to access property 'name' on null!`, measured 2026-12-06), so the "
+            "tool path cannot be served from this folder"
+        ),
+        "qwen-3.5": (
+            "Qwen 3.5 was built and generated on one smoke prompt only, and its template renders "
+            "a later turn with an empty <think> block the first turn's rendering lacks (measured "
+            "with onnxruntime-genai 0.20.0, 2026-12-06)"
+        ),
+        "gemma3-text-unidentified": (
+            "config.json says gemma3_text, which FunctionGemma and Gemma 3 share, and nothing "
+            "names which this is: pass --base-model"
+        ),
+    }
+)
+GEMMA4_REFUSAL: Final = (
     "onnxruntime-genai 0.20.0's builder routes Gemma 4 to a class written for "
     "gemma-4-26B-A4B, text only (its builder.py, read 2026-12-06); no Gemma 4 checkpoint was "
     "built here"
 )
-UNKNOWN_FAMILY_REFUSAL = (
-    "litetune has measured this path for Gemma 3 text, Qwen 3 and Qwen 2.5 only, and has no "
-    "rules naming this checkpoint's family"
+UNKNOWN_FAMILY_REFUSAL: Final = (
+    f"no rule of litetune's names this checkpoint's family; --format onnx takes {ACCEPTED}"
 )
 
 # The one switch for a platform this path is refused on, by `sys.platform`. Empty: every pin of
-# both environments publishes a win_amd64 wheel (`wheels`), and no platform has been found to
-# fail.
+# both environments has a wheel for win_amd64, linux x86_64 and macOS arm64 (`wheels`); the
+# path has been run on macOS arm64 only.
 REFUSED_PLATFORMS: frozenset[str] = frozenset()
 
-REQUEST_CHECK = "onnx request"
-ENV_CHECK = "onnx environment"
-BUILD_CHECK = "onnx build {recipe}"
-PROBE_CHECK = "onnx probe {recipe}"
-FOLDER_CHECK = "onnx folder {recipe}"
-PUBLISH_CHECK = "onnx publish {recipe}"
+REQUEST_CHECK: Final = "onnx request"
+ENV_CHECK: Final = "onnx environment"
+OUTPUT_CHECK: Final = "onnx output folder"
+BUILD_CHECK: Final = "onnx build {recipe}"
+PROBE_CHECK: Final = "onnx probe {recipe}"
+FOLDER_CHECK: Final = "onnx folder {recipe}"
+PUBLISH_CHECK: Final = "onnx publish {recipe}"
 
-NOT_VERIFIED = (
+NOT_VERIFIED: Final = (
     "not verified: a folder the builder wrote and the runtime loaded is not a measured model. "
     "Run `litetune verify --model <folder> --reference <checkpoint> --data <held-out>`"
 )
-GEMMA3_LATER_TURNS = (
+GEMMA3_LATER_TURNS: Final = (
     "a later turn: onnxruntime-genai 0.20.0's apply_chat_template of one Gemma 3 user message "
     "starts with <bos>, which the template's rendering of the whole conversation has only at "
     "its start (measured 2026-12-06), so an app that templates each new message alone and "
     "appends it puts a second <bos> mid-conversation; verify measures single-turn prompts"
 )
-CPU_ONLY = (
+CPU_ONLY: Final = (
     "built for onnxruntime's CPU execution provider (`-e cpu`); no other provider was built "
     "for or measured"
+)
+PATH_LEFT_OUT: Final = (
+    "a note naming a local path is left out of this file; the convert run's own report "
+    "(--json) carries it"
+)
+PUBLISH_WHERE: Final = (
+    "this file carries every check up to the folder check; the publish check, which only "
+    "succeeds once this file is in place, is in the convert run's own report (--json)"
+)
+
+# What verify's candidate sets on every row, besides max_length: each search setting
+# onnxruntime-genai 0.20.0's `set_search_options` accepted (tried 2026-12-06), at the value that
+# leaves greedy decoding unchanged. `max_length` is set per row (`onnx_verify`), and
+# `past_present_share_buffer` is the KV cache's layout, not a decoding setting.
+GREEDY_SEARCH: Final[Mapping[str, Any]] = MappingProxyType(
+    {
+        "do_sample": False,
+        "repetition_penalty": 1.0,
+        "num_beams": 1,
+        "num_return_sequences": 1,
+        "no_repeat_ngram_size": 0,
+        "min_length": 0,
+        "length_penalty": 1.0,
+        "diversity_penalty": 0.0,
+        "early_stopping": True,
+        "temperature": 1.0,
+        "top_k": 1,
+        "top_p": 1.0,
+    }
 )
 
 
@@ -180,56 +263,194 @@ def recipe_problem(recipes: Sequence[str]) -> str | None:
     return None
 
 
-def family_refusal(family: str | None) -> str | None:
-    """Why a checkpoint of `family` is not converted to ONNX, or None."""
-    if family in FAMILIES:
+def settings_not_applied(search: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The settings of a genai_config.json `search` block that verify's greedy run sets to
+    something else (`GREEDY_SEARCH`): what an app reading the block gets that verify does not
+    measure. Shared by convert's report and verify's limitation."""
+    if not isinstance(search, Mapping):
+        return {}
+    return {k: search[k] for k, v in GREEDY_SEARCH.items() if k in search and search[k] != v}
+
+
+def sampling_limitation(search: Mapping[str, Any] | None) -> str | None:
+    """The sentence naming `settings_not_applied`, or None when there are none."""
+    left = settings_not_applied(search)
+    if not left:
         return None
-    if family is None:
-        return UNKNOWN_FAMILY_REFUSAL
-    if family in REFUSED_FAMILIES:
-        return f"{family}: {REFUSED_FAMILIES[family]}"
-    if family.startswith("gemma-4"):
-        return f"{family}: {GEMMA4_REFUSAL}"
-    return f"{family}: {UNKNOWN_FAMILY_REFUSAL}"
+    shown = ", ".join(f"{k}={json.dumps(v)}" for k, v in sorted(left.items()))
+    return (
+        f"genai_config.json's search block holds settings verify does not apply, as the builder "
+        f"wrote them: {shown}. An app that reads them does not decode the way verify measures "
+        "(greedy, repetition_penalty 1.0)"
+    )
 
 
-def record_refusal(model: Path, record: Mapping[str, Any] | None) -> str | None:
-    """Why the checkpoint at `model` is not one this path serves as it was trained, or None."""
-    from litetune.embedding_tune import DIRECTION as EMBEDDING_DIRECTION
+def read_search(folder: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """genai_config.json's `search` block, and why it could not be read."""
+    try:
+        config = json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"{GENAI_CONFIG} could not be read: {type(exc).__name__}"
+    search = config.get("search") if isinstance(config, dict) else None
+    if not isinstance(search, dict):
+        return None, f"{GENAI_CONFIG} has no search block"
+    return dict(search), None
 
-    if (model / "adapter_config.json").exists():
-        return (
-            f"{model} is a LoRA adapter (it has adapter_config.json); --format onnx builds a "
-            "whole checkpoint: convert the merged model `tune` wrote"
-        )
-    if record is None:
-        return None
-    if record.get("direction") == EMBEDDING_DIRECTION:
-        return f"{model} is an embedding checkpoint; --format onnx builds generation models"
-    if record.get("decision") is not None:
-        return (
-            f"{model} records a decision; a decision is measured by option scoring, which this "
-            "path has no runtime side for"
-        )
-    if record.get("delivery") == "adapter":
-        return (
-            f"{model} records that `tune` delivered an adapter; --format onnx builds a whole "
-            "checkpoint"
-        )
-    if record.get("declarations_sha256"):
-        return (
-            f"{model} records tool declarations: onnxruntime-genai 0.20.0's template engine "
-            "failed on a template given tools (FunctionGemma's, measured 2026-12-06), and no "
-            "tool path is measured on ONNX"
-        )
-    return None
+
+def generation_config_differences(
+    search: Mapping[str, Any] | None, checkpoint: Path
+) -> dict[str, dict[str, Any]]:
+    """Where the folder's search block and the checkpoint's generation_config.json disagree, for
+    each setting both name: {setting: {"folder": value, "checkpoint": value}}."""
+    if not isinstance(search, Mapping):
+        return {}
+    try:
+        generation = json.loads((checkpoint / "generation_config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(generation, dict):
+        return {}
+    return {
+        k: {"folder": search[k], "checkpoint": generation[k]}
+        for k in sorted(search)
+        if k in generation and generation[k] != search[k]
+    }
+
+
+# -- digests --------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FileDigest:
+    bytes: int
+    sha256: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"bytes": self.bytes, "sha256": self.sha256}
+
+
+@dataclass(frozen=True)
+class FolderDigest(Mapping[str, FileDigest]):
+    """Every file of a folder but its report, by relative name."""
+
+    files: Mapping[str, FileDigest]
+
+    def __getitem__(self, name: str) -> FileDigest:
+        return self.files[name]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.files)
+
+    def __len__(self) -> int:
+        return len(self.files)
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(f.bytes for f in self.files.values())
+
+    def as_dict(self) -> dict[str, dict[str, Any]]:
+        return {name: self.files[name].as_dict() for name in sorted(self.files)}
+
+    @classmethod
+    def parse(cls, value: Any) -> FolderDigest | None:
+        """A digest as `as_dict` writes it, or None for anything else."""
+        if not isinstance(value, dict):
+            return None
+        files: dict[str, FileDigest] = {}
+        for name, entry in value.items():
+            if not (isinstance(name, str) and isinstance(entry, dict)):
+                return None
+            size, sha = entry.get("bytes"), entry.get("sha256")
+            if not (isinstance(size, int) and not isinstance(size, bool) and size >= 0):
+                return None
+            if not (isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha)):
+                return None
+            files[name] = FileDigest(size, sha)
+        return cls(MappingProxyType(files))
+
+
+def local_paths(*paths: str | Path | None) -> list[bytes]:
+    """The byte strings a file would carry if it named one of `paths`: each made absolute,
+    resolved, as given when it has more than one component, and as JSON writes each (a Windows
+    path's backslashes doubled). The home folder is always one of them."""
+    found: list[str] = []
+    for path in (*paths, Path.home()):
+        if path is None or str(path) == "":
+            continue
+        given = Path(path)
+        variants = [str(given.absolute()), str(given.resolve())]
+        if len(given.parts) > 1:
+            variants.append(str(path))
+        for variant in variants:
+            for text in (variant, json.dumps(variant)[1:-1]):
+                if len(text) > 1 and text not in found:
+                    found.append(text)
+    return [text.encode("utf-8") for text in found]
+
+
+_CHUNK = 1 << 20
+
+
+def digest_and_search(path: Path, needles: Sequence[bytes]) -> tuple[FileDigest, list[bytes]]:
+    """The file's digest, and which of `needles` it contains, in one read."""
+    digest = hashlib.sha256()
+    found: list[bytes] = []
+    overlap = max((len(n) for n in needles), default=1) - 1
+    tail = b""
+    size = 0
+    with path.open("rb") as handle:
+        while chunk := handle.read(_CHUNK):
+            digest.update(chunk)
+            size += len(chunk)
+            window = tail + chunk
+            found.extend(n for n in needles if n not in found and n in window)
+            tail = window[-overlap:] if overlap else b""
+    return FileDigest(size, digest.hexdigest()), found
+
+
+def folder_digests(
+    folder: Path, needles: Sequence[bytes] = ()
+) -> tuple[FolderDigest, dict[str, list[str]]]:
+    """Every file under `folder` but its report, and the files holding one of `needles`, with
+    the ones they hold."""
+    files: dict[str, FileDigest] = {}
+    leaks: dict[str, list[str]] = {}
+    for path in sorted(p for p in folder.rglob("*") if p.is_file()):
+        name = path.relative_to(folder).as_posix()
+        if name == REPORT_NAME:
+            continue
+        files[name], found = digest_and_search(path, needles)
+        if found:
+            leaks[name] = [n.decode("utf-8", "replace") for n in found]
+    return FolderDigest(MappingProxyType(files)), leaks
+
+
+# -- what a path may be called in a report --------------------------------------------------------
+
+_HUB_ID = re.compile(r"[A-Za-z0-9][\w.-]*/[\w.-]+")
+
+
+def is_local_path(name: str | None) -> bool:
+    """Whether `name` is, or is written as, a local path rather than a Hub id."""
+    if not name:
+        return False
+    return not (_HUB_ID.fullmatch(name) and not Path(name).exists())
+
+
+def shareable_name(name: str) -> str:
+    """`name` as a report may carry it: a Hub id as it is, anything that is or looks like a
+    local path as its last component."""
+    return Path(name).name or name if is_local_path(name) else name
+
+
+# -- the request ----------------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class OnnxExportRequest:
     model: str
     output_dir: Path
-    recipes: Sequence[str]
+    recipes: tuple[str, ...]
     base_model: str | None = None
     timeout_s: int = DEFAULT_TIMEOUT_S
     auto_provision: bool = True
@@ -244,10 +465,15 @@ class OnnxExportRequest:
         problem = recipe_problem(cleaned)
         if problem:
             raise OnnxConvertError(problem)
+        if not isinstance(self.timeout_s, int) or isinstance(self.timeout_s, bool):
+            raise OnnxConvertError(f"--timeout-s must be a whole number, not {self.timeout_s!r}")
+        if self.timeout_s <= 0:
+            raise OnnxConvertError(f"--timeout-s must be positive, not {self.timeout_s}")
         object.__setattr__(self, "recipes", tuple(cleaned))
         object.__setattr__(self, "output_dir", Path(self.output_dir))
 
     def dir_for(self, recipe: str) -> Path:
+        assert recipe in self.recipes, recipe
         return self.output_dir / recipe
 
     def as_dict(self) -> dict[str, Any]:
@@ -261,43 +487,169 @@ class OnnxExportRequest:
         }
 
 
+# -- the report a folder carries ------------------------------------------------------------------
+
+
 @dataclass(frozen=True)
-class OnnxExport:
-    """One published folder."""
+class OnnxFolderReport:
+    """The convert.json in a published folder, written by `convert` and read by `verify`."""
 
     recipe: str
-    folder: Path
-    files: dict[str, dict[str, Any]]
-    report: dict[str, Any]
+    family: str
+    identity: str
+    prompt_mode: str | None
+    outcome: str
+    checks: tuple[Mapping[str, Any], ...]
+    request: Mapping[str, Any]
+    environment: Mapping[str, Any]
+    toolchain: Mapping[str, Any] | None
+    files: FolderDigest
+    sampling_defaults: Mapping[str, Any] | None
+    settings_not_applied: Mapping[str, Any]
+    generation_config_differences: Mapping[str, Any]
+    scrubbed: Mapping[str, Any]
+    probe: Mapping[str, Any]
+    limitations: tuple[str, ...]
 
     @property
     def shipped_bytes(self) -> int:
-        return sum(int(entry["bytes"]) for entry in self.files.values())
+        return self.files.total_bytes
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "schema": ONNX_SCHEMA,
+            "direction": "llm",
+            "kind": "onnx",
+            "verified": False,
+            "unverified_reason": NOT_VERIFIED,
+            "outcome": self.outcome,
+            "checks": [dict(c) for c in self.checks],
+            "checks_note": PUBLISH_WHERE,
+            "request": dict(self.request),
+            "environment": dict(self.environment),
+            "toolchain": dict(self.toolchain) if self.toolchain is not None else None,
+            "family": self.family,
+            "family_measured": FAMILIES.get(self.family),
+            "identity": self.identity,
+            "prompt_mode": self.prompt_mode,
+            "recipe": self.recipe,
+            "builder": {
+                "argv": recorded_argv(self.recipe),
+                "precision": RECIPES[self.recipe],
+                "execution_provider": EXECUTION_PROVIDER,
+            },
+            "files": self.files.as_dict(),
+            "shipped_bytes": self.shipped_bytes,
+            "sampling_defaults": (
+                dict(self.sampling_defaults) if self.sampling_defaults is not None else None
+            ),
+            "settings_not_applied": dict(self.settings_not_applied),
+            "generation_config_differences": dict(self.generation_config_differences),
+            "scrubbed": dict(self.scrubbed),
+            "probe": dict(self.probe),
+            "limitations": list(self.limitations),
+        }
+
+    @classmethod
+    def parse(cls, value: Any) -> tuple[OnnxFolderReport | None, str | None]:
+        """The report, or why `value` is not one this module wrote."""
+        if not isinstance(value, dict) or value.get("schema") != ONNX_SCHEMA:
+            return None, f"its {REPORT_NAME} is not one `convert --format onnx` wrote"
+        recipe, family = value.get("recipe"), value.get("family")
+        if recipe not in RECIPES:
+            return None, f"its {REPORT_NAME} names recipe {recipe!r}, not one of {list(RECIPES)}"
+        if family not in FAMILIES:
+            return None, f"its {REPORT_NAME} names family {family!r}, not one this path builds"
+        files = FolderDigest.parse(value.get("files"))
+        if files is None:
+            return None, f"its {REPORT_NAME} lists no readable file digests"
+
+        def mapping(key: str) -> Mapping[str, Any]:
+            got = value.get(key)
+            return MappingProxyType(dict(got)) if isinstance(got, dict) else MappingProxyType({})
+
+        mode = value.get("prompt_mode")
+        search = value.get("sampling_defaults")
+        toolchain = value.get("toolchain")
+        return (
+            cls(
+                recipe=str(recipe),
+                family=str(family),
+                identity=str(value.get("identity") or ""),
+                prompt_mode=mode if isinstance(mode, str) else None,
+                outcome=str(value.get("outcome") or ""),
+                checks=tuple(c for c in value.get("checks") or () if isinstance(c, dict)),
+                request=mapping("request"),
+                environment=mapping("environment"),
+                toolchain=toolchain if isinstance(toolchain, dict) else None,
+                files=files,
+                sampling_defaults=search if isinstance(search, dict) else None,
+                settings_not_applied=mapping("settings_not_applied"),
+                generation_config_differences=mapping("generation_config_differences"),
+                scrubbed=mapping("scrubbed"),
+                probe=mapping("probe"),
+                limitations=tuple(str(t) for t in value.get("limitations") or ()),
+            ),
+            None,
+        )
+
+
+# -- the result -----------------------------------------------------------------------------------
+
+
+@dataclass
+class OnnxExport:
+    """One attempted recipe: its checks, and the folder when it was published."""
+
+    recipe: str
+    checks: CheckSet
+    folder: Path | None = None
+    files: FolderDigest | None = None
+
+    @property
+    def outcome(self) -> Outcome:
+        return self.checks.outcome
+
+    @property
+    def published(self) -> bool:
+        return self.folder is not None
+
+    @property
+    def verified(self) -> bool:
+        return False
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "recipe": self.recipe,
-            "folder": str(self.folder),
-            "shipped_bytes": self.shipped_bytes,
-            "files": self.files,
-            "verified": False,
+            "outcome": self.outcome.value,
+            "published": self.published,
+            "folder": str(self.folder) if self.folder is not None else None,
+            "shipped_bytes": self.files.total_bytes if self.files is not None else None,
+            "files": self.files.as_dict() if self.files is not None else None,
+            "checks": self.checks.as_dict(),
+            "verified": self.verified,
         }
 
 
 @dataclass
 class OnnxExportResult:
     request: OnnxExportRequest
+    # The request's and the environment's checks; each recipe's are on its export.
     checks: CheckSet = field(default_factory=lambda: CheckSet(name="convert:onnx"))
     family: str | None = None
     identity: str | None = None
-    prompt_mode: str | None = None
-    toolchain: dict[str, Any] | None = None
+    prompt_mode: PromptMode | None = None
+    toolchain: Any = None  # export.Toolchain; export imports this module's users, so not typed
     exports: list[OnnxExport] = field(default_factory=list)
+    not_attempted: tuple[str, ...] = ()
     limitations: list[str] = field(default_factory=list)
 
     @property
     def outcome(self) -> Outcome:
-        return self.checks.outcome
+        every = CheckSet(name="all", checks=list(self.checks.checks))
+        for export in self.exports:
+            every.checks.extend(export.checks.checks)
+        return every.outcome
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -309,26 +661,150 @@ class OnnxExportResult:
             "family": self.family,
             "family_measured": FAMILIES.get(self.family or ""),
             "identity": self.identity,
-            "prompt_mode": self.prompt_mode,
+            "prompt_mode": self.prompt_mode.value if self.prompt_mode else None,
             "exports": [e.as_dict() for e in self.exports],
+            "not_attempted": list(self.not_attempted),
             "request": self.request.as_dict(),
-            "toolchain": self.toolchain,
+            "toolchain": self.toolchain.as_dict() if self.toolchain is not None else None,
             "checks": self.checks.as_dict(),
             "limitations": list(self.limitations),
         }
 
 
-def _add(result: OnnxExportResult, events: EventStream, check: Check) -> Check:
-    result.checks.add(check)
+def _add(checks: CheckSet, events: EventStream, check: Check) -> Check:
+    checks.add(check)
     events.check(check)
     return check
 
 
-def _cannot(result: OnnxExportResult, events: EventStream, detail: str) -> OnnxExportResult:
+def _refuse(result: OnnxExportResult, events: EventStream, detail: str) -> OnnxExportResult:
     """A refusal of the request: could-not-check, nothing attempted."""
-    _add(result, events, Check.unchecked(REQUEST_CHECK, detail))
+    _add(result.checks, events, Check.unchecked(REQUEST_CHECK, detail))
+    result.not_attempted = tuple(result.request.recipes)
     events.stage_finished(result.outcome.value, attempted=0)
     return result
+
+
+# -- what the checkpoint is -----------------------------------------------------------------------
+
+
+def record_refusal(model: Path, record: Mapping[str, Any] | None) -> str | None:
+    """Why the checkpoint at `model` is not one this path serves as it was trained, or None."""
+    from litetune.embedding_tune import DIRECTION as EMBEDDING_DIRECTION
+
+    if (model / "adapter_config.json").exists():
+        return (
+            "the checkpoint is a LoRA adapter (it has adapter_config.json); --format onnx builds "
+            "a whole checkpoint: convert the merged model `tune` wrote"
+        )
+    if record is None:
+        return None
+    if record.get("direction") == EMBEDDING_DIRECTION:
+        return "the checkpoint is an embedding one; --format onnx builds generation models"
+    if record.get("decision") is not None:
+        return (
+            "the checkpoint records a decision; a decision is measured by option scoring, which "
+            "this path has no runtime side for"
+        )
+    if record.get("delivery") == "adapter":
+        return (
+            "the checkpoint records that `tune` delivered an adapter; --format onnx builds a "
+            "whole checkpoint"
+        )
+    if record.get("declarations_sha256"):
+        return (
+            "the checkpoint records tool declarations: onnxruntime-genai 0.20.0's template "
+            "engine failed on a template given tools (FunctionGemma's, measured 2026-12-06), and "
+            "no tool path is measured on ONNX"
+        )
+    mode = record.get("prompt_mode")
+    if mode is not None and mode != PromptMode.RUNTIME_RENDERED.value:
+        return (
+            f"the checkpoint was trained on {mode!r} prompts, and onnxruntime-genai renders every "
+            "prompt through the folder's chat template, as an app does; verify measures only "
+            "runtime_rendered on this path"
+        )
+    return None
+
+
+def _normalised(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower())
+
+
+def size_of(text: str) -> Size | None:
+    """The `SIZES` entry whose name `text` carries."""
+    normalised = _normalised(text)
+    return next((s for s in SIZES if re.search(s.pattern, normalised)), None)
+
+
+def family_refusal(family: str | None, identity: str) -> str | None:
+    """Why a checkpoint of `family`, named `identity`, is not converted to ONNX, or None."""
+    shown = shareable_name(identity)
+    if family in FAMILIES:
+        return None if size_of(identity) is not None else _size_refusal(shown)
+    if family is None:
+        if any(re.search(p, _normalised(identity)) for p in FAMILY_NAMES.values()):
+            return _size_refusal(shown)
+        return f"{shown}: {UNKNOWN_FAMILY_REFUSAL}"
+    if family in REFUSED_FAMILIES:
+        return f"{family}: {REFUSED_FAMILIES[family]}"
+    if family.startswith("gemma-4"):
+        return f"{family}: {GEMMA4_REFUSAL}"
+    return f"{family}: {UNKNOWN_FAMILY_REFUSAL}"
+
+
+def _size_refusal(shown: str) -> str:
+    return f"{shown}: this size is not one litetune's rules claim; --format onnx takes {ACCEPTED}"
+
+
+def config_refusal(model: Path, size: Size) -> str | None:
+    """Why the checkpoint's own config.json is not `size`'s, or None."""
+    try:
+        config = json.loads((model / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return f"the checkpoint's config.json could not be read: {type(exc).__name__}"
+    if not isinstance(config, dict):
+        return "the checkpoint's config.json is not an object"
+    seen = (config.get("model_type"), config.get("hidden_size"), config.get("num_hidden_layers"))
+    wanted = (size.model_type, size.hidden_size, size.num_hidden_layers)
+    if seen != wanted:
+        return (
+            f"the checkpoint is taken for {size.name}, and its config.json says model_type "
+            f"{seen[0]!r}, hidden_size {seen[1]!r}, {seen[2]!r} layers, where {size.name} has "
+            f"{wanted[0]!r}, {wanted[1]}, {wanted[2]}: it is not that model"
+        )
+    return None
+
+
+def _identify(request: OnnxExportRequest) -> tuple[models.ModelRules | None, str, str | None]:
+    """(rules, identity, refusal). The checkpoint's own identity first; `--base-model` only
+    where that is ambiguous or agrees with it."""
+    recorded = models.recorded_identity(request.model)
+    local = models.identify(request.model)
+    if not request.base_model:
+        return local, recorded or request.model, None
+    override = models.identify(request.base_model)
+    if recorded and not models.same_family(request.base_model, recorded):
+        return (
+            None,
+            "",
+            f"--base-model says {shareable_name(request.base_model)!r} and the checkpoint "
+            f"records {shareable_name(recorded)!r}, different families; litetune will not pick "
+            "one",
+        )
+    ambiguous = local is None or local.family == "gemma3-text-unidentified"
+    if not ambiguous and (override is None or local is None or override.family != local.family):
+        return (
+            None,
+            "",
+            f"--base-model says {shareable_name(request.base_model)!r}, and the checkpoint "
+            f"itself is {local.family if local else 'unknown'}; an override is taken only where "
+            "the checkpoint does not say what it is",
+        )
+    return override, request.base_model, None
+
+
+# -- the run --------------------------------------------------------------------------------------
 
 
 def run_onnx_export(
@@ -348,69 +824,64 @@ def run_onnx_export(
     if problem is None and not env.ready:
         problem = env.refusal()
     if problem:
-        return _cannot(result, events, problem)
+        return _refuse(result, events, problem)
     model = Path(request.model)
     if not model.is_dir():
-        return _cannot(
+        return _refuse(
             result,
             events,
-            f"--format onnx reads a local checkpoint directory, and {request.model} is not one "
-            "(a Hub id is not downloaded here)",
+            f"--format onnx reads a local checkpoint directory, and "
+            f"{shareable_name(request.model)} is not one (a Hub id is not downloaded here)",
         )
     try:
         read = models.read_training_record(request.model)
     except (OSError, ValueError) as exc:
-        return _cannot(result, events, f"{request.model}: its litetune.json: {exc}")
+        return _refuse(result, events, f"its litetune.json cannot be read: {type(exc).__name__}")
     record = read[0] if read else None
     refused = record_refusal(model, record)
     if refused:
-        return _cannot(result, events, refused)
-    recorded = models.recorded_identity(request.model)
-    if request.base_model and recorded and not models.same_family(request.base_model, recorded):
-        return _cannot(
-            result,
-            events,
-            f"--base-model says {request.base_model!r} but the checkpoint records {recorded!r}, "
-            "and they are different families; litetune will not pick one",
-        )
-    rules = models.identify(request.base_model or request.model)
-    result.family = rules.family if rules is not None else None
-    result.identity = request.base_model or recorded or request.model
-    refused = family_refusal(result.family)
+        return _refuse(result, events, refused)
+    rules, identity, refused = _identify(request)
     if refused:
-        return _cannot(result, events, refused)
+        return _refuse(result, events, refused)
+    result.family = rules.family if rules is not None else None
+    result.identity = shareable_name(identity)
+    refused = family_refusal(result.family, identity)
+    if refused:
+        return _refuse(result, events, refused)
+    size = size_of(identity)
+    assert size is not None
+    refused = config_refusal(model, size)
+    if refused:
+        return _refuse(result, events, refused)
     mode = (record or {}).get("prompt_mode")
-    result.prompt_mode = mode if isinstance(mode, str) else None
+    result.prompt_mode = PromptMode(mode) if mode is not None else None
     for recipe in request.recipes:
         target = request.dir_for(recipe)
         if target.exists() or target.is_symlink():
-            return _cannot(
+            return _refuse(
                 result,
                 events,
                 f"{target} already exists; nothing is written over it. Use another --output-dir",
             )
     _add(
-        result,
+        result.checks,
         events,
         Check.passed(
             REQUEST_CHECK,
-            f"{result.family} ({result.identity}), recipes {', '.join(request.recipes)}",
+            f"{result.family} ({result.identity}, {size.name}), recipes "
+            f"{', '.join(request.recipes)}",
         ),
     )
     broken = models.provenance_error(request.model)
     if broken:
         result.limitations.append(broken)
-    result.limitations.append(f"measured on this path before: {FAMILIES[result.family or '']}")
+    result.limitations.append(FAMILIES[result.family or ""])
     if result.prompt_mode is None:
         result.limitations.append(
             "the checkpoint has no litetune.json naming its prompt mode; the folder's runtime "
             "renders every prompt through the chat template, which is right only for a "
             "checkpoint trained on rendered prompts"
-        )
-    elif result.prompt_mode != "runtime_rendered":
-        result.limitations.append(
-            f"the checkpoint was trained {result.prompt_mode}, and an app renders each prompt "
-            "through the folder's chat template; verify refuses to measure it that way"
         )
 
     try:
@@ -421,36 +892,36 @@ def run_onnx_export(
         return _env_failed(result, events, f"{env.name}: {type(exc).__name__}: {exc}")
     if not env.ready:
         return _env_failed(result, events, f"environment {env.name!r} {env.unready_detail}")
-    _add(result, events, Check.passed(ENV_CHECK, f"{env.name} ({env.identity}) ready"))
-    toolchain = resolve_toolchain(env)
-    result.toolchain = toolchain.as_dict()
-    if not toolchain.available:
+    _add(result.checks, events, Check.passed(ENV_CHECK, f"{env.name} ({env.identity}) ready"))
+    result.toolchain = resolve_toolchain(env)
+    if not result.toolchain.available:
         result.limitations.append(
             f"which versions the {env.name} environment holds was not read: "
-            f"{toolchain.unresolved_reason}"
+            f"{result.toolchain.unresolved_reason}"
         )
-
     try:
         request.output_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         logger.exception("could not make %s", request.output_dir)
         _add(
-            result,
+            result.checks,
             events,
-            Check.unchecked(REQUEST_CHECK, f"{request.output_dir} could not be made: {exc}"),
+            Check.unchecked(OUTPUT_CHECK, f"{request.output_dir} could not be made: {exc}"),
         )
+        result.not_attempted = tuple(request.recipes)
         events.stage_finished(result.outcome.value, attempted=0)
         return result
-    attempted = 0
     for recipe in request.recipes:
-        attempted += 1
-        _build_one(request, result, events, recipe)
-    events.stage_finished(result.outcome.value, attempted=attempted)
+        export = OnnxExport(recipe=recipe, checks=CheckSet(name=f"convert:onnx:{recipe}"))
+        result.exports.append(export)
+        _build_one(request, result, export, events)
+    events.stage_finished(result.outcome.value, attempted=len(result.exports))
     return result
 
 
 def _env_failed(result: OnnxExportResult, events: EventStream, detail: str) -> OnnxExportResult:
-    _add(result, events, Check.unchecked(ENV_CHECK, detail))
+    _add(result.checks, events, Check.unchecked(ENV_CHECK, detail))
+    result.not_attempted = tuple(result.request.recipes)
     result.limitations.append(f"nothing was built: {detail}")
     events.stage_finished(result.outcome.value, attempted=0)
     return result
@@ -460,7 +931,7 @@ class _RecipeStopped(Exception):
     """One recipe's build stopped; its check is already recorded."""
 
 
-@dataclass
+@dataclass(frozen=True)
 class _Staging:
     root: Path
 
@@ -473,37 +944,49 @@ class _Staging:
         return self.root / "cache"
 
 
+def _needles(request: OnnxExportRequest, staging: _Staging) -> list[bytes]:
+    """Every local path this run knows of, in the forms `local_paths` gives."""
+    recorded = models.recorded_identity(request.model)
+    return local_paths(
+        request.model,
+        staging.root,
+        request.output_dir,
+        request.base_model if is_local_path(request.base_model) else None,
+        recorded if is_local_path(recorded) else None,
+    )
+
+
 def _build_one(
-    request: OnnxExportRequest, result: OnnxExportResult, events: EventStream, recipe: str
+    request: OnnxExportRequest, result: OnnxExportResult, export: OnnxExport, events: EventStream
 ) -> None:
-    """Build, probe, scrub and publish one recipe. Every outcome is a check in `result`."""
+    """Build, probe, scrub and publish one recipe. Every outcome is a check on `export`."""
+    recipe = export.recipe
     staging = _Staging(request.output_dir / f".{recipe}.partial-{os.getpid()}")
     try:
         staging.root.mkdir()
     except OSError as exc:
         _add(
-            result,
+            export.checks,
             events,
             Check.unchecked(
-                BUILD_CHECK.format(recipe=recipe),
-                f"the staging folder {staging.root} could not be made: {exc}",
+                BUILD_CHECK.format(recipe=recipe), f"the staging folder could not be made: {exc}"
             ),
         )
         return
     try:
-        _build(request, result, events, recipe, staging)
-        scrubbed = _scrub(result, events, recipe, staging)
-        probe = _probe(request, result, events, recipe, staging)
-        files = _checked_files(request, result, events, recipe, staging, scrubbed)
-        report = _folder_report(request, result, recipe, staging, files, scrubbed, probe)
-        _publish(request, result, events, recipe, staging, files, report)
+        _build(request, export, events, staging)
+        scrubbed = _scrub(export, events, staging)
+        probe = _probe(request, export, events, staging)
+        needles = _needles(request, staging)
+        files = _checked_files(export, events, staging, scrubbed, needles)
+        report = _folder_report(request, result, export, staging, files, scrubbed, probe, needles)
+        _publish(request, export, events, staging, files, report, needles)
     except _RecipeStopped:
         pass
-    except OSError as exc:
-        # A file the run itself writes or reads could not be: nothing about the model.
+    except Exception as exc:  # noqa: BLE001 -- one recipe's fault must not lose the others'
         logger.exception("building %s stopped", recipe)
         _add(
-            result,
+            export.checks,
             events,
             Check.unchecked(
                 FOLDER_CHECK.format(recipe=recipe),
@@ -548,58 +1031,62 @@ def recorded_argv(recipe: str) -> list[str]:
     return builder_argv(Path("<checkpoint>"), Path(f"<output>/{recipe}"), Path("<cache>"), recipe)
 
 
+def _stop(checks: CheckSet, events: EventStream, check: Check) -> NoReturn:
+    _add(checks, events, check)
+    raise _RecipeStopped(check.name)
+
+
 def _build(
-    request: OnnxExportRequest,
-    result: OnnxExportResult,
-    events: EventStream,
-    recipe: str,
-    staging: _Staging,
+    request: OnnxExportRequest, export: OnnxExport, events: EventStream, staging: _Staging
 ) -> None:
-    name = BUILD_CHECK.format(recipe=recipe)
-    argv = builder_argv(Path(request.model).absolute(), staging.out, staging.cache, recipe)
-    events.note(f"building {recipe} with onnxruntime-genai's model builder", recipe=recipe)
+    name = BUILD_CHECK.format(recipe=export.recipe)
+    argv = builder_argv(Path(request.model).absolute(), staging.out, staging.cache, export.recipe)
+    events.note(f"building {export.recipe} with onnxruntime-genai's builder", recipe=export.recipe)
     try:
         proc = request.build_env.run(argv, timeout=request.timeout_s, env={"HF_HUB_OFFLINE": "1"})
     except subprocess.TimeoutExpired:
-        _stop(result, events, Check.unchecked(name, f"no result within {request.timeout_s}s"))
+        _stop(
+            export.checks, events, Check.unchecked(name, f"no result within {request.timeout_s}s")
+        )
     except OSError as exc:
         _stop(
-            result,
+            export.checks,
             events,
             Check.unchecked(name, f"the builder could not be started: {type(exc).__name__}: {exc}"),
         )
     said = (proc.stderr or "").strip()[-600:] or "no stderr"
     reading = read_returncode(proc.returncode)
     if not reading.conclusive:
-        _stop(result, events, Check.unchecked(name, f"{reading.describe('the builder')}: {said}"))
+        _stop(
+            export.checks,
+            events,
+            Check.unchecked(name, f"{reading.describe('the builder')}: {said}"),
+        )
     if proc.returncode != 0:
-        _stop(result, events, Check.failed(name, f"the builder exited {proc.returncode}: {said}"))
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"the builder exited {proc.returncode}: {said}"),
+        )
     missing = [n for n in (GENAI_CONFIG, "model.onnx") if not (staging.out / n).is_file()]
     if missing:
         _stop(
-            result,
+            export.checks,
             events,
             Check.failed(name, f"the builder exited 0 and wrote no {', '.join(missing)}"),
         )
-    _add(result, events, Check.passed(name, f"-p {RECIPES[recipe]} -e {EXECUTION_PROVIDER}"))
+    _add(export.checks, events, Check.passed(name, f"-p {RECIPES[export.recipe]} -e cpu"))
 
 
-def _stop(result: OnnxExportResult, events: EventStream, check: Check) -> NoReturn:
-    _add(result, events, check)
-    raise _RecipeStopped(check.name)
-
-
-def _scrub(
-    result: OnnxExportResult, events: EventStream, recipe: str, staging: _Staging
-) -> dict[str, list[str]]:
+def _scrub(export: OnnxExport, events: EventStream, staging: _Staging) -> dict[str, list[str]]:
     try:
         return scrub_vocab_file(staging.out)
     except (OSError, ValueError) as exc:
         _stop(
-            result,
+            export.checks,
             events,
             Check.failed(
-                FOLDER_CHECK.format(recipe=recipe),
+                FOLDER_CHECK.format(recipe=export.recipe),
                 f"the builder's {TOKENIZER_CONFIG} could not be read: {exc}",
             ),
         )
@@ -609,10 +1096,8 @@ def scrub_vocab_file(folder: Path) -> dict[str, list[str]]:
     """Remove `vocab_file` from the folder's tokenizer_config.json. Returns what was removed,
     by file and key name; never the value, which is a local path.
 
-    The builder copies the checkpoint's tokenizer_config.json, and `tune` writes an absolute
-    `vocab_file` there (`export.repair_vocab_file`); the folder carries no tokenizer.model for
-    it to name, and onnxruntime-genai reads tokenizer.json. Raises `ValueError` for a file that
-    is not a JSON object."""
+    The folder carries no tokenizer.model for it to name, and onnxruntime-genai reads
+    tokenizer.json. Raises `ValueError` for a file that is not a JSON object."""
     path = folder / TOKENIZER_CONFIG
     if not path.is_file():
         return {}
@@ -626,83 +1111,29 @@ def scrub_vocab_file(folder: Path) -> dict[str, list[str]]:
     return {TOKENIZER_CONFIG: ["vocab_file"]}
 
 
-def local_paths(*paths: Path) -> list[bytes]:
-    """The byte strings a file would carry if it named one of `paths`: each as given made
-    absolute, resolved, and as JSON writes it (a Windows path's backslashes doubled)."""
-    found: list[str] = []
-    for path in paths:
-        for variant in (str(path.absolute()), str(path.resolve())):
-            for text in (variant, json.dumps(variant)[1:-1]):
-                if text not in found:
-                    found.append(text)
-    return [text.encode("utf-8") for text in found]
-
-
-_CHUNK = 1 << 20
-
-
-def digest_and_search(path: Path, needles: Sequence[bytes]) -> tuple[str, int, list[bytes]]:
-    """The file's sha256 and size, and which of `needles` it contains, in one read."""
-    import hashlib
-
-    digest = hashlib.sha256()
-    found: list[bytes] = []
-    overlap = max((len(n) for n in needles), default=1) - 1
-    tail = b""
-    size = 0
-    with path.open("rb") as handle:
-        while chunk := handle.read(_CHUNK):
-            digest.update(chunk)
-            size += len(chunk)
-            window = tail + chunk
-            found.extend(n for n in needles if n not in found and n in window)
-            tail = window[-overlap:] if overlap else b""
-    return digest.hexdigest(), size, found
-
-
-def folder_digests(
-    folder: Path, needles: Sequence[bytes] = ()
-) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]]]:
-    """Every file under `folder` but its report: {relative name: {bytes, sha256}}, and the
-    files holding one of `needles`, with the ones they hold."""
-    files: dict[str, dict[str, Any]] = {}
-    leaks: dict[str, list[str]] = {}
-    for path in sorted(p for p in folder.rglob("*") if p.is_file()):
-        name = path.relative_to(folder).as_posix()
-        if name == REPORT_NAME:
-            continue
-        sha, size, found = digest_and_search(path, needles)
-        files[name] = {"bytes": size, "sha256": sha}
-        if found:
-            leaks[name] = [n.decode("utf-8", "replace") for n in found]
-    return files, leaks
-
-
 def _checked_files(
-    request: OnnxExportRequest,
-    result: OnnxExportResult,
+    export: OnnxExport,
     events: EventStream,
-    recipe: str,
     staging: _Staging,
     scrubbed: dict[str, list[str]],
-) -> dict[str, dict[str, Any]]:
-    name = FOLDER_CHECK.format(recipe=recipe)
-    needles = local_paths(Path(request.model), staging.root, request.output_dir)
+    needles: Sequence[bytes],
+) -> FolderDigest:
+    name = FOLDER_CHECK.format(recipe=export.recipe)
     files, leaks = folder_digests(staging.out, needles)
     if leaks:
         # Which file, never which path: the path is what must not travel.
         _stop(
-            result,
+            export.checks,
             events,
             Check.failed(
                 name,
-                f"{', '.join(sorted(leaks))} name a local path (the checkpoint's or the output "
-                "folder's); nothing was published",
+                f"{', '.join(sorted(leaks))} name a local path (the checkpoint's, the base "
+                "model's, the output folder's or the home folder's); nothing was published",
             ),
         )
     removed = ", ".join(f"{k} from {f}" for f, keys in scrubbed.items() for k in keys)
     _add(
-        result,
+        export.checks,
         events,
         Check.passed(
             name,
@@ -713,244 +1144,233 @@ def _checked_files(
     return files
 
 
+# -- the probe ------------------------------------------------------------------------------------
+
+
+class ProbeSpec(TypedDict):
+    folder: str
+    checkpoint: str
+    answer: str
+
+
+# Where a probe stopped, and which of those are statements about the folder.
+PROBE_PHASES: Final = ("import", "hf_tokenizer", "og_load", "og_render", "compare")
+FOLDER_PHASES: Final = frozenset({"og_load", "og_render", "compare"})
+
+
 def _probe(
-    request: OnnxExportRequest,
-    result: OnnxExportResult,
-    events: EventStream,
-    recipe: str,
-    staging: _Staging,
+    request: OnnxExportRequest, export: OnnxExport, events: EventStream, staging: _Staging
 ) -> dict[str, Any]:
     """Load the folder as an app does, render and encode one message through it, and compare
     that with transformers' rendering of the checkpoint's own tokenizer."""
-    name = PROBE_CHECK.format(recipe=recipe)
-    script, spec, answer = (
-        staging.root / "onnx_probe.py",
-        staging.root / "probe_spec.json",
-        staging.root / "probe_answer.json",
-    )
+    name = PROBE_CHECK.format(recipe=export.recipe)
+    script = staging.root / PROBE_SCRIPT_NAME
+    spec_path, answer = staging.root / "probe_spec.json", staging.root / "probe_answer.json"
     script.write_text(_PROBE_SCRIPT, encoding="utf-8")
-    spec.write_text(
-        json.dumps(
-            {
-                "folder": str(staging.out),
-                "checkpoint": str(Path(request.model).absolute()),
-                "answer": str(answer),
-            }
-        ),
-        encoding="utf-8",
-    )
+    spec: ProbeSpec = {
+        "folder": str(staging.out),
+        "checkpoint": str(Path(request.model).absolute()),
+        "answer": str(answer),
+    }
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
     try:
         proc = request.build_env.run(
-            ["python", str(script), str(spec)],
+            ["python", str(script), str(spec_path)],
             timeout=PROBE_TIMEOUT_S,
             env={"HF_HUB_OFFLINE": "1"},
         )
     except subprocess.TimeoutExpired:
-        _stop(result, events, Check.unchecked(name, f"no result within {PROBE_TIMEOUT_S}s"))
+        _stop(export.checks, events, Check.unchecked(name, f"no result within {PROBE_TIMEOUT_S}s"))
     except OSError as exc:
         _stop(
-            result,
+            export.checks,
             events,
             Check.unchecked(name, f"the probe could not be started: {type(exc).__name__}: {exc}"),
         )
     said = (proc.stderr or "").strip()[-600:] or "no stderr"
     reading = read_returncode(proc.returncode)
     if not reading.conclusive:
-        _stop(result, events, Check.unchecked(name, f"{reading.describe('the probe')}: {said}"))
+        _stop(
+            export.checks,
+            events,
+            Check.unchecked(name, f"{reading.describe('the probe')}: {said}"),
+        )
+    if proc.returncode != 0:
+        _stop(
+            export.checks,
+            events,
+            Check.unchecked(name, f"the probe exited {proc.returncode}: {said}"),
+        )
     try:
         got = json.loads(answer.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         _stop(
-            result,
+            export.checks,
             events,
-            Check.unchecked(
-                name, f"the probe exited {proc.returncode} with no answer ({exc}): {said}"
-            ),
+            Check.unchecked(name, f"the probe exited 0 with no readable answer ({exc}): {said}"),
         )
-    if not isinstance(got, dict):
-        _stop(
-            result,
-            events,
-            Check.unchecked(name, f"the probe's answer is not an object: {got!r:.200}"),
-        )
-    if not got.get("ok"):
-        _stop(
-            result,
-            events,
-            Check.failed(
-                name,
-                f"onnxruntime-genai could not load or render with the folder: "
-                f"{str(got.get('reason'))[-600:]}",
-            ),
-        )
-    if not got.get("same_text") or not got.get("same_ids"):
-        _stop(
-            result,
-            events,
-            Check.failed(
-                name,
-                "onnxruntime-genai renders one message differently from transformers with the "
-                f"checkpoint's tokenizer (text identical: {bool(got.get('same_text'))}, ids "
-                f"identical: {bool(got.get('same_ids'))}); an app would send the model a prompt "
-                "it was not trained on",
-                observed={k: got.get(k) for k in ("og_tail", "hf_tail", "og_ids", "hf_ids")},
-            ),
-        )
-    probe = {
+    check = probe_verdict(name, got)
+    if check.outcome is not Outcome.PASSED:
+        _stop(export.checks, events, check)
+    _add(export.checks, events, check)
+    return {
         "versions": got.get("versions"),
-        "sentinel_tokens": len(got.get("og_ids") or []),
+        "sentinel_tokens": len(got["og_ids"]),
         "rendering_matches_transformers": True,
     }
-    _add(
-        result,
-        events,
-        Check.passed(
+
+
+def _ids(value: Any) -> bool:
+    return isinstance(value, list) and all(
+        isinstance(i, int) and not isinstance(i, bool) for i in value
+    )
+
+
+def probe_verdict(name: str, got: Any) -> Check:
+    """The probe's answer as a check: failed only for what the folder did, could-not-check for
+    anything the harness did or an answer that is not one."""
+    if not isinstance(got, dict):
+        return Check.unchecked(name, f"the probe's answer is not an object: {got!r:.200}")
+    if got.get("ok") is not True:
+        phase = got.get("phase")
+        reason = str(got.get("reason"))[-600:]
+        if phase in FOLDER_PHASES:
+            return Check.failed(
+                name, f"onnxruntime-genai stopped at {phase} on the folder: {reason}"
+            )
+        return Check.unchecked(name, f"the probe stopped at {phase!r}, not at the folder: {reason}")
+    same_text, same_ids = got.get("same_text"), got.get("same_ids")
+    if not (isinstance(same_text, bool) and isinstance(same_ids, bool)) or not (
+        _ids(got.get("og_ids")) and _ids(got.get("hf_ids"))
+    ):
+        return Check.unchecked(name, "the probe's answer does not say what it compared")
+    if same_text is True and same_ids is True:
+        versions = got.get("versions")
+        version = versions.get("onnxruntime-genai") if isinstance(versions, dict) else None
+        return Check.passed(
             name,
-            f"onnxruntime-genai {(got.get('versions') or {}).get('onnxruntime-genai')} loaded the "
-            "folder and rendered one message as transformers does, text and ids",
-        ),
+            f"onnxruntime-genai {version} loaded the folder and rendered one message as "
+            "transformers does, text and ids",
+        )
+    return Check.failed(
+        name,
+        "onnxruntime-genai renders one message differently from transformers with the "
+        f"checkpoint's tokenizer (text identical: {same_text}, ids identical: {same_ids}); an "
+        "app would send the model a prompt it was not trained on",
+        observed={k: got.get(k) for k in ("og_tail", "hf_tail", "og_ids", "hf_ids")},
     )
-    return probe
 
 
-def sampling_defaults(folder: Path) -> dict[str, Any] | None:
-    """genai_config.json's `search` block: the settings an app reads, as the builder copied
-    them from the checkpoint."""
-    try:
-        config = json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        logger.exception("could not read %s", folder / GENAI_CONFIG)
-        return None
-    search = config.get("search") if isinstance(config, dict) else None
-    return dict(search) if isinstance(search, dict) else None
-
-
-def sampling_limitation(search: Mapping[str, Any] | None) -> str | None:
-    """What an app gets from the folder's search block that verify does not measure."""
-    if not search:
-        return None
-    applied = {
-        k: search[k]
-        for k in ("do_sample", "top_k", "top_p", "temperature", "repetition_penalty")
-        if k in search
-    }
-    sampling = search.get("do_sample") is True
-    penalty = search.get("repetition_penalty") not in (None, 1.0)
-    if not sampling and not penalty:
-        return None
-    shown = ", ".join(f"{k} {v}" for k, v in applied.items())
-    return (
-        f"genai_config.json carries the checkpoint's generation settings ({shown}), copied by "
-        "the builder and left there because an app reads them: an app that honours them "
-        + ("samples" if sampling else "penalises repetition")
-        + ", while verify measures greedy decoding with repetition_penalty 1.0"
-    )
+# -- the report and the publish -------------------------------------------------------------------
 
 
 def _folder_report(
     request: OnnxExportRequest,
     result: OnnxExportResult,
-    recipe: str,
+    export: OnnxExport,
     staging: _Staging,
-    files: dict[str, dict[str, Any]],
+    files: FolderDigest,
     scrubbed: dict[str, list[str]],
     probe: dict[str, Any],
-) -> dict[str, Any]:
+    needles: Sequence[bytes],
+) -> OnnxFolderReport:
     """The convert.json written into the folder: the result for this recipe, with no local
     path in it (the folder is the thing that is shared)."""
-    search = sampling_defaults(staging.out)
-    needles = local_paths(Path(request.model), staging.root, request.output_dir)
-    shareable = [t for t in result.limitations if not any(n in t.encode("utf-8") for n in needles)]
+    search, unread = read_search(staging.out)
+    differences = generation_config_differences(search, Path(request.model))
+
+    def local(text: str) -> bool:
+        return any(n in text.encode("utf-8") for n in needles)
+
+    shareable = [t for t in result.limitations if not local(t)]
     limitations = [NOT_VERIFIED, CPU_ONLY, *shareable]
     if len(shareable) < len(result.limitations):
-        limitations.append(
-            "a note naming a local path is left out of this file; the convert run's own report "
-            "(--json) carries it"
-        )
+        limitations.append(PATH_LEFT_OUT)
+    if unread:
+        limitations.append(f"which settings an app gets from the folder is not known: {unread}")
     said = sampling_limitation(search)
     if said:
         limitations.append(said)
+    if differences:
+        shown = ", ".join(
+            f"{k} {json.dumps(v['folder'])} (the checkpoint's generation_config.json: "
+            f"{json.dumps(v['checkpoint'])})"
+            for k, v in differences.items()
+        )
+        limitations.append(
+            f"the builder's search block differs from the checkpoint's generation config: {shown}"
+        )
     if result.family == "gemma-3-text":
         limitations.append(GEMMA3_LATER_TURNS)
-    recipe_checks = [
-        c.as_dict()
-        for c in result.checks.checks
-        if c.name in (REQUEST_CHECK, ENV_CHECK) or c.name.endswith(f" {recipe}")
-    ]
-    toolchain = result.toolchain or {}
-    return {
-        "schema": ONNX_SCHEMA,
-        "direction": "llm",
-        "kind": "onnx",
-        "verified": False,
-        "unverified_reason": NOT_VERIFIED,
-        "outcome": Outcome.PASSED.value,
-        "checks": recipe_checks,
-        "request": {
-            "model": Path(request.model).name,
-            "base_model": request.base_model,
-            "recipe": recipe,
+    checks = [*result.checks.checks, *export.checks.checks]
+    so_far = CheckSet(name="so far", checks=list(checks))
+    toolchain = result.toolchain
+    return OnnxFolderReport(
+        recipe=export.recipe,
+        family=result.family or "",
+        identity=result.identity or "",
+        prompt_mode=result.prompt_mode.value if result.prompt_mode else None,
+        outcome=so_far.outcome.value,
+        checks=tuple(
+            c.as_dict() if not local(c.detail) else {**c.as_dict(), "detail": PATH_LEFT_OUT}
+            for c in checks
+        ),
+        request={
+            "model": shareable_name(request.model),
+            "base_model": shareable_name(request.base_model) if request.base_model else None,
+            "recipe": export.recipe,
             "timeout_s": request.timeout_s,
         },
-        "environment": {"name": request.build_env.name, "identity": request.build_env.identity},
-        "toolchain": toolchain.get("resolved"),
-        "family": result.family,
-        "family_measured": FAMILIES.get(result.family or ""),
-        "identity": result.identity,
-        "prompt_mode": result.prompt_mode,
-        "recipe": recipe,
-        "builder": {
-            "argv": recorded_argv(recipe),
-            "precision": RECIPES[recipe],
-            "execution_provider": EXECUTION_PROVIDER,
-        },
-        "files": files,
-        "shipped_bytes": sum(int(e["bytes"]) for e in files.values()),
-        "sampling_defaults": search,
-        "scrubbed": scrubbed,
-        "probe": probe,
-        "limitations": limitations,
-    }
+        environment={"name": request.build_env.name, "identity": request.build_env.identity},
+        toolchain=dict(toolchain.resolved) if toolchain is not None else None,
+        files=files,
+        sampling_defaults=search,
+        settings_not_applied=settings_not_applied(search),
+        generation_config_differences=differences,
+        scrubbed=scrubbed,
+        probe=probe,
+        limitations=tuple(limitations),
+    )
 
 
 def _publish(
     request: OnnxExportRequest,
-    result: OnnxExportResult,
+    export: OnnxExport,
     events: EventStream,
-    recipe: str,
     staging: _Staging,
-    files: dict[str, dict[str, Any]],
-    report: dict[str, Any],
+    files: FolderDigest,
+    report: OnnxFolderReport,
+    needles: Sequence[bytes],
 ) -> None:
-    name = PUBLISH_CHECK.format(recipe=recipe)
-    text = json.dumps(report, indent=2, ensure_ascii=False, default=str) + "\n"
-    leaked = [
-        n
-        for n in local_paths(Path(request.model), staging.root, request.output_dir)
-        if n in text.encode("utf-8")
-    ]
-    if leaked:
+    name = PUBLISH_CHECK.format(recipe=export.recipe)
+    text = json.dumps(report.as_dict(), indent=2, ensure_ascii=False, default=str) + "\n"
+    if any(n in text.encode("utf-8") for n in needles):
         # A defect here, not in the model: the report is built from names, not paths.
-        _stop(result, events, Check.unchecked(name, "the report would name a local path"))
-    (staging.out / REPORT_NAME).write_text(text, encoding="utf-8")
-    target = request.dir_for(recipe)
+        _stop(export.checks, events, Check.unchecked(name, "the report would name a local path"))
+    target = request.dir_for(export.recipe)
     try:
-        # Atomic on one filesystem, and refused by the OS where `target` is a non-empty
-        # folder; checked first because an empty one would be replaced.
-        if target.exists() or target.is_symlink():
-            raise FileExistsError(f"{target} appeared while the recipe was built")
-        os.rename(staging.out, target)
+        # `mkdir` fails when anything is at `target`, so the files go into a folder this run
+        # created; convert.json goes in last, so a folder without it was not finished.
+        os.mkdir(target)
     except OSError as exc:
-        logger.exception("publishing %s failed", target)
-        _stop(result, events, Check.unchecked(name, f"{type(exc).__name__}: {exc}"))
-    export = OnnxExport(recipe=recipe, folder=target, files=files, report=report)
-    result.exports.append(export)
+        _stop(
+            export.checks,
+            events,
+            Check.unchecked(name, f"{target} could not be created for this run: {exc}"),
+        )
+    for entry in sorted(staging.out.iterdir()):
+        os.rename(entry, target / entry.name)
+    (target / REPORT_NAME).write_text(text, encoding="utf-8")
+    export.folder, export.files = target, files
     _add(
-        result,
+        export.checks,
         events,
-        Check.passed(name, f"{target} ({export.shipped_bytes:,} bytes in {len(files)} files)"),
+        Check.passed(name, f"{target} ({files.total_bytes:,} bytes in {len(files)} files)"),
     )
-    events.artifact(str(target), name=f"onnx {recipe}", verified=False)
+    events.artifact(str(target), name=f"onnx {export.recipe}", verified=False)
+
+
+# -- reading a folder back ------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -958,25 +1378,23 @@ class OnnxFolder:
     """A folder onnxruntime-genai loads, as `verify` sees it."""
 
     path: Path
-    # The convert.json in it when it is this module's, else None.
-    report: dict[str, Any] | None
-    # Why the report is missing or does not describe the files beside it; None when it does.
+    files: FolderDigest | None
+    # The convert.json in it, when it is this module's and describes these files.
+    report: OnnxFolderReport | None
+    # Why there is no report; None when there is one.
     report_problem: str | None
-    files: dict[str, dict[str, Any]]
 
     @property
     def family(self) -> str | None:
-        value = (self.report or {}).get("family")
-        return value if isinstance(value, str) else None
+        return self.report.family if self.report is not None else None
 
     @property
     def recipe(self) -> str | None:
-        value = (self.report or {}).get("recipe")
-        return value if isinstance(value, str) else None
+        return self.report.recipe if self.report is not None else None
 
     @property
     def convert_json_matches(self) -> bool:
-        return self.report is not None and self.report_problem is None
+        return self.report is not None
 
 
 def is_onnx_folder(path: Path) -> bool:
@@ -984,9 +1402,19 @@ def is_onnx_folder(path: Path) -> bool:
     return path.is_dir() and (path / GENAI_CONFIG).is_file()
 
 
+def onnx_subfolders(path: Path) -> list[str]:
+    """The folders inside `path` that are ONNX folders: a convert output root's recipes."""
+    if not path.is_dir() or is_onnx_folder(path):
+        return []
+    try:
+        return sorted(p.name for p in path.iterdir() if is_onnx_folder(p))
+    except OSError:
+        return []
+
+
 def onnx_folder(path: Path) -> OnnxFolder | None:
-    """`path` as an ONNX folder, with its files hashed and its report read; None when it is
-    not one (`is_onnx_folder`)."""
+    """`path` as an ONNX folder, its files hashed once and its report read; None when it is not
+    one (`is_onnx_folder`)."""
     if not is_onnx_folder(path):
         return None
     try:
@@ -994,31 +1422,29 @@ def onnx_folder(path: Path) -> OnnxFolder | None:
     except OSError as exc:
         logger.exception("could not read the files of %s", path)
         return OnnxFolder(
-            path=path,
-            report=None,
-            report_problem=f"its files could not be read ({type(exc).__name__}: {exc})",
-            files={},
+            path, None, None, f"its files could not be read ({type(exc).__name__}: {exc})"
         )
     report_path = path / REPORT_NAME
-    report: dict[str, Any] | None = None
-    problem: str | None = None
     if not report_path.is_file():
-        problem = f"{path} has no {REPORT_NAME}, so what built it is not recorded"
-    else:
-        try:
-            loaded = json.loads(report_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
-            loaded, problem = None, f"its {REPORT_NAME} cannot be read: {exc}"
-        if isinstance(loaded, dict) and loaded.get("schema") == ONNX_SCHEMA:
-            report = loaded
-            if loaded.get("files") != files:
-                problem = (
-                    f"its {REPORT_NAME} does not describe the files beside it (names, sizes or "
-                    "sha256 differ), so what it says about them is not taken"
-                )
-        elif problem is None:
-            problem = f"its {REPORT_NAME} is not one `convert --format onnx` wrote"
-    return OnnxFolder(path=path, report=report, report_problem=problem, files=files)
+        return OnnxFolder(
+            path, files, None, f"it has no {REPORT_NAME}, so what built it is not recorded"
+        )
+    try:
+        loaded = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return OnnxFolder(path, files, None, f"its {REPORT_NAME} cannot be read: {exc}")
+    report, problem = OnnxFolderReport.parse(loaded)
+    if report is None:
+        return OnnxFolder(path, files, None, problem)
+    if report.files.as_dict() != files.as_dict():
+        return OnnxFolder(
+            path,
+            files,
+            None,
+            f"its {REPORT_NAME} does not describe the files beside it (names, sizes or sha256 "
+            "differ), so what it says about them is not taken",
+        )
+    return OnnxFolder(path, files, report, None)
 
 
 def summarise(result: OnnxExportResult) -> list[str]:
@@ -1027,21 +1453,25 @@ def summarise(result: OnnxExportResult) -> list[str]:
         f"  {result.request.model} ({result.family or 'unknown family'}): ONNX for "
         f"onnxruntime-genai, {', '.join(result.request.recipes)}",
     ]
-    for export in result.exports:
-        lines.append(f"  {export.recipe}: {export.shipped_bytes:,} bytes — {export.folder}")
     for check in result.checks.checks:
         if check.outcome is not Outcome.PASSED:
             lines.append(f"  {check.outcome.value}: {check.name} — {check.detail}")
+    for export in result.exports:
+        if export.files is not None:
+            lines.append(f"  {export.recipe}: {export.files.total_bytes:,} bytes — {export.folder}")
+        for check in export.checks.checks:
+            if check.outcome is not Outcome.PASSED:
+                lines.append(f"  {check.outcome.value}: {check.name} — {check.detail}")
     for text in result.limitations:
         lines.append(f"  note: {text}")
-    if result.exports:
+    if any(e.published for e in result.exports):
         lines.append(f"  note: {NOT_VERIFIED}")
     return lines
 
 
-# Runs inside envs.ONNX_EXPORT. Spec: {"folder", "checkpoint", "answer"}. Writes the answer:
+# Runs inside envs.ONNX_EXPORT. Spec: `ProbeSpec`. Writes the answer:
 #   {"ok": true, "versions", "same_text", "same_ids", "og_ids", "hf_ids", "og_tail", "hf_tail"}
-#   or {"ok": false, "reason"}; exits 0 either way once the answer is written.
+#   or {"ok": false, "phase": one of PROBE_PHASES, "reason"}; exits 0 once it is written.
 _PROBE_SCRIPT = (
     r'''
 """Load an onnxruntime-genai folder as an app does and render one message through it."""
@@ -1053,6 +1483,12 @@ import traceback
 SENTINEL = "litetune onnx probe 5c3e: what is two plus two?"
 VERSIONED = ("onnxruntime-genai", "onnxruntime", "transformers", "torch", "onnx", "onnx-ir",
              "onnxscript", "tokenizers", "numpy")
+
+
+class Stopped(Exception):
+    def __init__(self, phase, exc):
+        super().__init__(f"{type(exc).__name__}: {exc}\n{traceback.format_exc()[-1500:]}")
+        self.phase = phase
 '''
     + RENDERING_SOURCE
     + r"""
@@ -1067,19 +1503,27 @@ def versions():
     return out
 
 
-def main(spec):
-    import onnxruntime_genai as og
-    from transformers import AutoTokenizer
+def phase(name, fn):
+    try:
+        return fn()
+    except Exception as exc:
+        raise Stopped(name, exc) from exc
 
-    model = og.Model(spec["folder"])
-    tok = og.Tokenizer(model)
-    messages = [{"role": "user", "content": SENTINEL}]
-    og_text = tok.apply_chat_template(json.dumps(messages), add_generation_prompt=True)
-    og_ids = [int(i) for i in tok.encode(og_text)]
-    hf = AutoTokenizer.from_pretrained(spec["checkpoint"])
-    hf_text, add_special = render_prompt(hf, SENTINEL, True)
-    hf_ids = [int(i) for i in hf(hf_text, add_special_tokens=add_special)["input_ids"]]
-    return {
+
+def main(spec):
+    og = phase("import", lambda: __import__("onnxruntime_genai"))
+    transformers = phase("import", lambda: __import__("transformers"))
+    hf = phase("hf_tokenizer",
+               lambda: transformers.AutoTokenizer.from_pretrained(spec["checkpoint"]))
+    hf_text, add_special = phase("hf_tokenizer", lambda: render_prompt(hf, SENTINEL, True))
+    hf_ids = phase("hf_tokenizer", lambda: [
+        int(i) for i in hf(hf_text, add_special_tokens=add_special)["input_ids"]])
+    tok = phase("og_load", lambda: og.Tokenizer(og.Model(spec["folder"])))
+    messages = json.dumps([{"role": "user", "content": SENTINEL}])
+    og_text = phase("og_render", lambda: tok.apply_chat_template(
+        messages, add_generation_prompt=True))
+    og_ids = phase("og_render", lambda: [int(i) for i in tok.encode(og_text)])
+    return phase("compare", lambda: {
         "ok": True,
         "versions": versions(),
         "same_text": og_text == hf_text,
@@ -1088,16 +1532,15 @@ def main(spec):
         "hf_ids": hf_ids,
         "og_tail": og_text[-120:],
         "hf_tail": hf_text[-120:],
-    }
+    })
 
 
 if __name__ == "__main__":
     spec = json.load(open(sys.argv[1], encoding="utf-8"))
     try:
         answer = main(spec)
-    except Exception as exc:
-        answer = {"ok": False, "reason": f"{type(exc).__name__}: {exc}\n"
-                                         f"{traceback.format_exc()[-1500:]}"}
+    except Stopped as exc:
+        answer = {"ok": False, "phase": exc.phase, "reason": str(exc)}
     with open(spec["answer"], "w", encoding="utf-8") as f:
         json.dump(answer, f)
 """

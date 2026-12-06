@@ -28,7 +28,7 @@ from conftest import (
     run_compose_script,
 )
 
-from litetune import envs
+from litetune import envs, onnx_convert, onnx_verify
 from litetune import verify as verify_module
 from litetune.cli import (
     _runtime_established,
@@ -672,6 +672,14 @@ def test_summary_of_a_non_passing_run_says_the_model_is_not_verified():
 # ---------------------------------------------------------------------------
 
 
+# The scripts of the ONNX paths, which no FakeToolchain answers.
+ONNX_SCRIPTS = (
+    onnx_convert.PROBE_SCRIPT_NAME,
+    onnx_verify.SCRIPT_NAME,
+    onnx_verify.DECODE_SCRIPT_NAME,
+)
+
+
 @dataclass
 class FakeToolchain:
     """Stands in for `envs.StageEnv.run`: writes files instead of converting."""
@@ -689,10 +697,8 @@ class FakeToolchain:
         assert not (len(args) > 1 and str(args[1]).endswith("npu_llm.py")), args
         # Nor are `convert --format onnx`'s builder and scripts, or verify's for an ONNX
         # folder; tests/test_onnx_convert.py and tests/test_onnx_verify.py drive them.
-        assert not (len(args) > 2 and args[2] == "onnxruntime_genai.models.builder"), args
-        assert not (
-            len(args) > 1 and str(args[1]).endswith(("onnx_probe.py", "onnx_runtime.py"))
-        ), args
+        assert not (len(args) > 2 and args[2] == onnx_convert.BUILDER_MODULE), args
+        assert not (len(args) > 1 and Path(args[1]).name in ONNX_SCRIPTS), args
         if args[0] == "pip":
             return subprocess.CompletedProcess(args, 0, self.pip_stdout, "")
         if args[0] == "python" and str(args[1]).endswith(

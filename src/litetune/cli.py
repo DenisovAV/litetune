@@ -124,6 +124,9 @@ from litetune.manifest import RunStatus
 from litetune.metrics import SCORERS
 from litetune.npu_intel import INTEL_SOCS
 from litetune.onnx_convert import (
+    ACCEPTED as ONNX_ACCEPTED,
+)
+from litetune.onnx_convert import (
     DEFAULT_TIMEOUT_S as ONNX_TIMEOUT_S,
 )
 from litetune.onnx_convert import (
@@ -901,7 +904,7 @@ def _add_convert(sub) -> None:
         default="litertlm",
         help=(
             "litertlm (default): the .litertlm bundles described above. onnx: a local checkpoint "
-            "directory of Gemma 3 270M/1B, Qwen 3 or Qwen 2.5 as the folder onnxruntime-genai "
+            f"directory of {ONNX_ACCEPTED} as the folder onnxruntime-genai "
             "loads (genai_config.json, model.onnx, the tokenizer files and a convert.json), one "
             "per --recipe, built by onnxruntime-genai 0.20.0's model builder for the CPU. "
             "--format onnx reads --model, --output-dir, --recipe, --base-model, "
@@ -1541,6 +1544,13 @@ def summarise(manifest: dict) -> list[str]:
         return summarise_embedding_verify(manifest) + rows_lines
     status = manifest.get("status")
     lines = [f"status: {status}"]
+    onnx = _mapping(_mapping(manifest.get("harness")).get("onnx"))
+    if onnx:
+        lines.append(
+            f"  onnx folder: {onnx.get('family')}, {onnx.get('recipe')}"
+            if onnx.get("convert_json_matches")
+            else f"  onnx folder: {onnx.get('report_problem')}"
+        )
     reference_engine = _mapping(
         _mapping(_mapping(manifest.get("measurements")).get("reference")).get("engine")
     )
