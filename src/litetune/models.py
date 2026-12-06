@@ -330,17 +330,18 @@ class ModelRules:
     lora_container: str | None = None
     lora_container_reason: str = ""
 
-    # Which of litert-torch's authored model builders can export this family's
-    # base with LoRA input slots, for `tune --delivery adapter` and `convert
-    # --lora-slots` (`lora_export`). `None` for every family whose builder is
-    # not Gemma 3's: litetune's base script drives that builder alone, which
-    # builds 270M and 1B (FunctionGemma is the 270M's architecture), and the
-    # export was measured on Gemma 3 270M and 1B and FunctionGemma 270M.
-    # `export_hf`, the exporter everything else
-    # uses, has no LoRA inputs at all; only the older
-    # `generative.utilities.converter` path does, and only for the families it
-    # has a builder for. Gemma 3's builder is the one LiteRT-LM v0.20.0's own
-    # FunctionGemma LoRA colab uses.
+    # How this family's base with LoRA input slots is exported, for `tune
+    # --delivery adapter` and `convert --lora-slots` (`lora_export`): "gemma3",
+    # through litert-torch's authored Gemma 3 builder and its older converter
+    # (`lora_export.BASE_SCRIPT`, measured on Gemma 3 270M and 1B and
+    # FunctionGemma 270M; the builder LiteRT-LM v0.20.0's own FunctionGemma LoRA
+    # colab uses), or "export_hf", through the exporter `convert` uses, with the
+    # slots added in its process (`lora_export.HF_SLOTS_SCRIPT`; measured on
+    # Qwen3-0.6B, Qwen2.5-0.5B-Instruct and MiniCPM5-1B, one size each, in
+    # MEASUREMENTS.md; the other sizes these rules claim were not run). `None` where
+    # neither has been measured: a family whose layers do not all carry q, k, v
+    # and o projections (Qwen 3.5's linear-attention layers), or whose export
+    # has not been run with slots.
     lora_slots_exporter: str | None = None
 
     # The tool path, recorded together because one measurement establishes both:
@@ -1238,6 +1239,7 @@ RULES: tuple[ModelRules, ...] = (
     ModelRules(
         family="qwen-3",
         lora_container_reason=_NO_CONTAINER_UPSTREAM,
+        lora_slots_exporter="export_hf",
         # No type override. `qwen3` is on the exporter's own type list (the
         # model-type trap, above), so a config that says `model_type: "qwen3"`
         # is typed correctly with none. Measured 2026-09-14 on Qwen/Qwen3-0.6B:
@@ -1315,6 +1317,7 @@ RULES: tuple[ModelRules, ...] = (
     ModelRules(
         family="qwen-2.5",
         lora_container_reason=_NO_CONTAINER_UPSTREAM,
+        lora_slots_exporter="export_hf",
         # No type override either, and this entry says so with a run behind
         # it. `config.json` declares `model_type: "qwen2"`, which
         # `litert_lm_builder.py` matches as `case 'qwen2' | 'qwen2p5'`, so no
@@ -1443,6 +1446,7 @@ RULES: tuple[ModelRules, ...] = (
     ModelRules(
         family="minicpm5",
         lora_container_reason=_NO_CONTAINER_UPSTREAM,
+        lora_slots_exporter="export_hf",
         # No type override. `config.json` at 87179e5 declares `model_type:
         # "llama"` and `LlamaForCausalLM`, which the pinned exporter takes on its
         # generic path and packs as `generic_model`. LiteRT-LM 0.18.0 has a
@@ -1748,6 +1752,11 @@ def provenance_error(model: str) -> str | None:
     which is exactly when a broken record most needs saying out loud.
     """
     return _provenance(Path(model))[1]
+
+
+def lora_slot_families() -> tuple[str, ...]:
+    """The families whose base `convert --lora-slots` exports, in rule order."""
+    return tuple(r.family for r in RULES if r.lora_slots_exporter is not None)
 
 
 def same_family(a: str | None, b: str | None) -> bool:

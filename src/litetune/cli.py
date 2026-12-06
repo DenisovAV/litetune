@@ -791,7 +791,7 @@ def _add_tune(sub) -> None:
         help=(
             "with --delivery adapter: attention (default) trains q, k, v and o, which fit any "
             "slotted base; all trains the seven projections, for a base exported with "
-            "--lora-slot-targets all"
+            "--lora-slot-targets all, which only FunctionGemma and Gemma 3 have"
         ),
     )
     tune.add_argument(
@@ -1049,10 +1049,11 @@ def _add_convert(sub) -> None:
             "export a base for LiteRT-LM's session-level LoRA: --model's weights, with LoRA inputs "
             "of this rank on prefill and decode (one of "
             f"{list(SLOT_RANKS)}; {DEFAULT_SLOT_RANK} matches tune's --lora-rank). --model is "
-            "the Hub id the adapters are trained on; a tuned checkpoint is refused. Exported "
-            "through litert-torch's converter, which export_hf is not; FunctionGemma and Gemma 3 "
-            "270M/1B only. 0: the same converter without slots, for a tuned checkpoint too: the "
-            "merged twin a base and adapter are compared with"
+            "the Hub id the adapters are trained on; a tuned checkpoint is refused. FunctionGemma "
+            "and Gemma 3 270M/1B export through litert-torch's Gemma 3 builder; Qwen 3, Qwen 2.5 "
+            "and MiniCPM5 through export_hf, as convert does, with the slots added in its "
+            "process. 0: the same exporter without slots, for a tuned checkpoint too: the merged "
+            "twin a base and adapter are compared with"
         ),
     )
     convert.add_argument(
@@ -1062,7 +1063,8 @@ def _add_convert(sub) -> None:
             "with --lora-slots: attention (default) gives q, k, v and o slots, the ones LiteRT-LM "
             "names; all adds the MLP's gate, up and down under attention slot names with indices "
             "past the last layer, which a stock LiteRT-LM 0.20.0 binds by name and size "
-            "(undocumented; recorded in the base's litetune.lora_base section)"
+            "(undocumented; recorded in the base's litetune.lora_base section). all: "
+            "FunctionGemma and Gemma 3 only"
         ),
     )
     convert.add_argument(
@@ -2060,8 +2062,9 @@ _LLM_ONLY_CONVERT_FLAGS = (
 
 
 # `convert`'s flags that the session-level LoRA path does not read: it exports
-# through litert-torch's converter, not export_hf, has no NPU path, and reads
-# the base model from --model itself. A LoRA file is verified on the CPU only:
+# each family through its own exporter (`lora_export`: Gemma 3's builder, or
+# `export_hf` with the family's own plan), has no NPU path, and reads the base
+# model from --model itself. A LoRA file is verified on the CPU only:
 # `verify --lora-file --backend gpu` is refused.
 _NOT_FOR_LORA = (
     ("train_metrics", "--train-metrics"),
@@ -2090,9 +2093,10 @@ def _convert_lora(args: argparse.Namespace) -> int:
     ]
     if given:
         raise LoraError(
-            f"{', '.join(given)}: not read with --lora-slots or --for-base, which export through "
-            "litert-torch's converter for LiteRT-LM's CPU (verify refuses a LoRA file on the "
-            "GPU, where session-level LoRA is unmeasured)"
+            f"{', '.join(given)}: not read with --lora-slots or --for-base, which export with the "
+            "family's own plan and read only --recipe, --kv-cache-length and --timeout-s, for "
+            "LiteRT-LM's CPU (verify refuses a LoRA file on the GPU, where session-level LoRA "
+            "is unmeasured)"
         )
     events = _stream()
     if args.for_base is not None:
@@ -2133,8 +2137,24 @@ def _convert_lora(args: argparse.Namespace) -> int:
         )
         result = export_lora_base(request, events=events)
         outcomes.append(result.checks.outcome)
-        records.append({"recipe": recipe, "checks": result.checks.as_dict(), **result.record})
-    lines = [f"  {r['recipe']}: {r['checks']['outcome']} {r.get('artifact', '')}" for r in records]
+        records.append(
+            {
+                "recipe": recipe,
+                "checks": result.checks.as_dict(),
+                **result.record,
+                # Read from the result: a run that stopped early wrote no record.
+                "limitations": list(result.limitations),
+            }
+        )
+    lines = []
+    for r in records:
+        lines.append(f"  {r['recipe']}: {r['checks']['outcome']} {r.get('artifact', '')}")
+        lines += [
+            f"    {c['outcome']}: {c['name']} — {c['detail']}"
+            for c in r["checks"]["checks"]
+            if c["outcome"] != "passed"
+        ]
+        lines += [f"    limitation: {text}" for text in r.get("limitations", ())]
     _report({"bases": records}, lambda: lines, args.json)
     worst = max(outcomes, key=lambda o: OUTCOME_EXIT_CODES[o])
     return OUTCOME_EXIT_CODES[worst]

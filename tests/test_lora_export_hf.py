@@ -1,0 +1,806 @@
+"""`convert --lora-slots` for a family exported through `export_hf` (Qwen 3, Qwen 2.5, MiniCPM5).
+
+`export_lora_base` resolves the Hub snapshot, runs `export.run_export` with the
+family's own plan -- through `HF_SLOTS_SCRIPT` when slots are asked for -- reads
+the bundle's TFLite sections back and checks the slots on the decoder's. Here
+`export.run_export` is replaced by a stand-in that records the plan it was
+handed and writes a bundle, and the environment answers the scripts
+`export_lora_base` runs itself: `resolve.py`, `signatures.py`, `section.py` and
+`read.py`.
+
+The last tests run `HF_SLOTS_SCRIPT` itself: its source check with the host
+interpreter against a stand-in `litert_torch`, and its hooks in litetune's
+provisioned export environment on a two-layer Qwen 3 (skipped without one).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from test_lora_paths import slot_inputs
+
+from litetune import envs, export, lora, lora_export
+from litetune.checks import Check, CheckSet, Outcome
+from litetune.lora_export import (
+    EXPORT_CHECK,
+    HF_PATCHED_SOURCES,
+    HF_SLOTS_SCRIPT,
+    SECTION_CHECK,
+    SLOTS_CHECK,
+    LoraBaseRequest,
+    LoraBaseResult,
+    SlottedExportRequest,
+    export_lora_base,
+)
+
+MODEL = "Qwen/Qwen3-0.6B"
+REVISION = "c1899de289a04d12100db370d81485cdf75e47ca"
+CONFIG = {
+    "model_type": "qwen3",
+    "hidden_size": 16,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "head_dim": 8,
+    "num_hidden_layers": 2,
+}
+GEOMETRY = lora.AttentionGeometry.from_config(CONFIG)
+DECODER_SHA = "d" * 64
+Sections = list[dict[str, Any]]
+
+
+def embedder_section(index: int = 4, lora_inputs: bool = False) -> dict[str, Any]:
+    inputs = {"token_ids": {"shape": [1, 128], "dtype": "int32", "quantized": False}}
+    if lora_inputs:
+        inputs[lora.slot_name("q", "a", 0)] = {
+            "shape": [16, 4],
+            "dtype": "float32",
+            "quantized": False,
+        }
+    return {
+        "section": index,
+        "sha256": "e" * 64,
+        "bytes": 10,
+        "signatures": {"prefill_embedder_128": inputs, "decode_embedder": dict(inputs)},
+    }
+
+
+def decoder_section(rank: int, index: int = 3) -> dict[str, Any]:
+    shapes = lora.slot_shapes(GEOMETRY, rank) if rank else {}
+    return {
+        "section": index,
+        "sha256": DECODER_SHA,
+        "bytes": 20,
+        "signatures": {"prefill_128": slot_inputs(shapes), "decode": slot_inputs(shapes)},
+    }
+
+
+class HfEnv:
+    """The export environment as `export_lora_base` uses it beside `export.run_export`."""
+
+    name = "export"
+
+    def __init__(self, snapshot: Path, sections: Sections | None = None, fetch_fails: bool = False):
+        self.snapshot = snapshot
+        self.sections = sections
+        self.fetch_fails = fetch_fails
+        self.calls: list[str] = []
+        self.argv: dict[str, list[str]] = {}
+        self.payloads: dict[str, str] = {}
+
+    def provision(self, events=None, force: bool = False):
+        raise AssertionError("auto_provision=False must not provision")
+
+    def run(self, argv, timeout=None, env=None):
+        script = Path(argv[1]).name
+        self.calls.append(script)
+        self.argv[script] = list(argv)
+        if script == "resolve.py":
+            if self.fetch_fails:
+                return subprocess.CompletedProcess(argv, 1, "", "RepositoryNotFoundError: 404")
+            out = json.dumps({"path": str(self.snapshot)}) + "\n"
+            return subprocess.CompletedProcess(argv, 0, out, "")
+        if script == "signatures.py":
+            assert self.sections is not None
+            return subprocess.CompletedProcess(argv, 0, json.dumps(self.sections) + "\n", "")
+        if script == "read.py":
+            found = [self.payloads[argv[2]]] if argv[2] in self.payloads else []
+            return subprocess.CompletedProcess(argv, 0, json.dumps(found) + "\n", "")
+        if script == "section.py":
+            spec = json.loads(Path(argv[2]).read_text(encoding="utf-8"))
+            data = Path(spec["payload"]).read_bytes()
+            self.payloads[spec["artifact"]] = data.decode("utf-8")
+            report = {"written": True, "payload_sha256": hashlib.sha256(data).hexdigest()}
+            Path(argv[3]).write_text(json.dumps(report), encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(f"unexpected script {script}")
+
+
+class FakeRunExport:
+    """`export.run_export`: keeps the plan, writes a bundle unless told the export failed."""
+
+    def __init__(
+        self,
+        failed: str | None = None,
+        unchecked: str | None = None,
+        refused: bool = False,
+        limitations: tuple[str, ...] = (),
+    ):
+        self.failed = failed
+        self.unchecked = unchecked
+        self.refused = refused
+        self.limitations = list(limitations)
+        self.plans: list[export.ExportRequest] = []
+        self.written: list[Path] = []
+
+    def __call__(self, request: export.ExportRequest, events=None):
+        self.plans.append(request)
+        (recipe,) = request.recipes
+        checks = CheckSet(name="export")
+        out = request.dir_for(recipe)
+        out.mkdir(parents=True, exist_ok=True)
+        artifact = out / "model.litertlm"
+        artifact.write_bytes(b"a bundle from export_hf")
+        self.written.append(artifact)
+        produced: Path | None = artifact
+        if self.unchecked:
+            checks.add(Check.unchecked(f"export {recipe}", self.unchecked))
+            artifact.unlink()
+            produced = None
+        elif self.failed:
+            checks.add(Check.failed(f"export {recipe}", self.failed))
+            if self.refused:
+                artifact.rename(artifact.with_name(artifact.name + ".refused"))
+                produced = None
+        else:
+            checks.add(Check.passed(f"export {recipe}", "model.litertlm"))
+        one = SimpleNamespace(
+            artifact=produced,
+            gpu_activation="fp32",
+            gpu_activation_note=None,
+            bundle_template=SimpleNamespace(text="{{ messages }}"),
+        )
+        work_path = str(artifact)
+        return SimpleNamespace(
+            checks=checks,
+            exports=[one],
+            limitations=list(self.limitations),
+            recommendations=[],
+            chat_template=SimpleNamespace(composed_sha256="c" * 64),
+            as_dict=lambda: {
+                "argv": request.argv(recipe, Path("template.jinja")),
+                "exports": [
+                    {
+                        "recipe": recipe,
+                        "artifact": work_path,
+                        "sha256": "f" * 64,
+                        "companions": [],
+                        "check": {"observed": {"artifact": work_path, "sha256": "f" * 64}},
+                    }
+                ],
+                "chat_template": {"path": work_path + ".jinja", "composed_sha256": "c" * 64},
+                "checks": {"checks": [{"observed": {"artifact": work_path, "sha256": "f" * 64}}]},
+            },
+        )
+
+
+def snapshot_dir(tmp_path: Path) -> Path:
+    snap = tmp_path / "hub" / "models--Qwen--Qwen3-0.6B" / "snapshots" / REVISION
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text(json.dumps(CONFIG), encoding="utf-8")
+    return snap
+
+
+def tuned_checkpoint(tmp_path: Path) -> Path:
+    checkpoint = tmp_path / "tuned" / "model"
+    checkpoint.mkdir(parents=True)
+    record = {"base_model": MODEL, "base_model_revision": REVISION, "delivery": "adapter"}
+    (checkpoint / "litetune.json").write_text(json.dumps(record), encoding="utf-8")
+    (checkpoint / "config.json").write_text(json.dumps(CONFIG), encoding="utf-8")
+    return checkpoint
+
+
+@pytest.fixture
+def run_export(monkeypatch) -> FakeRunExport:
+    fake = FakeRunExport()
+    monkeypatch.setattr(export, "run_export", fake)
+    return fake
+
+
+def export_base(
+    tmp_path: Path,
+    env: HfEnv,
+    *,
+    model: str = MODEL,
+    rank: int = 4,
+    recipe: str = "none",
+    mlp: bool = False,
+) -> LoraBaseResult:
+    request = LoraBaseRequest(
+        model=model,
+        output_dir=tmp_path / "bases",
+        recipe=recipe,
+        rank=rank,
+        mlp=mlp,
+        env=env,  # type: ignore[arg-type]
+        auto_provision=False,
+    )
+    return export_lora_base(request)
+
+
+def outcome_of(result: LoraBaseResult, name: str) -> tuple[Outcome, str]:
+    check = next(c for c in result.checks.checks if c.name == name)
+    return check.outcome, check.detail
+
+
+def test_a_passing_base_is_exported_through_export_hf_and_carries_its_section(tmp_path, run_export):
+    env = HfEnv(snapshot_dir(tmp_path), [decoder_section(4), embedder_section()])
+
+    result = export_base(tmp_path, env)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert env.calls == ["resolve.py", "signatures.py", "section.py", "read.py"]
+    assert env.argv["resolve.py"][2:] == [MODEL, ""]
+    expected = lora.base_payload(
+        base_model=MODEL,
+        revision=REVISION,
+        family="qwen-3",
+        recipe="none",
+        rank=4,
+        geometry=GEOMETRY,
+        weights_digest="sha256:" + DECODER_SHA,
+        exporter={
+            "converter": "litert_torch.generative.export_hf",
+            "quantize": "none",
+            "slots": "litetune HF_SLOTS_SCRIPT",
+        },
+    )
+    assert result.payload == expected
+    assert result.artifact == tmp_path / "bases" / "none" / "Qwen3-0.6B.lora4.litertlm"
+    assert result.artifact.read_bytes() == b"a bundle from export_hf"
+    record = json.loads(result.artifact.with_suffix(".json").read_text(encoding="utf-8"))
+    assert record["exporter"] == "export_hf"
+    assert record["base_model_revision"] == REVISION
+    assert record["gpu_activation"] == {"declared": "fp32", "note": None}
+    assert record["template_sha256"] == hashlib.sha256(b"{{ messages }}").hexdigest()
+    # run_export's own record keeps no path or digest of the removed working directory.
+    (entry,) = record["export"]["exports"]
+    assert "artifact" not in entry and "sha256" not in entry and "companions" not in entry
+    assert entry["check"]["observed"] == {}
+    assert "path" not in record["export"]["chat_template"]
+    for check in record["export"]["checks"]["checks"]:
+        assert "artifact" not in check["observed"] and "sha256" not in check["observed"]
+    assert record["lora_base"] == expected
+    # Nothing is left of the export's own working directory.
+    assert sorted(p.name for p in (tmp_path / "bases" / "none").iterdir()) == [
+        "Qwen3-0.6B.lora4.json",
+        "Qwen3-0.6B.lora4.litertlm",
+    ]
+
+
+def test_the_slotted_plan_is_convert_s_own_run_through_the_slots_script(tmp_path, run_export):
+    snap = snapshot_dir(tmp_path)
+    env = HfEnv(snap, [decoder_section(16), embedder_section()])
+
+    export_base(tmp_path, env, rank=16, recipe="dynamic_wi8_afp32")
+
+    (plan,) = run_export.plans
+    assert isinstance(plan, SlottedExportRequest)
+    assert plan.slot_rank == 16
+    assert plan.model == str(snap) and plan.base_model == MODEL
+    assert plan.recipes == ("dynamic_wi8_afp32",)
+    assert plan.auto_provision is False
+    argv = plan.argv("dynamic_wi8_afp32", Path("template.jinja"))
+    assert argv[:2] == ["python", str(plan.slots_script)]
+    assert argv[2:6] == ["16", "--", "litert-torch", "export_hf"]
+    # What follows the separator is exactly what `convert` would run.
+    plain = export.ExportRequest(
+        model=plan.model,
+        base_model=MODEL,
+        output_dir=plan.output_dir,
+        recipes=plan.recipes,
+        extra_flags=plan.extra_flags,
+    )
+    assert argv[4:] == plain.argv("dynamic_wi8_afp32", Path("template.jinja"))
+    assert "--prefill_lengths=128" in argv and "--cache_length=2048" in argv
+    assert any(a.startswith(export.EXTERNALIZE_FLAG) for a in argv)
+
+
+def test_the_slots_script_the_plan_runs_is_hf_slots_script(tmp_path, monkeypatch):
+    seen: list[str] = []
+
+    def keep(request, events=None):
+        seen.append(Path(request.slots_script).read_text(encoding="utf-8"))
+        return FakeRunExport()(request, events)
+
+    monkeypatch.setattr(export, "run_export", keep)
+    env = HfEnv(snapshot_dir(tmp_path), [decoder_section(4), embedder_section()])
+
+    export_base(tmp_path, env)
+
+    assert seen == [HF_SLOTS_SCRIPT]
+
+
+def test_a_tuned_checkpoint_exports_as_convert_s_merged_twin_at_rank_zero(tmp_path, run_export):
+    checkpoint = tuned_checkpoint(tmp_path)
+    env = HfEnv(tmp_path / "unused", [decoder_section(0), embedder_section()])
+
+    result = export_base(tmp_path, env, model=str(checkpoint), rank=0)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    (plan,) = run_export.plans
+    assert type(plan) is export.ExportRequest
+    assert plan.model == str(checkpoint) and plan.base_model is None
+    assert env.calls == ["signatures.py"]
+    assert result.payload is None
+    assert result.artifact is not None and result.artifact.name == "Qwen3-0.6B.merged.litertlm"
+
+
+def test_lora_inputs_on_the_embedder_section_fail_the_slot_check(tmp_path, run_export):
+    env = HfEnv(snapshot_dir(tmp_path), [decoder_section(4), embedder_section(lora_inputs=True)])
+
+    result = export_base(tmp_path, env)
+
+    outcome, detail = outcome_of(result, SLOTS_CHECK)
+    assert outcome is Outcome.FAILED
+    assert "section 4: signature decode_embedder has 1 LoRA inputs, expected none" in detail
+    assert result.artifact is None and result.payload is None
+    assert not list((tmp_path / "bases" / "none").glob("*.litertlm"))
+
+
+def test_a_slot_missing_on_the_decoder_fails_the_slot_check(tmp_path, run_export):
+    section = decoder_section(4)
+    del section["signatures"]["decode"][lora.slot_name("o", "b", 1)]
+    env = HfEnv(snapshot_dir(tmp_path), [section, embedder_section()])
+
+    result = export_base(tmp_path, env)
+
+    outcome, detail = outcome_of(result, SLOTS_CHECK)
+    assert outcome is Outcome.FAILED
+    assert "decode" in detail and "lora_atten_o_b_prime_weight_1" in detail
+    assert not list((tmp_path / "bases" / "none").glob("*.litertlm"))
+
+
+@pytest.mark.parametrize("decoders", [0, 2])
+def test_anything_but_one_decode_section_fails_the_slot_check(tmp_path, run_export, decoders):
+    sections = [decoder_section(4, index=3 + i) for i in range(decoders)] + [embedder_section(9)]
+    env = HfEnv(snapshot_dir(tmp_path), sections)
+
+    result = export_base(tmp_path, env)
+
+    outcome, detail = outcome_of(result, SLOTS_CHECK)
+    assert outcome is Outcome.FAILED
+    assert f"{decoders} TFLite sections" in detail
+    assert result.artifact is None
+    assert not list((tmp_path / "bases" / "none").glob("*.litertlm"))
+
+
+def test_a_failed_export_is_carried_and_leaves_no_bundle(tmp_path, monkeypatch):
+    fake = FakeRunExport(failed="litert-torch exited 1: the installed litert-torch is not ...")
+    monkeypatch.setattr(export, "run_export", fake)
+    env = HfEnv(snapshot_dir(tmp_path), [decoder_section(4)])
+
+    result = export_base(tmp_path, env)
+
+    outcome, detail = outcome_of(result, EXPORT_CHECK)
+    assert outcome is Outcome.FAILED
+    assert "the installed litert-torch is not" in detail
+    assert outcome_of(result, "export none")[0] is Outcome.FAILED
+    assert env.calls == ["resolve.py"]
+    assert result.artifact is None
+    assert not fake.written[0].exists()
+    assert not list((tmp_path / "bases").rglob("*.litertlm"))
+
+
+def test_a_snapshot_that_cannot_be_fetched_fails_before_any_export(tmp_path, run_export):
+    env = HfEnv(snapshot_dir(tmp_path), fetch_fails=True)
+
+    result = export_base(tmp_path, env)
+
+    outcome, detail = outcome_of(result, EXPORT_CHECK)
+    assert outcome is Outcome.FAILED
+    assert "could not fetch Qwen/Qwen3-0.6B@main" in detail and "404" in detail
+    assert run_export.plans == []
+
+
+def test_mlp_slots_for_an_export_hf_family_are_refused(tmp_path, run_export):
+    env = HfEnv(snapshot_dir(tmp_path), [decoder_section(4)])
+
+    result = export_base(tmp_path, env, mlp=True)
+
+    outcome, detail = outcome_of(result, EXPORT_CHECK)
+    assert outcome is Outcome.FAILED
+    assert "MLP slots are exported only through Gemma 3's builder" in detail
+    assert env.calls == [] and run_export.plans == []
+
+
+def test_a_section_that_does_not_read_back_fails_and_leaves_no_base(tmp_path, run_export):
+    class Forgetful(HfEnv):
+        def run(self, argv, timeout=None, env=None):
+            done = super().run(argv, timeout, env)
+            self.payloads.clear()
+            return done
+
+    env = Forgetful(snapshot_dir(tmp_path), [decoder_section(4), embedder_section()])
+
+    result = export_base(tmp_path, env)
+
+    assert outcome_of(result, SECTION_CHECK)[0] is Outcome.FAILED
+    assert not list((tmp_path / "bases" / "none").glob("*.litertlm"))
+
+
+# ---------------------------------------------------------------------------
+# HF_SLOTS_SCRIPT itself
+# ---------------------------------------------------------------------------
+
+
+def test_the_script_checks_the_sources_named_in_hf_patched_sources():
+    embedded = HF_SLOTS_SCRIPT.split("EXPECTED = ", 1)[1].split("\n\n\n", 1)[0]
+    assert json.loads(embedded) == HF_PATCHED_SOURCES
+
+
+def test_the_script_refuses_a_litert_torch_whose_sources_differ(tmp_path):
+    package = tmp_path / "site"
+    for rel in HF_PATCHED_SOURCES:
+        path = package / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# not the pinned source\n", encoding="utf-8")
+    (package / "litert_torch" / "__init__.py").write_text("", encoding="utf-8")
+    script = tmp_path / "slots.py"
+    script.write_text(HF_SLOTS_SCRIPT, encoding="utf-8")
+
+    proc = subprocess.run(
+        [sys.executable, str(script), "16", "--", "litert-torch", "export_hf"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(package)},
+        timeout=60,
+    )
+
+    assert proc.returncode == 1
+    assert "not the one litetune's LoRA slot patch was written against" in proc.stderr
+    for rel in HF_PATCHED_SOURCES:
+        assert f"{rel}: sha256 " in proc.stderr
+
+
+def test_the_script_refuses_a_litert_torch_missing_a_pinned_file(tmp_path):
+    package = tmp_path / "site"
+    missing = sorted(HF_PATCHED_SOURCES)[0]
+    for rel in HF_PATCHED_SOURCES:
+        path = package / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if rel != missing:
+            path.write_text("# not the pinned source\n", encoding="utf-8")
+    (package / "litert_torch" / "__init__.py").write_text("", encoding="utf-8")
+    script = tmp_path / "slots.py"
+    script.write_text(HF_SLOTS_SCRIPT, encoding="utf-8")
+
+    proc = subprocess.run(
+        [sys.executable, str(script), "16", "--", "litert-torch", "export_hf"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(package)},
+        timeout=60,
+    )
+
+    assert proc.returncode == 1
+    assert f"{missing}: [Errno 2]" in proc.stderr
+
+
+def test_the_script_passes_its_source_check_on_matching_files(tmp_path):
+    """The check alone: files whose digests are the ones expected get past it, to the imports."""
+    package = tmp_path / "site"
+    digests = {}
+    for i, rel in enumerate(HF_PATCHED_SOURCES):
+        path = package / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"# source {i}\n", encoding="utf-8")
+        digests[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+    (package / "litert_torch" / "__init__.py").write_text("", encoding="utf-8")
+    script = tmp_path / "slots.py"
+    script.write_text(
+        lora_export._HF_SLOTS_TEMPLATE.replace("__EXPECTED_SOURCES__", json.dumps(digests)),
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(
+        [sys.executable, str(script), "16", "--", "litert-torch", "export_hf"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(package)},
+        timeout=60,
+    )
+
+    # Past the check, the script fails on its next import, which the host lacks.
+    assert proc.returncode != 0
+    assert "not the one litetune's LoRA slot patch" not in proc.stderr
+
+
+HOOK_DRIVER = textwrap.dedent(
+    r"""
+    import importlib.util, json, sys
+    import torch
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    spec = importlib.util.spec_from_file_location("slots", sys.argv[1])
+    slots = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(slots)
+    torch.manual_seed(0)
+    config = Qwen3Config(vocab_size=64, hidden_size=16, intermediate_size=32,
+                         num_hidden_layers=2, num_attention_heads=4,
+                         num_key_value_heads=2, head_dim=8)
+    model = Qwen3ForCausalLM(config).eval()
+    ids = torch.tensor([[1, 5, 9, 3]])
+
+
+    class Module(torch.nn.Module):
+        def __init__(self, model):
+            super().__init__()
+            self.model = model
+
+        def forward(self, tokens):
+            return self.model(input_ids=tokens).logits
+
+        def get_sample_inputs(self, model_config, **kwargs):
+            return {"prefill_4": ({"tokens": ids}, None)}
+
+
+    out = {}
+    plain = Module(model)(ids)
+    wrapped = slots.with_lora(Module, 4)(model)
+    zero = wrapped._lora_zero
+    out["zero"] = float((wrapped(ids, lora=zero) - plain).abs().max())
+    (name, (inputs, dynamic)), = wrapped.get_sample_inputs(config).items()
+    out["sample"] = [name, sorted(inputs), inputs["lora"] is zero, dynamic]
+
+    lu = slots.lora_utils
+    def rand(*shape):
+        return torch.randn(*shape) * 0.05
+    entries, merged = [], Qwen3ForCausalLM(config).eval()
+    merged.load_state_dict(model.state_dict())
+    for layer, attn in enumerate(model.model.layers):
+        weights = {}
+        for field, proj in slots.PROJECTIONS:
+            lin = getattr(attn.self_attn, proj)
+            a, b = rand(lin.in_features, 4), rand(4, lin.out_features)
+            weights[field] = lu.LoRAWeight(a_prime=a, b_prime=b)
+            target = getattr(merged.model.layers[layer].self_attn, proj)
+            with torch.no_grad():
+                target.weight += (a @ b).T
+        entries.append(lu.LoRAEntry(attention=lu.AttentionLoRA(**weights)))
+    adapter = lu.LoRA(tuple(entries))
+    out["vs_merged"] = float((wrapped(ids, lora=adapter) - Module(merged)(ids)).abs().max())
+    out["effect"] = float((wrapped(ids, lora=adapter) - plain).abs().max())
+    out["unbound_after"] = float((Module(model)(ids) - plain).abs().max())
+
+    # An attention that reaches o_proj's weight without calling the module
+    # leaves its hook silent: simulated by taking the hook away.
+    bypass = model.model.layers[1].self_attn.o_proj
+    hooks = bypass._forward_hooks.copy()
+    bypass._forward_hooks.clear()
+    try:
+        wrapped(ids, lora=adapter)
+        out["bypassed"] = "no error"
+    except SystemExit as exc:
+        out["bypassed"] = str(exc)
+    bypass._forward_hooks.update(hooks)
+    try:
+        wrapped(ids)
+        out["without"] = "no error"
+    except SystemExit as exc:
+        out["without"] = str(exc)
+    print(json.dumps(out))
+    """
+)
+
+
+def _export_python() -> str | None:
+    named = os.environ.get("LITETUNE_TEST_EXPORT_PYTHON")
+    if named:
+        return named
+    return str(envs.EXPORT.python) if envs.EXPORT.ready else None
+
+
+_EXPORT_PYTHON = _export_python()
+
+
+def test_the_hooks_add_the_bound_adapter_as_merged_weights_would(tmp_path):
+    """In the real export environment, on a two-layer Qwen 3 with random weights."""
+    if _EXPORT_PYTHON is None:
+        pytest.skip("the export environment is not provisioned")
+    script = tmp_path / "slots.py"
+    script.write_text(HF_SLOTS_SCRIPT, encoding="utf-8")
+    driver = tmp_path / "driver.py"
+    driver.write_text(HOOK_DRIVER, encoding="utf-8")
+
+    proc = subprocess.run(
+        [_EXPORT_PYTHON, str(driver), str(script)], capture_output=True, text=True, timeout=600
+    )
+
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out["zero"] == 0.0
+    assert out["sample"] == ["prefill_4", ["lora", "tokens"], True, None]
+    assert out["effect"] > 1e-3
+    assert out["vs_merged"] < 1e-5
+    assert out["unbound_after"] == 0.0
+    assert "1 of 8 hooked projections never received the bound LoRA weights" in out["bypassed"]
+    assert "was traced without its LoRA inputs" in out["without"]
+
+
+def test_an_export_that_did_not_run_to_an_answer_is_unchecked_not_failed(tmp_path, monkeypatch):
+    fake = FakeRunExport(unchecked="litert-torch was killed by signal 9")
+    monkeypatch.setattr(export, "run_export", fake)
+    env = HfEnv(snapshot_dir(tmp_path), [decoder_section(4)])
+
+    result = export_base(tmp_path, env)
+
+    outcome, detail = outcome_of(result, EXPORT_CHECK)
+    assert outcome is Outcome.UNCHECKED
+    assert "killed by signal 9" in detail
+    assert result.checks.outcome is Outcome.UNCHECKED
+    assert result.artifact is None
+
+
+def test_a_refused_bundle_is_kept_beside_where_the_base_would_be(tmp_path, monkeypatch):
+    fake = FakeRunExport(failed="the bundle's template answers one message only", refused=True)
+    monkeypatch.setattr(export, "run_export", fake)
+    env = HfEnv(snapshot_dir(tmp_path), [decoder_section(4)])
+
+    result = export_base(tmp_path, env)
+
+    kept = tmp_path / "bases" / "none" / "Qwen3-0.6B.lora4.litertlm.refused"
+    outcome, detail = outcome_of(result, EXPORT_CHECK)
+    assert outcome is Outcome.FAILED
+    assert f"the refused bundle is kept at {kept}" in detail
+    assert kept.read_bytes() == b"a bundle from export_hf"
+
+
+def test_the_export_s_limitations_reach_the_result_and_its_record(tmp_path, monkeypatch):
+    fake = FakeRunExport(limitations=("llm_activation_type could not be written",))
+    monkeypatch.setattr(export, "run_export", fake)
+    env = HfEnv(snapshot_dir(tmp_path), [decoder_section(4), embedder_section()])
+
+    result = export_base(tmp_path, env)
+
+    assert result.limitations == ["llm_activation_type could not be written"]
+    assert result.record["limitations"] == ["llm_activation_type could not be written"]
+
+
+@pytest.mark.parametrize("fails", ["export", "slots"])
+def test_a_failed_run_leaves_no_earlier_base_in_place(tmp_path, monkeypatch, fails):
+    out = tmp_path / "bases" / "none"
+    out.mkdir(parents=True)
+    (out / "Qwen3-0.6B.lora4.litertlm").write_bytes(b"an earlier run's base")
+    (out / "Qwen3-0.6B.lora4.json").write_text("{}", encoding="utf-8")
+    fake = FakeRunExport(failed="exited 1" if fails == "export" else None)
+    monkeypatch.setattr(export, "run_export", fake)
+    section = decoder_section(4)
+    if fails == "slots":
+        del section["signatures"]["decode"][lora.slot_name("q", "a", 0)]
+    env = HfEnv(snapshot_dir(tmp_path), [section, embedder_section()])
+
+    result = export_base(tmp_path, env)
+
+    assert result.artifact is None
+    assert not (out / "Qwen3-0.6B.lora4.litertlm").exists()
+    assert not (out / "Qwen3-0.6B.lora4.json").exists()
+
+
+class SilentEnv(HfEnv):
+    def __init__(self, snapshot: Path, error: BaseException):
+        super().__init__(snapshot)
+        self.error = error
+
+    def run(self, argv, timeout=None, env=None):
+        self.calls.append(Path(argv[1]).name)
+        self.argv[Path(argv[1]).name] = list(argv)
+        self.timeout = timeout
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    ("error", "said"),
+    [
+        (subprocess.TimeoutExpired(["python"], 30), "gave no answer after 30 s"),
+        (FileNotFoundError("no python in the environment"), "could not run the fetch"),
+    ],
+    ids=["timeout", "no-environment"],
+)
+def test_a_fetch_that_did_not_run_is_unchecked_within_the_request_s_timeout(
+    tmp_path, run_export, error, said
+):
+    env = SilentEnv(snapshot_dir(tmp_path), error)
+    request = LoraBaseRequest(
+        model=MODEL,
+        output_dir=tmp_path / "bases",
+        recipe="none",
+        rank=4,
+        env=env,
+        auto_provision=False,
+        timeout_s=30,
+    )
+
+    result = export_lora_base(request)
+
+    outcome, detail = outcome_of(result, EXPORT_CHECK)
+    assert outcome is Outcome.UNCHECKED
+    assert said in detail
+    assert env.timeout == 30
+    assert run_export.plans == []
+
+
+def test_a_tuned_checkpoint_whose_record_cannot_be_read_is_refused_by_name(tmp_path):
+    checkpoint = tuned_checkpoint(tmp_path)
+    (checkpoint / "litetune.json").write_text("{not json", encoding="utf-8")
+
+    with pytest.raises(lora.LoraError, match="litetune.json cannot be read"):
+        export_lora_base(
+            LoraBaseRequest(
+                model=str(checkpoint), output_dir=tmp_path / "bases", recipe="none", rank=0
+            )
+        )
+
+
+def test_a_signature_read_that_fails_leaves_no_unchecked_base(tmp_path, run_export):
+    class Unreadable(HfEnv):
+        def run(self, argv, timeout=None, env=None):
+            if Path(argv[1]).name == "signatures.py":
+                self.calls.append("signatures.py")
+                return subprocess.CompletedProcess(argv, 1, "", "Traceback: flatbuffer")
+            return super().run(argv, timeout, env)
+
+    env = Unreadable(snapshot_dir(tmp_path))
+
+    result = export_base(tmp_path, env)
+
+    outcome, detail = outcome_of(result, SLOTS_CHECK)
+    assert outcome is Outcome.FAILED
+    assert "could not read" in detail and "flatbuffer" in detail
+    assert not list((tmp_path / "bases" / "none").glob("*.litertlm"))
+
+
+def test_limitations_of_an_export_that_stopped_early_reach_the_cli(tmp_path, monkeypatch, capsys):
+    from litetune.cli import main
+
+    fake = FakeRunExport(unchecked="killed by signal 9", limitations=("toolchain unresolved",))
+    monkeypatch.setattr(export, "run_export", fake)
+    env = HfEnv(snapshot_dir(tmp_path), [decoder_section(4)])
+    monkeypatch.setattr(lora_export.LoraBaseRequest, "__post_init__", _with_env(env))
+
+    main(
+        [
+            "convert",
+            "--model",
+            MODEL,
+            "--lora-slots",
+            "4",
+            "--recipe",
+            "none",
+            "--output-dir",
+            str(tmp_path / "bases"),
+            "--no-provision",
+        ]
+    )
+
+    out = capsys.readouterr().out
+    assert "limitation: toolchain unresolved" in out
+    assert "could_not_check: base exported — export_hf gave no bundle: killed by signal 9" in out
+
+
+def _with_env(env):
+    original = lora_export.LoraBaseRequest.__post_init__
+
+    def post_init(self):
+        original(self)
+        object.__setattr__(self, "env", env)
+
+    return post_init

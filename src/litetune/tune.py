@@ -495,10 +495,15 @@ def _refuse_adapter_delivery(
         family = rules.family if rules is not None else "no family litetune has a rule for"
         reason = (
             f"{request.model} ({family}): litetune can export a base with LoRA input slots only "
-            "for families whose litert-torch builder is Gemma 3's (FunctionGemma, Gemma 3 270M "
-            "and 1B); measured on all three. litert-torch's `export_hf` has no LoRA "
-            "inputs, and litetune drives its older converter through Gemma 3's builder alone; "
-            "train with --delivery merged"
+            f"for {', '.join(models.lora_slot_families())}; train with --delivery merged"
+        )
+    elif request.adapter_targets == "all" and rules.lora_slots_exporter != "gemma3":
+        # MLP slots are exported only through Gemma 3's builder
+        # (`lora_export.LEGACY_BUILDER`); `export_hf` gets attention slots alone.
+        reason = (
+            f"{request.model} ({rules.family}): --adapter-targets all trains the MLP too, and "
+            "a base with MLP slots is exported only for FunctionGemma and Gemma 3; this "
+            "family's base has attention slots alone, so train with --adapter-targets attention"
         )
     else:
         return None
