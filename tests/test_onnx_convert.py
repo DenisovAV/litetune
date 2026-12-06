@@ -174,6 +174,14 @@ class FakeRun:
         ]
 
 
+@pytest.fixture(autouse=True)
+def _home_elsewhere(monkeypatch):
+    """The home folder is a needle (`local_paths`); the suite's temporary folders may sit under
+    the real one, which would catch every planted path and hide which needle did."""
+    monkeypatch.setenv("HOME", "/litetune-test-home")
+    monkeypatch.setenv("USERPROFILE", "/litetune-test-home")
+
+
 @pytest.fixture
 def provisions(monkeypatch, tmp_path) -> list[str]:
     monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path / "envs"))
@@ -552,6 +560,16 @@ def test_a_lora_adapter_directory_is_refused(run, tmp_path):
 def test_what_the_scope_does_not_hold_is_refused_with_its_reason(run, tmp_path, base, said):
     model = _checkpoint(tmp_path, None)
     _refused(run, run_onnx_export(_request(model, tmp_path, base_model=base)), said)
+
+
+def test_a_size_the_onnx_table_does_not_hold_is_refused_even_where_a_rule_names_it(
+    run, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        onnx_convert, "SIZES", tuple(s for s in onnx_convert.SIZES if s.name != "gemma-3-270m")
+    )
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    _refused(run, result, "this size is not one litetune's rules claim")
 
 
 def test_an_unnamed_gemma3_text_checkpoint_is_refused_until_named(run, tmp_path):
@@ -962,3 +980,21 @@ def test_the_cli_help_names_exactly_the_sizes_accepted():
     helps = {a.dest: a.help or "" for a in convert._actions}
     for size in onnx_convert.SIZES:
         assert size.name in helps["format"], size.name
+
+
+def test_the_folder_reports_outcome_is_its_checks_outcome(tmp_path):
+    """Read off the checks, not written as "passed": a report built while a check stands
+    unchecked says so (publish stops such a recipe first today)."""
+    from litetune.checks import Check, CheckSet
+
+    model = _checkpoint(tmp_path, _record())
+    request = _request(model, tmp_path)
+    result = onnx_convert.OnnxExportResult(request=request, family="gemma-3-text")
+    export = onnx_convert.OnnxExport(recipe="fp32", checks=CheckSet(name="r"))
+    export.checks.add(Check.unchecked("onnx probe fp32", "stood"))
+    staging = onnx_convert._Staging(tmp_path / "staging")
+    staging.out.mkdir(parents=True)
+    (staging.out / GENAI_CONFIG).write_text(json.dumps({"search": {}}))
+    files, _ = folder_digests(staging.out)
+    report = onnx_convert._folder_report(request, result, export, staging, files, {}, {}, [])
+    assert report.outcome == "could_not_check"

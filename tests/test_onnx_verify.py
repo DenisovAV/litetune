@@ -578,7 +578,9 @@ def test_a_folder_without_its_report_is_measured_and_says_so(runs, tmp_path):
     assert result.status is Status.PASSED, result.manifest["checks"]
     assert result.manifest["harness"]["onnx"]["convert_json_matches"] is False
     assert any("has no convert.json" in t for t in result.manifest["limitations"])
-    assert any("no convert.json" in line for line in cli.summarise(result.manifest))
+    problem = result.manifest["harness"]["onnx"]["report_problem"]
+    assert "no convert.json" in problem
+    assert f"  onnx folder: {problem}" in cli.summarise(result.manifest)
 
 
 def test_a_folder_whose_files_cannot_be_read_records_why(tmp_path, monkeypatch):
