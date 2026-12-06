@@ -446,8 +446,8 @@ def test_the_real_backends_for_a_folder_are_onnx_and_the_reference_is_transforme
 @pytest.mark.parametrize(
     "kwargs, said",
     [
-        ({"backend": "gpu"}, "--backend gpu"),
-        ({"backend": "npu"}, "--backend npu"),
+        ({"backend": "gpu"}, "--backend gpu: an ONNX folder is measured on"),
+        ({"backend": "npu"}, "--backend npu: an ONNX folder is measured on"),
         ({"calibration": Path("c.jsonl")}, "option scoring"),
         ({"float_twin": Path("twin.litertlm")}, "option scoring"),
         ({"lora_file": Path("a.lora.tflite")}, "option scoring"),

@@ -4069,12 +4069,13 @@ NPU_INTEL = StageEnv(
 
 # `verify` of a folder `convert --format onnx` wrote (`onnx_verify`): onnxruntime-genai's
 # Python runtime on the CPU. 0.20.0 and onnxruntime 1.32.0 are the versions flutter_edge_ai's
-# ONNX package runs (docs/research/2026-12-06-onnx-convert.md, section 5.1). tokenizers decodes
-# the generated ids, because `og.Tokenizer.decode` drops special tokens (`onnx_verify`); 0.23.3
-# is the release transformers 5.26.0 accepts (`<0.24.0,>=0.23.1`, its PyPI metadata). numpy
-# 2.4.6 is what `uv pip compile` resolved for these pins on Python 3.11 (2026-12-06; on 3.12 it
-# picks 2.5.5, which has no cp311 wheel), so the environment installs where onnxruntime does:
-# Python 3.11 and later, by `wheels`.
+# ONNX package builds against (flutter_edge_ai_onnx's hook/build.dart, read 2026-12-06).
+# tokenizers decodes the generated ids, because `og.Tokenizer.decode` drops special tokens
+# (`onnx_verify`); 0.23.3 is inside the range transformers 5.26.0 requires (`>=0.23.1,<0.24.0`,
+# its PyPI metadata), so both environments hold the same one. numpy 2.4.6 is what
+# `uv pip compile` resolved for these pins on Python 3.11 (2026-12-06; on 3.12 it picks 2.5.5,
+# which has no cp311 wheel), so the environment installs where onnxruntime does: Python 3.11
+# and later, by `wheels`.
 ONNX_RUNTIME = StageEnv(
     name="onnx-runtime",
     requirements=(
@@ -4086,10 +4087,10 @@ ONNX_RUNTIME = StageEnv(
 )
 
 # `convert --format onnx` (`onnx_convert`): onnxruntime-genai's model builder, and the runtime
-# its probe loads the result with. The builder's own toolchain at the versions the research
-# exported and scored with (docs/research/2026-12-06-onnx-convert.md, section 0); the builder ran
-# on gemma-3-270m-it and Qwen2.5-0.5B-Instruct checkpoints with nothing else installed than these
-# and what they require (`uv pip install` of exactly this list, 2026-12-06).
+# its probe loads the result with. torch, transformers, onnx, onnx-ir and onnxscript at the
+# versions the builder was first run with (2026-12-06, an Apple M5 Pro). Provisioned from
+# exactly this list, it built gemma-3-270m-it and Qwen2.5-0.5B-Instruct, as published and tuned
+# by litetune, at fp32 and int8 (2026-12-06), so nothing the builder imports is missing from it.
 ONNX_EXPORT = StageEnv(
     name="onnx-export",
     requirements=(
