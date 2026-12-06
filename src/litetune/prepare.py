@@ -83,6 +83,18 @@ from litetune.images import (
     write_images,
 )
 from litetune.liveness import SkippedCheck
+from litetune.llm_audio import (
+    AUDIO_DIR,
+    AUDIO_MODEL,
+    CLIP_TOKENS,
+    MAX_AUDIO_TOKENS,
+    has_audio,
+    in_audio_family,
+    is_audio_model,
+    read_clip,
+    reference_tokens,
+    runtime_tokens,
+)
 from litetune.llm_images import (
     IMAGE_MODEL,
     PICTURE_TOKENS,
@@ -90,6 +102,7 @@ from litetune.llm_images import (
     has_image,
     in_image_family,
     is_image_model,
+    sha256_hex,
 )
 from litetune.metrics import (
     END_CALL,
@@ -560,6 +573,33 @@ def _render_number(key: str, value: float) -> str:
 
 
 @dataclass(frozen=True)
+class SplitClip:
+    """A Gemma 4 row's audio clip: where it is read from, its digest, and its length.
+
+    Only a PCM WAV file is accepted (`llm_audio.read_clip`), so its name in the
+    split ends in `.wav`, and one clip under several rows is one file.
+    """
+
+    source: Path
+    sha256: str
+    samples: int
+    sample_rate: int
+
+    @property
+    def name(self) -> str:
+        return f"{self.sha256}.wav"
+
+    @property
+    def relative(self) -> str:
+        """The split row's `audio`: relative to the split, with `/` on every platform."""
+        return f"{AUDIO_DIR}/{self.name}"
+
+    @property
+    def seconds(self) -> float:
+        return self.samples / self.sample_rate
+
+
+@dataclass(frozen=True)
 class Row:
     """One example, carrying the line it came from so it can be named later."""
 
@@ -577,6 +617,8 @@ class Row:
     # Whether `image` is shown with the `prompt` rather than in place of it: a
     # Gemma 4 row (`llm_images`), whose record keeps both.
     image_with_prompt: bool = False
+    # A Gemma 4 row's audio clip (`llm_audio`), heard after the `prompt`.
+    audio: SplitClip | None = None
     # An optional caller-supplied split group. Rows with the same value are
     # kept together; `None` preserves the split behaviour from before groups.
     group: str | None = None
@@ -595,6 +637,17 @@ class Row:
 
     def as_record(self) -> dict[str, Any]:
         grouped = {"group": self.group} if self.group is not None else {}
+        if self.audio is not None:
+            # As a Gemma 4 picture row: the digest covers the clip's bytes.
+            return {
+                "prompt": self.prompt,
+                "audio": self.audio.relative,
+                "audio_sha256": self.audio.sha256,
+                "completion": self.completion,
+                "target": self.target if isinstance(self.target, str) else None,
+                "source_line": self.lineno,
+                **grouped,
+            }
         if self.image is not None and self.image_with_prompt:
             return {
                 "prompt": self.prompt,
@@ -1347,6 +1400,184 @@ def open_llm_images(
     return out, _image_stats(out, 0, checker)
 
 
+# -- Gemma 4 rows that carry an audio clip (`llm_audio`) -----------------------
+
+LLM_AUDIO_ROWS_FOR = f"rows with an 'audio' are read as audio clips for --base-model {AUDIO_MODEL}"
+
+AUDIO_IGNORED = (
+    "{count} row(s) carry an 'audio', which this split leaves out: " + LLM_AUDIO_ROWS_FOR + ", "
+    "and this run named {model}. The split prepare wrote carries no audio clip and each row is "
+    "trained as its text alone; a split that does carry one is refused by `tune` for this model"
+)
+
+AUDIO_WITHOUT_A_MODEL = (
+    "{count} row(s) carry an 'audio', and no --base-model was named. " + LLM_AUDIO_ROWS_FOR + ": "
+    "pass --base-model, so that the clips are read, or are left out by a choice that names the "
+    "model"
+)
+
+AUDIO_FOR_ANOTHER_ID = (
+    "{model} is of " + AUDIO_MODEL + "'s family, and the rows carry an 'audio'. litetune reads "
+    "audio clips for " + AUDIO_MODEL + " itself only, the one checkpoint whose template, "
+    "processor and audio tower this path was built and measured on; pass --base-model "
+    + AUDIO_MODEL
+)
+
+LLM_AUDIO_READ = (
+    "the rows' 'audio' fields are read as audio clips: for " + AUDIO_MODEL + " litetune 0.10.4 "
+    "and earlier ignored them and trained each row as its text"
+)
+
+LLM_AUDIO_LENGTHS = (
+    f"each row with an audio clip is measured as its text plus {CLIP_TOKENS} tokens, the most a "
+    f"clip becomes ({MAX_AUDIO_TOKENS} soft tokens and the two markers around them); `tune` "
+    "counts the real number with the processor and refuses a row over --max-seq-length"
+)
+
+SOFT_TOKENS_DIFFER = (
+    "{count} of the {files} clips are of a length at which the reference's processor and "
+    "LiteRT-LM 0.20.0 give a different number of soft tokens, one apart, so the model is trained "
+    "on one count and the bundle hears the clip as the other. Each side's count is read from its "
+    "source (`llm_audio.reference_tokens`, `llm_audio.runtime_tokens`), not measured, and the "
+    "runtime does not report its count"
+)
+
+
+@dataclass
+class AudioStats:
+    """What the audio clips of a Gemma 4 split are."""
+
+    rows: int
+    files: int
+    seconds: dict[str, float]
+    # Distinct clips whose soft-token count differs between the reference's
+    # processor and LiteRT-LM (`llm_audio.reference_tokens`, `runtime_tokens`).
+    soft_tokens_differ: int
+    # The split's audio directory, once written.
+    path: Path | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "rows": self.rows,
+            "files": self.files,
+            "seconds": self.seconds,
+            "soft_tokens_differ": self.soft_tokens_differ,
+            "reader": "Python wave",
+            "path": str(self.path) if self.path is not None else None,
+        }
+
+
+def _audio_stats(rows: Sequence[Row]) -> AudioStats:
+    unique = {row.audio.sha256: row.audio for row in rows if row.audio is not None}
+    seconds = [clip.seconds for clip in unique.values()]
+    return AudioStats(
+        rows=len(rows),
+        files=len(unique),
+        seconds={"min": min(seconds), "max": max(seconds)},
+        soft_tokens_differ=sum(
+            1
+            for clip in unique.values()
+            if reference_tokens(clip.samples) != runtime_tokens(clip.samples)
+        ),
+    )
+
+
+def refuse_mixed_media(path: Path, objects: Sequence[tuple[int, dict[str, Any]]]) -> None:
+    """Refuse, naming the row, a row giving both a picture and a clip, or a file of both kinds.
+
+    Called for the one model that reads both, before either is read: a row is
+    trained with its picture or its clip, never both, and a split carries one
+    kind of media, the rule `llm_images.split_media` holds `tune` and `verify` to.
+    """
+    first: dict[str, int] = {}
+    for lineno, obj in objects:
+        kinds = [kind for kind, given in (("image", has_image(obj)), ("audio", has_audio(obj)))
+                 if given]  # fmt: skip
+        if len(kinds) == 2:
+            raise PrepareError(
+                f"{path}:{lineno}: this row gives both an 'image' and an 'audio'. litetune trains "
+                "a row with one or the other: LiteRT-LM 0.18.0 answered a turn carrying both for "
+                "the picture alone, with Google's own Gemma 4 bundles too"
+            )
+        for kind in kinds:
+            first.setdefault(kind, lineno)
+    if len(first) == 2:
+        later = max(first, key=lambda kind: first[kind])
+        noun, other = ("a picture", "an audio clip") if later == "image" else (
+            "an audio clip", "a picture")  # fmt: skip
+        earlier = first["audio" if later == "image" else "image"]
+        raise PrepareError(
+            f"{path}:{first[later]}: this row gives {noun}, and line {earlier} {other}. A rows "
+            "file carries one kind of media; put the rows of each in a file of their own"
+        )
+
+
+def locate_llm_audio(
+    path: Path,
+    objects: Sequence[tuple[int, dict[str, Any]]],
+    rows: Sequence[Row],
+) -> list[SplitClip]:
+    """Gemma 4 rows' audio clips, each read with `llm_audio.read_clip` and refused if it cannot
+    be trained.
+
+    `rows` are `_rows_from(objects)`, in the same order. Refused, naming the row:
+    a file mixing rows with a clip and rows without, an `audio` that is not the
+    path of one file (a list asks for several clips, which this path does not
+    train), a file that is not there or not a regular file, a row whose target
+    is a tool call, and whatever `read_clip` refuses. The clips are read here,
+    with the standard library: nothing is provisioned for them. One clip under
+    several rows is a row each, as the rows say, and one file in the split.
+    """
+    with_audio = [lineno for lineno, obj in objects if has_audio(obj)]
+    if len(with_audio) != len(objects):
+        without = next(lineno for lineno, obj in objects if not has_audio(obj))
+        raise PrepareError(
+            f"{path}:{without}: this row gives no audio clip, and line {with_audio[0]} does. A "
+            "rows file for audio gives a clip in every row; put the text rows in a file of their "
+            "own"
+        )
+    read: dict[Path, SplitClip] = {}
+    located: list[SplitClip] = []
+    for (lineno, obj), row in zip(objects, rows, strict=True):
+        where = f"{path}:{lineno}"
+        value = obj["audio"]
+        if isinstance(value, list):
+            raise PrepareError(
+                f"{where}: 'audio' gives {len(value)} clips. A row here is one text and one clip; "
+                "litetune has not trained Gemma 4 on several audio clips in one turn"
+            )
+        if not isinstance(value, str) or not value.strip():
+            raise PrepareError(
+                f"{where}: 'audio' must be the path of a WAV file, relative to {path.parent} or "
+                f"absolute; got {json.dumps(value)}"
+            )
+        if isinstance(row.target, ToolCall):
+            raise PrepareError(
+                f"{where}: this row's target is a tool call, and it gives an audio clip. "
+                "litetune trains Gemma 4 on audio clips with text answers only"
+            )
+        file = _image_path(path, value)
+        if not file.exists():
+            raise PrepareError(f"{where}: the audio {value!r} does not exist (read as {file})")
+        if not file.is_file():
+            raise PrepareError(
+                f"{where}: the audio {value!r} is not a regular file (read as {file})"
+            )
+        if file not in read:
+            try:
+                facts = read_clip(file)
+                digest = sha256_hex(file)
+            except OSError as exc:
+                raise PrepareError(f"{where}: {file} could not be read: {exc}") from exc
+            if facts.error is not None:
+                raise PrepareError(f"{where}: {file} is not a clip litetune trains: {facts.error}")
+            if facts.samples is None or facts.sample_rate is None:
+                raise PrepareError(f"{where}: reading {file} gave no length or no sampling rate")
+            read[file] = SplitClip(file, digest, facts.samples, facts.sample_rate)
+        located.append(read[file])
+    return located
+
+
 SPECIALS_UNCHECKED = (
     "the tokenizer could not be asked which special tokens the decision's prompts hold ({why}), "
     "so only litetune's own list of control text (`decisions.CONTROL_TEXT`) was checked, and a "
@@ -1579,6 +1810,8 @@ def _group_key(row: Row) -> str:
         return f"group:{row.group}"
     if row.image is not None:
         return f"picture:{row.image.sha256}"
+    if row.audio is not None:
+        return f"clip:{row.audio.sha256}"
     return f"row:{row.prompt}\x00{row.completion}"
 
 
@@ -1658,8 +1891,10 @@ def row_split_groups(rows: Sequence[Row], *, pictures: bool) -> list[str]:
     """One transitive split-group id per row.
 
     Explicit `group` values join rows. In an image split, identical picture
-    digests join rows too, including rows whose named groups differ. Rows joined
-    by either relation therefore stay in the same component.
+    digests join rows too, including rows whose named groups differ, and so do
+    identical clip digests in an audio split (`pictures` covers both: a row
+    carries one or the other). Rows joined by either relation therefore stay in
+    the same component.
     """
     parent = list(range(len(rows)))
 
@@ -1681,6 +1916,8 @@ def row_split_groups(rows: Sequence[Row], *, pictures: bool) -> list[str]:
             keys.append(("group", row.group))
         if pictures and row.image is not None:
             keys.append(("picture", row.image.sha256))
+        if pictures and row.audio is not None:
+            keys.append(("clip", row.audio.sha256))
         for key in keys:
             if key in first:
                 union(i, first[key])
@@ -2370,6 +2607,8 @@ class PrepareResult:
     decision: DecisionProfile | None = None
     # Image decision splits only: what the images are.
     images: ImageStats | None = None
+    # Gemma 4 splits of rows with an audio clip only: what the clips are.
+    audio: AudioStats | None = None
     # Caller-supplied split groups, before picture identity joins them.
     groups_used: bool = False
     groups_count: int = 0
@@ -2442,8 +2681,15 @@ class PrepareResult:
             "model": self.identity,
             "declarations_sha256": self.declarations_sha256,
             "decision": self.decision.as_dict() if self.decision is not None else None,
-            "modality": "image" if self.images is not None else "text",
+            "modality": (
+                "image"
+                if self.images is not None
+                else "audio"
+                if self.audio is not None
+                else "text"
+            ),
             "images": self.images.as_dict() if self.images is not None else None,
+            "audio": self.audio.as_dict() if self.audio is not None else None,
             "checks": self.checks.as_dict() | {"skipped": [s.as_dict() for s in self.skipped]},
             "limitations": list(self.limitations),
             "spec_fragment": self.spec_fragment(),
@@ -2681,6 +2927,7 @@ def _split_pictures(
     asked: int | None = None,
     *,
     by_key: bool = False,
+    noun: str = "picture",
 ) -> tuple[tuple[list[Row], list[Row]] | None, list[Row]]:
     """An image split's (training, held-out) rows and its calibration rows, by picture.
 
@@ -2689,7 +2936,8 @@ def _split_pictures(
     fewer than two pictures. A held-out or calibration split of another size
     than asked -- `asked`, the caller's --heldout-size, else `heldout` -- is one
     limitation, with the sizes the groups gave. `by_key` -- rows that supply
-    groups -- places each group by its key (`split_grouped_by_key`).
+    groups -- places each group by its key (`split_grouped_by_key`). An audio
+    split is split the same way, by clip; `noun` names what the rows give.
     """
     groups = row_split_groups(rows, pictures=True)
     grouped = (
@@ -2705,7 +2953,7 @@ def _split_pictures(
     wanted = heldout if asked is None else asked
     if (len(held), len(aside)) != (wanted, calibration):
         result.limitation(
-            f"rows in the same group or giving the same picture are kept in one split, and "
+            f"rows in the same group or giving the same {noun} are kept in one split, and "
             f"{len(rows)} rows are "
             f"available, so {len(held)} rows were held out, {len(aside)} set aside for "
             f"calibration and {len(train)} kept for training, where {wanted} and {calibration} "
@@ -2809,11 +3057,37 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
         raise PrepareError(IMAGES_WITHOUT_A_MODEL.format(count=ignored_images))
     if ignored_images and in_image_family(request.base_model):
         raise PrepareError(IMAGES_FOR_ANOTHER_ID.format(model=request.base_model))
+    # Audio rows exist on one path, Gemma 4 E2B's (`llm_audio`); for every other
+    # model an `audio` key is ignored as it always was, and the report says so.
+    llm_audio = (
+        not embedding
+        and is_audio_model(request.base_model)
+        and any(has_audio(obj) for _, obj in objects)
+    )
+    ignored_audio = 0 if llm_audio else sum(1 for _, obj in objects if has_audio(obj))
+    if ignored_audio and request.base_model is None:
+        raise PrepareError(AUDIO_WITHOUT_A_MODEL.format(count=ignored_audio))
+    if ignored_audio and in_audio_family(request.base_model):
+        raise PrepareError(AUDIO_FOR_ANOTHER_ID.format(model=request.base_model))
+    if llm_audio:
+        refuse_mixed_media(request.data, objects)
     context_length = _context_length_for(request, image_mode)
     decision: DecisionProfile | None = None
     image_stats: ImageStats | None = None
+    audio_stats: AudioStats | None = None
     # The rows' lengths when they were measured before the pictures were opened.
     lengths: LengthStats | None = None
+    if llm_audio and is_decision_split(objects, request.questions):
+        raise PrepareError(
+            f"these rows give audio clips and are read as decisions (labels, or --questions). "
+            f"litetune trains {AUDIO_MODEL} on audio clips with a text answer per row: give each "
+            "row a 'completion'"
+        )
+    if llm_audio and request.declarations is not None:
+        raise PrepareError(
+            "these rows give audio clips, and --declarations was given. litetune trains Gemma 4 "
+            "on audio clips with text answers only, never with a tool list"
+        )
     if llm_images and is_decision_split(objects, request.questions):
         raise PrepareError(
             f"these rows give pictures and are read as decisions (labels, or --questions). "
@@ -2895,6 +3169,21 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
                     picture_files,
                     request.images or PillowImageInspector(env=envs.TRAIN_VISION),
                 )
+        if llm_audio:
+            if prompt_evidence([row.prompt for row in rows]).mode is PromptMode.PRERENDERED:
+                raise PrepareError(
+                    "these rows give audio clips, and their prompts already carry turn markers. "
+                    "A clip goes into the prompt through the template the runtime renders, so "
+                    "rows with audio clips give the user's text alone"
+                )
+            # Read in this process with the standard library, which provisions
+            # nothing, so the clips are read with the rows' other refusals, and
+            # then the lengths are measured once, with the most a clip becomes.
+            clips = locate_llm_audio(request.data, objects, rows)
+            rows = [replace(row, audio=clip) for row, clip in zip(rows, clips, strict=True)]
+            audio_stats = _audio_stats(rows)
+            if request.tokens is not None and context_length is not None:
+                lengths = measure_lengths(rows, request.tokens, context_length, CLIP_TOKENS)
     # Before anything is profiled or split: a row calling a tool the prompt will
     # never offer is a row that cannot be trained, and saying so after a split
     # has been written means the caller re-runs the stage to learn it.
@@ -2918,6 +3207,7 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
         declarations_sha256=declarations_sha256,
         decision=decision,
         images=image_stats,
+        audio=audio_stats,
         groups_used=any(row.group is not None for row in rows),
         groups_count=len({row.group for row in rows if row.group is not None}),
     )
@@ -2951,6 +3241,20 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
         result.limitation(LLM_IMAGES_READ)
         if request.tokens is not None:
             result.limitation(LLM_IMAGE_LENGTHS)
+    if ignored_audio:
+        result.limitation(
+            AUDIO_IGNORED.format(count=ignored_audio, model=request.base_model or "no model")
+        )
+    if audio_stats is not None:
+        result.limitation(LLM_AUDIO_READ)
+        if request.tokens is not None:
+            result.limitation(LLM_AUDIO_LENGTHS)
+        if audio_stats.soft_tokens_differ:
+            result.limitation(
+                SOFT_TOKENS_DIFFER.format(
+                    count=audio_stats.soft_tokens_differ, files=audio_stats.files
+                )
+            )
 
     # -- lengths -----------------------------------------------------------
     length_check: Check | None = None
@@ -2967,7 +3271,7 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
             declarations_sha256,
             evidence,
             events,
-            PICTURE_TOKENS if llm_images else 0,
+            PICTURE_TOKENS if llm_images else CLIP_TOKENS if llm_audio else 0,
             lengths,
         )
 
@@ -3002,7 +3306,7 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
     # Rows split by picture report their sizes once, after the grouping
     # (`_split_pictures`), which may move them again.
     explicit_groups = result.groups_used
-    grouped = llm_images or image_stats is not None or explicit_groups
+    grouped = llm_images or llm_audio or image_stats is not None or explicit_groups
     if request.heldout_size is not None and heldout_n != request.heldout_size and not grouped:
         # Silently handing back 99 when 500 was asked for is the shape of every
         # failure in this codebase's history: the caller reads their own number
@@ -3026,6 +3330,21 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
             0,
             request.heldout_size,
             by_key=explicit_groups,
+        )
+    elif llm_audio and heldout_n >= 1:
+        # By clip, as pictures are: rows giving the same bytes go to one side.
+        # Rows of one speaker are kept apart from the others' by the `group`
+        # their file gives, which `_split_pictures` honours.
+        halves, _ = _split_pictures(
+            result,
+            rows,
+            content_sha256,
+            request.seed,
+            heldout_n,
+            0,
+            request.heldout_size,
+            by_key=explicit_groups,
+            noun="audio clip",
         )
     elif explicit_groups and image_stats is None and heldout_n >= 1:
         grouped_rows = split_grouped_by_key(
@@ -3128,6 +3447,8 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
             )
     if halves is None:
         pictures = f" of {image_stats.files} picture(s)" if image_stats is not None else ""
+        if audio_stats is not None:
+            pictures = f" of {audio_stats.files} audio clip(s)"
         split_check = Check.failed(
             SPLIT_CHECK,
             f"{len(rows)} row(s){pictures} cannot be split into a training set and a held-out "
@@ -3178,6 +3499,17 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
             except ImageCopyError as exc:
                 raise PrepareError(str(exc)) from exc
             events.artifact(str(image_stats.path), name=IMAGES_DIR, n=image_stats.files)
+        if audio_stats is not None:
+            # As the pictures: copied byte for byte, before the rows that name them.
+            try:
+                audio_stats.path = write_images(
+                    request.output_dir,
+                    {row.audio.name: row.audio.source for row in rows if row.audio is not None},
+                    directory=AUDIO_DIR,
+                )
+            except ImageCopyError as exc:
+                raise PrepareError(str(exc)) from exc
+            events.artifact(str(audio_stats.path), name=AUDIO_DIR, n=audio_stats.files)
         result.train = _write_split(request.output_dir / "train.jsonl", train_rows)
         result.heldout = _write_split(request.output_dir / "heldout.jsonl", heldout_rows)
         if decision is not None:
