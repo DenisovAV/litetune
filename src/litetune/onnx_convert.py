@@ -562,9 +562,10 @@ class OnnxFolderReport:
         if not isinstance(value, dict) or value.get("schema") != ONNX_SCHEMA:
             return None, f"its {REPORT_NAME} is not one `convert --format onnx` wrote"
         recipe, family = value.get("recipe"), value.get("family")
-        if recipe not in RECIPES:
+        # A string first: a JSON list or object is unhashable, and the tests below would raise.
+        if not isinstance(recipe, str) or recipe not in RECIPES:
             return None, f"its {REPORT_NAME} names recipe {recipe!r}, not one of {list(RECIPES)}"
-        if family not in FAMILIES:
+        if not isinstance(family, str) or family not in FAMILIES:
             return None, f"its {REPORT_NAME} names family {family!r}, not one this path builds"
         files = FolderDigest.parse(value.get("files"))
         if files is None:
@@ -625,11 +626,12 @@ def _report_field_problem(value: Mapping[str, Any]) -> str | None:
             return f"has a {type(value[key]).__name__} for {key}, not an object or null"
     if not isinstance(value["identity"], str):
         return f"has a {type(value['identity']).__name__} for identity, not a string"
-    if value["prompt_mode"] is not None and value["prompt_mode"] not in {
-        m.value for m in PromptMode
-    }:
+    if value["prompt_mode"] is not None and (
+        not isinstance(value["prompt_mode"], str)
+        or value["prompt_mode"] not in {m.value for m in PromptMode}
+    ):
         return f"names prompt_mode {value['prompt_mode']!r}, not a prompt mode or null"
-    if value["outcome"] not in {o.value for o in Outcome}:
+    if not isinstance(value["outcome"], str) or value["outcome"] not in {o.value for o in Outcome}:
         return f"names outcome {value['outcome']!r}, not an outcome"
     checks = value.get("checks")
     if not isinstance(checks, list) or not all(

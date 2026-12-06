@@ -1112,6 +1112,9 @@ def _malformed_cases() -> list[tuple[str, Any]]:
         if name not in ("toolchain", "prompt_mode", "sampling_defaults"):
             cases += [(name, None), (name, "<missing>")]
     cases += [("checks", [1]), ("limitations", [1]), ("checks", [{"name": 1}])]
+    # Unhashable JSON values reach a membership test against a mapping or set.
+    for name in ("recipe", "family", "prompt_mode", "outcome"):
+        cases += [(name, []), (name, {})]
     return cases
 
 
