@@ -1588,7 +1588,7 @@ def convert_adapter(
         if base is None:
             raise lora.LoraError(
                 f"{base_artifact} carries no {lora.BASE_SECTION_NAME} section: it was not exported "
-                "with LoRA slots by litetune (`convert --lora-slots`)"
+                "with LoRA slots by litetune (`convert litertlm --lora-slots`)"
             )
         config = json.loads((adapter_dir / "adapter_config.json").read_text("utf-8"))
         peft = lora.check_adapter_config(

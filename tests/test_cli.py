@@ -813,6 +813,32 @@ def test_convert_names_its_format_as_a_subcommand_or_does_not_run(
     assert toolchain.calls == [] and not (tmp_path / "o").exists()
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["convert", "litertlm", "--format", "litertlm", "--model", "m", "--output-dir", "o"],
+        ["convert", "--format", "onnx", "--model", "m", "--output-dir", "o"],
+    ],
+)
+def test_the_old_format_flag_is_said_to_be_gone(toolchain, capsys, argv):
+    assert main(argv) == 4
+    err = capsys.readouterr().err
+    assert "`--format` is gone; the format is the subcommand" in err
+    assert "litetune convert litertlm" in err and "litetune convert onnx" in err
+    assert "convert needs a format" not in err
+    assert toolchain.calls == []
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["verify", "--format", "x"], ["prepare", "--formatter", "y"]],
+)
+def test_another_commands_format_flag_gets_no_convert_hint(capsys, argv):
+    assert main(argv) == 4
+    err = capsys.readouterr().err
+    assert "litetune convert" not in err and "is gone" not in err
+
+
 def test_convert_has_two_subcommands_and_no_third():
     for value in ("litertlm", "onnx"):
         args = build_parser().parse_args(["convert", value, "--model", "m", "--output-dir", "o"])
@@ -834,6 +860,80 @@ def test_the_shared_flags_are_defined_once_for_both_formats():
     shared = {"model", "output_dir", "train_metrics", "base_model", "timeout_s", "no_provision"}
     assert shared | {"json", "recipe", "help"} == flags["onnx"]
     assert shared <= flags["litertlm"] and "npu" in flags["litertlm"]
+
+
+def _convert_format(parser: argparse.ArgumentParser, name: str) -> argparse.ArgumentParser:
+    commands = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    formats = next(
+        a for a in commands.choices["convert"]._actions if isinstance(a, argparse._SubParsersAction)
+    )
+    return formats.choices[name]
+
+
+def _action_spec(action: argparse.Action) -> dict:
+    return {
+        "option_strings": list(action.option_strings),
+        "dest": action.dest,
+        "default": action.default,
+        "action": type(action).__name__,
+        "type": getattr(action.type, "__name__", None) if action.type is not None else None,
+        "nargs": action.nargs,
+        "required": action.required,
+        "choices": list(action.choices) if action.choices is not None else None,
+        "help": action.help,
+    }
+
+
+def test_convert_litertlm_is_the_convert_it_replaced():
+    """Every action of `convert litertlm`, as bcfe948's `convert` defined it less `--format`
+    (dumped from that commit's parser), with the two help sentences that named `--format onnx`
+    taken out of --recipe's and --no-provision's help."""
+    expected = json.loads(
+        (Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json").read_text()
+    )
+    parser = _convert_format(build_parser(), "litertlm")
+    got = sorted(
+        (_action_spec(a) for a in parser._actions if a.dest != "help"), key=lambda s: s["dest"]
+    )
+    assert json.loads(json.dumps(got, default=str)) == expected
+
+
+def test_the_shared_flags_come_from_one_definition(monkeypatch):
+    from litetune import cli
+
+    made: list[argparse.ArgumentParser] = []
+    real = cli._convert_shared
+
+    def counting(*args, **kwargs):
+        made.append(real(*args, **kwargs))
+        return made[-1]
+
+    monkeypatch.setattr(cli, "_convert_shared", counting)
+    parser = build_parser()
+    assert len(made) == 2
+    shared = {"model", "output_dir", "train_metrics", "base_model", "timeout_s", "no_provision"}
+    for name, parent in zip(("litertlm", "onnx"), made, strict=True):
+        sub = _convert_format(parser, name)
+        mine = {a.dest: a for a in sub._actions if a.dest in shared | {"json"}}
+        theirs = {a.dest: a for a in parent._actions if a.dest in shared | {"json"}}
+        assert set(theirs) == shared | {"json"}
+        # The very actions the parent defined: a parent's actions are shared, never copied.
+        assert all(mine[d] is theirs[d] for d in theirs), name
+
+
+def test_convert_onnx_model_help_says_it_takes_a_local_directory():
+    onnx = {a.dest: a.help or "" for a in _convert_format(build_parser(), "onnx")._actions}
+    litertlm = {a.dest: a.help or "" for a in _convert_format(build_parser(), "litertlm")._actions}
+    assert "local checkpoint directory" in onnx["model"] and "HF id" not in onnx["model"]
+    assert litertlm["model"] == "HF id or path of the checkpoint"
+
+
+@pytest.mark.parametrize("given", [" int8", "int8 "])
+def test_convert_onnx_takes_a_recipe_with_spaces_round_it(given):
+    args = build_parser().parse_args(
+        ["convert", "onnx", "--model", "m", "--output-dir", "o", "--recipe", given]
+    )
+    assert args.recipe == ["int8"]
 
 
 # litertlm-only flags `convert onnx`'s parser does not have, as a command line gives them.
@@ -2381,7 +2481,7 @@ def test_a_parser_that_cannot_write_its_usage_still_exits_4(monkeypatch, platfor
 
 
 def test_a_refusal_to_a_closed_stderr_keeps_its_code():
-    """`litetune convert --model m --output-dir o 2>&1 | head`.
+    """`litetune convert litertlm --model m --output-dir o 2>&1 | head`.
 
     Forgetting `--recipe` is the refusal `convert`'s own help describes, and its
     message is printed by `main` — *after* the guard that was supposed to cover
@@ -2399,6 +2499,7 @@ def test_a_refusal_to_a_closed_stderr_keeps_its_code():
             "-m",
             "litetune.cli",
             "convert",
+            "litertlm",
             "--model",
             "org/nothing",
             "--output-dir",
@@ -2408,6 +2509,8 @@ def test_a_refusal_to_a_closed_stderr_keeps_its_code():
         broken, _ = _run_with_a_dead_pipe(argv, break_stderr=True)
 
     assert intact.returncode == 4
+    # The refusal this is about, not an argparse usage error on the way to it.
+    assert b"0.024 exact match" in intact.stderr
     assert broken == intact.returncode, f"exited {broken}"
 
 

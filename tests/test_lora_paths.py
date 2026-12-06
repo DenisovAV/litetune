@@ -544,7 +544,7 @@ def test_a_base_without_the_section_is_refused(tmp_path, adapter):
     detail = _refusal(check_lora(lora_job(tmp_path, lora_file, [])))
 
     assert f"carries no {lora.BASE_SECTION_NAME} section" in detail
-    assert "convert --lora-slots" in detail
+    assert "convert litertlm --lora-slots" in detail
 
 
 def test_a_base_whose_sections_cannot_be_read_is_refused(tmp_path, adapter):

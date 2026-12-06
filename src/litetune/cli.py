@@ -22,6 +22,7 @@ share an exit code with one.
 from __future__ import annotations
 
 import argparse
+import contextvars
 import errno
 import json
 import logging
@@ -204,7 +205,8 @@ REFUSALS = (
     # `convert` of an embedding checkpoint with an LLM flag, or `--weights` for
     # an LLM; a malformed embedding record; an output already there.
     EmbeddingExportError,
-    # `convert onnx` asked for a recipe it does not build.
+    # `convert onnx` given no --recipe, or a timeout that is not positive
+    # (`OnnxExportRequest`); a recipe it does not build is refused by its parser.
     OnnxConvertError,
     PrepareError,
     TowersError,
@@ -273,6 +275,19 @@ CONVERT_FORMATS = (
     "`litetune convert onnx` writes the folder onnxruntime-genai loads"
 )
 CONVERT_FORMAT_REQUIRED = f"convert needs a format, named as a subcommand: {CONVERT_FORMATS}"
+FORMAT_FLAG_GONE = f"`--format` is gone; the format is the subcommand: {CONVERT_FORMATS}"
+# The command line being parsed, so a usage error raised by any of the nested parsers can
+# tell `convert`'s from another command's.
+_ARGV: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("argv", default=())
+
+
+def _convert_hint(message: str) -> str | None:
+    """What to add to a usage error of a `convert` command line, or None."""
+    argv = _ARGV.get()
+    command = next((a for a in argv if not a.startswith("-")), None)
+    if command != "convert" or CONVERT_FORMAT_REQUIRED in message or FORMAT_FLAG_GONE in message:
+        return None
+    return FORMAT_FLAG_GONE if "--format" in argv else CONVERT_FORMAT_REQUIRED
 
 
 class _Parser(argparse.ArgumentParser):
@@ -306,21 +321,38 @@ class _Parser(argparse.ArgumentParser):
                 raise
 
     def error(self, message: str) -> NoReturn:
-        if CONVERT_FORMAT_REQUIRED not in message and (
-            self.prog == "litetune convert" or "--format" in message
-        ):
-            # Whatever went wrong before a format was named, the format is what is missing;
-            # and `--format` was the flag that named it before the subcommands did.
-            message = f"{message}. {CONVERT_FORMAT_REQUIRED}"
+        # On a `convert` command line: `--format` named the format before the subcommands did,
+        # and anything that went wrong before a format was named has that as its cause.
+        hint = _convert_hint(message)
+        if hint is not None and (self.prog == "litetune convert" or hint == FORMAT_FLAG_GONE):
+            message = f"{message}. {hint}"
         self.print_usage(sys.stderr)
         self.exit(EXIT_CODES[Status.ERROR], f"{self.prog}: error: {message}\n")
 
+    def parse_args(self, args=None, namespace=None):
+        # Held for the whole parse: argparse reports unrecognized arguments after
+        # `parse_known_args` has returned.
+        token = _ARGV.set(tuple(sys.argv[1:] if args is None else args))
+        try:
+            return super().parse_args(args, namespace)
+        finally:
+            _ARGV.reset(token)
+
     def parse_known_args(self, args=None, namespace=None):
-        parsed, extra = super().parse_known_args(args, namespace)
-        # `convert` writes two formats and takes neither by default: a usage error, said here
-        # so it leaves through argparse's own path and exit code.
-        if getattr(parsed, "command", None) == "convert" and getattr(parsed, "format", "") is None:
-            self.error(CONVERT_FORMAT_REQUIRED)
+        if self.prog != "litetune":
+            return super().parse_known_args(args, namespace)
+        token = _ARGV.set(_ARGV.get() or tuple(sys.argv[1:] if args is None else args))
+        try:
+            parsed, extra = super().parse_known_args(args, namespace)
+            # `convert` writes two formats and takes neither by default: a usage error, said
+            # here so it leaves through argparse's own path and exit code.
+            if (
+                getattr(parsed, "command", None) == "convert"
+                and getattr(parsed, "format", "") is None
+            ):
+                self.error(_convert_hint("") or CONVERT_FORMAT_REQUIRED)
+        finally:
+            _ARGV.reset(token)
         return parsed, extra
 
 
@@ -517,8 +549,8 @@ def _add_verify(sub) -> None:
             "gave. MEASUREMENTS.md says which of these ran on which machine. Elsewhere both are "
             "refused on gpu, and so is a family that scores each option on an Engine of its own. "
             "This is not a torch device: the float reference resolves its own. npu: a file "
-            "`convert --npu` wrote, on the NPU it was compiled for: an EmbeddingGemma 2 PTL "
-            "or LNL file on this Windows machine's Intel NPU; an EmbeddingGemma 2 or LLM file "
+            "`convert litertlm --npu` wrote, on the NPU it was compiled for: an EmbeddingGemma 2 "
+            "PTL or LNL file on this Windows machine's Intel NPU; an EmbeddingGemma 2 or LLM file "
             "for a Qualcomm SoC (an LLM file: generation, prompts the runtime renders, text "
             "answers or tool calls; no decision checkpoint, pictures or LoRA file) on the phone "
             "adb reaches -- the one ANDROID_SERIAL names when it is set, else the one device "
@@ -540,8 +572,8 @@ def _add_verify(sub) -> None:
         type=Path,
         help=(
             "decision checkpoints trained with tune --delivery adapter: the .lora.tflite convert "
-            "--for-base wrote. --model is then the base convert --lora-slots exported, and every "
-            "session the runtime opens attaches this file, on LiteRT-LM 0.20.0"
+            "--for-base wrote. --model is then the base convert litertlm --lora-slots exported, "
+            "and every session the runtime opens attaches this file, on LiteRT-LM 0.20.0"
         ),
     )
     verify.add_argument(
@@ -848,8 +880,8 @@ def _add_tune(sub) -> None:
         help=(
             "default merged. adapter: adapt attention q, k, v and o (or the seven projections "
             "with --adapter-targets all) and keep the adapter for LiteRT-LM's session-level "
-            "LoRA (convert --lora-slots builds the base). Pass --revision: convert --for-base "
-            "requires the revision the base was exported from"
+            "LoRA (convert litertlm --lora-slots builds the base). Pass --revision: "
+            "convert litertlm --for-base requires the revision the base was exported from"
         ),
     )
     # `choices`, not just a default: spec.py's `DTYPES` excludes float16
@@ -900,13 +932,14 @@ def _add_tune(sub) -> None:
 
 
 def _convert_shared(
-    timeout_help: str, provision_help: str, train_metrics_help: str
+    model_help: str, timeout_help: str, provision_help: str, train_metrics_help: str
 ) -> argparse.ArgumentParser:
     """The flags both formats of `convert` read, defined here once and given to each subcommand
-    as a parent. Three take their help text from the format: the timeout's default, the
-    environment provisioned and what the base model is used for differ between them."""
+    as a parent. Four take their help text from the format: what --model may name, the
+    timeout's default, the environment provisioned and what the base model is used for differ
+    between them."""
     shared = _Parser(add_help=False)
-    shared.add_argument("--model", required=True, help="HF id or path of the checkpoint")
+    shared.add_argument("--model", required=True, help=model_help)
     shared.add_argument("--output-dir", required=True, type=Path, help="one directory per recipe")
     shared.add_argument("--train-metrics", type=Path, help=train_metrics_help)
     shared.add_argument(
@@ -924,6 +957,7 @@ def _convert_shared(
 
 def _onnx_recipe(value: str) -> str:
     """`convert onnx --recipe`: a recipe the builder builds, or why not (int4's measured cost)."""
+    value = value.strip()
     problem = onnx_recipe_problem([value])
     if problem:
         raise argparse.ArgumentTypeError(problem)
@@ -935,6 +969,7 @@ def _add_convert_onnx(formats) -> None:
         "onnx",
         parents=[
             _convert_shared(
+                "path of a local checkpoint directory (a Hub id is not downloaded here)",
                 f"seconds each recipe's build may run (default {ONNX_TIMEOUT_S}). Provisioning an "
                 f"environment has its own budget, {PROVISION_TIMEOUT_S} s",
                 "do not build the pinned onnx-export environment; use it as it is. Without it the "
@@ -995,7 +1030,9 @@ def _add_convert(sub) -> None:
     )
     convert = formats.add_parser(
         "litertlm",
-        parents=[_convert_shared(timeout, no_provision, train_metrics)],
+        parents=[
+            _convert_shared("HF id or path of the checkpoint", timeout, no_provision, train_metrics)
+        ],
         help="checkpoint to .litertlm, one artifact per candidate recipe",
         description=(
             "Sweep quantization recipes and report what each one produced. A produced file is "
@@ -2188,7 +2225,8 @@ _NOT_FOR_LORA = (
 
 
 def _convert_lora(args: argparse.Namespace) -> int:
-    """`convert --lora-slots` and `convert --for-base`: the session-level LoRA path.
+    """`convert litertlm --lora-slots` and `convert litertlm --for-base`: the session-level
+    LoRA path.
 
     Every flag it does not read is refused by name rather than ignored.
     """
@@ -2354,7 +2392,7 @@ _NOT_FOR_LLM_NPU = (
 
 
 def _convert_llm_npu(args: argparse.Namespace) -> int:
-    """`convert --npu` of an LLM checkpoint: a generation bundle per SoC, nothing else."""
+    """`convert litertlm --npu` of an LLM checkpoint: a generation bundle per SoC, nothing else."""
     given = [
         flag
         for name, flag in _NOT_FOR_LLM_NPU

@@ -1622,7 +1622,7 @@ def test_the_activation_type_is_written_into_the_prefill_decode_section(toolchai
 
 
 def test_an_artifact_given_by_a_relative_path_is_repacked_too(toolchain, tmp_path, monkeypatch):
-    """`convert --output-dir artifacts/dyn` on Python 3.10 or 3.11: the work
+    """`convert litertlm --output-dir artifacts/dyn` on Python 3.10 or 3.11: the work
     directory came out relative, the script wrote `data_path`s relative to the
     current directory, and the builder resolved each against the TOML's own
     directory -- `artifacts/dyn/.model-repack-X/artifacts/dyn/.model-repack-X/...`
@@ -3745,7 +3745,7 @@ def test_externalize_embedder_is_read_off_the_parsed_flags(request_for, flag, so
 
 
 def test_the_cli_opt_out_is_the_callers_setting(request_for):
-    """`convert --no-externalize-embedder` enters the plan's table as the caller's
+    """`convert litertlm --no-externalize-embedder` enters the plan's table as the caller's
     own setting, so the exporter gets the opt-out and nothing litetune adds."""
     request = request_for(MEASURED_RECIPES, externalize_embedder=False)
     argv = request.argv("dynamic_wi8_afp32")

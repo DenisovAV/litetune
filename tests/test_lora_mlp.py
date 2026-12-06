@@ -458,7 +458,7 @@ def test_cli_tune_adapter_targets_without_adapter_delivery_exits_4(tmp_path, cap
 
 
 # ---------------------------------------------------------------------------
-# convert --lora-slot-targets
+# convert litertlm --lora-slot-targets
 # ---------------------------------------------------------------------------
 
 

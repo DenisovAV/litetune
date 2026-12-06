@@ -1,6 +1,6 @@
 """EmbeddingGemma 2 on a Qualcomm phone NPU: `verify --backend npu` for a file
-`convert --npu SM8550|SM8650|SM8750|SM8850` wrote (`embedding_npu`), text or pictures, on the
-phone adb reaches (`pick_phone`).
+`convert litertlm --npu SM8550|SM8650|SM8750|SM8850` wrote (`embedding_npu`), text or pictures,
+on the phone adb reaches (`pick_phone`).
 
 The candidate runs in litetune's Android device runner, an instrumentation APK built here
 from `runners/android` beside this module: LiteRT-LM's EmbeddingEngine C API from

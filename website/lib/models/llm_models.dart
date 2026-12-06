@@ -34,7 +34,7 @@ import 'measured_cards.dart';
 /// runtime: the CPU for every card (its own section), a Mac's GPU for
 /// FunctionGemma (*The CPU and the GPU on a Mac* names
 /// `google/functiongemma-270m-it`), and SM8750 for the four checkpoints
-/// *Bundles `convert --npu` built, on SM8750* names and for FunctionGemma
+/// *Bundles `convert litertlm --npu` built, on SM8750* names and for FunctionGemma
 /// (*The same model on an NPU*, its base weights). The NPU runs were not
 /// banking77 or tool-call scores; the panel says "has run" and no more.
 ///
@@ -82,7 +82,7 @@ class LlmModels extends StatelessComponent {
   /// `google/functiongemma-270m-it`.
   static const _mac = 'the-cpu-and-the-gpu-on-a-mac';
 
-  /// *Bundles `convert --npu` built, on SM8750 (2026-11-02)*: gemma-3-270m-it,
+  /// *Bundles `convert litertlm --npu` built, on SM8750 (2026-11-02)*: gemma-3-270m-it,
   /// the Qwen2.5-0.5B-Instruct banking77 fine-tune, Qwen3-0.6B and
   /// MiniCPM5-1B, on a Galaxy S25 Ultra.
   static const _npuBundles = 'bundles-convert---npu-built-on-sm8750-2026-11-02';

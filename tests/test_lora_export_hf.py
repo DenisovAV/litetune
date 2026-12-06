@@ -1,4 +1,5 @@
-"""`convert --lora-slots` for a family exported through `export_hf` (Qwen 3, Qwen 2.5, MiniCPM5).
+"""`convert litertlm --lora-slots` for a family exported through `export_hf` (Qwen 3, Qwen 2.5,
+MiniCPM5).
 
 `export_lora_base` resolves the Hub snapshot, runs `export.run_export` with the
 family's own plan -- through `HF_SLOTS_SCRIPT` when slots are asked for -- reads

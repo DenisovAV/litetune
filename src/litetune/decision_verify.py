@@ -815,7 +815,7 @@ class DecisionVerify:
     runtime_env: envs.StageEnv = envs.RUNTIME
     auto_provision: bool = True
     # `verify --lora-file`: `model` is a base exported with LoRA slots
-    # (`convert --lora-slots`), and this file is attached to every session the
+    # (`convert litertlm --lora-slots`), and this file is attached to every session the
     # runtime opens. `lora_rank` is the base's slot rank, read from its
     # `litetune.lora_base` section once the file has been checked against it.
     lora_file: Path | None = None
@@ -1940,7 +1940,7 @@ def _check_lora(
         return Check.failed(
             LORA_CHECK,
             f"--model {job.model} carries no {lora.BASE_SECTION_NAME} section: with --lora-file "
-            "it must be a base `convert --lora-slots` exported",
+            "it must be a base `convert litertlm --lora-slots` exported",
         )
     problems = lora.check_adapter_file(adapter, base)
     # The file must be written from the very adapter the reference merged,
@@ -1955,7 +1955,7 @@ def _check_lora(
     if source is None:
         problems.append(
             "the LoRA file records no source_sha256, so which PEFT adapter it was written from "
-            "is unknown; `convert --for-base` records it"
+            "is unknown; `convert litertlm --for-base` records it"
         )
     if merged is not None and source is not None and merged != source:
         problems.append(

@@ -1,5 +1,5 @@
-"""`convert --npu <soc>` for an LLM checkpoint: a generation bundle compiled ahead of time for
-one Qualcomm SoC, through litert-torch's `npu_export` stages.
+"""`convert litertlm --npu <soc>` for an LLM checkpoint: a generation bundle compiled ahead of
+time for one Qualcomm SoC, through litert-torch's `npu_export` stages.
 
 What runs (MEASUREMENTS.md, "LLMs on a Qualcomm NPU", for every figure below):
 
@@ -100,7 +100,7 @@ MIN_CALIBRATION_ROWS = 8
 MAX_REPACK_BYTES = (2 << 30) - (64 << 20)
 # Measured stage times on a 32-vCPU machine: stages 1-3 up to ~19 min with long
 # calibration prompts, ~2 min per SoC compile. An allowance, not a measurement;
-# `convert --timeout-s` replaces it.
+# `convert litertlm --timeout-s` replaces it.
 NPU_LLM_TIMEOUT_S = 7200
 
 # The families whose bundles have run on SM8750 through these stages (`DEVICE_RUNS` says how),
@@ -156,7 +156,7 @@ BLOCKED: dict[str, str] = {
 # What has run on a device, per SoC: the only statement this module makes about one.
 DEVICE_RUNS: dict[str, str] = {
     "SM8750": (
-        "one Galaxy S25 Ultra's NPU ran, on 2026-11-02, bundles `convert --npu` built "
+        "one Galaxy S25 Ultra's NPU ran, on 2026-11-02, bundles `convert litertlm --npu` built "
         "(cache_length 1024), against float32 references: gemma-3-270m-it, Qwen3-0.6B and "
         "MiniCPM5-1B on needle prompts of two prefill chunks and up to the longest calibration "
         "prompt and on replies of up to 128 tokens; a banking77 fine-tune of "
@@ -197,8 +197,8 @@ NOT_RUN_SOC = (
     "{soc}: compiled, never run on a device; the calibration and prompt-length rules were "
     "measured on SM8750 (Hexagon V79) only"
 )
-# Why a decision checkpoint cannot run on the NPU: `convert --npu` and `verify --backend npu`
-# both refuse one with it.
+# Why a decision checkpoint cannot run on the NPU: `convert litertlm --npu` and
+# `verify --backend npu` both refuse one with it.
 ROLLBACK_REASON = (
     "a decision checkpoint is scored option by option: the decider prefills the prompt, "
     "saves a checkpoint and rewinds to it after each option, and LiteRT-LM's NPU executor "
@@ -337,7 +337,7 @@ def request_problem(
     decision: bool,
     parameters: int | None = None,
 ) -> str | None:
-    """Why `convert --npu` of an LLM checkpoint is refused, or `None`."""
+    """Why `convert litertlm --npu` of an LLM checkpoint is refused, or `None`."""
     unknown = [s for s in socs if s not in NPU_SOCS]
     if unknown:
         return f"--npu {', '.join(unknown)}: one of {', '.join(NPU_SOCS)}"
@@ -546,7 +546,7 @@ def _decision_problem(record: dict[str, Any] | None) -> tuple[bool, str | None]:
 def run_llm_npu_export(
     request: LlmNpuRequest, events: EventStream | None = None, *, host: str | None = None
 ) -> LlmNpuResult:
-    """`convert --npu` for an LLM checkpoint. Every failure is a check in the result: a
+    """`convert litertlm --npu` for an LLM checkpoint. Every failure is a check in the result: a
     refusal of the request or a failure of the run is could-not-check, and only the data or
     the compiled file being wrong is failed."""
     # Imported here: export imports nothing of this module, and the CLI imports both.

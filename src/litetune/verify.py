@@ -914,19 +914,19 @@ NPU_PROMPT_MODE = (
     "({runtime}); the prompt mode here is {mode}, which the NPU path does not send"
 )
 NPU_PICTURES = (
-    "--backend npu measures text: the held-out rows carry pictures, and `convert --npu` "
+    "--backend npu measures text: the held-out rows carry pictures, and `convert litertlm --npu` "
     "compiles no vision encoder"
 )
 
 
 def _npu_llm_refusal(request: VerifyRequest, bundle: llm_npu.NpuBundle) -> str | None:
-    """Why `bundle`, a file `convert --npu` wrote, cannot be verified as asked; None when it
-    can be, on the phone."""
+    """Why `bundle`, a file `convert litertlm --npu` wrote, cannot be verified as asked; None
+    when it can be, on the phone."""
     if request.backend != "npu":
         return NPU_NOT_ASKED.format(model=request.model, soc=bundle.soc, report=llm_npu.REPORT_NAME)
     if _embedding_record(request.reference) is not None:
         return (
-            f"--model {request.model} is an LLM file `convert --npu` wrote, and "
+            f"--model {request.model} is an LLM file `convert litertlm --npu` wrote, and "
             f"{request.reference} is an embedding checkpoint: the two are not the same model"
         )
     if (
@@ -936,7 +936,10 @@ def _npu_llm_refusal(request: VerifyRequest, bundle: llm_npu.NpuBundle) -> str |
     ):
         return NPU_DECISION_REFUSAL
     if request.lora_file is not None:
-        return "--lora-file is not measured on the NPU: `convert --npu` compiles no LoRA slots"
+        return (
+            "--lora-file is not measured on the NPU: `convert litertlm --npu` compiles no LoRA "
+            "slots"
+        )
     if bundle.cache_length is None:
         return (
             f"the {llm_npu.REPORT_NAME} beside {request.model} names no cache length, which the "
@@ -1058,7 +1061,7 @@ def _npu_backends(request: VerifyRequest, declarations: list | None) -> BackendP
     run on the phone (`llm_npu_verify.PhoneGeneration`); the reference as on every path."""
     bundle = llm_npu.npu_bundle(Path(request.model))
     if bundle is None:
-        raise ValueError(f"{request.model} is not a file `convert --npu` wrote")
+        raise ValueError(f"{request.model} is not a file `convert litertlm --npu` wrote")
     tools = declarations is not None
     phone = llm_npu_verify.PhoneGeneration(
         bundle=bundle,
@@ -1660,7 +1663,7 @@ def run_verify(
     # -- an LLM bundle compiled for an NPU runs on a phone's NPU, or not at all ---
     # First, before any routing by the reference: a decision or an embedding reference would
     # otherwise take the file to a path that only fails once it tries to run it.
-    # `convert --npu` writes one with a convert.json naming its sha256; LiteRT-LM's CPU and
+    # `convert litertlm --npu` writes one with a convert.json naming its sha256; LiteRT-LM's CPU and
     # GPU have no kernel for its DISPATCH_OPs, so it is measured only with --backend npu, on
     # the phone adb reaches (`llm_npu_verify`).
     npu_bundle = llm_npu.npu_bundle(Path(request.model))
@@ -1762,7 +1765,7 @@ def run_verify(
                 f"`tune --model {EMBEDDING_MODEL}` wrote, and {request.reference} records "
                 f"none{model_dir_hint(request.reference)}"
                 + (
-                    f"; --backend npu also runs an LLM file `convert --npu` wrote, and "
+                    f"; --backend npu also runs an LLM file `convert litertlm --npu` wrote, and "
                     f"{request.model} has no {llm_npu.REPORT_NAME} of that convert beside it "
                     "naming its sha256"
                     if "--backend npu" in flags

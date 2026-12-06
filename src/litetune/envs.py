@@ -3915,7 +3915,7 @@ EMBED_TRAIN = StageEnv(
     ),
 )
 
-# `convert --npu` (embedding_npu): LiteRT's AOT compiler with the Qualcomm plugin. The
+# `convert litertlm --npu` (embedding_npu): LiteRT's AOT compiler with the Qualcomm plugin. The
 # plugin and `apply_plugin_main` ship in ai-edge-litert's Linux x86-64 wheels only.
 #
 # ai-edge-litert-sdk-qualcomm 2.3.0 is published as a source distribution only. Its
@@ -3965,8 +3965,8 @@ NPU_QUALCOMM = StageEnv(
     installed_files=(f"{_NPU_SDK_LIBS}/libQnnHtp.so", f"{_NPU_SDK_LIBS}/libQnnSystem.so"),
 )
 
-# `convert --npu` of an LLM checkpoint (llm_npu): litert-torch's `npu_export` stages 1-4. The
-# export environment's pins -- the toolchain every LLM bundle of this litetune is exported
+# `convert litertlm --npu` of an LLM checkpoint (llm_npu): litert-torch's `npu_export` stages
+# 1-4. The export environment's pins -- the toolchain every LLM bundle of this litetune is exported
 # with, and the one the measured NPU bundles were built with -- plus the Qualcomm SDK as
 # NPU_QUALCOMM installs it, from its exact sdist. Not `--only-binary=:all:` as there: the
 # export toolchain's dependency closure is not all wheels. The compiler plugin itself comes
@@ -4013,8 +4013,8 @@ EMBED_EXPORT = StageEnv(
     ),
 )
 
-# `convert --npu PTL|LNL` (npu_intel): LiteRT's AOT compiler with the Intel OpenVINO plugin, on
-# the Windows x86-64 machine litetune runs on. The versions are the `pip freeze` of the
+# `convert litertlm --npu PTL|LNL` (npu_intel): LiteRT's AOT compiler with the Intel OpenVINO
+# plugin, on the Windows x86-64 machine litetune runs on. The versions are the `pip freeze` of the
 # environment the 2026-11-01 compiles measured in MEASUREMENTS.md ran in. numpy 2.5.4 has no
 # wheel below Python 3.12 (`wheels`), and EMBED_EXPORT's numpy 2.0.2 none from 3.13: the Intel
 # convert, which needs both, runs on Python 3.12 exactly.

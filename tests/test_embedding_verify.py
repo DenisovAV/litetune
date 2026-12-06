@@ -2363,7 +2363,7 @@ def test_the_command_line_json_is_the_manifest(fake, tmp_path, capsys):
 
 
 def test_a_file_compiled_for_an_npu_is_refused_before_any_run(fake, tmp_path):
-    """`convert --npu` writes a report of kind npu beside its file; LiteRT-LM's CPU and
+    """`convert litertlm --npu` writes a report of kind npu beside its file; LiteRT-LM's CPU and
     GPU cannot run its DISPATCH_OP, so verify says that instead of failing in the engine."""
     s = _setup(tmp_path)
     digest = hash_file(s.model).removeprefix("sha256:")
@@ -2384,7 +2384,7 @@ def test_a_file_compiled_for_an_npu_is_refused_before_any_run(fake, tmp_path):
 
 
 def test_an_image_file_compiled_for_an_npu_is_refused_before_any_run(fake, tmp_path):
-    """An image checkpoint's `convert --npu` file: Google's text-vision file for the SoC
+    """An image checkpoint's `convert litertlm --npu` file: Google's text-vision file for the SoC
     with the compiled encoder in it, and a report of kind npu as a text one's."""
     s = _image_setup(tmp_path, fake)
     digest = hash_file(s.model).removeprefix("sha256:")
@@ -4209,7 +4209,8 @@ def npu_box(monkeypatch, tmp_path):
 
 
 def _npu_report(s: Setup, soc: str = "PTL", modality: str = "text") -> None:
-    """convert --npu's report beside `s.model`, as `embedding_export.npu_report` writes it."""
+    """convert litertlm --npu's report beside `s.model`, as `embedding_export.npu_report` writes
+    it."""
     report: dict[str, Any] = {
         "schema": EMBEDDING_CONVERT_SCHEMA,
         "direction": "embedding",

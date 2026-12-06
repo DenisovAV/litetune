@@ -515,7 +515,7 @@ def built_metadata(
     safetensors: Path,
     decision: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """What `convert --for-base` writes: task `intent`, and the PEFT file's digest."""
+    """What `convert litertlm --for-base` writes: task `intent`, and the PEFT file's digest."""
     return {
         **adapter_metadata(base, peft, task="intent", decision=decision),
         "source_sha256": hash_file(safetensors),

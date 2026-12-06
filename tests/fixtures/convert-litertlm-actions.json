@@ -1,0 +1,276 @@
+[
+ {
+  "option_strings": [
+   "--base-litertlm"
+  ],
+  "dest": "base_litertlm",
+  "default": null,
+  "action": "_StoreAction",
+  "type": "Path",
+  "nargs": null,
+  "required": false,
+  "choices": null,
+  "help": "embedding checkpoints only: a local copy of Google's embeddinggemma-2-text-270m.litertlm, checked by its sha256; without it the file is downloaded at the pinned revision. The graft writes into it for a checkpoint tuned on images too, before the splice into the 440m file (--base-litertlm-440m)"
+ },
+ {
+  "option_strings": [
+   "--base-litertlm-440m"
+  ],
+  "dest": "base_litertlm_440m",
+  "default": null,
+  "action": "_StoreAction",
+  "type": "Path",
+  "nargs": null,
+  "required": false,
+  "choices": null,
+  "help": "embedding checkpoints tuned on images only: a local copy of Google's embeddinggemma-2-text-vision-440m.litertlm, checked by its sha256; without it the file is downloaded at the pinned revision. The graft's text tower is spliced into it, and its vision tower is kept as Google's"
+ },
+ {
+  "option_strings": [
+   "--base-model"
+  ],
+  "dest": "base_model",
+  "default": null,
+  "action": "_StoreAction",
+  "type": null,
+  "nargs": null,
+  "required": false,
+  "choices": null,
+  "help": "what this checkpoint was fine-tuned from, when `--model` is a local directory and there is no `--train-metrics` to read it out of"
+ },
+ {
+  "option_strings": [
+   "--cache-length"
+  ],
+  "dest": "cache_length",
+  "default": null,
+  "action": "_StoreAction",
+  "type": "int",
+  "nargs": null,
+  "required": false,
+  "choices": null,
+  "help": "LLM checkpoints with --npu only: the NPU bundle's KV-cache length (default 1024, the only one measured); a multiple of 128 from 256 to 4096"
+ },
+ {
+  "option_strings": [
+   "--calibration-data"
+  ],
+  "dest": "calibration_data",
+  "default": null,
+  "action": "_StoreAction",
+  "type": "Path",
+  "nargs": null,
+  "required": false,
+  "choices": null,
+  "help": "LLM checkpoints with --npu only: the training JSONL `prepare` wrote. Half the calibration prompts are its prompts, half long prompts packed from its examples up to the longest prompt the bundle serves (--cache-length minus 128 for the reply); the report names the calibrated length range, and longer prompts are outside it"
+ },
+ {
+  "option_strings": [
+   "--externalize-embedder",
+   "--no-externalize-embedder"
+  ],
+  "dest": "externalize_embedder",
+  "default": null,
+  "action": "BooleanOptionalAction",
+  "type": null,
+  "nargs": 0,
+  "required": false,
+  "choices": null,
+  "help": "write the tied embedding as its own section (default: on). Required for Gemma 4, and every artifact this project has measured was exported with it -- on Gemma-3-270M the embedding is over 60%% of the parameters, so the same model is 286 MB without it and 457 MB with it, and two exports differing in it cannot be compared on .litertlm size at all. Defaulting it off meant a plain `convert` produced an artifact structurally unlike every size in the catalogue. `--no-externalize-embedder` turns it off"
+ },
+ {
+  "option_strings": [
+   "--flag"
+  ],
+  "dest": "flag",
+  "default": [],
+  "action": "_AppendAction",
+  "type": null,
+  "nargs": null,
+  "required": false,
+  "choices": null,
+  "help": "an extra flag passed to the exporter verbatim; repeat it. Write it attached, --flag=--some_exporter_flag=value, so argparse does not read it as one of ours. Flags this model family requires are added automatically and named in the report. --flag=--experimental_use_mixed_precision pre-empts the fp32 repack: it writes prefer_activation_type=fp32_fp16 and also runs a graph pass, so the bundle is no longer the one the CPU figures describe; the report records it as fp32_fp16"
+ },
+ {
+  "option_strings": [
+   "--for-base"
+  ],
+  "dest": "for_base",
+  "default": null,
+  "action": "_StoreAction",
+  "type": "Path",
+  "nargs": null,
+  "required": false,
+  "choices": null,
+  "help": "write the adapter in --model (a tune --delivery adapter run's adapter/ directory) as the <task>.<8hex>.lora.tflite this base's slots take, checked against its litetune.lora_base section: the base model the adapter names, and with the tune run's model/litetune.json beside it, its revision, delivery and adapter digest"
+ },
+ {
+  "option_strings": [
+   "--json"
+  ],
+  "dest": "json",
+  "default": false,
+  "action": "_StoreTrueAction",
+  "type": null,
+  "nargs": 0,
+  "required": false,
+  "choices": null,
+  "help": "write the report to stdout"
+ },
+ {
+  "option_strings": [
+   "--kv-cache-length"
+  ],
+  "dest": "kv_cache_length",
+  "default": null,
+  "action": "_StoreAction",
+  "type": "int",
+  "nargs": null,
+  "required": false,
+  "choices": null,
+  "help": "with --lora-slots: the KV cache the base is exported with (default 2048)"
+ },
+ {
+  "option_strings": [
+   "--lora-slot-targets"
+  ],
+  "dest": "lora_slot_targets",
+  "default": null,
+  "action": "_StoreAction",
+  "type": null,
+  "nargs": null,
+  "required": false,
+  "choices": [
+   "attention",
+   "all"
+  ],
+  "help": "with --lora-slots: attention (default) gives q, k, v and o slots, the ones LiteRT-LM names; all adds the MLP's gate, up and down under attention slot names with indices past the last layer, which a stock LiteRT-LM 0.20.0 binds by name and size (undocumented; recorded in the base's litetune.lora_base section). all: FunctionGemma and Gemma 3 only"
+ },
+ {
+  "option_strings": [
+   "--lora-slots"
+  ],
+  "dest": "lora_slots",
+  "default": null,
+  "action": "_StoreAction",
+  "type": "int",
+  "nargs": null,
+  "required": false,
+  "choices": null,
+  "help": "export a base for LiteRT-LM's session-level LoRA: --model's weights, with LoRA inputs of this rank on prefill and decode (one of [4, 8, 12, 16, 24, 32, 48, 64, 96, 128]; 16 matches tune's --lora-rank). --model is the Hub id the adapters are trained on; a tuned checkpoint is refused. FunctionGemma and Gemma 3 270M/1B export through litert-torch's Gemma 3 builder; Qwen 3, Qwen 2.5 and MiniCPM5 through export_hf, as convert does, with the slots added in its process. 0: the same exporter without slots, for a tuned checkpoint too: the merged twin a base and adapter are compared with"
+ },
+ {
+  "option_strings": [
+   "--model"
+  ],
+  "dest": "model",
+  "default": null,
+  "action": "_StoreAction",
+  "type": null,
+  "nargs": null,
+  "required": true,
+  "choices": null,
+  "help": "HF id or path of the checkpoint"
+ },
+ {
+  "option_strings": [
+   "--no-provision"
+  ],
+  "dest": "no_provision",
+  "default": false,
+  "action": "_StoreTrueAction",
+  "type": null,
+  "nargs": 0,
+  "required": false,
+  "choices": null,
+  "help": "do not build the pinned export environment (and, with --npu, the npu-qualcomm one); use them as they are. Without it the first run installs the toolchain, which takes minutes and needs the network"
+ },
+ {
+  "option_strings": [
+   "--npu"
+  ],
+  "dest": "npu",
+  "default": null,
+  "action": "_AppendAction",
+  "type": null,
+  "nargs": null,
+  "required": false,
+  "choices": [
+   "SM8550",
+   "SM8650",
+   "SM8750",
+   "SM8850",
+   "PTL",
+   "LNL"
+  ],
+  "help": "on Linux x86-64 (Debian packages libc++1 and libatomic1, and libvulkan1 for an LLM; the first run downloads Qualcomm's QAIRT). An LLM checkpoint of a measured family and size (gemma-3-270m-it, Qwen3-0.6B, Qwen2.5-0.5B-Instruct, MiniCPM5-1B), with --calibration-data: a generation bundle compiled for this SoC through litert-torch's npu_export, into <output-dir>/npu-<SOC>/model.litertlm with its own convert.json, instead of the CPU/GPU bundles; one export serves every SoC, so a failure stops all of them; a decision checkpoint is refused (the NPU executor rolls back one token only). An embedding checkpoint, with --weights int8: also compile the graft's text encoder ahead of time for this Qualcomm SoC, into <output-dir>/int8-npu-<SOC>/model.litertlm with its own convert.json; repeat for more SoCs. Every SoC is compiled, a failed compile included, and publishing starts only when all have compiled; a failure while publishing one stops the ones after it, and the report says which were published. verify cannot run such a file; a file compiled this way for SM8750 ran on one phone, no other SoC's on any. An embedding checkpoint tuned on images: the same compile, spliced into Google's text-vision file for the SoC in place of its text encoder, everything else of that file kept; no such file has run on a device. One of SM8550, SM8650, SM8750, SM8850. PTL or LNL (an embedding checkpoint, on Windows x86-64 with Python 3.12 exactly): the int8 graft's text encoder compiled for that Intel NPU -- RMSNorm rewritten to stay inside float16, ai-edge-litert 2.3.0 and ai-edge-litert-sdk-intel 2.3.0 in a stage environment of their own, weight sharing, NPUW_ONLINE_PIPELINE=NONE -- and packed into <output-dir>/int8-npu-<SOC>/model.litertlm; the machine needs no NPU of its own. For a checkpoint tuned on images, PTL splices it into Google's PTL text-vision file, LNL compiles the vision encoder too. verify --backend npu runs it on the Windows machine with that NPU"
+ },
+ {
+  "option_strings": [
+   "--output-dir"
+  ],
+  "dest": "output_dir",
+  "default": null,
+  "action": "_StoreAction",
+  "type": "Path",
+  "nargs": null,
+  "required": true,
+  "choices": null,
+  "help": "one directory per recipe"
+ },
+ {
+  "option_strings": [
+   "--recipe"
+  ],
+  "dest": "recipe",
+  "default": null,
+  "action": "_AppendAction",
+  "type": null,
+  "nargs": null,
+  "required": false,
+  "choices": null,
+  "help": "a quantization recipe to sweep; repeat it. There is no default: the toolchain's own choice cost 0.024 exact match. A defensible minimum is ['dynamic_wi8_afp32', 'weight_only_wi8_afp32']. litetune also defines dynamic_wi4b32_emb8_afp32 (int4 weights in blocks of 32 with int8 embeddings)"
+ },
+ {
+  "option_strings": [
+   "--timeout-s"
+  ],
+  "dest": "timeout_s",
+  "default": null,
+  "action": "_StoreAction",
+  "type": "int",
+  "nargs": null,
+  "required": false,
+  "choices": null,
+  "help": "seconds the conversion may run (default 1800; 3600 for an embedding checkpoint's graft). With --npu it also bounds each SoC's compile (default 3600). Provisioning an environment has its own budget, 1800 s"
+ },
+ {
+  "option_strings": [
+   "--train-metrics"
+  ],
+  "dest": "train_metrics",
+  "default": null,
+  "action": "_StoreAction",
+  "type": "Path",
+  "nargs": null,
+  "required": false,
+  "choices": null,
+  "help": "the `metrics.json` a `tune` run wrote. `--model` is a directory after training, and a directory carries no identity \u2014 so without this the per-family export flags have nothing to key on and are silently not applied, which is how a FunctionGemma bundle ends up typed generic_model with no tool-call channel. Pass `--base-model` instead if you did not train here"
+ },
+ {
+  "option_strings": [
+   "--weights"
+  ],
+  "dest": "weights",
+  "default": null,
+  "action": "_StoreAction",
+  "type": null,
+  "nargs": null,
+  "required": false,
+  "choices": [
+   "int8",
+   "int4"
+  ],
+  "help": "embedding checkpoints only (a `tune --model google/embeddinggemma-2` output): how the fine-tune's weights are quantized into Google's file. int8: both graphs int8; int4: both int4, Google's own size (default int4; for a checkpoint tuned on images int8, whose vectors stayed closer to the float32 fine-tune's in the one image measurement)"
+ }
+]

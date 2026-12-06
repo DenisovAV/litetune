@@ -22,7 +22,7 @@ Android, iOS, macOS, Linux and Windows, with GPU acceleration on each. The
 Google's [AI Edge Gallery](https://github.com/google-ai-edge/gallery) loads
 the file directly if you only want to try it on a device. Web exists as a
 text-only preview that supports neither function calling nor LoRA, so a
-tuned tool-calling model is native-only for now. `convert --npu` also compiles a
+tuned tool-calling model is native-only for now. `convert litertlm --npu` also compiles a
 generation bundle for a Qualcomm NPU, for the families that have run on one
 ([below](#a-generation-bundle-for-a-qualcomm-npu-convert---npu)), and `verify --backend
 npu` measures it on a phone with that SoC; an Intel Lunar
@@ -123,7 +123,7 @@ wheel that installs there — `win_amd64` for the ones with native code,
 `litert-lm-api` included, and `py3-none-any` for the rest. So does `convert` for an
 EmbeddingGemma 2 checkpoint, `--npu PTL|LNL` included (Python 3.12 exactly there),
 because its environment does not install `litert-torch`: on a Panther Lake and a
-Lunar Lake laptop under Windows 11 with Python 3.12, `convert --weights int8 --npu`
+Lunar Lake laptop under Windows 11 with Python 3.12, `convert litertlm --weights int8 --npu`
 wrote a text checkpoint's file
 ([MEASUREMENTS.md](MEASUREMENTS.md#embeddinggemma-2-convert---npu-and-verify---backend-npu-with-no-device-flags));
 a run without `--npu`, or of an image checkpoint, has not been made there.
@@ -219,11 +219,11 @@ not measured. Off such a CPU nothing changes.
 | 0.4.0 – 0.4.1 | `litert-lm==0.18.0` | `litert-lm==0.18.0` and `litert-lm-builder==0.18.0`; `litert-torch-nightly` and the LiteRT, quantizer and converter pins unchanged | unchanged |
 | 0.4.2 – 0.6.0 | `litert-lm==0.18.0` | unchanged | unchanged on Python 3.10 – 3.12; `sentencepiece==0.2.1` in place of 0.2.0 on Python 3.13 |
 | 0.7.0 – 0.7.2 | `litert-lm==0.18.0` | unchanged | unchanged; EmbeddingGemma 2 trains in an environment of its own: `torch==2.9.1`, `torchvision==0.24.1`, `transformers==5.19.0`, `sentence-transformers==6.1.0`, `pillow==12.3.0`, `tokenizers==0.23.3`, `huggingface-hub==1.33.0`, `safetensors==0.8.0` |
-| 0.7.3 | `litert-lm==0.18.0` | unchanged; `convert --npu` compiles in environments of its own: an EmbeddingGemma 2 encoder with `ai-edge-litert==2.3.0`, `ai-edge-litert-sdk-qualcomm==2.3.0` (its sdist, sha256-pinned), `litert-lm-builder==0.18.0` and `flatbuffers==25.12.19`; an LLM bundle with the conversion pins plus the same SDK and `flatbuffers` | unchanged |
+| 0.7.3 | `litert-lm==0.18.0` | unchanged; `convert litertlm --npu` compiles in environments of its own: an EmbeddingGemma 2 encoder with `ai-edge-litert==2.3.0`, `ai-edge-litert-sdk-qualcomm==2.3.0` (its sdist, sha256-pinned), `litert-lm-builder==0.18.0` and `flatbuffers==25.12.19`; an LLM bundle with the conversion pins plus the same SDK and `flatbuffers` | unchanged |
 | 0.8.0 – 0.8.2 | `litert-lm==0.18.0` | unchanged; a Gemma 4 checkpoint tuned on pictures exports with the conversion pins plus `torchvision==0.29.2` | unchanged; a Gemma 4 checkpoint tuned on pictures trains with the training pins plus `torchvision==0.20.1` and `pillow==12.3.0` |
 | 0.9.0 – 0.9.1 | `litert-lm==0.19.1` | unchanged | unchanged |
 | 0.10.0 – 0.10.2 | `litert-lm==0.20.0` | unchanged | unchanged |
-| 0.10.3 – 0.10.4 | `litert-lm==0.20.0` | unchanged for an LLM; an EmbeddingGemma 2 checkpoint converts in an environment of its own, without `litert-torch`: `litert-lm-builder==0.18.0`, `numpy==2.0.2`, `huggingface-hub==1.33.0`, `protobuf==7.36.2`, `flatbuffers==25.12.19` and `ai-edge-litert==2.3.0`; `convert --npu PTL|LNL` compiles with `ai-edge-litert==2.3.0`, `ai-edge-litert-sdk-intel==2.3.0`, `openvino==2026.3.1` and the versions `envs.NPU_INTEL` pins beside them | unchanged |
+| 0.10.3 – 0.10.4 | `litert-lm==0.20.0` | unchanged for an LLM; an EmbeddingGemma 2 checkpoint converts in an environment of its own, without `litert-torch`: `litert-lm-builder==0.18.0`, `numpy==2.0.2`, `huggingface-hub==1.33.0`, `protobuf==7.36.2`, `flatbuffers==25.12.19` and `ai-edge-litert==2.3.0`; `convert litertlm --npu PTL|LNL` compiles with `ai-edge-litert==2.3.0`, `ai-edge-litert-sdk-intel==2.3.0`, `openvino==2026.3.1` and the versions `envs.NPU_INTEL` pins beside them | unchanged |
 
 To reproduce a published number, install the release that took it: every section
 of MEASUREMENTS.md that `verify` produced on litert-lm 0.16.1 was taken with
@@ -942,12 +942,12 @@ the same form.
   `--delivery adapter` trains q, k, v and o, where the merged path trains all
   seven projections. On banking77 and CLINC150 that cost 2 to 8 points of the
   float32 reference's accuracy. `--adapter-targets all` together with
-  `convert --lora-slot-targets all` adds the MLP's gate, up and down under
+  `convert litertlm --lora-slot-targets all` adds the MLP's gate, up and down under
   attention names with indices past the last layer. LiteRT-LM 0.20.0 binds those
   by name and size, but that is undocumented behaviour, so `verify` then
   requires `--float-twin`.
 - **Matching.** The base carries a `litetune.lora_base` section and the adapter
-  a `litetune.adapter` entry. `convert --for-base` refuses an adapter whose
+  a `litetune.adapter` entry. `convert litertlm --for-base` refuses an adapter whose
   base model, revision, rank, targets or layers do not fit the base (the
   revision is read from the tune run's `model/litetune.json` beside the
   adapter, and a run that recorded none is refused). `verify`
@@ -1120,13 +1120,13 @@ What has and has not been measured
   gpu` on Windows (an Intel Arc B390) and on Linux (an NVIDIA L4), see *The GPU
   on Windows and Linux*; a text file has not been measured on a GPU there. The app's own runtime build, a phone's CPU
   through the app, Google's NPU files and the web are not measured here (an NPU
-  file `convert --npu` wrote is, below). Training was measured on the CPU only.
+  file `convert litertlm --npu` wrote is, below). Training was measured on the CPU only.
 - On a 32-vCPU Intel Xeon, at four threads, verify took 47 minutes (int8) and
   35 (int4) on 11,775 rows with `--with-base`, Google's file embedded beside
   the candidate; the previous litetune, embedding one after the other on the
   same machine, took 76 and 62.
 
-#### On a Qualcomm NPU: `convert --npu`
+#### On a Qualcomm NPU: `convert litertlm --npu`
 
 Google's NPU files of EmbeddingGemma 2 hold the text encoder compiled for one SoC, so
 the graft has nothing to rewrite in them. `--npu` compiles the int8 graft's encoder
@@ -1167,7 +1167,7 @@ litetune convert litertlm --model ./tuned/model --output-dir ./out --weights int
   against 0.9312 for the float32 reference ([MEASUREMENTS.md](MEASUREMENTS.md#embeddinggemma-2-on-a-qualcomm-npu)).
   No other SoC's file has run on a device.
 
-#### On an Intel NPU: `convert --npu PTL|LNL` and `verify --backend npu`
+#### On an Intel NPU: `convert litertlm --npu PTL|LNL` and `verify --backend npu`
 
 `--npu` takes Intel's Panther Lake (`PTL`) and Lunar Lake (`LNL`) beside the Qualcomm
 SoCs above. Both run on the Windows x86-64 machine you run litetune on: the compile on any
@@ -1220,7 +1220,7 @@ litetune verify --model ./out/int8-npu-PTL/model.litertlm --reference ./tuned/mo
 
 #### On a Qualcomm phone: `verify --backend npu`
 
-A file `convert --npu SM8550|SM8650|SM8750|SM8850` wrote, text or pictures, is measured on
+A file `convert litertlm --npu SM8550|SM8650|SM8750|SM8850` wrote, text or pictures, is measured on
 an Android phone with that SoC that `adb` reaches from the machine you run litetune on:
 
 ```
@@ -1485,7 +1485,7 @@ What has and has not been measured
   within 1.5e-7 per value, and the k=10 decider gave the host's answer on every
   held-out picture in all five draws ([MEASUREMENTS.md](MEASUREMENTS.md#the-same-int8-file-through-flutter_edge_ai-on-two-phones)).
 
-### A generation bundle for a Qualcomm NPU: `convert --npu`
+### A generation bundle for a Qualcomm NPU: `convert litertlm --npu`
 
 ```
 litetune convert litertlm --model ./tuned/model --output-dir ./out --npu SM8750 \
@@ -1816,7 +1816,7 @@ families litetune restricts the run to modules under `language_model` and
 hands peft a regex rather than a name list, because peft matches a plain
 `target_modules` list by name suffix and a suffix cannot say "only under this
 container". `tune` reports it on the run, in plain output as well as
-`--json`, and `convert --json` and every verify manifest carry it under
+`--json`, and `convert litertlm --json` and every verify manifest carry it under
 `model_rules.rules.lora_container` in convert's output and
 `model_rules.lora_container` in a verify manifest, which nest it differently.
 What
@@ -2115,7 +2115,7 @@ withdrawn after re-measurement.
   `prefill_lengths = [128]`, `cache_length` 896: about 640 tokens of
   declarations plus request, and about 250 for the reply.
   That boundary is the earlier toolchain's (LiteRT-LM 0.16 runtime, QAIRT 2.47).
-  On the one `convert --npu` uses (litert-torch-nightly 0.10.0.dev20260926, QAIRT
+  On the one `convert litertlm --npu` uses (litert-torch-nightly 0.10.0.dev20260926, QAIRT
   2.50, a LiteRT-LM 0.18 runtime) a Gemma 3 270M bundle at `cache_length` 1024 kept
   two-chunk prompts on an SM8750 phone, and five-chunk prompts once it was calibrated
   on prompts that long ([MEASUREMENTS.md](MEASUREMENTS.md#llms-on-a-qualcomm-npu)).
@@ -2341,7 +2341,7 @@ withdrawn after re-measurement.
   device, so the reference is held to an explicit token limit while the device
   runs to the runtime's own. The manifest says so and counts unterminated
   generations.
-- **`convert --npu` does not compile a tool-calling model.** It compiles an
+- **`convert litertlm --npu` does not compile a tool-calling model.** It compiles an
   EmbeddingGemma 2 encoder and a generation bundle for `gemma-3-text`, `qwen-3`,
   `qwen-2.5` and `minicpm5` (above), and
   refuses FunctionGemma. The tool-calling NPU bundle described under

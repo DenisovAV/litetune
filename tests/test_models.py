@@ -261,7 +261,7 @@ def test_the_scope_reason_says_what_an_unscoped_run_actually_does():
 def test_the_family_report_names_the_lora_container():
     """The scope has to reach a record a user reads.
 
-    `ModelRules.as_dict` is what `convert --json` and every verify manifest
+    `ModelRules.as_dict` is what `convert litertlm --json` and every verify manifest
     publish under `model_rules`, and README points a reader there. Dropping
     either key from it changed nothing any test could see.
     """
