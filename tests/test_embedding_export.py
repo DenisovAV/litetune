@@ -298,9 +298,7 @@ def _checkpoint(tmp_path: Path, record: EmbeddingRecord | None = None, weights=T
 
 
 def _convert(model: Path, out: Path, *extra: str) -> int:
-    return main(
-        ["convert", "--format", "litertlm", "--model", str(model), "--output-dir", str(out), *extra]
-    )
+    return main(["convert", "litertlm", "--model", str(model), "--output-dir", str(out), *extra])
 
 
 # ---------------------------------------------------------------------------

@@ -533,7 +533,7 @@ def check_sources():
             "the installed litert-torch is not the one litetune's LoRA slot patch was written "
             "against (litert-torch-nightly 0.10.0.dev20260926, the export environment's pin), "
             "so it was not applied; rebuild that environment with "
-            "`litetune convert --format litertlm` without --no-provision: " + "; ".join(wrong)
+            "`litetune convert litertlm` without --no-provision: " + "; ".join(wrong)
         )
 
 

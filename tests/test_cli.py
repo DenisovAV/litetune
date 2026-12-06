@@ -6,6 +6,7 @@ would, with only the two backends faked. Every other subcommand is driven the
 same way: no network, no accelerator, no toolchain.
 """
 
+import argparse
 import codecs
 import hashlib
 import io
@@ -315,7 +316,6 @@ def test_convert_takes_no_device_flag(capsys):
 
     argv = [
         "convert",
-        "--format",
         "litertlm",
         "--model",
         "m",
@@ -707,7 +707,7 @@ class FakeToolchain:
         # llm_npu's script is not one this fake knows, and answering it as an export would
         # read as a success; tests/test_llm_npu.py's FakeRun drives it.
         assert not (len(args) > 1 and str(args[1]).endswith("npu_llm.py")), args
-        # Nor are `convert --format onnx`'s builder and scripts, or verify's for an ONNX
+        # Nor are `convert onnx`'s builder and scripts, or verify's for an ONNX
         # folder; tests/test_onnx_convert.py and tests/test_onnx_verify.py drive them.
         assert not (len(args) > 2 and args[2] == onnx_convert.BUILDER_MODULE), args
         assert not (len(args) > 1 and Path(args[1]).name in ONNX_SCRIPTS), args
@@ -773,7 +773,6 @@ def test_convert_sweeps_the_recipes_it_was_given(toolchain, tmp_path, capsys):
     code = main(
         [
             "convert",
-            "--format",
             "litertlm",
             "--model",
             "google/functiongemma-270m-it",
@@ -794,61 +793,66 @@ def test_convert_sweeps_the_recipes_it_was_given(toolchain, tmp_path, capsys):
     assert "export" in captured.err
 
 
-def test_convert_names_its_format_or_does_not_run(toolchain, tmp_path, capsys):
-    code = main(
-        [
-            "convert",
-            "--model",
-            "m",
-            "--output-dir",
-            str(tmp_path / "o"),
-            "--recipe",
-            "x",
-        ]
-    )
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["convert"],
+        ["convert", "--model", "m", "--output-dir", "o", "--recipe", "x"],
+        ["convert", "--format", "onnx", "--model", "m", "--output-dir", "o"],
+    ],
+    ids=["bare", "flags", "the-old-flag"],
+)
+def test_convert_names_its_format_as_a_subcommand_or_does_not_run(
+    toolchain, tmp_path, capsys, monkeypatch, argv
+):
+    monkeypatch.chdir(tmp_path)
+    code = main(argv)
     err = capsys.readouterr().err
     assert code == 4
-    assert "--format litertlm" in err and "--format onnx" in err
+    assert "litetune convert litertlm" in err and "litetune convert onnx" in err
     assert toolchain.calls == [] and not (tmp_path / "o").exists()
+
+
+def test_convert_has_two_subcommands_and_no_third():
     for value in ("litertlm", "onnx"):
-        args = build_parser().parse_args(
-            ["convert", "--model", "m", "--output-dir", "o", "--format", value]
-        )
+        args = build_parser().parse_args(["convert", value, "--model", "m", "--output-dir", "o"])
         assert args.format == value
     with pytest.raises(SystemExit):
-        build_parser().parse_args(
-            ["convert", "--model", "m", "--output-dir", "o", "--format", "gguf"]
-        )
+        build_parser().parse_args(["convert", "gguf", "--model", "m", "--output-dir", "o"])
 
 
-# Each flag `--format onnx` does not read, as a command line gives it.
-_ONNX_REFUSED_FLAGS = [
-    ("--externalize-embedder", ["--externalize-embedder"]),
-    ("--externalize-embedder", ["--no-externalize-embedder"]),
-    ("--flag", ["--flag=--x=1"]),
-    ("--weights", ["--weights", "int8"]),
-    ("--npu", ["--npu", "SM8750"]),
-    ("--calibration-data", ["--calibration-data", "train.jsonl"]),
-    ("--cache-length", ["--cache-length", "1024"]),
-    ("--base-litertlm", ["--base-litertlm", "g.litertlm"]),
-    ("--base-litertlm-440m", ["--base-litertlm-440m", "g.litertlm"]),
-    ("--lora-slots", ["--lora-slots", "16"]),
-    ("--lora-slot-targets", ["--lora-slot-targets", "all"]),
-    ("--for-base", ["--for-base", "base"]),
-    ("--kv-cache-length", ["--kv-cache-length", "1024"]),
+def test_the_shared_flags_are_defined_once_for_both_formats():
+    parser = build_parser()
+    commands = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    formats = next(
+        a for a in commands.choices["convert"]._actions if isinstance(a, argparse._SubParsersAction)
+    )
+    flags = {
+        name: {a.dest for a in sub._actions if a.option_strings}
+        for name, sub in formats.choices.items()
+    }
+    shared = {"model", "output_dir", "train_metrics", "base_model", "timeout_s", "no_provision"}
+    assert shared | {"json", "recipe", "help"} == flags["onnx"]
+    assert shared <= flags["litertlm"] and "npu" in flags["litertlm"]
+
+
+# litertlm-only flags `convert onnx`'s parser does not have, as a command line gives them.
+_LITERTLM_ONLY = [
+    ["--npu", "SM8750"],
+    ["--weights", "int8"],
+    ["--flag=--x=1"],
+    ["--externalize-embedder"],
+    ["--lora-slots", "16"],
+    ["--for-base", "base"],
+    ["--calibration-data", "train.jsonl"],
 ]
 
 
-@pytest.mark.parametrize(
-    "flag, given", _ONNX_REFUSED_FLAGS, ids=[" ".join(g) for _, g in _ONNX_REFUSED_FLAGS]
-)
-def test_convert_onnx_refuses_each_flag_it_does_not_read_by_name(
-    toolchain, tmp_path, capsys, flag, given
-):
+@pytest.mark.parametrize("given", _LITERTLM_ONLY, ids=[g[0] for g in _LITERTLM_ONLY])
+def test_convert_onnx_takes_no_litertlm_flag(toolchain, tmp_path, capsys, given):
     code = main(
         [
             "convert",
-            "--format",
             "onnx",
             "--model",
             str(tmp_path),
@@ -861,8 +865,7 @@ def test_convert_onnx_refuses_each_flag_it_does_not_read_by_name(
     )
     captured = capsys.readouterr()
     assert code == 4
-    assert flag in captured.err
-    assert "--format onnx" in captured.err
+    assert "unrecognized arguments" in captured.err and given[0].split("=")[0] in captured.err
     assert toolchain.calls == []
     assert not (tmp_path / "out").exists()
 
@@ -880,16 +883,7 @@ def test_convert_onnx_refuses_a_recipe_it_does_not_build(
     toolchain, tmp_path, capsys, recipes, said
 ):
     code = main(
-        [
-            "convert",
-            "--format",
-            "onnx",
-            "--model",
-            str(tmp_path),
-            "--output-dir",
-            str(tmp_path / "o"),
-        ]
-        + recipes
+        ["convert", "onnx", "--model", str(tmp_path), "--output-dir", str(tmp_path / "o")] + recipes
     )
     captured = capsys.readouterr()
     assert code == 4
@@ -898,9 +892,7 @@ def test_convert_onnx_refuses_a_recipe_it_does_not_build(
 
 
 def test_convert_without_a_recipe_refuses_rather_than_choosing_one(tmp_path, capsys):
-    code = main(
-        ["convert", "--format", "litertlm", "--model", "org/m", "--output-dir", str(tmp_path)]
-    )
+    code = main(["convert", "litertlm", "--model", "org/m", "--output-dir", str(tmp_path)])
     captured = capsys.readouterr()
     assert code == 4
     # The refusal carries the measurement that justifies it.
@@ -912,7 +904,6 @@ def test_convert_refuses_the_model_type_override(tmp_path, capsys):
     code = main(
         [
             "convert",
-            "--format",
             "litertlm",
             "--model",
             "google/gemma-4-E2B-it",
@@ -934,7 +925,6 @@ def test_convert_auto_corrects_a_gemma4_export_and_prints_the_reason(toolchain, 
     code = main(
         [
             "convert",
-            "--format",
             "litertlm",
             "--model",
             "google/gemma-4-E2B-it",
@@ -966,7 +956,6 @@ def test_convert_will_not_guess_a_gemma4_template_and_exits_could_not_check(
     code = main(
         [
             "convert",
-            "--format",
             "litertlm",
             "--model",
             "google/gemma-4-it",
@@ -987,7 +976,6 @@ def test_convert_hands_a_qwen_export_the_composed_template(toolchain, tmp_path, 
     code = main(
         [
             "convert",
-            "--format",
             "litertlm",
             "--model",
             "Qwen/Qwen3-0.6B",
@@ -1015,7 +1003,6 @@ def test_convert_of_a_qwen_checkpoint_with_no_template_exits_failed(toolchain, t
     code = main(
         [
             "convert",
-            "--format",
             "litertlm",
             "--model",
             "Qwen/Qwen3-0.6B",
@@ -1035,7 +1022,6 @@ def test_convert_of_a_qwen_checkpoint_with_no_template_exits_failed(toolchain, t
     assert build_parser().parse_args(
         [
             "convert",
-            "--format",
             "litertlm",
             "--model",
             "m",
@@ -1052,7 +1038,6 @@ def test_convert_json_writes_the_report_to_stdout(toolchain, tmp_path, capsys):
     main(
         [
             "convert",
-            "--format",
             "litertlm",
             "--model",
             "google/functiongemma-270m-it",
@@ -1086,7 +1071,6 @@ def test_convert_on_windows_is_refused_by_the_converter_and_says_so(tmp_path, ca
     code = main(
         [
             "convert",
-            "--format",
             "litertlm",
             "--model",
             str(model),
@@ -1340,7 +1324,7 @@ def test_prepare_summary_survives_a_stdout_that_cannot_hold_its_arrow(
     assert "could not complete the run" not in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("command", ["verify", "convert"])
+@pytest.mark.parametrize("command", ["verify", "convert litertlm"])
 def test_help_survives_a_stdout_that_cannot_hold_its_dash(monkeypatch, capsys, command):
     """`litetune verify --help > help.txt` under cp932, Japanese Windows' code page.
 
@@ -1350,7 +1334,7 @@ def test_help_survives_a_stdout_that_cannot_hold_its_dash(monkeypatch, capsys, c
     """
     read = _redirected_stdout(monkeypatch, "cp932")
 
-    code = main([command, "--help"])
+    code = main([*command.split(), "--help"])
 
     written = read()
     assert code == 0
@@ -2041,14 +2025,14 @@ def test_the_help_advertises_only_codes_the_command_can_return():
     def help_for(command: str) -> str:
         buffer = io.StringIO()
         with contextlib.suppress(SystemExit), contextlib.redirect_stdout(buffer):
-            build_parser().parse_args([command, "--help"])
+            build_parser().parse_args([*command.split(), "--help"])
         return buffer.getvalue()
 
     # Five codes: it carries a status it did not produce.
     assert "2 inconclusive" in help_for("bundle")
     assert "2 inconclusive" in help_for("verify")
     # Three: these map an outcome and cannot reach 2 or 3.
-    for stage in ("prepare", "tune", "convert"):
+    for stage in ("prepare", "tune", "convert litertlm", "convert onnx"):
         assert "2 inconclusive" not in help_for(stage)
         assert "3 nothing" not in help_for(stage)
 
@@ -2583,7 +2567,6 @@ def test_convert_names_the_gpu_state_of_every_artifact(toolchain, tmp_path, caps
     code = main(
         [
             "convert",
-            "--format",
             "litertlm",
             "--model",
             "google/functiongemma-270m-it",
@@ -2604,7 +2587,6 @@ def test_convert_json_records_gpu_activation(toolchain, tmp_path, capsys):
     code = main(
         [
             "convert",
-            "--format",
             "litertlm",
             "--model",
             "google/functiongemma-270m-it",
@@ -2727,7 +2709,7 @@ def test_the_tune_summary_says_when_the_mode_was_never_decided(monkeypatch, tmp_
 
 def test_convert_help_names_the_recipe_litetune_defines(capsys):
     with pytest.raises(SystemExit):
-        build_parser().parse_args(["convert", "--help"])
+        build_parser().parse_args(["convert", "litertlm", "--help"])
     # Whitespace collapsed: argparse wraps help text, so a phrase that reaches
     # the user still breaks across lines in the captured output.
     out = " ".join(capsys.readouterr().out.split())

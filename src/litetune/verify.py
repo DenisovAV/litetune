@@ -1677,7 +1677,7 @@ def run_verify(
         }
 
     # -- a folder onnxruntime-genai loads runs there, on the CPU, as text ---------
-    # Before the routing by reference too, for the same reason: `convert --format onnx` wrote
+    # Before the routing by reference too, for the same reason: `convert onnx` wrote
     # it (or something with its layout did), and only the text path has an ONNX runtime side.
     recipes_inside = onnx_convert.onnx_subfolders(Path(request.model))
     if recipes_inside:
@@ -2186,8 +2186,8 @@ def run_verify(
         )
     elif engine == onnx_verify.ENGINE:
         run.limitation(
-            f"{measured_on}: onnxruntime's CPU execution provider, the one `convert --format "
-            "onnx` builds for. Another provider, or another CPU, is not measured by this number"
+            f"{measured_on}: onnxruntime's CPU execution provider, the one `convert onnx` "
+            "builds for. Another provider, or another CPU, is not measured by this number"
         )
     elif not established or (engine.lower(), backend.lower()) != GPU_MEASURED:
         run.limitation(

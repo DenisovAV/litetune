@@ -1,4 +1,4 @@
-"""`convert --format onnx`: a checkpoint as the folder onnxruntime-genai loads.
+"""`convert onnx`: a checkpoint as the folder onnxruntime-genai loads.
 
 onnxruntime-genai's model builder (`python -m onnxruntime_genai.models.builder`, in
 `envs.ONNX_EXPORT`) writes one flat folder per recipe: `genai_config.json`, `model.onnx` and
@@ -132,16 +132,16 @@ FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
 FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
     {
         "gemma-3-text": (
-            "measured with onnxruntime-genai 0.20.0's builder and runtime (2026-12-06): a "
-            "gemma-3-270m-it tuned on banking77, 600 held-out rows, fp32 the same text as the "
-            "float reference on every row, int8 cost -0.0017, unresolved; gemma-3-1b-it was not "
-            "measured on this path"
+            "measured through convert onnx and verify (2026-12-06, MEASUREMENTS.md): "
+            "a gemma-3-270m-it tuned on banking77, 600 held-out rows, fp32 the same text as the "
+            "float reference on every row, int8 cost -0.0033 ±0.0146, unresolved; gemma-3-1b-it "
+            "was not measured on this path"
         ),
         "qwen-2.5": (
-            "measured with onnxruntime-genai 0.20.0's builder and runtime (2026-12-06): a "
-            "Qwen2.5-0.5B-Instruct tuned on banking77, 600 held-out rows, fp32 the same text as "
-            "the float reference on every row, int8 cost +0.0017, unresolved; the 1.5B was not "
-            "measured on this path"
+            "measured through convert onnx and verify (2026-12-06, MEASUREMENTS.md): "
+            "a Qwen2.5-0.5B-Instruct tuned on banking77, 600 held-out rows, fp32 the same text "
+            "as the float reference on every row, int8 cost -0.0017 ±0.0057, unresolved; the "
+            "1.5B was not measured on this path"
         ),
         "qwen-3": (
             "measured with onnxruntime-genai 0.20.0's builder and runtime (2026-12-06): "
@@ -178,7 +178,7 @@ GEMMA4_REFUSAL: Final = (
     "built here"
 )
 UNKNOWN_FAMILY_REFUSAL: Final = (
-    f"no rule of litetune's names this checkpoint's family; --format onnx takes {ACCEPTED}"
+    f"no rule of litetune's names this checkpoint's family; convert onnx takes {ACCEPTED}"
 )
 
 # The one switch for a platform this path is refused on, by `sys.platform`. Empty: every pin of
@@ -240,14 +240,14 @@ GREEDY_SEARCH: Final[Mapping[str, Any]] = MappingProxyType(
 
 
 class OnnxConvertError(ValueError):
-    """`convert --format onnx` was asked for something it does not do. Said before anything
+    """`convert onnx` was asked for something it does not do. Said before anything
     runs; a statement about the request, never about a model."""
 
 
 def host_refusal(platform: str = sys.platform) -> str | None:
     """Why this path does not run on `platform`, or None (`REFUSED_PLATFORMS`)."""
     if platform in REFUSED_PLATFORMS:
-        return f"convert --format onnx is not supported on {platform}"
+        return f"convert onnx is not supported on {platform}"
     return None
 
 
@@ -255,7 +255,7 @@ def recipe_problem(recipes: Sequence[str]) -> str | None:
     """Why `recipes` cannot be built, or None. There is no default recipe."""
     if not recipes:
         return (
-            f"--format onnx needs --recipe; there is no default. One or both of "
+            f"convert onnx needs --recipe; there is no default. One or both of "
             f"{', '.join(RECIPES)}"
         )
     for recipe in recipes:
@@ -263,7 +263,7 @@ def recipe_problem(recipes: Sequence[str]) -> str | None:
             return REFUSED_RECIPES[recipe]
         if recipe not in RECIPES:
             return (
-                f"--format onnx builds {', '.join(RECIPES)}; {recipe!r} is not one of them "
+                f"convert onnx builds {', '.join(RECIPES)}; {recipe!r} is not one of them "
                 "(the .litertlm recipes are not ONNX ones)"
             )
     return None
@@ -560,7 +560,7 @@ class OnnxFolderReport:
     def parse(cls, value: Any) -> tuple[OnnxFolderReport | None, str | None]:
         """The report, or why `value` is not one this module wrote."""
         if not isinstance(value, dict) or value.get("schema") != ONNX_SCHEMA:
-            return None, f"its {REPORT_NAME} is not one `convert --format onnx` wrote"
+            return None, f"its {REPORT_NAME} is not one `convert onnx` wrote"
         recipe, family = value.get("recipe"), value.get("family")
         # A string first: a JSON list or object is unhashable, and the tests below would raise.
         if not isinstance(recipe, str) or recipe not in RECIPES:
@@ -746,13 +746,13 @@ def record_refusal(model: Path, record: Mapping[str, Any] | None) -> str | None:
 
     if (model / "adapter_config.json").exists():
         return (
-            "the checkpoint is a LoRA adapter (it has adapter_config.json); --format onnx builds "
+            "the checkpoint is a LoRA adapter (it has adapter_config.json); convert onnx builds "
             "a whole checkpoint: convert the merged model `tune` wrote"
         )
     if record is None:
         return None
     if record.get("direction") == EMBEDDING_DIRECTION:
-        return "the checkpoint is an embedding one; --format onnx builds generation models"
+        return "the checkpoint is an embedding one; convert onnx builds generation models"
     if record.get("decision") is not None:
         return (
             "the checkpoint records a decision; a decision is measured by option scoring, which "
@@ -760,7 +760,7 @@ def record_refusal(model: Path, record: Mapping[str, Any] | None) -> str | None:
         )
     if record.get("delivery") == "adapter":
         return (
-            "the checkpoint records that `tune` delivered an adapter; --format onnx builds a "
+            "the checkpoint records that `tune` delivered an adapter; convert onnx builds a "
             "whole checkpoint"
         )
     if record.get("declarations_sha256"):
@@ -806,7 +806,7 @@ def family_refusal(family: str | None, identity: str) -> str | None:
 
 
 def _size_refusal(shown: str) -> str:
-    return f"{shown}: this size is not one litetune's rules claim; --format onnx takes {ACCEPTED}"
+    return f"{shown}: this size is not one litetune's rules claim; convert onnx takes {ACCEPTED}"
 
 
 def config_refusal(model: Path, size: Size) -> str | None:
@@ -882,7 +882,7 @@ def run_onnx_export(
         return _refuse(
             result,
             events,
-            f"--format onnx reads a local checkpoint directory, and "
+            f"convert onnx reads a local checkpoint directory, and "
             f"{shareable_name(request.model)} is not one (a Hub id is not downloaded here)",
         )
     try:

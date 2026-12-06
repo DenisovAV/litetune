@@ -78,7 +78,7 @@ SCORED_STOPS: Final = frozenset({"eos", "max_tokens"})
 
 BACKEND_REFUSAL: Final = (
     "--backend {backend}: an ONNX folder is measured on onnxruntime-genai's CPU, the one "
-    "execution provider `convert --format onnx` builds for; drop --backend"
+    "execution provider `convert onnx` builds for; drop --backend"
 )
 DECISION_REFUSAL: Final = (
     "an ONNX folder is measured by generation: option scoring of a decision checkpoint, "
@@ -96,7 +96,7 @@ TOOLS_REFUSAL: Final = (
 )
 PICTURES_REFUSAL: Final = (
     "an ONNX folder is measured on text: the held-out rows carry pictures, and "
-    "`convert --format onnx` builds no vision encoder"
+    "`convert onnx` builds no vision encoder"
 )
 PROMPT_MODE_REFUSAL: Final = (
     "an ONNX folder renders every prompt through its chat template, as an app's "
@@ -104,7 +104,7 @@ PROMPT_MODE_REFUSAL: Final = (
 )
 ROOT_HINT: Final = (
     "{model} is not an ONNX folder (it has no genai_config.json); it holds the ONNX folders "
-    "{names}, which `convert --format onnx` writes one per recipe: pass one of them, e.g. "
+    "{names}, which `convert onnx` writes one per recipe: pass one of them, e.g. "
     "--model {first}"
 )
 

@@ -137,6 +137,7 @@ from litetune.onnx_convert import (
     OnnxExportRequest,
     run_onnx_export,
 )
+from litetune.onnx_convert import recipe_problem as onnx_recipe_problem
 from litetune.onnx_convert import summarise as summarise_onnx
 from litetune.prepare import (
     HuggingFaceTokenCounter,
@@ -203,7 +204,7 @@ REFUSALS = (
     # `convert` of an embedding checkpoint with an LLM flag, or `--weights` for
     # an LLM; a malformed embedding record; an output already there.
     EmbeddingExportError,
-    # `convert --format onnx` with a flag it does not read or a recipe it does not build.
+    # `convert onnx` asked for a recipe it does not build.
     OnnxConvertError,
     PrepareError,
     TowersError,
@@ -267,10 +268,11 @@ def _positive(text: str) -> int:
     return value
 
 
-CONVERT_FORMAT_REQUIRED = (
-    "convert needs --format: --format litertlm for the .litertlm bundles LiteRT-LM loads, or "
-    "--format onnx for the folder onnxruntime-genai loads"
+CONVERT_FORMATS = (
+    "`litetune convert litertlm` writes the .litertlm bundles LiteRT-LM loads; "
+    "`litetune convert onnx` writes the folder onnxruntime-genai loads"
 )
+CONVERT_FORMAT_REQUIRED = f"convert needs a format, named as a subcommand: {CONVERT_FORMATS}"
 
 
 class _Parser(argparse.ArgumentParser):
@@ -304,6 +306,12 @@ class _Parser(argparse.ArgumentParser):
                 raise
 
     def error(self, message: str) -> NoReturn:
+        if CONVERT_FORMAT_REQUIRED not in message and (
+            self.prog == "litetune convert" or "--format" in message
+        ):
+            # Whatever went wrong before a format was named, the format is what is missing;
+            # and `--format` was the flag that named it before the subcommands did.
+            message = f"{message}. {CONVERT_FORMAT_REQUIRED}"
         self.print_usage(sys.stderr)
         self.exit(EXIT_CODES[Status.ERROR], f"{self.prog}: error: {message}\n")
 
@@ -385,7 +393,7 @@ def _add_verify(sub) -> None:
         type=Path,
         help=(
             "path to the .litertlm artifact, or to a folder onnxruntime-genai loads (one holding "
-            "genai_config.json, as `convert --format onnx` writes): measured on the CPU through "
+            "genai_config.json, as `convert onnx` writes): measured on the CPU through "
             "onnxruntime-genai"
         ),
     )
@@ -891,9 +899,103 @@ def _add_tune(sub) -> None:
     tune.add_argument("--json", action="store_true", help="write the report to stdout")
 
 
+def _convert_shared(
+    timeout_help: str, provision_help: str, train_metrics_help: str
+) -> argparse.ArgumentParser:
+    """The flags both formats of `convert` read, defined here once and given to each subcommand
+    as a parent. Three take their help text from the format: the timeout's default, the
+    environment provisioned and what the base model is used for differ between them."""
+    shared = _Parser(add_help=False)
+    shared.add_argument("--model", required=True, help="HF id or path of the checkpoint")
+    shared.add_argument("--output-dir", required=True, type=Path, help="one directory per recipe")
+    shared.add_argument("--train-metrics", type=Path, help=train_metrics_help)
+    shared.add_argument(
+        "--base-model",
+        help=(
+            "what this checkpoint was fine-tuned from, when `--model` is a local directory "
+            "and there is no `--train-metrics` to read it out of"
+        ),
+    )
+    shared.add_argument("--timeout-s", type=int, default=None, help=timeout_help)
+    shared.add_argument("--no-provision", action="store_true", help=provision_help)
+    shared.add_argument("--json", action="store_true", help="write the report to stdout")
+    return shared
+
+
+def _onnx_recipe(value: str) -> str:
+    """`convert onnx --recipe`: a recipe the builder builds, or why not (int4's measured cost)."""
+    problem = onnx_recipe_problem([value])
+    if problem:
+        raise argparse.ArgumentTypeError(problem)
+    return value
+
+
+def _add_convert_onnx(formats) -> None:
+    convert = formats.add_parser(
+        "onnx",
+        parents=[
+            _convert_shared(
+                f"seconds each recipe's build may run (default {ONNX_TIMEOUT_S}). Provisioning an "
+                f"environment has its own budget, {PROVISION_TIMEOUT_S} s",
+                "do not build the pinned onnx-export environment; use it as it is. Without it the "
+                "first run installs the toolchain, which takes minutes and needs the network",
+                "the `metrics.json` a `tune` run wrote: the base model it names is the "
+                "checkpoint's identity, checked against its config.json. Pass `--base-model` "
+                "instead if you did not train here",
+            )
+        ],
+        help="checkpoint to the folder onnxruntime-genai loads, one per recipe",
+        description=(
+            f"A local checkpoint directory of {ONNX_ACCEPTED} as the folder onnxruntime-genai "
+            "loads (genai_config.json, model.onnx, the tokenizer files and a convert.json), one "
+            "per --recipe, built by onnxruntime-genai 0.20.0's model builder for the CPU. "
+            "`litetune verify --model <folder>` measures it. "
+            f"{STAGE_EXIT_CODE_HELP}"
+        ),
+    )
+    convert.add_argument(
+        "--recipe",
+        action="append",
+        type=_onnx_recipe,
+        metavar="{" + ",".join(ONNX_RECIPES) + "}",
+        help=(
+            "a precision to build; repeat it. There is no default. int4 is refused: the "
+            "builder's default int4 cost a tuned gemma-3-270m-it 0.2583 exact match"
+        ),
+    )
+
+
 def _add_convert(sub) -> None:
-    convert = sub.add_parser(
+    formats = sub.add_parser(
         "convert",
+        help="checkpoint to .litertlm bundles (convert litertlm) or onnxruntime-genai folders "
+        "(convert onnx)",
+        description=(
+            "Convert a checkpoint into one artifact per recipe. The format is a subcommand: "
+            f"{CONVERT_FORMATS}."
+        ),
+    ).add_subparsers(dest="format", parser_class=_Parser, metavar="{litertlm,onnx}")
+    no_provision = (
+        "do not build the pinned export environment (and, with --npu, the npu-qualcomm one); "
+        "use them as they are. Without it the first run installs the toolchain, which takes "
+        "minutes and needs the network"
+    )
+    timeout = (
+        f"seconds the conversion may run (default {ExportRequest.timeout_s}; "
+        f"{GRAFT_TIMEOUT_S} for an embedding checkpoint's graft). With --npu it also bounds "
+        f"each SoC's compile (default {NPU_TIMEOUT_S}). Provisioning an environment has its "
+        f"own budget, {PROVISION_TIMEOUT_S} s"
+    )
+    train_metrics = (
+        "the `metrics.json` a `tune` run wrote. `--model` is a directory after training, "
+        "and a directory carries no identity — so without this the per-family export "
+        "flags have nothing to key on and are silently not applied, which is how a "
+        "FunctionGemma bundle ends up typed generic_model with no tool-call channel. "
+        "Pass `--base-model` instead if you did not train here"
+    )
+    convert = formats.add_parser(
+        "litertlm",
+        parents=[_convert_shared(timeout, no_provision, train_metrics)],
         help="checkpoint to .litertlm, one artifact per candidate recipe",
         description=(
             "Sweep quantization recipes and report what each one produced. A produced file is "
@@ -910,40 +1012,6 @@ def _add_convert(sub) -> None:
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )
-    convert.add_argument("--model", required=True, help="HF id or path of the checkpoint")
-    convert.add_argument("--output-dir", required=True, type=Path, help="one directory per recipe")
-    convert.add_argument(
-        "--format",
-        choices=("litertlm", "onnx"),
-        default=None,
-        help=(
-            "required. litertlm: the .litertlm bundles described above. onnx: a local checkpoint "
-            f"directory of {ONNX_ACCEPTED} as the folder onnxruntime-genai "
-            "loads (genai_config.json, model.onnx, the tokenizer files and a convert.json), one "
-            "per --recipe, built by onnxruntime-genai 0.20.0's model builder for the CPU. "
-            "--format onnx reads --model, --output-dir, --recipe, --base-model, "
-            "--train-metrics, --timeout-s, --no-provision and --json, and refuses the rest. "
-            "verify --model <folder> measures it"
-        ),
-    )
-    convert.add_argument(
-        "--train-metrics",
-        type=Path,
-        help=(
-            "the `metrics.json` a `tune` run wrote. `--model` is a directory after training, "
-            "and a directory carries no identity — so without this the per-family export "
-            "flags have nothing to key on and are silently not applied, which is how a "
-            "FunctionGemma bundle ends up typed generic_model with no tool-call channel. "
-            "Pass `--base-model` instead if you did not train here"
-        ),
-    )
-    convert.add_argument(
-        "--base-model",
-        help=(
-            "what this checkpoint was fine-tuned from, when `--model` is a local directory "
-            "and there is no `--train-metrics` to read it out of"
-        ),
-    )
     convert.add_argument(
         "--recipe",
         action="append",
@@ -955,8 +1023,6 @@ def _add_convert(sub) -> None:
             + "; ".join(
                 f"{r.name} ({r.describes})".replace("%", "%%") for r in DEFINED_RECIPES.values()
             )
-            + f". With --format onnx: {' or '.join(ONNX_RECIPES)}; int4 is refused, its builder "
-            "default having cost a tuned gemma-3-270m-it 0.2583 exact match"
         ),
     )
     convert.add_argument(
@@ -1075,29 +1141,6 @@ def _add_convert(sub) -> None:
             "it, and its vision tower is kept as Google's"
         ),
     )
-    # No default here: the LLM export and the embedding graft have their own
-    # (`ExportRequest.timeout_s`, `embedding_convert.GRAFT_TIMEOUT_S`).
-    convert.add_argument(
-        "--timeout-s",
-        type=int,
-        default=None,
-        help=(
-            f"seconds the conversion may run (default {ExportRequest.timeout_s}; "
-            f"{GRAFT_TIMEOUT_S} for an embedding checkpoint's graft). With --npu it also bounds "
-            f"each SoC's compile (default {NPU_TIMEOUT_S}). Provisioning an environment has its "
-            f"own budget, {PROVISION_TIMEOUT_S} s"
-        ),
-    )
-    convert.add_argument(
-        "--no-provision",
-        action="store_true",
-        help=(
-            "do not build the pinned export environment (and, with --npu, the npu-qualcomm one; "
-            "with --format onnx, the onnx-export one); "
-            "use them as they are. Without it the first run installs the toolchain, which takes "
-            "minutes and needs the network"
-        ),
-    )
     convert.add_argument(
         "--lora-slots",
         type=int,
@@ -1143,7 +1186,7 @@ def _add_convert(sub) -> None:
             f"(default {DEFAULT_KV_CACHE_LENGTH})"
         ),
     )
-    convert.add_argument("--json", action="store_true", help="write the report to stdout")
+    _add_convert_onnx(formats)
 
 
 def _add_bundle(sub) -> None:
@@ -2224,42 +2267,9 @@ def _convert_lora(args: argparse.Namespace) -> int:
     return OUTCOME_EXIT_CODES[worst]
 
 
-# `convert`'s flags that `--format onnx` does not read: the builder takes the checkpoint and a
-# precision, and nothing of the .litertlm exporter's, the NPU paths', the embedding graft's or
-# the session-level LoRA path's.
-_NOT_FOR_ONNX = (
-    ("externalize_embedder", "--externalize-embedder"),
-    ("flag", "--flag"),
-    ("weights", "--weights"),
-    ("npu", "--npu"),
-    ("calibration_data", "--calibration-data"),
-    ("cache_length", "--cache-length"),
-    ("base_litertlm", "--base-litertlm"),
-    ("base_litertlm_440m", "--base-litertlm-440m"),
-    ("lora_slots", "--lora-slots"),
-    ("lora_slot_targets", "--lora-slot-targets"),
-    ("for_base", "--for-base"),
-    ("kv_cache_length", "--kv-cache-length"),
-)
-
-
 def _convert_onnx(args: argparse.Namespace) -> int:
-    """`convert --format onnx`: one onnxruntime-genai folder per recipe, nothing else.
-
-    Every flag it does not read is refused by name rather than ignored, before anything runs.
-    """
-    given = [
-        flag
-        for name, flag in _NOT_FOR_ONNX
-        # `False` is `--no-externalize-embedder`, given; `[]` is no `--flag`.
-        if getattr(args, name) is not None and getattr(args, name) != []
-    ]
-    if given:
-        raise OnnxConvertError(
-            f"{', '.join(given)}: not read with --format onnx, which builds the checkpoint with "
-            "onnxruntime-genai's model builder and reads only --model, --output-dir, --recipe, "
-            "--base-model, --train-metrics, --timeout-s, --no-provision and --json"
-        )
+    """`convert onnx`: one onnxruntime-genai folder per recipe. Its parser takes none of
+    `convert litertlm`'s flags, so there is nothing here to refuse."""
     request = OnnxExportRequest(
         model=args.model,
         output_dir=args.output_dir,

@@ -1,4 +1,4 @@
-"""`convert --format onnx` (`litetune.onnx_convert`), driven against a stand-in for
+"""`convert onnx` (`litetune.onnx_convert`), driven against a stand-in for
 `StageEnv.run` (`FakeRun`) that writes what onnxruntime-genai's model builder writes -- the
 genai_config.json with a `search` block, the graph, and the tokenizer files the builder re-saves
 through `AutoTokenizer.save_pretrained`, which kept a tuned checkpoint's absolute `vocab_file`
@@ -362,7 +362,7 @@ def test_the_published_folder_is_recognised_and_its_report_matched(run, tmp_path
 @pytest.mark.parametrize(
     "edit, said",
     [
-        (lambda r: {**r, "schema": "other/1"}, "not one `convert --format onnx` wrote"),
+        (lambda r: {**r, "schema": "other/1"}, "not one `convert onnx` wrote"),
         (lambda r: {**r, "recipe": "int4"}, "names recipe 'int4'"),
         (lambda r: {**r, "family": "minicpm5"}, "names family 'minicpm5'"),
         (lambda r: {**r, "files": {"a": {"bytes": -1, "sha256": "x"}}}, "no readable file"),
@@ -940,9 +940,7 @@ def test_the_probe_script_says_an_import_it_could_not_make(tmp_path):
 
 
 def _cli(model: Path, out: Path, *extra: str) -> int:
-    return cli.main(
-        ["convert", "--format", "onnx", "--model", str(model), "--output-dir", str(out), *extra]
-    )
+    return cli.main(["convert", "onnx", "--model", str(model), "--output-dir", str(out), *extra])
 
 
 def test_the_cli_builds_and_exits_by_the_outcome(run, tmp_path, capsys):
@@ -976,10 +974,12 @@ def test_the_cli_exits_1_when_a_build_failed(run, tmp_path):
 def test_the_cli_help_names_exactly_the_sizes_accepted():
     parser = cli.build_parser()
     commands = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
-    convert = commands.choices["convert"]
-    helps = {a.dest: a.help or "" for a in convert._actions}
+    formats = next(
+        a for a in commands.choices["convert"]._actions if isinstance(a, argparse._SubParsersAction)
+    )
+    description = formats.choices["onnx"].description or ""
     for size in onnx_convert.SIZES:
-        assert size.name in helps["format"], size.name
+        assert size.name in description, size.name
 
 
 def test_the_folder_reports_outcome_is_its_checks_outcome(tmp_path):

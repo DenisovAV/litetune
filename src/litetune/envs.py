@@ -4067,7 +4067,7 @@ NPU_INTEL = StageEnv(
     ),
 )
 
-# `verify` of a folder `convert --format onnx` wrote (`onnx_verify`): onnxruntime-genai's
+# `verify` of a folder `convert onnx` wrote (`onnx_verify`): onnxruntime-genai's
 # Python runtime on the CPU. 0.20.0 and onnxruntime 1.32.0 are the versions flutter_edge_ai's
 # ONNX package builds against (flutter_edge_ai_onnx's hook/build.dart, read 2026-12-06). The
 # generated ids are decoded in TRAIN, by the reference's own call, so nothing here decodes.
@@ -4083,7 +4083,7 @@ ONNX_RUNTIME = StageEnv(
     ),
 )
 
-# `convert --format onnx` (`onnx_convert`): onnxruntime-genai's model builder, and the runtime
+# `convert onnx` (`onnx_convert`): onnxruntime-genai's model builder, and the runtime
 # its probe loads the result with. torch, transformers, onnx, onnx-ir and onnxscript at the
 # versions the builder was first run with (2026-12-06). Provisioned from exactly these pins, it
 # built a gemma-3-270m-it and a Qwen2.5-0.5B-Instruct tuned by litetune at fp32 and int8, and
