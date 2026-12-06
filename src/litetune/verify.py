@@ -1113,11 +1113,40 @@ def _onnx_backends(request: VerifyRequest) -> BackendPair:
     )
 
 
+def _onnx_provenance(folder: onnx_convert.OnnxFolder) -> dict[str, Any]:
+    """The folder's provenance, from the digest `onnx_folder` took: every file in it."""
+    record: dict[str, Any] = {"path": str(folder.path), "exists": True, "kind": "onnx"}
+    if folder.files is None:
+        record["files"] = None
+        record["provenance_error"] = folder.report_problem
+        return record
+    record["bytes"] = folder.files.total_bytes
+    record["files"] = folder.files.as_dict()
+    return record
+
+
+def _onnx_comparable(request: VerifyRequest, folder: onnx_convert.OnnxFolder) -> str | None:
+    """Why the folder and the reference are not one model measured two ways, or None."""
+    problem, _ = onnx_verify.eos_comparison(folder.path, request.reference)
+    if problem is not None:
+        return problem
+    if folder.family is not None:
+        rules = models.identify(request.reference)
+        if rules is not None and rules.family != folder.family:
+            return (
+                f"the folder's convert.json says it was built from a {folder.family} checkpoint, "
+                f"and the reference {request.reference} is {rules.family}: they are not one model"
+            )
+    return None
+
+
 def _onnx_refusal(request: VerifyRequest) -> str | None:
     """Why an ONNX folder cannot be verified as asked; None when it can be. Everything here is
     known before the split is read."""
     if request.backend != "cpu":
         return onnx_verify.BACKEND_REFUSAL.format(backend=request.backend)
+    if not request.decode.greedy:
+        return f"an ONNX folder is measured greedily only, not with {request.decode.as_dict()}"
     if _embedding_record(request.reference) is not None:
         return onnx_verify.EMBEDDING_REFUSAL.format(
             why=f"{request.reference} is an embedding checkpoint"
@@ -1303,25 +1332,8 @@ def _tool_version() -> str:
 def _model_provenance(path: Path) -> dict[str, Any]:
     """Identify the artifact under test well enough to recognise it later."""
     if onnx_convert.is_onnx_folder(path):
-        # A folder: every file in it, as `convert --format onnx` records them.
-        try:
-            files, _ = onnx_convert.folder_digests(path)
-        except OSError as exc:
-            logger.exception("could not hash %s", path)
-            return {
-                "path": str(path),
-                "exists": True,
-                "kind": "onnx",
-                "files": None,
-                "provenance_error": f"{type(exc).__name__}: {exc}",
-            }
-        return {
-            "path": str(path),
-            "exists": True,
-            "kind": "onnx",
-            "bytes": sum(int(entry["bytes"]) for entry in files.values()),
-            "files": files,
-        }
+        # Filled in by `run_verify` from the one read of the folder (`_onnx_provenance`).
+        return {"path": str(path), "exists": True, "kind": "onnx"}
     record: dict[str, Any] = {"path": str(path), "exists": path.is_file()}
     if not record["exists"]:
         return record
@@ -1667,8 +1679,22 @@ def run_verify(
     # -- a folder onnxruntime-genai loads runs there, on the CPU, as text ---------
     # Before the routing by reference too, for the same reason: `convert --format onnx` wrote
     # it (or something with its layout did), and only the text path has an ONNX runtime side.
+    recipes_inside = onnx_convert.onnx_subfolders(Path(request.model))
+    if recipes_inside:
+        run.record(
+            Check.failed(
+                "candidate",
+                onnx_verify.ROOT_HINT.format(
+                    model=request.model,
+                    names=", ".join(recipes_inside),
+                    first=Path(request.model) / recipes_inside[0],
+                ),
+            )
+        )
+        return run.finish(Status.FAILED_HARNESS)
     onnx = onnx_convert.onnx_folder(Path(request.model)) if npu_bundle is None else None
     if onnx is not None:
+        run.manifest["model"] = _onnx_provenance(onnx)
         onnx_refusal = _onnx_refusal(request)
         if onnx_refusal is not None:
             run.record(Check.failed("candidate", onnx_refusal))
@@ -1677,7 +1703,15 @@ def run_verify(
             "family": onnx.family,
             "recipe": onnx.recipe,
             "convert_json_matches": onnx.convert_json_matches,
+            "report_problem": onnx.report_problem,
         }
+        not_comparable = _onnx_comparable(request, onnx)
+        if not_comparable is not None:
+            run.record(Check.failed("comparable measurement", not_comparable))
+            return run.finish(Status.FAILED_HARNESS)
+        _, eos_unread = onnx_verify.eos_comparison(onnx.path, request.reference)
+        if eos_unread is not None:
+            run.limitation(eos_unread)
         if onnx.report_problem is not None:
             run.limitation(
                 f"{onnx.report_problem}; the folder is measured as it is, and the family and "
@@ -2040,7 +2074,7 @@ def run_verify(
     if npu_bundle is not None:
         _limit_npu(run, npu_bundle, pair.candidate)
     if isinstance(pair.candidate, onnx_verify.OnnxTextBackend):
-        for text in onnx_verify.limitations(pair.candidate, request.reference):
+        for text in onnx_verify.limitations(pair.candidate):
             run.limitation(text)
     if pictures is not None:
         given_vision = candidate.engine.get("vision_backend")
