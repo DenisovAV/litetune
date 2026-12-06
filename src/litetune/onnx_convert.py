@@ -29,14 +29,17 @@ the report included, is searched for the local paths this run knows (`local_path
 builder writes a `search` block into genai_config.json; it stays, since that is what an app
 reads, and the report names the settings in it that verify does not apply.
 
-Each recipe is built into a staging folder beside its destination. When its checks passed, the
-destination is created with `mkdir` -- which fails if anything is there, so nothing is written
-into a folder this run did not create -- and the staged files are moved into it, convert.json
-last. Nothing here says the folder is right: `litetune verify --model <folder>` measures it.
+Each recipe is built into a staging folder beside its destination. When its checks passed, its
+convert.json is written into that folder and the folder is moved to its destination in one
+rename that refuses an existing destination (`rename_no_replace`), so a destination either is the
+finished folder or was never written; where the system has no such rename, an existence check
+comes first and the publish check says so. Nothing here says the folder is right:
+`litetune verify --model <folder>` measures it.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -566,35 +569,79 @@ class OnnxFolderReport:
         files = FolderDigest.parse(value.get("files"))
         if files is None:
             return None, f"its {REPORT_NAME} lists no readable file digests"
+        problem = _report_field_problem(value)
+        if problem is not None:
+            return None, f"its {REPORT_NAME} {problem}"
 
         def mapping(key: str) -> Mapping[str, Any]:
-            got = value.get(key)
-            return MappingProxyType(dict(got)) if isinstance(got, dict) else MappingProxyType({})
+            return MappingProxyType(dict(value[key]))
 
-        mode = value.get("prompt_mode")
-        search = value.get("sampling_defaults")
-        toolchain = value.get("toolchain")
         return (
             cls(
                 recipe=str(recipe),
                 family=str(family),
-                identity=str(value.get("identity") or ""),
-                prompt_mode=mode if isinstance(mode, str) else None,
-                outcome=str(value.get("outcome") or ""),
-                checks=tuple(c for c in value.get("checks") or () if isinstance(c, dict)),
+                identity=value["identity"],
+                prompt_mode=value["prompt_mode"],
+                outcome=value["outcome"],
+                checks=tuple(MappingProxyType(dict(c)) for c in value["checks"]),
                 request=mapping("request"),
                 environment=mapping("environment"),
-                toolchain=toolchain if isinstance(toolchain, dict) else None,
+                toolchain=mapping("toolchain") if value["toolchain"] is not None else None,
                 files=files,
-                sampling_defaults=search if isinstance(search, dict) else None,
+                sampling_defaults=(
+                    mapping("sampling_defaults") if value["sampling_defaults"] is not None else None
+                ),
                 settings_not_applied=mapping("settings_not_applied"),
                 generation_config_differences=mapping("generation_config_differences"),
                 scrubbed=mapping("scrubbed"),
                 probe=mapping("probe"),
-                limitations=tuple(str(t) for t in value.get("limitations") or ()),
+                limitations=tuple(value["limitations"]),
             ),
             None,
         )
+
+
+_OBJECTS: Final = (
+    "request",
+    "environment",
+    "settings_not_applied",
+    "generation_config_differences",
+    "scrubbed",
+    "probe",
+)
+_NULLABLE_OBJECTS: Final = ("toolchain", "sampling_defaults")
+
+
+def _report_field_problem(value: Mapping[str, Any]) -> str | None:
+    """Why one of a report's fields is not what `OnnxFolderReport.as_dict` writes, or None."""
+    for key in (*_OBJECTS, *_NULLABLE_OBJECTS, "identity", "prompt_mode", "outcome"):
+        if key not in value:
+            return f"has no {key}"
+    for key in _OBJECTS:
+        if not isinstance(value[key], dict):
+            return f"has a {type(value[key]).__name__} for {key}, not an object"
+    for key in _NULLABLE_OBJECTS:
+        if value[key] is not None and not isinstance(value[key], dict):
+            return f"has a {type(value[key]).__name__} for {key}, not an object or null"
+    if not isinstance(value["identity"], str):
+        return f"has a {type(value['identity']).__name__} for identity, not a string"
+    if value["prompt_mode"] is not None and value["prompt_mode"] not in {
+        m.value for m in PromptMode
+    }:
+        return f"names prompt_mode {value['prompt_mode']!r}, not a prompt mode or null"
+    if value["outcome"] not in {o.value for o in Outcome}:
+        return f"names outcome {value['outcome']!r}, not an outcome"
+    checks = value.get("checks")
+    if not isinstance(checks, list) or not all(
+        isinstance(c, dict)
+        and all(isinstance(c.get(k), str) for k in ("name", "outcome", "detail"))
+        for c in checks
+    ):
+        return "has checks that are not a list of named checks"
+    limitations = value.get("limitations")
+    if not isinstance(limitations, list) or not all(isinstance(t, str) for t in limitations):
+        return "has limitations that are not a list of strings"
+    return None
 
 
 # -- the result -----------------------------------------------------------------------------------
@@ -1336,6 +1383,72 @@ def _folder_report(
     )
 
 
+RENAME_EXCL_METHOD: Final = "renamex_np(RENAME_EXCL), one rename that does not replace"
+RENAME_NOREPLACE_METHOD: Final = "renameat2(RENAME_NOREPLACE), one rename that does not replace"
+WINDOWS_METHOD: Final = "os.rename, which on Windows raises FileExistsError for an existing target"
+FALLBACK_METHOD: Final = (
+    "an existence check and os.rename, since this system has no rename that refuses an existing "
+    "target: a folder created between the two would be replaced"
+)
+# <sys/stdio.h> on macOS; <linux/fs.h> on Linux, with AT_FDCWD from <fcntl.h>.
+_RENAME_EXCL: Final = 0x00000004
+_RENAME_NOREPLACE: Final = 1
+_AT_FDCWD: Final = -100
+# What a system without the primitive, or a filesystem that does not take its flag, answers.
+_UNSUPPORTED: Final = frozenset({errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP})
+
+
+def _native_rename_no_replace(src: Path, dst: Path) -> str | None:
+    """Rename `src` to `dst` with the system call that refuses an existing `dst`; the method's
+    name, or None when this system has no such call. Raises `OSError` from the call."""
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    old, new = os.fsencode(src), os.fsencode(dst)
+    if sys.platform == "darwin":
+        call = getattr(libc, "renamex_np", None)
+        if call is None:
+            return None
+        result, method = call(old, new, ctypes.c_uint(_RENAME_EXCL)), RENAME_EXCL_METHOD
+    elif sys.platform.startswith("linux"):
+        call = getattr(libc, "renameat2", None)
+        if call is None:  # glibc before 2.28
+            return None
+        result = call(_AT_FDCWD, old, _AT_FDCWD, new, ctypes.c_uint(_RENAME_NOREPLACE))
+        method = RENAME_NOREPLACE_METHOD
+    else:
+        return None
+    if result != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(dst))
+    return method
+
+
+def rename_no_replace(src: Path, dst: Path) -> str:
+    """Move the folder `src` to `dst` in one rename that never replaces what is at `dst`
+    (`FileExistsError` then). Returns how.
+
+    Windows: `os.rename` raises FileExistsError when `dst` exists (the CPython documentation of
+    `os.rename`: "On Windows, if dst exists a FileExistsError is always raised")."""
+    if sys.platform == "win32":
+        os.rename(src, dst)
+        return WINDOWS_METHOD
+    try:
+        method = _native_rename_no_replace(src, dst)
+    except OSError as exc:
+        if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
+            raise FileExistsError(exc.errno, f"{dst} exists", str(dst)) from exc
+        if exc.errno not in _UNSUPPORTED:
+            raise
+        method = None
+    if method is not None:
+        return method
+    if os.path.lexists(dst):
+        raise FileExistsError(errno.EEXIST, f"{dst} exists", str(dst))
+    os.rename(src, dst)
+    return FALLBACK_METHOD
+
+
 def _publish(
     request: OnnxExportRequest,
     export: OnnxExport,
@@ -1351,24 +1464,23 @@ def _publish(
         # A defect here, not in the model: the report is built from names, not paths.
         _stop(export.checks, events, Check.unchecked(name, "the report would name a local path"))
     target = request.dir_for(export.recipe)
+    (staging.out / REPORT_NAME).write_text(text, encoding="utf-8")
     try:
-        # `mkdir` fails when anything is at `target`, so the files go into a folder this run
-        # created; convert.json goes in last, so a folder without it was not finished.
-        os.mkdir(target)
+        method = rename_no_replace(staging.out, target)
     except OSError as exc:
+        logger.exception("publishing %s failed", target)
         _stop(
             export.checks,
             events,
-            Check.unchecked(name, f"{target} could not be created for this run: {exc}"),
+            Check.unchecked(name, f"{target} was not published: {exc}; nothing was published"),
         )
-    for entry in sorted(staging.out.iterdir()):
-        os.rename(entry, target / entry.name)
-    (target / REPORT_NAME).write_text(text, encoding="utf-8")
     export.folder, export.files = target, files
     _add(
         export.checks,
         events,
-        Check.passed(name, f"{target} ({files.total_bytes:,} bytes in {len(files)} files)"),
+        Check.passed(
+            name, f"{target} ({files.total_bytes:,} bytes in {len(files)} files), by {method}"
+        ),
     )
     events.artifact(str(target), name=f"onnx {export.recipe}", verified=False)
 
@@ -1436,7 +1548,13 @@ def onnx_folder(path: Path) -> OnnxFolder | None:
         loaded = json.loads(report_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         return OnnxFolder(path, files, None, f"its {REPORT_NAME} cannot be read: {exc}")
-    report, problem = OnnxFolderReport.parse(loaded)
+    try:
+        report, problem = OnnxFolderReport.parse(loaded)
+    except Exception as exc:  # noqa: BLE001 -- a report that cannot be read is not trusted
+        logger.exception("could not read the report of %s", path)
+        return OnnxFolder(
+            path, files, None, f"its {REPORT_NAME} cannot be read: {type(exc).__name__}: {exc}"
+        )
     if report is None:
         return OnnxFolder(path, files, None, problem)
     if report.files.as_dict() != files.as_dict():

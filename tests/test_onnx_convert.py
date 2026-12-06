@@ -998,3 +998,148 @@ def test_the_folder_reports_outcome_is_its_checks_outcome(tmp_path):
     files, _ = folder_digests(staging.out)
     report = onnx_convert._folder_report(request, result, export, staging, files, {}, {}, [])
     assert report.outcome == "could_not_check"
+
+
+# ---------------------------------------------------------------------------
+# Publishing is one rename that does not replace
+# ---------------------------------------------------------------------------
+
+
+def _leftovers(tmp_path: Path) -> list[str]:
+    return sorted(p.name for p in (tmp_path / "out").iterdir() if p.name.startswith("."))
+
+
+def test_an_empty_folder_at_the_target_is_not_replaced_and_staging_is_cleaned(run, tmp_path):
+    run.on_build = lambda out: (tmp_path / "out" / "fp32").mkdir()
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert _checks(result)["onnx publish fp32"] == "could_not_check"
+    assert list((tmp_path / "out" / "fp32").iterdir()) == []
+    assert _leftovers(tmp_path) == []
+    assert not result.exports[0].published
+
+
+def test_a_rename_that_fails_leaves_nothing_at_the_target(run, tmp_path, monkeypatch):
+    import errno
+
+    def full(src, dst):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(onnx_convert, "rename_no_replace", full)
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert _checks(result)["onnx publish fp32"] == "could_not_check"
+    assert "No space left on device" in _last(result) and "nothing was published" in _last(result)
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+def test_publishing_moves_the_finished_folder_in_one_rename(run, tmp_path, monkeypatch):
+    moves: list[tuple[Path, Path]] = []
+    real = onnx_convert.rename_no_replace
+
+    def watched(src, dst):
+        assert (Path(src) / REPORT_NAME).is_file(), "the report goes in before the rename"
+        moves.append((Path(src), Path(dst)))
+        return real(src, dst)
+
+    monkeypatch.setattr(onnx_convert, "rename_no_replace", watched)
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    assert [dst for _, dst in moves] == [tmp_path / "out" / "fp32"]
+    assert _leftovers(tmp_path) == []
+
+
+def test_no_replace_rename_refuses_an_existing_target_and_keeps_the_source(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    (src / "f").write_text("x")
+    dst.mkdir()
+    with pytest.raises(FileExistsError):
+        onnx_convert.rename_no_replace(src, dst)
+    assert (src / "f").is_file() and list(dst.iterdir()) == []
+    dst.rmdir()
+    method = onnx_convert.rename_no_replace(src, dst)
+    assert (dst / "f").is_file() and not src.exists()
+    if sys.platform in ("darwin", "linux"):
+        assert method in (onnx_convert.RENAME_EXCL_METHOD, onnx_convert.RENAME_NOREPLACE_METHOD)
+
+
+@pytest.mark.parametrize("missing", ["unavailable", "einval", "enosys"])
+def test_without_the_primitive_the_rename_falls_back_and_says_so(tmp_path, monkeypatch, missing):
+    import errno
+
+    def native(src, dst):
+        if missing == "unavailable":
+            return None
+        raise OSError(errno.EINVAL if missing == "einval" else errno.ENOSYS, missing)
+
+    monkeypatch.setattr(onnx_convert, "_native_rename_no_replace", native)
+    monkeypatch.setattr(onnx_convert.sys, "platform", "linux")
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    assert onnx_convert.rename_no_replace(src, dst) == onnx_convert.FALLBACK_METHOD
+    assert dst.is_dir()
+    other = tmp_path / "other"
+    other.mkdir()
+    with pytest.raises(FileExistsError):
+        onnx_convert.rename_no_replace(other, dst)
+
+
+def test_the_fallback_is_named_in_the_publish_check(run, tmp_path, monkeypatch):
+    monkeypatch.setattr(onnx_convert, "_native_rename_no_replace", lambda src, dst: None)
+    monkeypatch.setattr(onnx_convert.sys, "platform", "linux")
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert _checks(result)["onnx publish fp32"] == "passed"
+    detail = next(
+        c.detail for c in result.exports[0].checks.checks if c.name == "onnx publish fp32"
+    )
+    assert onnx_convert.FALLBACK_METHOD in detail
+
+
+# ---------------------------------------------------------------------------
+# A malformed convert.json is not trusted, and never raises
+# ---------------------------------------------------------------------------
+
+_FIELDS = [
+    "outcome", "checks", "request", "environment", "toolchain", "identity", "prompt_mode",
+    "sampling_defaults", "settings_not_applied", "generation_config_differences", "scrubbed",
+    "probe", "limitations",
+]  # fmt: skip
+
+
+def _malformed_cases() -> list[tuple[str, Any]]:
+    cases: list[tuple[str, Any]] = []
+    for name in _FIELDS:
+        cases += [(name, 1), (name, "x" if name not in ("identity", "outcome") else 3)]
+        if name not in ("toolchain", "prompt_mode", "sampling_defaults"):
+            cases += [(name, None), (name, "<missing>")]
+    cases += [("checks", [1]), ("limitations", [1]), ("checks", [{"name": 1}])]
+    return cases
+
+
+@pytest.mark.parametrize("field_name, value", _malformed_cases())
+def test_a_malformed_report_field_is_a_problem_not_an_exception(run, tmp_path, field_name, value):
+    run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    path = tmp_path / "out" / "fp32" / REPORT_NAME
+    report = json.loads(path.read_text())
+    if value == "<missing>":
+        report.pop(field_name)
+    else:
+        report[field_name] = value
+    parsed, problem = OnnxFolderReport.parse(report)
+    assert parsed is None and problem is not None and field_name in problem
+    path.write_text(json.dumps(report))
+    folder = onnx_folder(tmp_path / "out" / "fp32")
+    assert folder is not None and folder.report is None and folder.report_problem
+
+
+def test_a_report_parse_that_raises_anyway_is_not_trusted(tmp_path, monkeypatch):
+    folder = tmp_path / "f"
+    folder.mkdir()
+    (folder / GENAI_CONFIG).write_text("{}")
+    (folder / REPORT_NAME).write_text("{}")
+
+    def boom(value):
+        raise RecursionError("deep")
+
+    monkeypatch.setattr(OnnxFolderReport, "parse", staticmethod(boom))
+    found = onnx_folder(folder)
+    assert found is not None and found.report is None and "deep" in (found.report_problem or "")

@@ -25,7 +25,7 @@ from litetune import cli, envs, onnx_convert, onnx_verify
 from litetune import verify as verify_module
 from litetune.evaluate import DecodeConfig, Generation
 from litetune.events import EventStream
-from litetune.onnx_convert import GENAI_CONFIG, GREEDY_SEARCH, ONNX_SCHEMA, REPORT_NAME
+from litetune.onnx_convert import GENAI_CONFIG, GREEDY_SEARCH, REPORT_NAME, OnnxFolderReport
 from litetune.onnx_convert import folder_digests as real_folder_digests
 from litetune.prompt_mode import PromptMode
 from litetune.verify import BackendPair, Status, VerifyRequest, run_verify
@@ -234,16 +234,25 @@ def _folder(
     (folder / "tokenizer.json").write_text("{}")
     if report:
         files, _ = real_folder_digests(folder)
-        (folder / REPORT_NAME).write_text(
-            json.dumps(
-                {
-                    "schema": ONNX_SCHEMA,
-                    "family": family,
-                    "recipe": "fp32",
-                    "files": files.as_dict(),
-                }
-            )
+        written = OnnxFolderReport(
+            recipe="fp32",
+            family=family,
+            identity="gemma-3-270m-it",
+            prompt_mode="runtime_rendered",
+            outcome="passed",
+            checks=(),
+            request={},
+            environment={},
+            toolchain=None,
+            files=files,
+            sampling_defaults=None,
+            settings_not_applied={},
+            generation_config_differences={},
+            scrubbed={},
+            probe={},
+            limitations=(),
         )
+        (folder / REPORT_NAME).write_text(json.dumps(written.as_dict()))
     return folder
 
 
@@ -710,3 +719,17 @@ def test_a_prerendered_measurement_is_refused(tmp_path):
     result = run_verify(_request(tmp_path, reference=reference), EventStream())
     assert result.status is Status.FAILED_HARNESS
     assert "prerendered" in _detail(result, verify_module.CONTRACT_CHECK)
+
+
+def test_a_malformed_report_is_not_trusted_and_the_folder_is_still_measured(runs, tmp_path):
+    folder, reference = _folder(tmp_path), _reference(tmp_path)
+    path = folder / REPORT_NAME
+    path.write_text(json.dumps({**json.loads(path.read_text()), "limitations": 1}))
+    pair = _pair(folder, reference, ["t10.<end_of_turn>"] * 3)
+    result = run_verify(
+        _request(tmp_path, model=folder, reference=reference), EventStream(), backends=pair
+    )
+    assert result.status is Status.PASSED, result.manifest["checks"]
+    onnx = result.manifest["harness"]["onnx"]
+    assert onnx["convert_json_matches"] is False and "limitations" in onnx["report_problem"]
+    assert any("limitations" in t for t in result.manifest["limitations"])
