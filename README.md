@@ -421,7 +421,7 @@ litetune tune --model google/functiongemma-270m-it --data data/train.jsonl \
               --output-dir tuned --method lora --prompt-mode prerendered
 
 # 3. Convert, sweeping recipes rather than trusting a default.
-litetune convert --format litertlm --model tuned/model --output-dir artifacts \
+litetune convert litertlm --model tuned/model --output-dir artifacts \
                  --recipe dynamic_wi8_afp32 --recipe weight_only_wi8_afp32
 
 # 4. Compare the converted model with its float twin.
@@ -767,7 +767,7 @@ litetune tune --model google/gemma-3-270m-it --data data/train.jsonl \
               --decision data/decision.json --output-dir tuned --method lora \
               --epochs 2 --prompt-mode runtime_rendered --max-seq-length 2048
 
-litetune convert --format litertlm --model tuned/model --train-metrics tuned/metrics.json \
+litetune convert litertlm --model tuned/model --train-metrics tuned/metrics.json \
                  --output-dir artifacts --recipe dynamic_wi8_afp32 --recipe none
 
 litetune verify --model artifacts/dynamic_wi8_afp32/<name>.litertlm \
@@ -916,14 +916,14 @@ projections, and Gemma 4 has not been exported with slots.
 # Once per base model, recipe and rank: a base with LoRA inputs. Its revision
 # is the Hub commit it was exported from, `base_model_revision` in
 # bases/dynamic_wi8_afp32/<base>.json.
-litetune convert --format litertlm --model google/gemma-3-270m-it --lora-slots 16 \
+litetune convert litertlm --model google/gemma-3-270m-it --lora-slots 16 \
                  --recipe dynamic_wi8_afp32 --output-dir bases
 
 # Per task: train an adapter on that revision, write it for that base, verify, bundle.
 litetune tune --model google/gemma-3-270m-it --revision <revision> \
               --data data/train.jsonl --decision data/decision.json \
               --method lora --delivery adapter --output-dir tuned
-litetune convert --format litertlm --model tuned/adapter --for-base bases/dynamic_wi8_afp32/<base>.litertlm \
+litetune convert litertlm --model tuned/adapter --for-base bases/dynamic_wi8_afp32/<base>.litertlm \
                  --output-dir adapters
 litetune verify --model bases/dynamic_wi8_afp32/<base>.litertlm \
                 --lora-file adapters/<task>.<8hex>.lora.tflite --reference tuned/model \
@@ -1005,7 +1005,7 @@ litetune prepare --data rows.jsonl --questions questions.json --output-dir data 
 litetune tune --model google/embeddinggemma-2 --data data/train.jsonl \
               --decision data/decision.json --output-dir tuned
 
-litetune convert --format litertlm --model tuned/model --output-dir artifacts            # int4, Google's size
+litetune convert litertlm --model tuned/model --output-dir artifacts            # int4, Google's size
 
 litetune verify --model artifacts/int4/model.litertlm --reference tuned/model \
                 --data data/heldout.jsonl --with-base --json > manifest.json
@@ -1133,7 +1133,7 @@ the graft has nothing to rewrite in them. `--npu` compiles the int8 graft's enco
 instead, once per SoC, and keeps everything else of the graft:
 
 ```
-litetune convert --format litertlm --model ./tuned/model --output-dir ./out --weights int8 --npu SM8750
+litetune convert litertlm --model ./tuned/model --output-dir ./out --weights int8 --npu SM8750
 ```
 
 - **Writes** `out/int8/model.litertlm` (the CPU/GPU file, as without `--npu`) and
@@ -1174,7 +1174,7 @@ SoCs above. Both run on the Windows x86-64 machine you run litetune on: the comp
 such machine, no NPU needed; the measurement on one with the NPU the file was compiled for:
 
 ```
-litetune convert --format litertlm --model ./tuned/model --output-dir ./out --weights int8 --npu PTL
+litetune convert litertlm --model ./tuned/model --output-dir ./out --weights int8 --npu PTL
 litetune verify --model ./out/int8-npu-PTL/model.litertlm --reference ./tuned/model \
   --data ./split/heldout.jsonl --backend npu --with-base
 ```
@@ -1326,7 +1326,7 @@ litetune prepare --data rows.jsonl --questions questions.json --output-dir data 
 litetune tune --model google/embeddinggemma-2 --data data/train.jsonl \
               --decision data/decision.json --vision-tokens 70 --output-dir tuned
 
-litetune convert --format litertlm --model tuned/model --output-dir artifacts            # int8 for images
+litetune convert litertlm --model tuned/model --output-dir artifacts            # int8 for images
 
 litetune verify --model artifacts/int8/model.litertlm --reference tuned/model \
                 --data data/heldout.jsonl --with-base --json > manifest.json
@@ -1488,7 +1488,7 @@ What has and has not been measured
 ### A generation bundle for a Qualcomm NPU: `convert --npu`
 
 ```
-litetune convert --format litertlm --model ./tuned/model --output-dir ./out --npu SM8750 \
+litetune convert litertlm --model ./tuned/model --output-dir ./out --npu SM8750 \
                  --calibration-data ./prepared/train.jsonl
 ```
 
@@ -1591,6 +1591,56 @@ API from the same `native-v0.18.0-h` archive; the float reference runs here, as 
   The tool path's two modes ran on that phone's NPU; no tool-calling model was measured
   there.
 
+### An ONNX folder for onnxruntime-genai: `convert onnx`
+
+```
+litetune convert onnx --model ./tuned/model --train-metrics ./tuned/metrics.json \
+                 --recipe fp32 --recipe int8 --output-dir ./onnx
+litetune verify --model ./onnx/int8 --reference ./tuned/model --data ./prepared/heldout.jsonl \
+                --scorer exact-text
+```
+
+- **Writes** one folder per recipe, `onnx/fp32/` and `onnx/int8/`, laid out the way
+  onnxruntime-genai's model builder lays it out: `genai_config.json`, `model.onnx`,
+  `model.onnx.data`, the tokenizer files and the chat template, plus a `convert.json` with
+  every file's sha256. That folder is what `og.Model(folder)` loads, and what
+  flutter_edge_ai's ONNX package loads on the CPU.
+- **Built by** onnxruntime-genai 0.20.0's model builder for the CPU, in an environment of
+  its own (`onnx-export`: torch 2.15.0, transformers 5.26.0, onnxruntime 1.32.0); Python
+  3.11 or newer.
+- **Recipes:** `fp32` and `int8` (the builder's RTN, block 32), and no default. `int4` is
+  refused: the builder's default int4 cost a tuned gemma-3-270m-it 0.2583 exact match on
+  banking77, resolved, in the run this path was designed from.
+- **Families:** gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B,
+  Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, from a local directory, each checked
+  against its own `config.json`. Refused with the reason: MiniCPM5 (onnxruntime-genai's
+  tokenizer rejects its tokenizer), FunctionGemma and any checkpoint trained with tool
+  declarations (onnxruntime-genai's template engine fails on tools), Qwen 3.5, Gemma 4,
+  EmbeddingGemma 2, decision checkpoints, LoRA adapters, a checkpoint trained on
+  pre-rendered prompts. `convert litertlm`'s own flags are not `convert onnx`'s: its parser
+  rejects them.
+- **Nothing local in the folder.** A tuned Gemma 3's `tokenizer_config.json` reached the
+  builder's folder with the absolute path of its tokenizer model (`vocab_file`); convert
+  removes that key, and refuses to publish a folder in which any file names a local path it
+  knows: the checkpoint's, the base model's, the output's or the home directory. A folder is
+  published whole or not at all.
+- **`genai_config.json` keeps the builder's sampling settings** (a Gemma 3 folder samples,
+  top_k 64), because that is what an app reads. `convert.json` names them, and where they
+  differ from the checkpoint's `generation_config.json` (Qwen2.5's `repetition_penalty` 1.1
+  arrives as 1.0).
+- **verify** recognises the folder by its `genai_config.json` and runs it through
+  onnxruntime-genai on the CPU as the candidate, against the same float reference as a
+  `.litertlm`: greedy, every search setting of the folder pinned to its greedy value, the
+  prompt rendered by the folder's own template and tokenizer and checked token for token
+  against transformers', and the generated ids decoded by the reference's own call, because
+  onnxruntime-genai's decoder drops special tokens. `--backend` other than `cpu`, decision,
+  embedding, tool and picture checks are refused for a folder.
+- **Measured:** banking77 fine-tunes of gemma-3-270m-it and Qwen2.5-0.5B-Instruct, 600
+  held-out rows: fp32 gave the reference's text on every row, int8's cost did not resolve
+  on either ([MEASUREMENTS.md](MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).
+  gemma-3-1b, Qwen 3 and Qwen2.5-1.5B were not measured on this path.
+- **Windows:** WINDOWS_NOTE
+
 ### Gemma 4 towers: drop them, or take them from another bundle
 
 Google's Gemma 4 E2B CPU/GPU bundle carries its vision and audio towers as six
@@ -1670,7 +1720,7 @@ it, PNG or JPEG:
 ```bash
 litetune prepare --data rows.jsonl --output-dir split --base-model google/gemma-4-E2B-it
 litetune tune --model google/gemma-4-E2B-it --data split/train.jsonl --output-dir run
-litetune convert --format litertlm --model run/model --recipe dynamic_wi8_afp32 --output-dir conv
+litetune convert litertlm --model run/model --recipe dynamic_wi8_afp32 --output-dir conv
 litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/model \
                 --data split/heldout.jsonl --scorer exact-text
 ```
