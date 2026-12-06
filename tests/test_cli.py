@@ -888,6 +888,8 @@ def test_convert_onnx_refuses_a_recipe_it_does_not_build(
     captured = capsys.readouterr()
     assert code == 4
     assert said in captured.err
+    # A recipe the builder does not build is the parser's to refuse, as a usage error.
+    assert ("argument --recipe" in captured.err) is bool(recipes)
     assert toolchain.calls == []
 
 
