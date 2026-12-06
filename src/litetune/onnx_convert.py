@@ -49,13 +49,16 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final, NoReturn, TypedDict
+from typing import TYPE_CHECKING, Any, Final, NoReturn, TypedDict
 
 from litetune import envs, models
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
 from litetune.prompt_mode import RENDERING_SOURCE, PromptMode
+
+if TYPE_CHECKING:
+    from litetune.export import Toolchain
 
 logger = logging.getLogger(__name__)
 
@@ -639,7 +642,7 @@ class OnnxExportResult:
     family: str | None = None
     identity: str | None = None
     prompt_mode: PromptMode | None = None
-    toolchain: Any = None  # export.Toolchain; export imports this module's users, so not typed
+    toolchain: Toolchain | None = None
     exports: list[OnnxExport] = field(default_factory=list)
     not_attempted: tuple[str, ...] = ()
     limitations: list[str] = field(default_factory=list)
