@@ -1235,8 +1235,9 @@ RULES: tuple[ModelRules, ...] = (
         # `--lora-slot-targets all` on every layer's MLP
         # (lora.AttentionGeometry.attention_layers). The linear-attention layers'
         # in_proj_* and out_proj get none: they would bind (MEASUREMENTS.md), but
-        # `tune` trains the seven names on every family, these are not among
-        # them, and the merged model an adapter is held to would not carry them.
+        # neither adapter target set `tune` trains includes them, nor does its
+        # merged delivery, so the merged model an adapter is held to would not
+        # carry them.
         lora_slots_exporter="export_hf",
         engine_per_prompt_reason=_ENGINE_PER_PROMPT_REASON,
         decision_twin_tolerance=5e-2,

@@ -927,7 +927,7 @@ Qwen3.5-0.8B's 24: the other 18 are linear-attention layers without q, k, v and 
 so litetune adds them in the exporter's process, the way
 google-ai-edge/litert-torch#1321 (not yet merged) does, and refuses to when the
 installed litert-torch is not the one that was written against. Other families
-are refused by name: Gemma 4 has not been exported with slots.
+are refused by name: Gemma 4 and Granite 4.1 have not been exported with slots.
 
 ```bash
 # Once per base model, recipe and rank: a base with LoRA inputs. Its revision

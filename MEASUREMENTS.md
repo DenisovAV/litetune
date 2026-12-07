@@ -3802,8 +3802,76 @@ already used, 1,063 ms without one; Qwen2.5-0.5B-Instruct 3.45 s and 589 ms agai
 (Qwen3), 8.6 and 8.4 MiB (Qwen2.5) and 14.5 MiB (MiniCPM5) as each adapter was first used, and not at
 all over the later rounds.
 
-Not measured for these families: a size other than the one in the table, GPU, NPU, and MLP slots,
-which only Gemma 3's builder exports.
+Not measured for these families: a size other than the one in the table, GPU, NPU, and MLP slots
+on Qwen 2.5 and MiniCPM5 checkpoints (below: Qwen3-0.6B, and tiny random models of all three).
+
+**Qwen 3.5, through `export_hf`.** Qwen/Qwen3.5-0.8B @ `2fc06364` has 24 layers: 6 `full_attention`
+layers with q, k, v and o (q twice the heads' width, for its output gate) and 18 `linear_attention`
+layers, a gated delta net that projects through `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`
+and `out_proj`. Its exporter traces a static copy of the checkpoint, so the slots script hooks that
+copy. Measured 2026-12-07 on Linux (LiteRT-LM 0.20.0 from PyPI on an `Intel(R) Xeon(R) CPU @ 2.20GHz`, 4 threads; training and the
+float32 reference on an NVIDIA L4 in float32), rank 16, emotion two epochs, banking77 one, prompt
+mode `runtime_rendered`.
+
+Which projections an adapter should reach was measured first, in PyTorch, with litetune's own
+training and reference scoring and only the projection list changed (one run each, seed 0): q, k, v
+and o (on the six full-attention layers), litetune's seven names (its merged Qwen 3.5 run), and the
+seven plus the linear-attention layers' five.
+
+| projections | emotion, 1,000 rows | banking77, 600 rows |
+|---|---|---|
+| q, k, v, o | 0.873 | 0.758 |
+| the seven | 0.883 | 0.748 |
+| the seven and the linear-attention five | 0.899 | 0.742 |
+
+Paired on the same rows, only one difference resolves: on emotion the twelve projections score
+0.026 ±0.018 above q, k, v and o (88 discordant rows); on banking77 they score 0.017 ±0.032 below
+(98). The others are within ±0.033 and unresolved. Neither direction holds across the two tasks, so
+the linear-attention projections get no slots: the merged delivery and `--adapter-targets all`
+train the seven names, neither adapter target set includes the five, and the merged model an
+adapter is held to would not carry them. Slots on them do bind: on a tiny
+random Qwen 3.5 a file with only those filled moved the scores by 1.16 nats.
+
+Then litetune's own commands from this branch (`convert litertlm --lora-slots 16`, `tune --delivery
+adapter`, `convert litertlm --for-base`, `verify --lora-file --float-twin`, `bundle`), emotion:
+
+| adapter | `verify` on the int8 base | reference / runtime accuracy, top option and answer agree | file |
+|---|---|---|---|
+| `--adapter-targets attention` | failed_gate: answers, abstentions included, the reference's on 0.940 of 200 rows (0.95 needed) | 0.873 / 0.855, 0.970, 0.940 | 4.4 MB |
+| `--adapter-targets all` | passed | 0.883 / 0.855, 0.995, 0.990 | 25.6 MB |
+
+Every option was scored on an Engine of its own (`fresh_engine`, LiteRT-LM#3165), the binding probe
+too: the file changed the probe's scores by 3.44 and 7.09 nats, and a second run without it by 0;
+the float twins were 6.7e-5 and 1.46e-4 nats from the reference. A decision took a median of 20.4 s
+and 18.7 s. The reference accuracies are the PyTorch run's above to the third decimal: the same
+training, delivered as an adapter.
+
+Base plus file against the merged twin through the same exporter, from the PyTorch runs above
+(the spike's own slots script and file writer; emotion). Each file changed the probe's scores by
+3.5 to 7.2 nats, and a second run without it by 0:
+
+| adapter | float32, 60 rows: max per token, top option agrees, accuracy merged / adapter | int8, 200 rows: max per token, top option agrees, accuracy merged / adapter |
+|---|---|---|
+| q, k, v, o | 5.7e-5 nats, 1.000, 0.800 / 0.800 | 1.40 nats, 0.975, 0.895 / 0.900 |
+| the seven | 4.2e-5 nats, 1.000, 0.767 / 0.767 | 1.00 nats, 0.995, 0.880 / 0.875 |
+| the seven and the linear-attention five | 4.2e-5 nats, 1.000, 0.817 / 0.817 | 1.32 nats, 0.990, 0.875 / 0.865 |
+
+Files, int8: the base is 1,036.5 MB with attention slots and 1,037.0 MB with MLP slots too;
+the same tuned weights merged through the same exporter are 1,036.8 MB. Each
+adapter file is 4.4 MB (q, k, v, o) or 25.6 MB (the seven). Switching on that machine, 4 threads, `scripts/lora_switch.py` (one adapter, four
+rounds): the Engine loaded in 2.48 s and 2.45 s; a session took 710 ms with the attention adapter
+and 746 ms with the seven-projection one, against 710 ms and 733 ms without. The first prefill
+raised peak resident memory by 365 and 391 MiB; the adapters' first use by 0.5 and 15.4 MiB more.
+
+MLP slots through `export_hf` on the other families: Qwen3-0.6B, emotion, `--adapter-targets all`
+on a base with `--lora-slot-targets all`, float32, 60 rows: 6.1e-5 nats, top option agrees on every
+row, 0.817 / 0.817; the file changed the probe by 19.8 nats. Tiny random Qwen 3, Qwen 2 and Llama
+(MiniCPM5's architecture) models, three layers, on a Mac's CPU: 9.5e-7 nats against the merged
+model on each.
+
+Traps on the way, each refused or failing loudly: a LoRA file's tensor names carry the `lora_`
+prefix the signature inputs do, and without it `run_prefill` fails with no message; and rank 4 slots
+made `run_prefill` fail with no message on the same wheel and model, where rank 16 worked.
 
 Not measured: GPU, NPU (a base with slots is not compiled for one), Gemma 3 1B and FunctionGemma
 on a Mac, ranks other than 16, and a runtime built from the public LiteRT-LM source, which at
