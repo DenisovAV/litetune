@@ -801,5 +801,5 @@
    512
   ]
  },
- "source": "decode signature of google/gemma-4-E2B-it 3e22461f exported with rank-16 slots on 2026-12-07 by litetune's export_hf slot script"
+ "source": "decode signature of google/gemma-4-E2B-it 3e22461f exported with rank-16 slots on 2026-12-07 by the spike's slot script (litetune's HF_SLOTS_SCRIPT with the Gemma 4 layer lookup and KV-shared q/o-only layers this branch adds); prefill_128 carries the same 200"
 }

@@ -29,7 +29,7 @@ from typing import Any
 import pytest
 from test_lora_paths import slot_inputs
 
-from litetune import envs, export, lora, lora_export
+from litetune import envs, export, lora, lora_export, models
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.lora_export import (
     EXPORT_CHECK,
@@ -154,7 +154,9 @@ class FakeRunExport:
         unchecked: str | None = None,
         refused: bool = False,
         limitations: tuple[str, ...] = (),
+        vision: dict[str, Any] | None = None,
     ):
+        self.vision = vision
         self.failed = failed
         self.unchecked = unchecked
         self.refused = refused
@@ -187,7 +189,7 @@ class FakeRunExport:
             artifact=produced,
             gpu_activation="fp32",
             gpu_activation_note=None,
-            bundle_template=SimpleNamespace(text="{{ messages }}"),
+            bundle_template=SimpleNamespace(text="{{ messages }}", vision=self.vision, unread=None),
         )
         work_path = str(artifact)
         return SimpleNamespace(
@@ -641,7 +643,7 @@ HOOK_DRIVER = textwrap.dedent(
                              num_key_value_heads=2, head_dim=8)
         model = Qwen3ForCausalLM(config).eval()
         traced = model
-    elif family == "gemma4":
+    elif family in ("gemma4", "gemma4_stray"):
         # Layers under model.model.language_model; layers 3 and 4 share the keys and
         # values of earlier ones and have no k_proj or v_proj; 2 and 4 are full layers
         # with their own head size.
@@ -656,6 +658,9 @@ HOOK_DRIVER = textwrap.dedent(
         config = Gemma4Config(text_config=text.to_dict(), vision_config=None, audio_config=None)
         model = Gemma4ForConditionalGeneration(config).eval()
         traced = model
+        if family == "gemma4_stray":
+            # A layer flagged as sharing keys and values that still has a k_proj.
+            model.model.language_model.layers[3].self_attn.k_proj = torch.nn.Linear(16, 8)
     else:
         # Qwen 3.5's exportable traces a static copy of the checkpoint, not the checkpoint.
         from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
@@ -1017,8 +1022,28 @@ class VisionEnv(HfEnv):
     name = "export-vision"
 
 
-def gemma4_base(tmp_path, run_export, monkeypatch, *, template_matches=True, mlp=False):
+def carried_vision(sections=("vision_encoder", "vision_adapter", "end_of_vision")):
+    """What the repack reads back from a bundle exported with the vision encoder."""
     from litetune import llm_images
+
+    return {
+        "section_types": ["prefill_decode", "embedder", *sections],
+        "gemma4": {
+            "max_num_patches": llm_images.MAX_NUM_PATCHES,
+            "start_of_image_token": llm_images.START_OF_IMAGE,
+            "end_of_image_token": llm_images.END_OF_IMAGE,
+        },
+        "sampler": None,
+        "constraints": {},
+    }
+
+
+def gemma4_base(
+    tmp_path, run_export, monkeypatch, *, template_matches=True, mlp=False, vision=None
+):
+    from litetune import llm_images
+
+    run_export.vision = carried_vision() if vision is None else vision
 
     if template_matches:
         # FakeRunExport's bundle carries this text as its template.
@@ -1062,6 +1087,16 @@ def test_a_gemma4_base_exports_its_vision_encoder_beside_its_slots(
     assert result.artifact is not None and result.artifact.exists()
 
 
+def test_the_sampler_a_gemma4_base_declares_is_said(tmp_path, run_export, monkeypatch):
+    vision = carried_vision()
+    vision["sampler"] = {"type": "TOP_P", "k": 64, "p": 0.95, "temperature": 1.0}
+
+    result, _ = gemma4_base(tmp_path, run_export, monkeypatch, vision=vision)
+
+    assert result.artifact is not None
+    assert any("TOP_P" in note and "samples" in note for note in result.limitations)
+
+
 def test_a_gemma4_base_whose_template_is_not_the_pinned_one_is_refused(
     tmp_path, run_export, monkeypatch
 ):
@@ -1074,6 +1109,19 @@ def test_a_gemma4_base_whose_template_is_not_the_pinned_one_is_refused(
     assert not any((tmp_path / "bases").rglob("*.litertlm"))
 
 
+def test_a_gemma4_base_without_its_vision_sections_is_refused(tmp_path, run_export, monkeypatch):
+    """export_hf handed --export_vision_encoder may still write a text-only bundle."""
+    result, _ = gemma4_base(
+        tmp_path, run_export, monkeypatch, vision=carried_vision(sections=("vision_adapter",))
+    )
+
+    outcome, detail = outcome_of(result, EXPORT_CHECK)
+    assert outcome is Outcome.FAILED
+    assert "vision_encoder" in detail
+    assert result.artifact is None
+    assert not any((tmp_path / "bases").rglob("*.litertlm"))
+
+
 def test_mlp_slots_on_gemma4_are_refused_before_anything_is_exported(
     tmp_path, run_export, monkeypatch
 ):
@@ -1082,6 +1130,23 @@ def test_mlp_slots_on_gemma4_are_refused_before_anything_is_exported(
     outcome, detail = outcome_of(result, EXPORT_CHECK)
     assert outcome is Outcome.FAILED
     assert "MLP" in detail
+    assert "--lora-slot-targets attention" in detail
+    assert run_export.plans == []
+
+
+def test_a_flag_the_plan_refuses_fails_the_export_instead_of_raising(
+    tmp_path, run_export, monkeypatch
+):
+    def refuse(*args, **kwargs):
+        raise models.FlagRefused("litetune refuses --task=image_text_to_text: it sets it itself")
+
+    monkeypatch.setattr(lora_export, "SlottedExportRequest", refuse)
+
+    result, _ = gemma4_base(tmp_path, run_export, monkeypatch)
+
+    outcome, detail = outcome_of(result, EXPORT_CHECK)
+    assert outcome is Outcome.FAILED
+    assert "refuses --task" in detail
     assert run_export.plans == []
 
 
@@ -1106,3 +1171,22 @@ def test_a_gemma4_merged_twin_exports_as_convert_does(tmp_path, run_export, monk
     assert plan.env is env
     assert not any(f.startswith("--export_vision_encoder") for f in plan.extra_flags)
     assert outcome_of(result, SLOTS_CHECK)[0] is Outcome.PASSED
+
+
+def test_a_kv_shared_layer_that_still_has_k_proj_stops_the_script(tmp_path):
+    if _EXPORT_PYTHON is None:
+        pytest.skip("the export environment is not provisioned")
+    script = tmp_path / "slots.py"
+    script.write_text(HF_SLOTS_SCRIPT, encoding="utf-8")
+    driver = tmp_path / "driver.py"
+    driver.write_text(HOOK_DRIVER, encoding="utf-8")
+
+    proc = subprocess.run(
+        [_EXPORT_PYTHON, str(driver), str(script), "gemma4_stray", "attention"],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+
+    assert proc.returncode != 0
+    assert "layer 3 shares an earlier layer's keys and values but has k_proj" in proc.stderr

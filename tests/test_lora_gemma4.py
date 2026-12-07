@@ -85,12 +85,50 @@ def test_a_full_layer_uses_the_global_head_size():
     assert shapes["lora_atten_k_b_prime_weight_3"] == (16, 256)
 
 
-def test_global_key_value_heads_size_k_and_v_on_full_layers():
-    text = {**GEMMA4_E2B_TEXT, "num_global_key_value_heads": 2}
-    shapes = slot_shapes(AttentionGeometry.from_config({"text_config": text}), 16)
+def test_a_config_saved_by_transformers_names_the_full_layers_in_per_layer_config():
+    """transformers 5.16.1 turns `global_head_dim` into `per_layer_config` and saves only that,
+    keyed by the layer index as a zero-padded string (a tuned checkpoint's config.json)."""
+    text = {k: v for k, v in GEMMA4_E2B_TEXT.items() if k != "global_head_dim"}
+    text["per_layer_config"] = {f"{i:02d}": {"head_dim": 512} for i in (4, 9, 14, 19, 24, 29, 34)}
 
-    assert shapes["lora_atten_k_b_prime_weight_4"] == (16, 2 * 512)
-    assert shapes["lora_atten_k_b_prime_weight_3"] == (16, 256)
+    assert AttentionGeometry.from_config({"text_config": text}) == e2b()
+
+
+def test_without_either_key_the_full_layers_take_transformers_default():
+    """`Gemma4TextConfig.__post_init__` pops `global_head_dim` with a default of 512."""
+    text = {k: v for k, v in GEMMA4_E2B_TEXT.items() if k != "global_head_dim"}
+
+    assert AttentionGeometry.from_config({"text_config": text}).global_head_dim == 512
+
+
+def test_global_key_value_heads_are_ignored_as_transformers_ignores_them():
+    """transformers applies num_global_key_value_heads only with attention_k_eq_v, refused here."""
+    text = {**GEMMA4_E2B_TEXT, "num_global_key_value_heads": 2}
+
+    assert AttentionGeometry.from_config({"text_config": text}) == e2b()
+
+
+def test_a_per_layer_override_other_than_the_head_size_is_refused():
+    text = {k: v for k, v in GEMMA4_E2B_TEXT.items() if k != "global_head_dim"}
+    text["per_layer_config"] = {"04": {"head_dim": 512, "num_key_value_heads": 2}}
+
+    with pytest.raises(LoraError, match="per_layer_config"):
+        AttentionGeometry.from_config({"text_config": text})
+
+
+def test_a_gemma_3_config_gets_no_full_layer_head_size():
+    """The 512 default is Gemma 4's: a Gemma 3 config names full layers and no global head."""
+    text = {
+        "model_type": "gemma3_text",
+        "hidden_size": 8,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 4,
+        "num_hidden_layers": 2,
+        "layer_types": [SLIDING, FULL],
+    }
+
+    assert AttentionGeometry.from_config(text).full_layers is None
 
 
 def test_peft_keys_expect_k_and_v_on_the_layers_that_compute_them():
@@ -164,6 +202,13 @@ def test_keys_and_values_shared_across_attention_is_refused():
         AttentionGeometry.from_config({"text_config": text})
 
 
+def test_a_double_wide_mlp_without_kv_shared_layers_is_not_double_wide():
+    """transformers widens the MLP of the KV-shared layers only."""
+    text = {**GEMMA4_E2B_TEXT, "num_kv_shared_layers": 0}
+
+    assert AttentionGeometry.from_config({"text_config": text}).double_wide_mlp is False
+
+
 def test_mlp_slots_on_a_double_wide_mlp_are_refused():
     """E2B's KV-shared layers have a twice-as-wide MLP: one intermediate size does not fit."""
     with pytest.raises(LoraError, match="double"):
@@ -178,6 +223,11 @@ def test_a_kv_shared_start_no_config_gives_is_refused(value):
         )
 
 
+def test_a_global_kv_head_count_is_no_longer_a_field():
+    with pytest.raises(LoraError, match="global_kv_heads"):
+        AttentionGeometry.from_dict({**e2b().as_dict(), "global_kv_heads": 2})
+
+
 def test_full_layers_without_a_global_head_size_are_refused():
     with pytest.raises(LoraError, match="global_head_dim"):
         AttentionGeometry(
@@ -188,5 +238,56 @@ def test_full_layers_without_a_global_head_size_are_refused():
 def test_every_layer_sharing_keys_is_refused_from_config():
     text = {**GEMMA4_E2B_TEXT, "num_kv_shared_layers": 35}
 
-    with pytest.raises(LoraError, match="kv"):
+    with pytest.raises(LoraError, match="no layer would compute"):
         AttentionGeometry.from_config({"text_config": text})
+
+
+def test_transformers_makes_the_last_layer_full_attention_whatever_layer_types_says():
+    text = {**GEMMA4_E2B_TEXT, "layer_types": ([SLIDING] * 4 + [FULL]) * 6 + [SLIDING] * 5}
+
+    assert e2b().full_layers is not None
+    assert AttentionGeometry.from_config({"text_config": text}).full_layers == (
+        4,
+        9,
+        14,
+        19,
+        24,
+        29,
+        34,
+    )
+
+
+def test_a_gemma4_config_without_layer_types_is_refused():
+    text = {k: v for k, v in GEMMA4_E2B_TEXT.items() if k != "layer_types"}
+
+    with pytest.raises(LoraError, match="layer_types"):
+        AttentionGeometry.from_config({"text_config": text})
+
+
+def test_a_double_wide_flag_that_is_not_a_boolean_is_refused():
+    with pytest.raises(LoraError, match="double_wide_mlp"):
+        AttentionGeometry.from_dict({**e2b().as_dict(), "double_wide_mlp": "yes"})
+
+
+def test_a_global_head_size_without_full_layers_is_refused():
+    with pytest.raises(LoraError, match="without full_layers"):
+        AttentionGeometry(
+            layers=5, hidden_size=8, num_heads=2, num_kv_heads=1, head_dim=4, global_head_dim=8
+        )
+
+
+def test_k_outside_the_targets_on_a_shared_layer_is_reported_once():
+    geometry = e2b()
+    keys = [
+        f"base_model.model.model.language_model.layers.{i}.self_attn.{p}_proj.lora_{h}.weight"
+        for i in range(35)
+        for p in "qko"
+        for h in "AB"
+        if p != "k" or i == 20
+    ]
+
+    with pytest.raises(LoraError) as raised:
+        peft_keys(keys, geometry.layers, ("q", "o"), kv_layers=geometry.kv_layer_indices)
+
+    assert "outside" in str(raised.value)
+    assert "share" not in str(raised.value)

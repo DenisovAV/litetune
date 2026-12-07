@@ -140,6 +140,10 @@ def check_slot_rank(rank: int) -> int:
 # a gated delta net projecting through in_proj_* and out_proj, which have none
 # (transformers 5.16.1, modeling_qwen3_5.py, Qwen3_5DecoderLayer).
 FULL_ATTENTION = "full_attention"
+# Gemma 4's text decoder, whose full-attention layers have their own head size
+# (`_gemma4_full_layers`); 512 is `Gemma4TextConfig`'s default for it.
+GEMMA4_TEXT_MODEL_TYPES = frozenset({"gemma4_text"})
+GEMMA4_GLOBAL_HEAD_DIM_DEFAULT = 512
 ATTENTION_LAYER_TYPES = frozenset({FULL_ATTENTION, "sliding_attention"})
 NO_ATTENTION_LAYER_TYPES = frozenset({"linear_attention"})
 # Text-decoder model types whose q_proj writes the query and an output gate,
@@ -167,20 +171,20 @@ class AttentionGeometry:
     # q_proj writes the query and an output gate together, twice the heads' width
     # (`QUERY_GATE_MODEL_TYPES`); o_proj still reads the heads' width.
     query_gate: bool = False
-    # Gemma 4: its full_attention layers have their own head size
-    # (`global_head_dim`, 512 on E2B against 256 on its sliding layers) and, when
-    # the config names one, their own KV head count (`num_global_key_value_heads`).
-    # `full_layers` lists them; None when every layer has `head_dim`.
+    # Gemma 4: its full_attention layers have their own head size, 512 on E2B
+    # against 256 on its sliding layers (`_gemma4_full_layers` reads it the way
+    # transformers 5.16.1 does). `full_layers` lists them; None when every layer
+    # has `head_dim`.
     full_layers: tuple[int, ...] | None = None
     global_head_dim: int | None = None
-    global_kv_heads: int | None = None
     # Gemma 4: layers from this index on reuse the keys and values of an earlier
     # layer and have no k_proj or v_proj (`num_kv_shared_layers`; transformers
     # 5.16.1 Gemma4TextAttention, `is_kv_shared_layer`), so they carry q and o
     # slots only. None when every layer computes its own.
     kv_shared_from: int | None = None
-    # Gemma 4: the KV-shared layers' MLP is twice as wide (`use_double_wide_mlp`),
-    # which one `intermediate_size` cannot size, so MLP slots are refused.
+    # Gemma 4: the KV-shared layers' MLP is twice as wide (`use_double_wide_mlp`;
+    # transformers 5.16.1 widens it on those layers only), which one
+    # `intermediate_size` cannot size, so MLP slots are refused.
     double_wide_mlp: bool = False
 
     def __post_init__(self) -> None:
@@ -194,18 +198,18 @@ class AttentionGeometry:
             object.__setattr__(
                 self, "attention_layers", None if len(layers) == self.layers else layers
             )
-        for name in ("global_head_dim", "global_kv_heads"):
-            value = getattr(self, name)
-            if value is not None and not _positive(value):
-                raise LoraError(f"{name} is {value!r}, not a positive whole number")
+        if self.global_head_dim is not None and not _positive(self.global_head_dim):
+            raise LoraError(
+                f"global_head_dim is {self.global_head_dim!r}, not a positive whole number"
+            )
         if self.full_layers is not None:
             object.__setattr__(
                 self, "full_layers", _layer_list("full_layers", self.full_layers, self.layers)
             )
             if self.global_head_dim is None:
                 raise LoraError("full_layers are named without their global_head_dim")
-        elif self.global_head_dim is not None or self.global_kv_heads is not None:
-            raise LoraError("global_head_dim or global_kv_heads is given without full_layers")
+        elif self.global_head_dim is not None:
+            raise LoraError("global_head_dim is given without full_layers")
         start = self.kv_shared_from
         if start is not None and not (_positive(start) and start < self.layers):
             raise LoraError(
@@ -252,17 +256,11 @@ class AttentionGeometry:
                 "config.json sets attention_k_eq_v: those layers have no v_proj, and LoRA "
                 "slots have not been exported for such a model"
             )
-        global_head_dim = text.get("global_head_dim")
-        global_kv = text.get("num_global_key_value_heads")
-        full = None
-        if global_head_dim is not None or global_kv is not None:
-            types = text.get("layer_types")
-            if not isinstance(types, Sequence) or isinstance(types, str):
-                raise LoraError(
-                    "config.json gives full-attention layers their own head geometry but no "
-                    "layer_types to say which they are"
-                )
-            full = tuple(i for i, t in enumerate(types) if t == FULL_ATTENTION) or None
+        full, global_head_dim = (
+            _gemma4_full_layers(text, layers, head_dim)
+            if text.get("model_type") in GEMMA4_TEXT_MODEL_TYPES
+            else (None, None)
+        )
         shared = int(text.get("num_kv_shared_layers") or 0)
         if shared and shared >= layers:
             raise LoraError(
@@ -279,10 +277,9 @@ class AttentionGeometry:
             _attention_layers(text.get("layer_types"), layers),
             text.get("model_type") in QUERY_GATE_MODEL_TYPES,
             full_layers=full,
-            global_head_dim=int(global_head_dim or head_dim) if full else None,
-            global_kv_heads=int(global_kv) if full and global_kv else None,
+            global_head_dim=global_head_dim,
             kv_shared_from=layers - shared if shared else None,
-            double_wide_mlp=bool(text.get("use_double_wide_mlp")),
+            double_wide_mlp=bool(text.get("use_double_wide_mlp")) and shared > 0,
         )
 
     @property
@@ -304,11 +301,6 @@ class AttentionGeometry:
             return self.global_head_dim or self.head_dim
         return self.head_dim
 
-    def kv_heads_of(self, layer: int) -> int:
-        if self.full_layers is not None and layer in self.full_layers and self.global_kv_heads:
-            return self.global_kv_heads
-        return self.num_kv_heads
-
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "layers": self.layers,
@@ -328,13 +320,60 @@ class AttentionGeometry:
         if self.full_layers is not None:
             out["full_layers"] = list(self.full_layers)
             out["global_head_dim"] = self.global_head_dim
-        if self.global_kv_heads is not None:
-            out["global_kv_heads"] = self.global_kv_heads
         if self.kv_shared_from is not None:
             out["kv_shared_from"] = self.kv_shared_from
         if self.double_wide_mlp:
             out["double_wide_mlp"] = True
         return out
+
+
+def _gemma4_full_layers(
+    text: Mapping[str, Any], layers: int, head_dim: int
+) -> tuple[tuple[int, ...] | None, int | None]:
+    """Gemma 4's full-attention layers and their head size, as transformers 5.16.1 reads them.
+
+    `Gemma4TextConfig.__post_init__` turns `global_head_dim` (default 512) into a
+    `per_layer_config` entry `{"head_dim": ...}` for every full_attention layer,
+    unless the config already has `per_layer_config`, which is what a config it
+    saved holds (keys the layer index as a zero-padded string). A KV head override
+    there applies only with `attention_k_eq_v`, refused in `from_config`; any other
+    per-layer override is refused here.
+    """
+    per_layer = text.get("per_layer_config")
+    if per_layer is None:
+        types = text.get("layer_types")
+        if not isinstance(types, Sequence) or isinstance(types, str):
+            raise LoraError("config.json has no layer_types to say which layers are full attention")
+        # transformers forces the last layer to full_attention whatever layer_types says
+        # (`Gemma4TextConfig.__post_init__`, with a warning).
+        full = tuple(i for i, t in enumerate(types) if t == FULL_ATTENTION or i == len(types) - 1)
+        size = int(text.get("global_head_dim", GEMMA4_GLOBAL_HEAD_DIM_DEFAULT))
+    else:
+        if not isinstance(per_layer, Mapping):
+            raise LoraError(f"config.json's per_layer_config is {per_layer!r}, not a mapping")
+        sizes = set()
+        found = []
+        for key, value in per_layer.items():
+            if not isinstance(value, Mapping) or set(value) != {"head_dim"}:
+                raise LoraError(
+                    f"config.json's per_layer_config overrides {value!r} for layer {key}; LoRA "
+                    "slots have been exported only where it overrides the head size alone"
+                )
+            try:
+                found.append(int(key))
+                sizes.add(int(value["head_dim"]))
+            except (TypeError, ValueError) as exc:
+                raise LoraError(f"config.json's per_layer_config has {key!r}: {exc}") from exc
+        if len(sizes) > 1:
+            raise LoraError(
+                f"config.json's per_layer_config gives {sorted(sizes)} as head sizes; one was "
+                "expected for every full-attention layer"
+            )
+        full = tuple(sorted(found))
+        size = sizes.pop() if sizes else head_dim
+    if not full or size == head_dim:
+        return None, None
+    return full, size
 
 
 def _positive(value: Any) -> bool:
@@ -405,14 +444,15 @@ def slot_shapes(
     geometry: AttentionGeometry, rank: int, mlp: bool = False
 ) -> dict[str, tuple[int, int]]:
     """Every slot's `(rows, columns)`: attention on `attention_layer_indices`, layer by layer
-    (q, k, v, o; a, b), then every layer's gate, up and down when `mlp`, under
+    (q, k, v, o; a, b; k and v only on `kv_layer_indices`), each layer sized by its own head
+    size (`head_dim_of`), then every layer's gate, up and down when `mlp`, under
     `MLP_SLOT_OFFSETS`."""
     shapes: dict[str, tuple[int, int]] = {}
     kv_layers = set(geometry.kv_layer_indices)
     for layer in geometry.attention_layer_indices:
         head_dim = geometry.head_dim_of(layer)
         heads_out = geometry.num_heads * head_dim
-        kv_out = geometry.kv_heads_of(layer) * head_dim
+        kv_out = geometry.num_kv_heads * head_dim
         io = {
             "q": (geometry.hidden_size, heads_out * (2 if geometry.query_gate else 1)),
             "k": (geometry.hidden_size, kv_out),
@@ -592,9 +632,9 @@ def peft_keys(
     """Each `(projection, half, layer)` to its safetensors key, or a refusal.
 
     The set must be exactly `targets` x {A, B} on the layers each projection has
-    -- q, k, v and o on `attention_layers` (every layer when None), the MLP on
-    every layer: a missing layer would be zero-filled by the runtime without
-    complaint.
+    -- q and o on `attention_layers` (every layer when None), k and v on
+    `kv_layers` (the attention layers when None), the MLP on every layer: a
+    missing layer would be zero-filled by the runtime without complaint.
     """
     found: dict[tuple[str, str, int], str] = {}
     prefixes = set()
@@ -633,7 +673,11 @@ def peft_keys(
         )
     if beyond := [k for k in extra if k[0] in targets and k[2] >= layers]:
         problems.append(f"{len(beyond)} beyond the base's {layers} layers, e.g. {beyond[0]}")
-    if shared := [k for k in extra if k[0] in ("k", "v") and k[2] in attn and k[2] < layers]:
+    if shared := [
+        k
+        for k in extra
+        if k[0] in ("k", "v") and k[0] in targets and k[2] in attn and k[2] < layers
+    ]:
         problems.append(
             f"{len(shared)} k or v tensors on layers that share an earlier layer's keys and "
             f"values (the base computes them on {list(kv)}), e.g. {shared[0]}"

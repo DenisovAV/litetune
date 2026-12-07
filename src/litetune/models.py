@@ -662,9 +662,8 @@ def _gemma4(
 
 
 _GEMMA4_LORA_MLP_REASON = (
-    "Gemma 4 E2B's base gets attention slots only: its KV-shared layers have an MLP twice as "
-    "wide as the others (use_double_wide_mlp), and no base with MLP slots has been exported "
-    "for it"
+    "a Gemma 4 base gets attention slots only: E2B's KV-shared layers have an MLP twice as wide "
+    "as the others (use_double_wide_mlp), and no Gemma 4 base with MLP slots has been exported"
 )
 
 

@@ -585,8 +585,8 @@ def _refuse_adapter_delivery(
     """Why this run's adapter could not be delivered at session level, or `None`.
 
     Asked before anything is provisioned: the adapter is only worth training if
-    a base with LoRA slots can be exported for it, and that is a fact about the
-    family, known now.
+    a base with LoRA slots can be exported for it and the file it becomes can be
+    verified -- facts about the family, the target set and the rows, all known now.
     """
     if request.delivery != "adapter":
         return None
@@ -599,9 +599,10 @@ def _refuse_adapter_delivery(
         # decision on rows that carry a picture.
         reason = (
             "the split's rows carry a picture, and --delivery adapter was asked. litetune "
-            "measures a LoRA file through verify on decision rows only, and a decision row "
-            "carries no picture, so this adapter could not be verified or bundled; train "
-            "pictures with --delivery merged"
+            "measures a LoRA file through verify on decision rows only and refuses a decision "
+            "on rows that carry a picture for this model, so this adapter could not be verified, "
+            "and bundle takes a file only with its verify manifest; train pictures with "
+            "--delivery merged"
         )
     elif audio:
         reason = (

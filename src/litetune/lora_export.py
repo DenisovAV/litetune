@@ -128,8 +128,10 @@ FLOAT_RECIPE = "none"
 # pass (`model_ext/qwen3_5/patch.py`); and two of Gemma 4's: its exportable
 # classes, which take the per-layer embeddings beside the embeddings and run
 # `model.model.language_model` (`model_ext/gemma4/exportable_module.py`), and the
-# patch that would swap q, k and v for one fused projection under `fuse_qkv`,
-# which litetune does not pass (`model_ext/gemma4/patch.py`). The LoRA inputs are a plain mapping of
+# patch that would replace the attention under `fuse_qkv` or `use_rope_composite`
+# and the MLP under `fuse_gate_up`, none of which litetune passes
+# (`model_ext/gemma4/patch.py`; all three default to False in
+# `core/exportable_module_config.py`). The LoRA inputs are a plain mapping of
 # the names the runtime binds, so nothing of litert-torch's own LoRA classes is
 # relied on.
 HF_PATCHED_SOURCES = {
@@ -1227,7 +1229,13 @@ def _through_export_hf(
     """
     observed = {"model": base_model, "family": rules.family}
     if request.mlp and rules.lora_mlp_refused:
-        checks.add(Check.failed(EXPORT_CHECK, rules.lora_mlp_refused, observed=observed))
+        checks.add(
+            Check.failed(
+                EXPORT_CHECK,
+                f"{rules.lora_mlp_refused}; pass --lora-slot-targets attention",
+                observed=observed,
+            )
+        )
         return None
     # A base with slots of a family whose base carries its vision encoder exports
     # it as `convert` exports a checkpoint trained on pictures; the merged twin
@@ -1274,17 +1282,23 @@ def _through_export_hf(
         }
         if local is None:
             common["base_model"] = base_model
-        if request.rank:
-            script = work / "slots.py"
-            script.write_text(HF_SLOTS_SCRIPT, encoding="utf-8")
-            plan: export.ExportRequest = SlottedExportRequest(
-                **common,
-                slot_rank=request.rank,
-                slot_targets=SLOT_TARGETS_ALL if request.mlp else SLOT_TARGETS_ATTENTION,
-                slots_script=script,
-            )
-        else:
-            plan = export.ExportRequest(**common)
+        try:
+            if request.rank:
+                script = work / "slots.py"
+                script.write_text(HF_SLOTS_SCRIPT, encoding="utf-8")
+                plan: export.ExportRequest = SlottedExportRequest(
+                    **common,
+                    slot_rank=request.rank,
+                    slot_targets=SLOT_TARGETS_ALL if request.mlp else SLOT_TARGETS_ATTENTION,
+                    slots_script=script,
+                )
+            else:
+                plan = export.ExportRequest(**common)
+        except models.FlagRefused as exc:
+            # The plan refuses a flag it sets itself for this checkpoint (a local
+            # directory that records pictures gets the vision flags from its record).
+            checks.add(Check.failed(EXPORT_CHECK, str(exc), observed=observed))
+            return None
         ran = export.run_export(plan, events=events)
         limitations.extend(ran.limitations)
         limitations.extend(ran.recommendations)
@@ -1315,22 +1329,29 @@ def _through_export_hf(
             return None
         template = one.bundle_template.text if one.bundle_template is not None else None
         if vision:
-            # The pictures path pins the template it trains with
-            # (`llm_images.TEMPLATE_SHA256`); a base that takes pictures carries
-            # exactly that one, or a picture rendered through it is not the
-            # picture any adapter was trained on.
-            found = hashlib.sha256(template.encode("utf-8")).hexdigest() if template else None
-            if found != llm_images.TEMPLATE_SHA256:
-                checks.add(
-                    Check.failed(
-                        EXPORT_CHECK,
-                        f"the bundle's template hashes to {found}, not the pinned "
-                        f"{llm_images.TEMPLATE_SHA256} the pictures path trains with; nothing "
-                        "was kept",
-                        observed=observed,
-                    )
-                )
+            # What a checkpoint trained on pictures is held to (`export._vision_carried`):
+            # the vision sections, Gemma 4's image markers and patch budget, and the
+            # template the pictures path trains with (`llm_images.TEMPLATE_SHA256`),
+            # read back from the bundle. export_hf handed the flags may still write
+            # something else, and nothing before this reads what it wrote.
+            refused, carried = export._vision_carried(
+                EXPORT_CHECK,
+                Path(one.artifact),
+                {
+                    "vision_tokens": llm_images.VISION_TOKENS,
+                    "template_sha256": llm_images.TEMPLATE_SHA256,
+                },
+                one.bundle_template,
+            )
+            if refused is not None:
+                checks.add(refused)
                 return None
+            # A picture export declares the exporter's sampler (TOP_P, k 64 at
+            # litert-torch-nightly 0.10.0.dev20260926, `llm_images`), where the text
+            # export of the merged twin declares none: said, as `convert` says it.
+            sampler = (carried or {}).get("sampler")
+            if sampler:
+                limitations.append(llm_images.sampler_note(sampler))
         shutil.move(str(one.artifact), artifact)
         try:
             config = json.loads((Path(checkpoint) / "config.json").read_text("utf-8"))
