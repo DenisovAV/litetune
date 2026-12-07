@@ -179,10 +179,15 @@ class AttentionGeometry:
         if not all(isinstance(i, int) and not isinstance(i, bool) for i in found):
             raise LoraError(f"attention_layers {list(found)} holds something not a layer index")
         layers = tuple(found)
-        if not layers or list(layers) != sorted(set(layers)) or layers[-1] >= self.layers:
+        if (
+            not layers
+            or list(layers) != sorted(set(layers))
+            or layers[0] < 0
+            or layers[-1] >= self.layers
+        ):
             raise LoraError(
                 f"attention_layers {list(layers)} is not a non-empty, increasing list of "
-                f"layers below {self.layers}"
+                f"layers from 0 to below {self.layers}"
             )
         # Every layer is said as None, so that one geometry has one form.
         object.__setattr__(self, "attention_layers", None if len(layers) == self.layers else layers)

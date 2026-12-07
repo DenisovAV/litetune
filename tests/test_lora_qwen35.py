@@ -199,6 +199,8 @@ def test_layer_types_with_no_attention_layer_are_refused():
         ([3, 1], "non-empty, increasing"),
         ([1, 1], "non-empty, increasing"),
         ([1, 4], "below 4"),
+        # Four entries on four layers, but not the four layers: not every layer.
+        ([-1, 0, 1, 2], "from 0"),
         ([1.0, 3], "not a layer index"),
         ([True, 3], "not a layer index"),
     ],
