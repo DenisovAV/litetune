@@ -1339,3 +1339,30 @@ def test_the_npu_backend_help_says_audio_clips_are_not_measured_there():
     assert backend.help is not None
     help_text = " ".join(backend.help.split())
     assert "no decision checkpoint, pictures, audio clips or LoRA file" in help_text
+
+
+def test_audio_rows_without_a_target_are_unmeasured_never_verified(tmp_path):
+    """As for text rows (`test_verify.test_without_labels_quality_is_unmeasured_never_verified`):
+    a split whose rows give a 'completion' and no 'target' scores nothing, and says so."""
+    data = _split(tmp_path)
+    rows = [json.loads(line) for line in data.read_text(encoding="utf-8").splitlines()]
+    data.write_text(
+        "".join(
+            json.dumps({k: v for k, v in r.items() if k != "target"} | {"completion": r["target"]})
+            + "\n"
+            for r in rows
+        ),
+        encoding="utf-8",
+    )
+    result = run_verify(_request(tmp_path, data=data), backends=_pair())
+    assert result.status is Status.UNMEASURED
+    assert result.exit_code != 0
+    assert result.manifest["quality"]["available"] is False
+    assert "not the same as verified" in result.manifest["quality"]["reason"]
+    assert result.manifest["attribution"]["conversion_cost"]["available"] is False
+
+
+def test_audio_rows_with_a_target_are_scored(tmp_path):
+    result = run_verify(_request(tmp_path), backends=_pair())
+    assert result.manifest["quality"]["available"] is True
+    assert result.manifest["attribution"]["conversion_cost"]["available"] is True
