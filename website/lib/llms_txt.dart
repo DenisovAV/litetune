@@ -33,11 +33,11 @@ String llmsTxt({required String version}) {
   return [
     '# litetune',
     '',
-    '> $kLandingDescription',
+    '> $kSummary',
     '',
-    'litetune is a Python command-line tool, version $version: '
-        '${Hero.compatibility}. Its output is a .litertlm file, the format '
-        "LiteRT-LM, Google's on-device runtime, loads.",
+    'Version $version, written in Python: ${Hero.compatibility}. Its output '
+        "is a .litertlm file, the format LiteRT-LM, Google's on-device "
+        'runtime, loads; `convert onnx` writes ${Formats.onnx} instead.',
     '',
     '## Pipeline',
     '',
@@ -45,7 +45,7 @@ String llmsTxt({required String version}) {
     '',
     '## Supported models',
     '',
-    '- Families `convert` exports: ${Formats.models}.',
+    '- Families `convert litertlm` exports: ${Formats.models}.',
     // `tune.METHODS`; the embedding recipe refuses `--method`
     // (`cli._LLM_ONLY_TUNE_FLAGS`).
     '- Fine-tuning: a language model takes `tune --method full` (the default) '

@@ -5,8 +5,9 @@ import '../../theme/brand.dart';
 
 /// What comes out of the pipeline, and what it is compatible with.
 ///
-/// Three rows carry a qualifier in muted text rather than a claim: the
-/// platforms row says web is a text-only preview, the acceleration row keeps
+/// The Output row's qualifier names the second format, `convert onnx`'s
+/// folder, and says the rows under it are about .litertlm. Three more rows
+/// carry a qualifier in muted text rather than a claim: the platforms row says web is a text-only preview, the acceleration row keeps
 /// LiteRT-LM's runtime capabilities separate from the backends litetune can
 /// measure, and the models row says what has been measured end to end, which
 /// is less than what exports. The last two are in the README's limitations
@@ -77,6 +78,18 @@ class Formats extends StatelessComponent {
       ' — fewer have been measured end to end than export; which, and how, is '
       'on ';
 
+  static const heading = 'Output formats: .litertlm and ONNX';
+
+  /// What `convert onnx` writes, for which families and where it runs
+  /// (README, *An ONNX folder for onnxruntime-genai*): the builder's folder,
+  /// fp32 or int8; the six sizes `onnx_convert.SIZES` takes, every other size
+  /// and family refused, so every size is named;
+  /// built for the CPU, and `verify` refuses any other backend for it.
+  /// `/llms.txt` says the same.
+  static const onnx =
+      'an onnxruntime-genai folder (fp32 or int8) for Gemma 3 270M/1B, '
+      'Qwen3 0.6B/1.7B and Qwen2.5 0.5B/1.5B Instruct, run on the CPU';
+
   /// The families `convert` exports. `/llms.txt` lists the same line.
   static const models =
       'Gemma 3 (text), Gemma 4 E2B/E4B, Qwen3 0.6B/1.7B, '
@@ -86,11 +99,16 @@ class Formats extends StatelessComponent {
   @override
   Component build(BuildContext context) {
     return section(classes: 'row', [
-      h2(classes: 'label', [Component.text('Supported formats')]),
+      h2(classes: 'label', [Component.text(heading)]),
       div(classes: 'defs', [
         _row('Output', [
           span(classes: 'mono', [Component.text('.litertlm')]),
           Component.text(' — the format LiteRT-LM loads'),
+          span(classes: 'qualifier', [
+            Component.text(' — or, with '),
+            span(classes: 'mono', [Component.text('convert onnx')]),
+            Component.text(', $onnx; the rows below are about .litertlm'),
+          ]),
         ]),
         _row('Platforms', [
           Component.text('Android, iOS, macOS, Linux and Windows natively'),

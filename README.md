@@ -2,9 +2,10 @@
 
 [litetune.dev](https://litetune.dev) · [Measurements](https://litetune.dev/measurements) · [Models](https://litetune.dev/models)
 
-**Full or LoRA fine-tuning of small models such as Gemma and Qwen, conversion
-to `.litertlm` for LiteRT-LM on native devices, and a comparison of the result
-with the model it came from.**
+**litetune is an open-source command-line tool that fine-tunes small language
+models such as Gemma and Qwen (full or LoRA) for on-device use, converts them to
+`.litertlm` for LiteRT-LM on native devices, and checks the converted model
+against the float model it came from.**
 
 ![Terminal recording: litetune prepare, tune, convert and verify on google/gemma-3-270m-it, ending with exact match 0.685 for the float model and 0.67 for the converted one](https://raw.githubusercontent.com/DenisovAV/litetune/main/website/web/images/litetune-0.9.1-demo.gif)
 

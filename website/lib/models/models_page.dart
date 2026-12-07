@@ -16,16 +16,34 @@ import 'llm_models.dart';
 /// its own address, title and description, which a script-driven tab would
 /// not.
 enum ModelsTab {
-  llm(path: '/models', label: 'LLMs'),
-  embeddings(path: '/models/embeddings', label: 'Embeddings');
+  llm(
+    path: '/models',
+    label: 'LLMs',
+    heading: 'Small language models converted and checked with litetune',
+  ),
+  embeddings(
+    path: '/models/embeddings',
+    label: 'Embeddings',
+    heading: 'Embedding models fine-tuned and checked with litetune',
+  );
 
-  const ModelsTab({required this.path, required this.label});
+  const ModelsTab({
+    required this.path,
+    required this.label,
+    required this.heading,
+  });
 
   /// The route this half is rendered at, and what its switch link points to.
   final String path;
 
   /// The switch link's text.
   final String label;
+
+  /// The page's h1, one per half so that no two pages share one. Each claims
+  /// only what [ModelsPage.intro] says of every card -- compared with its
+  /// float reference -- plus, for the embedding half, that its one card is a
+  /// fine-tune (`EmbeddingModels.embeddingGemma2`).
+  final String heading;
 }
 
 /// `/models` and `/models/embeddings`: the models litetune has measured end to
@@ -51,7 +69,7 @@ class ModelsPage extends StatelessComponent {
       NavBar(version: version),
       main_(classes: 'content', [
         section(classes: 'models', [
-          h1(classes: 'models-title', [Component.text('Models')]),
+          h1(classes: 'models-title', [Component.text(tab.heading)]),
           p(classes: 'models-intro', [Component.text(intro)]),
           nav(
             classes: 'models-switch',

@@ -28,10 +28,12 @@ class WhatItDoes extends StatelessComponent {
     ('bundle', 'packages it together with what the comparison found'),
   ];
 
+  static const heading = 'Fine-tune, convert, verify: what litetune does';
+
   @override
   Component build(BuildContext context) {
     return section(classes: 'row', [
-      h2(classes: 'label', [Component.text('What it does')]),
+      h2(classes: 'label', [Component.text(heading)]),
       div(classes: 'defs', [
         for (final (command, gloss) in steps) _step(command, gloss),
       ]),
