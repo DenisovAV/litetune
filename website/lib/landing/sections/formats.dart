@@ -46,20 +46,24 @@ import '../../theme/brand.dart';
 /// models built on other architectures, match no rule and export under the
 /// unknown-family note. Qwen2.5 likewise: 0.5B and 1.5B Instruct.
 ///
-/// The acceleration row names NPU only as a platform-specific LiteRT-LM
-/// capability. `convert litertlm --npu` compiles for four Qualcomm SoCs (SM8550,
-/// SM8650, SM8750, SM8850) on Linux x86-64 only, and for two kinds of model:
-/// an EmbeddingGemma 2 graft's encoder, and a generation bundle for four
+/// The acceleration row's runtime sentence names NPU only as a
+/// platform-specific LiteRT-LM capability; its qualifier says where `verify
+/// --backend npu` measures an NPU file. `convert litertlm --npu` compiles for
+/// four Qualcomm SoCs (SM8550, SM8650, SM8750, SM8850) on Linux x86-64: an
+/// EmbeddingGemma 2 graft's encoder, and a generation bundle for four
 /// language-model families at the sizes that have run on an SM8750 NPU
 /// (`gemma-3-text` 270M, `qwen-3` 0.6B, `qwen-2.5` 0.5B, `minicpm5` 1B; README,
-/// *A generation bundle for a Qualcomm NPU*). Any other family or size is
-/// refused, and `verify` refuses an NPU file, since LiteRT-LM's CPU and GPU
-/// cannot run it. Keeping that out of the runtime sentence stops a reader
-/// taking it as a promise about every bundle `convert` hands them.
+/// *A generation bundle for a Qualcomm NPU*). It also compiles for two Intel
+/// NPUs (`PTL`, `LNL`) on Windows x86-64: an EmbeddingGemma 2 graft's encoder.
+/// Any other family or size is refused. `verify --backend npu` runs a Qualcomm
+/// file on the phone adb reaches and an Intel one on a Windows machine with the
+/// NPU it was compiled for; LiteRT-LM's CPU and GPU cannot run either. Keeping
+/// that out of the runtime sentence stops a reader taking it as a promise about
+/// every bundle `convert litertlm` hands them.
 ///
-/// "Conversion currently uses the CPU export path" holds with `--npu` too: its
-/// export, calibration and compile run on a Linux x86-64 host, not on CUDA or
-/// MPS.
+/// "Conversion currently uses the CPU export path" holds with `--npu` too: a
+/// Qualcomm compile runs on a Linux x86-64 host and an Intel one on a Windows
+/// x86-64 host, not on CUDA or MPS.
 class Formats extends StatelessComponent {
   const Formats({super.key});
 
@@ -70,7 +74,8 @@ class Formats extends StatelessComponent {
   static const accelerationQualifier =
       ' — litetune can use CUDA or Apple GPU (MPS) for training and the float '
       'reference. Conversion currently uses the CPU export path; verify '
-      'measures the converted model on CPU or GPU';
+      'measures the converted model on CPU or GPU, and an NPU file on a '
+      'Qualcomm phone or an Intel NPU';
 
   /// Followed by a link to `/models`, which lists the measured runs one card
   /// apiece. The list used to be spelled out here and grew with every family.
@@ -84,13 +89,15 @@ class Formats extends StatelessComponent {
   /// (README, *An ONNX folder for onnxruntime-genai*): the builder's folder,
   /// fp32 or int8; the six sizes `onnx_convert.SIZES` takes, every other size
   /// and family refused, so every size is named;
-  /// built for the CPU, and `verify` refuses any other backend for it.
+  /// built for the CPU, and `verify` refuses any other backend for it; the
+  /// two models MEASUREMENTS.md reports this path on, by name only.
   /// `/llms.txt` says the same.
   static const onnx =
       'an onnxruntime-genai folder (fp32 or int8) for Gemma 3 270M/1B, '
-      'Qwen3 0.6B/1.7B and Qwen2.5 0.5B/1.5B Instruct, run on the CPU';
+      'Qwen3 0.6B/1.7B and Qwen2.5 0.5B/1.5B Instruct, run on the CPU and '
+      'measured on Gemma 3 270M and Qwen2.5 0.5B Instruct';
 
-  /// The families `convert` exports. `/llms.txt` lists the same line.
+  /// The families `convert litertlm` exports. `/llms.txt` lists the same line.
   static const models =
       'Gemma 3 (text), Gemma 4 E2B/E4B, Qwen3 0.6B/1.7B, '
       'Qwen2.5 0.5B/1.5B Instruct, Qwen3.5, MiniCPM5 1B, Granite 4.1 3B, '

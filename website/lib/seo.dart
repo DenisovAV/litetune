@@ -49,8 +49,9 @@ const List<String> kKeywords = [
 /// pyproject.toml, which PyPI shows, say the same in their own words.
 const String kSummary =
     'litetune is an open-source command-line tool that fine-tunes small '
-    'language models for on-device use, converts them for LiteRT-LM and '
-    'checks the converted model against the float model it came from.';
+    'language models for on-device use, converts them for LiteRT-LM or '
+    'onnxruntime-genai and checks the converted model against the float model '
+    'it came from.';
 
 /// Each page's `<title>` and meta description. Public because `/llms.txt`
 /// describes the pages with the same words.

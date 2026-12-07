@@ -142,8 +142,8 @@ NO_TWIN = (
     "no --float-twin was given, so the runtime's per-token scores were not compared with the "
     "reference's on a float32 export of this checkpoint. The method the self-check picked was "
     "measured within 4.2e-5 nats of PyTorch on a Gemma 3 checkpoint's float32 export on "
-    'LiteRT-LM {runtime} (MEASUREMENTS.md, "On LiteRT-LM 0.20.0"); convert with --recipe none '
-    "as well and pass that file to check it on this checkpoint"
+    'LiteRT-LM {runtime} (MEASUREMENTS.md, "On LiteRT-LM 0.20.0"); convert litertlm with '
+    "--recipe none as well and pass that file to check it on this checkpoint"
 )
 TEMPERATURE_CARRIED = (
     "the temperature and the threshold were fitted on the reference's calibration scores and "
@@ -306,7 +306,7 @@ def _bundle_activation_limit(report: dict[str, Any]) -> str | None:
         "litetune passed fp32 activations on the GPU; the bundle declares "
         + (f"{declared!r}" if declared else "none, and the runtime's default on a GPU is F16")
         + ". These numbers are for the bundle plus that override, not for the bundle as an app "
-        "without it loads it -- `convert` writes the key"
+        "without it loads it -- `convert litertlm` writes the key"
     )
 
 
@@ -1019,7 +1019,7 @@ def verify_decision(
                 "and the runtime's option-scoring method was measured against PyTorch without "
                 f"a float twin on {DECISION_FAMILY} only (2026-10-16). On another family a "
                 "decision is verified with --float-twin, which checks the method on this "
-                "checkpoint: convert with --recipe none as well and pass that file",
+                "checkpoint: convert litertlm with --recipe none as well and pass that file",
             )
         measured = DECISION_MEASURED_ONCE.get(job.family or "")
         if measured is None:

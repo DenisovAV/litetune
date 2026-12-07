@@ -15,8 +15,8 @@ than to write an answer.
 This file exists so the README can be a usage guide. It is the longer story:
 what reproduced, what did not, and which published claims were withdrawn.
 
-Commands recorded before litetune RELEASE_VERSION omit the format, which `convert` did not take
-then. From RELEASE_VERSION on, write `litetune convert litertlm ...` to reproduce them.
+Commands recorded before litetune 0.11.0 omit the format, which `convert` did not take
+then. From 0.11.0 on, write `litetune convert litertlm ...` to reproduce them.
 
 ## Which runtime a number was taken on
 
@@ -3909,8 +3909,16 @@ verifies the folder's own template and tokenizer rendered the reference's token 
 
 **fp32 is the float model.** Both fp32 folders gave the reference's text on every row, so the
 builder's graph run through onnxruntime-genai is a float twin the way LiteRT-LM's float export
-is. **int8 costs nothing this sample resolves** on either model, at half the fp32 bytes or
-less.
+is. **int8 costs nothing this sample resolves** on either model, at 50 % of the fp32 folder's
+bytes for gemma-3-270m-it and 37 % for Qwen2.5-0.5B-Instruct.
+
+**int4 is from a research run, before `convert onnx` existed.** On 2026-12-06 onnxruntime-genai's
+builder built its default int4 (RTN, block 32, the tied embedding and head in int4 too) from
+another gemma-3-270m-it, tuned with litetune 0.9.1 on the CPU on 2,400 banking77 rows, and a
+script that re-implemented verify's float reference scored it on onnxruntime-genai 0.20.0's CPU
+against 600 held-out rows: 0.4167 against the reference's 0.6750, a cost of 0.2583 ±0.0427,
+resolved, 171 rows discordant. That run is why `convert onnx` refuses int4; the command itself
+has never built one.
 
 **What a folder does in an app is not this measurement.** Both folders' `genai_config.json`
 sample (do_sample true; top_k 64 for gemma, 20 for Qwen), which verify overrides to greedy and

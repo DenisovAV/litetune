@@ -4,8 +4,8 @@
 
 **litetune is an open-source command-line tool that fine-tunes small language
 models such as Gemma and Qwen (full or LoRA) for on-device use, converts them to
-`.litertlm` for LiteRT-LM on native devices, and checks the converted model
-against the float model it came from.**
+`.litertlm` for LiteRT-LM on native devices or to a folder onnxruntime-genai loads, and
+checks the converted model against the float model it came from.**
 
 ![Terminal recording: litetune prepare, tune, convert and verify on google/gemma-3-270m-it, ending with exact match 0.685 for the float model and 0.67 for the converted one](https://raw.githubusercontent.com/DenisovAV/litetune/main/website/web/images/litetune-0.9.1-demo.gif)
 
@@ -17,7 +17,7 @@ mistake at any step produces a file of the right size that loads without error
 and is broken while every check stays green. litetune walks that road and knows
 the traps on it.
 
-The output is a `.litertlm` bundle: what LiteRT-LM loads — natively on
+The output of `convert litertlm` is a `.litertlm` bundle: what LiteRT-LM loads — natively on
 Android, iOS, macOS, Linux and Windows, with GPU acceleration on each. The
 `flutter_gemma` plugin runs it through the LiteRT-LM C API on all five;
 Google's [AI Edge Gallery](https://github.com/google-ai-edge/gallery) loads
@@ -39,7 +39,8 @@ each example was right, so it does not know or care which task you brought.
 
 - **prepare** — validate the data and make a reproducible train/held-out split
 - **tune** — LoRA or full fine-tuning, with the wiring the export needs
-- **convert** — checkpoint to `.litertlm`, across quantization recipes
+- **convert** — checkpoint to `.litertlm` (`convert litertlm`) or to an onnxruntime-genai
+  folder (`convert onnx`), across quantization recipes
 - **verify** — compare the converted model with its float reference before you ship
 - **bundle** — package the artifact with what was measured about it
 
@@ -89,14 +90,17 @@ brew install DenisovAV/tap/litetune
 ```
 
 **Linux, macOS on Apple Silicon or Windows on x64**, Python 3.10–3.12 — with
-an LLM's `convert` needing Linux x86_64 or an Apple Silicon Mac, for the reason below.
-The pinned wheels set the minimums. On Linux: glibc 2.27 for `convert`,
-`verify` and `towers` (`litert-lm-api` and `litert-converter` are
-`manylinux_2_27`); for `tune`, glibc 2.17 on Python 3.10–3.12, where it pins
+an LLM's `convert litertlm` needing Linux x86_64 or an Apple Silicon Mac, for the reason below,
+and `convert onnx` and `verify` of its folders Python 3.11 or newer (the ceilings are below).
+The pinned wheels set the minimums. On Linux: glibc 2.27 for `convert litertlm`,
+`verify` of a `.litertlm` and `towers` (`litert-lm-api` and `litert-converter` are
+`manylinux_2_27`), and 2.28 for `convert onnx` and `verify` of its folders (`onnxruntime`
+and `onnxruntime-genai` are `manylinux_2_28`); for `tune`, glibc 2.17 on Python 3.10–3.12, where it pins
 `sentencepiece==0.2.0` (`manylinux2014`), and 2.27 on 3.13, where it pins
 `sentencepiece==0.2.1`, the first with cp313 wheels and `manylinux_2_27`. On
-macOS: 12 for `convert`, `verify` and `towers` (`litert-lm-api` is
-`macosx_12_0_arm64`) and 11 for `tune`. musl Linux, Alpine's, has none of them. Each stage checks, before pip runs, that
+macOS: 12 for `convert litertlm`, `verify` of a `.litertlm` and `towers` (`litert-lm-api` is
+`macosx_12_0_arm64`), 14 for `convert onnx` and `verify` of its folders (`onnxruntime` is
+`macosx_14_0_arm64`) and 11 for `tune`. musl Linux, Alpine's, has none of them. Each stage checks, before pip runs, that
 every pin it installs publishes a wheel on PyPI that this interpreter accepts —
 the whole tag, matched as pip matches it — and refuses by naming the one that
 does not: the runtime's native library `litert-lm-api` and `torch==2.5.1`
@@ -118,20 +122,21 @@ sudo apt-get install -y libvulkan1     # Debian/Ubuntu
 
 macOS needs nothing extra; Colab works out of the box.
 
-**Windows runs everything but an LLM's `convert`.** `prepare`, `tune`, `verify`
-and `bundle` install and run on Windows x64: every pin in those environments has a
+**Windows runs everything but an LLM's `convert litertlm`.** `prepare`, `tune`, `verify`
+and `bundle` install and run on Windows x64, and so does `convert onnx`
+([below](#an-onnx-folder-for-onnxruntime-genai-convert-onnx)): every pin in those environments has a
 wheel that installs there — `win_amd64` for the ones with native code,
-`litert-lm-api` included, and `py3-none-any` for the rest. So does `convert` for an
+`litert-lm-api` included, and `py3-none-any` for the rest. So does `convert litertlm` for an
 EmbeddingGemma 2 checkpoint, `--npu PTL|LNL` included (Python 3.12 exactly there),
 because its environment does not install `litert-torch`: on a Panther Lake and a
 Lunar Lake laptop under Windows 11 with Python 3.12, `convert litertlm --weights int8 --npu`
 wrote a text checkpoint's file
 ([MEASUREMENTS.md](MEASUREMENTS.md#embeddinggemma-2-convert---npu-and-verify---backend-npu-with-no-device-flags));
 a run without `--npu`, or of an image checkpoint, has not been made there.
-An LLM's `convert` cannot,
+An LLM's `convert litertlm` cannot,
 because [`litert-converter`](https://pypi.org/project/litert-converter/) — the
 MLIR converter `litert-torch` depends on — has never published a Windows wheel
-or a source distribution, so `convert` refuses there before installing anything
+or a source distribution, so `convert litertlm` refuses there before installing anything
 and says where it does run.
 Upstream tracks it as
 [litert-torch#968](https://github.com/google-ai-edge/litert-torch/issues/968),
@@ -140,7 +145,7 @@ where a collaborator says Windows is planned and gives no date. Google's
 page says the same: "Windows: `litert compile` and `litert convert` not
 supported yet." The same gap covers ARM Linux and Intel macOS. There are wheels
 for macOS on Apple Silicon, though upstream's README still names Linux as its
-operating system, and this project has only ever converted on Linux.
+operating system.
 
 Two ways round it. Run everything under WSL2 with Ubuntu — install
 `pythonX.Y-dev`, or the build stops on a missing `libpython3.x.so`
@@ -162,21 +167,28 @@ reused in silence. Either way the run records what it got: `device` and
 `cuda_build` are in the training metrics.
 
 Python 3.13 runs `bundle`, and `prepare` without `--tokenizer`, everywhere;
-`tune`, and `prepare --tokenizer`, on Linux x86_64 only; and `convert` and
-`verify` nowhere. Each stage builds its environment from the interpreter you
+`tune`, and `prepare --tokenizer`, on Linux x86_64 only; and `convert litertlm` and
+`verify` of a `.litertlm` nowhere. Each stage builds its environment from the interpreter you
 launched: `torch==2.5.1` publishes its one cp313 wheel for manylinux x86_64,
-and `numpy==2.0.2`, pinned for `convert` and `verify`, publishes none past
-3.12. Past a ceiling the command refuses and names the pin that set it.
+and `numpy==2.0.2`, pinned for `convert litertlm` and `verify` of a `.litertlm`, publishes
+none past 3.12. Past a ceiling the command refuses and names the pin that set it.
+`convert onnx` is the other way round: its environment installs on Python 3.11 to 3.14 and
+refuses 3.10, by the wheels `onnxruntime==1.32.0`, `onnxruntime-genai==0.20.0` and
+`numpy==2.4.6` publish. `verify` of its folder needs that runtime and `tune`'s environment
+for the float reference, so it runs on 3.11 and 3.12, on 3.13 on Linux x86_64 only, and on
+3.14 nowhere.
 
-Each of `tune`, `convert` and `verify` builds its environment on first use and
+Each of `tune`, `convert litertlm`, `convert onnx` and `verify` builds its environment on first use and
 caches it. Measured on macOS:
 
 | stage | pulls | size |
 |---|---|---|
-| `verify` | both of the below | **~740 MB** |
+| `verify` of a `.litertlm` | both of the below | **~740 MB** |
 | `tune` | `torch`, `transformers`, `peft` | 588 MB |
-| `convert` | the `litert-torch` export toolchain | **1.6 GB** |
+| `convert litertlm` | the `litert-torch` export toolchain | **1.6 GB** |
 | `bundle`, `prepare` | nothing | — |
+| `convert onnx` | onnxruntime-genai and the builder's toolchain (`torch`, `transformers`, `onnx`) | not measured |
+| `verify` of its folder | onnxruntime-genai's runtime, plus `tune`'s environment for the reference | not measured |
 
 On Linux the training environment is larger: the `torch` wheel pulls its CUDA
 dependencies, several hundred megabytes each.
@@ -220,11 +232,12 @@ not measured. Off such a CPU nothing changes.
 | 0.4.0 – 0.4.1 | `litert-lm==0.18.0` | `litert-lm==0.18.0` and `litert-lm-builder==0.18.0`; `litert-torch-nightly` and the LiteRT, quantizer and converter pins unchanged | unchanged |
 | 0.4.2 – 0.6.0 | `litert-lm==0.18.0` | unchanged | unchanged on Python 3.10 – 3.12; `sentencepiece==0.2.1` in place of 0.2.0 on Python 3.13 |
 | 0.7.0 – 0.7.2 | `litert-lm==0.18.0` | unchanged | unchanged; EmbeddingGemma 2 trains in an environment of its own: `torch==2.9.1`, `torchvision==0.24.1`, `transformers==5.19.0`, `sentence-transformers==6.1.0`, `pillow==12.3.0`, `tokenizers==0.23.3`, `huggingface-hub==1.33.0`, `safetensors==0.8.0` |
-| 0.7.3 | `litert-lm==0.18.0` | unchanged; `convert litertlm --npu` compiles in environments of its own: an EmbeddingGemma 2 encoder with `ai-edge-litert==2.3.0`, `ai-edge-litert-sdk-qualcomm==2.3.0` (its sdist, sha256-pinned), `litert-lm-builder==0.18.0` and `flatbuffers==25.12.19`; an LLM bundle with the conversion pins plus the same SDK and `flatbuffers` | unchanged |
+| 0.7.3 | `litert-lm==0.18.0` | unchanged; `convert --npu` (`convert litertlm --npu` from 0.11.0) compiles in environments of its own: an EmbeddingGemma 2 encoder with `ai-edge-litert==2.3.0`, `ai-edge-litert-sdk-qualcomm==2.3.0` (its sdist, sha256-pinned), `litert-lm-builder==0.18.0` and `flatbuffers==25.12.19`; an LLM bundle with the conversion pins plus the same SDK and `flatbuffers` | unchanged |
 | 0.8.0 – 0.8.2 | `litert-lm==0.18.0` | unchanged; a Gemma 4 checkpoint tuned on pictures exports with the conversion pins plus `torchvision==0.29.2` | unchanged; a Gemma 4 checkpoint tuned on pictures trains with the training pins plus `torchvision==0.20.1` and `pillow==12.3.0` |
 | 0.9.0 – 0.9.1 | `litert-lm==0.19.1` | unchanged | unchanged |
 | 0.10.0 – 0.10.2 | `litert-lm==0.20.0` | unchanged | unchanged |
-| 0.10.3 – 0.10.4 | `litert-lm==0.20.0` | unchanged for an LLM; an EmbeddingGemma 2 checkpoint converts in an environment of its own, without `litert-torch`: `litert-lm-builder==0.18.0`, `numpy==2.0.2`, `huggingface-hub==1.33.0`, `protobuf==7.36.2`, `flatbuffers==25.12.19` and `ai-edge-litert==2.3.0`; `convert litertlm --npu PTL|LNL` compiles with `ai-edge-litert==2.3.0`, `ai-edge-litert-sdk-intel==2.3.0`, `openvino==2026.3.1` and the versions `envs.NPU_INTEL` pins beside them | unchanged |
+| 0.10.3 – 0.10.4 | `litert-lm==0.20.0` | unchanged for an LLM; an EmbeddingGemma 2 checkpoint converts in an environment of its own, without `litert-torch`: `litert-lm-builder==0.18.0`, `numpy==2.0.2`, `huggingface-hub==1.33.0`, `protobuf==7.36.2`, `flatbuffers==25.12.19` and `ai-edge-litert==2.3.0`; `convert --npu PTL|LNL` (`convert litertlm --npu PTL|LNL` from 0.11.0) compiles with `ai-edge-litert==2.3.0`, `ai-edge-litert-sdk-intel==2.3.0`, `openvino==2026.3.1` and the versions `envs.NPU_INTEL` pins beside them | unchanged |
+| 0.11.0 | `litert-lm==0.20.0`; an ONNX folder runs on `onnxruntime-genai==0.20.0`, `onnxruntime==1.32.0` and `numpy==2.4.6` | unchanged for `convert litertlm`; `convert onnx` builds in an environment of its own with those three plus `torch==2.15.0`, `transformers==5.26.0`, `onnx==1.23.2`, `onnx-ir==1.1.0` and `onnxscript==0.7.2` | unchanged |
 
 To reproduce a published number, install the release that took it: every section
 of MEASUREMENTS.md that `verify` produced on litert-lm 0.16.1 was taken with
@@ -258,9 +271,10 @@ the report carries what torch answered for `is_built()` and `is_available()`
 and names no cause beyond them, since `is_available()` gives none. Every run
 records the operating system, its version — macOS's product version on a Mac,
 `platform.release()` elsewhere, which on Linux is the kernel's — the machine
-and, on macOS only, the chip. `convert` currently uses litert-torch's CPU
+and, on macOS only, the chip. `convert litertlm` currently uses litert-torch's CPU
 export path; the upstream command exposes no host-device flag, and litetune
 hides CUDA and HIP devices so that path also works on a runner with no GPU.
+`convert onnx` builds for onnxruntime-genai's CPU execution provider.
 Set `LITETUNE_DEVICE=cpu` in the shell
 you launch from to put `tune` and the reference on the CPU whatever the
 machine has. Unset, or `auto`, is the order above; any other value is refused
@@ -272,8 +286,8 @@ an Intel NPU, run on that Windows machine
 Qualcomm NPU, run on the phone `adb` reaches
 ([below](#on-a-qualcomm-phone-verify---backend-npu)), and for an LLM file compiled for a
 Qualcomm NPU, on the same kind of phone
-([below](#measuring-it-on-the-phone-verify---backend-npu))), and `LITETUNE_DEVICE` does not reach
-it. CPU alone is workable at 270M and the first thing you will want to change
+([below](#measuring-it-on-the-phone-verify---backend-npu)); an ONNX folder: `cpu` only), and
+`LITETUNE_DEVICE` does not reach it. CPU alone is workable at 270M and the first thing you will want to change
 above about 1B.
 
 Before a training or reference run starts on `mps`, litetune sets torch's MPS
@@ -426,7 +440,7 @@ litetune convert litertlm --model tuned/model --output-dir artifacts \
                  --recipe dynamic_wi8_afp32 --recipe weight_only_wi8_afp32
 
 # 4. Compare the converted model with its float twin.
-#    `convert` names the artifact; look the filename up rather than build it.
+#    `convert litertlm` names the artifact; look the filename up rather than build it.
 #    The prompt mode is read from the record step 2 left beside tuned/model,
 #    and a --prompt-mode that disagrees with it is refused.
 litetune verify --model artifacts/weight_only_wi8_afp32/<name>.litertlm \
@@ -552,7 +566,7 @@ correctly, not the option it was answered with.
 
 The recipes are
 [AI Edge Quantizer](https://github.com/google-ai-edge/ai-edge-quantizer)'s,
-applied by `litert-torch export_hf` during `convert`, and `--recipe` passes a
+applied by `litert-torch export_hf` during `convert litertlm`, and `--recipe` passes a
 name litetune does not know straight through to it. litetune defines exactly one
 of its own, shipped as a quantizer recipe file inside the package; what it adds
 to the rest is a measurement of what each costs on your task. The costs below
@@ -793,7 +807,7 @@ What each stage does differently for a decision:
   (`tests/fixtures/decision-contract-v1.json`).
 - **tune** checks every row against `decision.json` and records the decision
   beside the checkpoint, where the later stages read it.
-- **convert** names `--prefill_lengths=128`, the exporter's own default, so a
+- **convert litertlm** names `--prefill_lengths=128`, the exporter's own default, so a
   decision bundle keeps the signature it was measured with. Up to 0.8.2 it
   added an 8-token signature because litetune's mode `once` re-prefilled one
   token on LiteRT-LM 0.18.0; on 0.19, with the #3561 fix, mode `plain` needs no
@@ -904,7 +918,7 @@ merged through the slotted base's converter (`--lora-slots 0`) are 284.3 MB, so
 the smaller size of one task is the exporter's doing. What LoRA delivery saves
 is every further task's copy of about 285 MB. Accepted for FunctionGemma 270M
 and Gemma 3 270M and 1B, exported through litert-torch's Gemma 3 builder, and
-for Qwen 3, Qwen 2.5 and MiniCPM5, exported through `export_hf` as `convert`
+for Qwen 3, Qwen 2.5 and MiniCPM5, exported through `export_hf` as `convert litertlm`
 exports them (measured on Qwen3-0.6B, Qwen2.5-0.5B-Instruct and MiniCPM5-1B on
 Linux: float32 parity within 2.7e-4 nats, as for Gemma 3). `export_hf` has no LoRA inputs in the litert-torch litetune pins,
 so litetune adds them in the exporter's process, the way
@@ -942,7 +956,8 @@ the same form.
 - **Training targets.** LiteRT-LM names LoRA inputs for attention only, so
   `--delivery adapter` trains q, k, v and o, where the merged path trains all
   seven projections. On banking77 and CLINC150 that cost 2 to 8 points of the
-  float32 reference's accuracy. `--adapter-targets all` together with
+  float32 reference's accuracy. For FunctionGemma and Gemma 3 only (the export_hf families
+  get attention slots only), `--adapter-targets all` together with
   `convert litertlm --lora-slot-targets all` adds the MLP's gate, up and down under
   attention names with indices past the last layer. LiteRT-LM 0.20.0 binds those
   by name and size, but that is undocumented behaviour, so `verify` then
@@ -968,8 +983,8 @@ the same form.
 - **Runtime.** The LoRA works in Google's PyPI wheel and in litertlm_dart
   0.20.1, whose native libraries carry a backport that loads a text LoRA
   (`ConversationConfig.loraConfig`, `EngineConfig.loraRank`). Through
-  litertlm_dart, in a plain Dart program on a Mac's CPU and in a Flutter app on
-  a Galaxy S25 Ultra's CPU and GPU, base plus adapter scored as the merged model
+  litertlm_dart, with Gemma 3 270M, in a plain Dart program on a Mac's CPU and in a Flutter
+  app on a Galaxy S25 Ultra's CPU and GPU, base plus adapter scored as the merged model
   in float32 (within 7.1e-5 nats), and in float32 on the CPU gave the same
   answers on every row. On that phone's GPU litertlm_dart 0.20.1 wrote its
   weight cache beside the model, so a model in a directory the app cannot write
@@ -1028,7 +1043,7 @@ The rows and `questions.json` are the ones in the section above, for a
   its own (torch 2.9.1, transformers 5.19.0, sentence-transformers 6.1.0),
   whose torch publishes Linux wheels for glibc 2.28 and later and a macOS
   wheel for Apple Silicon only.
-- **convert** checks Google's file and the base checkpoint by their sha256,
+- **convert litertlm** checks Google's file and the base checkpoint by their sha256,
   maps every weight and norm of the fine-tune onto Google's graph, writes them
   as int4 (the default, 164,626,432 bytes, Google's size) or int8
   (300,089,344), repacks with the LiteRT-LM builder, and reads the result back
@@ -1041,7 +1056,7 @@ The rows and `questions.json` are the ones in the section above, for a
   on the paired accuracy difference between the fine-tune and the file: it
   passes when every draw's upper 95 % bound is within `--max-conversion-cost`
   (0.01), fails when any draw's lower bound is above it, and is inconclusive
-  otherwise. With the `convert.json` that `convert` wrote beside the file, it
+  otherwise. With the `convert.json` that `convert litertlm` wrote beside the file, it
   refuses a file grafted from another checkpoint; without it, it says the
   file is not tied to the reference.
 - **bundle** does not apply: the path ends at `verify`, and the app loads
@@ -1180,15 +1195,15 @@ litetune verify --model ./out/int8-npu-PTL/model.litertlm --reference ./tuned/mo
   --data ./split/heldout.jsonl --backend npu --with-base
 ```
 
-- **The machine:** Windows x86-64; Python 3.12 exactly for `convert`: its compile
+- **The machine:** Windows x86-64; Python 3.12 exactly for `convert litertlm`: its compile
   environment pins numpy 2.5.4, which has no wheel below 3.12, and its pack environment
   numpy 2.0.2, which has none from 3.13; network access to PyPI and OpenVINO's archive
-  (`convert`) and to GitHub and Hugging Face (`verify`). Elsewhere both are refused. The run
+  (`convert litertlm`) and to GitHub and Hugging Face (`verify`). Elsewhere both are refused. The run
   needs the NPU generation the file was compiled for, read from the NPU's PCI id, and
   refuses another. litetune started from a session over `ssh` reached the NPU on
   a Panther Lake and a Lunar Lake laptop
   ([MEASUREMENTS.md](MEASUREMENTS.md#embeddinggemma-2-convert---npu-and-verify---backend-npu-with-no-device-flags)).
-- **convert** writes `out/int8-npu-<SOC>/model.litertlm` with its own `convert.json`. It
+- **convert litertlm** writes `out/int8-npu-<SOC>/model.litertlm` with its own `convert.json`. It
   cuts the int8 graft's text encoder, rewrites every RMSNorm to scale its input by 1/16
   before squaring (the square overflowed float16 inside OpenVINO), compiles it with
   ai-edge-litert 2.3.0 and ai-edge-litert-sdk-intel 2.3.0 (OpenVINO 2026.3.1; weight
@@ -1400,7 +1415,7 @@ text to measure.
   is trained, in float32, with a throwaway classification head on the mean
   pool, with the question's `mirror` copies when it has one. The recipe comes from unpublished runs on one task family -- game
   frames -- on Apple's GPU and on CUDA; litetune has measured it once, below.
-- **convert** writes `artifacts/int8/model.litertlm`: Google's
+- **convert litertlm** writes `artifacts/int8/model.litertlm`: Google's
   `embeddinggemma-2-text-vision-440m.litertlm` (checked by its sha256, revision
   `e301f74d`, or given with `--base-litertlm-440m`) with its four text-tower
   sections replaced by the fine-tune's graft and the other seven kept as Google
@@ -1426,7 +1441,7 @@ text to measure.
   and with `--with-base` with Google's 440m file. With `--backend gpu`, on
   macOS, Windows and Linux as for text, litetune gives the GPU backend to both
   the text tower and vision encoder unless the file's vision encoder constraints
-  exclude it. Adapter constraints are recorded and left to LiteRT-LM. `convert`
+  exclude it. Adapter constraints are recorded and left to LiteRT-LM. `convert litertlm`
   writes no vision constraint; Google's E2B bundle constrains only its adapter.
   On one Mac that verify passed on the beans
   file at 55.8 ms per picture, against 154.5 ms with the vision encoder on the
@@ -1604,14 +1619,15 @@ litetune verify --model ./onnx/int8 --reference ./tuned/model --data ./prepared/
 - **Writes** one folder per recipe, `onnx/fp32/` and `onnx/int8/`, laid out the way
   onnxruntime-genai's model builder lays it out: `genai_config.json`, `model.onnx`,
   `model.onnx.data`, the tokenizer files and the chat template, plus a `convert.json` with
-  every file's sha256. That folder is what `og.Model(folder)` loads, and what
-  flutter_edge_ai's ONNX package loads on the CPU.
+  every file's sha256. That folder is what `og.Model(folder)` loads, and the layout
+  flutter_edge_ai's ONNX package reads; no folder has been run in flutter_edge_ai.
 - **Built by** onnxruntime-genai 0.20.0's model builder for the CPU, in an environment of
   its own (`onnx-export`: torch 2.15.0, transformers 5.26.0, onnxruntime 1.32.0); Python
-  3.11 or newer.
-- **Recipes:** `fp32` and `int8` (the builder's RTN, block 32), and no default. `int4` is
-  refused: the builder's default int4 cost a tuned gemma-3-270m-it 0.2583 exact match on
-  banking77, resolved, in the run this path was designed from.
+  3.11–3.14.
+- **Recipes:** `fp32` and `int8` (the builder's `-p int8`), and no default. `int4` is
+  refused: the builder's default int4 (RTN, block 32) cost a tuned gemma-3-270m-it 0.2583
+  exact match on banking77, resolved, in a research run before this command existed
+  ([MEASUREMENTS.md](MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).
 - **Families:** gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B,
   Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, from a local directory, each checked
   against its own `config.json`. Refused with the reason: MiniCPM5 (onnxruntime-genai's
@@ -1719,7 +1735,7 @@ runtime ([MEASUREMENTS.md](MEASUREMENTS.md#towers-grafted-into-an-sm8850-npu-bun
 ### Gemma 4 E2B tuned on pictures
 
 `google/gemma-4-E2B-it` can be tuned on rows that carry a picture and still take
-pictures after `convert`. Each row is a prompt, the answer, and a picture beside
+pictures after `convert litertlm`. Each row is a prompt, the answer, and a picture beside
 it, PNG or JPEG:
 
 ```json
@@ -1750,7 +1766,7 @@ litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/mo
   checkpoint's template would be trained on a prompt the app never sends. It runs in
   the `train-vision` environment (`train` plus `torchvision==0.20.1` and
   `pillow==12.3.0`; the Gemma 4 image processor does not load without torchvision).
-- **convert** exports the tuned checkpoint with its vision encoder (litert-torch's
+- **convert litertlm** exports the tuned checkpoint with its vision encoder (litert-torch's
   `image_text_to_text` task, 280 soft tokens, `max_num_patches` 2520) in the
   `export-vision` environment (`export` plus `torchvision==0.29.2`), reads the bundle
   back for its vision sections, image markers, budget, template and any backend
@@ -1833,7 +1849,8 @@ natively receives no calls. The export succeeds, the file is the right size,
 every liveness check is green.
 
 **A trained checkpoint is told what it came from.** `tune` writes
-`litetune.json` beside the model, and `convert` reads it. This is not
+`litetune.json` beside the model, and `convert litertlm` reads it (`convert onnx` reads it
+too, for the model it came from and its prompt mode). This is not
 bookkeeping: the per-family export flags key on the model's *name*, a directory
 has none, and `transformers` 5.x deletes `_name_or_path` from `config.json` on
 save — so without it a checkpoint this tool produced would export with none of
@@ -1867,14 +1884,14 @@ contains Qwen3-0.6B or Qwen3-1.7B, Base included, or ends in Qwen2.5-0.5B-Instru
 Qwen2.5-1.5B-Instruct, under any
 organisation, a local snapshot of either and what `tune` made from either, but not
 a Hub repack named for its format, such as `-FP8`, `-GGUF` or `-bnb-4bit`, nor a
-local checkpoint whose `config.json` has a `quantization_config` -- `convert`
+local checkpoint whose `config.json` has a `quantization_config` -- `convert litertlm`
 reads the checkpoint's own chat template the way the exporter reads it, through
 `transformers.AutoTokenizer` in the export environment and, when the tokenizer has
 none, the checkpoint's `chat_template.json`. It writes that template unchanged behind
 a block that turns a list of text parts back into the string, to
 `_litetune-chat-template-<digest>.jinja` in the output directory, hands that file to
 every recipe, and reads each bundle's template back: a bundle that does not carry
-exactly that text is a failed recipe. `convert` then tries to rename it to
+exactly that text is a failed recipe. `convert litertlm` then tries to rename it to
 `model.litertlm.refused`, so that nothing takes it for one that passed, and the result
 names the path the bundle ends up at, which is the original one if the rename fails.
 A bundle whose header cannot be read, or whose header or sections run past the end
@@ -1882,7 +1899,7 @@ of the file, fails the same way for every family. A tokenizer with several named
 templates gets its `default` composed; the exporter left alone never selects
 `default`: it unpacks the dict -- that is, its keys -- into three values
 (`litert_lm_builder.py:320`), which raises unless there are exactly three templates
-and otherwise takes their names for prompt parts. `convert` refuses, and exports
+and otherwise takes their names for prompt parts. `convert litertlm` refuses, and exports
 nothing, for a checkpoint with no template, one that is only whitespace, one with a
 carriage return (the exporter reads the file in text mode, which would turn it into
 a newline), and one the block is not for: before any export it renders single-turn
@@ -1901,9 +1918,9 @@ checkpoint's template is `Qwen/Qwen3-0.6B`'s own, byte for byte, as when the bas
 is converted as published (a `litetune.json` that is there and cannot be read keeps the
 checkpoint's own template). Every bundle's template, of any family, is checked
 after export to hold a LiteRT-LM conversation past its first message in those contexts,
-and a bundle that does not, or could not be checked, says so in `convert`'s report. A template you pass yourself with
+and a bundle that does not, or could not be checked, says so in `convert litertlm`'s report. A template you pass yourself with
 `--flag=--jinja_chat_template_override=<file>` is used as given, with no block, so
-on LiteRT-LM 0.18.0 it has to read a list of parts itself, and `convert` says so in
+on LiteRT-LM 0.18.0 it has to read a list of parts itself, and `convert litertlm` says so in
 a note. A metadata override (`--litert_lm_llm_metadata_override`) is refused for
 these checkpoints, with your template or litetune's: the exporter puts it in place of
 the metadata it builds, which is the only way a template reaches the bundle. A tool
@@ -1912,15 +1929,15 @@ neither Qwen3-0.6B's nor Qwen2.5-0.5B-Instruct's template reads it as text, so t
 use with these bundles is not covered.
 
 **Exporter flags are read once, as the exporter reads them.** `litert-torch export_hf`
-parses its command line with Fire, and `convert` parses every `--flag=` the same way
+parses its command line with Fire, and `convert litertlm` parses every `--flag=` the same way
 before deciding anything: `-` and `_` in a name are one, `--name` alone is True and
 `--no<name>` alone is `<name>=False`, a value is the Python literal Fire makes of it
 (`None`, `0`, `''`, a quoted string), and of a repeated name the last wins. The
-exporter is then handed one argument per name, the one in effect, so what `convert`
+exporter is then handed one argument per name, the one in effect, so what `convert litertlm`
 reports is what the exporter acts on. Refused, each with what to pass instead: an
 argument Fire would take as positional (no leading hyphen and letter), a bare `--`,
 a value in the next argument (give it in the same one, `--flag=--name=value`), and
-`--model`, `--output_dir` or `--quantization_recipe`, which `convert` passes from its
+`--model`, `--output_dir` or `--quantization_recipe`, which `convert litertlm` passes from its
 own `--model`, `--output-dir` and `--recipe`.
 
 **A bundle of a checkpoint these two rules claim needs converting again**, unless it
@@ -1951,7 +1968,7 @@ conversation, and differ only where a message carries a tool response, reasoning
 content or content that is not a string. Other revisions of either repository were
 not compared.
 
-Any other family's template is not rewritten: `convert` says so in its note on a
+Any other family's template is not rewritten: `convert litertlm` says so in its note on a
 checkpoint it has no rules for, and `verify`'s rendering check is what shows whether
 it reads a list.
 
@@ -2008,7 +2025,7 @@ incompatible dependencies and cannot share an interpreter.
 
 Every converted-model figure in these tables was taken on litert-lm 0.16.1, the
 runtime litetune 0.1.x pins; 0.2.0 – 0.3.0 pin 0.17.1, 0.4.0 – 0.8.2 pin 0.18.0,
-0.9.0 – 0.9.1 pin 0.19.1, and 0.10.0 – 0.10.4 pin 0.20.0.
+0.9.0 – 0.9.1 pin 0.19.1, and 0.10.0 – 0.11.0 pin 0.20.0.
 [MEASUREMENTS.md](MEASUREMENTS.md#which-runtime-a-number-was-taken-on) has the
 0.17.1 re-measurements beside the originals where there are any, and the same
 again on 0.18.0.
@@ -2234,7 +2251,7 @@ withdrawn after re-measurement.
   tool names and 15/20 exact (CPU: 20/20, 14/20) at 1.8× the CPU speed — with
   `prefer_activation_type = fp32` in the bundle. Without it the GPU text
   executor computes in F16 and returns `<pad>` floods and invented tool names
-  (3/20), while the engine reports success. `convert` writes that key into
+  (3/20), while the engine reports success. `convert litertlm` writes that key into
   every bundle it produces that does not already declare one; `--json` records
   what each carries as `exports[].gpu_activation`, and a bundle that could not
   be repacked is named in the limitations: an app that loads it without an

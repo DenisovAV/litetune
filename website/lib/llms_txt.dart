@@ -35,9 +35,10 @@ String llmsTxt({required String version}) {
     '',
     '> $kSummary',
     '',
-    'Version $version, written in Python: ${Hero.compatibility}. Its output '
-        "is a .litertlm file, the format LiteRT-LM, Google's on-device "
-        'runtime, loads; `convert onnx` writes ${Formats.onnx} instead.',
+    'Version $version, written in Python: ${Hero.compatibility}. '
+        "`convert litertlm` writes a .litertlm file, the format LiteRT-LM, "
+        "Google's on-device runtime, loads; `convert onnx` writes "
+        '${Formats.onnx}.',
     '',
     '## Pipeline',
     '',

@@ -211,14 +211,14 @@ _NO_DISTRIBUTION = re.compile(
 # pinned release later, or one on an index other than PyPI.
 _CONVERTER_PACKAGES = ("litert-converter",)
 _CONVERTER_UNAVAILABLE = (
-    "{package} has no distribution for this machine, and `convert` cannot run without it: it is "
-    "the MLIR converter that turns a checkpoint into a `.tflite`. Its releases carry wheels for "
-    "manylinux x86_64 and macOS on Apple Silicon and no source distribution, so Windows, ARM "
-    "Linux and Intel macOS have nothing to install -- upstream tracks it as "
+    "{package} has no distribution for this machine, and `convert litertlm` cannot run without "
+    "it: it is the MLIR converter that turns a checkpoint into a `.tflite`. Its releases carry "
+    "wheels for manylinux x86_64 and macOS on Apple Silicon and no source distribution, so "
+    "Windows, ARM Linux and Intel macOS have nothing to install -- upstream tracks it as "
     "google-ai-edge/litert-torch#968. Nothing else in litetune needs it: `prepare`, `tune`, "
-    "`verify` and `bundle` install everywhere their own pins do. Convert on a machine that has "
-    "it (a Linux box, WSL2, Colab) and bring the `.litertlm` back -- `verify` takes it with the "
-    "float checkpoint it came from and asks nothing of this environment"
+    "`verify`, `bundle` and `convert onnx` install everywhere their own pins do. Convert on a "
+    "machine that has it (a Linux box, WSL2, Colab) and bring the `.litertlm` back -- `verify` "
+    "takes it with the float checkpoint it came from and asks nothing of this environment"
 )
 
 

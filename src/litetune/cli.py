@@ -275,7 +275,7 @@ CONVERT_FORMATS = (
     "`litetune convert onnx` writes the folder onnxruntime-genai loads"
 )
 CONVERT_FORMAT_REQUIRED = f"convert needs a format, named as a subcommand: {CONVERT_FORMATS}"
-FORMAT_FLAG_GONE = f"`--format` is gone; the format is the subcommand: {CONVERT_FORMATS}"
+FORMAT_FLAG_GONE = f"`--format` is not a flag; the format is the subcommand: {CONVERT_FORMATS}"
 # The command line being parsed, so a usage error raised by any of the nested parsers can
 # tell `convert`'s from another command's.
 _ARGV: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("argv", default=())
@@ -322,8 +322,10 @@ class _Parser(argparse.ArgumentParser):
                 raise
 
     def error(self, message: str) -> NoReturn:
-        # On a `convert` command line: `--format` named the format before the subcommands did,
-        # and anything that went wrong before a format was named has that as its cause.
+        # A usage error on a `convert` command line gets a hint. With `--format` given (a flag of
+        # the pre-merge branch, never released), any parser adds FORMAT_FLAG_GONE; otherwise only
+        # `convert`'s own parser adds CONVERT_FORMAT_REQUIRED, since an error there came before a
+        # format was named.
         hint = _convert_hint(message)
         if hint is not None and (self.prog == "litetune convert" or hint == FORMAT_FLAG_GONE):
             message = f"{message}. {hint}"
@@ -361,8 +363,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(
         prog="litetune",
         description=(
-            "Fine-tune a small model, convert it for LiteRT-LM on native devices, and "
-            "compare it with the model it came from."
+            "Fine-tune a small model, convert it for LiteRT-LM on native devices or for "
+            "onnxruntime-genai, and compare it with the model it came from."
         ),
     )
     # A real `--version`, because argparse's prefix matching gave it away.
@@ -416,8 +418,8 @@ def _add_verify(sub) -> None:
         "verify",
         help="measure what conversion cost, on held-out data",
         description=(
-            "Evaluate a converted .litertlm model against a float reference on held-out "
-            f"data. {EXIT_CODE_HELP}"
+            "Evaluate a converted .litertlm model or `convert onnx` folder against a float "
+            f"reference on held-out data. {EXIT_CODE_HELP}"
         ),
     )
     verify.add_argument(
@@ -523,7 +525,8 @@ def _add_verify(sub) -> None:
         choices=(*CANDIDATE_BACKENDS, "npu"),
         default="cpu",
         help=(
-            "litert-lm backend for the converted model (default cpu). On gpu litetune passes "
+            "backend for the converted model (default cpu); a folder `convert onnx` wrote "
+            "takes cpu only, the rest is about a .litertlm. On gpu litetune passes "
             "--activation-data-type=fp32 itself (an option upstream calls experimental) and "
             "records what the bundle alone declares, since an app that passes no override gets "
             "that instead. litert-lm reports no device back; litetune reads whether its process "
@@ -573,8 +576,8 @@ def _add_verify(sub) -> None:
         type=Path,
         help=(
             "decision checkpoints trained with tune --delivery adapter: the .lora.tflite convert "
-            "--for-base wrote. --model is then the base convert litertlm --lora-slots exported, "
-            "and every session the runtime opens attaches this file, on LiteRT-LM 0.20.0"
+            "litertlm --for-base wrote. --model is then the base convert litertlm --lora-slots "
+            "exported, and every session the runtime opens attaches this file, on LiteRT-LM 0.20.0"
         ),
     )
     verify.add_argument(
@@ -996,7 +999,8 @@ def _add_convert_onnx(formats) -> None:
         metavar="{" + ",".join(ONNX_RECIPES) + "}",
         help=(
             "a precision to build; repeat it. There is no default. int4 is refused: the "
-            "builder's default int4 cost a tuned gemma-3-270m-it 0.2583 exact match"
+            "builder's default int4 cost a tuned gemma-3-270m-it 0.2583 exact match, measured in "
+            "a research run before this command existed"
         ),
     )
 
@@ -1076,7 +1080,7 @@ def _add_convert(sub) -> None:
             "and every artifact this project has measured was exported with it -- on "
             "Gemma-3-270M the embedding is over 60%% of the parameters, so the same model is "
             "286 MB without it and 457 MB with it, and two exports differing in it cannot be "
-            "compared on .litertlm size at all. Defaulting it off meant a plain `convert` "
+            "compared on .litertlm size at all. Defaulting it off meant a plain `convert litertlm` "
             "produced an artifact structurally unlike every size in the catalogue. "
             "`--no-externalize-embedder` turns it off"
         ),
@@ -1124,8 +1128,9 @@ def _add_convert(sub) -> None:
             "<output-dir>/int8-npu-<SOC>/model.litertlm with its own convert.json; repeat for "
             "more SoCs. Every SoC is compiled, a failed compile included, and publishing starts "
             "only when all have compiled; a failure while publishing one stops the ones after "
-            "it, and the report says which were published. verify cannot run such a file; a "
-            "file compiled this way for SM8750 ran on one phone, no other SoC's on any. An "
+            "it, and the report says which were published. verify --backend npu runs such a "
+            "file on the phone adb reaches; a file compiled this way for SM8750 ran on one phone, "
+            "no other SoC's on any. An "
             "embedding checkpoint tuned on images: the same compile, spliced into Google's "
             "text-vision file for the SoC in place of its text encoder, everything else of "
             "that file kept; no such file has run on a device. "
@@ -1189,7 +1194,7 @@ def _add_convert(sub) -> None:
             f"{list(SLOT_RANKS)}; {DEFAULT_SLOT_RANK} matches tune's --lora-rank). --model is "
             "the Hub id the adapters are trained on; a tuned checkpoint is refused. FunctionGemma "
             "and Gemma 3 270M/1B export through litert-torch's Gemma 3 builder; Qwen 3, Qwen 2.5 "
-            "and MiniCPM5 through export_hf, as convert does, with the slots added in its "
+            "and MiniCPM5 through export_hf, as convert litertlm does, with the slots added in its "
             "process. 0: the same exporter without slots, for a tuned checkpoint too: the merged "
             "twin a base and adapter are compared with"
         ),
@@ -2341,8 +2346,8 @@ def _convert(args: argparse.Namespace) -> int:
         return _convert_llm_npu(args)
     if args.calibration_data is not None or args.cache_length is not None:
         raise EmbeddingExportError(
-            "--calibration-data and --cache-length are for --npu; without it convert writes "
-            "the CPU/GPU bundles, which take neither"
+            "--calibration-data and --cache-length are for --npu; without it convert litertlm "
+            "writes the CPU/GPU bundles, which take neither"
         )
     if (
         args.weights is not None
@@ -2755,10 +2760,10 @@ def _bundle_prompt_mode(
 
 
 EMBEDDING_BUNDLE_REFUSED = (
-    "{model} is an embedding fine-tune's {what}. The embedding path ends at `convert` and "
-    "`verify`: `bundle` assembles a generative model's deliverable (declarations, calling "
+    "{model} is an embedding fine-tune's {what}. The embedding path ends at `convert litertlm` "
+    "and `verify`: `bundle` assembles a generative model's deliverable (declarations, calling "
     "contract), which an embedding model has none of. The application loads the "
-    "{artifact} that `convert` wrote through EmbeddingModel.createDecider"
+    "{artifact} that `convert litertlm` wrote through EmbeddingModel.createDecider"
 )
 
 

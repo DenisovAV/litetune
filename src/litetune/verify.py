@@ -888,8 +888,8 @@ def _limit_gpu_reading(run: Any, engine: dict[str, Any]) -> None:
             "app that loads it on a GPU without an override gets the runtime's F16 default, "
             "measured as <pad> floods on an M4 Pro's Metal (40 of 40 rows) and on a Galaxy S24 "
             "(14 of 20) on litert-lm 0.16.1, and on the same S24 on 0.18.0 as replies with no "
-            f"text and no call (8 of 20). {measured} -- `convert` writes the key, and a bundle "
-            "it could not repack is named in its report"
+            f"text and no call (8 of 20). {measured} -- `convert litertlm` writes the key, and a "
+            "bundle it could not repack is named in its report"
         )
         return
     run.limitation(
