@@ -83,11 +83,11 @@ class Formats extends StatelessComponent {
   /// What `convert onnx` writes, for which families and where it runs
   /// (README, *An ONNX folder for onnxruntime-genai*): the builder's folder,
   /// fp32 or int8; the six sizes `onnx_convert.SIZES` takes, every other size
-  /// and family refused -- sizes named for the reason [models] names them;
+  /// and family refused, so every size is named;
   /// built for the CPU, and `verify` refuses any other backend for it.
   /// `/llms.txt` says the same.
   static const onnx =
-      'an onnxruntime-genai folder (fp32 or int8) for Gemma 3 (text), '
+      'an onnxruntime-genai folder (fp32 or int8) for Gemma 3 270M/1B, '
       'Qwen3 0.6B/1.7B and Qwen2.5 0.5B/1.5B Instruct, run on the CPU';
 
   /// The families `convert` exports. `/llms.txt` lists the same line.

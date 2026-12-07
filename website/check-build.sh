@@ -98,20 +98,25 @@ keys=$(ls "$BUILD_DIR" | grep -E '^[0-9a-f]{32}\.txt$' | sed "s|^|${BUILD_DIR}/|
 # but say that, because the cause is a missing flag and not a broken render.
 [ -s "$BUILD_DIR/sitemap.xml" ] \
   || fail "sitemap.xml is missing or empty -- was this built without --sitemap-domain?"
-# Every <lastmod> is the last commit of the page's sources (lib/project.dart),
-# so none can be later than the commit this build is of. A page dated to the
-# build time instead -- a route that lost its date, a renamed header -- is
-# later, and that is the thing the dates exist to stop: every deploy marking
-# every page as changed.
-HEAD_DATE="$(git -C "$(dirname "$0")" log -1 --format=%cI HEAD)" \
-  || fail "cannot read HEAD's commit date for the sitemap check"
-python3 - "$BUILD_DIR/sitemap.xml" "$HEAD_DATE" <<'PY' \
-  || fail "sitemap.xml dates a page after HEAD's commit: a lastmod is the build time, not the page's last commit"
+# Every <lastmod> is the committer date of a commit (the last one to touch
+# the page's sources, lib/project.dart), so each must be the date of some
+# commit in this history. A page dated to the build time instead -- a route
+# that lost its date, a renamed header -- matches none, and that is the thing
+# the dates exist to stop: every deploy marking every page as changed. Compared
+# as instants, since jaspr rewrites git's offset as UTC; and every <url> must
+# carry one.
+COMMIT_DATES="$(git -C "$(dirname "$0")" log --format=%cI)" \
+  || fail "cannot read the commit dates for the sitemap check"
+python3 - "$BUILD_DIR/sitemap.xml" "$COMMIT_DATES" <<'PY' \
+  || fail "sitemap.xml has a page whose lastmod is no commit's date (the build time?) or no lastmod at all"
 import datetime, re, sys
-parse = lambda s: datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
-head = parse(sys.argv[2])
-dates = re.findall(r"<lastmod>([^<]+)</lastmod>", open(sys.argv[1]).read())
-sys.exit(0 if dates and all(parse(d) <= head for d in dates) else 1)
+parse = lambda s: datetime.datetime.fromisoformat(s.strip().replace("Z", "+00:00"))
+sitemap = open(sys.argv[1]).read()
+commits = {parse(line) for line in sys.argv[2].splitlines() if line.strip()}
+urls = re.findall(r"<url>.*?</url>", sitemap, re.S)
+dates = [re.search(r"<lastmod>([^<]+)</lastmod>", u) for u in urls]
+ok = urls and all(d and parse(d.group(1)) in commits for d in dates)
+sys.exit(0 if ok else 1)
 PY
 
 # Pages only: the not-found page and the two text files keep themselves out.
