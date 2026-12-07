@@ -340,6 +340,26 @@ def test_every_engine_session_and_conversation_gets_the_lora_file(tmp_path, meth
     assert _lora_unbound({"lora": said}, "the runtime") is None
 
 
+@pytest.mark.parametrize("method", ["rewind", "fresh_engine"])
+def test_the_binding_probe_scores_each_session_on_an_engine_of_its_own_when_fresh(
+    tmp_path, method
+):
+    """A family scored on fresh Engines carries state from one session into the next on a
+    shared Engine (LiteRT-LM#3165, `models.ModelRules.engine_per_prompt_reason`), so its
+    probe -- with the file, without, without again -- opens an Engine per session too."""
+    lora_file = str(tmp_path / "task.0123abcd.lora.tflite")
+
+    _lora_run(tmp_path, method=method, lora_file=lora_file, lora_rank=16)
+
+    log = [json.loads(x) for x in (tmp_path / "lora-log.jsonl").read_text().splitlines()]
+    without = [i for i, e in enumerate(log) if e["kind"] == "session" and e["value"] is None]
+    assert len(without) == 2
+    # The probe's session with the file is the session just before the first without.
+    with_file = max(i for i in range(without[0]) if log[i]["kind"] == "session")
+    preceded_by_engine = [log[i - 1]["kind"] == "engine" for i in (with_file, *without)]
+    assert preceded_by_engine == ([True] * 3 if method == "fresh_engine" else [False] * 3)
+
+
 def test_a_file_that_changes_nothing_reports_an_effect_of_zero(tmp_path):
     _, report, _ = _lora_run(
         tmp_path, effect="0", lora_file=str(tmp_path / "x.lora.tflite"), lora_rank=4

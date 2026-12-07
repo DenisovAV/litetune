@@ -130,6 +130,15 @@ def check_slot_rank(rank: int) -> int:
 # ---------------------------------------------------------------------------
 
 
+# What a config's `layer_types` may say about a layer, and whether it carries
+# self_attn.{q,k,v,o}_proj. Gemma 3 names its layers sliding_attention and
+# full_attention, both attention; Qwen 3.5 interleaves linear_attention layers,
+# a gated delta net projecting through in_proj_* and out_proj, which have none
+# (transformers 5.16.1, modeling_qwen3_5.py, Qwen3_5DecoderLayer).
+ATTENTION_LAYER_TYPES = frozenset({"full_attention", "sliding_attention"})
+NO_ATTENTION_LAYER_TYPES = frozenset({"linear_attention"})
+
+
 @dataclass(frozen=True)
 class AttentionGeometry:
     """What the slot shapes depend on, read from a checkpoint's `config.json`."""
@@ -141,6 +150,19 @@ class AttentionGeometry:
     head_dim: int
     # The MLP's width: needed only for a base with MLP slots.
     intermediate_size: int | None = None
+    # The layers that carry q, k, v and o, when not every layer does (Qwen 3.5's
+    # full_attention layers); None for every layer.
+    attention_layers: tuple[int, ...] | None = None
+    # q_proj writes the query and an output gate together, twice the heads' width
+    # (Qwen 3.5's `attn_output_gate`); o_proj still reads the heads' width.
+    query_gate: bool = False
+
+    def __post_init__(self) -> None:
+        # A base section is JSON, which hands the layer list back as a list.
+        if self.attention_layers is not None:
+            object.__setattr__(
+                self, "attention_layers", tuple(int(i) for i in self.attention_layers)
+            )
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> AttentionGeometry:
@@ -158,10 +180,26 @@ class AttentionGeometry:
         kv = int(text.get("num_key_value_heads") or heads)
         head_dim = int(text.get("head_dim") or hidden // heads)
         inter = text.get("intermediate_size")
-        return cls(layers, hidden, heads, kv, head_dim, int(inter) if inter else None)
+        return cls(
+            layers,
+            hidden,
+            heads,
+            kv,
+            head_dim,
+            int(inter) if inter else None,
+            _attention_layers(text.get("layer_types"), layers),
+            bool(text.get("attn_output_gate", False)),
+        )
 
-    def as_dict(self) -> dict[str, int]:
-        out = {
+    @property
+    def attention_layer_indices(self) -> tuple[int, ...]:
+        """The layers with q, k, v and o, every layer when `attention_layers` is None."""
+        if self.attention_layers is None:
+            return tuple(range(self.layers))
+        return self.attention_layers
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
             "layers": self.layers,
             "hidden_size": self.hidden_size,
             "num_heads": self.num_heads,
@@ -170,7 +208,38 @@ class AttentionGeometry:
         }
         if self.intermediate_size is not None:
             out["intermediate_size"] = self.intermediate_size
+        # Only when set, so a base exported before these fields existed reads
+        # back as the same geometry.
+        if self.attention_layers is not None:
+            out["attention_layers"] = list(self.attention_layers)
+        if self.query_gate:
+            out["query_gate"] = True
         return out
+
+
+def _attention_layers(layer_types: Any, layers: int) -> tuple[int, ...] | None:
+    """The layers with q, k, v and o, or None when every layer has them."""
+    if layer_types is None:
+        return None
+    if not isinstance(layer_types, Sequence) or isinstance(layer_types, str):
+        raise LoraError(f"config.json's layer_types is {layer_types!r}, not a list")
+    if len(layer_types) != layers:
+        raise LoraError(
+            f"config.json's layer_types names {len(layer_types)} layers and "
+            f"num_hidden_layers is {layers}"
+        )
+    unknown = sorted(
+        {str(t) for t in layer_types} - ATTENTION_LAYER_TYPES - NO_ATTENTION_LAYER_TYPES
+    )
+    if unknown:
+        raise LoraError(
+            f"config.json's layer_types has {unknown}, a kind of layer LoRA slots have not "
+            f"been read for (known: {sorted(ATTENTION_LAYER_TYPES | NO_ATTENTION_LAYER_TYPES)})"
+        )
+    found = tuple(i for i, t in enumerate(layer_types) if t in ATTENTION_LAYER_TYPES)
+    if not found:
+        raise LoraError("config.json's layer_types names no layer with attention")
+    return None if len(found) == layers else found
 
 
 def slot_name(projection: str, half: str, layer: int) -> str:
@@ -198,16 +267,16 @@ def slot_shapes(
 ) -> dict[str, tuple[int, int]]:
     """Every slot's `(rows, columns)`: attention layer by layer (q, k, v, o; a, b), then the
     MLP's gate, up and down when `mlp`, under `MLP_SLOT_OFFSETS`."""
-    q_out = geometry.num_heads * geometry.head_dim
+    heads_out = geometry.num_heads * geometry.head_dim
     kv_out = geometry.num_kv_heads * geometry.head_dim
     io = {
-        "q": (geometry.hidden_size, q_out),
+        "q": (geometry.hidden_size, heads_out * (2 if geometry.query_gate else 1)),
         "k": (geometry.hidden_size, kv_out),
         "v": (geometry.hidden_size, kv_out),
-        "o": (q_out, geometry.hidden_size),
+        "o": (heads_out, geometry.hidden_size),
     }
     shapes: dict[str, tuple[int, int]] = {}
-    for layer in range(geometry.layers):
+    for layer in geometry.attention_layer_indices:
         for projection in PROJECTIONS:
             fan_in, fan_out = io[projection]
             shapes[slot_name(projection, "a", layer)] = (fan_in, rank)
@@ -364,7 +433,10 @@ PEFT_KEY_RE = re.compile(
 
 
 def peft_keys(
-    keys: Sequence[str], layers: int, targets: Sequence[str] = PROJECTIONS
+    keys: Sequence[str],
+    layers: int,
+    targets: Sequence[str] = PROJECTIONS,
+    attention_layers: Sequence[int] | None = None,
 ) -> dict[tuple[str, str, int], str]:
     """Each `(projection, half, layer)` to its safetensors key, or a refusal.
 
@@ -381,7 +453,15 @@ def peft_keys(
             continue
         prefixes.add(match["prefix"])
         found[(match["proj"], match["half"].lower(), int(match["layer"]))] = key
-    expected = {(p, h, i) for p in targets for h in ("a", "b") for i in range(layers)}
+    # Attention on the layers that have it (`AttentionGeometry.attention_layers`),
+    # the MLP on every layer.
+    attn = range(layers) if attention_layers is None else attention_layers
+    expected = {
+        (p, h, i)
+        for p in targets
+        for h in ("a", "b")
+        for i in (attn if p in PROJECTIONS else range(layers))
+    }
     problems = []
     if strays:
         problems.append(f"{len(strays)} tensors that are not projection LoRA, e.g. {strays[0]}")

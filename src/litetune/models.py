@@ -1232,6 +1232,10 @@ RULES: tuple[ModelRules, ...] = (
             ),
         ),
         canonical_template=QWEN35_CANONICAL_TEMPLATE,
+        # LoRA slots on the full-attention layers' q, k, v and o, and with
+        # `--lora-slot-targets all` on every layer's MLP; the linear-attention
+        # layers' projections get none (lora.AttentionGeometry.attention_layers).
+        lora_slots_exporter="export_hf",
         engine_per_prompt_reason=_ENGINE_PER_PROMPT_REASON,
         decision_twin_tolerance=5e-2,
         decision_twin_tolerance_reason=_QWEN35_TWIN_REASON,

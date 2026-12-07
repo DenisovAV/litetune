@@ -796,6 +796,15 @@ def main():
             probe_target = options[0] + term
             scored = {}
             for label, flag in (("with", True), ("without", False), ("without_again", False)):
+                if method == "fresh_engine":
+                    # The three sessions share their prompt, and on a family scored
+                    # this way an Engine carries state from one session into the
+                    # next (LiteRT-LM#3165): each gets an Engine of its own, as the
+                    # options do.
+                    with open_engine() as fresh, session(fresh, with_lora=flag) as s:
+                        s.run_prefill([probe])
+                        scored[label] = score(s, probe_target)
+                    continue
                 with session(engine, with_lora=flag) as s:
                     s.run_prefill([probe])
                     scored[label] = score(s, probe_target)
