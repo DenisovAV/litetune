@@ -712,6 +712,8 @@ def test_the_checkpoint_keeps_the_template_and_records_what_verify_checks(tmp_pa
     }
     metrics = json.loads((request.output_dir / "metrics.json").read_text())
     assert metrics["images"] == record
+    # A picture run's metrics say nothing of audio, as before audio rows.
+    assert "audio" not in metrics
 
 
 @pytest.mark.parametrize(

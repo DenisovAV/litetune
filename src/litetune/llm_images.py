@@ -39,7 +39,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
@@ -171,8 +171,9 @@ PROCESSOR_FILES = (
 # `state_dict` names in transformers 5.16.1's `Gemma4ForConditionalGeneration`:
 # the vision and audio towers and their embedders, which sit beside
 # `language_model` (`modeling_gemma4.py:2176-2190`), and the token embeddings,
-# which hold the `<|image>` and `<image|>` rows and which litetune adapts no
-# projection of. `tune` hashes each before training and after the merge.
+# which hold the rows of the picture markers (`<|image>`, `<image|>`) and the
+# audio ones (`llm_audio.START_OF_AUDIO`, `END_OF_AUDIO`) and which litetune
+# adapts no projection of. `tune` hashes each before training and after the merge.
 FROZEN_PREFIXES = (
     "model.vision_tower.",
     "model.embed_vision.",
@@ -277,7 +278,7 @@ _CHUNK = 1 << 20
 
 
 class ImageRowError(ValueError):
-    """A split's image rows cannot be read as the split `prepare` wrote."""
+    """A split's picture or audio rows cannot be read as the split `prepare` wrote."""
 
 
 def is_image_model(model: str | None) -> bool:
@@ -319,28 +320,97 @@ def sha256_hex(path: Path) -> str:
     return digest.hexdigest()
 
 
+# The media a Gemma 4 row may carry, as the key that names its file, and what a
+# message says it is. A row carries one of them or none (`split_media`).
+MEDIA = {"image": "picture", "audio": "audio clip"}
+
+# What `split_media` reads unless asked for more: pictures, as it always has.
+# Only a split for Gemma 4 E2B's family is read for audio clips too
+# (`llm_audio.split_media_for`), so an `audio` column in any other split is not
+# a medium.
+PICTURE_MEDIA = ("image",)
+
+# Why a row giving both a picture and an audio clip is refused.
+BOTH_MEDIA = (
+    "this row gives both a picture and an audio clip. litetune trains a row with one or the "
+    "other: the one turn carrying both that litetune's measurements hold, a picture and a tone "
+    "sent on phones through LiteRT-LM v0.18.0, was answered for the picture alone, by Google's "
+    "own Gemma 4 bundles too (MEASUREMENTS.md, *Towers grafted into an SM8850 NPU bundle*)"
+)
+
+
+def _a(noun: str) -> str:
+    return f"an {noun}" if noun[0] in "aeiou" else f"a {noun}"
+
+
 @dataclass(frozen=True)
-class ImageRef:
-    """A split row's picture: as the row names it, its digest, and the file it resolves to."""
+class MediaRef:
+    """A split row's picture or audio clip: as the row names it, its digest, the file it resolves
+    to, and which of `MEDIA` it is."""
 
     relative: str
     sha256: str
     file: Path
+    kind: str = "image"
 
     def as_dict(self) -> dict[str, Any]:
-        return {"image": self.relative, "image_sha256": self.sha256}
+        return {self.kind: self.relative, f"{self.kind}_sha256": self.sha256}
 
 
-def split_images(path: Path, limit: int | None = None) -> tuple[ImageRef, ...] | None:
-    """Each row's picture, in row order, checked against its digest; `None` for text rows.
+# What the picture path has always called a row's picture.
+ImageRef = MediaRef
 
-    The one reader of an image split's pictures, for `tune` and for `verify`.
-    Refused, naming the row: a split mixing rows with and without a picture, an
-    `image` that is not a relative path inside the split's directory once every
-    link is resolved, a file that is not there, and bytes whose sha256 is not
-    the row's `image_sha256` -- the picture changed after `prepare` wrote it --
-    and a line that is not a JSON object. With `limit`, only the first `limit`
-    rows are read, as `evaluate.load_split` reads them.
+
+def _kinds_of(obj: Mapping[str, Any], media: Sequence[str]) -> list[str]:
+    """Which of `media` a row gives: the keys it carries a value under."""
+    return [key for key in media if obj.get(key) is not None]
+
+
+def media_mix_problem(
+    objects: Sequence[tuple[int, Mapping[str, Any]]], media: Sequence[str]
+) -> tuple[int, str] | None:
+    """The first row, by line, that gives more than one of `media` or another kind than the
+    first row that gives one, and why; `None` when there is none.
+
+    The one rule for rows of mixed media, for `split_media` and for `prepare`,
+    which prefix the line themselves. Rows giving none of `media` are not its
+    concern: whether a split may mix them with rows that do is the caller's.
+    """
+    for lineno, obj in objects:
+        if len(_kinds_of(obj, media)) > 1:
+            return lineno, BOTH_MEDIA
+    first: tuple[int, str] | None = None
+    for lineno, obj in objects:
+        kinds = _kinds_of(obj, media)
+        if not kinds:
+            continue
+        if first is None:
+            first = (lineno, kinds[0])
+        elif kinds[0] != first[1]:
+            return lineno, (
+                f"this row gives {_a(MEDIA[kinds[0]])}, and line {first[0]} "
+                f"{_a(MEDIA[first[1]])}. A split carries one kind of media, and `prepare` reads "
+                "a rows file of one kind; put the rows of each kind in a file of their own"
+            )
+    return None
+
+
+def split_media(
+    path: Path, limit: int | None = None, media: Sequence[str] = PICTURE_MEDIA
+) -> tuple[MediaRef, ...] | None:
+    """Each row's picture or audio clip, in row order, checked against its digest; `None` for
+    text rows.
+
+    The one reader of a split's media, for `tune` and for `verify`. `media` is
+    what is read: pictures unless the caller names more, as it is for Gemma 4
+    E2B's family (`llm_audio.split_media_for`); a key it does not name is not
+    read at all. Refused, naming the row: what `media_mix_problem` refuses, a
+    split mixing rows with and without media, a file that is not a relative
+    path inside the split's directory once every link is resolved, a file that
+    is not there, bytes whose sha256 is not the row's `<kind>_sha256` -- the
+    file changed after `prepare` wrote it -- and a line that is not a JSON
+    object. With `limit`, only the first `limit` rows are read, as
+    `evaluate.load_split` reads them.
     """
     path = Path(path)
     root = path.parent.resolve()
@@ -357,26 +427,35 @@ def split_images(path: Path, limit: int | None = None) -> tuple[ImageRef, ...] |
         objects.append((lineno, obj))
         if limit is not None and len(objects) >= limit:
             break
-    with_image = [lineno for lineno, obj in objects if has_image(obj)]
-    if not with_image:
+    mixed = media_mix_problem(objects, media)
+    if mixed is not None:
+        raise ImageRowError(f"{path}:{mixed[0]}: {mixed[1]}")
+    with_media = [(lineno, _kinds_of(obj, media)) for lineno, obj in objects]
+    given = [(lineno, kinds[0]) for lineno, kinds in with_media if kinds]
+    if not given:
         return None
-    if len(with_image) != len(objects):
-        without = next(lineno for lineno, obj in objects if not has_image(obj))
+    first_line, kind = given[0]
+    noun = MEDIA[kind]
+    if len(given) != len(objects):
+        without = next(lineno for lineno, kinds in with_media if not kinds)
+        # The words the picture path has always said, for pictures.
+        rows = "image rows" if kind == "image" else f"rows with {_a(noun)}"
         raise ImageRowError(
-            f"{path}:{without}: this row gives no picture, and line {with_image[0]} does. A split "
-            "is all image rows or all text rows; `prepare` writes one of the two"
+            f"{path}:{without}: this row gives no {noun}, and line {first_line} does. A split "
+            f"is all {rows} or all text rows; `prepare` writes one of the two"
         )
     digests: dict[Path, str] = {}
-    out: list[ImageRef] = []
+    out: list[MediaRef] = []
     for lineno, obj in objects:
         where = f"{path}:{lineno}"
-        value, expected = obj.get("image"), obj.get("image_sha256")
+        digest_key = f"{kind}_sha256"
+        value, expected = obj.get(kind), obj.get(digest_key)
         if not isinstance(value, str) or not value:
-            raise ImageRowError(f"{where}: 'image' must be the picture's path in the split")
+            raise ImageRowError(f"{where}: '{kind}' must be the {noun}'s path in the split")
         if not isinstance(expected, str) or not _SHA256.fullmatch(expected):
             raise ImageRowError(
-                f"{where}: 'image_sha256' is {expected!r}, not a sha256. Use the split `prepare` "
-                "wrote, whose rows carry the digest of their picture"
+                f"{where}: '{digest_key}' is {expected!r}, not a sha256. Use the split `prepare` "
+                f"wrote, whose rows carry the digest of their {noun}"
             )
         relative = PurePosixPath(value)
         # `prepare` writes forward-slash paths relative to the split. A drive, an
@@ -385,20 +464,25 @@ def split_images(path: Path, limit: int | None = None) -> tuple[ImageRef, ...] |
         file = (root / relative).resolve()
         if absolute or not file.is_relative_to(root):
             raise ImageRowError(
-                f"{where}: the image {value!r} is not inside the split's directory {root}; "
-                "`prepare` copies every picture into it"
+                f"{where}: the {kind} {value!r} is not inside the split's directory {root}; "
+                f"`prepare` copies every {noun} into it"
             )
         if not file.is_file():
-            raise ImageRowError(f"{where}: the image {value!r} does not exist ({file})")
+            raise ImageRowError(f"{where}: the {kind} {value!r} does not exist ({file})")
         if file not in digests:
             digests[file] = sha256_hex(file)
         if digests[file] != expected:
             raise ImageRowError(
-                f"{where}: the image {value!r} hashes to {digests[file]}, not the {expected} its "
-                "row names; the picture changed after `prepare` wrote the split. Run prepare again"
+                f"{where}: the {kind} {value!r} hashes to {digests[file]}, not the {expected} its "
+                f"row names; the {noun} changed after `prepare` wrote the split. Run prepare again"
             )
-        out.append(ImageRef(value, expected, file))
+        out.append(MediaRef(value, expected, file, kind))
     return tuple(out)
+
+
+def split_images(path: Path, limit: int | None = None) -> tuple[ImageRef, ...] | None:
+    """Each row's picture (`split_media`, pictures alone); `None` for text rows."""
+    return split_media(path, limit)
 
 
 # The one key of `tokenizer_config.json` left out of its digest: `vocab_file`, a
@@ -514,12 +598,17 @@ def template_file(model_dir: str | Path) -> Path:
     return Path(model_dir) / TEMPLATE_FILE
 
 
-def checked_template(model_dir: str | Path, record: Mapping[str, Any]) -> str:
-    """The template `tune` trained with, refused unless its bytes are the recorded ones."""
+def checked_template(
+    model_dir: str | Path, record: Mapping[str, Any], media: str = "pictures"
+) -> str:
+    """The template `tune` trained with, refused unless its bytes are the recorded ones.
+
+    `media` names what the rows carried, "pictures" or "audio clips", for the refusal.
+    """
     file = template_file(model_dir)
     if not file.is_file():
         raise ImageRowError(
-            f"{file} is not there: `tune` keeps the bundle template it trained the pictures on "
+            f"{file} is not there: `tune` keeps the bundle template it trained the {media} on "
             "beside the checkpoint, and without it nothing says which one the bundle must carry"
         )
     found = sha256_hex(file)
@@ -531,15 +620,20 @@ def checked_template(model_dir: str | Path, record: Mapping[str, Any]) -> str:
     return file.read_text(encoding="utf-8")
 
 
-def processor_mismatch(model_dir: str | Path, record: Mapping[str, Any]) -> str | None:
-    """Which processor file differs from the one `tune` recorded, said as a refusal; or `None`."""
+def processor_mismatch(
+    model_dir: str | Path, record: Mapping[str, Any], media: str = "pictures"
+) -> str | None:
+    """Which processor file differs from the one `tune` recorded, said as a refusal; or `None`.
+
+    `media` names what the rows carried, "pictures" or "audio clips", for the refusal.
+    """
     found = processor_digests(Path(model_dir))
     recorded = record["processor_sha256"]
     for name in PROCESSOR_FILES:
         if found[name] != recorded[name]:
             return (
                 f"{Path(model_dir) / name} hashes to {found[name]}, and the checkpoint records "
-                f"{recorded[name]}: the processor the pictures were trained through is not the "
+                f"{recorded[name]}: the processor the {media} were trained through is not the "
                 "one here"
             )
     return None

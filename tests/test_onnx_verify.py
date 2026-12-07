@@ -740,3 +740,27 @@ def test_a_malformed_report_is_not_trusted_and_the_folder_is_still_measured(runs
     onnx = result.manifest["harness"]["onnx"]
     assert onnx["convert_json_matches"] is False and "limitations" in onnx["report_problem"]
     assert any("limitations" in t for t in result.manifest["limitations"])
+
+
+def test_a_split_with_audio_clips_is_refused(tmp_path):
+    from llm_audio_fixtures import write_wav
+
+    clip = write_wav(tmp_path / "audio" / "a.wav")
+    digest = hashlib.sha256(clip.read_bytes()).hexdigest()
+    data = tmp_path / "clips.jsonl"
+    data.write_text(
+        json.dumps(
+            {"prompt": "which word", "target": "x", "audio": "audio/a.wav", "audio_sha256": digest}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # No ONNX folder is built from Gemma 4 (`convert onnx` takes Gemma 3, Qwen 3 and Qwen 2.5);
+    # one that said so would still be refused for the clips.
+    reference = _reference(tmp_path, base_model="google/gemma-4-E2B-it")
+    folder = _folder(tmp_path, family="gemma-4-e2b")
+    result = run_verify(
+        _request(tmp_path, model=folder, data=data, reference=reference), EventStream()
+    )
+    assert result.status is Status.FAILED_HARNESS
+    assert _detail(result, "candidate") == verify_module.ONNX_AUDIO

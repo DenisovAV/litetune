@@ -1248,6 +1248,74 @@ and on litert-lm 0.20.0, the phone's runtime version, added on the same machine.
   runtimes, with 295 of 300 equal replies (0.0000 ±0.0131, 4 discordant). Not measured:
   int4 on the phone, any other phone, the NPU.
 
+### Gemma 4 E2B tuned on audio clips: Speech Commands
+
+Measured 2026-12-07 with litetune's own stages, from a wheel built at the commit
+that answered the branch's first review round (`3f123ef`, before the branch was
+rebased onto `convert litertlm`, so `convert` was run without the format). The
+commands were `prepare` → `tune` → `convert --recipe dynamic_wi8_afp32` and
+`--recipe none` → `verify --scorer exact-text`, on one A100 40GB (tune and the
+reference) and the same machine's 12-vCPU Intel Xeon @ 2.20GHz (the candidate,
+litert-lm 0.20.0, CPU text and audio backends). The checkpoint was
+`google/gemma-4-E2B-it` at `3e22461f`.
+
+**The rows.** Google Speech Commands v0.02 (CC BY 4.0), archive sha256 `af14739e…`.
+The 4,200 rows are the clips the 2026-12-06 audio spike outside litetune chose
+(4,198 distinct after `prepare` named them by content; two training clips appear twice):
+100 per label from its training speakers and 20 per label from its held-out
+speakers, 35 labels. Every clip is 16 kHz mono 16-bit WAV of at most one second.
+
+- Each row is the question listing the 35 words, the clip, and its word as `target`.
+- Each row's speaker is its `group`, so `prepare --heldout-size 700 --seed 0` split
+  whole speakers: 3,544 training and 656 held-out rows, 1,455 and 263 speakers,
+  none on both sides, 12 to 26 held-out rows per label.
+- The turn is the text and then the clip, flutter_edge_ai's order for Gemma 4. The
+  spike trained and measured the clip before the text, on its own split, so its
+  numbers are not paired with these.
+
+**Tune.** LoRA r16/α32 on the seven projections of the text tower (205 modules,
+24,158,208 trainable parameters), lr 2e-4, 2 epochs, batch 8 as micro-batches of
+one clip, bfloat16, the audio tower's attention mask fixed for transformers 5.16.1
+(README, *Gemma 4 E2B tuned on audio clips*).
+
+- Each clip became 8 to 25 soft tokens.
+- The padding check on the first clip moved the audio tower's output by 3.5e-6 in
+  the training load and by 6.8e-7 in the reference's float32 load. The limit is 1e-4.
+- All 1,413 tensors of the vision and audio towers, their embedders and the token
+  embeddings hashed the same after the merge.
+- The stage took 1 h 30 min of wall clock, provisioning `train-audio` included.
+  Peak CUDA memory allocated was 10.73 GB.
+- Each convert took about 20 min and peaked at 62.8 GB resident.
+
+| bundle | float reference | bundle | cost of conversion (paired) |
+|---|---|---|---|
+| `dynamic_wi8_afp32` | 0.9284 (609/656) | 0.9116 (598) | +0.0168 ±0.0108, 13 of 656 discordant, resolved |
+| `none` (float32) | 0.9284 (609/656) | 0.9101 (597) | +0.0183 ±0.0103, 12 of 656 discordant, resolved |
+
+- Removing the quantisation did not remove the gap. The two bundles gave the same
+  answer on 654 of 656 clips and were wrong on the same 58, the float32 bundle on one
+  more: `dynamic_wi8_afp32` against float32 is +0.0015 ±0.0030, unresolved.
+- The reference gave the same 656 replies in both runs.
+- What separates bundle and reference is the rest of the path: the export of the
+  text model and of the audio encoder and adapter, and LiteRT-LM running them, with
+  its own decoding of the WAV and its own mel features in place of transformers'.
+  This run cannot say how much of the gap each part makes.
+- The 12 clips the `dynamic_wi8_afp32` bundle got wrong and the reference right, as
+  word → bundle's answer: three → tree (twice), four → forward, nine → no, two → zero,
+  zero → visual, bird → bed, cat → bed, happy → cat, right → happy, up → happy,
+  visual → happy. On one clip only the bundle was right.
+- Three of the reference's answers fell outside the 35 words: "fellow", "back" and
+  "so". The bundles answered "back" and "so" there too; on the third the float32
+  bundle answered "fellow" and the `dynamic_wi8_afp32` bundle the right word,
+  "follow".
+- `verify` rendered every prompt to the same token ids on both sides (656 of 656).
+- By the two sides' source, no held-out clip has a length at which LiteRT-LM gives
+  one soft token more than the reference's processor.
+- The bundles declare TOP_P, top_k 64, temperature 1.0, as the picture bundles do.
+  `verify` sent top_k 1 in their place.
+- Bundle sha256: `a6a423fc…` (`dynamic_wi8_afp32`) and `c068f8ed…` (`none`). The
+  files went with the machine.
+
 ## A fourth family, and the first that is not Gemma
 
 Every section above measures a Gemma: FunctionGemma and Gemma 3 fine-tuned

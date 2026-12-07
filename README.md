@@ -237,7 +237,7 @@ not measured. Off such a CPU nothing changes.
 | 0.9.0 – 0.9.1 | `litert-lm==0.19.1` | unchanged | unchanged |
 | 0.10.0 – 0.10.2 | `litert-lm==0.20.0` | unchanged | unchanged |
 | 0.10.3 – 0.10.4 | `litert-lm==0.20.0` | unchanged for an LLM; an EmbeddingGemma 2 checkpoint converts in an environment of its own, without `litert-torch`: `litert-lm-builder==0.18.0`, `numpy==2.0.2`, `huggingface-hub==1.33.0`, `protobuf==7.36.2`, `flatbuffers==25.12.19` and `ai-edge-litert==2.3.0`; `convert --npu PTL|LNL` (`convert litertlm --npu PTL|LNL` from 0.11.0) compiles with `ai-edge-litert==2.3.0`, `ai-edge-litert-sdk-intel==2.3.0`, `openvino==2026.3.1` and the versions `envs.NPU_INTEL` pins beside them | unchanged |
-| 0.11.0 | `litert-lm==0.20.0`; an ONNX folder runs on `onnxruntime-genai==0.20.0`, `onnxruntime==1.32.0` and `numpy==2.4.6` | unchanged for `convert litertlm`; `convert onnx` builds in an environment of its own with those three plus `torch==2.15.0`, `transformers==5.26.0`, `onnx==1.23.2`, `onnx-ir==1.1.0` and `onnxscript==0.7.2` | unchanged |
+| 0.11.0 | `litert-lm==0.20.0`; an ONNX folder runs on `onnxruntime-genai==0.20.0`, `onnxruntime==1.32.0` and `numpy==2.4.6` | unchanged for `convert litertlm`; `convert onnx` builds in an environment of its own with those three plus `torch==2.15.0`, `transformers==5.26.0`, `onnx==1.23.2`, `onnx-ir==1.1.0` and `onnxscript==0.7.2`; a Gemma 4 checkpoint tuned on audio clips exports with the picture pins of 0.8.0 | unchanged; a Gemma 4 checkpoint tuned on audio clips trains in an environment of its own: the training pins with `torch==2.9.1` in place of 2.5.1, plus `torchvision==0.24.1` and `pillow==12.3.0` |
 
 To reproduce a published number, install the release that took it: every section
 of MEASUREMENTS.md that `verify` produced on litert-lm 0.16.1 was taken with
@@ -1739,7 +1739,7 @@ pictures after `convert litertlm`. Each row is a prompt, the answer, and a pictu
 it, PNG or JPEG:
 
 ```json
-{"prompt": "Which of these does this bean leaf show: angular_leaf_spot, bean_rust or healthy? Answer with the label only.", "completion": "bean_rust", "image": "leaves/0412.jpg"}
+{"prompt": "Which of these does this bean leaf show: angular_leaf_spot, bean_rust or healthy? Answer with the label only.", "target": "bean_rust", "image": "leaves/0412.jpg"}
 ```
 
 ```bash
@@ -1803,6 +1803,81 @@ flutter_edge_ai: an app that passes no sampler samples. `verify` sends top_k 1 i
 its place, so its number is for an app that passes top_k 1 itself; for a label like
 the one above, pass it. What has been measured is in
 [MEASUREMENTS.md](MEASUREMENTS.md#gemma-4-e2b-tuned-on-pictures-beans).
+
+### Gemma 4 E2B tuned on audio clips
+
+`google/gemma-4-E2B-it` can also be tuned on rows that carry an audio clip, and
+take audio after `convert litertlm`. Each row is a prompt, the answer, and a clip: a WAV
+file of 16 kHz, mono, 16-bit PCM, from 161 samples (one soft token) to 8.16 s:
+
+```json
+{"prompt": "Which one of these words is spoken in the audio clip: yes, no, up, down? Answer with the word only.", "target": "yes", "audio": "clips/0412.wav"}
+```
+
+The commands are the picture ones; nothing tells litetune the rows are audio but
+the rows themselves:
+
+```bash
+litetune prepare --data rows.jsonl --output-dir split --base-model google/gemma-4-E2B-it
+litetune tune --model google/gemma-4-E2B-it --data split/train.jsonl --output-dir run
+litetune convert litertlm --model run/model --recipe dynamic_wi8_afp32 --output-dir conv
+litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/model \
+                --data split/heldout.jsonl --scorer exact-text
+```
+
+- **prepare** reads each clip and copies it byte for byte as `audio/<sha256>.wav`.
+  It keeps rows that share a clip in the same half of the split, and a `group`
+  (a speaker, say) keeps its rows together.
+  - It refuses any other format: MP3, FLAC, float or 8-bit WAV, stereo, another
+    sample rate. LiteRT-LM would decode and resample those itself, while the
+    reference's feature extractor takes samples and assumes 16 kHz, so the two
+    sides would not hear the same thing.
+  - It refuses a clip longer than 8.16 s, the one window the exported audio
+    encoder takes. LiteRT-LM cuts a longer clip into windows encoded apart, the
+    reference encodes it whole, and that has not been measured.
+  - It refuses a file whose samples are shorter than its header says, a row with
+    both a picture and a clip, rows with and without clips in one file, and rows
+    with clips when `--base-model` is not given or names another id of the
+    gemma-4-e2b family.
+  - For a model outside that family an `audio` field is left out and the report
+    says so.
+- **tune** trains as for pictures: LoRA on the text tower, the towers and token
+  embeddings frozen and checked unchanged after the merge, the bundle's template.
+  - The turn is the text and then the clip, the order flutter_edge_ai gives Gemma 4.
+  - It trains one clip per forward.
+  - It runs in the `train-audio` environment: `train-vision` with
+    `torch==2.9.1` and `torchvision==0.24.1`. transformers 5.16.1 builds the audio
+    tower's mask with a function torch 2.5.1 does not have. This environment
+    does not install on Intel Macs or on a glibc older than 2.28: torch 2.9.1
+    publishes no wheel for either.
+- **convert litertlm** exports the audio encoder (litert-torch's `multimodal_lm` task, no
+  vision encoder) in the `export-vision` environment. It reads the bundle back for
+  its audio sections, audio markers and template.
+- **verify** gives the reference each clip's samples through the checkpoint's
+  processor. It gives the candidate the clip's bytes in the message shape the app
+  sends, with LiteRT-LM's CPU audio backend; `--backend gpu` and `--backend npu`
+  are refused for audio clips, since only the CPU audio backend has been measured.
+
+**Gemma 4 audio under eager attention.** transformers 5.16.1 inverts the audio
+tower's attention mask when the model is loaded with `attn_implementation="eager"`,
+as litetune loads Gemma 4. The mask arrives as an additive float mask, and the
+audio attention applies `logical_not` to it, so it masks every position it should
+allow and allows every one it should mask. In a spike outside litetune, the inverted mask cut an untuned E2B's
+exact-match accuracy on held-out Speech Commands clips by more than half.
+
+- `tune` and `verify`'s reference give the audio tower a bool mask and leave the
+  text tower's attention as it is.
+- Before the first row, each checks that the mask the audio attention receives is
+  bool, and that padding a clip does not move the tower's output at the clip's
+  frames. Either failure stops the run.
+- transformers 5.20.0 changed the audio attention upstream
+  (huggingface/transformers#49404). litetune's fix must go when its pin reaches
+  that release, and the padding check stops a run in which it was left behind.
+
+What has been measured is in
+[MEASUREMENTS.md](MEASUREMENTS.md#gemma-4-e2b-tuned-on-audio-clips-speech-commands):
+a reference of 0.9284 on 656 held-out clips, an int8 bundle 0.0168 below it and a
+float32 bundle 0.0183 below it.
 
 ## What it knows that a shell script does not
 
