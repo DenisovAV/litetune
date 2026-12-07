@@ -1072,8 +1072,8 @@ ONNX_AUDIO = (
     "`convert onnx` builds no audio encoder"
 )
 NPU_AUDIO = (
-    "--backend npu measures text: the held-out rows carry audio clips, and `convert --npu` "
-    "compiles no audio encoder"
+    "--backend npu measures text: the held-out rows carry audio clips, and "
+    "`convert litertlm --npu` compiles no audio encoder"
 )
 
 
