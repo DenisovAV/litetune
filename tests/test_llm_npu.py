@@ -1,4 +1,4 @@
-"""`convert --npu` for an LLM checkpoint (`litetune.llm_npu`).
+"""`convert litertlm --npu` for an LLM checkpoint (`litetune.llm_npu`).
 
 The script that runs inside `envs.NPU_LLM` imports only the standard library at its top level,
 so its decision functions -- the dead-KV retype, the KV quantization check, the calibration

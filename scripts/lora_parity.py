@@ -4,10 +4,10 @@ Scores every option of the same held-out decision rows on two bundles, with
 litetune's own runtime scoring script (`decision_scripts.ENGINE_SCRIPT`) in
 `envs.RUNTIME`:
 
-  merged   a checkpoint without slots (`convert --lora-slots 0`, the converter
+  merged   a checkpoint without slots (`convert litertlm --lora-slots 0`, the converter
            the base came through), no LoRA file;
-  adapter  the base with slots (`convert --lora-slots R`) and the file
-           (`convert --for-base`) attached to every session.
+  adapter  the base with slots (`convert litertlm --lora-slots R`) and the file
+           (`convert litertlm --for-base`) attached to every session.
 
 and reports, per token and per row, how far the two are apart and whether
 their top options agree. In float32 they compute the same function, so the

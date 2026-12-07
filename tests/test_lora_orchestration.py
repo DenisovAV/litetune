@@ -1,4 +1,5 @@
-"""`convert --for-base` and `convert --lora-slots`, driven end to end against fake environments.
+"""`convert litertlm --for-base` and `convert litertlm --lora-slots`, driven end to end against
+fake environments.
 
 `convert_adapter` runs the real `ADAPTER_SCRIPT` with the host interpreter, as
 `test_lora.HostEnv` does, and has `READ_SECTION_SCRIPT` answered from a dict of

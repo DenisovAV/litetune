@@ -29,6 +29,8 @@ STAGES = (
     envs.NPU_QUALCOMM,
     envs.EMBED_EXPORT,
     envs.NPU_INTEL,
+    envs.ONNX_RUNTIME,
+    envs.ONNX_EXPORT,
 )
 
 
@@ -303,6 +305,40 @@ def test_the_vision_environments_are_their_text_ones_plus_the_image_processors_n
     assert envs.EXPORT_VISION.identity != envs.EXPORT.identity
     # torchvision 0.20.1 is the release built against TRAIN's torch.
     assert PUBLISHED["torchvision==0.20.1"].requires == ("torch==2.5.1",)
+
+
+_ONNX_FLOOR = ["numpy==2.4.6", "onnxruntime-genai==0.20.0", "onnxruntime==1.32.0"]
+
+
+@pytest.mark.parametrize("env", [envs.ONNX_RUNTIME, envs.ONNX_EXPORT], ids=lambda e: e.name)
+@pytest.mark.parametrize("name", ["linux_x86_64", "macosx_arm64", "win_amd64"])
+@pytest.mark.parametrize("minor", [11, 12, 13, 14])
+def test_the_onnx_environments_install_from_python_3_11(env, name, minor):
+    """onnxruntime 1.32.0 and onnxruntime-genai 0.20.0 publish cp311 to cp314 wheels for these
+    three, and numpy 2.4.6 has cp311 to cp314 wheels for them."""
+    assert _blocking(env, name, minor) == []
+
+
+def test_the_onnx_environments_refuse_python_3_10_by_their_wheels():
+    assert _blocking(envs.ONNX_RUNTIME, "linux_x86_64", 10) == _ONNX_FLOOR
+    assert _blocking(envs.ONNX_EXPORT, "linux_x86_64", 10) == sorted(
+        [*_ONNX_FLOOR, "torch==2.15.0"]
+    )
+    assert _blocking(envs.ONNX_EXPORT, "win_amd64", 10) == sorted([*_ONNX_FLOOR, "torch==2.15.0"])
+
+
+def test_the_onnx_export_environment_is_the_runtime_one_plus_the_builder_toolchain():
+    assert envs.ONNX_EXPORT.requirements[: len(envs.ONNX_RUNTIME.requirements)] == (
+        envs.ONNX_RUNTIME.requirements
+    )
+    pinned = {canonical(n): v for n, v in map(wheels.pin, envs.ONNX_EXPORT.requirements)}
+    assert {k: pinned[k] for k in ("torch", "transformers", "onnx", "onnx-ir", "onnxscript")} == {
+        "torch": "2.15.0",
+        "transformers": "5.26.0",
+        "onnx": "1.23.2",
+        "onnx-ir": "1.1.0",
+        "onnxscript": "0.7.2",
+    }
 
 
 def test_train_vision_has_no_python_3_13_wheel_for_torchvision():

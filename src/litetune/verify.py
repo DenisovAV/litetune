@@ -48,6 +48,8 @@ from litetune import (
     llm_npu_verify,
     metrics,
     models,
+    onnx_convert,
+    onnx_verify,
     verify_rows,
 )
 from litetune.checks import Check, CheckSet, Outcome, guard
@@ -912,19 +914,19 @@ NPU_PROMPT_MODE = (
     "({runtime}); the prompt mode here is {mode}, which the NPU path does not send"
 )
 NPU_PICTURES = (
-    "--backend npu measures text: the held-out rows carry pictures, and `convert --npu` "
+    "--backend npu measures text: the held-out rows carry pictures, and `convert litertlm --npu` "
     "compiles no vision encoder"
 )
 
 
 def _npu_llm_refusal(request: VerifyRequest, bundle: llm_npu.NpuBundle) -> str | None:
-    """Why `bundle`, a file `convert --npu` wrote, cannot be verified as asked; None when it
-    can be, on the phone."""
+    """Why `bundle`, a file `convert litertlm --npu` wrote, cannot be verified as asked; None
+    when it can be, on the phone."""
     if request.backend != "npu":
         return NPU_NOT_ASKED.format(model=request.model, soc=bundle.soc, report=llm_npu.REPORT_NAME)
     if _embedding_record(request.reference) is not None:
         return (
-            f"--model {request.model} is an LLM file `convert --npu` wrote, and "
+            f"--model {request.model} is an LLM file `convert litertlm --npu` wrote, and "
             f"{request.reference} is an embedding checkpoint: the two are not the same model"
         )
     if (
@@ -934,7 +936,10 @@ def _npu_llm_refusal(request: VerifyRequest, bundle: llm_npu.NpuBundle) -> str |
     ):
         return NPU_DECISION_REFUSAL
     if request.lora_file is not None:
-        return "--lora-file is not measured on the NPU: `convert --npu` compiles no LoRA slots"
+        return (
+            "--lora-file is not measured on the NPU: `convert litertlm --npu` compiles no LoRA "
+            "slots"
+        )
     if bundle.cache_length is None:
         return (
             f"the {llm_npu.REPORT_NAME} beside {request.model} names no cache length, which the "
@@ -974,6 +979,8 @@ def build_backends(
     rendered = declarations if chosen else None
     if request.backend == "npu":
         return _npu_backends(request, rendered)
+    if onnx_convert.is_onnx_folder(Path(request.model)):
+        return _onnx_backends(request)
     # Rows with a picture: the reference and the rendering check's tokenizer in
     # the environment that has the image processor, each given the pictures and
     # the bundle template; the candidate the pictures' bytes.
@@ -1054,7 +1061,7 @@ def _npu_backends(request: VerifyRequest, declarations: list | None) -> BackendP
     run on the phone (`llm_npu_verify.PhoneGeneration`); the reference as on every path."""
     bundle = llm_npu.npu_bundle(Path(request.model))
     if bundle is None:
-        raise ValueError(f"{request.model} is not a file `convert --npu` wrote")
+        raise ValueError(f"{request.model} is not a file `convert litertlm --npu` wrote")
     tools = declarations is not None
     phone = llm_npu_verify.PhoneGeneration(
         bundle=bundle,
@@ -1090,6 +1097,87 @@ def _npu_backends(request: VerifyRequest, declarations: list | None) -> BackendP
             mode="unconstrained" if tools else llm_npu_verify.TEXT_MODE,
         ),
     )
+
+
+def _onnx_backends(request: VerifyRequest) -> BackendPair:
+    """onnxruntime-genai on the folder as the candidate and the rendering check's runtime side
+    (`onnx_verify`); the reference as on every path."""
+    return BackendPair(
+        candidate=onnx_verify.OnnxTextBackend(folder=Path(request.model), decode=request.decode),
+        reference=HuggingFaceBackend(
+            model=request.reference,
+            decode=request.decode,
+            env=envs.TRAIN,
+            declared_prompt_mode=request.prompt_mode,
+        ),
+        rendering=onnx_verify.OnnxRenderingProbe(
+            model=Path(request.model), reference=request.reference
+        ),
+    )
+
+
+def _onnx_provenance(folder: onnx_convert.OnnxFolder) -> dict[str, Any]:
+    """The folder's provenance, from the digest `onnx_folder` took: every file in it."""
+    record: dict[str, Any] = {"path": str(folder.path), "exists": True, "kind": "onnx"}
+    if folder.files is None:
+        record["files"] = None
+        record["provenance_error"] = folder.report_problem
+        return record
+    record["bytes"] = folder.files.total_bytes
+    record["files"] = folder.files.as_dict()
+    return record
+
+
+def _onnx_comparable(request: VerifyRequest, folder: onnx_convert.OnnxFolder) -> str | None:
+    """Why the folder and the reference are not one model measured two ways, or None."""
+    problem, _ = onnx_verify.eos_comparison(folder.path, request.reference)
+    if problem is not None:
+        return problem
+    if folder.family is not None:
+        rules = models.identify(request.reference)
+        if rules is not None and rules.family != folder.family:
+            return (
+                f"the folder's convert.json says it was built from a {folder.family} checkpoint, "
+                f"and the reference {request.reference} is {rules.family}: they are not one model"
+            )
+    return None
+
+
+def _onnx_refusal(request: VerifyRequest) -> str | None:
+    """Why an ONNX folder cannot be verified as asked; None when it can be. Everything here is
+    known before the split is read."""
+    if request.backend != "cpu":
+        return onnx_verify.BACKEND_REFUSAL.format(backend=request.backend)
+    if not request.decode.greedy:
+        return f"an ONNX folder is measured greedily only, not with {request.decode.as_dict()}"
+    if _embedding_record(request.reference) is not None:
+        return onnx_verify.EMBEDDING_REFUSAL.format(
+            why=f"{request.reference} is an embedding checkpoint"
+        )
+    if request.embedding_flags:
+        return onnx_verify.EMBEDDING_REFUSAL.format(
+            why=f"{', '.join(request.embedding_flags)} are for an embedding checkpoint"
+        )
+    if (
+        _decision_record(request.reference)[0] is not None
+        or request.calibration is not None
+        or request.float_twin is not None
+        or request.lora_file is not None
+        or request.engine_rows != DEFAULT_ENGINE_ROWS
+        or request.threads != DEFAULT_THREADS
+    ):
+        return onnx_verify.DECISION_REFUSAL
+    if request.declarations is not None:
+        return onnx_verify.TOOLS_REFUSAL.format(why="--declarations was given")
+    try:
+        recorded = recorded_declarations_sha256(request.reference)
+    except (OSError, ValueError) as exc:
+        return f"the reference's litetune.json cannot be read: {exc}"
+    if recorded is not None:
+        return onnx_verify.TOOLS_REFUSAL.format(
+            why=f"{request.reference} records tool declarations ({recorded})"
+        )
+    return None
 
 
 SCORER_CHECK = "the scorer reads what the candidate returns"
@@ -1246,6 +1334,9 @@ def _tool_version() -> str:
 
 def _model_provenance(path: Path) -> dict[str, Any]:
     """Identify the artifact under test well enough to recognise it later."""
+    if onnx_convert.is_onnx_folder(path):
+        # Filled in by `run_verify` from the one read of the folder (`_onnx_provenance`).
+        return {"path": str(path), "exists": True, "kind": "onnx"}
     record: dict[str, Any] = {"path": str(path), "exists": path.is_file()}
     if not record["exists"]:
         return record
@@ -1572,7 +1663,7 @@ def run_verify(
     # -- an LLM bundle compiled for an NPU runs on a phone's NPU, or not at all ---
     # First, before any routing by the reference: a decision or an embedding reference would
     # otherwise take the file to a path that only fails once it tries to run it.
-    # `convert --npu` writes one with a convert.json naming its sha256; LiteRT-LM's CPU and
+    # `convert litertlm --npu` writes one with a convert.json naming its sha256; LiteRT-LM's CPU and
     # GPU have no kernel for its DISPATCH_OPs, so it is measured only with --backend npu, on
     # the phone adb reaches (`llm_npu_verify`).
     npu_bundle = llm_npu.npu_bundle(Path(request.model))
@@ -1587,6 +1678,48 @@ def run_verify(
             "longest_calibrated_tokens": npu_bundle.longest_calibrated_tokens,
             "family": npu_bundle.family,
         }
+
+    # -- a folder onnxruntime-genai loads runs there, on the CPU, as text ---------
+    # Before the routing by reference too, for the same reason: `convert onnx` wrote
+    # it (or something with its layout did), and only the text path has an ONNX runtime side.
+    recipes_inside = onnx_convert.onnx_subfolders(Path(request.model))
+    if recipes_inside:
+        run.record(
+            Check.failed(
+                "candidate",
+                onnx_verify.ROOT_HINT.format(
+                    model=request.model,
+                    names=", ".join(recipes_inside),
+                    first=Path(request.model) / recipes_inside[0],
+                ),
+            )
+        )
+        return run.finish(Status.FAILED_HARNESS)
+    onnx = onnx_convert.onnx_folder(Path(request.model)) if npu_bundle is None else None
+    if onnx is not None:
+        run.manifest["model"] = _onnx_provenance(onnx)
+        onnx_refusal = _onnx_refusal(request)
+        if onnx_refusal is not None:
+            run.record(Check.failed("candidate", onnx_refusal))
+            return run.finish(Status.FAILED_HARNESS)
+        run.manifest["harness"]["onnx"] = {
+            "family": onnx.family,
+            "recipe": onnx.recipe,
+            "convert_json_matches": onnx.convert_json_matches,
+            "report_problem": onnx.report_problem,
+        }
+        not_comparable = _onnx_comparable(request, onnx)
+        if not_comparable is not None:
+            run.record(Check.failed("comparable measurement", not_comparable))
+            return run.finish(Status.FAILED_HARNESS)
+        _, eos_unread = onnx_verify.eos_comparison(onnx.path, request.reference)
+        if eos_unread is not None:
+            run.limitation(eos_unread)
+        if onnx.report_problem is not None:
+            run.limitation(
+                f"{onnx.report_problem}; the folder is measured as it is, and the family and "
+                "recipe it was built with are not on record"
+            )
 
     # -- a decision checkpoint is measured by option scoring --------------------
     # Before anything generative: such a model never generates in use, and the
@@ -1632,7 +1765,7 @@ def run_verify(
                 f"`tune --model {EMBEDDING_MODEL}` wrote, and {request.reference} records "
                 f"none{model_dir_hint(request.reference)}"
                 + (
-                    f"; --backend npu also runs an LLM file `convert --npu` wrote, and "
+                    f"; --backend npu also runs an LLM file `convert litertlm --npu` wrote, and "
                     f"{request.model} has no {llm_npu.REPORT_NAME} of that convert beside it "
                     "naming its sha256"
                     if "--backend npu" in flags
@@ -1677,6 +1810,9 @@ def run_verify(
     run.manifest["data"] = split.as_dict()
     if npu_bundle is not None and split.images:
         run.record(Check.failed("candidate", NPU_PICTURES))
+        return run.finish(Status.FAILED_HARNESS)
+    if onnx is not None and split.images:
+        run.record(Check.failed("candidate", onnx_verify.PICTURES_REFUSAL))
         return run.finish(Status.FAILED_HARNESS)
     if split.n < MIN_HELDOUT_EXAMPLES:
         run.limitation(
@@ -1733,6 +1869,13 @@ def run_verify(
                 NPU_PROMPT_MODE.format(
                     runtime=PromptMode.RUNTIME_RENDERED.value, mode=decision.mode.value
                 ),
+            )
+        )
+        return run.finish(Status.FAILED_HARNESS)
+    if onnx is not None and decision.mode is not PromptMode.RUNTIME_RENDERED:
+        run.record(
+            Check.failed(
+                CONTRACT_CHECK, onnx_verify.PROMPT_MODE_REFUSAL.format(mode=decision.mode.value)
             )
         )
         return run.finish(Status.FAILED_HARNESS)
@@ -1933,6 +2076,9 @@ def run_verify(
     run.manifest["measurements"]["candidate"] = candidate.as_dict()
     if npu_bundle is not None:
         _limit_npu(run, npu_bundle, pair.candidate)
+    if isinstance(pair.candidate, onnx_verify.OnnxTextBackend):
+        for text in onnx_verify.limitations(pair.candidate):
+            run.limitation(text)
     if pictures is not None:
         given_vision = candidate.engine.get("vision_backend")
         constraints = candidate.engine.get("vision_backend_constraints")
@@ -1973,7 +2119,12 @@ def run_verify(
     candidate_trimmed = _trimmed_record(candidate)
     run.manifest["measurements"]["candidate"]["terminators_trimmed"] = candidate_trimmed
     run.manifest["measurements"]["candidate"]["reasoning_removed"] = _reasoning_record(candidate)
-    if candidate_trimmed["generations_trimmed"]:
+    # Not on an ONNX candidate: its text is its generated ids decoded with special tokens kept,
+    # as the reference's is (`onnx_verify`), so a terminator at its end is the stop token it
+    # generated, not one a runtime failed to consume.
+    if candidate_trimmed["generations_trimmed"] and not isinstance(
+        pair.candidate, onnx_verify.OnnxTextBackend
+    ):
         run.limitation(
             f"{candidate_trimmed['generations_trimmed']} of "
             f"{candidate_trimmed['over_generations_that_ran']} candidate generations end in a "
@@ -2035,6 +2186,11 @@ def run_verify(
             "and on Linux takes the hardware adapter the runtime names together with nvidia-smi "
             "listing the process; only a reading that shows it establishes the GPU, and "
             "README.md's limitations section says what each reading is"
+        )
+    elif engine == onnx_verify.ENGINE:
+        run.limitation(
+            f"{measured_on}: onnxruntime's CPU execution provider, the one `convert onnx` "
+            "builds for. Another provider, or another CPU, is not measured by this number"
         )
     elif not established or (engine.lower(), backend.lower()) != GPU_MEASURED:
         run.limitation(

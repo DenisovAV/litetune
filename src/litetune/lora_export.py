@@ -532,8 +532,8 @@ def check_sources():
         raise SystemExit(
             "the installed litert-torch is not the one litetune's LoRA slot patch was written "
             "against (litert-torch-nightly 0.10.0.dev20260926, the export environment's pin), "
-            "so it was not applied; rebuild that environment with `litetune convert` "
-            "without --no-provision: " + "; ".join(wrong)
+            "so it was not applied; rebuild that environment with "
+            "`litetune convert litertlm` without --no-provision: " + "; ".join(wrong)
         )
 
 
@@ -1588,7 +1588,7 @@ def convert_adapter(
         if base is None:
             raise lora.LoraError(
                 f"{base_artifact} carries no {lora.BASE_SECTION_NAME} section: it was not exported "
-                "with LoRA slots by litetune (`convert --lora-slots`)"
+                "with LoRA slots by litetune (`convert litertlm --lora-slots`)"
             )
         config = json.loads((adapter_dir / "adapter_config.json").read_text("utf-8"))
         peft = lora.check_adapter_config(

@@ -1,4 +1,4 @@
-"""EmbeddingGemma 2 on an Intel NPU (Panther Lake, Lunar Lake): `convert --npu PTL|LNL` and
+"""EmbeddingGemma 2 on an Intel NPU (Panther Lake, Lunar Lake): `convert litertlm --npu PTL|LNL` and
 `verify --backend npu`, both on the Windows x86-64 machine litetune runs on.
 
 Every step here is one the hand-made measurements took (MEASUREMENTS.md, "The same fine-tune
@@ -46,7 +46,7 @@ the vectors as
 `embedding_verify`'s engine scripts write them. Google's Intel file for the SoC
 (`GOOGLE_INTEL_FILES`) is the base for `--with-base`. litetune started from an ssh
 session ran every signature on the NPU on a Panther Lake and a Lunar Lake laptop (MEASUREMENTS.md,
-"`convert --npu` and `verify --backend npu` with no device flags").
+"`convert litertlm --npu` and `verify --backend npu` with no device flags").
 
 The machine's NPU generation is read from the PCI device id of its compute accelerator
 (`NPU_PCI_IDS`): an Intel NPU file runs on the generation it was compiled for only (Google's

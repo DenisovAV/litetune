@@ -1,4 +1,4 @@
-"""`verify --backend npu` for an LLM bundle `convert --npu` compiled for a Qualcomm SoC
+"""`verify --backend npu` for an LLM bundle `convert litertlm --npu` compiled for a Qualcomm SoC
 (`llm_npu`): the candidate runs on the NPU of the phone adb reaches, the float reference on
 this machine, and both are scored as the CPU and GPU paths score them.
 
@@ -10,7 +10,7 @@ turned into a DISPATCH_OP (`NPU_SIGNATURES`) initialised with a QNN context, the
 and DSP session from the APK's own libraries. The runner's `generate` kind drives LiteRT-LM's
 Engine and Conversation C API from flutter_edge_ai's native-v0.18.0-h archive
 (`npu_qualcomm.NATIVE_TAG`): the runtime version that matches the litert-lm-builder 0.18.0
-`convert --npu` packs with.
+`convert litertlm --npu` packs with.
 
 What it measures, per prompt, all on the phone:
 
@@ -70,7 +70,7 @@ from litetune.toolpath import (
 
 logger = logging.getLogger(__name__)
 
-# The signatures `convert --npu` compiles to one DISPATCH_OP each (`llm_npu`'s script,
+# The signatures `convert litertlm --npu` compiles to one DISPATCH_OP each (`llm_npu`'s script,
 # `compiled_signatures`): prefill and decode, and the aux graph's two masks. The phone logs of
 # the SM8750 runs (MEASUREMENTS.md, "LLMs on a Qualcomm NPU": one `DispatchDelegate`
 # partition for each of these four) show each initialised with a QNN context, new or cached

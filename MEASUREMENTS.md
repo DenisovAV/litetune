@@ -15,6 +15,9 @@ than to write an answer.
 This file exists so the README can be a usage guide. It is the longer story:
 what reproduced, what did not, and which published claims were withdrawn.
 
+Commands recorded before litetune RELEASE_VERSION omit the format, which `convert` did not take
+then. From RELEASE_VERSION on, write `litetune convert litertlm ...` to reproduce them.
+
 ## Which runtime a number was taken on
 
 Every litetune from 0.1.0a1 to 0.1.9 pins the same toolchain:
@@ -3869,3 +3872,80 @@ measured: the NPU and a runtime built from the public source (both as that parag
 litertlm_dart 0.20.1 also refuses an adapter on an NPU engine before any native call), iOS,
 litertlm_dart on Windows or Linux, a Mac's GPU, Gemma 3 1B and FunctionGemma on a Mac or through
 litertlm_dart, float32 answers on a phone's GPU, and ranks other than 16.
+
+## The same checkpoints as ONNX folders
+
+`convert onnx` and `verify` of the folders it wrote, on 2026-12-06, at commit 08f9506 of the
+branch that adds them, where the command was still spelled `convert --format onnx` (it
+reports 0.10.4; the commits after it change the command's spelling, how a folder is published
+and how a folder's `convert.json` is read, not what is built or measured).
+
+Two checkpoints were trained for this, with that same code: `google/gemma-3-270m-it` @
+`ac82b4e8` and `Qwen/Qwen2.5-0.5B-Instruct` @ `7ae55760`, LoRA α32, rank 16, lr 2e-4, one
+epoch, batch 8 as microbatches of 1, float32, `max_seq_length` 256, on the 2,400 training
+rows of the banking77 split `0c7505b2b6f69ab1` the sections above use, on an Apple M5 Pro's
+GPU (MPS). Trained parameters 3,796,992 and 8,798,208, final loss 0.5281 and 0.4533. Prompt
+mode `runtime_rendered`, which `tune` inferred and `verify` read back. These are new
+checkpoints, so their float scores are not the earlier sections' (0.6717 and 0.7700 there).
+
+Each was converted with `--recipe fp32 --recipe int8` and each folder verified on the 600
+held-out rows with `--scorer exact-text --dump-rows`, the candidate on onnxruntime-genai
+0.20.0 / onnxruntime 1.32.0 on the Mac's CPU, the float reference on the same CPU
+(`LITETUNE_DEVICE=cpu`). Builder environment: torch 2.15.0, transformers 5.26.0, onnx 1.23.2.
+
+| | float reference | fp32 folder | int8 folder |
+|---|---|---|---|
+| gemma-3-270m-it, fine-tuned | **0.6750** ±0.0375 | 0.6750, 0.0000 (0 discordant) | 0.6783, −0.0033 ±0.0146 *(unresolved, 20 discordant)* |
+| same text as the reference | — | 600/600 | 573/600 |
+| folder bytes | — | 1,173,069,156 | 591,218,460 |
+| Qwen2.5-0.5B-Instruct, fine-tuned | **0.7700** ±0.0337 | 0.7700, 0.0000 (0 discordant) | 0.7717, −0.0017 ±0.0057 *(unresolved, 3 discordant)* |
+| same text as the reference | — | 600/600 | 596/600 |
+| folder bytes | — | 1,996,093,782 | 729,142,816 |
+
+Cells are exact match, then the cost of conversion with its paired interval. On all four
+verifies the folder's own template and tokenizer rendered the reference's token ids on all
+600 prompts, and every generation stopped on one of the folder's eos ids, none at the
+256-token cap.
+
+**fp32 is the float model.** Both fp32 folders gave the reference's text on every row, so the
+builder's graph run through onnxruntime-genai is a float twin the way LiteRT-LM's float export
+is. **int8 costs nothing this sample resolves** on either model, at half the fp32 bytes or
+less.
+
+**What a folder does in an app is not this measurement.** Both folders' `genai_config.json`
+sample (do_sample true; top_k 64 for gemma, 20 for Qwen), which verify overrides to greedy and
+each `convert.json` names; the builder wrote Qwen2.5's `repetition_penalty` as 1.0 where the
+checkpoint's `generation_config.json` says 1.1. onnxruntime-genai's own decoder drops special
+tokens (`[236812, 106]` decodes to `4` there and to `4<end_of_turn>` through transformers), so
+verify decodes the generated ids with the reference's transformers call.
+
+**On Windows.** A wheel of the branch at commit cf8dd63 (and earlier at 988ee1e and
+8c86cbc, with the same scores) installed on a Panther Lake laptop under Windows 11 with
+Python 3.12. `convert onnx` converted the tuned gemma-3-270m-it above at fp32 and int8,
+publishing each folder with `os.rename`, and a second run into the same folder was refused;
+`convert litertlm` refused there before installing anything, as before. Both folders were
+verified on the first 20 held-out rows, the reference on the same CPU:
+
+| 20 rows | float reference | candidate | same text | cost |
+|---|---|---|---|---|
+| fp32, Windows | 0.80 | 0.80 | 20/20 | 0.0000 |
+| int8, Windows | 0.80 | 0.75 | 18/20 | +0.0500 ±0.0980 *(unresolved, 1 discordant)* |
+| int8, Mac | 0.80 | 0.80 | 18/20 | 0.0000 ±0.1388 *(unresolved)* |
+
+The int8 folder answered one row differently on Windows than on the Mac; 20 rows resolve
+nothing either way, and neither recipe was run over 600 rows there. The two machines'
+folders are not byte-identical, though the checkpoint was (its `model.safetensors` has the
+same sha256 on both):
+
+- `model.onnx` is identical in both recipes, and so is every fp32 weight.
+- The four rotary tables the builder computes itself (`cos_cache_*`, `sin_cache_*`) differ in
+  21–31 % of their entries, by at most one float32 step (1.19e-7).
+- The int8 folder's quantized weights (the 74 `*_Q8` tensors, 435,814,400 bytes) differ in
+  146 bytes, each by one quantization step; their scales are identical. A value on a rounding
+  boundary rounds one way on one machine and the other way on the other, which is a likely
+  source of the one row, not a shown one.
+- The text files carry CRLF line endings on Windows.
+
+Not measured: gemma-3-1b-it, Qwen 3 and Qwen2.5-1.5B through this path, either recipe on
+Windows over 600 rows, a folder in flutter_edge_ai itself, any execution provider but the
+CPU, and a second turn of a conversation.

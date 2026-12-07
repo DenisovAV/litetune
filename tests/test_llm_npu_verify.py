@@ -1,4 +1,4 @@
-"""`verify --backend npu` for an LLM bundle `convert --npu` wrote: the phone run against a
+"""`verify --backend npu` for an LLM bundle `convert litertlm --npu` wrote: the phone run against a
 stand-in phone (`phone_fakes`), how its rows become the candidate's answers and the rendering
 check's runtime side, and what `verify` refuses before the phone is used."""
 
@@ -610,7 +610,7 @@ def test_backend_npu_on_a_plain_bundle_names_both_npu_files(tmp_path):
     other.write_bytes(b"cpu bundle")
     result = _verify(tmp_path, model=other)
     assert result.status is Status.FAILED_HARNESS
-    assert "LLM file `convert --npu` wrote" in _detail(result, "request")
+    assert "LLM file `convert litertlm --npu` wrote" in _detail(result, "request")
 
 
 def test_pre_rendered_prompts_are_refused_on_the_npu(tmp_path):
@@ -640,7 +640,7 @@ def test_a_lora_file_is_refused_on_the_npu(tmp_path):
     lora.write_bytes(b"x")
     result = _verify(tmp_path, lora_file=lora)
     assert _detail(result, "candidate") == (
-        "--lora-file is not measured on the NPU: `convert --npu` compiles no LoRA slots"
+        "--lora-file is not measured on the NPU: `convert litertlm --npu` compiles no LoRA slots"
     )
 
 

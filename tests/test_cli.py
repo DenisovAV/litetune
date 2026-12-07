@@ -6,6 +6,7 @@ would, with only the two backends faked. Every other subcommand is driven the
 same way: no network, no accelerator, no toolchain.
 """
 
+import argparse
 import codecs
 import hashlib
 import io
@@ -28,7 +29,7 @@ from conftest import (
     run_compose_script,
 )
 
-from litetune import envs
+from litetune import envs, onnx_convert, onnx_verify
 from litetune import verify as verify_module
 from litetune.cli import (
     _runtime_established,
@@ -313,7 +314,18 @@ def test_verify_takes_npu_and_no_device_flags(monkeypatch, capsys):
 def test_convert_takes_no_device_flag(capsys):
     from litetune import cli
 
-    argv = ["convert", "--model", "m", "--output-dir", "o", "--npu", "PTL", "--device", "x"]
+    argv = [
+        "convert",
+        "litertlm",
+        "--model",
+        "m",
+        "--output-dir",
+        "o",
+        "--npu",
+        "PTL",
+        "--device",
+        "x",
+    ]
     assert cli.main(argv) != 0
     assert "unrecognized arguments: --device x" in capsys.readouterr().err
 
@@ -672,6 +684,14 @@ def test_summary_of_a_non_passing_run_says_the_model_is_not_verified():
 # ---------------------------------------------------------------------------
 
 
+# The scripts of the ONNX paths, which no FakeToolchain answers.
+ONNX_SCRIPTS = (
+    onnx_convert.PROBE_SCRIPT_NAME,
+    onnx_verify.SCRIPT_NAME,
+    onnx_verify.DECODE_SCRIPT_NAME,
+)
+
+
 @dataclass
 class FakeToolchain:
     """Stands in for `envs.StageEnv.run`: writes files instead of converting."""
@@ -687,6 +707,10 @@ class FakeToolchain:
         # llm_npu's script is not one this fake knows, and answering it as an export would
         # read as a success; tests/test_llm_npu.py's FakeRun drives it.
         assert not (len(args) > 1 and str(args[1]).endswith("npu_llm.py")), args
+        # Nor are `convert onnx`'s builder and scripts, or verify's for an ONNX
+        # folder; tests/test_onnx_convert.py and tests/test_onnx_verify.py drive them.
+        assert not (len(args) > 2 and args[2] == onnx_convert.BUILDER_MODULE), args
+        assert not (len(args) > 1 and Path(args[1]).name in ONNX_SCRIPTS), args
         if args[0] == "pip":
             return subprocess.CompletedProcess(args, 0, self.pip_stdout, "")
         if args[0] == "python" and str(args[1]).endswith(
@@ -749,6 +773,7 @@ def test_convert_sweeps_the_recipes_it_was_given(toolchain, tmp_path, capsys):
     code = main(
         [
             "convert",
+            "litertlm",
             "--model",
             "google/functiongemma-270m-it",
             "--output-dir",
@@ -768,8 +793,218 @@ def test_convert_sweeps_the_recipes_it_was_given(toolchain, tmp_path, capsys):
     assert "export" in captured.err
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["convert"],
+        ["convert", "--model", "m", "--output-dir", "o", "--recipe", "x"],
+        ["convert", "--format", "onnx", "--model", "m", "--output-dir", "o"],
+    ],
+    ids=["bare", "flags", "the-old-flag"],
+)
+def test_convert_names_its_format_as_a_subcommand_or_does_not_run(
+    toolchain, tmp_path, capsys, monkeypatch, argv
+):
+    monkeypatch.chdir(tmp_path)
+    code = main(argv)
+    err = capsys.readouterr().err
+    assert code == 4
+    assert "litetune convert litertlm" in err and "litetune convert onnx" in err
+    assert toolchain.calls == [] and not (tmp_path / "o").exists()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["convert", "litertlm", "--format", "litertlm", "--model", "m", "--output-dir", "o"],
+        ["convert", "--format", "onnx", "--model", "m", "--output-dir", "o"],
+        ["convert", "--format=onnx", "--model", "m", "--output-dir", "o"],
+        ["convert", "litertlm", "--format=litertlm", "--model", "m", "--output-dir", "o"],
+    ],
+)
+def test_the_old_format_flag_is_said_to_be_gone(toolchain, capsys, argv):
+    assert main(argv) == 4
+    err = capsys.readouterr().err
+    assert "`--format` is gone; the format is the subcommand" in err
+    assert "litetune convert litertlm" in err and "litetune convert onnx" in err
+    assert "convert needs a format" not in err
+    assert toolchain.calls == []
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["verify", "--format", "x"], ["prepare", "--formatter", "y"]],
+)
+def test_another_commands_format_flag_gets_no_convert_hint(capsys, argv):
+    assert main(argv) == 4
+    err = capsys.readouterr().err
+    assert "litetune convert" not in err and "is gone" not in err
+
+
+@pytest.mark.parametrize("fmt", ["litertlm", "onnx"])
+def test_a_usage_error_after_the_format_does_not_ask_for_one(toolchain, capsys, fmt):
+    assert main(["convert", fmt, "--model", "m"]) == 4
+    err = capsys.readouterr().err
+    assert "--output-dir" in err
+    assert "convert needs a format" not in err and "is gone" not in err
+
+
+def test_convert_has_two_subcommands_and_no_third():
+    for value in ("litertlm", "onnx"):
+        args = build_parser().parse_args(["convert", value, "--model", "m", "--output-dir", "o"])
+        assert args.format == value
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["convert", "gguf", "--model", "m", "--output-dir", "o"])
+
+
+def test_the_shared_flags_are_defined_once_for_both_formats():
+    parser = build_parser()
+    commands = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    formats = next(
+        a for a in commands.choices["convert"]._actions if isinstance(a, argparse._SubParsersAction)
+    )
+    flags = {
+        name: {a.dest for a in sub._actions if a.option_strings}
+        for name, sub in formats.choices.items()
+    }
+    shared = {"model", "output_dir", "train_metrics", "base_model", "timeout_s", "no_provision"}
+    assert shared | {"json", "recipe", "help"} == flags["onnx"]
+    assert shared <= flags["litertlm"] and "npu" in flags["litertlm"]
+
+
+def _convert_format(parser: argparse.ArgumentParser, name: str) -> argparse.ArgumentParser:
+    commands = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    formats = next(
+        a for a in commands.choices["convert"]._actions if isinstance(a, argparse._SubParsersAction)
+    )
+    return formats.choices[name]
+
+
+def _action_spec(action: argparse.Action) -> dict:
+    return {
+        "option_strings": list(action.option_strings),
+        "dest": action.dest,
+        "default": action.default,
+        "action": type(action).__name__,
+        "type": getattr(action.type, "__name__", None) if action.type is not None else None,
+        "nargs": action.nargs,
+        "required": action.required,
+        "choices": list(action.choices) if action.choices is not None else None,
+        "help": action.help,
+    }
+
+
+def test_convert_litertlm_is_the_convert_it_replaced():
+    """Every action of `convert litertlm`, as bcfe948's `convert` defined it less `--format`
+    (dumped from that commit's parser), with the two help sentences that named `--format onnx`
+    taken out of --recipe's and --no-provision's help."""
+    expected = json.loads(
+        (Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json").read_text()
+    )
+    parser = _convert_format(build_parser(), "litertlm")
+    got = sorted(
+        (_action_spec(a) for a in parser._actions if a.dest != "help"), key=lambda s: s["dest"]
+    )
+    assert json.loads(json.dumps(got, default=str)) == expected
+
+
+def test_the_shared_flags_come_from_one_definition(monkeypatch):
+    from litetune import cli
+
+    made: list[argparse.ArgumentParser] = []
+    real = cli._convert_shared
+
+    def counting(*args, **kwargs):
+        made.append(real(*args, **kwargs))
+        return made[-1]
+
+    monkeypatch.setattr(cli, "_convert_shared", counting)
+    parser = build_parser()
+    assert len(made) == 2
+    shared = {"model", "output_dir", "train_metrics", "base_model", "timeout_s", "no_provision"}
+    for name, parent in zip(("litertlm", "onnx"), made, strict=True):
+        sub = _convert_format(parser, name)
+        mine = {a.dest: a for a in sub._actions if a.dest in shared | {"json"}}
+        theirs = {a.dest: a for a in parent._actions if a.dest in shared | {"json"}}
+        assert set(theirs) == shared | {"json"}
+        # The very actions the parent defined: a parent's actions are shared, never copied.
+        assert all(mine[d] is theirs[d] for d in theirs), name
+
+
+def test_convert_onnx_model_help_says_it_takes_a_local_directory():
+    onnx = {a.dest: a.help or "" for a in _convert_format(build_parser(), "onnx")._actions}
+    litertlm = {a.dest: a.help or "" for a in _convert_format(build_parser(), "litertlm")._actions}
+    assert "local checkpoint directory" in onnx["model"] and "HF id" not in onnx["model"]
+    assert litertlm["model"] == "HF id or path of the checkpoint"
+
+
+@pytest.mark.parametrize("given", [" int8", "int8 "])
+def test_convert_onnx_takes_a_recipe_with_spaces_round_it(given):
+    args = build_parser().parse_args(
+        ["convert", "onnx", "--model", "m", "--output-dir", "o", "--recipe", given]
+    )
+    assert args.recipe == ["int8"]
+
+
+# litertlm-only flags `convert onnx`'s parser does not have, as a command line gives them.
+_LITERTLM_ONLY = [
+    ["--npu", "SM8750"],
+    ["--weights", "int8"],
+    ["--flag=--x=1"],
+    ["--externalize-embedder"],
+    ["--lora-slots", "16"],
+    ["--for-base", "base"],
+    ["--calibration-data", "train.jsonl"],
+]
+
+
+@pytest.mark.parametrize("given", _LITERTLM_ONLY, ids=[g[0] for g in _LITERTLM_ONLY])
+def test_convert_onnx_takes_no_litertlm_flag(toolchain, tmp_path, capsys, given):
+    code = main(
+        [
+            "convert",
+            "onnx",
+            "--model",
+            str(tmp_path),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--recipe",
+            "int8",
+            *given,
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 4
+    assert "unrecognized arguments" in captured.err and given[0].split("=")[0] in captured.err
+    assert toolchain.calls == []
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    "recipes, said",
+    [
+        ([], "needs --recipe"),
+        (["--recipe", "int4"], "0.2583"),
+        (["--recipe", "dynamic_wi8_afp32"], "'dynamic_wi8_afp32' is not one of them"),
+        (["--recipe", "fp32", "--recipe", "fp16"], "'fp16' is not one of them"),
+    ],
+)
+def test_convert_onnx_refuses_a_recipe_it_does_not_build(
+    toolchain, tmp_path, capsys, recipes, said
+):
+    code = main(
+        ["convert", "onnx", "--model", str(tmp_path), "--output-dir", str(tmp_path / "o")] + recipes
+    )
+    captured = capsys.readouterr()
+    assert code == 4
+    assert said in captured.err
+    # A recipe the builder does not build is the parser's to refuse, as a usage error.
+    assert ("argument --recipe" in captured.err) is bool(recipes)
+    assert toolchain.calls == []
+
+
 def test_convert_without_a_recipe_refuses_rather_than_choosing_one(tmp_path, capsys):
-    code = main(["convert", "--model", "org/m", "--output-dir", str(tmp_path)])
+    code = main(["convert", "litertlm", "--model", "org/m", "--output-dir", str(tmp_path)])
     captured = capsys.readouterr()
     assert code == 4
     # The refusal carries the measurement that justifies it.
@@ -781,6 +1016,7 @@ def test_convert_refuses_the_model_type_override(tmp_path, capsys):
     code = main(
         [
             "convert",
+            "litertlm",
             "--model",
             "google/gemma-4-E2B-it",
             "--output-dir",
@@ -801,6 +1037,7 @@ def test_convert_auto_corrects_a_gemma4_export_and_prints_the_reason(toolchain, 
     code = main(
         [
             "convert",
+            "litertlm",
             "--model",
             "google/gemma-4-E2B-it",
             "--output-dir",
@@ -831,6 +1068,7 @@ def test_convert_will_not_guess_a_gemma4_template_and_exits_could_not_check(
     code = main(
         [
             "convert",
+            "litertlm",
             "--model",
             "google/gemma-4-it",
             "--output-dir",
@@ -850,6 +1088,7 @@ def test_convert_hands_a_qwen_export_the_composed_template(toolchain, tmp_path, 
     code = main(
         [
             "convert",
+            "litertlm",
             "--model",
             "Qwen/Qwen3-0.6B",
             "--output-dir",
@@ -876,6 +1115,7 @@ def test_convert_of_a_qwen_checkpoint_with_no_template_exits_failed(toolchain, t
     code = main(
         [
             "convert",
+            "litertlm",
             "--model",
             "Qwen/Qwen3-0.6B",
             "--output-dir",
@@ -894,6 +1134,7 @@ def test_convert_of_a_qwen_checkpoint_with_no_template_exits_failed(toolchain, t
     assert build_parser().parse_args(
         [
             "convert",
+            "litertlm",
             "--model",
             "m",
             "--output-dir",
@@ -909,6 +1150,7 @@ def test_convert_json_writes_the_report_to_stdout(toolchain, tmp_path, capsys):
     main(
         [
             "convert",
+            "litertlm",
             "--model",
             "google/functiongemma-270m-it",
             "--output-dir",
@@ -941,6 +1183,7 @@ def test_convert_on_windows_is_refused_by_the_converter_and_says_so(tmp_path, ca
     code = main(
         [
             "convert",
+            "litertlm",
             "--model",
             str(model),
             "--base-model",
@@ -1193,7 +1436,7 @@ def test_prepare_summary_survives_a_stdout_that_cannot_hold_its_arrow(
     assert "could not complete the run" not in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("command", ["verify", "convert"])
+@pytest.mark.parametrize("command", ["verify", "convert litertlm"])
 def test_help_survives_a_stdout_that_cannot_hold_its_dash(monkeypatch, capsys, command):
     """`litetune verify --help > help.txt` under cp932, Japanese Windows' code page.
 
@@ -1203,7 +1446,7 @@ def test_help_survives_a_stdout_that_cannot_hold_its_dash(monkeypatch, capsys, c
     """
     read = _redirected_stdout(monkeypatch, "cp932")
 
-    code = main([command, "--help"])
+    code = main([*command.split(), "--help"])
 
     written = read()
     assert code == 0
@@ -1894,14 +2137,14 @@ def test_the_help_advertises_only_codes_the_command_can_return():
     def help_for(command: str) -> str:
         buffer = io.StringIO()
         with contextlib.suppress(SystemExit), contextlib.redirect_stdout(buffer):
-            build_parser().parse_args([command, "--help"])
+            build_parser().parse_args([*command.split(), "--help"])
         return buffer.getvalue()
 
     # Five codes: it carries a status it did not produce.
     assert "2 inconclusive" in help_for("bundle")
     assert "2 inconclusive" in help_for("verify")
     # Three: these map an outcome and cannot reach 2 or 3.
-    for stage in ("prepare", "tune", "convert"):
+    for stage in ("prepare", "tune", "convert litertlm", "convert onnx"):
         assert "2 inconclusive" not in help_for(stage)
         assert "3 nothing" not in help_for(stage)
 
@@ -2248,7 +2491,7 @@ def test_a_parser_that_cannot_write_its_usage_still_exits_4(monkeypatch, platfor
 
 
 def test_a_refusal_to_a_closed_stderr_keeps_its_code():
-    """`litetune convert --model m --output-dir o 2>&1 | head`.
+    """`litetune convert litertlm --model m --output-dir o 2>&1 | head`.
 
     Forgetting `--recipe` is the refusal `convert`'s own help describes, and its
     message is printed by `main` — *after* the guard that was supposed to cover
@@ -2266,6 +2509,7 @@ def test_a_refusal_to_a_closed_stderr_keeps_its_code():
             "-m",
             "litetune.cli",
             "convert",
+            "litertlm",
             "--model",
             "org/nothing",
             "--output-dir",
@@ -2275,6 +2519,8 @@ def test_a_refusal_to_a_closed_stderr_keeps_its_code():
         broken, _ = _run_with_a_dead_pipe(argv, break_stderr=True)
 
     assert intact.returncode == 4
+    # The refusal this is about, not an argparse usage error on the way to it.
+    assert b"0.024 exact match" in intact.stderr
     assert broken == intact.returncode, f"exited {broken}"
 
 
@@ -2436,6 +2682,7 @@ def test_convert_names_the_gpu_state_of_every_artifact(toolchain, tmp_path, caps
     code = main(
         [
             "convert",
+            "litertlm",
             "--model",
             "google/functiongemma-270m-it",
             "--output-dir",
@@ -2455,6 +2702,7 @@ def test_convert_json_records_gpu_activation(toolchain, tmp_path, capsys):
     code = main(
         [
             "convert",
+            "litertlm",
             "--model",
             "google/functiongemma-270m-it",
             "--output-dir",
@@ -2576,7 +2824,7 @@ def test_the_tune_summary_says_when_the_mode_was_never_decided(monkeypatch, tmp_
 
 def test_convert_help_names_the_recipe_litetune_defines(capsys):
     with pytest.raises(SystemExit):
-        build_parser().parse_args(["convert", "--help"])
+        build_parser().parse_args(["convert", "litertlm", "--help"])
     # Whitespace collapsed: argparse wraps help text, so a phrase that reaches
     # the user still breaks across lines in the captured output.
     out = " ".join(capsys.readouterr().out.split())

@@ -1390,7 +1390,8 @@ SHADOWABLE_MODULES = frozenset(sys.stdlib_module_names) | frozenset(
         "PIL", "ai_edge_litert", "ai_edge_litert_sdk_intel", "ai_edge_litert_sdk_qualcomm",
         "flatbuffers", "google",
         "huggingface_hub", "jinja2", "litert_lm", "litert_lm_builder", "litert_torch",
-        "litetune", "numpy", "openvino", "packaging", "peft", "sentence_transformers", "tomli",
+        "litetune", "numpy", "onnxruntime_genai", "openvino", "packaging", "peft",
+        "sentence_transformers", "tokenizers", "tomli",
         "torch",
         "transformers", "yaml",
         # Standard from 3.11, so not in 3.10's stdlib_module_names; the scripts
@@ -1741,7 +1742,7 @@ def convert_facts(model: Path) -> tuple[ConvertFacts | None, str]:
         and report.get("kind") == "npu"
         and isinstance(npu, dict)
     ):
-        # `convert --npu`'s report beside the NPU file: the weights at the top, the
+        # `convert litertlm --npu`'s report beside the NPU file: the weights at the top, the
         # checkpoint as the CPU report's, the file's bare sha256 under `npu`.
         graft = {"weights": report.get("weights")}
         written = {"sha256": f"sha256:{npu.get('sha256')}"}
@@ -1795,14 +1796,14 @@ def convert_facts(model: Path) -> tuple[ConvertFacts | None, str]:
 
 
 def npu_target_of(model: Path) -> str | None:
-    """The SoC `model` was compiled for, when the report beside it is `convert --npu`'s
+    """The SoC `model` was compiled for, when the report beside it is `convert litertlm --npu`'s
     and names this file's sha256; else None."""
     bound = npu_binding_of(model)
     return bound[0] if bound is not None else None
 
 
 def npu_binding_of(model: Path) -> tuple[str, str] | None:
-    """The SoC `model` was compiled for and the bare sha256 `convert --npu`'s report beside
+    """The SoC `model` was compiled for and the bare sha256 `convert litertlm --npu`'s report beside
     it binds, when that report names this file's sha256; else None."""
     report_path = Path(model).parent / REPORT_NAME
     try:
@@ -2139,7 +2140,7 @@ def verify_embedding(
             return refuse(
                 CANDIDATE_CHECK,
                 f"--backend npu reads the SoC the file was compiled for from the {REPORT_NAME} "
-                f"`convert --npu` writes beside it, naming its sha256; there is none for "
+                f"`convert litertlm --npu` writes beside it, naming its sha256; there is none for "
                 f"{job.model}",
             )
         on_phone = soc not in npu_intel.INTEL_SOCS
@@ -2691,7 +2692,7 @@ def verify_embedding(
             if launch_failure is None and "candidate" not in engine_runs:
                 launch_failure = "the NPU run reports no candidate run"
             if launch_failure is None:
-                # The file the run embedded with is the one `convert --npu` compiled: the
+                # The file the run embedded with is the one `convert litertlm --npu` compiled: the
                 # sha256 the run recorded for it against the one its report binds.
                 assert bound is not None
                 ran = _mapping(_mapping(device_run.device.get("models")).get("candidate"))

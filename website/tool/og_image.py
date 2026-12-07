@@ -27,7 +27,7 @@ LINE = "#2A2A27"
 MARGIN = 96
 
 # `verify --backend` takes cpu or gpu (evaluate.CANDIDATE_BACKENDS); an NPU file
-# comes out of `convert --npu`, and `verify` does not run one.
+# comes out of `convert litertlm --npu`, and `verify` does not run one.
 TAGLINE = (
     "Fine-tune small models, convert to LiteRT-LM,",
     "verify against the float model on CPU and GPU.",

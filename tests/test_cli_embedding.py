@@ -86,7 +86,7 @@ def seen(monkeypatch) -> dict[str, Any]:
 
 
 def _convert(model: Path, out: Path, *extra: str) -> int:
-    return main(["convert", "--model", str(model), "--output-dir", str(out), *extra])
+    return main(["convert", "litertlm", "--model", str(model), "--output-dir", str(out), *extra])
 
 
 def _llm_checkpoint(root: Path) -> Path:

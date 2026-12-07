@@ -1,5 +1,5 @@
 # ruff: noqa: F811 -- the fixtures imported from test_embedding_export are parameters here
-"""`convert --npu`: the refusals, the request, the compile's answer as `compile_for_npu`
+"""`convert litertlm --npu`: the refusals, the request, the compile's answer as `compile_for_npu`
 reads it, the NPU script's own decisions, and the convert path around them.
 
 Nothing is compiled here: the compiler runs on Linux x86-64 only and downloads QAIRT.
@@ -796,7 +796,7 @@ def test_the_cut_refuses_what_it_cannot_carry(script):
 
 
 # ---------------------------------------------------------------------------
-# convert --npu
+# convert litertlm --npu
 # ---------------------------------------------------------------------------
 
 

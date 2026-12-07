@@ -1,4 +1,4 @@
-"""`convert --npu <soc>`: the int8 graft, its text encoder compiled ahead of time for one
+"""`convert litertlm --npu <soc>`: the int8 graft, its text encoder compiled ahead of time for one
 Qualcomm SoC.
 
 Google's own NPU files of EmbeddingGemma 2 (`<name>_Qualcomm_<SoC>.litertlm` beside
@@ -93,7 +93,7 @@ NPU_SIGNATURES: tuple[str, ...] = (
 )
 NPU_WEIGHTS = "int8"
 # 215-321 s per SoC were measured on a 32-vCPU Linux machine; this is an allowance
-# for one compile, not a measurement. `convert --timeout-s` replaces it.
+# for one compile, not a measurement. `convert litertlm --timeout-s` replaces it.
 NPU_TIMEOUT_S = 3600
 # Two NUL-padded fields of 125 bytes, SoC manufacturer and model (LiteRT
 # litert/core/build_stamp.h; flutter_edge_ai's reader refuses another length).

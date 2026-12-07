@@ -331,7 +331,7 @@ class ModelRules:
     lora_container_reason: str = ""
 
     # How this family's base with LoRA input slots is exported, for `tune
-    # --delivery adapter` and `convert --lora-slots` (`lora_export`): "gemma3",
+    # --delivery adapter` and `convert litertlm --lora-slots` (`lora_export`): "gemma3",
     # through litert-torch's authored Gemma 3 builder and its older converter
     # (`lora_export.BASE_SCRIPT`, measured on Gemma 3 270M and 1B and
     # FunctionGemma 270M; the builder LiteRT-LM v0.20.0's own FunctionGemma LoRA
@@ -1755,7 +1755,7 @@ def provenance_error(model: str) -> str | None:
 
 
 def lora_slot_families() -> tuple[str, ...]:
-    """The families whose base `convert --lora-slots` exports, in rule order."""
+    """The families whose base `convert litertlm --lora-slots` exports, in rule order."""
     return tuple(r.family for r in RULES if r.lora_slots_exporter is not None)
 
 

@@ -610,7 +610,7 @@ DEFAULT_LORA_TARGETS = (
 # so an adapter-delivered run adapts those four by default
 # (`ADAPTER_LORA_TARGETS`). With `adapter_targets="all"` it adapts the seven
 # projections, for a base whose MLP slots sit under attention names
-# (`lora.MLP_SLOT_OFFSETS`, `convert --lora-slot-targets all`), which LiteRT-LM
+# (`lora.MLP_SLOT_OFFSETS`, `convert litertlm --lora-slot-targets all`), which LiteRT-LM
 # 0.20.0 binds by undocumented behaviour.
 DELIVERIES = ("merged", "adapter")
 ADAPTER_LORA_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj")
@@ -2268,7 +2268,7 @@ def main() -> int:
         model.save_pretrained(str(adapter_dir))
         if spec.get("delivery") == "adapter":
             # Which adapter this reference merges, by the digest of the file
-            # `convert --for-base` reads: `verify --lora-file` refuses a LoRA
+            # `convert litertlm --for-base` reads: `verify --lora-file` refuses a LoRA
             # file written from any other.
             import hashlib
 
@@ -2373,7 +2373,7 @@ def main() -> int:
                 "attn_implementation": spec["attn_implementation"],
                 # How the tuned weights are meant to reach a device, and the
                 # dtype the merge into this checkpoint ran in (`None` for a
-                # full fine-tune, which merges nothing). `convert --for-base`
+                # full fine-tune, which merges nothing). `convert litertlm --for-base`
                 # reads this record beside the adapter (`<output>/model/`) and
                 # refuses the adapter when its delivery is not `adapter`.
                 "delivery": spec.get("delivery", "merged"),

@@ -1,0 +1,681 @@
+"""`verify` of a folder onnxruntime-genai loads (`onnx_convert`): the candidate side.
+
+The candidate runs where an app runs the folder: onnxruntime-genai 0.20.0's Python runtime on the
+CPU (`envs.ONNX_RUNTIME`). Each prompt is rendered and encoded the way an app does it --
+`og.Tokenizer.apply_chat_template` over one user message, then `encode` -- and its ids are
+appended to a generator whose every search setting is pinned to greedy decoding
+(`onnx_convert.GREEDY_SEARCH`), which is what the float reference does with the checkpoint's
+own settings left out (`evaluate.greedy_generation_config`). Everything else -- the reference,
+the scorer, liveness, the paired interval, the gates and the rows file -- is verify's.
+
+- **max_length.** Gemma 3 under onnxruntime-genai 0.20.0 refuses a KV capacity below its
+  512-token sliding window (`sliding_window_cache: KV cache capacity (303) must be at least
+  local_window_size (512)`, 2026-12-06), so the generator gets
+  `max(prompt + max_tokens, MIN_MAX_LENGTH, window)` and the token cap is enforced in the loop.
+- **Decoding.** `og.Tokenizer.decode` drops special tokens: on a gemma-3-270m-it export, ids
+  `[236812, 106]` decode to `4` there and to `4<end_of_turn>` through transformers with
+  `skip_special_tokens=False`, and `<pad>` comes back as U+FFFD (2026-12-06). Liveness reads
+  both the terminator and a leaked pad, and the reference decodes through transformers' wrapper,
+  whose own steps can change the text of the same ids. So the generated ids are decoded by the
+  reference's own call -- `AutoTokenizer.from_pretrained(...).decode(ids,
+  skip_special_tokens=False)` -- in the reference's environment (`envs.TRAIN`), from the
+  folder's tokenizer files. The text is therefore not what an app displays through
+  `og.Tokenizer.decode`; it is the generated ids, spelled the way the reference's are.
+- **Stopping.** The generator stops at the eos ids in genai_config.json, and the stop token is
+  part of the ids decoded, as the reference's `generate` keeps it. A row the runtime ended for
+  another reason is not scored.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import subprocess
+import tempfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Final, Literal, TypedDict, get_args
+
+from litetune import envs
+from litetune.evaluate import (
+    BACKEND_OBSERVED,
+    GENERATION_SETTINGS_NOT_APPLIED,
+    GREEDY,
+    DecodeConfig,
+    Generation,
+    assemble_generations,
+    salvage_after_kill,
+)
+from litetune.events import EventStream
+from litetune.onnx_convert import (
+    GENAI_CONFIG,
+    GREEDY_SEARCH,
+    read_search,
+    sampling_limitation,
+    settings_not_applied,
+)
+from litetune.prompt_mode import PromptMode
+from litetune.rendering import (
+    _REFERENCE_SCRIPT,
+    RenderingComparison,
+    RenderingProbe,
+    compare_renderings,
+)
+
+logger = logging.getLogger(__name__)
+
+ENGINE: Final = "onnxruntime-genai"
+SCRIPT_NAME: Final = "onnx_runtime.py"
+DECODE_SCRIPT_NAME: Final = "onnx_decode.py"
+RUNTIME_VERSION: Final = "0.20.0"
+# The generator's KV capacity floor: what the generation loop above ran with when gemma-3-270m-it
+# and Qwen2.5-0.5B-Instruct fp32 exports first matched the float reference (2026-12-06).
+MIN_MAX_LENGTH: Final = 1024
+
+Stop = Literal["eos", "max_tokens", "runtime_done"]
+SCORED_STOPS: Final = frozenset({"eos", "max_tokens"})
+
+BACKEND_REFUSAL: Final = (
+    "--backend {backend}: an ONNX folder is measured on onnxruntime-genai's CPU, the one "
+    "execution provider `convert onnx` builds for; drop --backend"
+)
+DECISION_REFUSAL: Final = (
+    "an ONNX folder is measured by generation: option scoring of a decision checkpoint, "
+    "--calibration, --float-twin, --lora-file, --engine-rows and --threads have no ONNX runtime "
+    "side here"
+)
+EMBEDDING_REFUSAL: Final = (
+    "--model is an ONNX folder of a generation model; {why}. The embedding path does not read "
+    "ONNX"
+)
+TOOLS_REFUSAL: Final = (
+    "an ONNX folder is measured on text: {why}, and onnxruntime-genai 0.20.0's template engine "
+    "failed on a template given tools (FunctionGemma's, measured 2026-12-06), so no tool path "
+    "is measured on ONNX"
+)
+PICTURES_REFUSAL: Final = (
+    "an ONNX folder is measured on text: the held-out rows carry pictures, and "
+    "`convert onnx` builds no vision encoder"
+)
+PROMPT_MODE_REFUSAL: Final = (
+    "an ONNX folder renders every prompt through its chat template, as an app's "
+    "apply_chat_template does; the prompt mode here is {mode}, which that path does not send"
+)
+ROOT_HINT: Final = (
+    "{model} is not an ONNX folder (it has no genai_config.json); it holds the ONNX folders "
+    "{names}, which `convert onnx` writes one per recipe: pass one of them, e.g. "
+    "--model {first}"
+)
+
+
+class RenderSpec(TypedDict):
+    mode: Literal["render"]
+    folder: str
+    prompts: list[str]
+    out: str
+
+
+class GenerateSpec(TypedDict):
+    mode: Literal["generate"]
+    folder: str
+    prompts: list[str]
+    max_tokens: int
+    min_max_length: int
+    search: dict[str, Any]
+    out: str
+    report: str
+
+
+class DecodeSpec(TypedDict):
+    tokenizer: str
+    rows: dict[str, list[int]]
+    out: str
+
+
+@dataclass(frozen=True)
+class GeneratedRow:
+    index: int
+    ids: tuple[int, ...]
+    stop: Stop
+    prompt_tokens: int
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "index": self.index,
+            "stop": self.stop,
+            "prompt_tokens": self.prompt_tokens,
+            "generated_tokens": len(self.ids),
+            "ids": list(self.ids),
+        }
+
+
+def _count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def parse_rows(path: Path) -> tuple[dict[int, GeneratedRow], dict[int, str]]:
+    """The rows the generate script wrote, and the prompts whose row is not an answer.
+
+    As `evaluate.read_jsonl_results` reads its rows: a row naming no usable index is dropped
+    with a warning, two rows claiming one prompt make it a fault, and nothing here raises."""
+    rows: dict[int, GeneratedRow] = {}
+    faults: dict[int, str] = {}
+    if not path.is_file():
+        return rows, faults
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            raw = json.loads(line)
+        except ValueError:
+            logger.warning("malformed row in %s: %.120s", path.name, line)
+            continue
+        index = raw.get("index") if isinstance(raw, dict) else None
+        if not _count(index):
+            logger.warning("row without a usable index in %s: %.120s", path.name, line)
+            continue
+        assert isinstance(raw, dict) and isinstance(index, int)
+        if index in rows or index in faults:
+            rows.pop(index, None)
+            faults[index] = f"two rows claim prompt {index}; which one the runtime produced is lost"
+            continue
+        if isinstance(raw.get("error"), str):
+            faults[index] = f"the runtime raised on this prompt: {raw['error'][:200]}"
+            continue
+        ids, stop, prompt = raw.get("ids"), raw.get("stop"), raw.get("prompt_tokens")
+        if not (isinstance(ids, list) and all(_count(i) for i in ids) and _count(prompt)):
+            faults[index] = "the runtime's row for this prompt carries no readable ids"
+            continue
+        if stop not in get_args(Stop):
+            faults[index] = f"the runtime's row for this prompt names no known stop ({stop!r})"
+            continue
+        if stop not in SCORED_STOPS:
+            faults[index] = (
+                "the runtime ended this prompt's generation without an eos id and before the "
+                "token cap, so what it produced is not the model's whole answer"
+            )
+            continue
+        rows[index] = GeneratedRow(
+            index, tuple(ids), stop, prompt if isinstance(prompt, int) else 0
+        )
+    return rows, faults
+
+
+@dataclass(frozen=True)
+class OnnxRunReport:
+    """What the generate script said about its run."""
+
+    versions: Mapping[str, str | None]
+    eos_token_id: tuple[int, ...]
+    max_length_floor: int | None
+
+    @classmethod
+    def parse(cls, path: Path) -> OnnxRunReport | None:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        versions = raw.get("versions")
+        eos = raw.get("eos_token_id")
+        floor = raw.get("max_length_floor")
+        return cls(
+            versions={str(k): v if isinstance(v, str) else None for k, v in versions.items()}
+            if isinstance(versions, dict)
+            else {},
+            eos_token_id=tuple(eos)
+            if isinstance(eos, list) and all(_count(i) for i in eos)
+            else (),
+            max_length_floor=floor if _count(floor) else None,
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "versions": dict(self.versions),
+            "eos_token_id": list(self.eos_token_id),
+            "max_length_floor": self.max_length_floor,
+        }
+
+
+@dataclass
+class OnnxTextBackend:
+    """The candidate: onnxruntime-genai's Python runtime on the folder, one process per split,
+    and the reference's decode call in the reference's environment."""
+
+    folder: Path
+    decode: DecodeConfig = GREEDY
+    env: envs.StageEnv = envs.ONNX_RUNTIME
+    decode_env: envs.StageEnv = envs.TRAIN
+    auto_provision: bool = True
+    # The budget one prompt gets; the split gets the sum, as `LiteRtLmBackend`'s does.
+    timeout_s: int = 300
+    report: OnnxRunReport | None = field(default=None, init=False)
+    rows: dict[int, GeneratedRow] | None = field(default=None, init=False)
+
+    name = ENGINE
+    # Every search setting, the token cap and greedy decoding reach the runtime on every row.
+    decode_enforced = True
+    # The CPU is asked for by building the folder for it; nothing reads a device back.
+    backend_observed = False
+    scores_structurally = False
+
+    def __post_init__(self) -> None:
+        if not self.decode.greedy:
+            raise ValueError(
+                f"an ONNX candidate is measured greedily only; {self.decode.as_dict()} is not"
+            )
+
+    @property
+    def prompt_mode(self) -> PromptMode:
+        return PromptMode.RUNTIME_RENDERED
+
+    @property
+    def model_ref(self) -> str:
+        return str(self.folder)
+
+    @property
+    def runtime_version(self) -> str | None:
+        return self.report.versions.get("onnxruntime-genai") if self.report else None
+
+    def describe(self) -> dict[str, Any]:
+        search, unread = read_search(self.folder)
+        rows = sorted((self.rows or {}).values(), key=lambda r: r.index)
+        stops: dict[str, int] = {}
+        for row in rows:
+            stops[row.stop] = stops.get(row.stop, 0) + 1
+        return {
+            "engine": ENGINE,
+            "backend": "cpu",
+            BACKEND_OBSERVED: self.backend_observed,
+            "backend_vocabulary": "onnxruntime execution provider",
+            "runtime_version": self.runtime_version,
+            "run_report": self.report.as_dict() if self.report else None,
+            "requirements": envs.shown_requirements(self.env.requirements),
+            "transport": "onnxruntime_genai python api, one process per split",
+            "rendering": "og.Tokenizer.apply_chat_template, then og.Tokenizer.encode",
+            "decoder": (
+                f"transformers AutoTokenizer from the folder's tokenizer files, "
+                f".decode(ids, skip_special_tokens=False), in the {self.decode_env.name} "
+                "environment, as the reference decodes"
+            ),
+            "search_set": {
+                **GREEDY_SEARCH,
+                "max_length": f"max(prompt + max_tokens, {MIN_MAX_LENGTH}, sliding window)",
+            },
+            "genai_search": search,
+            "genai_search_unread": unread,
+            GENERATION_SETTINGS_NOT_APPLIED: settings_not_applied(search) if search else None,
+            "stops": stops,
+            "prompt_tokens": sum(r.prompt_tokens for r in rows),
+            "generated_tokens": sum(len(r.ids) for r in rows),
+            "per_row": [r.as_dict() for r in rows],
+            "prompt_mode": self.prompt_mode.value,
+            "prompt_mode_declared": True,
+            "decode_declared": self.decode.as_dict(),
+            "decode_passed_to_runtime": self.decode_enforced,
+        }
+
+    def _ensure(self, env: envs.StageEnv, events: EventStream | None) -> str | None:
+        if not self.auto_provision:
+            return None if env.ready else f"environment {env.name!r} {env.unready_detail}"
+        try:
+            env.provision(events=events)
+        except (RuntimeError, OSError) as exc:
+            logger.exception("could not provision environment %r", env.name)
+            return f"environment {env.name!r} unavailable: {exc}"
+        return None
+
+    def generate(
+        self, prompts: Sequence[str], events: EventStream | None = None
+    ) -> list[Generation]:
+        self.report, self.rows = None, None
+        blocked = self._ensure(self.env, events) or self._ensure(self.decode_env, events)
+        if blocked is not None:
+            return [Generation(i, p, harness_error=blocked) for i, p in enumerate(prompts)]
+        if not prompts:
+            return []
+        with tempfile.TemporaryDirectory(prefix="litetune-onnx-") as tmp:
+            work = Path(tmp)
+            script, spec_path = work / SCRIPT_NAME, work / "spec.json"
+            results, report = work / "generations.jsonl", work / "report.json"
+            script.write_text(RUNTIME_SCRIPT, encoding="utf-8")
+            spec: GenerateSpec = {
+                "mode": "generate",
+                "folder": str(self.folder),
+                "prompts": list(prompts),
+                "max_tokens": self.decode.max_tokens,
+                "min_max_length": MIN_MAX_LENGTH,
+                "search": dict(GREEDY_SEARCH),
+                "out": str(results),
+                "report": str(report),
+            }
+            spec_path.write_text(json.dumps(spec), encoding="utf-8")
+            if events:
+                events.note(
+                    f"{ENGINE}: generating {len(prompts)} completions on the cpu",
+                    backend=ENGINE,
+                    total=len(prompts),
+                )
+            budget = self.timeout_s * len(prompts)
+            killed: str | None = None
+            try:
+                proc = self.env.run(["python", str(script), str(spec_path)], timeout=budget)
+            except subprocess.TimeoutExpired as expired:
+                said = expired.stderr or ""
+                killed = (
+                    said.decode("utf-8", "surrogateescape") if isinstance(said, bytes) else said
+                )
+                proc = subprocess.CompletedProcess([], -1, "", killed)
+            except OSError as exc:
+                logger.exception("could not start the onnxruntime-genai generation script")
+                reason = f"{type(exc).__name__}: {exc}"
+                return [Generation(i, p, harness_error=reason) for i, p in enumerate(prompts)]
+            self.report = OnnxRunReport.parse(report)
+            self.rows, faults = parse_rows(results)
+            texts, decode_failure = self._decode(work, events)
+            if decode_failure is not None:
+                for index in self.rows:
+                    faults[index] = decode_failure
+                texts = {}
+        if killed is not None:
+            reason = f"no result after {budget}s on onnxruntime-genai's cpu (timeout)"
+            return salvage_after_kill(prompts, texts, faults, killed[-2000:], reason)
+        return assemble_generations(prompts, texts, proc, faults)
+
+    def _decode(self, work: Path, events: EventStream | None) -> tuple[dict[int, str], str | None]:
+        """Each row's ids through the reference's decode call, or why that did not run."""
+        if not self.rows:
+            return {}, None
+        script, spec_path, out = work / DECODE_SCRIPT_NAME, work / "decode.json", work / "texts"
+        script.write_text(DECODE_SCRIPT, encoding="utf-8")
+        spec: DecodeSpec = {
+            "tokenizer": str(self.folder),
+            "rows": {str(i): list(r.ids) for i, r in self.rows.items()},
+            "out": str(out),
+        }
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
+        try:
+            proc = self.decode_env.run(
+                ["python", str(script), str(spec_path)], timeout=self.timeout_s
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            logger.exception("the decode script did not finish")
+            return {}, f"the generated ids were not decoded: {type(exc).__name__}"
+        try:
+            texts = json.loads(out.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            said = (proc.stderr or "").strip()[-300:] or "no stderr"
+            return {}, f"the decode script exited {proc.returncode} with no texts: {said}"
+        if not isinstance(texts, dict) or not all(isinstance(t, str) for t in texts.values()):
+            return {}, "the decode script's texts are not a mapping of strings"
+        return {int(i): t for i, t in texts.items() if int(i) in self.rows}, None
+
+
+@dataclass
+class OnnxRenderingProbe(RenderingProbe):
+    """The rendering check with onnxruntime-genai as the runtime side: each prompt rendered by
+    `og.Tokenizer.apply_chat_template` and encoded by `og.Tokenizer.encode`, which are the ids
+    the candidate appends, against the reference's ids from transformers. No prefill count is
+    taken: the ids compared are the ones the generator is given, with nothing added after."""
+
+    runtime_env: envs.StageEnv = envs.ONNX_RUNTIME
+
+    def __post_init__(self) -> None:
+        if self.declarations is not None or self.images is not None or self.template is not None:
+            raise ValueError("an ONNX folder's rendering check renders text without tools")
+
+    def observe(
+        self, prompts: Sequence[str], events: EventStream | None = None
+    ) -> RenderingComparison:
+        spec: RenderSpec = {
+            "mode": "render",
+            "folder": str(self.model),
+            "prompts": list(prompts),
+            "out": "",
+        }
+        runtime_rows, _ = self._run(self.runtime_env, RUNTIME_SCRIPT, dict(spec), events)
+        reference_rows, _ = self._run(
+            self.reference_env,
+            _REFERENCE_SCRIPT,
+            {"model": self.reference, "prompts": list(prompts), "tools": None},
+            events,
+        )
+        return compare_renderings(prompts, runtime_rows, reference_rows, prefill_sent=0)
+
+
+def _eos_ids(value: Any) -> frozenset[int] | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return frozenset({value})
+    if isinstance(value, list) and value and all(_count(v) for v in value):
+        return frozenset(value)
+    return None
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def eos_comparison(folder: Path, reference: str) -> tuple[str | None, str | None]:
+    """(why the two sides stop on different ids, why that was not compared); at most one set.
+
+    The folder's ids are genai_config.json's `model.eos_token_id`; the reference's are its
+    generation_config.json's, which its `generate` keeps (`evaluate.KEPT_GENERATION_SETTINGS`),
+    or its config.json's when that file names none."""
+    config = _read_json(folder / GENAI_CONFIG)
+    ours = (
+        _eos_ids((config.get("model") or {}).get("eos_token_id"))
+        if isinstance(config, dict)
+        else None
+    )
+    if ours is None:
+        return None, "the folder's genai_config.json names no eos ids, so they were not compared"
+    ref = Path(reference)
+    if not ref.is_dir():
+        return None, (
+            f"the reference {reference} is not a local folder, so the eos ids it stops on were "
+            "not compared with the folder's"
+        )
+    theirs = None
+    for name in ("generation_config.json", "config.json"):
+        read = _read_json(ref / name)
+        theirs = _eos_ids(read.get("eos_token_id")) if isinstance(read, dict) else None
+        if theirs is not None:
+            break
+    if theirs is None:
+        return None, (
+            "the reference names no eos ids in generation_config.json or config.json, so they "
+            "were not compared with the folder's"
+        )
+    if ours != theirs:
+        return (
+            f"the folder stops on eos ids {sorted(ours)} (genai_config.json) and the reference "
+            f"on {sorted(theirs)}, so a reply can end at a different token on each side for a "
+            "reason that is not the conversion",
+            None,
+        )
+    return None, None
+
+
+def limitations(backend: OnnxTextBackend) -> list[str]:
+    """What an ONNX candidate's number holds that its score does not show."""
+    out: list[str] = []
+    ran = backend.runtime_version
+    if ran is None:
+        out.append(
+            "the candidate's runtime did not report which onnxruntime-genai it was, so which "
+            f"runtime produced these numbers is not recorded; {RUNTIME_VERSION} was pinned"
+        )
+    elif ran != RUNTIME_VERSION:
+        out.append(
+            f"the candidate ran on onnxruntime-genai {ran}, not the pinned {RUNTIME_VERSION}, so "
+            f"these numbers are {ran}'s"
+        )
+    search, unread = read_search(backend.folder)
+    if unread:
+        out.append(f"which settings an app gets from the folder is not known: {unread}")
+    said = sampling_limitation(search)
+    if said:
+        out.append(f"{said}; verify set them to {dict(GREEDY_SEARCH)} on every row")
+    out.append(
+        "the candidate's text is its generated ids decoded by the reference's own call "
+        "(transformers, skip_special_tokens=False) from the folder's tokenizer files; an app "
+        "that decodes with og.Tokenizer.decode does not get the special tokens (measured "
+        "2026-12-06: the ids of `4<end_of_turn>` decode to `4` there)"
+    )
+    return out
+
+
+# Runs inside envs.TRAIN, the reference's environment: the reference's decode call on the ids
+# the candidate generated. Spec: `DecodeSpec`. Writes {index: text}.
+DECODE_SCRIPT: Final = r'''
+"""Decode generated ids the way verify's reference decodes its own."""
+import json
+import sys
+from pathlib import Path
+
+from transformers import AutoTokenizer
+
+
+def main(spec):
+    tok = AutoTokenizer.from_pretrained(spec["tokenizer"])
+    texts = {i: tok.decode(ids, skip_special_tokens=False) for i, ids in spec["rows"].items()}
+    Path(spec["out"]).write_text(json.dumps(texts), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))))
+'''
+
+
+# Runs inside envs.ONNX_RUNTIME. Spec: `RenderSpec` (writes a JSON list of
+# {"index", "rendered", "ids"} or "render_error", `rendering.compare_renderings` rows) or
+# `GenerateSpec` (writes JSONL {"index", "ids", "stop", "prompt_tokens"} or {"index", "error"},
+# flushed per row, and the run report). Its top level imports the standard library only, so
+# tests run it against a fake `onnxruntime_genai` on PYTHONPATH.
+RUNTIME_SCRIPT: Final = r'''
+"""onnxruntime-genai on an ONNX folder: render, or render and generate, each prompt."""
+import importlib.metadata
+import json
+import sys
+import traceback
+from pathlib import Path
+
+VERSIONED = ("onnxruntime-genai", "onnxruntime", "numpy")
+
+
+def versions():
+    out = {}
+    for name in VERSIONED:
+        try:
+            out[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            out[name] = None
+    return out
+
+
+def render(tok, prompt):
+    """The app's path: one user message through the folder's template, then encode."""
+    messages = [{"role": "user", "content": prompt}]
+    text = tok.apply_chat_template(json.dumps(messages), add_generation_prompt=True)
+    return text, [int(i) for i in tok.encode(text)]
+
+
+def eos_ids(config):
+    value = (config.get("model") or {}).get("eos_token_id")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return [value]
+    if isinstance(value, list) and value and all(isinstance(v, int) for v in value):
+        return [int(v) for v in value]
+    raise ValueError(f"genai_config.json names no eos ids: {value!r}")
+
+
+def window_of(config):
+    window = ((config.get("model") or {}).get("decoder") or {}).get("sliding_window") or {}
+    return int(window.get("window_size") or 0)
+
+
+def max_length(prompt_tokens, max_tokens, floor):
+    return max(prompt_tokens + max_tokens, floor)
+
+
+def stop_of(ids, eos, cap):
+    if ids and ids[-1] in eos:
+        return "eos"
+    if len(ids) >= cap:
+        return "max_tokens"
+    return "runtime_done"
+
+
+def run_render(spec, og):
+    tok = og.Tokenizer(og.Model(spec["folder"]))
+    rows = []
+    for index, prompt in enumerate(spec["prompts"]):
+        try:
+            text, ids = render(tok, prompt)
+            rows.append({"index": index, "rendered": text, "ids": ids})
+        except Exception as exc:
+            rows.append({"index": index, "rendered": "", "ids": [],
+                         "render_error": f"{type(exc).__name__}: {exc}"})
+    Path(spec["out"]).write_text(json.dumps(rows), encoding="utf-8")
+
+
+def run_generate(spec, og):
+    import numpy as np
+
+    folder = Path(spec["folder"])
+    config = json.loads((folder / "genai_config.json").read_text(encoding="utf-8"))
+    eos = eos_ids(config)
+    floor = max(int(spec["min_max_length"]), window_of(config))
+    cap = int(spec["max_tokens"])
+    Path(spec["report"]).write_text(json.dumps(
+        {"versions": versions(), "eos_token_id": eos, "max_length_floor": floor}),
+        encoding="utf-8")
+    model = og.Model(str(folder))
+    tok = og.Tokenizer(model)
+    with open(spec["out"], "w", encoding="utf-8") as sink:
+        for index, prompt in enumerate(spec["prompts"]):
+            try:
+                _, ids = render(tok, prompt)
+                params = og.GeneratorParams(model)
+                params.set_search_options(
+                    **spec["search"], max_length=max_length(len(ids), cap, floor), batch_size=1
+                )
+                generator = og.Generator(model, params)
+                generator.append_tokens(np.array(ids, dtype=np.int32))
+                out = []
+                while not generator.is_done() and len(out) < cap:
+                    generator.generate_next_token()
+                    out.append(int(generator.get_next_tokens()[0]))
+                del generator
+                row = {"index": index, "ids": out, "stop": stop_of(out, eos, cap),
+                       "prompt_tokens": len(ids)}
+            except Exception as exc:
+                row = {"index": index, "error": f"{type(exc).__name__}: {exc}"}
+            sink.write(json.dumps(row) + "\n")
+            sink.flush()
+
+
+def main(spec):
+    import onnxruntime_genai as og
+
+    if spec["mode"] == "render":
+        run_render(spec, og)
+    else:
+        run_generate(spec, og)
+    return 0
+
+
+if __name__ == "__main__":
+    spec = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    try:
+        sys.exit(main(spec))
+    except Exception:
+        traceback.print_exc()
+        sys.exit(3)
+'''

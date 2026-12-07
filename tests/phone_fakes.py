@@ -80,7 +80,7 @@ def npu_logcat(
     neither line; `no_context`: signatures with their Initialize and no QNN context; `skel`,
     `skel_opened`: FastRPC's lines for the HTP Skel the DSP read and opened, None for none."""
     signatures = ["encoder_1x128", "encoder_1x256", "encoder_1x512", "encoder_1x1024"]
-    # An LLM bundle `convert --npu` wrote, in the order a measured phone run logged them
+    # An LLM bundle `convert litertlm --npu` wrote, in the order a measured phone run logged them
     # (docs/research/2026-11-01-npu-all-models, litetune-r4): four signatures on the NPU, the
     # rope and cache-update ones initialised with no QNN context.
     on_cpu: tuple[str, ...] = ()

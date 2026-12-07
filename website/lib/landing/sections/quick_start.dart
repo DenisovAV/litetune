@@ -37,7 +37,7 @@ class QuickStart extends StatelessComponent {
     '              --output-dir tuned --method lora --prompt-mode prerendered',
     '',
     '# 3. Convert, sweeping recipes rather than trusting a default.',
-    r'litetune convert --model tuned/model --output-dir artifacts \',
+    r'litetune convert litertlm --model tuned/model --output-dir artifacts \',
     '                 --recipe dynamic_wi8_afp32 --recipe weight_only_wi8_afp32',
     '',
     '# 4. Compare the converted model with its float twin.',

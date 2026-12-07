@@ -46,7 +46,7 @@ import '../../theme/brand.dart';
 /// unknown-family note. Qwen2.5 likewise: 0.5B and 1.5B Instruct.
 ///
 /// The acceleration row names NPU only as a platform-specific LiteRT-LM
-/// capability. `convert --npu` compiles for four Qualcomm SoCs (SM8550,
+/// capability. `convert litertlm --npu` compiles for four Qualcomm SoCs (SM8550,
 /// SM8650, SM8750, SM8850) on Linux x86-64 only, and for two kinds of model:
 /// an EmbeddingGemma 2 graft's encoder, and a generation bundle for four
 /// language-model families at the sizes that have run on an SM8750 NPU

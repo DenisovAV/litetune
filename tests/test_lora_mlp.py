@@ -458,7 +458,7 @@ def test_cli_tune_adapter_targets_without_adapter_delivery_exits_4(tmp_path, cap
 
 
 # ---------------------------------------------------------------------------
-# convert --lora-slot-targets
+# convert litertlm --lora-slot-targets
 # ---------------------------------------------------------------------------
 
 
@@ -485,6 +485,7 @@ def test_lora_slot_targets_reaches_the_export_request(tmp_path, monkeypatch, cap
     code = main(
         [
             "convert",
+            "litertlm",
             "--model",
             "google/gemma-3-270m",
             "--lora-slots",
@@ -506,6 +507,7 @@ def test_lora_slot_targets_without_lora_slots_is_refused_not_ignored(tmp_path, c
     code = main(
         [
             "convert",
+            "litertlm",
             "--model",
             "google/gemma-3-270m",
             "--recipe",
@@ -526,6 +528,7 @@ def test_lora_slot_targets_with_for_base_is_refused_not_ignored(tmp_path, capsys
     code = main(
         [
             "convert",
+            "litertlm",
             "--model",
             str(tmp_path / "adapter"),
             "--for-base",
