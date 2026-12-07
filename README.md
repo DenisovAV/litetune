@@ -1808,7 +1808,7 @@ the one above, pass it. What has been measured is in
 
 `google/gemma-4-E2B-it` can also be tuned on rows that carry an audio clip, and
 take audio after `convert`. Each row is a prompt, the answer, and a clip: a WAV
-file of 16 kHz, mono, 16-bit PCM, at most 8.16 s:
+file of 16 kHz, mono, 16-bit PCM, from 161 samples (one soft token) to 8.16 s:
 
 ```json
 {"prompt": "Which one of these words is spoken in the audio clip: yes, no, up, down? Answer with the word only.", "target": "yes", "audio": "clips/0412.wav"}
@@ -1837,8 +1837,10 @@ litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/mo
     reference encodes it whole, and that has not been measured.
   - It refuses a file whose samples are shorter than its header says, a row with
     both a picture and a clip, rows with and without clips in one file, and rows
-    with clips when `--base-model` is not given.
-  - For any other model an `audio` field is left out and the report says so.
+    with clips when `--base-model` is not given or names another id of the
+    gemma-4-e2b family.
+  - For a model outside that family an `audio` field is left out and the report
+    says so.
 - **tune** trains as for pictures: LoRA on the text tower, the towers and token
   embeddings frozen and checked unchanged after the merge, the bundle's template.
   - The turn is the text and then the clip, the order flutter_edge_ai gives Gemma 4.
@@ -1874,8 +1876,8 @@ the mask right and 0.1771 with it inverted (a spike outside litetune).
 
 What has been measured is in
 [MEASUREMENTS.md](MEASUREMENTS.md#gemma-4-e2b-tuned-on-audio-clips-speech-commands):
-a reference of 0.9284 on 656 held-out clips, and a bundle 0.017 below it whether
-int8 or float32.
+a reference of 0.9284 on 656 held-out clips, an int8 bundle 0.0168 below it and a
+float32 bundle 0.0183 below it.
 
 ## What it knows that a shell script does not
 

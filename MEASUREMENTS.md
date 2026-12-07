@@ -1260,7 +1260,8 @@ litert-lm 0.20.0, CPU text and audio backends). The checkpoint was
 `google/gemma-4-E2B-it` at `3e22461f`.
 
 **The rows.** Google Speech Commands v0.02 (CC BY 4.0), archive sha256 `af14739e…`.
-The 4,200 clips are the ones the 2026-12-06 audio spike outside litetune chose:
+The 4,200 rows are the clips the 2026-12-06 audio spike outside litetune chose
+(4,198 distinct after `prepare` named them by content; two training clips appear twice):
 100 per label from its training speakers and 20 per label from its held-out
 speakers, 35 labels. Every clip is 16 kHz mono 16-bit WAV of at most one second.
 
@@ -1291,13 +1292,14 @@ one clip, bfloat16, the audio tower's attention mask fixed for transformers 5.16
 | `dynamic_wi8_afp32` | 0.9284 (609/656) | 0.9116 (598) | +0.0168 ±0.0108, 13 of 656 discordant, resolved |
 | `none` (float32) | 0.9284 (609/656) | 0.9101 (597) | +0.0183 ±0.0103, 12 of 656 discordant, resolved |
 
-- The cost is not the quantisation. The two bundles gave the same answer on 654
-  of 656 clips and were wrong on the same 58, the float32 bundle on one more.
+- Removing the quantisation did not remove the gap. The two bundles gave the same
+  answer on 654 of 656 clips and were wrong on the same 58, the float32 bundle on one
+  more: `dynamic_wi8_afp32` against float32 is +0.0015 ±0.0030, unresolved.
 - The reference gave the same 656 replies in both runs.
-- What separates bundle and reference is the rest of the path: the conversion of
-  the audio encoder and adapter, and LiteRT-LM's own decoding and mel features in
-  place of transformers'. The runtime reports neither, so the share of each is not
-  known.
+- What separates bundle and reference is the rest of the path: the export of the
+  text model and of the audio encoder and adapter, and LiteRT-LM running them, with
+  its own decoding of the WAV and its own mel features in place of transformers'.
+  This run cannot say how much of the gap each part makes.
 - The 12 clips the `dynamic_wi8_afp32` bundle got wrong and the reference right, as
   word → bundle's answer: three → tree (twice), four → forward, nine → no, two → zero,
   zero → visual, bird → bed, cat → bed, happy → cat, right → happy, up → happy,

@@ -7,7 +7,7 @@ Newest first. Full notes for each release are on
 - Use `litetune convert litertlm` where you ran `litetune convert`: the format is now a subcommand, and a bare `convert` stops with a usage error (#155).
 - `litetune convert onnx` writes an fp32 or int8 folder onnxruntime-genai loads on the CPU for Gemma 3 270M/1B, Qwen3 0.6B/1.7B and Qwen2.5 0.5B/1.5B Instruct, and `verify` runs such a folder on the CPU and measures it against the float reference (#155).
 - `convert litertlm --lora-slots` and `tune --delivery adapter` take Qwen 3, Qwen 2.5 and MiniCPM5: their bases export through `export_hf` with LoRA slots litetune adds in the exporter's process (#154).
-- `google/gemma-4-E2B-it` trains, converts and verifies on rows that carry a 16 kHz mono 16-bit WAV clip (`audio`), in a new `train-audio` environment; rows with an `audio` field and no `--base-model`, or for another Gemma 4 id, are now refused at `prepare` (#???).
+- `google/gemma-4-E2B-it` trains, converts and verifies on rows that carry a 16 kHz mono 16-bit WAV clip (`audio`), in a new `train-audio` environment; rows with an `audio` field and no `--base-model`, or for another id of the gemma-4-e2b family, are now refused at `prepare` (#???).
 - Each site page has its own title, description and heading, unknown addresses get a 404 page, sitemap dates are each page's last commit, and the README and PyPI open with a one-sentence summary of litetune (#156).
 
 ## 0.10.4 — 2026-12-05
