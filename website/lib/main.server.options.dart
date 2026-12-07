@@ -26,6 +26,8 @@ import 'package:litetune_website/measurements/measurements_page.dart'
     as _measurements_page;
 import 'package:litetune_website/models/measured_cards.dart' as _measured_cards;
 import 'package:litetune_website/models/models_page.dart' as _models_page;
+import 'package:litetune_website/not_found/not_found_page.dart'
+    as _not_found_page;
 
 /// Default [ServerOptions] for use with your Jaspr project.
 ///
@@ -60,5 +62,6 @@ ServerOptions get defaultServerOptions => ServerOptions(
     ..._measurements_page.MeasurementsPage.styles,
     ..._measured_cards.MeasuredCards.styles,
     ..._models_page.ModelsPage.styles,
+    ..._not_found_page.NotFoundPage.styles,
   ],
 );

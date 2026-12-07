@@ -33,11 +33,11 @@ String llmsTxt({required String version}) {
   return [
     '# litetune',
     '',
-    '> $kLandingDescription',
+    '> $kSummary',
     '',
-    'litetune is a Python command-line tool, version $version: '
-        '${Hero.compatibility}. Its output is a .litertlm file, the format '
-        "LiteRT-LM, Google's on-device runtime, loads.",
+    'Version $version, written in Python: ${Hero.compatibility}. Its output '
+        "is a .litertlm file, the format LiteRT-LM, Google's on-device "
+        'runtime, loads; `convert onnx` writes ${Formats.onnx} instead.',
     '',
     '## Pipeline',
     '',

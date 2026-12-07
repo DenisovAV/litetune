@@ -77,6 +77,17 @@ class Formats extends StatelessComponent {
       ' — fewer have been measured end to end than export; which, and how, is '
       'on ';
 
+  static const heading = 'Output formats: .litertlm and ONNX';
+
+  /// What `convert onnx` writes, for which families and where it runs
+  /// (README, *An ONNX folder for onnxruntime-genai*): the builder's folder,
+  /// fp32 or int8; Gemma 3 text, Qwen3 and Qwen2.5, every other family
+  /// refused; built for the CPU, and `verify` refuses any other backend for
+  /// it. `/llms.txt` says the same.
+  static const onnx =
+      'an onnxruntime-genai folder (fp32 or int8) for Gemma 3, Qwen3 and '
+      'Qwen2.5, run on the CPU';
+
   /// The families `convert` exports. `/llms.txt` lists the same line.
   static const models =
       'Gemma 3 (text), Gemma 4 E2B/E4B, Qwen3 0.6B/1.7B, '
@@ -86,11 +97,16 @@ class Formats extends StatelessComponent {
   @override
   Component build(BuildContext context) {
     return section(classes: 'row', [
-      h2(classes: 'label', [Component.text('Supported formats')]),
+      h2(classes: 'label', [Component.text(heading)]),
       div(classes: 'defs', [
         _row('Output', [
           span(classes: 'mono', [Component.text('.litertlm')]),
           Component.text(' — the format LiteRT-LM loads'),
+          span(classes: 'qualifier', [
+            Component.text(' — or, with '),
+            span(classes: 'mono', [Component.text('convert onnx')]),
+            Component.text(', $onnx; the rows below are about .litertlm'),
+          ]),
         ]),
         _row('Platforms', [
           Component.text('Android, iOS, macOS, Linux and Windows natively'),

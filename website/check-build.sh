@@ -75,6 +75,15 @@ for artefact in main.client.dart.js favicon.svg images/og-image.png llms.txt llm
   [ -s "$BUILD_DIR/$artefact" ] || fail "$artefact is missing or empty"
 done
 
+# The not-found page Firebase Hosting serves for an address the site does not
+# have. Without it Hosting serves its stock page, which links nowhere here.
+# Kept out of the index: it stands in for addresses that are not pages.
+sed -n '/<[Bb][Oo][Dd][Yy]/,$p' "$BUILD_DIR/404.html" 2>/dev/null \
+  | grep -c 'class="not-found"' >/dev/null \
+  || fail "404.html is missing or rendered no page body"
+grep -c '<meta name="robots" content="noindex"' "$BUILD_DIR/404.html" >/dev/null \
+  || fail "404.html does not ask to stay out of the index"
+
 # The IndexNow key (web/<key>.txt, holding its own name): Bing reads it back
 # from the site before it accepts a submission signed with that key, so a
 # build without it makes every submission fail.
@@ -89,6 +98,10 @@ keys=$(ls "$BUILD_DIR" | grep -E '^[0-9a-f]{32}\.txt$' | sed "s|^|${BUILD_DIR}/|
 # but say that, because the cause is a missing flag and not a broken render.
 [ -s "$BUILD_DIR/sitemap.xml" ] \
   || fail "sitemap.xml is missing or empty -- was this built without --sitemap-domain?"
+# Pages only: the not-found page and the two text files keep themselves out.
+if grep -E -c '<loc>[^<]*(404\.html|\.txt)</loc>' "$BUILD_DIR/sitemap.xml" >/dev/null; then
+  fail "sitemap.xml lists the not-found page or a text file"
+fi
 
 # The second page, and the one fact both pages state. The version is read from
 # the package the way `lib/project.dart` reads it -- the whole

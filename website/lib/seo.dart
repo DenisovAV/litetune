@@ -36,45 +36,60 @@ const List<String> kKeywords = [
   'on-device',
   'edge AI',
   'NPU',
+  'small language models',
+  'ONNX',
   'Android',
   'Flutter',
 ];
 
+/// The one sentence that says what litetune is, in the "X is a Y that Z"
+/// shape answer engines quote. `/llms.txt` opens with it and every page's
+/// JSON-LD gives it as the application's description, so the two cannot say
+/// different things. The README's first line and `description` in
+/// pyproject.toml, which PyPI shows, say the same in their own words.
+const String kSummary =
+    'litetune is an open-source command-line tool that fine-tunes small '
+    'language models for on-device use, converts them for LiteRT-LM and '
+    'checks the converted model against the float model it came from.';
+
 /// Each page's `<title>` and meta description. Public because `/llms.txt`
 /// describes the pages with the same words.
 ///
-/// The landing description is also the application's description in every
-/// page's JSON-LD. It names the method both ways because `tune` takes both:
-/// `--method full`, the default, and `--method lora` (`tune.METHODS`).
-/// EmbeddingGemma 2 is outside the parenthesis because its tune is a full
-/// fine-tune only.
+/// Titles stay within the ~60 characters a results page shows and lead with
+/// what people search for, since nobody searches the name yet; descriptions
+/// stay within ~155. `test/seo_test.dart` holds both limits. None carries a
+/// score: numbers live on `/measurements` alone.
+///
+/// The landing description names the method both ways because `tune` takes
+/// both: `--method full`, the default, and `--method lora` (`tune.METHODS`).
 const String kLandingTitle =
-    'litetune — fine-tune Gemma and Qwen for on-device LiteRT-LM';
+    'Fine-tune small language models for on-device — litetune';
 
 const String kLandingDescription =
-    'litetune fine-tunes small models — Gemma 3, Gemma 4, Qwen and '
-    'FunctionGemma (full or LoRA), and EmbeddingGemma 2 — converts them to '
-    '.litertlm for on-device LiteRT-LM across quantization recipes, and '
-    'compares the result with the float model on held-out data.';
+    'Open-source CLI: fine-tune Gemma, Qwen and other small models (full or '
+    'LoRA), convert them for on-device LiteRT-LM and check them against the '
+    'float model.';
 
-const String kChangelogTitle = 'Changelog — litetune';
+const String kChangelogTitle = 'litetune changelog — releases and fixes';
 
 const String kChangelogDescription =
     'Every litetune release, newest first. A release that makes an earlier '
     'result wrong says so first, and says what to do about it.';
 
 const String kMeasurementsTitle =
-    'LiteRT-LM conversion measurements — litetune';
+    'What quantization costs fine-tuned small models — litetune';
 
+/// int4 and the NPU are both measured there: MEASUREMENTS.md's "What four
+/// bits cost" and its Qualcomm NPU sections.
 const String kMeasurementsDescription =
-    'Published model-quality and runtime measurements of models converted to '
-    '.litertlm, with intervals, sample sizes, refusals and the limits of what '
-    'each run establishes.';
+    'Accuracy of fine-tuned Gemma, Qwen and EmbeddingGemma 2 before and after '
+    'conversion: int8 and int4 recipes on CPU, GPU and NPU, with intervals.';
 
-const String kModelsTitle = 'Language models measured on LiteRT-LM — litetune';
+const String kModelsTitle =
+    'Gemma, Qwen and other small LLMs for LiteRT-LM — litetune';
 
 const String kEmbeddingsTitle =
-    'Embedding models measured on LiteRT-LM — litetune';
+    'Fine-tune EmbeddingGemma 2 for on-device — litetune';
 
 /// The families on the cards, in card order: each card's name without its
 /// size and variant -- `Gemma 3 270M` and `Gemma 3 1B` are `Gemma 3`.
@@ -92,16 +107,16 @@ String _list(List<String> items) => items.length < 2
 
 /// Read from the cards, so a card added to `/models` is named here too.
 final String kModelsDescription =
-    'The language models litetune has converted to .litertlm and compared '
-    'with their float references end to end — '
-    '${_list(_families(LlmModels.measured))} — each with the checkpoint its '
-    'run used, where it has run and a link to its measurements.';
+    '${_list(_families(LlmModels.measured))}, converted to .litertlm and '
+    'checked against the float model.';
 
+/// What the one card says: a decider fine-tuned on text or on pictures,
+/// written into Google's .litertlm, and run on a CPU, a GPU and a Qualcomm
+/// NPU (`EmbeddingModels.summary`).
 final String kEmbeddingsDescription =
-    'The embedding models litetune has fine-tuned, converted to .litertlm and '
-    'compared with their float references end to end — '
-    '${_list(_families(EmbeddingModels.measured))} — each with the checkpoint '
-    'its run used, where it has run and a link to its measurements.';
+    '${_list(_families(EmbeddingModels.measured))} fine-tuned as an on-device '
+    'decider on text or pictures, written into a .litertlm and checked '
+    'against float on CPU, GPU and NPU.';
 
 /// The social card, `web/images/og-image.png`, drawn by `tool/og_image.py`.
 const String kOgImagePath = '/images/og-image.png';
@@ -149,15 +164,13 @@ List<Component> fontLinks() => [
 /// Twitter Card and JSON-LD.
 ///
 /// [description] describes the page. The JSON-LD block describes the
-/// application instead, so a page about something narrower -- the changelog --
-/// passes [applicationDescription] and keeps the application's own there.
+/// application instead, with [kSummary] on every page.
 ///
 /// [version] is the package version the page was built from; the JSON-LD
 /// gives it as `softwareVersion` when it is passed.
 List<Component> seoHead({
   required String title,
   required String description,
-  String? applicationDescription,
   String? version,
   String path = '/',
 }) {
@@ -210,10 +223,7 @@ List<Component> seoHead({
       children: [
         RawText(
           jsonEncode(
-            applicationJsonLd(
-              description: applicationDescription ?? description,
-              version: version,
-            ),
+            applicationJsonLd(description: kSummary, version: version),
           ),
         ),
       ],

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "litetune"
 dynamic = ["version"]
-description = "Fine-tune a small model, convert it for LiteRT-LM on native devices, and compare it with the model it came from."
+description = "Fine-tune small language models for on-device use, convert them for LiteRT-LM, and check the result against the float model it came from."
 readme = "README.md"
 # No upper bound, deliberately, and this was tried the other way first.
 #
@@ -42,6 +42,11 @@ keywords = [
     "flutter",
     "npu",
     "edge-ai",
+    "small-language-models",
+    "slm",
+    "peft",
+    "mobile",
+    "onnx",
 ]
 # The Python versions are the ones every stage provisions on (README, Install:
 # "Python 3.10-3.12"); 3.13 installs and runs `prepare` and `bundle`, but not

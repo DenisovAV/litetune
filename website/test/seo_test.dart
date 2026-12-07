@@ -7,13 +7,17 @@ import 'dart:typed_data';
 import 'package:jaspr/server.dart';
 import 'package:litetune_website/changelog/changelog_page.dart';
 import 'package:litetune_website/landing/landing_page.dart';
+import 'package:litetune_website/landing/sections/formats.dart';
 import 'package:litetune_website/landing/sections/quick_start.dart';
+import 'package:litetune_website/landing/sections/what_it_does.dart';
 import 'package:litetune_website/landing/sections/where_to_run.dart';
 import 'package:litetune_website/llms_txt.dart';
 import 'package:litetune_website/measurements/measurements_page.dart';
 import 'package:litetune_website/models/embedding_models.dart';
 import 'package:litetune_website/models/llm_models.dart';
 import 'package:litetune_website/models/models_page.dart';
+import 'package:litetune_website/not_found/not_found_page.dart';
+import 'package:litetune_website/project.dart';
 import 'package:litetune_website/seo.dart';
 import 'package:test/test.dart';
 
@@ -43,6 +47,24 @@ final _routes = {
   '/measurements',
   kLlmsTxtPath,
   kLlmsFullTxtPath,
+  '/404.html',
+};
+
+/// The routes `sitemap.xml` lists: every page but the two text files and the
+/// not-found page, which keep themselves out of it.
+final _sitemapRoutes = _routes.difference({
+  kLlmsTxtPath,
+  kLlmsFullTxtPath,
+  '/404.html',
+});
+
+/// Every page's (title, description), as `main.server.dart` pairs them.
+final _pages = {
+  '/': (kLandingTitle, kLandingDescription),
+  ModelsTab.llm.path: (kModelsTitle, kModelsDescription),
+  ModelsTab.embeddings.path: (kEmbeddingsTitle, kEmbeddingsDescription),
+  '/changelog': (kChangelogTitle, kChangelogDescription),
+  '/measurements': (kMeasurementsTitle, kMeasurementsDescription),
 };
 
 void main() {
@@ -95,25 +117,53 @@ void main() {
 
   group('titles and descriptions', () {
     test('the landing page names what people search for', () {
-      for (final word in ['fine-tune', 'Gemma', 'Qwen', 'LiteRT-LM']) {
+      for (final word in ['Fine-tune', 'small language models', 'on-device']) {
         expect(kLandingTitle, contains(word));
       }
+      // The keyword first: nobody searches the name yet.
+      expect(kLandingTitle, startsWith('Fine-tune'));
       for (final word in [
-        'full or LoRA',
-        'Gemma 3',
-        'Gemma 4',
+        'Open-source',
+        'full or',
+        'LoRA',
+        'Gemma',
         'Qwen',
-        'FunctionGemma',
-        'EmbeddingGemma 2',
-        '.litertlm',
         'on-device',
-        'quantization',
+        'LiteRT-LM',
         'float model',
       ]) {
         expect(kLandingDescription, contains(word));
       }
       // `tune` defaults to a full fine-tune; LoRA is never the only method.
       expect(kLandingDescription, isNot(contains('with LoRA')));
+    });
+
+    // What a results page shows before it cuts: about 60 characters of a
+    // title and about 155 of a description. Over that, the end is lost.
+    for (final MapEntry(key: path, value: (title, description))
+        in _pages.entries) {
+      test('$path fits a results page', () {
+        expect(title.length, lessThanOrEqualTo(60), reason: title);
+        expect(description.length, lessThanOrEqualTo(155), reason: description);
+      });
+    }
+
+    test('no two pages share a title or a description', () {
+      final titles = [for (final (t, _) in _pages.values) t];
+      final descriptions = [for (final (_, d) in _pages.values) d];
+      expect(titles.toSet(), hasLength(titles.length));
+      expect(descriptions.toSet(), hasLength(descriptions.length));
+      expect(_pages.keys.toSet(), _sitemapRoutes);
+    });
+
+    test('no title or description carries a score', () {
+      // Numbers live on /measurements alone; a version or a size in a model
+      // name ("Gemma 3", "Granite 4.1") is not a score.
+      for (final (title, description) in _pages.values) {
+        for (final text in [title, description]) {
+          expect(text, isNot(matches(RegExp(r'\d\.\d{2}|\d+(\.\d+)?\s?%'))));
+        }
+      }
     });
 
     test('the models pages name every family on their cards', () {
@@ -137,9 +187,9 @@ void main() {
       for (final heading in [
         'Supported runtimes',
         'Why it exists',
-        'Supported formats',
+        Formats.heading,
         'Where to run it',
-        'What it does',
+        WhatItDoes.heading,
         QuickStart.heading,
       ]) {
         expect(html, contains('<h2 class="label">$heading</h2>'));
@@ -150,9 +200,29 @@ void main() {
       test('${tab.path} has one h1 and an h2', () async {
         final html = await _render(ModelsPage(version: '0.0.0', tab: tab));
         expect(_count(html, 'h1'), 1);
+        expect(html, contains('>${tab.heading}</h1>'));
         expect(_count(html, 'h2'), greaterThanOrEqualTo(1));
       });
     }
+
+    test('no two pages share an h1', () async {
+      final pages = [
+        const LandingPage(version: '0.0.0'),
+        for (final tab in ModelsTab.values)
+          ModelsPage(version: '0.0.0', tab: tab),
+        ChangelogPage(version: '0.0.0', markdown: changelog),
+        MeasurementsPage(version: '0.0.0', markdown: measurements),
+        const NotFoundPage(version: '0.0.0'),
+      ];
+      final h1s = [
+        for (final page in pages)
+          RegExp(
+            r'<h1[^>]*>(.*?)</h1>',
+            dotAll: true,
+          ).firstMatch(await _render(page))!.group(1)!,
+      ];
+      expect(h1s.toSet(), hasLength(pages.length), reason: '$h1s');
+    });
 
     test('/changelog and /measurements have one h1 each', () async {
       final pages = [
@@ -198,6 +268,22 @@ void main() {
   });
 
   group('JSON-LD', () {
+    test(
+      'describes the application with the one summary on every page',
+      () async {
+        final html = await _render(
+          Component.fragment(seoHead(title: 't', description: 'page')),
+        );
+        final body = RegExp(
+          r'<script type="application/ld\+json">(.*?)</script>',
+          dotAll: true,
+        ).firstMatch(html)!.group(1)!;
+        expect((jsonDecode(body) as Map)['description'], kSummary);
+        expect(html, contains('name="twitter:description" content="page"'));
+        expect(html, contains('property="og:description" content="page"'));
+      },
+    );
+
     test('names the version, the source and the package', () {
       final json = applicationJsonLd(description: 'd', version: '1.2.3');
       expect(json['@type'], ['SoftwareApplication', 'SoftwareSourceCode']);
@@ -238,7 +324,12 @@ void main() {
       final lines = text.split('\n');
       expect(lines[0], '# litetune');
       expect(lines[1], '');
-      expect(lines[2], '> $kLandingDescription');
+      expect(lines[2], '> $kSummary');
+      // The sentence answer engines lift: "X is a Y that Z".
+      expect(
+        kSummary,
+        startsWith('litetune is an open-source command-line tool that'),
+      );
       // Outside the fenced blocks, where `#` is a shell comment.
       var fenced = false;
       final headings = <String>[];
@@ -253,7 +344,8 @@ void main() {
     });
 
     test('lists every measured model and the version', () {
-      expect(text, contains('version 1.2.3'));
+      expect(text, contains('Version 1.2.3'));
+      expect(text, contains('`convert onnx` writes ${Formats.onnx}'));
       for (final run in [...LlmModels.measured, ...EmbeddingModels.measured]) {
         expect(text, contains('`${run.hubId}`'));
       }
@@ -301,6 +393,71 @@ void main() {
       final full = llmsFullTxt(readme: readme, measurements: measurements);
       expect(full, startsWith(readme));
       expect(full, endsWith(measurements));
+    });
+  });
+
+  group('the not-found page', () {
+    test('links every page the sitemap lists, and only those', () {
+      expect({
+        for (final (path, _) in NotFoundPage.links) path,
+      }, _sitemapRoutes);
+    });
+
+    test('has one h1 and the site around it', () async {
+      final html = await _render(const NotFoundPage(version: '0.0.0'));
+      expect(_count(html, 'h1'), 1);
+      expect(html, contains('>${NotFoundPage.heading}</h1>'));
+      expect(html, contains('class="foot"'));
+      for (final (path, _) in NotFoundPage.links) {
+        expect(html, contains('href="$path"'));
+      }
+    });
+  });
+
+  group('sitemap lastmod', () {
+    String git(List<String> args) =>
+        (Process.runSync('git', args, workingDirectory: root.path).stdout
+                as String)
+            .trim();
+
+    test('every page in the sitemap names sources that exist', () {
+      expect(pageSources.keys.toSet(), _sitemapRoutes);
+      for (final MapEntry(key: page, value: paths) in pageSources.entries) {
+        for (final path in paths) {
+          expect(
+            FileSystemEntity.typeSync('${root.path}/$path'),
+            isNot(FileSystemEntityType.notFound),
+            reason: '$page names $path, which does not exist',
+          );
+        }
+      }
+    });
+
+    test('is the newest commit of the sources, not the build time', () {
+      // A file and a directory, so both kinds of path are read.
+      final paths = ['CHANGELOG.md', 'website/lib/changelog'];
+      final date = lastCommitDate(paths, root: root.path)!;
+      expect(date, git(['log', '-1', '--format=%cI', '--', ...paths]));
+      expect(DateTime.parse(date).isBefore(DateTime.now()), isTrue);
+      // Newer of the two: neither path alone may be later.
+      for (final path in paths) {
+        final one = DateTime.parse(lastCommitDate([path], root: root.path)!);
+        expect(one.isAfter(DateTime.parse(date)), isFalse);
+      }
+    });
+
+    test('is null for a source never committed', () {
+      expect(
+        lastCommitDate(['no/such/file-ever-committed'], root: root.path),
+        isNull,
+      );
+    });
+
+    test('fails when git cannot answer, rather than dating the build', () {
+      expect(
+        () => lastCommitDate(['x'], root: Directory.systemTemp.path),
+        throwsStateError,
+      );
     });
   });
 }

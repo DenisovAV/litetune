@@ -83,3 +83,54 @@ final String measurementsMarkdown = File(
 final String readmeMarkdown = File(
   '${_root.path}/README.md',
 ).readAsStringSync();
+
+/// What each page in `sitemap.xml` is rendered from, as paths relative to the
+/// repository root: the page's own code, the markdown it renders if any, and
+/// `seo.dart`, which holds every page's title and description. The nav, the
+/// footer and the theme are left out on purpose: they are on every page, and
+/// a restyled footer is not a page whose content changed.
+const Map<String, List<String>> pageSources = {
+  '/': ['website/lib/landing', 'website/lib/seo.dart'],
+  '/models': ['website/lib/models', 'website/lib/seo.dart'],
+  '/models/embeddings': ['website/lib/models', 'website/lib/seo.dart'],
+  '/changelog': [
+    'CHANGELOG.md',
+    'website/lib/changelog',
+    'website/lib/seo.dart',
+  ],
+  '/measurements': [
+    'MEASUREMENTS.md',
+    'website/lib/measurements',
+    'website/lib/seo.dart',
+  ],
+};
+
+/// The committer date of the newest commit that touched any of [paths], as
+/// git prints it (ISO 8601 with an offset), or null when none of them has
+/// been committed yet.
+///
+/// This is the page's `<lastmod>` in `sitemap.xml`. Without it jaspr writes
+/// the time of the build on every page, so every deploy announced every page
+/// as changed, and a crawler that sees that learns to ignore the field.
+///
+/// Fails rather than falling back to the build time when git cannot answer:
+/// a sitemap that quietly reverts to the build time is the thing this
+/// replaces. Both builds run from a full clone (`site.yml` checks out with
+/// `fetch-depth: 0`, `deploy.sh` runs in the working tree); a shallow clone
+/// would date every page to its one commit.
+String? lastCommitDate(List<String> paths, {String? root}) {
+  final result = Process.runSync('git', [
+    'log',
+    '-1',
+    '--format=%cI',
+    '--',
+    ...paths,
+  ], workingDirectory: root ?? _root.path);
+  if (result.exitCode != 0) {
+    throw StateError(
+      'git log for $paths failed (${result.exitCode}): ${result.stderr}',
+    );
+  }
+  final date = (result.stdout as String).trim();
+  return date.isEmpty ? null : date;
+}
