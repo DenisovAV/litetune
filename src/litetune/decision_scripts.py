@@ -62,8 +62,8 @@ no reading at all, and the check refuses it.
 That is method `rewind`. Method `fresh_engine`, for a family whose rule gives
 every prompt an Engine of its own (`models.ModelRules.engine_per_prompt_reason`),
 scores each option on a new Engine and session with no checkpoint and no
-rewind, the self-check's prompts too; mode `once` then prefills the last token
-again in each.
+rewind, the self-check's prompts and a LoRA file's binding probe too; mode
+`once` then prefills the last token again in each.
 
 Targets are each option's shortest unique prefix: the first k ids of
 `id + terminator`, k the smallest no other option shares. A truncated target

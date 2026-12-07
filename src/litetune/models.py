@@ -337,11 +337,10 @@ class ModelRules:
     # FunctionGemma 270M; the builder LiteRT-LM v0.20.0's own FunctionGemma LoRA
     # colab uses), or "export_hf", through the exporter `convert` uses, with the
     # slots added in its process (`lora_export.HF_SLOTS_SCRIPT`; measured on
-    # Qwen3-0.6B, Qwen2.5-0.5B-Instruct and MiniCPM5-1B, one size each, in
-    # MEASUREMENTS.md; the other sizes these rules claim were not run). `None` where
-    # neither has been measured: a family whose layers do not all carry q, k, v
-    # and o projections (Qwen 3.5's linear-attention layers), or whose export
-    # has not been run with slots.
+    # Qwen3-0.6B, Qwen2.5-0.5B-Instruct, MiniCPM5-1B and Qwen3.5-0.8B, one size
+    # each, in MEASUREMENTS.md; the other sizes these rules claim were not run).
+    # `None` where neither has been measured: a family whose export has not been
+    # run with slots.
     lora_slots_exporter: str | None = None
 
     # The tool path, recorded together because one measurement establishes both:
@@ -1233,8 +1232,11 @@ RULES: tuple[ModelRules, ...] = (
         ),
         canonical_template=QWEN35_CANONICAL_TEMPLATE,
         # LoRA slots on the full-attention layers' q, k, v and o, and with
-        # `--lora-slot-targets all` on every layer's MLP; the linear-attention
-        # layers' projections get none (lora.AttentionGeometry.attention_layers).
+        # `--lora-slot-targets all` on every layer's MLP
+        # (lora.AttentionGeometry.attention_layers). The linear-attention layers'
+        # in_proj_* and out_proj get none: they would bind (MEASUREMENTS.md), but
+        # `tune` trains the seven names on every family, these are not among
+        # them, and the merged model an adapter is held to would not carry them.
         lora_slots_exporter="export_hf",
         engine_per_prompt_reason=_ENGINE_PER_PROMPT_REASON,
         decision_twin_tolerance=5e-2,

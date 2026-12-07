@@ -4,13 +4,15 @@ Qwen 3.5's text decoder interleaves `linear_attention` layers (a gated delta
 net, projecting through in_proj_* and out_proj) with `full_attention` layers
 that carry `self_attn.{q,k,v,o}_proj`; `layer_types` in its config says which
 is which. Its full attention gates its output, so q_proj writes the query and
-the gate together: `2 * num_attention_heads * head_dim` wide
-(`attn_output_gate`, transformers' Qwen3_5Attention). The config below is
-Qwen/Qwen3.5-0.8B's text_config at 2fc06364, cut to the fields read here.
+the gate together: `2 * num_attention_heads * head_dim` wide (transformers
+5.16.1's Qwen3_5Attention sizes it so whatever the config says). The config
+below is Qwen/Qwen3.5-0.8B's text_config at 2fc06364, cut to the fields read
+here.
 """
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -100,8 +102,6 @@ def test_a_geometry_without_the_new_fields_writes_the_dict_it_always_did():
 
 def test_the_geometry_round_trips_through_its_dict():
     """A base section is JSON: the layer list comes back a list."""
-    import json
-
     again = AttentionGeometry(**json.loads(json.dumps(TINY.as_dict())))
 
     assert again == TINY
@@ -156,7 +156,7 @@ def test_peft_keys_expect_attention_on_the_attention_layers_only():
 def test_peft_keys_refuse_attention_on_a_linear_attention_layer():
     keys = [_key(i, p, h) for i in (0, 1, 3) for p in "qkvo" for h in "AB"]
 
-    with pytest.raises(LoraError, match="beyond"):
+    with pytest.raises(LoraError, match=r"on layers without attention .*\[1, 3\]"):
         peft_keys(keys, 4, attention_layers=(1, 3))
 
 
@@ -167,3 +167,66 @@ def test_peft_keys_with_the_mlp_expect_it_on_every_layer():
     found = peft_keys(keys, 4, ("q", "k", "v", "o", "gate", "up", "down"), attention_layers=(1, 3))
 
     assert len(found) == len(keys)
+
+
+def test_q_is_gated_on_qwen_3_5_whatever_attn_output_gate_says():
+    """transformers sizes Qwen3_5Attention's q_proj twice the heads' width unconditionally;
+    a config saved from defaults carries no attn_output_gate at all."""
+    text = {k: v for k, v in QWEN35_08B_TEXT.items() if k != "attn_output_gate"}
+
+    assert AttentionGeometry.from_config(text).query_gate is True
+    assert AttentionGeometry.from_config({**text, "attn_output_gate": False}).query_gate is True
+
+
+def test_attn_output_gate_on_another_model_type_widens_nothing():
+    config = {"hidden_size": 8, "num_attention_heads": 2, "num_hidden_layers": 2}
+
+    assert AttentionGeometry.from_config({**config, "attn_output_gate": True}).query_gate is False
+
+
+def test_layer_types_with_no_attention_layer_are_refused():
+    config = {**QWEN35_08B_TEXT, "layer_types": [LINEAR] * 24}
+
+    with pytest.raises(LoraError, match="no layer with attention"):
+        AttentionGeometry.from_config(config)
+
+
+@pytest.mark.parametrize(
+    ("value", "said"),
+    [
+        ("13", "not a list"),
+        ([], "non-empty, increasing"),
+        ([3, 1], "non-empty, increasing"),
+        ([1, 1], "non-empty, increasing"),
+        ([1, 4], "below 4"),
+        ([1.0, 3], "not a layer index"),
+        ([True, 3], "not a layer index"),
+    ],
+)
+def test_attention_layers_no_config_gives_are_refused(value, said):
+    with pytest.raises(LoraError, match=said):
+        AttentionGeometry(**{**TINY.as_dict(), "attention_layers": value})
+
+
+def test_attention_layers_naming_every_layer_are_every_layer():
+    every = AttentionGeometry(**{**TINY.as_dict(), "attention_layers": [0, 1, 2, 3]})
+
+    assert every.attention_layers is None
+    assert every == AttentionGeometry(**{**TINY.as_dict(), "attention_layers": None})
+
+
+def test_a_query_gate_that_is_not_a_boolean_is_refused():
+    with pytest.raises(LoraError, match="query_gate"):
+        AttentionGeometry(**{**TINY.as_dict(), "query_gate": "false"})
+
+
+def test_a_geometry_key_this_litetune_does_not_know_is_refused_by_name():
+    with pytest.raises(LoraError, match="future_field"):
+        AttentionGeometry.from_dict({**TINY.as_dict(), "future_field": 1})
+
+
+def test_a_geometry_missing_a_field_is_refused():
+    incomplete = {k: v for k, v in TINY.as_dict().items() if k != "head_dim"}
+
+    with pytest.raises(LoraError, match="incomplete"):
+        AttentionGeometry.from_dict(incomplete)

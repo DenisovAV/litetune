@@ -234,14 +234,15 @@ for _old, _new in (
         "    def __init__(self, path, backend=None, cache_dir=None):\n        self.path = path\n",
         "    def __init__(self, path, backend=None, cache_dir=None, lora_rank_config=None):\n"
         "        self.path = path\n"
-        "        _log('engine', lora_rank_config and lora_rank_config.lora_rank)\n",
+        "        self.serial = next(_ENGINES)\n"
+        "        _log('engine', lora_rank_config and lora_rank_config.lora_rank, self.serial)\n",
     ),
     (
         "    def create_session(self, apply_prompt_template=True, sampler_config=None):\n"
         "        return _Session(self.bos_token_id)\n",
         "    def create_session(self, apply_prompt_template=True, sampler_config=None,\n"
         "                       lora_config=None):\n"
-        "        _log('session', lora_config and lora_config.lora_path)\n"
+        "        _log('session', lora_config and lora_config.lora_path, self.serial)\n"
         "        return _Session(self.bos_token_id, lora_config)\n",
     ),
     (
@@ -281,11 +282,14 @@ class LoraConfig:
         self.lora_path = lora_path
 
 
-def _log(kind, value):
+_ENGINES = __import__("itertools").count()
+
+
+def _log(kind, value, engine=None):
     path = os.environ.get("FAKE_LORA_LOG")
     if path:
         with open(path, "a") as fh:
-            fh.write(json.dumps({"kind": kind, "value": value}) + "\\n")
+            fh.write(json.dumps({"kind": kind, "value": value, "engine": engine}) + "\\n")
 """
 )
 
@@ -342,9 +346,9 @@ def test_every_engine_session_and_conversation_gets_the_lora_file(tmp_path, meth
 
 @pytest.mark.parametrize("method", ["rewind", "fresh_engine"])
 def test_the_binding_probe_scores_each_session_on_an_engine_of_its_own_when_fresh(tmp_path, method):
-    """A family scored on fresh Engines carries state from one session into the next on a
-    shared Engine (LiteRT-LM#3165, `models.ModelRules.engine_per_prompt_reason`), so its
-    probe -- with the file, without, without again -- opens an Engine per session too."""
+    """A family whose state carries from one session into the next on a shared Engine
+    (LiteRT-LM#3165, `models.ModelRules.engine_per_prompt_reason`) is scored on fresh
+    Engines, and so is its probe -- with the file, without, without again."""
     lora_file = str(tmp_path / "task.0123abcd.lora.tflite")
 
     _lora_run(tmp_path, method=method, lora_file=lora_file, lora_rank=16)
@@ -354,8 +358,16 @@ def test_the_binding_probe_scores_each_session_on_an_engine_of_its_own_when_fres
     assert len(without) == 2
     # The probe's session with the file is the session just before the first without.
     with_file = max(i for i in range(without[0]) if log[i]["kind"] == "session")
-    preceded_by_engine = [log[i - 1]["kind"] == "engine" for i in (with_file, *without)]
-    assert preceded_by_engine == ([True] * 3 if method == "fresh_engine" else [False] * 3)
+    probe = (with_file, *without)
+    # Each probe session on the Engine opened just before it, or all on one.
+    own = [
+        log[i - 1]["kind"] == "engine" and log[i - 1]["engine"] == log[i]["engine"] for i in probe
+    ]
+    engines = {log[i]["engine"] for i in probe}
+    if method == "fresh_engine":
+        assert own == [True] * 3 and len(engines) == 3
+    else:
+        assert own == [False] * 3 and len(engines) == 1
 
 
 def test_a_file_that_changes_nothing_reports_an_effect_of_zero(tmp_path):

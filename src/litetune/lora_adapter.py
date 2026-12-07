@@ -277,7 +277,7 @@ def adapter_spec(
     output: Path,
 ) -> dict[str, Any]:
     """The script's spec: every slot of the base, the key filling it, and the bytes around them."""
-    geometry = lora.AttentionGeometry(**base["geometry"])
+    geometry = lora.AttentionGeometry.from_dict(base["geometry"])
     rank = int(base["rank"])
     slots = []
     for name, shape in lora.slot_shapes(geometry, rank, lora.has_mlp_slots(base)).items():

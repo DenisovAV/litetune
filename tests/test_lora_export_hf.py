@@ -59,20 +59,18 @@ QWEN35 = "Qwen/Qwen3.5-0.8B"
 QWEN35_REVISION = "2fc06364715b967f1860aea9cf38778875588b17"
 # Qwen/Qwen3.5-0.8B's text_config at 2fc06364, shrunk: a linear-attention layer,
 # then a full-attention one, twice; q twice as wide for the output gate.
-QWEN35_CONFIG = {
-    "model_type": "qwen3_5",
-    "text_config": {
-        "model_type": "qwen3_5_text",
-        "hidden_size": 16,
-        "num_attention_heads": 2,
-        "num_key_value_heads": 1,
-        "head_dim": 8,
-        "num_hidden_layers": 4,
-        "intermediate_size": 32,
-        "attn_output_gate": True,
-        "layer_types": ["linear_attention", "full_attention"] * 2,
-    },
+QWEN35_TEXT: dict[str, Any] = {
+    "model_type": "qwen3_5_text",
+    "hidden_size": 16,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 1,
+    "head_dim": 8,
+    "num_hidden_layers": 4,
+    "intermediate_size": 32,
+    "attn_output_gate": True,
+    "layer_types": ["linear_attention", "full_attention"] * 2,
 }
+QWEN35_CONFIG: dict[str, Any] = {"model_type": "qwen3_5", "text_config": QWEN35_TEXT}
 QWEN35_GEOMETRY = lora.AttentionGeometry.from_config(QWEN35_CONFIG)
 DECODER_SHA = "d" * 64
 Sections = list[dict[str, Any]]
@@ -475,6 +473,42 @@ def test_a_qwen_3_5_base_has_slots_on_its_full_attention_layers(tmp_path, run_ex
     assert result.payload["family"] == "qwen-3.5"
 
 
+MYSTERY_CONFIG: dict[str, Any] = {
+    **QWEN35_CONFIG,
+    "text_config": {
+        **QWEN35_TEXT,
+        "layer_types": ["mystery_attention", "full_attention"] * 2,
+    },
+}
+
+
+def test_a_geometry_litetune_cannot_read_fails_the_slot_check_and_leaves_no_bundle(
+    tmp_path, run_export
+):
+    snap = snapshot_dir(tmp_path, "Qwen--Qwen3.5-0.8B", QWEN35_REVISION, MYSTERY_CONFIG)
+    env = HfEnv(snap, [decoder_section(4, geometry=QWEN35_GEOMETRY), embedder_section()])
+
+    result = export_base(tmp_path, env, model=QWEN35)
+
+    outcome, detail = outcome_of(result, SLOTS_CHECK)
+    assert outcome is Outcome.FAILED
+    assert "mystery_attention" in detail
+    assert result.artifact is None and result.payload is None
+    assert sorted(p.name for p in (tmp_path / "bases").rglob("*.litertlm")) == []
+
+
+def test_a_merged_twin_is_exported_whatever_the_geometry(tmp_path, run_export):
+    """Rank 0 has no slots: a layer type litetune has not read does not refuse the twin."""
+    checkpoint = tuned_checkpoint(tmp_path)
+    (checkpoint / "config.json").write_text(json.dumps(MYSTERY_CONFIG), encoding="utf-8")
+    env = HfEnv(tmp_path / "unused", [decoder_section(0), embedder_section()])
+
+    result = export_base(tmp_path, env, model=str(checkpoint), rank=0)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert result.artifact is not None
+
+
 def test_a_qwen_3_5_base_with_slots_on_every_layer_is_refused(tmp_path, run_export):
     """Slots named for a linear-attention layer: the export did not follow the layer types."""
     snap = snapshot_dir(tmp_path, "Qwen--Qwen3.5-0.8B", QWEN35_REVISION, QWEN35_CONFIG)
@@ -639,6 +673,7 @@ HOOK_DRIVER = textwrap.dedent(
     wrapped = slots.with_lora(Module, 4, targets)(model)
     zero = wrapped._lora_zero
     out["names"] = sorted(zero)
+    out["shapes"] = {"lora_" + k: list(v.shape) for k, v in zero.items()}
     out["zero"] = float((wrapped(ids, lora=zero) - plain).abs().max())
     (name, (inputs, dynamic)), = wrapped.get_sample_inputs(config).items()
     out["sample"] = [name, sorted(inputs), inputs["lora"] is zero, dynamic]
@@ -707,6 +742,13 @@ def _hooks(tmp_path: Path, family: str, targets: str) -> dict[str, Any]:
     return out
 
 
+# The HOOK_DRIVER models' geometry, as litetune reads it from their configs.
+HOOK_GEOMETRY = {
+    "qwen3": lora.AttentionGeometry(2, 16, 4, 2, 8, 32),
+    "qwen3_5": lora.AttentionGeometry(4, 16, 2, 1, 8, 32, attention_layers=(1, 3), query_gate=True),
+}
+
+
 def _indices(names: list[str]) -> list[int]:
     return sorted({int(n.rsplit("_", 1)[1]) for n in names})
 
@@ -732,6 +774,9 @@ def test_the_hooks_add_the_bound_adapter_as_merged_weights_would(
     """In the real export environment, on tiny Qwen 3 and Qwen 3.5 models with random weights."""
     out = _hooks(tmp_path, family, targets)
 
+    # The script's names and widths are litetune's: offsets, q's gate, every layer's MLP.
+    expected = lora.slot_shapes(HOOK_GEOMETRY[family], 4, mlp=targets == "all")
+    assert out["shapes"] == {k: list(v) for k, v in expected.items()}
     assert len(out["names"]) == slots
     assert _indices(out["names"]) == indices
     assert out["hooked_traced"] is True

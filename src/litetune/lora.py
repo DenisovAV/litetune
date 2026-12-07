@@ -17,7 +17,11 @@ in plain Python, so the parent process can check it without a stage environment:
 - **The shapes.** `a_prime` is `(in, R)` and `b_prime` is `(R, out)`:
   `x @ a_prime @ b_prime` is PEFT's `scale * B(A(x))` with `a_prime = scale *
   A.T` and `b_prime = B.T`. q's output is every head's (`num_heads * head_dim`),
-  k's and v's every KV group's (`num_kv_heads * head_dim`). litert-torch's own
+  twice that where q also writes an output gate (Qwen 3.5, `query_gate`), k's
+  and v's every KV group's (`num_kv_heads * head_dim`). Attention slots sit on
+  the layers that have q, k, v and o, under each layer's own index
+  (`attention_layers`: Qwen 3.5's full-attention layers); MLP slots on every
+  layer. litert-torch's own
   `LoRA._from_tensor_generator` sizes k and v as one group's `head_dim`, which is
   the same only when there is one group (Gemma 3 270M and 1B).
 - **The rank.** One per base: the engine takes one text rank. An adapter of
@@ -54,7 +58,7 @@ import json
 import re
 import struct
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
@@ -137,6 +141,12 @@ def check_slot_rank(rank: int) -> int:
 # (transformers 5.16.1, modeling_qwen3_5.py, Qwen3_5DecoderLayer).
 ATTENTION_LAYER_TYPES = frozenset({"full_attention", "sliding_attention"})
 NO_ATTENTION_LAYER_TYPES = frozenset({"linear_attention"})
+# Text-decoder model types whose q_proj writes the query and an output gate,
+# 2 * num_attention_heads * head_dim wide. transformers 5.16.1's Qwen3_5Attention
+# sizes it so unconditionally (modeling_qwen3_5.py, `num_attention_heads *
+# self.head_dim * 2`) and reads no config key for it; Qwen3.5-0.8B's config also
+# says `attn_output_gate: true`, which nothing here relies on.
+QUERY_GATE_MODEL_TYPES = frozenset({"qwen3_5_text"})
 
 
 @dataclass(frozen=True)
@@ -154,15 +164,44 @@ class AttentionGeometry:
     # full_attention layers); None for every layer.
     attention_layers: tuple[int, ...] | None = None
     # q_proj writes the query and an output gate together, twice the heads' width
-    # (Qwen 3.5's `attn_output_gate`); o_proj still reads the heads' width.
+    # (`QUERY_GATE_MODEL_TYPES`); o_proj still reads the heads' width.
     query_gate: bool = False
 
     def __post_init__(self) -> None:
-        # A base section is JSON, which hands the layer list back as a list.
-        if self.attention_layers is not None:
-            object.__setattr__(
-                self, "attention_layers", tuple(int(i) for i in self.attention_layers)
+        """Refuse what no config gives: a geometry also arrives from a base section's JSON."""
+        if not isinstance(self.query_gate, bool):
+            raise LoraError(f"query_gate is {self.query_gate!r}, not true or false")
+        if self.attention_layers is None:
+            return
+        found = self.attention_layers
+        if isinstance(found, str | bytes) or not isinstance(found, Sequence):
+            raise LoraError(f"attention_layers is {found!r}, not a list of layer indices")
+        if not all(isinstance(i, int) and not isinstance(i, bool) for i in found):
+            raise LoraError(f"attention_layers {list(found)} holds something not a layer index")
+        layers = tuple(found)
+        if not layers or list(layers) != sorted(set(layers)) or layers[-1] >= self.layers:
+            raise LoraError(
+                f"attention_layers {list(layers)} is not a non-empty, increasing list of "
+                f"layers below {self.layers}"
             )
+        # Every layer is said as None, so that one geometry has one form.
+        object.__setattr__(self, "attention_layers", None if len(layers) == self.layers else layers)
+
+    @classmethod
+    def from_dict(cls, value: Any) -> AttentionGeometry:
+        """From a base section's `geometry`, refusing a key this litetune does not know."""
+        if not isinstance(value, Mapping):
+            raise LoraError(f"the base's geometry is {value!r}, not a mapping")
+        known = {f.name for f in fields(cls)}
+        if unknown := sorted(set(value) - known):
+            raise LoraError(
+                f"the base's geometry has {unknown}, which this litetune does not know: the "
+                "base was exported by a newer litetune"
+            )
+        try:
+            return cls(**value)
+        except TypeError as exc:
+            raise LoraError(f"the base's geometry is incomplete: {exc}") from exc
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> AttentionGeometry:
@@ -188,7 +227,7 @@ class AttentionGeometry:
             head_dim,
             int(inter) if inter else None,
             _attention_layers(text.get("layer_types"), layers),
-            bool(text.get("attn_output_gate", False)),
+            text.get("model_type") in QUERY_GATE_MODEL_TYPES,
         )
 
     @property
@@ -265,8 +304,9 @@ def slot_target(name: str) -> tuple[str, str, int]:
 def slot_shapes(
     geometry: AttentionGeometry, rank: int, mlp: bool = False
 ) -> dict[str, tuple[int, int]]:
-    """Every slot's `(rows, columns)`: attention layer by layer (q, k, v, o; a, b), then the
-    MLP's gate, up and down when `mlp`, under `MLP_SLOT_OFFSETS`."""
+    """Every slot's `(rows, columns)`: attention on `attention_layer_indices`, layer by layer
+    (q, k, v, o; a, b), then every layer's gate, up and down when `mlp`, under
+    `MLP_SLOT_OFFSETS`."""
     heads_out = geometry.num_heads * geometry.head_dim
     kv_out = geometry.num_kv_heads * geometry.head_dim
     io = {
@@ -440,8 +480,10 @@ def peft_keys(
 ) -> dict[tuple[str, str, int], str]:
     """Each `(projection, half, layer)` to its safetensors key, or a refusal.
 
-    The set must be exactly layers x `targets` x {A, B}: a missing layer
-    would be zero-filled by the runtime without complaint.
+    The set must be exactly `targets` x {A, B} on the layers each projection has
+    -- q, k, v and o on `attention_layers` (every layer when None), the MLP on
+    every layer: a missing layer would be zero-filled by the runtime without
+    complaint.
     """
     found: dict[tuple[str, str, int], str] = {}
     prefixes = set()
@@ -474,8 +516,13 @@ def peft_keys(
         problems.append(
             f"{len(outside)} tensors of projections outside {list(targets)}, e.g. {outside[0]}"
         )
-    if beyond := [k for k in extra if k[0] in targets]:
+    if beyond := [k for k in extra if k[0] in targets and k[2] >= layers]:
         problems.append(f"{len(beyond)} beyond the base's {layers} layers, e.g. {beyond[0]}")
+    if no_attention := [k for k in extra if k[0] in targets and k[2] < layers]:
+        problems.append(
+            f"{len(no_attention)} on layers without attention (the base's attention layers: "
+            f"{list(attn)}), e.g. {no_attention[0]}"
+        )
     if problems:
         raise LoraError("the adapter's tensors do not match the base: " + "; ".join(problems))
     return found
@@ -772,7 +819,7 @@ def check_adapter_file(adapter: AdapterFile, base: Mapping[str, Any]) -> list[st
         problems.append(
             f"lora_rank is {adapter.rank}, the base's slots are rank {base.get('rank')}"
         )
-    geometry = AttentionGeometry(**base["geometry"])
+    geometry = AttentionGeometry.from_dict(base["geometry"])
     problems += compare_slots(
         slot_shapes(geometry, int(base["rank"]), has_mlp_slots(base)), adapter.shapes()
     )

@@ -41,13 +41,19 @@ every builder pack stamps its own uuid and time). `export_hf` has no LoRA inputs
 litert-torch; google-ai-edge/litert-torch#1321 adds them and is not in any
 release or nightly (read 2026-12-05 up to litert-torch-nightly
 0.11.0.dev20261205). `HF_SLOTS_SCRIPT` applies that pull request's mechanism in
-the exporter's own process: a forward hook on each attention layer's q, k, v
-and o projection adds `(x @ A) @ B` when weights are bound, and the prefill and
-decode modules take a `lora` keyword that binds them. Unlike the pull request it
-gives the LoRA inputs to the `prefill_*` and `decode` signatures themselves
-rather than to `*_lora_r<rank>` copies, since those two are the names the runtime
-binds. It refuses to run unless the installed files it reaches into are the
-ones it was written against (`HF_PATCHED_SOURCES`), and unless every hooked
+the exporter's own process: a forward hook on the q, k, v and o projection of
+every layer that has them (with targets `all`, on every layer's MLP gate, up and
+down too, under `lora.MLP_SLOT_OFFSETS`) adds `(x @ A) @ B` when weights are
+bound, and the prefill and decode modules take a `lora` keyword that binds them.
+It hooks the module the exportable traces, which for Qwen 3.5 is a static copy
+of the checkpoint (`model_ext/qwen3_5`), not the checkpoint. Unlike the pull
+request it gives the LoRA inputs to the `prefill_*` and `decode` signatures
+themselves rather than to `*_lora_r<rank>` copies, since those two are the names
+the runtime binds; it passes them as a plain mapping from slot name to tensor
+rather than litert-torch's `LoRA` class, so a slot keeps its layer's own index
+(the runtime reads the name `lora_<key>`); and it covers the MLP. It refuses
+to run unless the installed files it reaches into are the ones it was written
+against (`HF_PATCHED_SOURCES`), and unless every hooked
 projection received bound weights while each signature was traced.
 """
 
@@ -62,7 +68,7 @@ import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Final, Literal
 
 from litetune import decision_section, envs, export, lora, models
 from litetune.checks import Check, CheckSet, Outcome
@@ -94,8 +100,9 @@ DEFAULT_KV_CACHE_LENGTH = 2048
 
 # What `HF_SLOTS_SCRIPT` hooks: q, k, v and o of every layer that has them, or
 # those and every layer's gate, up and down (`lora.MLP_SLOT_OFFSETS`).
-SLOT_TARGETS_ATTENTION = "attention"
-SLOT_TARGETS_ALL = "all"
+SLOT_TARGETS_ATTENTION: Final = "attention"
+SLOT_TARGETS_ALL: Final = "all"
+SlotTargets = Literal["attention", "all"]
 
 # The two exporters a family's rule can name (`models.ModelRules.lora_slots_exporter`).
 LEGACY_BUILDER = "gemma3"
@@ -112,12 +119,15 @@ FLOAT_RECIPE = "none"
 # returns when `model_ext` has none of its own for the model type, as for
 # qwen3, qwen2 and llama; a class of `model_ext`'s is wrapped the same way, and
 # a projection it reaches without calling the module fails the script's check
-# that every hooked projection received weights), and Qwen 3.5's two
-# `model_ext/qwen3_5` files: the wrapper that traces a static copy of the
-# checkpoint (`static_model`, where the script hooks) and that copy's layers
-# (`self_attn` on full-attention layers, `linear_attn` on the others, `mlp` on
-# each). The LoRA inputs are a plain mapping of the names the runtime binds, so
-# nothing of litert-torch's own LoRA classes is relied on.
+# that every hooked projection received weights), and four of Qwen 3.5's: the
+# routing of qwen3_5 to its own classes (`model_ext/exportables.py`), the wrapper
+# that traces a static copy of the checkpoint (`static_model`, where the script
+# hooks), that copy's layers (`self_attn` on full-attention layers,
+# `linear_attn` on the others, `mlp` on each), and the patch that would swap
+# q_proj or gate_proj for fused modules under export flags litetune does not
+# pass (`model_ext/qwen3_5/patch.py`). The LoRA inputs are a plain mapping of
+# the names the runtime binds, so nothing of litert-torch's own LoRA classes is
+# relied on.
 HF_PATCHED_SOURCES = {
     "litert_torch/generative/export_hf/core/export_lib.py": (
         "79a45c55ab190dcedd5a1918b46cfde1bd7d81ce92cee102b436c011cf307467"
@@ -131,11 +141,17 @@ HF_PATCHED_SOURCES = {
     "litert_torch/generative/export_hf/core/split_cache/exportable_module.py": (
         "7c17f0367139d003e75db3de209361369566eeefd4a7c74a635dbc6466647f9f"
     ),
+    "litert_torch/generative/export_hf/model_ext/exportables.py": (
+        "2b6432a8ddcce3ce96d186907046f0aba7510f87abaecf22f3978e0a1fcb9590"
+    ),
     "litert_torch/generative/export_hf/model_ext/qwen3_5/exportable_module.py": (
         "d9244059015a73c777ae0b7b07a4f384c3c104b5d16e7701241cafffaa37d54c"
     ),
     "litert_torch/generative/export_hf/model_ext/qwen3_5/modeling_qwen3_5_static.py": (
         "49fca331055b9a6ae8b5b308fc0458e5f3f95d95e6c926a9542b16d7f4db7514"
+    ),
+    "litert_torch/generative/export_hf/model_ext/qwen3_5/patch.py": (
+        "9cf176e4c0b9a116edb3cf6af630e30366005082da6305c573efeaf985e91da4"
     ),
 }
 
@@ -573,7 +589,11 @@ def traced_root(exportable):
     runs `model` itself. A projection hooked on a copy that is not traced never fires,
     which `with_lora`'s forward refuses."""
     static = getattr(exportable.model, "static_model", None)
-    return static if isinstance(static, nn.Module) else exportable.model
+    if static is None:
+        return exportable.model
+    if not isinstance(static, nn.Module):
+        raise SystemExit(f"the exportable's static_model is {type(static).__name__}, not a module")
+    return static
 
 
 def decoder_layers(root):
@@ -634,7 +654,9 @@ def hook(module, args, out):
 def slots_for(root, rank, targets):
     """Hook every projection once per model; the zero LoRA its signatures are traced with,
     keyed by the names the runtime binds (`lora_` is the keyword's)."""
-    if id(root) not in HOOKED:
+    # Keyed by the module itself, which keeps it alive: an id freed by one copy
+    # and reused by the next would hand the new copy the old one's table.
+    if root not in HOOKED:
         table = slot_table(root, targets)
         dtype = next(root.parameters()).dtype
         zero, bound = {}, []
@@ -648,8 +670,8 @@ def slots_for(root, rank, targets):
             zero[a] = torch.zeros((lin.in_features, rank), dtype=dtype)
             zero[b] = torch.zeros((rank, lin.out_features), dtype=dtype)
             bound.append((a, b, lin))
-        HOOKED[id(root)] = (bound, zero)
-    return HOOKED[id(root)]
+        HOOKED[root] = (bound, zero)
+    return HOOKED[root]
 
 
 def bind(bound, lora):
@@ -697,11 +719,9 @@ def with_lora(cls, rank, targets):
 
 
 def main():
-    split = sys.argv.index("--")
-    rank = int(sys.argv[1])
-    if split != 3:
+    if sys.argv[3:4] != ["--"] or not sys.argv[1].isdigit():
         raise SystemExit("argv: rank attention|all -- litert-torch export_hf FLAGS...")
-    targets = sys.argv[2]
+    split, rank, targets = 3, int(sys.argv[1]), sys.argv[2]
     if rank <= 0:
         raise SystemExit(f"rank {rank}: a base without slots is exported by litert-torch alone")
     if targets not in TARGETS:
@@ -961,9 +981,15 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
     artifact, report = exported.artifact, exported.report
     if revision is None:
         revision = report.get("resolved_revision")
-    geometry = lora.AttentionGeometry.from_config(report["config"])
-
-    expected = lora.slot_shapes(geometry, request.rank, request.mlp) if request.rank else None
+    # A merged twin (rank 0) has no slots and needs no geometry.
+    geometry = None
+    if request.rank:
+        try:
+            geometry = lora.AttentionGeometry.from_config(report["config"])
+        except lora.LoraError as exc:
+            checks.add(Check.failed(SLOTS_CHECK, f"the slots expected cannot be read: {exc}"))
+            return _discard(result, artifact)
+    expected = lora.slot_shapes(geometry, request.rank, request.mlp) if geometry else None
     problems = check_signatures(report["signatures"], expected)
     for other in report.get("other_sections", ()):
         problems += [
@@ -998,7 +1024,7 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
         result.record["gpu_activation"] = exported.gpu_activation
 
     payload = None
-    if request.rank:
+    if geometry is not None:
         payload = lora.base_payload(
             base_model=base_model,
             revision=revision,
@@ -1370,7 +1396,7 @@ class SlottedExportRequest(export.ExportRequest):
 
     slot_rank: int = field(default=lora.DEFAULT_SLOT_RANK, kw_only=True)
     # `HF_SLOTS_SCRIPT`'s targets: attention alone, or the MLP's too.
-    slot_targets: str = field(default=SLOT_TARGETS_ATTENTION, kw_only=True)
+    slot_targets: SlotTargets = field(default=SLOT_TARGETS_ATTENTION, kw_only=True)
     slots_script: Path = field(default=Path("slots.py"), kw_only=True)
 
     def argv(self, recipe: str, chat_template: Path | None = None) -> list[str]:
@@ -1639,7 +1665,7 @@ def convert_adapter(
         source_sha256 = hash_file(weights)
         if problems := adapter_identity_problems(adapter_dir, peft, base, source_sha256):
             raise lora.LoraError("; ".join(problems))
-        geometry = lora.AttentionGeometry(**base["geometry"])
+        geometry = lora.AttentionGeometry.from_dict(base["geometry"])
         keys = lora.peft_keys(
             safetensors_keys(weights),
             geometry.layers,
