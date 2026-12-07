@@ -587,6 +587,11 @@ def check_adapter_config(
     if config.get("layers_to_transform") or config.get("layers_pattern"):
         reasons.append("the adapter covers only some layers")
     targets = config.get("target_modules")
+    if isinstance(targets, str) and (scoped := SCOPED_TARGETS_RE.fullmatch(targets)):
+        # `tune` scopes a run on a multimodal checkpoint to one container
+        # (`ModelRules.lora_container`) with exactly this regex; the names in it
+        # are the projections trained, and the keys peft writes say which layers.
+        targets = scoped["names"].split("|")
     # Attention alone fits any base; attention and the MLP need a base with MLP slots.
     allowed = [set(PEFT_PROJECTIONS.values())]
     if tuple(slot_targets) == ALL_TARGETS:
@@ -614,6 +619,16 @@ def check_adapter_config(
     if reasons:
         raise LoraError("the adapter cannot be delivered at session level: " + "; ".join(reasons))
     return PeftAdapter(rank, alpha, alpha / rank, config.get("base_model_name_or_path"), trained)
+
+
+# `tune`'s `target_modules` for a run scoped to a container (tune.py, where
+# `lora_container` is set): `(?:.*\.)?<container>\..*\.(<name>|<name>...)`, the
+# container a dotted path of identifiers.
+SCOPED_TARGETS_RE = re.compile(
+    r"\(\?:\.\*\\\.\)\?"
+    r"[A-Za-z_][A-Za-z0-9_]*(?:\\\.[A-Za-z_][A-Za-z0-9_]*)*"
+    r"\\\.\.\*\\\.\((?P<names>[a-z_]+(?:\|[a-z_]+)*)\)"
+)
 
 
 PEFT_KEY_RE = re.compile(

@@ -319,3 +319,38 @@ def test_the_rule_says_the_gemma4_e2b_base_takes_pictures_and_no_mlp_slots():
     assert e2b_rules.as_dict()["lora_mlp_refused"]
     assert e4b_rules.as_dict()["lora_base_vision"] is False
     assert e4b_rules.as_dict()["lora_mlp_refused"] == ""
+
+
+# tune scopes a LoRA run on a multimodal checkpoint to the text tower with this regex
+# (tune.py, `target_modules = r"(?:.*\.)?%s\..*\.(%s)"`), and peft writes it as is.
+SCOPED = r"(?:.*\.)?language_model\..*\.(q_proj|k_proj|v_proj|o_proj)"
+
+
+def adapter_config(targets: Any) -> dict[str, Any]:
+    return {"peft_type": "LORA", "r": 16, "lora_alpha": 32, "target_modules": targets}
+
+
+def test_an_adapter_scoped_to_the_text_tower_converts():
+    from litetune.lora import check_adapter_config
+
+    adapter = check_adapter_config(adapter_config(SCOPED), 16)
+
+    assert adapter.rank == 16
+    assert adapter.targets == ("q", "k", "v", "o")
+
+
+@pytest.mark.parametrize(
+    "targets",
+    [
+        r"(?:.*\.)?language_model\..*\.(q_proj|k_proj|v_proj)",
+        r"(?:.*\.)?language_model\..*\.(q_proj|k_proj|v_proj|o_proj|gate_proj)",
+        r".*\.(q_proj|k_proj|v_proj|o_proj)",
+        r"(?:.*\.)?language_model\..*\.(q_proj|k_proj|v_proj|o_proj).*",
+        "q_proj",
+    ],
+)
+def test_a_regex_of_another_shape_or_set_is_refused(targets):
+    from litetune.lora import check_adapter_config
+
+    with pytest.raises(LoraError, match="target_modules"):
+        check_adapter_config(adapter_config(targets), 16)
