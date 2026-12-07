@@ -876,7 +876,7 @@ def _add_tune(sub) -> None:
         help=(
             "with --delivery adapter: attention (default) trains q, k, v and o, which fit any "
             "slotted base; all trains the seven projections, for a base exported with "
-            "--lora-slot-targets all, which only FunctionGemma and Gemma 3 have"
+            "--lora-slot-targets all"
         ),
     )
     tune.add_argument(
@@ -1194,10 +1194,10 @@ def _add_convert(sub) -> None:
             "of this rank on prefill and decode (one of "
             f"{list(SLOT_RANKS)}; {DEFAULT_SLOT_RANK} matches tune's --lora-rank). --model is "
             "the Hub id the adapters are trained on; a tuned checkpoint is refused. FunctionGemma "
-            "and Gemma 3 270M/1B export through litert-torch's Gemma 3 builder; Qwen 3, Qwen 2.5 "
-            "and MiniCPM5 through export_hf, as convert litertlm does, with the slots added in its "
-            "process. 0: the same exporter without slots, for a tuned checkpoint too: the merged "
-            "twin a base and adapter are compared with"
+            "and Gemma 3 270M/1B export through litert-torch's Gemma 3 builder; Qwen 3, Qwen 2.5, "
+            "MiniCPM5 and Qwen 3.5 through export_hf, as convert litertlm does, with the slots "
+            "added in its process. 0: the same exporter without slots, for a tuned checkpoint "
+            "too: the merged twin a base and adapter are compared with"
         ),
     )
     convert.add_argument(
@@ -1207,8 +1207,7 @@ def _add_convert(sub) -> None:
             "with --lora-slots: attention (default) gives q, k, v and o slots, the ones LiteRT-LM "
             "names; all adds the MLP's gate, up and down under attention slot names with indices "
             "past the last layer, which a stock LiteRT-LM 0.20.0 binds by name and size "
-            "(undocumented; recorded in the base's litetune.lora_base section). all: "
-            "FunctionGemma and Gemma 3 only"
+            "(undocumented; recorded in the base's litetune.lora_base section)"
         ),
     )
     convert.add_argument(

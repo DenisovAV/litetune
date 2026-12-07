@@ -118,12 +118,14 @@ MEASURED_RUNTIME = "0.20.0"
 STARTUP_TIMEOUT_S = 900
 REFERENCE_ROW_TIMEOUT_S = 30
 ENGINE_ROW_TIMEOUT_S = 120
-# Per Engine load, under `fresh_engine`: one per option per row, and at most
-# twelve for the self-check (two prompts, three targets, twice each). Creating
+# Per Engine load, under `fresh_engine`: one per option per row, at most twelve
+# for the self-check (two prompts, three targets, twice each), and three for a
+# LoRA file's binding probe (with the file, without, without again). Creating
 # an Engine took 1.17 s for a gemma-3-270m bundle on LiteRT-LM 0.18.0 (E7,
 # 2026-10-16); a bigger model takes longer.
 ENGINE_LOAD_TIMEOUT_S = 60
 SELFCHECK_LOADS = 12
+LORA_PROBE_LOADS = 3
 
 ROWS_CHECK = "rows are the decision's prompts"
 REFERENCE_CHECK = "reference option scores"
@@ -1675,7 +1677,8 @@ def _engine_timeout(rows: int, options: int, method: str) -> int:
     """Seconds for the runtime script: start-up, the self-check's loads, and every row's."""
     if method == METHOD_FRESH_ENGINE:
         per_row = ENGINE_ROW_TIMEOUT_S + ENGINE_LOAD_TIMEOUT_S * options
-        return STARTUP_TIMEOUT_S + ENGINE_LOAD_TIMEOUT_S * SELFCHECK_LOADS + per_row * rows
+        loads = SELFCHECK_LOADS + LORA_PROBE_LOADS
+        return STARTUP_TIMEOUT_S + ENGINE_LOAD_TIMEOUT_S * loads + per_row * rows
     return STARTUP_TIMEOUT_S + ENGINE_ROW_TIMEOUT_S * rows
 
 

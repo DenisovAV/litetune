@@ -62,8 +62,8 @@ no reading at all, and the check refuses it.
 That is method `rewind`. Method `fresh_engine`, for a family whose rule gives
 every prompt an Engine of its own (`models.ModelRules.engine_per_prompt_reason`),
 scores each option on a new Engine and session with no checkpoint and no
-rewind, the self-check's prompts too; mode `once` then prefills the last token
-again in each.
+rewind, the self-check's prompts and a LoRA file's binding probe too; mode
+`once` then prefills the last token again in each.
 
 Targets are each option's shortest unique prefix: the first k ids of
 `id + terminator`, k the smallest no other option shares. A truncated target
@@ -796,6 +796,15 @@ def main():
             probe_target = options[0] + term
             scored = {}
             for label, flag in (("with", True), ("without", False), ("without_again", False)):
+                if method == "fresh_engine":
+                    # The three sessions share their prompt, and on a family scored
+                    # this way an Engine carries state from one session into the
+                    # next (LiteRT-LM#3165): each gets an Engine of its own, as the
+                    # options do.
+                    with open_engine() as fresh, session(fresh, with_lora=flag) as s:
+                        s.run_prefill([probe])
+                        scored[label] = score(s, probe_target)
+                    continue
                 with session(engine, with_lora=flag) as s:
                     s.run_prefill([probe])
                     scored[label] = score(s, probe_target)

@@ -20,7 +20,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_lora import MHA1, PLAIN_CONFIG, HostEnv, make_base, peft_weights, write_safetensors
+from test_lora import (
+    GATED,
+    MHA1,
+    PLAIN_CONFIG,
+    HostEnv,
+    make_base,
+    peft_weights,
+    write_safetensors,
+)
 from test_lora_bundle import _staged_then
 from test_lora_mlp import MLP1
 from test_lora_paths import slot_inputs
@@ -68,12 +76,13 @@ def tuned(
     config: dict[str, Any] | None = None,
     record: dict[str, Any] | None = None,
     with_record: bool = True,
+    geometry: lora.AttentionGeometry = MHA1,
 ) -> Path:
     """`<tmp>/tuned/adapter` as `tune --delivery adapter` leaves it, and `model/litetune.json`."""
     adapter_dir = tmp_path / "tuned" / "adapter"
     adapter_dir.mkdir(parents=True)
     weights = adapter_dir / "adapter_model.safetensors"
-    write_safetensors(weights, peft_weights(MHA1, 2), "F32")
+    write_safetensors(weights, peft_weights(geometry, 2), "F32")
     (adapter_dir / "adapter_config.json").write_text(
         json.dumps({**PLAIN_CONFIG, "r": 2, **(config or {})}), encoding="utf-8"
     )
@@ -144,6 +153,19 @@ def test_an_adapter_for_its_base_is_written_under_its_content_name(tmp_path, tas
     assert written.metadata["source_sha256"] == hash_file(adapter_dir / "adapter_model.safetensors")
     assert written.metadata["task"] == stem
     assert env.reads == 1
+
+
+def test_an_adapter_for_a_base_with_attention_on_some_layers_is_written(tmp_path):
+    """Qwen 3.5's shape: q, k, v and o on the full-attention layers alone, q gated."""
+    adapter_dir = tuned(tmp_path, geometry=GATED)
+
+    result, _, _ = convert(tmp_path, adapter_dir, sections=[make_base(GATED)])
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert result.artifact is not None
+    written = lora.read_adapter(result.artifact)
+    assert lora.check_adapter_file(written, make_base(GATED)) == []
+    assert sorted({int(n.rsplit("_", 1)[1]) for n in written.tensors}) == [1, 2]
 
 
 @pytest.mark.parametrize(

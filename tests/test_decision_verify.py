@@ -1086,6 +1086,7 @@ def test_fresh_engines_get_time_for_every_load():
     from litetune.decision_verify import (
         ENGINE_LOAD_TIMEOUT_S,
         ENGINE_ROW_TIMEOUT_S,
+        LORA_PROBE_LOADS,
         SELFCHECK_LOADS,
         STARTUP_TIMEOUT_S,
         _engine_timeout,
@@ -1094,9 +1095,10 @@ def test_fresh_engines_get_time_for_every_load():
     assert _engine_timeout(10, 6, "rewind") == STARTUP_TIMEOUT_S + 10 * ENGINE_ROW_TIMEOUT_S
     assert _engine_timeout(10, 6, "fresh_engine") == (
         STARTUP_TIMEOUT_S
-        + SELFCHECK_LOADS * ENGINE_LOAD_TIMEOUT_S
+        + (SELFCHECK_LOADS + LORA_PROBE_LOADS) * ENGINE_LOAD_TIMEOUT_S
         + 10 * (ENGINE_ROW_TIMEOUT_S + 6 * ENGINE_LOAD_TIMEOUT_S)
     )
+    assert LORA_PROBE_LOADS == 3
 
 
 def test_rows_rendered_with_another_decision_are_refused_by_line(split, tmp_path):

@@ -137,7 +137,10 @@ def main() -> int:
         else None,
         "peak_mib_after_engine": out["peak_mib_after_engine"],
         "peak_mib_end": out["steps"][-1]["peak_mib"],
-        "per_adapter_mib": (out["steps"][-1]["peak_mib"] - out["peak_mib_after_engine"])
+        # The first round's base-only session runs first: what its prefill
+        # allocates is the model's, and only the rise after it the files'.
+        "first_prefill_mib": out["steps"][0]["peak_mib"] - out["peak_mib_after_engine"],
+        "per_adapter_mib": (out["steps"][-1]["peak_mib"] - out["steps"][0]["peak_mib"])
         / len(args.lora),
     }
     with open(args.out, "w", encoding="utf-8") as fh:

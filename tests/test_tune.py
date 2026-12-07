@@ -6725,40 +6725,40 @@ def test_adapter_delivery_refuses_a_full_fine_tune_and_other_projections(request
 
 
 def test_adapter_delivery_is_refused_for_a_family_without_a_slotted_export(trainer, request_for):
-    """Refused before provisioning: Qwen 3.5's linear-attention layers have no q, k, v, o."""
-    result = run_tune(request_for(model="Qwen/Qwen3.5-0.8B", method="lora", delivery="adapter"))
+    """Refused before provisioning: litetune exports no base with slots for granite."""
+    result = run_tune(
+        request_for(model="ibm-granite/granite-4.1-3b", method="lora", delivery="adapter")
+    )
 
     check = check_named(result, "the adapter can be delivered at session level")
     assert check.outcome is Outcome.FAILED
     assert "--delivery merged" in check.detail
-    assert "functiongemma, gemma-3-text, qwen-3, qwen-2.5, minicpm5" in check.detail
+    assert "functiongemma, gemma-3-text, qwen-3.5, qwen-3, qwen-2.5, minicpm5" in check.detail
     assert trainer.calls == []
 
 
-@pytest.mark.parametrize(
-    "model", ["Qwen/Qwen3-0.6B", "Qwen/Qwen2.5-0.5B-Instruct", "openbmb/MiniCPM5-1B"]
-)
-def test_adapter_delivery_trains_a_family_exported_through_export_hf(trainer, request_for, model):
-    """Qwen 3, Qwen 2.5 and MiniCPM5 bases get their slots through export_hf, so it trains."""
-    result = run_tune(request_for(model=model, method="lora", delivery="adapter"))
+EXPORT_HF_FAMILIES = [
+    "Qwen/Qwen3-0.6B",
+    "Qwen/Qwen2.5-0.5B-Instruct",
+    "openbmb/MiniCPM5-1B",
+    "Qwen/Qwen3.5-0.8B",
+]
+
+
+@pytest.mark.parametrize("targets", ["attention", "all"])
+@pytest.mark.parametrize("model", EXPORT_HF_FAMILIES)
+def test_adapter_delivery_trains_a_family_exported_through_export_hf(
+    trainer, request_for, model, targets
+):
+    """Their bases get attention slots, and the MLP's with --lora-slot-targets all, through
+    export_hf, so both target sets train."""
+    result = run_tune(
+        request_for(model=model, method="lora", delivery="adapter", adapter_targets=targets)
+    )
 
     names = [c.name for c in result.checks.checks]
     assert "the adapter can be delivered at session level" not in names
     assert trainer.calls != []
-
-
-def test_mlp_adapter_delivery_is_refused_for_a_family_without_mlp_slots(trainer, request_for):
-    """A base with MLP slots comes from Gemma 3's builder only: refused before training."""
-    request = request_for(
-        model="Qwen/Qwen3-0.6B", method="lora", delivery="adapter", adapter_targets="all"
-    )
-
-    result = run_tune(request)
-
-    check = check_named(result, "the adapter can be delivered at session level")
-    assert check.outcome is Outcome.FAILED
-    assert "--adapter-targets attention" in check.detail
-    assert trainer.calls == []
 
 
 def test_the_adapter_reference_is_the_base_reloaded_in_float32_with_the_adapter(

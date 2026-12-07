@@ -53,6 +53,16 @@ from litetune.storage import hash_file
 # k and v are narrower than q -- the case litert-torch's own sizing gets wrong.
 MHA1 = AttentionGeometry(layers=2, hidden_size=8, num_heads=2, num_kv_heads=1, head_dim=4)
 GQA = AttentionGeometry(layers=2, hidden_size=8, num_heads=4, num_kv_heads=2, head_dim=4)
+# Qwen 3.5's shape, shrunk: attention on some layers only, q wide enough for its gate.
+GATED = AttentionGeometry(
+    layers=3,
+    hidden_size=8,
+    num_heads=2,
+    num_kv_heads=1,
+    head_dim=4,
+    attention_layers=(1, 2),
+    query_gate=True,
+)
 
 PLAIN_CONFIG: dict[str, Any] = {
     "peft_type": "LORA",
@@ -493,16 +503,16 @@ def write_safetensors(path: Path, tensors: dict[str, np.ndarray], dtype: str) ->
 def peft_weights(geometry: AttentionGeometry, r: int, seed: int = 0) -> dict[str, np.ndarray]:
     """PEFT's tensors: lora_A `(r, in)`, lora_B `(out, r)`, for every layer and projection."""
     rng = np.random.default_rng(seed)
-    q_out = geometry.num_heads * geometry.head_dim
+    heads_out = geometry.num_heads * geometry.head_dim
     kv_out = geometry.num_kv_heads * geometry.head_dim
     io = {
-        "q": (geometry.hidden_size, q_out),
+        "q": (geometry.hidden_size, heads_out * (2 if geometry.query_gate else 1)),
         "k": (geometry.hidden_size, kv_out),
         "v": (geometry.hidden_size, kv_out),
-        "o": (q_out, geometry.hidden_size),
+        "o": (heads_out, geometry.hidden_size),
     }
     out = {}
-    for layer in range(geometry.layers):
+    for layer in geometry.attention_layer_indices:
         for projection, (fan_in, fan_out) in io.items():
             out[peft_key(layer, projection, "A")] = rng.standard_normal((r, fan_in)).astype("<f4")
             out[peft_key(layer, projection, "B")] = rng.standard_normal((fan_out, r)).astype("<f4")
@@ -545,7 +555,7 @@ def build_adapter(
     output = tmp_path / "task.lora"
     spec = adapter_spec(
         safetensors=safetensors,
-        keys=peft_keys(list(weights), geometry.layers),
+        keys=peft_keys(list(weights), geometry.layers, attention_layers=geometry.attention_layers),
         base=base,
         adapter=peft,
         metadata=built_metadata(base, peft, safetensors, decision=decision),
@@ -563,7 +573,9 @@ def tensor_of(path: Path, tensor: lora.AdapterTensor) -> np.ndarray:
     return np.frombuffer(raw, dtype="<f4").reshape(tensor.shape)
 
 
-@pytest.mark.parametrize("geometry", [MHA1, GQA], ids=["one-kv-group", "gqa"])
+@pytest.mark.parametrize(
+    "geometry", [MHA1, GQA, GATED], ids=["one-kv-group", "gqa", "gated-some-layers"]
+)
 @pytest.mark.parametrize("dtype", ["F32", "BF16", "F16"])
 def test_the_written_adapter_computes_peft_s_delta(tmp_path, geometry, dtype):
     output, written, base, weights, peft = build_adapter(tmp_path, geometry, dtype=dtype)
@@ -573,7 +585,7 @@ def test_the_written_adapter_computes_peft_s_delta(tmp_path, geometry, dtype):
     assert adapter.size == output.stat().st_size
     assert adapter.size % ALIGNMENT == 0
     assert written.report["bytes"] == adapter.size
-    assert written.report["tensors"] == geometry.layers * 8
+    assert written.report["tensors"] == len(geometry.attention_layer_indices) * 8
     assert adapter.rank == 4
     assert adapter.shapes() == slot_shapes(geometry, 4)
     assert adapter.metadata == built_metadata(
@@ -582,7 +594,7 @@ def test_the_written_adapter_computes_peft_s_delta(tmp_path, geometry, dtype):
     assert min(t.offset for t in adapter.tensors.values()) == written.report["data_offset"]
 
     rng = np.random.default_rng(1)
-    for layer in range(geometry.layers):
+    for layer in geometry.attention_layer_indices:
         for projection in "qkvo":
             a_prime = tensor_of(output, adapter.tensors[lora.slot_name(projection, "a", layer)])
             b_prime = tensor_of(output, adapter.tensors[lora.slot_name(projection, "b", layer)])

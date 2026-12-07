@@ -918,14 +918,16 @@ merged through the slotted base's converter (`--lora-slots 0`) are 284.3 MB, so
 the smaller size of one task is the exporter's doing. What LoRA delivery saves
 is every further task's copy of about 285 MB. Accepted for FunctionGemma 270M
 and Gemma 3 270M and 1B, exported through litert-torch's Gemma 3 builder, and
-for Qwen 3, Qwen 2.5 and MiniCPM5, exported through `export_hf` as `convert litertlm`
-exports them (measured on Qwen3-0.6B, Qwen2.5-0.5B-Instruct and MiniCPM5-1B on
-Linux: float32 parity within 2.7e-4 nats, as for Gemma 3). `export_hf` has no LoRA inputs in the litert-torch litetune pins,
+for Qwen 3, Qwen 2.5, MiniCPM5 and Qwen 3.5, exported through `export_hf` as
+`convert litertlm` exports them (measured on Qwen3-0.6B, Qwen2.5-0.5B-Instruct,
+MiniCPM5-1B and Qwen3.5-0.8B on Linux: float32 parity within 2.7e-4 nats, as for
+Gemma 3). Qwen 3.5's attention slots sit on its full-attention layers only, six of
+Qwen3.5-0.8B's 24: the other 18 are linear-attention layers without q, k, v and o.
+`export_hf` has no LoRA inputs in the litert-torch litetune pins,
 so litetune adds them in the exporter's process, the way
 google-ai-edge/litert-torch#1321 (not yet merged) does, and refuses to when the
 installed litert-torch is not the one that was written against. Other families
-are refused by name: Qwen 3.5's linear-attention layers have no q, k, v and o
-projections, and Gemma 4 has not been exported with slots.
+are refused by name: Gemma 4 and Granite 4.1 have not been exported with slots.
 
 ```bash
 # Once per base model, recipe and rank: a base with LoRA inputs. Its revision
@@ -959,9 +961,12 @@ the same form.
   float32 reference's accuracy. For FunctionGemma and Gemma 3 only (the export_hf families
   get attention slots only), `--adapter-targets all` together with
   `convert litertlm --lora-slot-targets all` adds the MLP's gate, up and down under
-  attention names with indices past the last layer. LiteRT-LM 0.20.0 binds those
-  by name and size, but that is undocumented behaviour, so `verify` then
-  requires `--float-twin`.
+  attention names with indices past the last layer, for every family above.
+  LiteRT-LM 0.20.0 binds those by name and size, but that is undocumented
+  behaviour, so `verify` then requires `--float-twin`. On Qwen 3.5 an attention
+  adapter reaches q, k, v and o of the six full-attention layers alone, so train
+  it with `--adapter-targets all`: that is the seven projections litetune's
+  merged Qwen 3.5 run trains.
 - **Matching.** The base carries a `litetune.lora_base` section and the adapter
   a `litetune.adapter` entry. `convert litertlm --for-base` refuses an adapter whose
   base model, revision, rank, targets or layers do not fit the base (the
