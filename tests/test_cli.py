@@ -825,7 +825,7 @@ def test_convert_names_its_format_as_a_subcommand_or_does_not_run(
 def test_the_old_format_flag_is_said_to_be_gone(toolchain, capsys, argv):
     assert main(argv) == 4
     err = capsys.readouterr().err
-    assert "`--format` is gone; the format is the subcommand" in err
+    assert "`--format` is not a flag; the format is the subcommand" in err
     assert "litetune convert litertlm" in err and "litetune convert onnx" in err
     assert "convert needs a format" not in err
     assert toolchain.calls == []
@@ -897,7 +897,10 @@ def _action_spec(action: argparse.Action) -> dict:
 def test_convert_litertlm_is_the_convert_it_replaced():
     """Every action of `convert litertlm`, as bcfe948's `convert` defined it less `--format`
     (dumped from that commit's parser), with the two help sentences that named `--format onnx`
-    taken out of --recipe's and --no-provision's help."""
+    taken out of --recipe's and --no-provision's help, --npu's "verify cannot run such a file",
+    wrong since `verify --backend npu` (0.10.3), replaced, and "a plain `convert`" in
+    --externalize-embedder's help and "as convert does" in --lora-slots' spelled with
+    `convert litertlm`."""
     expected = json.loads(
         (Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json").read_text()
     )

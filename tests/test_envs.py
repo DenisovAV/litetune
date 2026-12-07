@@ -5015,7 +5015,7 @@ def test_the_missing_converter_is_explained_rather_than_dumped():
     ):
         message = envs.EXPORT._provisioning_failed(said)
 
-        assert "convert` cannot run without it" in message
+        assert "`convert litertlm` cannot run without it" in message
         assert "litert-torch#968" in message
         assert "verify" in message, "the reader is told what still works and how to use it"
 

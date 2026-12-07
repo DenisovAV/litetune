@@ -459,7 +459,7 @@ _TEMPLATE_VARIANT_UNKNOWN = (
     "the override names a per-variant repository (E2B and E4B have different ones) and this model "
     "id does not say which variant it is, so litetune will not guess: the wrong chat template is "
     "the exact failure this flag exists to prevent, and it fails silently. Name the variant in the "
-    "model id, or pass --flag=--jinja_chat_template_override=<repo> to convert yourself"
+    "model id, or pass --flag=--jinja_chat_template_override=<repo> to convert litertlm yourself"
 )
 
 # Measured when litetune 0.1.0a1 pinned an earlier litert-torch nightly: the

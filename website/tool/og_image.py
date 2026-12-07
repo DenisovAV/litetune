@@ -26,8 +26,8 @@ MUTED = "#9A968E"
 LINE = "#2A2A27"
 MARGIN = 96
 
-# `verify --backend` takes cpu or gpu (evaluate.CANDIDATE_BACKENDS); an NPU file
-# comes out of `convert litertlm --npu`, and `verify` does not run one.
+# The tagline names CPU and GPU, evaluate.CANDIDATE_BACKENDS; `verify --backend npu`
+# also runs a file `convert litertlm --npu` compiled, on the NPU it was compiled for.
 TAGLINE = (
     "Fine-tune small models, convert to LiteRT-LM,",
     "verify against the float model on CPU and GPU.",

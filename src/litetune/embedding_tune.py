@@ -1754,7 +1754,7 @@ class EmbeddingTuneRequest:
         if not is_embedding_model(self.model):
             raise EmbeddingTuneError(
                 f"the embedding recipe trains {EMBEDDING_MODEL} only, not {self.model!r}: it was "
-                "measured on that model, and `convert` grafts into Google's file for it"
+                "measured on that model, and `convert litertlm` grafts into Google's file for it"
             )
         if self.revision is not None and self.revision != EMBEDDING_REVISION:
             raise EmbeddingTuneError(

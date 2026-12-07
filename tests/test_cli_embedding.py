@@ -193,7 +193,7 @@ def test_bundle_refuses_an_embedding_checkpoint_and_points_at_convert_and_verify
     code = _bundle(_embedding_checkpoint(tmp_path), tmp_path / "bundle")
     err = capsys.readouterr().err
     assert code == 4
-    assert "ends at `convert` and `verify`" in err
+    assert "ends at `convert litertlm` and `verify`" in err
     assert f"{ARTIFACT_NAME}" in err and "EmbeddingModel.createDecider" in err
     assert not (tmp_path / "bundle").exists()
 

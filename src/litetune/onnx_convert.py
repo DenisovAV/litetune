@@ -3,7 +3,8 @@
 onnxruntime-genai's model builder (`python -m onnxruntime_genai.models.builder`, in
 `envs.ONNX_EXPORT`) writes one flat folder per recipe: `genai_config.json`, `model.onnx` and
 `model.onnx.data`, and the tokenizer files. That folder is what an app hands
-`og.Model(folder)`; flutter_edge_ai's ONNX package loads that layout, on the CPU.
+`og.Model(folder)`, and the layout flutter_edge_ai's ONNX package reads; no folder has been run
+in flutter_edge_ai.
 
 What was measured before this module existed, 2026-12-06, with onnxruntime-genai 0.20.0 and a
 script re-implementing verify's float reference, on banking77 with 600 held-out rows:
@@ -84,7 +85,8 @@ REFUSED_RECIPES: Final[Mapping[str, str]] = MappingProxyType(
         "int4": (
             "int4 is refused: the builder's default int4 (RTN, block 32) cost a tuned "
             "gemma-3-270m-it 0.2583 exact match against its float reference on 600 banking77 "
-            "held-out rows, resolved (measured 2026-12-06). Use fp32 or int8"
+            "held-out rows, resolved (a research run on 2026-12-06, before this command existed). "
+            "Use fp32 or int8"
         ),
     }
 )

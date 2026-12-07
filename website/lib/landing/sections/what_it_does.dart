@@ -16,7 +16,8 @@ class WhatItDoes extends StatelessComponent {
       'validates your data and makes a reproducible train/held-out split';
 
   static const convertDescription =
-      'turns the result into a file LiteRT-LM can load';
+      'turns the result into a file LiteRT-LM can load, or a folder '
+      'onnxruntime-genai loads';
 
   /// The five stages and what each does, in order. `/llms.txt` lists the
   /// same pairs.

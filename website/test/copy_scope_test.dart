@@ -34,6 +34,8 @@ void main() {
     expect(Formats.accelerationQualifier, contains('float reference'));
     expect(Formats.accelerationQualifier, contains('CPU export path'));
     expect(Formats.accelerationQualifier, contains('CPU or GPU'));
+    expect(Formats.accelerationQualifier, contains('NPU file'));
+    expect(Formats.onnx, contains('measured on Gemma 3 270M'));
   });
 
   test('measured-model copy covers every card', () {
@@ -48,7 +50,10 @@ void main() {
     expect(WhatItDoes.prepareDescription, isNot(contains('drops')));
     expect(WhatItDoes.convertDescription, contains('LiteRT-LM'));
     expect(Hero.description, contains('supported native devices'));
-    expect(Hero.compatibility, contains("Windows except an LLM's convert"));
+    expect(
+      Hero.compatibility,
+      contains("Windows except an LLM's convert litertlm"),
+    );
     expect(kOperatingSystems, contains('Windows'));
     expect(WhereToRun.galleryNote, contains('Android, iOS and macOS'));
   });

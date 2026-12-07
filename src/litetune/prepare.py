@@ -263,7 +263,7 @@ DECISION_NO_RULE = (
 
 DECISION_CONFIG_ONLY = (
     "{model} is identified only by its config.json, as {family}: a gemma3_text checkpoint "
-    "whose name does not say which model it is, which `convert` refuses because the type "
+    "whose name does not say which model it is, which `convert litertlm` refuses because the type "
     "override cannot be derived from it (`models.RULES`, the gemma3-text-unidentified rule). "
     "Name the model it was tuned from"
 )

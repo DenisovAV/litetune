@@ -5,8 +5,9 @@ Newest first. Full notes for each release are on
 
 ## 0.11.0 — 2026-12-07
 - Use `litetune convert litertlm` where you ran `litetune convert`: the format is now a subcommand, and a bare `convert` stops with a usage error (#155).
-- `litetune convert onnx` writes the folder onnxruntime-genai loads (fp32 or int8) for Gemma 3, Qwen 3 and Qwen 2.5, and `verify` measures such a folder against the float reference (#155).
+- `litetune convert onnx` writes an fp32 or int8 folder onnxruntime-genai loads on the CPU for Gemma 3 270M/1B, Qwen3 0.6B/1.7B and Qwen2.5 0.5B/1.5B Instruct, and `verify` runs such a folder on the CPU and measures it against the float reference (#155).
 - `convert litertlm --lora-slots` and `tune --delivery adapter` take Qwen 3, Qwen 2.5 and MiniCPM5: their bases export through `export_hf` with LoRA slots litetune adds in the exporter's process (#154).
+- Each site page has its own title, description and heading, unknown addresses get a 404 page, sitemap dates are each page's last commit, and the README and PyPI open with a one-sentence summary of litetune (#156).
 
 ## 0.10.4 — 2026-12-05
 - `verify --backend npu` runs an LLM bundle `convert --npu` compiled for a Qualcomm SoC on a phone found through adb, scored against the float reference; a decision checkpoint is refused there (#151).
