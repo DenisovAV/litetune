@@ -740,8 +740,9 @@ def test_the_hooks_add_the_bound_adapter_as_merged_weights_would(
     assert out["effect"] > 1e-3
     assert out["vs_merged"] < 1e-5
     assert out["unbound_after"] == 0.0
-    assert f"1 of {slots // 2} hooked projections never received the bound LoRA weights" in (
-        out["bypassed"]
+    assert (
+        f"1 of {slots // 2} hooked projections never received the bound LoRA weights"
+        in (out["bypassed"])
     )
     assert "was traced without its LoRA inputs" in out["without"]
 

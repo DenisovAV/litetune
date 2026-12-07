@@ -341,9 +341,7 @@ def test_every_engine_session_and_conversation_gets_the_lora_file(tmp_path, meth
 
 
 @pytest.mark.parametrize("method", ["rewind", "fresh_engine"])
-def test_the_binding_probe_scores_each_session_on_an_engine_of_its_own_when_fresh(
-    tmp_path, method
-):
+def test_the_binding_probe_scores_each_session_on_an_engine_of_its_own_when_fresh(tmp_path, method):
     """A family scored on fresh Engines carries state from one session into the next on a
     shared Engine (LiteRT-LM#3165, `models.ModelRules.engine_per_prompt_reason`), so its
     probe -- with the file, without, without again -- opens an Engine per session too."""

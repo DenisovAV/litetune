@@ -164,8 +164,6 @@ def test_peft_keys_with_the_mlp_expect_it_on_every_layer():
     keys = [_key(i, p, h) for i in (1, 3) for p in "qkvo" for h in "AB"]
     keys += [_key(i, p, h) for i in range(4) for p in ("gate", "up", "down") for h in "AB"]
 
-    found = peft_keys(
-        keys, 4, ("q", "k", "v", "o", "gate", "up", "down"), attention_layers=(1, 3)
-    )
+    found = peft_keys(keys, 4, ("q", "k", "v", "o", "gate", "up", "down"), attention_layers=(1, 3))
 
     assert len(found) == len(keys)

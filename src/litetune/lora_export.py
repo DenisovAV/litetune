@@ -513,7 +513,9 @@ print(json.dumps(found))
 '''
 
 _HF_SLOTS_TEMPLATE = r'''
-"""`litert-torch export_hf` with LoRA input slots. argv: rank [attention|all] -- litert-torch export_hf FLAGS...
+"""`litert-torch export_hf` with LoRA input slots.
+
+argv: rank attention|all -- litert-torch export_hf FLAGS...
 
 The mechanism of google-ai-edge/litert-torch#1321, applied in this process.
 """
@@ -604,7 +606,9 @@ def slot_table(root, targets):
         attn = getattr(layer, "self_attn", None)
         if attn is None:
             if getattr(layer, "linear_attn", None) is None:
-                raise SystemExit(f"layer {i} of {len(layers)} has neither self_attn nor linear_attn")
+                raise SystemExit(
+                    f"layer {i} of {len(layers)} has neither self_attn nor linear_attn"
+                )
             continue
         for name in ATTENTION:
             table.append((i, name[0], linear(attn, "self_attn", name, i)))
@@ -635,7 +639,8 @@ def slots_for(root, rank, targets):
         dtype = next(root.parameters()).dtype
         zero, bound = {}, []
         for index, letter, lin in table:
-            a, b = f"atten_{letter}_a_prime_weight_{index}", f"atten_{letter}_b_prime_weight_{index}"
+            a = f"atten_{letter}_a_prime_weight_{index}"
+            b = f"atten_{letter}_b_prime_weight_{index}"
             if a in zero:
                 raise SystemExit(f"slot {a} would be named twice")
             lin.__dict__[ATTR] = None
