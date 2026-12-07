@@ -319,25 +319,31 @@ def _remove_flat(directory: Path) -> None:
     directory.rmdir()
 
 
-# The names `write_images` gives its scratch directories beside `images`.
-_STAGING = re.compile(r"\.images-[0-9a-f]{16}")
-_RETIRED = re.compile(r"\.images-old-[0-9a-f]{16}")
+def _staging(directory: str) -> re.Pattern[str]:
+    """The names `write_images` gives its staging directories beside `directory`."""
+    return re.compile(rf"\.{re.escape(directory)}-[0-9a-f]{{16}}")
 
 
-def _remove_leftovers(output_dir: Path) -> None:
+def _retired(directory: str) -> re.Pattern[str]:
+    """The names `write_images` gives a replaced `directory` while it moves the new one in."""
+    return re.compile(rf"\.{re.escape(directory)}-old-[0-9a-f]{{16}}")
+
+
+def _remove_leftovers(output_dir: Path, directory: str = IMAGES_DIR) -> None:
     """Remove the scratch directories an earlier `write_images` left when it was stopped.
 
-    A staging directory holds files; a retired one holds `images/` with files.
+    A staging directory holds files; a retired one holds `<directory>/` with files.
     One holding anything else was not written here, and is refused by name.
     """
+    staging, retired = _staging(directory), _retired(directory)
     for entry in sorted(output_dir.iterdir()):
         if not entry.is_dir() or entry.is_symlink():
             continue
         try:
-            if _STAGING.fullmatch(entry.name):
+            if staging.fullmatch(entry.name):
                 _remove_flat(entry)
-            elif _RETIRED.fullmatch(entry.name):
-                inner = entry / IMAGES_DIR
+            elif retired.fullmatch(entry.name):
+                inner = entry / directory
                 if inner.is_dir() and not inner.is_symlink():
                     _remove_flat(inner)
                 entry.rmdir()
@@ -368,8 +374,12 @@ def _fresh_dir(parent: Path, prefix: str) -> Path:
     raise FileExistsError(f"no free name for a {prefix}* directory in {parent}")
 
 
-def write_images(output_dir: Path, sources: Mapping[str, Path]) -> Path:
-    """`output_dir/images`, holding exactly `sources` as `<name>` -> the bytes of its path.
+def write_images(
+    output_dir: Path, sources: Mapping[str, Path], directory: str = IMAGES_DIR
+) -> Path:
+    """`output_dir/<directory>`, `images` unless named, holding exactly `sources`.
+
+    Each `<name>` holds the bytes of its path.
 
     `sources` maps a file name (`<sha256>.<ext>`) to the file it is copied from.
     The directory is built beside its final place and renamed into it, so a copy
@@ -379,11 +389,11 @@ def write_images(output_dir: Path, sources: Mapping[str, Path]) -> Path:
 
     Replacing takes two renames, the old directory aside and the new one in, and
     between them there is no `images`; a run stopped there leaves the old one in
-    a `.images-old-*` directory. The next run removes such leftovers, and any
+    a `.<directory>-old-*` directory. The next run removes such leftovers, and any
     staging directory a stopped copy left, before it writes (`_remove_leftovers`).
     Raises `ImageCopyError` for every failure it can name.
     """
-    target = output_dir / IMAGES_DIR
+    target = output_dir / directory
     if target.is_symlink() or (target.exists() and not target.is_dir()):
         raise ImageCopyError(f"{target} exists and is not a directory; move it away")
     if target.is_dir():
@@ -394,8 +404,8 @@ def write_images(output_dir: Path, sources: Mapping[str, Path]) -> Path:
                 "(it writes files only); move it away"
             )
     output_dir.mkdir(parents=True, exist_ok=True)
-    _remove_leftovers(output_dir)
-    staging = _fresh_dir(output_dir, ".images-")
+    _remove_leftovers(output_dir, directory)
+    staging = _fresh_dir(output_dir, f".{directory}-")
     try:
         for name, source in sorted(sources.items()):
             _copy_checked(source, staging / name, name.split(".", 1)[0])
@@ -404,7 +414,7 @@ def write_images(output_dir: Path, sources: Mapping[str, Path]) -> Path:
         raise
     retired: Path | None = None
     if target.is_dir():
-        retired = _fresh_dir(output_dir, ".images-old-") / IMAGES_DIR
+        retired = _fresh_dir(output_dir, f".{directory}-old-") / directory
         target.rename(retired)
     try:
         staging.rename(target)

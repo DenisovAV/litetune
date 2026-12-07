@@ -45,16 +45,18 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
-from litetune import devices, envs
+from litetune import devices, envs, llm_audio
 from litetune.events import EventStream
 from litetune.exits import read_returncode
 from litetune.export import GPU_ACTIVATION
 from litetune.llm_images import (
     CANDIDATE_SAMPLER,
+    PICTURE_MEDIA,
     VISION_BACKEND_SOURCE,
     ImageRef,
     ImageRowError,
-    split_images,
+    MediaRef,
+    split_media,
 )
 from litetune.metrics import ToolCall, read_target
 from litetune.prompt_mode import RENDERING_SOURCE, PromptMode
@@ -158,6 +160,8 @@ class Example:
     # The row's picture, checked against its digest (`llm_images`); `None` for
     # a text row.
     image: ImageRef | None = None
+    # The row's audio clip, read the same way; `None` for a text or picture row.
+    audio: MediaRef | None = None
 
 
 @dataclass(frozen=True)
@@ -194,6 +198,12 @@ class Split:
         found = tuple(e.image for e in self.examples if e.image is not None)
         return found if found else None
 
+    @property
+    def audio_clips(self) -> tuple[MediaRef, ...] | None:
+        """Each example's audio clip, in order; `None` for a split without them."""
+        found = tuple(e.audio for e in self.examples if e.audio is not None)
+        return found if found else None
+
     def as_dict(self) -> dict:
         return {
             "id": self.id,
@@ -204,8 +214,15 @@ class Split:
         }
 
 
-def load_split(path: Path, limit: int | None = None) -> Split:
-    """Read held-out JSONL. Raises `DataError` naming the offending line."""
+def load_split(
+    path: Path, limit: int | None = None, media: tuple[str, ...] = PICTURE_MEDIA
+) -> Split:
+    """Read held-out JSONL. Raises `DataError` naming the offending line.
+
+    `media` is what `split_media` reads of the rows: pictures unless the caller
+    names more, as `verify` does for a reference of Gemma 4 E2B's family
+    (`llm_audio.split_media_for`).
+    """
     text = path.read_text(encoding="utf-8")
     examples: list[Example] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
@@ -226,18 +243,19 @@ def load_split(path: Path, limit: int | None = None) -> Split:
             break
     if not examples:
         raise DataError(f"{path}: no examples")
-    # A row's picture is part of what it asks, so it is part of the split's id;
-    # a text split's payload, and so its id, is what it always was.
+    # A row's picture or audio clip is part of what it asks, so it is part of
+    # the split's id; a text split's payload, and so its id, is what it always was.
     try:
-        pictures = split_images(path, limit=limit)
+        found = split_media(path, limit=limit, media=media)
     except ImageRowError as exc:
         raise DataError(str(exc)) from exc
-    if pictures is not None:
-        # The same rows, the same limit: `split_images` refuses a split where
-        # any row lacks a picture, so the two are one for one.
+    if found is not None:
+        # The same rows, the same limit: `split_media` refuses a split where any
+        # row lacks the kind of media the first one carries, so the two are one
+        # for one.
         examples = [
-            replace(example, image=picture)
-            for example, picture in zip(examples, pictures, strict=True)
+            replace(example, image=ref) if ref.kind == "image" else replace(example, audio=ref)
+            for example, ref in zip(examples, found, strict=True)
         ]
 
     payload = json.dumps(
@@ -252,6 +270,7 @@ def load_split(path: Path, limit: int | None = None) -> Split:
                     else e.target
                 ),
                 **({"image_sha256": e.image.sha256} if e.image is not None else {}),
+                **({"audio_sha256": e.audio.sha256} if e.audio is not None else {}),
             }
             for e in examples
         ],
@@ -769,6 +788,12 @@ class LiteRtLmBackend:
     # the other backend supported by litert-lm's Python API. Adapter constraints are
     # recorded and left to LiteRT-LM; they do not select this argument.
     images: tuple[Mapping[str, str], ...] | None = None
+    # Rows with an audio clip: each prompt's clip as `{"path", "sha256"}`, in
+    # prompt order. Each is sent as flutter_edge_ai sends it -- the text, then
+    # the clip's bytes, base64, as an `audio` part -- to an engine given a CPU
+    # audio backend (`AUDIO_BACKEND`), without which LiteRT-LM 0.20.0 refuses
+    # audio ("Audio options should not be null.", `resource_manager.cc:914-916`).
+    audio: tuple[Mapping[str, str], ...] | None = None
 
     name = "litert-lm"
     # litetune passes no decoding parameters to the runtime, so `decode` is a
@@ -936,6 +961,17 @@ class LiteRtLmBackend:
                 if self.images is not None
                 else None
             ),
+            # Rows with an audio clip: how many, and the backend the driver
+            # reported giving the audio encoder. Absent for text and pictures,
+            # whose description stays what it was.
+            **(
+                {
+                    "audio_clips": len(self.audio),
+                    "audio_backend": (self.device_report or {}).get("audio_backend"),
+                }
+                if self.audio is not None
+                else {}
+            ),
             # The sampler the bundle declares, as the driver script read it, and
             # the one sent in its place when it would sample; `None` before a run
             # and when none was sent. Separate from `decode_passed_to_runtime`,
@@ -973,6 +1009,22 @@ class LiteRtLmBackend:
                 f"{len(self.images)} pictures were given for {len(prompts)} prompts; each prompt "
                 "of a split with pictures is sent with its own"
             )
+        if blocked is None and self.audio is not None and len(self.audio) != len(prompts):
+            blocked = (
+                f"{len(self.audio)} audio clips were given for {len(prompts)} prompts; each "
+                "prompt of a split with audio is sent with its own"
+            )
+        if blocked is None and self.audio is not None and not self.uses_template:
+            blocked = (
+                "rows with an audio clip reach the model through the template the runtime "
+                f"renders, and the prompt mode is {self.prompt_mode.value}"
+            )
+        if blocked is None and self.audio is not None and self.backend_flag != AUDIO_BACKEND:
+            blocked = (
+                f"rows with an audio clip are measured on the {AUDIO_BACKEND.upper()} backend "
+                "only: the audio spike (2026-12-06, outside litetune) measured the CPU audio "
+                f"backend only; --backend {self.backend_flag} was asked"
+            )
         if blocked is not None:
             return [Generation(i, p, harness_error=blocked) for i, p in enumerate(prompts)]
         if not prompts:
@@ -1004,6 +1056,7 @@ class LiteRtLmBackend:
                         "cache_dir": cache_dir,
                         **runtime_engine_spec(self.backend_flag, thread_count),
                         **picture_spec(self.images, self.backend_flag),
+                        **audio_spec(self.audio),
                         # Sent in place of a bundle's own sampler when that one
                         # samples or does not run (`llm_images.sampler_replaced`).
                         "greedy_sampler": dict(CANDIDATE_SAMPLER),
@@ -1202,6 +1255,23 @@ def picture_spec(
     return {
         "images": [{"path": str(i["path"]), "sha256": str(i["sha256"])} for i in images],
         "vision_backend": backend,
+    }
+
+
+# The backend LiteRT-LM's audio encoder is given for rows with an audio clip,
+# and the only one: the audio spike measured the bundle with a CPU audio
+# backend and nothing else (its `lrt_eval.py`), and LiteRT-LM's own example
+# passes the same (`python/litert_lm/examples/multimodal_main.py:42` at v0.20.0).
+AUDIO_BACKEND = "cpu"
+
+
+def audio_spec(clips: Sequence[Mapping[str, str]] | None) -> dict[str, Any]:
+    """The driver script's spec keys for rows with an audio clip; nothing for the others."""
+    if clips is None:
+        return {}
+    return {
+        "audio": [{"path": str(c["path"]), "sha256": str(c["sha256"])} for c in clips],
+        "audio_backend": AUDIO_BACKEND,
     }
 
 
@@ -1944,6 +2014,12 @@ def engine_kwargs(spec):
     if spec.get("vision_backend"):
         # Rows with a picture: without a vision backend the engine refuses one.
         kwargs["vision_backend"] = backend_for(spec["vision_backend"])
+    if spec.get("audio_backend"):
+        # Rows with an audio clip: without an audio backend the engine refuses
+        # one. It gets the text backend's thread count, as the audio spike's
+        # driver gave both; `Engine` passes a CPU audio backend's count on as
+        # its own setting (`engine.py:177-186` at litert-lm 0.20.0).
+        kwargs["audio_backend"] = backend_for(spec["audio_backend"], spec.get("thread_count"))
     requested = spec.get("activation_data_type")
     if requested is not None:
         from litert_lm import ActivationDataType
@@ -2618,6 +2694,8 @@ from pathlib import Path
     + RUNTIME_ENGINE_SOURCE
     + "\n"
     + VISION_BACKEND_SOURCE
+    # `audio_message`, the turn a row with an audio clip is sent as.
+    + llm_audio.AUDIO_MESSAGE_SOURCE
     + r'''
 
 def text_from_session(session, prompt):
@@ -2775,16 +2853,29 @@ def sampler_for(settings):
     return litert_lm.SamplerConfig(**settings)
 
 
-def score_one(engine, runtime_rendered, index, prompt, out, picture=None, sampler=None):
-    """One prompt on `engine`, its row written and flushed; with its picture, when it has one."""
+def score_one(engine, runtime_rendered, index, prompt, out, picture=None, sampler=None, clip=None):
+    """One prompt on `engine`, its row written and flushed; with its picture or audio clip, when
+    it has one."""
     # A runner per prompt, not one per split. A conversation keeps
     # its history, so the second prompt would be answered with the
     # first still in context -- the CLI started a process per
     # prompt and could not get this wrong; this script can, and a
     # split scored with drifting context looks like nothing.
+    if clip is not None and not runtime_rendered:
+        # A session renders no template and takes text alone: the clip would
+        # be dropped and the text scored as the row. The parent never asks
+        # this (`LiteRtLmBackend.generate`); a run that did is stopped.
+        raise ValueError(
+            "prompt %d carries an audio clip, which reaches the model only through the "
+            "template the runtime renders, and this run is not runtime-rendered" % index
+        )
     try:
         if runtime_rendered:
-            message = prompt if picture is None else picture_message(prompt, picture)
+            message = prompt
+            if picture is not None:
+                message = picture_message(prompt, picture)
+            elif clip is not None:
+                message = audio_message(prompt, clip)
             with engine.create_conversation(sampler_config=sampler_for(sampler)) as runner:
                 text = text_from_conversation(runner, message)
         else:
@@ -2848,8 +2939,9 @@ def main(spec_path):
     engine_args = engine_kwargs(spec)
     prompts = spec["prompts"]
     pictures = spec.get("images") or [None] * len(prompts)
+    clips = spec.get("audio") or [None] * len(prompts)
     # The bundle's own sampler, unless it would sample: then the greedy one the
-    # parent sent, for every row, text or picture.
+    # parent sent, for every row, text, picture or audio clip.
     declared = bundle_sampler(spec["model"])
     sampler = spec.get("greedy_sampler") if sampler_replaced(declared) else None
 
@@ -2864,11 +2956,13 @@ def main(spec_path):
                 report["vision_backend_constraints"] = constraints
                 if vision_reason is not None:
                     report["vision_backend_reason"] = vision_reason
+            if spec.get("audio"):
+                report["audio_backend"] = spec["audio_backend"]
             Path(spec["report"]).write_text(json.dumps(report), encoding="utf-8")
 
     # Before Engine construction: a runtime failure while opening the model
-    # must not erase which vision backend and bundle constraints were used.
-    if spec.get("images"):
+    # must not erase which vision or audio backend and bundle constraints were used.
+    if spec.get("images") or spec.get("audio"):
         write_report(None)
 
     with Path(spec["out"]).open("w", encoding="utf-8") as out:
@@ -2903,7 +2997,8 @@ def main(spec_path):
                     last = index == len(prompts) - 1
                     write_report(at_engine, None, init)
                     score_one(
-                        engine, runtime_rendered, index, prompt, out, pictures[index], sampler
+                        engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
+                        clips[index],
                     )
                     if last and spec.get("report"):
                         write_report(at_engine, device_report(), init)
@@ -2920,7 +3015,8 @@ def main(spec_path):
             write_report(at_engine)
             for index, prompt in enumerate(prompts):
                 score_one(
-                    engine, runtime_rendered, index, prompt, out, pictures[index], sampler
+                    engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
+                    clips[index],
                 )
             # Again after generating, with the engine still alive: a client
             # shows the runtime opened the GPU, and only its GPU time growing
@@ -2949,9 +3045,10 @@ def _litertlm_script() -> dict[str, Any]:
     return namespace
 
 
-# Runs inside envs.TRAIN, which is the only environment with torch and
-# transformers in it. Written to a temp file rather than passed with `-c` so
-# that a traceback carries usable line numbers.
+# Runs inside envs.TRAIN, or for rows with a picture or an audio clip inside
+# envs.TRAIN_VISION or envs.TRAIN_AUDIO (`verify.build_backends`): the
+# environments with torch and transformers in them. Written to a temp file
+# rather than passed with `-c` so that a traceback carries usable line numbers.
 _HF_GENERATE_SCRIPT = (
     r'''
 """Greedy generation for one split. Writes JSONL: {"index": int, "text": str}."""
@@ -2964,6 +3061,11 @@ MPS_SAMPLE_POINTS = ("after each generate call",)
 '''
     + RENDERING_SOURCE
     + devices.MPS_SCRIPT_SOURCE
+    # `fix_audio_attention` and `check_audio_padding`, which a reference for
+    # rows with an audio clip calls, and the clip reader `tune` trained with;
+    # defined, and not called, for any other.
+    + llm_audio.AUDIO_ATTENTION_SOURCE
+    + llm_audio.AUDIO_CLIP_SOURCE
     + r'''
 
 
@@ -3123,6 +3225,40 @@ def picture_inputs(tok, processor, prompt, picture, template):
     return processor(text=text, images=[image], return_tensors="pt", add_special_tokens=False)
 
 
+def audio_inputs(tok, processor, prompt, clip, template):
+    """The processor's inputs for one user turn: the text, then the clip, in `template`.
+
+    The same rendering `tune` trains rows with an audio clip on: the bundle's
+    template, the text before the audio part as flutter_edge_ai orders them for
+    Gemma 4 (`audio_turn`), and the processor's expansion of its audio
+    placeholder. The clip is read by `clip_samples` (`llm_audio.AUDIO_CLIP_SOURCE`),
+    the reader `tune` trained with, which checks its digest and refuses what
+    `prepare` would: the feature extractor takes samples and reads no sampling
+    rate (`feature_extraction_gemma4.py:227-295` in transformers 5.16.1).
+    """
+    samples = clip_samples(clip["path"], clip["sha256"])
+    text = tok.apply_chat_template(
+        audio_turn(prompt), chat_template=template, tokenize=False, add_generation_prompt=True
+    )
+    return processor(text=text, audio=[samples], return_tensors="pt", add_special_tokens=False)
+
+
+def audio_soft_tokens(enc, audio_id, most):
+    """How many audio soft tokens the processor gave a clip, refused outside 1..`most`.
+
+    `most` is what the bundle's audio encoder gives one window
+    (`llm_audio.MAX_AUDIO_TOKENS`): a clip with none would reach the model as
+    nothing, and one with more is longer than `prepare` accepts.
+    """
+    count = sum(1 for token in enc["input_ids"][0].tolist() if token == audio_id)
+    if not 1 <= count <= most:
+        raise ValueError(
+            "the processor gave the clip %d audio soft tokens, where 1 to %d are expected"
+            % (count, most)
+        )
+    return count
+
+
 def main() -> int:
     spec = json.loads(Path(sys.argv[1]).read_text())
 
@@ -3130,6 +3266,7 @@ def main() -> int:
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     pictures = spec.get("images")
+    clips = spec.get("audio")
     processor = None
     if pictures:
         # The checkpoint's processor at the budget it trained at, and its tokenizer.
@@ -3143,6 +3280,13 @@ def main() -> int:
                 % (processor.image_processor.max_soft_tokens, spec["vision_tokens"])
             )
         tok = processor.tokenizer
+    elif clips:
+        # The checkpoint's processor, whose feature extractor reads the clips,
+        # and its tokenizer.
+        from transformers import AutoProcessor
+
+        processor = AutoProcessor.from_pretrained(spec["model"])
+        tok = processor.tokenizer
     else:
         tok = AutoTokenizer.from_pretrained(spec["model"])
     # Named, not left to transformers' per-model default, so the float
@@ -3155,6 +3299,9 @@ def main() -> int:
         attn_implementation=spec["attn_implementation"],
     )
     model.eval()
+    # Right after loading, before anything runs through the audio tower: under
+    # eager attention transformers 5.16.1 inverts its mask (`llm_audio`).
+    audio_attention = fix_audio_attention(model, torch) if clips else None
     if pictures and getattr(getattr(model, "model", None), "vision_tower", None) is None:
         raise ValueError(
             "%s loaded as %s, which has no vision tower: the rows' pictures would reach nothing"
@@ -3175,6 +3322,19 @@ def main() -> int:
         "mps_environment": environment_seen(),
         "generation_settings_not_applied": not_applied,
     }
+    audio_id = None
+    if clips:
+        # On the first clip, where the model now is: its features with masked
+        # frames added after them must leave the tower's output where it was.
+        audio_id = tok.convert_tokens_to_ids(spec["audio_token"])
+        first = audio_inputs(
+            tok, processor, spec["prompts"][0], clips[0], spec["template"]
+        ).to(device)
+        audio_attention["padding"] = check_audio_padding(
+            model, first["input_features"], first["input_features_mask"], torch
+        )
+        report["audio_attention"] = audio_attention
+        report["audio_soft_tokens"] = []
     Path(spec["run_report"]).write_text(json.dumps(report), encoding="utf-8")
     print(f"reference generation on {device}", file=sys.stderr, flush=True)
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
@@ -3188,6 +3348,13 @@ def main() -> int:
                 enc = picture_inputs(tok, processor, prompt, pictures[i], spec["template"])
                 enc = enc.to(device)
                 enc["pixel_values"] = enc["pixel_values"].to(torch.float32)
+            elif clips:
+                enc = audio_inputs(tok, processor, prompt, clips[i], spec["template"])
+                report["audio_soft_tokens"].append(
+                    audio_soft_tokens(enc, audio_id, spec["max_audio_tokens"])
+                )
+                enc = enc.to(device)
+                enc["input_features"] = enc["input_features"].to(torch.float32)
             else:
                 text, add_special = render_prompt(
                     tok, prompt, spec["runtime_rendered"], spec.get("tools")
@@ -3222,7 +3389,9 @@ if __name__ == "__main__":
 
 @dataclass
 class HuggingFaceBackend:
-    """Float reference generation through `transformers`, inside `envs.TRAIN`.
+    """Float reference generation through `transformers`, inside `envs.TRAIN` unless the caller
+    gives another environment (`verify.build_backends`: `envs.TRAIN_VISION` for rows with a
+    picture, `envs.TRAIN_AUDIO` for rows with an audio clip).
 
     The whole split runs in one process, so a checkpoint is loaded once rather
     than once per prompt. What that saves is not measured anywhere here, and
@@ -3256,6 +3425,14 @@ class HuggingFaceBackend:
     images: tuple[Mapping[str, str], ...] | None = None
     template: str | None = None
     vision_tokens: int | None = None
+    # Rows with an audio clip: each prompt's clip as `{"path", "sha256"}`, in
+    # prompt order, rendered with `template` as pictures are. `None` otherwise.
+    audio: tuple[Mapping[str, str], ...] | None = None
+    # From this call's run report, for rows with an audio clip: what
+    # `fix_audio_attention` and `check_audio_padding` returned (`llm_audio`),
+    # and the soft tokens the processor gave each clip.
+    audio_attention: dict[str, Any] | None = None
+    audio_soft_tokens: list[int] | None = None
     # Where the reference actually generated. Set twice: to what
     # `envs.resolve_device` found, before the run, and then to what the script
     # itself reported after it -- see `generate()`. `None` until `generate()`
@@ -3406,8 +3583,19 @@ class HuggingFaceBackend:
             "vision_tokens": self.vision_tokens if self.images is not None else None,
             "template_sha256": (
                 hashlib.sha256(self.template.encode("utf-8")).hexdigest()
-                if self.images is not None and self.template is not None
+                if (self.images is not None or self.audio is not None) and self.template is not None
                 else None
+            ),
+            # Rows with an audio clip: how many, and what the script's attention
+            # checks and processor said. Absent for text and pictures.
+            **(
+                {
+                    "audio_clips": len(self.audio),
+                    "audio_attention": self.audio_attention,
+                    "audio_soft_tokens": self.audio_soft_tokens,
+                }
+                if self.audio is not None
+                else {}
             ),
         }
 
@@ -3421,6 +3609,9 @@ class HuggingFaceBackend:
         # `device` in `_ensure_env`, and a `True` left from the previous run
         # would then sit beside `UNKNOWN_BACKEND` claiming it was read back.
         self.device_observed = False
+        # Likewise what the script said about the audio tower: this run's, or none.
+        self.audio_attention = None
+        self.audio_soft_tokens = None
         if self.images is not None and (
             len(self.images) != len(prompts) or self.template is None or not self.vision_tokens
         ):
@@ -3429,6 +3620,14 @@ class HuggingFaceBackend:
                 f"{'given' if self.template is not None else 'missing'} and budget "
                 f"{self.vision_tokens!r} for {len(prompts)} prompts; each prompt of a split with "
                 "pictures needs its own, the bundle template and the budget"
+            )
+            return [Generation(i, p, harness_error=unfit) for i, p in enumerate(prompts)]
+        if self.audio is not None and (len(self.audio) != len(prompts) or self.template is None):
+            unfit = (
+                f"{len(self.audio)} audio clips and template "
+                f"{'given' if self.template is not None else 'missing'} for {len(prompts)} "
+                "prompts; each prompt of a split with audio needs its own clip and the bundle "
+                "template"
             )
             return [Generation(i, p, harness_error=unfit) for i, p in enumerate(prompts)]
         blocked = self._ensure_env(events)
@@ -3547,6 +3746,19 @@ class HuggingFaceBackend:
                             if self.images is not None
                             else {}
                         ),
+                        **(
+                            {
+                                "audio": [
+                                    {"path": str(c["path"]), "sha256": str(c["sha256"])}
+                                    for c in self.audio
+                                ],
+                                "template": self.template,
+                                "audio_token": llm_audio.AUDIO_TOKEN,
+                                "max_audio_tokens": llm_audio.MAX_AUDIO_TOKENS,
+                            }
+                            if self.audio is not None
+                            else {}
+                        ),
                         "out": str(results),
                         "run_report": str(report),
                     }
@@ -3610,6 +3822,10 @@ class HuggingFaceBackend:
         self.mps_environment_seen = seen if isinstance(seen, dict) else None
         left_out = run_report.get(GENERATION_SETTINGS_NOT_APPLIED)
         self.generation_settings_not_applied = left_out if isinstance(left_out, dict) else None
+        attention = run_report.get("audio_attention")
+        self.audio_attention = attention if isinstance(attention, dict) else None
+        counts = run_report.get("audio_soft_tokens")
+        self.audio_soft_tokens = list(counts) if isinstance(counts, list) else None
         if self.mps_memory is not None:
             self.mps_environment_mismatch = devices.environment_mismatch(
                 self.mps_memory, seen, "reference generation script"

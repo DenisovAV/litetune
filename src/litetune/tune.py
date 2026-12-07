@@ -60,6 +60,19 @@ from litetune.declarations import (
 )
 from litetune.events import EventStream
 from litetune.exits import read_returncode
+from litetune.llm_audio import (
+    AUDIO_ATTENTION_SOURCE,
+    AUDIO_CLIP_SOURCE,
+    AUDIO_MODEL,
+    AUDIO_ORDER,
+    AUDIO_TOKEN,
+    MAX_AUDIO_TOKENS,
+    MICRO_BATCH,
+    in_audio_family,
+    is_audio_model,
+    split_media_for,
+)
+from litetune.llm_audio import record_problem as audio_record_problem
 from litetune.llm_images import (
     FROZEN_PREFIXES,
     IMAGE_MODEL,
@@ -72,7 +85,7 @@ from litetune.llm_images import (
     frozen_problem,
     in_image_family,
     is_image_model,
-    split_images,
+    split_media,
 )
 from litetune.metrics import START_CALL, ToolCall, runtime_calls, text_after_the_calls
 from litetune.models import (
@@ -114,8 +127,10 @@ DECISION_CHECK = "decision"
 CALLS_CHECK = "calls are written as the runtime reads them"
 COMPLETIONS_CHECK = "every row carries its completion"
 IMAGES_CHECK = "rows with a picture"
+AUDIO_CHECK = "rows with an audio clip"
 DELIVERY_CHECK = "the adapter can be delivered at session level"
 FROZEN_CHECK = "the towers and embeddings are the base's after the merge"
+AUDIO_RECORD_CHECK = "the checkpoint records how its audio tower was trained"
 
 # A name no declaration could plausibly use, rendered only to ask the template how a call ends.
 CALL_PROBE_NAME = "litetune_probe"
@@ -474,8 +489,98 @@ def _refuse_pictures_here(request: TuneRequest, mode: PromptMode) -> Check | Non
     return Check.failed(IMAGES_CHECK, reason, observed=observed)
 
 
+def _media_check_name(path: Path, media: tuple[str, ...]) -> str:
+    """The check a refusal of `path`'s media is recorded under.
+
+    `AUDIO_CHECK` when `media` reads audio clips and a row gives one and no
+    picture, `IMAGES_CHECK` otherwise, as every such refusal was before audio
+    rows. Only the name is
+    decided here: the refusal itself is `split_media`'s, so a line that cannot
+    be read as an object names nothing and is passed over.
+    """
+    if "audio" not in media:
+        return IMAGES_CHECK
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return IMAGES_CHECK
+    for line in lines:
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and obj.get("audio") is not None and obj.get("image") is None:
+            return AUDIO_CHECK
+    return IMAGES_CHECK
+
+
+def _refuse_audio_here(request: TuneRequest, mode: PromptMode) -> Check | None:
+    """Why rows with an audio clip cannot be trained by this request, or `None`.
+
+    What `_refuse_pictures_here` refuses for pictures, said of audio clips, and
+    a declared micro-batch above `llm_audio.MICRO_BATCH`, the one the spike
+    trained audio rows in and the only one measured.
+    """
+    observed = {
+        "model": request.model,
+        "method": request.method,
+        "prompt_mode": mode.value,
+        "micro_batch_size": request.micro_batch_size,
+    }
+    reason = None
+    if not is_audio_model(request.model):
+        family = (
+            f" It is of {AUDIO_MODEL}'s family, and only that checkpoint's template, processor "
+            "and audio tower are the ones this path was built and measured on; name it as "
+            f"--model {AUDIO_MODEL}"
+            if in_audio_family(request.model)
+            else ""
+        )
+        reason = (
+            f"the split's rows carry an audio clip, and {request.model} is not {AUDIO_MODEL}, "
+            f"the one model litetune trains on audio clips with text answers.{family}"
+        )
+    elif request.method != "lora":
+        reason = (
+            f"the split's rows carry an audio clip, and --method {request.method} was asked. "
+            "litetune trains audio clips with LoRA on the text tower, the audio tower and "
+            "embeddings left as the base's (the converted bundle's audio encoder is exported from "
+            "them); pass --method lora"
+        )
+    elif mode is not PromptMode.RUNTIME_RENDERED:
+        reason = (
+            f"the split's rows carry an audio clip, and the prompt mode is {mode.value}. A clip "
+            "reaches the model through the template the runtime renders, so these rows train "
+            f"{PromptMode.RUNTIME_RENDERED.value} only"
+        )
+    elif request.micro_batch_size is not None and request.micro_batch_size > MICRO_BATCH:
+        reason = (
+            f"the split's rows carry an audio clip, and --micro-batch-size "
+            f"{request.micro_batch_size} was asked. litetune trains audio clips {MICRO_BATCH} per "
+            "forward, the one size measured; a clip's features have a length of their own"
+        )
+    elif request.declarations is not None:
+        reason = (
+            "the split's rows carry an audio clip, and declarations were given. litetune trains "
+            "Gemma 4 on audio clips with text answers only, never with a tool list"
+        )
+    elif request.decision is not None:
+        reason = (
+            "the split's rows carry an audio clip, and a decision was given. litetune trains "
+            "Gemma 4 on audio clips with a text answer per row"
+        )
+    elif bundle_template_repo(request.model) is None:
+        reason = (
+            f"{request.model}: litetune's export rule names no chat template repository for it, "
+            "so there is no bundle template to train the audio clips on"
+        )
+    if reason is None:
+        return None
+    return Check.failed(AUDIO_CHECK, reason, observed=observed)
+
+
 def _refuse_adapter_delivery(
-    request: TuneRequest, rules: models.ModelRules | None, pictures: bool
+    request: TuneRequest, rules: models.ModelRules | None, pictures: bool, audio: bool = False
 ) -> Check | None:
     """Why this run's adapter could not be delivered at session level, or `None`.
 
@@ -488,8 +593,15 @@ def _refuse_adapter_delivery(
     observed = {"model": request.model, "delivery": request.delivery}
     if pictures:
         reason = (
-            "the split's rows carry a picture, and --delivery adapter was asked. LiteRT-LM's "
-            "session-level LoRA is text only; train pictures with --delivery merged"
+            "the split's rows carry a picture, and --delivery adapter was asked. litetune "
+            "delivers a session-level LoRA for text rows only and has not tried one with a "
+            "picture; train pictures with --delivery merged"
+        )
+    elif audio:
+        reason = (
+            "the split's rows carry an audio clip, and --delivery adapter was asked. litetune "
+            "delivers a session-level LoRA for text rows only and has not tried one with an "
+            "audio clip; train audio clips with --delivery merged"
         )
     elif rules is None or rules.lora_slots_exporter is None:
         family = rules.family if rules is not None else "no family litetune has a rule for"
@@ -502,15 +614,20 @@ def _refuse_adapter_delivery(
     return Check.failed(DELIVERY_CHECK, reason, observed=observed)
 
 
-def _frozen_check(metrics: TrainingMetrics | None) -> Check:
-    """Whether the run left every frozen tensor as the base's, from what the script compared."""
-    images = metrics.images if metrics is not None else None
-    frozen = images.get("frozen") if isinstance(images, Mapping) else None
+def _frozen_check(metrics: TrainingMetrics | None, audio: bool = False) -> Check:
+    """Whether the run left every frozen tensor as the base's, from what the script compared.
+
+    `audio`: the run trained audio clips, and its comparison is in the `audio`
+    record rather than the `images` one.
+    """
+    record = (metrics.audio if audio else metrics.images) if metrics is not None else None
+    frozen = record.get("frozen") if isinstance(record, Mapping) else None
+    tower = "audio" if audio else "vision"
     if not isinstance(frozen, Mapping):
         return Check.unchecked(
             FROZEN_CHECK,
             "the run reported no comparison of the frozen tensors, so whether the merge left the "
-            "vision tower and the embeddings as the base's is unknown",
+            f"{tower} tower and the embeddings as the base's is unknown",
         )
     checked = frozen.get("checked")
     observed = {
@@ -524,13 +641,45 @@ def _frozen_check(metrics: TrainingMetrics | None) -> Check:
         return Check.failed(
             FROZEN_CHECK,
             f"the tensors that must be the base's after the merge are not shown to be: "
-            f"{problem}. The bundle's vision encoder is exported from them",
+            f"{problem}. The bundle's {tower} encoder is exported from them",
             observed=observed,
         )
     return Check.passed(
         FROZEN_CHECK,
         f"all {checked} tensors of the vision and audio towers, their embedders and the token "
         "embeddings hash the same before training and after the merge",
+        observed=observed,
+    )
+
+
+def _audio_record_check(metrics: TrainingMetrics | None) -> Check:
+    """Whether the run's `audio` record is one `convert` and `verify` read.
+
+    `llm_audio.record_problem` decides: the pinned template, the frozen tensors,
+    the processor digests, and the attention fix and padding check the script
+    ran on the audio tower.
+    """
+    record = metrics.audio if metrics is not None else None
+    if record is None:
+        return Check.unchecked(
+            AUDIO_RECORD_CHECK,
+            "the run reported no audio record, so whether the audio tower trained with a working "
+            "attention mask is unknown",
+        )
+    problem = audio_record_problem(record)
+    attention = record.get("attention") if isinstance(record, Mapping) else None
+    observed = {"attention": dict(attention) if isinstance(attention, Mapping) else attention}
+    if problem is not None:
+        return Check.failed(
+            AUDIO_RECORD_CHECK,
+            "the checkpoint's audio record is not one `convert litertlm` and `verify` read: "
+            f"{problem}",
+            observed=observed,
+        )
+    return Check.passed(
+        AUDIO_RECORD_CHECK,
+        "the audio tower trained with a bool attention mask and an output padding does not move, "
+        "on the pinned template and the recorded processor",
         observed=observed,
     )
 
@@ -773,12 +922,28 @@ IMAGE_MICRO_BATCH_SOURCE = (
 )
 
 
+AUDIO_MICRO_BATCH_SOURCE = (
+    "default for rows with an audio clip: one clip per forward (`llm_audio.MICRO_BATCH`), the "
+    "shape Gemma 4 E2B was trained on audio in by the spike this path follows"
+)
+
+
 def decide_micro_batch_size(
-    declared: int | None, batch_size: int, device: str | None, pictures: bool = False
+    declared: int | None,
+    batch_size: int,
+    device: str | None,
+    pictures: bool = False,
+    audio: bool = False,
 ) -> MicroBatchDecision:
-    """Keep the old full-batch path everywhere except an undeclared MPS run or picture run."""
+    """Keep the old full-batch path everywhere except an undeclared MPS, picture or audio run.
+
+    A declared size above `llm_audio.MICRO_BATCH` is refused for audio before
+    this is asked (`_refuse_audio_here`).
+    """
     if declared is not None:
         return MicroBatchDecision(declared, "declared")
+    if audio:
+        return MicroBatchDecision(MICRO_BATCH, AUDIO_MICRO_BATCH_SOURCE)
     if pictures:
         return MicroBatchDecision(1, IMAGE_MICRO_BATCH_SOURCE)
     if device == "mps":
@@ -966,6 +1131,11 @@ MPS_SAMPLE_POINTS = ("after forward", "after backward", "after optimiser step")
     + RENDERING_SOURCE
     + devices.MPS_SCRIPT_SOURCE
     + PROGRESS_SCRIPT_SOURCE
+    # `fix_audio_attention` and `check_audio_padding`, which the training load
+    # of Gemma 4 for audio rows runs, and the clip reader `verify`'s reference
+    # shares (`llm_audio`).
+    + AUDIO_ATTENTION_SOURCE
+    + AUDIO_CLIP_SOURCE
     + r'''
 
 
@@ -1152,12 +1322,13 @@ def sha256_of(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def bundle_template(images):
+def bundle_template(images, media="pictures"):
     """The template the converted bundle carries: its bytes, their sha256, their revision.
 
     `chat_template.jinja` of the repository the family's export rule names, at
     the pinned revision, refused unless its bytes hash to the pinned sha256. Kept
     beside the checkpoint, where `convert` hands the exporter the file itself.
+    `images` is the spec's `images` or `audio`, and `media` what its rows give.
     """
     from huggingface_hub import hf_hub_download
 
@@ -1168,9 +1339,9 @@ def bundle_template(images):
     raw = path.read_bytes()
     if sha256_of(raw) != images["template_sha256"]:
         raise ValueError(
-            "%s at %s hashes to %s, not the %s this litetune trains pictures with"
+            "%s at %s hashes to %s, not the %s this litetune trains %s with"
             % (images["template_repo"], images["template_revision"], sha256_of(raw),
-               images["template_sha256"])
+               images["template_sha256"], media)
         )
     return raw, sha256_of(raw), images["template_revision"]
 
@@ -1180,8 +1351,9 @@ def picture_terminator(tok, template):
 
     `turn_terminator` falls back to the tokenizer's EOS when the probe cannot be
     rendered, and takes everything after the probe's last occurrence -- the
-    whole rendering, when the probe is not in it. For rows with a picture both
-    are refusals: the runtime renders this template and nothing else.
+    whole rendering, when the probe is not in it. For rows with a picture or an
+    audio clip both are refusals: the runtime renders this template and nothing
+    else.
     """
     probe = "\u0000LITETUNE_ANSWER\u0000"
     rendered = tok.apply_chat_template(
@@ -1276,7 +1448,8 @@ def build_image_examples(tok, processor, rows, data_dir, max_seq_length, templat
 
 
 def image_inputs(chunk, width, torch, dtype):
-    """The processor's inputs for a batch of image examples, padded to `width`; `{}` for text."""
+    """The processor's inputs for a batch of picture or audio examples, padded to `width`; `{}`
+    for text."""
     if len(chunk[0]) < 3:
         return {}
     out = {}
@@ -1289,6 +1462,111 @@ def image_inputs(chunk, width, torch, dtype):
             value = torch.cat([ex[2][key] for ex in chunk], dim=0)
             out[key] = value.to(dtype) if value.is_floating_point() else value
     return out
+
+
+def build_audio_examples(tok, processor, rows, data_dir, max_seq_length, template, audio):
+    """One (input_ids, labels, inputs) per row: the prompt and the clip masked, the answer not.
+
+    The prompt is one user turn whose content is the text and then the clip,
+    rendered with `template` -- the bundle's -- and expanded by the processor,
+    which replaces the template's audio placeholder with the clip's soft tokens
+    between its markers. `inputs` holds what else the processor returned for
+    the model (`input_features`, `input_features_mask`, `mm_token_type_ids`).
+    The clip is read from the bytes `prepare` copied, checked against the
+    row's digest and the format `prepare` accepts (`clip_samples`,
+    `llm_audio.AUDIO_CLIP_SOURCE`).
+    """
+    terminator, terminator_source = picture_terminator(tok, template)
+    audio_id = tok.convert_tokens_to_ids(audio["audio_token"])
+    examples = []
+    soft = []
+    supervised = 0
+    total = 0
+    for row in rows:
+        line = row.get("source_line", "?")
+        try:
+            samples = clip_samples(Path(data_dir) / row["audio"], row["audio_sha256"])
+        except ValueError as exc:
+            raise ValueError("the row on source line %s: %s" % (line, exc)) from exc
+        text = tok.apply_chat_template(
+            audio_turn(row["prompt"]), chat_template=template, tokenize=False,
+            add_generation_prompt=True,
+        )
+        enc = processor(
+            text=text, audio=[samples], return_tensors="pt", add_special_tokens=False
+        )
+        prompt_ids = [int(i) for i in enc["input_ids"][0].tolist()]
+        count = prompt_ids.count(audio_id)
+        if not 0 < count <= audio["max_audio_tokens"]:
+            raise ValueError(
+                "the row on source line %s became %d audio tokens, where a clip is between one "
+                "and %d" % (line, count, audio["max_audio_tokens"])
+            )
+        soft.append(count)
+        completion_ids = list(tok(row["completion"], add_special_tokens=False)["input_ids"])
+        completion_ids += list(terminator)
+        input_ids = prompt_ids + completion_ids
+        if len(input_ids) > max_seq_length:
+            raise ValueError(
+                "row on source line %s is %d tokens with its audio clip %s, over max_seq_length "
+                "%d. Truncating it would drop the supervised span; fix the row or raise the limit"
+                % (line, len(input_ids), row["audio"], max_seq_length)
+            )
+        inputs = {}
+        for key, value in enc.items():
+            if key in ("input_ids", "attention_mask"):
+                continue
+            if key in TOKEN_TYPE_KEYS:
+                # The prompt's; `image_inputs` pads it with zeros (a text token)
+                # to the batch's width, the completion included.
+                inputs[key] = [int(v) for v in value[0].tolist()]
+            else:
+                inputs[key] = value
+        supervised += len(completion_ids)
+        total += len(input_ids)
+        examples.append((input_ids, [IGNORE_INDEX] * len(prompt_ids) + completion_ids, inputs))
+    return examples, supervised, total, {
+        "ids": list(terminator),
+        "source": terminator_source,
+        "text": tok.decode(terminator) if terminator else "",
+        "call": None,
+    }, soft
+
+
+# The keys of a saved `audio_config` that would set the audio tower's attention
+# when the checkpoint is loaded again. transformers 5.16.1 pops
+# `attn_implementation` from a config's keys and sets every other key it is
+# given, `_attn_implementation` through its property, but skips
+# `_attn_implementation_internal` (`configuration_utils.py:332, 339-343`), and
+# writes none of them: `to_dict` serializes the instance's `__dict__` (1083),
+# where the property's value lives as `_attn_implementation_internal`, and
+# `_remove_keys_not_serialized` drops that key from every sub-config
+# (1227-1252, called from `to_diff_dict` and `to_dict` at 1057 and 1111). The
+# check below holds a later transformers to the same.
+LOADED_ATTENTION_KEYS = ("attn_implementation", "_attn_implementation")
+
+
+def saved_audio_config_problem(model_dir):
+    """Why the saved `config.json` would load the audio tower otherwise than its base, or `None`.
+
+    `fix_audio_attention` sets the audio config's attention to "sdpa" in this
+    process. A checkpoint that carried it would load `verify`'s reference and
+    the exporter with it, which neither asked for, so a key that sets it is
+    refused rather than left in the checkpoint.
+    """
+    config = Path(model_dir) / "config.json"
+    if not config.is_file():
+        return "the merged checkpoint has no config.json to check"
+    audio = json.loads(config.read_text(encoding="utf-8")).get("audio_config")
+    if not isinstance(audio, dict):
+        return "%s has no audio_config, so the checkpoint has no audio tower to load" % config
+    for key in LOADED_ATTENTION_KEYS:
+        if key in audio:
+            return (
+                "%s carries audio_config.%s = %r, the attention fix_audio_attention set for "
+                "training: a later load would take it" % (config, key, audio[key])
+            )
+    return None
 
 
 def per_prefix(names, prefixes):
@@ -1886,8 +2164,20 @@ def main() -> int:
 
     from_kwargs = {"revision": spec["revision"]} if spec.get("revision") else {}
     images = spec.get("images")
+    audio = spec.get("audio")
+    # The spec of whichever the rows carry: both give the frozen prefixes.
+    media = images or audio
     processor = None
-    if images:
+    if audio:
+        # The checkpoint's own processor, whose feature extractor turns a
+        # clip's samples into features and whose tokenizer expands the audio
+        # placeholder by the clip's frame count (`processing_gemma4.py:192-203`
+        # in transformers 5.16.1).
+        from transformers import AutoProcessor
+
+        processor = AutoProcessor.from_pretrained(spec["model"], **from_kwargs)
+        tok = processor.tokenizer
+    elif images:
         # The checkpoint's own processor, at the budget the bundle and the app
         # use, and its tokenizer: the one that expands the image placeholder.
         from transformers import AutoProcessor
@@ -1920,6 +2210,12 @@ def main() -> int:
         examples, supervised, total, terminator, soft = build_image_examples(
             tok, processor, rows, Path(spec["data"]).parent, spec["max_seq_length"],
             template_raw.decode("utf-8"), images["vision_tokens"],
+        )
+    elif audio:
+        template_raw, template_sha256, template_revision = bundle_template(audio, "audio clips")
+        examples, supervised, total, terminator, soft = build_audio_examples(
+            tok, processor, rows, Path(spec["data"]).parent, spec["max_seq_length"],
+            template_raw.decode("utf-8"), audio,
         )
     else:
         examples, supervised, total, terminator = build_examples(
@@ -1958,8 +2254,23 @@ def main() -> int:
             "%s loaded as %s, which has no vision tower: the rows' pictures would reach nothing"
             % (spec["model"], type(model).__name__)
         )
+    if audio and getattr(getattr(model, "model", None), "audio_tower", None) is None:
+        raise ValueError(
+            "%s loaded as %s, which has no audio tower: the rows' audio clips would reach nothing"
+            % (spec["model"], type(model).__name__)
+        )
     # Read before anything can move them: the merge must leave every one as it is.
-    frozen_before = frozen_digests(model, images["frozen_prefixes"], torch) if images else None
+    frozen_before = frozen_digests(model, media["frozen_prefixes"], torch) if media else None
+    audio_attention = None
+    if audio:
+        # The audio tower's mask made bool, then shown to keep padding out on
+        # the first row's clip; either raises and the run stops. After the
+        # digests above, so that the padding check's float32 round trip of the
+        # tower would show in the merge's comparison if it moved a weight.
+        audio_attention = fix_audio_attention(model, torch)
+        audio_attention["padding"] = check_audio_padding(
+            model, examples[0][2]["input_features"], examples[0][2]["input_features_mask"], torch
+        )
     # From CHECKPOINT_FROM_PARAMETERS up, each layer's activations are
     # recomputed in the backward pass instead of kept from the forward one, so
     # a long row fits where it otherwise would not, whatever the attention or
@@ -2184,7 +2495,8 @@ def main() -> int:
                 # averaging microbatch means would give a short completion the same
                 # vote as a long one.
                 keep, targets = scored_targets(labels.tolist())
-                # The picture's inputs, for rows that carry one; nothing for text.
+                # The picture's or the clip's inputs, for rows that carry one;
+                # nothing for text.
                 pictures = (
                     image_inputs(
                         micro_batch, input_ids.shape[1], torch, getattr(torch, spec["dtype"])
@@ -2296,10 +2608,10 @@ def main() -> int:
             merge_dtype = spec["dtype"]
         frozen = None
         if frozen_before is not None:
-            frozen_after = frozen_digests(merged, images["frozen_prefixes"], torch)
+            frozen_after = frozen_digests(merged, media["frozen_prefixes"], torch)
             frozen = {
                 "checked": len(frozen_before),
-                "per_prefix": per_prefix(frozen_before, images["frozen_prefixes"]),
+                "per_prefix": per_prefix(frozen_before, media["frozen_prefixes"]),
                 "changed": sorted(
                     n for n in frozen_before
                     if n in frozen_after and frozen_after[n] != frozen_before[n]
@@ -2311,6 +2623,12 @@ def main() -> int:
         frozen = None
         merge_dtype = None
         model.save_pretrained(str(model_dir))
+    if audio:
+        # Before `litetune.json`, so a checkpoint that would load otherwise
+        # than it trained is never one `convert` takes.
+        problem = saved_audio_config_problem(model_dir)
+        if problem is not None:
+            raise ValueError(problem)
     tok.save_pretrained(str(model_dir))
     if processor is not None:
         processor.save_pretrained(str(model_dir))
@@ -2337,6 +2655,33 @@ def main() -> int:
             },
             "image_processor": type(processor.image_processor).__name__,
             "soft_tokens": {"min": min(soft), "max": max(soft), "rows": len(soft)},
+            "frozen": frozen,
+        }
+    audio_checkpoint_record = None
+    if audio:
+        # As for pictures: the template kept beside the checkpoint for
+        # `convert`, and what `llm_audio.record_problem` asks of the record --
+        # the template, the processor files by digest, the frozen tensors, and
+        # what the attention fix and the padding check saw on the tower.
+        (Path(model_dir) / audio["template_file"]).write_bytes(template_raw)
+        audio_checkpoint_record = {
+            "max_audio_tokens": audio["max_audio_tokens"],
+            "order": audio["order"],
+            "template_repo": audio["template_repo"],
+            "template_revision": template_revision,
+            "template_file": audio["template_file"],
+            "template_sha256": template_sha256,
+            "processor_sha256": {
+                name: (
+                    processor_file_digest(Path(model_dir) / name)
+                    if (Path(model_dir) / name).is_file()
+                    else None
+                )
+                for name in audio["processor_files"]
+            },
+            "feature_extractor": type(processor.feature_extractor).__name__,
+            "soft_tokens": {"min": min(soft), "max": max(soft), "rows": len(soft)},
+            "attention": audio_attention,
             "frozen": frozen,
         }
 
@@ -2376,6 +2721,12 @@ def main() -> int:
                 # Rows with a picture only: the budget, the bundle template and
                 # the processor `convert` and `verify` must use (`llm_images`).
                 **({"images": image_record} if image_record is not None else {}),
+                # Rows with an audio clip only (`llm_audio.audio_record` reads it).
+                **(
+                    {"audio": audio_checkpoint_record}
+                    if audio_checkpoint_record is not None
+                    else {}
+                ),
             },
             indent=2,
         ),
@@ -2509,6 +2860,13 @@ def main() -> int:
                 # Rows with a picture: what `litetune.json` records, the frozen
                 # tensors' comparison included. `None` for text.
                 "images": image_record,
+                # Rows with an audio clip: what `litetune.json` records. Absent
+                # for text and pictures.
+                **(
+                    {"audio": audio_checkpoint_record}
+                    if audio_checkpoint_record is not None
+                    else {}
+                ),
             },
             indent=2,
         ),
@@ -2696,6 +3054,10 @@ class TuneRequest:
     # `trains_pictures` when it finds one; the caller does not choose either.
     vision_env: envs.StageEnv = field(default=envs.TRAIN_VISION, kw_only=True)
     trains_pictures: bool = field(default=False, kw_only=True)
+    # The same for a split whose rows carry an audio clip (`envs.TRAIN_AUDIO`),
+    # set by `run_tune` in the same way.
+    audio_env: envs.StageEnv = field(default=envs.TRAIN_AUDIO, kw_only=True)
+    trains_audio: bool = field(default=False, kw_only=True)
     # See `DELIVERIES`. `adapter` sets the projection set from `adapter_targets`
     # (`ADAPTER_LORA_TARGETS`, or all seven) and writes the float reference
     # `verify` needs: the base in float32 with the adapter merged in float32,
@@ -2838,8 +3200,9 @@ class TuneRequest:
         mode = decision.mode if decision is not None else self.prompt_mode
         dtype = dtype_decision or decide_dtype(self.dtype, device)
         micro_batch = micro_batch_decision or decide_micro_batch_size(
-            self.micro_batch_size, self.batch_size, device, self.trains_pictures
+            self.micro_batch_size, self.batch_size, device, self.trains_pictures, self.trains_audio
         )
+        audio_spec = self.audio_spec()
         return {
             "model": self.model,
             "revision": self.revision,
@@ -2905,6 +3268,9 @@ class TuneRequest:
             # from and where it is kept, the processor files to record and the
             # tensors the merge must leave alone (`llm_images`). `None` for text.
             "images": self.picture_spec(),
+            # Rows with an audio clip: the same, for clips (`llm_audio`). Absent
+            # for text and pictures, whose spec and report stay what they were.
+            **({"audio": audio_spec} if audio_spec is not None else {}),
             # Where the script keeps its checkpoint, how often, and whether
             # it starts from one. `run_tune` adds the manifest the checkpoint
             # carries (`checkpoint_manifest`), which is computed from this
@@ -2928,6 +3294,28 @@ class TuneRequest:
             return None
         return {
             "vision_tokens": VISION_TOKENS,
+            "template_repo": bundle_template_repo(self.model),
+            "template_revision": TEMPLATE_REVISION,
+            "template_sha256": TEMPLATE_SHA256,
+            "template_file": TEMPLATE_FILE,
+            "processor_files": list(PROCESSOR_FILES),
+            "frozen_prefixes": list(FROZEN_PREFIXES),
+        }
+
+    def audio_spec(self) -> dict[str, Any] | None:
+        """What the script needs to train rows with an audio clip; `None` for any other run.
+
+        The picture spec's template, processor files and frozen prefixes; the
+        most soft tokens a clip of one encoder window gives; and the order of
+        the turn's parts, the text and then the clip (`llm_audio.AUDIO_ORDER`).
+        The clip format is the script's own `llm_audio.AUDIO_CLIP_SOURCE`.
+        """
+        if not self.trains_audio:
+            return None
+        return {
+            "max_audio_tokens": MAX_AUDIO_TOKENS,
+            "order": AUDIO_ORDER,
+            "audio_token": AUDIO_TOKEN,
             "template_repo": bundle_template_repo(self.model),
             "template_revision": TEMPLATE_REVISION,
             "template_sha256": TEMPLATE_SHA256,
@@ -3089,6 +3477,10 @@ class TrainingMetrics:
     # counts and the frozen tensors' comparison. `None` for text and from a
     # script that predates the field.
     images: Mapping[str, Any] | None = None
+    # Rows with an audio clip: what `litetune.json` records under `audio`, the
+    # attention fix and the frozen tensors' comparison included. `None` for
+    # text and pictures and from a script that predates the field.
+    audio: Mapping[str, Any] | None = None
     # The optimiser step each `--resume` of this run started after: empty for
     # a run that went through in one go, `None` from a script that kept no
     # checkpoints or predates the field.
@@ -3142,6 +3534,7 @@ class TrainingMetrics:
             cuda_max_memory_reserved=data.get("cuda_max_memory_reserved"),
             mps_environment=data.get("mps_environment"),
             images=data.get("images"),
+            audio=data.get("audio"),
             resumed_at_steps=(
                 None
                 if data.get("resumed_at_steps") is None
@@ -3185,6 +3578,9 @@ class TrainingMetrics:
                 dict(self.mps_environment) if self.mps_environment is not None else None
             ),
             "images": dict(self.images) if self.images is not None else None,
+            # Only for rows with an audio clip, so a text or picture run's
+            # metrics read as they always did.
+            **({"audio": dict(self.audio)} if self.audio is not None else {}),
             "resumed_at_steps": (
                 None if self.resumed_at_steps is None else list(self.resumed_at_steps)
             ),
@@ -4018,17 +4414,53 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
     # Before the environment, like the mode: which environment to provision is
     # the answer, and a picture that changed since `prepare` is a refusal that
     # costs nothing to find.
+    # A split's media is its pictures or its audio clips, never both
+    # (`split_media`); the audio path is the picture path with a clip in place
+    # of the picture. Audio clips are read for Gemma 4 E2B's family only
+    # (`llm_audio.split_media_for`): for any other model a row's `audio` is not
+    # read, and the split trains as it did before audio rows.
+    readable = split_media_for(request.model)
     try:
-        pictures = split_images(request.data)
+        media = split_media(request.data, media=readable)
     except (ImageRowError, OSError, UnicodeDecodeError) as exc:
         return _refused(
             result,
             events,
-            Check.failed(IMAGES_CHECK, str(exc), observed={"data": str(request.data)}),
+            Check.failed(
+                _media_check_name(request.data, readable),
+                str(exc),
+                observed={"data": str(request.data)},
+            ),
         )
-    delivery_refusal = _refuse_adapter_delivery(request, rules, pictures is not None)
+    pictures = media if media is not None and media[0].kind == "image" else None
+    clips = media if media is not None and media[0].kind == "audio" else None
+    delivery_refusal = _refuse_adapter_delivery(
+        request, rules, pictures is not None, clips is not None
+    )
     if delivery_refusal is not None:
         return _refused(result, events, delivery_refusal)
+    if clips is not None:
+        refusal = _refuse_audio_here(request, decision.mode)
+        if refusal is not None:
+            return _refused(result, events, refusal)
+        request = replace(request, env=request.audio_env, trains_audio=True)
+        result.request = request
+        seen = Check.passed(
+            AUDIO_CHECK,
+            f"{len(clips)} rows, {len({c.sha256 for c in clips})} audio clips, each the bytes "
+            f"`prepare` copied; trained in {request.env.name} at up to {MAX_AUDIO_TOKENS} soft "
+            "tokens per clip, after the row's text, on the bundle's template. The text comes "
+            "first as the app sends it, the order measured on Speech Commands on 2026-12-07; "
+            "the audio spike before it trained the clip first",
+            observed={
+                "rows": len(clips),
+                "clips": len({c.sha256 for c in clips}),
+                "max_audio_tokens": MAX_AUDIO_TOKENS,
+                "environment": request.env.name,
+            },
+        )
+        result.checks.add(seen)
+        events.check(seen)
     if pictures is not None:
         refusal = _refuse_pictures_here(request, decision.mode)
         if refusal is not None:
@@ -4583,7 +5015,11 @@ def _train(
         events.note(f"training in {dtype.dtype} on mps: {dtype.source}", dtype=dtype.dtype)
 
     micro_batch = micro_batch_decision or decide_micro_batch_size(
-        request.micro_batch_size, request.batch_size, device, request.trains_pictures
+        request.micro_batch_size,
+        request.batch_size,
+        device,
+        request.trains_pictures,
+        request.trains_audio,
     )
     result.micro_batch = micro_batch
     if micro_batch.size < request.batch_size:
@@ -5054,6 +5490,11 @@ def _train(
     if request.trains_pictures and result.model_dir is not None:
         frozen = result.checks.add(_frozen_check(result.metrics))
         events.check(frozen)
+    if request.trains_audio and result.model_dir is not None:
+        frozen = result.checks.add(_frozen_check(result.metrics, audio=True))
+        events.check(frozen)
+        recorded = result.checks.add(_audio_record_check(result.metrics))
+        events.check(recorded)
 
     if metrics_error and result.metrics is None:
         result.limitation(

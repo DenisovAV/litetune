@@ -45,13 +45,14 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
-from litetune import devices, envs
+from litetune import devices, envs, llm_audio
 from litetune.checks import Check
 from litetune.events import EventStream
 from litetune.exits import read_returncode
 from litetune.prompt_mode import RENDERING_SOURCE
 
 RENDERING_CHECK = "runtime and reference render the same prompt tokens"
+
 
 # How many prompts are also sent, to compare the runtime's own prefill count.
 # A parameter, not a derived number: every prompt's ids are compared regardless,
@@ -126,6 +127,9 @@ TEMPLATE_FAILURE = "Failed to apply template: "
 _RUNTIME_SCRIPT = (
     _RUNTIME_SCRIPT_HEAD
     + SESSION_IDS_SOURCE
+    # `audio_message`, the turn the candidate is sent for a row with an audio
+    # clip, as its driver sends it.
+    + llm_audio.AUDIO_MESSAGE_SOURCE
     + r'''
 
 def section_types(path):
@@ -223,26 +227,41 @@ def main():
     else:
         cpu = litert_lm.Backend.CPU(thread_count=threads)
     pictures = spec.get("images")
+    clips = spec.get("audio")
     engine_args = {"backend": cpu, "enable_benchmark": True}
-    if pictures:
-        # Rows with a picture: which sections the bundle carries, read from its
-        # header before an engine is asked for -- one with a vision backend is
-        # not created on a bundle without a vision encoder.
+    if pictures or clips:
+        # Rows with a picture or an audio clip: which sections the bundle
+        # carries, read from its header before an engine is asked for -- one
+        # with a vision or audio backend is not created on a bundle without
+        # that encoder.
         sections = section_types(spec["model"])
         Path(spec["sections_out"]).write_text(json.dumps(sections), encoding="utf-8")
-        if "vision_encoder" not in sections:
+        needed = ["vision_encoder"] if pictures else spec["audio_sections"]
+        if any(section not in sections for section in needed):
             Path(spec["out"]).write_text("[]", encoding="utf-8")
             return 0
+    if pictures:
         # This engine only renders the message and never measures the candidate
         # or runs its vision graphs, so the rendering check keeps its CPU
         # backend independently of the backend `verify` measures.
         engine_args["vision_backend"] = litert_lm.Backend.CPU()
+    elif clips:
+        # Without an audio backend the engine refuses an audio part; the CPU
+        # one, with the text backend's threads, as the candidate's driver.
+        if threads is None:
+            engine_args["audio_backend"] = litert_lm.Backend.CPU()
+        else:
+            engine_args["audio_backend"] = litert_lm.Backend.CPU(thread_count=threads)
     with litert_lm.Engine(spec["model"], **engine_args) as engine:
         # Rendering reads the conversation's history and never adds to it, so
         # one conversation renders every prompt as the first turn it would be.
         with engine.create_conversation(**conversation_args) as renderer:
             for index, prompt in enumerate(spec["prompts"]):
-                message = prompt if not pictures else picture_message(prompt, pictures[index])
+                message = prompt
+                if pictures:
+                    message = picture_message(prompt, pictures[index])
+                elif clips:
+                    message = audio_message(prompt, clips[index])
                 render_error = None
                 try:
                     rendered = renderer.render_message_to_string(message)
@@ -297,6 +316,9 @@ import sys
 from pathlib import Path
 '''
     + RENDERING_SOURCE
+    # `audio_turn`, the turn `tune` and the reference render for a row with an
+    # audio clip.
+    + llm_audio.AUDIO_CLIP_SOURCE
     + r"""
 
 def main():
@@ -308,7 +330,16 @@ def main():
     rows = []
     template = spec.get("template")
     for index, prompt in enumerate(spec["prompts"]):
-        if template is not None:
+        if template is not None and spec.get("media") == "audio":
+            # A row with an audio clip, as `tune` renders it: one user turn, the
+            # text and then the clip, in the bundle's template. Its audio
+            # placeholder stays one token here; the processor expands it.
+            text = tok.apply_chat_template(
+                audio_turn(prompt), chat_template=template, tokenize=False,
+                add_generation_prompt=True,
+            )
+            add_special = False
+        elif template is not None:
             # A row with a picture, as `tune` renders it: one user turn, the
             # picture and then the text, in the bundle's template. Its image
             # placeholder stays one token here; the processor expands it.
@@ -425,6 +456,8 @@ class RenderingComparison:
     # Rows with a picture: the bundle's section types, read from its header
     # before anything was rendered. `None` for text.
     vision_sections: tuple[str, ...] | None = None
+    # Rows with an audio clip: the same reading. `None` for text and pictures.
+    audio_sections: tuple[str, ...] | None = None
 
     @property
     def agrees(self) -> bool:
@@ -438,6 +471,22 @@ class RenderingComparison:
                 f"sections: {', '.join(self.vision_sections) or 'none read'}), so it cannot be "
                 "sent one. Convert the checkpoint `tune` trained on these pictures with this "
                 "litetune, which exports its vision encoder",
+                observed=self.as_dict(),
+            )
+        missing = [
+            section
+            for section in llm_audio.AUDIO_SECTIONS
+            if self.audio_sections is not None and section not in self.audio_sections
+        ]
+        if missing:
+            assert self.audio_sections is not None
+            return Check.failed(
+                RENDERING_CHECK,
+                "the held-out rows carry audio clips, and the bundle has no audio encoder: it "
+                f"carries no {', '.join(missing)} (its sections: "
+                f"{', '.join(self.audio_sections) or 'none read'}), so it cannot be "
+                "sent one. Convert the checkpoint `tune` trained on these clips with this "
+                "litetune, which exports its audio encoder",
                 observed=self.as_dict(),
             )
         sampled = len(self.prefill)
@@ -533,6 +582,13 @@ class RenderingComparison:
             "runtime_cpu_threads": self.cpu_threads.as_dict() if self.cpu_threads else None,
             "vision_sections": (
                 list(self.vision_sections) if self.vision_sections is not None else None
+            ),
+            # Only for rows with an audio clip, so a text or picture comparison
+            # reads as it always did.
+            **(
+                {"audio_sections": list(self.audio_sections)}
+                if self.audio_sections is not None
+                else {}
             ),
             "mismatches": len(self.mismatches),
             # The first few, which is what a reader needs to find the cause; the
@@ -657,6 +713,12 @@ class RenderingProbe:
     # placeholder one token on both sides. `None` for text.
     images: tuple[Mapping[str, str], ...] | None = None
     template: str | None = None
+    # Rows with an audio clip, as pictures: each prompt's clip as `{"path",
+    # "sha256"}`, sent as its bytes after the text and only rendered, and the
+    # reference's tokenizer rendering the same turn with `template`, the audio
+    # placeholder one token on both sides. The bundle must carry
+    # every `llm_audio.AUDIO_SECTIONS`. `None` for text and pictures.
+    audio: tuple[Mapping[str, str], ...] | None = None
 
     def observe(
         self, prompts: Sequence[str], events: EventStream | None = None
@@ -664,10 +726,11 @@ class RenderingProbe:
         # Always the CPU, which `verify --backend gpu` does not change.
         threads = devices.runtime_cpu_threads(None)
         pictures = self.images is not None
+        clips = self.audio is not None
         runtime_spec: dict[str, Any] = {
             "model": str(self.model),
             "prompts": list(prompts),
-            "prefill_sample": 0 if pictures else self.prefill_sample,
+            "prefill_sample": 0 if pictures or clips else self.prefill_sample,
             "tools": self.declarations,
             "thread_count": threads.used,
         }
@@ -675,13 +738,24 @@ class RenderingProbe:
             runtime_spec["images"] = [
                 {"path": str(i["path"]), "sha256": str(i["sha256"])} for i in self.images or ()
             ]
+        elif clips:
+            runtime_spec["audio"] = [
+                {"path": str(c["path"]), "sha256": str(c["sha256"])} for c in self.audio or ()
+            ]
+            runtime_spec["audio_sections"] = list(llm_audio.AUDIO_SECTIONS)
         runtime_rows, sections = self._run(
-            self.runtime_env, _RUNTIME_SCRIPT, runtime_spec, events, sections=pictures
+            self.runtime_env, _RUNTIME_SCRIPT, runtime_spec, events, sections=pictures or clips
         )
-        vision = tuple(sections) if sections is not None else None
+        found = tuple(sections) if sections is not None else None
+        vision = found if pictures else None
+        audio = found if clips and not pictures else None
         if vision is not None and "vision_encoder" not in vision:
             return RenderingComparison(
                 compared=0, prefill_sent=0, cpu_threads=threads, vision_sections=vision
+            )
+        if audio is not None and any(s not in audio for s in llm_audio.AUDIO_SECTIONS):
+            return RenderingComparison(
+                compared=0, prefill_sent=0, cpu_threads=threads, audio_sections=audio
             )
         reference_rows, _ = self._run(
             self.reference_env,
@@ -690,7 +764,8 @@ class RenderingProbe:
                 "model": self.reference,
                 "prompts": list(prompts),
                 "tools": self.declarations,
-                **({"template": self.template} if pictures else {}),
+                **({"template": self.template} if pictures or clips else {}),
+                **({"media": "audio"} if clips and not pictures else {}),
             },
             events,
         )
@@ -704,7 +779,7 @@ class RenderingProbe:
         sample = int(runtime_spec["prefill_sample"])
         sent = [i for i in range(len(prompts))[:sample] if i not in skipped]
         compared = compare_renderings(prompts, runtime_rows, reference_rows, prefill_sent=len(sent))
-        return replace(compared, cpu_threads=threads, vision_sections=vision)
+        return replace(compared, cpu_threads=threads, vision_sections=vision, audio_sections=audio)
 
     def _run(
         self,

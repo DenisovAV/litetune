@@ -402,6 +402,9 @@ def picture(images_dir, item):
 
 def run(spec, lib, out_dir, report):
     kind, backend = spec["kind"], spec["backend"]
+    if kind not in ("texts", "images"):
+        # Anything else would be read as texts below (`given`).
+        raise Refused(f"the runner embeds texts or images, not {kind!r}")
     vision = spec.get("vision_backend") or backend
     native = spec["native"]
     report.update({
