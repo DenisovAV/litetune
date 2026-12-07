@@ -15,8 +15,8 @@ than to write an answer.
 This file exists so the README can be a usage guide. It is the longer story:
 what reproduced, what did not, and which published claims were withdrawn.
 
-Commands recorded before litetune RELEASE_VERSION omit the format, which `convert` did not take
-then. From RELEASE_VERSION on, write `litetune convert litertlm ...` to reproduce them.
+Commands recorded before litetune 0.11.0 omit the format, which `convert` did not take
+then. From 0.11.0 on, write `litetune convert litertlm ...` to reproduce them.
 
 ## Which runtime a number was taken on
 

@@ -3,7 +3,7 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
-## Unreleased
+## 0.11.0 — 2026-12-07
 - Use `litetune convert litertlm` where you ran `litetune convert`: the format is now a subcommand, and a bare `convert` stops with a usage error (#155).
 - `litetune convert onnx` writes the folder onnxruntime-genai loads (fp32 or int8) for Gemma 3, Qwen 3 and Qwen 2.5, and `verify` measures such a folder against the float reference (#155).
 - `convert litertlm --lora-slots` and `tune --delivery adapter` take Qwen 3, Qwen 2.5 and MiniCPM5: their bases export through `export_hf` with LoRA slots litetune adds in the exporter's process (#154).
