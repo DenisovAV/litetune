@@ -197,6 +197,18 @@ def test_a_decision_with_pictures_is_refused(trainer, tmp_path):
     assert refused is not None and "a decision was given" in refused.detail
 
 
+def test_an_adapter_on_pictures_is_refused_for_what_verify_measures(trainer, tmp_path):
+    """The runtime binds a LoRA file in a picture session (MEASUREMENTS.md, Gemma 4 E2B);
+    what stops it here is that verify measures a LoRA file on decision rows only."""
+    result = run_tune(_request(tmp_path, delivery="adapter"))
+
+    refused = check_named(result, "the adapter can be delivered at session level")
+    assert refused.outcome is Outcome.FAILED
+    assert "decision" in refused.detail
+    assert "text only" not in refused.detail
+    assert trainer.calls == []
+
+
 def test_a_family_with_no_template_repository_is_refused(monkeypatch, tmp_path):
     from litetune import tune
 

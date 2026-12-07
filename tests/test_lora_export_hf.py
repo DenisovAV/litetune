@@ -641,6 +641,21 @@ HOOK_DRIVER = textwrap.dedent(
                              num_key_value_heads=2, head_dim=8)
         model = Qwen3ForCausalLM(config).eval()
         traced = model
+    elif family == "gemma4":
+        # Layers under model.model.language_model; layers 3 and 4 share the keys and
+        # values of earlier ones and have no k_proj or v_proj; 2 and 4 are full layers
+        # with their own head size.
+        from transformers import Gemma4Config, Gemma4ForConditionalGeneration, Gemma4TextConfig
+        text = Gemma4TextConfig(
+            vocab_size=64, hidden_size=16, intermediate_size=32, num_hidden_layers=5,
+            layer_types=["sliding_attention", "sliding_attention", "full_attention",
+                         "sliding_attention", "full_attention"],
+            num_attention_heads=2, num_key_value_heads=1, head_dim=8, global_head_dim=16,
+            num_kv_shared_layers=2, hidden_size_per_layer_input=4,
+            vocab_size_per_layer_input=64, sliding_window=8)
+        config = Gemma4Config(text_config=text.to_dict(), vision_config=None, audio_config=None)
+        model = Gemma4ForConditionalGeneration(config).eval()
+        traced = model
     else:
         # Qwen 3.5's exportable traces a static copy of the checkpoint, not the checkpoint.
         from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
@@ -746,6 +761,9 @@ def _hooks(tmp_path: Path, family: str, targets: str) -> dict[str, Any]:
 HOOK_GEOMETRY = {
     "qwen3": lora.AttentionGeometry(2, 16, 4, 2, 8, 32),
     "qwen3_5": lora.AttentionGeometry(4, 16, 2, 1, 8, 32, attention_layers=(1, 3), query_gate=True),
+    "gemma4": lora.AttentionGeometry(
+        5, 16, 2, 1, 8, 32, full_layers=(2, 4), global_head_dim=16, kv_shared_from=3
+    ),
 }
 
 
@@ -766,6 +784,8 @@ def _indices(names: list[str]) -> list[int]:
             2 * 4 * 2 + 4 * 3 * 2,
             [1, 3] + [o + i for o in (1000, 2000, 3000) for i in range(4)],
         ),
+        # q and o on all five layers, k and v on the three that compute keys and values.
+        ("gemma4", "attention", 2 * (5 * 2 + 3 * 2), [0, 1, 2, 3, 4]),
     ],
 )
 def test_the_hooks_add_the_bound_adapter_as_merged_weights_would(
@@ -961,3 +981,128 @@ def _with_env(env):
         object.__setattr__(self, "env", env)
 
     return post_init
+
+
+# ---------------------------------------------------------------------------
+# Gemma 4 E2B: slots sized per layer, the base keeps its vision encoder
+# ---------------------------------------------------------------------------
+
+GEMMA4 = "google/gemma-4-E2B-it"
+GEMMA4_REVISION = "3e22461f65e89153144f8adb70e3b8c2cc9845a7"
+# google/gemma-4-E2B-it's config at 3e22461f, shrunk: five layers, the third and
+# fifth full attention with their own head size, the last two sharing keys and values.
+GEMMA4_TEXT: dict[str, Any] = {
+    "model_type": "gemma4_text",
+    "hidden_size": 16,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 1,
+    "head_dim": 8,
+    "global_head_dim": 16,
+    "num_hidden_layers": 5,
+    "intermediate_size": 32,
+    "num_kv_shared_layers": 2,
+    "use_double_wide_mlp": True,
+    "attention_k_eq_v": False,
+    "layer_types": ["sliding_attention", "sliding_attention", "full_attention"]
+    + [
+        "sliding_attention",
+        "full_attention",
+    ],
+}
+GEMMA4_CONFIG: dict[str, Any] = {"model_type": "gemma4", "text_config": GEMMA4_TEXT}
+GEMMA4_GEOMETRY = lora.AttentionGeometry.from_config(GEMMA4_CONFIG)
+
+
+class VisionEnv(HfEnv):
+    name = "export-vision"
+
+
+def gemma4_base(tmp_path, run_export, monkeypatch, *, template_matches=True, mlp=False):
+    from litetune import llm_images
+
+    if template_matches:
+        # FakeRunExport's bundle carries this text as its template.
+        pinned = hashlib.sha256(b"{{ messages }}").hexdigest()
+        monkeypatch.setattr(llm_images, "TEMPLATE_SHA256", pinned)
+    snap = snapshot_dir(tmp_path, "google--gemma-4-E2B-it", GEMMA4_REVISION, GEMMA4_CONFIG)
+    sections = [decoder_section(4, geometry=GEMMA4_GEOMETRY), embedder_section()]
+    env = HfEnv(snap, sections)
+    vision = VisionEnv(snap, sections)
+    request = LoraBaseRequest(
+        model=GEMMA4,
+        output_dir=tmp_path / "bases",
+        recipe="none",
+        rank=4,
+        mlp=mlp,
+        env=env,
+        vision_env=vision,
+        auto_provision=False,
+    )
+    return export_lora_base(request), vision
+
+
+def test_a_gemma4_base_exports_its_vision_encoder_beside_its_slots(
+    tmp_path, run_export, monkeypatch
+):
+    from litetune import llm_images
+
+    result, vision = gemma4_base(tmp_path, run_export, monkeypatch)
+
+    assert outcome_of(result, SLOTS_CHECK)[0] is Outcome.PASSED, result.checks.checks
+    (plan,) = run_export.plans
+    assert plan.env is vision
+    for flag in llm_images.EXPORT_FLAGS:
+        assert flag in plan.extra_flags
+    assert result.payload is not None
+    geometry = result.payload["geometry"]
+    assert geometry["kv_shared_from"] == 3
+    assert geometry["full_layers"] == [2, 4]
+    assert geometry["global_head_dim"] == 16
+    assert result.payload["family"] == "gemma-4-e2b"
+    assert result.artifact is not None and result.artifact.exists()
+
+
+def test_a_gemma4_base_whose_template_is_not_the_pinned_one_is_refused(
+    tmp_path, run_export, monkeypatch
+):
+    result, _ = gemma4_base(tmp_path, run_export, monkeypatch, template_matches=False)
+
+    outcome, detail = outcome_of(result, EXPORT_CHECK)
+    assert outcome is Outcome.FAILED
+    assert "template" in detail
+    assert result.artifact is None
+    assert not any((tmp_path / "bases").rglob("*.litertlm"))
+
+
+def test_mlp_slots_on_gemma4_are_refused_before_anything_is_exported(
+    tmp_path, run_export, monkeypatch
+):
+    result, _ = gemma4_base(tmp_path, run_export, monkeypatch, mlp=True)
+
+    outcome, detail = outcome_of(result, EXPORT_CHECK)
+    assert outcome is Outcome.FAILED
+    assert "MLP" in detail
+    assert run_export.plans == []
+
+
+def test_a_gemma4_merged_twin_exports_as_convert_does(tmp_path, run_export, monkeypatch):
+    """Rank 0 is the twin's export: no vision flags added, the plan's own environment."""
+    snap = snapshot_dir(tmp_path, "google--gemma-4-E2B-it", GEMMA4_REVISION, GEMMA4_CONFIG)
+    env = HfEnv(snap, [decoder_section(0), embedder_section()])
+    vision = VisionEnv(snap, [])
+    request = LoraBaseRequest(
+        model=GEMMA4,
+        output_dir=tmp_path / "bases",
+        recipe="none",
+        rank=0,
+        env=env,
+        vision_env=vision,
+        auto_provision=False,
+    )
+
+    result = export_lora_base(request)
+
+    (plan,) = run_export.plans
+    assert plan.env is env
+    assert not any(f.startswith("--export_vision_encoder") for f in plan.extra_flags)
+    assert outcome_of(result, SLOTS_CHECK)[0] is Outcome.PASSED

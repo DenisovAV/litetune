@@ -592,10 +592,16 @@ def _refuse_adapter_delivery(
         return None
     observed = {"model": request.model, "delivery": request.delivery}
     if pictures:
+        # LiteRT-LM 0.20.0 does bind a LoRA file in a session that is sent a
+        # picture (MEASUREMENTS.md, "LoRA files for Gemma 4 E2B": beans on CPU).
+        # What is missing is litetune's measurement of one: `verify --lora-file`
+        # measures a file on decision rows, and `_refuse_pictures_here` refuses a
+        # decision on rows that carry a picture.
         reason = (
             "the split's rows carry a picture, and --delivery adapter was asked. litetune "
-            "delivers a session-level LoRA for text rows only and has not tried one with a "
-            "picture; train pictures with --delivery merged"
+            "measures a LoRA file through verify on decision rows only, and a decision row "
+            "carries no picture, so this adapter could not be verified or bundled; train "
+            "pictures with --delivery merged"
         )
     elif audio:
         reason = (
@@ -609,6 +615,8 @@ def _refuse_adapter_delivery(
             f"{request.model} ({family}): litetune can export a base with LoRA input slots only "
             f"for {', '.join(models.lora_slot_families())}; train with --delivery merged"
         )
+    elif request.adapter_targets == "all" and rules.lora_mlp_refused:
+        reason = f"{rules.lora_mlp_refused}; train with --adapter-targets attention"
     else:
         return None
     return Check.failed(DELIVERY_CHECK, reason, observed=observed)

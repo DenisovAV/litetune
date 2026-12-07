@@ -1,0 +1,805 @@
+{
+ "slots": {
+  "lora_atten_k_a_prime_weight_0": [
+   1536,
+   16
+  ],
+  "lora_atten_k_a_prime_weight_1": [
+   1536,
+   16
+  ],
+  "lora_atten_k_a_prime_weight_10": [
+   1536,
+   16
+  ],
+  "lora_atten_k_a_prime_weight_11": [
+   1536,
+   16
+  ],
+  "lora_atten_k_a_prime_weight_12": [
+   1536,
+   16
+  ],
+  "lora_atten_k_a_prime_weight_13": [
+   1536,
+   16
+  ],
+  "lora_atten_k_a_prime_weight_14": [
+   1536,
+   16
+  ],
+  "lora_atten_k_a_prime_weight_2": [
+   1536,
+   16
+  ],
+  "lora_atten_k_a_prime_weight_3": [
+   1536,
+   16
+  ],
+  "lora_atten_k_a_prime_weight_4": [
+   1536,
+   16
+  ],
+  "lora_atten_k_a_prime_weight_5": [
+   1536,
+   16
+  ],
+  "lora_atten_k_a_prime_weight_6": [
+   1536,
+   16
+  ],
+  "lora_atten_k_a_prime_weight_7": [
+   1536,
+   16
+  ],
+  "lora_atten_k_a_prime_weight_8": [
+   1536,
+   16
+  ],
+  "lora_atten_k_a_prime_weight_9": [
+   1536,
+   16
+  ],
+  "lora_atten_k_b_prime_weight_0": [
+   16,
+   256
+  ],
+  "lora_atten_k_b_prime_weight_1": [
+   16,
+   256
+  ],
+  "lora_atten_k_b_prime_weight_10": [
+   16,
+   256
+  ],
+  "lora_atten_k_b_prime_weight_11": [
+   16,
+   256
+  ],
+  "lora_atten_k_b_prime_weight_12": [
+   16,
+   256
+  ],
+  "lora_atten_k_b_prime_weight_13": [
+   16,
+   256
+  ],
+  "lora_atten_k_b_prime_weight_14": [
+   16,
+   512
+  ],
+  "lora_atten_k_b_prime_weight_2": [
+   16,
+   256
+  ],
+  "lora_atten_k_b_prime_weight_3": [
+   16,
+   256
+  ],
+  "lora_atten_k_b_prime_weight_4": [
+   16,
+   512
+  ],
+  "lora_atten_k_b_prime_weight_5": [
+   16,
+   256
+  ],
+  "lora_atten_k_b_prime_weight_6": [
+   16,
+   256
+  ],
+  "lora_atten_k_b_prime_weight_7": [
+   16,
+   256
+  ],
+  "lora_atten_k_b_prime_weight_8": [
+   16,
+   256
+  ],
+  "lora_atten_k_b_prime_weight_9": [
+   16,
+   512
+  ],
+  "lora_atten_o_a_prime_weight_0": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_1": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_10": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_11": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_12": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_13": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_14": [
+   4096,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_15": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_16": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_17": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_18": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_19": [
+   4096,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_2": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_20": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_21": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_22": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_23": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_24": [
+   4096,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_25": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_26": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_27": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_28": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_29": [
+   4096,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_3": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_30": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_31": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_32": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_33": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_34": [
+   4096,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_4": [
+   4096,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_5": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_6": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_7": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_8": [
+   2048,
+   16
+  ],
+  "lora_atten_o_a_prime_weight_9": [
+   4096,
+   16
+  ],
+  "lora_atten_o_b_prime_weight_0": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_1": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_10": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_11": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_12": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_13": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_14": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_15": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_16": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_17": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_18": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_19": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_2": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_20": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_21": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_22": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_23": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_24": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_25": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_26": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_27": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_28": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_29": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_3": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_30": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_31": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_32": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_33": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_34": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_4": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_5": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_6": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_7": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_8": [
+   16,
+   1536
+  ],
+  "lora_atten_o_b_prime_weight_9": [
+   16,
+   1536
+  ],
+  "lora_atten_q_a_prime_weight_0": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_1": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_10": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_11": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_12": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_13": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_14": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_15": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_16": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_17": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_18": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_19": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_2": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_20": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_21": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_22": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_23": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_24": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_25": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_26": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_27": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_28": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_29": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_3": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_30": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_31": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_32": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_33": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_34": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_4": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_5": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_6": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_7": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_8": [
+   1536,
+   16
+  ],
+  "lora_atten_q_a_prime_weight_9": [
+   1536,
+   16
+  ],
+  "lora_atten_q_b_prime_weight_0": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_1": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_10": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_11": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_12": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_13": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_14": [
+   16,
+   4096
+  ],
+  "lora_atten_q_b_prime_weight_15": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_16": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_17": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_18": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_19": [
+   16,
+   4096
+  ],
+  "lora_atten_q_b_prime_weight_2": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_20": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_21": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_22": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_23": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_24": [
+   16,
+   4096
+  ],
+  "lora_atten_q_b_prime_weight_25": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_26": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_27": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_28": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_29": [
+   16,
+   4096
+  ],
+  "lora_atten_q_b_prime_weight_3": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_30": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_31": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_32": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_33": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_34": [
+   16,
+   4096
+  ],
+  "lora_atten_q_b_prime_weight_4": [
+   16,
+   4096
+  ],
+  "lora_atten_q_b_prime_weight_5": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_6": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_7": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_8": [
+   16,
+   2048
+  ],
+  "lora_atten_q_b_prime_weight_9": [
+   16,
+   4096
+  ],
+  "lora_atten_v_a_prime_weight_0": [
+   1536,
+   16
+  ],
+  "lora_atten_v_a_prime_weight_1": [
+   1536,
+   16
+  ],
+  "lora_atten_v_a_prime_weight_10": [
+   1536,
+   16
+  ],
+  "lora_atten_v_a_prime_weight_11": [
+   1536,
+   16
+  ],
+  "lora_atten_v_a_prime_weight_12": [
+   1536,
+   16
+  ],
+  "lora_atten_v_a_prime_weight_13": [
+   1536,
+   16
+  ],
+  "lora_atten_v_a_prime_weight_14": [
+   1536,
+   16
+  ],
+  "lora_atten_v_a_prime_weight_2": [
+   1536,
+   16
+  ],
+  "lora_atten_v_a_prime_weight_3": [
+   1536,
+   16
+  ],
+  "lora_atten_v_a_prime_weight_4": [
+   1536,
+   16
+  ],
+  "lora_atten_v_a_prime_weight_5": [
+   1536,
+   16
+  ],
+  "lora_atten_v_a_prime_weight_6": [
+   1536,
+   16
+  ],
+  "lora_atten_v_a_prime_weight_7": [
+   1536,
+   16
+  ],
+  "lora_atten_v_a_prime_weight_8": [
+   1536,
+   16
+  ],
+  "lora_atten_v_a_prime_weight_9": [
+   1536,
+   16
+  ],
+  "lora_atten_v_b_prime_weight_0": [
+   16,
+   256
+  ],
+  "lora_atten_v_b_prime_weight_1": [
+   16,
+   256
+  ],
+  "lora_atten_v_b_prime_weight_10": [
+   16,
+   256
+  ],
+  "lora_atten_v_b_prime_weight_11": [
+   16,
+   256
+  ],
+  "lora_atten_v_b_prime_weight_12": [
+   16,
+   256
+  ],
+  "lora_atten_v_b_prime_weight_13": [
+   16,
+   256
+  ],
+  "lora_atten_v_b_prime_weight_14": [
+   16,
+   512
+  ],
+  "lora_atten_v_b_prime_weight_2": [
+   16,
+   256
+  ],
+  "lora_atten_v_b_prime_weight_3": [
+   16,
+   256
+  ],
+  "lora_atten_v_b_prime_weight_4": [
+   16,
+   512
+  ],
+  "lora_atten_v_b_prime_weight_5": [
+   16,
+   256
+  ],
+  "lora_atten_v_b_prime_weight_6": [
+   16,
+   256
+  ],
+  "lora_atten_v_b_prime_weight_7": [
+   16,
+   256
+  ],
+  "lora_atten_v_b_prime_weight_8": [
+   16,
+   256
+  ],
+  "lora_atten_v_b_prime_weight_9": [
+   16,
+   512
+  ]
+ },
+ "source": "decode signature of google/gemma-4-E2B-it 3e22461f exported with rank-16 slots on 2026-12-07 by litetune's export_hf slot script"
+}
