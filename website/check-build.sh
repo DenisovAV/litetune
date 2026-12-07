@@ -105,14 +105,20 @@ keys=$(ls "$BUILD_DIR" | grep -E '^[0-9a-f]{32}\.txt$' | sed "s|^|${BUILD_DIR}/|
 # the dates exist to stop: every deploy marking every page as changed. Compared
 # as instants, since jaspr rewrites git's offset as UTC; and every <url> must
 # carry one.
-COMMIT_DATES="$(git -C "$(dirname "$0")" log --format=%cI)" \
-  || fail "cannot read the commit dates for the sitemap check"
-python3 - "$BUILD_DIR/sitemap.xml" "$COMMIT_DATES" <<'PY' \
+# A shallow clone dates every page to its boundary commit, which is in its own
+# history and would pass: refuse it outright (site.yml checks out with
+# fetch-depth: 0). Python reads the dates from git itself -- the whole history
+# as one argument would outgrow the kernel's per-argument limit.
+[ "$(git -C "$(dirname "$0")" rev-parse --is-shallow-repository)" = false ] \
+  || fail "the repository is a shallow clone: the sitemap's lastmod dates need the full history"
+python3 - "$BUILD_DIR/sitemap.xml" "$(dirname "$0")" <<'PY' \
   || fail "sitemap.xml has a page whose lastmod is no commit's date (the build time?) or no lastmod at all"
-import datetime, re, sys
+import datetime, re, subprocess, sys
 parse = lambda s: datetime.datetime.fromisoformat(s.strip().replace("Z", "+00:00"))
 sitemap = open(sys.argv[1]).read()
-commits = {parse(line) for line in sys.argv[2].splitlines() if line.strip()}
+log = subprocess.run(["git", "-C", sys.argv[2], "log", "--format=%cI"],
+                     check=True, capture_output=True, text=True).stdout
+commits = {parse(line) for line in log.splitlines() if line.strip()}
 urls = re.findall(r"<url>.*?</url>", sitemap, re.S)
 dates = [re.search(r"<lastmod>([^<]+)</lastmod>", u) for u in urls]
 ok = urls and all(d and parse(d.group(1)) in commits for d in dates)
