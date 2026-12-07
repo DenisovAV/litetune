@@ -86,11 +86,16 @@ final String readmeMarkdown = File(
 
 /// What each page in `sitemap.xml` is rendered from, as paths relative to the
 /// repository root: the page's own code, the markdown it renders if any, and
-/// `seo.dart`, which holds every page's title and description. The nav, the
-/// footer and the theme are left out on purpose: they are on every page, and
-/// a restyled footer is not a page whose content changed.
+/// `seo.dart`, which holds every page's title and description. `/` also takes
+/// `website/lib/models`, because its teaser counts the cards there.
+///
+/// Left out on purpose, because they change every page at once and a crawler
+/// shown every page as changed learns to ignore the date: the theme, and
+/// `_version.py`, whose number the nav and the JSON-LD show and which changes
+/// with every release, the only time the site deploys. The nav and the footer
+/// live under `website/lib/landing`, so a change to them re-dates `/` alone.
 const Map<String, List<String>> pageSources = {
-  '/': ['website/lib/landing', 'website/lib/seo.dart'],
+  '/': ['website/lib/landing', 'website/lib/models', 'website/lib/seo.dart'],
   '/models': ['website/lib/models', 'website/lib/seo.dart'],
   '/models/embeddings': ['website/lib/models', 'website/lib/seo.dart'],
   '/changelog': [

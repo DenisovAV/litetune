@@ -420,6 +420,16 @@ void main() {
                 as String)
             .trim();
 
+    test('every page names its own markdown and the file of its title', () {
+      for (final paths in pageSources.values) {
+        expect(paths, contains('website/lib/seo.dart'));
+      }
+      expect(pageSources['/changelog'], contains('CHANGELOG.md'));
+      expect(pageSources['/measurements'], contains('MEASUREMENTS.md'));
+      // The landing teaser counts the cards.
+      expect(pageSources['/'], contains('website/lib/models'));
+    });
+
     test('every page in the sitemap names sources that exist', () {
       expect(pageSources.keys.toSet(), _sitemapRoutes);
       for (final MapEntry(key: page, value: paths) in pageSources.entries) {

@@ -45,7 +45,7 @@ String llmsTxt({required String version}) {
     '',
     '## Supported models',
     '',
-    '- Families `convert` exports: ${Formats.models}.',
+    '- Families `convert litertlm` exports: ${Formats.models}.',
     // `tune.METHODS`; the embedding recipe refuses `--method`
     // (`cli._LLM_ONLY_TUNE_FLAGS`).
     '- Fine-tuning: a language model takes `tune --method full` (the default) '

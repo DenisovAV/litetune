@@ -39,10 +39,10 @@ enum ModelsTab {
   /// The switch link's text.
   final String label;
 
-  /// The page's h1. One per half, so the two pages do not share a heading:
-  /// they used to be "Models" both. Each says what [ModelsPage.intro] says
-  /// of every card: converted with litetune and compared with its float
-  /// reference -- and the one embedding card is a fine-tune.
+  /// The page's h1, one per half so that no two pages share one. Each claims
+  /// only what [ModelsPage.intro] says of every card -- compared with its
+  /// float reference -- plus, for the embedding half, that its one card is a
+  /// fine-tune (`EmbeddingModels.embeddingGemma2`).
   final String heading;
 }
 

@@ -5,8 +5,9 @@ import '../../theme/brand.dart';
 
 /// What comes out of the pipeline, and what it is compatible with.
 ///
-/// Three rows carry a qualifier in muted text rather than a claim: the
-/// platforms row says web is a text-only preview, the acceleration row keeps
+/// The Output row's qualifier names the second format, `convert onnx`'s
+/// folder, and says the rows under it are about .litertlm. Three more rows
+/// carry a qualifier in muted text rather than a claim: the platforms row says web is a text-only preview, the acceleration row keeps
 /// LiteRT-LM's runtime capabilities separate from the backends litetune can
 /// measure, and the models row says what has been measured end to end, which
 /// is less than what exports. The last two are in the README's limitations
@@ -81,12 +82,13 @@ class Formats extends StatelessComponent {
 
   /// What `convert onnx` writes, for which families and where it runs
   /// (README, *An ONNX folder for onnxruntime-genai*): the builder's folder,
-  /// fp32 or int8; Gemma 3 text, Qwen3 and Qwen2.5, every other family
-  /// refused; built for the CPU, and `verify` refuses any other backend for
-  /// it. `/llms.txt` says the same.
+  /// fp32 or int8; the six sizes `onnx_convert.SIZES` takes, every other size
+  /// and family refused -- sizes named for the reason [models] names them;
+  /// built for the CPU, and `verify` refuses any other backend for it.
+  /// `/llms.txt` says the same.
   static const onnx =
-      'an onnxruntime-genai folder (fp32 or int8) for Gemma 3, Qwen3 and '
-      'Qwen2.5, run on the CPU';
+      'an onnxruntime-genai folder (fp32 or int8) for Gemma 3 (text), '
+      'Qwen3 0.6B/1.7B and Qwen2.5 0.5B/1.5B Instruct, run on the CPU';
 
   /// The families `convert` exports. `/llms.txt` lists the same line.
   static const models =

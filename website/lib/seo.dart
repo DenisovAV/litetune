@@ -43,8 +43,8 @@ const List<String> kKeywords = [
 ];
 
 /// The one sentence that says what litetune is, in the "X is a Y that Z"
-/// shape answer engines quote. `/llms.txt` opens with it and every page's
-/// JSON-LD gives it as the application's description, so the two cannot say
+/// shape answer engines quote. `/llms.txt` opens with it and every indexed
+/// page's JSON-LD gives it as the application's description, so the two cannot say
 /// different things. The README's first line and `description` in
 /// pyproject.toml, which PyPI shows, say the same in their own words.
 const String kSummary =
@@ -61,12 +61,15 @@ const String kSummary =
 /// score: numbers live on `/measurements` alone.
 ///
 /// The landing description names the method both ways because `tune` takes
-/// both: `--method full`, the default, and `--method lora` (`tune.METHODS`).
+/// both for a language model: `--method full`, the default, and `--method
+/// lora` (`tune.METHODS`). It says "LLMs" because EmbeddingGemma 2
+/// takes neither: its tune is a full fine-tune with a fixed recipe
+/// (`cli._LLM_ONLY_TUNE_FLAGS`).
 const String kLandingTitle =
-    'Fine-tune small language models for on-device — litetune';
+    'Fine-tune small language models for on-device use — litetune';
 
 const String kLandingDescription =
-    'Open-source CLI: fine-tune Gemma, Qwen and other small models (full or '
+    'Open-source CLI: fine-tune Gemma, Qwen and other small LLMs (full or '
     'LoRA), convert them for on-device LiteRT-LM and check them against the '
     'float model.';
 
@@ -79,17 +82,19 @@ const String kChangelogDescription =
 const String kMeasurementsTitle =
     'What quantization costs fine-tuned small models — litetune';
 
-/// int4 and the NPU are both measured there: MEASUREMENTS.md's "What four
-/// bits cost" and its Qualcomm NPU sections.
+/// Names no recipe beside a backend: int4 is measured on CPUs and a GPU
+/// ("What four bits cost"), but the NPU files are int8 (the Qualcomm NPU
+/// sections), so "int4 on CPU, GPU and NPU" would claim a run that was not
+/// made.
 const String kMeasurementsDescription =
     'Accuracy of fine-tuned Gemma, Qwen and EmbeddingGemma 2 before and after '
-    'conversion: int8 and int4 recipes on CPU, GPU and NPU, with intervals.';
+    'conversion and quantization, on CPU, GPU and NPU, with intervals.';
 
 const String kModelsTitle =
     'Gemma, Qwen and other small LLMs for LiteRT-LM — litetune';
 
 const String kEmbeddingsTitle =
-    'Fine-tune EmbeddingGemma 2 for on-device — litetune';
+    'Fine-tune EmbeddingGemma 2 for on-device use — litetune';
 
 /// The families on the cards, in card order: each card's name without its
 /// size and variant -- `Gemma 3 270M` and `Gemma 3 1B` are `Gemma 3`.
