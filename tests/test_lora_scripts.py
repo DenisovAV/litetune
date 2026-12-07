@@ -107,6 +107,27 @@ def test_switching_between_applied_files_is_reported(monkeypatch, tmp_path, caps
     assert report["summary"]["switch_session_ms_median"] is not None
 
 
+def test_the_memory_an_adapter_adds_is_measured_after_the_first_prefill(
+    monkeypatch, tmp_path, capsys
+):
+    """The base-only session goes first, and its prefill's own allocations are not the file's:
+    on Qwen3.5-0.8B (2026-12-07) the first prefill raised the high-water mark by 391 MiB and the
+    adapter's first use by 15 more."""
+    readings = iter([16.0, 2290.0, 2681.0, 2696.0, 2696.0, 2696.0])
+    monkeypatch.setitem(sys.modules, "litert_lm", fake_litert_lm({"a.lora": 0.25}))
+    switch = load("lora_switch")
+    monkeypatch.setattr(switch, "peak_mib", lambda: next(readings))
+    out = tmp_path / "switch.json"
+    argv = ["lora_switch.py", "--base", "b", "--rank", "16", "--rounds", "2", "--lora", "a.lora"]
+    monkeypatch.setattr(sys, "argv", [*argv, "--out", str(out)])
+
+    assert switch.main() == 0, capsys.readouterr().err
+
+    summary = json.loads(out.read_text(encoding="utf-8"))["summary"]
+    assert summary["first_prefill_mib"] == 391.0
+    assert summary["per_adapter_mib"] == 15.0
+
+
 def test_a_file_that_scores_as_the_base_alone_fails_the_run(monkeypatch, tmp_path, capsys):
     code, out = run_switch(monkeypatch, tmp_path, {"a.lora": 0.25, "b.lora": 0.0})
 
