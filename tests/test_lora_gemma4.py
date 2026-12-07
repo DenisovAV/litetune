@@ -158,8 +158,9 @@ def test_peft_keys_refuse_k_on_a_kv_shared_layer():
         if p in "qo" or i < 16
     ]
 
-    with pytest.raises(LoraError, match="share"):
+    with pytest.raises(LoraError, match="share") as raised:
         peft_keys(keys, geometry.layers, kv_layers=geometry.kv_layer_indices)
+    assert "without attention" not in str(raised.value)
 
 
 def test_peft_keys_refuse_a_missing_k_on_a_layer_that_computes_keys():
@@ -215,7 +216,7 @@ def test_mlp_slots_on_a_double_wide_mlp_are_refused():
         slot_shapes(e2b(), 16, mlp=True)
 
 
-@pytest.mark.parametrize("value", [0, -1, 36, True, "15"])
+@pytest.mark.parametrize("value", [0, -1, 35, 36, True, "15"])
 def test_a_kv_shared_start_no_config_gives_is_refused(value):
     with pytest.raises(LoraError, match="kv_shared_from"):
         AttentionGeometry(
@@ -291,3 +292,30 @@ def test_k_outside_the_targets_on_a_shared_layer_is_reported_once():
 
     assert "outside" in str(raised.value)
     assert "share" not in str(raised.value)
+
+
+@pytest.mark.parametrize("value", [0, -1, True, "512"])
+def test_a_global_head_size_no_config_gives_is_refused(value):
+    with pytest.raises(LoraError, match="global_head_dim"):
+        AttentionGeometry(
+            layers=5,
+            hidden_size=8,
+            num_heads=2,
+            num_kv_heads=1,
+            head_dim=4,
+            full_layers=(4,),
+            global_head_dim=value,
+        )
+
+
+def test_the_rule_says_the_gemma4_e2b_base_takes_pictures_and_no_mlp_slots():
+    from litetune import models
+
+    e2b_rules = models.identify("google/gemma-4-E2B-it")
+    e4b_rules = models.identify("google/gemma-4-E4B-it")
+    assert e2b_rules is not None and e4b_rules is not None
+
+    assert e2b_rules.as_dict()["lora_base_vision"] is True
+    assert e2b_rules.as_dict()["lora_mlp_refused"]
+    assert e4b_rules.as_dict()["lora_base_vision"] is False
+    assert e4b_rules.as_dict()["lora_mlp_refused"] == ""

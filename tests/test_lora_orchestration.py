@@ -168,6 +168,29 @@ def test_an_adapter_for_a_base_with_attention_on_some_layers_is_written(tmp_path
     assert sorted({int(n.rsplit("_", 1)[1]) for n in written.tensors}) == [1, 2]
 
 
+# Gemma 4's shape, shrunk: layers 2 and 4 full attention with their own head size,
+# layers 3 and 4 sharing the keys and values of earlier layers.
+G4 = lora.AttentionGeometry(5, 8, 2, 1, 4, full_layers=(2, 4), global_head_dim=8, kv_shared_from=3)
+
+
+def test_an_adapter_for_a_gemma4_base_carries_k_and_v_only_where_keys_are_computed(tmp_path):
+    adapter_dir = tuned(tmp_path, geometry=G4)
+
+    result, _, _ = convert(tmp_path, adapter_dir, sections=[make_base(G4)])
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert result.artifact is not None
+    written = lora.read_adapter(result.artifact)
+    assert lora.check_adapter_file(written, make_base(G4)) == []
+    kv_layers = {
+        int(n.rsplit("_", 1)[1])
+        for n in written.tensors
+        if n.startswith(("lora_atten_k", "lora_atten_v"))
+    }
+    assert kv_layers == {0, 1, 2}
+    assert written.tensors["lora_atten_q_b_prime_weight_2"].shape == (4, 2 * 8)
+
+
 @pytest.mark.parametrize(
     "trained_on",
     # The first ends with the base's name and was accepted by a suffix match.

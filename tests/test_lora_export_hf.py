@@ -155,8 +155,10 @@ class FakeRunExport:
         refused: bool = False,
         limitations: tuple[str, ...] = (),
         vision: dict[str, Any] | None = None,
+        template: str | None = "{{ messages }}",
     ):
         self.vision = vision
+        self.template = template
         self.failed = failed
         self.unchecked = unchecked
         self.refused = refused
@@ -189,7 +191,11 @@ class FakeRunExport:
             artifact=produced,
             gpu_activation="fp32",
             gpu_activation_note=None,
-            bundle_template=SimpleNamespace(text="{{ messages }}", vision=self.vision, unread=None),
+            bundle_template=(
+                None
+                if self.template is None
+                else SimpleNamespace(text=self.template, vision=self.vision, unread=None)
+            ),
         )
         work_path = str(artifact)
         return SimpleNamespace(
@@ -1190,3 +1196,55 @@ def test_a_kv_shared_layer_that_still_has_k_proj_stops_the_script(tmp_path):
 
     assert proc.returncode != 0
     assert "layer 3 shares an earlier layer's keys and values but has k_proj" in proc.stderr
+
+
+def test_a_gemma4_base_whose_template_could_not_be_read_is_not_kept(
+    tmp_path, run_export, monkeypatch
+):
+    run_export.template = None
+
+    result, _ = gemma4_base(tmp_path, run_export, monkeypatch)
+
+    outcome, detail = outcome_of(result, EXPORT_CHECK)
+    assert outcome is not Outcome.PASSED
+    assert "pictures" in detail
+    assert result.artifact is None
+    assert not any((tmp_path / "bases").rglob("*.litertlm"))
+
+
+class CountingEnv(HfEnv):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.provisioned = 0
+
+    def provision(self, events=None, force: bool = False):
+        self.provisioned += 1
+
+
+@pytest.mark.parametrize("rank", [0, 4])
+def test_the_vision_environment_is_provisioned_for_a_gemma4_base_only(
+    tmp_path, run_export, monkeypatch, rank
+):
+    from litetune import llm_images
+
+    monkeypatch.setattr(
+        llm_images, "TEMPLATE_SHA256", hashlib.sha256(b"{{ messages }}").hexdigest()
+    )
+    run_export.vision = carried_vision()
+    snap = snapshot_dir(tmp_path, "google--gemma-4-E2B-it", GEMMA4_REVISION, GEMMA4_CONFIG)
+    sections = [decoder_section(rank, geometry=GEMMA4_GEOMETRY), embedder_section()]
+    env, vision = CountingEnv(snap, sections), CountingEnv(snap, sections)
+    request = LoraBaseRequest(
+        model=GEMMA4,
+        output_dir=tmp_path / "bases",
+        recipe="none",
+        rank=rank,
+        env=env,
+        vision_env=vision,
+        auto_provision=True,
+    )
+
+    export_lora_base(request)
+
+    assert env.provisioned == 1
+    assert vision.provisioned == (1 if rank else 0)
