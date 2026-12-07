@@ -926,8 +926,15 @@ Qwen3.5-0.8B's 24: the other 18 are linear-attention layers without q, k, v and 
 `export_hf` has no LoRA inputs in the litert-torch litetune pins,
 so litetune adds them in the exporter's process, the way
 google-ai-edge/litert-torch#1321 (not yet merged) does, and refuses to when the
-installed litert-torch is not the one that was written against. Other families
-are refused by name: Gemma 4 and Granite 4.1 have not been exported with slots.
+installed litert-torch is not the one that was written against. Gemma 4 E2B
+(`google/gemma-4-E2B-it`) exports through `export_hf` too, with two differences.
+Its slots are sized layer by layer: the full-attention layers have a head size of
+512 against 256, and its last 20 of 35 layers reuse earlier layers' keys and
+values and have no k or v projection, so they get q and o slots only (200 slots
+at any rank). And its base carries the vision encoder, exported as `convert
+litertlm` exports a checkpoint trained on pictures, so the one base also takes
+pictures in an app. Other families are refused by name: Gemma 4 E4B and the
+larger variants, and Granite 4.1, have not been exported with slots.
 
 ```bash
 # Once per base model, recipe and rank: a base with LoRA inputs. Its revision
@@ -966,7 +973,15 @@ the same form.
   behaviour, so `verify` then requires `--float-twin`. On Qwen 3.5 an attention
   adapter reaches q, k, v and o of the six full-attention layers alone, so train
   it with `--adapter-targets all`: that is the seven projections litetune's
-  merged Qwen 3.5 run trains.
+  merged Qwen 3.5 run trains. Gemma 4 E2B takes attention adapters only: its
+  KV-shared layers have an MLP twice as wide as the others, and no base with
+  MLP slots has been exported for it, so `--adapter-targets all` and
+  `--lora-slot-targets all` are refused for it.
+- **Pictures.** `tune --delivery adapter` refuses rows that carry a picture:
+  `verify --lora-file` measures a file on decision rows, and a decision on
+  picture rows is refused. The runtime itself applies a Gemma 4 E2B LoRA file in
+  a session that is sent a picture (beans, measured outside litetune; see
+  MEASUREMENTS.md).
 - **Matching.** The base carries a `litetune.lora_base` section and the adapter
   a `litetune.adapter` entry. `convert litertlm --for-base` refuses an adapter whose
   base model, revision, rank, targets or layers do not fit the base (the
