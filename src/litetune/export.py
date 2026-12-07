@@ -549,7 +549,7 @@ class ExportRequest:
             if taken:
                 raise models.FlagRefused(
                     f"{self.model}: litetune refuses {', '.join(taken)}: this checkpoint was "
-                    "trained on pictures, and convert sets "
+                    "trained on pictures, and `convert litertlm` sets "
                     f"{', '.join(owned)} for it itself, so that the bundle carries the vision "
                     "encoder, the budget and the template the pictures were trained with"
                 )
@@ -582,7 +582,7 @@ class ExportRequest:
             if taken:
                 raise models.FlagRefused(
                     f"{self.model}: litetune refuses {', '.join(taken)}: this checkpoint was "
-                    "trained on audio, and convert sets "
+                    "trained on audio, and `convert litertlm` sets "
                     f"{', '.join(owned)} for it itself, so that the bundle carries the audio "
                     "encoder and the template the audio was trained with"
                 )

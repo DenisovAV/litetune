@@ -680,7 +680,8 @@ def _audio_record_check(metrics: TrainingMetrics | None) -> Check:
     if problem is not None:
         return Check.failed(
             AUDIO_RECORD_CHECK,
-            f"the checkpoint's audio record is not one convert and verify read: {problem}",
+            "the checkpoint's audio record is not one `convert litertlm` and `verify` read: "
+            f"{problem}",
             observed=observed,
         )
     return Check.passed(
@@ -4457,8 +4458,8 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
             f"{len(clips)} rows, {len({c.sha256 for c in clips})} audio clips, each the bytes "
             f"`prepare` copied; trained in {request.env.name} at up to {MAX_AUDIO_TOKENS} soft "
             "tokens per clip, after the row's text, on the bundle's template. The text comes "
-            "first as the app sends it; the audio spike this path follows trained the clip "
-            "first, and this order has not been measured",
+            "first as the app sends it, the order measured on Speech Commands on 2026-12-07; "
+            "the audio spike before it trained the clip first",
             observed={
                 "rows": len(clips),
                 "clips": len({c.sha256 for c in clips}),

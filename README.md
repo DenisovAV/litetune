@@ -1807,7 +1807,7 @@ the one above, pass it. What has been measured is in
 ### Gemma 4 E2B tuned on audio clips
 
 `google/gemma-4-E2B-it` can also be tuned on rows that carry an audio clip, and
-take audio after `convert`. Each row is a prompt, the answer, and a clip: a WAV
+take audio after `convert litertlm`. Each row is a prompt, the answer, and a clip: a WAV
 file of 16 kHz, mono, 16-bit PCM, from 161 samples (one soft token) to 8.16 s:
 
 ```json
@@ -1850,7 +1850,7 @@ litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/mo
     tower's mask with a function torch 2.5.1 does not have. This environment
     does not install on Intel Macs or on a glibc older than 2.28: torch 2.9.1
     publishes no wheel for either.
-- **convert** exports the audio encoder (litert-torch's `multimodal_lm` task, no
+- **convert litertlm** exports the audio encoder (litert-torch's `multimodal_lm` task, no
   vision encoder) in the `export-vision` environment. It reads the bundle back for
   its audio sections, audio markers and template.
 - **verify** gives the reference each clip's samples through the checkpoint's
@@ -1862,8 +1862,8 @@ litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/mo
 tower's attention mask when the model is loaded with `attn_implementation="eager"`,
 as litetune loads Gemma 4. The mask arrives as an additive float mask, and the
 audio attention applies `logical_not` to it, so it masks every position it should
-allow and allows every one it should mask: an untuned E2B answered 0.4171 of 700 held-out Speech Commands clips with
-the mask right and 0.1771 with it inverted (a spike outside litetune).
+allow and allows every one it should mask. In a spike outside litetune, the inverted mask cut an untuned E2B's
+exact-match accuracy on held-out Speech Commands clips by more than half.
 
 - `tune` and `verify`'s reference give the audio tower a bool mask and leave the
   text tower's attention as it is.
