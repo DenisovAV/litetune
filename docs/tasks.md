@@ -225,8 +225,9 @@ What each stage does differently for a decision:
   certified, verify fails with "no certifiable threshold", and bundle refuses
   the manifest, as it refuses one verified before thresholds were certified;
   more calibration rows (`prepare --calibration-size`) narrow the bound. The
-  held-out rows then check that they do not clearly contradict it. The rule it replaces, the lowest threshold
-  whose calibration rows erred at most 5 %, sat on the budget's edge
+  held-out rows then check that they do not clearly contradict it. The rule it
+  replaces, the lowest threshold whose calibration rows erred at most 5 %, sat
+  on the budget's edge
   ([MEASUREMENTS.md](../MEASUREMENTS.md#the-abstain-threshold-certified)).
   A self-check still distinguishes the old #3561 behavior: on LiteRT-LM 0.19.1
   and 0.20.0 it says `not dropped` and selects mode `plain`; on 0.18.0 it says `dropped`
@@ -235,7 +236,10 @@ What each stage does differently for a decision:
   `litetune.decision` section when verify passed or was inconclusive. With any
   other status it bundles the file without the section, taking out one an
   earlier bundle left, and carries that status: a failed gate exits 1, a verify
-  that could not check exits 4. With the section, it prints the call:
+  that could not check exits 4. A manifest whose error-budget threshold was not
+  certified, or was verified before thresholds were certified, it refuses
+  whatever its status, bundling nothing (exit 4). With the section, it prints
+  the call:
 
   ```dart
   final decider = await model.createDecider(

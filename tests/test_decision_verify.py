@@ -1323,6 +1323,7 @@ def test_no_certifiable_threshold_fails_the_gate_not_the_harness(split, tmp_path
     # The rest still runs, and the manifest carries the section bundle reads,
     # with no threshold in it.
     assert fields["decision"]["fit"]["abstain_below"] is None
+    assert fields["decision"]["fit"]["note"] is None
     assert fields["decision"]["section"]["payload"]["abstain_below"] is None
     agreement = check(fields, AGREEMENT_CHECK)
     assert agreement["outcome"] == "passed"

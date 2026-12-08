@@ -2496,8 +2496,10 @@ then failed it when the held-out rows' 95 % lower bound on that error was above
 temperature is fitted on 30 % of the in-scope calibration rows, and on the
 other 70 % a fixed-sequence test starts at the threshold that answers half of
 the rows that can answer and moves down while the exact binomial 95 % bound on
-the error stays within 5 %. With nothing certified, verify fails with "no
-certifiable threshold".
+the error stays within 5 %. A share with no row whose target loses or wins
+narrowly gives no temperature (its NLL is lowest at the bottom of the grid)
+and takes temperature 1, the scores' own scale. With nothing certified, verify
+fails with "no certifiable threshold".
 
 Both rules, measured by resampling the reference option scores of the
 2026-10-15 option-scoring run (emotion 4,000 rows, ABCD 2,007, CLINC150 7,500,

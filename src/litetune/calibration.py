@@ -364,7 +364,8 @@ class Fit:
             "temperature_note": self.temperature_note,
             "nll": self.nll,
             "nll_at_temperature_1": self.nll_at_1,
-            "note": C1_NOTE if self.rule == C1 else None,
+            # The note calls the threshold certified: only a fit that has one carries it.
+            "note": C1_NOTE if self.rule == C1 and self.abstain_below is not None else None,
         }
         if self.certification is not None:
             c = self.certification

@@ -5,7 +5,7 @@ Newest first. Full notes for each release are on
 
 ## Unreleased
 - Pass `--adapter-targets attention` to `tune --delivery adapter` for a base exported with attention slots only, the default before this release, or export the base again and convert each adapter for it again; `tune --delivery adapter` now trains the seven projections and `convert litertlm --lora-slots` adds MLP slots by default, except on Gemma 4 E2B, and `verify --lora-file` needs `--float-twin` for such a base (#164).
-- Verify and bundle again a `choice` decision calibrated without out-of-scope rows: its abstain threshold is now certified to keep the error on answered rows within 5 % with 95 % confidence, and `verify` fails with "no certifiable threshold" where the calibration rows cannot show that (#???).
+- Verify and bundle again a `choice` decision calibrated without out-of-scope rows: its abstain threshold is now certified to keep the error on answered rows within 5 % with 95 % confidence, and `verify` fails with "no certifiable threshold" where the calibration rows cannot show that (#163).
 
 ## 0.11.0 — 2026-12-07
 - Use `litetune convert litertlm` where you ran `litetune convert`: the format is now a subcommand, and a bare `convert` stops with a usage error (#155).
