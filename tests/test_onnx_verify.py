@@ -713,8 +713,8 @@ def test_a_gpu_folder_runs_in_its_providers_environment_and_renders_on_the_cpu_o
     [
         (
             {"backend": "gpu"},
-            "--backend gpu: this folder is built for onnxruntime's cpu execution provider, which its "
-            "genai_config.json opens the session on; measure it with --backend cpu",
+            "--backend gpu: this folder is built for onnxruntime's cpu execution provider, "
+            "which its genai_config.json opens the session on; measure it with --backend cpu",
         ),
         ({"backend": "npu"}, onnx_verify.NPU_REFUSAL),
         ({"decode": DecodeConfig(temperature=0.5)}, "greedily only"),
@@ -855,20 +855,20 @@ def test_a_split_with_audio_clips_is_refused(tmp_path):
         (
             "cpu",
             "gpu",
-            "--backend gpu: this folder is built for onnxruntime's cpu execution provider, which its "
-            "genai_config.json opens the session on; measure it with --backend cpu",
+            "--backend gpu: this folder is built for onnxruntime's cpu execution provider, "
+            "which its genai_config.json opens the session on; measure it with --backend cpu",
         ),
         (
             "webgpu",
             "cpu",
-            "--backend cpu: this folder is built for onnxruntime's webgpu execution provider, which its "
-            "genai_config.json opens the session on; measure it with --backend gpu",
+            "--backend cpu: this folder is built for onnxruntime's webgpu execution provider, "
+            "which its genai_config.json opens the session on; measure it with --backend gpu",
         ),
         (
             "cuda",
             "cpu",
-            "--backend cpu: this folder is built for onnxruntime's cuda execution provider, which its "
-            "genai_config.json opens the session on; measure it with --backend gpu",
+            "--backend cpu: this folder is built for onnxruntime's cuda execution provider, "
+            "which its genai_config.json opens the session on; measure it with --backend gpu",
         ),
     ],
 )
@@ -1158,14 +1158,38 @@ def test_a_gpu_run_on_macos_is_read_off_the_kernel():
     )
 
 
+NVIDIA_VK = {"name": "NVIDIA L4", "type": "discrete", "vendor_id": 0x10DE}
+AMD_VK = {"name": "AMD Radeon", "type": "discrete", "vendor_id": 0x1002}
+LLVMPIPE_VK = {"name": "llvmpipe", "type": "cpu", "vendor_id": 0x10005}
+
+
 @pytest.mark.parametrize("provider", ["cuda", "webgpu"])
 def test_a_gpu_run_on_linux_is_placed_by_nvidia_smi_on_a_one_gpu_host(provider):
-    observed, evidence = onnx_verify.gpu_reading(provider, _linux(True, 1, mib=312))
+    vulkan = [NVIDIA_VK, LLVMPIPE_VK]
+    observed, evidence = onnx_verify.gpu_reading(provider, _linux(True, 1, mib=312), vulkan)
     assert observed is True
     assert evidence == onnx_verify.NVIDIA_EVIDENCE.format(mib=312)
     assert "312 MiB" in (evidence or "")
-    assert onnx_verify.gpu_reading(provider, _linux(True, 2)) == (None, None)
-    assert onnx_verify.gpu_reading(provider, _linux(False, 1)) == (None, None)
+    assert onnx_verify.gpu_reading(provider, _linux(True, 2), vulkan) == (None, None)
+    assert onnx_verify.gpu_reading(provider, _linux(False, 1), vulkan) == (None, None)
+
+
+@pytest.mark.parametrize(
+    "vulkan",
+    [
+        None,
+        [],
+        [LLVMPIPE_VK],
+        [AMD_VK],
+        [NVIDIA_VK, AMD_VK],
+        [NVIDIA_VK, NVIDIA_VK],
+        {"error": "x"},
+    ],
+)
+def test_webgpu_on_linux_is_placed_only_when_vulkan_lists_one_gpu_and_it_is_nvidias(vulkan):
+    assert onnx_verify.gpu_reading("webgpu", _linux(True, 1), vulkan) == (None, None)
+    # CUDA is NVIDIA's by construction; Vulkan's list does not enter into it.
+    assert onnx_verify.gpu_reading("cuda", _linux(True, 1), vulkan)[0] is True
 
 
 def test_nothing_is_read_for_the_cpu_or_without_a_reading():
@@ -1179,14 +1203,14 @@ def test_nothing_is_read_for_the_cpu_or_without_a_reading():
     )
 
 
-def _described(provider: str, device: dict[str, Any] | None) -> dict[str, Any]:
+def _described(provider: str, device: dict[str, Any] | None, vulkan: Any = None) -> dict[str, Any]:
     backend = onnx_verify.OnnxTextBackend(folder=Path("nowhere"), provider=provider)
-    backend.report = onnx_verify.OnnxRunReport({}, (EOS,), 1024, device=device)
+    backend.report = onnx_verify.OnnxRunReport({}, (EOS,), 1024, device=device, vulkan=vulkan)
     return backend.describe()
 
 
 def test_the_candidate_describes_its_provider_and_what_placed_it():
-    shown = _described("webgpu", _linux(True, 1, mib=99))
+    shown = _described("webgpu", _linux(True, 1, mib=99), [NVIDIA_VK])
     assert shown["backend"] == "gpu" and shown["execution_provider"] == "webgpu"
     assert shown["backend_observed"] is True and shown["gpu_unused"] is False
     assert shown["gpu_evidence"] == onnx_verify.NVIDIA_EVIDENCE.format(mib=99)
@@ -1347,7 +1371,7 @@ def gpu_runs(runs, monkeypatch, tmp_path):
         ns: dict[str, Any] = {"__name__": "onnx_runtime_under_test"}
         exec(compile(onnx_verify.RUNTIME_SCRIPT, onnx_verify.SCRIPT_NAME, "exec"), ns)
         ns["sys"] = types.SimpleNamespace(platform=state["platform"], byteorder=sys.byteorder)
-        ns["vulkan_devices"] = lambda: ([{"name": "NVIDIA L4", "type": "discrete"}], None)
+        ns["vulkan_devices"] = lambda: ([dict(NVIDIA_VK)], None)
         device = state["device"] or {}
         taken = iter([device.get("at_engine", {}), device.get("after_generation", {})])
         ns["device_report"] = lambda: next(taken)
@@ -1482,6 +1506,8 @@ class FakeVulkan:
         order = sys.byteorder
         lead = b"".join((9 + i).to_bytes(4, order) for i in range(4))
         props[0:16] = lead
+        # vendorID, the third uint32: a vendor per device, from its kind.
+        props[8:12] = (0x10DE + kind).to_bytes(4, order)
         props[16:20] = kind.to_bytes(4, order)
         props[20 : 20 + len(name) + 1] = name.encode() + b"\0"
         props[20 + len(name) + 1 : 300] = b"\x7f" * (300 - 21 - len(name))
@@ -1518,12 +1544,12 @@ def test_vulkan_devices_reads_each_devices_name_and_type(monkeypatch):
     )
     assert _vulkan_devices(monkeypatch, vk) == (
         [
-            {"name": "NVIDIA L4", "type": "discrete"},
-            {"name": "Intel(R) Graphics", "type": "integrated"},
-            {"name": "virtio", "type": "virtual"},
-            {"name": "llvmpipe (LLVM 15.0.7, 256 bits)", "type": "cpu"},
-            {"name": "other", "type": "other"},
-            {"name": "future", "type": "9"},
+            {"name": "NVIDIA L4", "type": "discrete", "vendor_id": 0x10DE + 2},
+            {"name": "Intel(R) Graphics", "type": "integrated", "vendor_id": 0x10DE + 1},
+            {"name": "virtio", "type": "virtual", "vendor_id": 0x10DE + 3},
+            {"name": "llvmpipe (LLVM 15.0.7, 256 bits)", "type": "cpu", "vendor_id": 0x10DE + 4},
+            {"name": "other", "type": "other", "vendor_id": 0x10DE},
+            {"name": "future", "type": "9", "vendor_id": 0x10DE + 9},
         ],
         None,
     )
@@ -1532,7 +1558,10 @@ def test_vulkan_devices_reads_each_devices_name_and_type(monkeypatch):
 
 def test_vulkan_devices_takes_an_incomplete_list(monkeypatch):
     vk = FakeVulkan([("NVIDIA L4", 2)], second=5)
-    assert _vulkan_devices(monkeypatch, vk) == ([{"name": "NVIDIA L4", "type": "discrete"}], None)
+    assert _vulkan_devices(monkeypatch, vk) == (
+        [{"name": "NVIDIA L4", "type": "discrete", "vendor_id": 0x10DE + 2}],
+        None,
+    )
 
 
 def test_vulkan_devices_says_when_there_is_no_loader(monkeypatch):

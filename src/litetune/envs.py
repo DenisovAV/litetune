@@ -4130,10 +4130,11 @@ ONNX_RUNTIME = StageEnv(
 # none for macOS, and onnxruntime-gpu none for Windows ARM64 either (PyPI, 2026-12-08;
 # `wheels`). onnxruntime-gpu 1.32.0 loads CUDA 13 and cuDNN 9 from the nvidia-* wheels its
 # `cuda` and `cudnn` extras name; they are pinned here at what
-# `pip install "onnxruntime-gpu[cuda,cudnn]==1.32.0"` resolved on Linux x86-64 with an NVIDIA L4 on 2026-12-08, with
-# nvidia-cublas and nvidia-nvjitlink, which nvidia-cudnn-cu13 and nvidia-cufft pull in. On Linux
-# their library folders go on LD_LIBRARY_PATH (`onnx_verify.cuda_library_path`): without it the
-# runtime stopped with `libcublasLt.so.13: cannot open shared object file` (2026-12-08).
+# `pip install "onnxruntime-gpu[cuda,cudnn]==1.32.0"` resolved on Linux x86-64 with an NVIDIA L4
+# on 2026-12-08, with nvidia-cublas and nvidia-nvjitlink, which nvidia-cudnn-cu13 and
+# nvidia-cufft pull in. On Linux their library folders go on LD_LIBRARY_PATH
+# (`onnx_verify.cuda_library_path`): without it the runtime stopped with `libcublasLt.so.13:
+# cannot open shared object file` (2026-12-08).
 ONNX_RUNTIME_CUDA = StageEnv(
     name="onnx-runtime-cuda",
     requirements=(

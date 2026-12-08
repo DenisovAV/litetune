@@ -301,12 +301,21 @@ class OnnxRunReport:
         }
 
 
-def gpu_reading(provider: str, device: Mapping[str, Any] | None) -> tuple[bool | None, str | None]:
+# PCI vendor id Vulkan reports for NVIDIA.
+NVIDIA_VENDOR_ID: Final = 0x10DE
+
+
+def gpu_reading(
+    provider: str, device: Mapping[str, Any] | None, vulkan: Any = None
+) -> tuple[bool | None, str | None]:
     """Whether a GPU provider's run is shown on the GPU, and what showed it.
 
     (True, evidence) when it is; (False, None) when the reading shows the GPU was not used (the
     kernel on macOS saw no GPU time grow); (None, None) when nothing was established either way.
-    The CPU provider is never "observed": nothing below it is asked.
+    The CPU provider is never "observed": nothing below it is asked. On Linux nvidia-smi listing
+    the process is the reading; for WebGPU it counts only when Vulkan listed exactly one GPU and
+    that one is NVIDIA's (`vulkan`, the script's `vulkan_devices`), since onnxruntime names no
+    adapter and nvidia-smi sees NVIDIA's GPUs alone.
     """
     if provider == "cpu" or not isinstance(device, Mapping):
         return None, None
@@ -318,9 +327,21 @@ def gpu_reading(provider: str, device: Mapping[str, Any] | None) -> tuple[bool |
             return True, DARWIN_EVIDENCE
         return (False, None) if gpu_unused("gpu", report) else (None, None)
     smi = end.get("nvidia_smi") if isinstance(end, Mapping) else None
+    if provider == "webgpu" and not _one_nvidia_vulkan_gpu(vulkan):
+        return None, None
     if isinstance(smi, Mapping) and smi.get("listed") is True and smi.get("gpus") == 1:
         return True, NVIDIA_EVIDENCE.format(mib=smi.get("used_memory_mib"))
     return None, None
+
+
+def _one_nvidia_vulkan_gpu(vulkan: Any) -> bool:
+    """Whether Vulkan listed exactly one integrated or discrete device, and it is NVIDIA's."""
+    if not isinstance(vulkan, list):
+        return False
+    gpus = [
+        d for d in vulkan if isinstance(d, Mapping) and d.get("type") in ("integrated", "discrete")
+    ]
+    return len(gpus) == 1 and gpus[0].get("vendor_id") == NVIDIA_VENDOR_ID
 
 
 def named_providers(folder: Path) -> str:
@@ -377,7 +398,8 @@ class OnnxTextBackend:
         """Whether a reading showed the run on the GPU (`gpu_reading`); never for the CPU, which
         is asked for by building the folder for it and has nothing below it to fall back to."""
         device = self.report.device if self.report is not None else None
-        return gpu_reading(self.provider, device)[0] is True
+        vulkan = self.report.vulkan if self.report is not None else None
+        return gpu_reading(self.provider, device, vulkan)[0] is True
 
     def __post_init__(self) -> None:
         if not self.decode.greedy:
@@ -407,7 +429,9 @@ class OnnxTextBackend:
         for row in rows:
             stops[row.stop] = stops.get(row.stop, 0) + 1
         device = self.report.device if self.report is not None else None
-        observed, evidence = gpu_reading(self.provider, device)
+        observed, evidence = gpu_reading(
+            self.provider, device, self.report.vulkan if self.report is not None else None
+        )
         return {
             "engine": ENGINE,
             "backend": self.backend,
@@ -813,13 +837,15 @@ def vulkan_devices():
             return None, "vkEnumeratePhysicalDevices returned %d" % result
         found = []
         for i in range(count.value):
-            # VkPhysicalDeviceProperties: four uint32s, deviceType, then deviceName[256]; the
-            # rest (limits) is read into a buffer far larger than it.
+            # VkPhysicalDeviceProperties: apiVersion, driverVersion, vendorID, deviceID (uint32
+            # each), deviceType, then deviceName[256]; the rest (limits) is read into a buffer far
+            # larger than it.
             props = ctypes.create_string_buffer(8192)
             vk.vkGetPhysicalDeviceProperties(ctypes.c_void_p(handles[i]), props)
+            vendor = int.from_bytes(props.raw[8:12], sys.byteorder)
             kind = int.from_bytes(props.raw[16:20], sys.byteorder)
             name = props.raw[20:276].split(b"\0", 1)[0].decode("utf-8", "replace")
-            found.append({"name": name, "type": VK_TYPES.get(kind, str(kind))})
+            found.append({"name": name, "type": VK_TYPES.get(kind, str(kind)), "vendor_id": vendor})
         return found, None
     finally:
         vk.vkDestroyInstance(instance, None)

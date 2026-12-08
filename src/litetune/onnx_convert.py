@@ -28,8 +28,8 @@ other checkpoints of those models): fp32 matched the reference on every row on t
 WebGPU; fp16 and int8 cost nothing resolved on CUDA and WebGPU; int4 cost every provider about the
 same. k_quant with the last MatMul at int8 cost gemma-3-270m less than the builder's default,
 resolved, and Qwen2.5-0.5B no differently that the sample resolves (a research run outside
-litetune), which is why `int4` here means k_quant (`RECIPE_OPTIONS`). What a recipe costs is verify's to
-say: no recipe is refused for its cost.
+litetune), which is why `int4` here means k_quant (`RECIPE_OPTIONS`). What a recipe costs is
+verify's to say: no recipe is refused for its cost.
 
 **Scope** (`SIZES`): the sizes litetune's family rules claim for Gemma 3 text, Qwen 3 and
 Qwen 2.5, each checked against the checkpoint's own config.json. Other families are refused
@@ -130,10 +130,10 @@ PAIR_REFUSALS: Final[Mapping[tuple[str, str], str]] = MappingProxyType(
         ("cpu", "fp16"): (
             "cpu-fp16 is not built: onnxruntime's CPU provider stops at the first decode step "
             "after the prompt of the builder's fp16 graph (`Shape mismatch attempting to re-use "
-            "buffer. {1,1,1024} != {1,48,1024}` in repeat_kv), measured on a gemma-3-270m-it and a Qwen2.5-0.5B-Instruct on "
-            "2026-12-08; fp16 on the CPU is not among the builder's own valid pairs either "
-            "(builder.py:1337, a list that also leaves out fp32 and fp16 on WebGPU, which work). "
-            "fp16 is built for CUDA and WebGPU"
+            "buffer. {1,1,1024} != {1,48,1024}` in repeat_kv), measured on a gemma-3-270m-it "
+            "and a Qwen2.5-0.5B-Instruct on 2026-12-08; fp16 on the CPU is not among the "
+            "builder's own valid pairs either (builder.py:1337, a list that also leaves out "
+            "fp32 and fp16 on WebGPU, which work). fp16 is built for CUDA and WebGPU"
         ),
     }
 )
