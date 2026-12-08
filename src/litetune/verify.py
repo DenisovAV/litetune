@@ -1911,8 +1911,15 @@ def _check_lora_generation(
         threads=request.threads,
         backend=request.backend,
         engine_per_prompt_reason=rules.engine_per_prompt_reason if rules else "",
-        twin_tolerance=(rules.decision_twin_tolerance if rules else None) or TWIN_TOLERANCE,
-        twin_tolerance_reason=rules.decision_twin_tolerance_reason if rules else "",
+        twin_tolerance=(
+            (rules.generation_twin_tolerance or rules.decision_twin_tolerance) if rules else None
+        )
+        or TWIN_TOLERANCE,
+        twin_tolerance_reason=(
+            (rules.generation_twin_tolerance_reason or rules.decision_twin_tolerance_reason)
+            if rules
+            else ""
+        ),
         family=rules.family if rules else None,
         lora_file=request.lora_file,
         runtime_env=envs.RUNTIME,

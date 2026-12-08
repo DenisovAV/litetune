@@ -1438,3 +1438,28 @@ def test_check_lora_reports_a_read_that_timed_out(tmp_path, adapter):
     job = lora_job(tmp_path, lora_file, [], export_env=StuckEnv(None))
 
     assert "no answer after" in _refusal(check_lora(job))
+
+
+@pytest.mark.parametrize(
+    ("family_model", "tolerance", "reason"),
+    [
+        ("google/functiongemma-270m-it", 2e-3, "fourth token"),
+        ("google/gemma-3-270m-it", 1e-3, ""),
+    ],
+)
+def test_the_generative_twin_is_held_to_the_familys_measured_tolerance(
+    tmp_path, monkeypatch, family_model, tolerance, reason
+):
+    from litetune import models
+    from litetune import verify as verify_module
+
+    monkeypatch.setattr(
+        verify_module, "_model_rules", lambda request: (family_model, models.identify(family_model))
+    )
+    passed = [Check.passed(LORA_CHECK, "bound")]
+
+    _, seen, _, _ = _generative_lora_run(tmp_path, monkeypatch, passed)
+
+    ((job, _, _),) = seen
+    assert job.twin_tolerance == tolerance
+    assert reason in job.twin_tolerance_reason

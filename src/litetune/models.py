@@ -405,6 +405,12 @@ class ModelRules:
     # that tolerance. The reason says what measured it, and `verify` records it.
     decision_twin_tolerance: float | None = None
     decision_twin_tolerance_reason: str = ""
+    # The same for the twin `verify --lora-file` compares on a generative
+    # checkpoint's own completions (`decision_verify.verify_lora_generation`),
+    # where those are text a decision's options never are; `None`: the decision
+    # tolerance above.
+    generation_twin_tolerance: float | None = None
+    generation_twin_tolerance_reason: str = ""
 
     def matches(self, text: str) -> bool:
         return any(re.search(pattern, text) for pattern in self.patterns)
@@ -577,6 +583,13 @@ _ENGINE_PER_PROMPT_REASON = (
     "scored before it. verify builds an Engine for every "
     "prompt and closes it before the next, which costs an engine load per prompt and is "
     "recorded in the manifest"
+)
+
+_FUNCTIONGEMMA_TOOL_TWIN_REASON = (
+    "the float32 export of a merged FunctionGemma 270M checkpoint, with no LoRA file, differs "
+    "from its PyTorch reference by up to 1.07e-3 nats per token on its own tool calls, on the "
+    'fourth token of each (MEASUREMENTS.md, "Every task through a file"): the runtime\'s '
+    "arithmetic, which a LoRA file's check cannot hold to 1e-3"
 )
 
 _QWEN35_TWIN_REASON = (
@@ -1202,6 +1215,8 @@ RULES: tuple[ModelRules, ...] = (
         family="functiongemma",
         lora_container_reason=_NO_CONTAINER_UPSTREAM,
         lora_slots_exporter="gemma3",
+        generation_twin_tolerance=2e-3,
+        generation_twin_tolerance_reason=_FUNCTIONGEMMA_TOOL_TWIN_REASON,
         patterns=(r"function-?gemma",),
         required_flags=(
             RequiredFlag(
