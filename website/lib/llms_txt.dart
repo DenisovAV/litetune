@@ -38,8 +38,9 @@ String llmsTxt({required String version}) {
     '',
     'Version $version, written in Python: ${Hero.compatibility}. '
         "`convert litertlm` writes a .litertlm file, the format LiteRT-LM, "
-        "Google's on-device runtime, loads; `convert litertlm --for-base` "
-        'writes ${Formats.loraFile}; `convert onnx` writes ${Formats.onnx}.',
+        "Google's on-device runtime, loads; `convert onnx` writes "
+        '${Formats.onnx}; `convert litertlm --for-base` writes '
+        '${Formats.loraFile}.',
     '',
     '## Pipeline',
     '',

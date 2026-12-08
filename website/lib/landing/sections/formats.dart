@@ -5,8 +5,9 @@ import '../../theme/brand.dart';
 
 /// What comes out of the pipeline, and what it is compatible with.
 ///
-/// The Output row's qualifier names the other two outputs, `convert litertlm
-/// --for-base`'s adapter file and `convert onnx`'s folder, and says the rows
+/// .litertlm is the primary output and comes first; the Output row's qualifier
+/// names the other two, `convert onnx`'s folder (the other format) and then
+/// `convert litertlm --for-base`'s adapter file, and says the rows
 /// under it are about .litertlm. Three more rows
 /// carry a qualifier in muted text rather than a claim: the platforms row says web is a text-only preview, the acceleration row keeps
 /// LiteRT-LM's runtime capabilities separate from the backends litetune can
@@ -84,7 +85,7 @@ class Formats extends StatelessComponent {
       ' — fewer have been measured end to end than export; which, and how, is '
       'on ';
 
-  static const heading = 'Output formats: .litertlm, .lora.tflite and ONNX';
+  static const heading = 'Output formats: .litertlm, ONNX and .lora.tflite';
 
   /// What `convert litertlm --for-base` writes (README, *Decisions as LoRA
   /// files on one base (experimental)*): an adapter for a decision checkpoint
@@ -126,12 +127,12 @@ class Formats extends StatelessComponent {
           Component.text(' — the format LiteRT-LM loads'),
           span(classes: 'qualifier', [
             Component.text(' — with '),
+            span(classes: 'mono', [Component.text('convert onnx')]),
+            Component.text(', $onnx; with '),
             span(classes: 'mono', [
               Component.text('convert litertlm --for-base'),
             ]),
-            Component.text(', $loraFile; with '),
-            span(classes: 'mono', [Component.text('convert onnx')]),
-            Component.text(', $onnx; the rows below are about .litertlm'),
+            Component.text(', $loraFile; the rows below are about .litertlm'),
           ]),
         ]),
         _row('Platforms', [

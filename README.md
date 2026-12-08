@@ -58,7 +58,7 @@ and its float checkpoint and run only `verify`.
 - [What you start from: models and inputs](#what-you-start-from-models-and-inputs): pictures, audio
 - [What the model does](#what-the-model-does): tool calling, decisions, EmbeddingGemma 2
 - [What you ship: formats, delivery, NPU targets](#what-you-ship-formats-delivery-npu-targets):
-  ONNX, LoRA files, NPU bundles, Gemma 4 towers
+  a `.litertlm` and its recipes, ONNX, LoRA files, NPU bundles, Gemma 4 towers
 - [What it knows that a shell script does not](#what-it-knows-that-a-shell-script-does-not)
 - [Limitations](#limitations), with what was measured on GPUs and NPUs under
   [Limits on the numbers](#limits-on-the-numbers)
@@ -224,7 +224,8 @@ that stops part way continues with the same command and `--resume`:
 [how both work](#training-progress-and---resume).
 
 **Step 3 already gives you something shippable** — one `.litertlm` per recipe,
-under `artifacts/<recipe>/`. Steps 1–3 are also the part most tooling makes you
+under `artifacts/<recipe>/`; what is in it, and what each recipe costs, is under
+[A `.litertlm` bundle](#a-litertlm-bundle-for-litert-lm-convert-litertlm). Steps 1–3 are also the part most tooling makes you
 assemble by hand; see [What it knows](#what-it-knows-that-a-shell-script-does-not)
 for what they do beyond calling the exporter yourself.
 
@@ -239,35 +240,6 @@ effects.
 If you already have a `.litertlm` and the checkpoint it came from, step 4 runs on
 its own. To see which held-out rows the converted model got wrong, add
 `--dump-rows rows.jsonl` to step 4: [Which rows were wrong](#which-rows-were-wrong).
-
-### Recipes
-
-The recipes are
-[AI Edge Quantizer](https://github.com/google-ai-edge/ai-edge-quantizer)'s,
-applied by `litert-torch export_hf` during `convert litertlm`, and `--recipe` passes a
-name litetune does not know straight through to it. litetune defines exactly one
-of its own, shipped as a quantizer recipe file inside the package; what it adds
-to the rest is a measurement of what each costs on your task. The costs below
-were taken on litert-lm 0.16.1, the runtime 0.1.x pins, and the four-bit rows
-give 0.17.1's beside them, the runtime litetune 0.2.0 – 0.3.0 pin. The two runs
-differ in runtime, transport and possibly CPU; see
-[MEASUREMENTS.md](MEASUREMENTS.md#four-bits-on-litert-lm-0171) for both.
-
-| recipe | |
-|---|---|
-| `dynamic_wi8_afp32` | the toolchain's default; its own docstring warns quality "may suffer" |
-| `weight_only_wi8_afp32` | dequantizes before compute, so slower by an unmeasured amount |
-| `dynamic_wi4_afp32` | 4-bit channelwise. On 0.16.1 refused on three of the four models measured — a leaked `<bos>` on gemma-3-270m, degenerate repetition on Qwen3 and, past the gate, on 65 of 600 rows on gemma-3-1b — and on Qwen2.5-0.5B it ran all 600 and cost +0.2567, a third of the model's accuracy. On 0.17.1 the same three refused, all for repetition, and Qwen2.5-0.5B cost +0.2683 |
-| `weight_only_wi4_afp32` | 4-bit channelwise, dequantised before compute. On 0.16.1 refused on all four, and always the same way: prompts that never finished; on Qwen2.5-0.5B the gate opened and one generation of 600 still hit litetune's 300 s per-prompt limit. On 0.17.1 the other three refused again, and Qwen2.5-0.5B cost +0.2500 against its float 0.7700, the transport no longer cutting a single prompt at 300 s but giving the split 300 s per prompt as one budget |
-| `dynamic_wi4b32_afp32` | 4-bit in blocks of 32. Reached a score on all four; cost +0.0350 on a tuned Qwen3-0.6B, +0.0767 on a tuned Qwen2.5-0.5B, +0.0883 on a tuned gemma-3-1b and +0.3483 on a tuned gemma-3-270m on 0.16.1, and +0.0283, +0.0767, +0.0833 and +0.3650 on 0.17.1 |
-| `dynamic_wi4b32_emb8_afp32` | litetune's own: those weights with int8 embeddings. +0.0550, +0.0917, +0.0883 and +0.3200 on the same four on 0.16.1, and +0.0500, +0.0833, +0.0783 and +0.4067 on 0.17.1 |
-
-`--recipe` has no default. A sweep of one is not a comparison. **At four bits,
-on litert-lm 0.16.1, every model measured here lost accuracy the sample
-resolves, and how much does not follow from its family or its parameter count:
-3.50 points on Qwen3-0.6B, 7.67 on Qwen2.5-0.5B, 8.83 on Gemma 3 1B and 34.83 on
-the 270M** — see [MEASUREMENTS.md](MEASUREMENTS.md) for the intervals, the
-refusals and what those numbers do not establish.
 
 ### Other flags that decide something
 
@@ -1206,12 +1178,87 @@ What has and has not been measured
 
 ## What you ship: formats, delivery, NPU targets
 
-A `.litertlm` per recipe is the walkthrough above. Besides it: an ONNX folder for
-onnxruntime-genai, a decision delivered as a LoRA file on one shared base, a
+The primary output is a `.litertlm` for LiteRT-LM, one per recipe. The other
+format is an ONNX folder for onnxruntime-genai. Then how a decision can be
+delivered, as a LoRA file on one shared `.litertlm` base; a
 file compiled for an NPU — a generation bundle for a Qualcomm NPU, of four
 language-model checkpoints, and an EmbeddingGemma 2 file for a Qualcomm or an
 Intel one — and `towers`, which
 drops Gemma 4's vision and audio towers from a bundle or adds them.
+
+### A `.litertlm` bundle for LiteRT-LM: `convert litertlm`
+
+The primary output, and the one both walkthroughs make: one `.litertlm` per
+recipe, under `<output-dir>/<recipe>/`, its path printed in `convert litertlm`'s
+summary. LiteRT-LM loads it natively on Android, iOS, macOS, Linux and Windows, on
+the CPU or the GPU; which apps load it is under
+[Load it in your app](#load-it-in-your-app). A file compiled for an NPU is a
+different one: [NPU targets](#npu-targets).
+
+**What litetune puts into it** beside the weights the recipe quantised, each
+explained under [What it knows](#what-it-knows-that-a-shell-script-does-not):
+
+- the export flags its family needs, among them the model type that gives
+  FunctionGemma its tool-call channel and a chat template the runtime can
+  execute; every bundle's template is checked after export to hold a LiteRT-LM
+  conversation past its first message;
+- a SentencePiece tokenizer section rather than an HF one, which loses
+  FST-constrained decoding: `tune` copies `tokenizer.model` back beside the
+  checkpoint and records in `metrics.json` whether it managed to;
+- `prefer_activation_type = fp32`, which `convert litertlm` writes into every
+  bundle that does not already declare one: without it the GPU text executor
+  computes in F16 and returns `<pad>` floods
+  ([Limits on the numbers](#limits-on-the-numbers));
+- for a Gemma 4 E2B tuned on pictures or audio clips, its vision or audio
+  encoder ([Pictures](#pictures), [Audio clips](#audio-clips)).
+
+**What travels beside it.** A bundle is model, declarations, contract and report,
+because the last three cannot be recovered from the file: `bundle` (step 5)
+writes the tool declarations as `declarations.json`, and a `contract.json` with
+the prompt mode the model must be called in, its stop tokens, the base model and
+its revision. The wrong prompt mode produces a fluent wrong answer, not an error.
+For a decision model `bundle` writes the question, the options and the
+calibration into the `.litertlm` itself, and only after a `verify` that passed or
+was inconclusive ([Decisions](#decisions-a-model-that-chooses-among-options)).
+
+**What `verify` checks.** It runs the file on LiteRT-LM, on this machine's CPU or,
+with `--backend gpu`, its GPU, against the float twin on the held-out rows. In
+`runtime_rendered` it first checks that the runtime renders every held-out prompt
+to the reference's token ids; a turn marker its vocabulary does not know stops the
+run before scoring; then it reports the conversion cost with its interval and
+gives the verdict as the exit code ([Exit codes](#exit-codes)). With tool
+declarations, for a family whose runtime renders them, it asks the runtime for
+structured calls, with constrained decoding off and on ([Tool calling through the runtime](#tool-calling-through-the-runtime)).
+The conditions are under [Limits on the numbers](#limits-on-the-numbers).
+
+#### Recipes
+
+The recipes are
+[AI Edge Quantizer](https://github.com/google-ai-edge/ai-edge-quantizer)'s,
+applied by `litert-torch export_hf` during `convert litertlm`, and `--recipe` passes a
+name litetune does not know straight through to it. litetune defines exactly one
+of its own, shipped as a quantizer recipe file inside the package; what it adds
+to the rest is a measurement of what each costs on your task. The costs below
+were taken on litert-lm 0.16.1, the runtime 0.1.x pins, and the four-bit rows
+give 0.17.1's beside them, the runtime litetune 0.2.0 – 0.3.0 pin. The two runs
+differ in runtime, transport and possibly CPU; see
+[MEASUREMENTS.md](MEASUREMENTS.md#four-bits-on-litert-lm-0171) for both.
+
+| recipe | |
+|---|---|
+| `dynamic_wi8_afp32` | the toolchain's default; its own docstring warns quality "may suffer" |
+| `weight_only_wi8_afp32` | dequantizes before compute, so slower by an unmeasured amount |
+| `dynamic_wi4_afp32` | 4-bit channelwise. On 0.16.1 refused on three of the four models measured — a leaked `<bos>` on gemma-3-270m, degenerate repetition on Qwen3 and, past the gate, on 65 of 600 rows on gemma-3-1b — and on Qwen2.5-0.5B it ran all 600 and cost +0.2567, a third of the model's accuracy. On 0.17.1 the same three refused, all for repetition, and Qwen2.5-0.5B cost +0.2683 |
+| `weight_only_wi4_afp32` | 4-bit channelwise, dequantised before compute. On 0.16.1 refused on all four, and always the same way: prompts that never finished; on Qwen2.5-0.5B the gate opened and one generation of 600 still hit litetune's 300 s per-prompt limit. On 0.17.1 the other three refused again, and Qwen2.5-0.5B cost +0.2500 against its float 0.7700, the transport no longer cutting a single prompt at 300 s but giving the split 300 s per prompt as one budget |
+| `dynamic_wi4b32_afp32` | 4-bit in blocks of 32. Reached a score on all four; cost +0.0350 on a tuned Qwen3-0.6B, +0.0767 on a tuned Qwen2.5-0.5B, +0.0883 on a tuned gemma-3-1b and +0.3483 on a tuned gemma-3-270m on 0.16.1, and +0.0283, +0.0767, +0.0833 and +0.3650 on 0.17.1 |
+| `dynamic_wi4b32_emb8_afp32` | litetune's own: those weights with int8 embeddings. +0.0550, +0.0917, +0.0883 and +0.3200 on the same four on 0.16.1, and +0.0500, +0.0833, +0.0783 and +0.4067 on 0.17.1 |
+
+`--recipe` has no default. A sweep of one is not a comparison. **At four bits,
+on litert-lm 0.16.1, every model measured here lost accuracy the sample
+resolves, and how much does not follow from its family or its parameter count:
+3.50 points on Qwen3-0.6B, 7.67 on Qwen2.5-0.5B, 8.83 on Gemma 3 1B and 34.83 on
+the 270M** — see [MEASUREMENTS.md](MEASUREMENTS.md) for the intervals, the
+refusals and what those numbers do not establish.
 
 ### An ONNX folder for onnxruntime-genai: `convert onnx`
 
