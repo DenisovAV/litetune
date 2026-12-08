@@ -155,6 +155,67 @@ def test_an_adapter_for_its_base_is_written_under_its_content_name(tmp_path, tas
     assert env.reads == 1
 
 
+def test_a_seven_projection_adapter_for_an_attention_only_base_says_what_to_do(tmp_path):
+    """tune's default adapter, written for a base exported before MLP slots were the default."""
+    seven = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+    adapter_dir = tuned(tmp_path, config={"target_modules": seven})
+
+    result, out, _ = convert(tmp_path, adapter_dir)
+
+    detail = refusal(result, out)
+    assert "the base has attention slots only" in detail
+    assert "convert litertlm --lora-slots" in detail
+    assert "--adapter-targets attention" in detail
+
+
+def test_a_seven_projection_adapter_for_a_gemma_4_base_is_told_to_train_attention(tmp_path):
+    """Gemma 4 E2B's base takes no MLP slots, so exporting it again would not help."""
+    seven = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+    adapter_dir = tuned(tmp_path, config={"target_modules": seven})
+    base = {**make_base(), "base_model": "google/gemma-4-E2B-it", "family": "gemma-4-e2b"}
+
+    result, out, _ = convert(tmp_path, adapter_dir, sections=[base])
+
+    detail = refusal(result, out)
+    assert "this family's base takes attention slots only" in detail
+    assert "Export the base again" not in detail
+
+
+def test_the_family_comes_from_the_base_section_before_the_model_id(tmp_path):
+    """A section whose base model id is a local path still names its family."""
+    seven = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+    adapter_dir = tuned(tmp_path, config={"target_modules": seven})
+    base = {**make_base(), "base_model": "/models/e2b-copy", "family": "gemma-4-e2b"}
+
+    result, out, _ = convert(tmp_path, adapter_dir, sections=[base])
+
+    detail = refusal(result, out)
+    assert "this family's base takes attention slots only" in detail
+
+
+def test_mlp_slots_that_cannot_be_sized_fail_the_slot_check(tmp_path, monkeypatch):
+    real = lora.slot_shapes
+
+    def unsizable(geometry, rank, mlp=False):
+        # Only litetune's own sizing of the expected slots fails; the fake
+        # exporter above sizes the slots it writes with the real function.
+        import inspect
+
+        if mlp and inspect.stack()[1].filename.endswith("lora_export.py"):
+            raise lora.LoraError("no intermediate_size")
+        return real(geometry, rank, mlp)
+
+    monkeypatch.setattr(lora, "slot_shapes", unsizable)
+
+    result = export(tmp_path, BaseEnv(), mlp=None)
+
+    outcome, detail = outcome_of(result, SLOTS_CHECK)
+    assert outcome is Outcome.FAILED
+    assert "cannot be sized" in detail and "--lora-slot-targets attention" in detail
+    assert result.artifact is None
+    assert not any((tmp_path / "bases").rglob("*.litertlm"))
+
+
 def test_an_adapter_for_a_base_with_attention_on_some_layers_is_written(tmp_path):
     """Qwen 3.5's shape: q, k, v and o on the full-attention layers alone, q gated."""
     adapter_dir = tuned(tmp_path, geometry=GATED)
@@ -381,7 +442,7 @@ class BaseEnv:
 
 
 def export(
-    tmp_path: Path, env: BaseEnv, *, model: str = MODEL, rank: int = 4, mlp: bool = False
+    tmp_path: Path, env: BaseEnv, *, model: str = MODEL, rank: int = 4, mlp: bool | None = False
 ) -> LoraBaseResult:
     request = LoraBaseRequest(
         model=model,
@@ -490,6 +551,76 @@ def test_slots_on_a_tuned_checkpoint_are_refused(tmp_path):
     assert "is a checkpoint `tune` wrote" in detail
     assert f"export it from {MODEL}" in detail
     assert env.calls == []
+
+
+def test_a_base_gets_mlp_slots_when_none_are_asked_for(tmp_path):
+    """MLP slots are the default for a family that takes them: tune's default adapter
+    trains the seven projections."""
+    env = BaseEnv()
+
+    result = export(tmp_path, env, mlp=None)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert result.request.mlp is True
+    assert result.payload == expected_payload(True)
+
+
+@pytest.mark.parametrize(
+    ("mlp", "declared", "noted"),
+    [(None, None, True), (True, "all", False), (False, "attention", False)],
+)
+def test_the_record_says_whether_the_slot_targets_were_asked(tmp_path, mlp, declared, noted):
+    from litetune.events import EventStream
+
+    seen: list = []
+    events = EventStream(echo_json=False)
+    events.subscribe(seen.append)
+    request = LoraBaseRequest(
+        model=MODEL,
+        output_dir=tmp_path / "bases",
+        recipe="none",
+        rank=4,
+        mlp=mlp,
+        env=BaseEnv(),
+        auto_provision=False,
+    )
+
+    result = export_lora_base(request, events=events)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert result.record["lora_slot_targets_declared"] == declared
+    notes = [e.data for e in seen if e.kind == "note" and "mlp" in e.data]
+    assert len(notes) == (1 if noted else 0)
+    if noted:
+        assert notes[0]["mlp"] is True
+        assert "--float-twin" in notes[0]["message"]
+
+
+def test_a_merged_twin_gets_no_mlp_slots_by_default(tmp_path):
+    env = BaseEnv()
+    checkpoint = tune_output(tmp_path)
+
+    from litetune.events import EventStream
+
+    seen: list = []
+    events = EventStream(echo_json=False)
+    events.subscribe(seen.append)
+    request = LoraBaseRequest(
+        model=str(checkpoint),
+        output_dir=tmp_path / "bases",
+        recipe="none",
+        rank=0,
+        env=env,
+        auto_provision=False,
+    )
+
+    result = export_lora_base(request, events=events)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert result.request.mlp is False
+    assert result.payload is None
+    # A merged twin has no slots, so it is told nothing about which.
+    assert not [e for e in seen if e.kind == "note" and "mlp" in e.data]
 
 
 def test_a_tuned_checkpoint_exports_as_the_merged_twin_at_rank_zero(tmp_path):

@@ -41,9 +41,10 @@ with that checkpoint's conversion cost; the twelve are listed under
 - **`convert onnx`**: a checkpoint trained on tool declarations, a decision
   checkpoint or a LoRA adapter is refused whatever its family
   ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
-- **Decision LoRA files** are for decision models: q, k, v and o slots, and with
-  `--lora-slot-targets all` the MLP's too, which is experimental and measured on
-  some of these only ([the LoRA section](formats.md#decisions-as-lora-files-on-one-base-experimental)).
+- **Decision LoRA files** are for decision models: slots for the seven projections
+  by default, the MLP's under attention names, which rests on undocumented runtime
+  behaviour; `--lora-slot-targets attention` gives q, k, v and o only, and Gemma 4
+  E2B takes those only ([the LoRA section](formats.md#decisions-as-lora-files-on-one-base-experimental)).
 - **NPU (Qualcomm)**: `convert litertlm --npu` takes the four checkpoints marked
   ([NPU targets](formats.md#npu-targets)).
 - **Pictures and audio**: rows that carry them are trained for
