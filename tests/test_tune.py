@@ -6705,14 +6705,92 @@ def test_the_real_script_scores_only_the_supervised_positions(request_for, stub_
 
 
 # ---------------------------------------------------------------------------
-# --delivery adapter: attention only, and a float32 reference
+# --delivery adapter: the seven projections by default, and a float32 reference
 # ---------------------------------------------------------------------------
 
+SEVEN = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
 
-def test_adapter_delivery_adapts_attention_q_k_v_o_and_nothing_else(request_for):
+
+def test_adapter_delivery_adapts_the_seven_projections_by_default(request_for):
     request = request_for(method="lora", delivery="adapter")
-    assert request.lora_targets == ("q_proj", "k_proj", "v_proj", "o_proj")
+    assert request.adapter_targets is None
+    assert request.resolved_adapter_targets == "all"
+    assert request.lora_targets == SEVEN
     assert request.config(Path("m.json"))["delivery"] == "adapter"
+    assert request.config(Path("m.json"))["lora_targets"] == list(SEVEN)
+
+
+def test_adapter_targets_attention_adapts_q_k_v_o_and_nothing_else(request_for):
+    request = request_for(method="lora", delivery="adapter", adapter_targets="attention")
+    assert request.lora_targets == ("q_proj", "k_proj", "v_proj", "o_proj")
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "google/functiongemma-270m-it",
+        "google/gemma-3-270m-it",
+        "google/gemma-3-1b-it",
+        "Qwen/Qwen3-0.6B",
+        "Qwen/Qwen2.5-0.5B-Instruct",
+        "openbmb/MiniCPM5-1B",
+        "Qwen/Qwen3.5-0.8B",
+    ],
+)
+def test_every_family_whose_base_takes_mlp_slots_defaults_to_the_seven(request_for, model):
+    request = request_for(model=model, method="lora", delivery="adapter")
+    assert request.resolved_adapter_targets == "all"
+    assert request.lora_targets == SEVEN
+
+
+def test_gemma_4_e2b_defaults_to_attention_without_a_refusal(trainer, request_for):
+    """Its base gets attention slots only, so its default is the set that base takes."""
+    request = request_for(model="google/gemma-4-E2B-it", method="lora", delivery="adapter")
+    assert request.resolved_adapter_targets == "attention"
+    assert request.lora_targets == ("q_proj", "k_proj", "v_proj", "o_proj")
+
+    result = run_tune(request)
+
+    names = [c.name for c in result.checks.checks]
+    assert "the adapter can be delivered at session level" not in names
+    assert trainer.calls != []
+
+
+def test_a_merged_run_still_takes_an_explicit_attention(request_for):
+    """`attention` was the default before; a merged run's command line may carry it."""
+    request = request_for(method="lora", adapter_targets="attention")
+    assert request.delivery == "merged"
+    with pytest.raises(TuneError, match="--adapter-targets is read only with --delivery adapter"):
+        request_for(method="lora", adapter_targets="all")
+
+
+@pytest.mark.parametrize(
+    ("model", "asked", "said"),
+    [
+        ("google/functiongemma-270m-it", None, "adapter targets all"),
+        ("google/gemma-4-E2B-it", None, "adapter targets attention"),
+        ("google/functiongemma-270m-it", "attention", None),
+        ("google/functiongemma-270m-it", "all", None),
+    ],
+)
+def test_a_defaulted_target_set_is_reported_before_training(
+    trainer, request_for, model, asked, said
+):
+    seen: list = []
+    events = EventStream(echo_json=False)
+    events.subscribe(seen.append)
+
+    run_tune(
+        request_for(model=model, method="lora", delivery="adapter", adapter_targets=asked),
+        events=events,
+    )
+
+    notes = [e.data for e in seen if e.kind == "note" and "adapter_targets" in e.data]
+    if said is None:
+        assert notes == []
+    else:
+        assert len(notes) == 1
+        assert notes[0]["message"].startswith(said)
 
 
 def test_adapter_delivery_refuses_a_full_fine_tune_and_other_projections(request_for):

@@ -4033,6 +4033,64 @@ with the file) and on all 100 rows tried in float32; the base without the file a
 with the audio encoder too, the vision and audio sections of a base with slots were byte for byte
 those of the same export without.
 
+**Seven projections by default.** Measured 2026-12-07 to 2026-12-08, from a wheel of main at
+`0b55908` (0.11.0), on the machine kind of the Linux paragraphs above (LiteRT-LM 0.20.0 from PyPI on
+an `Intel(R) Xeon(R) CPU @ 2.30GHz`, 4 threads; training and the float32 reference on an NVIDIA T4 in
+float32). Rank 16, emotion two epochs and banking77 one, `runtime_rendered`, the splits and Hub revisions
+of the rows above, seed 0. Each model ran two arms on bases of their own: q, k, v and o
+(`--lora-slot-targets attention`, `--adapter-targets attention`) and the seven projections (`all` for
+both). The q, k, v, o arm reproduced the earlier Linux rows to the digit. Each adapter was also verified
+on the float32 base (`--model` and `--float-twin` the `--recipe none` export).
+
+`verify --lora-file` on the int8 base, 200 rows. Agreement is the runtime's top option and its answer,
+abstentions included, against the reference's (0.95 needed); "abstain" is the gate on the reference's
+own held-out rows (the 95 % lower bound of its error on answered rows, 0.05 allowed):
+
+| model, task | q, k, v, o | seven projections |
+|---|---|---|
+| Gemma 3 270M, emotion | passed (0.980 / 0.950) | failed_gate: abstain, lower bound 0.0505 (0.990 / 0.990) |
+| Gemma 3 270M, banking77 | failed_gate: agreement 0.800 / 0.960 | failed_gate: agreement 0.935 / 0.990 |
+| FunctionGemma 270M, emotion | failed_gate: abstain 0.0606 (0.995 / 0.965) | passed (1.000 / 0.990) |
+| FunctionGemma 270M, banking77 | failed_gate: agreement 0.815 / 0.960 | failed_gate: agreement 0.895 / 0.945 |
+| Gemma 3 1B, emotion | passed (0.990 / 0.990) | failed_gate: abstain 0.0584 (0.985 / 0.975) |
+| Gemma 3 1B, banking77 | failed_gate: agreement 0.880 / 0.885 | failed_gate: agreement 0.895 / 0.955 |
+| Qwen3-0.6B, emotion | failed_gate: agreement 0.990 / 0.935 | failed_gate: abstain 0.0543 (0.985 / 0.990) |
+| Qwen3-0.6B, banking77 | failed_gate: agreement 0.940 / 0.945 | passed (0.955 / 0.965) |
+| Qwen2.5-0.5B-Instruct, emotion | failed_gate: abstain 0.0586 (0.985 / 0.975) | passed (1.000 / 0.995) |
+| Qwen2.5-0.5B-Instruct, banking77 | failed_gate: agreement 0.920 / 0.965 | passed (0.955 / 0.960) |
+| MiniCPM5-1B, emotion | failed_gate: abstain 0.0529 (0.995 / 0.975) | passed (0.985 / 0.980) |
+
+Every agreement failure in either arm passed on the float32 base, with agreement 1.000: the int8 base
+is the cause (the merged model quantises W + BA, the adapter adds a float32 BA to a quantised W). On
+banking77 the seven projections' top-option agreement is the higher on every model (0.895–0.955
+against 0.800–0.940). The abstain gate is computed from the reference alone, so it fails identically on
+both bases and says nothing about how the adapter reaches the runtime; it failed for three models in
+each arm, a different three.
+
+Over training seeds (`tune --seed`, emotion, int8 base), Gemma 3 270M seeds 0–4 and Qwen3-0.6B seeds 0–2:
+
+| | seven projections | q, k, v, o |
+|---|---|---|
+| passed | 5 of 8 | 3 of 8 |
+| agreement failures (lowest answer agreement) | 0 (0.965) | 2 (0.930, 0.935) |
+| abstain failures | 3 | 3 |
+
+Qwen3-0.6B's seed 1 trained on the VM's CPU (its NVIDIA driver had not loaded), the others on the T4.
+Run through litetune's own threshold fit and check on synthetic calibrated rows (500 calibration, 1,000
+held-out, 2,000 trials), the abstain gate fails 14 % to 17 % of trials; the trained models' held-out
+error on answered emotion rows was 0.046–0.077, above that simulation's 0.050 on 23 of 24 runs.
+
+Cost of the seven projections, same machine: files 15.3 MB against 6.0 MB (Gemma 3 270M, FunctionGemma),
+52.3 against 12.0 (Gemma 3 1B), 40.4 against 18.4 (Qwen3-0.6B), 35.3 against 8.7 (Qwen2.5-0.5B-Instruct),
+44.9 against 16.6 (MiniCPM5-1B); int8 bases 0.1 to 0.4 MB larger. `verify`'s median decision took 0 to
+13 % longer on 10 of the 11 model and task pairs and 41 % longer on Qwen2.5 emotion, one run per arm. With
+`scripts/lora_switch.py` (4 threads, four rounds) a session with an adapter already used took as long as
+one without in both arms; peak resident memory rose by 14.8 to 49.9 MiB at an adapter's first use,
+against 5.8 to 17.8 MiB. Base plus file against the merged twin in float32, 60 rows, ten model and task
+pairs: 3.5e-5 to 9.0e-4 nats per token, top option identical on every row (Gemma 3 1B banking77 was
+stopped after two hours). On this evidence `--delivery adapter` trains the seven projections and
+`--lora-slots` exports MLP slots by default, except on Gemma 4 E2B.
+
 **In an app, through litertlm_dart 0.20.1.** Measured 2026-12-05. litertlm_dart 0.20.1 from
 pub.dev fetches the native build `native-v0.20.1`: LiteRT-LM v0.20.1 with that package's
 patches, among them a backport of LiteRT-LM PR #2508 that loads a text LoRA. litetune 0.10.3

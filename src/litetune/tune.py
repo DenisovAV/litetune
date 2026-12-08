@@ -757,13 +757,29 @@ DEFAULT_LORA_TARGETS = (
 # --lora-slots`) and this run's adapter is attached per session by LiteRT-LM
 # v0.20.0 (`lora_export`). The runtime names LoRA inputs for attention q, k, v
 # and o only -- `kLoRAInputNamePattern`, runtime/util/lora_util.cc at v0.20.0 --
-# so an adapter-delivered run adapts those four by default
-# (`ADAPTER_LORA_TARGETS`). With `adapter_targets="all"` it adapts the seven
-# projections, for a base whose MLP slots sit under attention names
-# (`lora.MLP_SLOT_OFFSETS`, `convert litertlm --lora-slot-targets all`), which LiteRT-LM
-# 0.20.0 binds by undocumented behaviour.
+# so `adapter_targets="attention"` adapts those four (`ADAPTER_LORA_TARGETS`).
+# `adapter_targets="all"` adapts the seven projections, for a base whose MLP
+# slots sit under attention names (`lora.MLP_SLOT_OFFSETS`, `convert litertlm
+# --lora-slot-targets all`), which LiteRT-LM 0.20.0 binds by undocumented
+# behaviour. Unset, it is the family's default (`default_adapter_targets`).
 DELIVERIES = ("merged", "adapter")
 ADAPTER_LORA_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj")
+
+
+def default_adapter_targets(model: str) -> str:
+    """`all` where the family's slotted base takes MLP slots, `attention` where it refuses them.
+
+    The seven projections are the default because on an int8 base the runtime's
+    answers met verify's agreement gate with them on all 12 emotion runs
+    measured, against 10 of 12 with q, k, v and o (MEASUREMENTS.md, "Seven
+    projections by default"). Gemma 4 E2B's base gets attention slots only
+    (`models.ModelRules.lora_mlp_refused`), so its default is the set that base
+    takes. A model litetune has no LoRA rule for is refused by
+    `_refuse_adapter_delivery` whichever set is asked.
+    """
+    rules = models.identify(model)
+    return "attention" if rules is not None and rules.lora_mlp_refused else "all"
+
 
 # A 270M checkpoint over a few thousand examples. High enough that a slow CPU
 # run is not cut off mid-epoch, low enough that a wedged run is a non-result the
@@ -3074,11 +3090,17 @@ class TuneRequest:
     delivery: str = field(default="merged", kw_only=True)
     # With `delivery="adapter"`: `attention` adapts q, k, v and o (the slots
     # LiteRT-LM names); `all` the seven projections, for a base with MLP slots.
-    adapter_targets: str = field(default="attention", kw_only=True)
+    # `None`, the default, is the family's own: `default_adapter_targets`.
+    adapter_targets: str | None = field(default=None, kw_only=True)
     # Continue from the checkpoint a stopped run left in `checkpoint_dir`,
     # given the same arguments as that run (`checkpoint_manifest`). Without
     # it, a checkpoint there is refused rather than overwritten or resumed.
     resume: bool = field(default=False, kw_only=True)
+
+    @property
+    def resolved_adapter_targets(self) -> str:
+        """The adapter's target set: the one asked for, else the family's default."""
+        return self.adapter_targets or default_adapter_targets(self.model)
 
     def __post_init__(self) -> None:
         if self.method not in METHODS:
@@ -3098,16 +3120,22 @@ class TuneRequest:
                     "seven projections (--adapter-targets all), the two sets a base exported "
                     f"with LoRA slots has inputs for; {list(self.lora_targets)} was asked"
                 )
-            if self.adapter_targets not in ("attention", "all"):
+            if self.adapter_targets not in (None, "attention", "all"):
                 raise TuneError(
                     f"adapter_targets must be attention or all, got {self.adapter_targets!r}"
                 )
             object.__setattr__(
                 self,
                 "lora_targets",
-                DEFAULT_LORA_TARGETS if self.adapter_targets == "all" else ADAPTER_LORA_TARGETS,
+                (
+                    DEFAULT_LORA_TARGETS
+                    if self.resolved_adapter_targets == "all"
+                    else ADAPTER_LORA_TARGETS
+                ),
             )
-        elif self.adapter_targets != "attention":
+        elif self.adapter_targets not in (None, "attention"):
+            # `attention` alone passes: it was the default until the seven
+            # projections became one, and a merged run's command line may carry it.
             raise TuneError("--adapter-targets is read only with --delivery adapter")
         if self.prompt_mode is not None and not isinstance(self.prompt_mode, PromptMode):
             raise TuneError(
@@ -4360,6 +4388,24 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
             "used. "
             "The choice ends with training: verify's float reference loads eager and the "
             "export builds LiteRT's own attention"
+        )
+    if request.delivery == "adapter" and request.adapter_targets is None:
+        # A note, not a check: which projections are trained is the run's to
+        # report before it starts, and the base the file is written for must
+        # carry slots for every one of them (`convert litertlm --for-base`).
+        targets = request.resolved_adapter_targets
+        events.note(
+            (
+                "adapter targets all (the seven projections), the default for a base with MLP "
+                "slots, which convert litertlm --lora-slots exports by default; a base exported "
+                "with attention slots only takes --adapter-targets attention"
+            )
+            if targets == "all"
+            else (
+                "adapter targets attention (q, k, v and o), the default for this family, whose "
+                "base gets attention slots only"
+            ),
+            adapter_targets=targets,
         )
     if request.rate_is_default:
         events.note(

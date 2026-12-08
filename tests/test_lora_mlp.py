@@ -260,8 +260,22 @@ def test_base_payload_records_the_targets_and_the_scheme():
 def test_seven_targets_are_refused_on_an_attention_base():
     with pytest.raises(LoraError, match="target_modules is"):
         check_adapter_config(SEVEN_CONFIG, 4)
-    with pytest.raises(LoraError, match="the base's slots"):
+    with pytest.raises(LoraError, match="the base's slots") as refused:
         check_adapter_config(SEVEN_CONFIG, 4, PROJECTIONS)
+    # tune's default since MLP slots became convert's: the refusal names both ways out.
+    assert "Export the base again with convert litertlm --lora-slots" in str(refused.value)
+    assert "--adapter-targets attention" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "targets",
+    [["q_proj", "gate_proj"], ["q_proj", "k_proj", "v_proj", "o_proj", "up_proj"], "all-linear"],
+)
+def test_other_target_sets_are_refused_without_the_seven_projection_advice(targets):
+    for slot_targets in (PROJECTIONS, ALL_TARGETS):
+        with pytest.raises(LoraError, match="target_modules is") as refused:
+            check_adapter_config({**PLAIN_CONFIG, "target_modules": targets}, 4, slot_targets)
+        assert "Export the base again" not in str(refused.value)
 
 
 def test_seven_targets_are_accepted_on_an_mlp_base():
@@ -469,7 +483,7 @@ def test_mlp_slots_with_rank_zero_are_refused(tmp_path):
         )
 
 
-@pytest.mark.parametrize(("flag", "mlp"), [("all", True), ("attention", False), (None, False)])
+@pytest.mark.parametrize(("flag", "mlp"), [("all", True), ("attention", False), (None, None)])
 def test_lora_slot_targets_reaches_the_export_request(tmp_path, monkeypatch, capsys, flag, mlp):
     requests: list[LoraBaseRequest] = []
 

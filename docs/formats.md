@@ -212,7 +212,8 @@ litetune verify --model ./onnx/int8 --reference ./tuned/model --data ./prepared/
 
 Instead of one `.litertlm` per task, a decision can ship as a small LoRA file
 that LiteRT-LM 0.20.0 attaches per session to one shared base. On Gemma 3 270M
-at rank 16 the int8 base is 285 MB and each task's file 6 MB. A task merged
+at rank 16 the int8 base is 285 MB and each task's file 15.3 MB (6.0 MB with
+`--adapter-targets attention`). A task merged
 through litetune's usual exporter (`export_hf`) is 456 MB; the same weights
 merged through the slotted base's converter (`--lora-slots 0`) are 284.3 MB, so
 the smaller size of one task is the exporter's doing. What LoRA delivery saves
@@ -242,8 +243,9 @@ larger variants, and Granite 4.1, have not been exported with slots.
 # Once per base model, recipe and rank: a base with LoRA inputs. Its revision
 # is the Hub commit it was exported from, `base_model_revision` in
 # bases/dynamic_wi8_afp32/<base>.json.
+# The --recipe none export is the float twin verify needs for a base with MLP slots.
 litetune convert litertlm --model google/gemma-3-270m-it --lora-slots 16 \
-                 --recipe dynamic_wi8_afp32 --output-dir bases
+                 --recipe dynamic_wi8_afp32 --recipe none --output-dir bases
 
 # Per task: train an adapter on that revision, write it for that base, verify, bundle.
 litetune tune --model google/gemma-3-270m-it --revision <revision> \
@@ -253,6 +255,7 @@ litetune convert litertlm --model tuned/adapter --for-base bases/dynamic_wi8_afp
                  --output-dir adapters
 litetune verify --model bases/dynamic_wi8_afp32/<base>.litertlm \
                 --lora-file adapters/<task>.<8hex>.lora.tflite --reference tuned/model \
+                --float-twin bases/none/<base>.litertlm \
                 --data data/heldout.jsonl --calibration data/calibration.jsonl --json > manifest.json
 litetune bundle --output-dir bundle --model bases/dynamic_wi8_afp32/<base>.litertlm \
                 --lora-file adapters/<task>.<8hex>.lora.tflite --verify-manifest manifest.json \

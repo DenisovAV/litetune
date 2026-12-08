@@ -155,6 +155,19 @@ def test_an_adapter_for_its_base_is_written_under_its_content_name(tmp_path, tas
     assert env.reads == 1
 
 
+def test_a_seven_projection_adapter_for_an_attention_only_base_says_what_to_do(tmp_path):
+    """tune's default adapter, written for a base exported before MLP slots were the default."""
+    seven = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+    adapter_dir = tuned(tmp_path, config={"target_modules": seven})
+
+    result, out, _ = convert(tmp_path, adapter_dir)
+
+    detail = refusal(result, out)
+    assert "the base has attention slots only" in detail
+    assert "convert litertlm --lora-slots" in detail
+    assert "--adapter-targets attention" in detail
+
+
 def test_an_adapter_for_a_base_with_attention_on_some_layers_is_written(tmp_path):
     """Qwen 3.5's shape: q, k, v and o on the full-attention layers alone, q gated."""
     adapter_dir = tuned(tmp_path, geometry=GATED)
@@ -381,7 +394,7 @@ class BaseEnv:
 
 
 def export(
-    tmp_path: Path, env: BaseEnv, *, model: str = MODEL, rank: int = 4, mlp: bool = False
+    tmp_path: Path, env: BaseEnv, *, model: str = MODEL, rank: int = 4, mlp: bool | None = False
 ) -> LoraBaseResult:
     request = LoraBaseRequest(
         model=model,
@@ -490,6 +503,29 @@ def test_slots_on_a_tuned_checkpoint_are_refused(tmp_path):
     assert "is a checkpoint `tune` wrote" in detail
     assert f"export it from {MODEL}" in detail
     assert env.calls == []
+
+
+def test_a_base_gets_mlp_slots_when_none_are_asked_for(tmp_path):
+    """MLP slots are the default for a family that takes them: tune's default adapter
+    trains the seven projections."""
+    env = BaseEnv()
+
+    result = export(tmp_path, env, mlp=None)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert result.request.mlp is True
+    assert result.payload == expected_payload(True)
+
+
+def test_a_merged_twin_gets_no_mlp_slots_by_default(tmp_path):
+    env = BaseEnv()
+    checkpoint = tune_output(tmp_path)
+
+    result = export(tmp_path, env, model=str(checkpoint), rank=0, mlp=None)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert result.request.mlp is False
+    assert result.payload is None
 
 
 def test_a_tuned_checkpoint_exports_as_the_merged_twin_at_rank_zero(tmp_path):

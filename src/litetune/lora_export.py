@@ -66,7 +66,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -880,7 +880,9 @@ class LoraBaseRequest:
     rank: int = lora.DEFAULT_SLOT_RANK
     revision: str | None = None
     # Slots for the MLP's gate, up and down too (`lora.MLP_SLOT_OFFSETS`).
-    mlp: bool = False
+    # `None`, the default, is the family's own (`default_mlp_slots`), settled
+    # by `export_lora_base` once the family is known.
+    mlp: bool | None = None
     prefill_lengths: Sequence[int] = DEFAULT_PREFILL_LENGTHS
     kv_cache_length: int = DEFAULT_KV_CACHE_LENGTH
     env: envs.StageEnv = envs.EXPORT
@@ -966,6 +968,18 @@ def _identity(model: str) -> tuple[str, str | None, Path | None]:
     return model, None, None
 
 
+def default_mlp_slots(rules: models.ModelRules, rank: int) -> bool:
+    """Whether a base of this family gets MLP slots when `--lora-slot-targets` is not given.
+
+    Yes wherever the family takes them: `tune --delivery adapter` trains the
+    seven projections by default (`tune.default_adapter_targets`), and an adapter
+    on them needs these slots. Not for a family that refuses them
+    (`models.ModelRules.lora_mlp_refused`, Gemma 4 E2B), and not at rank 0,
+    where the merged twin has no slots at all.
+    """
+    return bool(rank) and not rules.lora_mlp_refused
+
+
 def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None) -> LoraBaseResult:
     """Export, check the slots, repack (Gemma 3; `run_export` repacks the others), write and
     read back the section."""
@@ -1001,6 +1015,10 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
             )
         )
         return result
+    mlp = default_mlp_slots(rules, request.rank) if request.mlp is None else request.mlp
+    if request.mlp is None:
+        request = replace(request, mlp=mlp)
+        result.request = request
     if rules.lora_slots_exporter == EXPORT_HF:
         exported = _through_export_hf(
             request, rules, base_model, revision, local, events, checks, result.limitations
@@ -1020,7 +1038,7 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
         except lora.LoraError as exc:
             checks.add(Check.failed(SLOTS_CHECK, f"the slots expected cannot be read: {exc}"))
             return _discard(result, artifact)
-    expected = lora.slot_shapes(geometry, request.rank, request.mlp) if geometry else None
+    expected = lora.slot_shapes(geometry, request.rank, mlp) if geometry else None
     problems = check_signatures(report["signatures"], expected)
     for other in report.get("other_sections", ()):
         problems += [
@@ -1064,7 +1082,7 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
             rank=request.rank,
             geometry=geometry,
             weights_digest=report["weights_digest"],
-            mlp=request.mlp,
+            mlp=mlp,
             exporter=exported.exporter,
         )
         written = decision_section.write_section(

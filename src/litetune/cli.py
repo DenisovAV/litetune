@@ -874,17 +874,20 @@ def _add_tune(sub) -> None:
         "--adapter-targets",
         choices=("attention", "all"),
         help=(
-            "with --delivery adapter: attention (default) trains q, k, v and o, which fit any "
-            "slotted base; all trains the seven projections, for a base exported with "
-            "--lora-slot-targets all (not for Gemma 4 E2B, which is attention-only)"
+            "with --delivery adapter: all (the default) trains the seven projections, for a base "
+            "with MLP slots, which convert litertlm --lora-slots exports by default; attention "
+            "trains q, k, v and o, which fit any slotted base, including one exported with "
+            "--lora-slot-targets attention. Gemma 4 E2B's base is attention-only: its default "
+            "is attention, and all is refused"
         ),
     )
     tune.add_argument(
         "--delivery",
         choices=list(DELIVERIES),
         help=(
-            "default merged. adapter: adapt attention q, k, v and o (or the seven projections "
-            "with --adapter-targets all) and keep the adapter for LiteRT-LM's session-level "
+            "default merged. adapter: adapt the seven projections (q, k, v and o with "
+            "--adapter-targets attention, and on Gemma 4 E2B) and keep the adapter for "
+            "LiteRT-LM's session-level "
             "LoRA (convert litertlm --lora-slots builds the base). Pass --revision: "
             "convert litertlm --for-base requires the revision the base was exported from"
         ),
@@ -1205,11 +1208,11 @@ def _add_convert(sub) -> None:
         "--lora-slot-targets",
         choices=("attention", "all"),
         help=(
-            "with --lora-slots: attention (default) gives q, k, v and o slots, the ones LiteRT-LM "
-            "names; all adds the MLP's gate, up and down under attention slot names with indices "
-            "past the last layer, which a stock LiteRT-LM 0.20.0 binds by name and size "
-            "(undocumented; recorded in the base's litetune.lora_base section). Gemma 4 E2B is "
-            "attention-only and refuses all"
+            "with --lora-slots: all (the default) gives q, k, v and o slots, the ones LiteRT-LM "
+            "names, and the MLP's gate, up and down under attention slot names with indices past "
+            "the last layer, which a stock LiteRT-LM 0.20.0 binds by name and size (undocumented; "
+            "recorded in the base's litetune.lora_base section); attention gives the four alone. "
+            "Gemma 4 E2B is attention-only: its default is attention, and all is refused"
         ),
     )
     convert.add_argument(
@@ -2284,7 +2287,9 @@ def _convert_lora(args: argparse.Namespace) -> int:
             recipe=recipe,
             rank=args.lora_slots,
             kv_cache_length=args.kv_cache_length or DEFAULT_KV_CACHE_LENGTH,
-            mlp=args.lora_slot_targets == "all",
+            # Unset: the family's default, MLP slots wherever it takes them
+            # (`lora_export.default_mlp_slots`).
+            mlp=None if args.lora_slot_targets is None else args.lora_slot_targets == "all",
             auto_provision=not args.no_provision,
             timeout_s=args.timeout_s if args.timeout_s is not None else BASE_TIMEOUT_S,
         )

@@ -253,7 +253,7 @@ def export_base(
     model: str = MODEL,
     rank: int = 4,
     recipe: str = "none",
-    mlp: bool = False,
+    mlp: bool | None = False,
 ) -> LoraBaseResult:
     request = LoraBaseRequest(
         model=model,
@@ -451,6 +451,18 @@ def test_mlp_slots_for_an_export_hf_family_run_the_script_with_every_projection(
 
     (plan,) = run_export.plans
     assert plan.argv("none", Path("t.jinja"))[2:5] == ["4", "all", "--"]
+    assert outcome_of(result, SLOTS_CHECK)[0] is Outcome.PASSED
+    assert result.payload is not None and result.payload["targets"] == list(lora.ALL_TARGETS)
+
+
+def test_an_export_hf_base_gets_mlp_slots_when_none_are_asked_for(tmp_path, run_export):
+    env = HfEnv(snapshot_dir(tmp_path), [decoder_section(4, mlp=True), embedder_section()])
+
+    result = export_base(tmp_path, env, mlp=None)
+
+    (plan,) = run_export.plans
+    assert plan.argv("none", Path("t.jinja"))[2:5] == ["4", "all", "--"]
+    assert result.request.mlp is True
     assert outcome_of(result, SLOTS_CHECK)[0] is Outcome.PASSED
     assert result.payload is not None and result.payload["targets"] == list(lora.ALL_TARGETS)
 
@@ -1138,6 +1150,20 @@ def test_mlp_slots_on_gemma4_are_refused_before_anything_is_exported(
     assert "MLP" in detail
     assert "--lora-slot-targets attention" in detail
     assert run_export.plans == []
+
+
+def test_a_gemma4_base_gets_attention_slots_by_default_without_a_refusal(
+    tmp_path, run_export, monkeypatch
+):
+    """Its base takes attention slots only, so that is its default; only an explicit
+    --lora-slot-targets all is refused."""
+    result, _ = gemma4_base(tmp_path, run_export, monkeypatch, mlp=None)
+
+    assert result.request.mlp is False
+    assert outcome_of(result, EXPORT_CHECK)[0] is not Outcome.FAILED, result.checks.checks
+    (plan,) = run_export.plans
+    assert plan.argv("none", Path("t.jinja"))[2:5] == ["4", "attention", "--"]
+    assert result.payload is not None and result.payload["targets"] == list(lora.PROJECTIONS)
 
 
 def test_a_flag_the_plan_refuses_fails_the_export_instead_of_raising(

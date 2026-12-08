@@ -598,10 +598,20 @@ def check_adapter_config(
         allowed.append(set(PEFT_NAMES.values()))
     trained: tuple[str, ...] = PROJECTIONS
     if isinstance(targets, str) or not targets or set(targets) not in allowed:
-        reasons.append(
+        reason = (
             f"target_modules is {targets!r}, not exactly one of "
             f"{[sorted(a) for a in allowed]} (the base's slots: {list(slot_targets)})"
         )
+        if not isinstance(targets, str) and targets and set(targets) == set(PEFT_NAMES.values()):
+            # The seven projections, `tune --delivery adapter`'s default, on a
+            # base with attention slots only: one exported with
+            # `--lora-slot-targets attention`, or before MLP slots were the default.
+            reason += (
+                ": this adapter trained the seven projections and the base has attention slots "
+                "only. Export the base again with convert litertlm --lora-slots (MLP slots are "
+                "its default), or train the adapter with --adapter-targets attention"
+            )
+        reasons.append(reason)
     elif set(targets) == set(PEFT_NAMES.values()):
         trained = ALL_TARGETS
     try:
