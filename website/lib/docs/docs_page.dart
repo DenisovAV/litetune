@@ -59,7 +59,9 @@ class DocsPage extends StatelessComponent {
             classes: 'docs-nav',
             attributes: const {'aria-label': 'Docs'},
             [
-              p(classes: 'docs-nav-label', [Component.text('Docs')]),
+              p(classes: 'docs-nav-label', [
+                a(href: '/docs', [Component.text('Docs')]),
+              ]),
               ol([
                 for (final other in kDocs)
                   li([

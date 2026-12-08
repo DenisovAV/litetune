@@ -24,14 +24,14 @@ brew install DenisovAV/tap/litetune
 ```
 
 Each of `tune`, `convert` and `verify` installs what it needs into a cached
-environment of its own the first time it runs ([sizes](https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#stage-environments)).
+environment of its own the first time it runs ([sizes][reference/stage-environments]).
 Where each stage runs:
 
 | stage | Linux | macOS on Apple Silicon | Windows x64 | Python |
 |---|---|---|---|---|
 | `prepare`, `bundle` | yes | yes | yes | 3.10–3.13; `prepare --tokenizer` as `tune` |
-| `tune` | yes | yes | yes, on the CPU unless [you ask for CUDA](https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#windows) | 3.10–3.12; 3.13 on Linux x86_64 only |
-| `convert litertlm` of a language model | x86_64 only | yes | no: [why, and two ways round it](https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#windows) | 3.10–3.12 |
+| `tune` | yes | yes | yes, on the CPU unless [you ask for CUDA][reference/windows] | 3.10–3.12; 3.13 on Linux x86_64 only |
+| `convert litertlm` of a language model | x86_64 only | yes | no: [why, and two ways round it][reference/windows] | 3.10–3.12 |
 | `convert litertlm` of EmbeddingGemma 2 | yes | yes | yes; only `--npu PTL\|LNL` of a text checkpoint has been run there, and that compile needs Python 3.12 | 3.10–3.12 |
 | `verify` of a `.litertlm` | yes | yes | yes | 3.10–3.12 |
 | `convert onnx` | yes | yes | yes | 3.11–3.14 |
@@ -39,7 +39,7 @@ Where each stage runs:
 
 No stage that builds an environment runs on an Intel Mac, a 32-bit Python, an
 ARM64 Python on Windows or musl Linux (Alpine). Why, the glibc and macOS minimums,
-Windows and the Python ceilings: [Install in detail](https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#install-in-detail).
+Windows and the Python ceilings: [Install in detail][reference/install-in-detail].
 
 On Linux you also need
 `libvulkan1` —
@@ -96,23 +96,35 @@ litetune verify --model artifacts/dynamic_wi8_afp32/<name>.litertlm \
                 --scorer exact-text
 ```
 
+The same checkpoint as an ONNX folder for onnxruntime-genai, which runs it on the
+CPU only and needs Python 3.11 or newer; on Windows, where `convert litertlm` of a
+language model does not run, this is the path:
+
+```bash
+litetune convert onnx --model tuned/model --train-metrics tuned/metrics.json \
+                 --recipe fp32 --recipe int8 --output-dir onnx
+litetune verify --model onnx/int8 --reference tuned/model \
+                --data data/heldout.jsonl --scorer exact-text
+```
+
+The families it takes and what `verify` checks for a folder:
+[An ONNX folder for onnxruntime-genai][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx].
+
 `convert litertlm` prints each recipe's artifact on a line of its summary,
 `<recipe>: <size> bytes … — <path>`. `verify` prints what the conversion cost on
-the held-out rows and exits with its verdict ([Exit codes](https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#exit-codes)). The
+the held-out rows and exits with its verdict ([Exit codes][reference/exit-codes]). The
 `.litertlm` is what this classifier ships, and what an app loads
-([Load it in your app](https://github.com/DenisovAV/litetune/blob/main/docs/apps.md#load-it-in-your-app)). A fifth step, `bundle`,
-packages a model with what was measured about it, and asks for `--declarations`,
-the tools the model is called with, for every model but a decision model:
-[A tool-calling model, and the bundle step](https://github.com/DenisovAV/litetune/blob/main/docs/tasks.md#a-tool-calling-model-and-the-bundle-step).
+([Load it in your app][apps/load-it-in-your-app]).
+The fifth step, `bundle`, needs `--declarations` for every model but a decision one: [A tool-calling model, and the bundle step][formats/a-tool-calling-model-and-the-bundle-step].
 
 While step 2 trains, `tune` prints a progress line with the time left, and a run
 that stops part way continues with the same command and `--resume`:
-[how both work](https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#training-progress-and---resume).
+[how both work][reference/training-progress-and---resume].
 
 **Step 3 already gives you something shippable** — one `.litertlm` per recipe,
 under `artifacts/<recipe>/`; what is in it, and what each recipe costs, is under
-[A `.litertlm` bundle](https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm).
-Steps 1–3 are also the part most tooling makes you assemble by hand; see [What it knows](https://github.com/DenisovAV/litetune/blob/main/docs/verify.md#what-it-knows-that-a-shell-script-does-not)
+[A `.litertlm` bundle][formats/a-litertlm-bundle-for-litert-lm-convert-litertlm].
+Steps 1–3 are also the part most tooling makes you assemble by hand; see [What it knows][verify/what-it-knows-that-a-shell-script-does-not]
 for what they do beyond calling the exporter yourself.
 
 Bring your own checkpoint and skip the first two steps, or bring a `.litertlm`
@@ -120,60 +132,44 @@ and its float checkpoint and run only `verify`.
 
 ## Language models
 
-What each path accepts, as the code stands; the columns and the conditions are explained in [docs/models.md](https://github.com/DenisovAV/litetune/blob/main/docs/models.md#language-models).
+What each path accepts, as the code stands; the columns and the conditions are explained in [docs/models.md][models/language-models].
 
 | model | measured end to end | `convert litertlm` | `convert onnx` | decision LoRA files | NPU (Qualcomm) | pictures | audio |
 |---|---|---|---|---|---|---|---|
-| FunctionGemma 270M | [yes](https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#the-headline-numbers) | yes | refused ([why](https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention, MLP | refused ([why](https://github.com/DenisovAV/litetune/blob/main/docs/limitations.md#not-built-yet)) | no | no |
-| Gemma 3 270M | [yes](https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#a-second-family-and-the-second-scorer) | yes | yes | attention, MLP | yes | no | no |
-| Gemma 3 1B | [yes](https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#the-same-family-four-times-the-size) | yes | yes | attention, MLP | no | no | no |
-| Gemma 4 E2B | [yes](https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#a-third-family-and-the-marker-the-vocabulary-did-not-know) | yes, the variant named | refused ([why](https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention only | no ([why](https://github.com/DenisovAV/litetune/blob/main/docs/limitations.md#known-to-be-broken)) | `google/gemma-4-E2B-it` only | `google/gemma-4-E2B-it` only |
-| Gemma 4 E4B | no | yes, the variant named | refused ([why](https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | refused ([why](https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#decisions-as-lora-files-on-one-base-experimental)) | no ([why](https://github.com/DenisovAV/litetune/blob/main/docs/limitations.md#known-to-be-broken)) | no | no |
-| Qwen3 0.6B | [yes](https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#a-fourth-family-and-the-first-that-is-not-gemma) | yes | yes | attention, MLP | yes | no | no |
-| Qwen3 1.7B | [yes](https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#the-two-qwen-families-one-size-up) | yes | yes | attention, MLP | no | no | no |
-| Qwen2.5 0.5B Instruct | [yes](https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#a-fifth-family-and-the-first-where-channelwise-four-bits-answered) | yes | yes | attention, MLP | yes | no | no |
-| Qwen2.5 1.5B Instruct | [yes](https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#the-two-qwen-families-one-size-up) | yes | yes | attention, MLP | no | no | no |
-| Qwen 3.5 | [0.8B and 2B](https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#three-more-families-granite-41-minicpm5-and-qwen-35) | yes | refused ([why](https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention, MLP | no | no | no |
-| MiniCPM5 1B | [yes](https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#three-more-families-granite-41-minicpm5-and-qwen-35) | yes | refused ([why](https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention, MLP | yes | no | no |
-| Granite 4.1 3B | [yes](https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#three-more-families-granite-41-minicpm5-and-qwen-35) | yes | no | refused ([why](https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#decisions-as-lora-files-on-one-base-experimental)) | no | no | no |
+| FunctionGemma 270M | [yes][measurements/the-headline-numbers] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | refused ([why][limitations/not-built-yet]) | no | no |
+| Gemma 3 270M | [yes][measurements/a-second-family-and-the-second-scorer] | yes | yes | attention, MLP | yes | no | no |
+| Gemma 3 1B | [yes][measurements/the-same-family-four-times-the-size] | yes | yes | attention, MLP | no | no | no |
+| Gemma 4 E2B | [yes][measurements/a-third-family-and-the-marker-the-vocabulary-did-not-know] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention only | no ([why][limitations/known-to-be-broken]) | `google/gemma-4-E2B-it` only | `google/gemma-4-E2B-it` only |
+| Gemma 4 E4B | no | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/decisions-as-lora-files-on-one-base-experimental]) | no ([why][limitations/known-to-be-broken]) | no | no |
+| Qwen3 0.6B | [yes][measurements/a-fourth-family-and-the-first-that-is-not-gemma] | yes | yes | attention, MLP | yes | no | no |
+| Qwen3 1.7B | [yes][measurements/the-two-qwen-families-one-size-up] | yes | yes | attention, MLP | no | no | no |
+| Qwen2.5 0.5B Instruct | [yes][measurements/a-fifth-family-and-the-first-where-channelwise-four-bits-answered] | yes | yes | attention, MLP | yes | no | no |
+| Qwen2.5 1.5B Instruct | [yes][measurements/the-two-qwen-families-one-size-up] | yes | yes | attention, MLP | no | no | no |
+| Qwen 3.5 | [0.8B and 2B][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | no | no | no |
+| MiniCPM5 1B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | yes | no | no |
+| Granite 4.1 3B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | no | refused ([why][formats/decisions-as-lora-files-on-one-base-experimental]) | no | no | no |
 
 ## Docs
 
-- [Your data](https://github.com/DenisovAV/litetune/blob/main/docs/data.md): the row format, what `prepare` checks, and the held-out split
-- [What you start from: models and inputs](https://github.com/DenisovAV/litetune/blob/main/docs/models.md): language models and what each path accepts, EmbeddingGemma 2, pictures, audio clips
-- [What the model does](https://github.com/DenisovAV/litetune/blob/main/docs/tasks.md): text, tool calling, decisions
-- [What you ship: formats, delivery, NPU targets](https://github.com/DenisovAV/litetune/blob/main/docs/formats.md): `.litertlm` and its recipes, ONNX folders, LoRA files, NPU files, Gemma 4 towers
-- [Load it in your app](https://github.com/DenisovAV/litetune/blob/main/docs/apps.md): runtimes, apps and what the app has to do itself
-- [What verify checks, and what litetune checks for you](https://github.com/DenisovAV/litetune/blob/main/docs/verify.md): the float twin, which rows were wrong, and what litetune knows that a shell script does not
-- [Limitations](https://github.com/DenisovAV/litetune/blob/main/docs/limitations.md): what is broken, the limits on the numbers, what is not built yet
-- [Reference](https://github.com/DenisovAV/litetune/blob/main/docs/reference.md): install in detail, runtime versions, device selection, `--resume`, flags, exit codes
+- [Your data][data]: the row format, what `prepare` checks, and the held-out split
+- [What you start from: models and inputs][models]: language models and what each path accepts, EmbeddingGemma 2, pictures, audio clips
+- [What the model does][tasks]: text, tool calling, decisions
+- [What you ship: formats, delivery, NPU targets][formats]: `.litertlm` and its recipes, the `bundle` step, ONNX folders, LoRA files, NPU files, Gemma 4 towers
+- [Load it in your app][apps]: which runtime to choose, a Flutter loading example, what the app has to do itself, serving a tool-calling model
+- [What verify checks, and what litetune checks for you][verify]: the float twin, which rows were wrong, and what litetune knows that a shell script does not
+- [Limitations][limitations]: what is broken, the limits on the numbers, what is not built yet
+- [Reference][reference]: install in detail, runtime versions, device selection, `--resume`, flags, exit codes
 
 ## Status
 
-> **Alpha.** Measured end to end on twelve language models —
-> `google/functiongemma-270m-it` with the tool-call scorer and eleven Gemma, Qwen,
-> MiniCPM5 and Granite checkpoints with `exact-text` on the same 77-way intent task,
-> [listed under Limitations](https://github.com/DenisovAV/litetune/blob/main/docs/limitations.md#limits-on-the-numbers) — and on EmbeddingGemma 2, an
-> embedding model, as a [decider](https://github.com/DenisovAV/litetune/blob/main/docs/tasks.md#what-the-model-does); all in [MEASUREMENTS.md](https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md). Qwen 3.5
-> and Gemma 4 carry conditions of their own: [Qwen 3.5 and Gemma 4](https://github.com/DenisovAV/litetune/blob/main/docs/limitations.md#qwen-35-and-gemma-4).
-> Try it on yours and open an issue.
+> **Alpha.** Measured end to end on twelve language models and on EmbeddingGemma 2, all in [MEASUREMENTS.md][measurements];
+> which ones, and the conditions Qwen 3.5 and Gemma 4 carry: [Limitations][limitations/limits-on-the-numbers].
 
 ## Contributing
 
 Issues and pull requests welcome, particularly measurements on models other
-than the twelve language models under Status — that is the gap this alpha most needs closed.
-
-Run the checks with `pytest`, `ruff check`, `ruff format --check` and a bare
-`mypy`, as CI runs it: it checks `tests/` too.
-
-`scripts/ci-local.sh` runs what CI runs on Linux, on the platform CI runs it
-on: the three interpreters in Linux containers, then the wheel job. CI's macOS
-job needs a Mac with uv 0.10.6; the script's header gives its commands. It needs podman or
-`ENGINE=docker`, and writes nothing to your working tree. Worth the minute
-before sending anything that touches processes, signals or paths — a green
-suite on macOS and a red CI run happened on the same commit twice, because
-`os.waitid` is absent from CPython there before 3.13 and the same test took a
-different branch on each.
+than the twelve language models measured so far — that is the gap this alpha most needs closed.
+How to run the checks, and what CI runs: [CONTRIBUTING.md][contributing].
 
 ## License
 
@@ -181,30 +177,87 @@ Apache 2.0.
 
 ## Moved
 
+<details>
+<summary>Where each section of the 0.10.4 README is now</summary>
+
 These sections were in this file up to 0.10.4. GitHub cannot redirect a link to an
 anchor, so here is where each one is now:
 
 | section in 0.10.4 | now in |
 |---|---|
-| Which runtime each version measures on | [docs/reference.md](https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#which-runtime-each-version-measures-on) |
-| Which device each stage uses | [docs/reference.md](https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#which-device-each-stage-uses) |
-| Your data | [docs/data.md](https://github.com/DenisovAV/litetune/blob/main/docs/data.md#your-data) |
-| Which rows were wrong | [docs/verify.md](https://github.com/DenisovAV/litetune/blob/main/docs/verify.md#which-rows-were-wrong) |
-| Recipes | [docs/formats.md](https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#recipes) |
-| Other flags that decide something | [docs/reference.md](https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#other-flags-that-decide-something) |
-| Tool calling through the runtime | [docs/tasks.md](https://github.com/DenisovAV/litetune/blob/main/docs/tasks.md#tool-calling-through-the-runtime) |
-| Decisions: a model that chooses among options | [docs/tasks.md](https://github.com/DenisovAV/litetune/blob/main/docs/tasks.md#decisions-a-model-that-chooses-among-options) |
-| Decisions as LoRA files on one base (experimental) | [docs/formats.md](https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#decisions-as-lora-files-on-one-base-experimental) |
-| Decisions on EmbeddingGemma 2: an embedding model fine-tuned for your options | [docs/tasks.md](https://github.com/DenisovAV/litetune/blob/main/docs/tasks.md#decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options) |
-| On a Qualcomm NPU: `convert --npu` | [docs/formats.md](https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#on-a-qualcomm-npu-convert-litertlm---npu) |
-| On an Intel NPU: `convert --npu PTL\|LNL` and `verify --backend npu` | [docs/formats.md](https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#on-an-intel-npu-convert-litertlm---npu-ptllnl-and-verify---backend-npu) |
-| On a Qualcomm phone: `verify --backend npu` | [docs/formats.md](https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#on-a-qualcomm-phone-verify---backend-npu) |
-| EmbeddingGemma 2 on images | [docs/models.md](https://github.com/DenisovAV/litetune/blob/main/docs/models.md#embeddinggemma-2-on-images) |
-| A generation bundle for a Qualcomm NPU: `convert --npu` | [docs/formats.md](https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#a-generation-bundle-for-a-qualcomm-npu-convert-litertlm---npu) |
-| Measuring it on the phone: `verify --backend npu` | [docs/formats.md](https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#measuring-it-on-the-phone-verify---backend-npu) |
-| Gemma 4 towers: drop them, or take them from another bundle | [docs/formats.md](https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#gemma-4-towers-drop-them-or-take-them-from-another-bundle) |
-| Gemma 4 E2B tuned on pictures | [docs/models.md](https://github.com/DenisovAV/litetune/blob/main/docs/models.md#gemma-4-e2b-tuned-on-pictures) |
-| What it knows that a shell script does not | [docs/verify.md](https://github.com/DenisovAV/litetune/blob/main/docs/verify.md#what-it-knows-that-a-shell-script-does-not) |
-| Results | [MEASUREMENTS.md](https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#the-headline-numbers) |
-| Limitations | [docs/limitations.md](https://github.com/DenisovAV/litetune/blob/main/docs/limitations.md#limitations) |
-| Exit codes | [docs/reference.md](https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#exit-codes) |
+| Which runtime each version measures on | [docs/reference.md][reference/which-runtime-each-version-measures-on] |
+| Which device each stage uses | [docs/reference.md][reference/which-device-each-stage-uses] |
+| Your data | [docs/data.md][data/your-data] |
+| Which rows were wrong | [docs/verify.md][verify/which-rows-were-wrong] |
+| Recipes | [docs/formats.md][formats/recipes] |
+| Other flags that decide something | [docs/reference.md][reference/other-flags-that-decide-something] |
+| Tool calling through the runtime | [docs/tasks.md][tasks/tool-calling-through-the-runtime] |
+| Decisions: a model that chooses among options | [docs/tasks.md][tasks/decisions-a-model-that-chooses-among-options] |
+| Decisions as LoRA files on one base (experimental) | [docs/formats.md][formats/decisions-as-lora-files-on-one-base-experimental] |
+| Decisions on EmbeddingGemma 2: an embedding model fine-tuned for your options | [docs/tasks.md][tasks/decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options] |
+| On a Qualcomm NPU: `convert --npu` | [docs/formats.md][formats/on-a-qualcomm-npu-convert-litertlm---npu] |
+| On an Intel NPU: `convert --npu PTL\|LNL` and `verify --backend npu` | [docs/formats.md][formats/on-an-intel-npu-convert-litertlm---npu-ptllnl-and-verify---backend-npu] |
+| On a Qualcomm phone: `verify --backend npu` | [docs/formats.md][formats/on-a-qualcomm-phone-verify---backend-npu] |
+| EmbeddingGemma 2 on images | [docs/models.md][models/embeddinggemma-2-on-images] |
+| A generation bundle for a Qualcomm NPU: `convert --npu` | [docs/formats.md][formats/a-generation-bundle-for-a-qualcomm-npu-convert-litertlm---npu] |
+| Measuring it on the phone: `verify --backend npu` | [docs/formats.md][formats/measuring-it-on-the-phone-verify---backend-npu] |
+| Gemma 4 towers: drop them, or take them from another bundle | [docs/formats.md][formats/gemma-4-towers-drop-them-or-take-them-from-another-bundle] |
+| Gemma 4 E2B tuned on pictures | [docs/models.md][models/gemma-4-e2b-tuned-on-pictures] |
+| What it knows that a shell script does not | [docs/verify.md][verify/what-it-knows-that-a-shell-script-does-not] |
+| Results | [MEASUREMENTS.md][measurements/the-headline-numbers] |
+| Limitations | [docs/limitations.md][limitations/limitations] |
+| Exit codes | [docs/reference.md][reference/exit-codes] |
+
+</details>
+
+[apps]: https://github.com/DenisovAV/litetune/blob/main/docs/apps.md
+[apps/load-it-in-your-app]: https://github.com/DenisovAV/litetune/blob/main/docs/apps.md#load-it-in-your-app
+[contributing]: https://github.com/DenisovAV/litetune/blob/main/CONTRIBUTING.md
+[data]: https://github.com/DenisovAV/litetune/blob/main/docs/data.md
+[data/your-data]: https://github.com/DenisovAV/litetune/blob/main/docs/data.md#your-data
+[formats]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md
+[formats/a-generation-bundle-for-a-qualcomm-npu-convert-litertlm---npu]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#a-generation-bundle-for-a-qualcomm-npu-convert-litertlm---npu
+[formats/a-litertlm-bundle-for-litert-lm-convert-litertlm]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm
+[formats/a-tool-calling-model-and-the-bundle-step]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#a-tool-calling-model-and-the-bundle-step
+[formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx
+[formats/decisions-as-lora-files-on-one-base-experimental]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#decisions-as-lora-files-on-one-base-experimental
+[formats/gemma-4-towers-drop-them-or-take-them-from-another-bundle]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#gemma-4-towers-drop-them-or-take-them-from-another-bundle
+[formats/measuring-it-on-the-phone-verify---backend-npu]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#measuring-it-on-the-phone-verify---backend-npu
+[formats/on-a-qualcomm-npu-convert-litertlm---npu]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#on-a-qualcomm-npu-convert-litertlm---npu
+[formats/on-a-qualcomm-phone-verify---backend-npu]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#on-a-qualcomm-phone-verify---backend-npu
+[formats/on-an-intel-npu-convert-litertlm---npu-ptllnl-and-verify---backend-npu]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#on-an-intel-npu-convert-litertlm---npu-ptllnl-and-verify---backend-npu
+[formats/recipes]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#recipes
+[limitations]: https://github.com/DenisovAV/litetune/blob/main/docs/limitations.md
+[limitations/known-to-be-broken]: https://github.com/DenisovAV/litetune/blob/main/docs/limitations.md#known-to-be-broken
+[limitations/limitations]: https://github.com/DenisovAV/litetune/blob/main/docs/limitations.md#limitations
+[limitations/limits-on-the-numbers]: https://github.com/DenisovAV/litetune/blob/main/docs/limitations.md#limits-on-the-numbers
+[limitations/not-built-yet]: https://github.com/DenisovAV/litetune/blob/main/docs/limitations.md#not-built-yet
+[measurements]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md
+[measurements/a-fifth-family-and-the-first-where-channelwise-four-bits-answered]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#a-fifth-family-and-the-first-where-channelwise-four-bits-answered
+[measurements/a-fourth-family-and-the-first-that-is-not-gemma]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#a-fourth-family-and-the-first-that-is-not-gemma
+[measurements/a-second-family-and-the-second-scorer]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#a-second-family-and-the-second-scorer
+[measurements/a-third-family-and-the-marker-the-vocabulary-did-not-know]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#a-third-family-and-the-marker-the-vocabulary-did-not-know
+[measurements/the-headline-numbers]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#the-headline-numbers
+[measurements/the-same-family-four-times-the-size]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#the-same-family-four-times-the-size
+[measurements/the-two-qwen-families-one-size-up]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#the-two-qwen-families-one-size-up
+[measurements/three-more-families-granite-41-minicpm5-and-qwen-35]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#three-more-families-granite-41-minicpm5-and-qwen-35
+[models]: https://github.com/DenisovAV/litetune/blob/main/docs/models.md
+[models/embeddinggemma-2-on-images]: https://github.com/DenisovAV/litetune/blob/main/docs/models.md#embeddinggemma-2-on-images
+[models/gemma-4-e2b-tuned-on-pictures]: https://github.com/DenisovAV/litetune/blob/main/docs/models.md#gemma-4-e2b-tuned-on-pictures
+[models/language-models]: https://github.com/DenisovAV/litetune/blob/main/docs/models.md#language-models
+[reference]: https://github.com/DenisovAV/litetune/blob/main/docs/reference.md
+[reference/exit-codes]: https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#exit-codes
+[reference/install-in-detail]: https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#install-in-detail
+[reference/other-flags-that-decide-something]: https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#other-flags-that-decide-something
+[reference/stage-environments]: https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#stage-environments
+[reference/training-progress-and---resume]: https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#training-progress-and---resume
+[reference/which-device-each-stage-uses]: https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#which-device-each-stage-uses
+[reference/which-runtime-each-version-measures-on]: https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#which-runtime-each-version-measures-on
+[reference/windows]: https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#windows
+[tasks]: https://github.com/DenisovAV/litetune/blob/main/docs/tasks.md
+[tasks/decisions-a-model-that-chooses-among-options]: https://github.com/DenisovAV/litetune/blob/main/docs/tasks.md#decisions-a-model-that-chooses-among-options
+[tasks/decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options]: https://github.com/DenisovAV/litetune/blob/main/docs/tasks.md#decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options
+[tasks/tool-calling-through-the-runtime]: https://github.com/DenisovAV/litetune/blob/main/docs/tasks.md#tool-calling-through-the-runtime
+[verify]: https://github.com/DenisovAV/litetune/blob/main/docs/verify.md
+[verify/what-it-knows-that-a-shell-script-does-not]: https://github.com/DenisovAV/litetune/blob/main/docs/verify.md#what-it-knows-that-a-shell-script-does-not
+[verify/which-rows-were-wrong]: https://github.com/DenisovAV/litetune/blob/main/docs/verify.md#which-rows-were-wrong

@@ -53,13 +53,27 @@ String _unescaped(String text) => text
 ///   `/measurements` and `CHANGELOG.md` is `/changelog`, fragment kept;
 /// - `README.md` is the repository's front page on GitHub, which renders it
 ///   and gives its headings the same anchors;
-/// - anything else in the repository is that path on GitHub's `main`.
+/// - anything else in the repository is that path on GitHub's `main`;
+/// - a URL to a file of this repository on GitHub's `main`
+///   (`https://github.com/DenisovAV/litetune/blob/main/docs/data.md`) is read
+///   as that file's path, so it lands on its page here as a relative link does.
 ///
 /// A `?query` on a repository path is dropped: GitHub ignores one on a file
 /// link (`?plain=1` aside, which shows the same file), and no page here reads
 /// one. A path that climbs out of the repository is refused: no file here can
 /// mean one, so it is a mistake in the file.
 String repoHref(String href, {required String source, required String page}) {
+  // This repository's own files on GitHub, written as URLs because PyPI
+  // shows README.md and cannot follow a relative link: the same file, read as
+  // a path from the repository root, so a page here links the page here.
+  const ownFiles = '$kRepositoryUrl/blob/main/';
+  if (href.startsWith(ownFiles)) {
+    return repoHref(
+      '/${href.substring(ownFiles.length)}',
+      source: source,
+      page: page,
+    );
+  }
   if (_hasScheme(href)) return href;
   final hash = href.indexOf('#');
   final beforeHash = hash < 0 ? href : href.substring(0, hash);

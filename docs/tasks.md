@@ -18,66 +18,11 @@ each example was right, so it does not know or care which task you brought.
 The README's classifier, scored `exact-text`, is such a task
 ([From your data to a shippable bundle](../README.md#from-your-data-to-a-shippable-bundle)).
 
-## A tool-calling model, and the bundle step
-
-FunctionGemma 270M, called with tools your application renders into every prompt
-— the first row under [Your data](data.md#your-data) has that shape. When the runtime
-renders the tools instead, see
-[Tool calling through the runtime](#tool-calling-through-the-runtime).
-
-```bash
-# 1. Validate and split the data. Seconds.
-#    Without --tokenizer it cannot measure token lengths, so it splits the file
-#    and exits 4 — "could not check" — rather than implying the rows all fit.
-litetune prepare --data raw.jsonl --output-dir data --context-length 1024 \
-                 --tokenizer google/functiongemma-270m-it
-
-# 2. Fine-tune. Chooses CUDA, then MPS on a Mac, then CPU.
-#    On a CPU add --dtype float32: on the one CPU measured, bfloat16 ran single-threaded.
-#    Declare the prompt mode rather than leave it to be read off the prompts:
-#    these carry FunctionGemma's control tokens, so prerendered. It is recorded
-#    beside the checkpoint, where steps 4 and 5 take it from.
-litetune tune --model google/functiongemma-270m-it --data data/train.jsonl \
-              --output-dir tuned --method lora --prompt-mode prerendered \
-              --revision <commit-sha>
-
-# 3. Convert, sweeping recipes rather than trusting a default.
-litetune convert litertlm --model tuned/model --output-dir artifacts \
-                 --recipe dynamic_wi8_afp32 --recipe weight_only_wi8_afp32
-
-# 4. Compare the converted model with its float twin.
-#    `convert litertlm` names the artifact; look the filename up rather than build it.
-#    The prompt mode is read from the record step 2 left beside tuned/model,
-#    and a --prompt-mode that disagrees with it is refused.
-litetune verify --model artifacts/weight_only_wi8_afp32/<name>.litertlm \
-                --reference tuned/model --data data/heldout.jsonl \
-                --json > manifest.json
-
-# 5. Package the artifact with what was measured about it.
-litetune bundle --output-dir bundle \
-                --model artifacts/weight_only_wi8_afp32/<name>.litertlm \
-                --declarations tools.json \
-                --base-model google/functiongemma-270m-it \
-                --base-model-revision <commit-sha> \
-                --adapter tuned/adapter \
-                --train-metrics tuned/metrics.json \
-                --verify-manifest manifest.json
-```
-
-- `tools.json` is the list of tools the model is called with, as OpenAI function
-  objects: the declarations your application renders into its prompts. `bundle`
-  carries it as `declarations.json`; [Tool calling through the
-  runtime](#tool-calling-through-the-runtime) says what the file may hold.
-- `<commit-sha>` is a Hugging Face Hub commit of `google/functiongemma-270m-it`:
-  step 2 trains from it and step 5 records it, so the bundle names the weights it
-  started from. `main` and the other branch names litetune knows (`master`,
-  `develop` and the like, or `refs/heads/…`) are refused, and a revision that is
-  not a full commit sha is recorded as a weaker pin; see `--base-model-revision`
-  under [Other flags](reference.md#other-flags-that-decide-something).
-
 ## Tool calling through the runtime
 
-The tool-calling example above renders the declarations into every prompt itself. The
+The tool-calling example in
+[What you ship](formats.md#a-tool-calling-model-and-the-bundle-step), with every
+step and `bundle`, renders the declarations into every prompt itself. The
 other way is to let the runtime do it: bare prompts, and the declarations passed
 as a file to `create_conversation(tools=...)`. Then they are an input to every
 stage, not only to `bundle`:
@@ -148,39 +93,9 @@ the declared property order, and an argument out of it is dropped from the
 call. So a `runtime_rendered` bundle ships its declarations in the order the
 model learned, and its contract's `declarations_sha256` names that list.
 
-**Who serves it this way.** LiteRT-LM's Python API, as
-`create_conversation(tools=...)` handed each entry of the bundle's
-`declarations.json` whole, `{"type": "function", ...}` — which is how `verify`
-asks. A Python function handed as a tool gets a schema the binding writes
-itself, and does not render what was trained. Constrained decoding is off
-unless you pass a `ConstrainedDecodingConfig` that enables it. Automatic tool
-calling is on unless you turn it off: with it on, the binding runs the tools
-itself and loops until the model answers in prose, so you are never handed the
-call; `verify` measures with it off.
-
-On Kotlin, an `OpenApiTool` returning each entry's `function` object from the
-bundle's `declarations.json` — not the whole `{"type": "function", ...}` entry,
-which it refuses — registered in the file's order. Parse the file into a JSON
-object that keeps its keys' order and hand it on; a data class serialised back
-out can reorder the keys. The reflection-based `@Tool` path writes its own keys,
-order and `nullable`, so it renders what was trained only for a tool declared
-with no `parameters` at all. Constrained decoding there is
-`ExperimentalFlags.enableConversationConstrainedDecoding`, off by default and
-global to the process, read when a conversation is created. Automatic tool
-calling is on by default in Kotlin too; turn it off to be handed the call. Up
-to LiteRT-LM 0.16.1 the runtime reads every number in a call as a double, so an
-integer argument arrives as `7.0`; from 0.17.1 an integer that fits in 64 bits
-arrives as one (`fc_parser.rs`). Read it as a number either way.
-
-flutter_gemma uses this path for FunctionGemma on a `.litertlm` from core 1.8.4
-with `flutter_gemma_litertlm` 1.7.1: it hands the runtime the declarations
-(`_nativeToolsJson` in `lib/src/ffi/ffi_inference_model.dart`) and creates the
-conversation with constrained decoding on (`lib/src/ffi/litert_lm_client.dart`),
-so the grammar-on number is its path; releases before core 1.8.4 render
-FunctionGemma's declarations in Dart and are not served the way it is measured.
-`flutter_gemma_litertlm` 1.8.0 ships LiteRT-LM 0.17.1; `flutter_edge_ai_litertlm`
-1.22.0 runs LiteRT-LM 0.20.0 (its CHANGELOG; the native tag is `native-v0.20.0`), the
-runtime this litetune verifies on.
+**Who serves it this way** — LiteRT-LM's Python and Kotlin APIs and
+flutter_gemma — is under
+[Serving a tool-calling model](apps.md#serving-a-tool-calling-model).
 
 **`verify` picks the path from the model, not from a flag.** With declarations
 and a family whose runtime renders them, it asks the runtime for a structured

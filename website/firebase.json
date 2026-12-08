@@ -10,13 +10,6 @@
       "packages/**"
     ],
     "cleanUrls": true,
-    "redirects": [
-      {
-        "source": "/docs",
-        "destination": "/docs/data",
-        "type": 302
-      }
-    ],
     "trailingSlash": false,
     "headers": [
       {

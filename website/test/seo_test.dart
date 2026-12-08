@@ -47,6 +47,7 @@ final _routes = {
   ModelsTab.embeddings.path,
   '/changelog',
   '/measurements',
+  '/docs',
   for (final entry in kDocs) entry.path,
   kLlmsTxtPath,
   kLlmsFullTxtPath,
@@ -68,6 +69,7 @@ final _pages = {
   ModelsTab.embeddings.path: (kEmbeddingsTitle, kEmbeddingsDescription),
   '/changelog': (kChangelogTitle, kChangelogDescription),
   '/measurements': (kMeasurementsTitle, kMeasurementsDescription),
+  '/docs': (kDocsOverviewTitle, kDocsOverviewDescription),
   for (final entry in kDocs)
     entry.path: (kDocsTitles[entry.name]!, kDocsDescriptions[entry.name]!),
 };

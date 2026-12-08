@@ -44,6 +44,7 @@ class NotFoundPage extends StatelessComponent {
   /// [links], then every docs page in reading order.
   List<(String, String)> get allLinks => [
     ...links,
+    ('/docs', 'Docs: every page, in reading order'),
     for (final entry in kDocs)
       (entry.path, 'Docs: ${docsTitles[entry.name] ?? entry.name}'),
   ];

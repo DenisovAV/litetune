@@ -126,6 +126,15 @@ final String kEmbeddingsDescription =
     'decider on text or pictures, written into a .litertlm and checked '
     'against float on CPU, GPU and NPU.';
 
+/// `/docs`, the overview: the eight pages in reading order, named by what
+/// README.md's *Docs* list names them for.
+const String kDocsOverviewTitle =
+    'litetune docs: data, models, tasks, formats, apps, verify';
+
+const String kDocsOverviewDescription =
+    'The litetune docs in reading order: your data, models and inputs, tasks, '
+    'what you ship, loading it in an app, verify, limitations and reference.';
+
 /// Each docs page's `<title>` and description, by the file's name in
 /// `docs/` (`lib/docs/docs_index.dart`). Each says what question its page
 /// answers, in the words of README.md's *Docs* list and the file's own

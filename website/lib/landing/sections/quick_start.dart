@@ -11,7 +11,7 @@ import '../../theme/brand.dart';
 /// a flag renamed there fails the site's tests instead of leaving this block
 /// quietly wrong. The example is four of the five commands; `bundle`, the
 /// fifth, packages a model with the tools it is called with, and the docs show
-/// it on a tool-calling model (`docs/tasks.md`, *A tool-calling model, and the
+/// it on a tool-calling model (`docs/formats.md`, *A tool-calling model, and the
 /// bundle step*), which is where [bundleStepPath] sends the reader.
 class QuickStart extends StatelessComponent {
   const QuickStart({super.key});
@@ -24,7 +24,7 @@ class QuickStart extends StatelessComponent {
 
   /// The fifth command, `bundle`, on the docs page that walks through it.
   static const bundleStepPath =
-      '/docs/tasks#a-tool-calling-model-and-the-bundle-step';
+      '/docs/formats#a-tool-calling-model-and-the-bundle-step';
 
   /// README, *A classifier: text in, one label out*, and the caption of its
   /// recording ("google/gemma-3-270m-it, LoRA, 2,800 banking77 rows"). Leaving

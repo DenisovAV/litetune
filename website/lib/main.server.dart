@@ -3,8 +3,8 @@
 /// one HTML file per route -- `build/jaspr/index.html`,
 /// `build/jaspr/models/index.html`, `build/jaspr/models/embeddings/index.html`,
 /// `build/jaspr/changelog/index.html` and
-/// `build/jaspr/measurements/index.html`, one
-/// `build/jaspr/docs/<name>/index.html` per file in `docs/` -- two text files,
+/// `build/jaspr/measurements/index.html`, `build/jaspr/docs/index.html`,
+/// one `build/jaspr/docs/<name>/index.html` per file in `docs/` -- two text files,
 /// `build/jaspr/llms.txt` and `build/jaspr/llms-full.txt` (`lib/llms_txt.dart`),
 /// and `build/jaspr/404.html`, which Firebase Hosting serves for an address
 /// the site does not have.
@@ -17,6 +17,7 @@ import 'package:jaspr_router/jaspr_router.dart';
 
 import 'changelog/changelog_page.dart';
 import 'docs/docs_index.dart';
+import 'docs/docs_overview.dart';
 import 'docs/docs_page.dart';
 import 'landing/landing_page.dart';
 import 'llms_txt.dart';
@@ -198,6 +199,31 @@ void main() {
               body: MeasurementsPage(
                 version: packageVersion,
                 markdown: measurementsMarkdown,
+              ),
+            ),
+          ),
+        ),
+        Route(
+          path: DocsOverview.path,
+          builder: (context, state) => _Dated(
+            DocsOverview.path,
+            Document(
+              title: kDocsOverviewTitle,
+              lang: 'en',
+              meta: const {'description': kDocsOverviewDescription},
+              head: [
+                ...fontLinks(),
+                ...seoHead(
+                  title: kDocsOverviewTitle,
+                  description: kDocsOverviewDescription,
+                  version: packageVersion,
+                  path: DocsOverview.path,
+                ),
+              ],
+              body: DocsOverview(
+                version: packageVersion,
+                titles: docsTitles,
+                summaries: docsSummaries,
               ),
             ),
           ),

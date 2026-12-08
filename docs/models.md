@@ -19,18 +19,18 @@ with that checkpoint's conversion cost; the twelve are listed under
 
 | model | measured end to end | `convert litertlm` | `convert onnx` | decision LoRA files | NPU (Qualcomm) | pictures | audio |
 |---|---|---|---|---|---|---|---|
-| FunctionGemma 270M | [yes](../MEASUREMENTS.md#the-headline-numbers) | yes | refused ([why](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention, MLP | refused ([why](limitations.md#not-built-yet)) | no | no |
-| Gemma 3 270M | [yes](../MEASUREMENTS.md#a-second-family-and-the-second-scorer) | yes | yes | attention, MLP | yes | no | no |
-| Gemma 3 1B | [yes](../MEASUREMENTS.md#the-same-family-four-times-the-size) | yes | yes | attention, MLP | no | no | no |
-| Gemma 4 E2B | [yes](../MEASUREMENTS.md#a-third-family-and-the-marker-the-vocabulary-did-not-know) | yes, the variant named | refused ([why](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention only | no ([why](limitations.md#known-to-be-broken)) | `google/gemma-4-E2B-it` only | `google/gemma-4-E2B-it` only |
-| Gemma 4 E4B | no | yes, the variant named | refused ([why](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | refused ([why](formats.md#decisions-as-lora-files-on-one-base-experimental)) | no ([why](limitations.md#known-to-be-broken)) | no | no |
-| Qwen3 0.6B | [yes](../MEASUREMENTS.md#a-fourth-family-and-the-first-that-is-not-gemma) | yes | yes | attention, MLP | yes | no | no |
-| Qwen3 1.7B | [yes](../MEASUREMENTS.md#the-two-qwen-families-one-size-up) | yes | yes | attention, MLP | no | no | no |
-| Qwen2.5 0.5B Instruct | [yes](../MEASUREMENTS.md#a-fifth-family-and-the-first-where-channelwise-four-bits-answered) | yes | yes | attention, MLP | yes | no | no |
-| Qwen2.5 1.5B Instruct | [yes](../MEASUREMENTS.md#the-two-qwen-families-one-size-up) | yes | yes | attention, MLP | no | no | no |
-| Qwen 3.5 | [0.8B and 2B](../MEASUREMENTS.md#three-more-families-granite-41-minicpm5-and-qwen-35) | yes | refused ([why](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention, MLP | no | no | no |
-| MiniCPM5 1B | [yes](../MEASUREMENTS.md#three-more-families-granite-41-minicpm5-and-qwen-35) | yes | refused ([why](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention, MLP | yes | no | no |
-| Granite 4.1 3B | [yes](../MEASUREMENTS.md#three-more-families-granite-41-minicpm5-and-qwen-35) | yes | no | refused ([why](formats.md#decisions-as-lora-files-on-one-base-experimental)) | no | no | no |
+| FunctionGemma 270M | [yes][measurements/the-headline-numbers] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | refused ([why][limitations/not-built-yet]) | no | no |
+| Gemma 3 270M | [yes][measurements/a-second-family-and-the-second-scorer] | yes | yes | attention, MLP | yes | no | no |
+| Gemma 3 1B | [yes][measurements/the-same-family-four-times-the-size] | yes | yes | attention, MLP | no | no | no |
+| Gemma 4 E2B | [yes][measurements/a-third-family-and-the-marker-the-vocabulary-did-not-know] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention only | no ([why][limitations/known-to-be-broken]) | `google/gemma-4-E2B-it` only | `google/gemma-4-E2B-it` only |
+| Gemma 4 E4B | no | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/decisions-as-lora-files-on-one-base-experimental]) | no ([why][limitations/known-to-be-broken]) | no | no |
+| Qwen3 0.6B | [yes][measurements/a-fourth-family-and-the-first-that-is-not-gemma] | yes | yes | attention, MLP | yes | no | no |
+| Qwen3 1.7B | [yes][measurements/the-two-qwen-families-one-size-up] | yes | yes | attention, MLP | no | no | no |
+| Qwen2.5 0.5B Instruct | [yes][measurements/a-fifth-family-and-the-first-where-channelwise-four-bits-answered] | yes | yes | attention, MLP | yes | no | no |
+| Qwen2.5 1.5B Instruct | [yes][measurements/the-two-qwen-families-one-size-up] | yes | yes | attention, MLP | no | no | no |
+| Qwen 3.5 | [0.8B and 2B][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | no | no | no |
+| MiniCPM5 1B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | yes | no | no |
+| Granite 4.1 3B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | no | refused ([why][formats/decisions-as-lora-files-on-one-base-experimental]) | no | no | no |
 
 - **`convert litertlm`**: the export flags each family needs are in the table
   under [What it knows](verify.md#what-it-knows-that-a-shell-script-does-not). The Gemma 3,
@@ -456,3 +456,16 @@ What has been measured is in
 [MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-e2b-tuned-on-audio-clips-speech-commands):
 a reference of 0.9284 on 656 held-out clips, an int8 bundle 0.0168 below it and a
 float32 bundle 0.0183 below it.
+
+[formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]: formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx
+[formats/decisions-as-lora-files-on-one-base-experimental]: formats.md#decisions-as-lora-files-on-one-base-experimental
+[limitations/known-to-be-broken]: limitations.md#known-to-be-broken
+[limitations/not-built-yet]: limitations.md#not-built-yet
+[measurements/a-fifth-family-and-the-first-where-channelwise-four-bits-answered]: ../MEASUREMENTS.md#a-fifth-family-and-the-first-where-channelwise-four-bits-answered
+[measurements/a-fourth-family-and-the-first-that-is-not-gemma]: ../MEASUREMENTS.md#a-fourth-family-and-the-first-that-is-not-gemma
+[measurements/a-second-family-and-the-second-scorer]: ../MEASUREMENTS.md#a-second-family-and-the-second-scorer
+[measurements/a-third-family-and-the-marker-the-vocabulary-did-not-know]: ../MEASUREMENTS.md#a-third-family-and-the-marker-the-vocabulary-did-not-know
+[measurements/the-headline-numbers]: ../MEASUREMENTS.md#the-headline-numbers
+[measurements/the-same-family-four-times-the-size]: ../MEASUREMENTS.md#the-same-family-four-times-the-size
+[measurements/the-two-qwen-families-one-size-up]: ../MEASUREMENTS.md#the-two-qwen-families-one-size-up
+[measurements/three-more-families-granite-41-minicpm5-and-qwen-35]: ../MEASUREMENTS.md#three-more-families-granite-41-minicpm5-and-qwen-35

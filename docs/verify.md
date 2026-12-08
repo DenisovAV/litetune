@@ -1,20 +1,19 @@
 # What verify checks, and what litetune checks for you
 
-`verify` compares a converted model with the float model it came from, on held-out
-rows; `bundle` packages the model with what `verify` measured
-([Exit codes](reference.md#exit-codes) has the verdicts).
-
-**`verify` and `bundle` are what make it trustworthy.** `--reference` is the **float
-twin**: the same weights before conversion. That is what makes the difference
-between the two the conversion cost rather than a mixture of that and whatever
-training did. Point it at a different checkpoint — an untuned base, say — and
-pass `--reference-role untuned_base`, and both the training gain and the
-conversion cost come back unavailable, because one number cannot separate two
-effects.
+`verify` compares a converted model with its **float twin** — the same weights
+before conversion, passed as `--reference` — on held-out rows. That is what makes
+the difference between the two the conversion cost rather than a mixture of that
+and whatever training did, and the verdict is the exit code
+([Exit codes](reference.md#exit-codes)). Point it at a different checkpoint — an
+untuned base, say — and pass `--reference-role untuned_base`, and both the
+training gain and the conversion cost come back unavailable, because one number
+cannot separate two effects.
 
 If you already have a `.litertlm` and the checkpoint it came from, `verify` runs on
-its own. To see which held-out rows the converted model got wrong, add
-`--dump-rows rows.jsonl` to `verify`: [Which rows were wrong](#which-rows-were-wrong).
+its own; `--dump-rows rows.jsonl` lists the rows the converted model got wrong
+([Which rows were wrong](#which-rows-were-wrong)). Packaging the model with what
+`verify` measured is `bundle`'s job:
+[A tool-calling model, and the bundle step](formats.md#a-tool-calling-model-and-the-bundle-step).
 
 ## Which rows were wrong
 

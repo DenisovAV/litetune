@@ -1,7 +1,7 @@
 import 'package:jaspr/dom.dart';
 import 'package:jaspr/jaspr.dart';
 
-import '../../docs/docs_index.dart';
+import '../../docs/docs_overview.dart';
 import '../../theme/brand.dart';
 
 class SiteFooter extends StatelessComponent {
@@ -25,7 +25,7 @@ class SiteFooter extends StatelessComponent {
         ]),
       ]),
       nav(classes: 'nav-links foot-links', [
-        a(href: kDocs.first.path, [Component.text('Docs')]),
+        a(href: DocsOverview.path, [Component.text('Docs')]),
         a(href: '/models', [Component.text('Models')]),
         a(href: '/changelog', [Component.text('Changelog')]),
         _link('https://github.com/DenisovAV/litetune', 'GitHub'),

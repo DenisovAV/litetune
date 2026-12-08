@@ -88,7 +88,18 @@ for md in "$DOCS_DIR"/*.md; do
     fail "$page/index.html links a .md file by a relative path"
   fi
 done
-for html in "$BUILD_DIR"/docs/*/index.html "$BUILD_DIR/measurements/index.html"; do
+# The overview at /docs (lib/docs/docs_overview.dart): it must list every
+# docs page, since a file in docs/ is a page and the overview is where the
+# nav's "Docs" goes.
+OVERVIEW="$BUILD_DIR/docs/index.html"
+sed -n '/<[Bb][Oo][Dd][Yy]/,$p' "$OVERVIEW" 2>/dev/null \
+  | grep -c 'class="docs-overview-list"' >/dev/null \
+  || fail "docs/index.html is missing or rendered no overview"
+for md in "$DOCS_DIR"/*.md; do
+  grep -q "href=\"/docs/$(basename "$md" .md)\"" "$OVERVIEW" \
+    || fail "docs/index.html does not list docs/$(basename "$md")"
+done
+for html in "$OVERVIEW" "$BUILD_DIR"/docs/*/index.html "$BUILD_DIR/measurements/index.html"; do
   [ -s "$html" ] || fail "${html#"$BUILD_DIR"/} is missing or empty"
   # One grep on the file, no pipe: see the `grep -c` note above.
   if grep -q 'href="#' "$html"; then

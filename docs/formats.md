@@ -14,7 +14,7 @@ In reading order:
 ## A `.litertlm` bundle for LiteRT-LM: `convert litertlm`
 
 The primary output, and the one both the README's classifier and the tool-calling
-example ([What the model does](tasks.md#a-tool-calling-model-and-the-bundle-step)) make: one `.litertlm` per
+example ([below](#a-tool-calling-model-and-the-bundle-step)) make: one `.litertlm` per
 recipe, under `<output-dir>/<recipe>/`, its path printed in `convert litertlm`'s
 summary. LiteRT-LM loads it natively on Android, iOS, macOS, Linux and Windows, on
 the CPU or the GPU; which apps load it is under
@@ -44,7 +44,7 @@ explained under [What it knows](verify.md#what-it-knows-that-a-shell-script-does
 
 **What travels beside it.** A bundle is model, declarations, contract and report,
 because the last three cannot be recovered from the file: `bundle`
-([the tool-calling example](tasks.md#a-tool-calling-model-and-the-bundle-step))
+([the tool-calling example](#a-tool-calling-model-and-the-bundle-step))
 writes the tool declarations as `declarations.json` (it asks for `--declarations` for
 every model but a decision model), and a `contract.json` with
 the prompt mode the model must be called in, its stop tokens, the base model and
@@ -90,6 +90,63 @@ resolves, and how much does not follow from its family or its parameter count:
 3.50 points on Qwen3-0.6B, 7.67 on Qwen2.5-0.5B, 8.83 on Gemma 3 1B and 34.83 on
 the 270M** — see [MEASUREMENTS.md](../MEASUREMENTS.md) for the intervals, the
 refusals and what those numbers do not establish.
+
+## A tool-calling model, and the bundle step
+
+FunctionGemma 270M, called with tools your application renders into every prompt
+— the first row under [Your data](data.md#your-data) has that shape. When the runtime
+renders the tools instead, see
+[Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime).
+
+```bash
+# 1. Validate and split the data. Seconds.
+#    Without --tokenizer it cannot measure token lengths, so it splits the file
+#    and exits 4 — "could not check" — rather than implying the rows all fit.
+litetune prepare --data raw.jsonl --output-dir data --context-length 1024 \
+                 --tokenizer google/functiongemma-270m-it
+
+# 2. Fine-tune. Chooses CUDA, then MPS on a Mac, then CPU.
+#    On a CPU add --dtype float32: on the one CPU measured, bfloat16 ran single-threaded.
+#    Declare the prompt mode rather than leave it to be read off the prompts:
+#    these carry FunctionGemma's control tokens, so prerendered. It is recorded
+#    beside the checkpoint, where steps 4 and 5 take it from.
+litetune tune --model google/functiongemma-270m-it --data data/train.jsonl \
+              --output-dir tuned --method lora --prompt-mode prerendered \
+              --revision <commit-sha>
+
+# 3. Convert, sweeping recipes rather than trusting a default.
+litetune convert litertlm --model tuned/model --output-dir artifacts \
+                 --recipe dynamic_wi8_afp32 --recipe weight_only_wi8_afp32
+
+# 4. Compare the converted model with its float twin.
+#    `convert litertlm` names the artifact; look the filename up rather than build it.
+#    The prompt mode is read from the record step 2 left beside tuned/model,
+#    and a --prompt-mode that disagrees with it is refused.
+litetune verify --model artifacts/weight_only_wi8_afp32/<name>.litertlm \
+                --reference tuned/model --data data/heldout.jsonl \
+                --json > manifest.json
+
+# 5. Package the artifact with what was measured about it.
+litetune bundle --output-dir bundle \
+                --model artifacts/weight_only_wi8_afp32/<name>.litertlm \
+                --declarations tools.json \
+                --base-model google/functiongemma-270m-it \
+                --base-model-revision <commit-sha> \
+                --adapter tuned/adapter \
+                --train-metrics tuned/metrics.json \
+                --verify-manifest manifest.json
+```
+
+- `tools.json` is the list of tools the model is called with, as OpenAI function
+  objects: the declarations your application renders into its prompts. `bundle`
+  carries it as `declarations.json`; [Tool calling through the
+  runtime](tasks.md#tool-calling-through-the-runtime) says what the file may hold.
+- `<commit-sha>` is a Hugging Face Hub commit of `google/functiongemma-270m-it`:
+  step 2 trains from it and step 5 records it, so the bundle names the weights it
+  started from. `main` and the other branch names litetune knows (`master`,
+  `develop` and the like, or `refs/heads/…`) are refused, and a revision that is
+  not a full commit sha is recorded as a weaker pin; see `--base-model-revision`
+  under [Other flags](reference.md#other-flags-that-decide-something).
 
 ## An ONNX folder for onnxruntime-genai: `convert onnx`
 

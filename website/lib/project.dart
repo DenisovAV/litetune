@@ -14,6 +14,7 @@ library;
 import 'dart:io';
 
 import 'docs/docs_index.dart';
+import 'docs/docs_overview.dart';
 import 'repo_markdown.dart';
 
 /// The repository root, found from the working directory `jaspr build` runs in.
@@ -129,6 +130,12 @@ final Map<String, String> docsTitles = {
     }(),
 };
 
+/// Each docs page's line from README.md's *Docs* list, by name: what `/docs`
+/// says about it. Refuses a README that lists no line for a page.
+final Map<String, String> docsSummaries = DocsOverview.summariesIn(
+  readmeMarkdown,
+);
+
 /// What each page in `sitemap.xml` is rendered from, as paths relative to the
 /// repository root: the page's own code, the markdown it renders if any, and
 /// `seo.dart`, which holds every page's title and description. `/` also takes
@@ -154,6 +161,15 @@ final Map<String, List<String>> pageSources = {
   '/measurements': [
     'MEASUREMENTS.md',
     'website/lib/measurements',
+    'website/lib/repo_markdown.dart',
+    'website/lib/seo.dart',
+  ],
+  // The overview: its lines are README.md's, its titles the files' own; like
+  // a docs page it leaves the other files out, which would re-date it with
+  // every edit to any of them.
+  DocsOverview.path: [
+    'README.md',
+    'website/lib/docs',
     'website/lib/repo_markdown.dart',
     'website/lib/seo.dart',
   ],

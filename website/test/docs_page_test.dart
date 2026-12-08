@@ -8,7 +8,11 @@ import 'dart:io';
 import 'package:jaspr/server.dart';
 import 'package:litetune_website/changelog/changelog_page.dart';
 import 'package:litetune_website/docs/docs_index.dart';
+import 'package:litetune_website/docs/docs_overview.dart';
 import 'package:litetune_website/docs/docs_page.dart';
+import 'package:litetune_website/landing/sections/nav_bar.dart';
+import 'package:litetune_website/landing/sections/quick_start.dart';
+import 'package:litetune_website/landing/sections/site_footer.dart';
 import 'package:litetune_website/measurements/measurements_page.dart';
 import 'package:litetune_website/project.dart';
 import 'package:litetune_website/repo_markdown.dart';
@@ -112,6 +116,13 @@ void main() {
         ),
       '/measurements': await _render(
         MeasurementsPage(version: packageVersion, markdown: measurements),
+      ),
+      DocsOverview.path: await _render(
+        DocsOverview(
+          version: packageVersion,
+          titles: docsTitles,
+          summaries: docsSummaries,
+        ),
       ),
     };
     targets = {
@@ -346,15 +357,112 @@ void main() {
         '$kRepositoryUrl/blob/main/src/x.py#L3',
       );
       expect(from('docs/tasks.md', '?x#a'), '/docs/tasks#a');
+      expect(
+        from('README.md', '$kRepositoryUrl/blob/main/docs/data.md#your-data'),
+        '/docs/data#your-data',
+      );
+      expect(
+        from('README.md', '$kRepositoryUrl/blob/main/MEASUREMENTS.md'),
+        '/measurements',
+      );
+      expect(
+        from('README.md', '$kRepositoryUrl/blob/main/CONTRIBUTING.md'),
+        '$kRepositoryUrl/blob/main/CONTRIBUTING.md',
+      );
     });
   });
 
-  test('firebase.json sends /docs to the first page in reading order', () {
-    final config = jsonDecode(File('firebase.json').readAsStringSync()) as Map;
-    final redirects = (config['hosting'] as Map)['redirects'] as List;
-    final docs = redirects.cast<Map>().where((r) => r['source'] == '/docs');
-    expect(docs, hasLength(1));
-    expect(docs.single['destination'], kDocs.first.path);
+  group('the overview at /docs', () {
+    test('lists exactly the docs pages, in order, with the README lines', () {
+      final html = pages[DocsOverview.path]!;
+      final list = RegExp(
+        r'<ol class="docs-overview-list">(.*?)</ol>',
+        dotAll: true,
+      ).firstMatch(html)!.group(1)!;
+      expect(_hrefs(list), [for (final entry in kDocs) entry.path]);
+      final summaries = DocsOverview.summariesIn(readme);
+      for (final entry in kDocs) {
+        expect(list, contains(docsTitles[entry.name]));
+        expect(
+          list,
+          contains(DocsOverview.renderSummary(summaries[entry.name]!)),
+        );
+      }
+      expect(docsSummaries, summaries);
+    });
+
+    test(
+      'points to the README quickstart and the first page, nothing else',
+      () {
+        final html = pages[DocsOverview.path]!;
+        final start = RegExp(
+          r'<p class="docs-start">(.*?)</p>',
+          dotAll: true,
+        ).firstMatch(html)!.group(1)!;
+        expect(_hrefs(start), [QuickStart.readmeUrl, kDocs.first.path]);
+      },
+    );
+
+    test('refuses a README whose Docs list leaves a page out', () {
+      final cut = readme.replaceAll(
+        RegExp(
+          '^- \\[${RegExp.escape(docsTitles['limitations']!)}\\].*\$',
+          multiLine: true,
+        ),
+        '',
+      );
+      expect(cut, isNot(equals(readme)));
+      expect(() => DocsOverview.summariesIn(cut), throwsStateError);
+      expect(() => DocsOverview.summariesIn('# x\n'), throwsStateError);
+    });
+
+    test('reads inline and reference-style bullets alike', () {
+      final names = [for (final entry in kDocs) entry.name];
+      final lines = [
+        for (final (i, name) in names.indexed)
+          i.isEven
+              ? '- [T$i](docs/$name.md): line $i'
+              : '- [T$i][$name]: line $i with `code` and [a link][$name]',
+      ];
+      final defs = [
+        for (final name in names)
+          '[$name]: https://github.com/DenisovAV/litetune/blob/main/docs/$name.md',
+      ];
+      final fake =
+          '# x\n\n## Docs\n\n${lines.join('\n')}\n\n## Next\n\n'
+          '${defs.join('\n')}\n';
+      final summaries = DocsOverview.summariesIn(fake);
+      expect(summaries.keys, names);
+      expect(DocsOverview.renderSummary(summaries[names[0]]!), 'line 0');
+      expect(
+        DocsOverview.renderSummary(summaries[names[1]]!),
+        'line 1 with <code>code</code> and '
+        '<a href="/docs/${names[1]}">a link</a>',
+      );
+    });
+
+    test('is not in the pager, which starts at the first page', () {
+      final first = pages[kDocs.first.path]!;
+      final pager = RegExp(
+        r'<nav class="docs-pager"[^>]*>(.*?)</nav>',
+        dotAll: true,
+      ).firstMatch(first)!.group(1)!;
+      expect(_hrefs(pager), [kDocs[1].path]);
+    });
+
+    test('is what the site nav and footer link as Docs', () async {
+      for (final component in [
+        const NavBar(version: '0.0.0'),
+        const SiteFooter(),
+      ]) {
+        final html = await _render(component);
+        expect(html, contains('href="/docs">Docs</a>'));
+      }
+      expect(
+        File('firebase.json').readAsStringSync(),
+        isNot(contains('redirects')),
+      );
+    });
   });
 
   group('the docs nav', () {
@@ -367,16 +475,9 @@ void main() {
               file.uri.pathSegments.last.replaceAll('.md', ''),
         };
         expect({for (final entry in kDocs) entry.name}, onDisk);
-        // README's *Docs* list is the reading order: the docs/ links in it,
-        // as relative or as GitHub links, in the order they come.
-        final start = readme.indexOf('\n## Docs\n');
-        expect(start, greaterThanOrEqualTo(0), reason: 'README has no ## Docs');
-        final end = readme.indexOf('\n## ', start + 1);
-        final section = readme.substring(start, end < 0 ? readme.length : end);
-        final order = <String>[];
-        for (final m in RegExp(r'docs/([a-z_-]+)\.md').allMatches(section)) {
-          if (!order.contains(m.group(1))) order.add(m.group(1)!);
-        }
+        // README's *Docs* list is the reading order: its bullets, inline or
+        // reference-style, in the order they come.
+        final order = DocsOverview.summariesIn(readme).keys.toList();
         expect([for (final entry in kDocs) entry.name], order);
       },
     );
@@ -388,7 +489,10 @@ void main() {
           r'<nav class="docs-nav"[^>]*>(.*?)</nav>',
           dotAll: true,
         ).firstMatch(html)!.group(1)!;
-        expect(_hrefs(nav), [for (final other in kDocs) other.path]);
+        expect(_hrefs(nav), [
+          DocsOverview.path,
+          for (final other in kDocs) other.path,
+        ]);
         final current = [
           for (final tag in _anchors(nav))
             if (tag.contains('aria-current="page"')) _hrefs(tag).single,

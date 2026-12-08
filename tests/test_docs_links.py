@@ -18,7 +18,7 @@ FILES = [ROOT / "README.md", ROOT / "MEASUREMENTS.md", ROOT / "CHANGELOG.md"] + 
     (ROOT / "docs").glob("*.md")
 )
 _HEADING = re.compile(r"^(#{1,6}) (.+?)\s*$")
-_LINK = re.compile(r"\]\(([^)\s]+)\)")
+_LINK = re.compile(r"\]\(([^)\s]+)\)|^\[[^\]]+\]:\s*(\S+)", re.MULTILINE)
 _BLOB = "https://github.com/DenisovAV/litetune/blob/main/"
 
 
@@ -63,7 +63,8 @@ def test_every_link_between_the_markdown_files_resolves() -> None:
     broken = []
     for source in FILES:
         for match in _LINK.finditer(source.read_text(encoding="utf-8")):
-            url = match.group(1)
+            # An inline link, or a reference definition `[label]: url`.
+            url = match.group(1) or match.group(2)
             if url.startswith(_BLOB):
                 # The README's links: absolute, because PyPI renders it and cannot
                 # resolve a relative one. They name files in this repository.
@@ -91,10 +92,22 @@ def _matrix(text: str) -> list[str]:
 
 def test_the_readme_matrix_is_the_models_page_matrix() -> None:
     """The language-model matrix is printed twice, in the README and on the models
-    page; the README's links are absolute, the page's relative to it."""
+    page, with the same reference labels; each file defines them for itself."""
     readme = _matrix((ROOT / "README.md").read_text(encoding="utf-8"))
     page = _matrix((ROOT / "docs" / "models.md").read_text(encoding="utf-8"))
-    page = [row.replace("](../MEASUREMENTS.md", f"]({_BLOB}MEASUREMENTS.md") for row in page]
-    page = [re.sub(r"\]\(([a-z]+\.md)", rf"]({_BLOB}docs/\1", row) for row in page]
-    page = [row.replace("](#", f"]({_BLOB}docs/models.md#") for row in page]
     assert readme == page
+
+
+def test_every_reference_label_is_defined() -> None:
+    """A `[text][label]` with no `[label]: url` renders as literal brackets."""
+    missing = []
+    for source in FILES:
+        text = source.read_text(encoding="utf-8")
+        # Code is not markdown: drop fenced blocks and inline code spans.
+        text = re.sub(r"^```.*?^```", "", text, flags=re.M | re.S)
+        text = re.sub(r"`[^`\n]*`", "", text)
+        defined = {m.group(1).lower() for m in re.finditer(r"^\[([^\]]+)\]:", text, re.M)}
+        for m in re.finditer(r"\]\[([^\]]+)\]", text):
+            if m.group(1).lower() not in defined:
+                missing.append(f"{source.relative_to(ROOT)}: [{m.group(1)}]")
+    assert not missing, "\n".join(missing)
