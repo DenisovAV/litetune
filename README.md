@@ -225,8 +225,8 @@ that stops part way continues with the same command and `--resume`:
 
 **Step 3 already gives you something shippable** — one `.litertlm` per recipe,
 under `artifacts/<recipe>/`; what is in it, and what each recipe costs, is under
-[A `.litertlm` bundle](#a-litertlm-bundle-for-litert-lm-convert-litertlm). Steps 1–3 are also the part most tooling makes you
-assemble by hand; see [What it knows](#what-it-knows-that-a-shell-script-does-not)
+[A `.litertlm` bundle](#a-litertlm-bundle-for-litert-lm-convert-litertlm).
+Steps 1–3 are also the part most tooling makes you assemble by hand; see [What it knows](#what-it-knows-that-a-shell-script-does-not)
 for what they do beyond calling the exporter yourself.
 
 **Steps 4 and 5 are what makes it trustworthy.** `--reference` is the **float
