@@ -353,8 +353,8 @@ class ModelRules:
     # `--export_audio_encoder=True`, `lora_export.base_media_flags`), so that one
     # base serves text, pictures and audio clips. A Gemma 4 E2B export with those
     # flags and slots carried the vision and audio sections byte-identical to the
-    # same export without slots (MEASUREMENTS.md, "Decisions as LoRA files on one
-    # base", the paragraph "Gemma 4 E2B, through `export_hf`").
+    # same export without slots (MEASUREMENTS.md, "LoRA files on one base", the
+    # paragraph "Gemma 4 E2B, through `export_hf`").
     lora_base_audio: bool = False
 
     # The tool path, recorded together because one measurement establishes both:
@@ -685,7 +685,7 @@ def _gemma4(
         stop_token_reason=_GEMMA4_STOP_REASON,
         lora_container="language_model",
         lora_container_reason=_GEMMA4_LORA_CONTAINER_REASON,
-        # Measured on E2B only (MEASUREMENTS.md, "Decisions as LoRA files on one base",
+        # Measured on E2B only (MEASUREMENTS.md, "LoRA files on one base",
         # the paragraph "Gemma 4 E2B, through `export_hf`"): the
         # other variants' export with slots has not been run.
         lora_slots_exporter="export_hf" if lora_slots else None,

@@ -87,17 +87,16 @@ class Formats extends StatelessComponent {
 
   static const heading = 'Output formats: .litertlm, ONNX and .lora.tflite';
 
-  /// What `convert litertlm --for-base` writes (docs/formats.md, *Decisions as
-  /// LoRA files on one base (experimental)*): an adapter for a decision checkpoint
-  /// trained with `tune --delivery adapter`, which LiteRT-LM attaches per
-  /// session to a base `convert litertlm --lora-slots` exported, for the
-  /// families that section accepts. Experimental, as its heading says.
-  /// `/llms.txt` says the same.
+  /// What `convert litertlm --for-base` writes (docs/formats.md, *LoRA files on
+  /// one base*): an adapter trained with `tune --delivery adapter`, for any task
+  /// those families take -- text, tool calls, decisions, and on Gemma 4 E2B
+  /// pictures and audio clips -- which LiteRT-LM attaches per session to a base
+  /// `convert litertlm --lora-slots` exported. `/llms.txt` says the same.
   static const loraFile =
-      'an experimental .lora.tflite adapter of a decision model, which '
-      'LiteRT-LM attaches per session to one shared .litertlm base, for '
-      'FunctionGemma 270M, Gemma 3 270M/1B, Qwen3, Qwen2.5, MiniCPM5, '
-      'Qwen3.5 and Gemma 4 E2B';
+      'a .lora.tflite adapter, for text, tool calls, decisions and on Gemma 4 '
+      'E2B pictures and audio, which LiteRT-LM attaches per session to one '
+      'shared .litertlm base, for FunctionGemma 270M, Gemma 3 270M/1B, Qwen3, '
+      'Qwen2.5, MiniCPM5, Qwen3.5 and Gemma 4 E2B';
 
   /// What `convert onnx` writes, for which families and where it runs
   /// (docs/formats.md, *An ONNX folder for onnxruntime-genai*): the builder's folder,

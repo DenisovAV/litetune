@@ -271,7 +271,7 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   bytes by one quantization step. On those 20 rows the Windows int8 folder answered one
   row differently from the Mac's.
 
-## Decisions as LoRA files on one base (experimental)
+## LoRA files on one base
 
 Instead of one `.litertlm` per task, a task can ship as a small LoRA file that
 LiteRT-LM 0.20.0 attaches per session to one shared base: a decision, text in and
@@ -354,7 +354,7 @@ the same form.
   base, the runtime's answers with a seven-projection file met `verify`'s
   agreement gate on all 12 emotion runs measured, against 10 of 12 with q, k, v
   and o, and on banking77 for 2 of 5 models against none, at a file 2.2 to 4.4
-  times the size ([MEASUREMENTS.md](../MEASUREMENTS.md#decisions-as-lora-files-on-one-base),
+  times the size ([MEASUREMENTS.md](../MEASUREMENTS.md#lora-files-on-one-base),
   "Seven projections by default"). `--adapter-targets attention` and
   `--lora-slot-targets attention` give the q, k, v and o of earlier releases.
   An attention adapter binds on either base; a seven-projection adapter on a
@@ -423,7 +423,7 @@ the same form.
   attention slots only; in MEASUREMENTS.md, files on the seven projections
   have run on the PyPI wheel's CPU only.
 
-Measured in [MEASUREMENTS.md](../MEASUREMENTS.md#decisions-as-lora-files-on-one-base):
+Measured in [MEASUREMENTS.md](../MEASUREMENTS.md#lora-files-on-one-base):
 parity, accuracy on three tasks, sizes, switching between adapters, and the
 same files through litertlm_dart on a Mac and a phone. With
 4 CPU threads, a session that prefills one short prompt and scores one target

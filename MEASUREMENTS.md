@@ -3821,7 +3821,7 @@ text driver passed) writes its GPU caches beside the model, named after the file
 - Not run: a cache built on one hardware GPU read on another, Windows and macOS caches,
   litert-lm 0.19.0.
 
-## Decisions as LoRA files on one base
+## LoRA files on one base
 
 Measured 2026-11-25 to 2026-11-26 on a Mac mini's CPU (Apple M5 Pro), LiteRT-LM 0.20.0 from
 PyPI, with `google/gemma-3-270m-it` (FunctionGemma 270M's architecture). Every adapter is
