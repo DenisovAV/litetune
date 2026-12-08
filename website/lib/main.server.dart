@@ -77,8 +77,14 @@ Route _modelsRoute(ModelsTab tab, String title, String description) => Route(
 /// One docs page: `docs/<name>.md` at `/docs/<name>`, with its title and
 /// description from `seo.dart`.
 Route _docsRoute(DocsEntry entry) {
-  final title = kDocsTitles[entry.name]!;
-  final description = kDocsDescriptions[entry.name]!;
+  final title = kDocsTitles[entry.name];
+  final description = kDocsDescriptions[entry.name];
+  if (title == null || description == null) {
+    throw StateError(
+      '${entry.source} has no title or description in lib/seo.dart '
+      '(kDocsTitles, kDocsDescriptions); add both for /docs/${entry.name}',
+    );
+  }
   return Route(
     path: entry.path,
     builder: (context, state) => _Dated(

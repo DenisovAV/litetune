@@ -55,16 +55,17 @@ String _unescaped(String text) => text
 ///   and gives its headings the same anchors;
 /// - anything else in the repository is that path on GitHub's `main`.
 ///
-/// A path that climbs out of the repository is refused: no file here can
+/// A `?query` on a repository path is dropped: GitHub ignores one on a file
+/// link (`?plain=1` aside, which shows the same file), and no page here reads
+/// one. A path that climbs out of the repository is refused: no file here can
 /// mean one, so it is a mistake in the file.
 String repoHref(String href, {required String source, required String page}) {
-  if (RegExp(r'^[A-Za-z][A-Za-z0-9+.-]*:').hasMatch(href) ||
-      href.startsWith('//')) {
-    return href;
-  }
+  if (_hasScheme(href)) return href;
   final hash = href.indexOf('#');
-  final path = hash < 0 ? href : href.substring(0, hash);
+  final beforeHash = hash < 0 ? href : href.substring(0, hash);
   final fragment = hash < 0 ? '' : href.substring(hash);
+  final query = beforeHash.indexOf('?');
+  final path = query < 0 ? beforeHash : beforeHash.substring(0, query);
   if (path.isEmpty) return '$page$fragment';
 
   // GitHub reads a leading `/` as the repository root, not the host's.
@@ -102,6 +103,11 @@ String repoHref(String href, {required String source, required String page}) {
   return '$kRepositoryUrl/$kind/main/$resolved$fragment';
 }
 
+/// A link with a scheme (`https:`, `mailto:`) or to another host (`//host`).
+bool _hasScheme(String href) =>
+    RegExp(r'^[A-Za-z][A-Za-z0-9+.-]*:').hasMatch(href) ||
+    href.startsWith('//');
+
 /// One file, parsed once: its `# ` title, the rest as HTML, and the id of
 /// every heading it renders.
 class RepoMarkdown {
@@ -111,8 +117,16 @@ class RepoMarkdown {
   /// at [page].
   ///
   /// Every heading, the `# ` title included, gets its GitHub id; a repeat is
-  /// suffixed `-1`, `-2` in file order, as GitHub suffixes it. Links go
-  /// through [repoHref]. The body is held to the changelog's allowlist and
+  /// suffixed `-1`, `-2` in file order, and a suffixed id that another
+  /// heading already took is passed over for the next number, as GitHub's
+  /// github-slugger does: `A`, `A-1`, `A` are `a`, `a-1`, `a-2`. Links go
+  /// through [repoHref].
+  ///
+  /// Refused besides the allowlist: an `id` the file writes itself -- a raw
+  /// `<h4 id="x">` passes the allowlist, which keeps `id` on headings, and
+  /// would put an author-picked id beside the ones this page spells -- and an
+  /// image with a path relative to the file, which would load from this site,
+  /// where the repository's files are not. The body is held to the changelog's allowlist and
   /// refused the same way (`ChangelogPage.keepOnlyTheTagsThisPageWrites`):
   /// markdown passes raw HTML in its input straight through, and these are
   /// files a pull request edits. That includes a second `# ` heading, which
@@ -126,17 +140,28 @@ class RepoMarkdown {
       extensionSet: md.ExtensionSet.gitHubFlavored,
     ).parse(markdown);
 
-    final seen = <String, int>{};
+    // github-slugger's `occurrences`: how many times each slug was asked
+    // for, and every id handed out, suffixed ones included.
+    final taken = <String, int>{};
     final ids = <String>[];
     void visit(md.Node node) {
       if (node is! md.Element) return;
       if (RegExp(r'^h[1-6]$').hasMatch(node.tag)) {
         final slug = githubSlug(node.textContent);
-        final count = seen[slug] ?? 0;
-        seen[slug] = count + 1;
-        final id = count == 0 ? slug : '$slug-$count';
+        var id = slug;
+        while (taken.containsKey(id)) {
+          taken[slug] = taken[slug]! + 1;
+          id = '$slug-${taken[slug]}';
+        }
+        taken[id] = 0;
         node.attributes['id'] = id;
         ids.add(id);
+      }
+      if (node.tag == 'img' && !_hasScheme(node.attributes['src'] ?? '')) {
+        throw StateError(
+          '$source shows the image ${node.attributes['src']} by a relative '
+          'path, which this site does not serve -- link it by its URL',
+        );
       }
       if (node.tag == 'a' && node.attributes['href'] != null) {
         node.attributes['href'] = repoHref(
@@ -165,13 +190,16 @@ class RepoMarkdown {
         source,
       );
     }
-    return RepoMarkdown._(
-      title,
-      titleHtml,
-      titleId,
-      _sanitized(md.renderToHtml(nodes), source),
-      ids,
-    );
+    final body = _sanitized(md.renderToHtml(nodes), source);
+    final written = _idAttribute.allMatches('$titleHtml$body').length;
+    final spelled = ids.length - (titleId.isEmpty ? 0 : 1);
+    if (written != spelled) {
+      throw StateError(
+        '$source renders ${written - spelled} id(s) of its own; the page '
+        'spells every heading id itself, so write the heading in markdown',
+      );
+    }
+    return RepoMarkdown._(title, titleHtml, titleId, body, ids);
   }
 
   /// The file's `# ` heading as text, or empty when it opens with none.
@@ -188,6 +216,10 @@ class RepoMarkdown {
 
   /// Every id the file's headings get, the title's first.
   final List<String> ids;
+
+  /// An `id` attribute inside a tag. Text cannot match: the allowlist has
+  /// escaped every `<` that does not open a tag it keeps.
+  static final _idAttribute = RegExp(r'<[A-Za-z][^>]*\sid="');
 
   static String _sanitized(String html, String source) {
     final kept = ChangelogPage.keepOnlyTheTagsThisPageWrites(html);

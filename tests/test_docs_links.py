@@ -24,10 +24,10 @@ _BLOB = "https://github.com/DenisovAV/litetune/blob/main/"
 
 def _slugs(text: str) -> set[str]:
     """GitHub's anchors for the headings of `text`: lower case, punctuation but
-    `-` and `_` dropped, spaces to hyphens, a repeat suffixed `-1`, `-2`...
+    `-` and `_` dropped, spaces to hyphens, a repeat given the next free `-1`, `-2`...
     Lines inside fenced code blocks are not headings."""
     out: set[str] = set()
-    seen: dict[str, int] = {}
+    occurrences: dict[str, int] = {}
     fenced = False
     for line in text.split("\n"):
         if line.startswith("```"):
@@ -37,9 +37,11 @@ def _slugs(text: str) -> set[str]:
         if match is None:
             continue
         slug = re.sub(r"[^\w\- ]", "", match.group(2).strip().lower()).replace(" ", "-")
-        count = seen.get(slug, 0)
-        seen[slug] = count + 1
-        out.add(slug if count == 0 else f"{slug}-{count}")
+        anchor = slug
+        while anchor in out:
+            occurrences[slug] = occurrences.get(slug, 0) + 1
+            anchor = f"{slug}-{occurrences[slug]}"
+        out.add(anchor)
     return out
 
 
@@ -47,9 +49,14 @@ def test_slugs_follow_githubs_rule() -> None:
     text = (
         "# A `.litertlm` bundle: `convert litertlm`\n"
         "```\n# not a heading\n```\n"
-        "## Pictures\n## Pictures\n"
+        "## Pictures\n## Pictures-1\n## Pictures\n"
     )
-    assert _slugs(text) == {"a-litertlm-bundle-convert-litertlm", "pictures", "pictures-1"}
+    assert _slugs(text) == {
+        "a-litertlm-bundle-convert-litertlm",
+        "pictures",
+        "pictures-1",
+        "pictures-2",
+    }
 
 
 def test_every_link_between_the_markdown_files_resolves() -> None:

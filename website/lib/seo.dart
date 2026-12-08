@@ -159,8 +159,8 @@ const Map<String, String> kDocsDescriptions = {
       'towers.',
   'apps':
       'Which runtimes and apps load what litetune converts, and what the app '
-      'has to set up itself: the Android OpenCL declaration, an output cap, a '
-      'cache directory.',
+      'has to set up: the Android OpenCL declaration, an output cap, a cache '
+      'directory.',
   'verify':
       'How verify compares a converted model with its float twin, how to see '
       'which held-out rows were wrong, and what litetune checks for you.',

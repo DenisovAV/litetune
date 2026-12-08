@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:jaspr/server.dart';
+import 'package:litetune_website/changelog/changelog_page.dart';
 import 'package:litetune_website/docs/docs_index.dart';
 import 'package:litetune_website/docs/docs_page.dart';
 import 'package:litetune_website/measurements/measurements_page.dart';
@@ -32,13 +33,15 @@ Future<String> _render(Component page) async {
 
 /// The anchors `tests/test_docs_links.py` computes for [text], in file order:
 /// the raw heading line, lower case, punctuation but `-` and `_` dropped,
-/// spaces to hyphens, a repeat suffixed `-1`, `-2`; lines inside ``` fences
-/// are not headings. Restated here rather than run, so the site's suite does
-/// not need Python, and held to the rule's own example below.
+/// spaces to hyphens, a repeat given the next free `-1`, `-2` the way
+/// github-slugger does (`A`, `A-1`, `A` is `a`, `a-1`, `a-2`); lines inside
+/// ``` fences are not headings. Restated here rather than run, so the site's
+/// suite does not need Python, and held to the rule's own example below.
 List<String> _pythonSlugs(String text) {
   final heading = RegExp(r'^(#{1,6}) (.+?)\s*$');
   final out = <String>[];
-  final seen = <String, int>{};
+  final taken = <String>{};
+  final occurrences = <String, int>{};
   var fenced = false;
   for (final line in text.split('\n')) {
     if (line.startsWith('```')) {
@@ -53,17 +56,24 @@ List<String> _pythonSlugs(String text) {
         .toLowerCase()
         .replaceAll(RegExp(r'[^\p{L}\p{N}_\- ]', unicode: true), '')
         .replaceAll(' ', '-');
-    final count = seen[slug] ?? 0;
-    seen[slug] = count + 1;
-    out.add(count == 0 ? slug : '$slug-$count');
+    var id = slug;
+    while (taken.contains(id)) {
+      occurrences[slug] = (occurrences[slug] ?? 0) + 1;
+      id = '$slug-${occurrences[slug]}';
+    }
+    taken.add(id);
+    out.add(id);
   }
   return out;
 }
 
-/// Every `id="..."` in [html].
-Set<String> _ids(String html) => {
+/// Every `id="..."` in [html], in order, repeats kept.
+List<String> _idList(String html) => [
   for (final m in RegExp(r'\sid="([^"]*)"').allMatches(html)) m.group(1)!,
-};
+];
+
+/// The same, as a set.
+Set<String> _ids(String html) => _idList(html).toSet();
 
 /// Every `<a ...>` opening tag in [html], attributes in whatever order.
 List<String> _anchors(String html) => [
@@ -82,21 +92,35 @@ void main() {
 
   setUpAll(Jaspr.initializeApp);
 
-  /// Each docs page and /measurements, rendered whole, by path.
+  /// Each docs page and /measurements, rendered whole, by path, with the
+  /// package's own version: the nav links that release's changelog entry,
+  /// and the link check below follows it there.
   late final Map<String, String> pages;
+
+  /// What a link may land on: [pages] and `/changelog`.
+  late final Map<String, String> targets;
   setUpAll(() async {
     pages = {
       for (final entry in kDocs)
         entry.path: await _render(
           DocsPage(
-            version: '0.0.0',
+            version: packageVersion,
             entry: entry,
             markdown: docsMarkdown[entry.name]!,
             titles: docsTitles,
           ),
         ),
       '/measurements': await _render(
-        MeasurementsPage(version: '0.0.0', markdown: measurements),
+        MeasurementsPage(version: packageVersion, markdown: measurements),
+      ),
+    };
+    targets = {
+      ...pages,
+      '/changelog': await _render(
+        ChangelogPage(
+          version: packageVersion,
+          markdown: File('${root.path}/CHANGELOG.md').readAsStringSync(),
+        ),
       ),
     };
   });
@@ -107,10 +131,24 @@ void main() {
         _pythonSlugs(
           '# A `.litertlm` bundle: `convert litertlm`\n'
           '```\n# not a heading\n```\n'
-          '## Pictures\n## Pictures\n',
+          '## Pictures\n## Pictures-1\n## Pictures\n',
         ),
-        ['a-litertlm-bundle-convert-litertlm', 'pictures', 'pictures-1'],
+        [
+          'a-litertlm-bundle-convert-litertlm',
+          'pictures',
+          'pictures-1',
+          'pictures-2',
+        ],
       );
+    });
+
+    test('skips an id a heading already took, as github-slugger does', () {
+      final rendered = RepoMarkdown.render(
+        '# T\n## A\n## A-1\n## A\n## A\n',
+        source: 'docs/x.md',
+        page: '/docs/x',
+      );
+      expect(rendered.ids, ['t', 'a', 'a-1', 'a-2', 'a-3']);
     });
 
     test('drops backticks, pipes and dots, keeps -- and _', () {
@@ -167,18 +205,59 @@ void main() {
         expect(kDocsDescriptions[entry.name], isNotNull);
       });
     }
+
+    test('no page, /measurements included, has an id twice', () {
+      for (final MapEntry(key: path, value: html) in pages.entries) {
+        final ids = _idList(html);
+        expect(ids.toSet(), hasLength(ids.length), reason: path);
+      }
+    });
+
+    test('no two docs pages share a title or a description', () {
+      final titles = [for (final e in kDocs) kDocsTitles[e.name]];
+      final descriptions = [for (final e in kDocs) kDocsDescriptions[e.name]];
+      expect(titles.toSet(), hasLength(kDocs.length));
+      expect(descriptions.toSet(), hasLength(kDocs.length));
+      expect(kDocsTitles.keys.toSet(), {for (final e in kDocs) e.name});
+      expect(kDocsDescriptions.keys.toSet(), {for (final e in kDocs) e.name});
+    });
+
+    test('a file that writes its own heading id is refused', () {
+      expect(
+        () => RepoMarkdown.render(
+          '# T\n\n<h4 id="mine">x</h4>\n',
+          source: 'docs/x.md',
+          page: '/docs/x',
+        ),
+        throwsStateError,
+      );
+    });
+
+    test('an image by a relative path is refused', () {
+      expect(
+        () => RepoMarkdown.render(
+          '# T\n\n![a](../website/web/images/x.png)\n',
+          source: 'docs/x.md',
+          page: '/docs/x',
+        ),
+        throwsStateError,
+      );
+    });
   });
 
   group('links', () {
-    test('every /docs and /measurements link names a page and an id on it', () {
+    test('every /docs, /measurements and /changelog link names a page and an '
+        'id on it', () {
       final broken = <String>[];
       for (final MapEntry(key: from, value: html) in pages.entries) {
         for (final href in _hrefs(html)) {
-          if (!href.startsWith('/docs/') && !href.startsWith('/measurements')) {
+          if (!href.startsWith('/docs/') &&
+              !href.startsWith('/measurements') &&
+              !href.startsWith('/changelog')) {
             continue;
           }
           final [path, ...rest] = href.split('#');
-          final target = pages[path];
+          final target = targets[path];
           if (target == null) {
             broken.add('$from: $href (no such page)');
           } else if (rest.isNotEmpty &&
@@ -245,7 +324,21 @@ void main() {
       );
       expect(from('docs/tasks.md', 'mailto:a@b.c'), 'mailto:a@b.c');
       expect(() => from('docs/tasks.md', '../../x.md'), throwsStateError);
+      expect(from('docs/tasks.md', 'formats.md?plain=1#a'), '/docs/formats#a');
+      expect(
+        from('docs/tasks.md', '../src/x.py?plain=1#L3'),
+        '$kRepositoryUrl/blob/main/src/x.py#L3',
+      );
+      expect(from('docs/tasks.md', '?x#a'), '/docs/tasks#a');
     });
+  });
+
+  test('firebase.json sends /docs to the first page in reading order', () {
+    final config = jsonDecode(File('firebase.json').readAsStringSync()) as Map;
+    final redirects = (config['hosting'] as Map)['redirects'] as List;
+    final docs = redirects.cast<Map>().where((r) => r['source'] == '/docs');
+    expect(docs, hasLength(1));
+    expect(docs.single['destination'], kDocs.first.path);
   });
 
   group('the docs nav', () {

@@ -74,11 +74,19 @@ done
 # `#x` links lib/repo_markdown.dart rewrites to name their page. A docs file
 # the build has no page for fails here, by its file name.
 DOCS_DIR="$(cd "$(dirname "$0")/.." && pwd)/docs"
+# The marker is a paragraph between the body's wrapper and the pager after
+# it: the wrapper and the pager are the component's own and render with an
+# empty file too, a `<p>` there only comes out of the markdown.
 for md in "$DOCS_DIR"/*.md; do
   page="docs/$(basename "$md" .md)"
-  sed -n '/<[Bb][Oo][Dd][Yy]/,$p' "$BUILD_DIR/$page/index.html" 2>/dev/null \
-    | grep -c 'class="docs-body"' >/dev/null \
-    || fail "$page/index.html is missing or rendered no page body"
+  sed -n '/class="docs-body"/,/class="docs-pager"/p' "$BUILD_DIR/$page/index.html" 2>/dev/null \
+    | grep -c '<p>' >/dev/null \
+    || fail "$page/index.html is missing or rendered no markdown into its body"
+  # A link the rewriter missed: a path relative to the file, `x.md` or
+  # `../x.md`, which from /docs/<name> resolves to nothing on this site.
+  if grep -Eq 'href="[^"/:#][^":]*\.md([#?][^"]*)?"' "$BUILD_DIR/$page/index.html"; then
+    fail "$page/index.html links a .md file by a relative path"
+  fi
 done
 for html in "$BUILD_DIR"/docs/*/index.html "$BUILD_DIR/measurements/index.html"; do
   [ -s "$html" ] || fail "${html#"$BUILD_DIR"/} is missing or empty"

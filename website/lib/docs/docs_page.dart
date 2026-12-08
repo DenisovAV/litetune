@@ -92,11 +92,19 @@ class DocsPage extends StatelessComponent {
               [
                 if (previous != null)
                   a(href: previous.path, classes: 'docs-prev', [
-                    Component.text('← ${_title(previous)}'),
+                    span(
+                      attributes: const {'aria-hidden': 'true'},
+                      [Component.text('← ')],
+                    ),
+                    Component.text(_title(previous)),
                   ]),
                 if (next != null)
                   a(href: next.path, classes: 'docs-next', [
-                    Component.text('${_title(next)} →'),
+                    Component.text(_title(next)),
+                    span(
+                      attributes: const {'aria-hidden': 'true'},
+                      [Component.text(' →')],
+                    ),
                   ]),
               ],
             ),
