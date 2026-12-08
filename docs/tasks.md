@@ -1,7 +1,6 @@
 # What the model does
 
-Any task shaped as prompt → completion works ([Text in, text out](#text-in-text-out)).
-Two get more from litetune: a tool-calling model whose tools the runtime renders, and a decision
+Besides [text in, text out](#text-in-text-out), two tasks get more from litetune: a tool-calling model whose tools the runtime renders, and a decision
 model that picks one of a fixed list of options — as its own `.litertlm`, abstention
 included, as a [LoRA file on a shared base](formats.md#decisions-as-lora-files-on-one-base-experimental),
 or on EmbeddingGemma 2, an embedding model, where abstaining is the app's

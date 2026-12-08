@@ -101,7 +101,8 @@ litetune verify --model artifacts/dynamic_wi8_afp32/<name>.litertlm \
 the held-out rows and exits with its verdict ([Exit codes](https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#exit-codes)). The
 `.litertlm` is what this classifier ships, and what an app loads
 ([Load it in your app](https://github.com/DenisovAV/litetune/blob/main/docs/apps.md#load-it-in-your-app)). A fifth step, `bundle`,
-packages a model with what was measured about it:
+packages a model with what was measured about it, and asks for `--declarations`,
+the tools the model is called with, for every model but a decision model:
 [A tool-calling model, and the bundle step](https://github.com/DenisovAV/litetune/blob/main/docs/tasks.md#a-tool-calling-model-and-the-bundle-step).
 
 While step 2 trains, `tune` prints a progress line with the time left, and a run
@@ -123,7 +124,7 @@ What each path accepts, as the code stands; the columns and the conditions are e
 
 | model | measured end to end | `convert litertlm` | `convert onnx` | decision LoRA files | NPU (Qualcomm) | pictures | audio |
 |---|---|---|---|---|---|---|---|
-| FunctionGemma 270M | [yes](https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#the-headline-numbers) | yes | refused ([why](https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention, MLP | no | no | no |
+| FunctionGemma 270M | [yes](https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#the-headline-numbers) | yes | refused ([why](https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention, MLP | refused ([why](https://github.com/DenisovAV/litetune/blob/main/docs/limitations.md#not-built-yet)) | no | no |
 | Gemma 3 270M | [yes](https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#a-second-family-and-the-second-scorer) | yes | yes | attention, MLP | yes | no | no |
 | Gemma 3 1B | [yes](https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#the-same-family-four-times-the-size) | yes | yes | attention, MLP | no | no | no |
 | Gemma 4 E2B | [yes](https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#a-third-family-and-the-marker-the-vocabulary-did-not-know) | yes, the variant named | refused ([why](https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention only | no ([why](https://github.com/DenisovAV/litetune/blob/main/docs/limitations.md#known-to-be-broken)) | `google/gemma-4-E2B-it` only | `google/gemma-4-E2B-it` only |
@@ -160,7 +161,7 @@ What each path accepts, as the code stands; the columns and the conditions are e
 ## Contributing
 
 Issues and pull requests welcome, particularly measurements on models other
-than the twelve language models above — that is the gap this alpha most needs closed.
+than the twelve language models under Status — that is the gap this alpha most needs closed.
 
 Run the checks with `pytest`, `ruff check`, `ruff format --check` and a bare
 `mypy`, as CI runs it: it checks `tests/` too.

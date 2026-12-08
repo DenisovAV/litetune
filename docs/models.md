@@ -19,7 +19,7 @@ with that checkpoint's conversion cost; the twelve are listed under
 
 | model | measured end to end | `convert litertlm` | `convert onnx` | decision LoRA files | NPU (Qualcomm) | pictures | audio |
 |---|---|---|---|---|---|---|---|
-| FunctionGemma 270M | [yes](../MEASUREMENTS.md#the-headline-numbers) | yes | refused ([why](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention, MLP | no | no | no |
+| FunctionGemma 270M | [yes](../MEASUREMENTS.md#the-headline-numbers) | yes | refused ([why](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention, MLP | refused ([why](limitations.md#not-built-yet)) | no | no |
 | Gemma 3 270M | [yes](../MEASUREMENTS.md#a-second-family-and-the-second-scorer) | yes | yes | attention, MLP | yes | no | no |
 | Gemma 3 1B | [yes](../MEASUREMENTS.md#the-same-family-four-times-the-size) | yes | yes | attention, MLP | no | no | no |
 | Gemma 4 E2B | [yes](../MEASUREMENTS.md#a-third-family-and-the-marker-the-vocabulary-did-not-know) | yes, the variant named | refused ([why](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention only | no ([why](limitations.md#known-to-be-broken)) | `google/gemma-4-E2B-it` only | `google/gemma-4-E2B-it` only |

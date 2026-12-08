@@ -45,7 +45,8 @@ explained under [What it knows](verify.md#what-it-knows-that-a-shell-script-does
 **What travels beside it.** A bundle is model, declarations, contract and report,
 because the last three cannot be recovered from the file: `bundle`
 ([the tool-calling example](tasks.md#a-tool-calling-model-and-the-bundle-step))
-writes the tool declarations as `declarations.json`, and a `contract.json` with
+writes the tool declarations as `declarations.json` (it asks for `--declarations` for
+every model but a decision model), and a `contract.json` with
 the prompt mode the model must be called in, its stop tokens, the base model and
 its revision. The wrong prompt mode produces a fluent wrong answer, not an error.
 For a decision model `bundle` writes the question, the options and the

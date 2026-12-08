@@ -608,7 +608,7 @@ The headline table therefore comes from two runs, not one. `verify` reports the
 missing figure as `unavailable` with the reason, rather than deriving it from
 the two points it has — deriving it is the mistake the third point exists to
 prevent. Composing the three into a single command is the first thing on the
-list after this alpha; [docs/limitations.md](docs/limitations.md#not-built-yet) records what is not wired.
+list after this alpha; [docs/limitations.md](docs/limitations.md) records what is not wired.
 
 ### The same model on an NPU
 
