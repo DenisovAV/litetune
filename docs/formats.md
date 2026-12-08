@@ -98,8 +98,11 @@ takes recipe names only, from its own list; the precision names are not among th
 
 With `--npu` (an LLM checkpoint) the default is `dynamic_wi8_afp32`, then
 A16W8 static quantization; `--recipe int8` or `--recipe dynamic_wi8_afp32` says
-the same. `--recipe int4` builds w4a16: int4 channelwise weights on the fully
-connected layers, int8 elsewhere, under int16 activations. Its report carries,
+the same. `--recipe int4` asks for w4a16: stage 1 exports int4 channelwise
+weights on the fully connected layers and int8 elsewhere, under int16 activations.
+That the compiled bundle's fully connected weights are 4-bit is not checked; the
+one built for SM8750 on 2026-12-08 was 325,994,287 bytes against 460,113,711 for
+the int8 bundle of the same checkpoint. Its report carries,
 as a limitation, what one run of it showed: on 2026-12-08 a gemma-3-270m-it
 tuned on banking77 compiled for SM8750, and on a Galaxy S25 Ultra 431 of its 600
 held-out generations were degenerate, at about 1 s a row against 70 ms for

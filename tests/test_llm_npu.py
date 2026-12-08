@@ -1415,6 +1415,8 @@ def test_int4_exports_stage_1_with_int4_fully_connected_weights_and_says_what_it
     assert llm_npu.INT4_LIMITATION in result.limitations
     assert "431 of its 600" in llm_npu.INT4_LIMITATION
     assert "Block-wise int4 is not built" in llm_npu.INT4_LIMITATION
+    # Nothing an int8 bundle measured is said in an int4 run's limitation.
+    assert "0.0117" not in llm_npu.INT4_LIMITATION and "70 ms" not in llm_npu.INT4_LIMITATION
 
 
 def test_int8_passes_no_stage_1_recipe_of_litetunes_and_carries_no_int4_note(

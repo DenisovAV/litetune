@@ -132,11 +132,10 @@ W4A16_DESCRIBES = (
     "then A16W8 static quantization, which leaves those weights as they are"
 )
 INT4_LIMITATION = (
-    "--recipe int4 under --npu is w4a16 with channelwise int4 weights. Measured once, on "
-    "2026-12-08: a gemma-3-270m-it tuned on banking77 compiled for SM8750, and on a Galaxy S25 "
-    "Ultra 431 of its 600 held-out generations were degenerate (verify stopped at its smoke "
-    "check, so no cost was scored) at about 1 s a row, against 70 ms and a cost of +0.0117 "
-    "±0.0238 for the int8 bundle of the same checkpoint. Block-wise int4 is not built: a "
+    "--recipe int4 under --npu asks stage 1 for w4a16 with channelwise int4 weights. Measured "
+    "once, on 2026-12-08: a gemma-3-270m-it tuned on banking77 compiled for SM8750, and on a "
+    "Galaxy S25 Ultra 431 of its 600 held-out generations were degenerate (verify stopped at its "
+    "smoke check, so no cost was scored), at about 1 s a row. Block-wise int4 is not built: a "
     "block-wise stage 1 stopped the pinned toolchain (`cannot reshape array of size 327680 into "
     "shape (1024,640)`) and is not expressible without patching it. Verify measures this bundle"
 )
