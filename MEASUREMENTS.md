@@ -4208,8 +4208,9 @@ builder built its default int4 (RTN, block 32, the tied embedding and head in in
 another gemma-3-270m-it, tuned with litetune 0.9.1 on the CPU on 2,400 banking77 rows, and a
 script that re-implemented verify's float reference scored it on onnxruntime-genai 0.20.0's CPU
 against 600 held-out rows: 0.4167 against the reference's 0.6750, a cost of 0.2583 ±0.0427,
-resolved, 171 rows discordant. That run is why `convert onnx` refuses int4; the command itself
-has never built one.
+resolved, 171 rows discordant. That run is why `convert onnx` refused int4 until the next
+section's release, which builds int4 as k_quant with the lm_head at int8 and leaves its cost to
+verify.
 
 **What a folder does in an app is not this measurement.** Both folders' `genai_config.json`
 sample (do_sample true; top_k 64 for gemma, 20 for Qwen), which verify overrides to greedy and
@@ -4262,3 +4263,48 @@ same sha256 on both):
 Not measured: gemma-3-1b-it, Qwen 3 and Qwen2.5-1.5B through this path, either recipe on
 Windows over 600 rows, a folder in flutter_edge_ai itself, any execution provider but the
 CPU, and a second turn of a conversation.
+
+## ONNX folders per execution provider
+
+`convert onnx` of the branch that builds a folder per execution provider, and `verify` of those
+folders, on 2026-12-08. On the Mac the run spans commits 7cf727a to 4b67c6f of that branch, an
+editable install (the commits between them change how a run is reported, not what is built or
+generated); on Linux, commit 4b67c6f. Every number here is `litetune verify` on the 600 held-out
+rows of the banking77 split `0c7505b2b6f69ab1`, `--scorer exact-text --dump-rows`.
+
+Two checkpoints, trained for this with litetune 0.11.0 on an NVIDIA L4 (CUDA):
+`google/gemma-3-270m-it` and `Qwen/Qwen2.5-0.5B-Instruct`, LoRA α32, rank 16, lr 2e-4, one epoch,
+batch 8, float32, `max_seq_length` 256, on the split's 2,400 training rows. Trained parameters
+3,796,992 and 8,798,208, final loss 0.5262 and 0.4557. These are new checkpoints, so their float
+scores are not the previous section's.
+
+`convert onnx --recipe fp32 --recipe fp16 --recipe int8 --recipe int4` wrote ten folders per
+checkpoint: `cpu-fp32`, `cpu-int8`, `cpu-int4`, `cuda-fp16`, `cuda-int8`, `cuda-int4`,
+`webgpu-fp32`, `webgpu-fp16`, `webgpu-int8`, `webgpu-int4`. int4 is k_quant with the lm_head at
+int8. `cuda-fp32` and `cpu-fp16` were not built, each with its reason in the run's report.
+
+### WebGPU on a Mac
+
+The `webgpu-*` folders with `--backend gpu` on an Apple M5 Pro: onnxruntime-genai 0.20.0,
+onnxruntime 1.32.0 and the `onnxruntime-ep-webgpu` 0.6.0 plugin, the reference on the Mac's GPU
+(MPS), which verify chose and records as a hardware difference beside the conversion. Every run
+reports `backend_observed`: the kernel showed the candidate's process doing work on the GPU while
+it generated.
+
+| | float reference | webgpu-fp32 | webgpu-fp16 | webgpu-int8 | webgpu-int4 |
+|---|---|---|---|---|---|
+| gemma-3-270m-it, fine-tuned | **0.6700** | 0.6700, 0.0000 ±0.0000 | 0.6700, 0.0000 ±0.0092 | 0.6750, −0.0050 ±0.0118 | 0.3233, 0.3467 ±0.0489 *(resolved)* |
+| same text as the reference | — | 600/600 | 589/600 | 582/600 | 241/600 |
+| folder bytes | — | 1,173,032,289 | 603,401,800 | 530,397,195 | 308,831,576 |
+| Qwen2.5-0.5B-Instruct, fine-tuned | **0.7333** | 0.7333, 0.0000 ±0.0000 | 0.7350, −0.0017 ±0.0086 | 0.7333, 0.0000 ±0.0080 | 0.7083, 0.0250 ±0.0209 *(resolved)* |
+| same text as the reference | — | 600/600 | 590/600 | 593/600 | 536/600 |
+| folder bytes | — | 1,996,093,848 | 1,003,833,913 | 685,424,398 | 371,737,041 |
+
+Cells are exact match, then the cost of conversion with its paired interval.
+
+**fp32 on WebGPU is the float model**: the reference's text on every row, for both. **fp16 and
+int8 cost nothing this sample resolves.** **int4 costs, resolved, on both**: 0.3467 on
+gemma-3-270m-it (the CPU's builder-default int4 cost a different checkpoint 0.2583 in the previous
+section) and 0.0250 on Qwen2.5-0.5B-Instruct.
+
+<!-- LINUX -->

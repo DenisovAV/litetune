@@ -240,7 +240,10 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
 - **Measured:** banking77 fine-tunes of gemma-3-270m-it and Qwen2.5-0.5B-Instruct, 600
   held-out rows: fp32 gave the reference's text on every row, int8's cost did not resolve
   on either ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).
-  gemma-3-1b, Qwen 3 and Qwen2.5-1.5B were not measured on this path.
+  gemma-3-1b, Qwen 3 and Qwen2.5-1.5B were not measured on this path. Per provider, two other
+  fine-tunes of those models: on WebGPU on a Mac, fp32 gave the reference's text on every row,
+  fp16 and int8 cost nothing resolved, int4 cost both, resolved
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#onnx-folders-per-execution-provider)).
 - **Windows:** `convert onnx` and `verify` of its folders run on Windows x64, unlike
   `convert litertlm`: every pin of both environments installs there. On a Panther Lake
   laptop under Windows 11 with Python 3.12, a tuned gemma-3-270m-it converted at fp32 and
