@@ -1914,8 +1914,12 @@ def _generation_of(manifest: Mapping[str, Any]) -> dict[str, Any]:
     declarations' digest and the scorer, each `None` when the manifest does not say."""
     harness = manifest.get("harness")
     harness = harness if isinstance(harness, dict) else {}
+    # `verify` writes the mode it measured in as `harness.prompt_mode`, and the
+    # decision behind it as `harness.prompt_mode_decision.prompt_mode`.
     decided = harness.get("prompt_mode_decision")
-    mode = decided.get("mode") if isinstance(decided, dict) else None
+    mode = harness.get("prompt_mode")
+    if mode is None and isinstance(decided, dict):
+        mode = decided.get("prompt_mode")
     scorer = manifest.get("scorer")
     scorer = scorer if isinstance(scorer, dict) else {}
     return {

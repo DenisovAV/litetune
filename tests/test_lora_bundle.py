@@ -644,8 +644,10 @@ def generative(manifest: dict[str, Any], declarations: str | None = None) -> dic
     """`manifest` as a generative verify writes it: no `decision`, the scorer and the mode."""
     out = {k: v for k, v in manifest.items() if k != "decision"}
     out["scorer"] = {"name": "exact-text", "means": "..."}
+    # The shape of a real generative manifest (verify --lora-file, 2026-12-08).
     out["harness"] = {
-        "prompt_mode_decision": {"mode": "runtime_rendered", "source": "record"},
+        "prompt_mode": "runtime_rendered",
+        "prompt_mode_decision": {"prompt_mode": "runtime_rendered", "source": "checkpoint"},
         **({"declarations_sha256": declarations} if declarations else {}),
     }
     return out
@@ -685,6 +687,17 @@ def test_a_decision_copy_carries_no_generation_field(tmp_path):
     copy = lora.read_adapter(result.artifact)
     assert copy.metadata is not None and "generation" not in copy.metadata
     assert result.record["generation_written"] is False
+
+
+def test_the_mode_is_read_from_the_decision_when_the_harness_does_not_name_it(tmp_path):
+    lora_file, base_artifact, manifest = measured(tmp_path)
+    manifest = generative(manifest)
+    del manifest["harness"]["prompt_mode"]
+
+    result, _ = bundle(base_artifact, lora_file, manifest, tmp_path / "out")
+
+    assert result.metadata is not None
+    assert result.metadata["generation"]["prompt_mode"] == "runtime_rendered"
 
 
 def test_a_generative_manifest_that_says_nothing_of_the_mode_records_none(tmp_path):
