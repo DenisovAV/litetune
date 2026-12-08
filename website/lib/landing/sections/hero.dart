@@ -6,10 +6,11 @@ import 'runtimes.dart';
 
 /// The first screen: one descriptive sentence, the runtimes, how to install it.
 ///
-/// The headline names no file format and no runtime on purpose — those are
-/// proper nouns a reader either knows or does not, and a sentence that opens
-/// with one loses everybody in the second group. They follow immediately, in
-/// blocks that are labelled and skimmable.
+/// The headline names no file format on purpose — that is a proper noun a
+/// reader either knows or does not, and a sentence that opens with one loses
+/// everybody in the second group. It names the two runtimes, LiteRT-LM and
+/// onnxruntime-genai, as README's opening and `kSummary` do, but not first.
+/// The details follow immediately, in blocks that are labelled and skimmable.
 ///
 /// It names form factors rather than operating systems for the same reason,
 /// and it names four rather than one because "a phone", which is what this
@@ -30,14 +31,17 @@ class Hero extends StatelessComponent {
   static const description =
       'litetune fine-tunes a small language model, converts it into a file '
       'that runs through LiteRT-LM on supported native devices — phone, '
-      'desktop, embedded board, robot — and checks that the converted model '
-      'still does the job.';
+      'desktop, embedded board, robot — or into a folder onnxruntime-genai '
+      'loads, and checks that the converted model still does the job.';
 
+  /// README, *Install*: Python 3.10–3.12; `convert onnx` runs on 3.11–3.14 and
+  /// `verify` of its folders on 3.11–3.12, and 3.13 on Linux x86_64 only; an
+  /// LLM's `convert litertlm` needs Linux x86_64 or an Apple Silicon Mac, and is
+  /// the one stage Windows does not run.
   static const compatibility =
       'Apache-2.0 · Python 3.10–3.12; ONNX: convert 3.11–3.14, verify '
-      '3.11–3.12 (3.13 on Linux x86_64) · full pipeline on Linux '
-      'x86_64 and Apple Silicon macOS · Windows except an LLM\'s convert '
-      'litertlm · alpha';
+      '3.11–3.12 (3.13 on Linux x86_64) · Linux x86_64 and Apple Silicon '
+      'macOS · Windows except an LLM\'s convert litertlm · alpha';
 
   /// A recorded run of litetune 0.9.1, the same file the README shows. The
   /// name carries the version because `firebase.json` caches images as
@@ -47,8 +51,8 @@ class Hero extends StatelessComponent {
   static const demoHeight = 686;
   static const demoAlt =
       'Terminal recording: litetune prepare, tune, convert and verify on '
-      'google/gemma-3-270m-it, ending with exact match 0.685 for the float '
-      'model and 0.67 for the converted one';
+      'google/gemma-3-270m-it, ending with the converted model checked '
+      'against the float model.';
   static const demoCaption =
       'A real run of litetune 0.9.1 on an Apple M5 Pro: google/gemma-3-270m-it, '
       'LoRA, 2,800 banking77 rows to train on and 200 held out. The commands '

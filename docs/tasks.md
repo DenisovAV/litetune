@@ -1,0 +1,384 @@
+# What the model does
+
+Besides [text in, text out](#text-in-text-out), two tasks get more from litetune: a tool-calling model whose tools the runtime renders, and a decision
+model that picks one of a fixed list of options — as its own `.litertlm`, abstention
+included, as a [LoRA file on a shared base](formats.md#decisions-as-lora-files-on-one-base-experimental),
+or on EmbeddingGemma 2, an embedding model, where abstaining is the app's
+calibration and `verify` reports it ungated. Robot actions are not a task litetune
+0.11.0 has: [Not built yet](limitations.md#not-built-yet).
+
+## Text in, text out
+
+Any task shaped as prompt → completion works. What "correct" means is the one
+thing you choose: `--scorer tool-call` for function calling, where the operation
+name and every argument value must match, or `--scorer exact-text` where there
+is one right string. Everything after scoring — the paired comparison, the
+intervals, whether a difference resolves, the exit code — reads only whether
+each example was right, so it does not know or care which task you brought.
+The README's classifier, scored `exact-text`, is such a task
+([From your data to a shippable bundle](../README.md#from-your-data-to-a-shippable-bundle)).
+
+## Tool calling through the runtime
+
+The tool-calling example in
+[What you ship](formats.md#a-tool-calling-model-and-the-bundle-step), with every
+step and `bundle`, renders the declarations into every prompt itself. The
+other way is to let the runtime do it: bare prompts, and the declarations passed
+as a file to `create_conversation(tools=...)`. Then they are an input to every
+stage, not only to `bundle`:
+
+```bash
+litetune prepare --data raw.jsonl --output-dir data --context-length 1024 \
+                 --tokenizer google/functiongemma-270m-it \
+                 --base-model google/functiongemma-270m-it --declarations tools.json
+
+litetune tune --model google/functiongemma-270m-it --data data/train.jsonl \
+              --output-dir tuned --method lora \
+              --prompt-mode runtime_rendered --declarations tools.json
+
+# convert as in step 3, then:
+litetune verify --model artifacts/<recipe>/<name>.litertlm \
+                --reference tuned/model --data data/heldout.jsonl \
+                --declarations tools.json --json > manifest.json
+```
+
+`tools.json` is a list of OpenAI function objects, the shape `bundle` takes.
+
+**The order of its keys is settled for you.** The runtime prints a declaration's
+keys in the order it is given; FunctionGemma's own chat template sorts them with
+`dictsort`, which ignores case. So litetune sorts every mapping in the file the
+same way when it reads it, and the training prompt and the runtime then render
+the same tokens — the rendering check compares them on every `verify`.
+
+It refuses what the two still render differently, and what a call could not
+carry back:
+
+- any schema key the template does not print — among them `nullable`,
+  `default`, `format`, `minimum`, `additionalProperties`, a function-level
+  `strict`, and `enum` on anything but a string;
+- a tool or property with no `description`;
+- a property named `description`, `type`, `properties`, `required` or
+  `nullable`, and two properties equal but for case;
+- an empty collection, and an object property with no properties;
+- a type written other than as one of the seven JSON Schema names, in lowercase
+  or in capitals;
+- a tool or argument name the runtime's call parser cannot read
+  (`[a-zA-Z_][a-zA-Z0-9_.-]*`, and not `call`, `true`, `false`, `null` or an
+  exponent like `e5` or `e-3`, which its lexer reads as other tokens);
+- a key given twice in one object, a tool declared twice, and text that is not
+  valid Unicode;
+- a description, an enum value or a property name holding `<escape>`, a
+  declaration marker or a turn marker, which would end the declaration it is
+  written in.
+
+Some are capability you give up — `nullable`, the reserved names, `enum` on a
+number, and OpenAI's strict mode; the rest you fix by writing the file
+differently. Whatever you remove, remove from what your application sends too:
+the runtime renders what it is given. `google/mobile-actions` meets one of them
+itself — its tools with no arguments carry `"properties": {}`. The disagreement
+is Google's:
+[LiteRT-LM#3638](https://github.com/google-ai-edge/LiteRT-LM/issues/3638).
+
+**A call is trained the way the runtime reads one**: inside
+`<start_function_call>` and `<end_function_call>`, strings between `<escape>`
+markers, numbers, booleans and null bare, and the arguments in the same order as
+the declarations — `call:set_alarm{hour:7,label:<escape>wake<escape>}`. Only what
+the runtime reads back is trained: a string holding an escape, the end-of-call
+marker or one of FunctionGemma's stop tokens (`<end_of_turn>`,
+`<start_function_response>`, `<eos>`), NaN or infinity, an integer a double
+cannot hold exactly and a name outside its grammar are refused with the row
+named, and so is a target whose arguments contradict its declaration.
+The order is not cosmetic: with constrained decoding on, the runtime enforces
+the declared property order, and an argument out of it is dropped from the
+call. So a `runtime_rendered` bundle ships its declarations in the order the
+model learned, and its contract's `declarations_sha256` names that list.
+
+**Who serves it this way** — LiteRT-LM's Python and Kotlin APIs and
+`flutter_edge_ai` (formerly flutter_gemma) — is under
+[Serving a tool-calling model](apps.md#serving-a-tool-calling-model).
+
+**`verify` picks the path from the model, not from a flag.** With declarations
+and a family whose runtime renders them, it asks the runtime for a structured
+call instead of reading text, twice: with constrained decoding off — the
+runtime's default, and what the reference is compared with — and on, which is
+what an application that enables it gets. How far the two differ, and which way,
+is reported. A prompt the runtime gives no reply to is scored as a wrong answer
+and counted apart by reason: its call parser rejecting what the model wrote, or
+a prompt reaching the bundle's token limit. Any other reason, on any prompt,
+leaves that mode unmeasured — with the grammar off the run ends as a harness
+failure, with it on the mode is reported as not measured and the grammar-off
+number stands — and anything else going wrong ends the run. The reference's
+text is read the way the runtime reads a reply, only between the call markers,
+and a reply with more than one call is a wrong answer on both sides.
+
+**What it refuses.** Structured targets in `runtime_rendered` without
+`--declarations`: their descriptions and types are your application's contract
+and cannot be read off the targets. `--declarations` for a `runtime_rendered`
+split of a family whose runtime litetune does not record as rendering them. A
+structured target for a family whose call format litetune has not measured:
+supply each row's `completion` instead. In `tune`, a row with a target and no
+completion — run `prepare`, which writes it — and a call row whose completion
+the runtime would not read as exactly its target's call, with the target's
+types, and nothing after it: no call markers, as in a split prepared by 0.1.6
+or earlier, a number written as a string, text after the call, or a stop token
+inside a string. Drop such a completion so `prepare` renders it. A call to a
+tool the declarations do not offer, and a call in a row whose target is text.
+Marked calls in `runtime_rendered` for a local checkpoint whose `config.json`
+says `gemma3_text`, which is FunctionGemma and Gemma 3 alike: say which it is in
+its `litetune.json`. `verify` without `--declarations`
+for a `runtime_rendered` checkpoint that recorded some, and `--scorer
+exact-text` on the tool path. In `prerendered` the declarations file's bytes are
+the record, so the file `tune` read has to reach `verify` and `bundle`
+unchanged. `prepare` without `--base-model` still renders FunctionGemma's
+format, and the report says that it assumed it.
+
+## Decisions: a model that chooses among options
+
+A decision model answers a question about a text with one of a fixed list of
+options: which emotion, which support issue, yes or no. It is an ordinary
+`.litertlm`, made for flutter_edge_ai's `InferenceModel.createDecider`, which
+is to score every option's log-probability through the runtime instead of
+letting the model generate (a proposal; see below). litetune trains it,
+measures it the way `createDecider` is to use it, and writes the question, the
+options and the calibration into the `.litertlm` itself. Nothing ships beside
+it.
+
+Rows carry the text and the option it should get; `questions.json` names the
+question and the options, in the order the prompt lists them:
+
+```json
+{"prompt": "i finally got the job and cannot stop smiling", "label": "joy"}
+```
+
+```json
+{"type": "choice", "question": "Which emotion does the text express?",
+ "options": [{"id": "sadness"}, {"id": "joy"}, {"id": "anger", "description": "cross or annoyed"}],
+ "none_option": "none_of_these"}
+```
+
+A row whose `label` is `null` is outside every option and is trained as the
+`none_option`. `type` is `choice`, `noul` (options `no`, `yes`) or `score`
+(levels lowest first, given as their text). Then:
+
+```bash
+litetune prepare --data rows.jsonl --questions questions.json --output-dir data \
+                 --context-length 2048 --base-model google/gemma-3-270m-it \
+                 --tokenizer google/gemma-3-270m-it
+
+litetune tune --model google/gemma-3-270m-it --data data/train.jsonl \
+              --decision data/decision.json --output-dir tuned --method lora \
+              --epochs 2 --prompt-mode runtime_rendered --max-seq-length 2048
+
+litetune convert litertlm --model tuned/model --train-metrics tuned/metrics.json \
+                 --output-dir artifacts --recipe dynamic_wi8_afp32 --recipe none
+
+litetune verify --model artifacts/dynamic_wi8_afp32/<name>.litertlm \
+                --reference tuned/model --data data/heldout.jsonl \
+                --calibration data/calibration.jsonl \
+                --float-twin artifacts/none/<name>.litertlm --json > manifest.json
+
+litetune bundle --output-dir bundle --model artifacts/dynamic_wi8_afp32/<name>.litertlm \
+                --verify-manifest manifest.json --train-metrics tuned/metrics.json \
+                --base-model google/gemma-3-270m-it --base-model-revision <sha>
+```
+
+What each stage does differently for a decision:
+
+- **prepare** renders every row into the prompt `createDecider` sends — the
+  text, the question, one option per line, "Answer with the id of one option."
+  — with the option id as the completion. It sets a tenth of the rows aside as
+  `calibration.jsonl` and writes `decision.json`. It refuses a label outside the
+  options and refuses to write a split in which some option has no training row.
+  The prompt is pinned by golden strings that litetune's renderer tests against
+  and that flutter_edge_ai's proposed renderer is to test against too
+  (`tests/fixtures/decision-contract-v1.json`).
+- **tune** checks every row against `decision.json` and records the decision
+  beside the checkpoint, where the later stages read it.
+- **convert litertlm** names `--prefill_lengths=128`, the exporter's own default, so a
+  decision bundle keeps the signature it was measured with. Up to 0.8.2 it
+  added an 8-token signature because litetune's mode `once` re-prefilled one
+  token on LiteRT-LM 0.18.0; on 0.19, with the #3561 fix, mode `plain` needs no
+  re-prefill. With a `prefill_8` signature an Intel Arc B390 under Direct3D 12
+  answered wrong
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#why-the-decision-failed-on-intel-arc),
+  google-ai-edge/LiteRT-LM#4460). A decision bundle converted by litetune 0.8.2
+  or earlier carries that signature; converting it again drops it. Whether a
+  decision without it agrees with the CPU on an Arc GPU was not measured.
+- **verify** scores every option on every calibration and held-out row with the
+  float checkpoint, sixteen rows of a similar length at a time (the most
+  padded batch is checked row by row first, and falls back to one row at a
+  time if it differs), fits a temperature and, for `choice`, the threshold below
+  which an answer abstains, then scores 200 held-out rows, spread through the
+  split, through the runtime and compares. It refuses a runtime that scored
+  another prompt than the reference, a runtime whose answers agree with the
+  reference's on fewer than 95 % of rows, a float twin whose per-token scores
+  differ by more than 1e-3 nats, and a threshold that answers no in-scope row.
+  A self-check still distinguishes the old #3561 behavior: on LiteRT-LM 0.19.1
+  and 0.20.0 it says `not dropped` and selects mode `plain`; on 0.18.0 it says `dropped`
+  and selects the compatibility mode `once`.
+- **bundle** writes the decision and its calibration into the `.litertlm` as a
+  `litetune.decision` section when verify passed or was inconclusive. With any
+  other status it bundles the file without the section, taking out one an
+  earlier bundle left, and carries that status: a failed gate exits 1, a verify
+  that could not check exits 4. With the section, it prints the call:
+
+  ```dart
+  final decider = await model.createDecider(
+    options: [DeciderOption('sadness'), DeciderOption('joy'), DeciderOption('anger')],
+  );
+  ```
+
+The app passes every trained option, in any order, and never the
+`none_option`: the prompt lists them in the trained order, and the question,
+the `none_option` and the calibration come from the section.
+flutter_edge_ai's `createDecider` for a `.litertlm` is a proposal at the time
+of writing; until it ships, that call throws `DeciderUnsupportedException`.
+
+What has and has not been measured:
+
+- Decisions are trained and measured on several tasks on
+  `google/gemma-3-270m-it`, and on one task, emotion with six options, on
+  `gemma-3-1b-it`, `functiongemma-270m-it`, `gemma-4-E2B-it`, Qwen3 0.6B and
+  1.7B, Qwen2.5 0.5B and 1.5B Instruct, `MiniCPM5-1B`, `granite-4.1-3b` and
+  `Qwen3.5-0.8B`.
+  Each passed `verify` but `gemma-3-1b-it`, whose abstain rule was wrong on
+  more held-out rows than its budget allowed
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#every-family-on-emotion)). Another model
+  of a family litetune has a rule for is accepted with a limitation saying
+  which of its family's models were measured; for every family but Gemma 3
+  text `verify` also needs `--float-twin`, which checks the runtime's scoring
+  method on the checkpoint. A model with no family rule is refused. `choice`
+  questions have been measured on several tasks, `noul` on two and `score` on
+  one. As `noul`,
+  SST-2's eight-bit bundle answered as the reference did on 0.9767 of 300 rows
+  and passed verify's 0.95 gate. Irony's, trained for two epochs, did so on
+  0.9367 and was refused; trained for four or six, it passed at 0.9667 and
+  0.9500, and its reference's accuracy did not change by a resolved amount. As
+  `score`, SST-5's five levels passed at 0.9567
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#decisions-a-model-that-chooses-among-options)).
+- It needs training on the task: the untuned model, and a model trained on
+  other tasks, chose far worse.
+- `verify` measures scoring on the CPU backend. With `--backend gpu` it asks
+  for the GPU, and calls the scores measured there only when the platform's
+  reading shows every run on it (how each platform is read, and what Linux
+  needs: [Limitations](limitations.md#limitations)). On macOS LiteRT-LM's package gives a few rows
+  wrong scores, at different rows in each run, so on every platform every row
+  is scored twice, the rows that differ five more times, and the scores most
+  of the readings gave are kept (a family that scores each option on an
+  Engine of its own is refused on the GPU). One emotion bundle has been run so
+  on each platform: it passed on a Mac and on an NVIDIA L4 under Linux, where
+  the two runs agreed on all 300 rows, and failed the harness on an Intel Arc
+  B390 under Windows, where they differed on 111 rows and the third run
+  settled none ([MEASUREMENTS.md](../MEASUREMENTS.md#the-gpu-on-windows-and-linux)): on that
+  integrated GPU and on an Arc 140V, both under Direct3D 12, LiteRT-LM's GPU path
+  gave other answers than its CPU path on 40 prompts, in plain generation too, on
+  litert-lm 0.18.0 on both and 0.19.0 on the B390
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#why-the-decision-failed-on-intel-arc)). It is measured against
+  the float reference on LiteRT-LM 0.18.0, on one unreleased nightly with the #3561
+  fix, and in mode `plain` on 0.19.1 and 0.20.0 only (MEASUREMENTS.md, "On LiteRT-LM
+  0.19.1" and "On LiteRT-LM 0.20.0"). On a Mac CPU with SME2 it scores on one thread
+  ([Which runtime each version measures on](reference.md#which-runtime-each-version-measures-on)). On another runtime, `verify` needs `--float-twin` to say more than
+  "could not check". One phone, a Galaxy S24, scored three bundles on its CPU
+  and GPU with a port of verify's runtime scoring: SST-5's agreed with the
+  reference on 0.9433 of the rows on both, under the 0.95 floor. Every row
+  where its CPU chose otherwise, and 14 of the 17 on its GPU, was one where the
+  reference's best two levels were under 0.2 nats apart
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#the-three-passing-bundles-on-a-phone)).
+- A decision costs one scoring pass per option, so the cost grows with the
+  option count. On CLINC150 (150 intents), a
+  frozen embedding model with a linear head was more accurate (0.954 against
+  0.903); with 55 options the difference was not resolved.
+- Without out-of-scope rows (`label: null`) in the calibration split, the
+  threshold caps the error on answered rows and does not reject out-of-scope
+  inputs reliably.
+- One question per model. The order the app lists the options in is not
+  used, and another order than the trained one is not measured. Without
+  `--questions` the prompt asks a generic question, which is not measured.
+
+### Decisions on EmbeddingGemma 2: an embedding model fine-tuned for your options
+
+The other decider flutter_edge_ai has, `EmbeddingModel.createDecider`, embeds
+the input and answers with the option whose examples' centroid is nearest; any
+embedding model can serve it. litetune fine-tunes
+EmbeddingGemma 2 for it, and the file it writes is what the app loads
+([EmbeddingGemma 2: an embedding model](models.md#embeddinggemma-2-an-embedding-model)).
+
+In the app:
+
+```dart
+// ignore_for_file: experimental_member_use
+final decider = await embedder.createDecider(
+  options: [
+    DeciderOption('card_lost', examples: [
+      EmbeddingInput.text('I think I left my card in the shop'),
+      EmbeddingInput.text('my card is gone and I need to block it'),
+    ]),
+    DeciderOption('refund', examples: [
+      EmbeddingInput.text('I want my money back for this order'),
+      EmbeddingInput.text('please refund the duplicate charge'),
+    ]),
+  ],
+  embedderId: 'banking-v1',
+);
+```
+
+`embedder` is the `EmbeddingModel` loaded from the file (flutter_edge_ai's
+README, "Pick one of N options"). The examples are the app's own; verify
+measured ten per option. The default calibration, `crossFit`, needs at least
+two inputs per option and abstains below a threshold it fits on them. verify
+gates on every request answered, which is
+`calibration: const EmbeddingDeciderCalibration.none()`, and reports the
+`crossFit` abstention beside it, ungated, for options without a description.
+
+Every int4 file is the same size and is named `model.litertlm`, so two
+fine-tunes are told apart only by their bytes: give the decider an
+`embedderId` that changes with the file, the same one to `loadDecider` for a
+saved decider, and rename the file before shipping more than one.
+
+What has and has not been measured
+([MEASUREMENTS.md](../MEASUREMENTS.md#embeddinggemma-2-a-decider-fine-tuned-and-grafted-into-googles-file)):
+
+- litetune's own stages, end to end on banking77 (77 options), passed
+  `verify` with both files: a conversion cost of -0.0002 (int8) and +0.0037
+  (int4) on the 10-shot centroid decider, the int4 cost resolved in three of
+  five draws and under 0.01 in all of them. On CLINC150 (150 options), run
+  from the published 0.7.0, both passed too: -0.0001 (int8) and +0.0026
+  (int4). On banking77 and CLINC150 with the
+  decider's prefix, an earlier measurement gave int4 costs of 0.0027 and
+  0.0017 and int8 0.0002; on emotion (six options), behind a classification
+  prefix, both files' centroid of every training row was within 0.0005 of the
+  fine-tune's.
+- The fine-tune helps where the decider has few examples: at ten per option
+  the files beat Google's by +0.014 (int4) and +0.018 (int8) in litetune's
+  run, and the float32 fine-tune beat it by +0.030 to +0.054 at five or ten
+  per option in the earlier measurement. A linear layer fitted on every training row did not help:
+  Google's file scored 0.9534 against the fine-tune's 0.9389 in litetune's
+  run.
+- The app's default calibration, `crossFit`, abstains below a threshold it
+  fits on the examples. verify fits it the same way and reports it, ungated:
+  at ten per option the fine-tuned files answered 0.9068–0.9094 of the
+  requests on banking77 and 0.9061–0.9082 on CLINC150, and were right on
+  0.9660–0.9702 and 0.9942–0.9948 of those, where Google's file answered
+  0.9558 and 0.9581 and was right on 0.9268 and 0.9594. The rows verify
+  scores are all in scope.
+- With a fine-tuned file, `crossFit` with keep 0.98 answered 0.9541
+  (banking77) and 0.9470 (CLINC150) and refused 0.9500 of CLINC150's
+  out-of-scope requests, against 0.9062 for Google's file at the default;
+  `fromLabelled` fitted on in-scope requests refused 0.0988 of them, and
+  `minSimilarity` 0.875 answered 0.8389 of banking77. Measured at ten per option, out-of-scope on CLINC150
+  only; see [MEASUREMENTS.md](../MEASUREMENTS.md).
+- Option descriptions, which the app adds to an option's centroid, were not
+  used in training and are not measured.
+- Measured on LiteRT-LM 0.18.0 from PyPI: on an x86 host's CPU, and with
+  `verify --backend gpu` on a Mac's GPU, which passed the same gate (0.9311
+  against the reference's 0.9312) with vectors further from the reference
+  (cosine 0.9969 against 0.99928 on the CPU); see *The CPU and the GPU on a
+  Mac* in MEASUREMENTS.md. The beans image file has also run `verify --backend
+  gpu` on Windows (an Intel Arc B390) and on Linux (an NVIDIA L4), see *The GPU
+  on Windows and Linux*; a text file has not been measured on a GPU there. The app's own runtime build, a phone's CPU
+  through the app, Google's NPU files and the web are not measured here (an NPU
+  file `convert litertlm --npu` wrote is, in [NPU targets](formats.md#embeddinggemma-2-on-npus)). Training was measured on the CPU only.
+- On a 32-vCPU Intel Xeon, at four threads, verify took 47 minutes (int8) and
+  35 (int4) on 11,775 rows with `--with-base`, Google's file embedded beside
+  the candidate; the previous litetune, embedding one after the other on the
+  same machine, took 76 and 62.

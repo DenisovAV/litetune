@@ -67,12 +67,23 @@ Map<String, String> _sectionsByAnchor(List<String> lines) {
   return {for (final e in sections.entries) e.key: e.value.toString()};
 }
 
-File _readme() {
-  final file = File('${_measurements().parent.path}/README.md');
-  if (!file.existsSync()) {
+/// README.md and every file in docs/, as one text: the README names models
+/// in its matrix, and the docs pages name each checkpoint where they describe
+/// it.
+String _readmeAndDocs() {
+  final root = _measurements().parent;
+  final readme = File('${root.path}/README.md');
+  if (!readme.existsSync()) {
     throw StateError('cannot find README.md beside MEASUREMENTS.md');
   }
-  return file;
+  final docs =
+      Directory('${root.path}/docs')
+          .listSync()
+          .whereType<File>()
+          .where((file) => file.path.endsWith('.md'))
+          .toList()
+        ..sort((a, b) => a.path.compareTo(b.path));
+  return [readme, ...docs].map((file) => file.readAsStringSync()).join('\n');
 }
 
 /// Whether [section] names [model]'s checkpoint: the Hub id's last segment,
@@ -87,6 +98,7 @@ bool _namesCheckpoint(String section, MeasuredRun model) {
 /// What a section has to say for a runtime link to it to be honest.
 const _runtimeWords = {
   RunTarget.cpu: ['CPU'],
+  RunTarget.onnxCpu: ['ONNX', 'CPU', 'onnxruntime-genai'],
   RunTarget.windowsCpu: ['Windows', 'CPU'],
   RunTarget.macGpu: ['Mac', 'GPU'],
   RunTarget.windowsGpu: ['Windows', 'GPU'],
@@ -98,7 +110,7 @@ const _runtimeWords = {
 void main() {
   _slugs();
   final sections = _sectionsByAnchor(_measurements().readAsLinesSync());
-  final readme = _readme().readAsStringSync();
+  final readme = _readmeAndDocs();
   final ids = MeasurementsPage.idsIn(_measurements().readAsStringSync());
 
   test('the measurements page emits the ids the cards link to', () {
@@ -258,6 +270,29 @@ void main() {
     },
   );
 
+  test('ONNX runs stay scoped to the two checkpoints run as folders', () {
+    // *The same checkpoints as ONNX folders* trained and converted two
+    // checkpoints; docs/formats.md says the other four sizes `convert onnx` takes were
+    // not measured on that path, so no other card may claim it.
+    final withOnnx = [
+      for (final model in allCards)
+        if (model.runtimes.any((run) => run.target == RunTarget.onnxCpu))
+          model.hubId,
+    ];
+    expect(withOnnx, ['google/gemma-3-270m-it', 'Qwen/Qwen2.5-0.5B-Instruct']);
+    expect(
+      LlmModels.onnxFolders,
+      anchorFor('The same checkpoints as ONNX folders'),
+    );
+    for (final model in allCards) {
+      for (final run in model.runtimes) {
+        if (run.target == RunTarget.onnxCpu) {
+          expect(run.anchor, LlmModels.onnxFolders);
+        }
+      }
+    }
+  });
+
   test('each runtime links to a section that names the checkpoint and the '
       'runtime', () {
     // A runtime on a card is only as good as the section it opens: the id has
@@ -298,8 +333,8 @@ void main() {
     // The section names the repository but not always its owner --
     // MEASUREMENTS.md writes `functiongemma-270m-it` bare -- so the test
     // above would accept `another-owner/Qwen3-0.6B`, a re-upload nobody ran,
-    // and the panel's Hub link would go to it. README names all of them in
-    // full.
+    // and the panel's Hub link would go to it. README and docs/ name all of
+    // them in full.
     for (final model in allCards) {
       expect(
         readme,

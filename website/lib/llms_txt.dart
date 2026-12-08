@@ -10,9 +10,11 @@ library;
 
 import 'package:jaspr/server.dart';
 
+import 'docs/docs_index.dart';
 import 'landing/sections/formats.dart';
 import 'landing/sections/hero.dart';
 import 'landing/sections/quick_start.dart';
+import 'landing/sections/tasks.dart';
 import 'landing/sections/what_it_does.dart';
 import 'models/embedding_models.dart';
 import 'models/llm_models.dart';
@@ -27,7 +29,13 @@ const String kLlmsFullTxtPath = '/llms-full.txt';
 const String kReadmeUrl = '$kRepositoryUrl/blob/main/README.md';
 
 /// `/llms.txt` for the package at [version].
-String llmsTxt({required String version}) {
+///
+/// [docsTitles] is each docs page's title by name (`project.dart`'s
+/// `docsTitles`), the text of its link.
+String llmsTxt({
+  required String version,
+  required Map<String, String> docsTitles,
+}) {
   String run(MeasuredRun model) => '- ${model.name} (`${model.hubId}`)';
 
   return [
@@ -38,7 +46,8 @@ String llmsTxt({required String version}) {
     'Version $version, written in Python: ${Hero.compatibility}. '
         "`convert litertlm` writes a .litertlm file, the format LiteRT-LM, "
         "Google's on-device runtime, loads; `convert onnx` writes "
-        '${Formats.onnx}.',
+        '${Formats.onnx}; `convert litertlm --for-base` writes '
+        '${Formats.loraFile}.',
     '',
     '## Pipeline',
     '',
@@ -47,6 +56,8 @@ String llmsTxt({required String version}) {
     '## Supported models',
     '',
     '- Families `convert litertlm` exports: ${Formats.models}.',
+    '- Tasks: ${Tasks.tasks}.',
+    '- Inputs: ${Tasks.inputs}.',
     // `tune.METHODS`; the embedding recipe refuses `--method`
     // (`cli._LLM_ONLY_TUNE_FLAGS`).
     '- Fine-tuning: a language model takes `tune --method full` (the default) '
@@ -72,8 +83,12 @@ String llmsTxt({required String version}) {
     '',
     '## Docs',
     '',
-    '- [README]($kReadmeUrl): install, the whole walk-through with every flag, '
-        'recipes, limitations and exit codes',
+    '- [README]($kReadmeUrl): what litetune is, install, a four-command '
+        'classifier example, the language-model matrix and the list of docs',
+    '- [Docs]($kSiteOrigin/docs): $kDocsOverviewDescription',
+    for (final entry in kDocs)
+      '- [${docsTitles[entry.name] ?? entry.name}]'
+          '($kSiteOrigin${entry.path}): ${kDocsDescriptions[entry.name]}',
     '- [Measurements]($kSiteOrigin/measurements): $kMeasurementsDescription',
     '- [Language models]($kSiteOrigin${ModelsTab.llm.path}): '
         '$kModelsDescription',
@@ -83,17 +98,21 @@ String llmsTxt({required String version}) {
     '',
     '## Optional',
     '',
-    '- [Full text]($kSiteOrigin$kLlmsFullTxtPath): README.md and '
-        'MEASUREMENTS.md in one file',
+    '- [Full text]($kSiteOrigin$kLlmsFullTxtPath): README.md, the docs '
+        'pages in reading order and MEASUREMENTS.md in one file',
     '- [Source]($kRepositoryUrl): the GitHub repository',
     '- [PyPI]($kPypiUrl): the published package',
     '',
   ].join('\n');
 }
 
-/// `/llms-full.txt`: the README and the measurements, as written.
-String llmsFullTxt({required String readme, required String measurements}) =>
-    '$readme\n\n$measurements';
+/// `/llms-full.txt`: the README, then [docs] -- each `docs/<name>.md` in
+/// reading order -- then the measurements, as written.
+String llmsFullTxt({
+  required String readme,
+  required List<String> docs,
+  required String measurements,
+}) => [readme, ...docs, measurements].join('\n\n');
 
 /// A route's whole response as plain text instead of a rendered page.
 ///

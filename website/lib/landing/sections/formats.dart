@@ -5,13 +5,15 @@ import '../../theme/brand.dart';
 
 /// What comes out of the pipeline, and what it is compatible with.
 ///
-/// The Output row's qualifier names the second format, `convert onnx`'s
-/// folder, and says the rows under it are about .litertlm. Three more rows
+/// .litertlm is the primary output and comes first; the Output row's qualifier
+/// names the other two, `convert onnx`'s folder (the other format) and then
+/// `convert litertlm --for-base`'s adapter file, and says the rows
+/// under it are about .litertlm. Three more rows
 /// carry a qualifier in muted text rather than a claim: the platforms row says web is a text-only preview, the acceleration row keeps
 /// LiteRT-LM's runtime capabilities separate from the backends litetune can
 /// measure, and the models row says what has been measured end to end, which
-/// is less than what exports. The last two are in the README's limitations
-/// section and the first is in its opening; a compatibility table that quietly
+/// is less than what exports. The last two are on the docs page
+/// `/docs/limitations` and the first on `/docs/apps`; a compatibility table that quietly
 /// drops any of them would be the exact failure the tool was built to catch.
 ///
 /// The models row is cut to what was actually run, where cutting is what it
@@ -52,7 +54,7 @@ import '../../theme/brand.dart';
 /// four Qualcomm SoCs (SM8550, SM8650, SM8750, SM8850) on Linux x86-64: an
 /// EmbeddingGemma 2 graft's encoder, and a generation bundle for four
 /// language-model families at the sizes that have run on an SM8750 NPU
-/// (`gemma-3-text` 270M, `qwen-3` 0.6B, `qwen-2.5` 0.5B, `minicpm5` 1B; README,
+/// (`gemma-3-text` 270M, `qwen-3` 0.6B, `qwen-2.5` 0.5B, `minicpm5` 1B; docs/formats.md,
 /// *A generation bundle for a Qualcomm NPU*). It also compiles for two Intel
 /// NPUs (`PTL`, `LNL`) on Windows x86-64: an EmbeddingGemma 2 graft's encoder.
 /// Any other family or size is refused. `verify --backend npu` runs a Qualcomm
@@ -83,10 +85,22 @@ class Formats extends StatelessComponent {
       ' — fewer have been measured end to end than export; which, and how, is '
       'on ';
 
-  static const heading = 'Output formats: .litertlm and ONNX';
+  static const heading = 'Output formats: .litertlm, ONNX and .lora.tflite';
+
+  /// What `convert litertlm --for-base` writes (docs/formats.md, *Decisions as
+  /// LoRA files on one base (experimental)*): an adapter for a decision checkpoint
+  /// trained with `tune --delivery adapter`, which LiteRT-LM attaches per
+  /// session to a base `convert litertlm --lora-slots` exported, for the
+  /// families that section accepts. Experimental, as its heading says.
+  /// `/llms.txt` says the same.
+  static const loraFile =
+      'an experimental .lora.tflite adapter of a decision model, which '
+      'LiteRT-LM attaches per session to one shared .litertlm base, for '
+      'FunctionGemma 270M, Gemma 3 270M/1B, Qwen3, Qwen2.5, MiniCPM5, '
+      'Qwen3.5 and Gemma 4 E2B';
 
   /// What `convert onnx` writes, for which families and where it runs
-  /// (README, *An ONNX folder for onnxruntime-genai*): the builder's folder,
+  /// (docs/formats.md, *An ONNX folder for onnxruntime-genai*): the builder's folder,
   /// fp32 or int8; the six sizes `onnx_convert.SIZES` takes, every other size
   /// and family refused, so every size is named;
   /// built for the CPU, and `verify` refuses any other backend for it; the
@@ -112,9 +126,13 @@ class Formats extends StatelessComponent {
           span(classes: 'mono', [Component.text('.litertlm')]),
           Component.text(' — the format LiteRT-LM loads'),
           span(classes: 'qualifier', [
-            Component.text(' — or, with '),
+            Component.text(' — with '),
             span(classes: 'mono', [Component.text('convert onnx')]),
-            Component.text(', $onnx; the rows below are about .litertlm'),
+            Component.text(', $onnx; with '),
+            span(classes: 'mono', [
+              Component.text('convert litertlm --for-base'),
+            ]),
+            Component.text(', $loraFile; the rows below are about .litertlm'),
           ]),
         ]),
         _row('Platforms', [
@@ -141,6 +159,7 @@ class Formats extends StatelessComponent {
     ]);
   }
 
+  /// `Tasks` renders its rows with these classes too; their rules are below.
   static Component _row(String term, List<Component> definition) =>
       div(classes: 'def', [
         div(classes: 'def-term', [Component.text(term)]),

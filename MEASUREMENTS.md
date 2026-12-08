@@ -106,6 +106,35 @@ banking77 sections. The rest has not been; among it the headline FunctionGemma
 runs, the conversions of Gemma 4's base weights and the runs on untuned bases
 are `verify` numbers taken on 0.16.1, and the phone runs ran on the device.
 
+### Which runtime each release pins
+
+| litetune | candidate runtime | conversion | training and float reference |
+|---|---|---|---|
+| 0.1.0 – 0.1.9 | `litert-lm==0.16.1` | `litert-torch-nightly==0.10.0.dev20260826`; `litert-lm-builder==0.16.1` from 0.1.4 | `torch==2.5.1`, `transformers==5.16.1`, `peft==0.20.0` |
+| 0.2.0 – 0.3.0 | `litert-lm==0.17.1` | `litert-torch-nightly==0.10.0.dev20260926`, `litert-lm-builder==0.17.1`, and the LiteRT, quantizer and converter packages it requires pinned | unchanged |
+| 0.4.0 – 0.4.1 | `litert-lm==0.18.0` | `litert-lm==0.18.0` and `litert-lm-builder==0.18.0`; `litert-torch-nightly` and the LiteRT, quantizer and converter pins unchanged | unchanged |
+| 0.4.2 – 0.6.0 | `litert-lm==0.18.0` | unchanged | unchanged on Python 3.10 – 3.12; `sentencepiece==0.2.1` in place of 0.2.0 on Python 3.13 |
+| 0.7.0 – 0.7.2 | `litert-lm==0.18.0` | unchanged | unchanged; EmbeddingGemma 2 trains in an environment of its own: `torch==2.9.1`, `torchvision==0.24.1`, `transformers==5.19.0`, `sentence-transformers==6.1.0`, `pillow==12.3.0`, `tokenizers==0.23.3`, `huggingface-hub==1.33.0`, `safetensors==0.8.0` |
+| 0.7.3 | `litert-lm==0.18.0` | unchanged; `convert --npu` (`convert litertlm --npu` from 0.11.0) compiles in environments of its own: an EmbeddingGemma 2 encoder with `ai-edge-litert==2.3.0`, `ai-edge-litert-sdk-qualcomm==2.3.0` (its sdist, sha256-pinned), `litert-lm-builder==0.18.0` and `flatbuffers==25.12.19`; an LLM bundle with the conversion pins plus the same SDK and `flatbuffers` | unchanged |
+| 0.8.0 – 0.8.2 | `litert-lm==0.18.0` | unchanged; a Gemma 4 checkpoint tuned on pictures exports with the conversion pins plus `torchvision==0.29.2` | unchanged; a Gemma 4 checkpoint tuned on pictures trains with the training pins plus `torchvision==0.20.1` and `pillow==12.3.0` |
+| 0.9.0 – 0.9.1 | `litert-lm==0.19.1` | unchanged | unchanged |
+| 0.10.0 – 0.10.2 | `litert-lm==0.20.0` | unchanged | unchanged |
+| 0.10.3 – 0.10.4 | `litert-lm==0.20.0` | unchanged for an LLM; an EmbeddingGemma 2 checkpoint converts in an environment of its own, without `litert-torch`: `litert-lm-builder==0.18.0`, `numpy==2.0.2`, `huggingface-hub==1.33.0`, `protobuf==7.36.2`, `flatbuffers==25.12.19` and `ai-edge-litert==2.3.0`; `convert --npu PTL|LNL` (`convert litertlm --npu PTL|LNL` from 0.11.0) compiles with `ai-edge-litert==2.3.0`, `ai-edge-litert-sdk-intel==2.3.0`, `openvino==2026.3.1` and the versions `envs.NPU_INTEL` pins beside them | unchanged |
+| 0.11.0 | `litert-lm==0.20.0`; an ONNX folder runs on `onnxruntime-genai==0.20.0`, `onnxruntime==1.32.0` and `numpy==2.4.6` | unchanged for `convert litertlm`; `convert onnx` builds in an environment of its own with those three plus `torch==2.15.0`, `transformers==5.26.0`, `onnx==1.23.2`, `onnx-ir==1.1.0` and `onnxscript==0.7.2`; a Gemma 4 checkpoint tuned on audio clips exports with the picture pins of 0.8.0 | unchanged; a Gemma 4 checkpoint tuned on audio clips trains in an environment of its own: the training pins with `torch==2.9.1` in place of 2.5.1, plus `torchvision==0.24.1` and `pillow==12.3.0` |
+
+To reproduce a published number, install the release that took it: every section
+of this file that `verify` produced on litert-lm 0.16.1 was taken with
+0.1.x, so `pip install litetune==0.1.9`. The ones taken on 0.17.1 ran `main`
+before 0.2.0, at a commit each names, on the runtime 0.2.0 pins, and say whether
+their bundle was converted by 0.1.x or by that commit. The section taken on 0.18.0
+ran the code of pull request #67 before it was merged, on the runtime 0.4.0 pins,
+and says which bundles it converted again. The phone sections ran on the
+device.
+Up to 0.1.9 the conversion environment pinned `litert-torch-nightly` but not the
+quantizer and converter packages it requires, so it took whichever were newest
+the day it was built; `convert` recorded what it got in its report's
+`toolchain.resolved`.
+
 ### The banking77 sections on litert-lm 0.17.1
 
 The four banking77 eight-bit pairs were verified again on 2026-09-28 with
@@ -223,8 +252,8 @@ scored what the 0.17.1 bundle scored. Up to 0.3.0 neither Qwen rule adds a templ
 template passed by the caller carries the checkpoint's template alone, as these did. **A
 Qwen3 0.6B or Qwen2.5 0.5B Instruct bundle converted by litetune 0.3.0 or earlier
 without a template of the caller's has to be converted again for an application on
-LiteRT-LM 0.18.0**, as do some litetune 0.4.0 converted (the README's *From LiteRT-LM
-0.18.0 a template is handed a list of parts* says which); what was measured is the
+LiteRT-LM 0.18.0**, as do some litetune 0.4.0 converted (*From LiteRT-LM 0.18.0 a template is handed a list of parts* in
+[docs/verify.md](docs/verify.md#what-it-knows-that-a-shell-script-does-not) says which); what was measured is the
 checkpoints at the revisions the templates name. litetune after 0.4.0 no longer
 packages those two files: at export it puts the same block in front of whatever chat
 template the converted checkpoint's own tokenizer carries. On 2026-10-11 the four
@@ -506,7 +535,7 @@ declared model type, which the text-parsing measurement cannot observe:
 | Gap between recipes | 0.0235 | 0.0031 | 0.0031 |
 
 **On a phone.** The run-A `dynamic_wi8_afp32` bundle, repacked with
-`prefer_activation_type = fp32` (see README, Limitations), on one Snapdragon
+`prefer_activation_type = fp32` (see [docs/limitations.md](docs/limitations.md#limits-on-the-numbers)), on one Snapdragon
 Galaxy S24 (`SC-51E`, Android 16), native tool path, greedy, 640 rows:
 
 | | device CPU | reference (run A) |
@@ -579,7 +608,7 @@ The headline table therefore comes from two runs, not one. `verify` reports the
 missing figure as `unavailable` with the reason, rather than deriving it from
 the two points it has — deriving it is the mistake the third point exists to
 prevent. Composing the three into a single command is the first thing on the
-list after this alpha; the README's *Limitations* records what is not wired.
+list after this alpha; [docs/limitations.md](docs/limitations.md) records what is not wired.
 
 ### The same model on an NPU
 
@@ -608,7 +637,7 @@ call, one to the wrong tool named first of two calls, six to a wrong or
 missing argument in an otherwise well-formed call. On
 SM8750 the 1024→896 difference tracks the compiled prefill graph's attention
 mask crossing ~1.0 MiB (litert-torch#1184; the rule is stated under Known to
-be broken in the README); LiteRT-LM#3508 has the full table across two SoCs,
+be broken in [docs/limitations.md](docs/limitations.md#known-to-be-broken)); LiteRT-LM#3508 has the full table across two SoCs,
 Google's bundles included, and one published bundle that works above the
 line. One SoC, base weights, 20 rows: a status, not a figure.
 
@@ -737,7 +766,7 @@ Four, paraphrased:
 
 - The candidate ran on litert-lm's CPU backend. The wording these manifests carry is the
   corrected one: litert-lm's GPU backend is a different executor and this number
-  does not predict it, pointing at README's limitations section rather than
+  does not predict it, pointing at the README's limitations section (now docs/limitations.md) rather than
   quoting figures. The earlier wording, which this run predates, said published
   reports put the GPU backend materially below CPU on identical artifacts. That
   was true of bundles without the GPU activation key and not of bundles with it:
@@ -1197,8 +1226,7 @@ that commit; its sha256 is with the run) ran the unconstrained copy.
   was right on three of four, the GPU on none.
 - The Mac's CPU and the Xeon's gave 8 different replies of 300 (0.8833 against 0.8867).
   The Mac's CPU ran at 8 threads; on a CPU with SME2 LiteRT-LM's results depend on
-  the thread count, which is why `verify` holds it to one there (README, *Which
-  runtime each version measures on*).
+  the thread count, which is why `verify` holds it to one there ([docs/reference.md](docs/reference.md#which-runtime-each-version-measures-on)).
 - On the Mac the GPU took a median 493 ms per picture and the CPU 1,287 ms, one run
   after the other. The A100's times are not given: a tune ran on the same GPU.
 
@@ -1273,10 +1301,17 @@ speakers, 35 labels. Every clip is 16 kHz mono 16-bit WAV of at most one second.
   spike trained and measured the clip before the text, on its own split, so its
   numbers are not paired with these.
 
+**The audio mask under eager attention.** In the 2026-12-06 audio spike outside
+litetune (standalone scripts; transformers 5.16.1, `google/gemma-4-E2B-it` at
+`3e22461f`), the untuned checkpoint scored 0.1771 exact match on its 700 held-out
+Speech Commands clips with the audio attention mask transformers builds under eager
+attention, and 0.4171 with that mask made bool: −0.2400 ±0.0406, resolved. The bool
+mask is what `tune` and `verify`'s reference give the audio tower ([docs/models.md](docs/models.md#gemma-4-e2b-tuned-on-audio-clips)).
+
 **Tune.** LoRA r16/α32 on the seven projections of the text tower (205 modules,
 24,158,208 trainable parameters), lr 2e-4, 2 epochs, batch 8 as micro-batches of
 one clip, bfloat16, the audio tower's attention mask fixed for transformers 5.16.1
-(README, *Gemma 4 E2B tuned on audio clips*).
+([docs/models.md](docs/models.md#gemma-4-e2b-tuned-on-audio-clips)).
 
 - Each clip became 8 to 25 soft tokens.
 - The padding check on the first clip moved the audio tower's output by 3.5e-6 in
@@ -2141,7 +2176,7 @@ measurement could see, because the text scorer finds `call:` anywhere:
 `google/gemma-3-270m-it` at `ac82b4e8`, trained to answer a question about a
 text with one of a fixed list of options and scored the way flutter_edge_ai's
 proposed `createDecider` is to use it: every option's log-probability through
-the runtime, with no generation (the README's *Decisions* section). Four
+the runtime, with no generation ([docs/tasks.md](docs/tasks.md#decisions-a-model-that-chooses-among-options)). Four
 tasks, each one question over its own options. Every row of each dataset was
 used, split by `prepare` (seed 0) into the sizes of the dataset's own splits:
 
@@ -3573,7 +3608,7 @@ and the GPU on a Mac*:
 | beans, candidate / reference, k=10 mean | 0.9347 / 0.9287 | 0.9400 / 0.9287 |
 | beans, cosine to float32, mean / min | 0.9589 / 0.7431 | 0.9578 / 0.7038 |
 | beans, ms per picture, median (text tower on the GPU, vision on the CPU) | 291.0 | 446.4 |
-| beans, what established the GPU | the Arc's counters (LUID `0x0000A62B`) grew from 382,400 to 2,247,383,261 | the L4's adapter line, and `nvidia-smi` listed the process at 450 MiB on the host's only NVIDIA GPU: a context held there, not a reading of each operation |
+| beans, what established the GPU | the Arc's counters grew from 382,400 to 2,247,383,261 | the L4's adapter line, and `nvidia-smi` listed the process at 450 MiB on the host's only NVIDIA GPU: a context held there, not a reading of each operation |
 | decision, status | failed the harness | passed |
 | decision, top option / answer equal to the reference's (300 rows) | | 1.0000 / 0.9933 |
 | decision, mean KL, reference to runtime | | 2.23e-04 |
@@ -3590,12 +3625,11 @@ and the GPU on a Mac*:
   rule is written to; there are no Windows GPU decision numbers. On macOS the same rule settled a few rows of 300
   (*The CPU and the GPU on a Mac*); on the L4 the two runs agreed on all 300.
   Why: *Why the decision failed on Intel Arc*, below.
-- DXGI listed two adapters on the Windows machine: the Arc B390 at LUID
-  `0x0000A62B` and the Microsoft Basic Render Driver, DXGI's software adapter, at
-  `0x0000AA0B`. The process held counters on both; all its engine time was on the
+- DXGI listed two adapters on the Windows machine: the Arc B390 and the Microsoft
+  Basic Render Driver, DXGI's software adapter. The process held counters on both; all its engine time was on the
   Arc's, and the Basic Render Driver's stayed at 0. The first Windows records
   (`windows-ptl-verify/`), taken before the reading was restricted to the selected
-  adapter, summed both and named an instance on `0x0000AA0B`; the totals agree
+  adapter, summed both and named an instance on the software adapter; the totals agree
   only because the other adapter's time was 0.
 - The beans gates were inconclusive for the reason in *EmbeddingGemma 2 on images:
   beans*: at 300 held-out rows no draw's interval fits under the 0.01 threshold.
@@ -3617,8 +3651,7 @@ and the GPU on a Mac*:
   the llvmpipe line from its stderr once its engine existed and stopped, and the
   candidate check named the adapter and the variable that chose it.
 - The L4 records (`linux-l4-verify-r4/`) name the adapter's vendor as `nvidia`,
-  and nvidia-smi's reading in each lists one GPU on the host, the L4 with UUID
-  `GPU-dcbf167e…`, with the process's row on it. The same two runs at `cc4bdbe`
+  and nvidia-smi's reading in each lists one GPU on the host, the L4, with the process's row on it. The same two runs at `cc4bdbe`
   (`linux-l4-verify-r3/`), before the reading carried the GPU count, gave the
   same accuracies, cosines and agreements; the Windows rule changed since
   `cc4bdbe` only for two adapters of one name, and the Windows records list one
@@ -4144,6 +4177,20 @@ same sha256 on both):
   boundary rounds one way on one machine and the other way on the other, which is a likely
   source of the one row, not a shown one.
 - The text files carry CRLF line endings on Windows.
+
+**Why the other families are refused (2026-12-06).** Observed with onnxruntime-genai
+0.20.0 in the research run before `convert onnx` existed, and carried into its refusals
+(`onnx_convert.py`):
+
+- MiniCPM5 built and generated, but onnxruntime-genai's tokenizer refuses its tokenizer
+  (`Invalid regex: \p{N}+`), and an app tokenizes with it.
+- FunctionGemma built and generated, but onnxruntime-genai's template engine fails on its
+  template given tools (`Trying to access property 'name' on null!`), so the tool path
+  cannot be served from a folder.
+- Qwen 3.5 was built and generated on one smoke prompt only, and its template renders a
+  later turn with an empty `<think>` block the first turn's rendering lacks.
+- Gemma 4: the builder routes it to a class written for gemma-4-26B-A4B, text only (read
+  in the builder's source); no Gemma 4 checkpoint was built.
 
 Not measured: gemma-3-1b-it, Qwen 3 and Qwen2.5-1.5B through this path, either recipe on
 Windows over 600 rows, a folder in flutter_edge_ai itself, any execution provider but the

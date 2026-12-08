@@ -94,14 +94,16 @@ class ChangelogPage extends StatelessComponent {
   /// page already has one of. Both are refused loudly rather than rendered.
   static const _allowedTags = <String, Set<String>>{
     'h2': {'id'},
-    // `id` on both, because `MeasurementsPage` holds its file to this same
-    // allowlist and puts one on every `##` and `###` -- that is how a card
-    // opens the section that measured its model. Markdown writes neither by
-    // itself, so nothing here is loosened for a file that writes its own.
+    // `id` on every level, because `RepoMarkdown` holds `MEASUREMENTS.md` and
+    // the docs pages to this same allowlist and puts GitHub's id on every
+    // heading -- that is how a card opens the section that measured its model,
+    // and how a link between two docs pages lands on its section. Markdown
+    // writes none by itself, so nothing here is loosened for a file that
+    // writes its own.
     'h3': {'id'},
-    'h4': {},
-    'h5': {},
-    'h6': {},
+    'h4': {'id'},
+    'h5': {'id'},
+    'h6': {'id'},
     'p': {},
     'ul': {'class'},
     'ol': {'start', 'class'},

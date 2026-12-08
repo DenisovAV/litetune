@@ -1,0 +1,125 @@
+# Load it in your app
+
+## Choose a runtime
+
+| what you ship | runtime | in a Flutter app | backends |
+|---|---|---|---|
+| `.litertlm` ([`convert litertlm`](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)) | [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) | [`flutter_edge_ai`](https://pub.dev/packages/flutter_edge_ai) with [`flutter_edge_ai_litertlm`](https://pub.dev/packages/flutter_edge_ai_litertlm) (formerly flutter_gemma) | CPU, GPU; an NPU for a file compiled for one ([NPU targets](formats.md#npu-targets)) |
+| ONNX folder ([`convert onnx`](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | [onnxruntime-genai](https://github.com/microsoft/onnxruntime-genai) | [`flutter_edge_ai_onnx`](https://pub.dev/packages/flutter_edge_ai_onnx) reads the layout; no folder has been run in it | CPU only |
+
+To try a `.litertlm` on a phone without writing an app, Google's
+[AI Edge Gallery](https://github.com/google-ai-edge/gallery) loads the file.
+
+Loading a `.litertlm` in Flutter, as `flutter_edge_ai` 2.7.1's README documents
+it (initialise, install your own file, open a chat); the `modelType` for your
+family and the rest of the API are in that README:
+
+```dart
+import 'package:flutter/widgets.dart';
+import 'package:flutter_edge_ai/flutter_edge_ai.dart';
+import 'package:flutter_edge_ai_litertlm/flutter_edge_ai_litertlm.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await FlutterEdgeAi.initialize(inferenceEngines: const [LiteRtLmEngine()]);
+
+  // Your own file: say which engine runs it.
+  await FlutterEdgeAi.installModel(
+    modelType: ModelType.gemmaIt,
+    fileType: ModelFileType.litertlm, // selects the engine — declare it
+  ).fromFile('/path/to/model.litertlm').install();
+
+  final model = await FlutterEdgeAi.getActiveModel(maxTokens: 2048);
+  final chat = await model.openChat();
+  await chat.addQueryChunk(Message.text(text: 'I am still waiting on my card?', isUser: true));
+  final reply = StringBuffer();
+  await for (final response in chat.generateChatResponseAsync()) {
+    if (response is TextResponse) reply.write(response.token);
+  }
+  await model.close();
+}
+```
+
+## Runtimes and apps
+
+The output of `convert litertlm` is a `.litertlm` bundle: what [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) loads — natively on
+Android, iOS, macOS, Linux and Windows, with GPU acceleration on each (what litetune
+has measured on a GPU is under [Limits on the numbers](limitations.md#limits-on-the-numbers)). The
+`flutter_edge_ai` plugin (formerly flutter_gemma) runs it through the LiteRT-LM C API
+on all five. Web exists as a
+text-only preview that supports neither function calling nor LoRA, so a
+tuned tool-calling model is native-only for now. `convert litertlm --npu` also compiles a
+generation bundle for a Qualcomm NPU, for the families that have run on one
+([NPU targets](formats.md#a-generation-bundle-for-a-qualcomm-npu-convert-litertlm---npu)), and `verify --backend
+npu` measures it on a phone with that SoC; an Intel Lunar
+Lake NPU ran single-chunk prompts of a hand-compiled one. The conditions are under
+[Limitations](limitations.md#limitations).
+
+A folder from `convert onnx` is what onnxruntime-genai's `og.Model(folder)`
+loads, on the CPU, the one execution provider litetune builds for and verifies on.
+It is the layout flutter_edge_ai's ONNX package reads; no folder has been run in
+flutter_edge_ai ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
+
+## What the app has to do itself
+
+Nothing here configures the app. An app targeting
+API 31+ must declare `<uses-native-library android:name="libOpenCL.so"
+android:required="false"/>` (plus the `-pixel`/`-car` names the loader also
+tries) or the runtime reports "Can not find OpenCL library on this device":
+in that case it is the missing declaration, not the device — though the
+same string covers devices with no public OpenCL at all. Set an output cap
+and a `maxNumTokens`: the bundle's KV cache is 4096 and a run that does not
+stop fills it (13 of 20 GPU rows ran to 3,500 `<pad>` tokens and 53 s each
+before the fp32 fix; capping at 1024 cut that to 6 s by cutting the garbage,
+not by fixing it). And give `EngineConfig.cacheDir` a writable directory.
+
+## Decision models and prompt modes
+
+A decision model is made for flutter_edge_ai's `InferenceModel.createDecider`, which
+is a proposal ([Decisions](tasks.md#decisions-a-model-that-chooses-among-options)); an
+EmbeddingGemma 2 file for its `EmbeddingModel.createDecider`
+([Decisions on EmbeddingGemma 2](tasks.md#decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options)).
+
+A model trained on prompts the app renders (`prerendered`) has to be called that way, and a tool-calling model
+measured through the runtime's tool path has to be served the way it was measured:
+[Serving a tool-calling model](#serving-a-tool-calling-model).
+
+## Serving a tool-calling model
+
+A model trained with tools the runtime renders
+([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime))
+is served as it was measured by:
+
+LiteRT-LM's Python API, as
+`create_conversation(tools=...)` handed each entry of the bundle's
+`declarations.json` whole, `{"type": "function", ...}` — which is how `verify`
+asks. A Python function handed as a tool gets a schema the binding writes
+itself, and does not render what was trained. Constrained decoding is off
+unless you pass a `ConstrainedDecodingConfig` that enables it. Automatic tool
+calling is on unless you turn it off: with it on, the binding runs the tools
+itself and loops until the model answers in prose, so you are never handed the
+call; `verify` measures with it off.
+
+On Kotlin, an `OpenApiTool` returning each entry's `function` object from the
+bundle's `declarations.json` — not the whole `{"type": "function", ...}` entry,
+which it refuses — registered in the file's order. Parse the file into a JSON
+object that keeps its keys' order and hand it on; a data class serialised back
+out can reorder the keys. The reflection-based `@Tool` path writes its own keys,
+order and `nullable`, so it renders what was trained only for a tool declared
+with no `parameters` at all. Constrained decoding there is
+`ExperimentalFlags.enableConversationConstrainedDecoding`, off by default and
+global to the process, read when a conversation is created. Automatic tool
+calling is on by default in Kotlin too; turn it off to be handed the call. Up
+to LiteRT-LM 0.16.1 the runtime reads every number in a call as a double, so an
+integer argument arrives as `7.0`; from 0.17.1 an integer that fits in 64 bits
+arrives as one (`fc_parser.rs`). Read it as a number either way.
+
+flutter_gemma uses this path for FunctionGemma on a `.litertlm` from core 1.8.4
+with `flutter_gemma_litertlm` 1.7.1: it hands the runtime the declarations
+(`_nativeToolsJson` in `lib/src/ffi/ffi_inference_model.dart`) and creates the
+conversation with constrained decoding on (`lib/src/ffi/litert_lm_client.dart`),
+so the grammar-on number is its path; releases before core 1.8.4 render
+FunctionGemma's declarations in Dart and are not served the way it is measured.
+`flutter_gemma_litertlm` 1.8.0 ships LiteRT-LM 0.17.1; `flutter_edge_ai_litertlm`
+1.22.0 runs LiteRT-LM 0.20.0 (its CHANGELOG; the native tag is `native-v0.20.0`), the
+runtime this litetune verifies on.

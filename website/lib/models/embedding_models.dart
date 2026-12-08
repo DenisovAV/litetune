@@ -11,7 +11,7 @@ import 'measured_cards.dart';
 /// else. It used to carry three sections of its own under the card -- what
 /// each command does, four tables of scores and a list of what was not
 /// measured -- which put numbers on `/models` that the other half keeps on
-/// `/measurements`, and repeated what README.md and MEASUREMENTS.md already
+/// `/measurements`, and repeated what the docs and MEASUREMENTS.md already
 /// say in full. A card carries no score on either half; the link under it
 /// goes to the section with the tables.
 ///
@@ -19,7 +19,8 @@ import 'measured_cards.dart';
 /// from *The graft*, the held-out count from *litetune end to end*, and the
 /// runtimes from the sections that name EmbeddingGemma 2 and that
 /// runtime. `models_page_test.dart` checks every numeral on this half against
-/// the EmbeddingGemma 2 sections of MEASUREMENTS.md and README.md.
+/// the EmbeddingGemma 2 sections of MEASUREMENTS.md and of docs/models.md,
+/// docs/tasks.md and docs/formats.md.
 class EmbeddingModels extends StatelessComponent {
   const EmbeddingModels({super.key});
 
@@ -83,8 +84,9 @@ class EmbeddingModels extends StatelessComponent {
       "rows through LiteRT-LM's EmbeddingEngine on an x86 host's CPU; the int8 "
       "files also on a Mac's CPU and GPU and, compiled for SM8750, on a "
       "phone's NPU, and the picture file on a Windows CPU and GPU and a Linux "
-      'NVIDIA GPU. The picture file, compiled by hand outside litetune, also '
-      'ran on Intel NPUs. ';
+      "NVIDIA GPU. On Intel's Panther Lake and Lunar Lake NPUs, litetune's own "
+      'convert --npu and verify --backend npu ran an int8 text file; the '
+      'picture file, compiled by hand outside litetune, ran there too. ';
 
   @override
   Component build(BuildContext context) {

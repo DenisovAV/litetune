@@ -6,6 +6,8 @@ import 'dart:typed_data';
 
 import 'package:jaspr/server.dart';
 import 'package:litetune_website/changelog/changelog_page.dart';
+import 'package:litetune_website/docs/docs_index.dart';
+import 'package:litetune_website/docs/docs_page.dart';
 import 'package:litetune_website/landing/landing_page.dart';
 import 'package:litetune_website/landing/sections/formats.dart';
 import 'package:litetune_website/landing/sections/quick_start.dart';
@@ -45,6 +47,8 @@ final _routes = {
   ModelsTab.embeddings.path,
   '/changelog',
   '/measurements',
+  '/docs',
+  for (final entry in kDocs) entry.path,
   kLlmsTxtPath,
   kLlmsFullTxtPath,
   '/404.html',
@@ -65,6 +69,9 @@ final _pages = {
   ModelsTab.embeddings.path: (kEmbeddingsTitle, kEmbeddingsDescription),
   '/changelog': (kChangelogTitle, kChangelogDescription),
   '/measurements': (kMeasurementsTitle, kMeasurementsDescription),
+  '/docs': (kDocsOverviewTitle, kDocsOverviewDescription),
+  for (final entry in kDocs)
+    entry.path: (kDocsTitles[entry.name]!, kDocsDescriptions[entry.name]!),
 };
 
 void main() {
@@ -130,6 +137,7 @@ void main() {
         'Qwen',
         'on-device',
         'LiteRT-LM',
+        'onnxruntime-genai',
         'float model',
       ]) {
         expect(kLandingDescription, contains(word));
@@ -212,6 +220,13 @@ void main() {
           ModelsPage(version: '0.0.0', tab: tab),
         ChangelogPage(version: '0.0.0', markdown: changelog),
         MeasurementsPage(version: '0.0.0', markdown: measurements),
+        for (final entry in kDocs)
+          DocsPage(
+            version: '0.0.0',
+            entry: entry,
+            markdown: docsMarkdown[entry.name]!,
+            titles: docsTitles,
+          ),
         const NotFoundPage(version: '0.0.0'),
       ];
       final h1s = [
@@ -264,6 +279,13 @@ void main() {
       final anchor = QuickStart.readmeUrl.split('#').last;
       expect(readme, contains('\n## From your data to a shippable bundle\n'));
       expect(anchor, 'from-your-data-to-a-shippable-bundle');
+    });
+
+    test('links the bundle step on a docs page that renders its id', () {
+      final [path, fragment] = QuickStart.bundleStepPath.split('#');
+      final entry = kDocs.singleWhere((entry) => entry.path == path);
+      final ids = DocsPage.render(entry, docsMarkdown[entry.name]!).ids;
+      expect(ids, contains(fragment));
     });
   });
 
@@ -318,7 +340,7 @@ void main() {
   });
 
   group('/llms.txt', () {
-    final text = llmsTxt(version: '1.2.3');
+    final text = llmsTxt(version: '1.2.3', docsTitles: docsTitles);
 
     test('opens with one H1 and a one-line summary', () {
       final lines = text.split('\n');
@@ -372,6 +394,7 @@ void main() {
         '/measurements',
         ModelsTab.llm.path,
         '/changelog',
+        for (final entry in kDocs) entry.path,
         kLlmsFullTxtPath,
       ]) {
         expect(links, contains('$kSiteOrigin$page'));
@@ -389,26 +412,58 @@ void main() {
       expect(response.headers['Content-Type'], ['text/plain; charset=utf-8']);
     });
 
-    test('/llms-full.txt is the README and the measurements', () {
-      final full = llmsFullTxt(readme: readme, measurements: measurements);
-      expect(full, startsWith(readme));
-      expect(full, endsWith(measurements));
+    test('lists every docs page with its title and description', () {
+      for (final entry in kDocs) {
+        expect(
+          text,
+          contains(
+            '- [${docsTitles[entry.name]}]($kSiteOrigin${entry.path}): '
+            '${kDocsDescriptions[entry.name]}',
+          ),
+        );
+      }
     });
+
+    test(
+      '/llms-full.txt is the README, the docs in order, the measurements',
+      () {
+        final docs = [for (final entry in kDocs) docsMarkdown[entry.name]!];
+        final full = llmsFullTxt(
+          readme: readme,
+          docs: docs,
+          measurements: measurements,
+        );
+        expect(full, startsWith(readme));
+        expect(full, endsWith(measurements));
+        var at = readme.length;
+        for (final doc in docs) {
+          final found = full.indexOf(doc, at);
+          expect(
+            found,
+            greaterThanOrEqualTo(at),
+            reason: 'a docs page is out of order',
+          );
+          at = found + doc.length;
+        }
+      },
+    );
   });
 
   group('the not-found page', () {
     test('links every page the sitemap lists, and only those', () {
-      expect({
-        for (final (path, _) in NotFoundPage.links) path,
-      }, _sitemapRoutes);
+      final page = NotFoundPage(version: '0.0.0', docsTitles: docsTitles);
+      final paths = [for (final (path, _) in page.allLinks) path];
+      expect(paths.toSet(), _sitemapRoutes);
+      expect(paths, hasLength(_sitemapRoutes.length));
     });
 
     test('has one h1 and the site around it', () async {
-      final html = await _render(const NotFoundPage(version: '0.0.0'));
+      final page = NotFoundPage(version: '0.0.0', docsTitles: docsTitles);
+      final html = await _render(page);
       expect(_count(html, 'h1'), 1);
       expect(html, contains('>${NotFoundPage.heading}</h1>'));
       expect(html, contains('class="foot"'));
-      for (final (path, _) in NotFoundPage.links) {
+      for (final (path, _) in page.allLinks) {
         expect(html, contains('href="$path"'));
       }
     });
@@ -426,6 +481,10 @@ void main() {
       }
       expect(pageSources['/changelog'], contains('CHANGELOG.md'));
       expect(pageSources['/measurements'], contains('MEASUREMENTS.md'));
+      for (final entry in kDocs) {
+        expect(pageSources[entry.path], contains(entry.source));
+        expect(pageSources[entry.path], contains('website/lib/docs'));
+      }
       // The landing teaser counts the cards.
       expect(pageSources['/'], contains('website/lib/models'));
     });

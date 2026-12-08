@@ -1,5 +1,6 @@
 import 'package:litetune_website/landing/sections/formats.dart';
 import 'package:litetune_website/landing/sections/hero.dart';
+import 'package:litetune_website/landing/sections/runtimes.dart';
 import 'package:litetune_website/landing/sections/what_it_does.dart';
 import 'package:litetune_website/landing/sections/where_to_run.dart';
 import 'package:litetune_website/landing/sections/why_it_exists.dart';
@@ -8,23 +9,53 @@ import 'package:litetune_website/seo.dart';
 import 'package:test/test.dart';
 
 void main() {
-  test('measurement summary keeps devices and measured subsets scoped', () {
-    expect(LlmModels.measurementSummary, contains('converted candidate'));
-    expect(LlmModels.measurementSummary, contains('float references'));
+  test('the models-page note says where the numbers are, not how they came '
+      'out', () {
+    // The owner's rule: no score and no verdict on /models. A sentence that
+    // sums up the runs ("the gap was small", "larger", "can change the
+    // answer") is a verdict, so the note only says what the cards are.
+    expect(LlmModels.measurementSummary, contains('measurements page'));
     expect(
       LlmModels.measurementSummary,
-      contains('Four of the fine-tuned models'),
+      isNot(
+        matches(
+          RegExp(
+            r'\d|\b(small|large|larger|gap|cost|resolved|unresolved|'
+            r'better|worse|answer)\b',
+            caseSensitive: false,
+          ),
+        ),
+      ),
     );
-    expect(
-      LlmModels.measurementSummary,
-      contains("candidates on LiteRT-LM's CPU backend"),
-    );
-    expect(LlmModels.measurementSummary, contains('phone run'));
-    expect(LlmModels.measurementSummary, isNot(contains('Measured on CPU')));
-    expect(
-      LlmModels.measurementSummary,
-      isNot(contains('Four bits cost more')),
-    );
+  });
+
+  test('both runtimes are named wherever the output is described', () {
+    final names = [for (final (name, _) in RuntimesStrip.runtimes) name];
+    expect(names, ['LiteRT-LM', 'onnxruntime-genai']);
+    final onnxNote = RuntimesStrip.runtimes.last.$2;
+    expect(onnxNote, contains('convert onnx'));
+    expect(onnxNote, contains('CPU'));
+    for (final text in [Hero.description, kLandingDescription, kSummary]) {
+      expect(text, contains('LiteRT-LM'));
+      expect(text, contains('onnxruntime-genai'));
+    }
+  });
+
+  test('the pipeline names convert by its subcommands', () {
+    // A bare `convert` is refused (`cli.CONVERT_FORMAT_REQUIRED`).
+    expect(WhatItDoes.convertDescription, contains('convert litertlm'));
+    expect(WhatItDoes.convertDescription, contains('convert onnx'));
+    expect(WhatItDoes.verifyDescription, contains('file or folder'));
+  });
+
+  test('the LoRA file output is scoped as docs/formats.md scopes it', () {
+    expect(Formats.heading, contains('.lora.tflite'));
+    expect(Formats.loraFile, contains('experimental'));
+    expect(Formats.loraFile, contains('decision'));
+  });
+
+  test('the demo recording carries no score', () {
+    expect(Hero.demoAlt, isNot(matches(RegExp(r'\d\.\d'))));
   });
 
   test('format copy separates runtime support from litetune execution', () {

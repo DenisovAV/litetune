@@ -65,14 +65,16 @@ const String kSummary =
 /// both for a language model: `--method full`, the default, and `--method
 /// lora` (`tune.METHODS`). It says "LLMs" because EmbeddingGemma 2
 /// takes neither: its tune is a full fine-tune with a fixed recipe
-/// (`cli._LLM_ONLY_TUNE_FLAGS`).
+/// (`cli._LLM_ONLY_TUNE_FLAGS`). It names both runtimes because `convert`
+/// has one subcommand for each, as [kSummary] does; at 155 characters it is
+/// at the limit, hence "vs".
 const String kLandingTitle =
     'Fine-tune small language models for on-device use — litetune';
 
 const String kLandingDescription =
     'Open-source CLI: fine-tune Gemma, Qwen and other small LLMs (full or '
-    'LoRA), convert them for on-device LiteRT-LM and check them against the '
-    'float model.';
+    'LoRA), convert for on-device LiteRT-LM or for onnxruntime-genai, check '
+    'vs float model.';
 
 const String kChangelogTitle = 'litetune changelog — releases and fixes';
 
@@ -123,6 +125,62 @@ final String kEmbeddingsDescription =
     '${_list(_families(EmbeddingModels.measured))} fine-tuned as an on-device '
     'decider on text or pictures, written into a .litertlm and checked '
     'against float on CPU, GPU and NPU.';
+
+/// `/docs`, the overview: the eight pages in reading order, named by what
+/// README.md's *Docs* list names them for.
+const String kDocsOverviewTitle =
+    'litetune docs: data, models, tasks, formats, apps, verify';
+
+const String kDocsOverviewDescription =
+    'The litetune docs in reading order: your data, models and inputs, tasks, '
+    'what you ship, loading it in an app, verify, limitations and reference.';
+
+/// Each docs page's `<title>` and description, by the file's name in
+/// `docs/` (`lib/docs/docs_index.dart`). Each says what question its page
+/// answers, in the words of README.md's *Docs* list and the file's own
+/// headings; none carries a number, since the pages' numbers are the files'
+/// own and `/measurements` is where a score is read.
+const Map<String, String> kDocsTitles = {
+  'data': 'Training data for litetune: row format and held-out split',
+  'models': 'Models and inputs litetune takes: LLMs, pictures, audio',
+  'tasks': 'Text, tool calling and decisions — what litetune tunes for',
+  'formats': 'What litetune ships: .litertlm, ONNX, LoRA files, NPU',
+  'apps': 'Load a litetune model in your app: runtimes and setup',
+  'verify': 'What litetune verify checks against the float model',
+  'limitations': 'litetune limitations: what is broken, what is not built',
+  'reference': 'litetune reference: install, devices, flags, exit codes',
+};
+
+const Map<String, String> kDocsDescriptions = {
+  'data':
+      'The JSONL rows litetune reads, how the shape of the target declares '
+      'the task, what prepare checks, and how the held-out split is made.',
+  'models':
+      'Which language models each litetune path accepts, EmbeddingGemma 2 as '
+      'an embedding model, and rows that carry a picture or an audio clip.',
+  'tasks':
+      'What a model tuned with litetune does: prompt to completion, tool '
+      'calling through the runtime, and decisions among a fixed list of '
+      'options.',
+  'formats':
+      'The .litertlm bundle and its quantization recipes, ONNX folders for '
+      'onnxruntime-genai, decisions as LoRA files, NPU targets, Gemma 4 '
+      'towers.',
+  'apps':
+      'Which runtimes and apps load what litetune converts, and what the app '
+      'has to set up: the Android OpenCL declaration, an output cap, a cache '
+      'directory.',
+  'verify':
+      'How verify compares a converted model with its float twin, how to see '
+      'which held-out rows were wrong, and what litetune checks for you.',
+  'limitations':
+      'What is known to be broken in litetune, the limits on the numbers it '
+      'reports, the conditions on Qwen 3.5 and Gemma 4, and what is not built '
+      'yet.',
+  'reference':
+      'Install in detail, which runtime each litetune version measures on, '
+      'which device each stage uses, --resume, other flags and exit codes.',
+};
 
 /// The social card, `web/images/og-image.png`, drawn by `tool/og_image.py`.
 const String kOgImagePath = '/images/og-image.png';

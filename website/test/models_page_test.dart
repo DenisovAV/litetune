@@ -2,7 +2,7 @@
 // and a note under it. What numerals it still has -- a sample size, a SoC, a
 // precision -- have to be ones a reader can find in the files the page says
 // they come from, so this checks every one against the EmbeddingGemma 2
-// sections of MEASUREMENTS.md and README.md -- scoped to those sections,
+// sections of MEASUREMENTS.md and docs/ -- scoped to those sections,
 // because "somewhere in a 2,500-line file" is a bar any plausible number
 // clears.
 import 'dart:io';
@@ -37,6 +37,36 @@ String _between(String text, String from, String to) {
   return text.substring(start, end);
 }
 
+/// Every section of [text] whose heading names [name], each from its heading
+/// to the next heading of the same level or higher, joined. Subsections are
+/// part of their section.
+String _sectionsNaming(String text, String name) {
+  final heading = RegExp(r'^(#{2,6}) (.*)$', multiLine: true);
+  // Not a `## ` line inside a fenced block: those are shell comments.
+  final fences = [
+    for (final m in RegExp(r'^```', multiLine: true).allMatches(text)) m.start,
+  ];
+  bool fenced(int at) => fences.where((f) => f < at).length.isOdd;
+  final all = [
+    for (final m in heading.allMatches(text))
+      if (!fenced(m.start)) m,
+  ];
+  final out = StringBuffer();
+  for (var i = 0; i < all.length; i++) {
+    final level = all[i].group(1)!.length;
+    if (!all[i].group(2)!.contains(name)) continue;
+    var end = text.length;
+    for (var j = i + 1; j < all.length; j++) {
+      if (all[j].group(1)!.length <= level) {
+        end = all[j].start;
+        break;
+      }
+    }
+    out.writeln(text.substring(all[i].start, end));
+  }
+  return out.toString();
+}
+
 /// Every string the embeddings half renders, card and panel included.
 List<String> _embeddingsCopy() => [
   for (final run in EmbeddingModels.measured) ...[
@@ -55,6 +85,12 @@ void main() {
   final root = _root();
   final measurements = File('${root.path}/MEASUREMENTS.md').readAsStringSync();
   final readme = File('${root.path}/README.md').readAsStringSync();
+  // Where the README's long sections went: the model, its decider and its
+  // pictures, its NPU files.
+  final docs = [
+    for (final name in ['models', 'tasks', 'formats'])
+      File('${root.path}/docs/$name.md').readAsStringSync(),
+  ];
 
   // The sections the page draws on: the one that introduces the text path and
   // holds the end-to-end runs, the text NPU run, the Mac section (whose last
@@ -85,13 +121,18 @@ void main() {
     '## The GPU on Windows and Linux',
     '\n## ',
   );
-  final readmeSource = _between(
-    readme,
-    '### Decisions on EmbeddingGemma 2',
-    '### Gemma 4 towers',
-  );
+  // The docs split EmbeddingGemma 2 by axis -- the model and its pictures in
+  // docs/models.md, its decider in docs/tasks.md, its NPU files in
+  // docs/formats.md -- so every section whose heading names it, each up to
+  // the next heading of its own level or higher.
+  final docsSource = [
+    for (final doc in docs) _sectionsNaming(doc, 'EmbeddingGemma 2'),
+  ].join('\n');
+  if (!docsSource.contains('### Decisions on EmbeddingGemma 2')) {
+    throw StateError('docs/tasks.md has no EmbeddingGemma 2 decider section');
+  }
   final source = _normalise(
-    [measurementsSource, npu, mac, pictures, gpu, readmeSource].join('\n'),
+    [measurementsSource, npu, mac, pictures, gpu, docsSource].join('\n'),
   );
 
   test('the picture card names every measured host and backend', () {
@@ -122,7 +163,7 @@ void main() {
           contains(token),
           reason:
               '"$token" in "$text" is in neither the EmbeddingGemma 2 sections '
-              'of MEASUREMENTS.md nor those of README.md',
+              'of MEASUREMENTS.md nor those of docs/',
         );
       }
     }
@@ -132,7 +173,7 @@ void main() {
     final ids = MeasurementsPage.idsIn(measurements);
     for (final run in EmbeddingModels.measured) {
       expect(ids, contains(run.anchor));
-      expect(readme, contains(run.hubId));
+      expect([readme, ...docs].join('\n'), contains(run.hubId));
       expect(run.what, matches(RegExp(r'^\d+(\.\d+)?[MB]\b')));
       final revision = run.revision;
       if (revision != null) {

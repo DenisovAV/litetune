@@ -1,0 +1,276 @@
+# What verify checks, and what litetune checks for you
+
+`verify` compares a converted model with its **float twin** — the same weights
+before conversion, passed as `--reference` — on held-out rows. That is what makes
+the difference between the two the conversion cost rather than a mixture of that
+and whatever training did, and the verdict is the exit code
+([Exit codes](reference.md#exit-codes)). Point it at a different checkpoint — an
+untuned base, say — and pass `--reference-role untuned_base`, and both the
+training gain and the conversion cost come back unavailable, because one number
+cannot separate two effects.
+
+If you already have a `.litertlm` and the checkpoint it came from, `verify` runs on
+its own; `--dump-rows rows.jsonl` lists the rows the converted model got wrong
+([Which rows were wrong](#which-rows-were-wrong)). Packaging the model with what
+`verify` measured is `bundle`'s job:
+[A tool-calling model, and the bundle step](formats.md#a-tool-calling-model-and-the-bundle-step).
+
+## Which rows were wrong
+
+The manifest carries scores, never your rows. Add `--dump-rows rows.jsonl` to
+`verify` and it also writes every scored held-out row to that file, one JSON
+object per line: `index` (0-based, counting the non-blank lines of `--data`;
+the split format has no row id), `prompt`, `target`,
+each side's answer and verdict under `candidate` and `reference` (`text`,
+`correct`, and for `tool-call` the `call` it was read as and `name_correct`; on
+the tool path both sides also list `calls` -- what the runtime returned for the
+candidate, what litetune read from the reference's text -- and the candidate
+says why the runtime gave no reply), `same_answer`, `same_verdict` and
+`candidate_wrong`. On the text and tool paths `correct` is the verdict the
+scores were counted from. To see the converted model's misses:
+
+```bash
+jq -c 'select(.candidate_wrong)' rows.jsonl
+```
+
+The file stays local: the manifest records its path, sha256 and counts, and the
+summary prints one line pointing at it. Before anything runs, `verify` refuses
+a path that already exists (a dangling link included) or whose directory does
+not. Whether the directory can be written is found out only at the end, when
+the file is written there under a temporary name; it is then published by a
+hard link, so it appears whole or not at all and never over another file. A
+filesystem without hard links refuses that, and the run's verdict stands either
+way, with the reason in the manifest and the summary.
+
+A decision checkpoint writes every held-out row with `in_scope` and each side's
+`top_option`, `top_probability`, `answer` (null where it abstains),
+`top_correct` and `correct`. `top_correct` is what `accuracy` counts: the top
+option is the target. `correct` is what the application does, which is not the
+same counter: on an in-scope row the answer is the target, so an abstention is
+not correct; on an out-of-scope row the answer is an abstention or the none
+option, the rows the manifest counts as `out_of_scope_rejected` (with a fitted
+abstain rule) or `out_of_scope_sent_to_none` (without one). `candidate` is null
+on rows the runtime did not score (`--engine-rows`). An EmbeddingGemma 2
+checkpoint refuses the flag: its deciders return whether each row was answered
+correctly, not the option it was answered with.
+
+## What it knows that a shell script does not
+
+Getting from a Hugging Face checkpoint to a model that works inside your app is
+a long road — LoRA, merge, export to `.litertlm`, bundle metadata — and a
+mistake at any step produces a file of the right size that loads without error
+and is broken while every check stays green. litetune walks that road and knows
+the traps on it.
+
+Each of these was paid for once, by an artifact that looked fine and was not.
+
+**Export flags keyed on model identity.** They are in no documentation, and
+`config.json` does not contain enough to derive them:
+
+| family | flags litetune adds |
+|---|---|
+| `functiongemma` | `--litert_lm_model_type_override=function_gemma`, `--jinja_chat_template_override=<litetune's own template>` |
+| `gemma-3-text` (Gemma 3 270M and 1B) | `--litert_lm_model_type_override=gemma3` |
+| `gemma-4-e2b` | `--externalize_embedder`, `--jinja_chat_template_override=litert-community/gemma-4-E2B-it-litert-lm` |
+| `gemma-4-e4b` | `--externalize_embedder`, `--jinja_chat_template_override=litert-community/gemma-4-E4B-it-litert-lm` |
+| `qwen-3` (Qwen3 0.6B and 1.7B) | `--jinja_chat_template_override=<LiteRT-LM's canonical chat template if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
+| `qwen-2.5` (Qwen2.5 0.5B and 1.5B Instruct) | `--jinja_chat_template_override=<the checkpoint's own chat template behind litetune's text-parts block>` |
+| `qwen-3.5` | `--jinja_chat_template_override=<LiteRT-LM's Qwen 3.5 template with four edits if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
+| `minicpm5` (MiniCPM5 1B) | `--jinja_chat_template_override=<LiteRT-LM's MiniCPM5 template with one edit if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
+| `granite-4.1` (granite-4.1 3B) | `--jinja_chat_template_override=<the checkpoint's own chat template behind litetune's text-parts block>` |
+
+**A LoRA scope keyed on model identity.** On a multimodal checkpoint the
+vision and audio towers use the same projection names as the text layers, so
+`--method lora` scoped by name alone reaches all three, and peft refuses the
+tower ones rather than adapting them -- transformers wraps those in
+`Gemma4ClippableLinear` and peft dispatches on a bare `nn.Linear` -- so such a
+run stops before its first step. For the Gemma 4
+families litetune restricts the run to modules under `language_model` and
+hands peft a regex rather than a name list, because peft matches a plain
+`target_modules` list by name suffix and a suffix cannot say "only under this
+container". `tune` reports it on the run, in plain output as well as
+`--json`, and `convert litertlm --json` and every verify manifest carry it under
+`model_rules.rules.lora_container` in convert's output and
+`model_rules.lora_container` in a verify manifest, which nest it differently.
+What
+the projection set is worth was measured once: the seven names litetune uses
+against the two peft's own Gemma 4 default would have chosen, 24 points apart
+on banking77, in [MEASUREMENTS.md](../MEASUREMENTS.md).
+
+Without the first, FunctionGemma exports as a generic model — its `config.json`
+says `gemma3_text`, which the exporter does not recognise, so it falls through a
+silent catch-all. The runtime then builds no tool-call channel at all. An app
+that parses the response text sees nothing wrong; an app that passes tools
+natively receives no calls. The export succeeds, the file is the right size,
+every liveness check is green.
+
+**A trained checkpoint is told what it came from.** `tune` writes
+`litetune.json` beside the model, and `convert litertlm` reads it (`convert onnx` reads it
+too, for the model it came from and its prompt mode). This is not
+bookkeeping: the per-family export flags key on the model's *name*, a directory
+has none, and `transformers` 5.x deletes `_name_or_path` from `config.json` on
+save — so without it a checkpoint this tool produced would export with none of
+the flags its family requires, successfully and silently. `config.json` cannot
+stand in: FunctionGemma and Gemma 3 270M/1B all declare `model_type:
+gemma3_text` and need different values. A checkpoint from elsewhere says so with
+`--base-model` or `--train-metrics`; one that says nothing is refused rather than
+guessed at, because guessing wrong ships a bundle with no tool-call channel that
+passes every check.
+
+**The prompt template has to be one the device can execute.** FunctionGemma's
+own template uses `macro` and `dictsort`; LiteRT-LM renders with MiniJinja,
+which supports neither. A bundle carrying it exports cleanly, is the right size,
+passes every liveness check, and still answers a plain text prompt — then
+fails the native tool-call path, where LiteRT-LM routes the call through the
+chat template, with `litert_lm_conversation_send_message_stream failed`, which
+is the whole error the Python binding raises. The split is in the runtime, so
+every consumer that hands it tools sees it, whatever it is written in. litetune
+ships a template the runtime can run and passes it on export. Measured on the
+same checkpoint: with the override the runtime answers
+`[tool_call] set_alarm{hour:7}`; without it, `INTERNAL: Failed to apply
+template`.
+
+**From LiteRT-LM 0.18.0 a template is handed a list of parts.** The runtime gives
+the bundle's template each message's content as `[{"type": "text", "text": ...}]`
+where 0.17.1 gave it the string, and a template written for a string may print the
+list, drop the user's text or fail: measured on 2026-10-08, a Qwen3 0.6B bundle
+rendered `<|im_start|>user\n<|im_end|>` with no error and every send to a Qwen2.5
+0.5B Instruct bundle failed. For a checkpoint either rule claims -- a name that
+contains Qwen3-0.6B or Qwen3-1.7B, Base included, or ends in Qwen2.5-0.5B-Instruct or
+Qwen2.5-1.5B-Instruct, under any
+organisation, a local snapshot of either and what `tune` made from either, but not
+a Hub repack named for its format, such as `-FP8`, `-GGUF` or `-bnb-4bit`, nor a
+local checkpoint whose `config.json` has a `quantization_config` -- `convert litertlm`
+reads the checkpoint's own chat template the way the exporter reads it, through
+`transformers.AutoTokenizer` in the export environment and, when the tokenizer has
+none, the checkpoint's `chat_template.json`. It writes that template unchanged behind
+a block that turns a list of text parts back into the string, to
+`_litetune-chat-template-<digest>.jinja` in the output directory, hands that file to
+every recipe, and reads each bundle's template back: a bundle that does not carry
+exactly that text is a failed recipe. `convert litertlm` then tries to rename it to
+`model.litertlm.refused`, so that nothing takes it for one that passed, and the result
+names the path the bundle ends up at, which is the original one if the rename fails.
+A bundle whose header cannot be read, or whose header or sections run past the end
+of the file, fails the same way for every family. A tokenizer with several named
+templates gets its `default` composed; the exporter left alone never selects
+`default`: it unpacks the dict -- that is, its keys -- into three values
+(`litert_lm_builder.py:320`), which raises unless there are exactly three templates
+and otherwise takes their names for prompt parts. `convert litertlm` refuses, and exports
+nothing, for a checkpoint with no template, one that is only whitespace, one with a
+carriage return (the exporter reads the file in text mode, which would turn it into
+a newline), and one the block is not for: before any export it renders single-turn
+prompts -- with and without a system message, in one part and two, with
+`enable_thinking` undefined, true and false, with no tools and with one -- as strings
+through the template alone with transformers, as training did, and as parts through the
+block with the export environment's Jinja2 configured as LiteRT-LM's MiniJinja, and each
+pair must print the same; a template using what that renderer does not vouch for is not
+checked, and nothing is exported. Neither renderer is LiteRT-LM; `verify`'s rendering
+check is what checks the runtime. For Qwen3 0.6B and 1.7B the bundle carries LiteRT-LM v0.18.0's
+own Qwen 3 template instead, because Qwen3's template breaks a LiteRT-LM conversation at
+its second message -- when that template prints those prompts as the checkpoint's own does,
+and either the `litetune.json` beside the checkpoint records that `tune` trained it
+`runtime_rendered` without declarations, or there is no `litetune.json` at all and the
+checkpoint's template is `Qwen/Qwen3-0.6B`'s own, byte for byte, as when the base model
+is converted as published (a `litetune.json` that is there and cannot be read keeps the
+checkpoint's own template). Every bundle's template, of any family, is checked
+after export to hold a LiteRT-LM conversation past its first message in those contexts,
+and a bundle that does not, or could not be checked, says so in `convert litertlm`'s report. A template you pass yourself with
+`--flag=--jinja_chat_template_override=<file>` is used as given, with no block, so
+on LiteRT-LM 0.18.0 it has to read a list of parts itself, and `convert litertlm` says so in
+a note. A metadata override (`--litert_lm_llm_metadata_override`) is refused for
+these checkpoints, with your template or litetune's: the exporter puts it in place of
+the metadata it builds, which is the only way a template reaches the bundle. A tool
+response LiteRT-LM sends as a `tool_response` part stays a list, as on 0.17.1, and
+neither Qwen3-0.6B's nor Qwen2.5-0.5B-Instruct's template reads it as text, so tool
+use with these bundles is not covered.
+
+**Exporter flags are read once, as the exporter reads them.** `litert-torch export_hf`
+parses its command line with Fire, and `convert litertlm` parses every `--flag=` the same way
+before deciding anything: `-` and `_` in a name are one, `--name` alone is True and
+`--no<name>` alone is `<name>=False`, a value is the Python literal Fire makes of it
+(`None`, `0`, `''`, a quoted string), and of a repeated name the last wins. The
+exporter is then handed one argument per name, the one in effect, so what `convert litertlm`
+reports is what the exporter acts on. Refused, each with what to pass instead: an
+argument Fire would take as positional (no leading hyphen and letter), a bare `--`,
+a value in the next argument (give it in the same one, `--flag=--name=value`), and
+`--model`, `--output_dir` or `--quantization_recipe`, which `convert litertlm` passes from its
+own `--model`, `--output-dir` and `--recipe`.
+
+**A bundle of a checkpoint these two rules claim needs converting again**, unless it
+was converted with a template of your own, when:
+
+- litetune 0.3.0 or earlier converted it: it carries the checkpoint's template
+  alone;
+- litetune 0.4.0 converted it under a name 0.4.0 did not claim: 0.4.0 claimed only
+  `Qwen/Qwen3-0.6B`, `Qwen/Qwen3-0.6B-Base` and `Qwen/Qwen2.5-0.5B-Instruct` -- as
+  Hub ids, local snapshots, paths ending in one of those names and what `tune` made
+  from them -- so another organisation's copy, or a fine-tune under its own name,
+  carries its template alone too;
+- litetune 0.5.1 or earlier converted a Qwen3-1.7B or Qwen2.5-1.5B-Instruct
+  checkpoint: no release up to 0.5.1 claimed those names.
+
+`verify` refuses a bundle of any of these kinds at its rendering check and names this as a
+possible cause.
+
+A bundle litetune 0.4.0 converted from a checkpoint it claimed carries the template
+of `Qwen/Qwen3-0.6B` at `c1899de` or `Qwen/Qwen2.5-0.5B-Instruct` at `7ae5576` behind
+the block, whatever the checkpoint's own was. For those two checkpoints and what
+`tune` made from them that is their own template, and converting again gives the
+same bundle but for Jinja comments (MEASUREMENTS.md, the 0.18.0 section).
+Qwen3-0.6B-Base and its fine-tunes got Qwen3-0.6B's: rendered by transformers'
+Jinja2 on 2026-10-12, Qwen3-0.6B-Base's template at `da87bfb` and Qwen3-0.6B's at
+`c1899de` print the same prompt for one user turn and for a two-turn text
+conversation, and differ only where a message carries a tool response, reasoning
+content or content that is not a string. Other revisions of either repository were
+not compared.
+
+Any other family's template is not rewritten: `convert litertlm` says so in its note on a
+checkpoint it has no rules for, and `verify`'s rendering check is what shows whether
+it reads a list.
+
+**The terminator comes from the chat template, not from `eos_token_id`.** They
+are not always the same token, and a model trained to emit the wrong one never
+closes its turn — on a device it emits call after call, and a consumer that
+delimits the reply by the turn marker cannot find the end of one.
+
+**The adapter is saved before the merge.** A merged checkpoint cannot be
+un-merged, so the rank-16 delta is the only form you can re-apply to a different
+base, inspect, or ship on its own.
+
+**`tokenizer.model` is carried back.** `transformers` 5.x stopped writing it and
+the tokenizer classes stopped exposing `vocab_file`, so the exporter's
+SentencePiece branch never fires and the bundle silently gets an HF tokenizer
+section — losing FST-constrained decoding, which is SentencePiece-only. `tune`
+copies the file back and records in `metrics.json` whether it managed to.
+
+**`metrics.json` records which device trained the checkpoint.** `tune`
+resolves the device once, before training starts, and writes it to `device` as
+`"cuda"`, `"mps"` or `"cpu"` — the field is absent only in a `metrics.json`
+written by a version of litetune that predates it, never a guessed value. It is
+the durable answer to where a given checkpoint was trained. Beside it,
+`device_probe` says who chose the device (the probe, or `LITETUNE_DEVICE`) and
+what torch reported, `host` names the operating system, its version, the
+machine and, on macOS, the chip, `dtype_source` says whether the dtype was
+declared or the default for that device. `batch_size`, `micro_batch_size`,
+`micro_batch_size_source` and `gradient_accumulation_steps` record the
+effective optimiser batch and how its forwards were split. `mps_environment`
+holds the three MPS variables as the training script read them. `mps_memory`,
+`pad_to_multiple_of` and `mps_memory_sampled_max` are null off `mps`. On `mps`,
+`mps_memory` records who set the limit, litetune's computed budget beside the
+limits in force, the recommended working set, both watermark ratios and who
+set them, the memory reading and swap use at the start;
+`mps_memory_sampled_max` is the largest of torch's
+`current_allocated_memory()` and `driver_allocated_memory()` over samples taken
+after each forward pass, backward pass and optimiser step — the largest value
+at those points, not a peak — and a script that did not see the variables
+litetune sent is a limitation. The reference side records the same probe,
+host and memory policy in the verify manifest's reference engine, with the
+counters sampled after each generate call.
+
+**Minimum `transformers` per family.** Gemma 4 and Qwen3.5 fail at tokenizer
+load on every 4.x release, and Gemma 4 needs 5.5.0 for `AutoConfig` to recognise
+the architecture. litetune refuses with the version rather than letting you find
+out from an `AttributeError`.
+
+**One environment per stage.** The training stack and the export toolchain pin
+incompatible dependencies and cannot share an interpreter.

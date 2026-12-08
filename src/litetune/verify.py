@@ -2361,9 +2361,9 @@ def run_verify(
     # manifest. A per-run limitation quoting another run's figures is the
     # borrowing this whole correction exists to undo, and it rots: every review
     # finding against the old wording but the first was about the borrowed half.
-    # What is true of every run is the sentence below, and it points at the
-    # README section where the figures live with the conditions that make them
-    # readable.
+    # What is true of every run is the sentence below, and it points at
+    # docs/limitations.md, where the figures live with the conditions that make
+    # them readable.
     #
     # Silenced only for a litert-lm run on its GPU backend, and only when the
     # backend was observed rather than asked for: there, and only there, the
@@ -2394,7 +2394,8 @@ def run_verify(
             "kernel on macOS and from the selected adapter's GPU engine counters on Windows, "
             "and on Linux takes the hardware adapter the runtime names together with nvidia-smi "
             "listing the process; only a reading that shows it establishes the GPU, and "
-            "README.md's limitations section says what each reading is"
+            "https://github.com/DenisovAV/litetune/blob/main/docs/limitations.md says what "
+            "each reading is"
         )
     elif engine == onnx_verify.ENGINE:
         run.limitation(
@@ -2404,8 +2405,9 @@ def run_verify(
     elif not established or (engine.lower(), backend.lower()) != GPU_MEASURED:
         run.limitation(
             f"{measured_on}. litert-lm's GPU backend is a different executor and this "
-            "number does not predict it; README.md's limitations section carries what one "
-            "bundle measured on each, and what has to be in a bundle for the comparison to "
+            "number does not predict it; "
+            "https://github.com/DenisovAV/litetune/blob/main/docs/limitations.md carries what "
+            "one bundle measured on each, and what has to be in a bundle for the comparison to "
             "mean anything"
         )
     else:

@@ -9,25 +9,38 @@ import '../../theme/brand.dart';
 /// audience this page is written for, "which runtime" is part of deciding
 /// whether the tool is relevant at all, so it sits above the install line.
 ///
-/// There is exactly one entry, and that is the honest state of things — the
-/// heading says `SUPPORTED RUNTIMES` in the plural so that a second one can
-/// join it without the label becoming a lie. The `flutter_gemma` plugin is
-/// deliberately NOT listed here: it embeds LiteRT-LM rather than being a
-/// runtime, and it appears under formats instead.
+/// Two entries, one per `convert` subcommand: LiteRT-LM loads the `.litertlm`
+/// that `convert litertlm` writes, onnxruntime-genai the folder `convert onnx`
+/// writes. The second note says "on the CPU" because that folder is built for
+/// onnxruntime's CPU execution provider (`onnx_convert.EXECUTION_PROVIDER`)
+/// and `verify` refuses any other backend for it, and it names the six sizes
+/// `onnx_convert.SIZES` accepts (docs/formats.md, *An ONNX folder
+/// for onnxruntime-genai*). The `flutter_gemma` plugin is deliberately NOT listed
+/// here: it embeds LiteRT-LM rather than being a runtime, and it appears under
+/// formats instead.
 class RuntimesStrip extends StatelessComponent {
   const RuntimesStrip({super.key});
+
+  /// Each runtime and the line under its name, in the order they show.
+  static const runtimes = [
+    ('LiteRT-LM', "Google's on-device LLM runtime"),
+    (
+      'onnxruntime-genai',
+      'Loads, on the CPU, the folders convert onnx writes for Gemma 3 270M/1B, '
+          'Qwen3 0.6B/1.7B, Qwen2.5 0.5B/1.5B Instruct',
+    ),
+  ];
 
   @override
   Component build(BuildContext context) {
     return div(classes: 'runtimes', [
       h2(classes: 'label', [Component.text('Supported runtimes')]),
       div(classes: 'runtimes-list', [
-        div(classes: 'runtime', [
-          div(classes: 'runtime-name', [Component.text('LiteRT-LM')]),
-          div(classes: 'runtime-note', [
-            Component.text("Google's on-device LLM runtime"),
+        for (final (name, note) in runtimes)
+          div(classes: 'runtime', [
+            div(classes: 'runtime-name', [Component.text(name)]),
+            div(classes: 'runtime-note', [Component.text(note)]),
           ]),
-        ]),
       ]),
     ]);
   }
@@ -65,9 +78,14 @@ class RuntimesStrip extends StatelessComponent {
       lineHeight: 1.em,
       color: Brand.ink,
     ),
-    css(
-      '.runtime-note',
-    ).styles(fontSize: 0.9.rem, color: Brand.muted, lineHeight: 1.5.em),
+    // Capped so the onnxruntime-genai note, with its sizes, wraps under its
+    // name instead of pushing the strip into one wide row.
+    css('.runtime-note').styles(
+      fontSize: 0.9.rem,
+      color: Brand.muted,
+      lineHeight: 1.5.em,
+      raw: const {'max-width': '36ch'},
+    ),
     StyleRule.media(
       query: MediaQuery.screen(maxWidth: 640.px),
       styles: [css('.runtime-name').styles(fontSize: 1.5.rem)],

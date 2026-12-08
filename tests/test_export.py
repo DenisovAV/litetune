@@ -658,7 +658,7 @@ def request_for(tmp_path):
 
 
 # The two artifacts `functiongemma-270m-it` produced, in bytes. Recorded here
-# because "the same bit width, a file 0.04% larger" is asserted in the README
+# because "the same bit width, a file 0.04% larger" is asserted in MEASUREMENTS.md
 # and in three docstrings, and a figure repeated four times with no derivation
 # is the shape of a claim rather than a measurement.
 MEASURED_DYNAMIC_BYTES = 455_759_152
@@ -689,7 +689,7 @@ def test_sweep_produces_one_result_per_recipe(toolchain, request_for):
 
 def test_sweep_reports_the_size_frontier_and_refuses_to_rank_on_it(toolchain, request_for):
     # The bytes both recipes actually produced for `functiongemma-270m-it`, so
-    # the "0.04% apart" the README and three docstrings assert has a derivation
+    # the "0.04% apart" MEASUREMENTS.md and three docstrings assert has a derivation
     # in the suite instead of being a number four files repeat.
     toolchain.runs = {
         "dynamic_wi8_afp32": RecipeRun(writes=(("model.litertlm", MEASURED_DYNAMIC_BYTES),)),

@@ -1,0 +1,307 @@
+# Limitations
+
+## Known to be broken
+
+- **FunctionGemma does not always stop on the device.** 8 of 640 responses ran to
+  the token limit — two carried 350 and 351 identical calls — and 13.4% carried
+  more than one call, against 5% on the cloud CPU. The bundle names
+  `<end_of_turn>` and `<start_function_response>` as stop tokens, so whatever
+  stops the float path is not stopping this one. Not diagnosed.
+- **Peak memory is not bounded.** A training run on 8,693 examples was
+  OOM-killed at 32 GiB more than once. There is no preflight check; a death with
+  no Python traceback is probably this.
+- **A Gemma 3 270M NPU bundle needs `cache_length` ≤ 896 at `prefill_128` on
+  SM8750 and SM8850; above that it keeps only the first prefill chunk.**
+  Google's published 270M
+  and 1B `sm8750` bundles on a Galaxy S25, its 270M `sm8850` bundle on a
+  Galaxy S26 and every litetune build at `cache_length` 1024 lose everything
+  after the first 128-token chunk: a 245-token prompt with the question at the
+  end is answered as if the question were not there, and a tool prompt is
+  garbage — reported and bisected from this project as
+  [LiteRT-LM#3508](https://github.com/google-ai-edge/LiteRT-LM/issues/3508).
+  On SM8750 the loss tracks the compiled prefill graph's attention mask
+  crossing about 1.0 MiB — `128 × (cache_length + 128) × 4 B × 2` for a
+  `prefill_128` export, the size defect in
+  [litert-torch#1184](https://github.com/google-ai-edge/litert-torch/issues/1184).
+  Every bundle that failed in the issue is above that line; the one published
+  bundle that works on SM8850 (1B, 1.375 MiB) is above it too, so the rule is
+  a measured boundary for the 270M graphs on both SoCs, not yet a traced
+  cause. **The boundary is per model, not a number to carry across.** Reading
+  the SRQ graphs, the operand of the failing add is the int16 mask tiled over
+  the query heads inside the compiled prefill graph —
+  `2 B × num_attention_heads × prefill × (cache_length + prefill)` — which for
+  Gemma 3's four heads is the same number as the count above over the bundle's
+  two fp32 mask inputs, and for a sixteen-head model is not: Qwen3-0.6B is
+  4.0 MiB at `cache_length` 896, still above the line
+  ([LiteRT-LM#3508, 2026-09-11](https://github.com/google-ai-edge/LiteRT-LM/issues/3508)).
+  At 896 the mask is exactly 1.0 MiB and all five chunks of a tool
+  prompt survive; 768, further below the line, keeps the context too (checked
+  on two-chunk prompts). So the FunctionGemma NPU bundle is
+  `prefill_lengths = [128]`, `cache_length` 896: about 640 tokens of
+  declarations plus request, and about 250 for the reply.
+  That boundary is the earlier toolchain's (LiteRT-LM 0.16 runtime, QAIRT 2.47).
+  On the one `convert litertlm --npu` uses (litert-torch-nightly 0.10.0.dev20260926, QAIRT
+  2.50, a LiteRT-LM 0.18 runtime) a Gemma 3 270M bundle at `cache_length` 1024 kept
+  two-chunk prompts on an SM8750 phone, and five-chunk prompts once it was calibrated
+  on prompts that long ([MEASUREMENTS.md](../MEASUREMENTS.md#llms-on-a-qualcomm-npu)).
+- **A Qualcomm NPU bundle loads only in an app whose QAIRT is at least as new
+  as the compiler's.** The public `ai-edge-litert-sdk-qualcomm` 2.2.0 writes
+  QAIRT 2.47 context binaries. An app whose QNN libraries are QAIRT 2.44
+  (what the `flutter_gemma` example app loaded on 2026-09-07) fails with
+  `Failed to create engine`; the logcat line is `Context binary (2.47.0) is
+  newer than the current SDK (2.44.0)`. The `native-v0.16.0` runtime tarball
+  from the same project carries 2.47 and loads Google's 2.44-built bundles as
+  well as ours; it is the runtime behind the S25 numbers in this file. On
+  LiteRT-LM 0.18.0 through `native-v0.18.0-a`'s dispatch, a 2.47 context binary
+  was not enough: QAIRT 2.47 libraries created no engine on an SM8850 phone, and
+  QNN 2.51.0's did (MEASUREMENTS.md, *Towers grafted into an SM8850 NPU bundle*).
+  The Maven `litertlm-android` 0.16.1 AAR cannot reach the
+  Qualcomm NPU with any public dispatch library
+  ([LiteRT#6889](https://github.com/google-ai-edge/LiteRT/issues/6889)).
+- **An Intel NPU keeps only the first prefill chunk, and not for the Qualcomm
+  reason.** The `dynamic_wi8_afp32` graph of the same export (the OpenVINO
+  compiler rejects the static-int8 stage that follows it), compiled for Lunar
+  Lake with `ai-edge-litert-sdk-intel` 2.2.0 and run on a Core Ultra 7 258V
+  through the LiteRT-LM C API, answers single-chunk prompts 20/20 and loses
+  every multi-chunk prompt regardless of `cache_length` — byte-identical
+  output at 896 and 1024. So the mask-size rule is Qualcomm's alone; Intel's
+  cause is not found. As of 2026-09-08 there was no Google Gemma 3 Intel
+  bundle to compare against.
+- **Gemma 4 cannot be built for an NPU with the public exporter.** On the
+  transformers this tool pins (5.16.1; ≥ 5.14 removes `global_head_dim`) the
+  split-cache NPU export in litert-torch-nightly 0.10.0.dev20260826 fails
+  before the graph, and a bundle built on transformers 5.13.1 loads on the
+  Snapdragon 8 Elite and returns garbage: Google's published Qualcomm Gemma 4
+  bundle carries a per-layer-embedder layout the public exporter does not
+  produce, and the runtime's NPU path expects that layout. The regular
+  CPU/GPU export of Gemma 4 completes on the same pin, and a CPU one now has a
+  conversion-cost figure — see [MEASUREMENTS.md](../MEASUREMENTS.md).
+
+## Limits on the numbers
+
+- **Some of them are litert-lm 0.16.1's.** The four banking77 eight-bit pairs,
+  the four-bit recipes on the same four checkpoints, the tuned Gemma 4 E2B's
+  eight-bit pair and FunctionGemma's tool path were re-measured on 0.17.1,
+  which 0.2.0 – 0.3.0 pin, and again on 0.18.0; among what was not are the
+  headline FunctionGemma runs,
+  the conversions of Gemma 4's base weights, the runs on untuned bases and the
+  phone runs.
+  [MEASUREMENTS.md](../MEASUREMENTS.md#which-runtime-a-number-was-taken-on) says
+  which is which. The first results tables, FunctionGemma on
+  `google/mobile-actions` and Gemma 3 270M and Qwen3-0.6B on banking77, are
+  0.16.1 numbers, with their intervals, in
+  [The headline numbers](../MEASUREMENTS.md#the-headline-numbers),
+  [A second family](../MEASUREMENTS.md#a-second-family-and-the-second-scorer) and
+  [A fourth family](../MEASUREMENTS.md#a-fourth-family-and-the-first-that-is-not-gemma).
+- **Measured on twelve language models, all twelve fine-tuned here.**
+  `google/functiongemma-270m-it` with the tool-call scorer, and
+  `google/gemma-3-270m-it`, `google/gemma-3-1b-it`, `Qwen/Qwen3-0.6B`,
+  `Qwen/Qwen3-1.7B`, `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen2.5-1.5B-Instruct`,
+  `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-2B`, `openbmb/MiniCPM5-1B`,
+  `ibm-granite/granite-4.1-3b` and `google/gemma-4-E2B-it` with `exact-text`, each with a conversion
+  cost against its own float twin. Only FunctionGemma also has a training gain:
+  no banking77 run has an untuned base figure to subtract — Gemma 3 270M's base
+  was run and refused to score, the 1B's and Qwen2.5 0.5B's scored 0.0000 on
+  both sides, Qwen3 0.6B's never reached the base step at all, the Qwen3 1.7B
+  and Qwen2.5 1.5B runs did not score one, nor did the Qwen3.5, MiniCPM5 and
+  granite runs, and Gemma 4's tuned run records no
+  base figure either — and every one of those manifests
+  records the gain as unavailable. `gemma-4-E2B-it` carries a second,
+  earlier run as well: two conversions of its untouched base weights against
+  the float reference, on prompts that list all 77 labels rather than the
+  prompts the tuned runs use, so that figure is not comparable with the eleven
+  above it. Every headline candidate was evaluated on LiteRT-LM's CPU backend,
+  and two Qwen3 artifacts also on a phone's CPU and GPU. EmbeddingGemma 2, an
+  embedding model, is measured in sections of its own.
+  A Gemma 4 without its variant
+  is still refused unless you supply the template override yourself.
+- **The turn-terminator vocabulary is a static list.** `exact-text` scoring and
+  the liveness checks both trim against a fixed set of strings, recorded
+  verbatim at `harness.terminators` in every verify manifest. A family whose
+  chat template closes a turn with a marker outside that list would otherwise
+  have its reference score at zero, which is a fact about the vocabulary
+  rather than the model — so `verify` stops before scoring either side and
+  reports a harness failure instead of a conversion cost. That is the safe
+  direction, not a fix: the run still cannot be measured until the vocabulary
+  knows the marker. Gemma 4 is the case that proved it — it closes a turn with
+  `<turn|>`, all 600 reference generations ended there, and the comparison was
+  refused until the vocabulary learned the marker. Resolving it from the bundle contract instead of
+  hardcoding is a follow-up. To find your own
+  model's marker before then, `tune` records it at `turn_terminator.text` in
+  `metrics.json` and `bundle` carries it into `contract.json`'s `stop_tokens`.
+
+- **In `runtime_rendered`, `verify` refuses to compare two sides that were shown
+  different prompts.** Before generating anything it renders every held-out
+  prompt through the runtime's own conversation path and through the
+  reference's chat template, and compares the token ids; on the first 8, or on
+  all of them if the split is shorter, it also compares the prefill count the
+  runtime reports when the prompt is actually sent. Any difference is a harness failure (exit 4) with the prompt, both
+  counts and the first differing position at `harness.rendering_check`, not a
+  conversion cost. On every tuned export of both families all 600 banking77
+  prompts matched, and on the `gemma-3-270m-it` base export too; a rendering that adds
+  an empty `<think></think>` is refused on every prompt, which is constructed
+  in the tests rather than seen in a run. Reasoning is removed from both sides before scoring,
+  through the last `[/thought]` or `</think>`, and counted per side at
+  `measurements.<side>.reasoning_removed`, including generations that never
+  closed it.
+- **The candidate runs on CPU unless you pass `--backend gpu`; the reference
+  resolves its own device, and your users run on a phone.** On one Snapdragon
+  Galaxy S24 (`SC-51E`), the `dynamic_wi8_afp32` bundle on the device's CPU
+  scored 0.8703 ±0.026 on the 640 held-out rows against 0.8906 for the cloud
+  CPU run that produced it (run A in [MEASUREMENTS.md](../MEASUREMENTS.md); runs
+  B and C scored 0.9016 and 0.8969, both just outside that interval). So the
+  reference number predicted the phone to within about 0.03. One device, one
+  recipe, and not re-measured since the runtime moved to 0.17.1.
+- **On a GPU box or a Mac on `mps`, the reference and the candidate can run
+  on different hardware, and it is recorded rather than refused.** The
+  candidate runs on the `litert-lm` backend `--backend` names, `cpu` by
+  default, and the reference resolves its own device; where the reference
+  lands on `cuda` or `mps`, the two sides differ in hardware as well as in
+  conversion. `harness.device_mismatch` in the manifest names both devices and
+  both engines, and the same text is carried into the run's limitations, so
+  the conversion-cost number does not silently carry a hardware difference
+  too. To put the reference on the CPU beside a CPU candidate, set
+  `LITETUNE_DEVICE=cpu`.
+- **The GPU number is 20 rows.** Same device, same bundle, GPU backend: 20/20
+  tool names and 15/20 exact (CPU: 20/20, 14/20) at 1.8× the CPU speed — with
+  `prefer_activation_type = fp32` in the bundle. Without it the GPU text
+  executor computes in F16 and returns `<pad>` floods and invented tool names
+  (3/20), while the engine reports success. `convert litertlm` writes that key into
+  every bundle it produces that does not already declare one; `--json` records
+  what each carries as `exports[].gpu_activation`, and a bundle that could not
+  be repacked is named in the limitations: an app that loads it without an
+  activation override gets the F16 default. litetune cannot drive a phone GPU
+  from a laptop, so a device run is a separate job.
+- **`verify --backend gpu` asks for this machine's GPU, with fp32 passed by
+  litetune, and calls a run measured there only when the platform's reading
+  shows it.** The activation type is passed on every GPU run of a text,
+  tool or decision bundle (an EmbeddingGemma 2 file's engine takes none), so a
+  bundle
+  without the key is measured rather than flooding — upstream calls the
+  option experimental. On an M4 Pro's GPU with litert-lm 0.16.1, the
+  FunctionGemma bundles above, 40 held-out rows through the tool path with
+  grammar off: a bundle without the key answered identically to one with it
+  on all 40 rows, and the same bundle with the override withheld flooded
+  `<pad>` on all 40. Because that number is for the bundle *plus* the
+  override, `verify` reads the bundle's own key and says so in the manifest
+  when it is not `fp32`. GPU and CPU still do not agree row for row: the
+  function name matched on all 40, the whole first call on 29, and every
+  difference was a free-form date. litert-lm reports no device back, so
+  litetune reads it from elsewhere. On macOS it asks the kernel: a GPU
+  engine's process owns a GPU user client, and the run is recorded as measured
+  on the GPU only when that client's GPU time grew while it generated —
+  measured on the same M4 Pro, where a CPU engine owned none. On Windows it
+  reads the process's own GPU engine counters
+  (`Win32_PerfRawData_GPUPerformanceCounters_GPUEngine`) at the same two
+  points, on the adapter the runtime named only: the driver script maps that
+  name to its LUID through DXGI's adapter list, and only counters present at
+  both readings count. On the Panther Lake machine the process held counters
+  on the Intel Arc B390 and on the Microsoft Basic Render Driver; a GPU
+  engine's process had them from construction and the Arc's running time grew
+  with work, and a CPU engine's process had none. Without an adapter line, or
+  when DXGI lists no hardware adapter of that name, or two (identical cards a
+  name cannot tell apart), nothing is observed. A run
+  either reading shows doing no GPU work is said not to have used the GPU — in
+  the limitations on the text and tool paths, and as a harness failure for a
+  decision bundle and an EmbeddingGemma 2 file. On Linux the kernel is not
+  asked: the run is measured on the GPU when LiteRT-LM names a hardware
+  adapter on its stderr as it builds its GPU environment ("Selected adapter:
+  …"), that adapter is NVIDIA's, and `nvidia-smi`, on a host where it lists
+  one GPU, lists the process after the work: a context held on the host's
+  only NVIDIA GPU, which places the run there and is not a reading of each
+  operation. With the adapter alone, an adapter of another vendor (which
+  nvidia-smi does not see), or several NVIDIA GPUs (which it does not
+  identify by anything the runtime prints), the manifest says it was
+  selected, not measured on; a finished run that
+  names no adapter fails the harness. On every platform a GPU run
+  whose adapter is a software one (`adapterType` with `cpu` or `software` in
+  it, or llvmpipe, lavapipe, SwiftShader or WARP by name) is a harness
+  failure: on an Ubuntu host with an NVIDIA L4 and without `libegl1`
+  the runtime used Mesa's llvmpipe and reported success, at 11.4 s for an
+  EmbeddingGemma 2 picture against 0.6 s on the CPU backend. **On Ubuntu with an NVIDIA GPU, install
+  `libnvidia-gl-<driver version>` (the one matching the installed driver,
+  e.g. `libnvidia-gl-580-server`) and `libegl1`**: the runtime's GPU path
+  there is WebGPU over Vulkan, that package holds NVIDIA's Vulkan driver, and
+  the driver loads `libEGL.so.1` from `libegl1` — on the one host measured,
+  without `libegl1` Vulkan offered only llvmpipe and `verify --backend gpu`
+  refuses. litetune's text, picture and tool-path GPU runs now use a cache directory of their own. If you ran
+  `verify --backend gpu` on Linux before installing `libegl1`, that refused run
+  may have written `…_mldrift_weight_cache.bin` and
+  `…_mldrift_program_cache.bin` beside the model; a later app or CLI run that
+  opens the same file with its default cache can read them and give wrong text.
+  Delete those `…mldrift…cache.bin` files. The measured llvmpipe-to-NVIDIA case
+  is recorded in [MEASUREMENTS.md](../MEASUREMENTS.md#a-gpu-cache-built-on-a-software-adapter).
+  A run nothing
+  established is recorded as asked for, not measured; on other platforms a
+  decision bundle and an EmbeddingGemma 2 file are refused on the GPU. On a host
+  without a usable GPU, a GPU engine has been measured to produce nothing, so
+  a GPU split on the text path first runs one prompt within one prompt's
+  budget and stops there if it gets no answer or names a software adapter.
+  The tool path has no such
+  check yet: there each decoding mode waits out its own budget, an hour.
+- **The NPU number is 20 rows on one SoC.** The same
+  `functiongemma-270m-it` (base weights, not the fine-tune) through
+  litert-torch's `npu_export` stages for a Snapdragon 8 Elite (`SM8750`,
+  Galaxy S25), on the phone's NPU through the LiteRT-LM C API, greedy,
+  `cache_length` 896. Five-chunk tool prompts of 579–635 tokens produced a
+  parseable call on 13/20 rows, the right tool name on 12/20 and an exact
+  match on 3/20, at a median 441 ms per prompt including that prefill. The
+  same static-int8 graph on the CPU interpreter scored 20/20, 18/20 and 12/20,
+  so the nine exact rows the NPU loses are its own decode: one to syntax the
+  runtime's parser rejects (a stray `}`), one to a prose reply instead of a
+  call, one to the wrong tool named first of two calls, six to a wrong or
+  missing argument in an otherwise well-formed call.
+  Not diagnosed beyond that; not yet measured on the fine-tuned weights. The
+  full table across prompt sets is in [MEASUREMENTS.md](../MEASUREMENTS.md).
+- **Two prompt renderings are in the field** for the same model, and they
+  disagree for every declaration with more than one property. Costly on a base
+  checkpoint, near-free after fine-tuning; `contract.json` records which you
+  used. See [MEASUREMENTS.md](../MEASUREMENTS.md).
+
+## Qwen 3.5 and Gemma 4
+
+Qwen3.5's rule hands the exporter LiteRT-LM's Qwen 3.5 chat template, edited
+so that it renders a single turn as the checkpoint's own does, needs a
+`transformers` floor, and gives every prompt `verify` scores an Engine of its
+own (google-ai-edge/LiteRT-LM#3165). Gemma 4 exports once you name the variant
+— `E2B` or `E4B` — because the chat template override is per-variant; a bare
+`gemma-4` is refused rather than guessed at, and the refusal names the flag
+to pass if you want to choose the template yourself. It carries two numbers
+the others do not: an earlier conversion cost measured on its untouched base
+weights, which used prompts listing all 77 labels and so does not sit beside
+the other eleven models' runs, and a comparison of two LoRA runs that differ only in
+which projections they adapt — the seven litetune names against the two peft
+would have chosen, which is 24 points apart. On a multimodal checkpoint
+litetune keeps a LoRA run inside the text tower; `tune` says so in its own
+output.
+
+## Not built yet
+
+- **Nothing here configures the app that loads the bundle**: see
+  [Load it in your app](apps.md#load-it-in-your-app).
+- **Decoding parameters reach only one side.** litetune passes none to the
+  device, so the reference is held to an explicit token limit while the device
+  runs to the runtime's own. The manifest says so and counts unterminated
+  generations.
+- **`convert litertlm --npu` does not compile a tool-calling model.** It compiles an
+  EmbeddingGemma 2 encoder and a generation bundle for `gemma-3-text`, `qwen-3`,
+  `qwen-2.5` and `minicpm5` ([NPU targets](formats.md#npu-targets)), and
+  refuses FunctionGemma. The tool-calling NPU bundle described under
+  *Known to be broken* was built by hand: the four functions in litert-torch's
+  `generative/export_hf/experimental/npu_export/stages.py` — `npu_export`,
+  `npu_calibrate` on 64 tool prompts disjoint from the scored set,
+  `npu_quantize`, `npu_compile` — with the compile on Linux x86_64 through
+  `ai-edge-litert-sdk-qualcomm` 2.2.0, one compile per SoC, `cache_length`
+  896. The device outputs came from a C-API harness that is not in this
+  repository and were scored outside `verify` (litetune's call parser plus a
+  short comparison script), before `verify --backend npu` existed; a
+  tool-calling NPU bundle has still not been measured through it. litert-torch's
+  documented one-step `export-hf --aot_backend=qualcomm` is not this path: its
+  float bundle of `gemma-3-270m-it` loads on the HTP and is garbage on every
+  row, single-chunk included. For a tool-calling model, "NPU" here means the
+  four NPU bullets under *Known to be broken*, not a flag.
+- **No library API**, and no single `run` command.
+- **Robot actions (VLA).** A vision-language-action task — a policy such as
+  SmolVLA that turns camera images, robot state and an instruction into actions —
+  is in development and is not in 0.11.0: no subcommand or flag takes such a
+  model, and nothing about one has been measured.

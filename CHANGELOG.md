@@ -11,6 +11,7 @@ Newest first. Full notes for each release are on
 - `convert litertlm --lora-slots` and `tune --delivery adapter` take Qwen 3, Qwen 2.5 and MiniCPM5: their bases export through `export_hf` with LoRA slots litetune adds in the exporter's process (#154).
 - `google/gemma-4-E2B-it` trains, converts and verifies on rows that carry a 16 kHz mono 16-bit WAV clip (`audio`), in a new `train-audio` environment; rows with an `audio` field and no `--base-model`, or for another id of the gemma-4-e2b family, are now refused at `prepare` (#158).
 - Each site page has its own title, description and heading, unknown addresses get a 404 page, sitemap dates are each page's last commit, and the README and PyPI open with a one-sentence summary of litetune (#156).
+- The README is a short entry page; the rest moved to `docs/*.md`, one question per page, rendered on the site at `/docs` with an overview page (#162).
 
 ## 0.10.4 — 2026-12-05
 - `verify --backend npu` runs an LLM bundle `convert --npu` compiled for a Qualcomm SoC on a phone found through adb, scored against the float reference; a decision checkpoint is refused there (#151).

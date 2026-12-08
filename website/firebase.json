@@ -79,6 +79,16 @@
         ]
       },
       {
+        "comment": "The docs pages, for the reason `/changelog` has: under cleanUrls they are requested as `/docs/<name>`, which no extension rule matches, and they change with the files in docs/.",
+        "source": "/docs/**",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "public, max-age=0, must-revalidate"
+          }
+        ]
+      },
+      {
         "comment": "The root document. `**/*.html` does not match `/` under cleanUrls, which left index.html on Firebase's default max-age=3600.",
         "source": "/",
         "headers": [

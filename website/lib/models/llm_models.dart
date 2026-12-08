@@ -34,16 +34,16 @@ import 'measured_cards.dart';
 /// runtime: the CPU for every card (its own section), a Mac's GPU for
 /// FunctionGemma (*The CPU and the GPU on a Mac* names
 /// `google/functiongemma-270m-it`), and SM8750 for the four checkpoints
-/// *Bundles `convert litertlm --npu` built, on SM8750* names and for FunctionGemma
-/// (*The same model on an NPU*, its base weights). The NPU runs were not
-/// banking77 or tool-call scores; the panel says "has run" and no more.
+/// *Bundles `convert --npu` built, on SM8750 (2026-11-02)* names and for
+/// FunctionGemma (*The same model on an NPU*, its base weights). The NPU runs
+/// were not banking77 or tool-call scores; the panel says "has run" and no
+/// more. Gemma 3 270M and Qwen2.5 0.5B Instruct also link *The same
+/// checkpoints as ONNX folders*, which ran a fine-tune of each as an ONNX
+/// folder on onnxruntime-genai's CPU.
 ///
-/// The note under the cards keeps the two execution sides separate: every
-/// headline candidate ran on LiteRT-LM's CPU backend, while some float
-/// references ran on CUDA. Four-bit results cover four of the fine-tuned
-/// models rather than all twelve (Gemma 4's is on its base weights). The separate Qwen3 phone run is named because its CPU and GPU results
-/// resolve in opposite directions between the eight-bit and mixed four-bit
-/// recipes; a blanket "four bits cost more" would therefore be false.
+/// The note under the cards says what the cards are and where the numbers
+/// are, and nothing about how the runs came out: a sentence there that sums
+/// up twelve runs is a verdict, and verdicts live on `/measurements`.
 ///
 /// The size is in the card name because `models.py` scopes the `gemma-3-text`
 /// family to the 270M and the 1B, and both are now measured -- two cards that
@@ -54,13 +54,9 @@ class LlmModels extends StatelessComponent {
   const LlmModels({super.key});
 
   static const measurementSummary =
-      'Across the twelve headline runs, every converted candidate ran on '
-      "LiteRT-LM's CPU backend; some float references ran on CUDA. The "
-      'eight-bit gap was small on all twelve and often unresolved. Four of the '
-      'fine-tuned models '
-      'also have blockwise four-bit results with the candidates on LiteRT-LM\'s '
-      'CPU backend, where the gap was larger. A separate Qwen3 phone run shows '
-      'that the backend can change the answer. ';
+      'Each card is a checkpoint litetune converted and compared with its '
+      'float model on held-out rows; the scores and their intervals are on '
+      'the measurements page. ';
 
   /// The caption of the link under the cards, the same on both tabs.
   static const numbersLink = 'The numbers, and what they do not establish';
@@ -82,7 +78,7 @@ class LlmModels extends StatelessComponent {
   /// `google/functiongemma-270m-it`.
   static const _mac = 'the-cpu-and-the-gpu-on-a-mac';
 
-  /// *Bundles `convert litertlm --npu` built, on SM8750 (2026-11-02)*: gemma-3-270m-it,
+  /// *Bundles `convert --npu` built, on SM8750 (2026-11-02)*: gemma-3-270m-it,
   /// the Qwen2.5-0.5B-Instruct banking77 fine-tune, Qwen3-0.6B and
   /// MiniCPM5-1B, on a Galaxy S25 Ultra.
   static const _npuBundles = 'bundles-convert---npu-built-on-sm8750-2026-11-02';
@@ -90,6 +86,11 @@ class LlmModels extends StatelessComponent {
   /// *The same model on an NPU*, under *The headline numbers*:
   /// `functiongemma-270m-it` with its base weights, SM8750, a Galaxy S25.
   static const _npuFunctionGemma = 'the-same-model-on-an-npu';
+
+  /// *The same checkpoints as ONNX folders*: fine-tunes of
+  /// `google/gemma-3-270m-it` and `Qwen/Qwen2.5-0.5B-Instruct`, each converted
+  /// by `convert onnx` and verified on onnxruntime-genai on a Mac's CPU.
+  static const onnxFolders = 'the-same-checkpoints-as-onnx-folders';
 
   /// The runs, in the order the cards show them.
   static const measured = <MeasuredRun>[
@@ -127,6 +128,7 @@ class LlmModels extends StatelessComponent {
           target: RunTarget.cpu,
           anchor: 'a-second-family-and-the-second-scorer',
         ),
+        (target: RunTarget.onnxCpu, anchor: onnxFolders),
         (target: RunTarget.qualcommNpu, anchor: _npuBundles),
       ],
     ),
@@ -197,6 +199,7 @@ class LlmModels extends StatelessComponent {
           anchor:
               'a-fifth-family-and-the-first-where-channelwise-four-bits-answered',
         ),
+        (target: RunTarget.onnxCpu, anchor: onnxFolders),
         (target: RunTarget.qualcommNpu, anchor: _npuBundles),
       ],
     ),
@@ -294,10 +297,10 @@ class LlmModels extends StatelessComponent {
           'About 5B parameters, and multimodal — a text tower with '
           'vision and audio towers beside it. For an assistant that has '
           'to see or hear as well as read. It can also be fine-tuned on rows '
-          'with a picture, with the vision tower kept and LoRA on the text '
-          'tower. The LoRA run is scoped to the text tower because all three '
-          'use the same projection names and a run scoped by name alone '
-          'reaches every one of them.',
+          'with a picture or a 16 kHz WAV clip, with the towers kept and LoRA '
+          'on the text tower. The LoRA run is scoped to the text tower '
+          'because all three use the same projection names and a run scoped '
+          'by name alone reaches every one of them.',
       hubId: 'google/gemma-4-E2B-it',
       // Null although MEASUREMENTS.md names a commit: that run passed no
       // `--revision` and the hash was read back from the cache afterwards.

@@ -3300,7 +3300,7 @@ def _run(args: argparse.Namespace) -> int:
     leave nothing pointed at a dead pipe when the interpreter flushes at exit,
     and putting the original back would undo exactly that. A caller that keeps
     running after `main()` returns and writes to a stream whose reader had gone
-    away will find its output discarded. That is why `README.md` says there is
+    away will find its output discarded. That is why `docs/limitations.md` says there is
     no library API yet and to treat everything below `litetune.<module>` as
     private. An earlier version of this docstring claimed the descriptor was
     restored; it never was.
