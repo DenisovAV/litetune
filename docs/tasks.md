@@ -94,7 +94,7 @@ call. So a `runtime_rendered` bundle ships its declarations in the order the
 model learned, and its contract's `declarations_sha256` names that list.
 
 **Who serves it this way** — LiteRT-LM's Python and Kotlin APIs and
-flutter_gemma — is under
+`flutter_edge_ai` (formerly flutter_gemma) — is under
 [Serving a tool-calling model](apps.md#serving-a-tool-calling-model).
 
 **`verify` picks the path from the model, not from a flag.** With declarations

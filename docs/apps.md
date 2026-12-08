@@ -45,9 +45,8 @@ Future<void> main() async {
 The output of `convert litertlm` is a `.litertlm` bundle: what [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) loads — natively on
 Android, iOS, macOS, Linux and Windows, with GPU acceleration on each (what litetune
 has measured on a GPU is under [Limits on the numbers](limitations.md#limits-on-the-numbers)). The
-`flutter_gemma` plugin runs it through the LiteRT-LM C API on all five;
-Google's [AI Edge Gallery](https://github.com/google-ai-edge/gallery) loads
-the file directly if you only want to try it on a device. Web exists as a
+`flutter_edge_ai` plugin (formerly flutter_gemma) runs it through the LiteRT-LM C API
+on all five. Web exists as a
 text-only preview that supports neither function calling nor LoRA, so a
 tuned tool-calling model is native-only for now. `convert litertlm --npu` also compiles a
 generation bundle for a Qualcomm NPU, for the families that have run on one
