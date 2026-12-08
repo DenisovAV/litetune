@@ -659,8 +659,11 @@ class ToolPathProbe:
                     + (LORA_PROBE_TIMEOUT_S if self.lora_file is not None else 0),
                 )
             except subprocess.TimeoutExpired as expired:
+                budget = self.timeout_s + (
+                    LORA_PROBE_TIMEOUT_S if self.lora_file is not None else 0
+                )
                 said = (
-                    f"the tool-path script gave no result after {self.timeout_s}s on the "
+                    f"the tool-path script gave no result after {budget}s on the "
                     f"{self.backend_flag} backend"
                 )
                 raise ToolPathError(self._adapter_first(expired.stderr, said)) from None

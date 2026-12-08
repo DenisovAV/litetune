@@ -981,3 +981,141 @@ def test_the_tool_path_budget_covers_the_probe(tmp_path, monkeypatch):
         with pytest.raises(toolpath.ToolPathError):
             probe.observe(["p"], constrained=False)
         assert seen["timeout"] == toolpath.TOOL_PATH_TIMEOUT_S + extra
+
+
+# ---------------------------------------------------------------------------
+# mutants the panel's coverage run left alive
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("effect", "refused"), [(0.0, True), (0.25, False)])
+def test_the_tool_path_refuses_an_engine_the_file_was_not_shown_on(tmp_path, effect, refused):
+    """M09: the parent reads the probe off the tool-path script's device report."""
+
+    class Env(_CapturingEnv):
+        def run(self, argv, timeout=None, env=None):
+            import subprocess
+
+            spec = json.loads(Path(argv[2]).read_text(encoding="utf-8"))
+            rows = [
+                {"index": i, "calls": [], "text": "", "error": None, "kind": None}
+                for i in range(len(spec["prompts"]))
+            ]
+            lora_record = {
+                "file": spec["lora_file"],
+                "rank": spec["lora_rank"],
+                "effect_nats": effect,
+                "repeat_nats": 0.0,
+            }
+            Path(spec["out"]).write_text(
+                json.dumps(
+                    {"runtime_version": "0.20.0", "rows": rows, "device": {"lora": lora_record}}
+                ),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+    probe = toolpath.ToolPathProbe(
+        model=tmp_path / "m.litertlm",
+        declarations=[{"type": "function"}],
+        env=Env(),
+        auto_provision=False,
+        lora_file=tmp_path / "f.lora.tflite",
+        lora_rank=4,
+    )
+
+    if refused:
+        with pytest.raises(toolpath.ToolPathError, match="not shown to be bound"):
+            probe.observe(["p"], constrained=False)
+    else:
+        assert len(probe.observe(["p"], constrained=False)) == 1
+
+
+def test_the_rendering_probe_sends_the_candidates_file_to_its_script(tmp_path, monkeypatch):
+    """M12: without the file the sample is answered by the base (Qwen3: prefill 2 against 501)."""
+    from litetune import rendering
+
+    seen: list[dict] = []
+
+    def run(self, env, source, spec, events, sections=False):
+        seen.append(spec)
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(rendering.RenderingProbe, "_run", run)
+    probe = rendering.RenderingProbe(
+        model=tmp_path / "base.litertlm",
+        reference="r",
+        lora_file=tmp_path / "task.lora.tflite",
+        lora_rank=16,
+    )
+
+    with pytest.raises(RuntimeError, match="stop here"):
+        probe.observe(["p"])
+
+    assert seen[0]["lora_file"] == str((tmp_path / "task.lora.tflite").absolute())
+    assert seen[0]["lora_rank"] == 16
+
+
+def test_a_twin_off_on_one_rows_own_target_fails(split, tmp_path, adapter):
+    """M26: the comparison is each row on its own target, not every row on the first."""
+    from test_decision_verify import default_scores
+
+    lora_file, base = adapter
+    s = split()
+    runtime = FakeScoringEnv("runtime", report_extra=bound())
+
+    def scores(i, prompt, option, ids):
+        values = default_scores(i, prompt, option, ids)
+        # The twin run: row 1 on its own target ("fear") is 0.5 off, nothing else.
+        if runtime.engine_runs == 2 and option == "fear" and i == 1:
+            return [v + 0.5 for v in values]
+        return values
+
+    runtime.scores = scores
+    job = _with_twin(s, tmp_path, lora_file, base, runtime_env=runtime)
+
+    checks, fields, _, _ = probe(job, {**s["record"], **adapter_record(lora_file)})
+
+    assert (checks[-1].name, checks[-1].outcome) == (LORA_FUNCTION_CHECK, Outcome.FAILED)
+    assert fields["twin"]["max_abs_token"] == pytest.approx(0.5)
+
+
+def test_a_candidate_with_a_file_keeps_its_pictures_and_clips(tmp_path):
+    """M22."""
+    pictures = types.SimpleNamespace(images=({"path": "a.png", "sha256": "x"},))
+    audio = types.SimpleNamespace(clips=({"path": "a.wav", "sha256": "y"},))
+    request = VerifyRequest(
+        model=tmp_path / "base.litertlm",
+        reference="google/gemma-4-E2B-it",
+        data=tmp_path / "held.jsonl",
+        lora_file=tmp_path / "task.lora.tflite",
+        lora_rank=16,
+    )
+
+    with_pictures = verify_module._candidate_backend(request, None, pictures, None)
+    with_audio = verify_module._candidate_backend(request, None, None, audio)
+
+    assert with_pictures.images == pictures.images
+    assert with_audio.audio == audio.clips
+    assert with_pictures.lora_file == with_audio.lora_file == request.lora_file
+    assert with_pictures.lora_rank == with_audio.lora_rank == 16
+
+
+def test_a_tool_path_timeout_names_the_budget_it_had(tmp_path):
+    class Env(_CapturingEnv):
+        def run(self, argv, timeout=None, env=None):
+            import subprocess
+
+            raise subprocess.TimeoutExpired(argv, timeout, stderr="")
+
+    probe = toolpath.ToolPathProbe(
+        model=tmp_path / "m.litertlm",
+        declarations=[{"type": "function"}],
+        env=Env(),
+        auto_provision=False,
+        lora_file=tmp_path / "f.lora.tflite",
+        lora_rank=4,
+    )
+    budget = toolpath.TOOL_PATH_TIMEOUT_S + toolpath.LORA_PROBE_TIMEOUT_S
+    with pytest.raises(toolpath.ToolPathError, match=f"no result after {budget}s"):
+        probe.observe(["p"], constrained=False)

@@ -365,8 +365,11 @@ def test_a_manifest_that_measured_no_lora_file_is_refused(tmp_path):
     assert env.calls == []
 
 
-def test_another_lora_file_than_the_one_measured_is_refused(tmp_path):
+@pytest.mark.parametrize("kind", ["decision", "generation"])
+def test_another_lora_file_than_the_one_measured_is_refused(tmp_path, kind):
     lora_file, base_artifact, manifest = measured(tmp_path)
+    if kind == "generation":
+        manifest = generative(manifest)
     manifest["lora"]["sha256"] = "sha256:" + "0" * 64
     env = HostEnv()
 
@@ -376,9 +379,12 @@ def test_another_lora_file_than_the_one_measured_is_refused(tmp_path):
     assert env.calls == []
 
 
+@pytest.mark.parametrize("kind", ["decision", "generation"])
 @pytest.mark.parametrize("prefixed", [True, False])
-def test_another_base_than_the_one_measured_is_refused(tmp_path, prefixed):
+def test_another_base_than_the_one_measured_is_refused(tmp_path, prefixed, kind):
     lora_file, base_artifact, manifest = measured(tmp_path)
+    if kind == "generation":
+        manifest = generative(manifest)
     manifest["model"]["sha256"] = ("sha256:" if prefixed else "") + "0" * 64
     env = HostEnv()
 
@@ -397,8 +403,11 @@ def test_a_bare_base_digest_in_the_manifest_is_the_same_base(tmp_path):
     assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
 
 
-def test_both_mismatches_are_named_at_once(tmp_path):
+@pytest.mark.parametrize("kind", ["decision", "generation"])
+def test_both_mismatches_are_named_at_once(tmp_path, kind):
     lora_file, base_artifact, manifest = measured(tmp_path)
+    if kind == "generation":
+        manifest = generative(manifest)
     manifest["lora"]["sha256"] = "sha256:" + "0" * 64
     manifest["model"]["sha256"] = "sha256:" + "0" * 64
 

@@ -261,6 +261,10 @@ for _old, _new in (
         "        _log('conversation', lora_config and lora_config.lora_path)\n",
     ),
     (
+        "    def run_prefill(self, parts):\n",
+        "    def run_prefill(self, parts):\n" "        _log('prefill', list(parts))\n",
+    ),
+    (
         "    def __init__(self, bos=None):\n",
         "    def __init__(self, bos=None, lora_config=None):\n"
         "        self.shift = (\n"
@@ -321,7 +325,7 @@ def _lora_run(tmp_path, *, method="rewind", effect=None, **spec_extra):
         **spec_extra,
     )
     assert proc.returncode == 0, proc.stderr
-    seen: dict[str, list[Any]] = {"engine": [], "session": [], "conversation": []}
+    seen: dict[str, list[Any]] = {"engine": [], "session": [], "conversation": [], "prefill": []}
     for line in log.read_text().splitlines():
         entry = json.loads(line)
         seen[entry["kind"]].append(entry["value"])
@@ -396,7 +400,7 @@ def test_without_a_lora_file_nothing_lora_related_is_passed(tmp_path):
     assert len(rows) == len(PROMPTS)
     assert "lora" not in report
     assert seen["engine"] and seen["session"] and seen["conversation"]
-    assert all(v is None for values in seen.values() for v in values)
+    assert all(v is None for kind, values in seen.items() if kind != "prefill" for v in values)
 
 
 # ---------------------------------------------------------------------------
@@ -1468,3 +1472,54 @@ def test_the_generative_twin_is_held_to_the_tolerance_measured_for_its_path(
     ((job, _, _),) = seen
     assert job.twin_tolerance == tolerance
     assert reason in job.twin_tolerance_reason
+
+
+def test_the_decision_probe_prefills_one_token_and_scores_the_rest(tmp_path):
+    """The decision path's binding probe, as the generation scripts': one token prefilled,
+    so every scored token is computed by decode (MEASUREMENTS.md, "A file dropped in decode")."""
+    import re
+
+    def pieces(text):
+        # The fake's tokenizer: a `<...>` marker is one token, a word one, any other
+        # character one.
+        return re.findall(r"<[a-z_]+>|[A-Za-z_]+|.", text, flags=re.S)
+
+    lora_file = str(tmp_path / "task.0123abcd.lora.tflite")
+
+    _, report, _ = _lora_run(tmp_path, lora_file=lora_file, lora_rank=16)
+
+    log = [json.loads(x) for x in (tmp_path / "lora-log.jsonl").read_text().splitlines()]
+    without = [i for i, e in enumerate(log) if e["kind"] == "session" and e["value"] is None]
+    assert len(without) == 2
+    for i in without:
+        prefill = next(e for e in log[i + 1 :] if e["kind"] == "prefill")["value"]
+        assert len(prefill) == 1 and len(pieces(prefill[0])) == 1, prefill
+    assert len(pieces(report["lora"]["prefill"])) == 1
+
+
+def test_a_decision_keeps_its_twin_tolerance_on_a_family_with_a_tool_path_one(
+    tmp_path, captured_job
+):
+    """M13: FunctionGemma's tool-path tolerance never reaches its decisions."""
+    from litetune.decision_verify import TWIN_TOLERANCE
+
+    reference = tmp_path / "checkpoint"
+    reference.mkdir()
+    record = {
+        "base_model": "google/functiongemma-270m-it",
+        "delivery": "adapter",
+        "decision": {"type": "choice", "question": "Which?", "options": [{"id": "a"}]},
+    }
+    (reference / "litetune.json").write_text(json.dumps(record), encoding="utf-8")
+    request = VerifyRequest(
+        model=tmp_path / "functiongemma.litertlm",
+        reference=str(reference),
+        data=tmp_path / "held.jsonl",
+        lora_file=tmp_path / "task.lora.tflite",
+    )
+
+    run_verify(request)
+
+    (job,) = captured_job
+    assert job.twin_tolerance == TWIN_TOLERANCE
+    assert job.twin_tolerance_reason == ""
