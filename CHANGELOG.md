@@ -4,7 +4,7 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
-- Pass `--adapter-targets attention` to `tune --delivery adapter` for a base exported with attention slots only, the default before this release, or export the base again and convert each adapter for it again; `tune --delivery adapter` now trains the seven projections and `convert litertlm --lora-slots` adds MLP slots by default, except on Gemma 4 E2B, and `verify --lora-file` needs `--float-twin` for such a base (#PR).
+- Pass `--adapter-targets attention` to `tune --delivery adapter` for a base exported with attention slots only, the default before this release, or export the base again and convert each adapter for it again; `tune --delivery adapter` now trains the seven projections and `convert litertlm --lora-slots` adds MLP slots by default, except on Gemma 4 E2B, and `verify --lora-file` needs `--float-twin` for such a base (#164).
 
 ## 0.11.0 — 2026-12-07
 - Use `litetune convert litertlm` where you ran `litetune convert`: the format is now a subcommand, and a bare `convert` stops with a usage error (#155).
