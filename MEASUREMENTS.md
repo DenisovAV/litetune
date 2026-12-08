@@ -4172,6 +4172,15 @@ the file they left the merged model's at character 0 to 92. Every generated toke
 the merged model's, so the file reached every decode step and not prefill alone. In int8 the two differ by construction, as for decisions: the merged model quantises W + BA,
 the base adds a float32 BA to a quantised W.
 
+**The twin's tolerance on tool calls.** `verify --lora-file` compares the float32 base with the file to
+the PyTorch reference token by token on the first four held-out rows' own completions. On FunctionGemma
+270M's tool calls (mobile-actions, `--declarations`) that difference was 1.02e-3 nats, over the 1e-3 the
+decision path holds its twin to. The same four rows and targets, scored by the same scripts on the
+float32 export of the merged checkpoint, with no file, were 1.07e-3 from PyTorch: the largest difference
+on the fourth token of every call, at 240 characters of each target and at 64. The difference is the
+runtime's arithmetic on this text, not the file's, so `verify` holds FunctionGemma's generative twin to
+2e-3; its decisions keep 1e-3.
+
 **In an app, through litertlm_dart 0.20.1.** Measured 2026-12-05. litertlm_dart 0.20.1 from
 pub.dev fetches the native build `native-v0.20.1`: LiteRT-LM v0.20.1 with that package's
 patches, among them a backport of LiteRT-LM PR #2508 that loads a text LoRA. litetune 0.10.3

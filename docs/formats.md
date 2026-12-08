@@ -392,8 +392,9 @@ the same form.
   engine that answers, and refuses a file that moves the scores by no more than
   the repeat does. With `--float-twin` (required for a base with MLP slots) the
   float32 base with the file is compared with the float32 reference token by
-  token on the first four held-out rows' own completions, within the decision
-  path's tolerance. Both are measured in text sessions; for rows with a picture
+  token on the first four held-out rows' own completions, within the family's
+  tolerance (1e-3 nats, 2e-3 for FunctionGemma's tool calls, where the float32
+  export of a merged checkpoint is itself 1.07e-3 from PyTorch). Both are measured in text sessions; for rows with a picture
   or an audio clip the generated answers are the evidence that the file is
   applied there. Prompts are sent the way the runtime renders them
   (`runtime_rendered`), and only on the CPU.
