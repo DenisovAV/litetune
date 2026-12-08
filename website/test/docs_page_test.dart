@@ -233,17 +233,18 @@ void main() {
       );
     });
 
-    test('any image is refused, relative or absolute', () {
+    test('any image is refused, markdown or raw HTML', () {
       // Neither form could render: the site does not serve repository paths,
       // and the allowlist and `img-src 'self'` drop a remote one.
-      for (final src in [
-        '../website/web/images/x.png',
-        '/images/x.png',
-        'https://example.com/x.png',
+      for (final body in [
+        '![a](../website/web/images/x.png)',
+        '![a](/images/x.png)',
+        '![a](https://example.com/x.png)',
+        '<img src="/images/og-image.png">',
       ]) {
         expect(
           () => RepoMarkdown.render(
-            '# T\n\n![a]($src)\n',
+            '# T\n\n$body\n',
             source: 'docs/x.md',
             page: '/docs/x',
           ),
@@ -254,7 +255,7 @@ void main() {
               contains('renders no image'),
             ),
           ),
-          reason: src,
+          reason: body,
         );
       }
     });

@@ -157,16 +157,6 @@ class RepoMarkdown {
         node.attributes['id'] = id;
         ids.add(id);
       }
-      // No image renders on these pages: a relative `src` names a repository
-      // path the site does not serve, and an absolute one is dropped by the
-      // shared allowlist and blocked by `img-src 'self'`. So any image is
-      // refused, with the way out, rather than published as a broken one.
-      if (node.tag == 'img') {
-        throw StateError(
-          '$source shows the image ${node.attributes['src']}, and the site '
-          'renders no image in repository markdown -- link to it instead',
-        );
-      }
       if (node.tag == 'a' && node.attributes['href'] != null) {
         node.attributes['href'] = repoHref(
           node.attributes['href']!,
@@ -182,19 +172,33 @@ class RepoMarkdown {
     nodes.forEach(visit);
 
     var title = '';
-    var titleHtml = '';
     var titleId = '';
+    var rawTitle = '';
     final first = nodes.isEmpty ? null : nodes.first;
     if (first is md.Element && first.tag == 'h1') {
       nodes.removeAt(0);
       title = _unescaped(first.textContent);
       titleId = first.attributes['id']!;
-      titleHtml = _sanitized(
-        md.renderToHtml(first.children ?? const []),
-        source,
+      rawTitle = md.renderToHtml(first.children ?? const []);
+    }
+    final rawBody = md.renderToHtml(nodes);
+    // Repository markdown shows no image here. A path relative to the file
+    // names a repository path the site does not serve, a remote one is blocked
+    // by `img-src 'self'`, and which rooted paths happen to exist is not
+    // something a docs file should depend on. Checked on the HTML before the
+    // allowlist, so an image written as raw HTML is refused as well as one in
+    // markdown syntax, each with this reason.
+    if (RegExp(
+      r'<img[\s>/]',
+      caseSensitive: false,
+    ).hasMatch('$rawTitle$rawBody')) {
+      throw StateError(
+        '$source shows an image, and the site renders no image in repository '
+        'markdown -- link to it instead',
       );
     }
-    final body = _sanitized(md.renderToHtml(nodes), source);
+    final titleHtml = rawTitle.isEmpty ? '' : _sanitized(rawTitle, source);
+    final body = _sanitized(rawBody, source);
     final written = _idAttribute.allMatches('$titleHtml$body').length;
     final spelled = ids.length - (titleId.isEmpty ? 0 : 1);
     if (written != spelled) {
