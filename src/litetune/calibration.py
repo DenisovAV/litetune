@@ -53,7 +53,11 @@ abstain threshold, certified"; `scripts/abstain_gate_sim.py`). The certified rul
   with probability at least 0.95, whatever the order, provided the order is
   fixed without the labels.
 When the first test does not reject, nothing is certified and the fit raises
-`NoCertifiedThreshold`; verify fails on it.
+`NoCertifiedThreshold`; verify fails on it. So it does when the temperature's
+share cannot give a temperature, except at the bottom of the grid: a share in
+which every target wins with room to spare, as a very accurate model's does,
+takes temperature 1 instead (`FALLBACK_TEMPERATURE`), and the threshold is
+certified with it.
 
 Noul and Score never abstain: Jev has no abstention for them.
 """
@@ -80,10 +84,14 @@ ERROR_BUDGET = 0.05
 CERTIFY_DELTA = 0.05
 # The share of in-scope calibration rows the error budget's temperature is
 # fitted on; the threshold is certified on the rest. 0.3 is the share
-# `scripts/abstain_gate_sim.py` measured.
+# `scripts/abstain_gate_sim.py` runs with; other shares were not compared.
 TEMPERATURE_SHARE = 0.3
 # The fixed shuffle that splits them. Any constant does; it never sees a label.
 SPLIT_SEED = 0
+# Under the error budget, a temperature that cannot be fitted on its share is
+# replaced by 1, the scale the scores already have (summed log-probabilities):
+# a value chosen without reading any certification row's label.
+FALLBACK_TEMPERATURE = 1.0
 
 C2 = "reject_target"
 C1 = "error_budget"
@@ -98,6 +106,11 @@ C1_NOTE = (
 
 class CalibrationError(ValueError):
     """Scores that cannot be calibrated. Says which rows and why."""
+
+
+class TemperatureAtFloor(CalibrationError):
+    """The NLL is lowest at the bottom of the temperature grid: no row's target loses or wins
+    narrowly enough to hold the temperature up."""
 
 
 class NoCertifiedThreshold(CalibrationError):
@@ -168,7 +181,7 @@ def fit_temperature(rows: Sequence[Sequence[float]], targets: Sequence[int]) -> 
             "temperature: each row scores its options alike, so no temperature can be fitted"
         )
     if best == 0:
-        raise CalibrationError(
+        raise TemperatureAtFloor(
             f"the best of the grid's {T_POINTS} temperatures is its bottom, {T_LOW}: the NLL of "
             f"the {len(rows)} in-scope calibration rows is lowest at the edge, where the best "
             "temperature may lie at or below it, so the fit is refused rather than reported "
@@ -337,6 +350,8 @@ class Fit:
     temperature_rows: int | None = None
     # The error budget only: what certified the threshold.
     certification: Certification | None = None
+    # The error budget only: why the temperature is not one fitted on its rows.
+    temperature_note: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -346,6 +361,7 @@ class Fit:
             "in_scope_rows": self.in_scope_rows,
             "out_of_scope_rows": self.out_of_scope_rows,
             "temperature_rows": self.temperature_rows,
+            "temperature_note": self.temperature_note,
             "nll": self.nll,
             "nll_at_temperature_1": self.nll_at_1,
             "note": C1_NOTE if self.rule == C1 else None,
@@ -403,7 +419,26 @@ def fit(
             for_temperature = [in_scope[j] for j in t_part]
     rows = [scores[i] for i in for_temperature]
     wanted = [targets[i] for i in for_temperature]
-    temperature = fit_temperature(rows, wanted)
+    temperature_note: str | None = None
+    refusal: str | None = None
+    if rule != C1:
+        temperature = fit_temperature(rows, wanted)
+    else:
+        # Under the error budget a temperature the rows cannot give is replaced,
+        # never fitted on the certification rows: their order must not depend on
+        # their labels.
+        try:
+            temperature = fit_temperature(rows, wanted)
+        except TemperatureAtFloor:
+            temperature = FALLBACK_TEMPERATURE
+            temperature_note = (
+                f"none of the {len(rows)} rows the temperature is fitted on has a target that "
+                "loses or wins narrowly, so their NLL is lowest at the bottom of the grid; the "
+                f"scores' own scale, temperature {FALLBACK_TEMPERATURE:g}, is used instead"
+            )
+        except CalibrationError as exc:
+            temperature = FALLBACK_TEMPERATURE
+            refusal = str(exc)
     nll, nll_at_1 = mean_nll(rows, wanted, temperature), mean_nll(rows, wanted, 1.0)
     threshold: float | None = None
     certified: Certification | None = None
@@ -426,7 +461,7 @@ def fit(
     elif rule == C1:
         top, forced = signals(for_threshold)
         correct = [argmax(scores[i]) == targets[i] for i in for_threshold]
-        if can_certify:
+        if can_certify and refusal is None:
             certified = threshold_certified(top, correct, forced)
         else:
             free_rows = sum(not f for f in forced)
@@ -443,23 +478,43 @@ def fit(
         nll_at_1=nll_at_1,
         temperature_rows=len(for_temperature),
         certification=certified,
+        temperature_note=temperature_note,
     )
     if certified is not None and threshold is None:
-        raise NoCertifiedThreshold(_not_certified(certified, len(for_threshold)), result)
+        why = _not_certified(
+            certified,
+            len(for_threshold),
+            len(for_temperature),
+            len(in_scope),
+            refusal if can_certify else None,
+        )
+        raise NoCertifiedThreshold(why, result)
     return result
 
 
-def _not_certified(c: Certification, certification_rows: int) -> str:
+def _not_certified(
+    c: Certification,
+    certification_rows: int,
+    temperature_rows: int,
+    in_scope_rows: int,
+    refusal: str | None,
+) -> str:
     """Why no threshold was certified, and what would help."""
     need = min_certifiable_rows()
     head = (
         f"no certifiable threshold: no abstention threshold could be shown, with "
         f"{1 - CERTIFY_DELTA:.0%} confidence, to keep the error on answered rows within "
-        f"{ERROR_BUDGET:.0%}. Certification was tried on {certification_rows} of the in-scope "
-        f"calibration rows, a fixed {1 - TEMPERATURE_SHARE:.0%} of them, of which {c.rows} can "
-        "answer"
+        f"{ERROR_BUDGET:.0%}. Certification was tried on {certification_rows} of the "
+        f"{in_scope_rows} in-scope calibration rows, of which {c.rows} can answer"
     )
-    if c.rows == 0:
+    if refusal is not None:
+        why = (
+            f"; the temperature could not be fitted on the {temperature_rows} of the "
+            f"{in_scope_rows} in-scope calibration rows it is fitted on: {refusal}"
+        )
+    elif certification_rows == 0:
+        why = "; no in-scope calibration row is left to certify on"
+    elif c.rows == 0:
         why = "; every one of them has the none_option as its top option"
     elif c.rows < need:
         why = (

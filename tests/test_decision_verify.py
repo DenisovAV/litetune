@@ -1302,6 +1302,10 @@ def test_without_out_of_scope_rows_the_error_budget_is_used_and_said(split, tmp_
     assert check(fields, CALIBRATION_CHECK)["outcome"] == "passed"
     certified = check(fields, CERTIFY_CHECK)
     assert certified["outcome"] == "passed"
+    from litetune.cli import _decision_payload
+
+    manifest = json.loads(json.dumps({**fields, "status": status}, default=str))
+    assert _decision_payload(manifest)["abstain_below"] == fit["abstain_below"]
     assert certified["observed"]["error_upper_bound_95"] <= calibration.ERROR_BUDGET
     assert fit["temperature_rows"] + fit["certification"]["rows"] == fit["in_scope_rows"]
 
@@ -1320,19 +1324,21 @@ def test_no_certifiable_threshold_fails_the_gate_not_the_harness(split, tmp_path
     # with no threshold in it.
     assert fields["decision"]["fit"]["abstain_below"] is None
     assert fields["decision"]["section"]["payload"]["abstain_below"] is None
-    assert check(fields, AGREEMENT_CHECK)["outcome"] == "passed"
+    agreement = check(fields, AGREEMENT_CHECK)
+    assert agreement["outcome"] == "passed"
+    assert agreement["observed"]["answer"] is None
+    assert "answers with abstentions were not compared" in agreement["detail"]
+    assert calibration.C1_NOTE not in fields["limitations"]
     assert not any(c["name"] == RULE_CHECK for c in fields["checks"]["checks"])
     assert not any(
         c["outcome"] == "failed" for c in fields["checks"]["checks"] if c["name"] != CERTIFY_CHECK
     )
-    # What bundle reads from this manifest: the section, and the decision it is.
-    from litetune.cli import _decision_payload
-    from litetune.decision_verify import decision_of_section
+    # Bundle reads this manifest and refuses it: no threshold was certified.
+    from litetune.cli import BundleInputError, _decision_payload
 
     manifest = json.loads(json.dumps({**fields, "status": status}, default=str))
-    payload = _decision_payload(manifest)
-    assert payload is not None and payload["abstain_below"] is None
-    assert decision_of_section(payload).digest() == fields["decision"]["decision_sha256"]
+    with pytest.raises(BundleInputError, match="carries no abstain threshold"):
+        _decision_payload(manifest)
 
 
 def test_the_kl_and_the_paired_difference_are_reported(split, tmp_path):

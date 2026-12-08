@@ -1446,8 +1446,11 @@ def verify_decision(
         ),
         events,
     )
-    if fit.rule == calibration.C1:
+    # The note says the threshold is certified; an uncertified fit has none.
+    if fit.rule == calibration.C1 and uncertified is None:
         state.limitations.append(calibration.C1_NOTE)
+    if fit.temperature_note is not None:
+        state.limitations.append(fit.temperature_note)
     cert = fit.certification
     if uncertified is not None:
         state.add(
@@ -1504,7 +1507,13 @@ def verify_decision(
     # way gives another answer, which the top option alone does not show.
     given_ref = [_given(sub_ref, i, fit, none_index) for i in range(n_engine)]
     given_eng = [_given(sub_eng, i, fit, none_index) for i in range(n_engine)]
-    answer_agree = sum(a == b for a, b in zip(given_ref, given_eng, strict=True)) / n_engine
+    answer_agree: float | None = (
+        sum(a == b for a, b in zip(given_ref, given_eng, strict=True)) / n_engine
+    )
+    # Without a certified threshold every row would abstain on both sides, and
+    # the answers would agree trivially: only the top option is compared.
+    if fit.rule == calibration.C1 and fit.abstain_below is None:
+        answer_agree = None
     fields[ROWS_FIELD] = lambda: decision_rows(
         decision, heldout, engine_rows, ref_answers, sub_eng, fit, none_index
     )
@@ -1599,13 +1608,18 @@ def verify_decision(
         "runtime": eng.report.get("runtime"),
         "rows": n_engine,
     }
-    worst = min(agree, answer_agree)
+    worst = agree if answer_agree is None else min(agree, answer_agree)
+    compared = (
+        "; no threshold was certified, so answers with abstentions were not compared"
+        if answer_agree is None
+        else f" and its answer, abstentions included, on {answer_agree:.4f}"
+    )
     state.add(
         (Check.passed if worst >= AGREEMENT_FLOOR else Check.failed)(
             AGREEMENT_CHECK,
-            f"the runtime's top option is the reference's on {agree:.4f} and its answer, "
-            f"abstentions included, on {answer_agree:.4f} of {n_engine} rows (refused below "
-            f"{AGREEMENT_FLOOR}); mean KL {fields['quality']['mean_kl']:.2e}",
+            f"the runtime's top option is the reference's on {agree:.4f} of {n_engine} rows"
+            f"{compared} (refused below {AGREEMENT_FLOOR}); mean KL "
+            f"{fields['quality']['mean_kl']:.2e}",
             observed={"argmax": agree, "answer": answer_agree, "rows": n_engine},
         ),
         events,

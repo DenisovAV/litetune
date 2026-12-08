@@ -2517,7 +2517,7 @@ Carlo interval; a draw with no threshold cannot be above it.
 | CLINC150, 500 / 1,000 | before | 0 | 0.894 | 0.173 | 0.516 [0.495, 0.538] |
 | | certified | 0.263 | 0.768 | 0.009 | 0.033 [0.026, 0.041] |
 | ABCD, 240 / 600 | before | 0 | 0.898 | 0.180 | 0.463 [0.441, 0.485] |
-| | certified | 0.550 | 0.714 | 0.002 | 0.015 [0.011, 0.021] |
+| | certified | 0.551 | 0.714 | 0.002 | 0.015 [0.011, 0.021] |
 
 - The rule before put the threshold on the budget's edge: it was above budget
   in about half the draws, and the held-out check failed 16–18 % of them, so a
@@ -2525,8 +2525,7 @@ Carlo interval; a draw with no threshold cannot be above it.
 - The certified threshold answers fewer held-out rows: 5.6 to 12.6 points
   fewer at 500 calibration rows.
 - With 240 calibration rows, the size of banking77's split, 55 % of the ABCD
-  draws certified nothing; 3 of the 2,000 refused a temperature fitted on the
-  smaller share.
+  draws certified nothing.
 - The emotion runs of *Decisions as LoRA files on one base* (below), whose
   reference error on answered held-out rows averaged 0.061, all used one
   calibration and held-out split, so whether that split was unlucky cannot be

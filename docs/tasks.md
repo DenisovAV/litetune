@@ -219,11 +219,13 @@ What each stage does differently for a decision:
   rest by a fixed-sequence test (Learn then Test, arXiv 2110.01052) that starts
   at the threshold answering half of those that can answer (top option not the
   `none_option`) and moves down while the exact binomial bound stays within
-  5 %. Where nothing can be certified, verify fails with "no certifiable
-  threshold", and bundle leaves the decision section out of the file and exits
-  1, as for any failed gate; more calibration rows (`prepare
-  --calibration-size`) narrow the bound. The held-out rows then check that they
-  do not clearly contradict it. The rule it replaces, the lowest threshold
+  5 %. A share in which every target wins with room to spare, as a very
+  accurate model's does, gives no temperature (its NLL falls to the bottom of
+  the grid) and takes temperature 1, the scores' own scale. Where nothing can be
+  certified, verify fails with "no certifiable threshold", and bundle refuses
+  the manifest, as it refuses one verified before thresholds were certified;
+  more calibration rows (`prepare --calibration-size`) narrow the bound. The
+  held-out rows then check that they do not clearly contradict it. The rule it replaces, the lowest threshold
   whose calibration rows erred at most 5 %, sat on the budget's edge
   ([MEASUREMENTS.md](../MEASUREMENTS.md#the-abstain-threshold-certified)).
   A self-check still distinguishes the old #3561 behavior: on LiteRT-LM 0.19.1

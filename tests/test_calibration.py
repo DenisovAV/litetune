@@ -361,3 +361,59 @@ def test_a_tail_exactly_at_delta_is_certified():
     assert C.threshold_certified(top, correct, [False] * 200, delta=at).threshold == top[-1]
     below = math.nextafter(at, 0.0)
     assert C.threshold_certified(top, correct, [False] * 200, delta=below).threshold is None
+
+
+def test_the_split_is_pinned():
+    """A change to the shuffle moves every certified threshold: it must be deliberate."""
+    assert C.certification_split(10) == ([1, 7, 8], [0, 2, 3, 4, 5, 6, 9])
+
+
+def test_the_sequence_never_starts_below_59_rows():
+    # Half of 100 is 50: the start is the 59 that can show 5 % at all.
+    top = _descending(100)
+    c = C.threshold_certified(top, [True] * 100, [False] * 100)
+    assert c.start_rows == 59 and c.threshold == top[-1]
+
+
+def test_the_median_is_taken_up_and_over_the_rows_that_can_answer():
+    top = _descending(201)
+    assert C.threshold_certified(top, [True] * 201, [False] * 201).start_rows == 101
+    # 120 rows that can answer and one sent to the none_option: the start is 60.
+    top = [0.999] + _descending(120)
+    forced = [True] + [False] * 120
+    assert C.threshold_certified(top, [False] + [True] * 120, forced).start_rows == 60
+
+
+def _accurate(n: int, wrong: set[int]) -> tuple[list[list[float]], list[int]]:
+    """Rows whose target wins by 1 to 6 nats, except the rows in `wrong`, which lose."""
+    rows = [[1.0 + (i * 7) % 50 / 10, 0.0, -1.0] for i in range(n)]
+    return rows, [1 if i in wrong else 0 for i in range(n)]
+
+
+def test_an_error_free_temperature_share_takes_temperature_1_and_still_certifies():
+    """A very accurate model: no error among the temperature's rows, whose NLL then falls to
+    the bottom of the grid. The fit takes temperature 1, says so, and certifies."""
+    t_part, c_part = C.certification_split(300)
+    rows, targets = _accurate(300, wrong=set(c_part[:3]))
+    with pytest.raises(C.TemperatureAtFloor):
+        C.fit_temperature([rows[i] for i in t_part], [targets[i] for i in t_part])
+    fit = C.fit("choice", rows, targets, none_index=None)
+    assert fit.temperature == C.FALLBACK_TEMPERATURE == 1.0
+    assert fit.temperature_note is not None and "temperature 1" in fit.temperature_note
+    assert fit.as_dict()["temperature_note"] == fit.temperature_note
+    assert fit.abstain_below is not None
+
+
+def test_a_temperature_the_share_cannot_give_otherwise_is_no_certifiable_threshold():
+    # Every option scored alike: the NLL is flat, so no temperature can be fitted.
+    rows = [[0.0, 0.0, 0.0]] * 300
+    with pytest.raises(C.NoCertifiedThreshold) as raised:
+        C.fit("choice", rows, [0] * 300, none_index=None)
+    message = str(raised.value)
+    assert "the temperature could not be fitted on the 90 of the 300" in message
+    assert "is the same at every temperature" in message
+
+
+def test_one_calibration_row_leaves_nothing_to_certify_on():
+    with pytest.raises(C.NoCertifiedThreshold, match="no in-scope calibration row is left"):
+        C.fit("choice", [[1.0, 0.0]], [0], none_index=None)

@@ -31,17 +31,25 @@ from pathlib import Path
 from litetune import calibration as C
 
 
-def _rows(paths: list[Path], options: list[str]) -> tuple[list[list[float]], list[int]]:
-    scores, targets = [], []
+def _rows(paths: list[Path], options: list[str]) -> tuple[list[list[float]], list[int], int]:
+    """(scores, targets, rows left out): a row whose target is not an option is out of scope."""
+    scores, targets, left_out = [], [], 0
     for path in paths:
         opener = gzip.open if path.suffix == ".gz" else open
         with opener(path, "rt", encoding="utf-8") as fh:
-            for line in fh:
+            for number, line in enumerate(fh, 1):
                 row = json.loads(line)
-                if row["target"] in options:
-                    scores.append([float(x) for x in row["scores"]])
-                    targets.append(options.index(row["target"]))
-    return scores, targets
+                if len(row["scores"]) != len(options):
+                    raise SystemExit(
+                        f"{path}:{number} has {len(row['scores'])} scores for "
+                        f"{len(options)} options"
+                    )
+                if row["target"] not in options:
+                    left_out += 1
+                    continue
+                scores.append([float(x) for x in row["scores"]])
+                targets.append(options.index(row["target"]))
+    return scores, targets, left_out
 
 
 def _point_threshold(top: list[float], correct: list[bool]) -> float | None:
@@ -84,7 +92,7 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
     options = json.loads(args.meta.read_text(encoding="utf-8"))["options"]
-    scores, targets = _rows(args.files, options)
+    scores, targets, left_out = _rows(args.files, options)
     rng = random.Random(args.seed)
     tally = {
         rule: {"none": 0, "above": 0, "covered": 0.0, "held_fail": 0, "refused": 0}
@@ -125,8 +133,10 @@ def main() -> int:
             d["above"] += n > 0 and w / n > C.ERROR_BUDGET
     accuracy = sum(C.argmax(s) == y for s, y in zip(scores, targets, strict=True)) / len(targets)
     print(
-        f"{len(targets)} in-scope rows, accuracy {accuracy:.3f}; {args.draws} draws of "
-        f"{args.calibration} calibration / {args.heldout} held-out rows, seed {args.seed}"
+        f"{len(targets)} in-scope rows ({left_out} left out, their target not an option), "
+        f"accuracy {accuracy:.3f}; {args.draws} draws of {args.calibration} calibration / "
+        f"{args.heldout} held-out rows, seed {args.seed}. Every share is of all draws; a draw "
+        "with no threshold neither fails the held-out check nor is above budget"
     )
     columns = ["rule", "no threshold", "held-out answered", "held-out check fails"]
     print("| " + " | ".join([*columns, "above budget [95 % MC]"]) + " |")

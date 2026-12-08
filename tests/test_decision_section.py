@@ -501,6 +501,7 @@ def _decision_manifest(
     status="passed",
     decision_sha256="payload's",
     payload=PAYLOAD,
+    fit=None,
 ) -> Path:
     """A decision manifest as verify writes it; `decision_sha256=None` leaves the digest out."""
     if decision_sha256 == "payload's":
@@ -515,6 +516,7 @@ def _decision_manifest(
                 "scorer": {"name": SCORER},
                 "decision": {
                     "section": {"name": SECTION_NAME, "payload": payload},
+                    **({"fit": fit} if fit is not None else {}),
                     **({"decision_sha256": decision_sha256} if decision_sha256 else {}),
                 },
                 "measurements": {
@@ -1142,25 +1144,73 @@ def test_the_cli_gives_a_failed_verify_no_section_and_prints_no_call(
     assert not _has_section(tmp_path / "bundle" / model.name)
 
 
-def test_a_verify_with_no_certifiable_threshold_bundles_without_a_section(
-    toy, tmp_path, monkeypatch, capsys
+CERTIFIED_FIT = {
+    "rule": "error_budget",
+    "abstain_below": 0.78,
+    "certification": {"rows": 350, "answered": 300, "errors": 6},
+}
+
+
+@pytest.mark.parametrize("status", ["passed", "inconclusive", "failed_gate"])
+def test_an_error_budget_payload_without_a_threshold_is_refused_whatever_the_status(
+    toy, tmp_path, monkeypatch, capsys, status
 ):
-    """Verify fails the gate with the threshold left out of its section; bundle withholds it."""
+    """Verify certified no threshold: there is no decision to bundle, not one without abstention."""
     from litetune.cli import main
 
     shim, model = toy
     _patch_section_env(monkeypatch, shim)
-    uncertified = {**PAYLOAD, "abstain_below": None}
+    uncertified = {**PAYLOAD, "abstain_rule": "error_budget", "abstain_below": None}
+    fit = {**CERTIFIED_FIT, "abstain_below": None}
     manifest = _decision_manifest(
-        tmp_path, sha_of(model), status="failed_gate", payload=uncertified
+        tmp_path, sha_of(model), status=status, payload=uncertified, fit=fit
     )
 
     code = main(_bundle_argv(tmp_path, model, manifest))
 
     captured = capsys.readouterr()
-    assert code == 1, captured
-    assert "decision section withheld — verify's status is failed_gate" in captured.out
-    assert not _has_section(tmp_path / "bundle" / model.name)
+    out = captured.out + captured.err
+    assert code == 4, out
+    assert "carries no abstain threshold" in out
+    assert "prepare --calibration-size" in out
+    assert not (tmp_path / "bundle" / model.name).exists()  # refused before bundling
+
+
+@pytest.mark.parametrize("status", ["passed", "inconclusive"])
+def test_a_threshold_verified_before_certification_is_refused(
+    toy, tmp_path, monkeypatch, capsys, status
+):
+    """A manifest written before #163: the error-budget threshold carries no certification."""
+    from litetune.cli import main
+
+    shim, model = toy
+    _patch_section_env(monkeypatch, shim)
+    payload = {**PAYLOAD, "abstain_rule": "error_budget"}
+    fit = {k: v for k, v in CERTIFIED_FIT.items() if k != "certification"}
+    manifest = _decision_manifest(tmp_path, sha_of(model), status=status, payload=payload, fit=fit)
+
+    code = main(_bundle_argv(tmp_path, model, manifest))
+
+    captured = capsys.readouterr()
+    out = captured.out + captured.err
+    assert code == 4, out
+    assert "verified before thresholds were certified" in out
+    assert "run verify again" in out
+    assert not (tmp_path / "bundle" / model.name).exists()  # refused before bundling
+
+
+def test_a_certified_error_budget_threshold_is_bundled(toy, tmp_path, monkeypatch, capsys):
+    from litetune.cli import main
+
+    shim, model = toy
+    _patch_section_env(monkeypatch, shim)
+    payload = {**PAYLOAD, "abstain_rule": "error_budget"}
+    manifest = _decision_manifest(tmp_path, sha_of(model), payload=payload, fit=CERTIFIED_FIT)
+
+    code = main(_bundle_argv(tmp_path, model, manifest))
+
+    assert code == 0, capsys.readouterr().out
+    assert _has_section(tmp_path / "bundle" / model.name)
 
 
 @pytest.mark.parametrize(
