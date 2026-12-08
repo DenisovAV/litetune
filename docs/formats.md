@@ -236,7 +236,7 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   work ran is read as for a `.litertlm` on the GPU: the kernel's GPU time for the process on
   macOS, `nvidia-smi` listing it on Linux; onnxruntime names no adapter, so on Linux a WebGPU
   run first asks Vulkan for its devices and is refused when it lists none but a software one
-  (Mesa's llvmpipe; on Ubuntu with an NVIDIA GPU, install libnvidia-gl-<driver version> and
+  (Mesa's llvmpipe; on Ubuntu with an NVIDIA GPU, install `libnvidia-gl-<driver version>` and
   libegl1). Decoding is greedy, every search setting of the folder pinned to its greedy value,
   the prompt rendered by the folder's own template and tokenizer and checked token for token
   against transformers', and the generated ids decoded by the reference's own call, because
