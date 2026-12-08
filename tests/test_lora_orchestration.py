@@ -168,6 +168,19 @@ def test_a_seven_projection_adapter_for_an_attention_only_base_says_what_to_do(t
     assert "--adapter-targets attention" in detail
 
 
+def test_a_seven_projection_adapter_for_a_gemma_4_base_is_told_to_train_attention(tmp_path):
+    """Gemma 4 E2B's base takes no MLP slots, so exporting it again would not help."""
+    seven = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+    adapter_dir = tuned(tmp_path, config={"target_modules": seven})
+    base = {**make_base(), "base_model": "google/gemma-4-E2B-it"}
+
+    result, out, _ = convert(tmp_path, adapter_dir, sections=[base])
+
+    detail = refusal(result, out)
+    assert "this family's base takes attention slots only" in detail
+    assert "Export the base again" not in detail
+
+
 def test_an_adapter_for_a_base_with_attention_on_some_layers_is_written(tmp_path):
     """Qwen 3.5's shape: q, k, v and o on the full-attention layers alone, q gated."""
     adapter_dir = tuned(tmp_path, geometry=GATED)

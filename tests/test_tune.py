@@ -6843,6 +6843,10 @@ def test_the_two_defaults_agree_for_every_family_with_slots():
         assert rules is not None
         assert default_adapter_targets(model) == ("all" if rules.lora_mlp_default else "attention")
         assert default_adapter_targets(model) == expected
+    # A model without rules is refused by adapter delivery whichever set it gets; the
+    # default does not decide that refusal.
+    assert models.identify("ibm-granite/granite-4.1-3b").lora_slots_exporter is None  # type: ignore[union-attr]
+    assert default_adapter_targets("not-a-family/at-all") == "all"
 
 
 def test_adapter_delivery_refuses_a_full_fine_tune_and_other_projections(request_for):
