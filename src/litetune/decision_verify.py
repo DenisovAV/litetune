@@ -135,6 +135,7 @@ TARGETS_CHECK = "both sides score the same targets"
 AGREEMENT_CHECK = "runtime answers agree with the reference"
 TWIN_CHECK = "float twin matches the reference"
 RULE_CHECK = "the abstain rule holds on held-out rows"
+CERTIFY_CHECK = "the abstain threshold is certified"
 PROMPT_CHECK = "both sides score the same prompts"
 # Below this many out-of-scope calibration rows, the rejection rule lets none of
 # them answer (`calibration.max_answered`), so one row sets the threshold.
@@ -1422,8 +1423,14 @@ def verify_decision(
     calib_scores, held_scores = ref_scores[:calib_n], ref_scores[calib_n:]
 
     # -- the calibration --------------------------------------------------------
+    uncertified: str | None = None
     try:
         fit = calibration.fit(decision.type, calib_scores, calib.targets, none_index)
+    except calibration.NoCertifiedThreshold as exc:
+        # The model and its calibration rows, not the harness: a failed gate. The
+        # fit without a threshold carries on, so the runtime and the float twin are
+        # still measured and the manifest still carries the section bundle reads.
+        fit, uncertified = exc.fit, str(exc)
     except calibration.CalibrationError as exc:
         return refuse(CALIBRATION_CHECK, str(exc))
     state.add(
@@ -1439,8 +1446,31 @@ def verify_decision(
         ),
         events,
     )
-    if fit.rule == calibration.C1:
+    # The note says the threshold is certified; an uncertified fit has none.
+    if fit.rule == calibration.C1 and uncertified is None:
         state.limitations.append(calibration.C1_NOTE)
+    if fit.temperature_note is not None:
+        state.limitations.append(fit.temperature_note)
+    cert = fit.certification
+    if uncertified is not None:
+        state.add(
+            Check.failed(CERTIFY_CHECK, uncertified, observed=fit.as_dict().get("certification")),
+            events,
+        )
+    elif fit.rule == calibration.C1 and cert is not None and fit.abstain_below is not None:
+        state.add(
+            Check.passed(
+                CERTIFY_CHECK,
+                f"{cert.errors} errors on the {cert.answered} of the {cert.rows} certification "
+                f"rows that can answer, at or above {fit.abstain_below:.4f}; the "
+                f"{1 - calibration.CERTIFY_DELTA:.0%} upper bound "
+                f"{calibration.upper_bound(cert.errors, cert.answered):.4f} is within the "
+                f"{calibration.ERROR_BUDGET} budget (fixed-sequence test from the median, "
+                f"temperature fitted on {fit.temperature_rows} other rows)",
+                observed=fit.as_dict().get("certification"),
+            ),
+            events,
+        )
     if fit.rule == calibration.C2 and fit.out_of_scope_rows < THIN_OUT_OF_SCOPE:
         state.limitations.append(
             f"the calibration rows hold {fit.out_of_scope_rows} out-of-scope row(s); with fewer "
@@ -1463,7 +1493,8 @@ def verify_decision(
     fields["measurements"] = {"reference": ref_metrics}
 
     # -- does the rule hold on held-out rows? (Choice) ----------------------------
-    if decision.type == "choice" and fit.rule is not None:
+    # Without a certified threshold there is no rule to hold: its check has failed.
+    if decision.type == "choice" and fit.rule is not None and fit.abstain_below is not None:
         state.add(_rule_check(fit, ref_metrics), events)
 
     # -- runtime against reference, on the same rows -------------------------------
@@ -1476,7 +1507,13 @@ def verify_decision(
     # way gives another answer, which the top option alone does not show.
     given_ref = [_given(sub_ref, i, fit, none_index) for i in range(n_engine)]
     given_eng = [_given(sub_eng, i, fit, none_index) for i in range(n_engine)]
-    answer_agree = sum(a == b for a, b in zip(given_ref, given_eng, strict=True)) / n_engine
+    answer_agree: float | None = (
+        sum(a == b for a, b in zip(given_ref, given_eng, strict=True)) / n_engine
+    )
+    # Without a certified threshold every row would abstain on both sides, and
+    # the answers would agree trivially: only the top option is compared.
+    if fit.rule == calibration.C1 and fit.abstain_below is None:
+        answer_agree = None
     fields[ROWS_FIELD] = lambda: decision_rows(
         decision, heldout, engine_rows, ref_answers, sub_eng, fit, none_index
     )
@@ -1571,13 +1608,18 @@ def verify_decision(
         "runtime": eng.report.get("runtime"),
         "rows": n_engine,
     }
-    worst = min(agree, answer_agree)
+    worst = agree if answer_agree is None else min(agree, answer_agree)
+    compared = (
+        "; no threshold was certified, so answers with abstentions were not compared"
+        if answer_agree is None
+        else f" and its answer, abstentions included, on {answer_agree:.4f}"
+    )
     state.add(
         (Check.passed if worst >= AGREEMENT_FLOOR else Check.failed)(
             AGREEMENT_CHECK,
-            f"the runtime's top option is the reference's on {agree:.4f} and its answer, "
-            f"abstentions included, on {answer_agree:.4f} of {n_engine} rows (refused below "
-            f"{AGREEMENT_FLOOR}); mean KL {fields['quality']['mean_kl']:.2e}",
+            f"the runtime's top option is the reference's on {agree:.4f} of {n_engine} rows"
+            f"{compared} (refused below {AGREEMENT_FLOOR}); mean KL "
+            f"{fields['quality']['mean_kl']:.2e}",
             observed={"argmax": agree, "answer": answer_agree, "rows": n_engine},
         ),
         events,
@@ -1783,12 +1825,22 @@ def _rule_check(fit: calibration.Fit, held: dict[str, Any]) -> Check:
         )
         ok = bound >= calibration.REJECT_TARGET
     elif fit.rule == calibration.C1:
+        # The threshold was certified on calibration rows; this asks only whether
+        # the held-out rows contradict it, as they would if they differed from the
+        # calibration rows. Passing means only that the held-out rows show no
+        # evidence against the budget; it is not a second certificate.
         bound = held["error_lower_bound_95"]
         detail = (
             f"{held['error_on_answered']:.4f} error on {held['answered']} answered rows; the 95 % "
             f"lower bound {bound:.4f} against the {calibration.ERROR_BUDGET} budget"
         )
         ok = bound <= calibration.ERROR_BUDGET
+        if not ok:
+            detail += (
+                ". The threshold was certified on the calibration rows, so held-out rows that "
+                "err this clearly more suggest the two splits differ, or that this is one of "
+                "the cases the 95 % allows"
+            )
     else:
         return Check.unchecked(
             RULE_CHECK, "the held-out rows have no out-of-scope row to measure rejection on"
