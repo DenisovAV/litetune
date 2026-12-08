@@ -355,12 +355,42 @@ what was measured is in [MEASUREMENTS.md](MEASUREMENTS.md) and on
 
 ### Model families
 
-Language models: litetune has export rules for the families in the table under
-[What it knows](#what-it-knows-that-a-shell-script-does-not) — FunctionGemma,
-Gemma 3 270M and 1B, Gemma 4 E2B and E4B, Qwen3 0.6B and 1.7B, Qwen2.5 0.5B and
-1.5B Instruct, Qwen 3.5, MiniCPM5 1B and Granite 4.1 3B — and the twelve checkpoints measured end to end are listed under
-[Limits on the numbers](#limits-on-the-numbers). One embedding model,
-EmbeddingGemma 2:
+#### Language models
+
+One row per family and size litetune has rules for, and what each path accepts
+as the code stands. "Measured end to end" links the section of MEASUREMENTS.md
+with that checkpoint's conversion cost; the twelve are listed under
+[Limits on the numbers](#limits-on-the-numbers).
+
+| model | measured end to end | `convert litertlm` | `convert onnx` | LoRA files | NPU (Qualcomm) | pictures | audio |
+|---|---|---|---|---|---|---|---|
+| FunctionGemma 270M | [yes](MEASUREMENTS.md#the-headline-numbers) | yes | refused ([why](#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention, MLP | refused | no | no |
+| Gemma 3 270M | [yes](MEASUREMENTS.md#a-second-family-and-the-second-scorer) | yes | yes | attention, MLP | yes | no | no |
+| Gemma 3 1B | [yes](MEASUREMENTS.md#the-same-family-four-times-the-size) | yes | yes | attention, MLP | no | no | no |
+| Gemma 4 E2B | [yes](MEASUREMENTS.md#a-third-family-and-the-marker-the-vocabulary-did-not-know) | yes, the variant named | refused ([why](#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention only | no ([why](#known-to-be-broken)) | yes | yes |
+| Gemma 4 E4B | no | yes, the variant named | refused ([why](#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | refused ([why](#decisions-as-lora-files-on-one-base-experimental)) | no ([why](#known-to-be-broken)) | no | no |
+| Qwen3 0.6B | [yes](MEASUREMENTS.md#a-fourth-family-and-the-first-that-is-not-gemma) | yes | yes | attention, MLP | yes | no | no |
+| Qwen3 1.7B | [yes](MEASUREMENTS.md#the-two-qwen-families-one-size-up) | yes | yes | attention, MLP | no | no | no |
+| Qwen2.5 0.5B Instruct | [yes](MEASUREMENTS.md#a-fifth-family-and-the-first-where-channelwise-four-bits-answered) | yes | yes | attention, MLP | yes | no | no |
+| Qwen2.5 1.5B Instruct | [yes](MEASUREMENTS.md#the-two-qwen-families-one-size-up) | yes | yes | attention, MLP | no | no | no |
+| Qwen 3.5 | [0.8B and 2B](MEASUREMENTS.md#three-more-families-granite-41-minicpm5-and-qwen-35) | yes | refused ([why](#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention, MLP | no | no | no |
+| MiniCPM5 1B | [yes](MEASUREMENTS.md#three-more-families-granite-41-minicpm5-and-qwen-35) | yes | refused ([why](#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention, MLP | yes | no | no |
+| Granite 4.1 3B | [yes](MEASUREMENTS.md#three-more-families-granite-41-minicpm5-and-qwen-35) | yes | no | refused ([why](#decisions-as-lora-files-on-one-base-experimental)) | no | no | no |
+
+- **`convert litertlm`**: the export flags each family needs are in the table
+  under [What it knows](#what-it-knows-that-a-shell-script-does-not); a bare
+  `gemma-4` is refused until you name `E2B` or `E4B`, and other sizes match no
+  rule and export under the unknown-family note.
+- **`convert onnx`**: a checkpoint trained on tool declarations, a decision
+  checkpoint or a LoRA adapter is refused whatever its family
+  ([the ONNX section](#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
+- **LoRA files** are for decision models: q, k, v and o slots, and with
+  `--lora-slot-targets all` the MLP's too, which is experimental and measured on
+  some of these only ([the LoRA section](#decisions-as-lora-files-on-one-base-experimental)).
+- **NPU (Qualcomm)**: `convert litertlm --npu` takes the four checkpoints marked
+  ([NPU targets](#npu-targets)).
+- **Pictures and audio**: rows that carry them are trained for Gemma 4 E2B
+  ([Pictures](#pictures), [Audio clips](#audio-clips)).
 
 #### EmbeddingGemma 2: an embedding model
 
@@ -1178,13 +1208,16 @@ What has and has not been measured
 
 ## What you ship: formats, delivery, NPU targets
 
-The primary output is a `.litertlm` for LiteRT-LM, one per recipe. The other
-format is an ONNX folder for onnxruntime-genai. Then how a decision can be
-delivered, as a LoRA file on one shared `.litertlm` base; a
-file compiled for an NPU — a generation bundle for a Qualcomm NPU, of four
-language-model checkpoints, and an EmbeddingGemma 2 file for a Qualcomm or an
-Intel one — and `towers`, which
-drops Gemma 4's vision and audio towers from a bundle or adds them.
+In reading order:
+
+- a `.litertlm` for LiteRT-LM, one per recipe: the primary output;
+- an ONNX folder for onnxruntime-genai, the other format;
+- a decision delivered as a LoRA file on one shared `.litertlm` base;
+- a file compiled for an NPU: a language model's generation bundle for a Qualcomm
+  NPU, for four checkpoints, and an EmbeddingGemma 2 file for a Qualcomm or an
+  Intel NPU;
+- `towers`, which drops Gemma 4's vision and audio towers from a bundle or adds
+  them.
 
 ### A `.litertlm` bundle for LiteRT-LM: `convert litertlm`
 
