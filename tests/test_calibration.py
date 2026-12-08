@@ -221,8 +221,12 @@ def test_no_certifiable_threshold_is_its_own_refusal_and_says_what_helps():
     message = str(raised.value)
     assert isinstance(raised.value, C.CalibrationError)
     assert message.startswith("no certifiable threshold")
-    assert "the most confident 105 of them" in message
+    assert "the most confident 105 of those" in message
     assert "prepare --calibration-size" in message
+    fit = raised.value.fit
+    assert fit.abstain_below is None and fit.temperature_rows == 90
+    cert = fit.as_dict()["certification"]
+    assert (cert["start_rows"], cert["rows"]) == (105, 210)
 
 
 @pytest.mark.parametrize("kind", ["noul", "score"])
@@ -268,8 +272,12 @@ def test_an_error_budget_with_every_row_on_the_none_option_says_so():
     # In scope, every row's target a close second to the none_option (index 1),
     # and a far third that keeps the temperature inside the grid.
     rows = [[2.0, 2.5, -10.0], [1.0, 1.4, -8.0], [3.0, 3.3, -9.0], [0.5, 1.0, -7.0]]
-    with pytest.raises(C.CalibrationError, match="none_option as its top option"):
+    with pytest.raises(C.NoCertifiedThreshold, match="none_option as its top option") as raised:
         C.fit("choice", rows, [0, 0, 0, 0], none_index=1)
+    fit = raised.value.fit
+    assert fit.abstain_below is None and fit.rule == C.C1
+    # Nothing could be certified, so the temperature is fitted on every in-scope row.
+    assert fit.temperature_rows == 4
 
 
 def test_rows_that_rank_their_targets_first_with_room_to_spare_are_refused():

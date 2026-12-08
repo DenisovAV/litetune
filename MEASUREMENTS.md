@@ -2492,47 +2492,45 @@ it as committed, with a third run whose MPS limit was set too low on purpose
 Without out-of-scope calibration rows, verify used to set the threshold at the
 lowest top probability whose answered calibration rows erred at most 5 %, and
 then failed it when the held-out rows' 95 % lower bound on that error was above
-5 %. Measured by resampling the reference option scores of the 2026-10-15
-option-scoring run (emotion 4,000 rows, ABCD 2,007, CLINC150 7,500 in-scope):
-each draw 500 calibration rows and 1,000 held-out, the pool rows outside
-calibration standing in for the population, 1,000 draws. On every pool that
-threshold's error exceeded 5 % in about half the draws (0.466 to 0.503), and
-the held-out check failed 0.155 to 0.172 of them: the threshold sat on the
-budget's edge, so a well-calibrated model passed or failed by the luck of its
-split. The emotion runs of *Decisions as LoRA files on one base* (below), whose
-reference error on answered held-out rows averaged 0.061, all used one
-calibration and held-out split, so whether that split was unlucky cannot be
-told from them.
-
-The threshold is now certified (Learn then Test, arXiv 2110.01052): the
+5 %. Now the threshold is certified (Learn then Test, arXiv 2110.01052): the
 temperature is fitted on 30 % of the in-scope calibration rows, and on the
 other 70 % a fixed-sequence test starts at the threshold that answers half of
-them and moves down while the exact binomial 95 % bound on the error stays
-within 5 %. With nothing certified, verify fails with "no certifiable
-threshold". The same pools, 2,000 draws, with 95 % Monte Carlo intervals:
+the rows that can answer and moves down while the exact binomial 95 % bound on
+the error stays within 5 %. With nothing certified, verify fails with "no
+certifiable threshold".
 
-| pool | rule | no threshold | held-out answered | error above 5 % |
-|---|---|---|---|---|
-| emotion | before | 0 | 0.948 | 0.488 |
-| | certified | 0 | 0.891 | 0.023 [0.017, 0.031] |
-| ABCD | before | 0 | 0.900 | 0.466 |
-| | certified | 0.065 | 0.796 | 0.038 [0.030, 0.047] |
-| CLINC150 | before | 0 | 0.893 | 0.503 |
-| | certified | 0.276 | 0.770 | 0.031 [0.024, 0.040] |
-| ABCD, 240 calibration / 600 held-out | before | 0 | 0.902 | 0.502 |
-| | certified | 0.559 | 0.722 | 0.015 [0.011, 0.022] |
+Both rules, measured by resampling the reference option scores of the
+2026-10-15 option-scoring run (emotion 4,000 rows, ABCD 2,007, CLINC150 7,500,
+all in scope; the scores are not in this repository) with
+`scripts/abstain_gate_sim.py`, which calls litetune's own `calibration.fit`:
+2,000 draws of calibration and held-out rows, seed 0, the pool rows outside
+calibration standing in for the population. "Above budget" is the share of
+draws whose threshold errs on more than 5 % of those rows, with a 95 % Monte
+Carlo interval; a draw with no threshold cannot be above it.
 
-- The certified threshold answers fewer rows: 5.7 to 12.3 points fewer on the
-  500-row pools. "Error above 5 %" counts every draw; a draw with no threshold
-  cannot exceed it.
-- With 240 calibration rows, the size of banking77's split, more than half the
-  ABCD draws certify nothing, and on a synthetic 77-option pool at accuracy
-  0.72, 1,997 of 2,000 draws certified nothing.
-- Two other rules were measured on the same draws. SGR (Geifman & El-Yaniv,
-  arXiv 1705.08500) certified nothing in 0.512 of ABCD and 0.760 of CLINC150
-  draws. The lowest threshold whose Clopper-Pearson bound is within 5 %, with
-  no correction for choosing among thresholds, exceeded 5 % in 0.051
-  [0.042, 0.061] of ABCD draws.
+| pool, calibration / held-out | rule | no threshold | held-out answered | held-out check fails | above budget |
+|---|---|---|---|---|---|
+| emotion, 500 / 1,000 | before | 0 | 0.947 | 0.163 | 0.489 [0.468, 0.511] |
+| | certified | 0 | 0.891 | 0.005 | 0.030 [0.023, 0.038] |
+| ABCD, 500 / 1,000 | before | 0 | 0.900 | 0.163 | 0.468 [0.446, 0.489] |
+| | certified | 0.074 | 0.800 | 0.005 | 0.038 [0.031, 0.048] |
+| CLINC150, 500 / 1,000 | before | 0 | 0.894 | 0.173 | 0.516 [0.495, 0.538] |
+| | certified | 0.263 | 0.768 | 0.009 | 0.033 [0.026, 0.041] |
+| ABCD, 240 / 600 | before | 0 | 0.898 | 0.180 | 0.463 [0.441, 0.485] |
+| | certified | 0.550 | 0.714 | 0.002 | 0.015 [0.011, 0.021] |
+
+- The rule before put the threshold on the budget's edge: it was above budget
+  in about half the draws, and the held-out check failed 16–18 % of them, so a
+  model passed or failed by the luck of its split.
+- The certified threshold answers fewer held-out rows: 5.6 to 12.6 points
+  fewer at 500 calibration rows.
+- With 240 calibration rows, the size of banking77's split, 55 % of the ABCD
+  draws certified nothing; 3 of the 2,000 refused a temperature fitted on the
+  smaller share.
+- The emotion runs of *Decisions as LoRA files on one base* (below), whose
+  reference error on answered held-out rows averaged 0.061, all used one
+  calibration and held-out split, so whether that split was unlucky cannot be
+  told from them.
 
 ## EmbeddingGemma 2: a decider fine-tuned and grafted into Google's file
 

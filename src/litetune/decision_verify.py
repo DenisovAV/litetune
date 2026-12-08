@@ -1423,12 +1423,14 @@ def verify_decision(
     calib_scores, held_scores = ref_scores[:calib_n], ref_scores[calib_n:]
 
     # -- the calibration --------------------------------------------------------
+    uncertified: str | None = None
     try:
         fit = calibration.fit(decision.type, calib_scores, calib.targets, none_index)
     except calibration.NoCertifiedThreshold as exc:
-        # The model and its calibration rows, not the harness: a failed gate.
-        state.add(Check.failed(CERTIFY_CHECK, str(exc)), events)
-        return finish("failed_gate")
+        # The model and its calibration rows, not the harness: a failed gate. The
+        # fit without a threshold carries on, so the runtime and the float twin are
+        # still measured and the manifest still carries the section bundle reads.
+        fit, uncertified = exc.fit, str(exc)
     except calibration.CalibrationError as exc:
         return refuse(CALIBRATION_CHECK, str(exc))
     state.add(
@@ -1447,12 +1449,17 @@ def verify_decision(
     if fit.rule == calibration.C1:
         state.limitations.append(calibration.C1_NOTE)
     cert = fit.certification
-    if fit.rule == calibration.C1 and cert is not None:  # fit() sets it under C1 or raises
+    if uncertified is not None:
+        state.add(
+            Check.failed(CERTIFY_CHECK, uncertified, observed=fit.as_dict().get("certification")),
+            events,
+        )
+    elif fit.rule == calibration.C1 and cert is not None and fit.abstain_below is not None:
         state.add(
             Check.passed(
                 CERTIFY_CHECK,
-                f"{cert.errors} errors on the {cert.answered} of {cert.rows} certification rows "
-                f"at or above {fit.abstain_below:.4f}; the "
+                f"{cert.errors} errors on the {cert.answered} of the {cert.rows} certification "
+                f"rows that can answer, at or above {fit.abstain_below:.4f}; the "
                 f"{1 - calibration.CERTIFY_DELTA:.0%} upper bound "
                 f"{calibration.upper_bound(cert.errors, cert.answered):.4f} is within the "
                 f"{calibration.ERROR_BUDGET} budget (fixed-sequence test from the median, "
@@ -1483,7 +1490,8 @@ def verify_decision(
     fields["measurements"] = {"reference": ref_metrics}
 
     # -- does the rule hold on held-out rows? (Choice) ----------------------------
-    if decision.type == "choice" and fit.rule is not None:
+    # Without a certified threshold there is no rule to hold: its check has failed.
+    if decision.type == "choice" and fit.rule is not None and fit.abstain_below is not None:
         state.add(_rule_check(fit, ref_metrics), events)
 
     # -- runtime against reference, on the same rows -------------------------------

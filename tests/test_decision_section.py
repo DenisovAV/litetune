@@ -495,7 +495,12 @@ def test_a_bundle_carries_declarations_or_a_decision(tmp_path, declarations, dec
 
 
 def _decision_manifest(
-    tmp_path, model_sha256: str | None = None, *, status="passed", decision_sha256="payload's"
+    tmp_path,
+    model_sha256: str | None = None,
+    *,
+    status="passed",
+    decision_sha256="payload's",
+    payload=PAYLOAD,
 ) -> Path:
     """A decision manifest as verify writes it; `decision_sha256=None` leaves the digest out."""
     if decision_sha256 == "payload's":
@@ -509,7 +514,7 @@ def _decision_manifest(
                 "model": {"sha256": model_sha256} if model_sha256 else {},
                 "scorer": {"name": SCORER},
                 "decision": {
-                    "section": {"name": SECTION_NAME, "payload": PAYLOAD},
+                    "section": {"name": SECTION_NAME, "payload": payload},
                     **({"decision_sha256": decision_sha256} if decision_sha256 else {}),
                 },
                 "measurements": {
@@ -1134,6 +1139,27 @@ def test_the_cli_gives_a_failed_verify_no_section_and_prints_no_call(
     assert "✗ decision section — verify's status is failed_gate" in captured.err
     assert "bundle: failed_gate" in captured.err
     assert "use it with:" not in captured.out + captured.err
+    assert not _has_section(tmp_path / "bundle" / model.name)
+
+
+def test_a_verify_with_no_certifiable_threshold_bundles_without_a_section(
+    toy, tmp_path, monkeypatch, capsys
+):
+    """Verify fails the gate with the threshold left out of its section; bundle withholds it."""
+    from litetune.cli import main
+
+    shim, model = toy
+    _patch_section_env(monkeypatch, shim)
+    uncertified = {**PAYLOAD, "abstain_below": None}
+    manifest = _decision_manifest(
+        tmp_path, sha_of(model), status="failed_gate", payload=uncertified
+    )
+
+    code = main(_bundle_argv(tmp_path, model, manifest))
+
+    captured = capsys.readouterr()
+    assert code == 1, captured
+    assert "decision section withheld — verify's status is failed_gate" in captured.out
     assert not _has_section(tmp_path / "bundle" / model.name)
 
 

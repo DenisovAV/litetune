@@ -1316,7 +1316,15 @@ def test_no_certifiable_threshold_fails_the_gate_not_the_harness(split, tmp_path
     refused = failed(fields, CERTIFY_CHECK)
     assert refused["detail"].startswith("no certifiable threshold")
     assert "prepare --calibration-size" in refused["detail"]
-    assert "fit" not in fields["decision"] and "section" not in fields["decision"]
+    # The rest still runs, and the manifest carries the section bundle reads,
+    # with no threshold in it.
+    assert fields["decision"]["fit"]["abstain_below"] is None
+    assert fields["decision"]["section"]["payload"]["abstain_below"] is None
+    assert check(fields, AGREEMENT_CHECK)["outcome"] == "passed"
+    assert not any(c["name"] == RULE_CHECK for c in fields["checks"]["checks"])
+    assert not any(
+        c["outcome"] == "failed" for c in fields["checks"]["checks"] if c["name"] != CERTIFY_CHECK
+    )
 
 
 def test_the_kl_and_the_paired_difference_are_reported(split, tmp_path):
