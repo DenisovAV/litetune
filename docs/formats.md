@@ -103,8 +103,8 @@ connected layers, int8 elsewhere, under int16 activations. Its report carries,
 as a limitation, what one run of it showed: on 2026-12-08 a gemma-3-270m-it
 tuned on banking77 compiled for SM8750, and on a Galaxy S25 Ultra 431 of its 600
 held-out generations were degenerate, at about 1 s a row against 70 ms for
-int8; verify stopped at its smoke check, so no accuracy cost was scored.
-verify measures each bundle. Block-wise int4 is not built: a block-wise
+int8; verify stopped at its smoke check, so no accuracy cost was scored, and
+`verify --backend npu` measures each bundle built this way. Block-wise int4 is not built: a block-wise
 stage 1 stopped the pinned toolchain with a reshape error, and it is not
 expressible without patching it. One precision per run. `fp32` and `fp16` are
 refused: the path is litert-torch's Qualcomm A16W8 one, whose vendor config sets
@@ -254,11 +254,12 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   gemma-3-1b, Qwen 3 and Qwen2.5-1.5B were not measured on this path. Per provider, two other
   fine-tunes of those models, on WebGPU on a Mac and on CUDA and WebGPU on an NVIDIA T4 under
   Linux: fp32 on WebGPU gave the reference's text on every row, fp16 and int8 cost nothing
-  resolved, and
-  int4 cost gemma-3-270m-it 0.35 to 0.36 everywhere and Qwen2.5-0.5B-Instruct 0.02 to 0.03
+  resolved, and int4 cost gemma-3-270m-it 0.35 to 0.36 everywhere and Qwen2.5-0.5B-Instruct
+  0.02 to 0.03
   ([MEASUREMENTS.md](../MEASUREMENTS.md#onnx-folders-per-execution-provider)).
-- **Windows:** `convert onnx` and `verify` of its folders run on Windows x64, unlike
-  `convert litertlm`: every pin of both environments installs there. On a Panther Lake
+- **Windows:** `convert onnx` and `verify` of its CPU folders run on Windows x64, unlike
+  `convert litertlm`: every pin of their environments installs there. CUDA and WebGPU folders
+  are not refused on Windows, and none has been run there. On a Panther Lake
   laptop under Windows 11 with Python 3.12, a tuned gemma-3-270m-it converted at fp32 and
   int8 and both folders verified on 20 held-out rows
   ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)). The folder is

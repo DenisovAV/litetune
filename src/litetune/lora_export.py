@@ -937,7 +937,8 @@ NOT_FOR_SLOTTED_BASE = ("weight_only_wf16_afp32",)
 
 
 def export_hf_recipes() -> tuple[str, ...]:
-    """The recipes `export_hf` takes for a slotted base: `convert`'s known ones, and float32."""
+    """The recipes `export_hf` takes for a slotted base: float32 (`none`) first, then `convert`'s
+    known ones but those a slotted base does not take (`NOT_FOR_SLOTTED_BASE`)."""
     known = (r for r in export.KNOWN_RECIPES if r not in NOT_FOR_SLOTTED_BASE)
     return tuple(dict.fromkeys((FLOAT_RECIPE, *known)))
 

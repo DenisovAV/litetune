@@ -1649,11 +1649,28 @@ def _with_report(provider: str, **fields: Any) -> onnx_verify.OnnxTextBackend:
     return backend
 
 
+def test_both_onnxruntime_builds_installed_is_a_limitation():
+    backend = _with_report("cuda")
+    assert backend.report is not None
+    backend.report = onnx_verify.OnnxRunReport(
+        {"onnxruntime-genai-cuda": "0.20.0", "onnxruntime": "1.32.0", "onnxruntime-gpu": "1.32.0"},
+        (EOS,),
+        1024,
+    )
+    said = " ".join(onnx_verify.limitations(backend))
+    assert "both onnxruntime 1.32.0 and onnxruntime-gpu 1.32.0 are installed" in said
+    backend.report = onnx_verify.OnnxRunReport(
+        {"onnxruntime-genai-cuda": "0.20.0", "onnxruntime-gpu": "1.32.0"}, (EOS,), 1024
+    )
+    assert "both onnxruntime" not in " ".join(onnx_verify.limitations(backend))
+
+
 def test_a_cuda_run_whose_preload_failed_says_so():
     said = onnx_verify.limitations(_with_report("cuda", preloaded="RuntimeError: no libcudnn"))
     assert (
         "onnxruntime.preload_dlls(), which loads the CUDA libraries of the nvidia-* wheels "
-        "before the folder does, failed (RuntimeError: no libcudnn); the run went on without it"
+        "before the folder does, failed (RuntimeError: no libcudnn); the run went on without it "
+        "(on Linux LD_LIBRARY_PATH also names them; on Windows nothing else does)"
     ) in said
     for quiet in (_with_report("cuda", preloaded=True), _with_report("webgpu", preloaded="x")):
         assert not any("preload_dlls" in t for t in onnx_verify.limitations(quiet))

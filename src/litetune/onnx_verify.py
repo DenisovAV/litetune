@@ -686,7 +686,15 @@ def limitations(backend: OnnxTextBackend) -> list[str]:
     if backend.provider == "cuda" and isinstance(preloaded, str):
         out.append(
             "onnxruntime.preload_dlls(), which loads the CUDA libraries of the nvidia-* wheels "
-            f"before the folder does, failed ({preloaded[:200]}); the run went on without it"
+            f"before the folder does, failed ({preloaded[:200]}); the run went on without it "
+            "(on Linux LD_LIBRARY_PATH also names them; on Windows nothing else does)"
+        )
+    versions = backend.report.versions if backend.report is not None else {}
+    if versions.get("onnxruntime") and versions.get("onnxruntime-gpu"):
+        out.append(
+            f"both onnxruntime {versions['onnxruntime']} and onnxruntime-gpu "
+            f"{versions['onnxruntime-gpu']} are installed in the candidate's environment; they "
+            "install the same module, and which one ran is not recorded"
         )
     search, unread = read_search(backend.folder)
     if unread:

@@ -4259,9 +4259,8 @@ builder built its default int4 (RTN, block 32, the tied embedding and head in in
 another gemma-3-270m-it, tuned with litetune 0.9.1 on the CPU on 2,400 banking77 rows, and a
 script that re-implemented verify's float reference scored it on onnxruntime-genai 0.20.0's CPU
 against 600 held-out rows: 0.4167 against the reference's 0.6750, a cost of 0.2583 ±0.0427,
-resolved, 171 rows discordant. That run is why `convert onnx` refused int4 until the next
-section's release, which builds int4 as k_quant with the lm_head at int8 and leaves its cost to
-verify.
+resolved, 171 rows discordant. That run is why `convert onnx` refused int4 until #165,
+which builds int4 as k_quant with the lm_head at int8 and leaves its cost to verify.
 
 **What a folder does in an app is not this measurement.** Both folders' `genai_config.json`
 sample (do_sample true; top_k 64 for gemma, 20 for Qwen), which verify overrides to greedy and
@@ -4361,8 +4360,7 @@ section) and 0.0250 on Qwen2.5-0.5B-Instruct.
 ### CUDA and WebGPU on Linux, and the CPU's int4
 
 The same two checkpoints, converted again by `convert onnx` at commit 4b67c6f and verified there,
-on a Google Cloud n1-standard-8 with one NVIDIA Tesla T4 (driver 580.196.07,
-Ubuntu 22.04): `cuda-*` and `webgpu-*` with `--backend gpu`, `cpu-int4` with `--backend cpu`.
+on a Linux x86-64 host with one NVIDIA Tesla T4 (driver 580.196.07, Ubuntu 22.04): `cuda-*` and `webgpu-*` with `--backend gpu`, `cpu-int4` with `--backend cpu`.
 CUDA ran in `onnx-runtime-cuda` (onnxruntime-genai-cuda 0.20.0, onnxruntime-gpu 1.32.0, the CUDA
 13 libraries from PyPI), WebGPU in `onnx-runtime-webgpu` through Vulkan, with
 `libnvidia-gl-580-server` and `libegl1` installed so that Vulkan lists the T4. The reference ran on
@@ -4381,14 +4379,49 @@ Folder bytes as on the Mac, for the folders both built: gemma-3-270m-it cuda-fp1
 cuda-int8 530,396,144, cuda-int4 308,830,525, cpu-int4 359,167,199; Qwen2.5-0.5B-Instruct
 1,003,833,884, 685,422,138, 371,734,781 and 406,947,072.
 
-**The same finding on every provider.** fp32 gives the reference's text on every row on WebGPU,
-on the Mac and on the T4 (`cpu-fp32` was built here and not verified again; the previous section
-verified it); fp16 and int8 cost nothing this sample resolves on CUDA, on WebGPU on the T4 and on the
-Mac; int4 costs gemma-3-270m-it 0.35 to 0.36 on all four, and Qwen2.5-0.5B-Instruct 0.02 to 0.03
-(resolved on three of the four, the T4's WebGPU by 0.0007 short).
+The CPU's fp32 and int8 folders of these two checkpoints were verified earlier the same day, built
+by `convert onnx` of litetune 0.11.0 (the same builder arguments as `cpu-fp32` and `cpu-int8` here)
+and verified with the reference on the CPU (`LITETUNE_DEVICE=cpu`) on Linux x86-64:
+
+| | float reference | cpu-fp32 | cpu-int8 |
+|---|---|---|---|
+| gemma-3-270m-it | **0.6700** | 0.6700, 0.0000 ±0.0000 (600/600 same text) | 0.6683, 0.0017 ±0.0142 (576/600) |
+| Qwen2.5-0.5B-Instruct | **0.7333** | 0.7333, 0.0000 ±0.0000 (600/600) | 0.7383, −0.0050 ±0.0098 (591/600) |
+
+**Across these runs.** fp32 gave the reference's text on every row wherever it was verified: the
+CPU on Linux, and WebGPU on the Mac and on the T4. fp16 and int8 cost nothing this sample resolves on any
+provider measured. int4 cost gemma-3-270m-it 0.35 to 0.36 on every provider, and
+Qwen2.5-0.5B-Instruct 0.02 to 0.03, resolved on three of the four (the T4's WebGPU is 0.0007 short).
+These are two checkpoints of two small models on one task.
+
+**Not measured:** CUDA or WebGPU on Windows (litetune does not read where an onnxruntime run worked
+there); GPUs other than the one T4 and the one M5 Pro; WebGPU on Linux with a GPU that is not
+NVIDIA's; gemma-3-1b, Qwen 3 and Qwen2.5-1.5B on this path; any of these folders in
+flutter_edge_ai.
 
 **A WebGPU run on a software Vulkan device is refused.** The `webgpu-fp16` folder of
 gemma-3-270m-it verified on 20 rows with the Vulkan loader pointed at Mesa's llvmpipe alone
 (`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json`): no generation ran, every row
 says "Vulkan lists no GPU on this host, only: llvmpipe (LLVM 15.0.7, 256 bits) (cpu)" with the
 packages to install, and verify finished `failed_harness`.
+
+## `.litertlm` with float32 and float16 weights
+
+`convert litertlm` of litetune 0.11.0 on the gemma-3-270m-it fine-tune of the previous section, with
+`--recipe none` (no quantization: fp32 weights) and with the recipe file
+`weight_only_wf16_afp32.json` (ai-edge-quantizer's `float_casting`, 16-bit float weights for the
+fully connected and embedding ops, passed through to the toolchain as a file; #165 ships it as
+`weight_only_wf16_afp32`, and as `fp16`), and `dynamic_wi8_afp32` beside them, then `litetune
+verify` of each on the 600 held-out rows on an Apple M5 Pro, the reference on the Mac's GPU (MPS).
+The GPU runs report `backend_observed`; litetune stamps `prefer_activation_type=fp32` into every
+bundle, so on the GPU the fp16 weights are computed with fp32 activations.
+
+| | bytes | CPU | GPU |
+|---|---|---|---|
+| float reference | — | **0.6700** | **0.6700** |
+| `none` (fp32) | 1,750,881,556 | 0.6700, 0.0000 ±0.0000 (600/600 same text) | 0.6700, 0.0000 ±0.0000 (600/600) |
+| `weight_only_wf16_afp32` (fp16) | 879,416,800 | 0.6683, 0.0017 ±0.0033 (599/600) | 0.6683, 0.0017 ±0.0033 (599/600) |
+| `dynamic_wi8_afp32` (int8) | 455,759,152 | not run | 0.6683, 0.0017 ±0.0150 (571/600) |
+
+fp32 is the float model on both backends; fp16 costs nothing this sample resolves, at half the
+bytes. One checkpoint of one model; fp16 is not measured on any other family or on a phone.

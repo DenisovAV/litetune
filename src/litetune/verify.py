@@ -1273,7 +1273,10 @@ def _npu_backends(request: VerifyRequest, declarations: list | None) -> BackendP
 def _onnx_backends(request: VerifyRequest) -> BackendPair:
     """onnxruntime-genai on the folder as the candidate and the rendering check's runtime side
     (`onnx_verify`); the reference as on every path."""
-    provider = onnx_convert.provider_of(Path(request.model)) or "cpu"
+    provider = onnx_convert.provider_of(Path(request.model))
+    if provider is None:
+        # `_onnx_refusal` refuses such a folder before any backend is built.
+        raise ValueError(f"{request.model}: its genai_config.json names no provider verify runs")
     return BackendPair(
         candidate=onnx_verify.OnnxTextBackend(
             folder=Path(request.model),
@@ -1287,6 +1290,8 @@ def _onnx_backends(request: VerifyRequest) -> BackendPair:
             env=envs.TRAIN,
             declared_prompt_mode=request.prompt_mode,
         ),
+        # The rendering check loads the folder with its providers cleared, on the CPU, whatever
+        # it is built for: the tokenizer and template are the same, so the CPU environment serves.
         rendering=onnx_verify.OnnxRenderingProbe(
             model=Path(request.model), reference=request.reference
         ),
