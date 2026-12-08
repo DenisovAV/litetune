@@ -164,11 +164,12 @@ final Map<String, List<String>> pageSources = {
     'website/lib/repo_markdown.dart',
     'website/lib/seo.dart',
   ],
-  // The overview: its lines are README.md's, its titles the files' own; like
-  // a docs page it leaves the other files out, which would re-date it with
-  // every edit to any of them.
+  // The overview: its lines are README.md's and its titles the files' own,
+  // and the list of titles is the page, so every docs file dates it. A docs
+  // page, whose nav only repeats those titles, leaves the other files out.
   DocsOverview.path: [
     'README.md',
+    for (final entry in kDocs) entry.source,
     'website/lib/docs',
     'website/lib/repo_markdown.dart',
     'website/lib/seo.dart',
