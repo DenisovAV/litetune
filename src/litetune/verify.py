@@ -1269,8 +1269,14 @@ def _npu_backends(request: VerifyRequest, declarations: list | None) -> BackendP
 def _onnx_backends(request: VerifyRequest) -> BackendPair:
     """onnxruntime-genai on the folder as the candidate and the rendering check's runtime side
     (`onnx_verify`); the reference as on every path."""
+    provider = onnx_convert.provider_of(Path(request.model)) or "cpu"
     return BackendPair(
-        candidate=onnx_verify.OnnxTextBackend(folder=Path(request.model), decode=request.decode),
+        candidate=onnx_verify.OnnxTextBackend(
+            folder=Path(request.model),
+            decode=request.decode,
+            provider=provider,
+            env=onnx_verify.RUNTIME_ENVS[provider],
+        ),
         reference=HuggingFaceBackend(
             model=request.reference,
             decode=request.decode,
@@ -1310,11 +1316,21 @@ def _onnx_comparable(request: VerifyRequest, folder: onnx_convert.OnnxFolder) ->
     return None
 
 
-def _onnx_refusal(request: VerifyRequest) -> str | None:
+def _onnx_refusal(request: VerifyRequest, folder: onnx_convert.OnnxFolder) -> str | None:
     """Why an ONNX folder cannot be verified as asked; None when it can be. Everything here is
     known before the split is read."""
-    if request.backend != "cpu":
-        return onnx_verify.BACKEND_REFUSAL.format(backend=request.backend)
+    if request.backend == "npu":
+        return onnx_verify.NPU_REFUSAL
+    provider = folder.execution_provider
+    if provider is None:
+        return onnx_verify.PROVIDER_REFUSAL.format(named=onnx_verify.named_providers(folder.path))
+    expected = onnx_convert.backend_for_provider(provider)
+    if request.backend != expected:
+        return onnx_verify.BACKEND_REFUSAL.format(
+            backend=request.backend, provider=provider, expected=expected
+        )
+    if provider == "cuda" and sys.platform == "darwin":
+        return onnx_verify.CUDA_HOST_REFUSAL.format(platform="macOS")
     if not request.decode.greedy:
         return f"an ONNX folder is measured greedily only, not with {request.decode.as_dict()}"
     if _embedding_record(request.reference) is not None:
@@ -1865,13 +1881,14 @@ def run_verify(
     onnx = onnx_convert.onnx_folder(Path(request.model)) if npu_bundle is None else None
     if onnx is not None:
         run.manifest["model"] = _onnx_provenance(onnx)
-        onnx_refusal = _onnx_refusal(request)
+        onnx_refusal = _onnx_refusal(request, onnx)
         if onnx_refusal is not None:
             run.record(Check.failed("candidate", onnx_refusal))
             return run.finish(Status.FAILED_HARNESS)
         run.manifest["harness"]["onnx"] = {
             "family": onnx.family,
             "recipe": onnx.recipe,
+            "execution_provider": onnx.execution_provider,
             "convert_json_matches": onnx.convert_json_matches,
             "report_problem": onnx.report_problem,
         }
@@ -2398,10 +2415,26 @@ def run_verify(
             "each reading is"
         )
     elif engine == onnx_verify.ENGINE:
-        run.limitation(
-            f"{measured_on}: onnxruntime's CPU execution provider, the one `convert onnx` "
-            "builds for. Another provider, or another CPU, is not measured by this number"
-        )
+        provider = str(candidate.engine.get("execution_provider") or "cpu")
+        evidence = candidate.engine.get("gpu_evidence")
+        if provider == "cpu":
+            run.limitation(
+                f"{measured_on}: onnxruntime's CPU execution provider, which the folder is built "
+                "for. Another provider, or another CPU, is not measured by this number"
+            )
+        elif established and isinstance(evidence, str) and evidence:
+            run.limitation(
+                f"{measured_on}: onnxruntime's {provider} execution provider, which the folder is "
+                f"built for; {evidence}. Another GPU, or another provider, is not measured by "
+                "this number"
+            )
+        else:
+            run.limitation(
+                f"{measured_on}: the folder is built for onnxruntime's {provider} execution "
+                "provider and the runtime was asked for it, but no reading showed the work on a "
+                "GPU (litetune reads the kernel on macOS and nvidia-smi on Linux), so this may "
+                "not be a GPU number"
+            )
     elif not established or (engine.lower(), backend.lower()) != GPU_MEASURED:
         run.limitation(
             f"{measured_on}. litert-lm's GPU backend is a different executor and this "

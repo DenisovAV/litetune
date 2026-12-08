@@ -525,8 +525,11 @@ def _add_verify(sub) -> None:
         choices=(*CANDIDATE_BACKENDS, "npu"),
         default="cpu",
         help=(
-            "backend for the converted model (default cpu); a folder `convert onnx` wrote "
-            "takes cpu only, the rest is about a .litertlm. On gpu litetune passes "
+            "backend for the converted model (default cpu). A folder `convert onnx` wrote runs on "
+            "the provider it was built for: cpu for a cpu-* folder, gpu for a cuda-* or webgpu-* "
+            "one; litetune reads its GPU work from the kernel on macOS and from nvidia-smi on "
+            "Linux, and refuses a WebGPU folder on a Linux host whose Vulkan lists no GPU. The "
+            "rest is about a .litertlm. On gpu litetune passes "
             "--activation-data-type=fp32 itself (an option upstream calls experimental) and "
             "records what the bundle alone declares, since an app that passes no override gets "
             "that instead. litert-lm reports no device back; litetune reads whether its process "
@@ -965,7 +968,7 @@ def _convert_shared(
 
 
 def _onnx_recipe(value: str) -> str:
-    """`convert onnx --recipe`: a recipe the builder builds, or why not (int4's measured cost)."""
+    """`convert onnx --recipe`: a recipe the builder builds, or why not."""
     value = value.strip()
     problem = onnx_recipe_problem([value])
     if problem:
@@ -988,12 +991,15 @@ def _add_convert_onnx(formats) -> None:
                 "instead if you did not train here",
             )
         ],
-        help="checkpoint to the folder onnxruntime-genai loads, one per recipe",
+        help="checkpoint to the folders onnxruntime-genai loads, one per provider and recipe",
         description=(
-            f"A local checkpoint directory of {ONNX_ACCEPTED} as the folder onnxruntime-genai "
-            "loads (genai_config.json, model.onnx, the tokenizer files and a convert.json), one "
-            "per --recipe, built by onnxruntime-genai 0.20.0's model builder for the CPU. "
-            "`litetune verify --model <folder>` measures it. "
+            f"A local checkpoint directory of {ONNX_ACCEPTED} as the folders onnxruntime-genai "
+            "loads (genai_config.json, model.onnx, the tokenizer files and a convert.json), built "
+            "by onnxruntime-genai 0.20.0's model builder for each --recipe and each execution "
+            "provider it works on -- the CPU, CUDA and WebGPU -- into <output-dir>/<provider>-"
+            "<recipe>/. A folder runs on the provider it was built for only. "
+            "`litetune verify --model <folder>` measures it, with --backend gpu for a cuda-* or "
+            "webgpu-* folder. "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )
@@ -1003,9 +1009,10 @@ def _add_convert_onnx(formats) -> None:
         type=_onnx_recipe,
         metavar="{" + ",".join(ONNX_RECIPES) + "}",
         help=(
-            "a precision to build; repeat it. There is no default. int4 is refused: the "
-            "builder's default int4 cost a tuned gemma-3-270m-it 0.2583 exact match, measured in "
-            "a research run before this command existed"
+            "a precision to build; repeat it. There is no default. int4 is k_quant with the "
+            "lm_head at int8. Built for every provider it works on: fp32 for the CPU and WebGPU "
+            "(the builder's CUDA fp32 graph does not load), fp16 for CUDA and WebGPU (the CPU "
+            "fails on it), int8 and int4 for all three. What a recipe costs is verify's to say"
         ),
     )
 

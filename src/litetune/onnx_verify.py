@@ -1,8 +1,11 @@
 """`verify` of a folder onnxruntime-genai loads (`onnx_convert`): the candidate side.
 
 The candidate runs where an app runs the folder: onnxruntime-genai 0.20.0's Python runtime on the
-CPU (`envs.ONNX_RUNTIME`). Each prompt is rendered and encoded the way an app does it --
-`og.Tokenizer.apply_chat_template` over one user message, then `encode` -- and its ids are
+execution provider the folder was built for (`onnx_convert.provider_of`): the CPU
+(`envs.ONNX_RUNTIME`), CUDA (`envs.ONNX_RUNTIME_CUDA`) or WebGPU (`envs.ONNX_RUNTIME_WEBGPU`,
+whose provider is a plugin library registered before the folder loads). Each prompt is rendered
+and encoded the way an app does it -- `og.Tokenizer.apply_chat_template` over one user message,
+then `encode` -- and its ids are
 appended to a generator whose every search setting is pinned to greedy decoding
 (`onnx_convert.GREEDY_SEARCH`), which is what the float reference does with the checkpoint's
 own settings left out (`evaluate.greedy_generation_config`). Everything else -- the reference,
@@ -24,13 +27,21 @@ the scorer, liveness, the paired interval, the gates and the rows file -- is ver
 - **Stopping.** The generator stops at the eos ids in genai_config.json, and the stop token is
   part of the ids decoded, as the reference's `generate` keeps it. A row the runtime ended for
   another reason is not scored.
+- **Where it ran.** A GPU folder's run is read the way verify reads a GPU run of a .litertlm
+  (`evaluate.RUNTIME_ENGINE_SOURCE`'s `device_report`, taken once the model is loaded and again
+  after generating): on macOS the kernel's GPU time for the process, on Linux `nvidia-smi`
+  listing it. onnxruntime names no adapter on stderr, so there is no adapter line to read; on
+  Linux the script asks Vulkan for its devices before the WebGPU folder loads, and a host whose
+  Vulkan offers only a software device (Mesa's llvmpipe) is refused rather than measured.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
+import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -40,17 +51,23 @@ from typing import Any, Final, Literal, TypedDict, get_args
 from litetune import envs
 from litetune.evaluate import (
     BACKEND_OBSERVED,
+    DARWIN_EVIDENCE,
     GENERATION_SETTINGS_NOT_APPLIED,
     GREEDY,
+    LINUX_VULKAN_PACKAGES,
+    RUNTIME_ENGINE_SOURCE,
     DecodeConfig,
     Generation,
     assemble_generations,
+    gpu_observed,
+    gpu_unused,
     salvage_after_kill,
 )
 from litetune.events import EventStream
 from litetune.onnx_convert import (
     GENAI_CONFIG,
     GREEDY_SEARCH,
+    backend_for_provider,
     read_search,
     sampling_limitation,
     settings_not_applied,
@@ -77,8 +94,31 @@ Stop = Literal["eos", "max_tokens", "runtime_done"]
 SCORED_STOPS: Final = frozenset({"eos", "max_tokens"})
 
 BACKEND_REFUSAL: Final = (
-    "--backend {backend}: an ONNX folder is measured on onnxruntime-genai's CPU, the one "
-    "execution provider `convert onnx` builds for; drop --backend"
+    "--backend {backend}: this folder is built for onnxruntime's {provider} execution provider "
+    "(its genai_config.json), and runs there only; measure it with --backend {expected}"
+)
+NPU_REFUSAL: Final = (
+    "--backend npu: `convert onnx` builds no NPU folder (onnxruntime-genai's builder has no QNN "
+    "or OpenVINO target); measure a .litertlm built with `convert litertlm --npu` instead"
+)
+PROVIDER_REFUSAL: Final = (
+    "this folder's genai_config.json opens its session on {named}, not on one of the execution "
+    "providers verify runs (cpu, cuda, webgpu)"
+)
+CUDA_HOST_REFUSAL: Final = (
+    "this folder is built for onnxruntime's CUDA execution provider, and onnxruntime-genai-cuda "
+    "0.20.0 publishes no wheel for {platform}: measure it on Linux or Windows with an NVIDIA GPU"
+)
+# What `envs` provides each provider's runtime in.
+RUNTIME_ENVS: Final[Mapping[str, envs.StageEnv]] = {
+    "cpu": envs.ONNX_RUNTIME,
+    "cuda": envs.ONNX_RUNTIME_CUDA,
+    "webgpu": envs.ONNX_RUNTIME_WEBGPU,
+}
+NVIDIA_EVIDENCE: Final = (
+    "nvidia-smi listed the candidate's process holding {mib} MiB on the host's only NVIDIA GPU "
+    "after the work: the process held a context there, which places the run on that GPU and is "
+    "not a reading of each operation"
 )
 DECISION_REFUSAL: Final = (
     "an ONNX folder is measured by generation: option scoring of a decision checkpoint, "
@@ -104,7 +144,7 @@ PROMPT_MODE_REFUSAL: Final = (
 )
 ROOT_HINT: Final = (
     "{model} is not an ONNX folder (it has no genai_config.json); it holds the ONNX folders "
-    "{names}, which `convert onnx` writes one per recipe: pass one of them, e.g. "
+    "{names}, which `convert onnx` writes one per provider and recipe: pass one of them, e.g. "
     "--model {first}"
 )
 
@@ -118,6 +158,7 @@ class RenderSpec(TypedDict):
 
 class GenerateSpec(TypedDict):
     mode: Literal["generate"]
+    provider: str
     folder: str
     prompts: list[str]
     max_tokens: int
@@ -209,6 +250,12 @@ class OnnxRunReport:
     versions: Mapping[str, str | None]
     eos_token_id: tuple[int, ...]
     max_length_floor: int | None
+    # `device_report`'s readings, {"at_engine", "after_generation"}, on a GPU provider only.
+    device: Mapping[str, Any] | None = None
+    # Why the GPU was not asked: the host offers none this provider can use (`vulkan_devices`).
+    gpu_unavailable: str | None = None
+    # The devices Vulkan listed on Linux before a WebGPU folder loaded.
+    vulkan: Any = None
 
     @classmethod
     def parse(cls, path: Path) -> OnnxRunReport | None:
@@ -221,6 +268,8 @@ class OnnxRunReport:
         versions = raw.get("versions")
         eos = raw.get("eos_token_id")
         floor = raw.get("max_length_floor")
+        device = raw.get("device")
+        unavailable = raw.get("gpu_unavailable")
         return cls(
             versions={str(k): v if isinstance(v, str) else None for k, v in versions.items()}
             if isinstance(versions, dict)
@@ -229,6 +278,9 @@ class OnnxRunReport:
             if isinstance(eos, list) and all(_count(i) for i in eos)
             else (),
             max_length_floor=floor if _count(floor) else None,
+            device=device if isinstance(device, dict) else None,
+            gpu_unavailable=unavailable if isinstance(unavailable, str) else None,
+            vulkan=raw.get("vulkan"),
         )
 
     def as_dict(self) -> dict[str, Any]:
@@ -236,7 +288,56 @@ class OnnxRunReport:
             "versions": dict(self.versions),
             "eos_token_id": list(self.eos_token_id),
             "max_length_floor": self.max_length_floor,
+            "device": dict(self.device) if self.device is not None else None,
+            "gpu_unavailable": self.gpu_unavailable,
+            "vulkan": self.vulkan,
         }
+
+
+def gpu_reading(provider: str, device: Mapping[str, Any] | None) -> tuple[bool | None, str | None]:
+    """Whether a GPU provider's run is shown on the GPU, and what showed it.
+
+    (True, evidence) when it is; (False, None) when the reading shows the GPU was not used (the
+    kernel on macOS saw no GPU time grow); (None, None) when nothing was established either way.
+    The CPU provider is never "observed": nothing below it is asked.
+    """
+    if provider == "cpu" or not isinstance(device, Mapping):
+        return None, None
+    end = device.get("after_generation")
+    platform = str(end.get("platform") or "") if isinstance(end, Mapping) else ""
+    if platform == "darwin":
+        report = dict(device)
+        if gpu_observed("gpu", report):
+            return True, DARWIN_EVIDENCE
+        return (False, None) if gpu_unused("gpu", report) else (None, None)
+    smi = end.get("nvidia_smi") if isinstance(end, Mapping) else None
+    if isinstance(smi, Mapping) and smi.get("listed") is True and smi.get("gpus") == 1:
+        return True, NVIDIA_EVIDENCE.format(mib=smi.get("used_memory_mib"))
+    return None, None
+
+
+def named_providers(folder: Path) -> str:
+    """The providers genai_config.json names, said for a refusal."""
+    config = _read_json(folder / GENAI_CONFIG)
+    decoder = ((config.get("model") or {}).get("decoder") or {}) if isinstance(config, dict) else {}
+    options = (decoder.get("session_options") or {}).get("provider_options")
+    if not isinstance(options, list):
+        return "a provider list it cannot read"
+    names = [str(n) for entry in options if isinstance(entry, dict) for n in entry]
+    return ", ".join(names) if names else "no provider"
+
+
+def cuda_library_path(env: envs.StageEnv) -> str | None:
+    """The library folders of the nvidia-* wheels in `env`, joined for LD_LIBRARY_PATH, on Linux;
+    None elsewhere or when there are none. onnxruntime-genai-cuda opens libcublasLt.so.13 and
+    the rest by name, and the loader looks only where LD_LIBRARY_PATH says (2026-12-08)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    found = sorted({str(p) for p in env.path.glob("lib/python3*/site-packages/nvidia/*/lib")})
+    if not found:
+        return None
+    current = os.environ.get("LD_LIBRARY_PATH")
+    return os.pathsep.join([*found, *([current] if current else [])])
 
 
 @dataclass
@@ -246,6 +347,8 @@ class OnnxTextBackend:
 
     folder: Path
     decode: DecodeConfig = GREEDY
+    # The execution provider the folder was built for (`onnx_convert.provider_of`).
+    provider: str = "cpu"
     env: envs.StageEnv = envs.ONNX_RUNTIME
     decode_env: envs.StageEnv = envs.TRAIN
     auto_provision: bool = True
@@ -257,9 +360,19 @@ class OnnxTextBackend:
     name = ENGINE
     # Every search setting, the token cap and greedy decoding reach the runtime on every row.
     decode_enforced = True
-    # The CPU is asked for by building the folder for it; nothing reads a device back.
-    backend_observed = False
     scores_structurally = False
+
+    @property
+    def backend(self) -> str:
+        """The `verify --backend` word for where this runs: cpu, or gpu for CUDA and WebGPU."""
+        return backend_for_provider(self.provider)
+
+    @property
+    def backend_observed(self) -> bool:
+        """Whether a reading showed the run on the GPU (`gpu_reading`); never for the CPU, which
+        is asked for by building the folder for it and has nothing below it to fall back to."""
+        device = self.report.device if self.report is not None else None
+        return gpu_reading(self.provider, device)[0] is True
 
     def __post_init__(self) -> None:
         if not self.decode.greedy:
@@ -285,10 +398,15 @@ class OnnxTextBackend:
         stops: dict[str, int] = {}
         for row in rows:
             stops[row.stop] = stops.get(row.stop, 0) + 1
+        device = self.report.device if self.report is not None else None
+        observed, evidence = gpu_reading(self.provider, device)
         return {
             "engine": ENGINE,
-            "backend": "cpu",
+            "backend": self.backend,
+            "execution_provider": self.provider,
             BACKEND_OBSERVED: self.backend_observed,
+            "gpu_evidence": evidence,
+            "gpu_unused": observed is False,
             "backend_vocabulary": "onnxruntime execution provider",
             "runtime_version": self.runtime_version,
             "run_report": self.report.as_dict() if self.report else None,
@@ -343,6 +461,7 @@ class OnnxTextBackend:
             script.write_text(RUNTIME_SCRIPT, encoding="utf-8")
             spec: GenerateSpec = {
                 "mode": "generate",
+                "provider": self.provider,
                 "folder": str(self.folder),
                 "prompts": list(prompts),
                 "max_tokens": self.decode.max_tokens,
@@ -354,14 +473,19 @@ class OnnxTextBackend:
             spec_path.write_text(json.dumps(spec), encoding="utf-8")
             if events:
                 events.note(
-                    f"{ENGINE}: generating {len(prompts)} completions on the cpu",
+                    f"{ENGINE}: generating {len(prompts)} completions on {self.provider}",
                     backend=ENGINE,
                     total=len(prompts),
                 )
             budget = self.timeout_s * len(prompts)
             killed: str | None = None
+            library_path = cuda_library_path(self.env) if self.provider == "cuda" else None
             try:
-                proc = self.env.run(["python", str(script), str(spec_path)], timeout=budget)
+                proc = self.env.run(
+                    ["python", str(script), str(spec_path)],
+                    timeout=budget,
+                    env={"LD_LIBRARY_PATH": library_path} if library_path else None,
+                )
             except subprocess.TimeoutExpired as expired:
                 said = expired.stderr or ""
                 killed = (
@@ -373,6 +497,13 @@ class OnnxTextBackend:
                 reason = f"{type(exc).__name__}: {exc}"
                 return [Generation(i, p, harness_error=reason) for i, p in enumerate(prompts)]
             self.report = OnnxRunReport.parse(report)
+            if self.report is not None and self.report.gpu_unavailable is not None:
+                reason = self.report.gpu_unavailable
+                if "Vulkan" in reason:
+                    reason = (
+                        f"{reason}. {LINUX_VULKAN_PACKAGES[0].upper()}{LINUX_VULKAN_PACKAGES[1:]}"
+                    )
+                return [Generation(i, p, harness_error=reason) for i, p in enumerate(prompts)]
             self.rows, faults = parse_rows(results)
             texts, decode_failure = self._decode(work, events)
             if decode_failure is not None:
@@ -380,7 +511,7 @@ class OnnxTextBackend:
                     faults[index] = decode_failure
                 texts = {}
         if killed is not None:
-            reason = f"no result after {budget}s on onnxruntime-genai's cpu (timeout)"
+            reason = f"no result after {budget}s on onnxruntime-genai's {self.provider} (timeout)"
             return salvage_after_kill(prompts, texts, faults, killed[-2000:], reason)
         return assemble_generations(prompts, texts, proc, faults)
 
@@ -558,7 +689,8 @@ if __name__ == "__main__":
 # `GenerateSpec` (writes JSONL {"index", "ids", "stop", "prompt_tokens"} or {"index", "error"},
 # flushed per row, and the run report). Its top level imports the standard library only, so
 # tests run it against a fake `onnxruntime_genai` on PYTHONPATH.
-RUNTIME_SCRIPT: Final = r'''
+RUNTIME_SCRIPT: Final = (
+    r'''
 """onnxruntime-genai on an ONNX folder: render, or render and generate, each prompt."""
 import importlib.metadata
 import json
@@ -567,6 +699,9 @@ import traceback
 from pathlib import Path
 
 VERSIONED = ("onnxruntime-genai", "onnxruntime", "numpy")
+'''
+    + RUNTIME_ENGINE_SOURCE
+    + r'''
 
 
 def versions():
@@ -612,8 +747,93 @@ def stop_of(ids, eos, cap):
     return "runtime_done"
 
 
+# The folder's config with its execution providers cleared: rendering needs the tokenizer only,
+# and a folder built for CUDA or WebGPU loads on the CPU (measured 2026-12-08).
+def cpu_config(og, folder):
+    config = og.Config(folder)
+    config.clear_providers()
+    return config
+
+
+# Vulkan's physical devices, [(name, type)], or why they were not read. Linux only: Dawn, under
+# onnxruntime's WebGPU provider, computes through Vulkan there, and with only Mesa's llvmpipe
+# installed Vulkan lists a CPU device alone, which a GPU run must not land on. The types are
+# VkPhysicalDeviceType: 1 integrated, 2 discrete, 3 virtual, 4 CPU, 0 other.
+VK_TYPES = {0: "other", 1: "integrated", 2: "discrete", 3: "virtual", 4: "cpu"}
+
+
+def vulkan_devices():
+    import ctypes
+
+    try:
+        vk = ctypes.CDLL("libvulkan.so.1")
+    except OSError as exc:
+        return None, "no Vulkan loader (libvulkan.so.1): %s" % exc
+
+    class CreateInfo(ctypes.Structure):
+        _fields_ = [("sType", ctypes.c_int), ("pNext", ctypes.c_void_p),
+                    ("flags", ctypes.c_uint32), ("pApplicationInfo", ctypes.c_void_p),
+                    ("enabledLayerCount", ctypes.c_uint32),
+                    ("ppEnabledLayerNames", ctypes.c_void_p),
+                    ("enabledExtensionCount", ctypes.c_uint32),
+                    ("ppEnabledExtensionNames", ctypes.c_void_p)]
+
+    info = CreateInfo(1, None, 0, None, 0, None, 0, None)
+    instance = ctypes.c_void_p()
+    result = vk.vkCreateInstance(ctypes.byref(info), None, ctypes.byref(instance))
+    if result != 0:
+        return None, "vkCreateInstance returned %d" % result
+    try:
+        count = ctypes.c_uint32(0)
+        vk.vkEnumeratePhysicalDevices(instance, ctypes.byref(count), None)
+        handles = (ctypes.c_void_p * max(count.value, 1))()
+        vk.vkEnumeratePhysicalDevices(instance, ctypes.byref(count), handles)
+        found = []
+        for i in range(count.value):
+            # VkPhysicalDeviceProperties: four uint32s, deviceType, then deviceName[256]; the
+            # rest (limits) is read into a buffer far larger than it.
+            props = ctypes.create_string_buffer(8192)
+            vk.vkGetPhysicalDeviceProperties(ctypes.c_void_p(handles[i]), props)
+            kind = int.from_bytes(props.raw[16:20], sys.byteorder)
+            name = props.raw[20:276].split(b"\0", 1)[0].decode("utf-8", "replace")
+            found.append({"name": name, "type": VK_TYPES.get(kind, str(kind))})
+        return found, None
+    finally:
+        vk.vkDestroyInstance(instance, None)
+
+
+def hardware_vulkan(devices):
+    return [d for d in devices or [] if d["type"] in ("integrated", "discrete", "virtual")]
+
+
+def prepare(provider, og, report):
+    """Make the provider loadable; returns why the GPU cannot be asked, or None."""
+    if provider == "webgpu":
+        import onnxruntime_ep_webgpu
+
+        og.register_execution_provider_library(
+            onnxruntime_ep_webgpu.get_ep_name(), onnxruntime_ep_webgpu.get_library_path())
+        if sys.platform.startswith("linux"):
+            devices, error = vulkan_devices()
+            report["vulkan"] = devices if error is None else {"error": error}
+            if error is not None:
+                return "Vulkan could not be asked for its devices: %s" % error
+            if not hardware_vulkan(devices):
+                names = ", ".join("%s (%s)" % (d["name"], d["type"]) for d in devices) or "none"
+                return "Vulkan lists no GPU on this host, only: %s" % names
+    if provider == "cuda":
+        try:
+            import onnxruntime
+
+            onnxruntime.preload_dlls()
+            report["preloaded"] = True
+        except Exception as exc:
+            report["preloaded"] = "%s: %s" % (type(exc).__name__, exc)
+    return None
+
+
 def run_render(spec, og):
-    tok = og.Tokenizer(og.Model(spec["folder"]))
+    tok = og.Tokenizer(og.Model(cpu_config(og, spec["folder"])))
     rows = []
     for index, prompt in enumerate(spec["prompts"]):
         try:
@@ -633,11 +853,23 @@ def run_generate(spec, og):
     eos = eos_ids(config)
     floor = max(int(spec["min_max_length"]), window_of(config))
     cap = int(spec["max_tokens"])
-    Path(spec["report"]).write_text(json.dumps(
-        {"versions": versions(), "eos_token_id": eos, "max_length_floor": floor}),
-        encoding="utf-8")
+    provider = spec.get("provider", "cpu")
+    report = {"versions": versions(), "eos_token_id": eos, "max_length_floor": floor}
+
+    def write_report():
+        Path(spec["report"]).write_text(json.dumps(report), encoding="utf-8")
+
+    write_report()
+    unavailable = prepare(provider, og, report)
+    if unavailable is not None:
+        report["gpu_unavailable"] = unavailable
+        write_report()
+        return
     model = og.Model(str(folder))
     tok = og.Tokenizer(model)
+    if provider != "cpu":
+        report["device"] = {"at_engine": device_report()}
+        write_report()
     with open(spec["out"], "w", encoding="utf-8") as sink:
         for index, prompt in enumerate(spec["prompts"]):
             try:
@@ -659,6 +891,9 @@ def run_generate(spec, og):
                 row = {"index": index, "error": f"{type(exc).__name__}: {exc}"}
             sink.write(json.dumps(row) + "\n")
             sink.flush()
+    if provider != "cpu":
+        report["device"]["after_generation"] = device_report()
+        write_report()
 
 
 def main(spec):
@@ -679,3 +914,4 @@ if __name__ == "__main__":
         traceback.print_exc()
         sys.exit(3)
 '''
+)
