@@ -1099,10 +1099,10 @@ class LiteRtLmBackend:
                 # that finished, so the granularity bought nothing there.
                 proc = self.env.run(
                     ["python", str(script), str(spec)],
-                    timeout=self.timeout_s * len(prompts),
+                    timeout=self.timeout_s * self._operations(len(prompts)),
                 )
             except subprocess.TimeoutExpired as expired:
-                budget = self.timeout_s * len(prompts)
+                budget = self.timeout_s * self._operations(len(prompts))
                 logger.warning("litert-lm generation timed out after %ss", budget)
                 # Read what the script had already flushed, rather than
                 # discarding it. The docstring promises a run killed at prompt
@@ -1163,6 +1163,12 @@ class LiteRtLmBackend:
                     for i, p in enumerate(prompts)
                 ]
         return assemble_generations(prompts, texts, proc, faults)
+
+    def _operations(self, prompts: int) -> int:
+        """How many `timeout_s` budgets a split gets: one per prompt, and with a LoRA file one
+        per session of the binding probe (`lora_probe`), each on an Engine of its own for a
+        family that loads one per prompt."""
+        return prompts + (LORA_PROBE_SESSIONS if self.lora_file is not None else 0)
 
     def _software_adapter(self, stderr: str | bytes | None, finished: bool) -> str | None:
         """Why a GPU run is refused for the adapter its stderr names, or None (`adapter_refusal`).
@@ -1313,6 +1319,10 @@ def lora_unbound(report: Mapping[str, Any], label: str) -> str | None:
             "was not shown to be bound, and every score could be the base's"
         )
     return None
+
+
+# The sessions `lora_probe` opens: with the file, without it, without it again.
+LORA_PROBE_SESSIONS = 3
 
 
 def lora_spec(lora_file: Path | None, lora_rank: int | None) -> dict[str, Any]:

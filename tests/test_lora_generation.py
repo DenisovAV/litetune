@@ -721,3 +721,65 @@ def test_the_tool_path_probe_passes_the_file_and_rank_to_its_script(tmp_path):
 
     probe = captured["probe"]
     assert (probe.lora_file, probe.lora_rank) == (tmp_path / "task.lora.tflite", 8)
+
+
+# ---------------------------------------------------------------------------
+# the budget and the GPU preflight carry the file too
+# ---------------------------------------------------------------------------
+
+
+class _CapturingEnv:
+    name = "runtime"
+    requirements: tuple[str, ...] = ()
+
+    def __init__(self):
+        self.calls: list[tuple[dict, Any]] = []
+
+    def provision(self, events=None, force=False):
+        return Path("/nonexistent")
+
+    def system_requirements_on(self):
+        return ()
+
+    def run(self, argv, timeout=None, env=None):
+        import subprocess
+
+        self.calls.append((json.loads(Path(argv[2]).read_text(encoding="utf-8")), timeout))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+
+@pytest.mark.parametrize(
+    ("lora", "budgets"), [(True, 2 + evaluate.LORA_PROBE_SESSIONS), (False, 2)]
+)
+def test_the_split_budget_covers_the_probe(tmp_path, lora, budgets):
+    env = _CapturingEnv()
+    backend = evaluate.LiteRtLmBackend(
+        model=tmp_path / "base.litertlm",
+        env=env,
+        auto_provision=False,
+        timeout_s=10,
+        **({"lora_file": tmp_path / "task.lora.tflite", "lora_rank": 4} if lora else {}),
+    )
+
+    backend.generate(["one", "two"])
+
+    ((_, timeout),) = env.calls
+    assert timeout == 10 * budgets
+
+
+def test_the_gpu_preflight_opens_the_engine_the_split_opens(tmp_path):
+    env = _CapturingEnv()
+    backend = evaluate.LiteRtLmBackend(
+        model=tmp_path / "base.litertlm",
+        env=env,
+        auto_provision=False,
+        backend_flag="gpu",
+        lora_file=tmp_path / "task.lora.tflite",
+        lora_rank=4,
+    )
+
+    backend._gpu_preflight("one", None)
+
+    ((spec, _),) = env.calls
+    assert spec["lora_file"] == str((tmp_path / "task.lora.tflite").absolute())
+    assert spec["lora_rank"] == 4
