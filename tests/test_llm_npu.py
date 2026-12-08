@@ -1405,7 +1405,13 @@ def test_int4_exports_stage_1_with_int4_fully_connected_weights_and_says_what_it
     report = json.loads((tmp_path / "out" / "npu-SM8750" / REPORT_NAME).read_text())
     assert report["request"]["recipes"] == ["int4"]
     assert report["request"]["stage1_recipe"] == _W4A16
-    assert report["request"]["toolchain_recipe"] == llm_npu.W4A16_DESCRIBES
+    assert report["request"]["toolchain_recipe"] == llm_npu.W4A16_RECIPE_NAME
+    assert report["request"]["toolchain_recipe_describes"] == llm_npu.W4A16_DESCRIBES
+    # What int8 bundles did on devices is not said of an int4 one.
+    assert report["npu"]["device_run"] is None
+    assert not any(t in result.limitations for t in llm_npu.REPLY_MEASURED.values())
+    assert llm_npu.INT4_WEIGHTS_UNCHECKED in result.limitations
+    assert not any("on a device:" in line for line in llm_npu.summarise(result))
     assert llm_npu.INT4_LIMITATION in result.limitations
     assert "431 of its 600" in llm_npu.INT4_LIMITATION
     assert "Block-wise int4 is not built" in llm_npu.INT4_LIMITATION
@@ -1420,6 +1426,12 @@ def test_int8_passes_no_stage_1_recipe_of_litetunes_and_carries_no_int4_note(
     )
     assert fake.specs[0]["stage1_recipe"] is None
     assert llm_npu.INT4_LIMITATION not in result.limitations
+    assert llm_npu.INT4_WEIGHTS_UNCHECKED not in result.limitations
+    report = json.loads((tmp_path / "out" / "npu-SM8750" / REPORT_NAME).read_text())
+    assert report["npu"]["device_run"] == llm_npu.DEVICE_RUNS["SM8750"]
+    assert report["request"]["toolchain_recipe_describes"] is None
+    if result.family in llm_npu.REPLY_MEASURED:
+        assert llm_npu.REPLY_MEASURED[result.family] in result.limitations
 
 
 def test_the_command_line_takes_int4(monkeypatch, tmp_path):

@@ -125,6 +125,8 @@ W4A16_STAGE1_RECIPE: tuple[dict[str, Any], ...] = (
     _weight_entry("*", 8),
     _weight_entry("FULLY_CONNECTED", 4),
 )
+# litetune's name for `W4A16_STAGE1_RECIPE`, as the report records it.
+W4A16_RECIPE_NAME = "w4a16_wi4c_fc_wi8c"
 W4A16_DESCRIBES = (
     "w4a16: int4 channelwise FULLY_CONNECTED weights and int8 channelwise elsewhere in stage 1, "
     "then A16W8 static quantization, which leaves those weights as they are"
@@ -137,6 +139,11 @@ INT4_LIMITATION = (
     "±0.0238 for the int8 bundle of the same checkpoint. Block-wise int4 is not built: a "
     "block-wise stage 1 stopped the pinned toolchain (`cannot reshape array of size 327680 into "
     "shape (1024,640)`) and is not expressible without patching it. Verify measures this bundle"
+)
+INT4_WEIGHTS_UNCHECKED = (
+    "that the compiled bundle's FULLY_CONNECTED weights are 4-bit is not checked here: stage 1 is "
+    "asked for them (`W4A16_STAGE1_RECIPE`), and the 2026-12-08 SM8750 bundle built this way was "
+    "325,994,287 bytes against 460,113,711 for the int8 one of the same checkpoint"
 )
 MIXED_RECIPE_REFUSAL = (
     "--npu builds one precision per run: int8 (the default) or int4; run it once for each, "
@@ -476,8 +483,9 @@ def recipe_problem(recipes: Sequence[str]) -> str | None:
     # `int4` by its precision name only: elsewhere it stands for dynamic_wi4b32_emb8_afp32, whose
     # block-wise int4 is what --npu cannot build, so that name is refused here.
     for given in recipes:
-        resolved = resolve(given)
-        if given.strip() == "int4" or resolved == STAGE1_RECIPE:
+        name = given.strip()
+        resolved = resolve(name)
+        if name == "int4" or resolved == STAGE1_RECIPE:
             continue
         if resolved in FLOAT_RECIPES:
             return f"--recipe {given}: {FLOAT_RECIPE_REFUSAL}"
@@ -517,7 +525,8 @@ class LlmNpuRequest:
             "output_dir": str(self.output_dir),
             "socs": list(self.socs),
             "recipes": list(self.recipes),
-            "toolchain_recipe": STAGE1_RECIPE if not self.int4 else W4A16_DESCRIBES,
+            "toolchain_recipe": STAGE1_RECIPE if not self.int4 else W4A16_RECIPE_NAME,
+            "toolchain_recipe_describes": W4A16_DESCRIBES if self.int4 else None,
             "stage1_recipe": list(W4A16_STAGE1_RECIPE) if self.int4 else STAGE1_RECIPE,
             "calibration_data": str(self.calibration_data),
             "cache_length": self.cache_length,
@@ -541,6 +550,8 @@ class LlmNpuBundle:
     bytes: int
     sha256: str
     compiled: dict[str, Any]
+    # Built with --recipe int4: the device runs on record (`DEVICE_RUNS`) are int8 bundles'.
+    int4: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -554,7 +565,7 @@ class LlmNpuBundle:
             "stamp": self.compiled.get("stamp"),
             "qairt": self.compiled.get("qairt"),
             "metadata": self.compiled.get("metadata"),
-            "device_run": DEVICE_RUNS.get(self.soc),
+            "device_run": None if self.int4 else DEVICE_RUNS.get(self.soc),
         }
 
 
@@ -674,6 +685,7 @@ def run_llm_npu_export(
         return _cannot(result, events, NPU_REQUEST_CHECK, problem)
     if request.int4:
         result.limitations.append(INT4_LIMITATION)
+        result.limitations.append(INT4_WEIGHTS_UNCHECKED)
     try:
         export_request = ExportRequest(
             model=request.model,
@@ -871,7 +883,7 @@ def _limitations(request: LlmNpuRequest, result: LlmNpuResult) -> None:
         "calibrated for: measured on SM8750, prompts past the longest calibration prompt "
         "turned into degenerate repetition. Do not serve them"
     )
-    if result.family in REPLY_MEASURED:
+    if result.family in REPLY_MEASURED and not request.int4:
         result.limitations.append(REPLY_MEASURED[result.family])
     decode = result.answer["calibration"].get("decode")
     if not decode:
@@ -1024,6 +1036,7 @@ def _publish(request: LlmNpuRequest, result: LlmNpuResult, events: EventStream, 
                 bytes=staged.stat().st_size,
                 sha256=hash_file(staged).removeprefix("sha256:"),
                 compiled=entry,
+                int4=request.int4,
             )
             staged_report = work / f"{soc}.{REPORT_NAME}"
             report = result.as_dict()
@@ -1174,7 +1187,7 @@ def summarise(result: LlmNpuResult) -> list[str]:
         )
     for bundle in result.bundles:
         lines.append(f"  {bundle.soc} NPU: {bundle.bytes:,} bytes — {bundle.output}")
-        if DEVICE_RUNS.get(bundle.soc):
+        if DEVICE_RUNS.get(bundle.soc) and not bundle.int4:
             lines.append(f"    on a device: {DEVICE_RUNS[bundle.soc]}")
     for check in result.checks.checks:
         if check.outcome is not Outcome.PASSED:
