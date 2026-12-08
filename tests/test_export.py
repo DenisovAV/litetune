@@ -2259,6 +2259,13 @@ def test_no_quantization_and_fp16_are_among_the_measured_recipes(toolchain, requ
     assert not [text for text in result.limitations if "passed through" in text]
 
 
+def test_the_four_precision_names_alone_are_not_passed_through(toolchain, request_for):
+    request = request_for(("fp32", "fp16", "int8", "int4"))
+    assert request.unknown_recipes == ()
+    result = run_export(request)
+    assert not [text for text in result.limitations if "passed through" in text]
+
+
 @pytest.mark.parametrize(
     ("alias", "handed"),
     [("fp32", "none"), ("int8", "dynamic_wi8_afp32"), ("fp16", None), ("int4", None)],
