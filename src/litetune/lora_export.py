@@ -1048,7 +1048,12 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
         except lora.LoraError as exc:
             checks.add(Check.failed(SLOTS_CHECK, f"the slots expected cannot be read: {exc}"))
             return _discard(result, artifact)
-    expected = lora.slot_shapes(geometry, request.rank, mlp) if geometry else None
+    try:
+        expected = lora.slot_shapes(geometry, request.rank, mlp) if geometry else None
+    except lora.LoraError as exc:
+        hint = "; pass --lora-slot-targets attention" if mlp else ""
+        checks.add(Check.failed(SLOTS_CHECK, f"the slots expected cannot be sized: {exc}{hint}"))
+        return _discard(result, artifact)
     problems = check_signatures(report["signatures"], expected)
     for other in report.get("other_sections", ()):
         problems += [
@@ -1770,7 +1775,10 @@ def convert_adapter(
                 "with LoRA slots by litetune (`convert litertlm --lora-slots`)"
             )
         config = json.loads((adapter_dir / "adapter_config.json").read_text("utf-8"))
-        family_rules = models.identify(str(base.get("base_model") or ""))
+        # The family the section names, as exported; the model id is the fallback.
+        family_rules = next(
+            (r for r in models.RULES if r.family == base.get("family")), None
+        ) or models.identify(str(base.get("base_model") or ""))
         peft = lora.check_adapter_config(
             config,
             int(base["rank"]),

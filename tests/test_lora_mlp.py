@@ -727,6 +727,32 @@ def test_a_file_for_an_mlp_base_on_an_attention_only_base_says_to_write_it_again
     )
 
 
+def test_the_advice_comes_before_the_slot_lines_a_report_may_cut(tmp_path):
+    output, _, _, _ = build_mlp_adapter(tmp_path, seven=False, base_mlp=False)
+
+    problems = check_adapter_file(read_adapter(output), make_mlp_base(mlp=True))
+
+    advice = next(i for i, p in enumerate(problems) if "written for a base" in p)
+    first_slots = next(i for i, p in enumerate(problems) if "slots missing" in p)
+    assert advice < first_slots
+
+
+@pytest.mark.parametrize("keep", [0, 2], ids=["empty", "partial"])
+@pytest.mark.parametrize("base_mlp", [True, False], ids=["mlp-base", "attention-base"])
+def test_a_broken_file_is_not_said_to_be_written_for_another_base(tmp_path, keep, base_mlp):
+    """Only a file whose slots are exactly the other kind's is told which base it was for."""
+    import dataclasses
+
+    output, _, _, _ = build_mlp_adapter(tmp_path, seven=False, base_mlp=not base_mlp)
+    whole = read_adapter(output)
+    broken = dataclasses.replace(whole, tensors=dict(list(whole.tensors.items())[:keep]))
+
+    problems = check_adapter_file(broken, make_mlp_base(mlp=base_mlp))
+
+    assert any("slots missing" in p for p in problems)
+    assert not any("written for a base" in p for p in problems)
+
+
 def test_a_file_for_its_own_kind_of_base_gets_no_advice(tmp_path):
     output, base, _, _ = build_mlp_adapter(tmp_path, seven=True)
 

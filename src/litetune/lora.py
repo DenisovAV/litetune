@@ -1010,14 +1010,6 @@ def _product(shape: Sequence[int]) -> int:
     return n
 
 
-def _has_mlp_tensors(adapter: AdapterFile) -> bool | None:
-    """Whether the file carries MLP slots; `None` when a tensor name is not a slot name."""
-    try:
-        return any(slot_target(name)[0] in MLP_PROJECTIONS for name in adapter.tensors)
-    except LoraError:
-        return None
-
-
 def check_adapter_file(adapter: AdapterFile, base: Mapping[str, Any]) -> list[str]:
     """Everything that would make the runtime attach this file as another model."""
     problems = []
@@ -1031,29 +1023,33 @@ def check_adapter_file(adapter: AdapterFile, base: Mapping[str, Any]) -> list[st
             f"lora_rank is {adapter.rank}, the base's slots are rank {base.get('rank')}"
         )
     geometry = AttentionGeometry.from_dict(base["geometry"])
-    slot_problems = compare_slots(
-        slot_shapes(geometry, int(base["rank"]), has_mlp_slots(base)), adapter.shapes()
-    )
+    mlp = has_mlp_slots(base)
+    slot_problems = compare_slots(slot_shapes(geometry, int(base["rank"]), mlp), adapter.shapes())
+    if slot_problems:
+        # A file holds every slot of the base it was written for. When its slots
+        # are exactly those of this base's other kind -- same layers, same rank,
+        # MLP slots or none -- that is the base it was written for: since MLP
+        # slots became convert's default, a file for an earlier attention-only
+        # base meets a re-exported one. First, so a cut list keeps it.
+        try:
+            other = slot_shapes(geometry, int(base["rank"]), not mlp)
+        except LoraError:
+            other = None
+        if other is not None and not compare_slots(other, adapter.shapes()):
+            problems.append(
+                (
+                    "this file was written for a base with attention slots only and this base "
+                    "has MLP slots too: write the adapter again for this base with convert "
+                    "litertlm --for-base"
+                )
+                if mlp
+                else (
+                    "this file was written for a base with MLP slots and this base has attention "
+                    "slots only: write the adapter again for this base with convert litertlm "
+                    "--for-base"
+                )
+            )
     problems += slot_problems
-    # A file holds every slot of the base it was written for, so its MLP slots
-    # say which kind of base that was. Since MLP slots became convert's default,
-    # a file written for an earlier attention-only base meets a re-exported one.
-    file_mlp = _has_mlp_tensors(adapter)
-    if slot_problems and file_mlp is not None and file_mlp != has_mlp_slots(base):
-        problems.append(
-            (
-                "this file was written for a base with attention slots only and this base has "
-                "MLP slots too: write the adapter again for this base with convert litertlm "
-                "--for-base"
-            )
-            if has_mlp_slots(base)
-            else (
-                "this file was written for a base with MLP slots and this base has attention "
-                "slots only: write the adapter again for this base with convert litertlm "
-                "--for-base (an adapter trained on the seven projections needs a base with MLP "
-                "slots)"
-            )
-        )
     if adapter.metadata is None:
         problems.append(f"the file carries no {ADAPTER_METADATA_NAME} metadata")
     else:

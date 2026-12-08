@@ -172,7 +172,7 @@ def test_a_seven_projection_adapter_for_a_gemma_4_base_is_told_to_train_attentio
     """Gemma 4 E2B's base takes no MLP slots, so exporting it again would not help."""
     seven = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
     adapter_dir = tuned(tmp_path, config={"target_modules": seven})
-    base = {**make_base(), "base_model": "google/gemma-4-E2B-it"}
+    base = {**make_base(), "base_model": "google/gemma-4-E2B-it", "family": "gemma-4-e2b"}
 
     result, out, _ = convert(tmp_path, adapter_dir, sections=[base])
 
