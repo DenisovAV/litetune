@@ -1209,7 +1209,8 @@ explained under [What it knows](#what-it-knows-that-a-shell-script-does-not):
   `metrics.json` whether it managed to;
 - `prefer_activation_type = fp32`, which `convert litertlm` writes into every
   bundle that does not already declare one: without it the GPU text executor
-  computes in F16 and returns `<pad>` floods. A bundle that could not be repacked
+  computes in F16, which in the runs measured gave `<pad>` floods and other
+  invalid replies while the engine reported success. A bundle that could not be repacked
   is named in the limitations
   ([Limits on the numbers](#limits-on-the-numbers));
 - for a Gemma 4 E2B tuned on pictures or audio clips, its vision or audio
