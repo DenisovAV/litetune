@@ -1045,6 +1045,13 @@ def check_adapter_file(adapter: AdapterFile, base: Mapping[str, Any]) -> list[st
                 if mlp
                 else (
                     "this file was written for a base with MLP slots and this base has attention "
+                    "slots only, and its adapter trained the seven projections, which such a "
+                    "base cannot take: export the base again with convert litertlm --lora-slots "
+                    "(MLP slots are its default), or train with --adapter-targets attention"
+                )
+                if "gate" in ((adapter.metadata or {}).get("targets") or ())
+                else (
+                    "this file was written for a base with MLP slots and this base has attention "
                     "slots only: write the adapter again for this base with convert litertlm "
                     "--for-base"
                 )

@@ -721,10 +721,39 @@ def test_a_file_for_an_mlp_base_on_an_attention_only_base_says_to_write_it_again
 
     problems = check_adapter_file(read_adapter(output), make_mlp_base(mlp=False))
 
-    assert any(
-        "written for a base with MLP slots and this base has attention slots only" in p
-        for p in problems
-    )
+    (advice,) = [p for p in problems if "written for a base with MLP slots" in p]
+    assert "write the adapter again for this base" in advice
+    assert "export the base again" not in advice
+
+
+def test_a_seven_projection_file_on_an_attention_only_base_is_not_told_to_write_it_again(
+    tmp_path,
+):
+    """convert --for-base would refuse the seven projections on this base."""
+    output, _, _, _ = build_mlp_adapter(tmp_path, seven=True)
+
+    problems = check_adapter_file(read_adapter(output), make_mlp_base(mlp=False))
+
+    (advice,) = [p for p in problems if "written for a base with MLP slots" in p]
+    assert "trained the seven projections" in advice
+    assert "export the base again with convert litertlm --lora-slots" in advice
+    assert "--adapter-targets attention" in advice
+    assert "write the adapter again" not in advice
+
+
+def test_a_geometry_without_an_mlp_slot_set_gets_slot_lines_and_no_advice(tmp_path):
+    """slot_shapes refuses MLP slots where the MLP cannot be sized; no advice, no exception."""
+    import dataclasses
+
+    output, _, _, _ = build_mlp_adapter(tmp_path, seven=False, base_mlp=False)
+    base = make_mlp_base(mlp=False)
+    no_mlp = dataclasses.replace(MLP1, intermediate_size=None)
+    base = {**base, "geometry": no_mlp.as_dict(), "rank": 8}
+
+    problems = check_adapter_file(read_adapter(output), base)
+
+    assert problems
+    assert not any("written for a base" in p for p in problems)
 
 
 def test_the_advice_comes_before_the_slot_lines_a_report_may_cut(tmp_path):

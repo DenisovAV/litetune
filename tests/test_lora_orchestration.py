@@ -181,6 +181,41 @@ def test_a_seven_projection_adapter_for_a_gemma_4_base_is_told_to_train_attentio
     assert "Export the base again" not in detail
 
 
+def test_the_family_comes_from_the_base_section_before_the_model_id(tmp_path):
+    """A section whose base model id is a local path still names its family."""
+    seven = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+    adapter_dir = tuned(tmp_path, config={"target_modules": seven})
+    base = {**make_base(), "base_model": "/models/e2b-copy", "family": "gemma-4-e2b"}
+
+    result, out, _ = convert(tmp_path, adapter_dir, sections=[base])
+
+    detail = refusal(result, out)
+    assert "this family's base takes attention slots only" in detail
+
+
+def test_mlp_slots_that_cannot_be_sized_fail_the_slot_check(tmp_path, monkeypatch):
+    real = lora.slot_shapes
+
+    def unsizable(geometry, rank, mlp=False):
+        # Only litetune's own sizing of the expected slots fails; the fake
+        # exporter above sizes the slots it writes with the real function.
+        import inspect
+
+        if mlp and inspect.stack()[1].filename.endswith("lora_export.py"):
+            raise lora.LoraError("no intermediate_size")
+        return real(geometry, rank, mlp)
+
+    monkeypatch.setattr(lora, "slot_shapes", unsizable)
+
+    result = export(tmp_path, BaseEnv(), mlp=None)
+
+    outcome, detail = outcome_of(result, SLOTS_CHECK)
+    assert outcome is Outcome.FAILED
+    assert "cannot be sized" in detail and "--lora-slot-targets attention" in detail
+    assert result.artifact is None
+    assert not any((tmp_path / "bases").rglob("*.litertlm"))
+
+
 def test_an_adapter_for_a_base_with_attention_on_some_layers_is_written(tmp_path):
     """Qwen 3.5's shape: q, k, v and o on the full-attention layers alone, q gated."""
     adapter_dir = tuned(tmp_path, geometry=GATED)
