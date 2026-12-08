@@ -260,6 +260,11 @@ PROVIDER_ONLY: Final = (
     "and a WebGPU fp16 folder failed on the CPU (2026-12-08); no other pair was tried. Measure "
     "it with `litetune verify --backend {backend}`"
 )
+NOT_LOADED_ON_PROVIDER: Final = (
+    "the probe loaded this folder with its execution providers cleared, on the CPU, to check how "
+    "it renders a prompt; loading it on {provider} was not attempted, and nothing here ran a token "
+    "there. verify does"
+)
 PATH_LEFT_OUT: Final = (
     "a note naming a local path is left out of this file; the convert run's own report "
     "(--json) carries it"
@@ -1503,6 +1508,7 @@ def _folder_report(
     limitations = [
         NOT_VERIFIED,
         PROVIDER_ONLY.format(provider=provider, backend=backend_for_provider(provider)),
+        *([NOT_LOADED_ON_PROVIDER.format(provider=provider)] if provider in GPU_PROVIDERS else []),
         *shareable,
     ]
     if len(shareable) < len(result.limitations):

@@ -1417,6 +1417,17 @@ def test_verify_measures_a_webgpu_folder_on_the_gpu_it_was_placed_on(gpu_runs, t
     assert "onnxruntime's CPU execution provider" not in limitations
 
 
+def test_on_windows_a_gpu_run_says_litetune_does_not_read_where_it_ran(
+    gpu_runs, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(verify_module.sys, "platform", "win32")
+    gpu_runs["device"] = {"after_generation": {"platform": "win32", "looked": True}}
+    result = _webgpu_verify(tmp_path)
+    engine = result.manifest["measurements"]["candidate"]["engine"]
+    assert engine["backend_observed"] is False
+    assert onnx_verify.WINDOWS_UNREAD in result.manifest["limitations"]
+
+
 @pytest.mark.parametrize("device", [_linux(True, 2), _linux(False, 1), None])
 def test_a_webgpu_run_no_reading_placed_says_it_may_not_be_a_gpu_number(gpu_runs, tmp_path, device):
     gpu_runs["device"] = device

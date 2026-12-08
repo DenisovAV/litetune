@@ -236,10 +236,14 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   its own (onnxruntime-genai-cuda 0.20.0, onnxruntime-gpu 1.32.0 and the CUDA 13 libraries
   from PyPI), WebGPU in the CPU's plus the `onnxruntime-ep-webgpu` 0.6.0 plugin. Where the
   work ran is read as for a `.litertlm` on the GPU: the kernel's GPU time for the process on
-  macOS, `nvidia-smi` listing it on Linux; onnxruntime names no adapter, so on Linux a WebGPU
+  macOS, `nvidia-smi` listing it on Linux. onnxruntime names no adapter, so on Linux a WebGPU
   run first asks Vulkan for its devices and is refused when it lists none but a software one
   (Mesa's llvmpipe; on Ubuntu with an NVIDIA GPU, install `libnvidia-gl-<driver version>` and
-  libegl1). Decoding is greedy, every search setting of the folder pinned to its greedy value,
+  libegl1), and nvidia-smi counts for WebGPU only when Vulkan lists exactly one GPU and it is
+  NVIDIA's. On Windows litetune does not read where an onnxruntime run worked, so a CUDA or
+  WebGPU folder verified there is never recorded as observed on the GPU. The convert probe loads
+  each folder on the CPU with its providers cleared; it does not load a GPU folder on its
+  provider, which is verify's to do. Decoding is greedy, every search setting of the folder pinned to its greedy value,
   the prompt rendered by the folder's own template and tokenizer and checked token for token
   against transformers', and the generated ids decoded by the reference's own call, because
   onnxruntime-genai's decoder drops special tokens. `--backend npu`, decision, embedding, tool

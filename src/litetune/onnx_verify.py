@@ -116,6 +116,10 @@ RUNTIME_ENVS: Final[Mapping[str, envs.StageEnv]] = {
     "cuda": envs.ONNX_RUNTIME_CUDA,
     "webgpu": envs.ONNX_RUNTIME_WEBGPU,
 }
+WINDOWS_UNREAD: Final = (
+    "on Windows litetune does not read where an onnxruntime run worked: a CUDA or WebGPU folder "
+    "verified there is never recorded as observed on the GPU, whatever the GPU did"
+)
 NVIDIA_EVIDENCE: Final = (
     "nvidia-smi listed the candidate's process holding {mib} MiB on the host's only NVIDIA GPU "
     "after the work: the process held a context there, which places the run on that GPU and is "

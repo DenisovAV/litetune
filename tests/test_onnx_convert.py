@@ -448,6 +448,8 @@ def test_each_recipe_is_built_scrubbed_and_published_with_its_report(run, tmp_pa
             onnx_convert.PROVIDER_ONLY.format(provider=provider, backend=backend)
             in report["limitations"]
         )
+        not_loaded = onnx_convert.NOT_LOADED_ON_PROVIDER.format(provider=provider)
+        assert (not_loaded in report["limitations"]) is (provider != "cpu")
         # The publish check is recorded where it can be: in the run's own report.
         names = [c["name"] for c in report["checks"]]
         assert f"onnx folder {variant}" in names and f"onnx publish {variant}" not in names

@@ -2439,6 +2439,8 @@ def run_verify(
                 "GPU (litetune reads the kernel on macOS and nvidia-smi on Linux), so this may "
                 "not be a GPU number"
             )
+            if sys.platform == "win32":
+                run.limitation(onnx_verify.WINDOWS_UNREAD)
     elif not established or (engine.lower(), backend.lower()) != GPU_MEASURED:
         run.limitation(
             f"{measured_on}. litert-lm's GPU backend is a different executor and this "
