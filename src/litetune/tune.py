@@ -607,8 +607,8 @@ def _refuse_adapter_delivery(
     elif audio:
         reason = (
             "the split's rows carry an audio clip, and --delivery adapter was asked. litetune "
-            "delivers a session-level LoRA for text rows only and has not tried one with an "
-            "audio clip; train audio clips with --delivery merged"
+            "has not tried a session-level LoRA with an audio clip; train audio clips with "
+            "--delivery merged"
         )
     elif rules is None or rules.lora_slots_exporter is None:
         family = rules.family if rules is not None else "no family litetune has a rule for"

@@ -965,10 +965,11 @@ the same form.
 - **Training targets.** LiteRT-LM names LoRA inputs for attention only, so
   `--delivery adapter` trains q, k, v and o, where the merged path trains all
   seven projections. On banking77 and CLINC150 that cost 2 to 8 points of the
-  float32 reference's accuracy. For FunctionGemma and Gemma 3 only (the export_hf families
-  get attention slots only), `--adapter-targets all` together with
-  `convert litertlm --lora-slot-targets all` adds the MLP's gate, up and down under
-  attention names with indices past the last layer, for every family above.
+  float32 reference's accuracy. For FunctionGemma, Gemma 3, Qwen 3, Qwen 2.5,
+  MiniCPM5 and Qwen 3.5 (Gemma 4 E2B gets attention slots only),
+  `--adapter-targets all` together with `convert litertlm --lora-slot-targets all`
+  adds the MLP's gate, up and down under attention names with indices past the
+  last layer.
   LiteRT-LM 0.20.0 binds those by name and size, but that is undocumented
   behaviour, so `verify` then requires `--float-twin`. On Qwen 3.5 an attention
   adapter reaches q, k, v and o of the six full-attention layers alone, so train
