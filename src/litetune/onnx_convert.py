@@ -1672,18 +1672,34 @@ class OnnxFolder:
         return self.report is not None
 
 
+def provider_options(folder: Path) -> list[dict[str, Any]] | None:
+    """genai_config.json's `model.decoder.session_options.provider_options`: [] when the file names
+    none, None when the file cannot be read or any step of that path is not what the builder
+    writes (an object, then a list of objects)."""
+    try:
+        config = json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    node: Any = config
+    for key in ("model", "decoder", "session_options"):
+        if not isinstance(node, dict):
+            return None
+        node = node.get(key, {})
+    if not isinstance(node, dict):
+        return None
+    options = node.get("provider_options", [])
+    if not isinstance(options, list) or not all(isinstance(o, dict) for o in options):
+        return None
+    return options
+
+
 def provider_of(folder: Path) -> str | None:
     """The execution provider genai_config.json opens the folder's session on: "cpu" when it names
     none, the one it names when that is one of `EXECUTION_PROVIDERS`, None otherwise (another
     provider, more than one, or a file that cannot be read). The runtime reads this file, so it
     is what decides where the folder runs, whatever convert.json says."""
-    try:
-        config = json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
-        return None
-    decoder = ((config.get("model") or {}).get("decoder") or {}) if isinstance(config, dict) else {}
-    options = (decoder.get("session_options") or {}).get("provider_options", [])
-    if not isinstance(options, list) or not all(isinstance(o, dict) for o in options):
+    options = provider_options(folder)
+    if options is None:
         return None
     named = [name for entry in options for name in entry]
     if not named:

@@ -68,6 +68,7 @@ from litetune.onnx_convert import (
     GENAI_CONFIG,
     GREEDY_SEARCH,
     backend_for_provider,
+    provider_options,
     read_search,
     sampling_limitation,
     settings_not_applied,
@@ -318,12 +319,10 @@ def gpu_reading(provider: str, device: Mapping[str, Any] | None) -> tuple[bool |
 
 def named_providers(folder: Path) -> str:
     """The providers genai_config.json names, said for a refusal."""
-    config = _read_json(folder / GENAI_CONFIG)
-    decoder = ((config.get("model") or {}).get("decoder") or {}) if isinstance(config, dict) else {}
-    options = (decoder.get("session_options") or {}).get("provider_options")
-    if not isinstance(options, list):
+    options = provider_options(folder)
+    if options is None:
         return "a provider list it cannot read"
-    names = [str(n) for entry in options if isinstance(entry, dict) for n in entry]
+    names = [str(n) for entry in options for n in entry]
     return ", ".join(names) if names else "no provider"
 
 

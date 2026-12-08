@@ -987,9 +987,9 @@ def test_convert_onnx_takes_no_litertlm_flag(toolchain, tmp_path, capsys, given)
     "recipes, said",
     [
         ([], "needs --recipe"),
-        (["--recipe", "int4"], "0.2583"),
+        (["--recipe", "int2"], "'int2' is not one of them"),
         (["--recipe", "dynamic_wi8_afp32"], "'dynamic_wi8_afp32' is not one of them"),
-        (["--recipe", "fp32", "--recipe", "fp16"], "'fp16' is not one of them"),
+        (["--recipe", "fp32", "--recipe", "bf16"], "'bf16' is not one of them"),
     ],
 )
 def test_convert_onnx_refuses_a_recipe_it_does_not_build(
@@ -1004,6 +1004,16 @@ def test_convert_onnx_refuses_a_recipe_it_does_not_build(
     # A recipe the builder does not build is the parser's to refuse, as a usage error.
     assert ("argument --recipe" in captured.err) is bool(recipes)
     assert toolchain.calls == []
+
+
+@pytest.mark.parametrize("recipe", ["fp32", "fp16", "int8", "int4"])
+def test_convert_onnx_takes_every_recipe_it_builds(toolchain, tmp_path, capsys, recipe):
+    main(
+        ["convert", "onnx", "--model", str(tmp_path), "--output-dir", str(tmp_path / "o")]
+        + ["--recipe", recipe]
+    )
+    err = capsys.readouterr().err
+    assert "argument --recipe" not in err and "is not one of them" not in err
 
 
 def test_convert_without_a_recipe_refuses_rather_than_choosing_one(tmp_path, capsys):
