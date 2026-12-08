@@ -6705,14 +6705,148 @@ def test_the_real_script_scores_only_the_supervised_positions(request_for, stub_
 
 
 # ---------------------------------------------------------------------------
-# --delivery adapter: attention only, and a float32 reference
+# --delivery adapter: the seven projections by default, and a float32 reference
 # ---------------------------------------------------------------------------
 
+SEVEN = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
 
-def test_adapter_delivery_adapts_attention_q_k_v_o_and_nothing_else(request_for):
+
+def test_adapter_delivery_adapts_the_seven_projections_by_default(request_for):
     request = request_for(method="lora", delivery="adapter")
-    assert request.lora_targets == ("q_proj", "k_proj", "v_proj", "o_proj")
+    assert request.adapter_targets is None
+    assert request.resolved_adapter_targets == "all"
+    assert request.lora_targets == SEVEN
     assert request.config(Path("m.json"))["delivery"] == "adapter"
+    assert request.config(Path("m.json"))["lora_targets"] == list(SEVEN)
+
+
+def test_adapter_targets_attention_adapts_q_k_v_o_and_nothing_else(request_for):
+    request = request_for(method="lora", delivery="adapter", adapter_targets="attention")
+    assert request.lora_targets == ("q_proj", "k_proj", "v_proj", "o_proj")
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "google/functiongemma-270m-it",
+        "google/gemma-3-270m-it",
+        "google/gemma-3-1b-it",
+        "Qwen/Qwen3-0.6B",
+        "Qwen/Qwen2.5-0.5B-Instruct",
+        "openbmb/MiniCPM5-1B",
+        "Qwen/Qwen3.5-0.8B",
+    ],
+)
+def test_every_family_whose_base_takes_mlp_slots_defaults_to_the_seven(request_for, model):
+    request = request_for(model=model, method="lora", delivery="adapter")
+    assert request.resolved_adapter_targets == "all"
+    assert request.lora_targets == SEVEN
+
+
+def test_gemma_4_e2b_defaults_to_attention_without_a_refusal(trainer, request_for):
+    """Its base gets attention slots only, so its default is the set that base takes."""
+    request = request_for(model="google/gemma-4-E2B-it", method="lora", delivery="adapter")
+    assert request.resolved_adapter_targets == "attention"
+    assert request.lora_targets == ("q_proj", "k_proj", "v_proj", "o_proj")
+
+    result = run_tune(request)
+
+    names = [c.name for c in result.checks.checks]
+    assert "the adapter can be delivered at session level" not in names
+    assert trainer.calls != []
+
+
+def test_a_merged_run_still_takes_an_explicit_attention(request_for):
+    """`attention` was the default before; a merged run's command line may carry it."""
+    request = request_for(method="lora", adapter_targets="attention")
+    assert request.delivery == "merged"
+    with pytest.raises(TuneError, match="--adapter-targets is read only with --delivery adapter"):
+        request_for(method="lora", adapter_targets="all")
+
+
+def _target_notes(run, **request) -> list[dict]:
+    seen: list = []
+    events = EventStream(echo_json=False)
+    events.subscribe(seen.append)
+    run(request, events)
+    return [e.data for e in seen if e.kind == "note" and "adapter_targets" in e.data]
+
+
+@pytest.mark.parametrize(
+    ("model", "delivery", "asked", "said"),
+    [
+        ("google/functiongemma-270m-it", "adapter", None, "all"),
+        ("google/gemma-4-E2B-it", "adapter", None, "attention"),
+        ("google/functiongemma-270m-it", "adapter", "attention", None),
+        ("google/functiongemma-270m-it", "adapter", "all", None),
+        ("google/functiongemma-270m-it", "merged", None, None),
+    ],
+)
+def test_a_defaulted_target_set_is_reported(trainer, request_for, model, delivery, asked, said):
+    notes = _target_notes(
+        lambda r, ev: run_tune(request_for(**r), events=ev),
+        model=model,
+        method="lora",
+        delivery=delivery,
+        adapter_targets=asked,
+    )
+
+    if said is None:
+        assert notes == []
+    else:
+        assert len(notes) == 1
+        assert notes[0]["message"].startswith(f"adapter targets {said}")
+        assert notes[0]["adapter_targets"] == said
+
+
+@pytest.mark.parametrize("model", ["ibm-granite/granite-4.1-3b", "google/gemma-4-E4B-it"])
+def test_no_target_set_is_reported_for_a_run_adapter_delivery_refuses(trainer, request_for, model):
+    """The note describes a base the run could use; a refused run has none."""
+    notes = _target_notes(
+        lambda r, ev: run_tune(request_for(**r), events=ev),
+        model=model,
+        method="lora",
+        delivery="adapter",
+    )
+
+    assert notes == []
+    assert trainer.calls == []
+
+
+@pytest.mark.parametrize(("asked", "declared"), [(None, None), ("attention", "attention")])
+def test_the_record_says_whether_the_target_set_was_asked(request_for, trainer, asked, declared):
+    result = run_tune(request_for(method="lora", delivery="adapter", adapter_targets=asked))
+
+    record = result.as_dict()["request"]
+    assert record["adapter_targets_declared"] == declared
+    assert record["lora_targets"] == list(SEVEN if asked is None else SEVEN[:4])
+
+
+def test_the_two_defaults_agree_for_every_family_with_slots():
+    """tune's adapter and convert's base must cover the same projections by default."""
+    from litetune import models
+    from litetune.lora_export import default_mlp_slots
+    from litetune.tune import default_adapter_targets
+
+    families = [r for r in models.RULES if r.lora_slots_exporter is not None]
+    assert families
+    for rules in families:
+        assert rules.lora_mlp_default == default_mlp_slots(rules, 16), rules.family
+        assert default_mlp_slots(rules, 0) is False
+    for model, expected in [
+        ("google/gemma-3-270m-it", "all"),
+        ("google/functiongemma-270m-it", "all"),
+        ("Qwen/Qwen3.5-0.8B", "all"),
+        ("google/gemma-4-E2B-it", "attention"),
+    ]:
+        rules = models.identify(model)
+        assert rules is not None
+        assert default_adapter_targets(model) == ("all" if rules.lora_mlp_default else "attention")
+        assert default_adapter_targets(model) == expected
+    # A model without rules is refused by adapter delivery whichever set it gets; the
+    # default does not decide that refusal.
+    assert models.identify("ibm-granite/granite-4.1-3b").lora_slots_exporter is None
+    assert default_adapter_targets("not-a-family/at-all") == "all"
 
 
 def test_adapter_delivery_refuses_a_full_fine_tune_and_other_projections(request_for):

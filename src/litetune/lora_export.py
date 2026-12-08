@@ -66,7 +66,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -880,7 +880,9 @@ class LoraBaseRequest:
     rank: int = lora.DEFAULT_SLOT_RANK
     revision: str | None = None
     # Slots for the MLP's gate, up and down too (`lora.MLP_SLOT_OFFSETS`).
-    mlp: bool = False
+    # `None`, the default, is the family's own (`default_mlp_slots`), settled
+    # by `export_lora_base` once the family is known.
+    mlp: bool | None = None
     prefill_lengths: Sequence[int] = DEFAULT_PREFILL_LENGTHS
     kv_cache_length: int = DEFAULT_KV_CACHE_LENGTH
     env: envs.StageEnv = envs.EXPORT
@@ -966,6 +968,18 @@ def _identity(model: str) -> tuple[str, str | None, Path | None]:
     return model, None, None
 
 
+def default_mlp_slots(rules: models.ModelRules, rank: int) -> bool:
+    """Whether a base of this family gets MLP slots when `--lora-slot-targets` is not given.
+
+    Yes wherever the family takes them: `tune --delivery adapter` trains the
+    seven projections by default (`tune.default_adapter_targets`), and an adapter
+    on them needs these slots. Not for a family that refuses them
+    (`models.ModelRules.lora_mlp_refused`, Gemma 4 E2B), and not at rank 0,
+    where the merged twin has no slots at all.
+    """
+    return bool(rank) and rules.lora_mlp_default
+
+
 def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None) -> LoraBaseResult:
     """Export, check the slots, repack (Gemma 3; `run_export` repacks the others), write and
     read back the section."""
@@ -1001,6 +1015,20 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
             )
         )
         return result
+    declared = request.mlp
+    mlp = default_mlp_slots(rules, request.rank) if declared is None else declared
+    request = replace(request, mlp=mlp)
+    result.request = request
+    if declared is None and request.rank:
+        events.note(
+            (
+                "MLP slots too (--lora-slot-targets all), the default for a family whose base "
+                "takes them: verify --lora-file needs --float-twin for this base"
+            )
+            if mlp
+            else "attention slots only, the default for this family, whose base takes no MLP slots",
+            mlp=mlp,
+        )
     if rules.lora_slots_exporter == EXPORT_HF:
         exported = _through_export_hf(
             request, rules, base_model, revision, local, events, checks, result.limitations
@@ -1020,7 +1048,12 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
         except lora.LoraError as exc:
             checks.add(Check.failed(SLOTS_CHECK, f"the slots expected cannot be read: {exc}"))
             return _discard(result, artifact)
-    expected = lora.slot_shapes(geometry, request.rank, request.mlp) if geometry else None
+    try:
+        expected = lora.slot_shapes(geometry, request.rank, mlp) if geometry else None
+    except lora.LoraError as exc:
+        hint = "; pass --lora-slot-targets attention" if mlp else ""
+        checks.add(Check.failed(SLOTS_CHECK, f"the slots expected cannot be sized: {exc}{hint}"))
+        return _discard(result, artifact)
     problems = check_signatures(report["signatures"], expected)
     for other in report.get("other_sections", ()):
         problems += [
@@ -1064,7 +1097,7 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
             rank=request.rank,
             geometry=geometry,
             weights_digest=report["weights_digest"],
-            mlp=request.mlp,
+            mlp=mlp,
             exporter=exported.exporter,
         )
         written = decision_section.write_section(
@@ -1100,6 +1133,11 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
             "recipe": request.recipe,
             "quantize": exported.exporter.get("quantize"),
             "rank": request.rank,
+            # What the caller asked; `None` where the family's default chose
+            # (`default_mlp_slots`). `lora_base.targets` is what the base has.
+            "lora_slot_targets_declared": (
+                None if declared is None else ("all" if declared else "attention")
+            ),
             "prefill_lengths": list(request.prefill_lengths),
             "kv_cache_length": request.kv_cache_length,
             "artifact": str(artifact),
@@ -1737,8 +1775,15 @@ def convert_adapter(
                 "with LoRA slots by litetune (`convert litertlm --lora-slots`)"
             )
         config = json.loads((adapter_dir / "adapter_config.json").read_text("utf-8"))
+        # The family the section names, as exported; the model id is the fallback.
+        family_rules = next(
+            (r for r in models.RULES if r.family == base.get("family")), None
+        ) or models.identify(str(base.get("base_model") or ""))
         peft = lora.check_adapter_config(
-            config, int(base["rank"]), tuple(base.get("targets") or lora.PROJECTIONS)
+            config,
+            int(base["rank"]),
+            tuple(base.get("targets") or lora.PROJECTIONS),
+            mlp_refused=family_rules.lora_mlp_refused if family_rules is not None else "",
         )
         weights = adapter_dir / "adapter_model.safetensors"
         source_sha256 = hash_file(weights)

@@ -1972,6 +1972,16 @@ def _check_lora(
             for key in ("slots_digest", "lineage_id", "rank"):
                 if twin.get(key) != base.get(key):
                     problems.append(f"the float twin's {key} is not the base's")
+            if lora.has_mlp_slots(twin) != lora.has_mlp_slots(base):
+                # Since MLP slots became convert's default, a twin exported
+                # before meets a base exported after, or the other way round.
+                problems.append(
+                    "the float twin has "
+                    + ("MLP slots" if lora.has_mlp_slots(twin) else "attention slots only")
+                    + " and the base "
+                    + ("MLP slots" if lora.has_mlp_slots(base) else "attention slots only")
+                    + ": export both with the same --lora-slot-targets (MLP slots are the default)"
+                )
             if twin.get("recipe") != "none":
                 problems.append(f"the float twin's recipe is {twin.get('recipe')!r}, not none")
     if lora.has_mlp_slots(base) and job.float_twin is None:
