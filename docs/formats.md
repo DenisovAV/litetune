@@ -98,9 +98,13 @@ takes recipe names only, from its own list; the precision names are not among th
 
 With `--npu` (an LLM checkpoint) the recipe is fixed: `dynamic_wi8_afp32`, then
 A16W8 static quantization. `--recipe int8` or `--recipe dynamic_wi8_afp32` is
-taken and changes nothing. `fp32` and `fp16` are refused: litert-torch's
-Qualcomm vendor config sets `allow_float_operations: False`. `int4` is refused
-until it is measured on the NPU, and so is any other recipe.
+taken and changes nothing. `fp32` and `fp16` are refused: the path is
+litert-torch's Qualcomm A16W8 one, whose vendor config sets
+`allow_float_operations: False`, and a float stage 1 has not been tried through
+it. `int4` is refused, as measured on 2026-12-08: channelwise int4 weights
+compiled for SM8750 and broke a tuned gemma-3-270m-it (431 of 600 banking77
+generations degenerate on a Galaxy S25 Ultra), and block-wise int4 cannot be
+expressed through the toolchain's stage 3. Any other recipe is refused too.
 
 `--recipe` has no default. A sweep of one is not a comparison. **At four bits,
 on litert-lm 0.16.1, every model measured here lost accuracy the sample

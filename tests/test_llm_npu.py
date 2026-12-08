@@ -1293,7 +1293,12 @@ _FLOAT_REFUSAL = (
     "then A16W8 static quantization); pass --recipe int8 or no --recipe"
 )
 _INT4_REFUSAL = (
-    "not measured on the NPU; int4 weights through the Qualcomm A16W8 path are being checked"
+    "--npu does not build int4: channelwise int4 weights through the Qualcomm A16W8 path "
+    "compiled for SM8750 and broke a tuned gemma-3-270m-it (431 of 600 banking77 generations "
+    "degenerate on a Galaxy S25 Ultra, 2026-12-08), and block-wise int4 cannot be expressed: "
+    "stage 3 reads an already quantized weight's scales from .scale only "
+    "(ai_edge_quantizer common_quantize.py:41-45, ai-edge-quantizer-nightly 0.10.0.dev20260926). "
+    "Pass --recipe int8 or no --recipe"
 )
 _OTHER_REFUSAL = (
     "--npu exports with npu_export's own recipe (dynamic_wi8_afp32, then A16W8 static "
