@@ -6733,7 +6733,10 @@ def test_adapter_delivery_is_refused_for_a_family_without_a_slotted_export(train
     check = check_named(result, "the adapter can be delivered at session level")
     assert check.outcome is Outcome.FAILED
     assert "--delivery merged" in check.detail
-    assert "functiongemma, gemma-3-text, qwen-3.5, qwen-3, qwen-2.5, minicpm5" in check.detail
+    assert (
+        "gemma-4-e2b, functiongemma, gemma-3-text, qwen-3.5, qwen-3, qwen-2.5, minicpm5"
+        in check.detail
+    )
     assert trainer.calls == []
 
 
@@ -6759,6 +6762,39 @@ def test_adapter_delivery_trains_a_family_exported_through_export_hf(
     names = [c.name for c in result.checks.checks]
     assert "the adapter can be delivered at session level" not in names
     assert trainer.calls != []
+
+
+def test_adapter_delivery_trains_gemma_4_e2b_s_attention(trainer, request_for):
+    result = run_tune(request_for(model="google/gemma-4-E2B-it", method="lora", delivery="adapter"))
+
+    names = [c.name for c in result.checks.checks]
+    assert "the adapter can be delivered at session level" not in names
+    assert trainer.calls != []
+
+
+def test_gemma_4_e2b_s_mlp_adapter_is_refused_before_training(trainer, request_for):
+    """Its base gets attention slots only: the KV-shared layers' MLP is twice as wide."""
+    result = run_tune(
+        request_for(
+            model="google/gemma-4-E2B-it", method="lora", delivery="adapter", adapter_targets="all"
+        )
+    )
+
+    check = check_named(result, "the adapter can be delivered at session level")
+    assert check.outcome is Outcome.FAILED
+    assert "use_double_wide_mlp" in check.detail
+    assert "--adapter-targets attention" in check.detail
+    assert trainer.calls == []
+
+
+@pytest.mark.parametrize("model", ["google/gemma-4-E4B-it", "google/gemma-4-26b-a4b-it"])
+def test_gemma_4_variants_never_exported_with_slots_are_refused(trainer, request_for, model):
+    result = run_tune(request_for(model=model, method="lora", delivery="adapter"))
+
+    assert check_named(result, "the adapter can be delivered at session level").outcome is (
+        Outcome.FAILED
+    )
+    assert trainer.calls == []
 
 
 def test_the_adapter_reference_is_the_base_reloaded_in_float32_with_the_adapter(

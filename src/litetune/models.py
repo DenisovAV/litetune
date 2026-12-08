@@ -342,6 +342,13 @@ class ModelRules:
     # `None` where neither has been measured: a family whose export has not been
     # run with slots.
     lora_slots_exporter: str | None = None
+    # Why this family's base gets no MLP slots (`--adapter-targets all`,
+    # `--lora-slot-targets all`); empty where they are exported.
+    lora_mlp_refused: str = ""
+    # The base with slots also carries the vision encoder, exported as `convert`
+    # exports a checkpoint trained on pictures (`llm_images.EXPORT_FLAGS`, in
+    # `envs.EXPORT_VISION`), so that one base serves both text and pictures.
+    lora_base_vision: bool = False
 
     # The tool path, recorded together because one measurement establishes both:
     # whether this family's serving runtime renders tool declarations into the
@@ -420,6 +427,8 @@ class ModelRules:
             "lora_container": self.lora_container,
             "lora_container_reason": self.lora_container_reason,
             "lora_slots_exporter": self.lora_slots_exporter,
+            "lora_mlp_refused": self.lora_mlp_refused,
+            "lora_base_vision": self.lora_base_vision,
             "renders_declarations": self.renders_declarations,
             "wire_format": self.wire_format,
             "tool_path_reason": self.tool_path_reason,
@@ -608,7 +617,9 @@ _GEMMA4_NOT_GOOGLES_ARTIFACT = (
 )
 
 
-def _gemma4(family: str, patterns: tuple[str, ...], override_repo: str | None) -> ModelRules:
+def _gemma4(
+    family: str, patterns: tuple[str, ...], override_repo: str | None, lora_slots: bool = False
+) -> ModelRules:
     """One Gemma 4 variant. The variants differ only in the template repository."""
     template = (
         RequiredFlag(name=TEMPLATE_FLAG, value=override_repo, reason=_TEMPLATE_REASON)
@@ -642,7 +653,18 @@ def _gemma4(family: str, patterns: tuple[str, ...], override_repo: str | None) -
         stop_token_reason=_GEMMA4_STOP_REASON,
         lora_container="language_model",
         lora_container_reason=_GEMMA4_LORA_CONTAINER_REASON,
+        # Measured on E2B only (MEASUREMENTS.md, "LoRA files for Gemma 4 E2B"): the
+        # other variants' export with slots has not been run.
+        lora_slots_exporter="export_hf" if lora_slots else None,
+        lora_mlp_refused=_GEMMA4_LORA_MLP_REASON if lora_slots else "",
+        lora_base_vision=lora_slots,
     )
+
+
+_GEMMA4_LORA_MLP_REASON = (
+    "a Gemma 4 base gets attention slots only: E2B's KV-shared layers have an MLP twice as wide "
+    "as the others (use_double_wide_mlp), and no Gemma 4 base with MLP slots has been exported"
+)
 
 
 # Most specific first: `gemma-4-e2b` must win over the generic `gemma-4` entry,
@@ -1144,6 +1166,7 @@ RULES: tuple[ModelRules, ...] = (
         "gemma-4-e2b",
         (r"gemma-?4-e2b",),
         "litert-community/gemma-4-E2B-it-litert-lm",
+        lora_slots=True,
     ),
     _gemma4(
         "gemma-4-e4b",

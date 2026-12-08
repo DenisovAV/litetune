@@ -70,7 +70,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal
 
-from litetune import decision_section, envs, export, lora, models
+from litetune import decision_section, envs, export, llm_images, lora, models
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.storage import hash_file
@@ -125,10 +125,22 @@ FLOAT_RECIPE = "none"
 # hooks), that copy's layers (`self_attn` on full-attention layers,
 # `linear_attn` on the others, `mlp` on each), and the patch that would swap
 # q_proj or gate_proj for fused modules under export flags litetune does not
-# pass (`model_ext/qwen3_5/patch.py`). The LoRA inputs are a plain mapping of
+# pass (`model_ext/qwen3_5/patch.py`); and two of Gemma 4's: its exportable
+# classes, which take the per-layer embeddings beside the embeddings and run
+# `model.model.language_model` (`model_ext/gemma4/exportable_module.py`), and the
+# patch that would replace the attention under `fuse_qkv` or `use_rope_composite`
+# and the MLP under `fuse_gate_up`, none of which litetune passes
+# (`model_ext/gemma4/patch.py`; all three default to False in
+# `core/exportable_module_config.py`). The LoRA inputs are a plain mapping of
 # the names the runtime binds, so nothing of litert-torch's own LoRA classes is
 # relied on.
 HF_PATCHED_SOURCES = {
+    "litert_torch/generative/export_hf/model_ext/gemma4/exportable_module.py": (
+        "feb2c1e550aad0656aacc213145a42a3b9a7910319f2ae553e62934b0d6a95ac"
+    ),
+    "litert_torch/generative/export_hf/model_ext/gemma4/patch.py": (
+        "ad345aca49d55e706e0df1edf1f356d681615fe657608cb77ea7e271a97dd114"
+    ),
     "litert_torch/generative/export_hf/core/export_lib.py": (
         "79a45c55ab190dcedd5a1918b46cfde1bd7d81ce92cee102b436c011cf307467"
     ),
@@ -597,12 +609,19 @@ def traced_root(exportable):
 
 
 def decoder_layers(root):
-    """The decoder's layers, in order, under the model, .model or .language_model."""
-    for cand in (root, getattr(root, "model", None), getattr(root, "language_model", None)):
+    """The decoder's layers, in order, under the model, .model, .language_model or
+    .model.language_model (Gemma 4's Gemma4ForConditionalGeneration)."""
+    inner = getattr(root, "model", None)
+    for cand in (
+        root, inner, getattr(root, "language_model", None), getattr(inner, "language_model", None)
+    ):
         layers = getattr(cand, "layers", None)
         if isinstance(layers, nn.ModuleList) and len(layers):
             return layers
-    raise SystemExit("no decoder layers found under the model, .model or .language_model")
+    raise SystemExit(
+        "no decoder layers found under the model, .model, .language_model or "
+        ".model.language_model"
+    )
 
 
 def linear(module, owner, name, layer):
@@ -630,7 +649,16 @@ def slot_table(root, targets):
                     f"layer {i} of {len(layers)} has neither self_attn nor linear_attn"
                 )
             continue
+        # A layer that shares an earlier layer's keys and values computes none and
+        # has no k_proj or v_proj (Gemma 4, `is_kv_shared_layer`): q and o only.
+        shared = getattr(attn, "is_kv_shared_layer", False) is True
         for name in ATTENTION:
+            if shared and name in ("k_proj", "v_proj"):
+                if getattr(attn, name, None) is not None:
+                    raise SystemExit(
+                        f"layer {i} shares an earlier layer's keys and values but has {name}"
+                    )
+                continue
             table.append((i, name[0], linear(attn, "self_attn", name, i)))
     if not table:
         raise SystemExit("no layer has self_attn")
@@ -856,6 +884,9 @@ class LoraBaseRequest:
     prefill_lengths: Sequence[int] = DEFAULT_PREFILL_LENGTHS
     kv_cache_length: int = DEFAULT_KV_CACHE_LENGTH
     env: envs.StageEnv = envs.EXPORT
+    # Where a family whose base carries its vision encoder exports it
+    # (`models.ModelRules.lora_base_vision`): EXPORT plus torchvision.
+    vision_env: envs.StageEnv = envs.EXPORT_VISION
     auto_provision: bool = True
     timeout_s: int = BASE_TIMEOUT_S
 
@@ -1197,12 +1228,28 @@ def _through_export_hf(
     recipe and these prefill and cache lengths.
     """
     observed = {"model": base_model, "family": rules.family}
+    if request.mlp and rules.lora_mlp_refused:
+        checks.add(
+            Check.failed(
+                EXPORT_CHECK,
+                f"{rules.lora_mlp_refused}; pass --lora-slot-targets attention",
+                observed=observed,
+            )
+        )
+        return None
+    # A base with slots of a family whose base carries its vision encoder exports
+    # it as `convert` exports a checkpoint trained on pictures; the merged twin
+    # (rank 0) is exported as `convert` exports that checkpoint.
+    vision = bool(request.rank and rules.lora_base_vision)
+    env = request.vision_env if vision else request.env
     out_dir = request.output_dir / request.recipe
     out_dir.mkdir(parents=True, exist_ok=True)
     artifact = out_dir / f"{_stem(base_model, request, '.merged')}.litertlm"
     _clear_previous(artifact)
     if request.auto_provision:
         request.env.provision(events=events)
+        if vision:
+            env.provision(events=events)
     with tempfile.TemporaryDirectory(prefix=".lora-base-", dir=out_dir) as tmp:
         work = Path(tmp)
         if local is not None:
@@ -1218,32 +1265,40 @@ def _through_export_hf(
             except lora.LoraError as exc:
                 checks.add(Check.failed(EXPORT_CHECK, str(exc), observed=observed))
                 return None
-        flags = (
+        flags: tuple[str, ...] = (
             f"{export.PREFILL_FLAG}={','.join(str(n) for n in request.prefill_lengths)}",
             f"--cache_length={request.kv_cache_length}",
         )
+        if vision:
+            flags += llm_images.EXPORT_FLAGS
         common: dict[str, Any] = {
             "model": str(checkpoint),
             "output_dir": work / "export",
             "recipes": (request.recipe,),
             "extra_flags": flags,
-            "env": request.env,
+            "env": env,
             "auto_provision": False,
             "timeout_s": request.timeout_s,
         }
         if local is None:
             common["base_model"] = base_model
-        if request.rank:
-            script = work / "slots.py"
-            script.write_text(HF_SLOTS_SCRIPT, encoding="utf-8")
-            plan: export.ExportRequest = SlottedExportRequest(
-                **common,
-                slot_rank=request.rank,
-                slot_targets=SLOT_TARGETS_ALL if request.mlp else SLOT_TARGETS_ATTENTION,
-                slots_script=script,
-            )
-        else:
-            plan = export.ExportRequest(**common)
+        try:
+            if request.rank:
+                script = work / "slots.py"
+                script.write_text(HF_SLOTS_SCRIPT, encoding="utf-8")
+                plan: export.ExportRequest = SlottedExportRequest(
+                    **common,
+                    slot_rank=request.rank,
+                    slot_targets=SLOT_TARGETS_ALL if request.mlp else SLOT_TARGETS_ATTENTION,
+                    slots_script=script,
+                )
+            else:
+                plan = export.ExportRequest(**common)
+        except models.FlagRefused as exc:
+            # The plan refuses a flag it sets itself for this checkpoint (a local
+            # directory that records pictures gets the vision flags from its record).
+            checks.add(Check.failed(EXPORT_CHECK, str(exc), observed=observed))
+            return None
         ran = export.run_export(plan, events=events)
         limitations.extend(ran.limitations)
         limitations.extend(ran.recommendations)
@@ -1272,8 +1327,32 @@ def _through_export_hf(
             make = Check.failed if failing is not None else Check.unchecked
             checks.add(make(EXPORT_CHECK, detail, observed=observed))
             return None
-        shutil.move(str(one.artifact), artifact)
         template = one.bundle_template.text if one.bundle_template is not None else None
+        if vision:
+            # What a checkpoint trained on pictures is held to (`export._vision_carried`):
+            # the vision sections, Gemma 4's image markers and patch budget, and the
+            # template the pictures path trains with (`llm_images.TEMPLATE_SHA256`),
+            # read back from the bundle. export_hf handed the flags may still write
+            # something else, and nothing before this reads what it wrote.
+            refused, carried = export._vision_carried(
+                EXPORT_CHECK,
+                Path(one.artifact),
+                {
+                    "vision_tokens": llm_images.VISION_TOKENS,
+                    "template_sha256": llm_images.TEMPLATE_SHA256,
+                },
+                one.bundle_template,
+            )
+            if refused is not None:
+                checks.add(refused)
+                return None
+            # A picture export declares the exporter's sampler (TOP_P, k 64 at
+            # litert-torch-nightly 0.10.0.dev20260926, `llm_images`), where the text
+            # export of the merged twin declares none: said, as `convert` says it.
+            sampler = (carried or {}).get("sampler")
+            if sampler:
+                limitations.append(llm_images.sampler_note(sampler))
+        shutil.move(str(one.artifact), artifact)
         try:
             config = json.loads((Path(checkpoint) / "config.json").read_text("utf-8"))
         except (OSError, ValueError) as exc:
@@ -1671,6 +1750,7 @@ def convert_adapter(
             geometry.layers,
             peft.targets,
             attention_layers=geometry.attention_layers,
+            kv_layers=geometry.kv_layer_indices,
         )
     except (lora.LoraError, OSError, ValueError, KeyError) as exc:
         checks.add(Check.failed(ADAPTER_CHECK, str(exc)))

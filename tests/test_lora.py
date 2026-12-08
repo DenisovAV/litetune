@@ -44,6 +44,7 @@ from litetune.lora import (
     peft_keys,
     read_adapter,
     slot_shapes,
+    slot_target,
     slots_digest,
 )
 from litetune.lora_adapter import adapter_spec, write_adapter
@@ -501,21 +502,17 @@ def write_safetensors(path: Path, tensors: dict[str, np.ndarray], dtype: str) ->
 
 
 def peft_weights(geometry: AttentionGeometry, r: int, seed: int = 0) -> dict[str, np.ndarray]:
-    """PEFT's tensors: lora_A `(r, in)`, lora_B `(out, r)`, for every layer and projection."""
+    """PEFT's tensors: lora_A `(r, in)`, lora_B `(out, r)`, for every attention slot the
+    base has -- per layer, so a Gemma 4 geometry gets its full layers' head size and no k or v
+    on its KV-shared layers."""
     rng = np.random.default_rng(seed)
-    heads_out = geometry.num_heads * geometry.head_dim
-    kv_out = geometry.num_kv_heads * geometry.head_dim
-    io = {
-        "q": (geometry.hidden_size, heads_out * (2 if geometry.query_gate else 1)),
-        "k": (geometry.hidden_size, kv_out),
-        "v": (geometry.hidden_size, kv_out),
-        "o": (heads_out, geometry.hidden_size),
-    }
     out = {}
-    for layer in geometry.attention_layer_indices:
-        for projection, (fan_in, fan_out) in io.items():
-            out[peft_key(layer, projection, "A")] = rng.standard_normal((r, fan_in)).astype("<f4")
-            out[peft_key(layer, projection, "B")] = rng.standard_normal((fan_out, r)).astype("<f4")
+    for name, (rows, cols) in slot_shapes(geometry, r).items():
+        projection, half, layer = slot_target(name)
+        if half == "a":
+            out[peft_key(layer, projection, "A")] = rng.standard_normal((r, rows)).astype("<f4")
+        else:
+            out[peft_key(layer, projection, "B")] = rng.standard_normal((cols, r)).astype("<f4")
     return out
 
 

@@ -29,7 +29,7 @@ from typing import Any
 import pytest
 from test_lora_paths import slot_inputs
 
-from litetune import envs, export, lora, lora_export
+from litetune import envs, export, lora, lora_export, models
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.lora_export import (
     EXPORT_CHECK,
@@ -154,7 +154,11 @@ class FakeRunExport:
         unchecked: str | None = None,
         refused: bool = False,
         limitations: tuple[str, ...] = (),
+        vision: dict[str, Any] | None = None,
+        template: str | None = "{{ messages }}",
     ):
+        self.vision = vision
+        self.template = template
         self.failed = failed
         self.unchecked = unchecked
         self.refused = refused
@@ -187,7 +191,11 @@ class FakeRunExport:
             artifact=produced,
             gpu_activation="fp32",
             gpu_activation_note=None,
-            bundle_template=SimpleNamespace(text="{{ messages }}"),
+            bundle_template=(
+                None
+                if self.template is None
+                else SimpleNamespace(text=self.template, vision=self.vision, unread=None)
+            ),
         )
         work_path = str(artifact)
         return SimpleNamespace(
@@ -641,6 +649,24 @@ HOOK_DRIVER = textwrap.dedent(
                              num_key_value_heads=2, head_dim=8)
         model = Qwen3ForCausalLM(config).eval()
         traced = model
+    elif family in ("gemma4", "gemma4_stray"):
+        # Layers under model.model.language_model; layers 3 and 4 share the keys and
+        # values of earlier ones and have no k_proj or v_proj; 2 and 4 are full layers
+        # with their own head size.
+        from transformers import Gemma4Config, Gemma4ForConditionalGeneration, Gemma4TextConfig
+        text = Gemma4TextConfig(
+            vocab_size=64, hidden_size=16, intermediate_size=32, num_hidden_layers=5,
+            layer_types=["sliding_attention", "sliding_attention", "full_attention",
+                         "sliding_attention", "full_attention"],
+            num_attention_heads=2, num_key_value_heads=1, head_dim=8, global_head_dim=16,
+            num_kv_shared_layers=2, hidden_size_per_layer_input=4,
+            vocab_size_per_layer_input=64, sliding_window=8)
+        config = Gemma4Config(text_config=text.to_dict(), vision_config=None, audio_config=None)
+        model = Gemma4ForConditionalGeneration(config).eval()
+        traced = model
+        if family == "gemma4_stray":
+            # A layer flagged as sharing keys and values that still has a k_proj.
+            model.model.language_model.layers[3].self_attn.k_proj = torch.nn.Linear(16, 8)
     else:
         # Qwen 3.5's exportable traces a static copy of the checkpoint, not the checkpoint.
         from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
@@ -746,6 +772,9 @@ def _hooks(tmp_path: Path, family: str, targets: str) -> dict[str, Any]:
 HOOK_GEOMETRY = {
     "qwen3": lora.AttentionGeometry(2, 16, 4, 2, 8, 32),
     "qwen3_5": lora.AttentionGeometry(4, 16, 2, 1, 8, 32, attention_layers=(1, 3), query_gate=True),
+    "gemma4": lora.AttentionGeometry(
+        5, 16, 2, 1, 8, 32, full_layers=(2, 4), global_head_dim=16, kv_shared_from=3
+    ),
 }
 
 
@@ -766,6 +795,8 @@ def _indices(names: list[str]) -> list[int]:
             2 * 4 * 2 + 4 * 3 * 2,
             [1, 3] + [o + i for o in (1000, 2000, 3000) for i in range(4)],
         ),
+        # q and o on all five layers, k and v on the three that compute keys and values.
+        ("gemma4", "attention", 2 * (5 * 2 + 3 * 2), [0, 1, 2, 3, 4]),
     ],
 )
 def test_the_hooks_add_the_bound_adapter_as_merged_weights_would(
@@ -961,3 +992,259 @@ def _with_env(env):
         object.__setattr__(self, "env", env)
 
     return post_init
+
+
+# ---------------------------------------------------------------------------
+# Gemma 4 E2B: slots sized per layer, the base keeps its vision encoder
+# ---------------------------------------------------------------------------
+
+GEMMA4 = "google/gemma-4-E2B-it"
+GEMMA4_REVISION = "3e22461f65e89153144f8adb70e3b8c2cc9845a7"
+# google/gemma-4-E2B-it's config at 3e22461f, shrunk: five layers, the third and
+# fifth full attention with their own head size, the last two sharing keys and values.
+GEMMA4_TEXT: dict[str, Any] = {
+    "model_type": "gemma4_text",
+    "hidden_size": 16,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 1,
+    "head_dim": 8,
+    "global_head_dim": 16,
+    "num_hidden_layers": 5,
+    "intermediate_size": 32,
+    "num_kv_shared_layers": 2,
+    "use_double_wide_mlp": True,
+    "attention_k_eq_v": False,
+    "layer_types": ["sliding_attention", "sliding_attention", "full_attention"]
+    + [
+        "sliding_attention",
+        "full_attention",
+    ],
+}
+GEMMA4_CONFIG: dict[str, Any] = {"model_type": "gemma4", "text_config": GEMMA4_TEXT}
+GEMMA4_GEOMETRY = lora.AttentionGeometry.from_config(GEMMA4_CONFIG)
+
+
+class VisionEnv(HfEnv):
+    name = "export-vision"
+
+
+def carried_vision(sections=("vision_encoder", "vision_adapter", "end_of_vision")):
+    """What the repack reads back from a bundle exported with the vision encoder."""
+    from litetune import llm_images
+
+    return {
+        "section_types": ["prefill_decode", "embedder", *sections],
+        "gemma4": {
+            "max_num_patches": llm_images.MAX_NUM_PATCHES,
+            "start_of_image_token": llm_images.START_OF_IMAGE,
+            "end_of_image_token": llm_images.END_OF_IMAGE,
+        },
+        "sampler": None,
+        "constraints": {},
+    }
+
+
+def gemma4_base(
+    tmp_path, run_export, monkeypatch, *, template_matches=True, mlp=False, vision=None
+):
+    from litetune import llm_images
+
+    run_export.vision = carried_vision() if vision is None else vision
+
+    if template_matches:
+        # FakeRunExport's bundle carries this text as its template.
+        pinned = hashlib.sha256(b"{{ messages }}").hexdigest()
+        monkeypatch.setattr(llm_images, "TEMPLATE_SHA256", pinned)
+    snap = snapshot_dir(tmp_path, "google--gemma-4-E2B-it", GEMMA4_REVISION, GEMMA4_CONFIG)
+    sections = [decoder_section(4, geometry=GEMMA4_GEOMETRY), embedder_section()]
+    env = HfEnv(snap, sections)
+    vision = VisionEnv(snap, sections)
+    request = LoraBaseRequest(
+        model=GEMMA4,
+        output_dir=tmp_path / "bases",
+        recipe="none",
+        rank=4,
+        mlp=mlp,
+        env=env,
+        vision_env=vision,
+        auto_provision=False,
+    )
+    return export_lora_base(request), vision
+
+
+def test_a_gemma4_base_exports_its_vision_encoder_beside_its_slots(
+    tmp_path, run_export, monkeypatch
+):
+    from litetune import llm_images
+
+    result, vision = gemma4_base(tmp_path, run_export, monkeypatch)
+
+    assert outcome_of(result, SLOTS_CHECK)[0] is Outcome.PASSED, result.checks.checks
+    (plan,) = run_export.plans
+    assert plan.env is vision
+    for flag in llm_images.EXPORT_FLAGS:
+        assert flag in plan.extra_flags
+    assert result.payload is not None
+    geometry = result.payload["geometry"]
+    assert geometry["kv_shared_from"] == 3
+    assert geometry["full_layers"] == [2, 4]
+    assert geometry["global_head_dim"] == 16
+    assert result.payload["family"] == "gemma-4-e2b"
+    assert result.artifact is not None and result.artifact.exists()
+
+
+def test_the_sampler_a_gemma4_base_declares_is_said(tmp_path, run_export, monkeypatch):
+    vision = carried_vision()
+    vision["sampler"] = {"type": "TOP_P", "k": 64, "p": 0.95, "temperature": 1.0}
+
+    result, _ = gemma4_base(tmp_path, run_export, monkeypatch, vision=vision)
+
+    assert result.artifact is not None
+    assert any("TOP_P" in note and "samples" in note for note in result.limitations)
+
+
+def test_a_gemma4_base_whose_template_is_not_the_pinned_one_is_refused(
+    tmp_path, run_export, monkeypatch
+):
+    result, _ = gemma4_base(tmp_path, run_export, monkeypatch, template_matches=False)
+
+    outcome, detail = outcome_of(result, EXPORT_CHECK)
+    assert outcome is Outcome.FAILED
+    assert "template" in detail
+    assert result.artifact is None
+    assert not any((tmp_path / "bases").rglob("*.litertlm"))
+
+
+def test_a_gemma4_base_without_its_vision_sections_is_refused(tmp_path, run_export, monkeypatch):
+    """export_hf handed --export_vision_encoder may still write a text-only bundle."""
+    result, _ = gemma4_base(
+        tmp_path, run_export, monkeypatch, vision=carried_vision(sections=("vision_adapter",))
+    )
+
+    outcome, detail = outcome_of(result, EXPORT_CHECK)
+    assert outcome is Outcome.FAILED
+    assert "vision_encoder" in detail
+    assert result.artifact is None
+    assert not any((tmp_path / "bases").rglob("*.litertlm"))
+
+
+def test_mlp_slots_on_gemma4_are_refused_before_anything_is_exported(
+    tmp_path, run_export, monkeypatch
+):
+    result, _ = gemma4_base(tmp_path, run_export, monkeypatch, mlp=True)
+
+    outcome, detail = outcome_of(result, EXPORT_CHECK)
+    assert outcome is Outcome.FAILED
+    assert "MLP" in detail
+    assert "--lora-slot-targets attention" in detail
+    assert run_export.plans == []
+
+
+def test_a_flag_the_plan_refuses_fails_the_export_instead_of_raising(
+    tmp_path, run_export, monkeypatch
+):
+    def refuse(*args, **kwargs):
+        raise models.FlagRefused("litetune refuses --task=image_text_to_text: it sets it itself")
+
+    monkeypatch.setattr(lora_export, "SlottedExportRequest", refuse)
+
+    result, _ = gemma4_base(tmp_path, run_export, monkeypatch)
+
+    outcome, detail = outcome_of(result, EXPORT_CHECK)
+    assert outcome is Outcome.FAILED
+    assert "refuses --task" in detail
+    assert run_export.plans == []
+
+
+def test_a_gemma4_merged_twin_exports_as_convert_does(tmp_path, run_export, monkeypatch):
+    """Rank 0 is the twin's export: no vision flags added, the plan's own environment."""
+    snap = snapshot_dir(tmp_path, "google--gemma-4-E2B-it", GEMMA4_REVISION, GEMMA4_CONFIG)
+    env = HfEnv(snap, [decoder_section(0), embedder_section()])
+    vision = VisionEnv(snap, [])
+    request = LoraBaseRequest(
+        model=GEMMA4,
+        output_dir=tmp_path / "bases",
+        recipe="none",
+        rank=0,
+        env=env,
+        vision_env=vision,
+        auto_provision=False,
+    )
+
+    result = export_lora_base(request)
+
+    (plan,) = run_export.plans
+    assert plan.env is env
+    assert not any(f.startswith("--export_vision_encoder") for f in plan.extra_flags)
+    assert outcome_of(result, SLOTS_CHECK)[0] is Outcome.PASSED
+
+
+def test_a_kv_shared_layer_that_still_has_k_proj_stops_the_script(tmp_path):
+    if _EXPORT_PYTHON is None:
+        pytest.skip("the export environment is not provisioned")
+    script = tmp_path / "slots.py"
+    script.write_text(HF_SLOTS_SCRIPT, encoding="utf-8")
+    driver = tmp_path / "driver.py"
+    driver.write_text(HOOK_DRIVER, encoding="utf-8")
+
+    proc = subprocess.run(
+        [_EXPORT_PYTHON, str(driver), str(script), "gemma4_stray", "attention"],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+
+    assert proc.returncode != 0
+    assert "layer 3 shares an earlier layer's keys and values but has k_proj" in proc.stderr
+
+
+def test_a_gemma4_base_whose_template_could_not_be_read_is_not_kept(
+    tmp_path, run_export, monkeypatch
+):
+    run_export.template = None
+
+    result, _ = gemma4_base(tmp_path, run_export, monkeypatch)
+
+    outcome, detail = outcome_of(result, EXPORT_CHECK)
+    assert outcome is not Outcome.PASSED
+    assert "pictures" in detail
+    assert result.artifact is None
+    assert not any((tmp_path / "bases").rglob("*.litertlm"))
+
+
+class CountingEnv(HfEnv):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.provisioned = 0
+
+    def provision(self, events=None, force: bool = False):
+        self.provisioned += 1
+
+
+@pytest.mark.parametrize("rank", [0, 4])
+def test_the_vision_environment_is_provisioned_for_a_gemma4_base_only(
+    tmp_path, run_export, monkeypatch, rank
+):
+    from litetune import llm_images
+
+    monkeypatch.setattr(
+        llm_images, "TEMPLATE_SHA256", hashlib.sha256(b"{{ messages }}").hexdigest()
+    )
+    run_export.vision = carried_vision()
+    snap = snapshot_dir(tmp_path, "google--gemma-4-E2B-it", GEMMA4_REVISION, GEMMA4_CONFIG)
+    sections = [decoder_section(rank, geometry=GEMMA4_GEOMETRY), embedder_section()]
+    env, vision = CountingEnv(snap, sections), CountingEnv(snap, sections)
+    request = LoraBaseRequest(
+        model=GEMMA4,
+        output_dir=tmp_path / "bases",
+        recipe="none",
+        rank=rank,
+        env=env,
+        vision_env=vision,
+        auto_provision=True,
+    )
+
+    export_lora_base(request)
+
+    assert env.provisioned == 1
+    assert vision.provisioned == (1 if rank else 0)

@@ -3945,6 +3945,61 @@ Not measured: GPU, NPU (a base with slots is not compiled for one), Gemma 3 1B a
 on a Mac, ranks other than 16, and a runtime built from the public LiteRT-LM source, which at
 v0.20.0 answers a text LoRA with "Lora is not supported." (`resource_manager.cc`).
 
+**Gemma 4 E2B, through `export_hf`.** google/gemma-4-E2B-it has 35 layers. Its full-attention
+layers (every fifth) have a head size of 512 against 256 on the others, and its last 20 layers
+reuse the keys and values of earlier layers and have no k or v projection (transformers 5.16.1,
+`Gemma4TextAttention`). So the base gets q and o slots on all 35 layers and k and v slots on layers
+0–14: 200 slots, each sized by its own layer, under the layer's own index. LiteRT-LM 0.20.0 fills
+each of the model's LoRA inputs from the file by name, so the missing k and v slots need nothing at
+runtime. The base also carries the vision encoder, exported as for a checkpoint trained on
+pictures. Measured 2026-12-07 on Linux with litetune's own commands from this branch (`convert
+litertlm --lora-slots 16`, `tune --delivery adapter`, `convert litertlm --for-base`, `verify
+--lora-file --float-twin`, `bundle`), Hub revision `4adf1574`, LiteRT-LM 0.20.0 from PyPI on an
+`Intel(R) Xeon(R) CPU @ 2.20GHz` (4 threads for `verify`, 6 for parity); training and the float32
+reference on an NVIDIA A100 in float32. Rank 16 (alpha 32) on q, k, v and o of the text tower,
+emotion two epochs, banking77 one, prompt mode `runtime_rendered`.
+
+| task | `verify` on the int8 base | reference / runtime accuracy, top option and answer agree | float twin |
+|---|---|---|---|
+| emotion | passed | 0.907 / 0.900, 0.995, 0.985 | 1.49e-4 nats |
+| banking77 (77 options) | failed_gate: 16.9 % wrong among 89 answered rows, lower bound 10.7 % against the 5 % budget | 0.773 / 0.765, 0.955, 0.970 | 3.64e-4 nats |
+
+banking77 fails on the abstain rule; every banking77 adapter in this section failed a gate, and
+every check of the file itself passed here. `bundle` wrote the emotion decision into its file; banking77's file it wrote with the measured
+tensors and no decision, which it adds only after a passed or inconclusive `verify`.
+
+Base plus file against the merged twin through the same exporter (`--lora-slots 0`):
+
+| task | float32: rows, max per token, top option agrees, accuracy merged / adapter | int8: rows, max per token, top option agrees, accuracy merged / adapter |
+|---|---|---|
+| emotion | 100, 2.6e-4 nats, 1.000, 0.930 / 0.930 | 500, 7.80 nats, 0.984, 0.920 / 0.916 |
+| banking77 | 20, 1.96e-3 nats, 1.000, 0.800 / 0.800 | 100, 10.4 nats, 0.950, 0.790 / 0.820 |
+
+The file changed the probe's scores by 18.3 and 8.2 nats (float32), and a second run without it by
+0. The banking77 float32 maximum is above every other float32 maximum in this section (4.2e-5 to
+2.8e-4); the mean is
+1.3e-5 and the median of each row's maximum 3.1e-4. Where it comes from, on the same 20 rows: the
+base with slots and no file against a base exported without slots, 0.0 nats on every token, so
+neither the exporter nor the empty slots add anything; and in PyTorch on the CPU in float32, the
+tuned weights merged against the base with the adapter unmerged, 2.5e-4 nats at most (5.4e-5 on
+20 emotion rows). The rest is
+the runtime's float32 arithmetic on two different sets of weights, which this does not take apart.
+
+Files: the int8 base is 5,237.9 MB with the vision encoder and its slots; the merged text-only
+twin 5,071.8 MB. Each adapter file is 21.5 MB. Switching on that machine, 8 threads,
+`scripts/lora_switch.py` (the two adapters, four rounds): the Engine loaded in 5.31 s; a session
+took 602 ms on an adapter's first use, 580 ms on a switch between them and 581 ms without one. The
+first prefill raised peak resident memory by 320 MiB and the two adapters by 15.8 MiB each.
+
+Pictures were measured outside litetune, which refuses an adapter on picture rows because `verify`
+measures a file on decision rows only: an adapter on the same four projections, trained on beans
+pictures (865 rows, two epochs) at revision `3e22461f` and written as a file for a base exported
+with the same slots by a standalone script, gave, on 300 held-out
+pictures on the CPU, the merged twin's text on 293 rows in int8 (exact answers 0.917 merged, 0.933
+with the file) and on all 100 rows tried in float32; the base without the file answered 0.480 in int8. Exported
+with the audio encoder too, the vision and audio sections of a base with slots were byte for byte
+those of the same export without.
+
 **In an app, through litertlm_dart 0.20.1.** Measured 2026-12-05. litertlm_dart 0.20.1 from
 pub.dev fetches the native build `native-v0.20.1`: LiteRT-LM v0.20.1 with that package's
 patches, among them a backport of LiteRT-LM PR #2508 that loads a text LoRA. litetune 0.10.3

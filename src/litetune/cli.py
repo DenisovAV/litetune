@@ -1195,9 +1195,10 @@ def _add_convert(sub) -> None:
             f"{list(SLOT_RANKS)}; {DEFAULT_SLOT_RANK} matches tune's --lora-rank). --model is "
             "the Hub id the adapters are trained on; a tuned checkpoint is refused. FunctionGemma "
             "and Gemma 3 270M/1B export through litert-torch's Gemma 3 builder; Qwen 3, Qwen 2.5, "
-            "MiniCPM5 and Qwen 3.5 through export_hf, as convert litertlm does, with the slots "
-            "added in its process. 0: the same exporter without slots, for a tuned checkpoint "
-            "too: the merged twin a base and adapter are compared with"
+            "MiniCPM5, Qwen 3.5 and Gemma 4 E2B through export_hf, as convert litertlm does, with "
+            "the slots added in its process (Gemma 4 E2B's base also carries the vision encoder). "
+            "0: the same exporter without slots, for a tuned checkpoint too: the merged twin a "
+            "base and adapter are compared with"
         ),
     )
     convert.add_argument(
