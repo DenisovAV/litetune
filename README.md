@@ -90,7 +90,7 @@ Where each stage runs:
 | `prepare`, `bundle` | yes | yes | yes | 3.10–3.13; `prepare --tokenizer` as `tune` |
 | `tune` | yes | yes | yes, on the CPU unless [you ask for CUDA](#windows) | 3.10–3.12; 3.13 on Linux x86_64 only |
 | `convert litertlm` of a language model | x86_64 only | yes | no: [why, and two ways round it](#windows) | 3.10–3.12 |
-| `convert litertlm` of EmbeddingGemma 2 | yes | yes | yes; run there only with `--npu PTL\|LNL` on a text checkpoint, with the Python 3.12 that compile needs | 3.10–3.12 |
+| `convert litertlm` of EmbeddingGemma 2 | yes | yes | yes; only `--npu PTL\|LNL` of a text checkpoint has been run there, and that compile needs Python 3.12 | 3.10–3.12 |
 | `verify` of a `.litertlm` | yes | yes | yes | 3.10–3.12 |
 | `convert onnx` | yes | yes | yes | 3.11–3.14 |
 | `verify` of an ONNX folder | yes | yes | yes | 3.11–3.12; 3.13 on Linux x86_64 only |
@@ -182,7 +182,8 @@ litetune prepare --data raw.jsonl --output-dir data --context-length 1024 \
 #    these carry FunctionGemma's control tokens, so prerendered. It is recorded
 #    beside the checkpoint, where steps 4 and 5 take it from.
 litetune tune --model google/functiongemma-270m-it --data data/train.jsonl \
-              --output-dir tuned --method lora --prompt-mode prerendered
+              --output-dir tuned --method lora --prompt-mode prerendered \
+              --revision <commit-sha>
 
 # 3. Convert, sweeping recipes rather than trusting a default.
 litetune convert litertlm --model tuned/model --output-dir artifacts \
@@ -211,11 +212,12 @@ litetune bundle --output-dir bundle \
   objects: the declarations your application renders into its prompts. `bundle`
   carries it as `declarations.json`; [Tool calling through the
   runtime](#tool-calling-through-the-runtime) says what the file may hold.
-- `<commit-sha>` is the Hugging Face Hub commit of `google/functiongemma-270m-it`
-  that step 2 trained from: the one `main` pointed to when it downloaded the model,
-  or the one you passed to `tune --revision`. `main` and other moving refs are
-  refused: see `--base-model-revision` under
-  [Other flags](#other-flags-that-decide-something).
+- `<commit-sha>` is a Hugging Face Hub commit of `google/functiongemma-270m-it`:
+  step 2 trains from it and step 5 records it, so the bundle names the weights it
+  started from. `main` and the other branch names litetune knows (`master`,
+  `develop` and the like, or `refs/heads/…`) are refused, and a revision that is
+  not a full commit sha is recorded as a weaker pin; see `--base-model-revision`
+  under [Other flags](#other-flags-that-decide-something).
 
 While step 2 trains, `tune` prints a progress line with the time left, and a run
 that stops part way continues with the same command and `--resume`:
@@ -1394,7 +1396,8 @@ took 51 ms once its adapter had been used.
 ### NPU targets
 
 `convert litertlm --npu <SoC>` writes one file per SoC, and `--npu` repeats to
-compile for several in one run: a generation bundle for a Qualcomm NPU, for the four
+compile for several SoCs of one vendor in one run (Qualcomm and Intel compile on
+different hosts, so a mix is refused): a generation bundle for a Qualcomm NPU, for the four
 language-model checkpoints it accepts (below), and an EmbeddingGemma 2 file for a
 Qualcomm or an Intel NPU. A Qualcomm compile runs on Linux x86-64, an Intel one on
 Windows x64. `verify --backend npu` measures what it wrote on the device.
@@ -1748,7 +1751,7 @@ Each of these was paid for once, by an artifact that looked fine and was not.
 | family | flags litetune adds |
 |---|---|
 | `functiongemma` | `--litert_lm_model_type_override=function_gemma`, `--jinja_chat_template_override=<litetune's own template>` |
-| `gemma-3-text` | `--litert_lm_model_type_override=gemma3` |
+| `gemma-3-text` (Gemma 3 270M and 1B) | `--litert_lm_model_type_override=gemma3` |
 | `gemma-4-e2b` | `--externalize_embedder`, `--jinja_chat_template_override=litert-community/gemma-4-E2B-it-litert-lm` |
 | `gemma-4-e4b` | `--externalize_embedder`, `--jinja_chat_template_override=litert-community/gemma-4-E4B-it-litert-lm` |
 | `qwen-3` (Qwen3 0.6B and 1.7B) | `--jinja_chat_template_override=<LiteRT-LM's canonical chat template if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
