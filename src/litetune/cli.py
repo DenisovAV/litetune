@@ -876,7 +876,7 @@ def _add_tune(sub) -> None:
         help=(
             "with --delivery adapter: attention (default) trains q, k, v and o, which fit any "
             "slotted base; all trains the seven projections, for a base exported with "
-            "--lora-slot-targets all"
+            "--lora-slot-targets all (not for Gemma 4 E2B, which is attention-only)"
         ),
     )
     tune.add_argument(
@@ -1208,7 +1208,8 @@ def _add_convert(sub) -> None:
             "with --lora-slots: attention (default) gives q, k, v and o slots, the ones LiteRT-LM "
             "names; all adds the MLP's gate, up and down under attention slot names with indices "
             "past the last layer, which a stock LiteRT-LM 0.20.0 binds by name and size "
-            "(undocumented; recorded in the base's litetune.lora_base section)"
+            "(undocumented; recorded in the base's litetune.lora_base section). Gemma 4 E2B is "
+            "attention-only and refuses all"
         ),
     )
     convert.add_argument(

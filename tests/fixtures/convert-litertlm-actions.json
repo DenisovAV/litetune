@@ -144,7 +144,7 @@
    "attention",
    "all"
   ],
-  "help": "with --lora-slots: attention (default) gives q, k, v and o slots, the ones LiteRT-LM names; all adds the MLP's gate, up and down under attention slot names with indices past the last layer, which a stock LiteRT-LM 0.20.0 binds by name and size (undocumented; recorded in the base's litetune.lora_base section)"
+  "help": "with --lora-slots: attention (default) gives q, k, v and o slots, the ones LiteRT-LM names; all adds the MLP's gate, up and down under attention slot names with indices past the last layer, which a stock LiteRT-LM 0.20.0 binds by name and size (undocumented; recorded in the base's litetune.lora_base section). Gemma 4 E2B is attention-only and refuses all"
  },
  {
   "option_strings": [
