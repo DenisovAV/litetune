@@ -1290,7 +1290,7 @@ _FLOAT_REFUSAL = (
     "vendor config sets a16w8: True and allow_float_operations: False "
     "(npu_export/configs/vendor_configs.py, litert-torch-nightly 0.10.0.dev20260926), and a "
     "float stage 1 has not been tried through it. --npu exports int8 weights (dynamic_wi8_afp32, "
-    "then A16W8 static quantization); pass --recipe int8 or no --recipe"
+    "then A16W8 static quantization); pass --recipe int8, --recipe int4 or no --recipe"
 )
 _OTHER_REFUSAL = (
     "--npu exports with npu_export's own recipe (dynamic_wi8_afp32, then A16W8 static "

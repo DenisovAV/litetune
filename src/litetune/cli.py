@@ -2431,9 +2431,9 @@ def _convert_llm_npu(args: argparse.Namespace) -> int:
     ]
     if given:
         raise EmbeddingExportError(
-            f"{', '.join(given)}: --npu exports an LLM checkpoint with npu_export's own recipe "
-            "(dynamic_wi8_afp32, then A16W8 static quantization) and its family's exporter "
-            "flags; neither is chosen here"
+            f"{', '.join(given)}: --npu exports an LLM checkpoint with its family's own exporter "
+            "flags, and with dynamic_wi8_afp32 then A16W8 static quantization unless --recipe "
+            "int4 asks for int4 fully connected weights; nothing else is chosen here"
         )
     recipe_refusal = llm_npu_recipe_problem(args.recipe or ())
     if recipe_refusal:

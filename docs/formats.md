@@ -99,11 +99,12 @@ takes recipe names only, from its own list; the precision names are not among th
 With `--npu` (an LLM checkpoint) the default is `dynamic_wi8_afp32`, then
 A16W8 static quantization; `--recipe int8` or `--recipe dynamic_wi8_afp32` says
 the same. `--recipe int4` builds w4a16: int4 channelwise weights on the fully
-connected layers, int8 elsewhere, under int16 activations. Its report carries
-what it was measured to cost: on 2026-12-08 a gemma-3-270m-it tuned on
-banking77 compiled for SM8750, and on a Galaxy S25 Ultra 431 of its 600
+connected layers, int8 elsewhere, under int16 activations. Its report carries,
+as a limitation, what one run of it showed: on 2026-12-08 a gemma-3-270m-it
+tuned on banking77 compiled for SM8750, and on a Galaxy S25 Ultra 431 of its 600
 held-out generations were degenerate, at about 1 s a row against 70 ms for
-int8; verify measures each bundle. Block-wise int4 is not built: a block-wise
+int8; verify stopped at its smoke check, so no accuracy cost was scored.
+verify measures each bundle. Block-wise int4 is not built: a block-wise
 stage 1 stopped the pinned toolchain with a reshape error, and it is not
 expressible without patching it. One precision per run. `fp32` and `fp16` are
 refused: the path is litert-torch's Qualcomm A16W8 one, whose vendor config sets

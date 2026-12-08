@@ -88,7 +88,7 @@ FLOAT_RECIPE_REFUSAL = (
     "vendor config sets a16w8: True and allow_float_operations: False "
     "(npu_export/configs/vendor_configs.py, litert-torch-nightly 0.10.0.dev20260926), and a "
     f"float stage 1 has not been tried through it. --npu exports int8 weights ({STAGE1_RECIPE}, "
-    "then A16W8 static quantization); pass --recipe int8 or no --recipe"
+    "then A16W8 static quantization); pass --recipe int8, --recipe int4 or no --recipe"
 )
 # `--recipe int4` under `--npu`: w4a16, channelwise. Stage 1 exports with this recipe -- int4
 # channelwise weights on FULLY_CONNECTED, int8 channelwise on every other op, as
