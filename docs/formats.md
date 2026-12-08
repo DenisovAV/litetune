@@ -169,23 +169,35 @@ litetune bundle --output-dir bundle \
 
 ```
 litetune convert onnx --model ./tuned/model --train-metrics ./tuned/metrics.json \
-                 --recipe fp32 --recipe int8 --output-dir ./onnx
-litetune verify --model ./onnx/int8 --reference ./tuned/model --data ./prepared/heldout.jsonl \
+                 --recipe fp16 --recipe int8 --output-dir ./onnx
+litetune verify --model ./onnx/cpu-int8 --reference ./tuned/model --data ./prepared/heldout.jsonl \
                 --scorer exact-text
+litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
+                --data ./prepared/heldout.jsonl --scorer exact-text --backend gpu
 ```
 
-- **Writes** one folder per recipe, `onnx/fp32/` and `onnx/int8/`, laid out the way
-  onnxruntime-genai's model builder lays it out: `genai_config.json`, `model.onnx`,
+- **Writes** one folder per recipe and execution provider, `onnx/<provider>-<recipe>/`
+  (`cpu-int8`, `cuda-fp16`, `webgpu-int8`, ...), laid out the way onnxruntime-genai's model
+  builder lays it out: `genai_config.json`, `model.onnx`,
   `model.onnx.data`, the tokenizer files and the chat template, plus a `convert.json` with
   every file's sha256. That folder is what `og.Model(folder)` loads, and the layout
   flutter_edge_ai's ONNX package reads; no folder has been run in flutter_edge_ai.
-- **Built by** onnxruntime-genai 0.20.0's model builder for the CPU, in an environment of
-  its own (`onnx-export`: torch 2.15.0, transformers 5.26.0, onnxruntime 1.32.0); Python
-  3.11–3.14.
-- **Recipes:** `fp32` and `int8` (the builder's `-p int8`), and no default. `int4` is
-  refused: the builder's default int4 (RTN, block 32) cost a tuned gemma-3-270m-it 0.2583
-  exact match on banking77, resolved, in a research run before this command existed
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).
+- **Built by** onnxruntime-genai 0.20.0's model builder, in an environment of its own
+  (`onnx-export`: torch 2.15.0, transformers 5.26.0, onnxruntime 1.32.0); Python 3.11–3.14.
+  Building needs no GPU.
+- **One folder per provider, because a folder runs on its own only.** The builder names the
+  execution provider in `genai_config.json` and builds a different graph for each: a folder
+  built for the CPU failed to load on WebGPU, and one built for WebGPU failed at its first token
+  on the CPU (measured on a Mac, 2026-12-08). The providers are onnxruntime's CPU, CUDA and
+  WebGPU. DirectML, TensorRT-RTX, QNN and OpenVINO are not built: the builder has no QNN or
+  OpenVINO target, and the other two have not been run here.
+- **Recipes:** `fp32`, `fp16`, `int8` and `int4`, and no default; every recipe is built for
+  every provider it works on. `int4` is k_quant with the lm_head at int8
+  (`--extra_options algo_config=k_quant_last`), which cost less than the builder's default int4
+  on every provider measured. Two pairs are not built, each with its reason in the report:
+  `cuda-fp32`, because the builder's CUDA fp32 graph does not load (it declares KV-cache
+  outputs nothing produces), and `cpu-fp16`, because onnxruntime's CPU provider fails at the
+  second generated token. What a recipe costs is verify's to say; none is refused for it.
 - **Families:** gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B,
   Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, from a local directory, each checked
   against its own `config.json`. Refused with the reason: MiniCPM5 (onnxruntime-genai's
@@ -205,12 +217,21 @@ litetune verify --model ./onnx/int8 --reference ./tuned/model --data ./prepared/
   differ from the checkpoint's `generation_config.json` (Qwen2.5's `repetition_penalty` 1.1
   arrives as 1.0).
 - **verify** recognises the folder by its `genai_config.json` and runs it through
-  onnxruntime-genai on the CPU as the candidate, against the same float reference as a
-  `.litertlm`: greedy, every search setting of the folder pinned to its greedy value, the
-  prompt rendered by the folder's own template and tokenizer and checked token for token
+  onnxruntime-genai on the provider the folder names, as the candidate, against the same
+  float reference as a `.litertlm`. A `cpu-*` folder takes `--backend cpu`, a `cuda-*` or
+  `webgpu-*` folder `--backend gpu`; the other way round is refused, and so is a `cuda-*` folder
+  on macOS, where onnxruntime-genai-cuda publishes no wheel. CUDA runs in an environment of
+  its own (onnxruntime-genai-cuda 0.20.0, onnxruntime-gpu 1.32.0 and the CUDA 13 libraries
+  from PyPI), WebGPU in the CPU's plus the `onnxruntime-ep-webgpu` 0.6.0 plugin. Where the
+  work ran is read as for a `.litertlm` on the GPU: the kernel's GPU time for the process on
+  macOS, `nvidia-smi` listing it on Linux; onnxruntime names no adapter, so on Linux a WebGPU
+  run first asks Vulkan for its devices and is refused when it lists none but a software one
+  (Mesa's llvmpipe; on Ubuntu with an NVIDIA GPU, install libnvidia-gl-<driver version> and
+  libegl1). Decoding is greedy, every search setting of the folder pinned to its greedy value,
+  the prompt rendered by the folder's own template and tokenizer and checked token for token
   against transformers', and the generated ids decoded by the reference's own call, because
-  onnxruntime-genai's decoder drops special tokens. `--backend` other than `cpu`, decision,
-  embedding, tool and picture checks are refused for a folder.
+  onnxruntime-genai's decoder drops special tokens. `--backend npu`, decision, embedding, tool
+  and picture checks are refused for a folder.
 - **Measured:** banking77 fine-tunes of gemma-3-270m-it and Qwen2.5-0.5B-Instruct, 600
   held-out rows: fp32 gave the reference's text on every row, int8's cost did not resolve
   on either ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).

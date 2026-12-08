@@ -1011,6 +1011,10 @@ def _limit_gpu_reading(run: Any, engine: dict[str, Any]) -> None:
             "that generated this run's answers: by that reading the GPU was not used there, "
             "and not every number here is a GPU number"
         )
+    if engine.get("engine") == onnx_verify.ENGINE:
+        # The activation notes below are about a .litertlm bundle's declared key; an ONNX
+        # folder's activation type is set by the graph the builder wrote for its provider.
+        return
     # The bundle notes stay either way: what an app gets from the bundle is
     # true whatever this run did, and on the tool path the other mode may have
     # run on the GPU with the override. Only what the number is *for* changes:
