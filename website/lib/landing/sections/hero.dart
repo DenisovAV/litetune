@@ -34,15 +34,14 @@ class Hero extends StatelessComponent {
       'desktop, embedded board, robot — or into a folder onnxruntime-genai '
       'loads, and checks that the converted model still does the job.';
 
-  /// README, *Install*: Python 3.10–3.12; `convert onnx` and `verify` of its
-  /// folders need 3.11 or newer, and 3.11–3.12 is where both run (convert
-  /// goes to 3.14, verify to 3.12 or 3.13 on Linux x86_64 -- the README has
-  /// the ceilings); an LLM's `convert litertlm` needs Linux x86_64 or an Apple
-  /// Silicon Mac, and is the one stage Windows does not run.
+  /// README, *Install*: Python 3.10–3.12; `convert onnx` runs on 3.11–3.14 and
+  /// `verify` of its folders on 3.11–3.12, and 3.13 on Linux x86_64 only; an
+  /// LLM's `convert litertlm` needs Linux x86_64 or an Apple Silicon Mac, and is
+  /// the one stage Windows does not run.
   static const compatibility =
-      'Apache-2.0 · Python 3.10–3.12 (ONNX: 3.11–3.12) · Linux x86_64 and '
-      'Apple Silicon macOS · Windows except an LLM\'s convert litertlm · '
-      'alpha';
+      'Apache-2.0 · Python 3.10–3.12; ONNX: convert 3.11–3.14, verify '
+      '3.11–3.12 (3.13 on Linux x86_64) · Linux x86_64 and Apple Silicon '
+      'macOS · Windows except an LLM\'s convert litertlm · alpha';
 
   /// A recorded run of litetune 0.9.1, the same file the README shows. The
   /// name carries the version because `firebase.json` caches images as

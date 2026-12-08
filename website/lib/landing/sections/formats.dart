@@ -95,8 +95,8 @@ class Formats extends StatelessComponent {
   static const loraFile =
       'an experimental .lora.tflite adapter of a decision model, which '
       'LiteRT-LM attaches per session to one shared .litertlm base, for '
-      'FunctionGemma 270M, Gemma 3 270M/1B, Qwen 3, Qwen 2.5, MiniCPM5, '
-      'Qwen 3.5 and Gemma 4 E2B';
+      'FunctionGemma 270M, Gemma 3 270M/1B, Qwen3, Qwen2.5, MiniCPM5, '
+      'Qwen3.5 and Gemma 4 E2B';
 
   /// What `convert onnx` writes, for which families and where it runs
   /// (README, *An ONNX folder for onnxruntime-genai*): the builder's folder,
@@ -158,6 +158,7 @@ class Formats extends StatelessComponent {
     ]);
   }
 
+  /// `Tasks` renders its rows with these classes too; their rules are below.
   static Component _row(String term, List<Component> definition) =>
       div(classes: 'def', [
         div(classes: 'def-term', [Component.text(term)]),

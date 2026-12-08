@@ -35,7 +35,7 @@ class QuickStart extends StatelessComponent {
     '                 --tokenizer google/functiongemma-270m-it',
     '',
     '# 2. Fine-tune. Chooses CUDA, then MPS on a Mac, then CPU.',
-    '#    On a CPU add --dtype float32: bfloat16 runs single-threaded there.',
+    '#    On a CPU add --dtype float32: on the one CPU measured, bfloat16 ran single-threaded.',
     r'litetune tune --model google/functiongemma-270m-it --data data/train.jsonl \',
     '              --output-dir tuned --method lora --prompt-mode prerendered',
     '',

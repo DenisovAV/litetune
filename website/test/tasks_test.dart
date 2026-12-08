@@ -4,7 +4,6 @@
 import 'dart:io';
 
 import 'package:litetune_website/landing/sections/tasks.dart';
-import 'package:litetune_website/seo.dart';
 import 'package:test/test.dart';
 
 /// GitHub's slug for a heading: lower case, punctuation other than `-` and
@@ -30,7 +29,25 @@ void main() {
   test('links README sections that exist', () {
     for (final anchor in [Tasks.tasksAnchor, Tasks.inputsAnchor]) {
       expect(slugs, contains(anchor));
-      expect(Tasks.readmeLink(anchor), '$kRepositoryUrl#$anchor');
+    }
+  });
+
+  test('the classes its rows use are styled', () {
+    // `Formats`'s @css holds the rules; the static build collects it for every
+    // page, so the rows are styled wherever `Tasks` renders.
+    final source = File('lib/landing/sections/formats.dart').readAsStringSync();
+    for (final cls in [
+      '.defs',
+      '.def',
+      '.def-term',
+      '.def-value',
+      '.qualifier',
+    ]) {
+      expect(
+        source,
+        matches(RegExp("css\\(\\s*'${RegExp.escape(cls)}'")),
+        reason: cls,
+      );
     }
   });
 

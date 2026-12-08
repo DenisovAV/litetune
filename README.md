@@ -41,7 +41,7 @@ and its float checkpoint and run only `verify`.
 > `google/functiongemma-270m-it` with the tool-call scorer and eleven Gemma, Qwen,
 > MiniCPM5 and Granite checkpoints with `exact-text` on the same 77-way intent task,
 > [listed under Limitations](#limits-on-the-numbers) — and on EmbeddingGemma 2, an
-> embedding model, as a decider; all in [MEASUREMENTS.md](MEASUREMENTS.md). Qwen 3.5
+> embedding model, as a [decider](#what-the-model-does); all in [MEASUREMENTS.md](MEASUREMENTS.md). Qwen 3.5
 > and Gemma 4 carry conditions of their own: [Qwen 3.5 and Gemma 4](#qwen-35-and-gemma-4).
 > Try it on yours and open an issue.
 
@@ -50,7 +50,9 @@ and its float checkpoint and run only `verify`.
 ## Contents
 
 - [Install](#install)
-- [Quickstart: from your data to a shippable bundle](#from-your-data-to-a-shippable-bundle)
+- [Quickstart: from your data to a shippable bundle](#from-your-data-to-a-shippable-bundle):
+  [a classifier](#a-classifier-text-in-one-label-out),
+  [a tool-calling model and the bundle step](#a-tool-calling-model-and-the-bundle-step)
 - [Your data](#your-data)
 - [Load it in your app](#load-it-in-your-app)
 - [What you start from: models and inputs](#what-you-start-from-models-and-inputs): pictures, audio
@@ -58,9 +60,11 @@ and its float checkpoint and run only `verify`.
 - [What you ship: formats, delivery, NPU targets](#what-you-ship-formats-delivery-npu-targets):
   ONNX, LoRA files, NPU bundles, Gemma 4 towers
 - [What it knows that a shell script does not](#what-it-knows-that-a-shell-script-does-not)
-- [Limitations](#limitations)
-- [Reference](#reference): install in detail, which runtime each version measures on, which
-  device each stage uses, training progress and `--resume`, exit codes
+- [Limitations](#limitations), with what was measured on GPUs and NPUs under
+  [Limits on the numbers](#limits-on-the-numbers)
+- [Reference](#reference): install in detail ([Windows](#windows)), which runtime each version
+  measures on, which device each stage uses, training progress and `--resume`, which rows
+  were wrong, exit codes
 - [Contributing](#contributing)
 
 ---
@@ -77,22 +81,24 @@ Or through Homebrew, which brings its own Python 3.12:
 brew install DenisovAV/tap/litetune
 ```
 
-Each stage installs what it needs into a cached environment of its own the
-first time it runs ([sizes](#stage-environments)). Where each one runs:
+Each of `tune`, `convert` and `verify` installs what it needs into a cached
+environment of its own the first time it runs ([sizes](#stage-environments)).
+Where each stage runs:
 
 | stage | Linux | macOS on Apple Silicon | Windows x64 | Python |
 |---|---|---|---|---|
 | `prepare`, `bundle` | yes | yes | yes | 3.10–3.13; `prepare --tokenizer` as `tune` |
 | `tune` | yes | yes | yes, on the CPU unless [you ask for CUDA](#windows) | 3.10–3.12; 3.13 on Linux x86_64 only |
 | `convert litertlm` of a language model | x86_64 only | yes | no: [why, and two ways round it](#windows) | 3.10–3.12 |
-| `convert litertlm` of EmbeddingGemma 2 | yes | yes | yes; run there only with `--npu PTL\|LNL`, which needs 3.12 | 3.10–3.12 |
+| `convert litertlm` of EmbeddingGemma 2 | yes | yes | yes; run there only with `--npu PTL\|LNL` on a text checkpoint, with the Python 3.12 that compile needs | 3.10–3.12 |
 | `verify` of a `.litertlm` | yes | yes | yes | 3.10–3.12 |
 | `convert onnx` | yes | yes | yes | 3.11–3.14 |
 | `verify` of an ONNX folder | yes | yes | yes | 3.11–3.12; 3.13 on Linux x86_64 only |
 
 No stage that builds an environment runs on an Intel Mac, a 32-bit Python, an
 ARM64 Python on Windows or musl Linux (Alpine): the pinned wheels do not exist
-there, and the stage says so before pip runs. The glibc and macOS minimums, the
+there, and the stage says so before pip runs. A Qualcomm `--npu` compile runs on
+Linux x86-64 only, an Intel one on Windows x64. The glibc and macOS minimums, the
 wheel check, Windows and the Python ceilings are under
 [Install in detail](#install-in-detail).
 
@@ -111,8 +117,9 @@ macOS needs nothing extra; Colab works out of the box.
 
 ## From your data to a shippable bundle
 
-Five commands, in order. Each is separate because each fails differently, and a
-single `run` would hide which one you are in.
+Five commands, in order: the classifier below needs four of them, the tool-calling
+model all five. Each is separate because each fails differently, and a single
+`run` would hide which one you are in.
 
 ### A classifier: text in, one label out
 
@@ -129,7 +136,7 @@ litetune prepare --data raw.jsonl --output-dir data --context-length 512 \
                  --tokenizer google/gemma-3-270m-it
 
 # 2. Fine-tune with LoRA. Chooses CUDA, then MPS on a Mac, then CPU.
-#    On a CPU add --dtype float32: bfloat16 runs single-threaded there.
+#    On a CPU add --dtype float32: on the one CPU measured, bfloat16 ran single-threaded.
 #    The prompts are bare text, so the runtime applies the model's chat template.
 litetune tune --model google/gemma-3-270m-it --data data/train.jsonl \
               --output-dir tuned --method lora --prompt-mode runtime_rendered
@@ -139,24 +146,28 @@ litetune convert litertlm --model tuned/model --output-dir artifacts \
                  --recipe dynamic_wi8_afp32 --recipe weight_only_wi8_afp32
 
 # 4. Compare a converted model with the float model it came from.
+#    Take <name> from the path step 3 prints for that recipe.
 litetune verify --model artifacts/dynamic_wi8_afp32/<name>.litertlm \
                 --reference tuned/model --data data/heldout.jsonl \
                 --scorer exact-text
 ```
 
 `convert litertlm` prints each recipe's artifact on a line of its summary,
-`<recipe>: <size> bytes … — <path>`: take `<name>` from that path rather than
-build it. `verify` prints what the conversion cost on the held-out rows and exits
-with its verdict ([Exit codes](#exit-codes)). The `.litertlm` is what an app loads
-([Load it in your app](#load-it-in-your-app)). The fifth step, `bundle`, records
-the tools a model is called with, and asks for `--declarations` for every model but
-a [decision model](#decisions-a-model-that-chooses-among-options); the next example
+`<recipe>: <size> bytes … — <path>`. `verify` prints what the conversion cost on
+the held-out rows and exits with its verdict ([Exit codes](#exit-codes)). The
+`.litertlm` is what this classifier ships, and what an app loads
+([Load it in your app](#load-it-in-your-app)). The fifth step, `bundle`, packages a
+model with the tools it is called with, or with a decision, and asks for
+`--declarations` for every model but a
+[decision model](#decisions-a-model-that-chooses-among-options); the next example
 uses it.
 
 ### A tool-calling model, and the bundle step
 
 FunctionGemma 270M, called with tools your application renders into every prompt
-— the first row under [Your data](#your-data) has that shape:
+— the first row under [Your data](#your-data) has that shape. When the runtime
+renders the tools instead, see
+[Tool calling through the runtime](#tool-calling-through-the-runtime).
 
 ```bash
 # 1. Validate and split the data. Seconds.
@@ -166,7 +177,7 @@ litetune prepare --data raw.jsonl --output-dir data --context-length 1024 \
                  --tokenizer google/functiongemma-270m-it
 
 # 2. Fine-tune. Chooses CUDA, then MPS on a Mac, then CPU.
-#    On a CPU add --dtype float32: bfloat16 runs single-threaded there.
+#    On a CPU add --dtype float32: on the one CPU measured, bfloat16 ran single-threaded.
 #    Declare the prompt mode rather than leave it to be read off the prompts:
 #    these carry FunctionGemma's control tokens, so prerendered. It is recorded
 #    beside the checkpoint, where steps 4 and 5 take it from.
@@ -200,9 +211,11 @@ litetune bundle --output-dir bundle \
   objects: the declarations your application renders into its prompts. `bundle`
   carries it as `declarations.json`; [Tool calling through the
   runtime](#tool-calling-through-the-runtime) says what the file may hold.
-- `<commit-sha>` is the Hugging Face Hub commit of the base model step 2 started
-  from (`tune --revision` pins one). A branch such as `main` is refused: see
-  `--base-model-revision` under [Other flags](#other-flags-that-decide-something).
+- `<commit-sha>` is the Hugging Face Hub commit of `google/functiongemma-270m-it`
+  that step 2 trained from: the one `main` pointed to when it downloaded the model,
+  or the one you passed to `tune --revision`. `main` and other moving refs are
+  refused: see `--base-model-revision` under
+  [Other flags](#other-flags-that-decide-something).
 
 While step 2 trains, `tune` prints a progress line with the time left, and a run
 that stops part way continues with the same command and `--resume`:
@@ -222,46 +235,8 @@ conversion cost come back unavailable, because one number cannot separate two
 effects.
 
 If you already have a `.litertlm` and the checkpoint it came from, step 4 runs on
-its own.
-
-### Which rows were wrong
-
-The manifest carries scores, never your rows. Add `--dump-rows rows.jsonl` to
-step 4 and `verify` also writes every scored held-out row to that file, one JSON
-object per line: `index` (0-based, counting the non-blank lines of `--data`;
-the split format has no row id), `prompt`, `target`,
-each side's answer and verdict under `candidate` and `reference` (`text`,
-`correct`, and for `tool-call` the `call` it was read as and `name_correct`; on
-the tool path both sides also list `calls` -- what the runtime returned for the
-candidate, what litetune read from the reference's text -- and the candidate
-says why the runtime gave no reply), `same_answer`, `same_verdict` and
-`candidate_wrong`. On the text and tool paths `correct` is the verdict the
-scores were counted from. To see the converted model's misses:
-
-```bash
-jq -c 'select(.candidate_wrong)' rows.jsonl
-```
-
-The file stays local: the manifest records its path, sha256 and counts, and the
-summary prints one line pointing at it. Before anything runs, `verify` refuses
-a path that already exists (a dangling link included) or whose directory does
-not. Whether the directory can be written is found out only at the end, when
-the file is written there under a temporary name; it is then published by a
-hard link, so it appears whole or not at all and never over another file. A
-filesystem without hard links refuses that, and the run's verdict stands either
-way, with the reason in the manifest and the summary.
-
-A decision checkpoint writes every held-out row with `in_scope` and each side's
-`top_option`, `top_probability`, `answer` (null where it abstains),
-`top_correct` and `correct`. `top_correct` is what `accuracy` counts: the top
-option is the target. `correct` is what the application does, which is not the
-same counter: on an in-scope row the answer is the target, so an abstention is
-not correct; on an out-of-scope row the answer is an abstention or the none
-option, the rows the manifest counts as `out_of_scope_rejected` (with a fitted
-abstain rule) or `out_of_scope_sent_to_none` (without one). `candidate` is null
-on rows the runtime did not score (`--engine-rows`). An EmbeddingGemma 2
-checkpoint refuses the flag: its deciders return whether each row was answered
-correctly, not the option it was answered with.
+its own. To see which held-out rows the converted model got wrong, add
+`--dump-rows rows.jsonl` to step 4: [Which rows were wrong](#which-rows-were-wrong).
 
 ### Recipes
 
@@ -355,7 +330,8 @@ on the same side.
 ## Load it in your app
 
 The output of `convert litertlm` is a `.litertlm` bundle: what LiteRT-LM loads — natively on
-Android, iOS, macOS, Linux and Windows, with GPU acceleration on each. The
+Android, iOS, macOS, Linux and Windows, with GPU acceleration on each (what litetune
+has measured on a GPU is under [Limits on the numbers](#limits-on-the-numbers)). The
 `flutter_gemma` plugin runs it through the LiteRT-LM C API on all five;
 Google's [AI Edge Gallery](https://github.com/google-ai-edge/gallery) loads
 the file directly if you only want to try it on a device. Web exists as a
@@ -372,10 +348,23 @@ loads, on the CPU, the one execution provider litetune builds for and verifies o
 It is the layout flutter_edge_ai's ONNX package reads; no folder has been run in
 flutter_edge_ai ([the ONNX section](#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
 
-The app does three things litetune cannot do for it — declare the OpenCL library
-on Android, cap the output and set `maxNumTokens`, and give the runtime a writable
-cache directory: see [Not built yet](#not-built-yet). A model trained on prompts
-the app renders (`prerendered`) has to be called that way, and a tool-calling model
+**What the app has to do itself**, since nothing here configures it. An app targeting
+API 31+ must declare `<uses-native-library android:name="libOpenCL.so"
+android:required="false"/>` (plus the `-pixel`/`-car` names the loader also
+tries) or the runtime reports "Can not find OpenCL library on this device":
+in that case it is the missing declaration, not the device — though the
+same string covers devices with no public OpenCL at all. Set an output cap
+and a `maxNumTokens`: the bundle's KV cache is 4096 and a run that does not
+stop fills it (13 of 20 GPU rows ran to 3,500 `<pad>` tokens and 53 s each
+before the fp32 fix; capping at 1024 cut that to 6 s by cutting the garbage,
+not by fixing it). And give `EngineConfig.cacheDir` a writable directory.
+
+A decision model is made for flutter_edge_ai's `InferenceModel.createDecider`, which
+is a proposal ([Decisions](#decisions-a-model-that-chooses-among-options)); an
+EmbeddingGemma 2 file for its `EmbeddingModel.createDecider`
+([Decisions on EmbeddingGemma 2](#decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options)).
+
+A model trained on prompts the app renders (`prerendered`) has to be called that way, and a tool-calling model
 measured through the runtime's tool path has to be served the way it was measured:
 [who serves it this way](#tool-calling-through-the-runtime).
 
@@ -394,8 +383,8 @@ what was measured is in [MEASUREMENTS.md](MEASUREMENTS.md) and on
 
 Language models: litetune has export rules for the families in the table under
 [What it knows](#what-it-knows-that-a-shell-script-does-not) — FunctionGemma,
-Gemma 3, Gemma 4 E2B and E4B, Qwen 3, Qwen 2.5, Qwen 3.5, MiniCPM5 and
-Granite 4.1 — and the twelve checkpoints measured end to end are listed under
+Gemma 3 270M and 1B, Gemma 4 E2B and E4B, Qwen3 0.6B and 1.7B, Qwen2.5 0.5B and
+1.5B Instruct, Qwen 3.5, MiniCPM5 1B and Granite 4.1 3B — and the twelve checkpoints measured end to end are listed under
 [Limits on the numbers](#limits-on-the-numbers). One embedding model,
 EmbeddingGemma 2:
 
@@ -812,10 +801,11 @@ float32 bundle 0.0183 below it.
 
 Any task shaped as prompt → completion is the walkthrough above. Two tasks get more
 from litetune: a tool-calling model whose tools the runtime renders, and a decision
-model that picks one of a fixed list of options, abstention included — as its own
-`.litertlm`, as a [LoRA file on a shared base](#decisions-as-lora-files-on-one-base-experimental),
-or on EmbeddingGemma 2, an embedding model. Robot actions are not a task litetune
-has yet: [Not built yet](#not-built-yet).
+model that picks one of a fixed list of options — as its own `.litertlm`, abstention
+included, as a [LoRA file on a shared base](#decisions-as-lora-files-on-one-base-experimental),
+or on EmbeddingGemma 2, an embedding model, where abstaining is the app's
+calibration and `verify` reports it ungated. Robot actions are not a task litetune
+0.11.0 has: [Not built yet](#not-built-yet).
 
 ### Tool calling through the runtime
 
@@ -1216,8 +1206,9 @@ What has and has not been measured
 
 A `.litertlm` per recipe is the walkthrough above. Besides it: an ONNX folder for
 onnxruntime-genai, a decision delivered as a LoRA file on one shared base, a
-file compiled for an NPU — a language model's generation bundle for a Qualcomm
-NPU, an EmbeddingGemma 2 file for a Qualcomm or an Intel one — and `towers`, which
+file compiled for an NPU — a generation bundle for a Qualcomm NPU, of four
+language-model checkpoints, and an EmbeddingGemma 2 file for a Qualcomm or an
+Intel one — and `towers`, which
 drops Gemma 4's vision and audio towers from a bundle or adds them.
 
 ### An ONNX folder for onnxruntime-genai: `convert onnx`
@@ -1306,7 +1297,7 @@ Its slots are sized layer by layer: the full-attention layers have a head size o
 values and have no k or v projection, so they get q and o slots only (200 slots
 at any rank). And its base carries the vision encoder, exported as `convert
 litertlm` exports a checkpoint trained on pictures; a picture through such a base
-was measured on a CPU outside litetune, and in no app (*Pictures*, below).
+was measured on a CPU outside litetune, and in no app ([Pictures](#pictures), above).
 Other families are refused by name: Gemma 4 E4B and the
 larger variants, and Granite 4.1, have not been exported with slots.
 
@@ -1402,9 +1393,11 @@ took 51 ms once its adapter had been used.
 
 ### NPU targets
 
-`convert litertlm --npu` compiles for one SoC at a time: a generation bundle of a
-language model for a Qualcomm NPU, and an EmbeddingGemma 2 file for a Qualcomm or
-an Intel NPU. `verify --backend npu` measures what it wrote on the device.
+`convert litertlm --npu <SoC>` writes one file per SoC, and `--npu` repeats to
+compile for several in one run: a generation bundle for a Qualcomm NPU, for the four
+language-model checkpoints it accepts (below), and an EmbeddingGemma 2 file for a
+Qualcomm or an Intel NPU. A Qualcomm compile runs on Linux x86-64, an Intel one on
+Windows x64. `verify --backend npu` measures what it wrote on the device.
 
 #### A generation bundle for a Qualcomm NPU: `convert litertlm --npu`
 
@@ -1604,7 +1597,7 @@ litetune verify --model ./out/int8-npu-PTL/model.litertlm --reference ./tuned/mo
   `ssh`, on a Core Ultra X7 358H: the beans image
   checkpoint's PTL file scored 0.9347 on the 10-shot decider against 0.9287 for the float32
   reference and 0.8273 for Google's PTL file, 52.3 ms per picture; at 300 held-out pictures
-  the gate was inconclusive. No LNL file has been converted or run by litetune.
+  the gate was inconclusive. No LNL image file has been converted or run by litetune.
 
 ##### On a Qualcomm phone: `verify --backend npu`
 
@@ -2241,16 +2234,8 @@ output.
 
 ### Not built yet
 
-- **Nothing here configures the app that loads the bundle.** An app targeting
-  API 31+ must declare `<uses-native-library android:name="libOpenCL.so"
-  android:required="false"/>` (plus the `-pixel`/`-car` names the loader also
-  tries) or the runtime reports "Can not find OpenCL library on this device":
-  in that case it is the missing declaration, not the device — though the
-  same string covers devices with no public OpenCL at all. Set an output cap
-  and a `maxNumTokens`: the bundle's KV cache is 4096 and a run that does not
-  stop fills it (13 of 20 GPU rows ran to 3,500 `<pad>` tokens and 53 s each
-  before the fp32 fix; capping at 1024 cut that to 6 s by cutting the garbage,
-  not by fixing it). And give `EngineConfig.cacheDir` a writable directory.
+- **Nothing here configures the app that loads the bundle**: see
+  [Load it in your app](#load-it-in-your-app).
 - **Decoding parameters reach only one side.** litetune passes none to the
   device, so the reference is held to an explicit token limit while the device
   runs to the runtime's own. The manifest says so and counts unterminated
@@ -2583,6 +2568,45 @@ never stopped:
 [`tests/test_tune_resume_torch.py`](tests/test_tune_resume_torch.py), an
 opt-in test on a two-layer model with torch as `envs.TRAIN` pins it.
 EmbeddingGemma 2 runs keep no checkpoint and refuse `--resume`.
+
+### Which rows were wrong
+
+The manifest carries scores, never your rows. Add `--dump-rows rows.jsonl` to
+step 4 and `verify` also writes every scored held-out row to that file, one JSON
+object per line: `index` (0-based, counting the non-blank lines of `--data`;
+the split format has no row id), `prompt`, `target`,
+each side's answer and verdict under `candidate` and `reference` (`text`,
+`correct`, and for `tool-call` the `call` it was read as and `name_correct`; on
+the tool path both sides also list `calls` -- what the runtime returned for the
+candidate, what litetune read from the reference's text -- and the candidate
+says why the runtime gave no reply), `same_answer`, `same_verdict` and
+`candidate_wrong`. On the text and tool paths `correct` is the verdict the
+scores were counted from. To see the converted model's misses:
+
+```bash
+jq -c 'select(.candidate_wrong)' rows.jsonl
+```
+
+The file stays local: the manifest records its path, sha256 and counts, and the
+summary prints one line pointing at it. Before anything runs, `verify` refuses
+a path that already exists (a dangling link included) or whose directory does
+not. Whether the directory can be written is found out only at the end, when
+the file is written there under a temporary name; it is then published by a
+hard link, so it appears whole or not at all and never over another file. A
+filesystem without hard links refuses that, and the run's verdict stands either
+way, with the reason in the manifest and the summary.
+
+A decision checkpoint writes every held-out row with `in_scope` and each side's
+`top_option`, `top_probability`, `answer` (null where it abstains),
+`top_correct` and `correct`. `top_correct` is what `accuracy` counts: the top
+option is the target. `correct` is what the application does, which is not the
+same counter: on an in-scope row the answer is the target, so an abstention is
+not correct; on an out-of-scope row the answer is an abstention or the none
+option, the rows the manifest counts as `out_of_scope_rejected` (with a fitted
+abstain rule) or `out_of_scope_sent_to_none` (without one). `candidate` is null
+on rows the runtime did not score (`--engine-rows`). An EmbeddingGemma 2
+checkpoint refuses the flag: its deciders return whether each row was answered
+correctly, not the option it was answered with.
 
 ### Exit codes
 

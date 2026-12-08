@@ -26,7 +26,7 @@ class RuntimesStrip extends StatelessComponent {
     ('LiteRT-LM', "Google's on-device LLM runtime"),
     (
       'onnxruntime-genai',
-      'Runs the folders convert onnx writes, on the CPU: Gemma 3 270M/1B, '
+      'Loads, on the CPU, the folders convert onnx writes for Gemma 3 270M/1B, '
           'Qwen3 0.6B/1.7B, Qwen2.5 0.5B/1.5B Instruct',
     ),
   ];

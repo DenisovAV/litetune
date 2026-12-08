@@ -73,8 +73,8 @@ const String kLandingTitle =
 
 const String kLandingDescription =
     'Open-source CLI: fine-tune Gemma, Qwen and other small LLMs (full or '
-    'LoRA), convert for on-device LiteRT-LM or onnxruntime-genai, check vs '
-    'the float model.';
+    'LoRA), convert for on-device LiteRT-LM or for onnxruntime-genai, check '
+    'vs float model.';
 
 const String kChangelogTitle = 'litetune changelog — releases and fixes';
 

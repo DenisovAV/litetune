@@ -42,7 +42,15 @@ String _between(String text, String from, String to) {
 /// part of their section.
 String _sectionsNaming(String text, String name) {
   final heading = RegExp(r'^(#{2,6}) (.*)$', multiLine: true);
-  final all = heading.allMatches(text).toList();
+  // Not a `## ` line inside a fenced block: those are shell comments.
+  final fences = [
+    for (final m in RegExp(r'^```', multiLine: true).allMatches(text)) m.start,
+  ];
+  bool fenced(int at) => fences.where((f) => f < at).length.isOdd;
+  final all = [
+    for (final m in heading.allMatches(text))
+      if (!fenced(m.start)) m,
+  ];
   final out = StringBuffer();
   for (var i = 0; i < all.length; i++) {
     final level = all[i].group(1)!.length;

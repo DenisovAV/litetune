@@ -20,8 +20,8 @@ class Tasks extends StatelessComponent {
 
   static const tasks =
       'any prompt → completion; tool calling through the runtime; decisions, '
-      'one of a fixed list of options with abstention, on a language model or '
-      'on EmbeddingGemma 2';
+      'one of a fixed list of options, on a language model (abstention '
+      'included) or on EmbeddingGemma 2';
 
   static const inputs =
       'text; pictures, for Gemma 4 E2B and EmbeddingGemma 2; 16 kHz WAV audio '
@@ -37,25 +37,32 @@ class Tasks extends StatelessComponent {
     return section(classes: 'row', [
       h2(classes: 'label', [Component.text(heading)]),
       div(classes: 'defs', [
-        _row('Task', tasks, tasksAnchor),
-        _row('Input', inputs, inputsAnchor),
+        _row('Task', tasks, tasksAnchor, 'tasks in the README'),
+        _row('Input', inputs, inputsAnchor, 'inputs in the README'),
       ]),
     ]);
   }
 
-  static Component _row(String term, String text, String anchor) =>
-      div(classes: 'def', [
-        div(classes: 'def-term', [Component.text(term)]),
-        div(classes: 'def-value', [
-          Component.text(text),
-          span(classes: 'qualifier', [
-            Component.text(' — '),
-            a(
-              href: readmeLink(anchor),
-              attributes: const {'target': '_blank', 'rel': 'noopener'},
-              [Component.text('in the README')],
-            ),
-          ]),
-        ]),
-      ]);
+  /// The `.defs`/`.def*`/`.qualifier` rules are `Formats`'s `@css`, which the
+  /// static build collects for every page; `test/tasks_test.dart` checks they
+  /// are still defined there.
+  static Component _row(
+    String term,
+    String text,
+    String anchor,
+    String linkText,
+  ) => div(classes: 'def', [
+    div(classes: 'def-term', [Component.text(term)]),
+    div(classes: 'def-value', [
+      Component.text(text),
+      span(classes: 'qualifier', [
+        Component.text(' — '),
+        a(
+          href: readmeLink(anchor),
+          attributes: const {'target': '_blank', 'rel': 'noopener'},
+          [Component.text(linkText)],
+        ),
+      ]),
+    ]),
+  ]);
 }
