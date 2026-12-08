@@ -1325,6 +1325,14 @@ def test_no_certifiable_threshold_fails_the_gate_not_the_harness(split, tmp_path
     assert not any(
         c["outcome"] == "failed" for c in fields["checks"]["checks"] if c["name"] != CERTIFY_CHECK
     )
+    # What bundle reads from this manifest: the section, and the decision it is.
+    from litetune.cli import _decision_payload
+    from litetune.decision_verify import decision_of_section
+
+    manifest = json.loads(json.dumps({**fields, "status": status}, default=str))
+    payload = _decision_payload(manifest)
+    assert payload is not None and payload["abstain_below"] is None
+    assert decision_of_section(payload).digest() == fields["decision"]["decision_sha256"]
 
 
 def test_the_kl_and_the_paired_difference_are_reported(split, tmp_path):

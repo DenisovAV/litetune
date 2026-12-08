@@ -455,9 +455,9 @@ def _not_certified(c: Certification, certification_rows: int) -> str:
     head = (
         f"no certifiable threshold: no abstention threshold could be shown, with "
         f"{1 - CERTIFY_DELTA:.0%} confidence, to keep the error on answered rows within "
-        f"{ERROR_BUDGET:.0%}. It is certified on {certification_rows} of the in-scope calibration "
-        f"rows, the {1 - TEMPERATURE_SHARE:.0%} the temperature is not fitted on, of which "
-        f"{c.rows} can answer"
+        f"{ERROR_BUDGET:.0%}. Certification was tried on {certification_rows} of the in-scope "
+        f"calibration rows, a fixed {1 - TEMPERATURE_SHARE:.0%} of them, of which {c.rows} can "
+        "answer"
     )
     if c.rows == 0:
         why = "; every one of them has the none_option as its top option"

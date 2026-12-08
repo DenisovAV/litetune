@@ -7,6 +7,9 @@ outside calibration, which stands in for the population: "above budget" means it
 those rows exceeds 5 %. MEASUREMENTS ("The abstain threshold, certified") reports this
 script's output.
 
+For a decision without a none_option (every pool MEASUREMENTS reports): it calls `fit` with
+`none_index=None` and counts no row as sent to one.
+
 Input: JSON lines with "scores" (one per option) and "target" (an option id), and the option
 ids in order, from the --meta file's "options". Pass several files to pool them (E5 wrote
 calibration and test files).
