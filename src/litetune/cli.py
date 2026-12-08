@@ -594,13 +594,16 @@ def _add_verify(sub) -> None:
         "--float-twin",
         type=Path,
         help=(
-            "decision checkpoints, and any checkpoint with --lora-file: a --recipe none export "
-            "of the same checkpoint (of the same base, with --lora-file). Its per-token scores "
-            "are compared with the reference's, and more than 1e-3 nats apart is refused: the "
-            "check that the runtime's scoring method is right on this runtime. "
-            "Required for a family other than Gemma 3 text, the one the method was measured on "
-            "without a twin, and with --lora-file on a base with MLP slots, which convert "
-            "litertlm --lora-slots exports by default: there the twin shows the runtime binds them"
+            "a decision checkpoint: a --recipe none export of the same checkpoint, whose "
+            "per-token option scores are compared with the reference's and refused beyond the "
+            "family's tolerance (1e-3 nats by default): the check that the runtime's scoring "
+            "method is right on this runtime. Required for a family other than Gemma 3 text, the "
+            "one the method was measured on without a twin. With --lora-file: the --recipe none "
+            "export of the same slotted base, given the file too; it is compared with the "
+            "reference token by token on a few held-out rows (their completions, for a generative "
+            "checkpoint), which shows the base plus the file computes the merged function. "
+            "Required for a base with MLP slots, which convert litertlm --lora-slots exports by "
+            "default"
         ),
     )
     verify.add_argument(

@@ -1,8 +1,8 @@
 # ruff: noqa: F811 -- `split`, imported from test_decision_verify, is a fixture parameter here
 """A LoRA file on a generative checkpoint: verify's probe, the generation scripts, the bundle copy.
 
-The probe (`decision_verify.verify_lora_generation`) scores a few held-out rows'
-own completions with the scoring scripts the decision path uses, answered here
+The probe (`decision_verify.verify_lora_generation`) scores a few held-out
+prompts on those rows' completions with the scoring scripts the decision path uses, answered here
 by `test_decision_verify`'s fake environments; the generation scripts run their
 own source against a stand-in `litert_lm` that logs what each call was handed.
 """
@@ -64,16 +64,18 @@ def twin_of(base: dict[str, Any]) -> dict[str, Any]:
 
 
 def test_the_probe_takes_the_first_rows_with_a_target_and_each_target_once():
-    rows, options = generation_probe_targets(
+    rows, options, own = generation_probe_targets(
         ["a", "b", "c", "d", "e", "f"], [None, "x", " ", "x", "y", "z"]
     )
 
     assert rows == ["b", "d", "e", "f"][:GENERATION_PROBE_ROWS]
     assert options == ["x", "y", "z"]
+    # Each row's own completion, by index into the shared targets.
+    assert own == [0, 0, 1, 2][:GENERATION_PROBE_ROWS]
 
 
 def test_a_long_target_is_cut():
-    _, options = generation_probe_targets(["a"], ["w" * (GENERATION_PROBE_CHARS + 50)])
+    _, options, _ = generation_probe_targets(["a"], ["w" * (GENERATION_PROBE_CHARS + 50)])
 
     assert options == ["w" * GENERATION_PROBE_CHARS]
 
@@ -310,12 +312,15 @@ def fake_litert_lm(monkeypatch):
 
 
 @pytest.mark.parametrize("runtime_rendered", [True, False])
-def test_every_prompt_is_answered_with_the_file(fake_litert_lm, tmp_path, runtime_rendered):
+def test_every_prompt_is_answered_with_the_file(
+    fake_litert_lm, tmp_path, runtime_rendered, monkeypatch
+):
     ns = evaluate._litertlm_script()
     spec = {"lora_file": "/x/task.lora.tflite", "lora_rank": 16, "backend": "cpu"}
     log: list[Any] = []
-    ns["text_from_conversation"] = lambda runner, message: "answer"
-    ns["text_from_session"] = lambda runner, prompt: "answer"
+    # The namespace is cached for the session: patched, so it is put back.
+    monkeypatch.setitem(ns, "text_from_conversation", lambda runner, message: "answer")
+    monkeypatch.setitem(ns, "text_from_session", lambda runner, prompt: "answer")
     out = (tmp_path / "rows.jsonl").open("w")
     for i in range(2):
         ns["score_one"](_Engine(log), runtime_rendered, i, "p", out, lora=ns["lora_kwargs"](spec))
@@ -328,10 +333,10 @@ def test_every_prompt_is_answered_with_the_file(fake_litert_lm, tmp_path, runtim
     assert [r["text"] for r in rows] == ["answer", "answer"]
 
 
-def test_without_a_file_no_lora_argument_is_passed(fake_litert_lm, tmp_path):
+def test_without_a_file_no_lora_argument_is_passed(fake_litert_lm, tmp_path, monkeypatch):
     ns = evaluate._litertlm_script()
     log: list[Any] = []
-    ns["text_from_conversation"] = lambda runner, message: "answer"
+    monkeypatch.setitem(ns, "text_from_conversation", lambda runner, message: "answer")
     with (tmp_path / "rows.jsonl").open("w") as out:
         ns["score_one"](_Engine(log), True, 0, "p", out, lora=ns["lora_kwargs"]({}))
 
@@ -346,3 +351,373 @@ def test_the_request_carries_no_rank_until_verify_reads_the_base(tmp_path):
 
     assert request.lora_rank is None
     assert replace(request, lora_rank=4).lora_rank == 4
+
+
+# ---------------------------------------------------------------------------
+# the probe's refusals: each says why, none crashes, none passes
+# ---------------------------------------------------------------------------
+
+
+def _with_twin(s, tmp_path, lora_file, base, **kwargs):
+    twin = tmp_path / "twin.litertlm"
+    twin.write_bytes(b"twin")
+    return generation_job(s, tmp_path, lora_file, base, float_twin=twin, **kwargs)
+
+
+def test_a_float_twin_that_scores_nan_fails(split, tmp_path, adapter):
+    """`max` drops a NaN; the comparison must not."""
+    from test_decision_verify import default_scores
+
+    lora_file, base = adapter
+    s = split()
+    runtime = FakeScoringEnv("runtime", report_extra=bound())
+
+    def scores(i, prompt, option, ids):
+        values = default_scores(i, prompt, option, ids)
+        return [float("nan")] * len(values) if runtime.engine_runs == 2 else values
+
+    runtime.scores = scores
+    job = _with_twin(s, tmp_path, lora_file, base, runtime_env=runtime)
+
+    checks, fields, _, _ = probe(job, {**s["record"], **adapter_record(lora_file)})
+
+    assert (checks[-1].name, checks[-1].outcome) == (LORA_FUNCTION_CHECK, Outcome.FAILED)
+    assert "not finite" in checks[-1].detail
+    assert "twin" not in fields
+
+
+@pytest.mark.parametrize(
+    ("train", "runtime", "name", "said"),
+    [
+        ({"skip_rows": {1}}, {}, LORA_FUNCTION_CHECK, "the reference: 1 of 4 probe rows"),
+        ({}, {"skip_for_run": {1: {0}}}, LORA_CHECK, "the runtime: 1 of 4 probe rows"),
+        ({}, {"skip_for_run": {2: {2}}}, LORA_FUNCTION_CHECK, "the float twin: 1 of 4"),
+        ({}, {"report_extra": {**bound(), "cont_ids": [[9]]}}, LORA_CHECK, "tokenises"),
+    ],
+)
+def test_a_probe_run_that_left_something_out_fails_with_its_reason(
+    split, tmp_path, adapter, train, runtime, name, said
+):
+    lora_file, base = adapter
+    s = split()
+    job = _with_twin(
+        s,
+        tmp_path,
+        lora_file,
+        base,
+        train_env=FakeScoringEnv("train", **train),
+        runtime_env=FakeScoringEnv("runtime", **{"report_extra": bound(), **runtime}),
+    )
+
+    checks, _, _, _ = probe(job, {**s["record"], **adapter_record(lora_file)})
+
+    assert (checks[-1].name, checks[-1].outcome) == (name, Outcome.FAILED)
+    assert said in checks[-1].detail
+
+
+def test_a_twin_that_did_not_bind_the_file_fails_the_function_check(split, tmp_path, adapter):
+    lora_file, base = adapter
+    s = split()
+    runtime = FakeScoringEnv("runtime", report_extra=bound())
+    job = _with_twin(s, tmp_path, lora_file, base, runtime_env=runtime)
+    real_run = runtime.run
+
+    def run(argv, timeout=None, env=None):
+        done = real_run(argv, timeout, env)
+        if runtime.engine_runs == 2:
+            spec = json.loads(Path(argv[2]).read_text(encoding="utf-8"))
+            report = json.loads(Path(spec["report"]).read_text(encoding="utf-8"))
+            report["lora"] = probe_record(0.0)
+            Path(spec["report"]).write_text(json.dumps(report), encoding="utf-8")
+        return done
+
+    runtime.run = run
+
+    checks, _, _, _ = probe(job, {**s["record"], **adapter_record(lora_file)})
+
+    assert (checks[-1].name, checks[-1].outcome) == (LORA_FUNCTION_CHECK, Outcome.FAILED)
+    assert checks[-1].detail.startswith("the float twin ")
+
+
+def probe_record(effect):
+    return bound(effect)["lora"]
+
+
+def test_a_missing_model_file_is_refused_before_anything_runs(split, tmp_path, adapter):
+    lora_file, base = adapter
+    s = split()
+    job = generation_job(s, tmp_path, lora_file, base, float_twin=tmp_path / "absent.litertlm")
+
+    checks, _, rank, _ = probe(job, {**s["record"], **adapter_record(lora_file)})
+
+    assert (
+        rank is None and "--float-twin" in checks[0].detail and "is not a file" in checks[0].detail
+    )
+    assert job.train_env.specs == [] and job.runtime_env.specs == []
+
+
+def test_a_looser_twin_tolerance_is_said_with_its_reason(split, tmp_path, adapter):
+    lora_file, base = adapter
+    s = split()
+    job = _with_twin(
+        s, tmp_path, lora_file, base, twin_tolerance=5e-2, twin_tolerance_reason="measured so"
+    )
+
+    checks, _, _, limitations = probe(job, {**s["record"], **adapter_record(lora_file)})
+
+    assert checks[-1].outcome is Outcome.PASSED
+    assert any("held to 0.05" in said and "measured so" in said for said in limitations)
+
+
+def test_only_each_rows_own_completion_is_compared(split, tmp_path, adapter):
+    """A target scored on another row's prompt is off the distribution the file was trained on:
+    the twin is held to the tolerance on each row's own completion only."""
+    from test_decision_verify import default_scores
+
+    lora_file, base = adapter
+    s = split()
+    runtime = FakeScoringEnv("runtime", report_extra=bound())
+
+    def scores(i, prompt, option, ids):
+        values = default_scores(i, prompt, option, ids)
+        # The twin run: every row's score on "fear" (row 1's own target) moved, except row 1's.
+        if runtime.engine_runs == 2 and option == "fear" and i != 1:
+            return [v + 0.5 for v in values]
+        return values
+
+    runtime.scores = scores
+    job = _with_twin(s, tmp_path, lora_file, base, runtime_env=runtime)
+
+    checks, fields, _, _ = probe(job, {**s["record"], **adapter_record(lora_file)})
+
+    assert checks[-1].outcome is Outcome.PASSED, checks[-1].detail
+    assert fields["twin"]["max_abs_token"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# the generation script's main: the file on every runner, its binding probed there
+# ---------------------------------------------------------------------------
+
+
+def _lora_runtime(monkeypatch, effect=0.25):
+    """test_evaluate's fake runtime, taught LiteRT-LM 0.20.0's LoRA arguments and scoring."""
+    import test_evaluate
+
+    real = test_evaluate._fake_litert_lm
+
+    def fake(*args, **kwargs):
+        engines = real(*args, **kwargs)
+        module = sys.modules["litert_lm"]
+
+        class LoraConfig:
+            def __init__(self, lora_path):
+                self.lora_path = lora_path
+
+        class LoraRankConfig:
+            def __init__(self, lora_rank):
+                self.lora_rank = lora_rank
+
+        module.LoraConfig = LoraConfig
+        module.LoraRankConfig = LoraRankConfig
+        return engines
+
+    def run_prefill(self, texts):
+        # What the fake's own run_prefill keeps, for a session that answers.
+        self._prompt = texts[0]
+        self.prefilled = list(texts)
+
+    def run_text_scoring(self, targets, store_token_lengths=False):
+        shift = effect if self.kwargs.get("lora_config") is not None else 0.0
+        return types.SimpleNamespace(token_scores=[[-1.0 + shift, -2.0 + shift]])
+
+    monkeypatch.setattr(test_evaluate, "_fake_litert_lm", fake)
+    monkeypatch.setattr(test_evaluate._FakeRunner, "run_prefill", run_prefill, raising=False)
+    monkeypatch.setattr(
+        test_evaluate._FakeRunner, "run_text_scoring", run_text_scoring, raising=False
+    )
+    return test_evaluate
+
+
+@pytest.mark.parametrize("engine_per_prompt", [False, True])
+def test_main_answers_every_prompt_with_the_file_and_probes_it(
+    tmp_path, monkeypatch, engine_per_prompt
+):
+    test_evaluate = _lora_runtime(monkeypatch)
+    report = tmp_path / "report.json"
+    lora_file = str(tmp_path / "task.lora.tflite")
+
+    rows, engines = test_evaluate._run_script(
+        tmp_path,
+        ["one", "two"],
+        monkeypatch=monkeypatch,
+        report=report,
+        engine_per_prompt=engine_per_prompt,
+        extra={"lora_file": lora_file, "lora_rank": 16},
+    )
+
+    assert [r["text"] for r in rows] == ["answer to one", "answer to two"]
+    assert all(e.kwargs["lora_rank_config"].lora_rank == 16 for e in engines)
+    runners = [r for e in engines for r in e.runners]
+    answering = [r for r in runners if not hasattr(r, "prefilled")]
+    probing = [r for r in runners if hasattr(r, "prefilled")]
+    assert len(answering) == 2
+    assert all(r.kwargs["lora_config"].lora_path == lora_file for r in answering)
+    # The probe: with the file, without it, without it again; on Engines of
+    # their own when every prompt gets one.
+    assert [r.kwargs.get("lora_config") is not None for r in probing] == [True, False, False]
+    assert len(engines) == (2 + 3 if engine_per_prompt else 1)
+    said = json.loads(report.read_text())["lora"]
+    assert said["file"] == lora_file and said["rank"] == 16
+    assert said["effect_nats"] == pytest.approx(0.25) and said["repeat_nats"] == 0.0
+    assert evaluate.lora_unbound(json.loads(report.read_text()), "x") is None
+
+
+def test_main_without_a_file_probes_nothing(tmp_path, monkeypatch):
+    test_evaluate = _lora_runtime(monkeypatch)
+    report = tmp_path / "report.json"
+
+    _, engines = test_evaluate._run_script(
+        tmp_path, ["one"], monkeypatch=monkeypatch, report=report
+    )
+
+    assert not any(hasattr(r, "prefilled") for e in engines for r in e.runners)
+    assert "lora" not in json.loads(report.read_text())
+    assert "lora_rank_config" not in engines[0].kwargs
+
+
+class _ScriptEnv:
+    """A runtime environment that runs the generation script's main in this process."""
+
+    name = "runtime"
+    requirements: tuple[str, ...] = ()
+
+    def __init__(self, monkeypatch, effect):
+        self.monkeypatch, self.effect, self.specs = monkeypatch, effect, []
+
+    def provision(self, events=None, force=False):
+        return Path("/nonexistent")
+
+    def system_requirements_on(self):
+        return ()
+
+    def run(self, argv, timeout=None, env=None):
+        import subprocess
+
+        spec = json.loads(Path(argv[2]).read_text(encoding="utf-8"))
+        self.specs.append(spec)
+        _lora_runtime(self.monkeypatch, self.effect)
+        import test_evaluate
+
+        test_evaluate._fake_litert_lm(self.monkeypatch)
+        ns = evaluate._litertlm_script()
+        self.monkeypatch.setitem(ns, "bundle_sampler", lambda path: None)
+        ns["main"](argv[2])
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+
+@pytest.mark.parametrize(("effect", "unbound"), [(0.25, False), (0.0, True)])
+def test_the_backend_refuses_answers_the_file_was_not_shown_to_reach(
+    tmp_path, monkeypatch, effect, unbound
+):
+    env = _ScriptEnv(monkeypatch, effect)
+    backend = evaluate.LiteRtLmBackend(
+        model=tmp_path / "base.litertlm",
+        env=env,
+        auto_provision=False,
+        lora_file=tmp_path / "task.lora.tflite",
+        lora_rank=4,
+    )
+
+    generations = backend.generate(["one", "two"])
+
+    (spec,) = env.specs
+    assert spec["lora_file"] == str((tmp_path / "task.lora.tflite").absolute())
+    assert spec["lora_rank"] == 4
+    if unbound:
+        assert all(
+            g.harness_error and "not shown to be bound" in g.harness_error for g in generations
+        )
+    else:
+        assert [g.text for g in generations] == ["answer to one", "answer to two"]
+        assert all(g.harness_error is None for g in generations)
+
+
+# ---------------------------------------------------------------------------
+# the tool path's script: the file on every conversation, its binding probed
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("effect", "bound_"), [(0.25, True), (0.0, False)])
+def test_the_tool_path_script_attaches_and_probes_the_file(tmp_path, monkeypatch, effect, bound_):
+    import test_toolpath
+
+    runtime = test_toolpath.FakeRuntime(
+        replies=[test_toolpath._reply("set_colour", {"colour": "red"})]
+    )
+    real = test_toolpath._fake_litert_lm
+    sessions: list[dict] = []
+
+    def fake(rt):
+        module = real(rt)
+
+        class Session:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                sessions.append(kwargs)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return None
+
+            def run_prefill(self, texts):
+                return None
+
+            def run_text_scoring(self, targets, store_token_lengths=False):
+                shift = effect if self.kwargs.get("lora_config") is not None else 0.0
+                return types.SimpleNamespace(token_scores=[[-1.0 + shift]])
+
+        module.Engine.create_session = lambda self, **kwargs: Session(**kwargs)
+        module.LoraConfig = lambda lora_path: types.SimpleNamespace(lora_path=lora_path)
+        module.LoraRankConfig = lambda lora_rank: types.SimpleNamespace(lora_rank=lora_rank)
+        return module
+
+    monkeypatch.setattr(test_toolpath, "_fake_litert_lm", fake)
+    lora_file = str(tmp_path / "task.lora.tflite")
+
+    code, out = test_toolpath._run(runtime, tmp_path, monkeypatch, lora_file=lora_file, lora_rank=8)
+
+    assert code == 0
+    assert all(c["lora_config"].lora_path == lora_file for c in runtime.conversations)
+    assert sys.modules["litert_lm"].engine_args["lora_rank_config"].lora_rank == 8
+    assert [s.get("lora_config") is not None for s in sessions] == [True, False, False]
+    device = json.loads(out.read_text())["device"]
+    assert (toolpath_unbound(device) is None) is bound_
+
+
+def toolpath_unbound(device):
+    return evaluate.lora_unbound(device, "the tool path's runtime")
+
+
+def test_the_tool_path_probe_passes_the_file_and_rank_to_its_script(tmp_path):
+    backend = toolpath.ToolPathBackend(
+        model=tmp_path / "base.litertlm",
+        declarations=[{"type": "function"}],
+        lora_file=tmp_path / "task.lora.tflite",
+        lora_rank=8,
+    )
+    captured = {}
+
+    class Probe(toolpath.ToolPathProbe):
+        def observe(self, *args, **kwargs):
+            captured["probe"] = self
+            raise toolpath.ToolPathError("stop here")
+
+    import unittest.mock
+
+    with unittest.mock.patch.object(toolpath, "ToolPathProbe", Probe):
+        backend.generate(["p"])
+
+    probe = captured["probe"]
+    assert (probe.lora_file, probe.lora_rank) == (tmp_path / "task.lora.tflite", 8)

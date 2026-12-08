@@ -644,7 +644,8 @@ def generative(manifest: dict[str, Any], declarations: str | None = None) -> dic
     """`manifest` as a generative verify writes it: no `decision`, the scorer and the mode."""
     out = {k: v for k, v in manifest.items() if k != "decision"}
     out["scorer"] = {"name": "exact-text", "means": "..."}
-    # The shape of a real generative manifest (verify --lora-file, 2026-12-08).
+    # The keys verify writes: `harness.prompt_mode` and `harness.prompt_mode_decision`
+    # (verify.py, `run_verify`), `scorer` (`_Run`).
     out["harness"] = {
         "prompt_mode": "runtime_rendered",
         "prompt_mode_decision": {"prompt_mode": "runtime_rendered", "source": "checkpoint"},
@@ -689,28 +690,62 @@ def test_a_decision_copy_carries_no_generation_field(tmp_path):
     assert result.record["generation_written"] is False
 
 
-def test_the_mode_is_read_from_the_decision_when_the_harness_does_not_name_it(tmp_path):
-    lora_file, base_artifact, manifest = measured(tmp_path)
-    manifest = generative(manifest)
-    del manifest["harness"]["prompt_mode"]
+@pytest.mark.parametrize("status", ["passed", "inconclusive"])
+def test_a_verified_manifest_with_neither_a_decision_nor_answers_is_refused(tmp_path, status):
+    """A decision run that stopped before reading its decision writes no `decision`, and no
+    generative run wrote `harness.prompt_mode`: shipped as verified, it would carry nothing."""
+    lora_file, base_artifact, manifest = measured(tmp_path, status)
+    manifest = {k: v for k, v in manifest.items() if k != "decision"}
+    env = HostEnv()
+    out = tmp_path / "out"
 
-    result, _ = bundle(base_artifact, lora_file, manifest, tmp_path / "out")
+    result, _ = bundle(base_artifact, lora_file, manifest, out, env)
 
-    assert result.metadata is not None
-    assert result.metadata["generation"]["prompt_mode"] == "runtime_rendered"
+    assert "no decision section and no generated answers" in refused(result, out)
+    assert env.calls == []
 
 
-def test_a_generative_manifest_that_says_nothing_of_the_mode_records_none(tmp_path):
-    lora_file, base_artifact, manifest = measured(tmp_path)
+def test_a_failed_run_that_measured_nothing_writes_the_copy_bare(tmp_path):
+    lora_file, base_artifact, manifest = measured(tmp_path, "failed_harness")
     manifest = {k: v for k, v in manifest.items() if k != "decision"}
 
     result, _ = bundle(base_artifact, lora_file, manifest, tmp_path / "out")
 
-    assert result.artifact is not None
-    copy = lora.read_adapter(result.artifact)
-    assert copy.metadata is not None
-    assert copy.metadata["generation"] == {
-        "prompt_mode": None,
-        "declarations_sha256": None,
-        "scorer": None,
-    }
+    assert result.metadata is not None
+    assert result.metadata["decision"] is None and "generation" not in result.metadata
+    assert result.record["generation_written"] is False
+
+
+def test_a_manifest_whose_file_was_never_measured_says_so(tmp_path):
+    lora_file, base_artifact, manifest = measured(tmp_path, "failed_harness")
+    manifest["lora"] = {}
+    out = tmp_path / "out"
+
+    result, _ = bundle(base_artifact, lora_file, manifest, out)
+
+    assert "verify did not get as far as measuring the LoRA file" in refused(result, out)
+
+
+@pytest.mark.parametrize(("status", "verified"), [("passed", True), ("failed_gate", False)])
+def test_a_generative_copy_is_announced_verified_only_when_verify_passed(
+    tmp_path, status, verified
+):
+    from litetune.events import EventStream
+
+    lora_file, base_artifact, manifest = measured(tmp_path, status)
+    manifest = generative(manifest)
+    events = EventStream(echo_json=False)
+    announced: list[dict[str, Any]] = []
+    events.artifact = lambda path, **kw: announced.append(kw)
+
+    bundle_adapter(
+        base_artifact,
+        lora_file,
+        manifest,
+        tmp_path / "out",
+        env=HostEnv(),
+        auto_provision=False,
+        events=events,
+    )
+
+    assert [a["verified"] for a in announced] == [verified]

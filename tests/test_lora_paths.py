@@ -914,7 +914,9 @@ def test_a_merged_reference_is_not_read_for_slots(split, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _generative_lora_run(tmp_path, monkeypatch, checks, *, rank=4, **request_kwargs):
+def _generative_lora_run(
+    tmp_path, monkeypatch, checks, *, rank=4, backends="fake", probe_real=False, **request_kwargs
+):
     """`run_verify` with `--lora-file` on a checkpoint without a decision, the file's probe
     answered by `checks` and both sides by canned text."""
     from conftest import FakeBackend
@@ -931,11 +933,22 @@ def _generative_lora_run(tmp_path, monkeypatch, checks, *, rank=4, **request_kwa
         seen.append((job, prompts, targets))
         return checks, {"rank_slots": rank}, rank, ["a probe limitation"]
 
+    if probe_real:
+        real = decision_verify_module.verify_lora_generation
+
+        def probe(job, record, prompts, targets, events):  # noqa: F811
+            seen.append((job, prompts, targets))
+            return real(job, record, prompts, targets, events)
+
     monkeypatch.setattr(decision_verify_module, "verify_lora_generation", probe)
     candidate = FakeBackend(texts=[r["target"] for r in rows])
+    # A tune run's directory: its record is what the file is checked against.
+    reference = tmp_path / "tuned-model"
+    reference.mkdir(exist_ok=True)
+    (reference / "litetune.json").write_text(json.dumps({"delivery": "adapter"}), "utf-8")
     request = VerifyRequest(
         model=tmp_path / "base.litertlm",
-        reference="org/reference",
+        reference=str(reference),
         data=data,
         lora_file=tmp_path / "task.lora.tflite",
         scorer="exact-text",
@@ -944,9 +957,9 @@ def _generative_lora_run(tmp_path, monkeypatch, checks, *, rank=4, **request_kwa
     )
     pair = BackendPair(
         candidate=candidate,
-        reference=FakeBackend(model="org/reference", texts=[r["target"] for r in rows]),
+        reference=FakeBackend(model=str(reference), texts=[r["target"] for r in rows]),
     )
-    return run_verify(request, backends=pair), seen, candidate, rows
+    return run_verify(request, backends=pair if backends else None), seen, candidate, rows
 
 
 def test_a_generative_lora_run_probes_the_file_then_generates(tmp_path, monkeypatch):
@@ -997,7 +1010,9 @@ def test_a_prerendered_checkpoint_is_not_probed(tmp_path, monkeypatch):
 
     assert result.status is Status.FAILED_HARNESS
     assert seen == [] and candidate.prompts_seen == []
-    assert any("trained runtime_rendered" in c["detail"] for c in result.manifest["checks"])
+    assert any(
+        "a pre-rendered prompt would get twice" in c["detail"] for c in result.manifest["checks"]
+    )
 
 
 def test_a_lora_file_on_the_npu_is_refused(tmp_path):
@@ -1012,6 +1027,57 @@ def test_a_lora_file_on_the_npu_is_refused(tmp_path):
     result = run_verify(request)
 
     assert result.status is Status.FAILED_HARNESS
+    assert any("compiles no LoRA slots" in c["detail"] for c in result.manifest["checks"])
+
+
+def test_the_rank_the_probe_read_reaches_the_backends(tmp_path, monkeypatch):
+    """Without backends given, `build_backends` gets the request with the base's slot rank."""
+    from conftest import FakeBackend
+
+    from litetune import verify as verify_module
+    from litetune.verify import BackendPair
+
+    seen: list[Any] = []
+
+    def build(request, declarations=None, pictures=None, audio=None):
+        seen.append(request)
+        rows = [{"prompt": f"classify {i}", "target": f"label_{i % 5}"} for i in range(40)]
+        texts = [r["target"] for r in rows]
+        return BackendPair(candidate=FakeBackend(texts=texts), reference=FakeBackend(texts=texts))
+
+    monkeypatch.setattr(verify_module, "build_backends", build)
+    passed = [Check.passed(LORA_CHECK, "bound")]
+
+    result, _, _, _ = _generative_lora_run(tmp_path, monkeypatch, passed, rank=8, backends=None)
+
+    (request,) = seen
+    assert request.lora_rank == 8
+    assert result.status is Status.PASSED, result.manifest["checks"]
+
+
+def test_the_probe_reads_each_rows_completion_and_the_limit(tmp_path, monkeypatch):
+    rows = [
+        {"prompt": f"p{i}", "completion": f"written {i}", "target": f"scored {i}"} for i in range(5)
+    ] + [{"prompt": "p5", "target": "only a target"}]
+    data = tmp_path / "rows.jsonl"
+    data.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    from litetune.verify import _lora_probe_rows
+
+    prompts, targets = _lora_probe_rows(data, None)
+    assert targets == [f"written {i}" for i in range(5)] + ["only a target"]
+    assert prompts == [r["prompt"] for r in rows]
+    assert _lora_probe_rows(data, 2) == (["p0", "p1"], ["written 0", "written 1"])
+
+
+def test_a_reference_without_a_training_record_is_refused_with_that_reason(tmp_path, monkeypatch):
+    from litetune import verify as verify_module
+
+    monkeypatch.setattr(verify_module, "read_training_record", lambda ref: None)
+    result, seen, candidate, _ = _generative_lora_run(tmp_path, monkeypatch, [], probe_real=True)
+
+    assert result.status is Status.FAILED_HARNESS
+    assert seen == [] and candidate.prompts_seen == []
+    assert any("has no litetune.json" in c["detail"] for c in result.manifest["checks"])
 
 
 @pytest.fixture

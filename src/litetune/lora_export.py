@@ -1261,9 +1261,9 @@ def base_media_flags(audio: bool) -> tuple[str, ...]:
     encoder too.
 
     Pictures alone are `convert`'s picture flags (`llm_images.EXPORT_FLAGS`). With
-    audio the task is the audio one (`llm_audio.EXPORT_FLAGS`), which exports the
-    vision encoder when asked rather than turning it off as `convert` does for an
-    audio checkpoint, with the picture budget kept.
+    audio: the audio task and encoder of `llm_audio.EXPORT_FLAGS`, but with
+    `--export_vision_encoder=True` where `convert` turns it off for an audio
+    checkpoint, and the picture budget of `llm_images.EXPORT_FLAGS`.
     """
     if not audio:
         return llm_images.EXPORT_FLAGS
@@ -1910,20 +1910,18 @@ DECISION_STATUSES = ("passed", "inconclusive")
 
 
 def _generation_of(manifest: Mapping[str, Any]) -> dict[str, Any]:
-    """What a generative verify manifest says an app must reproduce: the prompt mode, the
-    declarations' digest and the scorer, each `None` when the manifest does not say."""
+    """What a generative verify manifest says an app must reproduce, and the scorer.
+
+    The prompt mode verify generated in (`harness.prompt_mode`, which marks the
+    manifest generative, `bundle_adapter`), the declarations' digest, `None`
+    when it measured none, and the scorer's name.
+    """
     harness = manifest.get("harness")
     harness = harness if isinstance(harness, dict) else {}
-    # `verify` writes the mode it measured in as `harness.prompt_mode`, and the
-    # decision behind it as `harness.prompt_mode_decision.prompt_mode`.
-    decided = harness.get("prompt_mode_decision")
-    mode = harness.get("prompt_mode")
-    if mode is None and isinstance(decided, dict):
-        mode = decided.get("prompt_mode")
     scorer = manifest.get("scorer")
     scorer = scorer if isinstance(scorer, dict) else {}
     return {
-        "prompt_mode": mode,
+        "prompt_mode": harness.get("prompt_mode"),
         "declarations_sha256": harness.get("declarations_sha256"),
         "scorer": scorer.get("name"),
     }
@@ -1972,23 +1970,37 @@ def bundle_adapter(
     measured = manifest.get("lora") if isinstance(manifest.get("lora"), dict) else None
     model: dict[str, Any] = manifest["model"] if isinstance(manifest.get("model"), dict) else {}
     section = ((manifest.get("decision") or {}).get("section") or {}).get("payload")
-    # A decision manifest carries `decision`; a generative one (text, tool calls,
-    # pictures, audio) does not, and its copy carries `generation` instead.
+    # A decision manifest carries `decision` once verify read the decision; a
+    # generative one (text, tool calls, pictures, audio) carries the prompt mode
+    # it generated in (`harness.prompt_mode`, written once the answers were
+    # measured), and its copy carries `generation` instead. A manifest with
+    # neither stopped before measuring anything.
     is_decision = isinstance(manifest.get("decision"), dict)
+    harness = manifest.get("harness")
+    is_generation = (
+        not is_decision and isinstance(harness, dict) and harness.get("prompt_mode") is not None
+    )
     problems = []
     if status not in {s.value for s in Status}:
         problems.append(
             f"the verify manifest's status is {manifest.get('status')!r}, not one verify writes"
         )
     elif (
-        status in DECISION_STATUSES and is_decision and not (isinstance(section, dict) and section)
+        status in DECISION_STATUSES
+        and not is_generation
+        and not (isinstance(section, dict) and section)
     ):
         problems.append(
-            f"verify's status is {status} and its manifest carries no decision section: the "
-            "copy would ship as verified without the decision verify measured"
+            f"verify's status is {status} and its manifest carries no decision section and no "
+            "generated answers: the copy would ship as verified without what verify measured"
         )
     if measured is None:
         problems.append("the verify manifest measured no LoRA file (`verify --lora-file`)")
+    elif measured.get("sha256") is None:
+        problems.append(
+            f"verify did not get as far as measuring the LoRA file (status {status}): its "
+            "manifest records no digest of it"
+        )
     else:
         if hash_file(Path(lora_file)) != measured.get("sha256"):
             problems.append(f"{lora_file} is not the LoRA file verify measured")
@@ -2026,7 +2038,7 @@ def bundle_adapter(
         targets=tuple(targets),
     )
     with_decision = status in DECISION_STATUSES and is_decision
-    generation = None if is_decision else _generation_of(manifest)
+    generation = _generation_of(manifest) if is_generation else None
     metadata = lora.adapter_metadata(
         base,
         peft,

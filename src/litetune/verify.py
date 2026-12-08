@@ -255,7 +255,8 @@ class VerifyRequest:
     calibration: Path | None = None
     float_twin: Path | None = None
     # A LoRA file for `model`, a base exported with LoRA slots: attached to every
-    # session the runtime opens (`lora_export`).
+    # session and conversation the runtime opens, on the text and the tool path
+    # (`lora_export`).
     lora_file: Path | None = None
     # The base's slot rank, read from its section once the file was checked
     # against it; set by `run_verify`, never by a caller.
@@ -1877,8 +1878,9 @@ def _check_lora_generation(
         run.record(
             Check.failed(
                 decision_verify.LORA_CHECK,
-                "--lora-file is measured on checkpoints trained "
-                f"{PromptMode.RUNTIME_RENDERED.value}, and this one is {mode.value}",
+                f"--lora-file is measured with {PromptMode.RUNTIME_RENDERED.value} prompts, and "
+                f"this run's are {mode.value}: the file's probe sends its prompts through the "
+                "template the runtime renders, which a pre-rendered prompt would get twice",
             )
         )
         return None
@@ -1887,13 +1889,17 @@ def _check_lora_generation(
     except (OSError, ValueError) as exc:
         run.record(Check.failed(decision_verify.LORA_CHECK, f"the reference's record: {exc}"))
         return None
-    record = read[0] if read is not None else {}
+    if read is None:
+        run.record(
+            Check.failed(
+                decision_verify.LORA_CHECK,
+                f"{request.reference} has no litetune.json: a LoRA file is measured against the "
+                "checkpoint `tune --delivery adapter` wrote, which records the adapter it merged",
+            )
+        )
+        return None
+    record = read[0]
     _, rules = _model_rules(request)
-    device = "auto"
-    try:
-        device = device_setting(os.environ)
-    except DeviceSettingError:
-        pass
     job = DecisionVerify(
         model=request.model,
         reference=request.reference,
@@ -1904,10 +1910,10 @@ def _check_lora_generation(
         backend=request.backend,
         engine_per_prompt_reason=rules.engine_per_prompt_reason if rules else "",
         twin_tolerance=(rules.decision_twin_tolerance if rules else None) or TWIN_TOLERANCE,
+        twin_tolerance_reason=rules.decision_twin_tolerance_reason if rules else "",
         family=rules.family if rules else None,
         lora_file=request.lora_file,
         runtime_env=envs.RUNTIME,
-        device=device,
     )
     try:
         prompts, targets = _lora_probe_rows(request.data, request.limit)
@@ -2290,14 +2296,22 @@ def run_verify(
         )
 
     # -- a LoRA file on a base with slots ------------------------------------
-    # Before the generation: the file is checked against the base, shown bound,
-    # and on a base with MLP slots the float twin with the file is compared with
-    # the reference token by token (`decision_verify.verify_lora_generation`).
+    # Before the generation: the file is checked against the base and shown
+    # bound, and with --float-twin (required for a base with MLP slots) the twin
+    # with the file is compared with the reference token by token
+    # (`decision_verify.verify_lora_generation`).
     if request.lora_file is not None:
         rank = _check_lora_generation(run, request, decision.mode, events)
         if rank is None:
             return run.finish(Status.FAILED_HARNESS)
         request = replace(request, lora_rank=rank)
+        if pictures is not None or audio is not None:
+            run.limitation(
+                "the LoRA file's binding was shown in text sessions, on the engine that "
+                "generated as well; that the runtime applies it in a session sent a "
+                + ("picture" if pictures is not None else "clip")
+                + " rests on the generated answers alone"
+            )
 
     # Immediately before the generative candidate can open its GPU engine. The
     # decision path above disables caching instead, and never reaches here.

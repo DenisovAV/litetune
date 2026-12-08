@@ -70,6 +70,7 @@ from litetune.evaluate import (
     gpu_observed,
     gpu_unused,
     lora_spec,
+    lora_unbound,
     runtime_engine_spec,
     software_adapter,
     software_adapter_refusal,
@@ -388,6 +389,10 @@ def main():
             quiet()
         # Once the engine exists, which is when a GPU engine opens the GPU.
         at_engine = device_report()
+        # The LoRA file's binding on this engine, before the first prompt.
+        import contextlib
+
+        probed = lora_probe(spec, lambda: contextlib.nullcontext(engine))
         for index, prompt in enumerate(spec["prompts"]):
             # One conversation per prompt: each row is a first turn, the way
             # every other measurement in this project asks it.
@@ -432,6 +437,8 @@ def main():
         # Inside the engine's lifetime: its GPU time is read off a client
         # that exists only while the engine does.
         device = run_report(spec, at_engine, device_report())
+        if probed is not None:
+            device["lora"] = probed
     Path(spec["out"]).write_text(
         json.dumps({"runtime_version": version, "rows": rows, "device": device}),
         encoding="utf-8",
@@ -689,6 +696,14 @@ class ToolPathProbe:
         self.device_report = with_adapters(
             device if isinstance(device, dict) else None, proc.stderr
         )
+        if self.lora_file is not None:
+            # Read off the probe the script ran on the engine that answered
+            # (`evaluate.lora_probe`): without it every call could be the base's.
+            unbound = lora_unbound(
+                device if isinstance(device, dict) else {}, "the tool path's runtime"
+            )
+            if unbound is not None:
+                raise ToolPathError(unbound)
         # Rows from a software adapter are the CPU's, which the runtime reports
         # as a success; none of them is a GPU row. On Linux a finished run must
         # also have named a hardware adapter (`evaluate.adapter_refusal`).

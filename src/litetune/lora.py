@@ -783,8 +783,9 @@ def adapter_metadata(
     """The adapter's `litetune.adapter` JSON, keyed to the base it was built for.
 
     `generation` is set by `bundle` for a generative task instead of `decision`:
-    how verify sent the prompts (the prompt mode, the tool declarations' digest)
-    and what it scored, which an app must reproduce to get what was measured.
+    how verify sent the prompts (the prompt mode, the tool declarations' digest),
+    which an app must reproduce to get what was measured, and the scorer verify
+    judged the answers with.
 
     `source_sha256` is the digest of the PEFT `adapter_model.safetensors` the
     file was written from (`storage.hash_file`'s format); `verify` compares it
