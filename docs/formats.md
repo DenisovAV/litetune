@@ -103,8 +103,9 @@ litert-torch's Qualcomm A16W8 one, whose vendor config sets
 `allow_float_operations: False`, and a float stage 1 has not been tried through
 it. `int4` is refused, as measured on 2026-12-08: channelwise int4 weights
 compiled for SM8750 and broke a tuned gemma-3-270m-it (431 of 600 banking77
-generations degenerate on a Galaxy S25 Ultra), and block-wise int4 cannot be
-expressed through the toolchain's stage 3. Any other recipe is refused too.
+generations degenerate on a Galaxy S25 Ultra), and a block-wise int4 stage 1
+stopped the pinned toolchain with a reshape error, so it is not expressible
+without patching it. Any other recipe is refused too.
 
 `--recipe` has no default. A sweep of one is not a comparison. **At four bits,
 on litert-lm 0.16.1, every model measured here lost accuracy the sample

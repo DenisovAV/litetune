@@ -94,10 +94,10 @@ FLOAT_RECIPE_REFUSAL = (
 INT4_RECIPE_REFUSAL = (
     "--npu does not build int4: channelwise int4 weights through the Qualcomm A16W8 path "
     "compiled for SM8750 and broke a tuned gemma-3-270m-it (431 of 600 banking77 generations "
-    "degenerate on a Galaxy S25 Ultra, 2026-12-08), and block-wise int4 cannot be expressed: "
-    "stage 3 reads an already quantized weight's scales from .scale only "
-    "(ai_edge_quantizer common_quantize.py:41-45, ai-edge-quantizer-nightly 0.10.0.dev20260926). "
-    "Pass --recipe int8 or no --recipe"
+    "degenerate on a Galaxy S25 Ultra, 2026-12-08), and a block-wise int4 stage 1 stopped the "
+    "pinned toolchain (`cannot reshape array of size 327680 into shape (1024,640)`, 2026-12-08), "
+    "which reads as a later stage taking the block-wise weights for full-size ones; not "
+    "expressible without patching it. Pass --recipe int8 or no --recipe"
 )
 OTHER_RECIPE_REFUSAL = (
     f"--npu exports with npu_export's own recipe ({STAGE1_RECIPE}, then A16W8 static "
