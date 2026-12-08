@@ -27,6 +27,7 @@ from litetune.decision_section import payload_bytes
 from litetune.decision_verify import (
     AGREEMENT_CHECK,
     CALIBRATION_CHECK,
+    CERTIFY_CHECK,
     MEASURED_RUNTIME,
     MPS_ROW_BATCH,
     PROBE_ROWS,
@@ -1284,15 +1285,61 @@ def test_a_choice_question_carries_no_type_limitation(split, tmp_path):
     )
 
 
+# Enough rows for the error budget to certify a threshold: at least 59 rows that
+# can answer, on the calibration rows the temperature is not fitted on.
+CERTIFIABLE = 120
+
+
 def test_without_out_of_scope_rows_the_error_budget_is_used_and_said(split, tmp_path):
+    s = split(with_none=False, per_option=CERTIFIABLE)
+
+    status, fields = run(job_for(s, tmp_path), s["record"])
+
+    fit = fields["decision"]["fit"]
+    assert fit["rule"] == calibration.C1
+    assert calibration.C1_NOTE in fields["limitations"]
+    assert status in ("passed", "inconclusive")
+    assert check(fields, CALIBRATION_CHECK)["outcome"] == "passed"
+    certified = check(fields, CERTIFY_CHECK)
+    assert certified["outcome"] == "passed"
+    from litetune.cli import _decision_payload
+
+    manifest = json.loads(json.dumps({**fields, "status": status}, default=str))
+    assert _decision_payload(manifest)["abstain_below"] == fit["abstain_below"]
+    assert certified["observed"]["error_upper_bound_95"] <= calibration.ERROR_BUDGET
+    assert fit["temperature_rows"] + fit["certification"]["rows"] == fit["in_scope_rows"]
+
+
+def test_no_certifiable_threshold_fails_the_gate_not_the_harness(split, tmp_path):
+    # 90 rows, 30 % of them calibration: too few to show 5 % at 95 %.
     s = split(with_none=False)
 
     status, fields = run(job_for(s, tmp_path), s["record"])
 
-    assert fields["decision"]["fit"]["rule"] == calibration.C1
-    assert calibration.C1_NOTE in fields["limitations"]
-    assert status in ("passed", "inconclusive")
-    assert check(fields, CALIBRATION_CHECK)["outcome"] == "passed"
+    assert status == "failed_gate"
+    refused = failed(fields, CERTIFY_CHECK)
+    assert refused["detail"].startswith("no certifiable threshold")
+    assert "prepare --calibration-size" in refused["detail"]
+    # The rest still runs, and the manifest carries the section bundle reads,
+    # with no threshold in it.
+    assert fields["decision"]["fit"]["abstain_below"] is None
+    assert fields["decision"]["fit"]["note"] is None
+    assert fields["decision"]["section"]["payload"]["abstain_below"] is None
+    agreement = check(fields, AGREEMENT_CHECK)
+    assert agreement["outcome"] == "passed"
+    assert agreement["observed"]["answer"] is None
+    assert "answers with abstentions were not compared" in agreement["detail"]
+    assert calibration.C1_NOTE not in fields["limitations"]
+    assert not any(c["name"] == RULE_CHECK for c in fields["checks"]["checks"])
+    assert not any(
+        c["outcome"] == "failed" for c in fields["checks"]["checks"] if c["name"] != CERTIFY_CHECK
+    )
+    # Bundle reads this manifest and refuses it: no threshold was certified.
+    from litetune.cli import BundleInputError, _decision_payload
+
+    manifest = json.loads(json.dumps({**fields, "status": status}, default=str))
+    with pytest.raises(BundleInputError, match="carries no abstain threshold"):
+        _decision_payload(manifest)
 
 
 def test_the_kl_and_the_paired_difference_are_reported(split, tmp_path):
@@ -2114,7 +2161,7 @@ def test_options_scored_in_full_on_the_runtime_are_scored_in_full_on_both_sides(
 
 
 def test_a_runtime_that_abstains_where_the_reference_answers_is_refused(split, tmp_path):
-    s = split(with_none=False)
+    s = split(with_none=False, per_option=CERTIFIABLE)
 
     def unsure(index, prompt, option, ids):
         base = default_scores(index, prompt, option, ids)
@@ -2469,7 +2516,7 @@ def test_the_reference_runs_where_litetune_device_says(split, tmp_path):
 
 
 def test_a_heldout_error_clearly_over_the_budget_fails_the_rule(split, tmp_path):
-    s = split(with_none=False)
+    s = split(with_none=False, per_option=CERTIFIABLE)
     held = {json.loads(line)["prompt"] for line in s["heldout"].read_text().splitlines()}
 
     def wrong_on_heldout(index, prompt, option, ids):
@@ -2489,7 +2536,8 @@ def test_a_heldout_error_clearly_over_the_budget_fails_the_rule(split, tmp_path)
     status, fields = run(job, s["record"])
 
     assert fields["decision"]["fit"]["rule"] == calibration.C1
-    assert failed(fields, RULE_CHECK)["outcome"] == "failed"
+    assert check(fields, CERTIFY_CHECK)["outcome"] == "passed"
+    assert "the two splits differ" in failed(fields, RULE_CHECK)["detail"]
     assert status == "failed_gate"
 
 

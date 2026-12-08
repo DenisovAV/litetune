@@ -24,12 +24,14 @@ def test_argmax_takes_the_first_maximum():
     assert C.argmax([1.0, 3.0, 3.0]) == 1
 
 
-def _rows_at(temperature: float, n: int, seed: int = 0) -> tuple[list[list[float]], list[int]]:
+def _rows_at(
+    temperature: float, n: int, seed: int = 0, spread: float = 3.0
+) -> tuple[list[list[float]], list[int]]:
     """Scores whose targets are drawn from softmax(scores / temperature)."""
     rng = random.Random(seed)
     rows, targets = [], []
     for _ in range(n):
-        row = [rng.gauss(0.0, 3.0) for _ in range(6)]
+        row = [rng.gauss(0.0, spread) for _ in range(6)]
         p = C.softmax(row, temperature)
         targets.append(rng.choices(range(6), weights=p)[0])
         rows.append(row)
@@ -86,22 +88,87 @@ def test_ties_at_the_top_push_the_threshold_past_them():
     assert not any(C.answers(p, False, threshold) for p in top)
 
 
-def test_the_error_budget_threshold_is_the_last_prefix_within_it():
-    top = [0.9, 0.8, 0.7, 0.6, 0.5]
-    correct = [True, True, True, False, False]
-    # 1/4 = 0.25 > 0.2, 2/5 too; 0/3 is the last prefix within 20 %.
-    assert C.threshold_error_budget(top, correct, [False] * 5, 0.2) == 0.7
+def test_59_rows_are_the_fewest_that_can_show_five_percent():
+    assert C.min_certifiable_rows() == 59
+    assert 0.95**59 <= 0.05 < 0.95**58
+    # Two rows, no error, half-way odds: P = 0.25 exactly, which rejects at 0.25.
+    assert C.min_certifiable_rows(0.5, 0.25) == 2
 
 
-def test_an_unreachable_error_budget_is_none():
-    assert C.threshold_error_budget([0.9, 0.8], [False, False], [False, False]) is None
+def _descending(n: int) -> list[float]:
+    return [1 - i / (2 * n) for i in range(n)]
 
 
-def test_rows_sent_to_the_none_option_are_left_out_of_the_error_budget():
-    top = [0.95, 0.9, 0.8]
-    correct = [False, True, True]
-    forced = [True, False, False]
-    assert C.threshold_error_budget(top, correct, forced, 0.05) == 0.8
+def test_the_sequence_starts_at_the_median_so_an_error_at_the_top_does_not_stop_it():
+    # 1 error in 59 rows cannot be certified (P = 0.199); 1 in 100, where a
+    # sequence from the median of 200 rows starts, can (P = 0.037).
+    top = _descending(200)
+    correct = [False] + [True] * 199
+    c = C.threshold_certified(top, correct, [False] * 200)
+    assert (c.start_rows, c.start_errors) == (100, 1)
+    assert c.threshold == top[-1]
+    assert (c.answered, c.errors) == (200, 1)
+
+
+def test_the_sequence_stops_at_the_first_candidate_it_cannot_certify():
+    # Thirty errors just below the median stop the test; the full 1,000 rows,
+    # 30 errors, would pass on their own, and must not be reached.
+    top = _descending(1000)
+    correct = [True] * 1000
+    for i in range(500, 530):
+        correct[i] = False
+    assert C._binomial_cdf(30, 1000, C.ERROR_BUDGET) <= C.CERTIFY_DELTA
+    c = C.threshold_certified(top, correct, [False] * 1000)
+    assert c.threshold is not None and 500 <= c.answered < 530
+    assert c.threshold == top[c.answered - 1]
+    assert C._binomial_cdf(c.errors, c.answered, C.ERROR_BUDGET) <= C.CERTIFY_DELTA
+    assert C._binomial_cdf(c.errors + 1, c.answered + 1, C.ERROR_BUDGET) > C.CERTIFY_DELTA
+
+
+def test_no_threshold_when_the_first_test_fails():
+    top = _descending(200)
+    correct = [False] * 10 + [True] * 190  # 10 errors in the first 100: P = 0.58
+    c = C.threshold_certified(top, correct, [False] * 200)
+    assert c.threshold is None
+    assert (c.start_rows, c.start_errors) == (100, 10)
+
+
+def test_fewer_rows_than_can_certify_give_no_threshold_even_without_an_error():
+    c = C.threshold_certified(_descending(58), [True] * 58, [False] * 58)
+    assert c.threshold is None and c.rows == 58
+
+
+def test_rows_sent_to_the_none_option_are_left_out_of_the_certification():
+    # The none_option row at the top is wrong; left out, 120 correct rows remain.
+    top = [0.999] + _descending(120)
+    correct = [False] + [True] * 120
+    forced = [True] + [False] * 120
+    c = C.threshold_certified(top, correct, forced)
+    assert c.rows == 120 and c.errors == 0 and c.threshold == top[-1]
+
+
+def test_rows_tied_at_a_value_are_one_candidate():
+    # 150 rows tied at 1.0 are the first candidate: it answers at least half.
+    top = [1.0] * 150 + [0.9 - i / 1000 for i in range(50)]
+    c = C.threshold_certified(top, [True] * 200, [False] * 200)
+    assert c.start_rows == 150
+
+
+def test_a_saturated_softmax_does_not_hide_errors_at_one():
+    # 120 rows at 1.0, three of them wrong (P = 0.15 at 120): taken together the
+    # candidate fails, though the first 117 alone would pass.
+    top = [1.0] * 120 + [0.5] * 10
+    correct = [True] * 117 + [False] * 3 + [True] * 10
+    assert C.threshold_certified(top, correct, [False] * 130).threshold is None
+
+
+def test_the_split_is_fixed_disjoint_and_takes_the_temperature_share():
+    t, c = C.certification_split(500)
+    assert len(t) == 150 and len(c) == 350
+    assert sorted(t + c) == list(range(500))
+    assert C.certification_split(500) == (t, c)
+    t2, c2 = C.certification_split(2)
+    assert len(t2) == 1 and len(c2) == 1
 
 
 def test_a_choice_fit_with_out_of_scope_rows_uses_the_reject_target():
@@ -116,10 +183,50 @@ def test_a_choice_fit_with_out_of_scope_rows_uses_the_reject_target():
 
 
 def test_a_choice_fit_without_them_uses_the_error_budget_and_says_what_it_cannot_do():
-    rows, targets = _rows_at(1.0, 300)
+    rows, targets = _rows_at(1.0, 300, spread=6.0)
     fit = C.fit("choice", rows, targets, none_index=None)
     assert fit.rule == C.C1
     assert fit.as_dict()["note"] == C.C1_NOTE
+    assert fit.temperature_rows == 90
+    cert = fit.as_dict()["certification"]
+    assert cert["rows"] == 210 and cert["confidence"] == 0.95
+    assert cert["error_upper_bound_95"] <= C.ERROR_BUDGET
+
+
+def test_the_error_budget_fits_its_temperature_on_its_share_alone():
+    """The certification rows' labels must not move the temperature: that is what keeps
+    their order by top probability independent of them."""
+    rows, targets = _rows_at(1.0, 300, spread=6.0)
+    t_part, c_part = C.certification_split(len(rows))
+    relabelled = list(targets)
+    for i in c_part:
+        relabelled[i] = (targets[i] + 1) % 6
+    a = C.fit_temperature([rows[i] for i in t_part], [targets[i] for i in t_part])
+    with pytest.raises(C.NoCertifiedThreshold):
+        C.fit("choice", rows, relabelled, none_index=None)
+    assert C.fit("choice", rows, targets, none_index=None).temperature == a
+
+
+def test_the_temperature_without_the_error_budget_uses_every_in_scope_row():
+    rows, targets = _rows_at(1.0, 100)
+    assert C.fit("score", rows, targets, none_index=None).temperature == C.fit_temperature(
+        rows, targets
+    )
+
+
+def test_no_certifiable_threshold_is_its_own_refusal_and_says_what_helps():
+    rows, targets = _rows_at(1.0, 300)  # spread 3: not confident enough to certify
+    with pytest.raises(C.NoCertifiedThreshold) as raised:
+        C.fit("choice", rows, targets, none_index=None)
+    message = str(raised.value)
+    assert isinstance(raised.value, C.CalibrationError)
+    assert message.startswith("no certifiable threshold")
+    assert "the most confident 105 of those" in message
+    assert "prepare --calibration-size" in message
+    fit = raised.value.fit
+    assert fit.abstain_below is None and fit.temperature_rows == 90
+    cert = fit.as_dict()["certification"]
+    assert (cert["start_rows"], cert["rows"]) == (105, 210)
 
 
 @pytest.mark.parametrize("kind", ["noul", "score"])
@@ -133,13 +240,10 @@ def test_the_temperature_is_fitted_on_in_scope_rows_alone():
     rows, targets = _rows_at(1.0, 200)
     noise = [[3.0, 0.0, 0.0, 0.0, 0.0, 0.0]] * 50
     with_noise = C.fit("choice", rows + noise, targets + [5] * 50, none_index=5)
-    alone = C.fit(
-        "choice",
-        [r for r, t in zip(rows, targets, strict=True) if t != 5],
-        [t for t in targets if t != 5],
-        none_index=None,
+    in_scope = [i for i, t in enumerate(targets) if t != 5]
+    assert with_noise.temperature == C.fit_temperature(
+        [rows[i] for i in in_scope], [targets[i] for i in in_scope]
     )
-    assert with_noise.temperature == alone.temperature
 
 
 def test_scores_that_are_not_finite_are_refused():
@@ -157,20 +261,23 @@ def test_calibration_with_no_in_scope_row_is_refused():
         C.fit("choice", [[0.0, 1.0]], [1], none_index=1)
 
 
-def test_an_error_budget_nothing_meets_is_refused():
-    # The most confident of ten rows is wrong, so every prefix errs on at least
-    # a tenth; the other nine pull the temperature inside the grid.
-    rows = [[8.0, 0.0]] + [[m, 0.0] for m in (1.0, 1.5, 2.0, 2.5, 3.0, 0.5, 1.2, 2.2, 0.8)]
-    with pytest.raises(C.CalibrationError, match="even the most confident row is wrong"):
-        C.fit("choice", rows, [1] + [0] * 9, none_index=None)
+def test_too_few_calibration_rows_can_certify_nothing():
+    # Forty rows: 28 to certify on, fewer than the 59 that could show 5 % at all.
+    rows, targets = _rows_at(1.0, 40, spread=6.0)
+    with pytest.raises(C.NoCertifiedThreshold, match="fewer than 59 rows cannot show 5%"):
+        C.fit("choice", rows, targets, none_index=None)
 
 
 def test_an_error_budget_with_every_row_on_the_none_option_says_so():
     # In scope, every row's target a close second to the none_option (index 1),
     # and a far third that keeps the temperature inside the grid.
     rows = [[2.0, 2.5, -10.0], [1.0, 1.4, -8.0], [3.0, 3.3, -9.0], [0.5, 1.0, -7.0]]
-    with pytest.raises(C.CalibrationError, match="none_option as its top option"):
+    with pytest.raises(C.NoCertifiedThreshold, match="none_option as its top option") as raised:
         C.fit("choice", rows, [0, 0, 0, 0], none_index=1)
+    fit = raised.value.fit
+    assert fit.abstain_below is None and fit.rule == C.C1
+    # Nothing could be certified, so the temperature is fitted on every in-scope row.
+    assert fit.temperature_rows == 4
 
 
 def test_rows_that_rank_their_targets_first_with_room_to_spare_are_refused():
@@ -236,15 +343,77 @@ def test_the_refinement_finds_the_minimum_between_grid_points():
     assert C.mean_nll(rows, targets, t) <= best + 1e-9
 
 
-def test_rows_tied_at_a_value_are_answered_together_in_the_error_budget():
-    """A threshold at 0.9 answers both rows at 0.9, one of them wrong: 50 % error."""
-    top = [0.95, 0.9, 0.9, 0.5]
-    correct = [True, True, False, True]
-    assert C.threshold_error_budget(top, correct, [False] * 4, 0.05) == 0.95
+def test_the_split_mixes_a_calibration_file_grouped_by_label():
+    # A file of 100 rows per label in label order: taking the first 30 % would
+    # fit the temperature on one label alone.
+    targets = [t for t in range(3) for _ in range(100)]
+    t_part, c_part = C.certification_split(len(targets))
+    assert {targets[i] for i in t_part} == {0, 1, 2}
+    assert {targets[i] for i in c_part} == {0, 1, 2}
 
 
-def test_a_saturated_softmax_does_not_hide_an_error_at_one():
-    top = [1.0] * 30 + [0.99]
-    correct = [True] * 29 + [False] + [True]
-    threshold = C.threshold_error_budget(top, correct, [False] * 31, 0.01)
-    assert threshold is None
+def test_a_tail_exactly_at_delta_is_certified():
+    # The test rejects "error above budget" when P(X <= errors) <= delta, equality
+    # included. Of 200 rows the first candidate answers 100, one of them wrong.
+    top = _descending(200)
+    correct = [False] + [True] * 199
+    at = C._binomial_cdf(1, 100, C.ERROR_BUDGET)
+    assert C.threshold_certified(top, correct, [False] * 200, delta=at).threshold == top[-1]
+    below = math.nextafter(at, 0.0)
+    assert C.threshold_certified(top, correct, [False] * 200, delta=below).threshold is None
+
+
+def test_the_split_is_pinned():
+    """A change to the shuffle moves every certified threshold: it must be deliberate."""
+    assert C.certification_split(10) == ([1, 7, 8], [0, 2, 3, 4, 5, 6, 9])
+
+
+def test_the_sequence_never_starts_below_59_rows():
+    # Half of 100 is 50: the start is the 59 that can show 5 % at all.
+    top = _descending(100)
+    c = C.threshold_certified(top, [True] * 100, [False] * 100)
+    assert c.start_rows == 59 and c.threshold == top[-1]
+
+
+def test_the_median_is_taken_up_and_over_the_rows_that_can_answer():
+    top = _descending(201)
+    assert C.threshold_certified(top, [True] * 201, [False] * 201).start_rows == 101
+    # 120 rows that can answer and one sent to the none_option: the start is 60.
+    top = [0.999] + _descending(120)
+    forced = [True] + [False] * 120
+    assert C.threshold_certified(top, [False] + [True] * 120, forced).start_rows == 60
+
+
+def _accurate(n: int, wrong: set[int]) -> tuple[list[list[float]], list[int]]:
+    """Rows whose target wins by 1 to 6 nats, except the rows in `wrong`, which lose."""
+    rows = [[1.0 + (i * 7) % 50 / 10, 0.0, -1.0] for i in range(n)]
+    return rows, [1 if i in wrong else 0 for i in range(n)]
+
+
+def test_an_error_free_temperature_share_takes_temperature_1_and_still_certifies():
+    """A very accurate model: no error among the temperature's rows, whose NLL then falls to
+    the bottom of the grid. The fit takes temperature 1, says so, and certifies."""
+    t_part, c_part = C.certification_split(300)
+    rows, targets = _accurate(300, wrong=set(c_part[:3]))
+    with pytest.raises(C.TemperatureAtFloor):
+        C.fit_temperature([rows[i] for i in t_part], [targets[i] for i in t_part])
+    fit = C.fit("choice", rows, targets, none_index=None)
+    assert fit.temperature == C.FALLBACK_TEMPERATURE == 1.0
+    assert fit.temperature_note is not None and "temperature 1" in fit.temperature_note
+    assert fit.as_dict()["temperature_note"] == fit.temperature_note
+    assert fit.abstain_below is not None
+
+
+def test_a_temperature_the_share_cannot_give_otherwise_is_no_certifiable_threshold():
+    # Every option scored alike: the NLL is flat, so no temperature can be fitted.
+    rows = [[0.0, 0.0, 0.0]] * 300
+    with pytest.raises(C.NoCertifiedThreshold) as raised:
+        C.fit("choice", rows, [0] * 300, none_index=None)
+    message = str(raised.value)
+    assert "the temperature could not be fitted on the 90 of the 300" in message
+    assert "is the same at every temperature" in message
+
+
+def test_one_calibration_row_leaves_nothing_to_certify_on():
+    with pytest.raises(C.NoCertifiedThreshold, match="no in-scope calibration row is left"):
+        C.fit("choice", [[1.0, 0.0]], [0], none_index=None)

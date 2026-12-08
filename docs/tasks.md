@@ -213,6 +213,22 @@ What each stage does differently for a decision:
   another prompt than the reference, a runtime whose answers agree with the
   reference's on fewer than 95 % of rows, a float twin whose per-token scores
   differ by more than 1e-3 nats, and a threshold that answers no in-scope row.
+  Without out-of-scope calibration rows, the threshold must keep the error on
+  answered rows within 5 % with 95 % confidence: the temperature is fitted on
+  30 % of the in-scope calibration rows, and the threshold is certified on the
+  rest by a fixed-sequence test (Learn then Test, arXiv 2110.01052) that starts
+  at the threshold answering half of those that can answer (top option not the
+  `none_option`) and moves down while the exact binomial bound stays within
+  5 %. A share in which every target wins with room to spare gives no
+  temperature (its NLL falls to the bottom of the grid) and takes temperature
+  1, the scores' own scale. Where nothing can be
+  certified, verify fails with "no certifiable threshold", and bundle refuses
+  the manifest, as it refuses one verified before thresholds were certified;
+  more calibration rows (`prepare --calibration-size`) narrow the bound. The
+  held-out rows then check that they do not clearly contradict it. The rule it
+  replaces, the lowest threshold whose calibration rows erred at most 5 %, sat
+  on the budget's edge
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#the-abstain-threshold-certified)).
   A self-check still distinguishes the old #3561 behavior: on LiteRT-LM 0.19.1
   and 0.20.0 it says `not dropped` and selects mode `plain`; on 0.18.0 it says `dropped`
   and selects the compatibility mode `once`.
@@ -220,7 +236,10 @@ What each stage does differently for a decision:
   `litetune.decision` section when verify passed or was inconclusive. With any
   other status it bundles the file without the section, taking out one an
   earlier bundle left, and carries that status: a failed gate exits 1, a verify
-  that could not check exits 4. With the section, it prints the call:
+  that could not check exits 4. A manifest whose error-budget threshold was not
+  certified, or was verified before thresholds were certified, it refuses
+  whatever its status, bundling nothing (exit 4). With the section, it prints
+  the call:
 
   ```dart
   final decider = await model.createDecider(
@@ -243,7 +262,8 @@ What has and has not been measured:
   `Qwen3.5-0.8B`.
   Each passed `verify` but `gemma-3-1b-it`, whose abstain rule was wrong on
   more held-out rows than its budget allowed
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#every-family-on-emotion)). Another model
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#every-family-on-emotion)); those runs
+  used the threshold rule the certified one replaced. Another model
   of a family litetune has a rule for is accepted with a limitation saying
   which of its family's models were measured; for every family but Gemma 3
   text `verify` also needs `--float-twin`, which checks the runtime's scoring

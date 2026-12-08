@@ -33,7 +33,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import IO, Any, NoReturn
 
-from litetune import envs, jsonfile, models, verify_rows
+from litetune import calibration, envs, jsonfile, models, verify_rows
 from litetune._version import __version__
 from litetune.bundle import (
     BundleError,
@@ -3056,12 +3056,28 @@ def _decision_payload(manifest: dict[str, Any]) -> dict[str, Any] | None:
     """The decision section a decision manifest carries, or `None` for any other manifest."""
     if _mapping(manifest.get("scorer")).get("name") != SCORER:
         return None
-    payload = _mapping(_mapping(_mapping(manifest.get("decision")).get("section")).get("payload"))
+    decision = _mapping(manifest.get("decision"))
+    payload = _mapping(_mapping(decision.get("section")).get("payload"))
     if not payload:
         raise BundleInputError(
             "the verify manifest measured a decision model but carries no decision section: "
             "verify did not reach the calibration, so there is nothing to bundle"
         )
+    fit = _mapping(decision.get("fit"))
+    error_budget = calibration.C1 in (payload.get("abstain_rule"), fit.get("rule"))
+    if payload.get("type") == "choice" and error_budget:
+        # Whatever the status: a threshold verify did not certify is not bundled.
+        if not fit.get("certification"):
+            raise BundleInputError(
+                "the verify manifest's abstain threshold was verified before thresholds were "
+                "certified (it records no certification); run verify again"
+            )
+        if payload.get("abstain_below") is None:
+            raise BundleInputError(
+                "the verify manifest carries no abstain threshold: verify certified none for "
+                "this decision, so there is no decision to bundle. More calibration rows "
+                "(`prepare --calibration-size`) can let one be certified; run verify again"
+            )
     return payload
 
 
