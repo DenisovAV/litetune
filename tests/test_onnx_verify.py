@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 import types
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -954,16 +955,30 @@ def _run_script_generate(
     vulkan: tuple[Any, str | None] = (None, "not asked"),
     readings: list[dict[str, Any]] | None = None,
     prompts: list[str] | None = None,
+    plugin: bool = True,
+    preload_error: Exception | None = None,
+    device_report: Callable[[], dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     """RUNTIME_SCRIPT's generate mode, exec'd here with the fake runtime, the host platform
-    and Vulkan's answer replaced: (the run report, the runtime's calls, the namespace)."""
+    and Vulkan's answer replaced: (the run report, the runtime's calls, the namespace).
+    Without `plugin` importing the WebGPU plugin raises ImportError."""
     log = tmp_path / "og.log"
     monkeypatch.setenv("FAKE_OG_LOG", str(log))
     og = _module("onnxruntime_genai", _FAKE_OG)
-    monkeypatch.setitem(sys.modules, "onnxruntime_ep_webgpu", _module("ep", _FAKE_EP_WEBGPU))
+    monkeypatch.setitem(
+        sys.modules,
+        "onnxruntime_ep_webgpu",
+        _module("ep", _FAKE_EP_WEBGPU) if plugin else None,
+    )
     preloaded: list[bool] = []
+
+    def preload_dlls() -> None:
+        if preload_error is not None:
+            raise preload_error
+        preloaded.append(True)
+
     fake_ort = types.ModuleType("onnxruntime")
-    fake_ort.preload_dlls = lambda: preloaded.append(True)  # type: ignore[attr-defined]
+    fake_ort.preload_dlls = preload_dlls  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
     ns: dict[str, Any] = {"__name__": "onnx_runtime_under_test"}
     exec(compile(onnx_verify.RUNTIME_SCRIPT, onnx_verify.SCRIPT_NAME, "exec"), ns)
@@ -976,7 +991,7 @@ def _run_script_generate(
 
     ns["vulkan_devices"] = vulkan_devices
     taken = iter(readings or [{"platform": platform, "n": 1}, {"platform": platform, "n": 2}])
-    ns["device_report"] = lambda: next(taken)
+    ns["device_report"] = device_report or (lambda: next(taken))
     folder = _folder(tmp_path, provider=provider)
     spec = {
         "mode": "generate",
@@ -1393,3 +1408,311 @@ def test_a_webgpu_run_no_reading_placed_says_it_may_not_be_a_gpu_number(gpu_runs
     ) in limitations
     assert "may not be a GPU number" in limitations
     assert "Another GPU, or another provider" not in limitations
+
+
+# ---------------------------------------------------------------------------
+# Review round: GPU notes, CUDA hosts, Vulkan, preload, versions, the report file
+# ---------------------------------------------------------------------------
+
+LITERTLM_NOTES = ("bundle declares", "override", "F16 default")
+
+
+def test_an_onnx_gpu_run_carries_no_litertlm_activation_note(gpu_runs, tmp_path):
+    gpu_runs["device"] = _linux(True, 1)
+    limitations = _webgpu_verify(tmp_path).manifest["limitations"]
+    assert limitations
+    for note in LITERTLM_NOTES:
+        assert not any(note in t for t in limitations), note
+
+
+def test_a_macos_gpu_run_whose_readings_show_no_work_says_so(gpu_runs, tmp_path):
+    gpu_runs["device"] = _darwin(None, None)
+    manifest = _webgpu_verify(tmp_path).manifest
+    engine = manifest["measurements"]["candidate"]["engine"]
+    assert engine["gpu_unused"] is True and engine["backend_observed"] is False
+    assert any("showed no GPU work" in t for t in manifest["limitations"])
+    for note in LITERTLM_NOTES:
+        assert not any(note in t for t in manifest["limitations"]), note
+
+
+def test_a_cuda_folder_is_not_refused_on_linux(tmp_path, monkeypatch):
+    monkeypatch.setattr(verify_module.sys, "platform", "linux")
+    folder = _folder(tmp_path, provider="cuda")
+    result = run_verify(
+        _request(tmp_path, model=folder, backend="gpu", decode=DecodeConfig(temperature=0.5)),
+        EventStream(),
+    )
+    # Past the provider checks: the next refusal in line is the one that stops it.
+    assert "greedily only" in _detail(result, "candidate")
+
+
+# vulkan_devices against a fake libvulkan --------------------------------------------------
+
+
+class FakeVulkan:
+    """libvulkan.so.1 as `vulkan_devices` calls it: each device's VkPhysicalDeviceProperties is
+    written into the caller's buffer with the four leading uint32s set to values that are not
+    device types, deviceType at offset 16 and deviceName at offset 20."""
+
+    def __init__(
+        self,
+        devices: list[tuple[str, int]],
+        create: int = 0,
+        first: int = 0,
+        second: int = 0,
+    ) -> None:
+        self.devices, self.create, self.first, self.second = devices, create, first, second
+        self.destroyed = 0
+
+    def vkCreateInstance(self, info, allocator, instance):
+        if self.create == 0:
+            instance._obj.value = 4242
+        return self.create
+
+    def vkEnumeratePhysicalDevices(self, instance, count, handles):
+        count._obj.value = len(self.devices)
+        if handles is None:
+            return self.first
+        for i in range(len(self.devices)):
+            handles[i] = 100 + i
+        return self.second
+
+    def vkGetPhysicalDeviceProperties(self, handle, props):
+        name, kind = self.devices[handle.value - 100]
+        order = sys.byteorder
+        lead = b"".join((9 + i).to_bytes(4, order) for i in range(4))
+        props[0:16] = lead
+        props[16:20] = kind.to_bytes(4, order)
+        props[20 : 20 + len(name) + 1] = name.encode() + b"\0"
+        props[20 + len(name) + 1 : 300] = b"\x7f" * (300 - 21 - len(name))
+
+    def vkDestroyInstance(self, instance, allocator):
+        self.destroyed += 1
+
+
+def _vulkan_devices(monkeypatch, vk: FakeVulkan | OSError) -> tuple[Any, str | None]:
+    import ctypes
+
+    def cdll(name):
+        assert name == "libvulkan.so.1"
+        if isinstance(vk, OSError):
+            raise vk
+        return vk
+
+    monkeypatch.setattr(ctypes, "CDLL", cdll)
+    ns: dict[str, Any] = {"__name__": "onnx_runtime_under_test"}
+    exec(compile(onnx_verify.RUNTIME_SCRIPT, onnx_verify.SCRIPT_NAME, "exec"), ns)
+    return ns["vulkan_devices"]()
+
+
+def test_vulkan_devices_reads_each_devices_name_and_type(monkeypatch):
+    vk = FakeVulkan(
+        [
+            ("NVIDIA L4", 2),
+            ("Intel(R) Graphics", 1),
+            ("virtio", 3),
+            ("llvmpipe (LLVM 15.0.7, 256 bits)", 4),
+            ("other", 0),
+            ("future", 9),
+        ]
+    )
+    assert _vulkan_devices(monkeypatch, vk) == (
+        [
+            {"name": "NVIDIA L4", "type": "discrete"},
+            {"name": "Intel(R) Graphics", "type": "integrated"},
+            {"name": "virtio", "type": "virtual"},
+            {"name": "llvmpipe (LLVM 15.0.7, 256 bits)", "type": "cpu"},
+            {"name": "other", "type": "other"},
+            {"name": "future", "type": "9"},
+        ],
+        None,
+    )
+    assert vk.destroyed == 1
+
+
+def test_vulkan_devices_takes_an_incomplete_list(monkeypatch):
+    vk = FakeVulkan([("NVIDIA L4", 2)], second=5)
+    assert _vulkan_devices(monkeypatch, vk) == ([{"name": "NVIDIA L4", "type": "discrete"}], None)
+
+
+def test_vulkan_devices_says_when_there_is_no_loader(monkeypatch):
+    devices, error = _vulkan_devices(monkeypatch, OSError("not found"))
+    assert devices is None and error == "no Vulkan loader (libvulkan.so.1): not found"
+
+
+def test_vulkan_devices_says_when_the_instance_is_not_made(monkeypatch):
+    vk = FakeVulkan([("NVIDIA L4", 2)], create=-9)
+    assert _vulkan_devices(monkeypatch, vk) == (None, "vkCreateInstance returned -9")
+    assert vk.destroyed == 0
+
+
+@pytest.mark.parametrize(
+    "first, second, code",
+    [(-3, 0, -3), (5, 0, 5), (0, -4, -4), (0, 1, 1)],
+)
+def test_vulkan_devices_says_when_enumeration_fails(monkeypatch, first, second, code):
+    vk = FakeVulkan([("NVIDIA L4", 2)], first=first, second=second)
+    assert _vulkan_devices(monkeypatch, vk) == (
+        None,
+        f"vkEnumeratePhysicalDevices returned {code}",
+    )
+    assert vk.destroyed == 1
+
+
+# Vulkan before the WebGPU plugin ---------------------------------------------------------
+
+
+def test_webgpu_on_linux_does_not_import_the_plugin_when_vulkan_offers_no_gpu(
+    monkeypatch, tmp_path
+):
+    report, calls, _ = _run_script_generate(
+        monkeypatch, tmp_path, "webgpu", platform="linux", vulkan=([LLVMPIPE], None), plugin=False
+    )
+    assert report["gpu_unavailable"].startswith("Vulkan lists no GPU on this host")
+    assert calls == []
+
+
+def test_webgpu_on_linux_imports_the_plugin_once_vulkan_offers_a_gpu(monkeypatch, tmp_path):
+    with pytest.raises(ImportError):
+        _run_script_generate(
+            monkeypatch,
+            tmp_path,
+            "webgpu",
+            platform="linux",
+            vulkan=([{"name": "NVIDIA L4", "type": "discrete"}], None),
+            plugin=False,
+        )
+
+
+# CUDA's preload --------------------------------------------------------------------------
+
+
+def test_a_failed_preload_is_recorded_and_the_rows_still_run(monkeypatch, tmp_path):
+    report, calls, _ = _run_script_generate(
+        monkeypatch,
+        tmp_path,
+        "cuda",
+        platform="linux",
+        preload_error=RuntimeError("no libcudnn"),
+        prompts=["hi", "there"],
+    )
+    assert report["preloaded"] == "RuntimeError: no libcudnn"
+    assert [c["call"] for c in calls] == ["Model"]
+    rows = (tmp_path / "rows.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(r)["stop"] for r in rows] == ["eos", "eos"]
+
+
+def _with_report(provider: str, **fields: Any) -> onnx_verify.OnnxTextBackend:
+    backend = onnx_verify.OnnxTextBackend(folder=Path("nowhere"), provider=provider)
+    versions = fields.pop("versions", {"onnxruntime-genai": onnx_verify.RUNTIME_VERSION})
+    backend.report = onnx_verify.OnnxRunReport(versions, (EOS,), 1024, **fields)
+    return backend
+
+
+def test_a_cuda_run_whose_preload_failed_says_so():
+    said = onnx_verify.limitations(_with_report("cuda", preloaded="RuntimeError: no libcudnn"))
+    assert (
+        "onnxruntime.preload_dlls(), which loads the CUDA libraries of the nvidia-* wheels "
+        "before the folder does, failed (RuntimeError: no libcudnn); the run went on without it"
+    ) in said
+    for quiet in (_with_report("cuda", preloaded=True), _with_report("webgpu", preloaded="x")):
+        assert not any("preload_dlls" in t for t in onnx_verify.limitations(quiet))
+
+
+def test_a_run_report_file_keeps_vulkan_and_preloaded(tmp_path):
+    path = tmp_path / "report.json"
+    for preloaded in (True, "RuntimeError: x"):
+        path.write_text(
+            json.dumps({"versions": {}, "vulkan": [LLVMPIPE], "preloaded": preloaded}),
+            encoding="utf-8",
+        )
+        parsed = onnx_verify.OnnxRunReport.parse(path)
+        assert parsed is not None and parsed.vulkan == [LLVMPIPE]
+        assert parsed.preloaded == preloaded and parsed.as_dict()["preloaded"] == preloaded
+    path.write_text(json.dumps({"versions": {}, "preloaded": 3}), encoding="utf-8")
+    parsed = onnx_verify.OnnxRunReport.parse(path)
+    assert parsed is not None and parsed.preloaded is None
+
+
+# Which runtime ran -----------------------------------------------------------------------
+
+
+def test_the_cuda_runtime_names_its_version_under_its_own_distribution():
+    backend = _with_report(
+        "cuda",
+        versions={"onnxruntime-genai": None, "onnxruntime-genai-cuda": onnx_verify.RUNTIME_VERSION},
+    )
+    assert backend.runtime_version == onnx_verify.RUNTIME_VERSION
+    said = " ".join(onnx_verify.limitations(backend))
+    assert "did not report" not in said and "not the pinned" not in said
+    assert _with_report("cpu", versions={}).runtime_version is None
+
+
+def test_the_runtime_script_reports_every_distribution_a_provider_installs(monkeypatch, tmp_path):
+    import importlib.metadata
+
+    installed = {
+        "onnxruntime-genai-cuda": "0.20.0",
+        "onnxruntime-gpu": "1.32.0",
+        "onnxruntime-ep-webgpu": "0.6.0",
+        "numpy": "2.4.6",
+    }
+
+    def version(name):
+        if name not in installed:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return installed[name]
+
+    monkeypatch.setattr(importlib.metadata, "version", version)
+    report, _, _ = _run_script_generate(monkeypatch, tmp_path, "cuda", platform="linux")
+    assert report["versions"] == {
+        "onnxruntime-genai": None,
+        "onnxruntime-genai-cuda": "0.20.0",
+        "onnxruntime": None,
+        "onnxruntime-gpu": "1.32.0",
+        "onnxruntime-ep-webgpu": "0.6.0",
+        "numpy": "2.4.6",
+    }
+
+
+# The run report is written whole ---------------------------------------------------------
+
+
+def test_the_run_report_replaces_the_old_one_whole_and_leaves_no_partial(monkeypatch, tmp_path):
+    report_path = tmp_path / "report.json"
+    report_path.write_text("stale, not json", encoding="utf-8")
+    seen: list[tuple[Any, list[str]]] = []
+
+    def reading() -> dict[str, Any]:
+        # Taken after a write: the report is whole JSON, with no partial beside it.
+        whole = json.loads(report_path.read_text(encoding="utf-8"))
+        seen.append((whole, [p.name for p in tmp_path.glob("*.partial")]))
+        return {"platform": "darwin"}
+
+    report, _, _ = _run_script_generate(monkeypatch, tmp_path, "webgpu", device_report=reading)
+    assert len(seen) == 2
+    assert all(whole["eos_token_id"] == [1, EOS] and left == [] for whole, left in seen)
+    assert report["device"] == {
+        "at_engine": {"platform": "darwin"},
+        "after_generation": {"platform": "darwin"},
+    }
+    assert list(tmp_path.glob("*.partial")) == []
+
+
+def test_a_run_killed_while_writing_its_report_leaves_the_last_whole_one(monkeypatch, tmp_path):
+    real = Path.write_text
+
+    def torn(self, data, *args, **kwargs):
+        # The process dies halfway through writing: half the text, then nothing more.
+        real(self, data[: len(data) // 2], *args, **kwargs)
+        raise OSError("killed while writing")
+
+    def reading() -> dict[str, Any]:
+        monkeypatch.setattr(Path, "write_text", torn)
+        return {"platform": "darwin"}
+
+    with pytest.raises(OSError, match="killed while writing"):
+        _run_script_generate(monkeypatch, tmp_path, "webgpu", device_report=reading)
+    monkeypatch.setattr(Path, "write_text", real)
+    whole = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert whole["eos_token_id"] == [1, EOS] and "device" not in whole

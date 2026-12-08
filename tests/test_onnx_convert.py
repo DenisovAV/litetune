@@ -117,6 +117,9 @@ class FakeRun:
     probe_returncode: int = 0
     search: dict[str, Any] = field(default_factory=lambda: dict(GEMMA_SEARCH))
     on_build: Callable[[Path], None] | None = None
+    # provider_options written for a given `-e` instead of the builder's own, to plant a folder
+    # that opens its session elsewhere than asked.
+    written_options: dict[str, Any] = field(default_factory=dict)
 
     def __call__(
         self, args, timeout: int = 3600, env=None, **kwargs
@@ -139,7 +142,8 @@ class FakeRun:
             out.mkdir(parents=True)
             # The builder names `-e` in the decoder's provider_options; the CPU gets none.
             provider = flags["-e"]
-            options: list[dict[str, Any]] = [] if provider == "cpu" else [{provider: {}}]
+            options: Any = [] if provider == "cpu" else [{provider: {}}]
+            options = self.written_options.get(provider, options)
             config: dict[str, Any] = {
                 "model": {
                     "eos_token_id": [1, 106],
@@ -535,6 +539,45 @@ def test_a_report_this_module_did_not_write_is_not_taken(run, tmp_path, edit, sa
 def _published_report(run, tmp_path: Path) -> dict[str, Any]:
     run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
     return _report(tmp_path)[0]
+
+
+@pytest.mark.parametrize(
+    "written, opens_on",
+    [([], "cpu"), ([{"cuda": {}}], "cuda"), ("x", "a provider list it cannot read")],
+)
+def test_a_build_whose_folder_names_another_provider_fails_and_publishes_nothing(
+    run, tmp_path, written, opens_on
+):
+    run.written_options = {"webgpu": written}
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert result.outcome is Outcome.FAILED
+    assert _checks(result)["onnx build webgpu-fp32"] == "failed"
+    assert _detail_of(result, "onnx build webgpu-fp32") == (
+        f"the builder was asked for -e webgpu and its genai_config.json opens the session on "
+        f"{opens_on}"
+    )
+    assert _checks(result)["onnx publish cpu-fp32"] == "passed"
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["cpu-fp32"]
+    webgpu = next(e for e in result.exports if e.execution_provider == "webgpu")
+    assert not webgpu.published
+    assert not any(c.name == "onnx probe webgpu-fp32" for c in _every(result))
+
+
+@pytest.mark.parametrize("recipe", ["int4", "fp16"])
+def test_a_report_from_before_providers_naming_a_recipe_that_version_did_not_build_is_refused(
+    run, tmp_path, recipe
+):
+    report = _published_report(run, tmp_path)
+    old = {k: v for k, v in report.items() if k != "execution_provider"}
+    old.update(schema=onnx_convert.ONNX_SCHEMA_CPU_ONLY, recipe=recipe)
+    parsed, problem = OnnxFolderReport.parse(old)
+    assert parsed is None
+    assert problem == (
+        f"its convert.json is an litetune.convert.onnx/1 report naming {recipe!r}; that version "
+        "built fp32, int8 only"
+    )
+    old["recipe"] = "int8"
+    assert OnnxFolderReport.parse(old)[0] is not None
 
 
 def test_a_report_from_before_providers_were_recorded_is_read_as_cpu(run, tmp_path):
