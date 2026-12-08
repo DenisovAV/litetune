@@ -4208,7 +4208,7 @@ calls; in brackets the conversion cost against the reference, * where the paired
 | Gemma 4 E2B | audio clips | 0.937 | 0.927 (+0.010) | 0.923 (+0.013*) | 0.927 (+0.010) | 297/300 | passed/passed/passed |
 
 Every file was shown bound: on the probe the file moved the scores by 2.5 to 31.0 nats against 0.0
-between two runs without it, and on the seven runs whose wheel also probed the engine that generated, by
+between two runs without it, and on the eight runs whose wheel also probed the engine that generated, by
 1.8 to 12.7 nats there. The float32 base with the file was within 6.2e-5 to 6.1e-4 nats per token of the
 reference on text, pictures and audio clips, and 1.02e-3 on tool calls (above). The float32 base with
 the file gave the reference's answer on every text row of every family and scored as the reference on
