@@ -783,17 +783,20 @@ def main():
         # What every session here reads before its prompt's ids, as a first turn.
         report["session_prefix"] = session_prefix(engine)
         if lora_file:
-            # That the file was bound, read off the scores rather than assumed:
-            # the first option of a fixed message, scored with the file, without
-            # it, and without it once more. `effect_nats` is the largest
-            # per-token difference between the first two, `repeat_nats` between
-            # the last two; the parent requires the effect to stand well above
-            # the repeat (`decision_verify._lora_unbound`).
+            # That the file is applied in decode, read off the scores rather than
+            # assumed: a fixed message and the first option, one token prefilled
+            # and the rest scored by decode steps (`lora_probe_split`, as the
+            # generation scripts probe it), with the file, without it, and without
+            # it once more. `effect_nats` is the largest per-token difference
+            # between the first two, `repeat_nats` between the last two; the parent
+            # requires the effect to stand well above the repeat
+            # (`decision_verify._lora_unbound`).
             with engine.create_conversation(
                 sampler_config=greedy, max_output_tokens=1, **lora_kw
             ) as conv:
                 probe = conv.render_message_to_string(SELFCHECK_MESSAGE)
-            probe_target = options[0] + term
+            probe_prefix, probe_target = lora_probe_split(engine, probe + options[0] + term)
+            report["lora"]["prefill"] = probe_prefix
             scored = {}
             for label, flag in (("with", True), ("without", False), ("without_again", False)):
                 if method == "fresh_engine":
@@ -802,17 +805,17 @@ def main():
                     # next (LiteRT-LM#3165): each gets an Engine of its own, as the
                     # options do.
                     with open_engine() as fresh, session(fresh, with_lora=flag) as s:
-                        s.run_prefill([probe])
+                        s.run_prefill([probe_prefix])
                         scored[label] = score(s, probe_target)
                     continue
                 with session(engine, with_lora=flag) as s:
-                    s.run_prefill([probe])
+                    s.run_prefill([probe_prefix])
                     scored[label] = score(s, probe_target)
 
             def largest_difference(a, b):
                 if not scored[a] or not scored[b] or len(scored[a]) != len(scored[b]):
                     return None
-                return max(abs(x - y) for x, y in zip(scored[a], scored[b]))
+                return nan_max(abs(x - y) for x, y in zip(scored[a], scored[b]))
 
             report["lora"]["probe"] = scored
             report["lora"]["effect_nats"] = largest_difference("with", "without")

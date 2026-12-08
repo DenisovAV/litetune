@@ -84,6 +84,9 @@ from litetune.prompt_mode import PromptMode
 logger = logging.getLogger(__name__)
 
 TOOL_PATH_TIMEOUT_S = 3600
+# Added to a run's budget for the LoRA file's binding probe (`evaluate.lora_probe`): a
+# choice, the budget one prompt of the text path gets (`LiteRtLmBackend.timeout_s`).
+LORA_PROBE_TIMEOUT_S = 300
 
 
 class ToolPathError(RuntimeError):
@@ -650,7 +653,11 @@ class ToolPathProbe:
                     constrained=constrained,
                 )
             try:
-                proc = self.env.run(["python", str(script), str(spec)], timeout=self.timeout_s)
+                proc = self.env.run(
+                    ["python", str(script), str(spec)],
+                    timeout=self.timeout_s
+                    + (LORA_PROBE_TIMEOUT_S if self.lora_file is not None else 0),
+                )
             except subprocess.TimeoutExpired as expired:
                 said = (
                     f"the tool-path script gave no result after {self.timeout_s}s on the "

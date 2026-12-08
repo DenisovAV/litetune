@@ -1123,6 +1123,14 @@ class LiteRtLmBackend:
                 self.device_report = with_adapters(_read_device_report(report), killed)
                 software = self._software_adapter(killed, finished=False)
                 killed = killed[-2000:]
+                # Before salvaging the rows already written: rows from an engine the
+                # file was not shown bound on are the base's, whatever ended the run.
+                unbound = self._lora_unbound()
+                if unbound is not None:
+                    return [
+                        Generation(i, p, stderr=killed, harness_error=unbound)
+                        for i, p in enumerate(prompts)
+                    ]
                 if software is not None:
                     return [
                         Generation(i, p, stderr=killed, harness_error=software)
@@ -1152,17 +1160,23 @@ class LiteRtLmBackend:
                 Generation(i, p, returncode=proc.returncode, stderr=stderr, harness_error=software)
                 for i, p in enumerate(prompts)
             ]
-        if self.lora_file is not None and proc.returncode == 0:
-            # The file's binding, read off the probe the script ran on the
-            # engine that generated (`lora_probe`): without it every answer
-            # could be the base's.
-            unbound = lora_unbound(self.device_report or {}, "the runtime that generated")
-            if unbound is not None:
-                return [
-                    Generation(i, p, returncode=proc.returncode, harness_error=unbound)
-                    for i, p in enumerate(prompts)
-                ]
+        # The file's binding, read off the probe the script ran on the engine that
+        # generated (`lora_probe`), whatever the exit code: without it every row
+        # written could be the base's.
+        unbound = self._lora_unbound()
+        if unbound is not None:
+            return [
+                Generation(i, p, returncode=proc.returncode, harness_error=unbound)
+                for i, p in enumerate(prompts)
+            ]
         return assemble_generations(prompts, texts, proc, faults)
+
+    def _lora_unbound(self) -> str | None:
+        """Why the run's report does not show the LoRA file applied, or None (and None
+        without a file)."""
+        if self.lora_file is None:
+            return None
+        return lora_unbound(self.device_report or {}, "the runtime that generated")
 
     def _operations(self, prompts: int) -> int:
         """How many `timeout_s` budgets a split gets: one per prompt, and with a LoRA file one
@@ -2137,38 +2151,71 @@ def lora_kwargs(spec):
     return {"lora_config": LoraConfig(lora_path=spec["lora_file"])}
 
 
-def lora_probe(spec, engine_for):
-    """That the spec's LoRA file is bound on the engine that generates, read off scores.
+# The text the binding probe scores. Its first token is the session's prefill, and every
+# token after it is scored one decode step at a time.
+LORA_PROBE_TEXT = "The quick brown fox jumps over the lazy dog. The answer is"
 
-    The spec's first prompt, as text, then a fixed target, scored in a session
-    with the file, without it, and without it once more; `engine_for()` gives
-    the engine for each session as a context manager (the same one, or a new one
-    where a family's sessions carry state, `engine_per_prompt`). Returns the
-    `lora` record the parent reads (`lora_unbound`), or None without a file.
+
+def lora_probe_split(engine, text=LORA_PROBE_TEXT):
+    """`text` as (one-token prefill, scored remainder) on `engine`'s tokenizer."""
+    ids = list(engine.tokenize(text))
+    first = engine.detokenize(ids[:1])
+    if text.startswith(first) and list(engine.tokenize(first)) == ids[:1]:
+        return first, text[len(first):]
+    return first, engine.detokenize(ids[1:])
+
+
+def nan_max(values):
+    """The largest of `values`, NaN when any is NaN (`max` keeps whichever comes first)."""
+    out = None
+    for v in values:
+        if v != v:
+            return float("nan")
+        out = v if out is None or v > out else out
+    return out
+
+
+def lora_probe(spec, engine_for):
+    """That the spec's LoRA file is applied in the decode steps of the engine that generates.
+
+    One token is prefilled -- on LiteRT-LM 0.18 and after it is held as pending, and
+    every later token is computed by decode -- and the rest of `LORA_PROBE_TEXT` is
+    scored in a session with the file, without it, and without it once more.
+    Prefilling the whole prompt instead would carry the file's effect in its cache
+    into every score, and a runtime that applied the file in prefill and dropped it
+    in decode would pass (MEASUREMENTS.md, "Every task through a file": a base
+    exported with LoRA inputs on its prefill signatures only moved such a probe by
+    0.247 nats, and this one by 0.0). On a family whose session puts a start token
+    first, that token is prefilled too. `engine_for()` gives the engine for each
+    session as a context manager (the same one, or a new one where a family's
+    sessions carry state, `engine_per_prompt`). Returns the `lora` record the parent
+    reads (`lora_unbound`), or None without a file.
     """
     if not spec.get("lora_file"):
         return None
     lora = lora_kwargs(spec)
-    prefix = spec["prompts"][0] if spec.get("prompts") else "Hello."
     scored = {}
+    split = None
     for label, with_file in (("with", True), ("without", False), ("without_again", False)):
         with engine_for() as engine:
+            prefix, target = split = split or lora_probe_split(engine)
             with engine.create_session(
                 apply_prompt_template=False, **(lora if with_file else {})
             ) as session:
                 session.run_prefill([prefix])
-                result = session.run_text_scoring([" The answer is"], store_token_lengths=True)
+                result = session.run_text_scoring([target], store_token_lengths=True)
                 scores = getattr(result, "token_scores", None)
                 scored[label] = [float(v) for v in scores[0]] if scores else None
 
     def largest(a, b):
         if not scored[a] or not scored[b] or len(scored[a]) != len(scored[b]):
             return None
-        return max(abs(x - y) for x, y in zip(scored[a], scored[b]))
+        return nan_max(abs(x - y) for x, y in zip(scored[a], scored[b]))
 
     return {
         "file": spec["lora_file"],
         "rank": int(spec["lora_rank"]),
+        "prefill": split[0] if split else None,
         "probe": scored,
         "effect_nats": largest("with", "without"),
         "repeat_nats": largest("without", "without_again"),

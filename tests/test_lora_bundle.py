@@ -646,6 +646,8 @@ def generative(manifest: dict[str, Any], declarations: str | None = None) -> dic
     out["scorer"] = {"name": "exact-text", "means": "..."}
     # The keys verify writes: `harness.prompt_mode` and `harness.prompt_mode_decision`
     # (verify.py, `run_verify`), `scorer` (`_Run`).
+    out["lora"] = {**out["lora"], "twin": {"max_abs_token": 3.7e-4, "rows": 4}}
+    out["gates"] = [{"name": "conversion_cost", "outcome": "could_not_check", "detail": "x"}]
     out["harness"] = {
         "prompt_mode": "runtime_rendered",
         "prompt_mode_decision": {"prompt_mode": "runtime_rendered", "source": "checkpoint"},
@@ -671,12 +673,16 @@ def test_a_generative_manifest_writes_how_verify_generated(tmp_path, status):
         "prompt_mode": "runtime_rendered",
         "declarations_sha256": "sha256:abc",
         "scorer": "exact-text",
+        "twin": {"max_abs_token": 3.7e-4, "rows": 4},
+        "gates": [{"name": "conversion_cost", "outcome": "could_not_check"}],
     }
     assert copy.metadata["verified_against"]["status"] == status
     assert lora.check_adapter_file(copy, manifest["lora"]["base"]) == []
     assert result.record["decision_written"] is False
     assert result.record["generation_written"] is True
-    assert f"with how verify generated (status {status})" in result.checks.checks[0].detail
+    assert f"with how verify generated and what it found (status {status})" in (
+        result.checks.checks[0].detail
+    )
 
 
 def test_a_decision_copy_carries_no_generation_field(tmp_path):
@@ -726,8 +732,8 @@ def test_a_manifest_whose_file_was_never_measured_says_so(tmp_path):
     assert "verify did not get as far as measuring the LoRA file" in refused(result, out)
 
 
-@pytest.mark.parametrize(("status", "verified"), [("passed", True), ("failed_gate", False)])
-def test_a_generative_copy_is_announced_verified_only_when_verify_passed(
+@pytest.mark.parametrize(("status", "verified"), [("passed", False), ("failed_gate", False)])
+def test_a_generative_copy_is_announced_unverified_as_a_merged_bundle_is(
     tmp_path, status, verified
 ):
     from litetune.events import EventStream

@@ -1441,14 +1441,18 @@ def test_check_lora_reports_a_read_that_timed_out(tmp_path, adapter):
 
 
 @pytest.mark.parametrize(
-    ("family_model", "tolerance", "reason"),
+    ("family_model", "tool_path", "tolerance", "reason"),
     [
-        ("google/functiongemma-270m-it", 2e-3, "fourth token"),
-        ("google/gemma-3-270m-it", 1e-3, ""),
+        # Measured on FunctionGemma's tool calls only: its text runs keep the default.
+        ("google/functiongemma-270m-it", True, 2e-3, "fourth token"),
+        ("google/functiongemma-270m-it", False, 1e-3, ""),
+        ("google/gemma-3-270m-it", False, 1e-3, ""),
+        # Qwen3.5's 5e-2 is for its decisions' option scores, not a generative twin.
+        ("Qwen/Qwen3.5-0.8B", False, 1e-3, ""),
     ],
 )
-def test_the_generative_twin_is_held_to_the_familys_measured_tolerance(
-    tmp_path, monkeypatch, family_model, tolerance, reason
+def test_the_generative_twin_is_held_to_the_tolerance_measured_for_its_path(
+    tmp_path, monkeypatch, family_model, tool_path, tolerance, reason
 ):
     from litetune import models
     from litetune import verify as verify_module
@@ -1456,6 +1460,7 @@ def test_the_generative_twin_is_held_to_the_familys_measured_tolerance(
     monkeypatch.setattr(
         verify_module, "_model_rules", lambda request: (family_model, models.identify(family_model))
     )
+    monkeypatch.setattr(verify_module, "_tool_path_reason", lambda request, decl: (tool_path, ""))
     passed = [Check.passed(LORA_CHECK, "bound")]
 
     _, seen, _, _ = _generative_lora_run(tmp_path, monkeypatch, passed)

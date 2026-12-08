@@ -88,22 +88,36 @@ def test_a_long_target_is_cut():
 def test_a_bound_file_passes_and_only_the_runtime_sees_it(split, tmp_path, adapter):
     lora_file, base = adapter
     s = split()
-    job = generation_job(s, tmp_path, lora_file, base)
+    job = _with_twin(s, tmp_path, lora_file, base)
 
-    checks, fields, rank, limitations = probe(job, {**s["record"], **adapter_record(lora_file)})
+    checks, fields, rank, _ = probe(job, {**s["record"], **adapter_record(lora_file)})
 
-    assert [c.outcome for c in checks] == [Outcome.PASSED], [c.detail for c in checks]
+    assert [c.outcome for c in checks] == [Outcome.PASSED] * 2, [c.detail for c in checks]
     assert checks[0].name == LORA_CHECK
     assert rank == 4 and job.lora_rank == 4
     assert fields["rank_slots"] == 4 and fields["probe"]["effect_nats"] == 0.25
-    assert any("no --float-twin" in said for said in limitations)
-    (spec,) = job.runtime_env.specs
+    spec = job.runtime_env.specs[0]
     assert spec["lora_file"] == str(lora_file.absolute()) and spec["lora_rank"] == 4
     assert spec["options"] == ["joy", "fear", "neutral"]
     assert [r["prompt"] for r in spec["rows"]] == PROMPTS[:GENERATION_PROBE_ROWS]
     assert spec["targets"] == "full" and spec["backend"] == "cpu"
     (ref,) = job.train_env.specs
     assert "lora_file" not in ref and ref["options"] == spec["options"]
+
+
+def test_without_a_float_twin_nothing_is_scored(split, tmp_path, adapter):
+    """The probe prefills a start token with the file on some families; the twin's token-by-token
+    comparison is what shows the file applied in decode, so it is required."""
+    lora_file, base = adapter
+    s = split()
+    job = generation_job(s, tmp_path, lora_file, base)
+
+    checks, _, rank, _ = probe(job, {**s["record"], **adapter_record(lora_file)})
+
+    assert rank is None
+    assert [(c.name, c.outcome) for c in checks] == [(LORA_FUNCTION_CHECK, Outcome.FAILED)]
+    assert "needs --float-twin" in checks[0].detail
+    assert job.train_env.specs == [] and job.runtime_env.specs == []
 
 
 def test_a_float_twin_that_scores_as_the_reference_passes(split, tmp_path, adapter):
@@ -146,7 +160,7 @@ def test_a_runtime_that_did_not_bind_the_file_fails(split, tmp_path, adapter, re
     lora_file, base = adapter
     s = split()
     runtime = FakeScoringEnv("runtime", report_extra=report_extra)
-    job = generation_job(s, tmp_path, lora_file, base, runtime_env=runtime)
+    job = _with_twin(s, tmp_path, lora_file, base, runtime_env=runtime)
 
     checks, _, _, _ = probe(job, {**s["record"], **adapter_record(lora_file)})
 
@@ -531,6 +545,19 @@ def _lora_runtime(monkeypatch, effect=0.25):
         return types.SimpleNamespace(token_scores=[[-1.0 + shift, -2.0 + shift]])
 
     monkeypatch.setattr(test_evaluate, "_fake_litert_lm", fake)
+    # One id per character, so a one-token prefill is one character.
+    monkeypatch.setattr(
+        test_evaluate._FakeEngine,
+        "tokenize",
+        lambda self, text: [ord(c) for c in text],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        test_evaluate._FakeEngine,
+        "detokenize",
+        lambda self, ids: "".join(chr(i) for i in ids),
+        raising=False,
+    )
     monkeypatch.setattr(test_evaluate._FakeRunner, "run_prefill", run_prefill, raising=False)
     monkeypatch.setattr(
         test_evaluate._FakeRunner, "run_text_scoring", run_text_scoring, raising=False
@@ -565,6 +592,8 @@ def test_main_answers_every_prompt_with_the_file_and_probes_it(
     # The probe: with the file, without it, without it again; on Engines of
     # their own when every prompt gets one.
     assert [r.kwargs.get("lora_config") is not None for r in probing] == [True, False, False]
+    # One token prefilled, so every scored token goes through decode.
+    assert all(r.prefilled == ["T"] for r in probing)
     assert len(engines) == (2 + 3 if engine_per_prompt else 1)
     said = json.loads(report.read_text())["lora"]
     assert said["file"] == lora_file and said["rank"] == 16
@@ -656,6 +685,7 @@ def test_the_tool_path_script_attaches_and_probes_the_file(tmp_path, monkeypatch
     )
     real = test_toolpath._fake_litert_lm
     sessions: list[dict] = []
+    prefilled: list[list[str]] = []
 
     def fake(rt):
         module = real(rt)
@@ -672,13 +702,15 @@ def test_the_tool_path_script_attaches_and_probes_the_file(tmp_path, monkeypatch
                 return None
 
             def run_prefill(self, texts):
-                return None
+                prefilled.append(list(texts))
 
             def run_text_scoring(self, targets, store_token_lengths=False):
                 shift = effect if self.kwargs.get("lora_config") is not None else 0.0
                 return types.SimpleNamespace(token_scores=[[-1.0 + shift]])
 
         module.Engine.create_session = lambda self, **kwargs: Session(**kwargs)
+        module.Engine.tokenize = lambda self, text: [ord(c) for c in text]
+        module.Engine.detokenize = lambda self, ids: "".join(chr(i) for i in ids)
         module.LoraConfig = lambda lora_path: types.SimpleNamespace(lora_path=lora_path)
         module.LoraRankConfig = lambda lora_rank: types.SimpleNamespace(lora_rank=lora_rank)
         return module
@@ -692,6 +724,7 @@ def test_the_tool_path_script_attaches_and_probes_the_file(tmp_path, monkeypatch
     assert all(c["lora_config"].lora_path == lora_file for c in runtime.conversations)
     assert sys.modules["litert_lm"].engine_args["lora_rank_config"].lora_rank == 8
     assert [s.get("lora_config") is not None for s in sessions] == [True, False, False]
+    assert prefilled == [["T"]] * 3
     device = json.loads(out.read_text())["device"]
     assert (toolpath_unbound(device) is None) is bound_
 
@@ -844,3 +877,107 @@ def test_the_rendering_probe_is_built_with_the_candidates_file(tmp_path):
     pair = verify_module.build_backends(request)
 
     assert (pair.rendering.lora_file, pair.rendering.lora_rank) == (request.lora_file, 16)
+
+
+# ---------------------------------------------------------------------------
+# the probe's split and its maximum
+# ---------------------------------------------------------------------------
+
+
+def test_a_nan_anywhere_is_the_probes_largest_difference():
+    ns = evaluate._litertlm_script()
+    assert ns["nan_max"]([0.1, float("nan"), 0.3]) != ns["nan_max"]([0.1, float("nan"), 0.3])
+    assert ns["nan_max"]([0.1, 0.3, 0.2]) == 0.3
+    assert ns["nan_max"]([]) is None
+
+
+@pytest.mark.parametrize(
+    ("ids_of", "expected"),
+    [
+        # One character per token: the first character, then the rest.
+        (lambda t: [ord(c) for c in t], ("T", "he quick")),
+    ],
+)
+def test_the_probe_prefills_one_token_and_scores_the_rest(ids_of, expected):
+    ns = evaluate._litertlm_script()
+    engine = types.SimpleNamespace(
+        tokenize=ids_of, detokenize=lambda ids: "".join(chr(i) for i in ids)
+    )
+    assert ns["lora_probe_split"](engine, "The quick") == expected
+
+
+def test_a_first_token_that_does_not_round_trip_takes_the_rest_from_the_ids():
+    ns = evaluate._litertlm_script()
+    vocab = {1: "Th", 2: "e", 3: " quick"}
+    engine = types.SimpleNamespace(
+        tokenize=lambda t: [1, 2, 3] if t == "The quick" else [9],
+        detokenize=lambda ids: "".join(vocab.get(i, "?") for i in ids),
+    )
+    assert ns["lora_probe_split"](engine, "The quick") == ("Th", "e quick")
+
+
+# ---------------------------------------------------------------------------
+# the binding is read whatever ended the run
+# ---------------------------------------------------------------------------
+
+
+class _EndingEnv(_CapturingEnv):
+    """Writes rows and a report whose `lora` record has no probe, then exits as told."""
+
+    def __init__(self, returncode=0, timeout=False):
+        super().__init__()
+        self.returncode, self.timeout = returncode, timeout
+
+    def run(self, argv, timeout=None, env=None):
+        import subprocess
+
+        spec = json.loads(Path(argv[2]).read_text(encoding="utf-8"))
+        self.calls.append((spec, timeout))
+        with open(spec["out"], "w", encoding="utf-8") as out:
+            for i in range(len(spec["prompts"])):
+                out.write(json.dumps({"index": i, "text": "an answer"}) + "\n")
+        Path(spec["report"]).write_text(
+            json.dumps({"lora": {"file": spec["lora_file"], "rank": spec["lora_rank"]}}),
+            encoding="utf-8",
+        )
+        if self.timeout:
+            raise subprocess.TimeoutExpired(argv, timeout, stderr="killed")
+        return subprocess.CompletedProcess(argv, self.returncode, "", "")
+
+
+@pytest.mark.parametrize(("returncode", "timeout"), [(1, False), (0, True)])
+def test_rows_from_an_engine_the_file_was_not_shown_on_are_refused(tmp_path, returncode, timeout):
+    """A failed or killed run's rows are salvaged as answers otherwise; without the probe they
+    could be the base's."""
+    backend = evaluate.LiteRtLmBackend(
+        model=tmp_path / "base.litertlm",
+        env=_EndingEnv(returncode, timeout),
+        auto_provision=False,
+        lora_file=tmp_path / "task.lora.tflite",
+        lora_rank=4,
+    )
+
+    generations = backend.generate(["one", "two"])
+
+    assert all(g.harness_error and "did not report" in g.harness_error for g in generations)
+
+
+def test_the_tool_path_budget_covers_the_probe(tmp_path, monkeypatch):
+    seen = {}
+
+    class Env(_CapturingEnv):
+        def run(self, argv, timeout=None, env=None):
+            seen["timeout"] = timeout
+            raise toolpath.ToolPathError("stop here")
+
+    for lora, extra in ((True, toolpath.LORA_PROBE_TIMEOUT_S), (False, 0)):
+        probe = toolpath.ToolPathProbe(
+            model=tmp_path / "m.litertlm",
+            declarations=[{"type": "function"}],
+            env=Env(),
+            auto_provision=False,
+            **({"lora_file": tmp_path / "f.lora.tflite", "lora_rank": 4} if lora else {}),
+        )
+        with pytest.raises(toolpath.ToolPathError):
+            probe.observe(["p"], constrained=False)
+        assert seen["timeout"] == toolpath.TOOL_PATH_TIMEOUT_S + extra

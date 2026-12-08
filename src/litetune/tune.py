@@ -654,7 +654,8 @@ def _frozen_check(metrics: TrainingMetrics | None, audio: bool = False) -> Check
     return Check.passed(
         FROZEN_CHECK,
         f"all {checked} tensors of the vision and audio towers, their embedders and the token "
-        "embeddings hash the same before training and after the merge",
+        "embeddings hash the same in the model the merge started from (the training load, or "
+        "with --delivery adapter the float32 base reloaded) and after the merge",
         observed=observed,
     )
 

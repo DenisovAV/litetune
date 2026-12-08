@@ -2033,10 +2033,10 @@ def _check_lora(
 # and an MLP slot it did not bind answers as the attention half. So the first
 # few held-out prompts are also scored the way the decision path scores its
 # options, each on every one of those rows' expected completions: on the base
-# with the file (the binding probe, `_lora_unbound`) and, when --float-twin is
-# given (required for a base with MLP slots, `_check_lora`), on the float twin
-# with the file against the float32 reference, token by token, each row on its
-# own completion. The twin with the file computes the merged function or it
+# with the file (the binding probe, `_lora_unbound`) and on the float twin with
+# the file against the float32 reference, token by token, each row on its own
+# completion cut to `GENERATION_PROBE_CHARS`. --float-twin is required: the twin
+# with the file computes the merged function, in decode as in prefill, or it
 # does not.
 
 GENERATION_PROBE_ROWS = 4
@@ -2113,6 +2113,25 @@ def verify_lora_generation(
         return [checked], {}, None, limitations
     rank, fields = checked
     job.lora_rank = rank
+    if job.float_twin is None:
+        # The binding probe prefills one token and scores the rest by decode, which on
+        # a family whose session puts a start token first still prefills that token
+        # with the file. The twin with the file against the reference scores every
+        # target token by decode on every family, so it is what shows a runtime that
+        # dropped the file in decode (MEASUREMENTS.md, "Every task through a file").
+        return (
+            [
+                Check.failed(
+                    LORA_FUNCTION_CHECK,
+                    "--lora-file on a checkpoint without a decision needs --float-twin, the "
+                    "--recipe none export of the same base: comparing it, with the file, to the "
+                    "reference token by token is what shows the file is applied in decode",
+                )
+            ],
+            fields,
+            None,
+            limitations,
+        )
     rows, options, own = generation_probe_targets(prompts, targets)
     if not rows:
         return (
@@ -2223,12 +2242,7 @@ def verify_lora_generation(
             observed=fields["probe"],
         )
     )
-    if job.float_twin is None:
-        limitations.append(
-            "no --float-twin was given, so the base's function with the file was not compared "
-            "with the reference token by token; the generated answers are the comparison"
-        )
-        return checks, fields, rank, limitations
+    assert job.float_twin is not None
     if job.twin_tolerance != TWIN_TOLERANCE:
         limitations.append(
             f"the float twin is held to {job.twin_tolerance} nats per token, not "

@@ -1910,20 +1910,31 @@ DECISION_STATUSES = ("passed", "inconclusive")
 
 
 def _generation_of(manifest: Mapping[str, Any]) -> dict[str, Any]:
-    """What a generative verify manifest says an app must reproduce, and the scorer.
+    """What a generative verify manifest says an app must reproduce, and what verify found.
 
     The prompt mode verify generated in (`harness.prompt_mode`, which marks the
-    manifest generative, `bundle_adapter`), the declarations' digest, `None`
-    when it measured none, and the scorer's name.
+    manifest generative, `bundle_adapter`), the declarations' digest (`None` when it
+    measured none), the scorer's name; the float twin's comparison with the
+    reference (`None` when there was none) and each gate's outcome as verify wrote
+    it, so that a copy says what it was held to and not only that it was measured.
     """
     harness = manifest.get("harness")
     harness = harness if isinstance(harness, dict) else {}
     scorer = manifest.get("scorer")
     scorer = scorer if isinstance(scorer, dict) else {}
+    lora_record = manifest.get("lora")
+    lora_record = lora_record if isinstance(lora_record, dict) else {}
+    gates = manifest.get("gates")
     return {
         "prompt_mode": harness.get("prompt_mode"),
         "declarations_sha256": harness.get("declarations_sha256"),
         "scorer": scorer.get("name"),
+        "twin": lora_record.get("twin"),
+        "gates": [
+            {"name": g.get("name"), "outcome": g.get("outcome")}
+            for g in (gates if isinstance(gates, list) else [])
+            if isinstance(g, dict)
+        ],
     }
 
 
@@ -2124,16 +2135,16 @@ def bundle_adapter(
                 "with the decision and its calibration"
                 if with_decision
                 else (
-                    f"with how verify generated (status {status})"
+                    f"with how verify generated and what it found (status {status})"
                     if generation is not None
                     else f"without a decision (verify's status is {status})"
                 )
             ),
         )
     )
-    events.artifact(
-        str(final),
-        name=final.name,
-        verified=with_decision or (generation is not None and status in DECISION_STATUSES),
-    )
+    # A generative copy is announced as a merged bundle is, unverified: its verify
+    # status passes on a measurement with no bar set (the conversion-cost gate is
+    # could_not_check without one), so it says what was measured, not that it met
+    # a bar.
+    events.artifact(str(final), name=final.name, verified=with_decision)
     return result, status

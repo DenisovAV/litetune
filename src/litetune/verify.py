@@ -1865,7 +1865,7 @@ def _lora_probe_rows(data: Path, limit: int | None) -> tuple[list[str], list[str
 
 
 def _check_lora_generation(
-    run: Any, request: VerifyRequest, mode: PromptMode, events: EventStream
+    run: Any, request: VerifyRequest, mode: PromptMode, events: EventStream, tool_path: bool
 ) -> int | None:
     """Record the LoRA file's checks for a generative checkpoint; the slot rank when they pass.
 
@@ -1911,13 +1911,17 @@ def _check_lora_generation(
         threads=request.threads,
         backend=request.backend,
         engine_per_prompt_reason=rules.engine_per_prompt_reason if rules else "",
+        # The family's tool-path tolerance on a tool-path run, where it was measured;
+        # the default on every other generative run. Never the decision tolerance,
+        # which was measured on option scores.
         twin_tolerance=(
-            (rules.generation_twin_tolerance or rules.decision_twin_tolerance) if rules else None
-        )
-        or TWIN_TOLERANCE,
+            rules.tool_path_twin_tolerance
+            if tool_path and rules is not None and rules.tool_path_twin_tolerance is not None
+            else TWIN_TOLERANCE
+        ),
         twin_tolerance_reason=(
-            (rules.generation_twin_tolerance_reason or rules.decision_twin_tolerance_reason)
-            if rules
+            rules.tool_path_twin_tolerance_reason
+            if tool_path and rules is not None and rules.tool_path_twin_tolerance is not None
             else ""
         ),
         family=rules.family if rules else None,
@@ -2310,7 +2314,8 @@ def run_verify(
     # with the file is compared with the reference token by token
     # (`decision_verify.verify_lora_generation`).
     if request.lora_file is not None:
-        rank = _check_lora_generation(run, request, decision.mode, events)
+        on_tool_path, _ = _tool_path_reason(request, declarations)
+        rank = _check_lora_generation(run, request, decision.mode, events, on_tool_path)
         if rank is None:
             return run.finish(Status.FAILED_HARNESS)
         request = replace(request, lora_rank=rank)
