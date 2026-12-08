@@ -1057,7 +1057,7 @@ def carried_vision(sections=("vision_encoder", "vision_adapter", "end_of_vision"
 
 
 def gemma4_base(
-    tmp_path, run_export, monkeypatch, *, template_matches=True, mlp=False, vision=None
+    tmp_path, run_export, monkeypatch, *, template_matches=True, mlp=False, vision=None, events=None
 ):
     from litetune import llm_images
 
@@ -1081,7 +1081,7 @@ def gemma4_base(
         vision_env=vision,
         auto_provision=False,
     )
-    return export_lora_base(request), vision
+    return export_lora_base(request, events=events), vision
 
 
 def test_a_gemma4_base_exports_its_vision_encoder_beside_its_slots(
@@ -1157,9 +1157,19 @@ def test_a_gemma4_base_gets_attention_slots_by_default_without_a_refusal(
 ):
     """Its base takes attention slots only, so that is its default; only an explicit
     --lora-slot-targets all is refused."""
-    result, _ = gemma4_base(tmp_path, run_export, monkeypatch, mlp=None)
+    from litetune.events import EventStream
+
+    seen: list = []
+    events = EventStream(echo_json=False)
+    events.subscribe(seen.append)
+    result, _ = gemma4_base(tmp_path, run_export, monkeypatch, mlp=None, events=events)
 
     assert result.request.mlp is False
+    notes = [e.data for e in seen if e.kind == "note" and "mlp" in e.data]
+    assert len(notes) == 1
+    assert notes[0]["mlp"] is False
+    assert notes[0]["message"].startswith("attention slots only, the default for this family")
+    assert result.record["lora_slot_targets_declared"] is None
     assert outcome_of(result, EXPORT_CHECK)[0] is not Outcome.FAILED, result.checks.checks
     (plan,) = run_export.plans
     assert plan.argv("none", Path("t.jinja"))[2:5] == ["4", "attention", "--"]

@@ -565,11 +565,27 @@ def test_a_merged_twin_gets_no_mlp_slots_by_default(tmp_path):
     env = BaseEnv()
     checkpoint = tune_output(tmp_path)
 
-    result = export(tmp_path, env, model=str(checkpoint), rank=0, mlp=None)
+    from litetune.events import EventStream
+
+    seen: list = []
+    events = EventStream(echo_json=False)
+    events.subscribe(seen.append)
+    request = LoraBaseRequest(
+        model=str(checkpoint),
+        output_dir=tmp_path / "bases",
+        recipe="none",
+        rank=0,
+        env=env,
+        auto_provision=False,
+    )
+
+    result = export_lora_base(request, events=events)
 
     assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
     assert result.request.mlp is False
     assert result.payload is None
+    # A merged twin has no slots, so it is told nothing about which.
+    assert not [e for e in seen if e.kind == "note" and "mlp" in e.data]
 
 
 def test_a_tuned_checkpoint_exports_as_the_merged_twin_at_rank_zero(tmp_path):

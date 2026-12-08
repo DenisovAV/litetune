@@ -759,3 +759,18 @@ def test_a_file_for_its_own_kind_of_base_gets_no_advice(tmp_path):
     problems = check_adapter_file(read_adapter(output), base)
 
     assert not any("write the adapter again" in p for p in problems)
+
+
+def test_an_mlp_twin_for_an_attention_only_base_is_refused(tmp_path):
+    """A twin exported with the new default beside an attention-only base."""
+    where = tmp_path / "adapter"
+    where.mkdir()
+    lora_file, base, _, _ = build_mlp_adapter(where, seven=False, base_mlp=False)
+    twin = tmp_path / "twin.litertlm"
+    twin.write_bytes(b"float")
+    job = lora_job(tmp_path, lora_file, [base], float_twin=twin)
+    job.export_env.sections[str(twin.absolute())] = [{**make_mlp_base(mlp=True), "recipe": "none"}]
+
+    detail = _refusal(check_lora(job))
+
+    assert "the float twin has MLP slots and the base attention slots only" in detail
