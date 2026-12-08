@@ -1491,7 +1491,10 @@ def test_the_decision_probe_prefills_one_token_and_scores_the_rest(tmp_path):
     log = [json.loads(x) for x in (tmp_path / "lora-log.jsonl").read_text().splitlines()]
     without = [i for i, e in enumerate(log) if e["kind"] == "session" and e["value"] is None]
     assert len(without) == 2
-    for i in without:
+    # The probe's session with the file is the session just before the first without it.
+    with_file = max(i for i in range(without[0]) if log[i]["kind"] == "session")
+    assert log[with_file]["value"] == lora_file
+    for i in (with_file, *without):
         prefill = next(e for e in log[i + 1 :] if e["kind"] == "prefill")["value"]
         assert len(prefill) == 1 and len(pieces(prefill[0])) == 1, prefill
     assert len(pieces(report["lora"]["prefill"])) == 1
