@@ -49,13 +49,15 @@ abstain threshold, certified"; `scripts/abstain_gate_sim.py`). The certified rul
   none_option (and at least `min_certifiable_rows`, the fewest rows that
   can show 5 % at all), a start fixed before any label is read, and goes down
   while each test rejects at 0.05. The last one rejected is the threshold.
-  Fixed-sequence testing makes every rejected candidate's error at most 5 %
-  with probability at least 0.95, whatever the order, provided the order is
-  fixed without the labels.
-When the first test does not reject, nothing is certified and the fit raises
-`NoCertifiedThreshold`; verify fails on it. So it does when the temperature's
-share cannot give a temperature, except at the bottom of the grid: a share in
-which every target wins with room to spare, as a very accurate model's does,
+  For a grid of candidates fixed in advance, fixed-sequence testing makes
+  every rejected candidate's error at most 5 % with probability at least 0.95
+  (Learn then Test). Here the grid is the certification rows' own top
+  probabilities, chosen without reading their labels; the rate at which the
+  threshold exceeded the budget was measured, not derived (MEASUREMENTS.md).
+When nothing is certified (the first test does not reject, too few rows can
+answer, or the temperature cannot be fitted) the fit raises
+`NoCertifiedThreshold`; verify fails on it. A share whose NLL is lowest at the
+bottom of the temperature grid, no target there losing or winning narrowly,
 takes temperature 1 instead (`FALLBACK_TEMPERATURE`), and the threshold is
 certified with it.
 
@@ -270,7 +272,7 @@ def certification_split(n: int) -> tuple[list[int], list[int]]:
 class Certification:
     """What fixed-sequence testing found on the certification rows."""
 
-    # The lowest certified top probability; `None` when the first test did not reject.
+    # The lowest certified top probability; `None` when nothing was certified.
     threshold: float | None
     # Rows that can answer (top option not the none_option).
     rows: int
@@ -345,8 +347,8 @@ class Fit:
     out_of_scope_rows: int
     nll: float
     nll_at_1: float
-    # The in-scope rows the temperature was fitted on: all of them, but under the
-    # error budget, whose threshold is certified on the others.
+    # How many in-scope rows the temperature was fitted on: all of them, but under
+    # the error budget its share, when the other rows can certify a threshold.
     temperature_rows: int | None = None
     # The error budget only: what certified the threshold.
     certification: Certification | None = None

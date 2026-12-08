@@ -2496,7 +2496,10 @@ then failed it when the held-out rows' 95 % lower bound on that error was above
 temperature is fitted on 30 % of the in-scope calibration rows, and on the
 other 70 % a fixed-sequence test starts at the threshold that answers half of
 the rows that can answer and moves down while the exact binomial 95 % bound on
-the error stays within 5 %. A share with no row whose target loses or wins
+the error stays within 5 %. Learn then Test proves its 95 % for a grid of
+thresholds fixed in advance; here the grid is the certification rows' own top
+probabilities, chosen without reading their labels, and the rate the table
+gives under "above budget" is measured, not derived. A share with no row whose target loses or wins
 narrowly gives no temperature (its NLL is lowest at the bottom of the grid)
 and takes temperature 1, the scores' own scale. With nothing certified, verify
 fails with "no certifiable threshold".
@@ -2508,9 +2511,11 @@ all in scope; the scores are not in this repository) with
 2,000 draws of calibration and held-out rows, seed 0, the pool rows outside
 calibration standing in for the population. "Above budget" is the share of
 draws whose threshold errs on more than 5 % of those rows, with a 95 % Monte
-Carlo interval; a draw with no threshold cannot be above it.
+Carlo interval; a draw with no threshold cannot be above it. "Held-out
+answered" is the mean over the draws that found a threshold; every other column
+is a share of all 2,000 draws.
 
-| pool, calibration / held-out | rule | no threshold | held-out answered | held-out check fails | above budget |
+| pool, calibration / held-out | rule | no threshold | held-out answered (draws with a threshold) | held-out check fails | above budget |
 |---|---|---|---|---|---|
 | emotion, 500 / 1,000 | before | 0 | 0.947 | 0.163 | 0.489 [0.468, 0.511] |
 | | certified | 0 | 0.891 | 0.005 | 0.030 [0.023, 0.038] |
@@ -2524,12 +2529,13 @@ Carlo interval; a draw with no threshold cannot be above it.
 - The rule before put the threshold on the budget's edge: it was above budget
   in about half the draws, and the held-out check failed 16–18 % of them, so a
   model passed or failed by the luck of its split.
-- The certified threshold answers fewer held-out rows: 5.6 to 12.6 points
-  fewer at 500 calibration rows.
+- Where it found one, the certified threshold answered 5.6 to 12.6 points fewer
+  held-out rows at 500 calibration rows; it found none in 7.4 % of the ABCD and
+  26.3 % of the CLINC150 draws.
 - With 240 calibration rows, the size of banking77's split, 55 % of the ABCD
   draws certified nothing.
-- The emotion runs of *Decisions as LoRA files on one base* (below), whose
-  reference error on answered held-out rows averaged 0.061, all used one
+- The 24 emotion runs of *Seven projections by default* (below), whose
+  reference error on answered held-out rows was 0.046–0.077, all used the same
   calibration and held-out split, so whether that split was unlucky cannot be
   told from them.
 
@@ -4123,8 +4129,7 @@ Over training seeds (`tune --seed`, emotion, int8 base), Gemma 3 270M seeds 0–
 | agreement failures (lowest answer agreement) | 0 (0.965) | 2 (0.930, 0.935) |
 | abstain failures | 3 | 3 |
 
-Qwen3-0.6B's seed 1 was trained and its reference scored on the VM's CPU (its NVIDIA driver had not
-loaded), the others on the T4.
+Qwen3-0.6B's seed 1 was trained and its reference scored on the CPU, the others on the T4.
 Run through litetune's own threshold fit and check on synthetic calibrated rows (500 calibration, 1,000
 held-out, 2,000 trials), the abstain gate fails 14 % to 17 % of trials; the trained models' held-out
 error on answered emotion rows was 0.046–0.077, above every simulated mean (0.050 to 0.051) on 21 of

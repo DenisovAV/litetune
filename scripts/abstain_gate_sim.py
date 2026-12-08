@@ -135,10 +135,16 @@ def main() -> int:
     print(
         f"{len(targets)} in-scope rows ({left_out} left out, their target not an option), "
         f"accuracy {accuracy:.3f}; {args.draws} draws of {args.calibration} calibration / "
-        f"{args.heldout} held-out rows, seed {args.seed}. Every share is of all draws; a draw "
-        "with no threshold neither fails the held-out check nor is above budget"
+        f"{args.heldout} held-out rows, seed {args.seed}. Held-out answered is the mean over "
+        "draws with a threshold; every other share is of all draws, and a draw with no "
+        "threshold neither fails the held-out check nor is above budget"
     )
-    columns = ["rule", "no threshold", "held-out answered", "held-out check fails"]
+    columns = [
+        "rule",
+        "no threshold",
+        "held-out answered (draws with a threshold)",
+        "held-out check fails",
+    ]
     print("| " + " | ".join([*columns, "above budget [95 % MC]"]) + " |")
     print("|---|---|---|---|---|")
     for rule, d in tally.items():

@@ -219,9 +219,9 @@ What each stage does differently for a decision:
   rest by a fixed-sequence test (Learn then Test, arXiv 2110.01052) that starts
   at the threshold answering half of those that can answer (top option not the
   `none_option`) and moves down while the exact binomial bound stays within
-  5 %. A share in which every target wins with room to spare, as a very
-  accurate model's does, gives no temperature (its NLL falls to the bottom of
-  the grid) and takes temperature 1, the scores' own scale. Where nothing can be
+  5 %. A share in which every target wins with room to spare gives no
+  temperature (its NLL falls to the bottom of the grid) and takes temperature
+  1, the scores' own scale. Where nothing can be
   certified, verify fails with "no certifiable threshold", and bundle refuses
   the manifest, as it refuses one verified before thresholds were certified;
   more calibration rows (`prepare --calibration-size`) narrow the bound. The

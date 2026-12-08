@@ -1827,8 +1827,8 @@ def _rule_check(fit: calibration.Fit, held: dict[str, Any]) -> Check:
     elif fit.rule == calibration.C1:
         # The threshold was certified on calibration rows; this asks only whether
         # the held-out rows contradict it, as they would if they differed from the
-        # calibration rows. Passing is no evidence against the budget, not a
-        # second certificate.
+        # calibration rows. Passing means only that the held-out rows show no
+        # evidence against the budget; it is not a second certificate.
         bound = held["error_lower_bound_95"]
         detail = (
             f"{held['error_on_answered']:.4f} error on {held['answered']} answered rows; the 95 % "
@@ -1838,7 +1838,8 @@ def _rule_check(fit: calibration.Fit, held: dict[str, Any]) -> Check:
         if not ok:
             detail += (
                 ". The threshold was certified on the calibration rows, so held-out rows that "
-                "err this clearly more suggest the two splits differ"
+                "err this clearly more suggest the two splits differ, or that this is one of "
+                "the cases the 95 % allows"
             )
     else:
         return Check.unchecked(
