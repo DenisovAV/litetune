@@ -4330,8 +4330,9 @@ Folder bytes as on the Mac, for the folders both built: gemma-3-270m-it cuda-fp1
 cuda-int8 530,396,144, cuda-int4 308,830,525, cpu-int4 359,167,199; Qwen2.5-0.5B-Instruct
 1,003,833,884, 685,422,138, 371,734,781 and 406,947,072.
 
-**The same answer on every provider.** fp32 gives the reference's text on every row wherever it
-is built; fp16 and int8 cost nothing this sample resolves on CUDA, on WebGPU on the T4 and on the
+**The same finding on every provider.** fp32 gives the reference's text on every row on WebGPU,
+on the Mac and on the T4 (`cpu-fp32` was built here and not verified again; the previous section
+verified it); fp16 and int8 cost nothing this sample resolves on CUDA, on WebGPU on the T4 and on the
 Mac; int4 costs gemma-3-270m-it 0.35 to 0.36 on all four, and Qwen2.5-0.5B-Instruct 0.02 to 0.03
 (resolved on three of the four, the T4's WebGPU by 0.0007 short).
 
