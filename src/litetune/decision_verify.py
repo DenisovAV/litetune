@@ -2040,13 +2040,9 @@ def _check_lora(
 # does not.
 
 GENERATION_PROBE_ROWS = 4
-# A target longer than this is cut, so that the twin is held to its tolerance on
-# targets of about the length that tolerance was measured on: decision options of
-# a few tokens. A choice: at 240 characters, FunctionGemma 270M's tool calls put
-# the float twin with the file 1.02e-3 nats from the reference (2026-12-08), and
-# how a float32 runtime's difference from PyTorch grows along a long target has
-# not been measured.
-GENERATION_PROBE_CHARS = 64
+# A target longer than this is cut. A choice that bounds the reference's cost
+# (every row scores every target); not measured against whole replies.
+GENERATION_PROBE_CHARS = 240
 LORA_FUNCTION_CHECK = "the base with the LoRA file computes the reference's function"
 
 
