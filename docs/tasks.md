@@ -213,6 +213,19 @@ What each stage does differently for a decision:
   another prompt than the reference, a runtime whose answers agree with the
   reference's on fewer than 95 % of rows, a float twin whose per-token scores
   differ by more than 1e-3 nats, and a threshold that answers no in-scope row.
+  Without out-of-scope calibration rows, the threshold must keep the error on
+  answered rows within 5 % with 95 % confidence: the temperature is fitted on
+  30 % of the in-scope calibration rows, and the threshold is certified on the
+  rest by a fixed-sequence test (Learn then Test, arXiv 2110.01052) that starts
+  at the threshold answering half of those that can answer (top option not the
+  `none_option`) and moves down while the exact binomial bound stays within
+  5 %. Where nothing can be certified, verify fails with "no certifiable
+  threshold", and bundle leaves the decision section out of the file and exits
+  1, as for any failed gate; more calibration rows (`prepare
+  --calibration-size`) narrow the bound. The held-out rows then check that they
+  do not clearly contradict it. The rule it replaces, the lowest threshold
+  whose calibration rows erred at most 5 %, sat on the budget's edge
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#the-abstain-threshold-certified)).
   A self-check still distinguishes the old #3561 behavior: on LiteRT-LM 0.19.1
   and 0.20.0 it says `not dropped` and selects mode `plain`; on 0.18.0 it says `dropped`
   and selects the compatibility mode `once`.
@@ -243,7 +256,8 @@ What has and has not been measured:
   `Qwen3.5-0.8B`.
   Each passed `verify` but `gemma-3-1b-it`, whose abstain rule was wrong on
   more held-out rows than its budget allowed
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#every-family-on-emotion)). Another model
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#every-family-on-emotion)); those runs
+  used the threshold rule the certified one replaced. Another model
   of a family litetune has a rule for is accepted with a limitation saying
   which of its family's models were measured; for every family but Gemma 3
   text `verify` also needs `--float-twin`, which checks the runtime's scoring

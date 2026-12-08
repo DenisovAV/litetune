@@ -26,9 +26,33 @@ threshold comes from one of two rules, out-of-scope rejection measured on
 - with labelled out-of-scope calibration rows, the rejection target (C2): the
   lowest observed top probability at which at most `n - ceil(0.9 n)` of the
   `n` out-of-scope rows answer;
-- without them, the error budget (C1): the lowest top probability at which the
-  answered in-scope calibration rows err at most 5 %. It does not reject
-  out-of-scope inputs reliably, and the report says so.
+- without them, the error budget (C1): a threshold certified to keep the error
+  on answered in-scope rows at most 5 %, with 95 % confidence. It does not
+  reject out-of-scope inputs reliably, and the report says so.
+
+**How the error budget is certified.** The threshold used to be the
+lowest top probability at which the answered calibration rows erred at most
+5 %, which puts it on the budget's edge: on the measured pools its true error
+exceeded 5 % in about half of the calibration draws
+(measurements/2026-12-08-abstain-gate). The certified rule is Learn then Test
+(Angelopoulos et al., arXiv 2110.01052) with fixed-sequence testing:
+- the in-scope calibration rows are split, by a fixed shuffle that never looks
+  at a label, into a share (`TEMPERATURE_SHARE`) the temperature is fitted on
+  and the rest, on which the threshold is certified. A temperature fitted on the
+  rows that are then tested would make their order depend on their labels;
+- on the certification rows, by descending top probability, a candidate
+  threshold is each distinct value, answering every row at or above it. Each
+  candidate is tested for "its error exceeds 5 %" with the exact binomial tail
+  (`_binomial_cdf`; inverting it is the Clopper-Pearson bound);
+- the sequence starts at the first candidate that answers at least half the
+  certification rows (and at least `min_certifiable_rows`, the fewest rows that
+  can show 5 % at all), a start fixed before any label is read, and goes down
+  while each test rejects at 0.05. The last one rejected is the threshold.
+  Fixed-sequence testing makes every rejected candidate's error at most 5 %
+  with probability at least 0.95, whatever the order, provided the order is
+  fixed without the labels.
+When the first test does not reject, nothing is certified and the fit raises
+`NoCertifiedThreshold`; verify fails on it.
 
 Noul and Score never abstain: Jev has no abstention for them.
 """
@@ -36,6 +60,7 @@ Noul and Score never abstain: Jev has no abstention for them.
 from __future__ import annotations
 
 import math
+import random
 from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -49,20 +74,34 @@ NLL_FLOOR = 1e-300
 
 REJECT_TARGET = 0.9
 ERROR_BUDGET = 0.05
+# The error budget is certified at this level: the threshold's error is at most
+# ERROR_BUDGET with probability at least 1 - CERTIFY_DELTA.
+CERTIFY_DELTA = 0.05
+# The share of in-scope calibration rows the error budget's temperature is
+# fitted on; the threshold is certified on the rest. 0.3 is the share
+# measurements/2026-12-08-abstain-gate simulated.
+TEMPERATURE_SHARE = 0.3
+# The fixed shuffle that splits them. Any constant does; it never sees a label.
+SPLIT_SEED = 0
 
 C2 = "reject_target"
 C1 = "error_budget"
 
 C1_NOTE = (
     "the calibration rows have no out-of-scope rows, so the threshold caps the error on answered "
-    "in-scope rows instead (the error budget). It is not a rejection rule: measured on 2026-10-15 "
-    "on CLINC150, it rejected 0.686 of the out-of-scope test rows, and its test error, 0.0595, "
-    "exceeded the 0.0499 it kept on the calibration rows"
+    "in-scope rows instead (the error budget, certified at 95 % on the calibration rows the "
+    "temperature was not fitted on). It is not a rejection rule: measured on 2026-10-15 on "
+    "CLINC150, the error-budget threshold of that time rejected 0.686 of the out-of-scope test rows"
 )
 
 
 class CalibrationError(ValueError):
     """Scores that cannot be calibrated. Says which rows and why."""
+
+
+class NoCertifiedThreshold(CalibrationError):
+    """No threshold keeps the error budget with the confidence asked. A property of the model and
+    of how many calibration rows there are, not of the harness."""
 
 
 def softmax(scores: Sequence[float], temperature: float = 1.0) -> list[float]:
@@ -179,31 +218,92 @@ def threshold_reject_target(
     return math.nextafter(free[-1], math.inf)
 
 
-def threshold_error_budget(
+def min_certifiable_rows(target_error: float = ERROR_BUDGET, delta: float = CERTIFY_DELTA) -> int:
+    """The fewest answered rows that can show an error of at most `target_error` at all.
+
+    With no error among `n` rows the test rejects when `(1 - target_error) ** n
+    <= delta`: 59 rows for 5 % at 0.05. Fewer rows cannot certify any threshold.
+    """
+    n = 1
+    while _binomial_cdf(0, n, target_error) > delta:
+        n += 1
+    return n
+
+
+def certification_split(n: int) -> tuple[list[int], list[int]]:
+    """(temperature rows, certification rows): indices into `n` in-scope rows, by a fixed shuffle.
+
+    The shuffle never sees a label, so the certification rows' order by top
+    probability does not depend on their own labels. Both parts are non-empty
+    when `n >= 2`.
+    """
+    order = list(range(n))
+    random.Random(SPLIT_SEED).shuffle(order)
+    k = round(TEMPERATURE_SHARE * n)
+    k = max(1, min(k, n - 1)) if n >= 2 else n
+    return sorted(order[:k]), sorted(order[k:])
+
+
+@dataclass(frozen=True)
+class Certification:
+    """What fixed-sequence testing found on the certification rows."""
+
+    # The lowest certified top probability; `None` when the first test did not reject.
+    threshold: float | None
+    # Rows that can answer (top option not the none_option).
+    rows: int
+    # The first candidate tested: how many rows it answers and how many of them err.
+    start_rows: int
+    start_errors: int
+    # The candidate certified: how many rows it answers and how many of them err.
+    answered: int
+    errors: int
+
+
+def threshold_certified(
     top: Sequence[float],
     correct: Sequence[bool],
     forced: Sequence[bool],
     target_error: float = ERROR_BUDGET,
-) -> float | None:
-    """The lowest top probability at which the answered in-scope rows err at most `target_error`.
+    delta: float = CERTIFY_DELTA,
+) -> Certification:
+    """The lowest top probability certified, by fixed-sequence testing, to err within budget.
 
-    Rows by descending top probability, a running error count over the rows that
-    can answer, and the value of the last prefix within the budget. `None` when
-    no prefix is. Rows with the same top probability are taken together, since
-    a threshold at that value answers all of them: counted one at a time, two
-    rows at 0.9, one right and one wrong, gave 0.9 under a 5 % budget and then
-    answered both. A saturated softmax puts many rows at exactly 1.0.
+    Rows sent to the none_option abstain whatever the threshold and are left
+    out. The rest by descending top probability; a candidate is each distinct
+    value, answering every row at or above it (rows tied at a value answer
+    together: counted one at a time, two rows at 0.9, one right and one wrong,
+    once passed a 5 % budget and then answered both). The sequence starts at
+    the first candidate answering at least half of these rows and at least
+    `min_certifiable_rows`, and goes down while `P(Binomial(answered,
+    target_error) <= errors) <= delta`.
     """
     rows = [(p, ok) for p, ok, f in zip(top, correct, forced, strict=True) if not f]
     rows.sort(key=lambda r: -r[0])
+    start = max(math.ceil(len(rows) / 2), min_certifiable_rows(target_error, delta))
     errors = 0
     found: float | None = None
+    first: tuple[int, int] | None = None
+    last = (0, 0)
     for size, (value, ok) in enumerate(rows, 1):
         errors += not ok
         last_of_its_value = size == len(rows) or rows[size][0] != value
-        if last_of_its_value and errors / size <= target_error:
-            found = value
-    return found
+        if not last_of_its_value or size < start:
+            continue
+        if first is None:
+            first = (size, errors)
+        if _binomial_cdf(errors, size, target_error) > delta:
+            break
+        found, last = value, (size, errors)
+    start_rows, start_errors = first if first is not None else (len(rows), errors)
+    return Certification(
+        threshold=found,
+        rows=len(rows),
+        start_rows=start_rows,
+        start_errors=start_errors,
+        answered=last[0],
+        errors=last[1],
+    )
 
 
 def answers(top: float, forced: bool, threshold: float | None) -> bool:
@@ -223,18 +323,35 @@ class Fit:
     out_of_scope_rows: int
     nll: float
     nll_at_1: float
+    # The in-scope rows the temperature was fitted on: all of them, but under the
+    # error budget, whose threshold is certified on the others.
+    temperature_rows: int | None = None
+    # The error budget only: what certified the threshold.
+    certification: Certification | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "temperature": self.temperature,
             "rule": self.rule,
             "abstain_below": self.abstain_below,
             "in_scope_rows": self.in_scope_rows,
             "out_of_scope_rows": self.out_of_scope_rows,
+            "temperature_rows": self.temperature_rows,
             "nll": self.nll,
             "nll_at_temperature_1": self.nll_at_1,
             "note": C1_NOTE if self.rule == C1 else None,
         }
+        if self.certification is not None:
+            c = self.certification
+            out["certification"] = {
+                "method": "fixed-sequence test from the median, exact binomial tail",
+                "confidence": 1 - CERTIFY_DELTA,
+                "rows": c.rows,
+                "answered": c.answered,
+                "errors": c.errors,
+                "error_upper_bound_95": upper_bound(c.errors, c.answered) if c.answered else None,
+            }
+        return out
 
 
 def fit(
@@ -255,45 +372,52 @@ def fit(
     outside = [i for i, t in enumerate(targets) if t == none_index]
     if not in_scope:
         raise CalibrationError("the calibration rows have no in-scope row to fit a temperature on")
-    rows = [scores[i] for i in in_scope]
-    wanted = [targets[i] for i in in_scope]
+    rule: str | None = None
+    if kind == "choice":
+        rule = C2 if outside else C1
+    # Under the error budget the temperature is fitted on a share of the in-scope
+    # rows and the threshold certified on the rest; otherwise on all of them.
+    if rule == C1:
+        t_part, c_part = certification_split(len(in_scope))
+        for_temperature = [in_scope[j] for j in t_part]
+        for_threshold = [in_scope[j] for j in c_part]
+    else:
+        for_temperature, for_threshold = in_scope, []
+    rows = [scores[i] for i in for_temperature]
+    wanted = [targets[i] for i in for_temperature]
     temperature = fit_temperature(rows, wanted)
     nll, nll_at_1 = mean_nll(rows, wanted, temperature), mean_nll(rows, wanted, 1.0)
-    rule: str | None = None
     threshold: float | None = None
-    if kind == "choice":
+    certified: Certification | None = None
 
-        def signals(indices: Sequence[int]) -> tuple[list[float], list[bool]]:
-            probs = [softmax(scores[i], temperature) for i in indices]
-            return [max(p) for p in probs], [argmax(scores[i]) == none_index for i in indices]
+    def signals(indices: Sequence[int]) -> tuple[list[float], list[bool]]:
+        probs = [softmax(scores[i], temperature) for i in indices]
+        return [max(p) for p in probs], [argmax(scores[i]) == none_index for i in indices]
 
-        if outside:
-            rule = C2
-            top, forced = signals(outside)
-            threshold = threshold_reject_target(top, forced)
-            if threshold > 1.0:
-                saturated = sum(p >= 1.0 and not f for p, f in zip(top, forced, strict=True))
-                raise CalibrationError(
-                    f"no threshold rejects enough out-of-scope calibration rows: {saturated} of "
-                    f"the {len(outside)} have top probability 1.0 on an in-scope option, and at "
-                    f"most {max_answered(len(outside))} may answer. The only threshold left is "
-                    "above 1.0, which abstains on every input"
-                )
-        else:
-            rule = C1
-            top, forced = signals(in_scope)
-            correct = [argmax(scores[i]) == targets[i] for i in in_scope]
-            threshold = threshold_error_budget(top, correct, forced)
-            if threshold is None and all(forced):
-                raise CalibrationError(
-                    f"every one of the {len(in_scope)} in-scope calibration rows has the "
-                    "none_option as its top option, so no row answers at any threshold"
-                )
-            if threshold is None:
-                raise CalibrationError(
-                    f"no threshold keeps the error on answered calibration rows within "
-                    f"{ERROR_BUDGET:.0%}: even the most confident row is wrong"
-                )
+    if rule == C2:
+        top, forced = signals(outside)
+        threshold = threshold_reject_target(top, forced)
+        if threshold > 1.0:
+            saturated = sum(p >= 1.0 and not f for p, f in zip(top, forced, strict=True))
+            raise CalibrationError(
+                f"no threshold rejects enough out-of-scope calibration rows: {saturated} of "
+                f"the {len(outside)} have top probability 1.0 on an in-scope option, and at "
+                f"most {max_answered(len(outside))} may answer. The only threshold left is "
+                "above 1.0, which abstains on every input"
+            )
+    elif rule == C1:
+        top, forced = signals(for_threshold)
+        correct = [argmax(scores[i]) == targets[i] for i in for_threshold]
+        if all(forced):
+            raise CalibrationError(
+                f"every one of the {len(for_threshold)} in-scope calibration rows the threshold "
+                "is certified on has the none_option as its top option, so no row answers at "
+                "any threshold"
+            )
+        certified = threshold_certified(top, correct, forced)
+        threshold = certified.threshold
+        if threshold is None:
+            raise NoCertifiedThreshold(_not_certified(certified, len(for_temperature)))
     return Fit(
         temperature=temperature,
         rule=rule,
@@ -302,6 +426,38 @@ def fit(
         out_of_scope_rows=len(outside),
         nll=nll,
         nll_at_1=nll_at_1,
+        temperature_rows=len(for_temperature),
+        certification=certified,
+    )
+
+
+def _not_certified(c: Certification, temperature_rows: int) -> str:
+    """Why no threshold was certified, and what would help."""
+    need = min_certifiable_rows()
+    head = (
+        f"no certifiable threshold: no abstention threshold could be shown, with "
+        f"{1 - CERTIFY_DELTA:.0%} confidence, to keep the error on answered rows within "
+        f"{ERROR_BUDGET:.0%}. The threshold is certified on the {c.rows} in-scope calibration "
+        f"rows that can answer and that the temperature was not fitted on (it was fitted on "
+        f"{temperature_rows} others)"
+    )
+    if c.rows < need:
+        why = (
+            f"; fewer than {need} rows cannot show {ERROR_BUDGET:.0%} at that confidence even "
+            "with no error among them"
+        )
+    else:
+        bound = upper_bound(c.start_errors, c.start_rows)
+        why = (
+            f"; the most confident {c.start_rows} of them, where the test starts, erred "
+            f"{c.start_errors} times, and the {1 - CERTIFY_DELTA:.0%} upper bound on that error "
+            f"is {bound:.4f}"
+        )
+    return (
+        head
+        + why
+        + ". More calibration rows narrow the bound: `prepare --calibration-size` sets how many "
+        "a decision split keeps"
     )
 
 
