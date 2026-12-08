@@ -402,6 +402,17 @@ class ModelRules:
     def matches(self, text: str) -> bool:
         return any(re.search(pattern, text) for pattern in self.patterns)
 
+    @property
+    def lora_mlp_default(self) -> bool:
+        """Whether this family's LoRA files cover the MLP when no target set is asked.
+
+        The one rule behind both defaults: `tune --delivery adapter` trains the
+        seven projections (`tune.default_adapter_targets`) and `convert litertlm
+        --lora-slots` exports MLP slots (`lora_export.default_mlp_slots`) wherever
+        the family's base takes them.
+        """
+        return not self.lora_mlp_refused
+
     def matches_hint(self, hint: ModelHint) -> bool:
         if self.config_only:
             # The path is precisely the evidence this rule declares worthless.

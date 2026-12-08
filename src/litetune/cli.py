@@ -589,7 +589,8 @@ def _add_verify(sub) -> None:
             "option scores are compared with the reference's, and more than 1e-3 nats apart is "
             "refused: the check that the runtime's scoring method is right on this runtime. "
             "Required for a family other than Gemma 3 text, the one the method was measured on "
-            "without a twin"
+            "without a twin, and with --lora-file on a base with MLP slots, which convert "
+            "litertlm --lora-slots exports by default: there the twin shows the runtime binds them"
         ),
     )
     verify.add_argument(

@@ -6764,33 +6764,85 @@ def test_a_merged_run_still_takes_an_explicit_attention(request_for):
         request_for(method="lora", adapter_targets="all")
 
 
-@pytest.mark.parametrize(
-    ("model", "asked", "said"),
-    [
-        ("google/functiongemma-270m-it", None, "adapter targets all"),
-        ("google/gemma-4-E2B-it", None, "adapter targets attention"),
-        ("google/functiongemma-270m-it", "attention", None),
-        ("google/functiongemma-270m-it", "all", None),
-    ],
-)
-def test_a_defaulted_target_set_is_reported_before_training(
-    trainer, request_for, model, asked, said
-):
+def _target_notes(run, **request) -> list[dict]:
     seen: list = []
     events = EventStream(echo_json=False)
     events.subscribe(seen.append)
+    run(request, events)
+    return [e.data for e in seen if e.kind == "note" and "adapter_targets" in e.data]
 
-    run_tune(
-        request_for(model=model, method="lora", delivery="adapter", adapter_targets=asked),
-        events=events,
+
+@pytest.mark.parametrize(
+    ("model", "delivery", "asked", "said"),
+    [
+        ("google/functiongemma-270m-it", "adapter", None, "all"),
+        ("google/gemma-4-E2B-it", "adapter", None, "attention"),
+        ("google/functiongemma-270m-it", "adapter", "attention", None),
+        ("google/functiongemma-270m-it", "adapter", "all", None),
+        ("google/functiongemma-270m-it", "merged", None, None),
+    ],
+)
+def test_a_defaulted_target_set_is_reported(trainer, request_for, model, delivery, asked, said):
+    notes = _target_notes(
+        lambda r, ev: run_tune(request_for(**r), events=ev),
+        model=model,
+        method="lora",
+        delivery=delivery,
+        adapter_targets=asked,
     )
 
-    notes = [e.data for e in seen if e.kind == "note" and "adapter_targets" in e.data]
     if said is None:
         assert notes == []
     else:
         assert len(notes) == 1
-        assert notes[0]["message"].startswith(said)
+        assert notes[0]["message"].startswith(f"adapter targets {said}")
+        assert notes[0]["adapter_targets"] == said
+
+
+@pytest.mark.parametrize("model", ["ibm-granite/granite-4.1-3b", "google/gemma-4-E4B-it"])
+def test_no_target_set_is_reported_for_a_run_adapter_delivery_refuses(trainer, request_for, model):
+    """The note describes a base the run could use; a refused run has none."""
+    notes = _target_notes(
+        lambda r, ev: run_tune(request_for(**r), events=ev),
+        model=model,
+        method="lora",
+        delivery="adapter",
+    )
+
+    assert notes == []
+    assert trainer.calls == []
+
+
+@pytest.mark.parametrize(("asked", "declared"), [(None, None), ("attention", "attention")])
+def test_the_record_says_whether_the_target_set_was_asked(request_for, trainer, asked, declared):
+    result = run_tune(request_for(method="lora", delivery="adapter", adapter_targets=asked))
+
+    record = result.as_dict()["request"]
+    assert record["adapter_targets_declared"] == declared
+    assert record["lora_targets"] == list(SEVEN if asked is None else SEVEN[:4])
+
+
+def test_the_two_defaults_agree_for_every_family_with_slots():
+    """tune's adapter and convert's base must cover the same projections by default."""
+    from litetune import models
+    from litetune.lora_export import default_mlp_slots
+    from litetune.tune import default_adapter_targets
+
+    families = [r for r in models.RULES if r.lora_slots_exporter is not None]
+    assert families
+    for rules in families:
+        assert rules.lora_mlp_default == default_mlp_slots(rules, 16), rules.family
+        assert default_mlp_slots(rules, 0) is False
+    for model, expected in [
+        ("google/gemma-3-270m-it", "all"),
+        ("google/functiongemma-270m-it", "all"),
+        ("Qwen/Qwen3.5-0.8B", "all"),
+        ("google/gemma-4-E2B-it", "attention"),
+    ]:
+        rules = models.identify(model)
+        assert rules is not None
+        assert default_adapter_targets(model) == ("all" if rules.lora_mlp_default else "attention")
+        assert default_adapter_targets(model) == expected
 
 
 def test_adapter_delivery_refuses_a_full_fine_tune_and_other_projections(request_for):

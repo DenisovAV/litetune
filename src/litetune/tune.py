@@ -778,7 +778,7 @@ def default_adapter_targets(model: str) -> str:
     `_refuse_adapter_delivery` whichever set is asked.
     """
     rules = models.identify(model)
-    return "attention" if rules is not None and rules.lora_mlp_refused else "all"
+    return "all" if rules is None or rules.lora_mlp_default else "attention"
 
 
 # A 270M checkpoint over a few thousand examples. High enough that a slow CPU
@@ -3381,6 +3381,9 @@ class TuneRequest:
         # device of `None`, a run refused before its probe recorded the
         # general default as though it had trained in it.
         record["dtype_declared"] = self.dtype
+        # `lora_targets` is what trains; this is what the caller asked, `None`
+        # where the family's default chose (`default_adapter_targets`).
+        record["adapter_targets_declared"] = self.adapter_targets
         record["dtype"] = dtype.dtype if dtype is not None else None
         record["dtype_source"] = dtype.source if dtype is not None else dtype_undecided
         record["micro_batch_size_declared"] = self.micro_batch_size
@@ -4389,24 +4392,6 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
             "The choice ends with training: verify's float reference loads eager and the "
             "export builds LiteRT's own attention"
         )
-    if request.delivery == "adapter" and request.adapter_targets is None:
-        # A note, not a check: which projections are trained is the run's to
-        # report before it starts, and the base the file is written for must
-        # carry slots for every one of them (`convert litertlm --for-base`).
-        targets = request.resolved_adapter_targets
-        events.note(
-            (
-                "adapter targets all (the seven projections), the default for a base with MLP "
-                "slots, which convert litertlm --lora-slots exports by default; a base exported "
-                "with attention slots only takes --adapter-targets attention"
-            )
-            if targets == "all"
-            else (
-                "adapter targets attention (q, k, v and o), the default for this family, whose "
-                "base gets attention slots only"
-            ),
-            adapter_targets=targets,
-        )
     if request.rate_is_default:
         events.note(
             f"learning rate {request.rate} (default for method {request.method!r})",
@@ -4494,6 +4479,24 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
     )
     if delivery_refusal is not None:
         return _refused(result, events, delivery_refusal)
+    if request.delivery == "adapter" and request.adapter_targets is None:
+        # A note, not a check: which projections are trained is the run's to
+        # report before it starts, and the base the file is written for must
+        # carry slots for every one of them (`convert litertlm --for-base`).
+        targets = request.resolved_adapter_targets
+        events.note(
+            (
+                "adapter targets all (the seven projections), the default for a base with MLP "
+                "slots, which convert litertlm --lora-slots exports by default; a base exported "
+                "with attention slots only takes --adapter-targets attention"
+            )
+            if targets == "all"
+            else (
+                "adapter targets attention (q, k, v and o), the default for this family, whose "
+                "base gets attention slots only"
+            ),
+            adapter_targets=targets,
+        )
     if clips is not None:
         refusal = _refuse_audio_here(request, decision.mode)
         if refusal is not None:

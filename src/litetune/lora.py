@@ -560,7 +560,11 @@ class PeftAdapter:
 
 
 def check_adapter_config(
-    config: Mapping[str, Any], slot_rank: int, slot_targets: Sequence[str] = PROJECTIONS
+    config: Mapping[str, Any],
+    slot_rank: int,
+    slot_targets: Sequence[str] = PROJECTIONS,
+    *,
+    mlp_refused: str = "",
 ) -> PeftAdapter:
     """The adapter's rank and scale, or a refusal naming every reason.
 
@@ -570,6 +574,9 @@ def check_adapter_config(
     rescales the merged weight's columns, rsLoRA's scale is `alpha/sqrt(r)`,
     `rank_pattern`/`alpha_pattern` give layers ranks and scales one number
     cannot carry, `modules_to_save` trains whole modules the base would keep.
+    `mlp_refused`: why the base's family takes no MLP slots
+    (`models.ModelRules.lora_mlp_refused`), empty where it does; it decides
+    which way out a refused seven-projection adapter is told.
     """
     reasons: list[str] = []
     if str(config.get("peft_type", "")).upper() != "LORA":
@@ -605,12 +612,19 @@ def check_adapter_config(
         if not isinstance(targets, str) and targets and set(targets) == set(PEFT_NAMES.values()):
             # The seven projections, `tune --delivery adapter`'s default, on a
             # base with attention slots only: one exported with
-            # `--lora-slot-targets attention`, or before MLP slots were the default.
-            reason += (
-                ": this adapter trained the seven projections and the base has attention slots "
-                "only. Export the base again with convert litertlm --lora-slots (MLP slots are "
-                "its default), or train the adapter with --adapter-targets attention"
-            )
+            # `--lora-slot-targets attention` or before MLP slots were the
+            # default, or one of a family whose base takes none (Gemma 4 E2B).
+            if mlp_refused:
+                reason += (
+                    ": this adapter trained the seven projections, and this family's base takes "
+                    "attention slots only; train the adapter with --adapter-targets attention"
+                )
+            else:
+                reason += (
+                    ": this adapter trained the seven projections and the base has attention "
+                    "slots only. Export the base again with convert litertlm --lora-slots (MLP "
+                    "slots are its default), or train the adapter with --adapter-targets attention"
+                )
         reasons.append(reason)
     elif set(targets) == set(PEFT_NAMES.values()):
         trained = ALL_TARGETS
@@ -996,6 +1010,14 @@ def _product(shape: Sequence[int]) -> int:
     return n
 
 
+def _has_mlp_tensors(adapter: AdapterFile) -> bool | None:
+    """Whether the file carries MLP slots; `None` when a tensor name is not a slot name."""
+    try:
+        return any(slot_target(name)[0] in MLP_PROJECTIONS for name in adapter.tensors)
+    except LoraError:
+        return None
+
+
 def check_adapter_file(adapter: AdapterFile, base: Mapping[str, Any]) -> list[str]:
     """Everything that would make the runtime attach this file as another model."""
     problems = []
@@ -1009,9 +1031,29 @@ def check_adapter_file(adapter: AdapterFile, base: Mapping[str, Any]) -> list[st
             f"lora_rank is {adapter.rank}, the base's slots are rank {base.get('rank')}"
         )
     geometry = AttentionGeometry.from_dict(base["geometry"])
-    problems += compare_slots(
+    slot_problems = compare_slots(
         slot_shapes(geometry, int(base["rank"]), has_mlp_slots(base)), adapter.shapes()
     )
+    problems += slot_problems
+    # A file holds every slot of the base it was written for, so its MLP slots
+    # say which kind of base that was. Since MLP slots became convert's default,
+    # a file written for an earlier attention-only base meets a re-exported one.
+    file_mlp = _has_mlp_tensors(adapter)
+    if slot_problems and file_mlp is not None and file_mlp != has_mlp_slots(base):
+        problems.append(
+            (
+                "this file was written for a base with attention slots only and this base has "
+                "MLP slots too: write the adapter again for this base with convert litertlm "
+                "--for-base"
+            )
+            if has_mlp_slots(base)
+            else (
+                "this file was written for a base with MLP slots and this base has attention "
+                "slots only: write the adapter again for this base with convert litertlm "
+                "--for-base (an adapter trained on the seven projections needs a base with MLP "
+                "slots)"
+            )
+        )
     if adapter.metadata is None:
         problems.append(f"the file carries no {ADAPTER_METADATA_NAME} metadata")
     else:

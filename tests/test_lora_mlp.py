@@ -111,10 +111,11 @@ def mlp_weights(geometry: AttentionGeometry, r: int, seed: int = 2) -> dict[str,
 
 
 def build_mlp_adapter(
-    tmp_path: Path, *, seven: bool, slot_rank: int = 4, r: int = 2
+    tmp_path: Path, *, seven: bool, slot_rank: int = 4, r: int = 2, base_mlp: bool = True
 ) -> tuple[Path, dict[str, Any], dict[str, np.ndarray], PeftAdapter]:
-    """A PEFT adapter (seven projections or attention only) converted for an MLP base."""
-    base = make_mlp_base(MLP1, slot_rank)
+    """A PEFT adapter (seven projections or attention only) converted for an MLP base
+    (or, with `base_mlp=False`, an attention adapter for an attention-only base)."""
+    base = make_mlp_base(MLP1, slot_rank, mlp=base_mlp)
     weights = peft_weights(MLP1, r)
     if seven:
         weights.update(mlp_weights(MLP1, r))
@@ -269,13 +270,27 @@ def test_seven_targets_are_refused_on_an_attention_base():
 
 @pytest.mark.parametrize(
     "targets",
-    [["q_proj", "gate_proj"], ["q_proj", "k_proj", "v_proj", "o_proj", "up_proj"], "all-linear"],
+    [
+        ["q_proj", "gate_proj"],
+        ["q_proj", "k_proj", "v_proj", "o_proj", "up_proj"],
+        [*SEVEN_CONFIG["target_modules"], "lm_head"],
+        "all-linear",
+    ],
 )
 def test_other_target_sets_are_refused_without_the_seven_projection_advice(targets):
     for slot_targets in (PROJECTIONS, ALL_TARGETS):
         with pytest.raises(LoraError, match="target_modules is") as refused:
             check_adapter_config({**PLAIN_CONFIG, "target_modules": targets}, 4, slot_targets)
         assert "Export the base again" not in str(refused.value)
+
+
+def test_seven_targets_for_a_family_without_mlp_slots_are_told_to_train_attention():
+    """Gemma 4 E2B's base takes attention slots only: exporting it again would not help."""
+    with pytest.raises(LoraError, match="the base's slots") as refused:
+        check_adapter_config(SEVEN_CONFIG, 4, PROJECTIONS, mlp_refused="its MLP is twice as wide")
+    assert "this family's base takes attention slots only" in str(refused.value)
+    assert "--adapter-targets attention" in str(refused.value)
+    assert "Export the base again" not in str(refused.value)
 
 
 def test_seven_targets_are_accepted_on_an_mlp_base():
@@ -447,6 +462,55 @@ def test_an_unknown_adapter_targets_is_refused(tmp_path):
         _tune(tmp_path, method="lora", delivery="adapter", adapter_targets="mlp")
 
 
+class _Asked(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("flag", "declared", "targets"),
+    [
+        (None, None, DEFAULT_LORA_TARGETS),
+        ("attention", "attention", ADAPTER_LORA_TARGETS),
+        ("all", "all", DEFAULT_LORA_TARGETS),
+    ],
+)
+def test_cli_tune_adapter_delivery_trains_the_seven_projections_unless_asked(
+    tmp_path, monkeypatch, flag, declared, targets
+):
+    data = tmp_path / "train.jsonl"
+    data.write_text("", encoding="utf-8")
+    seen: list[TuneRequest] = []
+
+    def capture(request, events=None):
+        seen.append(request)
+        raise _Asked
+
+    monkeypatch.setattr("litetune.cli.run_tune", capture)
+    extra = ["--adapter-targets", flag] if flag else []
+
+    # `main` reports the exception as a failed run; the request is what is asked here.
+    main(
+        [
+            "tune",
+            "--model",
+            "google/gemma-3-270m-it",
+            "--data",
+            str(data),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--method",
+            "lora",
+            "--delivery",
+            "adapter",
+            *extra,
+        ]
+    )
+
+    (request,) = seen
+    assert request.adapter_targets == declared
+    assert tuple(request.lora_targets) == targets
+
+
 def test_cli_tune_adapter_targets_without_adapter_delivery_exits_4(tmp_path, capsys):
     data = tmp_path / "train.jsonl"
     data.write_text("", encoding="utf-8")
@@ -608,6 +672,8 @@ def test_an_attention_twin_for_an_mlp_base_is_refused(tmp_path, mlp_adapter):
     detail = _refusal(check_lora(job))
 
     assert "the float twin's slots_digest is not the base's" in detail
+    assert "the float twin has attention slots only and the base MLP slots" in detail
+    assert "export both with the same --lora-slot-targets" in detail
 
 
 def test_the_adapter_spec_names_no_key_for_an_untrained_slot(tmp_path):
@@ -629,3 +695,41 @@ def test_the_adapter_spec_names_no_key_for_an_untrained_slot(tmp_path):
     assert by_name[mlp_slot_name("gate", "a", 0)]["key"] is None
     assert by_name[slot_name("q", "a", 0)]["key"] == keys[("q", "a", 0)]
     assert json.loads(spec["metadata"])["targets"] == list(PROJECTIONS)
+
+
+# ---------------------------------------------------------------------------
+# A file written for one kind of base, checked against the other
+# ---------------------------------------------------------------------------
+
+
+def test_a_file_for_an_attention_only_base_on_an_mlp_base_says_to_write_it_again(tmp_path):
+    """The routine case once MLP slots are the default: the base was exported again."""
+    output, _, _, _ = build_mlp_adapter(tmp_path, seven=False, base_mlp=False)
+
+    problems = check_adapter_file(read_adapter(output), make_mlp_base(mlp=True))
+
+    assert any("slots missing" in p for p in problems)
+    assert any(
+        "written for a base with attention slots only and this base has MLP slots" in p
+        and "convert litertlm --for-base" in p
+        for p in problems
+    )
+
+
+def test_a_file_for_an_mlp_base_on_an_attention_only_base_says_to_write_it_again(tmp_path):
+    output, _, _, _ = build_mlp_adapter(tmp_path, seven=False)
+
+    problems = check_adapter_file(read_adapter(output), make_mlp_base(mlp=False))
+
+    assert any(
+        "written for a base with MLP slots and this base has attention slots only" in p
+        for p in problems
+    )
+
+
+def test_a_file_for_its_own_kind_of_base_gets_no_advice(tmp_path):
+    output, base, _, _ = build_mlp_adapter(tmp_path, seven=True)
+
+    problems = check_adapter_file(read_adapter(output), base)
+
+    assert not any("write the adapter again" in p for p in problems)

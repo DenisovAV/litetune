@@ -517,6 +517,37 @@ def test_a_base_gets_mlp_slots_when_none_are_asked_for(tmp_path):
     assert result.payload == expected_payload(True)
 
 
+@pytest.mark.parametrize(
+    ("mlp", "declared", "noted"),
+    [(None, None, True), (True, "all", False), (False, "attention", False)],
+)
+def test_the_record_says_whether_the_slot_targets_were_asked(tmp_path, mlp, declared, noted):
+    from litetune.events import EventStream
+
+    seen: list = []
+    events = EventStream(echo_json=False)
+    events.subscribe(seen.append)
+    request = LoraBaseRequest(
+        model=MODEL,
+        output_dir=tmp_path / "bases",
+        recipe="none",
+        rank=4,
+        mlp=mlp,
+        env=BaseEnv(),  # type: ignore[arg-type]
+        auto_provision=False,
+    )
+
+    result = export_lora_base(request, events=events)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert result.record["lora_slot_targets_declared"] == declared
+    notes = [e.data for e in seen if e.kind == "note" and "mlp" in e.data]
+    assert len(notes) == (1 if noted else 0)
+    if noted:
+        assert notes[0]["mlp"] is True
+        assert "--float-twin" in notes[0]["message"]
+
+
 def test_a_merged_twin_gets_no_mlp_slots_by_default(tmp_path):
     env = BaseEnv()
     checkpoint = tune_output(tmp_path)

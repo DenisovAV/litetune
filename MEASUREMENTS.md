@@ -3904,7 +3904,8 @@ already used, 1,063 ms without one; Qwen2.5-0.5B-Instruct 3.45 s and 589 ms agai
 all over the later rounds.
 
 Not measured for these families: a size other than the one in the table, GPU, NPU, and MLP slots
-on Qwen 2.5 and MiniCPM5 checkpoints (below: Qwen3-0.6B, and tiny random models of all three).
+on Qwen 2.5 and MiniCPM5 checkpoints (below: Qwen3-0.6B, and tiny random models of all three; all
+three later in "Seven projections by default").
 
 **Qwen 3.5, through `export_hf`.** Qwen/Qwen3.5-0.8B @ `2fc06364` has 24 layers: 6 `full_attention`
 layers with q, k, v and o (q twice the heads' width, for its output gate) and 18 `linear_attention`
@@ -4039,7 +4040,8 @@ an `Intel(R) Xeon(R) CPU @ 2.30GHz`, 4 threads; training and the float32 referen
 float32). Rank 16, emotion two epochs and banking77 one, `runtime_rendered`, the splits and Hub revisions
 of the rows above, seed 0. Each model ran two arms on bases of their own: q, k, v and o
 (`--lora-slot-targets attention`, `--adapter-targets attention`) and the seven projections (`all` for
-both). The q, k, v, o arm reproduced the earlier Linux rows to the digit. Each adapter was also verified
+both). The q, k, v, o arm reproduced the earlier Linux rows to the digit (Gemma 3 270M's earlier rows
+are the Mac's, above, and differ). Each adapter was also verified
 on the float32 base (`--model` and `--float-twin` the `--recipe none` export).
 
 `verify --lora-file` on the int8 base, 200 rows. Agreement is the runtime's top option and its answer,
@@ -4075,21 +4077,28 @@ Over training seeds (`tune --seed`, emotion, int8 base), Gemma 3 270M seeds 0–
 | agreement failures (lowest answer agreement) | 0 (0.965) | 2 (0.930, 0.935) |
 | abstain failures | 3 | 3 |
 
-Qwen3-0.6B's seed 1 trained on the VM's CPU (its NVIDIA driver had not loaded), the others on the T4.
+Qwen3-0.6B's seed 1 was trained and its reference scored on the VM's CPU (its NVIDIA driver had not
+loaded), the others on the T4.
 Run through litetune's own threshold fit and check on synthetic calibrated rows (500 calibration, 1,000
 held-out, 2,000 trials), the abstain gate fails 14 % to 17 % of trials; the trained models' held-out
-error on answered emotion rows was 0.046–0.077, above that simulation's 0.050 on 23 of 24 runs.
+error on answered emotion rows was 0.046–0.077, above every simulated mean (0.050 to 0.051) on 21 of
+24 runs.
 
 Cost of the seven projections, same machine: files 15.3 MB against 6.0 MB (Gemma 3 270M, FunctionGemma),
 52.3 against 12.0 (Gemma 3 1B), 40.4 against 18.4 (Qwen3-0.6B), 35.3 against 8.7 (Qwen2.5-0.5B-Instruct),
 44.9 against 16.6 (MiniCPM5-1B); int8 bases 0.1 to 0.4 MB larger. `verify`'s median decision took 0 to
 13 % longer on 10 of the 11 model and task pairs and 41 % longer on Qwen2.5 emotion, one run per arm. With
 `scripts/lora_switch.py` (4 threads, four rounds) a session with an adapter already used took as long as
-one without in both arms; peak resident memory rose by 14.8 to 49.9 MiB at an adapter's first use,
-against 5.8 to 17.8 MiB. Base plus file against the merged twin in float32, 60 rows, ten model and task
+one without in both arms. A session with an adapter used for the first time took longer with the
+seven projections (Gemma 3 1B 1,365 against 1,108 ms, MiniCPM5-1B 1,700 against 1,437 ms, Qwen2.5 800
+against 716 ms), and peak resident memory rose by 14.8 to 49.9 MiB at that first use, against 5.8 to
+17.8 MiB. Base plus file against the merged twin in float32, 60 rows, ten model and task
 pairs: 3.5e-5 to 9.0e-4 nats per token, top option identical on every row (Gemma 3 1B banking77 was
 stopped after two hours). On this evidence `--delivery adapter` trains the seven projections and
 `--lora-slots` exports MLP slots by default, except on Gemma 4 E2B.
+
+Not measured here: a GPU or NPU, a seven-projection file through litertlm_dart or on a phone, ranks
+other than 16, CLINC150, and the spread over seeds on banking77 or on the other four models.
 
 **In an app, through litertlm_dart 0.20.1.** Measured 2026-12-05. litertlm_dart 0.20.1 from
 pub.dev fetches the native build `native-v0.20.1`: LiteRT-LM v0.20.1 with that package's

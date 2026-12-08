@@ -977,7 +977,7 @@ def default_mlp_slots(rules: models.ModelRules, rank: int) -> bool:
     (`models.ModelRules.lora_mlp_refused`, Gemma 4 E2B), and not at rank 0,
     where the merged twin has no slots at all.
     """
-    return bool(rank) and not rules.lora_mlp_refused
+    return bool(rank) and rules.lora_mlp_default
 
 
 def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None) -> LoraBaseResult:
@@ -1015,10 +1015,20 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
             )
         )
         return result
-    mlp = default_mlp_slots(rules, request.rank) if request.mlp is None else request.mlp
-    if request.mlp is None:
-        request = replace(request, mlp=mlp)
-        result.request = request
+    declared = request.mlp
+    mlp = default_mlp_slots(rules, request.rank) if declared is None else declared
+    request = replace(request, mlp=mlp)
+    result.request = request
+    if declared is None and request.rank:
+        events.note(
+            (
+                "MLP slots too (--lora-slot-targets all), the default for a family whose base "
+                "takes them: verify --lora-file needs --float-twin for this base"
+            )
+            if mlp
+            else "attention slots only, the default for this family, whose base takes no MLP slots",
+            mlp=mlp,
+        )
     if rules.lora_slots_exporter == EXPORT_HF:
         exported = _through_export_hf(
             request, rules, base_model, revision, local, events, checks, result.limitations
@@ -1118,6 +1128,11 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
             "recipe": request.recipe,
             "quantize": exported.exporter.get("quantize"),
             "rank": request.rank,
+            # What the caller asked; `None` where the family's default chose
+            # (`default_mlp_slots`). `lora_base.targets` is what the base has.
+            "lora_slot_targets_declared": (
+                None if declared is None else ("all" if declared else "attention")
+            ),
             "prefill_lengths": list(request.prefill_lengths),
             "kv_cache_length": request.kv_cache_length,
             "artifact": str(artifact),
@@ -1755,8 +1770,12 @@ def convert_adapter(
                 "with LoRA slots by litetune (`convert litertlm --lora-slots`)"
             )
         config = json.loads((adapter_dir / "adapter_config.json").read_text("utf-8"))
+        family_rules = models.identify(str(base.get("base_model") or ""))
         peft = lora.check_adapter_config(
-            config, int(base["rank"]), tuple(base.get("targets") or lora.PROJECTIONS)
+            config,
+            int(base["rank"]),
+            tuple(base.get("targets") or lora.PROJECTIONS),
+            mlp_refused=family_rules.lora_mlp_refused if family_rules is not None else "",
         )
         weights = adapter_dir / "adapter_model.safetensors"
         source_sha256 = hash_file(weights)

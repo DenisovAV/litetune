@@ -267,24 +267,34 @@ the tune run's output directory (`tuned` above, so name it after the task) and
 the hex the start of the file's sha256. `bundle` writes its copy under a name of
 the same form.
 
-- **Training targets.** LiteRT-LM names LoRA inputs for attention only, so
-  `--delivery adapter` trains q, k, v and o, where the merged path trains all
-  seven projections. On banking77 and CLINC150 that cost 2 to 8 points of the
-  float32 reference's accuracy. For FunctionGemma, Gemma 3, Qwen 3, Qwen 2.5,
-  MiniCPM5 and Qwen 3.5 (Gemma 4 E2B gets attention slots only),
-  `--adapter-targets all` together with `convert litertlm --lora-slot-targets all`
-  adds the MLP's gate, up and down under attention names with indices past the
-  last layer. Measured on real checkpoints for Gemma 3 270M, Qwen3-0.6B and
-  Qwen3.5-0.8B; for Qwen 2.5 and MiniCPM5 only on tiny random models; for
-  FunctionGemma and Gemma 3 1B not at all.
+- **Training targets.** `--delivery adapter` trains the seven projections, as
+  the merged path does, and `convert litertlm --lora-slots` gives the base slots
+  for all of them: LiteRT-LM names LoRA inputs for attention only, so the MLP's
+  gate, up and down get attention names with indices past the last layer.
+  Measured on real checkpoints for FunctionGemma 270M, Gemma 3 270M and 1B,
+  Qwen3-0.6B, Qwen2.5-0.5B-Instruct, MiniCPM5-1B and Qwen3.5-0.8B.
   LiteRT-LM 0.20.0 binds those by name and size, but that is undocumented
-  behaviour, so `verify` then requires `--float-twin`. On Qwen 3.5 an attention
-  adapter reaches q, k, v and o of the six full-attention layers alone, so train
-  it with `--adapter-targets all`: that is the seven projections litetune's
-  merged Qwen 3.5 run trains. Gemma 4 E2B takes attention adapters only: its
-  KV-shared layers have an MLP twice as wide as the others, and no base with
-  MLP slots has been exported for it, so `--adapter-targets all` and
-  `--lora-slot-targets all` are refused for it.
+  behaviour: the comment on the runtime's name check gives layer indices from
+  0 to the layer count (`runtime/util/lora_util.cc`), and whether the larger
+  ones are supported is asked as google-ai-edge/LiteRT-LM#4827. So `verify`
+  requires `--float-twin` for such a base, and is worth running again on each
+  LiteRT-LM an app ships. A runtime that stopped binding them would leave the
+  attention half of every file in use; the way back is a base exported with
+  `--lora-slot-targets attention` and every adapter trained again with
+  `--adapter-targets attention`. On an int8
+  base, the runtime's answers with a seven-projection file met `verify`'s
+  agreement gate on all 12 emotion runs measured, against 10 of 12 with q, k, v
+  and o, and on banking77 for 2 of 5 models against none, at a file 2.2 to 4.4
+  times the size ([MEASUREMENTS.md](../MEASUREMENTS.md#decisions-as-lora-files-on-one-base),
+  "Seven projections by default"). `--adapter-targets attention` and
+  `--lora-slot-targets attention` give the q, k, v and o of earlier releases.
+  An attention adapter binds on either base; a seven-projection adapter on a
+  base with attention slots only is refused by `convert litertlm --for-base`.
+  On Qwen 3.5 an attention adapter reaches q, k, v and o of the six
+  full-attention layers alone. Gemma 4 E2B takes attention adapters only: its
+  KV-shared layers have an MLP twice as wide as the others, and no base with MLP
+  slots has been exported for it, so its default is attention, and
+  `--adapter-targets all` and `--lora-slot-targets all` are refused for it.
 - **Pictures.** `tune --delivery adapter` refuses rows that carry a picture:
   `verify --lora-file` measures a file on decision rows, and a decision on
   picture rows is refused. The runtime itself applies a Gemma 4 E2B LoRA file in
@@ -304,11 +314,12 @@ the same form.
   --lora-file` writes the question, the options and the calibration into a copy
   of the adapter, and only when `verify` passed or was inconclusive.
 - **Same function in float32, not in int8.** In float32, base plus adapter
-  scored as the merged model (9.5e-5 nats). On an int8 base the merged model
-  quantises W + BA, while the adapter adds a float32 BA to a quantised W. On
-  Gemma 3 270M, over four int8 comparisons, the adapter's accuracy was within 2
-  points of the merged model's; the largest gap on any family was Gemma 4 E2B's
-  on banking77, 3.0 points on 100 rows.
+  scored as the merged model (9.5e-5 nats for a q, k, v, o file on Gemma 3
+  270M; 3.5e-5 to 9.0e-4 nats for seven-projection files on six models). On an
+  int8 base the merged model quantises W + BA, while the adapter adds a float32
+  BA to a quantised W. On Gemma 3 270M, over four int8 comparisons, the
+  adapter's accuracy was within 2 points of the merged model's; the largest gap
+  on any family was Gemma 4 E2B's on banking77, 3.0 points on 100 rows.
 - **Runtime.** The LoRA works in Google's PyPI wheel and in litertlm_dart
   0.20.1, whose native libraries carry a backport that loads a text LoRA
   (`ConversationConfig.loraConfig`, `EngineConfig.loraRank`). Through
@@ -323,13 +334,15 @@ the same form.
   supported." (`resource_manager.cc`). How an app or plugin on such a build
   surfaces that error has not been checked. `verify --lora-file` runs on the
   CPU only and refuses the GPU, and a base with slots is not compiled for an
-  NPU.
+  NPU. The app, phone and GPU runs above used q, k, v, o files on bases with
+  attention slots only; in MEASUREMENTS.md, files on the seven projections
+  have run on the PyPI wheel's CPU only.
 
 Measured in [MEASUREMENTS.md](../MEASUREMENTS.md#decisions-as-lora-files-on-one-base):
 parity, accuracy on three tasks, sizes, switching between adapters, and the
 same files through litertlm_dart on a Mac and a phone. With
 4 CPU threads, a session that prefills one short prompt and scores one target
-took 51 ms once its adapter had been used.
+took 51 ms once its q, k, v, o adapter had been used (Gemma 3 270M, Mac).
 
 ## NPU targets
 
