@@ -4181,6 +4181,58 @@ on the fourth token of every call, at 240 characters of each target and at 64. T
 runtime's arithmetic on this text, not the file's, so `verify` holds FunctionGemma's generative twin to
 2e-3; its decisions keep 1e-3.
 
+**Every task through a file: the matrix.** The same machines and settings, from wheels of the branch at
+the commits each run's record names. Per family and task: `tune --delivery adapter` (the seven
+projections; q, k, v and o on Gemma 4 E2B), `convert litertlm --for-base` for the int8
+(`dynamic_wi8_afp32`) and the float32 base of the family, the merged path (`convert litertlm` of the
+same tune run's model), `verify` of each against the float32 reference, and `bundle --lora-file`. Text:
+the banking77 rows above, 600 held out (200 on Gemma 4 E2B). Tool calls: FunctionGemma 270M on
+google/mobile-actions through the tool path (`--declarations`), 640 held out, micro-batch 2. Pictures:
+beans, 300 held out; audio clips: Speech Commands, 300 of 700 held out. Gemma 4 E2B trained on an A100
+40GB, the rest on the T4; every runtime number on the 4-thread CPU. Exact match, call accuracy for tool
+calls; in brackets the conversion cost against the reference, * where the paired interval resolves it;
+"file = merged" counts the rows where the int8 base with the file gave the merged int8 bundle's answer:
+
+| model | task | reference | merged int8 | base int8 + file | base fp32 + file | file = merged (int8) | statuses |
+|---|---|---|---|---|---|---|---|
+| FunctionGemma 270M | text | 0.593 | 0.602 (-0.008) | 0.605 (-0.012) | 0.593 (+0.000) | 522/600 | passed/passed/passed |
+| FunctionGemma 270M | tool calls | 0.919 | 0.906 (+0.013*) | 0.911 (+0.008) | 0.919 (+0.000) | 640/640 | passed/passed/passed |
+| Gemma 3 270M | text | 0.623 | 0.603 (+0.020*) | 0.622 (+0.002) | 0.623 (+0.000) | 525/600 | passed/passed/passed |
+| Gemma 3 1B | text | 0.665 | 0.677 (-0.012) | 0.670 (-0.005) | 0.665 (+0.000) | 545/600 | passed/passed/passed |
+| Qwen3-0.6B | text | 0.723 | 0.717 (+0.007) | 0.718 (+0.005) | 0.723 (+0.000) | 562/600 | passed/passed/passed |
+| Qwen2.5-0.5B-Instruct | text | 0.697 | 0.702 (-0.005) | 0.703 (-0.007) | 0.697 (+0.000) | 571/600 | passed/passed/passed |
+| MiniCPM5-1B | text | 0.702 | 0.703 (-0.002) | 0.710 (-0.008) | 0.702 (+0.000) | 579/600 | passed/passed/passed |
+| Qwen3.5-0.8B | text | 0.762 | 0.758 (+0.003) | 0.762 (+0.000) | 0.762 (+0.000) | 578/600 | passed/passed/passed |
+| Gemma 4 E2B | text | 0.850 | 0.845 (+0.005) | 0.850 (+0.000) | 0.850 (+0.000) | 196/200 | passed/passed/passed |
+| Gemma 4 E2B | pictures | 0.960 | 0.963 (-0.003) | 0.960 (+0.000) | 0.963 (-0.003) | 297/300 | passed/passed/passed |
+| Gemma 4 E2B | audio clips | 0.937 | 0.927 (+0.010) | 0.923 (+0.013*) | 0.927 (+0.010) | 297/300 | passed/passed/passed |
+
+Every file was shown bound: on the probe the file moved the scores by 2.5 to 31.0 nats against 0.0
+between two runs without it, and on the seven runs whose wheel also probed the engine that generated, by
+1.8 to 12.7 nats there. The float32 base with the file was within 6.2e-5 to 6.1e-4 nats per token of the
+reference on text, pictures and audio clips, and 1.02e-3 on tool calls (above). The float32 base with
+the file gave the reference's answer on every text row of every family and scored as the reference on
+tool calls (0.919 both); its answer was the reference's on 0.997 of the beans rows and 0.980 of the
+Speech Commands rows. The merged float32 export of the beans checkpoint was not made: the VM's disk ran
+out, and the file's float32 run does not need it.
+
+Decisions (emotion, the split above) as LoRA files, by the abstain rule of #163 (a wheel of main at
+`ff57717`), each verify on the file's tune run, merged and as a file on both bases:
+
+| model | merged int8 | base int8 + file | base fp32 + file |
+|---|---|---|---|
+| FunctionGemma 270M | failed_gate: the abstain threshold is certified | failed_gate: the abstain threshold is certified | failed_gate: the abstain threshold is certified |
+| Gemma 3 270M | passed | failed_gate: runtime answers agree with the reference | passed |
+| Gemma 3 1B | passed | passed | passed |
+| Qwen3-0.6B | passed | passed | passed |
+| Qwen2.5-0.5B-Instruct | passed | passed | passed |
+| MiniCPM5-1B | passed | passed | passed |
+| Gemma 4 E2B | passed | passed | passed |
+
+FunctionGemma 270M's failure is the reference's own: no abstain threshold on its calibration rows could
+be certified, so all three fail together. Gemma 3 270M's int8 file gave the reference's top option on
+0.990 of 200 rows and its answer, abstentions included, on 0.945, under the 0.95 the gate asks.
+
 **In an app, through litertlm_dart 0.20.1.** Measured 2026-12-05. litertlm_dart 0.20.1 from
 pub.dev fetches the native build `native-v0.20.1`: LiteRT-LM v0.20.1 with that package's
 patches, among them a backport of LiteRT-LM PR #2508 that loads a text LoRA. litetune 0.10.3
