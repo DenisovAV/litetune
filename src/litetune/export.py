@@ -48,6 +48,7 @@ from litetune.recipes import (
     DEFINED_RECIPES,
     RecipeDefinitionError,
     definition_of,
+    resolve,
     source_of,
     toolchain_argument,
 )
@@ -109,6 +110,11 @@ KNOWN_RECIPES = (
     # what it cost.
     "dynamic_wi4b32_afp32",
     "dynamic_wi4b32_emb8_afp32",
+    # No quantization, and 16-bit float weights (`fp32` and `fp16`): measured
+    # 2026-12-08 on a gemma-3-270m-it tuned on banking77 over 600 held-out rows,
+    # 0.0000 ±0.0000 and 0.0017 ±0.0033 cost on the CPU and on the GPU.
+    "none",
+    "weight_only_wf16_afp32",
 )
 
 # The two the README's table was produced with: same bit width, opposite ends
@@ -487,6 +493,11 @@ class ExportRequest:
 
     def __post_init__(self) -> None:
         cleaned: list[str] = []
+        # A name that stands for a recipe already requested under another name
+        # (`fp32` and `none`) is exported once, under the name given first:
+        # two directories would hold the same export twice.
+        kept_for: dict[str, str] = {}
+        merged: list[dict[str, str]] = []
         for recipe in self.recipes:
             name = recipe.strip()
             if not _RECIPE_NAME_RE.fullmatch(name):
@@ -494,8 +505,13 @@ class ExportRequest:
                     f"{name!r} is not a usable recipe name: it names an output directory and a "
                     "command-line value, so it must be alphanumeric with '_', '-' or '.'"
                 )
-            if name not in cleaned:
+            resolved = resolve(name)
+            kept = kept_for.get(resolved)
+            if kept is None:
+                kept_for[resolved] = name
                 cleaned.append(name)
+            elif kept != name:
+                merged.append({"given": name, "kept": kept, "recipe": resolved})
         if not cleaned:
             raise NoRecipesRequested(
                 "no quantization recipes were requested. This stage does not fall back to a "
@@ -504,6 +520,7 @@ class ExportRequest:
                 f"Name the candidates to sweep, e.g. {list(MEASURED_RECIPES)}."
             )
         object.__setattr__(self, "recipes", tuple(cleaned))
+        object.__setattr__(self, "_merged_recipes", tuple(merged))
         object.__setattr__(self, "output_dir", Path(self.output_dir))
 
         requested = list(self.extra_flags)
@@ -694,8 +711,25 @@ class ExportRequest:
         return self._plan  # type: ignore[attr-defined]
 
     def dir_for(self, recipe: str) -> Path:
-        """One output directory per recipe: the sweep's artifacts must not collide."""
+        """One output directory per recipe, named as given: the sweep's artifacts must not collide.
+
+        `__post_init__` keeps one name per resolved recipe, so two names for
+        one recipe never reach here together.
+        """
         return self.output_dir / recipe
+
+    @property
+    def merged_recipes(self) -> tuple[dict[str, str], ...]:
+        """Names dropped for naming a recipe already requested: given, kept, and the recipe."""
+        return self._merged_recipes  # type: ignore[attr-defined]
+
+    def merged_notes(self) -> list[str]:
+        """One sentence per dropped name, for the console; the report carries `merged_recipes`."""
+        return [
+            f"--recipe {m['given']} names {m['recipe']}, as --recipe {m['kept']} does; it is "
+            f"exported once, as {m['kept']}"
+            for m in self.merged_recipes
+        ]
 
     @property
     def composes_chat_template(self) -> bool:
@@ -765,7 +799,11 @@ class ExportRequest:
     @property
     def unknown_recipes(self) -> tuple[str, ...]:
         """Requested recipes litetune neither defines nor has measured. Not an error."""
-        return tuple(r for r in self.recipes if r not in KNOWN_RECIPES and r not in DEFINED_RECIPES)
+        return tuple(
+            r
+            for r in self.recipes
+            if resolve(r) not in KNOWN_RECIPES and resolve(r) not in DEFINED_RECIPES
+        )
 
     def as_dict(self) -> dict[str, Any]:
         shown = {
@@ -773,6 +811,9 @@ class ExportRequest:
             "base_model": self.base_model,
             "output_dir": str(self.output_dir),
             "recipes": list(self.recipes),
+            # What each name given was handed to the toolchain as, by name.
+            "toolchain_recipes": {r: resolve(r) for r in self.recipes},
+            "merged_recipes": [dict(m) for m in self.merged_recipes],
             "externalize_embedder": self._externalized,  # type: ignore[attr-defined]
             "externalize_embedder_source": self.externalize_source,
             "flags": list(self.extra_flags),
@@ -956,6 +997,11 @@ class RecipeExport:
         return source_of(self.recipe)
 
     @property
+    def toolchain_recipe(self) -> str:
+        """The recipe `recipe` names: itself, or the one an alias such as `fp16` stands for."""
+        return resolve(self.recipe)
+
+    @property
     def verified(self) -> bool:
         """Always False. Not a field, so no code path can set it True.
 
@@ -968,6 +1014,7 @@ class RecipeExport:
     def as_dict(self) -> dict[str, Any]:
         shown = {
             "recipe": self.recipe,
+            "toolchain_recipe": self.toolchain_recipe,
             "recipe_source": self.recipe_source,
             "recipe_definition": self.recipe_definition,
             "verified": False,
@@ -3515,12 +3562,14 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
         )
         events.note(broken_record, model=request.model)
 
+    for text in request.merged_notes():
+        events.note(text, model=request.model)
     if request.unknown_recipes:
         result.limitations.append(
             f"recipes {list(request.unknown_recipes)} are not among the ones litetune has "
             f"measured ({list(KNOWN_RECIPES)}); they were passed through to the toolchain as given"
         )
-    if tuple(request.recipes) == (TOOLCHAIN_DEFAULT_RECIPE,):
+    if tuple(resolve(r) for r in request.recipes) == (TOOLCHAIN_DEFAULT_RECIPE,):
         result.limitations.append(
             f"{TOOLCHAIN_DEFAULT_RECIPE} is the toolchain's own default, and its docstring warns "
             "that quality 'may suffer due to the on-the-fly quantization'. It measured 0.024 "

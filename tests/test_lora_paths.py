@@ -195,6 +195,15 @@ def test_an_unknown_family_takes_either_exporter_s_recipe_until_its_family_is_kn
     assert request.recipe == recipe
 
 
+def test_a_slotted_base_takes_no_float16_recipe_and_names_each_recipe_once():
+    from litetune.lora_export import export_hf_recipes
+
+    recipes = export_hf_recipes()
+    assert len(recipes) == len(set(recipes))
+    assert "none" in recipes
+    assert "weight_only_wf16_afp32" not in recipes
+
+
 def test_a_recipe_neither_exporter_takes_is_refused_for_an_unknown_family(tmp_path):
     with pytest.raises(LoraError, match="'fp16' is neither one"):
         LoraBaseRequest(model="someone/unknown-7b", output_dir=tmp_path, recipe="fp16")

@@ -117,6 +117,9 @@ class FakeRun:
     probe_returncode: int = 0
     search: dict[str, Any] = field(default_factory=lambda: dict(GEMMA_SEARCH))
     on_build: Callable[[Path], None] | None = None
+    # provider_options written for a given `-e` instead of the builder's own, to plant a folder
+    # that opens its session elsewhere than asked.
+    written_options: dict[str, Any] = field(default_factory=dict)
 
     def __call__(
         self, args, timeout: int = 3600, env=None, **kwargs
@@ -137,8 +140,16 @@ class FakeRun:
         out = Path(flags["-o"])
         if not self.builder_writes_nothing:
             out.mkdir(parents=True)
+            # The builder names `-e` in the decoder's provider_options; the CPU gets none.
+            provider = flags["-e"]
+            options: Any = [] if provider == "cpu" else [{provider: {}}]
+            options = self.written_options.get(provider, options)
             config: dict[str, Any] = {
-                "model": {"eos_token_id": [1, 106], "type": "gemma3_text"},
+                "model": {
+                    "eos_token_id": [1, 106],
+                    "type": "gemma3_text",
+                    "decoder": {"session_options": {"provider_options": options}},
+                },
                 "search": self.search,
             }
             if self.builder_extra:
@@ -225,12 +236,18 @@ def _checks(result) -> dict[str, str]:
     return {c.name: c.outcome.value for c in _every(result)}
 
 
+def _detail_of(result, name: str) -> str:
+    return next(c.detail for c in _every(result) if c.name == name)
+
+
 def _last(result) -> str:
     return _every(result)[-1].detail
 
 
-def _report(tmp_path: Path, recipe: str = "fp32", out: str = "out") -> tuple[dict[str, Any], str]:
-    text = (tmp_path / out / recipe / REPORT_NAME).read_text(encoding="utf-8")
+def _report(
+    tmp_path: Path, variant: str = "cpu-fp32", out: str = "out"
+) -> tuple[dict[str, Any], str]:
+    text = (tmp_path / out / variant / REPORT_NAME).read_text(encoding="utf-8")
     return json.loads(text), text
 
 
@@ -241,7 +258,7 @@ def _report(tmp_path: Path, recipe: str = "fp32", out: str = "out") -> tuple[dic
 
 @pytest.mark.parametrize(
     "recipes, said",
-    [((), "needs --recipe"), (("int4",), "0.2583"), (("dynamic_wi8_afp32",), "not one of them")],
+    [((), "needs --recipe"), (("dynamic_wi8_afp32",), "not one of them")],
 )
 def test_a_recipe_it_does_not_build_is_refused_before_anything(tmp_path, recipes, said):
     with pytest.raises(OnnxConvertError, match=said):
@@ -257,19 +274,122 @@ def test_a_timeout_that_is_not_positive_is_refused(tmp_path, timeout):
 def test_a_repeated_recipe_is_built_once_and_only_asked_recipes_have_a_folder(tmp_path):
     request = OnnxExportRequest(model="m", output_dir=tmp_path, recipes=("fp32", "fp32", "int8"))
     assert request.recipes == ("fp32", "int8")
-    assert request.dir_for("int8") == tmp_path / "int8"
+    assert request.dir_for("cuda", "int8") == tmp_path / "cuda-int8"
     one = OnnxExportRequest(model="m", output_dir=tmp_path, recipes=("fp32",))
     with pytest.raises(AssertionError):
-        one.dir_for("int8")
+        one.dir_for("cpu", "int8")
+    with pytest.raises(AssertionError):
+        one.dir_for("cuda", "fp32")
 
 
 def test_the_refusal_is_a_refusal_the_cli_reports():
     assert issubclass(OnnxConvertError, cli.REFUSALS)
 
 
+@pytest.mark.parametrize("recipe", ["fp32", "fp16", "int8", "int4"])
+def test_every_recipe_is_taken(tmp_path, recipe):
+    request = OnnxExportRequest(model="m", output_dir=tmp_path, recipes=(recipe,))
+    assert request.recipes == (recipe,)
+
+
+def test_each_recipe_is_built_for_every_provider_but_the_refused_pairs_in_order():
+    assert onnx_convert.variants(("fp32", "fp16", "int8", "int4")) == (
+        ("cpu", "fp32"),
+        ("webgpu", "fp32"),
+        ("cuda", "fp16"),
+        ("webgpu", "fp16"),
+        ("cpu", "int8"),
+        ("cuda", "int8"),
+        ("webgpu", "int8"),
+        ("cpu", "int4"),
+        ("cuda", "int4"),
+        ("webgpu", "int4"),
+    )
+    # Recipe by recipe, in the order asked.
+    assert onnx_convert.variants(("int8", "fp32")) == (
+        ("cpu", "int8"),
+        ("cuda", "int8"),
+        ("webgpu", "int8"),
+        ("cpu", "fp32"),
+        ("webgpu", "fp32"),
+    )
+    assert set(onnx_convert.PAIR_REFUSALS) == {("cuda", "fp32"), ("cpu", "fp16")}
+    request = OnnxExportRequest(model="m", output_dir=Path("o"), recipes=("fp16", "int8"))
+    assert request.refused_pairs == (("cpu", "fp16"),)
+    assert request.variants == onnx_convert.variants(("fp16", "int8"))
+
+
+@pytest.mark.parametrize(
+    "provider, recipe, extra",
+    [
+        ("cpu", "fp32", []),
+        ("cuda", "fp16", []),
+        ("webgpu", "int8", []),
+        ("cuda", "int4", ["--extra_options", "algo_config=k_quant_last"]),
+        ("webgpu", "int4", ["--extra_options", "algo_config=k_quant_last"]),
+    ],
+)
+def test_the_builder_is_asked_for_the_provider_and_int4_gets_k_quant_last(provider, recipe, extra):
+    from pathlib import PurePosixPath
+
+    argv = onnx_convert.builder_argv(
+        PurePosixPath("/m"), PurePosixPath("/o"), PurePosixPath("/c"), provider, recipe
+    )
+    assert argv == [
+        "python", "-m", BUILDER_MODULE, "-i", "/m", "-o", "/o", "-p", recipe, "-e", provider,
+        "-c", "/c", *extra,
+    ]  # fmt: skip
+    assert onnx_convert.recorded_argv(provider, recipe) == [
+        "python", "-m", BUILDER_MODULE, "-i", "<checkpoint>", "-o", f"<output>/{provider}-{recipe}",
+        "-p", recipe, "-e", provider, "-c", "<cache>", *extra,
+    ]  # fmt: skip
+
+
+def test_an_int4_run_hands_the_builder_k_quant_last_and_records_it(run, tmp_path):
+    result = run_onnx_export(
+        _request(_checkpoint(tmp_path, _record()), tmp_path, recipes=("int4",))
+    )
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    assert [b["argv"][-2:] for b in run.builds] == [
+        ["--extra_options", "algo_config=k_quant_last"]
+    ] * 3
+    report, _ = _report(tmp_path, "cuda-int4")
+    assert report["builder"]["options"] == ["--extra_options", "algo_config=k_quant_last"]
+    assert report["builder"]["argv"][-2:] == ["--extra_options", "algo_config=k_quant_last"]
+    assert _detail_of(result, "onnx build cuda-int4") == (
+        "-p int4 -e cuda --extra_options algo_config=k_quant_last"
+    )
+
+
+def test_a_refused_pair_is_a_limitation_of_the_run_and_never_a_folder(run, tmp_path):
+    result = run_onnx_export(
+        _request(_checkpoint(tmp_path, _record()), tmp_path, recipes=("fp16",))
+    )
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    assert [(b["argv"][10], b["argv"][8]) for b in run.builds] == [
+        ("cuda", "fp16"),
+        ("webgpu", "fp16"),
+    ]
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["cuda-fp16", "webgpu-fp16"]
+    refusal = onnx_convert.PAIR_REFUSALS[("cpu", "fp16")]
+    assert result.limitations.count(refusal) == 1
+    assert onnx_convert.PAIR_REFUSALS[("cuda", "fp32")] not in result.limitations
+    assert refusal in _report(tmp_path, "cuda-fp16")[0]["limitations"]
+    assert not any(c.name.endswith("cpu-fp16") for c in _every(result))
+
+
 # ---------------------------------------------------------------------------
 # A run that publishes
 # ---------------------------------------------------------------------------
+
+
+FP32_INT8 = [
+    ("cpu", "fp32"),
+    ("webgpu", "fp32"),
+    ("cpu", "int8"),
+    ("cuda", "int8"),
+    ("webgpu", "int8"),
+]
 
 
 def test_each_recipe_is_built_scrubbed_and_published_with_its_report(run, tmp_path):
@@ -278,25 +398,32 @@ def test_each_recipe_is_built_scrubbed_and_published_with_its_report(run, tmp_pa
 
     assert result.outcome is Outcome.PASSED, result.as_dict()
     assert result.family == "gemma-3-text"
-    precisions = []
+    built = []
     for build in run.builds:
         flags = dict(zip(build["argv"][3::2], build["argv"][4::2], strict=True))
-        precisions.append(flags["-p"])
-        assert flags["-i"] == str(model.absolute()) and flags["-e"] == "cpu"
+        built.append((flags["-e"], flags["-p"]))
+        assert flags["-i"] == str(model.absolute())
+        assert (
+            Path(flags["-o"]).parent.name == f".{flags['-e']}-{flags['-p']}.partial-{os.getpid()}"
+        )
         assert build["env"] == {"HF_HUB_OFFLINE": "1"} and build["timeout"] == 77
-    assert sorted(precisions) == ["fp32", "int8"]
-    assert len(run.probes) == 2 and all(p["env"] == {"HF_HUB_OFFLINE": "1"} for p in run.probes)
-    for recipe in ("fp32", "int8"):
-        folder = tmp_path / "out" / recipe
-        report, text = _report(tmp_path, recipe)
+    assert built == FP32_INT8
+    assert len(run.probes) == 5 and all(p["env"] == {"HF_HUB_OFFLINE": "1"} for p in run.probes)
+    for provider, recipe in FP32_INT8:
+        variant = f"{provider}-{recipe}"
+        folder = tmp_path / "out" / variant
+        report, text = _report(tmp_path, variant)
         assert report["schema"] == ONNX_SCHEMA and report["recipe"] == recipe
+        assert report["execution_provider"] == provider
+        assert report["builder"]["execution_provider"] == provider
+        assert report["builder"]["options"] == []
         assert report["verified"] is False and report["outcome"] == "passed"
         argv = report["builder"]["argv"]
         assert dict(zip(argv[3::2], argv[4::2], strict=True)) == {
             "-i": "<checkpoint>",
-            "-o": f"<output>/{recipe}",
+            "-o": f"<output>/{variant}",
             "-p": recipe,
-            "-e": "cpu",
+            "-e": provider,
             "-c": "<cache>",
         }
         assert str(tmp_path) not in text
@@ -316,16 +443,35 @@ def test_each_recipe_is_built_scrubbed_and_published_with_its_report(run, tmp_pa
         assert report["settings_not_applied"] == {"do_sample": True, "top_k": 64, "top_p": 0.95}
         assert any("do_sample=true" in t for t in report["limitations"])
         assert any("second <bos>" in t for t in report["limitations"])
+        backend = "cpu" if provider == "cpu" else "gpu"
+        assert (
+            onnx_convert.PROVIDER_ONLY.format(provider=provider, backend=backend)
+            in report["limitations"]
+        )
+        not_loaded = onnx_convert.NOT_LOADED_ON_PROVIDER.format(provider=provider)
+        assert (not_loaded in report["limitations"]) is (provider != "cpu")
         # The publish check is recorded where it can be: in the run's own report.
         names = [c["name"] for c in report["checks"]]
-        assert f"onnx folder {recipe}" in names and f"onnx publish {recipe}" not in names
+        assert f"onnx folder {variant}" in names and f"onnx publish {variant}" not in names
         assert "publish check" in report["checks_note"]
         parsed, problem = OnnxFolderReport.parse(report)
         assert problem is None and parsed is not None and parsed.as_dict() == report
-    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["fp32", "int8"]
-    assert [e.recipe for e in result.exports] == ["fp32", "int8"]
+        found = onnx_folder(folder)
+        assert found is not None and found.execution_provider == provider
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == sorted(
+        f"{p}-{r}" for p, r in FP32_INT8
+    )
+    assert [(e.execution_provider, e.recipe) for e in result.exports] == FP32_INT8
     assert all(e.published and not e.verified for e in result.exports)
-    assert _checks(result)["onnx publish int8"] == "passed"
+    assert _checks(result)["onnx publish cuda-int8"] == "passed"
+    # The pair not built is a limitation of the run, and of every folder it published.
+    refusal = onnx_convert.PAIR_REFUSALS[("cuda", "fp32")]
+    assert refusal in result.limitations
+    assert refusal in _report(tmp_path, "webgpu-int8")[0]["limitations"]
+    assert onnx_convert.PAIR_REFUSALS[("cpu", "fp16")] not in result.limitations
+    assert "built as cpu-fp32, webgpu-fp32, cpu-int8, cuda-int8, webgpu-int8" in _detail_of(
+        result, "onnx request"
+    )
 
 
 def test_a_qwen_folder_carries_no_gemma_note(run, tmp_path):
@@ -356,17 +502,18 @@ def test_where_the_search_block_differs_from_the_generation_config_is_named(run,
 def test_the_published_folder_is_recognised_and_its_report_matched(run, tmp_path):
     model = _checkpoint(tmp_path, _record())
     run_onnx_export(_request(model, tmp_path))
-    folder = onnx_folder(tmp_path / "out" / "fp32")
+    folder = onnx_folder(tmp_path / "out" / "cpu-fp32")
     assert folder is not None and folder.convert_json_matches
     assert folder.family == "gemma-3-text" and folder.recipe == "fp32"
-    assert onnx_subfolders(tmp_path / "out") == ["fp32"]
-    (tmp_path / "out" / "fp32" / "model.onnx.data").write_bytes(b"\x02" * 4096)
-    changed = onnx_folder(tmp_path / "out" / "fp32")
+    assert folder.execution_provider == "cpu"
+    assert onnx_subfolders(tmp_path / "out") == ["cpu-fp32", "webgpu-fp32"]
+    (tmp_path / "out" / "cpu-fp32" / "model.onnx.data").write_bytes(b"\x02" * 4096)
+    changed = onnx_folder(tmp_path / "out" / "cpu-fp32")
     assert changed is not None and not changed.convert_json_matches
     assert changed.family is None and changed.recipe is None
     assert "does not describe the files" in (changed.report_problem or "")
-    (tmp_path / "out" / "fp32" / REPORT_NAME).unlink()
-    bare = onnx_folder(tmp_path / "out" / "fp32")
+    (tmp_path / "out" / "cpu-fp32" / REPORT_NAME).unlink()
+    bare = onnx_folder(tmp_path / "out" / "cpu-fp32")
     assert bare is not None and bare.report is None
     assert "no convert.json" in (bare.report_problem or "")
     assert onnx_folder(tmp_path / "out") is None
@@ -377,7 +524,7 @@ def test_the_published_folder_is_recognised_and_its_report_matched(run, tmp_path
     "edit, said",
     [
         (lambda r: {**r, "schema": "other/1"}, "not one `convert onnx` wrote"),
-        (lambda r: {**r, "recipe": "int4"}, "names recipe 'int4'"),
+        (lambda r: {**r, "recipe": "int3"}, "names recipe 'int3'"),
         (lambda r: {**r, "family": "minicpm5"}, "names family 'minicpm5'"),
         (lambda r: {**r, "files": {"a": {"bytes": -1, "sha256": "x"}}}, "no readable file"),
     ],
@@ -385,10 +532,156 @@ def test_the_published_folder_is_recognised_and_its_report_matched(run, tmp_path
 def test_a_report_this_module_did_not_write_is_not_taken(run, tmp_path, edit, said):
     model = _checkpoint(tmp_path, _record())
     run_onnx_export(_request(model, tmp_path))
-    path = tmp_path / "out" / "fp32" / REPORT_NAME
+    path = tmp_path / "out" / "cpu-fp32" / REPORT_NAME
     path.write_text(json.dumps(edit(json.loads(path.read_text(encoding="utf-8")))))
-    folder = onnx_folder(tmp_path / "out" / "fp32")
+    folder = onnx_folder(tmp_path / "out" / "cpu-fp32")
     assert folder is not None and folder.report is None and said in (folder.report_problem or "")
+
+
+def _published_report(run, tmp_path: Path) -> dict[str, Any]:
+    run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    return _report(tmp_path)[0]
+
+
+@pytest.mark.parametrize(
+    "written, opens_on",
+    [([], "cpu"), ([{"cuda": {}}], "cuda"), ("x", "a provider list it cannot read")],
+)
+def test_a_build_whose_folder_names_another_provider_fails_and_publishes_nothing(
+    run, tmp_path, written, opens_on
+):
+    run.written_options = {"webgpu": written}
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert result.outcome is Outcome.FAILED
+    assert _checks(result)["onnx build webgpu-fp32"] == "failed"
+    assert _detail_of(result, "onnx build webgpu-fp32") == (
+        f"the builder was asked for -e webgpu and its genai_config.json opens the session on "
+        f"{opens_on}"
+    )
+    assert _checks(result)["onnx publish cpu-fp32"] == "passed"
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["cpu-fp32"]
+    webgpu = next(e for e in result.exports if e.execution_provider == "webgpu")
+    assert not webgpu.published
+    assert not any(c.name == "onnx probe webgpu-fp32" for c in _every(result))
+
+
+@pytest.mark.parametrize("recipe", ["int4", "fp16"])
+def test_a_report_from_before_providers_naming_a_recipe_that_version_did_not_build_is_refused(
+    run, tmp_path, recipe
+):
+    report = _published_report(run, tmp_path)
+    old = {k: v for k, v in report.items() if k != "execution_provider"}
+    old.update(schema=onnx_convert.ONNX_SCHEMA_CPU_ONLY, recipe=recipe)
+    parsed, problem = OnnxFolderReport.parse(old)
+    assert parsed is None
+    assert problem == (
+        f"its convert.json is an litetune.convert.onnx/1 report naming {recipe!r}; that version "
+        "built fp32, int8 only"
+    )
+    old["recipe"] = "int8"
+    assert OnnxFolderReport.parse(old)[0] is not None
+
+
+def test_a_report_from_before_providers_were_recorded_is_read_as_cpu(run, tmp_path):
+    report = _published_report(run, tmp_path)
+    old = {k: v for k, v in report.items() if k != "execution_provider"}
+    old["schema"] = onnx_convert.ONNX_SCHEMA_CPU_ONLY
+    parsed, problem = OnnxFolderReport.parse(old)
+    assert problem is None and parsed is not None and parsed.execution_provider == "cpu"
+    # A /1 report says nothing of providers: a field of that name is not read.
+    parsed, _ = OnnxFolderReport.parse({**old, "execution_provider": "webgpu"})
+    assert parsed is not None and parsed.execution_provider == "cpu"
+
+
+def test_a_current_report_round_trips_its_provider(run, tmp_path):
+    run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    report, _ = _report(tmp_path, "webgpu-fp32")
+    assert report["schema"] == "litetune.convert.onnx/2"
+    parsed, problem = OnnxFolderReport.parse(report)
+    assert problem is None and parsed is not None
+    assert parsed.execution_provider == "webgpu" and parsed.as_dict() == report
+
+
+@pytest.mark.parametrize(
+    "edit, said",
+    [
+        (lambda r: {**r, "execution_provider": "dml"}, "names execution provider 'dml'"),
+        (lambda r: {**r, "execution_provider": ["cpu"]}, "names execution provider ['cpu']"),
+        (
+            lambda r: {k: v for k, v in r.items() if k != "execution_provider"},
+            "names execution provider None",
+        ),
+        (lambda r: {**r, "execution_provider": "cuda"}, "names cuda-fp32, a pair"),
+        (
+            lambda r: {**r, "execution_provider": "cpu", "recipe": "fp16"},
+            "names cpu-fp16, a pair",
+        ),
+    ],
+)
+def test_a_report_naming_a_provider_or_pair_convert_does_not_build_is_refused(
+    run, tmp_path, edit, said
+):
+    report = _published_report(run, tmp_path)
+    parsed, problem = OnnxFolderReport.parse(edit(report))
+    assert parsed is None and said in (problem or ""), problem
+
+
+def _genai(tmp_path: Path, config: Any) -> Path:
+    folder = tmp_path / "f"
+    folder.mkdir(exist_ok=True)
+    text = config if isinstance(config, str) else json.dumps(config)
+    (folder / GENAI_CONFIG).write_text(text, encoding="utf-8")
+    return folder
+
+
+def _with_options(options: Any) -> dict[str, Any]:
+    return {"model": {"decoder": {"session_options": {"provider_options": options}}}}
+
+
+@pytest.mark.parametrize(
+    "config, provider",
+    [
+        (_with_options([]), "cpu"),
+        ({"model": {"decoder": {"session_options": {}}}}, "cpu"),
+        ({"model": {}}, "cpu"),
+        (_with_options([{"cuda": {"enable_cuda_graph": "0"}}]), "cuda"),
+        (_with_options([{"webgpu": {}}]), "webgpu"),
+        (_with_options([{"dml": {}}]), None),
+        (_with_options([{"cuda": {}}, {"webgpu": {}}]), None),
+        (_with_options([{"cuda": {}, "webgpu": {}}]), None),
+        (_with_options("cuda"), None),
+        (_with_options(["cuda"]), None),
+        ("{not json", None),
+    ],
+)
+def test_the_provider_is_read_off_genai_config(tmp_path, config, provider):
+    assert onnx_convert.provider_of(_genai(tmp_path, config)) == provider
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        [],
+        {"model": "x"},
+        {"model": {"decoder": "x"}},
+        {"model": {"decoder": {"session_options": "x"}}},
+    ],
+)
+def test_a_genai_config_of_the_wrong_shape_has_no_provider(tmp_path, config):
+    assert onnx_convert.provider_of(_genai(tmp_path, config)) is None
+
+
+def test_a_folder_without_genai_config_has_no_provider(tmp_path):
+    assert onnx_convert.provider_of(tmp_path) is None
+
+
+def test_a_folder_says_the_provider_its_genai_config_names_whatever_convert_json_says(
+    run, tmp_path
+):
+    run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    folder = onnx_folder(tmp_path / "out" / "webgpu-fp32")
+    assert folder is not None and folder.report is not None
+    assert folder.execution_provider == folder.report.execution_provider == "webgpu"
 
 
 def test_an_unreadable_report_is_named(tmp_path):
@@ -441,7 +734,7 @@ def test_a_relative_model_path_is_a_basename_in_the_report_and_a_needle(run, tmp
     again = run_onnx_export(
         OnnxExportRequest(model=relative, output_dir=tmp_path / "again", recipes=("fp32",))
     )
-    assert _checks(again)["onnx folder fp32"] == "failed"
+    assert _checks(again)["onnx folder cpu-fp32"] == "failed"
 
 
 def test_a_base_model_given_as_a_local_path_is_a_basename_and_a_needle(run, tmp_path):
@@ -462,7 +755,7 @@ def test_a_base_model_given_as_a_local_path_is_a_basename_and_a_needle(run, tmp_
             base_model=str(base.absolute()),
         )
     )
-    assert _checks(again)["onnx folder fp32"] == "failed"
+    assert _checks(again)["onnx folder cpu-fp32"] == "failed"
 
 
 def test_a_recorded_base_model_that_is_a_local_path_is_a_basename_and_a_needle(run, tmp_path):
@@ -476,13 +769,13 @@ def test_a_recorded_base_model_that_is_a_local_path_is_a_basename_and_a_needle(r
     again = run_onnx_export(
         OnnxExportRequest(model=str(model), output_dir=tmp_path / "again", recipes=("fp32",))
     )
-    assert _checks(again)["onnx folder fp32"] == "failed"
+    assert _checks(again)["onnx folder cpu-fp32"] == "failed"
 
 
 def test_the_home_folder_is_a_needle(run, tmp_path):
     run.builder_extra = f"{Path.home()}/somewhere"
     result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
-    assert _checks(result)["onnx folder fp32"] == "failed"
+    assert _checks(result)["onnx folder cpu-fp32"] == "failed"
 
 
 def test_the_staging_folder_is_a_needle(run, tmp_path):
@@ -490,7 +783,7 @@ def test_the_staging_folder_is_a_needle(run, tmp_path):
         str(out.parent / "cache"), encoding="utf-8"
     )
     result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
-    assert _checks(result)["onnx folder fp32"] == "failed"
+    assert _checks(result)["onnx folder cpu-fp32"] == "failed"
     assert list((tmp_path / "out").iterdir()) == []
 
 
@@ -514,7 +807,7 @@ def test_the_publish_guard_stops_a_report_that_names_a_local_path(run, tmp_path,
 
     monkeypatch.setattr(onnx_convert, "_folder_report", leaky)
     result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
-    assert _checks(result)["onnx publish fp32"] == "could_not_check"
+    assert _checks(result)["onnx publish cpu-fp32"] == "could_not_check"
     assert list((tmp_path / "out").iterdir()) == []
 
 
@@ -615,17 +908,18 @@ def test_a_base_model_of_another_family_than_the_record_is_refused(run, tmp_path
 
 def test_an_existing_folder_is_not_written_over(run, tmp_path):
     model = _checkpoint(tmp_path, _record())
-    (tmp_path / "out" / "int8").mkdir(parents=True)
+    (tmp_path / "out" / "cuda-int8").mkdir(parents=True)
     result = run_onnx_export(_request(model, tmp_path, recipes=("fp32", "int8")))
     _refused(run, result, "already exists")
-    assert not (tmp_path / "out" / "fp32").exists()
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["cuda-int8"]
 
 
 def test_a_folder_that_appears_during_the_build_is_left_alone(run, tmp_path):
-    run.on_build = lambda out: (tmp_path / "out" / "fp32").mkdir()
+    run.on_build = lambda out: (tmp_path / "out" / "cpu-fp32").mkdir(exist_ok=True)
     result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
-    assert _checks(result)["onnx publish fp32"] == "could_not_check"
-    assert list((tmp_path / "out" / "fp32").iterdir()) == []
+    assert _checks(result)["onnx publish cpu-fp32"] == "could_not_check"
+    assert list((tmp_path / "out" / "cpu-fp32").iterdir()) == []
+    assert _checks(result)["onnx publish webgpu-fp32"] == "passed"
 
 
 def test_a_platform_on_the_refused_list_is_refused(run, tmp_path, monkeypatch):
@@ -689,7 +983,7 @@ def test_a_builder_that_exits_1_fails_the_recipe_and_publishes_nothing(run, tmp_
     run.builder_returncode = 1
     result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
     assert result.outcome is Outcome.FAILED
-    assert _checks(result)["onnx build fp32"] == "failed"
+    assert _checks(result)["onnx build cpu-fp32"] == "failed"
     assert "builder said no" in _last(result)
     assert list((tmp_path / "out").iterdir()) == []
     assert result.exports[0].outcome is Outcome.FAILED and not result.exports[0].published
@@ -698,21 +992,21 @@ def test_a_builder_that_exits_1_fails_the_recipe_and_publishes_nothing(run, tmp_
 def test_a_builder_killed_by_a_signal_is_could_not_check(run, tmp_path):
     run.builder_returncode = -9
     result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
-    assert _checks(result)["onnx build fp32"] == "could_not_check"
+    assert _checks(result)["onnx build cpu-fp32"] == "could_not_check"
     assert list((tmp_path / "out").iterdir()) == []
 
 
 def test_a_builder_that_runs_out_of_time_is_could_not_check(run, tmp_path):
     run.builder_raises = subprocess.TimeoutExpired("builder", 5)
     result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path, timeout_s=5))
-    assert _checks(result)["onnx build fp32"] == "could_not_check"
+    assert _checks(result)["onnx build cpu-fp32"] == "could_not_check"
     assert "within 5s" in _last(result)
 
 
 def test_a_builder_that_writes_no_folder_fails(run, tmp_path):
     run.builder_writes_nothing = True
     result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
-    assert _checks(result)["onnx build fp32"] == "failed"
+    assert _checks(result)["onnx build cpu-fp32"] == "failed"
     assert "wrote no genai_config.json" in _last(result)
 
 
@@ -727,10 +1021,15 @@ def test_one_failed_recipe_does_not_stop_the_next(run, tmp_path):
     run.on_build = fail_first
     model = _checkpoint(tmp_path, _record())
     result = run_onnx_export(_request(model, tmp_path, recipes=("fp32", "int8")))
-    assert _checks(result)["onnx build fp32"] == "failed"
-    assert _checks(result)["onnx publish int8"] == "passed"
-    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["int8"]
-    assert [e.outcome for e in result.exports] == [Outcome.FAILED, Outcome.PASSED]
+    assert _checks(result)["onnx build cpu-fp32"] == "failed"
+    assert _checks(result)["onnx publish cuda-int8"] == "passed"
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == [
+        "cpu-int8",
+        "cuda-int8",
+        "webgpu-fp32",
+        "webgpu-int8",
+    ]
+    assert [e.outcome for e in result.exports] == [Outcome.FAILED] + [Outcome.PASSED] * 4
 
 
 def test_an_unexpected_fault_in_one_recipe_keeps_the_other_published(run, tmp_path, monkeypatch):
@@ -744,11 +1043,11 @@ def test_an_unexpected_fault_in_one_recipe_keeps_the_other_published(run, tmp_pa
     monkeypatch.setattr(onnx_convert, "_probe", flaky)
     model = _checkpoint(tmp_path, _record())
     result = run_onnx_export(_request(model, tmp_path, recipes=("fp32", "int8")))
-    assert _checks(result)["onnx publish fp32"] == "passed"
-    assert _checks(result)["onnx folder int8"] == "could_not_check"
+    assert _checks(result)["onnx publish cpu-fp32"] == "passed"
+    assert _checks(result)["onnx folder cpu-int8"] == "could_not_check"
     assert "nothing published" in _last(result)
-    assert (tmp_path / "out" / "fp32" / REPORT_NAME).is_file()
-    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["fp32"]
+    assert (tmp_path / "out" / "cpu-fp32" / REPORT_NAME).is_file()
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["cpu-fp32", "webgpu-fp32"]
 
 
 @pytest.mark.parametrize(
@@ -772,7 +1071,7 @@ def test_an_unexpected_fault_in_one_recipe_keeps_the_other_published(run, tmp_pa
 def test_the_probe_answer_is_read_strictly(run, tmp_path, answer, outcome, said):
     run.probe_answer = answer
     result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
-    assert _checks(result)["onnx probe fp32"] == outcome
+    assert _checks(result)["onnx probe cpu-fp32"] == outcome
     assert said in _last(result)
     assert list((tmp_path / "out").iterdir()) == []
 
@@ -780,21 +1079,21 @@ def test_the_probe_answer_is_read_strictly(run, tmp_path, answer, outcome, said)
 def test_a_probe_that_exits_non_zero_is_not_passed_whatever_it_wrote(run, tmp_path):
     run.probe_returncode = 1
     result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
-    assert _checks(result)["onnx probe fp32"] == "could_not_check"
+    assert _checks(result)["onnx probe cpu-fp32"] == "could_not_check"
     assert "exited 1" in _last(result)
 
 
 def test_a_probe_that_exits_0_without_an_answer_is_could_not_check(run, tmp_path):
     run.probe_writes = False
     result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
-    assert _checks(result)["onnx probe fp32"] == "could_not_check"
+    assert _checks(result)["onnx probe cpu-fp32"] == "could_not_check"
     assert "no readable answer" in _last(result)
 
 
 def test_a_probe_killed_by_a_signal_is_could_not_check(run, tmp_path):
     run.probe_returncode = -9
     result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
-    assert _checks(result)["onnx probe fp32"] == "could_not_check"
+    assert _checks(result)["onnx probe cpu-fp32"] == "could_not_check"
 
 
 def test_probe_verdict_passes_only_a_whole_agreeing_answer():
@@ -859,11 +1158,35 @@ def test_the_greedy_settings_cover_what_the_builder_writes():
     assert set(GREEDY_SEARCH) == written - {"max_length", "past_present_share_buffer"}
 
 
+# Records each Config, clear_providers and Model call in FAKE_OG_LOG, so a test can see that the
+# probe cleared the folder's providers before loading it.
 _FAKE_OG = r"""
 import json
+import os
+
+
+def _log(entry):
+    if os.environ.get("FAKE_OG_LOG"):
+        with open(os.environ["FAKE_OG_LOG"], "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+
+
+class Config:
+    def __init__(self, folder):
+        self.folder = folder
+        self.cleared = False
+        _log({"call": "Config", "folder": folder})
+
+    def clear_providers(self):
+        self.cleared = True
+        _log({"call": "clear_providers"})
+
 
 class Model:
-    def __init__(self, folder):
+    def __init__(self, source):
+        folder = source.folder if isinstance(source, Config) else source
+        cleared = source.cleared if isinstance(source, Config) else False
+        _log({"call": "Model", "folder": folder, "cleared": cleared})
         if folder == "unloadable":
             raise RuntimeError("Invalid regex")
 
@@ -913,11 +1236,18 @@ def _run_probe(tmp_path: Path, folder: str = "f", checkpoint: str = "c", suffix:
         [sys.executable, str(script), str(spec)],
         capture_output=True,
         text=True,
-        env={**os.environ, "PYTHONPATH": str(shim)},
+        env={**os.environ, "PYTHONPATH": str(shim), "FAKE_OG_LOG": str(tmp_path / "og.log")},
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
     return json.loads(answer.read_text(encoding="utf-8"))
+
+
+def _og_calls(tmp_path: Path) -> list[dict[str, Any]]:
+    log = tmp_path / "og.log"
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
 
 
 @pytest.mark.parametrize("suffix, same", [("|", True), ("|x", False)])
@@ -926,6 +1256,18 @@ def test_the_probe_script_renders_through_both_and_compares(tmp_path, suffix, sa
     assert got["ok"] is True, got
     assert got["same_text"] is same
     assert probe_verdict("p", got).outcome is (Outcome.PASSED if same else Outcome.FAILED)
+
+
+def test_the_probe_script_loads_the_folder_with_its_providers_cleared(tmp_path):
+    """A folder built for CUDA or WebGPU is rendered on the CPU: the probe opens it through a
+    Config whose providers it cleared, not by its path."""
+    got = _run_probe(tmp_path)
+    assert got["ok"] is True, got
+    assert _og_calls(tmp_path) == [
+        {"call": "Config", "folder": "f"},
+        {"call": "clear_providers"},
+        {"call": "Model", "folder": "f", "cleared": True},
+    ]
 
 
 @pytest.mark.parametrize(
@@ -974,14 +1316,14 @@ def test_the_cli_builds_and_exits_by_the_outcome(run, tmp_path, capsys):
     assert _cli(model, tmp_path / "out", "--recipe", "int8", "--json") == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["schema"] == ONNX_SCHEMA and payload["outcome"] == "passed"
-    assert [e["recipe"] for e in payload["exports"]] == ["int8"]
-    assert [b["timeout"] for b in run.builds] == [DEFAULT_TIMEOUT_S]
+    assert [e["variant"] for e in payload["exports"]] == ["cpu-int8", "cuda-int8", "webgpu-int8"]
+    assert [b["timeout"] for b in run.builds] == [DEFAULT_TIMEOUT_S] * 3
 
 
 def test_the_cli_passes_its_timeout(run, tmp_path):
     model = _checkpoint(tmp_path, _record())
     assert _cli(model, tmp_path / "out", "--recipe", "fp32", "--timeout-s", "9") == 0
-    assert [b["timeout"] for b in run.builds] == [9]
+    assert [b["timeout"] for b in run.builds] == [9, 9]
 
 
 def test_the_cli_reads_the_base_model_from_train_metrics(run, tmp_path, capsys):
@@ -1017,7 +1359,7 @@ def test_the_folder_reports_outcome_is_its_checks_outcome(tmp_path):
     request = _request(model, tmp_path)
     result = onnx_convert.OnnxExportResult(request=request, family="gemma-3-text")
     export = onnx_convert.OnnxExport(recipe="fp32", checks=CheckSet(name="r"))
-    export.checks.add(Check.unchecked("onnx probe fp32", "stood"))
+    export.checks.add(Check.unchecked("onnx probe cpu-fp32", "stood"))
     staging = onnx_convert._Staging(tmp_path / "staging")
     staging.out.mkdir(parents=True)
     (staging.out / GENAI_CONFIG).write_text(json.dumps({"search": {}}), encoding="utf-8")
@@ -1036,10 +1378,11 @@ def _leftovers(tmp_path: Path) -> list[str]:
 
 
 def test_an_empty_folder_at_the_target_is_not_replaced_and_staging_is_cleaned(run, tmp_path):
-    run.on_build = lambda out: (tmp_path / "out" / "fp32").mkdir()
+    run.on_build = lambda out: (tmp_path / "out" / "cpu-fp32").mkdir(exist_ok=True)
     result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
-    assert _checks(result)["onnx publish fp32"] == "could_not_check"
-    assert list((tmp_path / "out" / "fp32").iterdir()) == []
+    assert _checks(result)["onnx publish cpu-fp32"] == "could_not_check"
+    assert list((tmp_path / "out" / "cpu-fp32").iterdir()) == []
+    assert _checks(result)["onnx publish webgpu-fp32"] == "passed"
     assert _leftovers(tmp_path) == []
     assert not result.exports[0].published
 
@@ -1052,7 +1395,7 @@ def test_a_rename_that_fails_leaves_nothing_at_the_target(run, tmp_path, monkeyp
 
     monkeypatch.setattr(onnx_convert, "rename_no_replace", full)
     result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
-    assert _checks(result)["onnx publish fp32"] == "could_not_check"
+    assert _checks(result)["onnx publish cpu-fp32"] == "could_not_check"
     assert "No space left on device" in _last(result) and "nothing was published" in _last(result)
     assert list((tmp_path / "out").iterdir()) == []
 
@@ -1069,7 +1412,7 @@ def test_publishing_moves_the_finished_folder_in_one_rename(run, tmp_path, monke
     monkeypatch.setattr(onnx_convert, "rename_no_replace", watched)
     result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
     assert result.outcome is Outcome.PASSED, result.as_dict()
-    assert [dst for _, dst in moves] == [tmp_path / "out" / "fp32"]
+    assert [dst for _, dst in moves] == [tmp_path / "out" / v for v in ("cpu-fp32", "webgpu-fp32")]
     assert _leftovers(tmp_path) == []
 
 
@@ -1113,9 +1456,9 @@ def test_the_fallback_is_named_in_the_publish_check(run, tmp_path, monkeypatch):
     monkeypatch.setattr(onnx_convert, "_native_rename_no_replace", lambda src, dst: None)
     monkeypatch.setattr(onnx_convert.sys, "platform", "linux")
     result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
-    assert _checks(result)["onnx publish fp32"] == "passed"
+    assert _checks(result)["onnx publish cpu-fp32"] == "passed"
     detail = next(
-        c.detail for c in result.exports[0].checks.checks if c.name == "onnx publish fp32"
+        c.detail for c in result.exports[0].checks.checks if c.name == "onnx publish cpu-fp32"
     )
     assert onnx_convert.FALLBACK_METHOD in detail
 
@@ -1147,7 +1490,7 @@ def _malformed_cases() -> list[tuple[str, Any]]:
 @pytest.mark.parametrize("field_name, value", _malformed_cases())
 def test_a_malformed_report_field_is_a_problem_not_an_exception(run, tmp_path, field_name, value):
     run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
-    path = tmp_path / "out" / "fp32" / REPORT_NAME
+    path = tmp_path / "out" / "cpu-fp32" / REPORT_NAME
     report = json.loads(path.read_text(encoding="utf-8"))
     if value == "<missing>":
         report.pop(field_name)
@@ -1156,7 +1499,7 @@ def test_a_malformed_report_field_is_a_problem_not_an_exception(run, tmp_path, f
     parsed, problem = OnnxFolderReport.parse(report)
     assert parsed is None and problem is not None and field_name in problem
     path.write_text(json.dumps(report), encoding="utf-8")
-    folder = onnx_folder(tmp_path / "out" / "fp32")
+    folder = onnx_folder(tmp_path / "out" / "cpu-fp32")
     assert folder is not None and folder.report is None and folder.report_problem
 
 

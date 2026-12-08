@@ -67,22 +67,52 @@ The conditions are under [Limits on the numbers](limitations.md#limits-on-the-nu
 The recipes are
 [AI Edge Quantizer](https://github.com/google-ai-edge/ai-edge-quantizer)'s,
 applied by `litert-torch export_hf` during `convert litertlm`, and `--recipe` passes a
-name litetune does not know straight through to it. litetune defines exactly one
-of its own, shipped as a quantizer recipe file inside the package; what it adds
+name litetune does not know straight through to it. litetune defines two of its
+own, shipped as quantizer recipe files inside the package; what it adds
 to the rest is a measurement of what each costs on your task. The costs below
 were taken on litert-lm 0.16.1, the runtime 0.1.x pins, and the four-bit rows
-give 0.17.1's beside them, the runtime litetune 0.2.0 – 0.3.0 pin. The two runs
+give 0.17.1's beside them, the runtime litetune 0.2.0 – 0.3.0 pin; the `none`
+and `weight_only_wf16_afp32` rows are a later run, said in the row. The two runs
 differ in runtime, transport and possibly CPU; see
 [MEASUREMENTS.md](../MEASUREMENTS.md#four-bits-on-litert-lm-0171) for both.
 
 | recipe | |
 |---|---|
+| `none` | no quantization: float32 weights. Cost 0.0000 ±0.0000 on the CPU and on the GPU (agreement 1.000) on a gemma-3-270m-it tuned on banking77, 600 held-out rows, litetune 0.11.0 on a Mac M5 Pro; a bundle of 1,750,881,556 bytes |
+| `weight_only_wf16_afp32` | litetune's own: fully connected and embedding weights cast to 16-bit float, float activations. Cost 0.0017 ±0.0033 on the CPU and on the GPU (agreement 0.998) on the same checkpoint and run; a bundle of 879,416,800 bytes. On the GPU the bundle's `prefer_activation_type=fp32` keeps activations in fp32 |
 | `dynamic_wi8_afp32` | the toolchain's default; its own docstring warns quality "may suffer" |
 | `weight_only_wi8_afp32` | dequantizes before compute, so slower by an unmeasured amount |
 | `dynamic_wi4_afp32` | 4-bit channelwise. On 0.16.1 refused on three of the four models measured — a leaked `<bos>` on gemma-3-270m, degenerate repetition on Qwen3 and, past the gate, on 65 of 600 rows on gemma-3-1b — and on Qwen2.5-0.5B it ran all 600 and cost +0.2567, a third of the model's accuracy. On 0.17.1 the same three refused, all for repetition, and Qwen2.5-0.5B cost +0.2683 |
 | `weight_only_wi4_afp32` | 4-bit channelwise, dequantised before compute. On 0.16.1 refused on all four, and always the same way: prompts that never finished; on Qwen2.5-0.5B the gate opened and one generation of 600 still hit litetune's 300 s per-prompt limit. On 0.17.1 the other three refused again, and Qwen2.5-0.5B cost +0.2500 against its float 0.7700, the transport no longer cutting a single prompt at 300 s but giving the split 300 s per prompt as one budget |
 | `dynamic_wi4b32_afp32` | 4-bit in blocks of 32. Reached a score on all four; cost +0.0350 on a tuned Qwen3-0.6B, +0.0767 on a tuned Qwen2.5-0.5B, +0.0883 on a tuned gemma-3-1b and +0.3483 on a tuned gemma-3-270m on 0.16.1, and +0.0283, +0.0767, +0.0833 and +0.3650 on 0.17.1 |
 | `dynamic_wi4b32_emb8_afp32` | litetune's own: those weights with int8 embeddings. +0.0550, +0.0917, +0.0883 and +0.3200 on the same four on 0.16.1, and +0.0500, +0.0833, +0.0783 and +0.4067 on 0.17.1 |
+
+Four precision names stand for a recipe: `fp32` for `none`, `fp16` for
+`weight_only_wf16_afp32`, `int8` for `dynamic_wi8_afp32` and `int4` for
+`dynamic_wi4b32_emb8_afp32`. The output directory carries the name given, and
+the report records it beside the recipe it stood for (`exports[].recipe` and
+`exports[].toolchain_recipe`). Two names for one recipe in one sweep, `fp32`
+and `none` say, export it once, under the name given first, and the report
+says so (`request.merged_recipes`). A base with LoRA slots (`--lora-slots`)
+takes recipe names only, from its own list; the precision names are not among them.
+
+With `--npu` (an LLM checkpoint) the default is `dynamic_wi8_afp32`, then
+A16W8 static quantization; `--recipe int8` or `--recipe dynamic_wi8_afp32` says
+the same. `--recipe int4` asks for w4a16: stage 1 exports int4 channelwise
+weights on the fully connected layers and int8 elsewhere, under int16 activations.
+That the compiled bundle's fully connected weights are 4-bit is not checked; the
+one built for SM8750 on 2026-12-08 was 325,994,287 bytes against 460,113,711 for
+the int8 bundle of the same checkpoint. Its report carries,
+as a limitation, what one run of it showed: on 2026-12-08 a gemma-3-270m-it
+tuned on banking77 compiled for SM8750, and on a Galaxy S25 Ultra 431 of its 600
+held-out generations were degenerate, at about 1 s a row against 70 ms for
+int8; verify stopped at its smoke check, so no accuracy cost was scored, and
+`verify --backend npu` measures each bundle built this way. Block-wise int4 is not built: a block-wise
+stage 1 stopped the pinned toolchain with a reshape error, and it is not
+expressible without patching it. One precision per run. `fp32` and `fp16` are
+refused: the path is litert-torch's Qualcomm A16W8 one, whose vendor config sets
+`allow_float_operations: False`, and a float stage 1 has not been tried through
+it. Any other recipe is refused too.
 
 `--recipe` has no default. A sweep of one is not a comparison. **At four bits,
 on litert-lm 0.16.1, every model measured here lost accuracy the sample
@@ -152,23 +182,37 @@ litetune bundle --output-dir bundle \
 
 ```
 litetune convert onnx --model ./tuned/model --train-metrics ./tuned/metrics.json \
-                 --recipe fp32 --recipe int8 --output-dir ./onnx
-litetune verify --model ./onnx/int8 --reference ./tuned/model --data ./prepared/heldout.jsonl \
+                 --recipe fp16 --recipe int8 --output-dir ./onnx
+litetune verify --model ./onnx/cpu-int8 --reference ./tuned/model --data ./prepared/heldout.jsonl \
                 --scorer exact-text
+litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
+                --data ./prepared/heldout.jsonl --scorer exact-text --backend gpu
 ```
 
-- **Writes** one folder per recipe, `onnx/fp32/` and `onnx/int8/`, laid out the way
-  onnxruntime-genai's model builder lays it out: `genai_config.json`, `model.onnx`,
+- **Writes** one folder per recipe and execution provider, `onnx/<provider>-<recipe>/`
+  (`cpu-int8`, `cuda-fp16`, `webgpu-int8`, ...), laid out the way onnxruntime-genai's model
+  builder lays it out: `genai_config.json`, `model.onnx`,
   `model.onnx.data`, the tokenizer files and the chat template, plus a `convert.json` with
   every file's sha256. That folder is what `og.Model(folder)` loads, and the layout
   flutter_edge_ai's ONNX package reads; no folder has been run in flutter_edge_ai.
-- **Built by** onnxruntime-genai 0.20.0's model builder for the CPU, in an environment of
-  its own (`onnx-export`: torch 2.15.0, transformers 5.26.0, onnxruntime 1.32.0); Python
-  3.11–3.14.
-- **Recipes:** `fp32` and `int8` (the builder's `-p int8`), and no default. `int4` is
-  refused: the builder's default int4 (RTN, block 32) cost a tuned gemma-3-270m-it 0.2583
-  exact match on banking77, resolved, in a research run before this command existed
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).
+- **Built by** onnxruntime-genai 0.20.0's model builder, in an environment of its own
+  (`onnx-export`: torch 2.15.0, transformers 5.26.0, onnxruntime 1.32.0); Python 3.11–3.14.
+  Building needs no GPU.
+- **One folder per provider.** The builder names the execution provider in `genai_config.json`,
+  which opens the session there, and builds a different graph for each. Two cross-provider runs
+  were tried, both gemma-3-270m-it on a Mac (2026-12-08): a folder built for the CPU failed to
+  load on WebGPU, and one built for WebGPU failed at its first token on the CPU. No other pair
+  was tried. The providers are onnxruntime's CPU, CUDA and
+  WebGPU. DirectML, TensorRT-RTX, QNN and OpenVINO are not built: the builder has no QNN or
+  OpenVINO target, and the other two have not been run here.
+- **Recipes:** `fp32`, `fp16`, `int8` and `int4`, and no default; every recipe is built for
+  every provider it works on. `int4` is k_quant with the lm_head at int8
+  (`--extra_options algo_config=k_quant_last`). In a research run outside litetune it cost
+  gemma-3-270m-it less than the builder's default int4, resolved, on the CPU, CUDA and WebGPU, and
+  Qwen2.5-0.5B-Instruct no differently that 600 rows resolve. Two pairs are not built, each with its reason in the report:
+  `cuda-fp32`, because the builder's CUDA fp32 graph does not load (it declares KV-cache
+  outputs nothing produces), and `cpu-fp16`, because onnxruntime's CPU provider fails while it
+  decodes. What a recipe costs is verify's to say; none is refused for it.
 - **Families:** gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B,
   Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, from a local directory, each checked
   against its own `config.json`. Refused with the reason: MiniCPM5 (onnxruntime-genai's
@@ -188,18 +232,37 @@ litetune verify --model ./onnx/int8 --reference ./tuned/model --data ./prepared/
   differ from the checkpoint's `generation_config.json` (Qwen2.5's `repetition_penalty` 1.1
   arrives as 1.0).
 - **verify** recognises the folder by its `genai_config.json` and runs it through
-  onnxruntime-genai on the CPU as the candidate, against the same float reference as a
-  `.litertlm`: greedy, every search setting of the folder pinned to its greedy value, the
-  prompt rendered by the folder's own template and tokenizer and checked token for token
+  onnxruntime-genai on the provider the folder names, as the candidate, against the same
+  float reference as a `.litertlm`. A `cpu-*` folder takes `--backend cpu`, a `cuda-*` or
+  `webgpu-*` folder `--backend gpu`; the other way round is refused, and so is a `cuda-*` folder
+  on macOS, where onnxruntime-genai-cuda publishes no wheel. CUDA runs in an environment of
+  its own (onnxruntime-genai-cuda 0.20.0, onnxruntime-gpu 1.32.0 and the CUDA 13 libraries
+  from PyPI), WebGPU in the CPU's plus the `onnxruntime-ep-webgpu` 0.6.0 plugin. Where the
+  work ran is read as for a `.litertlm` on the GPU: the kernel's GPU time for the process on
+  macOS, `nvidia-smi` listing it on Linux. onnxruntime names no adapter, so on Linux a WebGPU
+  run first asks Vulkan for its devices and is refused when it lists none but a software one
+  (Mesa's llvmpipe; on Ubuntu with an NVIDIA GPU, install `libnvidia-gl-<driver version>` and
+  libegl1), and nvidia-smi counts for WebGPU only when Vulkan lists exactly one GPU and it is
+  NVIDIA's. On Windows litetune does not read where an onnxruntime run worked, so a CUDA or
+  WebGPU folder verified there is never recorded as observed on the GPU. The convert probe loads
+  each folder on the CPU with its providers cleared; it does not load a GPU folder on its
+  provider, which is verify's to do. Decoding is greedy, every search setting of the folder pinned to its greedy value,
+  the prompt rendered by the folder's own template and tokenizer and checked token for token
   against transformers', and the generated ids decoded by the reference's own call, because
-  onnxruntime-genai's decoder drops special tokens. `--backend` other than `cpu`, decision,
-  embedding, tool and picture checks are refused for a folder.
+  onnxruntime-genai's decoder drops special tokens. `--backend npu`, decision, embedding, tool
+  and picture checks are refused for a folder.
 - **Measured:** banking77 fine-tunes of gemma-3-270m-it and Qwen2.5-0.5B-Instruct, 600
   held-out rows: fp32 gave the reference's text on every row, int8's cost did not resolve
   on either ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).
-  gemma-3-1b, Qwen 3 and Qwen2.5-1.5B were not measured on this path.
-- **Windows:** `convert onnx` and `verify` of its folders run on Windows x64, unlike
-  `convert litertlm`: every pin of both environments installs there. On a Panther Lake
+  gemma-3-1b, Qwen 3 and Qwen2.5-1.5B were not measured on this path. Per provider, two other
+  fine-tunes of those models, on WebGPU on a Mac and on CUDA and WebGPU on an NVIDIA T4 under
+  Linux: fp32 on WebGPU gave the reference's text on every row, fp16 and int8 cost nothing
+  resolved, and int4 cost gemma-3-270m-it 0.35 to 0.36 everywhere and Qwen2.5-0.5B-Instruct
+  0.02 to 0.03
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#onnx-folders-per-execution-provider)).
+- **Windows:** `convert onnx` and `verify` of its CPU folders run on Windows x64, unlike
+  `convert litertlm`: every pin of their environments installs there. CUDA and WebGPU folders
+  are not refused on Windows, and none has been run there. On a Panther Lake
   laptop under Windows 11 with Python 3.12, a tuned gemma-3-270m-it converted at fp32 and
   int8 and both folders verified on 20 held-out rows
   ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)). The folder is

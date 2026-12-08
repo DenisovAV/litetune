@@ -1,10 +1,18 @@
 """`convert onnx`: a checkpoint as the folder onnxruntime-genai loads.
 
 onnxruntime-genai's model builder (`python -m onnxruntime_genai.models.builder`, in
-`envs.ONNX_EXPORT`) writes one flat folder per recipe: `genai_config.json`, `model.onnx` and
-`model.onnx.data`, and the tokenizer files. That folder is what an app hands
-`og.Model(folder)`, and the layout flutter_edge_ai's ONNX package reads; no folder has been run
-in flutter_edge_ai.
+`envs.ONNX_EXPORT`) writes one flat folder per recipe and execution provider:
+`genai_config.json`, `model.onnx` and `model.onnx.data`, and the tokenizer files. That folder is
+what an app hands `og.Model(folder)`, and the layout flutter_edge_ai's ONNX package reads; no
+folder has been run in flutter_edge_ai.
+
+**One folder per execution provider.** The builder's `-e` names the provider in
+genai_config.json's `provider_options` and changes the graph: which attention operator is used
+depends on the provider and the activation type. Measured with builder 0.20.0 on a Mac, 2026-12-06
+and 2026-12-08 (lora_project/measurements/2026-12-08-onnx-accel/mac/probe_ep.log): a folder built
+for the CPU fails to load on WebGPU, and one built for WebGPU fails at its first token on the CPU.
+So every recipe is built once per provider it works on (`EXECUTION_PROVIDERS`,
+`PAIR_REFUSALS`), into `<output-dir>/<provider>-<recipe>/` (`variant_name`).
 
 What was measured before this module existed, 2026-12-06, with onnxruntime-genai 0.20.0 and a
 script re-implementing verify's float reference, on banking77 with 600 held-out rows:
@@ -13,8 +21,15 @@ script re-implementing verify's float reference, on banking77 with 600 held-out 
   Qwen2.5-0.5B-Instruct tuned by litetune, and the runtime's own template and tokenizer gave the
   reference's ids on every row;
 - **int8** (the builder's `-p int8`): cost -0.0017 (gemma) and +0.0017 (Qwen), both unresolved;
-- **int4** (the builder's default, RTN block 32) cost gemma-3-270m-it 0.2583, resolved, and is
-  refused here (`REFUSED_RECIPES`).
+- **int4** (the builder's default, block 32) cost gemma-3-270m-it 0.2583, resolved.
+
+Measured on 2026-12-08 (lora_project/measurements/2026-12-08-onnx-accel/, the same 600 rows, two
+other checkpoints of those models): fp32 matched the reference on every row on the CPU and on
+WebGPU; fp16 and int8 cost nothing resolved on CUDA and WebGPU; int4 cost every provider about the
+same. k_quant with the last MatMul at int8 cost gemma-3-270m less than the builder's default,
+resolved, and Qwen2.5-0.5B no differently that the sample resolves (a research run outside
+litetune), which is why `int4` here means k_quant (`RECIPE_OPTIONS`). What a recipe costs is
+verify's to say: no recipe is refused for its cost.
 
 **Scope** (`SIZES`): the sizes litetune's family rules claim for Gemma 3 text, Qwen 3 and
 Qwen 2.5, each checked against the checkpoint's own config.json. Other families are refused
@@ -66,27 +81,59 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-ONNX_SCHEMA: Final = "litetune.convert.onnx/1"
+ONNX_SCHEMA: Final = "litetune.convert.onnx/2"
+# Folders written before execution providers were recorded: every one was built for the CPU.
+ONNX_SCHEMA_CPU_ONLY: Final = "litetune.convert.onnx/1"
+# The recipes a report of that schema can name: litetune 0.11.0 built fp32 and int8 only.
+CPU_ONLY_RECIPES: Final = ("fp32", "int8")
 REPORT_NAME: Final = "convert.json"
 GENAI_CONFIG: Final = "genai_config.json"
 TOKENIZER_CONFIG: Final = "tokenizer_config.json"
 BUILDER_MODULE: Final = "onnxruntime_genai.models.builder"
 PROBE_SCRIPT_NAME: Final = "onnx_probe.py"
-EXECUTION_PROVIDER: Final = "cpu"
+# The execution providers `convert onnx` builds for, in the order it builds them: onnxruntime's
+# CPU, CUDA, and WebGPU (`-e cpu`, `-e cuda`, `-e webgpu`). The builder also targets dml and
+# NvTensorRtRtx (builder.py:991-996 in onnxruntime-genai 0.20.0); neither has been run here.
+EXECUTION_PROVIDERS: Final = ("cpu", "cuda", "webgpu")
+# The providers a GPU runs: verify measures them with --backend gpu, the CPU's with --backend cpu.
+GPU_PROVIDERS: Final = frozenset({"cuda", "webgpu"})
 # The builder took 5 to 32 s per export of a checkpoint of 1B parameters or fewer on the Mac it
 # was first run on (2026-12-06); the budget is for slower machines, and the probe gets its own.
 DEFAULT_TIMEOUT_S: Final = 3600
 PROBE_TIMEOUT_S: Final = 900
 
 # The recipe names `--recipe` takes, and the builder's `-p` for each.
-RECIPES: Final[Mapping[str, str]] = MappingProxyType({"fp32": "fp32", "int8": "int8"})
-REFUSED_RECIPES: Final[Mapping[str, str]] = MappingProxyType(
+RECIPES: Final[Mapping[str, str]] = MappingProxyType(
+    {"fp32": "fp32", "fp16": "fp16", "int8": "int8", "int4": "int4"}
+)
+# What the builder gets after `-p` for a recipe, beside the precision. int4 is k_quant with the
+# last MatMul (the lm_head) at int8 (`algo_config=k_quant_last`, quantization/quant_config.py:
+# 351-354 in onnxruntime-genai 0.20.0), not the builder's default: on 2026-12-08, 600 banking77
+# rows, it cost less than the default in every cell measured -- gemma-3-270m +0.0700 to +0.0883
+# better, resolved, on CPU, CUDA and WebGPU; Qwen2.5-0.5B +0.0033 to +0.0083, unresolved -- for
+# 85 to 135 MB more (lora_project/docs/research/2026-12-08-onnx-accel.md, section 3).
+RECIPE_OPTIONS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {"int4": ("--extra_options", "algo_config=k_quant_last")}
+)
+# The (provider, recipe) pairs that are not built, and why: each measured on a gemma-3-270m-it and
+# a Qwen2.5-0.5B-Instruct tuned on banking77 (2026-12-08, lora_project/measurements/
+# 2026-12-08-onnx-accel/). Every other pair was built and measured on both.
+PAIR_REFUSALS: Final[Mapping[tuple[str, str], str]] = MappingProxyType(
     {
-        "int4": (
-            "int4 is refused: the builder's default int4 (RTN, block 32) cost a tuned "
-            "gemma-3-270m-it 0.2583 exact match against its float reference on 600 banking77 "
-            "held-out rows, resolved (a research run on 2026-12-06, before this command existed). "
-            "Use fp32 or int8"
+        ("cuda", "fp32"): (
+            "cuda-fp32 is not built: onnxruntime-genai 0.20.0's builder writes a CUDA fp32 graph "
+            "that onnxruntime refuses to load (`Graph output (present.0.key) does not exist in "
+            "the graph`; every present.* output is declared and none is produced), measured on a "
+            "gemma-3-270m-it and a Qwen2.5-0.5B-Instruct on 2026-12-08. fp32 is built for the CPU "
+            "and WebGPU, where it matched the float reference on every row"
+        ),
+        ("cpu", "fp16"): (
+            "cpu-fp16 is not built: onnxruntime's CPU provider stops at the first decode step "
+            "after the prompt of the builder's fp16 graph (`Shape mismatch attempting to re-use "
+            "buffer. {1,1,1024} != {1,48,1024}` in repeat_kv), measured on a gemma-3-270m-it "
+            "and a Qwen2.5-0.5B-Instruct on 2026-12-08; fp16 on the CPU is not among the "
+            "builder's own valid pairs either (builder.py:1337, a list that also leaves out "
+            "fp32 and fp16 on WebGPU, which work). fp16 is built for CUDA and WebGPU"
         ),
     }
 )
@@ -206,9 +253,17 @@ GEMMA3_LATER_TURNS: Final = (
     "its start (measured 2026-12-06), so an app that templates each new message alone and "
     "appends it puts a second <bos> mid-conversation; verify measures single-turn prompts"
 )
-CPU_ONLY: Final = (
-    "built for onnxruntime's CPU execution provider (`-e cpu`); no other provider was built "
-    "for or measured"
+PROVIDER_ONLY: Final = (
+    "built for onnxruntime's {provider} execution provider (`-e {provider}`), which its "
+    "genai_config.json opens the session on. Of the folders built for one provider and run on "
+    "another, two were tried, both gemma-3-270m-it: a CPU fp32 folder failed to load on WebGPU "
+    "and a WebGPU fp16 folder failed on the CPU (2026-12-08); no other pair was tried. Measure "
+    "it with `litetune verify --backend {backend}`"
+)
+NOT_LOADED_ON_PROVIDER: Final = (
+    "the probe loaded this folder with its execution providers cleared, on the CPU, to check how "
+    "it renders a prompt; loading it on {provider} was not attempted, and nothing here ran a token "
+    "there. verify does"
 )
 PATH_LEFT_OUT: Final = (
     "a note naming a local path is left out of this file; the convert run's own report "
@@ -253,16 +308,34 @@ def host_refusal(platform: str = sys.platform) -> str | None:
     return None
 
 
+def variant_name(provider: str, recipe: str) -> str:
+    """The folder one recipe is built into for one provider: `cpu-int8`, `webgpu-int4`."""
+    return f"{provider}-{recipe}"
+
+
+def backend_for_provider(provider: str) -> str:
+    """The `verify --backend` that measures a folder built for `provider`."""
+    return "gpu" if provider in GPU_PROVIDERS else "cpu"
+
+
+def variants(recipes: Sequence[str]) -> tuple[tuple[str, str], ...]:
+    """Every (provider, recipe) pair `recipes` builds, recipe by recipe, providers in order."""
+    return tuple(
+        (provider, recipe)
+        for recipe in recipes
+        for provider in EXECUTION_PROVIDERS
+        if (provider, recipe) not in PAIR_REFUSALS
+    )
+
+
 def recipe_problem(recipes: Sequence[str]) -> str | None:
     """Why `recipes` cannot be built, or None. There is no default recipe."""
     if not recipes:
         return (
-            f"convert onnx needs --recipe; there is no default. One or both of "
+            f"convert onnx needs --recipe; there is no default. One or more of "
             f"{', '.join(RECIPES)}"
         )
     for recipe in recipes:
-        if recipe in REFUSED_RECIPES:
-            return REFUSED_RECIPES[recipe]
         if recipe not in RECIPES:
             return (
                 f"convert onnx builds {', '.join(RECIPES)}; {recipe!r} is not one of them "
@@ -480,9 +553,24 @@ class OnnxExportRequest:
         object.__setattr__(self, "recipes", tuple(cleaned))
         object.__setattr__(self, "output_dir", Path(self.output_dir))
 
-    def dir_for(self, recipe: str) -> Path:
-        assert recipe in self.recipes, recipe
-        return self.output_dir / recipe
+    @property
+    def variants(self) -> tuple[tuple[str, str], ...]:
+        """The (provider, recipe) pairs this request builds."""
+        return variants(self.recipes)
+
+    @property
+    def refused_pairs(self) -> tuple[tuple[str, str], ...]:
+        """The (provider, recipe) pairs of the requested recipes that are not built."""
+        return tuple(
+            (provider, recipe)
+            for recipe in self.recipes
+            for provider in EXECUTION_PROVIDERS
+            if (provider, recipe) in PAIR_REFUSALS
+        )
+
+    def dir_for(self, provider: str, recipe: str) -> Path:
+        assert (provider, recipe) in self.variants, (provider, recipe)
+        return self.output_dir / variant_name(provider, recipe)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -518,6 +606,9 @@ class OnnxFolderReport:
     scrubbed: Mapping[str, Any]
     probe: Mapping[str, Any]
     limitations: tuple[str, ...]
+    # Which onnxruntime execution provider the folder was built for; "cpu" for a folder whose
+    # report predates the field (`ONNX_SCHEMA_CPU_ONLY`).
+    execution_provider: str = "cpu"
 
     @property
     def shipped_bytes(self) -> int:
@@ -541,10 +632,12 @@ class OnnxFolderReport:
             "identity": self.identity,
             "prompt_mode": self.prompt_mode,
             "recipe": self.recipe,
+            "execution_provider": self.execution_provider,
             "builder": {
-                "argv": recorded_argv(self.recipe),
+                "argv": recorded_argv(self.execution_provider, self.recipe),
                 "precision": RECIPES[self.recipe],
-                "execution_provider": EXECUTION_PROVIDER,
+                "execution_provider": self.execution_provider,
+                "options": list(RECIPE_OPTIONS.get(self.recipe, ())),
             },
             "files": self.files.as_dict(),
             "shipped_bytes": self.shipped_bytes,
@@ -561,12 +654,29 @@ class OnnxFolderReport:
     @classmethod
     def parse(cls, value: Any) -> tuple[OnnxFolderReport | None, str | None]:
         """The report, or why `value` is not one this module wrote."""
-        if not isinstance(value, dict) or value.get("schema") != ONNX_SCHEMA:
+        schema = value.get("schema") if isinstance(value, dict) else None
+        if not isinstance(value, dict) or schema not in (ONNX_SCHEMA, ONNX_SCHEMA_CPU_ONLY):
             return None, f"its {REPORT_NAME} is not one `convert onnx` wrote"
         recipe, family = value.get("recipe"), value.get("family")
         # A string first: a JSON list or object is unhashable, and the tests below would raise.
         if not isinstance(recipe, str) or recipe not in RECIPES:
             return None, f"its {REPORT_NAME} names recipe {recipe!r}, not one of {list(RECIPES)}"
+        if schema == ONNX_SCHEMA_CPU_ONLY and recipe not in CPU_ONLY_RECIPES:
+            return None, (
+                f"its {REPORT_NAME} is an {ONNX_SCHEMA_CPU_ONLY} report naming {recipe!r}; that "
+                f"version built {', '.join(CPU_ONLY_RECIPES)} only"
+            )
+        provider = value.get("execution_provider") if schema == ONNX_SCHEMA else "cpu"
+        if not isinstance(provider, str) or provider not in EXECUTION_PROVIDERS:
+            return None, (
+                f"its {REPORT_NAME} names execution provider {provider!r}, not one of "
+                f"{list(EXECUTION_PROVIDERS)}"
+            )
+        if (provider, recipe) in PAIR_REFUSALS:
+            return None, (
+                f"its {REPORT_NAME} names {variant_name(provider, recipe)}, a pair `convert onnx` "
+                "does not build"
+            )
         if not isinstance(family, str) or family not in FAMILIES:
             return None, f"its {REPORT_NAME} names family {family!r}, not one this path builds"
         files = FolderDigest.parse(value.get("files"))
@@ -599,6 +709,7 @@ class OnnxFolderReport:
                 scrubbed=mapping("scrubbed"),
                 probe=mapping("probe"),
                 limitations=tuple(value["limitations"]),
+                execution_provider=provider,
             ),
             None,
         )
@@ -659,6 +770,11 @@ class OnnxExport:
     checks: CheckSet
     folder: Path | None = None
     files: FolderDigest | None = None
+    execution_provider: str = "cpu"
+
+    @property
+    def variant(self) -> str:
+        return variant_name(self.execution_provider, self.recipe)
 
     @property
     def outcome(self) -> Outcome:
@@ -675,6 +791,8 @@ class OnnxExport:
     def as_dict(self) -> dict[str, Any]:
         return {
             "recipe": self.recipe,
+            "execution_provider": self.execution_provider,
+            "variant": self.variant,
             "outcome": self.outcome.value,
             "published": self.published,
             "folder": str(self.folder) if self.folder is not None else None,
@@ -910,8 +1028,8 @@ def run_onnx_export(
         return _refuse(result, events, refused)
     mode = (record or {}).get("prompt_mode")
     result.prompt_mode = PromptMode(mode) if mode is not None else None
-    for recipe in request.recipes:
-        target = request.dir_for(recipe)
+    for provider, recipe in request.variants:
+        target = request.dir_for(provider, recipe)
         if target.exists() or target.is_symlink():
             return _refuse(
                 result,
@@ -924,9 +1042,11 @@ def run_onnx_export(
         Check.passed(
             REQUEST_CHECK,
             f"{result.family} ({result.identity}, {size.name}), recipes "
-            f"{', '.join(request.recipes)}",
+            f"{', '.join(request.recipes)}, built as "
+            f"{', '.join(variant_name(p, r) for p, r in request.variants)}",
         ),
     )
+    result.limitations.extend(PAIR_REFUSALS[pair] for pair in request.refused_pairs)
     broken = models.provenance_error(request.model)
     if broken:
         result.limitations.append(broken)
@@ -965,8 +1085,12 @@ def run_onnx_export(
         result.not_attempted = tuple(request.recipes)
         events.stage_finished(result.outcome.value, attempted=0)
         return result
-    for recipe in request.recipes:
-        export = OnnxExport(recipe=recipe, checks=CheckSet(name=f"convert:onnx:{recipe}"))
+    for provider, recipe in request.variants:
+        export = OnnxExport(
+            recipe=recipe,
+            checks=CheckSet(name=f"convert:onnx:{variant_name(provider, recipe)}"),
+            execution_provider=provider,
+        )
         result.exports.append(export)
         _build_one(request, result, export, events)
     events.stage_finished(result.outcome.value, attempted=len(result.exports))
@@ -1014,7 +1138,7 @@ def _build_one(
     request: OnnxExportRequest, result: OnnxExportResult, export: OnnxExport, events: EventStream
 ) -> None:
     """Build, probe, scrub and publish one recipe. Every outcome is a check on `export`."""
-    recipe = export.recipe
+    recipe = export.variant
     staging = _Staging(request.output_dir / f".{recipe}.partial-{os.getpid()}")
     try:
         staging.root.mkdir()
@@ -1061,7 +1185,9 @@ def _remove_staging(result: OnnxExportResult, staging: _Staging) -> None:
         result.limitations.append(f"the staging folder {staging.root} was not removed: {exc}")
 
 
-def builder_argv(model: PurePath, out: PurePath, cache: PurePath, recipe: str) -> list[str]:
+def builder_argv(
+    model: PurePath, out: PurePath, cache: PurePath, provider: str, recipe: str
+) -> list[str]:
     """The builder's command line inside the environment."""
     return [
         "python",
@@ -1074,18 +1200,20 @@ def builder_argv(model: PurePath, out: PurePath, cache: PurePath, recipe: str) -
         "-p",
         RECIPES[recipe],
         "-e",
-        EXECUTION_PROVIDER,
+        provider,
         "-c",
         str(cache),
+        *RECIPE_OPTIONS.get(recipe, ()),
     ]
 
 
-def recorded_argv(recipe: str) -> list[str]:
+def recorded_argv(provider: str, recipe: str) -> list[str]:
     """`builder_argv` as the report records it: no local path, and the same text on every system."""
     return builder_argv(
         PurePosixPath("<checkpoint>"),
-        PurePosixPath("<output>", recipe),
+        PurePosixPath("<output>", variant_name(provider, recipe)),
         PurePosixPath("<cache>"),
+        provider,
         recipe,
     )
 
@@ -1098,9 +1226,19 @@ def _stop(checks: CheckSet, events: EventStream, check: Check) -> NoReturn:
 def _build(
     request: OnnxExportRequest, export: OnnxExport, events: EventStream, staging: _Staging
 ) -> None:
-    name = BUILD_CHECK.format(recipe=export.recipe)
-    argv = builder_argv(Path(request.model).absolute(), staging.out, staging.cache, export.recipe)
-    events.note(f"building {export.recipe} with onnxruntime-genai's builder", recipe=export.recipe)
+    name = BUILD_CHECK.format(recipe=export.variant)
+    argv = builder_argv(
+        Path(request.model).absolute(),
+        staging.out,
+        staging.cache,
+        export.execution_provider,
+        export.recipe,
+    )
+    events.note(
+        f"building {export.variant} with onnxruntime-genai's builder",
+        recipe=export.recipe,
+        execution_provider=export.execution_provider,
+    )
     try:
         proc = request.build_env.run(argv, timeout=request.timeout_s, env={"HF_HUB_OFFLINE": "1"})
     except subprocess.TimeoutExpired:
@@ -1134,7 +1272,30 @@ def _build(
             events,
             Check.failed(name, f"the builder exited 0 and wrote no {', '.join(missing)}"),
         )
-    _add(export.checks, events, Check.passed(name, f"-p {RECIPES[export.recipe]} -e cpu"))
+    written = provider_of(staging.out)
+    if written != export.execution_provider:
+        # The runtime opens the session where genai_config.json says, so a folder that names
+        # another provider than the one asked for would be published under the wrong name.
+        _stop(
+            export.checks,
+            events,
+            Check.failed(
+                name,
+                f"the builder was asked for -e {export.execution_provider} and its "
+                f"{GENAI_CONFIG} opens the session on "
+                f"{written or 'a provider list it cannot read'}",
+            ),
+        )
+    options = " ".join(RECIPE_OPTIONS.get(export.recipe, ()))
+    _add(
+        export.checks,
+        events,
+        Check.passed(
+            name,
+            f"-p {RECIPES[export.recipe]} -e {export.execution_provider}"
+            + (f" {options}" if options else ""),
+        ),
+    )
 
 
 def _scrub(export: OnnxExport, events: EventStream, staging: _Staging) -> dict[str, list[str]]:
@@ -1145,7 +1306,7 @@ def _scrub(export: OnnxExport, events: EventStream, staging: _Staging) -> dict[s
             export.checks,
             events,
             Check.failed(
-                FOLDER_CHECK.format(recipe=export.recipe),
+                FOLDER_CHECK.format(recipe=export.variant),
                 f"the builder's {TOKENIZER_CONFIG} could not be read: {exc}",
             ),
         )
@@ -1177,7 +1338,7 @@ def _checked_files(
     scrubbed: dict[str, list[str]],
     needles: Sequence[bytes],
 ) -> FolderDigest:
-    name = FOLDER_CHECK.format(recipe=export.recipe)
+    name = FOLDER_CHECK.format(recipe=export.variant)
     files, leaks = folder_digests(staging.out, needles)
     if leaks:
         # Which file, never which path: the path is what must not travel.
@@ -1222,7 +1383,7 @@ def _probe(
 ) -> dict[str, Any]:
     """Load the folder as an app does, render and encode one message through it, and compare
     that with transformers' rendering of the checkpoint's own tokenizer."""
-    name = PROBE_CHECK.format(recipe=export.recipe)
+    name = PROBE_CHECK.format(recipe=export.variant)
     script = staging.root / PROBE_SCRIPT_NAME
     spec_path, answer = staging.root / "probe_spec.json", staging.root / "probe_answer.json"
     script.write_text(_PROBE_SCRIPT, encoding="utf-8")
@@ -1308,8 +1469,9 @@ def probe_verdict(name: str, got: Any) -> Check:
         version = versions.get("onnxruntime-genai") if isinstance(versions, dict) else None
         return Check.passed(
             name,
-            f"onnxruntime-genai {version} loaded the folder and rendered one message as "
-            "transformers does, text and ids",
+            f"onnxruntime-genai {version} loaded the folder with its execution providers cleared, "
+            "on the CPU, and rendered one message as transformers does, text and ids; nothing "
+            "ran on the provider the folder is built for, which verify measures",
         )
     return Check.failed(
         name,
@@ -1342,7 +1504,13 @@ def _folder_report(
         return any(n in text.encode("utf-8") for n in needles)
 
     shareable = [t for t in result.limitations if not local(t)]
-    limitations = [NOT_VERIFIED, CPU_ONLY, *shareable]
+    provider = export.execution_provider
+    limitations = [
+        NOT_VERIFIED,
+        PROVIDER_ONLY.format(provider=provider, backend=backend_for_provider(provider)),
+        *([NOT_LOADED_ON_PROVIDER.format(provider=provider)] if provider in GPU_PROVIDERS else []),
+        *shareable,
+    ]
     if len(shareable) < len(result.limitations):
         limitations.append(PATH_LEFT_OUT)
     if unread:
@@ -1366,6 +1534,7 @@ def _folder_report(
     toolchain = result.toolchain
     return OnnxFolderReport(
         recipe=export.recipe,
+        execution_provider=export.execution_provider,
         family=result.family or "",
         identity=result.identity or "",
         prompt_mode=result.prompt_mode.value if result.prompt_mode else None,
@@ -1378,6 +1547,7 @@ def _folder_report(
             "model": shareable_name(request.model),
             "base_model": shareable_name(request.base_model) if request.base_model else None,
             "recipe": export.recipe,
+            "execution_provider": export.execution_provider,
             "timeout_s": request.timeout_s,
         },
         environment={"name": request.build_env.name, "identity": request.build_env.identity},
@@ -1473,12 +1643,12 @@ def _publish(
     report: OnnxFolderReport,
     needles: Sequence[bytes],
 ) -> None:
-    name = PUBLISH_CHECK.format(recipe=export.recipe)
+    name = PUBLISH_CHECK.format(recipe=export.variant)
     text = json.dumps(report.as_dict(), indent=2, ensure_ascii=False, default=str) + "\n"
     if any(n in text.encode("utf-8") for n in needles):
         # A defect here, not in the model: the report is built from names, not paths.
         _stop(export.checks, events, Check.unchecked(name, "the report would name a local path"))
-    target = request.dir_for(export.recipe)
+    target = request.dir_for(export.execution_provider, export.recipe)
     (staging.out / REPORT_NAME).write_text(text, encoding="utf-8")
     try:
         method = rename_no_replace(staging.out, target)
@@ -1497,7 +1667,7 @@ def _publish(
             name, f"{target} ({files.total_bytes:,} bytes in {len(files)} files), by {method}"
         ),
     )
-    events.artifact(str(target), name=f"onnx {export.recipe}", verified=False)
+    events.artifact(str(target), name=f"onnx {export.variant}", verified=False)
 
 
 # -- reading a folder back ------------------------------------------------------------------------
@@ -1523,8 +1693,51 @@ class OnnxFolder:
         return self.report.recipe if self.report is not None else None
 
     @property
+    def execution_provider(self) -> str | None:
+        """The provider the folder runs on: genai_config.json's, which is what the runtime reads
+        (`provider_of`); None when that file does not say one this path knows."""
+        return provider_of(self.path)
+
+    @property
     def convert_json_matches(self) -> bool:
         return self.report is not None
+
+
+def provider_options(folder: Path) -> list[dict[str, Any]] | None:
+    """genai_config.json's `model.decoder.session_options.provider_options`: [] when the file names
+    none, None when the file cannot be read or any step of that path is not what the builder
+    writes (an object, then a list of objects)."""
+    try:
+        config = json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    node: Any = config
+    for key in ("model", "decoder", "session_options"):
+        if not isinstance(node, dict):
+            return None
+        node = node.get(key, {})
+    if not isinstance(node, dict):
+        return None
+    options = node.get("provider_options", [])
+    if not isinstance(options, list) or not all(isinstance(o, dict) for o in options):
+        return None
+    return options
+
+
+def provider_of(folder: Path) -> str | None:
+    """The execution provider genai_config.json opens the folder's session on: "cpu" when it names
+    none, the one it names when that is one of `EXECUTION_PROVIDERS`, None otherwise (another
+    provider, more than one, or a file that cannot be read). The runtime reads this file, so it
+    is what decides where the folder runs, whatever convert.json says."""
+    options = provider_options(folder)
+    if options is None:
+        return None
+    named = [name for entry in options for name in entry]
+    if not named:
+        return "cpu"
+    if len(named) == 1 and named[0] in EXECUTION_PROVIDERS:
+        return named[0]
+    return None
 
 
 def is_onnx_folder(path: Path) -> bool:
@@ -1594,7 +1807,9 @@ def summarise(result: OnnxExportResult) -> list[str]:
             lines.append(f"  {check.outcome.value}: {check.name} — {check.detail}")
     for export in result.exports:
         if export.files is not None:
-            lines.append(f"  {export.recipe}: {export.files.total_bytes:,} bytes — {export.folder}")
+            lines.append(
+                f"  {export.variant}: {export.files.total_bytes:,} bytes — {export.folder}"
+            )
         for check in export.checks.checks:
             if check.outcome is not Outcome.PASSED:
                 lines.append(f"  {check.outcome.value}: {check.name} — {check.detail}")
@@ -1646,6 +1861,16 @@ def phase(name, fn):
         raise Stopped(name, exc) from exc
 
 
+# The folder's config with its execution providers cleared: a folder built for CUDA or WebGPU
+# loads on the CPU, which is all the rendering needs (a gemma-3-270m cuda-fp16 and webgpu-int4
+# folder and a Qwen2.5-0.5B webgpu-fp16 one, Mac, 2026-12-08, the lora_project tree's
+# measurements/2026-12-08-onnx-accel/mac/cpu_load_probe.log). Nothing runs on the CPU here.
+def cpu_config(og, folder):
+    config = og.Config(folder)
+    config.clear_providers()
+    return config
+
+
 def main(spec):
     og = phase("import", lambda: __import__("onnxruntime_genai"))
     transformers = phase("import", lambda: __import__("transformers"))
@@ -1654,7 +1879,7 @@ def main(spec):
     hf_text, add_special = phase("hf_tokenizer", lambda: render_prompt(hf, SENTINEL, True))
     hf_ids = phase("hf_tokenizer", lambda: [
         int(i) for i in hf(hf_text, add_special_tokens=add_special)["input_ids"]])
-    tok = phase("og_load", lambda: og.Tokenizer(og.Model(spec["folder"])))
+    tok = phase("og_load", lambda: og.Tokenizer(og.Model(cpu_config(og, spec["folder"]))))
     messages = json.dumps([{"role": "user", "content": SENTINEL}])
     og_text = phase("og_render", lambda: tok.apply_chat_template(
         messages, add_generation_prompt=True))

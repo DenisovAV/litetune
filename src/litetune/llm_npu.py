@@ -53,6 +53,7 @@ import re
 import struct
 import subprocess
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -62,6 +63,7 @@ from litetune.checks import Check, CheckSet, Outcome
 from litetune.embedding_npu import NPU_SOCS, host_problem
 from litetune.events import EventStream
 from litetune.exits import read_returncode
+from litetune.recipes import resolve
 from litetune.storage import hash_file
 
 logger = logging.getLogger(__name__)
@@ -75,6 +77,82 @@ ARTIFACT_NAME = "model.litertlm"
 # name (`gemma3_270m_qualcomm_sm8850.json`, `qwen3_0.6b_qualcomm_sm8750.json`); stage 3 then
 # quantizes statically, A16W8.
 STAGE1_RECIPE = "dynamic_wi8_afp32"
+# `--recipe` under `--npu`. A name for stage 1's own recipe (`int8`, or the recipe itself)
+# is accepted and changes nothing. The float ones are refused: the path is the toolchain's
+# A16W8 one, whose Qualcomm vendor config sets `a16w8: True` and `allow_float_operations:
+# False` (`npu_export/configs/vendor_configs.py:20-27`, litert-torch-nightly 0.10.0.dev20260926);
+# a float stage 1 has not been tried through it.
+FLOAT_RECIPES = (resolve("fp32"), resolve("fp16"))
+FLOAT_RECIPE_REFUSAL = (
+    "--npu builds float weights nowhere: it runs litert-torch's Qualcomm A16W8 path, whose "
+    "vendor config sets a16w8: True and allow_float_operations: False "
+    "(npu_export/configs/vendor_configs.py, litert-torch-nightly 0.10.0.dev20260926), and a "
+    f"float stage 1 has not been tried through it. --npu exports int8 weights ({STAGE1_RECIPE}, "
+    "then A16W8 static quantization); pass --recipe int8, --recipe int4 or no --recipe"
+)
+# `--recipe int4` under `--npu`: w4a16, channelwise. Stage 1 exports with this recipe -- int4
+# channelwise weights on FULLY_CONNECTED, int8 channelwise on every other op, as
+# dynamic_wi8_afp32 does -- and stage 3's static quantization leaves weights that are already
+# quantized as they are (ai_edge_quantizer params_generator.py:43-46,
+# algorithms/uniform_quantize/common_quantize.py:551-557, ai-edge-quantizer-nightly
+# 0.10.0.dev20260926), so the bundle's FULLY_CONNECTED weights are int4 under int16 activations.
+# Built and compiled for SM8750 and measured on 2026-12-08 (the lora_project tree's
+# measurements/2026-12-08-npu-w4a16/): `INT4_LIMITATION`. Block-wise int4
+# is not offered: a block-wise stage 1 stopped the pinned toolchain.
+
+
+def _weight_entry(operation: str, bits: int) -> dict[str, Any]:
+    return {
+        "regex": ".*",
+        "operation": operation,
+        "algorithm_key": "min_max_uniform_quantize",
+        "op_config": {
+            "weight_tensor_config": {
+                "num_bits": bits,
+                "symmetric": True,
+                "granularity": "CHANNELWISE",
+                "dtype": "INT",
+            },
+            "compute_precision": "INTEGER",
+            "explicit_dequantize": False,
+            "skip_checks": False,
+            "min_weight_elements": 0,
+        },
+    }
+
+
+W4A16_STAGE1_RECIPE: tuple[dict[str, Any], ...] = (
+    _weight_entry("*", 8),
+    _weight_entry("FULLY_CONNECTED", 4),
+)
+# litetune's name for `W4A16_STAGE1_RECIPE`, as the report records it.
+W4A16_RECIPE_NAME = "w4a16_wi4c_fc_wi8c"
+W4A16_DESCRIBES = (
+    "w4a16: int4 channelwise FULLY_CONNECTED weights and int8 channelwise elsewhere in stage 1, "
+    "then A16W8 static quantization, which leaves those weights as they are"
+)
+INT4_LIMITATION = (
+    "--recipe int4 under --npu asks stage 1 for w4a16 with channelwise int4 weights. Measured "
+    "once, on 2026-12-08: a gemma-3-270m-it tuned on banking77 compiled for SM8750, and on a "
+    "Galaxy S25 Ultra 431 of its 600 held-out generations were degenerate (verify stopped at its "
+    "smoke check, so no cost was scored), at about 1 s a row. Block-wise int4 is not built: a "
+    "block-wise stage 1 stopped the pinned toolchain (`cannot reshape array of size 327680 into "
+    "shape (1024,640)`) and is not expressible without patching it. Verify measures this bundle"
+)
+INT4_WEIGHTS_UNCHECKED = (
+    "that the compiled bundle's FULLY_CONNECTED weights are 4-bit is not checked here: stage 1 is "
+    "asked for them (`W4A16_STAGE1_RECIPE`), and the 2026-12-08 SM8750 bundle built this way was "
+    "325,994,287 bytes against 460,113,711 for the int8 one of the same checkpoint"
+)
+MIXED_RECIPE_REFUSAL = (
+    "--npu builds one precision per run: int8 (the default) or int4; run it once for each, "
+    "into separate --output-dir"
+)
+OTHER_RECIPE_REFUSAL = (
+    f"--npu exports with npu_export's own recipe ({STAGE1_RECIPE}, then A16W8 static "
+    "quantization), or with int4 FULLY_CONNECTED weights; it takes --recipe int8, --recipe int4 "
+    "or no --recipe"
+)
 # The NPU runtime's prefill signature: the packaged configs and every bundle measured here
 # use 128, and the npu_export notebook restricts it to 128.
 PREFILL_LENGTH = 128
@@ -399,6 +477,28 @@ def read_calibration_rows(path: Path) -> list[dict[str, str]]:
     return rows
 
 
+def recipe_problem(recipes: Sequence[str]) -> str | None:
+    """Why `--npu` refuses a `--recipe`, or None when they all name one of its two precisions."""
+    # `int4` by its precision name only: elsewhere it stands for dynamic_wi4b32_emb8_afp32, whose
+    # block-wise int4 is what --npu cannot build, so that name is refused here.
+    for given in recipes:
+        name = given.strip()
+        resolved = resolve(name)
+        if name == "int4" or resolved == STAGE1_RECIPE:
+            continue
+        if resolved in FLOAT_RECIPES:
+            return f"--recipe {given}: {FLOAT_RECIPE_REFUSAL}"
+        return f"--recipe {given}: {OTHER_RECIPE_REFUSAL}"
+    if is_int4(recipes) and any(given.strip() != "int4" for given in recipes):
+        return MIXED_RECIPE_REFUSAL
+    return None
+
+
+def is_int4(recipes: Sequence[str]) -> bool:
+    """Whether `--recipe` asked `--npu` for int4 (`W4A16_STAGE1_RECIPE`)."""
+    return any(given.strip() == "int4" for given in recipes)
+
+
 @dataclass(frozen=True)
 class LlmNpuRequest:
     model: str
@@ -410,12 +510,23 @@ class LlmNpuRequest:
     timeout_s: int = NPU_LLM_TIMEOUT_S
     auto_provision: bool = True
     env: envs.StageEnv = envs.NPU_LLM
+    # `--recipe` as given; every name here stands for `STAGE1_RECIPE`, or all of them for int4
+    # (`recipe_problem`).
+    recipes: tuple[str, ...] = ()
+
+    @property
+    def int4(self) -> bool:
+        return is_int4(self.recipes)
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "model": self.model,
             "output_dir": str(self.output_dir),
             "socs": list(self.socs),
+            "recipes": list(self.recipes),
+            "toolchain_recipe": STAGE1_RECIPE if not self.int4 else W4A16_RECIPE_NAME,
+            "toolchain_recipe_describes": W4A16_DESCRIBES if self.int4 else None,
+            "stage1_recipe": list(W4A16_STAGE1_RECIPE) if self.int4 else STAGE1_RECIPE,
             "calibration_data": str(self.calibration_data),
             "cache_length": self.cache_length,
             "prefill_length": PREFILL_LENGTH,
@@ -438,6 +549,8 @@ class LlmNpuBundle:
     bytes: int
     sha256: str
     compiled: dict[str, Any]
+    # Built with --recipe int4: the device runs on record (`DEVICE_RUNS`) are int8 bundles'.
+    int4: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -451,7 +564,7 @@ class LlmNpuBundle:
             "stamp": self.compiled.get("stamp"),
             "qairt": self.compiled.get("qairt"),
             "metadata": self.compiled.get("metadata"),
-            "device_run": DEVICE_RUNS.get(self.soc),
+            "device_run": None if self.int4 else DEVICE_RUNS.get(self.soc),
         }
 
 
@@ -562,9 +675,16 @@ def run_llm_npu_export(
     events = events or EventStream(echo_json=False)
     events.stage_started("convert-npu", model=request.model, socs=list(request.socs))
     result = LlmNpuResult(request=request)
-    problem = (host if host is not None else host_problem()) or request.env.refusal()
+    problem = (
+        recipe_problem(request.recipes)
+        or (host if host is not None else host_problem())
+        or request.env.refusal()
+    )
     if problem:
         return _cannot(result, events, NPU_REQUEST_CHECK, problem)
+    if request.int4:
+        result.limitations.append(INT4_LIMITATION)
+        result.limitations.append(INT4_WEIGHTS_UNCHECKED)
     try:
         export_request = ExportRequest(
             model=request.model,
@@ -762,7 +882,7 @@ def _limitations(request: LlmNpuRequest, result: LlmNpuResult) -> None:
         "calibrated for: measured on SM8750, prompts past the longest calibration prompt "
         "turned into degenerate repetition. Do not serve them"
     )
-    if result.family in REPLY_MEASURED:
+    if result.family in REPLY_MEASURED and not request.int4:
         result.limitations.append(REPLY_MEASURED[result.family])
     decode = result.answer["calibration"].get("decode")
     if not decode:
@@ -817,6 +937,7 @@ def _compile(
                 "rows": str(data),
                 "work": str(work),
                 "answer": str(answer),
+                "stage1_recipe": list(W4A16_STAGE1_RECIPE) if request.int4 else None,
             }
         ),
         encoding="utf-8",
@@ -914,6 +1035,7 @@ def _publish(request: LlmNpuRequest, result: LlmNpuResult, events: EventStream, 
                 bytes=staged.stat().st_size,
                 sha256=hash_file(staged).removeprefix("sha256:"),
                 compiled=entry,
+                int4=request.int4,
             )
             staged_report = work / f"{soc}.{REPORT_NAME}"
             report = result.as_dict()
@@ -1064,7 +1186,7 @@ def summarise(result: LlmNpuResult) -> list[str]:
         )
     for bundle in result.bundles:
         lines.append(f"  {bundle.soc} NPU: {bundle.bytes:,} bytes — {bundle.output}")
-        if DEVICE_RUNS.get(bundle.soc):
+        if DEVICE_RUNS.get(bundle.soc) and not bundle.int4:
             lines.append(f"    on a device: {DEVICE_RUNS[bundle.soc]}")
     for check in result.checks.checks:
         if check.outcome is not Outcome.PASSED:
@@ -1569,12 +1691,19 @@ def main(spec):
         for p in prompts:
             f.write(json.dumps({"prompt": p}) + "\n")
 
+    # Stage 1's weight recipe: the toolchain's own by name, or litetune's int4 one as a JSON file.
+    stage1 = "dynamic_wi8_afp32"
+    if spec.get("stage1_recipe"):
+        stage1 = os.path.join(work, "stage1_recipe.json")
+        with open(stage1, "w", encoding="utf-8") as f:
+            json.dump(spec["stage1_recipe"], f)
+
     def config(soc):
         return build_pipeline_config(
             model_id=spec["model"], target_vendor="qualcomm", target_soc=soc,
             prefill_lengths=[spec["prefill_length"]], cache_length=spec["cache_length"],
             max_calibration_decode_steps=spec["decode_steps"],
-            weight_quantization_recipe="dynamic_wi8_afp32", calibration_dataset_format="jsonl",
+            weight_quantization_recipe=stage1, calibration_dataset_format="jsonl",
             calibration_eval_task_names="ALL", use_float_input_output_normalizer=False,
             skip_mlir_passes=True, use_profiler_based_calibration=True,
             enable_min_max_calibration_update=True, calibration_range_scale=1.0,

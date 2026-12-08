@@ -2920,6 +2920,8 @@ def cached_environments() -> list[CachedEnv]:
             EMBED_EXPORT,
             NPU_INTEL,
             ONNX_RUNTIME,
+            ONNX_RUNTIME_CUDA,
+            ONNX_RUNTIME_WEBGPU,
             ONNX_EXPORT,
         )
     }
@@ -4119,6 +4121,52 @@ ONNX_RUNTIME = StageEnv(
         "onnxruntime-genai==0.20.0",
         "onnxruntime==1.32.0",
         "numpy==2.4.6",
+    ),
+)
+
+# `verify --backend gpu` of a folder built for onnxruntime's CUDA execution provider
+# (`convert onnx`'s `cuda-*` folders). onnxruntime-genai-cuda and onnxruntime-gpu are the CUDA
+# builds of the two above; both publish wheels for Linux x86-64 and aarch64 and Windows x86-64,
+# none for macOS, and onnxruntime-gpu none for Windows ARM64 either (PyPI, 2026-12-08;
+# `wheels`). onnxruntime-gpu 1.32.0 loads CUDA 13 and cuDNN 9 from the nvidia-* wheels its
+# `cuda` and `cudnn` extras name; they are pinned here at what
+# `pip install "onnxruntime-gpu[cuda,cudnn]==1.32.0"` resolved on Linux x86-64 with an NVIDIA L4
+# on 2026-12-08, with nvidia-cublas and nvidia-nvjitlink, which nvidia-cudnn-cu13 and
+# nvidia-cufft pull in. On Linux their library folders go on LD_LIBRARY_PATH
+# (`onnx_verify.cuda_library_path`): without it the runtime stopped with `libcublasLt.so.13:
+# cannot open shared object file` (2026-12-08).
+ONNX_RUNTIME_CUDA = StageEnv(
+    name="onnx-runtime-cuda",
+    requirements=(
+        "onnxruntime-genai-cuda==0.20.0",
+        "onnxruntime-gpu==1.32.0",
+        "numpy==2.4.6",
+        "nvidia-cuda-runtime==13.5.76",
+        "nvidia-cuda-nvrtc==13.5.79",
+        "nvidia-cublas==13.11.0.59",
+        "nvidia-cudnn-cu13==9.29.0.40",
+        "nvidia-cufft==12.5.0.65",
+        "nvidia-curand==10.4.5.76",
+        "nvidia-nvjitlink==13.5.79",
+    ),
+)
+
+# `verify --backend gpu` of a folder built for the WebGPU execution provider (`webgpu-*`).
+# onnxruntime 1.32.0's own wheels carry no WebGPU provider ("WebGPU execution provider is not
+# supported in this build", macOS, 2026-12-08), and onnxruntime-webgpu stops at 1.27.0, which
+# onnxruntime-genai 0.20.0 asks for an API it lacks and whose GroupQueryAttention schema rejects
+# the graphs builder 0.20.0 writes (macOS, 2026-12-08, the lora_project tree's
+# measurements/2026-12-08-onnx-accel/mac/ort-webgpu-1.27.log). onnxruntime-ep-webgpu is
+# the provider as a plugin library, registered at run time
+# (`og.register_execution_provider_library`); its README asks for onnxruntime 1.24.4 or later and
+# lists Windows x64 and ARM64, Linux x86-64 and aarch64 (which need a system Vulkan loader) and
+# macOS arm64. Run with exactly these pins on an M5 Pro Mac and on Linux x86-64 with an NVIDIA
+# Tesla T4 through Vulkan (2026-12-08, MEASUREMENTS.md, "ONNX folders per execution provider").
+ONNX_RUNTIME_WEBGPU = StageEnv(
+    name="onnx-runtime-webgpu",
+    requirements=(
+        *ONNX_RUNTIME.requirements,
+        "onnxruntime-ep-webgpu==0.6.0",
     ),
 )
 

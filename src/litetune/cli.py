@@ -111,6 +111,7 @@ from litetune.llm_npu import (
     LlmNpuRequest,
     run_llm_npu_export,
 )
+from litetune.llm_npu import recipe_problem as llm_npu_recipe_problem
 from litetune.llm_npu import summarise as summarise_llm_npu
 from litetune.lora import DEFAULT_SLOT_RANK, SLOT_RANKS, LoraError
 from litetune.lora_export import (
@@ -149,6 +150,7 @@ from litetune.prepare import (
     prepare,
 )
 from litetune.prompt_mode import PromptMode, parse_prompt_mode
+from litetune.recipes import ALIASES as RECIPE_ALIASES
 from litetune.recipes import DEFINED_RECIPES
 from litetune.spec import DTYPES, SpecError, mutable_ref_refusal, weak_revision_limitations
 from litetune.towers import TOWER_SECTIONS, TowersError, add_towers, drop_towers
@@ -428,8 +430,9 @@ def _add_verify(sub) -> None:
         type=Path,
         help=(
             "path to the .litertlm artifact, or to a folder onnxruntime-genai loads (one holding "
-            "genai_config.json, as `convert onnx` writes): measured on the CPU through "
-            "onnxruntime-genai"
+            "genai_config.json, as `convert onnx` writes): measured through onnxruntime-genai on "
+            "the execution provider its genai_config.json names, with --backend cpu for a cpu-* "
+            "folder and --backend gpu for a cuda-* or webgpu-* one"
         ),
     )
     verify.add_argument(
@@ -525,8 +528,11 @@ def _add_verify(sub) -> None:
         choices=(*CANDIDATE_BACKENDS, "npu"),
         default="cpu",
         help=(
-            "backend for the converted model (default cpu); a folder `convert onnx` wrote "
-            "takes cpu only, the rest is about a .litertlm. On gpu litetune passes "
+            "backend for the converted model (default cpu). A folder `convert onnx` wrote runs on "
+            "the provider it was built for: cpu for a cpu-* folder, gpu for a cuda-* or webgpu-* "
+            "one; litetune reads its GPU work from the kernel on macOS and from nvidia-smi on "
+            "Linux, and refuses a WebGPU folder on a Linux host whose Vulkan lists no GPU. The "
+            "rest is about a .litertlm. On gpu litetune passes "
             "--activation-data-type=fp32 itself (an option upstream calls experimental) and "
             "records what the bundle alone declares, since an app that passes no override gets "
             "that instead. litert-lm reports no device back; litetune reads whether its process "
@@ -965,7 +971,7 @@ def _convert_shared(
 
 
 def _onnx_recipe(value: str) -> str:
-    """`convert onnx --recipe`: a recipe the builder builds, or why not (int4's measured cost)."""
+    """`convert onnx --recipe`: a recipe the builder builds, or why not."""
     value = value.strip()
     problem = onnx_recipe_problem([value])
     if problem:
@@ -988,12 +994,15 @@ def _add_convert_onnx(formats) -> None:
                 "instead if you did not train here",
             )
         ],
-        help="checkpoint to the folder onnxruntime-genai loads, one per recipe",
+        help="checkpoint to the folders onnxruntime-genai loads, one per provider and recipe",
         description=(
-            f"A local checkpoint directory of {ONNX_ACCEPTED} as the folder onnxruntime-genai "
-            "loads (genai_config.json, model.onnx, the tokenizer files and a convert.json), one "
-            "per --recipe, built by onnxruntime-genai 0.20.0's model builder for the CPU. "
-            "`litetune verify --model <folder>` measures it. "
+            f"A local checkpoint directory of {ONNX_ACCEPTED} as the folders onnxruntime-genai "
+            "loads (genai_config.json, model.onnx, the tokenizer files and a convert.json), built "
+            "by onnxruntime-genai 0.20.0's model builder for each --recipe and each execution "
+            "provider it works on -- the CPU, CUDA and WebGPU -- into <output-dir>/<provider>-"
+            "<recipe>/; its genai_config.json opens the session on that provider. "
+            "`litetune verify --model <folder>` measures it, with --backend gpu for a cuda-* or "
+            "webgpu-* folder. "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )
@@ -1003,9 +1012,10 @@ def _add_convert_onnx(formats) -> None:
         type=_onnx_recipe,
         metavar="{" + ",".join(ONNX_RECIPES) + "}",
         help=(
-            "a precision to build; repeat it. There is no default. int4 is refused: the "
-            "builder's default int4 cost a tuned gemma-3-270m-it 0.2583 exact match, measured in "
-            "a research run before this command existed"
+            "a precision to build; repeat it. There is no default. int4 is k_quant with the "
+            "lm_head at int8. Built for every provider it works on: fp32 for the CPU and WebGPU "
+            "(the builder's CUDA fp32 graph does not load), fp16 for CUDA and WebGPU (the CPU "
+            "fails on it), int8 and int4 for all three. What a recipe costs is verify's to say"
         ),
     )
 
@@ -1066,10 +1076,17 @@ def _add_convert(sub) -> None:
         help=(
             "a quantization recipe to sweep; repeat it. There is no default: the toolchain's own "
             f"choice cost 0.024 exact match. A defensible minimum is {list(MEASURED_RECIPES)}. "
-            "litetune also defines "
+            "A precision name stands for a recipe: "
+            + ", ".join(f"{alias} = {recipe}" for alias, recipe in RECIPE_ALIASES.items())
+            + "; the report records both. litetune also defines "
             + "; ".join(
                 f"{r.name} ({r.describes})".replace("%", "%%") for r in DEFINED_RECIPES.values()
             )
+            + ". With --npu, int8 (the default: dynamic_wi8_afp32, then A16W8) or int4 (int4 "
+            "channelwise FULLY_CONNECTED weights under int16 activations; measured to break a "
+            "tuned gemma-3-270m-it, the report says how), one per run. "
+            "With --lora-slots the precision names are not taken: a slotted base takes the "
+            "recipe names its own list gives"
         ),
     )
     convert.add_argument(
@@ -2393,10 +2410,10 @@ def _convert(args: argparse.Namespace) -> int:
     return OUTCOME_EXIT_CODES[result.outcome]
 
 
-# `convert`'s flags that the LLM --npu path does not read: it fixes the recipe (stage 1
-# dynamic_wi8_afp32, then A16W8) and the exporter flags (the family's own).
+# `convert`'s flags that the LLM --npu path does not read: it fixes the exporter flags (the
+# family's own). --recipe is read: int8 (the default, stage 1 dynamic_wi8_afp32, then A16W8) or
+# int4 (litetune's w4a16 stage-1 recipe); any other is refused (`llm_npu.recipe_problem`).
 _NOT_FOR_LLM_NPU = (
-    ("recipe", "--recipe"),
     ("flag", "--flag"),
     ("externalize_embedder", "--externalize-embedder"),
     ("weights", "--weights"),
@@ -2414,10 +2431,13 @@ def _convert_llm_npu(args: argparse.Namespace) -> int:
     ]
     if given:
         raise EmbeddingExportError(
-            f"{', '.join(given)}: --npu exports an LLM checkpoint with npu_export's own recipe "
-            "(dynamic_wi8_afp32, then A16W8 static quantization) and its family's exporter "
-            "flags; neither is chosen here"
+            f"{', '.join(given)}: --npu exports an LLM checkpoint with its family's own exporter "
+            "flags, and with dynamic_wi8_afp32 then A16W8 static quantization unless --recipe "
+            "int4 asks for int4 fully connected weights; nothing else is chosen here"
         )
+    recipe_refusal = llm_npu_recipe_problem(args.recipe or ())
+    if recipe_refusal:
+        raise EmbeddingExportError(recipe_refusal)
     if args.calibration_data is None:
         raise EmbeddingExportError(
             "--npu needs --calibration-data, the training JSONL `prepare` wrote: the NPU "
@@ -2433,6 +2453,7 @@ def _convert_llm_npu(args: argparse.Namespace) -> int:
         base_model=args.base_model or _read_base_model(args.train_metrics),
         timeout_s=args.timeout_s if args.timeout_s is not None else NPU_LLM_TIMEOUT_S,
         auto_provision=not args.no_provision,
+        recipes=tuple(args.recipe or ()),
     )
     result = run_llm_npu_export(request, events=events)
     if not _report(result.as_dict(), lambda: summarise_llm_npu(result), args.json):

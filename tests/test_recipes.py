@@ -9,22 +9,30 @@ OCTAV, embeddings int8" -- rather than to whatever the file happens to say.
 from __future__ import annotations
 
 import json
+import re
 from importlib.resources import files
+from pathlib import Path
+
+import pytest
 
 from litetune.recipes import (
+    ALIASES,
     DEFINED_RECIPES,
     LITETUNE,
     TOOLCHAIN,
     definition_of,
+    resolve,
     source_of,
     toolchain_argument,
 )
 
 OWNED = "dynamic_wi4b32_emb8_afp32"
+FP16 = "weight_only_wf16_afp32"
+ROOT = Path(__file__).resolve().parents[1]
 
 
-def _rules() -> list[dict]:
-    text = (files("litetune.recipes") / f"{OWNED}.json").read_text(encoding="utf-8")
+def _rules(name: str = OWNED) -> list[dict]:
+    text = (files("litetune.recipes") / f"{name}.json").read_text(encoding="utf-8")
     rules = json.loads(text)
     assert isinstance(rules, list)
     return rules
@@ -77,3 +85,76 @@ def test_a_toolchain_preset_passes_through_with_no_definition():
     assert source_of(preset) == TOOLCHAIN
     assert toolchain_argument(preset) == preset
     assert definition_of(preset) is None
+
+
+# ---------------------------------------------------------------------------
+# fp16: weights cast to 16-bit float
+# ---------------------------------------------------------------------------
+
+# The file measured 2026-12-08 (lora_project/measurements/2026-12-08-onnx-accel/litertlm/),
+# rule for rule: the quantizer's `float_casting` on both weight-carrying operations.
+_FLOAT_CASTING = {
+    "algorithm_key": "float_casting",
+    "op_config": {
+        "weight_tensor_config": {"num_bits": 16, "dtype": "FLOAT"},
+        "compute_precision": "FLOAT",
+        "explicit_dequantize": False,
+        "skip_checks": False,
+        "min_weight_elements": 0,
+    },
+}
+
+
+def test_fp16_is_the_measured_float_casting_file_rule_for_rule():
+    assert _rules(FP16) == [
+        {"regex": ".*", "operation": "FULLY_CONNECTED", **_FLOAT_CASTING},
+        {"regex": ".*", "operation": "EMBEDDING_LOOKUP", **_FLOAT_CASTING},
+    ]
+    assert definition_of(FP16) == _rules(FP16)
+
+
+def test_both_defined_recipes_are_in_the_package_the_wheel_ships():
+    """hatch ships `src/litetune` whole (`[tool.hatch.build.targets.wheel]`) less what
+    .gitignore excludes, so a recipe file is in the wheel when it lies in that tree and no
+    ignore pattern takes it. Checked statically: building a wheel needs hatchling."""
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert re.search(r'^packages = \["src/litetune"\]$', pyproject, re.M)
+    ignored = (ROOT / ".gitignore").read_text(encoding="utf-8").split()
+    for name, recipe in DEFINED_RECIPES.items():
+        assert recipe.path.parent == Path(str(files("litetune.recipes")))
+        assert recipe.path.is_file(), name
+        assert not any(recipe.path.match(pattern) for pattern in ignored), name
+
+
+# ---------------------------------------------------------------------------
+# Precision names
+# ---------------------------------------------------------------------------
+
+
+def test_the_four_precision_names_stand_for_these_recipes():
+    assert ALIASES == {
+        "fp32": "none",
+        "fp16": FP16,
+        "int8": "dynamic_wi8_afp32",
+        "int4": OWNED,
+    }
+
+
+@pytest.mark.parametrize(
+    ("alias", "argument", "source"),
+    [
+        ("fp32", "none", TOOLCHAIN),
+        ("int8", "dynamic_wi8_afp32", TOOLCHAIN),
+        ("fp16", str(DEFINED_RECIPES[FP16].path), LITETUNE),
+        ("int4", str(DEFINED_RECIPES[OWNED].path), LITETUNE),
+    ],
+)
+def test_a_precision_name_hands_the_toolchain_its_recipe(alias, argument, source):
+    assert toolchain_argument(alias) == argument
+    assert source_of(alias) == source
+    assert definition_of(alias) == definition_of(resolve(alias))
+
+
+@pytest.mark.parametrize("name", ["none", "dynamic_wi8_afp32", OWNED, "experimental_wi2", "FP16"])
+def test_any_other_name_resolves_to_itself(name):
+    assert resolve(name) == name

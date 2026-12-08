@@ -31,6 +31,8 @@ STAGES = (
     envs.EMBED_EXPORT,
     envs.NPU_INTEL,
     envs.ONNX_RUNTIME,
+    envs.ONNX_RUNTIME_CUDA,
+    envs.ONNX_RUNTIME_WEBGPU,
     envs.ONNX_EXPORT,
 )
 
@@ -326,6 +328,71 @@ def test_the_onnx_environments_refuse_python_3_10_by_their_wheels():
         [*_ONNX_FLOOR, "torch==2.15.0"]
     )
     assert _blocking(envs.ONNX_EXPORT, "win_amd64", 10) == sorted([*_ONNX_FLOOR, "torch==2.15.0"])
+
+
+_CUDA_ONLY = [
+    "nvidia-cublas==13.11.0.59",
+    "nvidia-cuda-nvrtc==13.5.79",
+    "nvidia-cuda-runtime==13.5.76",
+    "nvidia-cudnn-cu13==9.29.0.40",
+    "nvidia-cufft==12.5.0.65",
+    "nvidia-curand==10.4.5.76",
+    "nvidia-nvjitlink==13.5.79",
+    "onnxruntime-genai-cuda==0.20.0",
+    "onnxruntime-gpu==1.32.0",
+]
+
+
+@pytest.mark.parametrize("name", ["linux_x86_64", "win_amd64"])
+@pytest.mark.parametrize("minor", [11, 12, 13, 14])
+def test_the_onnx_cuda_environment_installs_on_linux_and_windows_x86_64(name, minor):
+    assert _blocking(envs.ONNX_RUNTIME_CUDA, name, minor) == []
+
+
+@pytest.mark.parametrize("minor", [11, 12, 13, 14])
+def test_the_onnx_cuda_environment_has_no_wheels_on_macos(minor):
+    """No CUDA build of onnxruntime, onnxruntime-genai or the nvidia-* libraries for macOS."""
+    assert _blocking(envs.ONNX_RUNTIME_CUDA, "macosx_arm64", minor) == _CUDA_ONLY
+
+
+def test_the_onnx_cuda_environment_refuses_python_3_10_by_its_wheels():
+    assert _blocking(envs.ONNX_RUNTIME_CUDA, "linux_x86_64", 10) == [
+        "numpy==2.4.6",
+        "onnxruntime-genai-cuda==0.20.0",
+        "onnxruntime-gpu==1.32.0",
+    ]
+
+
+@pytest.mark.parametrize("name", ["linux_x86_64", "macosx_arm64", "win_amd64"])
+@pytest.mark.parametrize("minor", [11, 12, 13, 14])
+def test_the_onnx_webgpu_environment_installs_where_the_cpu_one_does(name, minor):
+    """onnxruntime-ep-webgpu 0.6.0 is py3-none: manylinux_2_28 x86_64 and aarch64, win_amd64,
+    win_arm64 and macosx_14_0_universal2, which a macOS 14 arm64 host takes."""
+    assert _blocking(envs.ONNX_RUNTIME_WEBGPU, name, minor) == []
+
+
+def test_the_webgpu_plugin_wheel_is_universal2_and_an_apple_silicon_host_takes_it():
+    plugin = PUBLISHED["onnxruntime-ep-webgpu==0.6.0"]
+    mac = [f for f in plugin.files if "macosx" in f]
+    assert mac == ["onnxruntime_ep_webgpu-0.6.0-py3-none-macosx_14_0_universal2.whl"]
+    assert gaps(["onnxruntime-ep-webgpu==0.6.0"], machine("macosx_arm64", (3, 12))) == []
+    # A macOS 11 host is below the wheel's floor.
+    assert gaps(["onnxruntime-ep-webgpu==0.6.0"], machine("macosx_11_arm64", (3, 12))) != []
+
+
+def test_the_onnx_webgpu_environment_is_the_cpu_one_plus_the_plugin():
+    assert envs.ONNX_RUNTIME_WEBGPU.requirements == (
+        *envs.ONNX_RUNTIME.requirements,
+        "onnxruntime-ep-webgpu==0.6.0",
+    )
+
+
+def test_the_onnx_gpu_environments_are_claimed_in_the_cache_listing(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path / "envs"))
+    for env in (envs.ONNX_RUNTIME_CUDA, envs.ONNX_RUNTIME_WEBGPU):
+        env.path.mkdir(parents=True)
+    stages = {e.stage for e in envs.cached_environments()}
+    assert stages == {envs.ONNX_RUNTIME_CUDA.name, envs.ONNX_RUNTIME_WEBGPU.name}
 
 
 def test_the_onnx_export_environment_is_the_runtime_one_plus_the_builder_toolchain():

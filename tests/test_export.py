@@ -2246,6 +2246,102 @@ def test_an_owned_recipe_that_cannot_be_read_is_not_exported_in_anothers_place(
 
 
 # ---------------------------------------------------------------------------
+# Precision names: fp32, fp16, int8, int4
+# ---------------------------------------------------------------------------
+
+FP16 = "weight_only_wf16_afp32"
+
+
+def test_no_quantization_and_fp16_are_among_the_measured_recipes(toolchain, request_for):
+    assert {"none", FP16} <= set(KNOWN_RECIPES)
+    result = run_export(request_for(("none", FP16, "fp32", "fp16")))
+
+    assert not [text for text in result.limitations if "passed through" in text]
+
+
+def test_the_four_precision_names_alone_are_not_passed_through(toolchain, request_for):
+    request = request_for(("fp32", "fp16", "int8", "int4"))
+    assert request.unknown_recipes == ()
+    result = run_export(request)
+    assert not [text for text in result.limitations if "passed through" in text]
+
+
+@pytest.mark.parametrize(
+    ("alias", "handed"),
+    [("fp32", "none"), ("int8", "dynamic_wi8_afp32"), ("fp16", None), ("int4", None)],
+)
+def test_a_precision_name_exports_its_recipe_into_its_own_directory(request_for, alias, handed):
+    request = request_for((alias,))
+    argv = request.argv(alias)
+
+    (flag,) = [a for a in argv if a.startswith("--quantization_recipe=")]
+    given = flag.split("=", 1)[1]
+    resolved = {"fp16": FP16, "int4": OWNED}.get(alias)
+    if handed is not None:
+        assert given == handed
+    else:
+        assert Path(given).name == f"{resolved}.json" and Path(given).is_file()
+    # The directory keeps the name as given.
+    assert f"--output_dir={request.output_dir / alias}" in argv
+
+
+def test_the_report_records_the_name_given_and_the_recipe_it_stood_for(toolchain, request_for):
+    request = request_for(("fp16", "int8"))
+    result = run_export(request)
+
+    records = {e.recipe: e.as_dict() for e in result.exports}
+    assert records["fp16"]["toolchain_recipe"] == FP16
+    assert records["fp16"]["recipe_source"] == "litetune"
+    assert [r["operation"] for r in records["fp16"]["recipe_definition"]] == [
+        "FULLY_CONNECTED",
+        "EMBEDDING_LOOKUP",
+    ]
+    assert records["int8"]["toolchain_recipe"] == "dynamic_wi8_afp32"
+    assert records["int8"]["recipe_source"] == "toolchain"
+    assert records["int8"]["recipe_definition"] is None
+    shown = result.as_dict()["request"]
+    assert shown["recipes"] == ["fp16", "int8"]
+    assert shown["toolchain_recipes"] == {"fp16": FP16, "int8": "dynamic_wi8_afp32"}
+    assert shown["merged_recipes"] == []
+
+
+def test_two_names_for_one_recipe_are_exported_once_under_the_first(tmp_path):
+    request = ExportRequest(
+        model="m",
+        output_dir=tmp_path,
+        recipes=["fp32", "none", "int8", "fp32", "dynamic_wi8_afp32", "fp16"],
+    )
+
+    assert request.recipes == ("fp32", "int8", "fp16")
+    assert request.merged_recipes == (
+        {"given": "none", "kept": "fp32", "recipe": "none"},
+        {"given": "dynamic_wi8_afp32", "kept": "int8", "recipe": "dynamic_wi8_afp32"},
+    )
+
+
+def test_a_merged_name_is_said_on_the_console_and_in_the_report(toolchain, request_for):
+    seen: list[Event] = []
+    events = EventStream(echo_json=False)
+    events.subscribe(seen.append)
+
+    result = run_export(request_for(("none", "fp32")), events=events)
+
+    assert len(toolchain.exports) == 1
+    assert [e.recipe for e in result.exports] == ["none"]
+    notes = [e.data["message"] for e in seen if e.kind == "note"]
+    assert "--recipe fp32 names none, as --recipe none does; it is exported once, as none" in notes
+    assert result.as_dict()["request"]["merged_recipes"] == [
+        {"given": "fp32", "kept": "none", "recipe": "none"}
+    ]
+
+
+def test_int8_alone_is_called_out_as_the_toolchain_default(toolchain, request_for):
+    result = run_export(request_for(("int8",)))
+
+    assert any("toolchain's own default" in limit for limit in result.limitations)
+
+
+# ---------------------------------------------------------------------------
 # The checkpoint's own chat template, behind the text-parts block
 # ---------------------------------------------------------------------------
 

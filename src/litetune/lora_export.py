@@ -931,9 +931,16 @@ def _exporter_of(model: str) -> str | None:
     return rules.lora_slots_exporter if rules is not None else None
 
 
+# `convert`'s known recipes a slotted base does not take: 16-bit float weights
+# were measured on a bundle without LoRA slots, never on a slotted base.
+NOT_FOR_SLOTTED_BASE = ("weight_only_wf16_afp32",)
+
+
 def export_hf_recipes() -> tuple[str, ...]:
-    """The recipes `export_hf` takes for a slotted base: `convert`'s known ones, and float32."""
-    return (FLOAT_RECIPE, *export.KNOWN_RECIPES)
+    """The recipes `export_hf` takes for a slotted base: float32 (`none`) first, then `convert`'s
+    known ones but those a slotted base does not take (`NOT_FOR_SLOTTED_BASE`)."""
+    known = (r for r in export.KNOWN_RECIPES if r not in NOT_FOR_SLOTTED_BASE)
+    return tuple(dict.fromkeys((FLOAT_RECIPE, *known)))
 
 
 @dataclass
