@@ -6845,7 +6845,7 @@ def test_the_two_defaults_agree_for_every_family_with_slots():
         assert default_adapter_targets(model) == expected
     # A model without rules is refused by adapter delivery whichever set it gets; the
     # default does not decide that refusal.
-    assert models.identify("ibm-granite/granite-4.1-3b").lora_slots_exporter is None  # type: ignore[union-attr]
+    assert models.identify("ibm-granite/granite-4.1-3b").lora_slots_exporter is None
     assert default_adapter_targets("not-a-family/at-all") == "all"
 
 

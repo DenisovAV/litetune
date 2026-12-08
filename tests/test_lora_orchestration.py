@@ -546,7 +546,7 @@ def test_the_record_says_whether_the_slot_targets_were_asked(tmp_path, mlp, decl
         recipe="none",
         rank=4,
         mlp=mlp,
-        env=BaseEnv(),  # type: ignore[arg-type]
+        env=BaseEnv(),
         auto_provision=False,
     )
 
