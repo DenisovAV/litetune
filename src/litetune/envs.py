@@ -4128,7 +4128,8 @@ ONNX_RUNTIME = StageEnv(
 # (`convert onnx`'s `cuda-*` folders). onnxruntime-genai-cuda and onnxruntime-gpu are the CUDA
 # builds of the two above; both publish wheels for Linux x86-64 and aarch64 and Windows x86-64,
 # none for macOS, and onnxruntime-gpu none for Windows ARM64 either (PyPI, 2026-12-08;
-# `wheels`). onnxruntime-gpu 1.32.0 loads CUDA 13 and cuDNN 9 from the nvidia-* wheels its `cuda` and `cudnn` extras name; they are pinned here at what
+# `wheels`). onnxruntime-gpu 1.32.0 loads CUDA 13 and cuDNN 9 from the nvidia-* wheels its
+# `cuda` and `cudnn` extras name; they are pinned here at what
 # `pip install "onnxruntime-gpu[cuda,cudnn]==1.32.0"` resolved on an L4 VM on 2026-12-08, with
 # nvidia-cublas and nvidia-nvjitlink, which nvidia-cudnn-cu13 and nvidia-cufft pull in. On Linux
 # their library folders go on LD_LIBRARY_PATH (`onnx_verify.cuda_library_path`): without it the
