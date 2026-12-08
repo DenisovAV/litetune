@@ -1286,10 +1286,11 @@ def test_llm_npu_refuses_the_flags_it_does_not_read(tmp_path, capsys, extra):
 
 # What `--recipe` may say under --npu: a name for stage 1's own recipe, nothing else.
 _FLOAT_REFUSAL = (
-    "the Qualcomm NPU takes no float weights: litert-torch's Qualcomm vendor config sets "
-    "allow_float_operations: False (npu_export/configs/vendor_configs.py, litert-torch-nightly "
-    "0.10.0.dev20260926). --npu exports int8 weights (dynamic_wi8_afp32, then A16W8 static "
-    "quantization); pass --recipe int8 or no --recipe"
+    "--npu builds float weights nowhere: it runs litert-torch's Qualcomm A16W8 path, whose "
+    "vendor config sets a16w8: True and allow_float_operations: False "
+    "(npu_export/configs/vendor_configs.py, litert-torch-nightly 0.10.0.dev20260926), and a "
+    "float stage 1 has not been tried through it. --npu exports int8 weights (dynamic_wi8_afp32, "
+    "then A16W8 static quantization); pass --recipe int8 or no --recipe"
 )
 _INT4_REFUSAL = (
     "not measured on the NPU; int4 weights through the Qualcomm A16W8 path are being checked"

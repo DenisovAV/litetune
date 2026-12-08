@@ -257,6 +257,8 @@ class OnnxRunReport:
     gpu_unavailable: str | None = None
     # The devices Vulkan listed on Linux before a WebGPU folder loaded.
     vulkan: Any = None
+    # CUDA: True when onnxruntime.preload_dlls() ran, else why it did not.
+    preloaded: bool | str | None = None
 
     @classmethod
     def parse(cls, path: Path) -> OnnxRunReport | None:
@@ -282,6 +284,9 @@ class OnnxRunReport:
             device=device if isinstance(device, dict) else None,
             gpu_unavailable=unavailable if isinstance(unavailable, str) else None,
             vulkan=raw.get("vulkan"),
+            preloaded=raw.get("preloaded")
+            if isinstance(raw.get("preloaded"), bool | str)
+            else None,
         )
 
     def as_dict(self) -> dict[str, Any]:
@@ -292,6 +297,7 @@ class OnnxRunReport:
             "device": dict(self.device) if self.device is not None else None,
             "gpu_unavailable": self.gpu_unavailable,
             "vulkan": self.vulkan,
+            "preloaded": self.preloaded,
         }
 
 
@@ -389,7 +395,10 @@ class OnnxTextBackend:
 
     @property
     def runtime_version(self) -> str | None:
-        return self.report.versions.get("onnxruntime-genai") if self.report else None
+        if self.report is None:
+            return None
+        versions = self.report.versions
+        return versions.get("onnxruntime-genai") or versions.get("onnxruntime-genai-cuda")
 
     def describe(self) -> dict[str, Any]:
         search, unread = read_search(self.folder)
@@ -645,6 +654,12 @@ def limitations(backend: OnnxTextBackend) -> list[str]:
             f"the candidate ran on onnxruntime-genai {ran}, not the pinned {RUNTIME_VERSION}, so "
             f"these numbers are {ran}'s"
         )
+    preloaded = backend.report.preloaded if backend.report is not None else None
+    if backend.provider == "cuda" and isinstance(preloaded, str):
+        out.append(
+            "onnxruntime.preload_dlls(), which loads the CUDA libraries of the nvidia-* wheels "
+            f"before the folder does, failed ({preloaded[:200]}); the run went on without it"
+        )
     search, unread = read_search(backend.folder)
     if unread:
         out.append(f"which settings an app gets from the folder is not known: {unread}")
@@ -693,11 +708,15 @@ RUNTIME_SCRIPT: Final = (
 """onnxruntime-genai on an ONNX folder: render, or render and generate, each prompt."""
 import importlib.metadata
 import json
+import os
 import sys
 import traceback
 from pathlib import Path
 
-VERSIONED = ("onnxruntime-genai", "onnxruntime", "numpy")
+# The CPU and WebGPU environments install onnxruntime-genai and onnxruntime; the CUDA one
+# installs their CUDA builds under other names; WebGPU's provider is its own distribution.
+VERSIONED = ("onnxruntime-genai", "onnxruntime-genai-cuda", "onnxruntime", "onnxruntime-gpu",
+             "onnxruntime-ep-webgpu", "numpy")
 '''
     + RUNTIME_ENGINE_SOURCE
     + r'''
@@ -747,7 +766,7 @@ def stop_of(ids, eos, cap):
 
 
 # The folder's config with its execution providers cleared: rendering needs the tokenizer only,
-# and a folder built for CUDA or WebGPU loads on the CPU (measured 2026-12-08).
+# and a folder built for CUDA or WebGPU loads on the CPU (`onnx_convert.cpu_config`'s source).
 def cpu_config(og, folder):
     config = og.Config(folder)
     config.clear_providers()
@@ -784,9 +803,14 @@ def vulkan_devices():
         return None, "vkCreateInstance returned %d" % result
     try:
         count = ctypes.c_uint32(0)
-        vk.vkEnumeratePhysicalDevices(instance, ctypes.byref(count), None)
+        result = vk.vkEnumeratePhysicalDevices(instance, ctypes.byref(count), None)
+        if result != 0:
+            return None, "vkEnumeratePhysicalDevices returned %d" % result
         handles = (ctypes.c_void_p * max(count.value, 1))()
-        vk.vkEnumeratePhysicalDevices(instance, ctypes.byref(count), handles)
+        # VK_INCOMPLETE (5) still fills what fits; anything else is a failure.
+        result = vk.vkEnumeratePhysicalDevices(instance, ctypes.byref(count), handles)
+        if result not in (0, 5):
+            return None, "vkEnumeratePhysicalDevices returned %d" % result
         found = []
         for i in range(count.value):
             # VkPhysicalDeviceProperties: four uint32s, deviceType, then deviceName[256]; the
@@ -801,17 +825,16 @@ def vulkan_devices():
         vk.vkDestroyInstance(instance, None)
 
 
+# A GPU is an integrated or discrete device; a virtual one can be backed by a software renderer
+# on the host, so it does not count.
 def hardware_vulkan(devices):
-    return [d for d in devices or [] if d["type"] in ("integrated", "discrete", "virtual")]
+    return [d for d in devices or [] if d["type"] in ("integrated", "discrete")]
 
 
 def prepare(provider, og, report):
     """Make the provider loadable; returns why the GPU cannot be asked, or None."""
     if provider == "webgpu":
-        import onnxruntime_ep_webgpu
-
-        og.register_execution_provider_library(
-            onnxruntime_ep_webgpu.get_ep_name(), onnxruntime_ep_webgpu.get_library_path())
+        # Vulkan first: the plugin's load is not what should say a Linux host has no GPU.
         if sys.platform.startswith("linux"):
             devices, error = vulkan_devices()
             report["vulkan"] = devices if error is None else {"error": error}
@@ -820,6 +843,10 @@ def prepare(provider, og, report):
             if not hardware_vulkan(devices):
                 names = ", ".join("%s (%s)" % (d["name"], d["type"]) for d in devices) or "none"
                 return "Vulkan lists no GPU on this host, only: %s" % names
+        import onnxruntime_ep_webgpu
+
+        og.register_execution_provider_library(
+            onnxruntime_ep_webgpu.get_ep_name(), onnxruntime_ep_webgpu.get_library_path())
     if provider == "cuda":
         try:
             import onnxruntime
@@ -856,7 +883,11 @@ def run_generate(spec, og):
     report = {"versions": versions(), "eos_token_id": eos, "max_length_floor": floor}
 
     def write_report():
-        Path(spec["report"]).write_text(json.dumps(report), encoding="utf-8")
+        # Whole or not at all: a run killed while writing must not leave half a report.
+        target = Path(spec["report"])
+        partial = target.with_name(target.name + ".partial")
+        partial.write_text(json.dumps(report), encoding="utf-8")
+        os.replace(partial, target)
 
     write_report()
     unavailable = prepare(provider, og, report)

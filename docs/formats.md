@@ -93,7 +93,8 @@ Four precision names stand for a recipe: `fp32` for `none`, `fp16` for
 the report records it beside the recipe it stood for (`exports[].recipe` and
 `exports[].toolchain_recipe`). Two names for one recipe in one sweep, `fp32`
 and `none` say, export it once, under the name given first, and the report
-says so (`request.merged_recipes`).
+says so (`request.merged_recipes`). A base with LoRA slots (`--lora-slots`)
+takes recipe names only, from its own list; the precision names are not among them.
 
 With `--npu` (an LLM checkpoint) the recipe is fixed: `dynamic_wi8_afp32`, then
 A16W8 static quantization. `--recipe int8` or `--recipe dynamic_wi8_afp32` is

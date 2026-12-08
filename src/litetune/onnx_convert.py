@@ -12,8 +12,7 @@ depends on the provider and the activation type. Measured with builder 0.20.0 on
 and 2026-12-08 (lora_project/measurements/2026-12-08-onnx-accel/mac/probe_ep.log): a folder built
 for the CPU fails to load on WebGPU, and one built for WebGPU fails at its first token on the CPU.
 So every recipe is built once per provider it works on (`EXECUTION_PROVIDERS`,
-`PAIR_REFUSALS`), into `<output-dir>/<provider>-<recipe>/` (`variant_name`): the
-`cpu-*`/`cuda-*` names a Hugging Face repo of these folders uses.
+`PAIR_REFUSALS`), into `<output-dir>/<provider>-<recipe>/` (`variant_name`).
 
 What was measured before this module existed, 2026-12-06, with onnxruntime-genai 0.20.0 and a
 script re-implementing verify's float reference, on banking77 with 600 held-out rows:
@@ -84,6 +83,8 @@ logger = logging.getLogger(__name__)
 ONNX_SCHEMA: Final = "litetune.convert.onnx/2"
 # Folders written before execution providers were recorded: every one was built for the CPU.
 ONNX_SCHEMA_CPU_ONLY: Final = "litetune.convert.onnx/1"
+# The recipes a report of that schema can name: litetune 0.11.0 built fp32 and int8 only.
+CPU_ONLY_RECIPES: Final = ("fp32", "int8")
 REPORT_NAME: Final = "convert.json"
 GENAI_CONFIG: Final = "genai_config.json"
 TOKENIZER_CONFIG: Final = "tokenizer_config.json"
@@ -130,7 +131,8 @@ PAIR_REFUSALS: Final[Mapping[tuple[str, str], str]] = MappingProxyType(
             "token of the builder's fp16 graph (`Shape mismatch attempting to re-use buffer` in "
             "repeat_kv), measured on a gemma-3-270m-it and a Qwen2.5-0.5B-Instruct on "
             "2026-12-08; fp16 on the CPU is not among the builder's own valid pairs either "
-            "(builder.py:1337). fp16 is built for CUDA and WebGPU"
+            "(builder.py:1337, a list that also leaves out fp32 and fp16 on WebGPU, which work). "
+            "fp16 is built for CUDA and WebGPU"
         ),
     }
 )
@@ -651,6 +653,11 @@ class OnnxFolderReport:
         # A string first: a JSON list or object is unhashable, and the tests below would raise.
         if not isinstance(recipe, str) or recipe not in RECIPES:
             return None, f"its {REPORT_NAME} names recipe {recipe!r}, not one of {list(RECIPES)}"
+        if schema == ONNX_SCHEMA_CPU_ONLY and recipe not in CPU_ONLY_RECIPES:
+            return None, (
+                f"its {REPORT_NAME} is an {ONNX_SCHEMA_CPU_ONLY} report naming {recipe!r}; that "
+                f"version built {', '.join(CPU_ONLY_RECIPES)} only"
+            )
         provider = value.get("execution_provider") if schema == ONNX_SCHEMA else "cpu"
         if not isinstance(provider, str) or provider not in EXECUTION_PROVIDERS:
             return None, (
@@ -1257,6 +1264,20 @@ def _build(
             events,
             Check.failed(name, f"the builder exited 0 and wrote no {', '.join(missing)}"),
         )
+    written = provider_of(staging.out)
+    if written != export.execution_provider:
+        # The runtime opens the session where genai_config.json says, so a folder that names
+        # another provider than the one asked for would be published under the wrong name.
+        _stop(
+            export.checks,
+            events,
+            Check.failed(
+                name,
+                f"the builder was asked for -e {export.execution_provider} and its "
+                f"{GENAI_CONFIG} opens the session on "
+                f"{written or 'a provider list it cannot read'}",
+            ),
+        )
     options = " ".join(RECIPE_OPTIONS.get(export.recipe, ()))
     _add(
         export.checks,
@@ -1440,8 +1461,9 @@ def probe_verdict(name: str, got: Any) -> Check:
         version = versions.get("onnxruntime-genai") if isinstance(versions, dict) else None
         return Check.passed(
             name,
-            f"onnxruntime-genai {version} loaded the folder and rendered one message as "
-            "transformers does, text and ids",
+            f"onnxruntime-genai {version} loaded the folder with its execution providers cleared, "
+            "on the CPU, and rendered one message as transformers does, text and ids; nothing "
+            "ran on the provider the folder is built for, which verify measures",
         )
     return Check.failed(
         name,
@@ -1831,8 +1853,9 @@ def phase(name, fn):
 
 
 # The folder's config with its execution providers cleared: a folder built for CUDA or WebGPU
-# loads on the CPU, which is all the rendering needs (measured 2026-12-08: the session of a CUDA
-# or WebGPU folder is made on the CPU, and fails only when it runs).
+# loads on the CPU, which is all the rendering needs (a gemma-3-270m cuda-fp16 and webgpu-int4
+# folder and a Qwen2.5-0.5B webgpu-fp16 one, Mac, 2026-12-08, the lora_project tree's
+# measurements/2026-12-08-onnx-accel/mac/cpu_load_probe.log). Nothing runs on the CPU here.
 def cpu_config(og, folder):
     config = og.Config(folder)
     config.clear_providers()

@@ -1044,7 +1044,10 @@ LLVMPIPE = {"name": "llvmpipe (LLVM 15.0.7, 256 bits)", "type": "cpu"}
         ([], "Vulkan lists no GPU on this host, only: none"),
         ([LLVMPIPE, {"name": "NVIDIA L4", "type": "discrete"}], None),
         ([{"name": "Intel Arc", "type": "integrated"}], None),
-        ([{"name": "virtio-gpu", "type": "virtual"}], None),
+        (
+            [{"name": "virtio-gpu", "type": "virtual"}],
+            "Vulkan lists no GPU on this host, only: virtio-gpu (virtual)",
+        ),
     ],
 )
 def test_webgpu_on_linux_needs_a_vulkan_device_that_is_not_the_cpu(

@@ -78,15 +78,17 @@ ARTIFACT_NAME = "model.litertlm"
 # quantizes statically, A16W8.
 STAGE1_RECIPE = "dynamic_wi8_afp32"
 # `--recipe` under `--npu`. A name for stage 1's own recipe (`int8`, or the recipe itself)
-# is accepted and changes nothing. The float ones are refused: litert-torch's Qualcomm vendor
-# config sets `allow_float_operations: False` (`npu_export/configs/vendor_configs.py:20-27`,
-# litert-torch-nightly 0.10.0.dev20260926).
+# is accepted and changes nothing. The float ones are refused: the path is the toolchain's
+# A16W8 one, whose Qualcomm vendor config sets `a16w8: True` and `allow_float_operations:
+# False` (`npu_export/configs/vendor_configs.py:20-27`, litert-torch-nightly 0.10.0.dev20260926);
+# a float stage 1 has not been tried through it.
 FLOAT_RECIPES = (resolve("fp32"), resolve("fp16"))
 FLOAT_RECIPE_REFUSAL = (
-    "the Qualcomm NPU takes no float weights: litert-torch's Qualcomm vendor config sets "
-    "allow_float_operations: False (npu_export/configs/vendor_configs.py, litert-torch-nightly "
-    f"0.10.0.dev20260926). --npu exports int8 weights ({STAGE1_RECIPE}, then A16W8 static "
-    "quantization); pass --recipe int8 or no --recipe"
+    "--npu builds float weights nowhere: it runs litert-torch's Qualcomm A16W8 path, whose "
+    "vendor config sets a16w8: True and allow_float_operations: False "
+    "(npu_export/configs/vendor_configs.py, litert-torch-nightly 0.10.0.dev20260926), and a "
+    f"float stage 1 has not been tried through it. --npu exports int8 weights ({STAGE1_RECIPE}, "
+    "then A16W8 static quantization); pass --recipe int8 or no --recipe"
 )
 # One constant, so that it changes in one place once the int4 run reports.
 INT4_RECIPE_REFUSAL = (

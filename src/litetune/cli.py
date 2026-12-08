@@ -430,8 +430,9 @@ def _add_verify(sub) -> None:
         type=Path,
         help=(
             "path to the .litertlm artifact, or to a folder onnxruntime-genai loads (one holding "
-            "genai_config.json, as `convert onnx` writes): measured on the CPU through "
-            "onnxruntime-genai"
+            "genai_config.json, as `convert onnx` writes): measured through onnxruntime-genai on "
+            "the execution provider its genai_config.json names, with --backend cpu for a cpu-* "
+            "folder and --backend gpu for a cuda-* or webgpu-* one"
         ),
     )
     verify.add_argument(
@@ -1081,7 +1082,9 @@ def _add_convert(sub) -> None:
             + "; ".join(
                 f"{r.name} ({r.describes})".replace("%", "%%") for r in DEFINED_RECIPES.values()
             )
-            + ". With --npu only int8 (dynamic_wi8_afp32) is taken: --npu exports with it anyway"
+            + ". With --npu only int8 (dynamic_wi8_afp32) is taken: --npu exports with it anyway. "
+            "With --lora-slots the precision names are not taken: a slotted base takes the "
+            "recipe names its own list gives"
         ),
     )
     convert.add_argument(

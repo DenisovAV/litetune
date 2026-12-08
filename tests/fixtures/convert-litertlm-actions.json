@@ -229,7 +229,7 @@
   "nargs": null,
   "required": false,
   "choices": null,
-  "help": "a quantization recipe to sweep; repeat it. There is no default: the toolchain's own choice cost 0.024 exact match. A defensible minimum is ['dynamic_wi8_afp32', 'weight_only_wi8_afp32']. A precision name stands for a recipe: fp32 = none, fp16 = weight_only_wf16_afp32, int8 = dynamic_wi8_afp32, int4 = dynamic_wi4b32_emb8_afp32; the report records both. litetune also defines weight_only_wf16_afp32 (16-bit float weights, float activations); dynamic_wi4b32_emb8_afp32 (int4 weights in blocks of 32 with int8 embeddings). With --npu only int8 (dynamic_wi8_afp32) is taken: --npu exports with it anyway"
+  "help": "a quantization recipe to sweep; repeat it. There is no default: the toolchain's own choice cost 0.024 exact match. A defensible minimum is ['dynamic_wi8_afp32', 'weight_only_wi8_afp32']. A precision name stands for a recipe: fp32 = none, fp16 = weight_only_wf16_afp32, int8 = dynamic_wi8_afp32, int4 = dynamic_wi4b32_emb8_afp32; the report records both. litetune also defines weight_only_wf16_afp32 (16-bit float weights, float activations); dynamic_wi4b32_emb8_afp32 (int4 weights in blocks of 32 with int8 embeddings). With --npu only int8 (dynamic_wi8_afp32) is taken: --npu exports with it anyway. With --lora-slots the precision names are not taken: a slotted base takes the recipe names its own list gives"
  },
  {
   "option_strings": [
