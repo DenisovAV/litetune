@@ -4,7 +4,7 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
-- Point `verify --model` at `<output-dir>/cpu-int8` where it was `<output-dir>/int8`: `convert onnx` now builds fp32, fp16, int8 and int4 into one folder per execution provider (`cpu-`, `cuda-`, `webgpu-`), `verify --backend gpu` measures the CUDA and WebGPU folders, and `convert litertlm --recipe` takes fp32, fp16, int8 and int4 too (#PR).
+- Point `verify --model` at `<output-dir>/cpu-int8` where it was `<output-dir>/int8`: `convert onnx` now builds fp32, fp16, int8 and int4 into a folder per execution provider each works on (`cpu-`, `cuda-`, `webgpu-`), `verify --backend gpu` measures the CUDA and WebGPU ones, and `convert litertlm --recipe` takes fp32, fp16, int8 and int4, `--npu` int8 (#PR).
 - Pass `--adapter-targets attention` to `tune --delivery adapter` for a base exported with attention slots only, the default before this release, or export the base again and convert each adapter for it again; `tune --delivery adapter` now trains the seven projections and `convert litertlm --lora-slots` adds MLP slots by default, except on Gemma 4 E2B, and `verify --lora-file` needs `--float-twin` for such a base (#164).
 
 ## 0.11.0 — 2026-12-07
