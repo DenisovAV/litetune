@@ -13,7 +13,8 @@ In reading order:
 
 ## A `.litertlm` bundle for LiteRT-LM: `convert litertlm`
 
-The primary output, and the one both walkthroughs make: one `.litertlm` per
+The primary output, and the one both the README's classifier and the tool-calling
+example ([What the model does](tasks.md#a-tool-calling-model-and-the-bundle-step)) make: one `.litertlm` per
 recipe, under `<output-dir>/<recipe>/`, its path printed in `convert litertlm`'s
 summary. LiteRT-LM loads it natively on Android, iOS, macOS, Linux and Windows, on
 the CPU or the GPU; which apps load it is under

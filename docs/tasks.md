@@ -1,5 +1,13 @@
 # What the model does
 
+Any task shaped as prompt → completion works ([Text in, text out](#text-in-text-out)).
+Two get more from litetune: a tool-calling model whose tools the runtime renders, and a decision
+model that picks one of a fixed list of options — as its own `.litertlm`, abstention
+included, as a [LoRA file on a shared base](formats.md#decisions-as-lora-files-on-one-base-experimental),
+or on EmbeddingGemma 2, an embedding model, where abstaining is the app's
+calibration and `verify` reports it ungated. Robot actions are not a task litetune
+0.11.0 has: [Not built yet](limitations.md#not-built-yet).
+
 ## Text in, text out
 
 Any task shaped as prompt → completion works. What "correct" means is the one
@@ -8,18 +16,8 @@ name and every argument value must match, or `--scorer exact-text` where there
 is one right string. Everything after scoring — the paired comparison, the
 intervals, whether a difference resolves, the exit code — reads only whether
 each example was right, so it does not know or care which task you brought.
-The README's quickstart, a classifier scored `exact-text`, is such a task
+The README's classifier, scored `exact-text`, is such a task
 ([From your data to a shippable bundle](../README.md#from-your-data-to-a-shippable-bundle)).
-
-## Tool calling and decisions
-
-Two tasks get more
-from litetune: a tool-calling model whose tools the runtime renders, and a decision
-model that picks one of a fixed list of options — as its own `.litertlm`, abstention
-included, as a [LoRA file on a shared base](formats.md#decisions-as-lora-files-on-one-base-experimental),
-or on EmbeddingGemma 2, an embedding model, where abstaining is the app's
-calibration and `verify` reports it ungated. Robot actions are not a task litetune
-0.11.0 has: [Not built yet](limitations.md#not-built-yet).
 
 ## A tool-calling model, and the bundle step
 
@@ -80,7 +78,7 @@ litetune bundle --output-dir bundle \
 
 ## Tool calling through the runtime
 
-The walkthrough above renders the declarations into every prompt itself. The
+The tool-calling example above renders the declarations into every prompt itself. The
 other way is to let the runtime do it: bare prompts, and the declarations passed
 as a file to `create_conversation(tools=...)`. Then they are an input to every
 stage, not only to `bundle`:

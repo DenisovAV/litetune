@@ -1,8 +1,10 @@
-# What verify checks
+# What verify checks, and what litetune checks for you
 
-In the README's quickstart, step 4 is `verify` and step 5 `bundle`.
+`verify` compares a converted model with the float model it came from, on held-out
+rows; `bundle` packages the model with what `verify` measured
+([Exit codes](reference.md#exit-codes) has the verdicts).
 
-**Steps 4 and 5 are what makes it trustworthy.** `--reference` is the **float
+**`verify` and `bundle` are what make it trustworthy.** `--reference` is the **float
 twin**: the same weights before conversion. That is what makes the difference
 between the two the conversion cost rather than a mixture of that and whatever
 training did. Point it at a different checkpoint — an untuned base, say — and
@@ -10,14 +12,14 @@ pass `--reference-role untuned_base`, and both the training gain and the
 conversion cost come back unavailable, because one number cannot separate two
 effects.
 
-If you already have a `.litertlm` and the checkpoint it came from, step 4 runs on
+If you already have a `.litertlm` and the checkpoint it came from, `verify` runs on
 its own. To see which held-out rows the converted model got wrong, add
-`--dump-rows rows.jsonl` to step 4: [Which rows were wrong](#which-rows-were-wrong).
+`--dump-rows rows.jsonl` to `verify`: [Which rows were wrong](#which-rows-were-wrong).
 
 ## Which rows were wrong
 
 The manifest carries scores, never your rows. Add `--dump-rows rows.jsonl` to
-step 4 and `verify` also writes every scored held-out row to that file, one JSON
+`verify` and it also writes every scored held-out row to that file, one JSON
 object per line: `index` (0-based, counting the non-blank lines of `--data`;
 the split format has no row id), `prompt`, `target`,
 each side's answer and verdict under `candidate` and `reference` (`text`,

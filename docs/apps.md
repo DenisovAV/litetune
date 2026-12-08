@@ -1,6 +1,8 @@
 # Load it in your app
 
-The output of `convert litertlm` is a `.litertlm` bundle: what LiteRT-LM loads — natively on
+## Runtimes and apps
+
+The output of `convert litertlm` is a `.litertlm` bundle: what [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) loads — natively on
 Android, iOS, macOS, Linux and Windows, with GPU acceleration on each (what litetune
 has measured on a GPU is under [Limits on the numbers](limitations.md#limits-on-the-numbers)). The
 `flutter_gemma` plugin runs it through the LiteRT-LM C API on all five;
@@ -19,7 +21,9 @@ loads, on the CPU, the one execution provider litetune builds for and verifies o
 It is the layout flutter_edge_ai's ONNX package reads; no folder has been run in
 flutter_edge_ai ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
 
-**What the app has to do itself**, since nothing here configures it. An app targeting
+## What the app has to do itself
+
+Nothing here configures the app. An app targeting
 API 31+ must declare `<uses-native-library android:name="libOpenCL.so"
 android:required="false"/>` (plus the `-pixel`/`-car` names the loader also
 tries) or the runtime reports "Can not find OpenCL library on this device":
@@ -29,6 +33,8 @@ and a `maxNumTokens`: the bundle's KV cache is 4096 and a run that does not
 stop fills it (13 of 20 GPU rows ran to 3,500 `<pad>` tokens and 53 s each
 before the fp32 fix; capping at 1024 cut that to 6 s by cutting the garbage,
 not by fixing it). And give `EngineConfig.cacheDir` a writable directory.
+
+## Decision models and prompt modes
 
 A decision model is made for flutter_edge_ai's `InferenceModel.createDecider`, which
 is a proposal ([Decisions](tasks.md#decisions-a-model-that-chooses-among-options)); an

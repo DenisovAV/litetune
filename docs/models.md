@@ -1,6 +1,6 @@
 # What you start from: models and inputs
 
-The README's quickstart starts from text and a language model. Below: which models
+The README's classifier starts from text and a language model. Below: which models
 litetune takes, then the two kinds of rows that carry more than text — a picture,
 for Gemma 4 E2B and EmbeddingGemma 2, and an audio clip, for Gemma 4 E2B. The
 conditions some families carry are under [Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4);
@@ -16,9 +16,9 @@ as the code stands. "Measured end to end" links the section of MEASUREMENTS.md
 with that checkpoint's conversion cost; the twelve are listed under
 [Limits on the numbers](limitations.md#limits-on-the-numbers).
 
-| model | measured end to end | `convert litertlm` | `convert onnx` | LoRA files | NPU (Qualcomm) | pictures | audio |
+| model | measured end to end | `convert litertlm` | `convert onnx` | decision LoRA files | NPU (Qualcomm) | pictures | audio |
 |---|---|---|---|---|---|---|---|
-| FunctionGemma 270M | [yes](../MEASUREMENTS.md#the-headline-numbers) | yes | refused ([why](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention, MLP | refused | no | no |
+| FunctionGemma 270M | [yes](../MEASUREMENTS.md#the-headline-numbers) | yes | refused ([why](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention, MLP | no | no | no |
 | Gemma 3 270M | [yes](../MEASUREMENTS.md#a-second-family-and-the-second-scorer) | yes | yes | attention, MLP | yes | no | no |
 | Gemma 3 1B | [yes](../MEASUREMENTS.md#the-same-family-four-times-the-size) | yes | yes | attention, MLP | no | no | no |
 | Gemma 4 E2B | [yes](../MEASUREMENTS.md#a-third-family-and-the-marker-the-vocabulary-did-not-know) | yes, the variant named | refused ([why](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention only | no ([why](limitations.md#known-to-be-broken)) | `google/gemma-4-E2B-it` only | `google/gemma-4-E2B-it` only |
@@ -40,7 +40,7 @@ with that checkpoint's conversion cost; the twelve are listed under
 - **`convert onnx`**: a checkpoint trained on tool declarations, a decision
   checkpoint or a LoRA adapter is refused whatever its family
   ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
-- **LoRA files** are for decision models: q, k, v and o slots, and with
+- **Decision LoRA files** are for decision models: q, k, v and o slots, and with
   `--lora-slot-targets all` the MLP's too, which is experimental and measured on
   some of these only ([the LoRA section](formats.md#decisions-as-lora-files-on-one-base-experimental)).
 - **NPU (Qualcomm)**: `convert litertlm --npu` takes the four checkpoints marked

@@ -9,6 +9,7 @@ a link to a file that does not exist or an anchor that no heading in it makes.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -18,6 +19,7 @@ FILES = [ROOT / "README.md", ROOT / "MEASUREMENTS.md", ROOT / "CHANGELOG.md"] + 
 )
 _HEADING = re.compile(r"^(#{1,6}) (.+?)\s*$")
 _LINK = re.compile(r"\]\(([^)\s]+)\)")
+_BLOB = "https://github.com/DenisovAV/litetune/blob/main/"
 
 
 def _slugs(text: str) -> set[str]:
@@ -55,7 +57,11 @@ def test_every_link_between_the_markdown_files_resolves() -> None:
     for source in FILES:
         for match in _LINK.finditer(source.read_text(encoding="utf-8")):
             url = match.group(1)
-            if re.match(r"[a-z]+:", url):
+            if url.startswith(_BLOB):
+                # The README's links: absolute, because PyPI renders it and cannot
+                # resolve a relative one. They name files in this repository.
+                url = os.path.relpath(ROOT / url[len(_BLOB) :], source.parent)
+            elif re.match(r"[a-z]+:", url):
                 continue
             path, _, fragment = url.partition("#")
             target = (source.parent / path).resolve() if path else source
@@ -78,10 +84,10 @@ def _matrix(text: str) -> list[str]:
 
 def test_the_readme_matrix_is_the_models_page_matrix() -> None:
     """The language-model matrix is printed twice, in the README and on the models
-    page; the links differ only in being relative to their own file."""
+    page; the README's links are absolute, the page's relative to it."""
     readme = _matrix((ROOT / "README.md").read_text(encoding="utf-8"))
     page = _matrix((ROOT / "docs" / "models.md").read_text(encoding="utf-8"))
-    page = [row.replace("](../MEASUREMENTS.md", "](MEASUREMENTS.md") for row in page]
-    page = [re.sub(r"\]\((?!MEASUREMENTS\.md)([a-z]+\.md)", r"](docs/\1", row) for row in page]
-    page = [re.sub(r"\]\(#", "](docs/models.md#", row) for row in page]
+    page = [row.replace("](../MEASUREMENTS.md", f"]({_BLOB}MEASUREMENTS.md") for row in page]
+    page = [re.sub(r"\]\(([a-z]+\.md)", rf"]({_BLOB}docs/\1", row) for row in page]
+    page = [row.replace("](#", f"]({_BLOB}docs/models.md#") for row in page]
     assert readme == page

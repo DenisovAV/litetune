@@ -26,7 +26,7 @@ application that renders the tool declarations and every turn marker into the
 prompt itself sends a prompt the runtime must not template again, and `tune`
 trains it `prerendered`. The sentiment row is bare text for a runtime that
 applies the model's own chat template, so it trains `runtime_rendered` — as does
-a tool call whose declarations the runtime renders, below in
+a tool call whose declarations the runtime renders, in
 [Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime). `tune`
 tells the two apart by the control tokens in the prompts, and refuses a file
 that mixes them unless you declare which one it is.
