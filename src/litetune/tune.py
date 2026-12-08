@@ -2624,6 +2624,11 @@ def main() -> int:
                 attn_implementation=spec["attn_implementation"],
                 **from_kwargs
             )
+            if frozen_before is not None:
+                # The merge is checked against the model it merges into: this float32
+                # base, not the training model, whose frozen tensors were loaded in the
+                # training dtype and would all differ from these by their type alone.
+                frozen_before = frozen_digests(base, media["frozen_prefixes"], torch)
             merged = PeftModel.from_pretrained(base, str(adapter_dir)).float().merge_and_unload()
             merge_dtype = "float32"
         else:

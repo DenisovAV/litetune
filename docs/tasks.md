@@ -2,9 +2,9 @@
 
 Besides [text in, text out](#text-in-text-out), two tasks get more from litetune: a tool-calling model whose tools the runtime renders, and a decision
 model that picks one of a fixed list of options — as its own `.litertlm`, abstention
-included, as a [LoRA file on a shared base](formats.md#decisions-as-lora-files-on-one-base-experimental),
-or on EmbeddingGemma 2, an embedding model, where abstaining is the app's
-calibration and `verify` reports it ungated. Robot actions are not a task litetune
+included, or on EmbeddingGemma 2, an embedding model, where abstaining is the app's
+calibration and `verify` reports it ungated. Any of these but the embedding model
+can also ship as a [LoRA file on a shared base](formats.md#decisions-as-lora-files-on-one-base-experimental). Robot actions are not a task litetune
 0.11.0 has: [Not built yet](limitations.md#not-built-yet).
 
 ## Text in, text out

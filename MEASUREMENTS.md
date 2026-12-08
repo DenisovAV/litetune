@@ -4151,6 +4151,27 @@ stopped after two hours). On this evidence `--delivery adapter` trains the seven
 Not measured here: a GPU or NPU, a seven-projection file through litertlm_dart or on a phone, ranks
 other than 16, CLINC150, and the spread over seeds on banking77 or on the other four models.
 
+**Every task through a file: generation.** Measured 2026-12-08 from wheels of branch
+`feat/lora-all-tasks` (each run's wheel by commit in the record), on the machine kind of the Linux
+paragraphs above (LiteRT-LM 0.20.0 from PyPI on an `Intel(R) Xeon(R) CPU @ 2.30GHz`, 4 threads;
+training and the float32 reference on an NVIDIA T4 in float32). Rank 16, seven projections, seed 0,
+`runtime_rendered`, the banking77 split of the rows above trained as text without `--decision` (one
+epoch), scored `exact-text` on the 600 held-out rows.
+
+First, with LiteRT-LM's Python API directly (greedy, one conversation per prompt, up to 128 tokens),
+Gemma 3 270M @ `ac82b4e8`, 200 held-out rows and 8 prompts outside the task whose answers run long:
+
+| | float32 | int8 |
+|---|---|---|
+| base + file, answer identical to the merged model's | 200 of 200 rows, 8 of 8 long answers | 175 of 200 rows, 1 of 8 long answers |
+| base without the file, answer identical to the merged model's | 0 of 200 | 0 of 200 |
+| exact match: merged / base + file / base alone | 0.600 / 0.600 / 0.010 | 0.575 / 0.575 / 0.005 |
+
+The long answers were 67 to 206 characters, identical character for character in float32; without
+the file they left the merged model's at character 0 to 92. Every generated token of base + file was
+the merged model's, so the file reached every decode step and not prefill alone. In int8 the two differ by construction, as for decisions: the merged model quantises W + BA,
+the base adds a float32 BA to a quantised W.
+
 **In an app, through litertlm_dart 0.20.1.** Measured 2026-12-05. litertlm_dart 0.20.1 from
 pub.dev fetches the native build `native-v0.20.1`: LiteRT-LM v0.20.1 with that package's
 patches, among them a backport of LiteRT-LM PR #2508 that loads a text LoRA. litetune 0.10.3

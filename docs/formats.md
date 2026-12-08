@@ -273,8 +273,9 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
 
 ## Decisions as LoRA files on one base (experimental)
 
-Instead of one `.litertlm` per task, a decision can ship as a small LoRA file
-that LiteRT-LM 0.20.0 attaches per session to one shared base. On Gemma 3 270M
+Instead of one `.litertlm` per task, a task can ship as a small LoRA file that
+LiteRT-LM 0.20.0 attaches per session to one shared base: a decision, text in and
+text out, tool calls, and on Gemma 4 E2B rows with a picture or an audio clip. On Gemma 3 270M
 at rank 16 the int8 base is 285 MB and each task's file 15.3 MB (6.0 MB with
 `--adapter-targets attention`). A task merged
 through litetune's usual exporter (`export_hf`) is 456 MB; the same weights
@@ -325,6 +326,11 @@ litetune bundle --output-dir bundle --model bases/dynamic_wi8_afp32/<base>.liter
                 --base-model google/gemma-3-270m-it --base-model-revision <revision>
 ```
 
+A task without a decision goes the same way without `--decision` and
+`--calibration`: `verify --lora-file` then generates the answers through the file,
+as it measures a merged model's (tool calls with `--declarations`, pictures and
+audio clips from the split's rows), and `bundle --lora-file` takes that manifest.
+
 Each adapter file is named `<task>.<8hex>.lora.tflite`: `<task>` is the name of
 the tune run's output directory (`tuned` above, so name it after the task) and
 the hex the start of the file's sha256. `bundle` writes its copy under a name of
@@ -358,11 +364,12 @@ the same form.
   KV-shared layers have an MLP twice as wide as the others, and no base with MLP
   slots has been exported for it, so its default is attention, and
   `--adapter-targets all` and `--lora-slot-targets all` are refused for it.
-- **Pictures.** `tune --delivery adapter` refuses rows that carry a picture:
-  `verify --lora-file` measures a file on decision rows, and a decision on
-  picture rows is refused. The runtime itself applies a Gemma 4 E2B LoRA file in
-  a session that is sent a picture (beans, measured outside litetune; see
-  MEASUREMENTS.md).
+- **Pictures and audio.** `tune --delivery adapter` takes rows with a picture or
+  an audio clip for Gemma 4 E2B, whose base `convert litertlm --lora-slots`
+  exports with its vision and audio encoders (`--task=multimodal_lm`), and
+  refuses them for a family whose base keeps neither. A Gemma 4 E2B base exported
+  by an earlier litetune carries the vision encoder only: export it again for
+  audio clips, and convert each adapter for the new base.
 - **Matching.** The base carries a `litetune.lora_base` section and the adapter
   a `litetune.adapter` entry. `convert litertlm --for-base` refuses an adapter whose
   base model, revision, rank, targets or layers do not fit the base (the
@@ -373,9 +380,23 @@ the same form.
   calibration was measured on another build of the base. The runtime checks
   only each tensor's byte size and the rank, and fills an input the file has
   no tensor for with zeros.
-- **The decision lives in the adapter.** The base is shared, so `bundle
-  --lora-file` writes the question, the options and the calibration into a copy
-  of the adapter, and only when `verify` passed or was inconclusive.
+- **What verify measured travels in the adapter.** The base is shared, so `bundle
+  --lora-file` writes into a copy of the adapter what verify measured through it:
+  for a decision the question, the options and the calibration, and only when
+  `verify` passed or was inconclusive; for any other task the prompt mode, the
+  tool declarations' digest and the scorer (`generation`), which an app has to
+  send the prompts by to get what was measured.
+- **How verify shows the file was used.** The runtime binds zeros to an input
+  the session names no file for, and answers as the base. So `verify --lora-file`
+  scores a fixed target with the file, without it and without it again, on the
+  engine that answers, and refuses a file that moves the scores by no more than
+  the repeat does. With `--float-twin` (required for a base with MLP slots) the
+  float32 base with the file is compared with the float32 reference token by
+  token on the first four held-out rows' own completions, within the decision
+  path's tolerance. Both are measured in text sessions; for rows with a picture
+  or an audio clip the generated answers are the evidence that the file is
+  applied there. Prompts are sent the way the runtime renders them
+  (`runtime_rendered`), and only on the CPU.
 - **Same function in float32, not in int8.** In float32, base plus adapter
   scored as the merged model (9.5e-5 nats for a q, k, v, o file on Gemma 3
   270M; 3.5e-5 to 9.0e-4 nats for seven-projection files on six models). On an
