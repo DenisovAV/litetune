@@ -111,6 +111,7 @@ from litetune.llm_npu import (
     LlmNpuRequest,
     run_llm_npu_export,
 )
+from litetune.llm_npu import recipe_problem as llm_npu_recipe_problem
 from litetune.llm_npu import summarise as summarise_llm_npu
 from litetune.lora import DEFAULT_SLOT_RANK, SLOT_RANKS, LoraError
 from litetune.lora_export import (
@@ -149,6 +150,7 @@ from litetune.prepare import (
     prepare,
 )
 from litetune.prompt_mode import PromptMode, parse_prompt_mode
+from litetune.recipes import ALIASES as RECIPE_ALIASES
 from litetune.recipes import DEFINED_RECIPES
 from litetune.spec import DTYPES, SpecError, mutable_ref_refusal, weak_revision_limitations
 from litetune.towers import TOWER_SECTIONS, TowersError, add_towers, drop_towers
@@ -1073,10 +1075,13 @@ def _add_convert(sub) -> None:
         help=(
             "a quantization recipe to sweep; repeat it. There is no default: the toolchain's own "
             f"choice cost 0.024 exact match. A defensible minimum is {list(MEASURED_RECIPES)}. "
-            "litetune also defines "
+            "A precision name stands for a recipe: "
+            + ", ".join(f"{alias} = {recipe}" for alias, recipe in RECIPE_ALIASES.items())
+            + "; the report records both. litetune also defines "
             + "; ".join(
                 f"{r.name} ({r.describes})".replace("%", "%%") for r in DEFINED_RECIPES.values()
             )
+            + ". With --npu only int8 (dynamic_wi8_afp32) is taken: --npu exports with it anyway"
         ),
     )
     convert.add_argument(
@@ -2400,10 +2405,10 @@ def _convert(args: argparse.Namespace) -> int:
     return OUTCOME_EXIT_CODES[result.outcome]
 
 
-# `convert`'s flags that the LLM --npu path does not read: it fixes the recipe (stage 1
-# dynamic_wi8_afp32, then A16W8) and the exporter flags (the family's own).
+# `convert`'s flags that the LLM --npu path does not read: it fixes the exporter flags (the
+# family's own). Its recipe is fixed too (stage 1 dynamic_wi8_afp32, then A16W8): --recipe is
+# read only to accept a name for it, and refuse any other (`llm_npu.recipe_problem`).
 _NOT_FOR_LLM_NPU = (
-    ("recipe", "--recipe"),
     ("flag", "--flag"),
     ("externalize_embedder", "--externalize-embedder"),
     ("weights", "--weights"),
@@ -2425,6 +2430,9 @@ def _convert_llm_npu(args: argparse.Namespace) -> int:
             "(dynamic_wi8_afp32, then A16W8 static quantization) and its family's exporter "
             "flags; neither is chosen here"
         )
+    recipe_refusal = llm_npu_recipe_problem(args.recipe or ())
+    if recipe_refusal:
+        raise EmbeddingExportError(recipe_refusal)
     if args.calibration_data is None:
         raise EmbeddingExportError(
             "--npu needs --calibration-data, the training JSONL `prepare` wrote: the NPU "
@@ -2440,6 +2448,7 @@ def _convert_llm_npu(args: argparse.Namespace) -> int:
         base_model=args.base_model or _read_base_model(args.train_metrics),
         timeout_s=args.timeout_s if args.timeout_s is not None else NPU_LLM_TIMEOUT_S,
         auto_provision=not args.no_provision,
+        recipes=tuple(args.recipe or ()),
     )
     result = run_llm_npu_export(request, events=events)
     if not _report(result.as_dict(), lambda: summarise_llm_npu(result), args.json):

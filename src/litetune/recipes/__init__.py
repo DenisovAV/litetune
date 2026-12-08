@@ -8,6 +8,12 @@ report carry; its file is what the toolchain receives -- the pinned exporter
 reads a `--quantization_recipe` ending in `.json` as a recipe file
 (`export_lib.quantize_model`, litert-torch-nightly 0.10.0.dev20260826).
 
+Four short names stand for a precision rather than a recipe: `fp32`, `fp16`,
+`int8` and `int4` (`ALIASES`). Each is resolved here to the recipe it names, and
+everything after that -- the argument the toolchain receives, the rules recorded,
+where a recipe's rules came from -- follows the resolved name, while the output
+directory and the report keep the name as given beside it.
+
 This is the one place that knows which names are litetune's: `export` asks it
 what to pass the toolchain and what to record, and `cli` what to offer.
 """
@@ -40,6 +46,14 @@ class DefinedRecipe:
     path: Path
 
 
+# `weight_only_wf16_afp32`: fully connected and embedding weights cast to 16-bit
+# float (the quantizer's `float_casting`), computed in float. Measured 2026-12-08
+# on a gemma-3-270m-it tuned on banking77, 600 held-out rows, litetune 0.11.0, a
+# Mac M5 Pro: 0.0017 ±0.0033 cost on the CPU and on the GPU (agreement 0.998), a
+# bundle of 879,416,800 bytes against 1,750,881,556 for `none`. On the GPU
+# litetune stamps prefer_activation_type=fp32 (`export.GPU_ACTIVATION`), so the
+# 16-bit weights compute with fp32 activations.
+#
 # `dynamic_wi4b32_emb8_afp32`: fully connected weights int4 in blocks of 32
 # with OCTAV, embedding lookup int8 channelwise, float activations -- the
 # layout Google's quantization guide gives a decoder ("int4 blockwise-32 +
@@ -51,6 +65,11 @@ DEFINED_RECIPES: dict[str, DefinedRecipe] = {
     recipe.name: recipe
     for recipe in (
         DefinedRecipe(
+            name="weight_only_wf16_afp32",
+            describes="16-bit float weights, float activations",
+            path=_HERE / "weight_only_wf16_afp32.json",
+        ),
+        DefinedRecipe(
             name="dynamic_wi4b32_emb8_afp32",
             describes="int4 weights in blocks of 32 with int8 embeddings",
             path=_HERE / "dynamic_wi4b32_emb8_afp32.json",
@@ -59,15 +78,38 @@ DEFINED_RECIPES: dict[str, DefinedRecipe] = {
 }
 
 
+# The toolchain's name for no quantization: `export_lib.maybe_quantize_model`
+# skips quantizing for it (litert-torch-nightly 0.10.0.dev20260926,
+# export_lib.py:593-599).
+NO_QUANTIZATION = "none"
+
+# Precision names `--recipe` takes, and the recipe each one stands for. `fp32`
+# and `fp16` were measured 2026-12-08 on a gemma-3-270m-it tuned on banking77,
+# 600 held-out rows, litetune 0.11.0, a Mac M5 Pro: `none` cost 0.0000 ±0.0000
+# on the CPU and the GPU (agreement 1.000); `weight_only_wf16_afp32` above.
+ALIASES: dict[str, str] = {
+    "fp32": NO_QUANTIZATION,
+    "fp16": "weight_only_wf16_afp32",
+    "int8": "dynamic_wi8_afp32",
+    "int4": "dynamic_wi4b32_emb8_afp32",
+}
+
+
+def resolve(recipe: str) -> str:
+    """The recipe a name stands for: an alias's recipe, any other name as given."""
+    return ALIASES.get(recipe, recipe)
+
+
 def source_of(recipe: str) -> str:
     """`litetune` for a recipe defined here, `toolchain` for a name passed through as given."""
-    return LITETUNE if recipe in DEFINED_RECIPES else TOOLCHAIN
+    return LITETUNE if resolve(recipe) in DEFINED_RECIPES else TOOLCHAIN
 
 
 def toolchain_argument(recipe: str) -> str:
-    """What `--quantization_recipe` receives: the packaged file, or the name as given."""
-    defined = DEFINED_RECIPES.get(recipe)
-    return str(defined.path) if defined is not None else recipe
+    """What `--quantization_recipe` receives: the packaged file, or the resolved name."""
+    resolved = resolve(recipe)
+    defined = DEFINED_RECIPES.get(resolved)
+    return str(defined.path) if defined is not None else resolved
 
 
 def definition_of(recipe: str) -> list[dict[str, Any]] | None:
@@ -76,7 +118,7 @@ def definition_of(recipe: str) -> list[dict[str, Any]] | None:
     Raises `RecipeDefinitionError` when the file of a defined recipe is missing,
     unreadable, or not a list of quantization rules.
     """
-    defined = DEFINED_RECIPES.get(recipe)
+    defined = DEFINED_RECIPES.get(resolve(recipe))
     if defined is None:
         return None
     path = defined.path

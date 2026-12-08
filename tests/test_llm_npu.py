@@ -1271,7 +1271,6 @@ def test_llm_npu_without_calibration_data_is_refused(tmp_path, capsys):
 @pytest.mark.parametrize(
     "extra",
     [
-        ("--recipe", "dynamic_wi8_afp32"),
         ("--flag=--prefill_lengths=128",),
         ("--externalize-embedder",),
         ("--weights", "int8"),
@@ -1283,6 +1282,98 @@ def test_llm_npu_refuses_the_flags_it_does_not_read(tmp_path, capsys, extra):
     args = ("--npu", "SM8750", "--calibration-data", str(data), *extra)
     assert _convert(_checkpoint(tmp_path), tmp_path / "out", *args) == 4
     assert extra[0].split("=")[0] in capsys.readouterr().err
+
+
+# What `--recipe` may say under --npu: a name for stage 1's own recipe, nothing else.
+_FLOAT_REFUSAL = (
+    "the Qualcomm NPU takes no float weights: litert-torch's Qualcomm vendor config sets "
+    "allow_float_operations: False (npu_export/configs/vendor_configs.py, litert-torch-nightly "
+    "0.10.0.dev20260926). --npu exports int8 weights (dynamic_wi8_afp32, then A16W8 static "
+    "quantization); pass --recipe int8 or no --recipe"
+)
+_INT4_REFUSAL = (
+    "not measured on the NPU; int4 weights through the Qualcomm A16W8 path are being checked"
+)
+_OTHER_REFUSAL = (
+    "--npu exports with npu_export's own recipe (dynamic_wi8_afp32, then A16W8 static "
+    "quantization); it takes --recipe int8 or no --recipe"
+)
+
+
+@pytest.mark.parametrize(
+    ("recipes", "reason"),
+    [
+        ((), None),
+        (("int8",), None),
+        (("dynamic_wi8_afp32", "int8"), None),
+        (("fp32",), f"--recipe fp32: {_FLOAT_REFUSAL}"),
+        (("none",), f"--recipe none: {_FLOAT_REFUSAL}"),
+        (("int8", "fp16"), f"--recipe fp16: {_FLOAT_REFUSAL}"),
+        (("weight_only_wf16_afp32",), f"--recipe weight_only_wf16_afp32: {_FLOAT_REFUSAL}"),
+        (("int4",), f"--recipe int4: {_INT4_REFUSAL}"),
+        (("dynamic_wi4b32_emb8_afp32",), f"--recipe dynamic_wi4b32_emb8_afp32: {_INT4_REFUSAL}"),
+        (("weight_only_wi8_afp32",), f"--recipe weight_only_wi8_afp32: {_OTHER_REFUSAL}"),
+        (("dynamic_wi4b32_afp32",), f"--recipe dynamic_wi4b32_afp32: {_OTHER_REFUSAL}"),
+    ],
+)
+def test_npu_takes_only_a_name_for_its_own_recipe(recipes, reason):
+    assert llm_npu.recipe_problem(recipes) == reason
+    assert llm_npu.INT4_RECIPE_REFUSAL == _INT4_REFUSAL
+
+
+@pytest.mark.parametrize(
+    ("recipe", "reason"),
+    [("fp32", _FLOAT_REFUSAL), ("fp16", _FLOAT_REFUSAL), ("int4", _INT4_REFUSAL)],
+)
+def test_the_command_line_refuses_a_recipe_npu_does_not_build(
+    monkeypatch, tmp_path, capsys, recipe, reason
+):
+    monkeypatch.setattr(cli, "run_llm_npu_export", lambda *a, **k: pytest.fail("ran"))
+    data = _rows(tmp_path / "train.jsonl")
+    args = ("--npu", "SM8750", "--calibration-data", str(data), "--recipe", recipe)
+    assert _convert(_checkpoint(tmp_path), tmp_path / "out", *args) == 4
+    assert f"--recipe {recipe}: {reason}" in " ".join(capsys.readouterr().err.split())
+
+
+@pytest.mark.parametrize("recipe", ["int8", "dynamic_wi8_afp32"])
+def test_the_command_line_takes_int8_and_records_it(monkeypatch, tmp_path, recipe):
+    seen = {}
+
+    def fake_run(request, events=None):
+        seen["request"] = request
+        result = llm_npu.LlmNpuResult(request=request)
+        result.checks.add(Check(llm_npu.NPU_REQUEST_CHECK, Outcome.PASSED, "x"))
+        return result
+
+    monkeypatch.setattr(cli, "run_llm_npu_export", fake_run)
+    data = _rows(tmp_path / "train.jsonl")
+    args = ("--npu", "SM8750", "--calibration-data", str(data), "--recipe", recipe)
+    assert _convert(_checkpoint(tmp_path), tmp_path / "out", *args) == 0
+    shown = seen["request"].as_dict()
+    assert shown["recipes"] == [recipe]
+    assert shown["toolchain_recipe"] == "dynamic_wi8_afp32"
+
+
+def test_int8_runs_the_same_stages_as_no_recipe(monkeypatch, tmp_path, ready_env):
+    fake = FakeRun()
+    result = _run(
+        tmp_path, _checkpoint(tmp_path), ("SM8750",), fake, monkeypatch, recipes=("int8",)
+    )
+    assert result.outcome is Outcome.PASSED, result.as_dict()["checks"]
+    spec = fake.specs[0]
+    assert spec["flags"] == ["--litert_lm_model_type_override=gemma3", "--externalize_embedder"]
+    report = json.loads((tmp_path / "out" / "npu-SM8750" / REPORT_NAME).read_text())
+    assert report["request"]["recipes"] == ["int8"]
+    assert report["request"]["toolchain_recipe"] == "dynamic_wi8_afp32"
+
+
+def test_a_float_recipe_is_refused_before_anything_runs(monkeypatch, tmp_path, ready_env):
+    fake = FakeRun()
+    result = _run(
+        tmp_path, _checkpoint(tmp_path), ("SM8750",), fake, monkeypatch, recipes=("fp16",)
+    )
+    assert result.outcome is Outcome.UNCHECKED and fake.specs == []
+    assert result.checks.checks[0].detail == f"--recipe fp16: {_FLOAT_REFUSAL}"
 
 
 def test_calibration_flags_without_npu_are_refused(tmp_path, capsys):

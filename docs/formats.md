@@ -67,22 +67,39 @@ The conditions are under [Limits on the numbers](limitations.md#limits-on-the-nu
 The recipes are
 [AI Edge Quantizer](https://github.com/google-ai-edge/ai-edge-quantizer)'s,
 applied by `litert-torch export_hf` during `convert litertlm`, and `--recipe` passes a
-name litetune does not know straight through to it. litetune defines exactly one
-of its own, shipped as a quantizer recipe file inside the package; what it adds
+name litetune does not know straight through to it. litetune defines two of its
+own, shipped as quantizer recipe files inside the package; what it adds
 to the rest is a measurement of what each costs on your task. The costs below
 were taken on litert-lm 0.16.1, the runtime 0.1.x pins, and the four-bit rows
-give 0.17.1's beside them, the runtime litetune 0.2.0 – 0.3.0 pin. The two runs
+give 0.17.1's beside them, the runtime litetune 0.2.0 – 0.3.0 pin; the `none`
+and `weight_only_wf16_afp32` rows are a later run, said in the row. The two runs
 differ in runtime, transport and possibly CPU; see
 [MEASUREMENTS.md](../MEASUREMENTS.md#four-bits-on-litert-lm-0171) for both.
 
 | recipe | |
 |---|---|
+| `none` | no quantization: float32 weights. Cost 0.0000 ±0.0000 on the CPU and on the GPU (agreement 1.000) on a gemma-3-270m-it tuned on banking77, 600 held-out rows, litetune 0.11.0 on a Mac M5 Pro; a bundle of 1,750,881,556 bytes |
+| `weight_only_wf16_afp32` | litetune's own: fully connected and embedding weights cast to 16-bit float, float activations. Cost 0.0017 ±0.0033 on the CPU and on the GPU (agreement 0.998) on the same checkpoint and run; a bundle of 879,416,800 bytes. On the GPU the bundle's `prefer_activation_type=fp32` keeps activations in fp32 |
 | `dynamic_wi8_afp32` | the toolchain's default; its own docstring warns quality "may suffer" |
 | `weight_only_wi8_afp32` | dequantizes before compute, so slower by an unmeasured amount |
 | `dynamic_wi4_afp32` | 4-bit channelwise. On 0.16.1 refused on three of the four models measured — a leaked `<bos>` on gemma-3-270m, degenerate repetition on Qwen3 and, past the gate, on 65 of 600 rows on gemma-3-1b — and on Qwen2.5-0.5B it ran all 600 and cost +0.2567, a third of the model's accuracy. On 0.17.1 the same three refused, all for repetition, and Qwen2.5-0.5B cost +0.2683 |
 | `weight_only_wi4_afp32` | 4-bit channelwise, dequantised before compute. On 0.16.1 refused on all four, and always the same way: prompts that never finished; on Qwen2.5-0.5B the gate opened and one generation of 600 still hit litetune's 300 s per-prompt limit. On 0.17.1 the other three refused again, and Qwen2.5-0.5B cost +0.2500 against its float 0.7700, the transport no longer cutting a single prompt at 300 s but giving the split 300 s per prompt as one budget |
 | `dynamic_wi4b32_afp32` | 4-bit in blocks of 32. Reached a score on all four; cost +0.0350 on a tuned Qwen3-0.6B, +0.0767 on a tuned Qwen2.5-0.5B, +0.0883 on a tuned gemma-3-1b and +0.3483 on a tuned gemma-3-270m on 0.16.1, and +0.0283, +0.0767, +0.0833 and +0.3650 on 0.17.1 |
 | `dynamic_wi4b32_emb8_afp32` | litetune's own: those weights with int8 embeddings. +0.0550, +0.0917, +0.0883 and +0.3200 on the same four on 0.16.1, and +0.0500, +0.0833, +0.0783 and +0.4067 on 0.17.1 |
+
+Four precision names stand for a recipe: `fp32` for `none`, `fp16` for
+`weight_only_wf16_afp32`, `int8` for `dynamic_wi8_afp32` and `int4` for
+`dynamic_wi4b32_emb8_afp32`. The output directory carries the name given, and
+the report records it beside the recipe it stood for (`exports[].recipe` and
+`exports[].toolchain_recipe`). Two names for one recipe in one sweep, `fp32`
+and `none` say, export it once, under the name given first, and the report
+says so (`request.merged_recipes`).
+
+With `--npu` (an LLM checkpoint) the recipe is fixed: `dynamic_wi8_afp32`, then
+A16W8 static quantization. `--recipe int8` or `--recipe dynamic_wi8_afp32` is
+taken and changes nothing. `fp32` and `fp16` are refused: litert-torch's
+Qualcomm vendor config sets `allow_float_operations: False`. `int4` is refused
+until it is measured on the NPU, and so is any other recipe.
 
 `--recipe` has no default. A sweep of one is not a comparison. **At four bits,
 on litert-lm 0.16.1, every model measured here lost accuracy the sample

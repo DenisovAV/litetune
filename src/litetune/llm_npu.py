@@ -53,6 +53,7 @@ import re
 import struct
 import subprocess
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -62,6 +63,7 @@ from litetune.checks import Check, CheckSet, Outcome
 from litetune.embedding_npu import NPU_SOCS, host_problem
 from litetune.events import EventStream
 from litetune.exits import read_returncode
+from litetune.recipes import ALIASES, resolve
 from litetune.storage import hash_file
 
 logger = logging.getLogger(__name__)
@@ -75,6 +77,25 @@ ARTIFACT_NAME = "model.litertlm"
 # name (`gemma3_270m_qualcomm_sm8850.json`, `qwen3_0.6b_qualcomm_sm8750.json`); stage 3 then
 # quantizes statically, A16W8.
 STAGE1_RECIPE = "dynamic_wi8_afp32"
+# `--recipe` under `--npu`. A name for stage 1's own recipe (`int8`, or the recipe itself)
+# is accepted and changes nothing. The float ones are refused: litert-torch's Qualcomm vendor
+# config sets `allow_float_operations: False` (`npu_export/configs/vendor_configs.py:20-27`,
+# litert-torch-nightly 0.10.0.dev20260926).
+FLOAT_RECIPES = (resolve("fp32"), resolve("fp16"))
+FLOAT_RECIPE_REFUSAL = (
+    "the Qualcomm NPU takes no float weights: litert-torch's Qualcomm vendor config sets "
+    "allow_float_operations: False (npu_export/configs/vendor_configs.py, litert-torch-nightly "
+    f"0.10.0.dev20260926). --npu exports int8 weights ({STAGE1_RECIPE}, then A16W8 static "
+    "quantization); pass --recipe int8 or no --recipe"
+)
+# One constant, so that it changes in one place once the int4 run reports.
+INT4_RECIPE_REFUSAL = (
+    "not measured on the NPU; int4 weights through the Qualcomm A16W8 path are being checked"
+)
+OTHER_RECIPE_REFUSAL = (
+    f"--npu exports with npu_export's own recipe ({STAGE1_RECIPE}, then A16W8 static "
+    "quantization); it takes --recipe int8 or no --recipe"
+)
 # The NPU runtime's prefill signature: the packaged configs and every bundle measured here
 # use 128, and the npu_export notebook restricts it to 128.
 PREFILL_LENGTH = 128
@@ -399,6 +420,20 @@ def read_calibration_rows(path: Path) -> list[dict[str, str]]:
     return rows
 
 
+def recipe_problem(recipes: Sequence[str]) -> str | None:
+    """Why `--npu` refuses a `--recipe`, or None when every one names stage 1's recipe."""
+    for given in recipes:
+        resolved = resolve(given)
+        if resolved == STAGE1_RECIPE:
+            continue
+        if resolved in FLOAT_RECIPES:
+            return f"--recipe {given}: {FLOAT_RECIPE_REFUSAL}"
+        if resolved == ALIASES["int4"]:
+            return f"--recipe {given}: {INT4_RECIPE_REFUSAL}"
+        return f"--recipe {given}: {OTHER_RECIPE_REFUSAL}"
+    return None
+
+
 @dataclass(frozen=True)
 class LlmNpuRequest:
     model: str
@@ -410,12 +445,16 @@ class LlmNpuRequest:
     timeout_s: int = NPU_LLM_TIMEOUT_S
     auto_provision: bool = True
     env: envs.StageEnv = envs.NPU_LLM
+    # `--recipe` as given; every name here must stand for `STAGE1_RECIPE` (`recipe_problem`).
+    recipes: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "model": self.model,
             "output_dir": str(self.output_dir),
             "socs": list(self.socs),
+            "recipes": list(self.recipes),
+            "toolchain_recipe": STAGE1_RECIPE,
             "calibration_data": str(self.calibration_data),
             "cache_length": self.cache_length,
             "prefill_length": PREFILL_LENGTH,
@@ -562,7 +601,11 @@ def run_llm_npu_export(
     events = events or EventStream(echo_json=False)
     events.stage_started("convert-npu", model=request.model, socs=list(request.socs))
     result = LlmNpuResult(request=request)
-    problem = (host if host is not None else host_problem()) or request.env.refusal()
+    problem = (
+        recipe_problem(request.recipes)
+        or (host if host is not None else host_problem())
+        or request.env.refusal()
+    )
     if problem:
         return _cannot(result, events, NPU_REQUEST_CHECK, problem)
     try:
