@@ -1183,6 +1183,8 @@ def build_backends(
             images=pictures.images if pictures is not None else None,
             template=template,
             audio=clips,
+            lora_file=request.lora_file,
+            lora_rank=request.lora_rank,
         ),
     )
 

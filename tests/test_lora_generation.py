@@ -783,3 +783,64 @@ def test_the_gpu_preflight_opens_the_engine_the_split_opens(tmp_path):
     ((spec, _),) = env.calls
     assert spec["lora_file"] == str((tmp_path / "task.lora.tflite").absolute())
     assert spec["lora_rank"] == 4
+
+
+# ---------------------------------------------------------------------------
+# the rendering check sends its sample through the file too
+# ---------------------------------------------------------------------------
+
+
+def test_the_rendering_check_sends_its_sample_with_the_file(tmp_path, monkeypatch):
+    """Its sample is answered, and a base without the file answers as the base: on Qwen3-0.6B
+    that left the prefill it reports at 2 tokens where the prompt had 501 (2026-12-08)."""
+    import test_rendering
+
+    from litetune.rendering import _RUNTIME_SCRIPT
+
+    engine = test_rendering.FakeEngine(bos=2)
+    module = test_rendering._fake_litert_lm(engine)
+    opened: dict[str, Any] = {}
+
+    original = module.Engine
+
+    class Engine(original):
+        def __init__(self, model, backend, enable_benchmark, **kwargs):
+            super().__init__(model, backend, enable_benchmark)
+            opened.update(kwargs)
+
+    module.Engine = Engine
+    module.LoraConfig = lambda lora_path: types.SimpleNamespace(lora_path=lora_path)
+    module.LoraRankConfig = lambda lora_rank: types.SimpleNamespace(lora_rank=lora_rank)
+
+    test_rendering._run_script(
+        _RUNTIME_SCRIPT,
+        tmp_path,
+        monkeypatch,
+        {"litert_lm": module},
+        {
+            "model": "m.litertlm",
+            "prompts": ["a", "bb"],
+            "prefill_sample": 2,
+            "lora_file": "/x/task.lora.tflite",
+            "lora_rank": 16,
+        },
+    )
+
+    assert opened["lora_rank_config"].lora_rank == 16
+    assert engine.conversations
+    assert all(c["lora_config"].lora_path == "/x/task.lora.tflite" for c in engine.conversations)
+
+
+def test_the_rendering_probe_is_built_with_the_candidates_file(tmp_path):
+    request = VerifyRequest(
+        model=tmp_path / "base.litertlm",
+        reference="google/gemma-3-270m-it",
+        data=tmp_path / "held.jsonl",
+        lora_file=tmp_path / "task.lora.tflite",
+        lora_rank=16,
+        prompt_mode=verify_module.PromptMode.RUNTIME_RENDERED,
+    )
+
+    pair = verify_module.build_backends(request)
+
+    assert (pair.rendering.lora_file, pair.rendering.lora_rank) == (request.lora_file, 16)
