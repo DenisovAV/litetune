@@ -4307,4 +4307,36 @@ int8 cost nothing this sample resolves.** **int4 costs, resolved, on both**: 0.3
 gemma-3-270m-it (the CPU's builder-default int4 cost a different checkpoint 0.2583 in the previous
 section) and 0.0250 on Qwen2.5-0.5B-Instruct.
 
-<!-- LINUX -->
+### CUDA and WebGPU on Linux, and the CPU's int4
+
+The same two checkpoints, converted again by `convert onnx` at commit 4b67c6f and verified there,
+on a Google Cloud n1-standard-8 with one NVIDIA Tesla T4 (driver 580.196.07,
+Ubuntu 22.04): `cuda-*` and `webgpu-*` with `--backend gpu`, `cpu-int4` with `--backend cpu`.
+CUDA ran in `onnx-runtime-cuda` (onnxruntime-genai-cuda 0.20.0, onnxruntime-gpu 1.32.0, the CUDA
+13 libraries from PyPI), WebGPU in `onnx-runtime-webgpu` through Vulkan, with
+`libnvidia-gl-580-server` and `libegl1` installed so that Vulkan lists the T4. The reference ran on
+the T4 (CUDA), which verify chose. Every CUDA and WebGPU run reports `backend_observed`: nvidia-smi
+listed the candidate's process on the host's only NVIDIA GPU after the work, holding 734 to 2,828
+MiB.
+
+| | float reference | cuda-fp16 | cuda-int8 | cuda-int4 | webgpu-fp32 | webgpu-fp16 | webgpu-int8 | webgpu-int4 | cpu-int4 |
+|---|---|---|---|---|---|---|---|---|---|
+| gemma-3-270m-it | **0.6700** | 0.6683, 0.0017 ±0.0033 | 0.6717, −0.0017 ±0.0108 | 0.3217, 0.3483 ±0.0490 *(resolved)* | 0.6700, 0.0000 ±0.0000 | 0.6650, 0.0050 ±0.0073 | 0.6717, −0.0017 ±0.0108 | 0.3167, 0.3533 ±0.0493 *(resolved)* | 0.3067, 0.3633 ±0.0489 *(resolved)* |
+| same text | — | 599/600 | 586/600 | 240/600 | 600/600 | 595/600 | 586/600 | 239/600 | 237/600 |
+| Qwen2.5-0.5B-Instruct | **0.7333** | 0.7350, −0.0017 ±0.0033 | 0.7333, 0.0000 ±0.0080 | 0.7117, 0.0217 ±0.0199 *(resolved)* | 0.7333, 0.0000 ±0.0000 | 0.7333, 0.0000 ±0.0080 | 0.7317, 0.0017 ±0.0086 | 0.7133, 0.0200 ±0.0207 *(unresolved)* | 0.7033, 0.0300 ±0.0207 *(resolved)* |
+| same text | — | 599/600 | 592/600 | 537/600 | 600/600 | 592/600 | 592/600 | 537/600 | 539/600 |
+
+Folder bytes as on the Mac, for the folders both built: gemma-3-270m-it cuda-fp16 603,402,428,
+cuda-int8 530,396,144, cuda-int4 308,830,525, cpu-int4 359,167,199; Qwen2.5-0.5B-Instruct
+1,003,833,884, 685,422,138, 371,734,781 and 406,947,072.
+
+**The same answer on every provider.** fp32 gives the reference's text on every row wherever it
+is built; fp16 and int8 cost nothing this sample resolves on CUDA, on WebGPU on the T4 and on the
+Mac; int4 costs gemma-3-270m-it 0.35 to 0.36 on all four, and Qwen2.5-0.5B-Instruct 0.02 to 0.03
+(resolved on three of the four, the T4's WebGPU by 0.0007 short).
+
+**A WebGPU run on a software Vulkan device is refused.** The `webgpu-fp16` folder of
+gemma-3-270m-it verified on 20 rows with the Vulkan loader pointed at Mesa's llvmpipe alone
+(`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json`): no generation ran, every row
+says "Vulkan lists no GPU on this host, only: llvmpipe (LLVM 15.0.7, 256 bits) (cpu)" with the
+packages to install, and verify finished `failed_harness`.

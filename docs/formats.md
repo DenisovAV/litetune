@@ -242,8 +242,9 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   held-out rows: fp32 gave the reference's text on every row, int8's cost did not resolve
   on either ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).
   gemma-3-1b, Qwen 3 and Qwen2.5-1.5B were not measured on this path. Per provider, two other
-  fine-tunes of those models: on WebGPU on a Mac, fp32 gave the reference's text on every row,
-  fp16 and int8 cost nothing resolved, int4 cost both, resolved
+  fine-tunes of those models, on WebGPU on a Mac and on CUDA and WebGPU on an NVIDIA T4 under
+  Linux: fp32 gave the reference's text on every row, fp16 and int8 cost nothing resolved, and
+  int4 cost gemma-3-270m-it 0.35 to 0.36 everywhere and Qwen2.5-0.5B-Instruct 0.02 to 0.03
   ([MEASUREMENTS.md](../MEASUREMENTS.md#onnx-folders-per-execution-provider)).
 - **Windows:** `convert onnx` and `verify` of its folders run on Windows x64, unlike
   `convert litertlm`: every pin of both environments installs there. On a Panther Lake
