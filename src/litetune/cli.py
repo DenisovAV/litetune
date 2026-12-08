@@ -582,18 +582,22 @@ def _add_verify(sub) -> None:
         "--lora-file",
         type=Path,
         help=(
-            "decision checkpoints trained with tune --delivery adapter: the .lora.tflite convert "
+            "a checkpoint trained with tune --delivery adapter: the .lora.tflite convert "
             "litertlm --for-base wrote. --model is then the base convert litertlm --lora-slots "
-            "exported, and every session the runtime opens attaches this file, on LiteRT-LM 0.20.0"
+            "exported, and every session and conversation the runtime opens attaches this file, "
+            "on LiteRT-LM 0.20.0: for a decision its options are scored, otherwise its answers "
+            "are generated and scored as a merged model's are, text, tool calls, pictures or "
+            "audio clips"
         ),
     )
     verify.add_argument(
         "--float-twin",
         type=Path,
         help=(
-            "decision checkpoints: a --recipe none export of the same checkpoint. Its per-token "
-            "option scores are compared with the reference's, and more than 1e-3 nats apart is "
-            "refused: the check that the runtime's scoring method is right on this runtime. "
+            "decision checkpoints, and any checkpoint with --lora-file: a --recipe none export "
+            "of the same checkpoint (of the same base, with --lora-file). Its per-token scores "
+            "are compared with the reference's, and more than 1e-3 nats apart is refused: the "
+            "check that the runtime's scoring method is right on this runtime. "
             "Required for a family other than Gemma 3 text, the one the method was measured on "
             "without a twin, and with --lora-file on a base with MLP slots, which convert "
             "litertlm --lora-slots exports by default: there the twin shows the runtime binds them"
@@ -2818,7 +2822,8 @@ def _embedding_bundle_input(model: Path) -> str | None:
 
 
 def _bundle_lora(args: argparse.Namespace) -> int:
-    """`bundle --lora-file`: the adapter, with the decision verify measured through it.
+    """`bundle --lora-file`: the adapter, with what verify measured through it -- the decision,
+    or for a generative task how the prompts were sent.
 
     Every flag of a merged bundle that this path does not read is refused by name.
     """
@@ -2841,7 +2846,10 @@ def _bundle_lora(args: argparse.Namespace) -> int:
     if given:
         raise LoraError(f"{', '.join(given)} do(es) not apply with --lora-file")
     if args.verify_manifest is None:
-        raise LoraError("--lora-file needs --verify-manifest: the decision it carries is verify's")
+        raise LoraError(
+            "--lora-file needs --verify-manifest: the copy carries what verify measured through "
+            "the file"
+        )
     manifest = json.loads(Path(args.verify_manifest).read_text("utf-8"))
     measured_base = (manifest.get("lora") or {}).get("base") or {}
     named = (args.base_model, args.base_model_revision)

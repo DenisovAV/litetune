@@ -778,8 +778,13 @@ def adapter_metadata(
     decision: Mapping[str, Any] | None = None,
     verified_against: Mapping[str, Any] | None = None,
     source_sha256: str | None = None,
+    generation: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The adapter's `litetune.adapter` JSON, keyed to the base it was built for.
+
+    `generation` is set by `bundle` for a generative task instead of `decision`:
+    how verify sent the prompts (the prompt mode, the tool declarations' digest)
+    and what it scored, which an app must reproduce to get what was measured.
 
     `source_sha256` is the digest of the PEFT `adapter_model.safetensors` the
     file was written from (`storage.hash_file`'s format); `verify` compares it
@@ -808,6 +813,7 @@ def adapter_metadata(
         # calibration was measured on, and what the measurement said.
         "verified_against": dict(verified_against) if verified_against else None,
         "decision": dict(decision) if decision else None,
+        **({"generation": dict(generation)} if generation else {}),
     }
 
 

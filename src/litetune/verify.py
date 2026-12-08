@@ -257,6 +257,9 @@ class VerifyRequest:
     # A LoRA file for `model`, a base exported with LoRA slots: attached to every
     # session the runtime opens (`lora_export`).
     lora_file: Path | None = None
+    # The base's slot rank, read from its section once the file was checked
+    # against it; set by `run_verify`, never by a caller.
+    lora_rank: int | None = None
     engine_rows: int = DEFAULT_ENGINE_ROWS
     threads: int = DEFAULT_THREADS
     # An embedding checkpoint (`tune --model google/embeddinggemma-2`) only. The
@@ -982,6 +985,8 @@ def _candidate_backend(
             declarations=list(declarations or []),
             decode=request.decode,
             backend_flag=request.backend,
+            lora_file=request.lora_file,
+            lora_rank=request.lora_rank,
         )
     _, rules = _model_rules(request)
     return LiteRtLmBackend(
@@ -992,6 +997,8 @@ def _candidate_backend(
         engine_per_prompt_reason=rules.engine_per_prompt_reason if rules else "",
         images=pictures.images if pictures is not None else None,
         audio=audio.clips if audio is not None else None,
+        lora_file=request.lora_file,
+        lora_rank=request.lora_rank,
     )
 
 
@@ -1831,6 +1838,95 @@ def _verify_decision(
     return VerifyResult(status=Status(status), manifest=manifest)
 
 
+def _lora_probe_rows(data: Path, limit: int | None) -> tuple[list[str], list[str | None]]:
+    """The split's prompts and their completions as written, for the LoRA file's probe."""
+    prompts: list[str] = []
+    targets: list[str | None] = []
+    with Path(data).open(encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if not isinstance(row, dict) or not isinstance(row.get("prompt"), str):
+                continue
+            prompts.append(row["prompt"])
+            # What the model was trained to write (`prepare` keeps it as
+            # `completion`), else the scored target when that is text.
+            text = row.get("completion")
+            if not isinstance(text, str):
+                text = row.get("target")
+            targets.append(text if isinstance(text, str) else None)
+            if limit is not None and len(prompts) >= limit:
+                break
+    return prompts, targets
+
+
+def _check_lora_generation(
+    run: Any, request: VerifyRequest, mode: PromptMode, events: EventStream
+) -> int | None:
+    """Record the LoRA file's checks for a generative checkpoint; the slot rank when they pass.
+
+    The probe sends its prompts through the template the runtime renders, as the
+    decision path does, so a prerendered checkpoint is refused rather than probed
+    with a template applied twice.
+    """
+    from litetune import decision_verify
+    from litetune.decision_verify import TWIN_TOLERANCE, DecisionVerify
+
+    if mode is not PromptMode.RUNTIME_RENDERED:
+        run.record(
+            Check.failed(
+                decision_verify.LORA_CHECK,
+                "--lora-file is measured on checkpoints trained "
+                f"{PromptMode.RUNTIME_RENDERED.value}, and this one is {mode.value}",
+            )
+        )
+        return None
+    try:
+        read = read_training_record(request.reference)
+    except (OSError, ValueError) as exc:
+        run.record(Check.failed(decision_verify.LORA_CHECK, f"the reference's record: {exc}"))
+        return None
+    record = read[0] if read is not None else {}
+    _, rules = _model_rules(request)
+    device = "auto"
+    try:
+        device = device_setting(os.environ)
+    except DeviceSettingError:
+        pass
+    job = DecisionVerify(
+        model=request.model,
+        reference=request.reference,
+        heldout=request.data,
+        calibration=None,
+        float_twin=request.float_twin,
+        threads=request.threads,
+        backend=request.backend,
+        engine_per_prompt_reason=rules.engine_per_prompt_reason if rules else "",
+        twin_tolerance=(rules.decision_twin_tolerance if rules else None) or TWIN_TOLERANCE,
+        family=rules.family if rules else None,
+        lora_file=request.lora_file,
+        runtime_env=envs.RUNTIME,
+        device=device,
+    )
+    try:
+        prompts, targets = _lora_probe_rows(request.data, request.limit)
+    except (OSError, ValueError) as exc:
+        run.record(Check.failed(decision_verify.LORA_CHECK, f"the held-out rows: {exc}"))
+        return None
+    checks, fields, rank, limitations = decision_verify.verify_lora_generation(
+        job, record, prompts, targets, events
+    )
+    run.manifest["lora"] = fields
+    for said in limitations:
+        run.limitation(said)
+    failed = False
+    for check in checks:
+        run.record(check)
+        failed = failed or check.outcome is not Outcome.PASSED
+    return None if failed else rank
+
+
 def run_verify(
     request: VerifyRequest,
     events: EventStream | None = None,
@@ -1932,17 +2028,20 @@ def run_verify(
             run.record(Check.failed("request", unwritable))
             return run.finish(Status.FAILED_HARNESS)
     decision_record, unreadable = _decision_record(request.reference)
-    if decision_record is not None or request.calibration is not None or request.float_twin:
+    # A float twin is the decision path's, except beside a LoRA file on a generative
+    # checkpoint, where the file's probe compares the twin with the file to the reference.
+    decision_twin = request.float_twin is not None and request.lora_file is None
+    if decision_record is not None or request.calibration is not None or decision_twin:
         if request.backend == "npu":
             run.record(Check.failed("request", NPU_DECISION_REFUSAL))
             return run.finish(Status.FAILED_HARNESS)
         return _verify_decision(request, decision_record, unreadable, run, events)
-    if request.lora_file is not None:
+    if request.lora_file is not None and request.backend == "npu":
         run.record(
             Check.failed(
                 "request",
-                f"--lora-file is measured on decision checkpoints, and {request.reference} records "
-                "no decision; a generated answer through a LoRA file is not measured by verify yet",
+                "--lora-file is not measured on the NPU: `convert litertlm --npu` compiles no "
+                "LoRA slots",
             )
         )
         return run.finish(Status.FAILED_HARNESS)
@@ -2189,6 +2288,16 @@ def run_verify(
         run.limitation(
             AUDIO_TOKENS_DIFFER.format(differ=audio.tokens_differ, clips=len(audio.clips))
         )
+
+    # -- a LoRA file on a base with slots ------------------------------------
+    # Before the generation: the file is checked against the base, shown bound,
+    # and on a base with MLP slots the float twin with the file is compared with
+    # the reference token by token (`decision_verify.verify_lora_generation`).
+    if request.lora_file is not None:
+        rank = _check_lora_generation(run, request, decision.mode, events)
+        if rank is None:
+            return run.finish(Status.FAILED_HARNESS)
+        request = replace(request, lora_rank=rank)
 
     # Immediately before the generative candidate can open its GPU engine. The
     # decision path above disables caching instead, and never reaches here.

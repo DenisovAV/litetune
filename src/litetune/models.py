@@ -349,6 +349,12 @@ class ModelRules:
     # exports a checkpoint trained on pictures (`llm_images.EXPORT_FLAGS`, in
     # `envs.EXPORT_VISION`), so that one base serves both text and pictures.
     lora_base_vision: bool = False
+    # And the audio encoder, with the vision encoder kept (`--task=multimodal_lm`,
+    # `--export_audio_encoder=True`, `lora_export.base_media_flags`), so that one
+    # base serves text, pictures and audio clips. A Gemma 4 E2B export with those
+    # flags and slots carried the vision and audio sections byte-identical to the
+    # same export without slots (lora_project measurement 2026-12-07-lora-gemma4).
+    lora_base_audio: bool = False
 
     # The tool path, recorded together because one measurement establishes both:
     # whether this family's serving runtime renders tool declarations into the
@@ -440,6 +446,7 @@ class ModelRules:
             "lora_slots_exporter": self.lora_slots_exporter,
             "lora_mlp_refused": self.lora_mlp_refused,
             "lora_base_vision": self.lora_base_vision,
+            "lora_base_audio": self.lora_base_audio,
             "renders_declarations": self.renders_declarations,
             "wire_format": self.wire_format,
             "tool_path_reason": self.tool_path_reason,
@@ -669,6 +676,7 @@ def _gemma4(
         lora_slots_exporter="export_hf" if lora_slots else None,
         lora_mlp_refused=_GEMMA4_LORA_MLP_REASON if lora_slots else "",
         lora_base_vision=lora_slots,
+        lora_base_audio=lora_slots,
     )
 
 
@@ -1798,6 +1806,18 @@ def provenance_error(model: str) -> str | None:
 def lora_slot_families() -> tuple[str, ...]:
     """The families whose base `convert litertlm --lora-slots` exports, in rule order."""
     return tuple(r.family for r in RULES if r.lora_slots_exporter is not None)
+
+
+def lora_vision_base_families() -> tuple[str, ...]:
+    """The families whose base with LoRA slots keeps a vision encoder, in rule order."""
+    return tuple(
+        r.family for r in RULES if r.lora_slots_exporter is not None and r.lora_base_vision
+    )
+
+
+def lora_audio_base_families() -> tuple[str, ...]:
+    """The families whose base with LoRA slots keeps an audio encoder, in rule order."""
+    return tuple(r.family for r in RULES if r.lora_slots_exporter is not None and r.lora_base_audio)
 
 
 def same_family(a: str | None, b: str | None) -> bool:

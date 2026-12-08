@@ -591,24 +591,22 @@ def _refuse_adapter_delivery(
     if request.delivery != "adapter":
         return None
     observed = {"model": request.model, "delivery": request.delivery}
-    if pictures:
-        # LiteRT-LM 0.20.0 does bind a LoRA file in a session that is sent a
-        # picture (MEASUREMENTS.md, "LoRA files for Gemma 4 E2B": beans on CPU).
-        # What is missing is litetune's measurement of one: `verify --lora-file`
-        # measures a file on decision rows, and `_refuse_pictures_here` refuses a
-        # decision on rows that carry a picture.
+    if pictures and not (rules is not None and rules.lora_base_vision):
+        # A base keeps a vision encoder only where the family's rule says so
+        # (`ModelRules.lora_base_vision`): without one, a session sent a picture
+        # has nothing to encode it with.
         reason = (
             "the split's rows carry a picture, and --delivery adapter was asked. litetune "
-            "measures a LoRA file through verify on decision rows only and refuses a decision "
-            "on rows that carry a picture for this model, so this adapter could not be verified, "
-            "and bundle takes a file only with its verify manifest; train pictures with "
-            "--delivery merged"
+            "exports a base with LoRA slots and a vision encoder only for "
+            f"{', '.join(models.lora_vision_base_families()) or 'no family'}; train pictures "
+            "with --delivery merged"
         )
-    elif audio:
+    elif audio and not (rules is not None and rules.lora_base_audio):
         reason = (
             "the split's rows carry an audio clip, and --delivery adapter was asked. litetune "
-            "has not tried a session-level LoRA with an audio clip; train audio clips with "
-            "--delivery merged"
+            "exports a base with LoRA slots and an audio encoder only for "
+            f"{', '.join(models.lora_audio_base_families()) or 'no family'}; train audio clips "
+            "with --delivery merged"
         )
     elif rules is None or rules.lora_slots_exporter is None:
         family = rules.family if rules is not None else "no family litetune has a rule for"

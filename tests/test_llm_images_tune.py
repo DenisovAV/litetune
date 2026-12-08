@@ -197,16 +197,27 @@ def test_a_decision_with_pictures_is_refused(trainer, tmp_path):
     assert refused is not None and "a decision was given" in refused.detail
 
 
-def test_an_adapter_on_pictures_is_refused_for_what_verify_measures(trainer, tmp_path):
-    """The runtime binds a LoRA file in a picture session (MEASUREMENTS.md, Gemma 4 E2B);
-    what stops it here is that verify measures a LoRA file on decision rows only."""
+def test_an_adapter_on_pictures_trains_on_a_family_whose_base_keeps_its_vision(trainer, tmp_path):
+    """Gemma 4 E2B's base keeps its vision encoder (`ModelRules.lora_base_vision`), and
+    verify measures a LoRA file on generated answers, pictures included."""
     result = run_tune(_request(tmp_path, delivery="adapter"))
 
-    refused = check_named(result, "the adapter can be delivered at session level")
-    assert refused.outcome is Outcome.FAILED
-    assert "decision" in refused.detail
-    assert "text only" not in refused.detail
-    assert trainer.calls == []
+    assert not any(
+        c.name == "the adapter can be delivered at session level" for c in result.checks.checks
+    )
+    assert trainer.calls
+
+
+def test_pictures_with_an_adapter_are_refused_where_the_base_has_no_vision_encoder(tmp_path):
+    from litetune import models, tune
+
+    rules = models.identify("google/gemma-3-270m-it")
+    request = _request(tmp_path, model="google/gemma-3-270m-it", delivery="adapter")
+
+    refused = tune._refuse_adapter_delivery(request, rules, pictures=True)
+
+    assert refused is not None
+    assert "a vision encoder only for gemma-4-e2b" in refused.detail
 
 
 def test_a_family_with_no_template_repository_is_refused(monkeypatch, tmp_path):

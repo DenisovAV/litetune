@@ -2058,3 +2058,231 @@ def _check_lora(
         "base": base,
         "adapter": {k: v for k, v in meta.items() if k != "decision"},
     }
+
+
+# -- a LoRA file on a generative checkpoint -------------------------------------------
+#
+# `verify --lora-file` on a checkpoint that records no decision measures the
+# generated answers as every other generative verify does, with the file on
+# every conversation. What that comparison cannot show is how the file reached
+# the runtime: a file the runtime zero-filled answers as the base, and an MLP slot
+# it did not bind answers as the attention half. So a few held-out rows are also
+# scored the way the decision path scores its options -- the prompts, and as
+# targets their own expected completions -- on the base with the file (the
+# binding probe, `_lora_unbound`) and, for a base with MLP slots, on the float
+# twin with the file against the float32 reference, token by token (`_twin_check`'s
+# tolerance): the twin plus the file computes the merged function or it does not.
+
+GENERATION_PROBE_ROWS = 4
+# A target longer than this is cut: the check is of the function, which a few
+# dozen tokens of each show as well as a whole reply.
+GENERATION_PROBE_CHARS = 240
+LORA_FUNCTION_CHECK = "the base with the LoRA file computes the reference's function"
+
+
+def generation_probe_targets(
+    prompts: Sequence[str], targets: Sequence[str | None]
+) -> tuple[list[str], list[str]]:
+    """The probe's prompts and its targets: the first rows with an expected text, each target
+    cut to `GENERATION_PROBE_CHARS` and kept once."""
+    rows: list[str] = []
+    options: list[str] = []
+    for prompt, target in zip(prompts, targets, strict=True):
+        if len(rows) == GENERATION_PROBE_ROWS:
+            break
+        if not isinstance(target, str) or not target.strip():
+            continue
+        rows.append(prompt)
+        cut = target[:GENERATION_PROBE_CHARS]
+        if cut not in options:
+            options.append(cut)
+    return rows, options
+
+
+def verify_lora_generation(
+    job: DecisionVerify,
+    record: dict[str, Any],
+    prompts: Sequence[str],
+    targets: Sequence[str | None],
+    events: EventStream,
+) -> tuple[list[Check], dict[str, Any], int | None, list[str]]:
+    """The LoRA checks of a generative `verify --lora-file`: the checks, the manifest's
+    `lora` fields, the base's slot rank (None when a check failed first) and limitations.
+
+    `prompts` are the held-out prompts as the runtime is sent them (text, no picture
+    or clip: the probe checks the weights, which text reaches as well), `targets`
+    each row's expected completion.
+    """
+    checks: list[Check] = []
+    limitations: list[str] = []
+    if job.backend != "cpu":
+        return (
+            [
+                Check.failed(
+                    LORA_CHECK,
+                    f"--backend {job.backend} with --lora-file: verify measures a session-level "
+                    "LoRA on LiteRT-LM's CPU backend only",
+                )
+            ],
+            {},
+            None,
+            limitations,
+        )
+    for flag, path in (("--model", job.model), ("--float-twin", job.float_twin)):
+        if path is not None and not Path(path).is_file():
+            return (
+                [Check.failed(LORA_CHECK, f"{flag} {path} is not a file")],
+                {},
+                None,
+                limitations,
+            )
+    checked = _check_lora(job, record, events)
+    if isinstance(checked, Check):
+        return [checked], {}, None, limitations
+    rank, fields = checked
+    job.lora_rank = rank
+    rows, options = generation_probe_targets(prompts, targets)
+    if not rows:
+        return (
+            [
+                Check.failed(
+                    LORA_FUNCTION_CHECK,
+                    "no held-out row has an expected completion to score the LoRA file on",
+                )
+            ],
+            fields,
+            rank,
+            limitations,
+        )
+    turn = _recorded_turn(record.get("turn_terminator"))
+    if isinstance(turn, str):
+        return [Check.failed(LORA_FUNCTION_CHECK, turn)], fields, rank, limitations
+    turn_ids, turn_text = turn
+    method = METHOD_FRESH_ENGINE if job.engine_per_prompt_reason else METHOD_REWIND
+    cpu = devices.runtime_cpu_threads(job.threads)
+    if said := cpu.limitation("the LoRA file's probe"):
+        limitations.append(said)
+
+    def engine(model: Path) -> ScoreRun:
+        return run_script(
+            job.runtime_env,
+            ENGINE_SCRIPT,
+            {
+                "model": str(model),
+                "rows": [{"index": j, "prompt": p} for j, p in enumerate(rows)],
+                "options": options,
+                "terminator": terminator,
+                "threads": cpu.used,
+                "targets": "full",
+                "mode": "auto",
+                "method": method,
+                "backend": "cpu",
+                **_lora_spec(job),
+            },
+            timeout=_engine_timeout(len(rows), len(options), method),
+            auto_provision=job.auto_provision,
+            events=events,
+        )
+
+    events.note(f"LoRA file: scoring {len(options)} targets on {len(rows)} held-out rows")
+    ref = run_script(
+        job.train_env,
+        REFERENCE_SCRIPT,
+        {
+            "model": job.reference,
+            "rows": [{"index": j, "prompt": p} for j, p in enumerate(rows)],
+            "options": options,
+            "turn_ids": turn_ids,
+            "turn_text": turn_text,
+            "check_indices": [0],
+            "ids_for": list(range(len(rows))),
+            "alone_for": list(range(len(rows))),
+            "device": "cpu",
+        },
+        timeout=STARTUP_TIMEOUT_S + REFERENCE_ROW_TIMEOUT_S * len(rows) * len(options),
+        auto_provision=job.auto_provision,
+        events=events,
+    )
+    missing = [j for j in range(len(rows)) if j not in ref.scores]
+    if ref.failure or missing or _not_finite(ref.scores) is not None:
+        said = ref.failure or (
+            f"{len(missing)} of {len(rows)} probe rows have no reference scores"
+            if missing
+            else "a reference score is not finite"
+        )
+        return (
+            [Check.failed(LORA_FUNCTION_CHECK, f"the reference: {said}")],
+            fields,
+            rank,
+            limitations,
+        )
+    terminator = ref.report.get("terminator")
+    if not isinstance(terminator, str) or not terminator:
+        return (
+            [Check.failed(LORA_FUNCTION_CHECK, "the reference reported no end-of-turn token")],
+            fields,
+            rank,
+            limitations,
+        )
+    candidate = engine(Path(job.model))
+    if candidate.failure or len(candidate.scores) < len(rows):
+        said = candidate.failure or (
+            "the runtime left probe rows unscored"
+            + (f": {next(iter(candidate.errors.values()))}" if candidate.errors else "")
+        )
+        return [Check.failed(LORA_CHECK, said)], fields, rank, limitations
+    if unbound := _lora_unbound(candidate.report, "the runtime"):
+        return [Check.failed(LORA_CHECK, unbound)], fields, rank, limitations
+    probe = candidate.report.get("lora") or {}
+    fields["probe"] = {
+        "rows": len(rows),
+        "targets": len(options),
+        "effect_nats": probe.get("effect_nats"),
+        "repeat_nats": probe.get("repeat_nats"),
+    }
+    checks.append(
+        Check.passed(
+            LORA_CHECK,
+            f"the file matches the base's slots and lineage, and moved the probe by "
+            f"{probe.get('effect_nats')} nats against {probe.get('repeat_nats')} between two "
+            "runs without it",
+            observed=fields["probe"],
+        )
+    )
+    if job.float_twin is None:
+        limitations.append(
+            "no --float-twin was given, so the base's function with the file was not compared "
+            "with the reference token by token; the generated answers are the comparison"
+        )
+        return checks, fields, rank, limitations
+    twin = engine(Path(job.float_twin))
+    if twin.failure or len(twin.scores) < len(rows):
+        said = twin.failure or "the float twin left probe rows unscored"
+        checks.append(Check.failed(LORA_FUNCTION_CHECK, f"the float twin: {said}"))
+        return checks, fields, rank, limitations
+    if unbound := _lora_unbound(twin.report, "the float twin"):
+        checks.append(Check.failed(LORA_FUNCTION_CHECK, unbound))
+        return checks, fields, rank, limitations
+    worst = 0.0
+    for j in range(len(rows)):
+        for a, b in zip(twin.scores[j], ref.scores[j], strict=True):
+            if len(a) != len(b):
+                checks.append(
+                    Check.failed(
+                        LORA_FUNCTION_CHECK, "the float twin scored targets of another length"
+                    )
+                )
+                return checks, fields, rank, limitations
+            worst = max(worst, max((abs(x - y) for x, y in zip(a, b, strict=True)), default=0.0))
+    fields["twin"] = {"max_abs_token": worst, "rows": len(rows), "targets": len(options)}
+    detail = (
+        f"the float twin with the file against the reference: largest per-token difference "
+        f"{worst:.2e} nats over {len(options)} targets on {len(rows)} rows (refused above "
+        f"{job.twin_tolerance})"
+    )
+    checks.append(
+        (Check.passed if worst <= job.twin_tolerance else Check.failed)(
+            LORA_FUNCTION_CHECK, detail, observed=fields["twin"]
+        )
+    )
+    return checks, fields, rank, limitations

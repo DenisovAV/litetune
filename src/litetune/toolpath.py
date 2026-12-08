@@ -69,6 +69,7 @@ from litetune.evaluate import (
     gpu_evidence,
     gpu_observed,
     gpu_unused,
+    lora_spec,
     runtime_engine_spec,
     software_adapter,
     software_adapter_refusal,
@@ -355,6 +356,8 @@ def main():
         "constrained_decoding_config": litert_lm.ConstrainedDecodingConfig(
             enable=spec["constrained"]
         ),
+        # The LoRA file, on every conversation, when one is measured.
+        **lora_kwargs(spec),
     }
 
     refused = grammar_refusal(spec)
@@ -581,6 +584,9 @@ class ToolPathProbe:
     # The CPU engine's thread count, from `devices.runtime_cpu_threads`; `None`
     # passes none and leaves the runtime's default. Ignored on the GPU.
     thread_count: int | None = None
+    # The LoRA file every conversation is opened with, and the slots' rank.
+    lora_file: Path | None = None
+    lora_rank: int | None = None
     # What the script saw of its process after building the engine.
     device_report: dict[str, Any] | None = field(default=None, init=False)
     # Filled by `observe`, from the runtime's own metadata: which runtime
@@ -620,6 +626,7 @@ class ToolPathProbe:
                         "constrained": constrained,
                         "cache_dir": cache_dir,
                         **runtime_engine_spec(self.backend_flag, self.thread_count),
+                        **lora_spec(self.lora_file, self.lora_rank),
                         "out": str(out),
                         "log": str(log),
                         "mark": mark,
@@ -791,6 +798,10 @@ class ToolPathBackend:
     # The CPU threads asked for; `None` asks for none, the runtime's default.
     # On a CPU with SME2 both modes get one (`devices.runtime_cpu_threads`).
     threads: int | None = None
+    # A LoRA file for `model`, a base with LoRA slots, and the slots' rank
+    # (`verify --lora-file`); `None` for a merged model.
+    lora_file: Path | None = None
+    lora_rank: int | None = None
     # What both modes' CPU engines used; `None` before a run and on the GPU.
     cpu_threads: devices.CpuThreads | None = field(default=None, init=False)
     # One `ToolPathProbe.device_report` per decoding mode that ran.
@@ -866,6 +877,11 @@ class ToolPathBackend:
             "engine": "litert-lm",
             "backend": self.backend_flag,
             BACKEND_OBSERVED: self.backend_observed,
+            **(
+                {"lora_file": str(self.lora_file), "lora_rank": self.lora_rank}
+                if self.lora_file is not None
+                else {}
+            ),
             "activation_data_type": runtime_engine_spec(self.backend_flag)["activation_data_type"],
             # One per decoding mode that ran, verbatim; see `backend_observed`.
             "device_reports": list(self.device_reports),
@@ -956,6 +972,8 @@ class ToolPathBackend:
             timeout_s=self.timeout_s,
             backend_flag=self.backend_flag,
             thread_count=self.cpu_threads.used if self.cpu_threads else None,
+            lora_file=self.lora_file,
+            lora_rank=self.lora_rank,
         )
         self.rows, self.unavailable, self.runtime_version = {}, {}, None
         self.runtime_versions = []

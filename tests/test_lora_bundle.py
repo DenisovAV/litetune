@@ -633,3 +633,71 @@ def test_a_task_name_from_a_file_never_becomes_a_path(task, stem):
     from litetune.lora_export import file_stem
 
     assert file_stem(task) == stem
+
+
+# ---------------------------------------------------------------------------
+# a generative manifest: text, tool calls, pictures, audio
+# ---------------------------------------------------------------------------
+
+
+def generative(manifest: dict[str, Any], declarations: str | None = None) -> dict[str, Any]:
+    """`manifest` as a generative verify writes it: no `decision`, the scorer and the mode."""
+    out = {k: v for k, v in manifest.items() if k != "decision"}
+    out["scorer"] = {"name": "exact-text", "means": "..."}
+    out["harness"] = {
+        "prompt_mode_decision": {"mode": "runtime_rendered", "source": "record"},
+        **({"declarations_sha256": declarations} if declarations else {}),
+    }
+    return out
+
+
+@pytest.mark.parametrize("status", ["passed", "inconclusive", "failed_gate"])
+def test_a_generative_manifest_writes_how_verify_generated(tmp_path, status):
+    lora_file, base_artifact, manifest = measured(tmp_path, status)
+    manifest = generative(manifest, declarations="sha256:abc")
+
+    result, returned = bundle(base_artifact, lora_file, manifest, tmp_path / "out")
+
+    assert returned == status
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert result.artifact is not None
+    copy = lora.read_adapter(result.artifact)
+    assert copy.metadata is not None
+    assert copy.metadata["decision"] is None
+    assert copy.metadata["generation"] == {
+        "prompt_mode": "runtime_rendered",
+        "declarations_sha256": "sha256:abc",
+        "scorer": "exact-text",
+    }
+    assert copy.metadata["verified_against"]["status"] == status
+    assert lora.check_adapter_file(copy, manifest["lora"]["base"]) == []
+    assert result.record["decision_written"] is False
+    assert result.record["generation_written"] is True
+    assert f"with how verify generated (status {status})" in result.checks.checks[0].detail
+
+
+def test_a_decision_copy_carries_no_generation_field(tmp_path):
+    lora_file, base_artifact, manifest = measured(tmp_path)
+
+    result, _ = bundle(base_artifact, lora_file, manifest, tmp_path / "out")
+
+    assert result.artifact is not None
+    copy = lora.read_adapter(result.artifact)
+    assert copy.metadata is not None and "generation" not in copy.metadata
+    assert result.record["generation_written"] is False
+
+
+def test_a_generative_manifest_that_says_nothing_of_the_mode_records_none(tmp_path):
+    lora_file, base_artifact, manifest = measured(tmp_path)
+    manifest = {k: v for k, v in manifest.items() if k != "decision"}
+
+    result, _ = bundle(base_artifact, lora_file, manifest, tmp_path / "out")
+
+    assert result.artifact is not None
+    copy = lora.read_adapter(result.artifact)
+    assert copy.metadata is not None
+    assert copy.metadata["generation"] == {
+        "prompt_mode": None,
+        "declarations_sha256": None,
+        "scorer": None,
+    }

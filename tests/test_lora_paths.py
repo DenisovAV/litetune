@@ -914,19 +914,104 @@ def test_a_merged_reference_is_not_read_for_slots(split, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_a_lora_file_on_a_reference_without_a_decision_is_a_harness_failure(tmp_path):
+def _generative_lora_run(tmp_path, monkeypatch, checks, *, rank=4, **request_kwargs):
+    """`run_verify` with `--lora-file` on a checkpoint without a decision, the file's probe
+    answered by `checks` and both sides by canned text."""
+    from conftest import FakeBackend
+
+    from litetune.prompt_mode import PromptMode
+    from litetune.verify import BackendPair
+
+    rows = [{"prompt": f"classify {i}", "target": f"label_{i % 5}"} for i in range(40)]
+    data = tmp_path / "held.jsonl"
+    data.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    seen: list[Any] = []
+
+    def probe(job, record, prompts, targets, events):
+        seen.append((job, prompts, targets))
+        return checks, {"rank_slots": rank}, rank, ["a probe limitation"]
+
+    monkeypatch.setattr(decision_verify_module, "verify_lora_generation", probe)
+    candidate = FakeBackend(texts=[r["target"] for r in rows])
+    request = VerifyRequest(
+        model=tmp_path / "base.litertlm",
+        reference="org/reference",
+        data=data,
+        lora_file=tmp_path / "task.lora.tflite",
+        scorer="exact-text",
+        prompt_mode=request_kwargs.pop("prompt_mode", PromptMode.RUNTIME_RENDERED),
+        **request_kwargs,
+    )
+    pair = BackendPair(
+        candidate=candidate,
+        reference=FakeBackend(model="org/reference", texts=[r["target"] for r in rows]),
+    )
+    return run_verify(request, backends=pair), seen, candidate, rows
+
+
+def test_a_generative_lora_run_probes_the_file_then_generates(tmp_path, monkeypatch):
+    passed = [Check.passed(LORA_CHECK, "bound")]
+
+    result, seen, candidate, rows = _generative_lora_run(tmp_path, monkeypatch, passed)
+
+    assert result.status is Status.PASSED, result.manifest["checks"]
+    assert result.manifest["lora"] == {"rank_slots": 4}
+    assert "a probe limitation" in result.manifest["limitations"]
+    ((job, prompts, targets),) = seen
+    assert job.lora_file == tmp_path / "task.lora.tflite" and job.calibration is None
+    assert prompts == [r["prompt"] for r in rows]
+    assert targets == [r["target"] for r in rows]
+    assert candidate.prompts_seen
+
+
+def test_a_float_twin_beside_a_lora_file_stays_on_the_generative_path(tmp_path, monkeypatch):
+    passed = [Check.passed(LORA_CHECK, "bound")]
+    twin = tmp_path / "twin.litertlm"
+
+    result, seen, candidate, _ = _generative_lora_run(
+        tmp_path, monkeypatch, passed, float_twin=twin
+    )
+
+    assert result.status is Status.PASSED, result.manifest["checks"]
+    ((job, _, _),) = seen
+    assert job.float_twin == twin
+    assert candidate.prompts_seen
+
+
+def test_a_failed_lora_check_ends_the_run_before_any_generation(tmp_path, monkeypatch):
+    failed = [Check.failed(LORA_CHECK, "the runtime did not bind it")]
+
+    result, _, candidate, _ = _generative_lora_run(tmp_path, monkeypatch, failed)
+
+    assert result.status is Status.FAILED_HARNESS
+    assert any(c["detail"] == "the runtime did not bind it" for c in result.manifest["checks"])
+    assert candidate.prompts_seen == []
+
+
+def test_a_prerendered_checkpoint_is_not_probed(tmp_path, monkeypatch):
+    from litetune.prompt_mode import PromptMode
+
+    result, seen, candidate, _ = _generative_lora_run(
+        tmp_path, monkeypatch, [], prompt_mode=PromptMode.PRERENDERED
+    )
+
+    assert result.status is Status.FAILED_HARNESS
+    assert seen == [] and candidate.prompts_seen == []
+    assert any("trained runtime_rendered" in c["detail"] for c in result.manifest["checks"])
+
+
+def test_a_lora_file_on_the_npu_is_refused(tmp_path):
     request = VerifyRequest(
         model=tmp_path / "base.litertlm",
         reference="org/reference",
         data=tmp_path / "held.jsonl",
         lora_file=tmp_path / "task.lora.tflite",
+        backend="npu",
     )
 
     result = run_verify(request)
 
     assert result.status is Status.FAILED_HARNESS
-    details = [c["detail"] for c in result.manifest["checks"]]
-    assert any("--lora-file is measured on decision checkpoints" in d for d in details)
 
 
 @pytest.fixture

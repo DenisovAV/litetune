@@ -794,6 +794,11 @@ class LiteRtLmBackend:
     # audio backend (`AUDIO_BACKEND`), without which LiteRT-LM 0.20.0 refuses
     # audio ("Audio options should not be null.", `resource_manager.cc:914-916`).
     audio: tuple[Mapping[str, str], ...] | None = None
+    # A LoRA file for `model`, a base exported with LoRA slots, and the slots'
+    # rank (`verify --lora-file`): the file on every conversation or session the
+    # script opens, the rank on its Engine. `None` for a merged model.
+    lora_file: Path | None = None
+    lora_rank: int | None = None
 
     name = "litert-lm"
     # litetune passes no decoding parameters to the runtime, so `decode` is a
@@ -980,6 +985,12 @@ class LiteRtLmBackend:
             "sampler_sent": (self.device_report or {}).get("sampler_sent"),
             "sampler_enforced": (self.device_report or {}).get("sampler_sent") is not None,
             "runner_call": self.runner_call,
+            # The LoRA file attached to every conversation or session, when one was.
+            **(
+                {"lora_file": str(self.lora_file), "lora_rank": self.lora_rank}
+                if self.lora_file is not None
+                else {}
+            ),
             "prompt_mode": self.prompt_mode.value,
             "prompt_mode_declared": self.declared_prompt_mode is not None,
             "template_flag": None if self.uses_template else "apply_prompt_template=False",
@@ -1057,6 +1068,7 @@ class LiteRtLmBackend:
                         **runtime_engine_spec(self.backend_flag, thread_count),
                         **picture_spec(self.images, self.backend_flag),
                         **audio_spec(self.audio),
+                        **lora_spec(self.lora_file, self.lora_rank),
                         # Sent in place of a bundle's own sampler when that one
                         # samples or does not run (`llm_images.sampler_replaced`).
                         "greedy_sampler": dict(CANDIDATE_SAMPLER),
@@ -1244,6 +1256,15 @@ class LiteRtLmBackend:
 # The backends a litert-lm candidate can be asked for, in the word both the
 # CLI's `--backend` and `verify --backend` use.
 CANDIDATE_BACKENDS = ("cpu", "gpu")
+
+
+def lora_spec(lora_file: Path | None, lora_rank: int | None) -> dict[str, Any]:
+    """The spec keys a runtime script reads a LoRA file from (`engine_kwargs`, `lora_kwargs`)."""
+    if lora_file is None:
+        return {}
+    if lora_rank is None:
+        raise ValueError("a LoRA file needs the rank of the base's slots")
+    return {"lora_file": str(Path(lora_file).absolute()), "lora_rank": int(lora_rank)}
 
 
 def picture_spec(
@@ -2020,6 +2041,15 @@ def engine_kwargs(spec):
         # driver gave both; `Engine` passes a CPU audio backend's count on as
         # its own setting (`engine.py:177-186` at litert-lm 0.20.0).
         kwargs["audio_backend"] = backend_for(spec["audio_backend"], spec.get("thread_count"))
+    if spec.get("lora_file"):
+        # A LoRA file (`verify --lora-file`): the rank on the Engine, the file on
+        # every session and conversation (`lora_kwargs`). LiteRT-LM binds zeros to
+        # a slotted base's LoRA inputs when a session names no file, which answers
+        # as the base does -- so a session that missed the file would not fail, it
+        # would measure the wrong model.
+        from litert_lm import LoraRankConfig
+
+        kwargs["lora_rank_config"] = LoraRankConfig(lora_rank=int(spec["lora_rank"]))
     requested = spec.get("activation_data_type")
     if requested is not None:
         from litert_lm import ActivationDataType
@@ -2029,6 +2059,15 @@ def engine_kwargs(spec):
             raise SystemExit("unknown activation data type %r" % (requested,))
         kwargs["activation_data_type"] = kind
     return kwargs
+
+
+def lora_kwargs(spec):
+    """What every session and conversation is opened with for the spec's LoRA file, if any."""
+    if not spec.get("lora_file"):
+        return {}
+    from litert_lm import LoraConfig
+
+    return {"lora_config": LoraConfig(lora_path=spec["lora_file"])}
 
 
 def device_report():
@@ -2853,9 +2892,12 @@ def sampler_for(settings):
     return litert_lm.SamplerConfig(**settings)
 
 
-def score_one(engine, runtime_rendered, index, prompt, out, picture=None, sampler=None, clip=None):
+def score_one(
+    engine, runtime_rendered, index, prompt, out, picture=None, sampler=None, clip=None, lora=None
+):
     """One prompt on `engine`, its row written and flushed; with its picture or audio clip, when
-    it has one."""
+    it has one, and with `lora` (`lora_kwargs`) on its conversation or session."""
+    lora = lora or {}
     # A runner per prompt, not one per split. A conversation keeps
     # its history, so the second prompt would be answered with the
     # first still in context -- the CLI started a process per
@@ -2876,11 +2918,13 @@ def score_one(engine, runtime_rendered, index, prompt, out, picture=None, sample
                 message = picture_message(prompt, picture)
             elif clip is not None:
                 message = audio_message(prompt, clip)
-            with engine.create_conversation(sampler_config=sampler_for(sampler)) as runner:
+            with engine.create_conversation(
+                sampler_config=sampler_for(sampler), **lora
+            ) as runner:
                 text = text_from_conversation(runner, message)
         else:
             with engine.create_session(
-                apply_prompt_template=False, sampler_config=sampler_for(sampler)
+                apply_prompt_template=False, sampler_config=sampler_for(sampler), **lora
             ) as runner:
                 text = text_from_session(runner, prompt)
     except MemoryError:
@@ -2937,6 +2981,7 @@ def main(spec_path):
         requested = spec.get("backend", "cpu")
         spec["vision_backend"], vision_reason = choose_vision_backend(requested, constraints)
     engine_args = engine_kwargs(spec)
+    lora = lora_kwargs(spec)
     prompts = spec["prompts"]
     pictures = spec.get("images") or [None] * len(prompts)
     clips = spec.get("audio") or [None] * len(prompts)
@@ -2958,6 +3003,8 @@ def main(spec_path):
                     report["vision_backend_reason"] = vision_reason
             if spec.get("audio"):
                 report["audio_backend"] = spec["audio_backend"]
+            if spec.get("lora_file"):
+                report["lora"] = {"file": spec["lora_file"], "rank": int(spec["lora_rank"])}
             Path(spec["report"]).write_text(json.dumps(report), encoding="utf-8")
 
     # Before Engine construction: a runtime failure while opening the model
@@ -2998,7 +3045,7 @@ def main(spec_path):
                     write_report(at_engine, None, init)
                     score_one(
                         engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
-                        clips[index],
+                        clips[index], lora,
                     )
                     if last and spec.get("report"):
                         write_report(at_engine, device_report(), init)
@@ -3016,7 +3063,7 @@ def main(spec_path):
             for index, prompt in enumerate(prompts):
                 score_one(
                     engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
-                    clips[index],
+                    clips[index], lora,
                 )
             # Again after generating, with the engine still alive: a client
             # shows the runtime opened the GPU, and only its GPU time growing
