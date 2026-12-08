@@ -63,7 +63,7 @@ from litetune.checks import Check, CheckSet, Outcome
 from litetune.embedding_npu import NPU_SOCS, host_problem
 from litetune.events import EventStream
 from litetune.exits import read_returncode
-from litetune.recipes import ALIASES, resolve
+from litetune.recipes import resolve
 from litetune.storage import hash_file
 
 logger = logging.getLogger(__name__)
@@ -90,18 +90,62 @@ FLOAT_RECIPE_REFUSAL = (
     f"float stage 1 has not been tried through it. --npu exports int8 weights ({STAGE1_RECIPE}, "
     "then A16W8 static quantization); pass --recipe int8 or no --recipe"
 )
-# Measured on 2026-12-08: the lora_project tree's measurements/2026-12-08-npu-w4a16/.
-INT4_RECIPE_REFUSAL = (
-    "--npu does not build int4: channelwise int4 weights through the Qualcomm A16W8 path "
-    "compiled for SM8750 and broke a tuned gemma-3-270m-it (431 of 600 banking77 generations "
-    "degenerate on a Galaxy S25 Ultra, 2026-12-08), and a block-wise int4 stage 1 stopped the "
-    "pinned toolchain (`cannot reshape array of size 327680 into shape (1024,640)`, 2026-12-08), "
-    "which reads as a later stage taking the block-wise weights for full-size ones; not "
-    "expressible without patching it. Pass --recipe int8 or no --recipe"
+# `--recipe int4` under `--npu`: w4a16, channelwise. Stage 1 exports with this recipe -- int4
+# channelwise weights on FULLY_CONNECTED, int8 channelwise on every other op, as
+# dynamic_wi8_afp32 does -- and stage 3's static quantization leaves weights that are already
+# quantized as they are (ai_edge_quantizer params_generator.py:43-46,
+# algorithms/uniform_quantize/common_quantize.py:551-557, ai-edge-quantizer-nightly
+# 0.10.0.dev20260926), so the bundle's FULLY_CONNECTED weights are int4 under int16 activations.
+# Built and compiled for SM8750 and measured on 2026-12-08 (the lora_project tree's
+# measurements/2026-12-08-npu-w4a16/, Cloud Build 09df61f3): `INT4_LIMITATION`. Block-wise int4
+# is not offered: a block-wise stage 1 stopped the pinned toolchain.
+
+
+def _weight_entry(operation: str, bits: int) -> dict[str, Any]:
+    return {
+        "regex": ".*",
+        "operation": operation,
+        "algorithm_key": "min_max_uniform_quantize",
+        "op_config": {
+            "weight_tensor_config": {
+                "num_bits": bits,
+                "symmetric": True,
+                "granularity": "CHANNELWISE",
+                "dtype": "INT",
+            },
+            "compute_precision": "INTEGER",
+            "explicit_dequantize": False,
+            "skip_checks": False,
+            "min_weight_elements": 0,
+        },
+    }
+
+
+W4A16_STAGE1_RECIPE: tuple[dict[str, Any], ...] = (
+    _weight_entry("*", 8),
+    _weight_entry("FULLY_CONNECTED", 4),
+)
+W4A16_DESCRIBES = (
+    "w4a16: int4 channelwise FULLY_CONNECTED weights and int8 channelwise elsewhere in stage 1, "
+    "then A16W8 static quantization, which leaves those weights as they are"
+)
+INT4_LIMITATION = (
+    "--recipe int4 under --npu is w4a16 with channelwise int4 weights. Measured once, on "
+    "2026-12-08: a gemma-3-270m-it tuned on banking77 compiled for SM8750, and on a Galaxy S25 "
+    "Ultra 431 of its 600 held-out generations were degenerate (verify stopped at its smoke "
+    "check, so no cost was scored) at about 1 s a row, against 70 ms and a cost of +0.0117 "
+    "±0.0238 for the int8 bundle of the same checkpoint. Block-wise int4 is not built: a "
+    "block-wise stage 1 stopped the pinned toolchain (`cannot reshape array of size 327680 into "
+    "shape (1024,640)`) and is not expressible without patching it. Verify measures this bundle"
+)
+MIXED_RECIPE_REFUSAL = (
+    "--npu builds one precision per run: int8 (the default) or int4; run it once for each, "
+    "into separate --output-dir"
 )
 OTHER_RECIPE_REFUSAL = (
     f"--npu exports with npu_export's own recipe ({STAGE1_RECIPE}, then A16W8 static "
-    "quantization); it takes --recipe int8 or no --recipe"
+    "quantization), or with int4 FULLY_CONNECTED weights; it takes --recipe int8, --recipe int4 "
+    "or no --recipe"
 )
 # The NPU runtime's prefill signature: the packaged configs and every bundle measured here
 # use 128, and the npu_export notebook restricts it to 128.
@@ -428,17 +472,24 @@ def read_calibration_rows(path: Path) -> list[dict[str, str]]:
 
 
 def recipe_problem(recipes: Sequence[str]) -> str | None:
-    """Why `--npu` refuses a `--recipe`, or None when every one names stage 1's recipe."""
+    """Why `--npu` refuses a `--recipe`, or None when they all name one of its two precisions."""
+    # `int4` by its precision name only: elsewhere it stands for dynamic_wi4b32_emb8_afp32, whose
+    # block-wise int4 is what --npu cannot build, so that name is refused here.
     for given in recipes:
         resolved = resolve(given)
-        if resolved == STAGE1_RECIPE:
+        if given.strip() == "int4" or resolved == STAGE1_RECIPE:
             continue
         if resolved in FLOAT_RECIPES:
             return f"--recipe {given}: {FLOAT_RECIPE_REFUSAL}"
-        if resolved == ALIASES["int4"]:
-            return f"--recipe {given}: {INT4_RECIPE_REFUSAL}"
         return f"--recipe {given}: {OTHER_RECIPE_REFUSAL}"
+    if is_int4(recipes) and any(given.strip() != "int4" for given in recipes):
+        return MIXED_RECIPE_REFUSAL
     return None
+
+
+def is_int4(recipes: Sequence[str]) -> bool:
+    """Whether `--recipe` asked `--npu` for int4 (`W4A16_STAGE1_RECIPE`)."""
+    return any(given.strip() == "int4" for given in recipes)
 
 
 @dataclass(frozen=True)
@@ -452,8 +503,13 @@ class LlmNpuRequest:
     timeout_s: int = NPU_LLM_TIMEOUT_S
     auto_provision: bool = True
     env: envs.StageEnv = envs.NPU_LLM
-    # `--recipe` as given; every name here must stand for `STAGE1_RECIPE` (`recipe_problem`).
+    # `--recipe` as given; every name here stands for `STAGE1_RECIPE`, or all of them for int4
+    # (`recipe_problem`).
     recipes: tuple[str, ...] = ()
+
+    @property
+    def int4(self) -> bool:
+        return is_int4(self.recipes)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -461,7 +517,8 @@ class LlmNpuRequest:
             "output_dir": str(self.output_dir),
             "socs": list(self.socs),
             "recipes": list(self.recipes),
-            "toolchain_recipe": STAGE1_RECIPE,
+            "toolchain_recipe": STAGE1_RECIPE if not self.int4 else W4A16_DESCRIBES,
+            "stage1_recipe": list(W4A16_STAGE1_RECIPE) if self.int4 else STAGE1_RECIPE,
             "calibration_data": str(self.calibration_data),
             "cache_length": self.cache_length,
             "prefill_length": PREFILL_LENGTH,
@@ -615,6 +672,8 @@ def run_llm_npu_export(
     )
     if problem:
         return _cannot(result, events, NPU_REQUEST_CHECK, problem)
+    if request.int4:
+        result.limitations.append(INT4_LIMITATION)
     try:
         export_request = ExportRequest(
             model=request.model,
@@ -867,6 +926,7 @@ def _compile(
                 "rows": str(data),
                 "work": str(work),
                 "answer": str(answer),
+                "stage1_recipe": list(W4A16_STAGE1_RECIPE) if request.int4 else None,
             }
         ),
         encoding="utf-8",
@@ -1619,12 +1679,19 @@ def main(spec):
         for p in prompts:
             f.write(json.dumps({"prompt": p}) + "\n")
 
+    # Stage 1's weight recipe: the toolchain's own by name, or litetune's int4 one as a JSON file.
+    stage1 = "dynamic_wi8_afp32"
+    if spec.get("stage1_recipe"):
+        stage1 = os.path.join(work, "stage1_recipe.json")
+        with open(stage1, "w", encoding="utf-8") as f:
+            json.dump(spec["stage1_recipe"], f)
+
     def config(soc):
         return build_pipeline_config(
             model_id=spec["model"], target_vendor="qualcomm", target_soc=soc,
             prefill_lengths=[spec["prefill_length"]], cache_length=spec["cache_length"],
             max_calibration_decode_steps=spec["decode_steps"],
-            weight_quantization_recipe="dynamic_wi8_afp32", calibration_dataset_format="jsonl",
+            weight_quantization_recipe=stage1, calibration_dataset_format="jsonl",
             calibration_eval_task_names="ALL", use_float_input_output_normalizer=False,
             skip_mlir_passes=True, use_profiler_based_calibration=True,
             enable_min_max_calibration_update=True, calibration_range_scale=1.0,

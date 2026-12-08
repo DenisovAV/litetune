@@ -96,16 +96,19 @@ and `none` say, export it once, under the name given first, and the report
 says so (`request.merged_recipes`). A base with LoRA slots (`--lora-slots`)
 takes recipe names only, from its own list; the precision names are not among them.
 
-With `--npu` (an LLM checkpoint) the recipe is fixed: `dynamic_wi8_afp32`, then
-A16W8 static quantization. `--recipe int8` or `--recipe dynamic_wi8_afp32` is
-taken and changes nothing. `fp32` and `fp16` are refused: the path is
-litert-torch's Qualcomm A16W8 one, whose vendor config sets
+With `--npu` (an LLM checkpoint) the default is `dynamic_wi8_afp32`, then
+A16W8 static quantization; `--recipe int8` or `--recipe dynamic_wi8_afp32` says
+the same. `--recipe int4` builds w4a16: int4 channelwise weights on the fully
+connected layers, int8 elsewhere, under int16 activations. Its report carries
+what it was measured to cost: on 2026-12-08 a gemma-3-270m-it tuned on
+banking77 compiled for SM8750, and on a Galaxy S25 Ultra 431 of its 600
+held-out generations were degenerate, at about 1 s a row against 70 ms for
+int8; verify measures each bundle. Block-wise int4 is not built: a block-wise
+stage 1 stopped the pinned toolchain with a reshape error, and it is not
+expressible without patching it. One precision per run. `fp32` and `fp16` are
+refused: the path is litert-torch's Qualcomm A16W8 one, whose vendor config sets
 `allow_float_operations: False`, and a float stage 1 has not been tried through
-it. `int4` is refused, as measured on 2026-12-08: channelwise int4 weights
-compiled for SM8750 and broke a tuned gemma-3-270m-it (431 of 600 banking77
-generations degenerate on a Galaxy S25 Ultra), and a block-wise int4 stage 1
-stopped the pinned toolchain with a reshape error, so it is not expressible
-without patching it. Any other recipe is refused too.
+it. Any other recipe is refused too.
 
 `--recipe` has no default. A sweep of one is not a comparison. **At four bits,
 on litert-lm 0.16.1, every model measured here lost accuracy the sample

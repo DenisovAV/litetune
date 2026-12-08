@@ -1082,7 +1082,9 @@ def _add_convert(sub) -> None:
             + "; ".join(
                 f"{r.name} ({r.describes})".replace("%", "%%") for r in DEFINED_RECIPES.values()
             )
-            + ". With --npu only int8 (dynamic_wi8_afp32) is taken: --npu exports with it anyway. "
+            + ". With --npu, int8 (the default: dynamic_wi8_afp32, then A16W8) or int4 (int4 "
+            "channelwise FULLY_CONNECTED weights under int16 activations; measured to break a "
+            "tuned gemma-3-270m-it, the report says how), one per run. "
             "With --lora-slots the precision names are not taken: a slotted base takes the "
             "recipe names its own list gives"
         ),

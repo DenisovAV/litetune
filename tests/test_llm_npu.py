@@ -1292,18 +1292,36 @@ _FLOAT_REFUSAL = (
     "float stage 1 has not been tried through it. --npu exports int8 weights (dynamic_wi8_afp32, "
     "then A16W8 static quantization); pass --recipe int8 or no --recipe"
 )
-_INT4_REFUSAL = (
-    "--npu does not build int4: channelwise int4 weights through the Qualcomm A16W8 path "
-    "compiled for SM8750 and broke a tuned gemma-3-270m-it (431 of 600 banking77 generations "
-    "degenerate on a Galaxy S25 Ultra, 2026-12-08), and a block-wise int4 stage 1 stopped the "
-    "pinned toolchain (`cannot reshape array of size 327680 into shape (1024,640)`, 2026-12-08), "
-    "which reads as a later stage taking the block-wise weights for full-size ones; not "
-    "expressible without patching it. Pass --recipe int8 or no --recipe"
-)
 _OTHER_REFUSAL = (
     "--npu exports with npu_export's own recipe (dynamic_wi8_afp32, then A16W8 static "
-    "quantization); it takes --recipe int8 or no --recipe"
+    "quantization), or with int4 FULLY_CONNECTED weights; it takes --recipe int8, --recipe int4 "
+    "or no --recipe"
 )
+_MIXED_REFUSAL = (
+    "--npu builds one precision per run: int8 (the default) or int4; run it once for each, "
+    "into separate --output-dir"
+)
+# Stage 1's int4 recipe: int4 channelwise on FULLY_CONNECTED, int8 channelwise on every other op.
+_W4A16 = [
+    {
+        "regex": ".*",
+        "operation": op,
+        "algorithm_key": "min_max_uniform_quantize",
+        "op_config": {
+            "weight_tensor_config": {
+                "num_bits": bits,
+                "symmetric": True,
+                "granularity": "CHANNELWISE",
+                "dtype": "INT",
+            },
+            "compute_precision": "INTEGER",
+            "explicit_dequantize": False,
+            "skip_checks": False,
+            "min_weight_elements": 0,
+        },
+    }
+    for op, bits in (("*", 8), ("FULLY_CONNECTED", 4))
+]
 
 
 @pytest.mark.parametrize(
@@ -1316,20 +1334,22 @@ _OTHER_REFUSAL = (
         (("none",), f"--recipe none: {_FLOAT_REFUSAL}"),
         (("int8", "fp16"), f"--recipe fp16: {_FLOAT_REFUSAL}"),
         (("weight_only_wf16_afp32",), f"--recipe weight_only_wf16_afp32: {_FLOAT_REFUSAL}"),
-        (("int4",), f"--recipe int4: {_INT4_REFUSAL}"),
-        (("dynamic_wi4b32_emb8_afp32",), f"--recipe dynamic_wi4b32_emb8_afp32: {_INT4_REFUSAL}"),
+        (("int4",), None),
+        (("int4", "int4"), None),
+        (("dynamic_wi4b32_emb8_afp32",), f"--recipe dynamic_wi4b32_emb8_afp32: {_OTHER_REFUSAL}"),
+        (("int8", "int4"), _MIXED_REFUSAL),
+        (("int4", "dynamic_wi8_afp32"), _MIXED_REFUSAL),
         (("weight_only_wi8_afp32",), f"--recipe weight_only_wi8_afp32: {_OTHER_REFUSAL}"),
         (("dynamic_wi4b32_afp32",), f"--recipe dynamic_wi4b32_afp32: {_OTHER_REFUSAL}"),
     ],
 )
-def test_npu_takes_only_a_name_for_its_own_recipe(recipes, reason):
+def test_npu_takes_int8_or_int4_and_one_of_them(recipes, reason):
     assert llm_npu.recipe_problem(recipes) == reason
-    assert llm_npu.INT4_RECIPE_REFUSAL == _INT4_REFUSAL
 
 
 @pytest.mark.parametrize(
     ("recipe", "reason"),
-    [("fp32", _FLOAT_REFUSAL), ("fp16", _FLOAT_REFUSAL), ("int4", _INT4_REFUSAL)],
+    [("fp32", _FLOAT_REFUSAL), ("fp16", _FLOAT_REFUSAL)],
 )
 def test_the_command_line_refuses_a_recipe_npu_does_not_build(
     monkeypatch, tmp_path, capsys, recipe, reason
@@ -1371,6 +1391,58 @@ def test_int8_runs_the_same_stages_as_no_recipe(monkeypatch, tmp_path, ready_env
     report = json.loads((tmp_path / "out" / "npu-SM8750" / REPORT_NAME).read_text())
     assert report["request"]["recipes"] == ["int8"]
     assert report["request"]["toolchain_recipe"] == "dynamic_wi8_afp32"
+
+
+def test_int4_exports_stage_1_with_int4_fully_connected_weights_and_says_what_it_cost(
+    monkeypatch, tmp_path, ready_env
+):
+    fake = FakeRun()
+    result = _run(
+        tmp_path, _checkpoint(tmp_path), ("SM8750",), fake, monkeypatch, recipes=("int4",)
+    )
+    assert result.outcome is Outcome.PASSED, result.as_dict()["checks"]
+    assert fake.specs[0]["stage1_recipe"] == _W4A16
+    report = json.loads((tmp_path / "out" / "npu-SM8750" / REPORT_NAME).read_text())
+    assert report["request"]["recipes"] == ["int4"]
+    assert report["request"]["stage1_recipe"] == _W4A16
+    assert report["request"]["toolchain_recipe"] == llm_npu.W4A16_DESCRIBES
+    assert llm_npu.INT4_LIMITATION in result.limitations
+    assert "431 of its 600" in llm_npu.INT4_LIMITATION
+    assert "Block-wise int4 is not built" in llm_npu.INT4_LIMITATION
+
+
+def test_int8_passes_no_stage_1_recipe_of_litetunes_and_carries_no_int4_note(
+    monkeypatch, tmp_path, ready_env
+):
+    fake = FakeRun()
+    result = _run(
+        tmp_path, _checkpoint(tmp_path), ("SM8750",), fake, monkeypatch, recipes=("int8",)
+    )
+    assert fake.specs[0]["stage1_recipe"] is None
+    assert llm_npu.INT4_LIMITATION not in result.limitations
+
+
+def test_the_command_line_takes_int4(monkeypatch, tmp_path):
+    seen = {}
+
+    def fake_run(request, events=None):
+        seen["request"] = request
+        result = llm_npu.LlmNpuResult(request=request)
+        result.checks.add(Check(llm_npu.NPU_REQUEST_CHECK, Outcome.PASSED, "x"))
+        return result
+
+    monkeypatch.setattr(cli, "run_llm_npu_export", fake_run)
+    data = _rows(tmp_path / "train.jsonl")
+    args = ("--npu", "SM8750", "--calibration-data", str(data), "--recipe", "int4")
+    assert _convert(_checkpoint(tmp_path), tmp_path / "out", *args) == 0
+    assert seen["request"].int4 is True
+
+
+def test_the_stage_script_writes_the_int4_recipe_and_passes_its_path():
+    source = llm_npu._NPU_LLM_SCRIPT
+    assert "weight_quantization_recipe=stage1" in source
+    assert 'weight_quantization_recipe="dynamic_wi8_afp32"' not in source
+    assert 'spec.get("stage1_recipe")' in source
 
 
 def test_a_float_recipe_is_refused_before_anything_runs(monkeypatch, tmp_path, ready_env):
