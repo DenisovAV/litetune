@@ -592,6 +592,10 @@ def _state(tag):
         "model.language_model.embed_tokens_per_layer.weight",
     ]
     out = {name: torch._Weight(name) for name in names}
+    if tag in ("float32", "merged") and os.environ.get("LITETUNE_STUB_FLOAT32_RELOAD"):
+        # A float32 reload: every tensor's bytes differ from the training load's, as a
+        # model loaded in bfloat16 and one loaded in float32 do.
+        out = {name: torch._Weight("float32:" + name) for name in names}
     if tag == "merged" and os.environ.get("LITETUNE_STUB_CHANGE_FROZEN"):
         out[names[4]] = torch._Weight("changed")
     return out
@@ -863,6 +867,33 @@ def test_the_checkpoint_keeps_the_template_and_records_what_convert_and_verify_r
 
 def test_the_script_names_an_audio_tensor_the_merge_touched(tmp_path, audio_stubs):
     request, proc = _run(tmp_path, audio_stubs, extra_env={"LITETUNE_STUB_CHANGE_FROZEN": "1"})
+    assert proc.returncode == 0, proc.stderr
+    frozen = json.loads((request.output_dir / "metrics.json").read_text())["audio"]["frozen"]
+    assert frozen["changed"] == ["model.audio_tower.layers.0.ffw_layer_1.weight"]
+
+
+def test_an_adapter_merge_is_compared_with_the_float32_base_it_merges_into(tmp_path, audio_stubs):
+    """The training load's frozen tensors differ from the float32 reload's by their type: an
+    adapter merge compared with the training load would report every one of them changed."""
+    request, proc = _run(
+        tmp_path,
+        audio_stubs,
+        delivery="adapter",
+        extra_env={"LITETUNE_STUB_FLOAT32_RELOAD": "1"},
+    )
+    assert proc.returncode == 0, proc.stderr
+    frozen = json.loads((request.output_dir / "metrics.json").read_text())["audio"]["frozen"]
+    assert frozen["changed"] == [] and frozen["missing"] == []
+    assert frozen["checked"] == 6
+
+
+def test_an_adapter_merge_that_touched_a_tower_is_still_named(tmp_path, audio_stubs):
+    request, proc = _run(
+        tmp_path,
+        audio_stubs,
+        delivery="adapter",
+        extra_env={"LITETUNE_STUB_FLOAT32_RELOAD": "1", "LITETUNE_STUB_CHANGE_FROZEN": "1"},
+    )
     assert proc.returncode == 0, proc.stderr
     frozen = json.loads((request.output_dir / "metrics.json").read_text())["audio"]["frozen"]
     assert frozen["changed"] == ["model.audio_tower.layers.0.ffw_layer_1.weight"]
