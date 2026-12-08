@@ -713,8 +713,8 @@ def test_a_gpu_folder_runs_in_its_providers_environment_and_renders_on_the_cpu_o
     [
         (
             {"backend": "gpu"},
-            "--backend gpu: this folder is built for onnxruntime's cpu execution provider (its "
-            "genai_config.json), and runs there only; measure it with --backend cpu",
+            "--backend gpu: this folder is built for onnxruntime's cpu execution provider, which its "
+            "genai_config.json opens the session on; measure it with --backend cpu",
         ),
         ({"backend": "npu"}, onnx_verify.NPU_REFUSAL),
         ({"decode": DecodeConfig(temperature=0.5)}, "greedily only"),
@@ -855,20 +855,20 @@ def test_a_split_with_audio_clips_is_refused(tmp_path):
         (
             "cpu",
             "gpu",
-            "--backend gpu: this folder is built for onnxruntime's cpu execution provider (its "
-            "genai_config.json), and runs there only; measure it with --backend cpu",
+            "--backend gpu: this folder is built for onnxruntime's cpu execution provider, which its "
+            "genai_config.json opens the session on; measure it with --backend cpu",
         ),
         (
             "webgpu",
             "cpu",
-            "--backend cpu: this folder is built for onnxruntime's webgpu execution provider (its "
-            "genai_config.json), and runs there only; measure it with --backend gpu",
+            "--backend cpu: this folder is built for onnxruntime's webgpu execution provider, which its "
+            "genai_config.json opens the session on; measure it with --backend gpu",
         ),
         (
             "cuda",
             "cpu",
-            "--backend cpu: this folder is built for onnxruntime's cuda execution provider (its "
-            "genai_config.json), and runs there only; measure it with --backend gpu",
+            "--backend cpu: this folder is built for onnxruntime's cuda execution provider, which its "
+            "genai_config.json opens the session on; measure it with --backend gpu",
         ),
     ],
 )

@@ -4130,7 +4130,7 @@ ONNX_RUNTIME = StageEnv(
 # none for macOS, and onnxruntime-gpu none for Windows ARM64 either (PyPI, 2026-12-08;
 # `wheels`). onnxruntime-gpu 1.32.0 loads CUDA 13 and cuDNN 9 from the nvidia-* wheels its
 # `cuda` and `cudnn` extras name; they are pinned here at what
-# `pip install "onnxruntime-gpu[cuda,cudnn]==1.32.0"` resolved on an L4 VM on 2026-12-08, with
+# `pip install "onnxruntime-gpu[cuda,cudnn]==1.32.0"` resolved on Linux x86-64 with an NVIDIA L4 on 2026-12-08, with
 # nvidia-cublas and nvidia-nvjitlink, which nvidia-cudnn-cu13 and nvidia-cufft pull in. On Linux
 # their library folders go on LD_LIBRARY_PATH (`onnx_verify.cuda_library_path`): without it the
 # runtime stopped with `libcublasLt.so.13: cannot open shared object file` (2026-12-08).
@@ -4159,9 +4159,8 @@ ONNX_RUNTIME_CUDA = StageEnv(
 # the provider as a plugin library, registered at run time
 # (`og.register_execution_provider_library`); its README asks for onnxruntime 1.24.4 or later and
 # lists Windows x64 and ARM64, Linux x86-64 and aarch64 (which need a system Vulkan loader) and
-# macOS arm64. Run with these pins on an M5 Pro Mac (2026-12-08); on Linux, on an NVIDIA L4 with
-# onnxruntime-gpu and onnxruntime-genai-cuda in place of the CPU builds (the lora_project tree's
-# measurements/2026-12-08-onnx-accel/).
+# macOS arm64. Run with exactly these pins on an M5 Pro Mac and on Linux x86-64 with an NVIDIA
+# Tesla T4 through Vulkan (2026-12-08, MEASUREMENTS.md, "ONNX folders per execution provider").
 ONNX_RUNTIME_WEBGPU = StageEnv(
     name="onnx-runtime-webgpu",
     requirements=(

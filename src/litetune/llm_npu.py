@@ -97,7 +97,7 @@ FLOAT_RECIPE_REFUSAL = (
 # algorithms/uniform_quantize/common_quantize.py:551-557, ai-edge-quantizer-nightly
 # 0.10.0.dev20260926), so the bundle's FULLY_CONNECTED weights are int4 under int16 activations.
 # Built and compiled for SM8750 and measured on 2026-12-08 (the lora_project tree's
-# measurements/2026-12-08-npu-w4a16/, Cloud Build 09df61f3): `INT4_LIMITATION`. Block-wise int4
+# measurements/2026-12-08-npu-w4a16/): `INT4_LIMITATION`. Block-wise int4
 # is not offered: a block-wise stage 1 stopped the pinned toolchain.
 
 

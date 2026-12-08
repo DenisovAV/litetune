@@ -26,8 +26,9 @@ script re-implementing verify's float reference, on banking77 with 600 held-out 
 Measured on 2026-12-08 (lora_project/measurements/2026-12-08-onnx-accel/, the same 600 rows, two
 other checkpoints of those models): fp32 matched the reference on every row on the CPU and on
 WebGPU; fp16 and int8 cost nothing resolved on CUDA and WebGPU; int4 cost every provider about the
-same, and k_quant with the last MatMul at int8 cost less than the builder's default in every
-cell, which is why `int4` here means that (`RECIPE_OPTIONS`). What a recipe costs is verify's to
+same. k_quant with the last MatMul at int8 cost gemma-3-270m less than the builder's default,
+resolved, and Qwen2.5-0.5B no differently that the sample resolves (a research run outside
+litetune), which is why `int4` here means k_quant (`RECIPE_OPTIONS`). What a recipe costs is verify's to
 say: no recipe is refused for its cost.
 
 **Scope** (`SIZES`): the sizes litetune's family rules claim for Gemma 3 text, Qwen 3 and
@@ -127,9 +128,9 @@ PAIR_REFUSALS: Final[Mapping[tuple[str, str], str]] = MappingProxyType(
             "and WebGPU, where it matched the float reference on every row"
         ),
         ("cpu", "fp16"): (
-            "cpu-fp16 is not built: onnxruntime's CPU provider stops at the second generated "
-            "token of the builder's fp16 graph (`Shape mismatch attempting to re-use buffer` in "
-            "repeat_kv), measured on a gemma-3-270m-it and a Qwen2.5-0.5B-Instruct on "
+            "cpu-fp16 is not built: onnxruntime's CPU provider stops at the first decode step "
+            "after the prompt of the builder's fp16 graph (`Shape mismatch attempting to re-use "
+            "buffer. {1,1,1024} != {1,48,1024}` in repeat_kv), measured on a gemma-3-270m-it and a Qwen2.5-0.5B-Instruct on "
             "2026-12-08; fp16 on the CPU is not among the builder's own valid pairs either "
             "(builder.py:1337, a list that also leaves out fp32 and fp16 on WebGPU, which work). "
             "fp16 is built for CUDA and WebGPU"
@@ -253,9 +254,11 @@ GEMMA3_LATER_TURNS: Final = (
     "appends it puts a second <bos> mid-conversation; verify measures single-turn prompts"
 )
 PROVIDER_ONLY: Final = (
-    "built for onnxruntime's {provider} execution provider (`-e {provider}`), and runs there "
-    "only: a folder built for one provider failed on another (the CPU and WebGPU, measured "
-    "2026-12-08). Measure it with `litetune verify --backend {backend}`"
+    "built for onnxruntime's {provider} execution provider (`-e {provider}`), which its "
+    "genai_config.json opens the session on. Of the folders built for one provider and run on "
+    "another, two were tried, both gemma-3-270m-it: a CPU fp32 folder failed to load on WebGPU "
+    "and a WebGPU fp16 folder failed on the CPU (2026-12-08); no other pair was tried. Measure "
+    "it with `litetune verify --backend {backend}`"
 )
 PATH_LEFT_OUT: Final = (
     "a note naming a local path is left out of this file; the convert run's own report "

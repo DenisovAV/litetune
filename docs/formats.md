@@ -195,19 +195,21 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
 - **Built by** onnxruntime-genai 0.20.0's model builder, in an environment of its own
   (`onnx-export`: torch 2.15.0, transformers 5.26.0, onnxruntime 1.32.0); Python 3.11–3.14.
   Building needs no GPU.
-- **One folder per provider, because a folder runs on its own only.** The builder names the
-  execution provider in `genai_config.json` and builds a different graph for each: a folder
-  built for the CPU failed to load on WebGPU, and one built for WebGPU failed at its first token
-  on the CPU (measured on a Mac, 2026-12-08). The providers are onnxruntime's CPU, CUDA and
+- **One folder per provider.** The builder names the execution provider in `genai_config.json`,
+  which opens the session there, and builds a different graph for each. Two cross-provider runs
+  were tried, both gemma-3-270m-it on a Mac (2026-12-08): a folder built for the CPU failed to
+  load on WebGPU, and one built for WebGPU failed at its first token on the CPU. No other pair
+  was tried. The providers are onnxruntime's CPU, CUDA and
   WebGPU. DirectML, TensorRT-RTX, QNN and OpenVINO are not built: the builder has no QNN or
   OpenVINO target, and the other two have not been run here.
 - **Recipes:** `fp32`, `fp16`, `int8` and `int4`, and no default; every recipe is built for
   every provider it works on. `int4` is k_quant with the lm_head at int8
-  (`--extra_options algo_config=k_quant_last`), which cost less than the builder's default int4
-  on every provider measured. Two pairs are not built, each with its reason in the report:
+  (`--extra_options algo_config=k_quant_last`). In a research run outside litetune it cost
+  gemma-3-270m-it less than the builder's default int4, resolved, on the CPU, CUDA and WebGPU, and
+  Qwen2.5-0.5B-Instruct no differently that 600 rows resolve. Two pairs are not built, each with its reason in the report:
   `cuda-fp32`, because the builder's CUDA fp32 graph does not load (it declares KV-cache
-  outputs nothing produces), and `cpu-fp16`, because onnxruntime's CPU provider fails at the
-  second generated token. What a recipe costs is verify's to say; none is refused for it.
+  outputs nothing produces), and `cpu-fp16`, because onnxruntime's CPU provider fails while it
+  decodes. What a recipe costs is verify's to say; none is refused for it.
 - **Families:** gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B,
   Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, from a local directory, each checked
   against its own `config.json`. Refused with the reason: MiniCPM5 (onnxruntime-genai's

@@ -1000,7 +1000,7 @@ def _add_convert_onnx(formats) -> None:
             "loads (genai_config.json, model.onnx, the tokenizer files and a convert.json), built "
             "by onnxruntime-genai 0.20.0's model builder for each --recipe and each execution "
             "provider it works on -- the CPU, CUDA and WebGPU -- into <output-dir>/<provider>-"
-            "<recipe>/. A folder runs on the provider it was built for only. "
+            "<recipe>/; its genai_config.json opens the session on that provider. "
             "`litetune verify --model <folder>` measures it, with --backend gpu for a cuda-* or "
             "webgpu-* folder. "
             f"{STAGE_EXIT_CODE_HELP}"
@@ -2411,8 +2411,8 @@ def _convert(args: argparse.Namespace) -> int:
 
 
 # `convert`'s flags that the LLM --npu path does not read: it fixes the exporter flags (the
-# family's own). Its recipe is fixed too (stage 1 dynamic_wi8_afp32, then A16W8): --recipe is
-# read only to accept a name for it, and refuse any other (`llm_npu.recipe_problem`).
+# family's own). --recipe is read: int8 (the default, stage 1 dynamic_wi8_afp32, then A16W8) or
+# int4 (litetune's w4a16 stage-1 recipe); any other is refused (`llm_npu.recipe_problem`).
 _NOT_FOR_LLM_NPU = (
     ("flag", "--flag"),
     ("externalize_embedder", "--externalize-embedder"),

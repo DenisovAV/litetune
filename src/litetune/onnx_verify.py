@@ -95,8 +95,8 @@ Stop = Literal["eos", "max_tokens", "runtime_done"]
 SCORED_STOPS: Final = frozenset({"eos", "max_tokens"})
 
 BACKEND_REFUSAL: Final = (
-    "--backend {backend}: this folder is built for onnxruntime's {provider} execution provider "
-    "(its genai_config.json), and runs there only; measure it with --backend {expected}"
+    "--backend {backend}: this folder is built for onnxruntime's {provider} execution provider, "
+    "which its genai_config.json opens the session on; measure it with --backend {expected}"
 )
 NPU_REFUSAL: Final = (
     "--backend npu: `convert onnx` builds no NPU folder (onnxruntime-genai's builder has no QNN "
