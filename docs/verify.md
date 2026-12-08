@@ -53,7 +53,7 @@ on rows the runtime did not score (`--engine-rows`). An EmbeddingGemma 2
 checkpoint refuses the flag: its deciders return whether each row was answered
 correctly, not the option it was answered with.
 
-# What it knows that a shell script does not
+## What it knows that a shell script does not
 
 Getting from a Hugging Face checkpoint to a model that works inside your app is
 a long road — LoRA, merge, export to `.litertlm`, bundle metadata — and a

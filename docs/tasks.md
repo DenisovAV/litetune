@@ -1,13 +1,19 @@
 # What the model does
 
+## Text in, text out
+
 Any task shaped as prompt → completion works. What "correct" means is the one
 thing you choose: `--scorer tool-call` for function calling, where the operation
 name and every argument value must match, or `--scorer exact-text` where there
 is one right string. Everything after scoring — the paired comparison, the
 intervals, whether a difference resolves, the exit code — reads only whether
 each example was right, so it does not know or care which task you brought.
+The README's quickstart, a classifier scored `exact-text`, is such a task
+([From your data to a shippable bundle](../README.md#from-your-data-to-a-shippable-bundle)).
 
-The README's quickstart is such a task. Two tasks get more
+## Tool calling and decisions
+
+Two tasks get more
 from litetune: a tool-calling model whose tools the runtime renders, and a decision
 model that picks one of a fixed list of options — as its own `.litertlm`, abstention
 included, as a [LoRA file on a shared base](formats.md#decisions-as-lora-files-on-one-base-experimental),
