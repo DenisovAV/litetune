@@ -2,7 +2,7 @@
 // and a note under it. What numerals it still has -- a sample size, a SoC, a
 // precision -- have to be ones a reader can find in the files the page says
 // they come from, so this checks every one against the EmbeddingGemma 2
-// sections of MEASUREMENTS.md and README.md -- scoped to those sections,
+// sections of MEASUREMENTS.md and docs/ -- scoped to those sections,
 // because "somewhere in a 2,500-line file" is a bar any plausible number
 // clears.
 import 'dart:io';
@@ -85,6 +85,12 @@ void main() {
   final root = _root();
   final measurements = File('${root.path}/MEASUREMENTS.md').readAsStringSync();
   final readme = File('${root.path}/README.md').readAsStringSync();
+  // Where the README's long sections went: the model, its decider and its
+  // pictures, its NPU files.
+  final docs = [
+    for (final name in ['models', 'tasks', 'formats'])
+      File('${root.path}/docs/$name.md').readAsStringSync(),
+  ];
 
   // The sections the page draws on: the one that introduces the text path and
   // holds the end-to-end runs, the text NPU run, the Mac section (whose last
@@ -115,15 +121,18 @@ void main() {
     '## The GPU on Windows and Linux',
     '\n## ',
   );
-  // README splits EmbeddingGemma 2 by axis -- the model, its decider, its
-  // pictures, its NPU files -- so every section whose heading names it, each
-  // up to the next heading of its own level or higher.
-  final readmeSource = _sectionsNaming(readme, 'EmbeddingGemma 2');
-  if (!readmeSource.contains('#### Decisions on EmbeddingGemma 2')) {
-    throw StateError('README has no EmbeddingGemma 2 decider section');
+  // The docs split EmbeddingGemma 2 by axis -- the model and its pictures in
+  // docs/models.md, its decider in docs/tasks.md, its NPU files in
+  // docs/formats.md -- so every section whose heading names it, each up to
+  // the next heading of its own level or higher.
+  final docsSource = [
+    for (final doc in docs) _sectionsNaming(doc, 'EmbeddingGemma 2'),
+  ].join('\n');
+  if (!docsSource.contains('### Decisions on EmbeddingGemma 2')) {
+    throw StateError('docs/tasks.md has no EmbeddingGemma 2 decider section');
   }
   final source = _normalise(
-    [measurementsSource, npu, mac, pictures, gpu, readmeSource].join('\n'),
+    [measurementsSource, npu, mac, pictures, gpu, docsSource].join('\n'),
   );
 
   test('the picture card names every measured host and backend', () {
@@ -154,7 +163,7 @@ void main() {
           contains(token),
           reason:
               '"$token" in "$text" is in neither the EmbeddingGemma 2 sections '
-              'of MEASUREMENTS.md nor those of README.md',
+              'of MEASUREMENTS.md nor those of docs/',
         );
       }
     }
@@ -164,7 +173,7 @@ void main() {
     final ids = MeasurementsPage.idsIn(measurements);
     for (final run in EmbeddingModels.measured) {
       expect(ids, contains(run.anchor));
-      expect(readme, contains(run.hubId));
+      expect([readme, ...docs].join('\n'), contains(run.hubId));
       expect(run.what, matches(RegExp(r'^\d+(\.\d+)?[MB]\b')));
       final revision = run.revision;
       if (revision != null) {

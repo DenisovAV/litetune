@@ -48,7 +48,7 @@ void main() {
     expect(WhatItDoes.verifyDescription, contains('file or folder'));
   });
 
-  test('the LoRA file output is scoped as the README scopes it', () {
+  test('the LoRA file output is scoped as docs/formats.md scopes it', () {
     expect(Formats.heading, contains('.lora.tflite'));
     expect(Formats.loraFile, contains('experimental'));
     expect(Formats.loraFile, contains('decision'));

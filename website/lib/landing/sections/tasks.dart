@@ -1,18 +1,19 @@
 import 'package:jaspr/dom.dart';
 import 'package:jaspr/jaspr.dart';
 
-import '../../seo.dart' show kRepositoryUrl;
+import '../../docs/docs_index.dart';
 
 /// What a model can be tuned for, and from what rows: the task and input axes
-/// of the README, beside `Formats` (what ships) and `WhereToRun` (where it
+/// of the docs, beside `Formats` (what ships) and `WhereToRun` (where it
 /// runs).
 ///
-/// Each row names only what 0.11.0 does and links the README section that
-/// says how: *What the model does* (tool calling, decisions, EmbeddingGemma 2's
-/// decider) and *What you start from: models and inputs* (pictures for Gemma 4
-/// E2B and EmbeddingGemma 2, 16 kHz WAV clips for Gemma 4 E2B). No scores, as
-/// on every card: those are on /measurements. `test/tasks_test.dart` checks
-/// both anchors against README.md's headings.
+/// Each row names only what 0.11.0 does and links the docs page that says
+/// how: `/docs/tasks`, *What the model does* (tool calling, decisions,
+/// EmbeddingGemma 2's decider), and `/docs/models`, *What you start from:
+/// models and inputs* (pictures for Gemma 4 E2B and EmbeddingGemma 2, 16 kHz
+/// WAV clips for Gemma 4 E2B). No scores, as on every card: those are on
+/// /measurements. `test/tasks_test.dart` checks both pages are docs pages
+/// and what their files say.
 class Tasks extends StatelessComponent {
   const Tasks({super.key});
 
@@ -27,18 +28,16 @@ class Tasks extends StatelessComponent {
       'text; pictures, for Gemma 4 E2B and EmbeddingGemma 2; 16 kHz WAV audio '
       'clips, for Gemma 4 E2B';
 
-  static const tasksAnchor = 'what-the-model-does';
-  static const inputsAnchor = 'what-you-start-from-models-and-inputs';
-
-  static String readmeLink(String anchor) => '$kRepositoryUrl#$anchor';
+  static final String tasksPath = docsEntryNamed('tasks')!.path;
+  static final String inputsPath = docsEntryNamed('models')!.path;
 
   @override
   Component build(BuildContext context) {
     return section(classes: 'row', [
       h2(classes: 'label', [Component.text(heading)]),
       div(classes: 'defs', [
-        _row('Task', tasks, tasksAnchor, 'tasks in the README'),
-        _row('Input', inputs, inputsAnchor, 'inputs in the README'),
+        _row('Task', tasks, tasksPath, 'tasks in the docs'),
+        _row('Input', inputs, inputsPath, 'inputs in the docs'),
       ]),
     ]);
   }
@@ -49,7 +48,7 @@ class Tasks extends StatelessComponent {
   static Component _row(
     String term,
     String text,
-    String anchor,
+    String path,
     String linkText,
   ) => div(classes: 'def', [
     div(classes: 'def-term', [Component.text(term)]),
@@ -57,11 +56,7 @@ class Tasks extends StatelessComponent {
       Component.text(text),
       span(classes: 'qualifier', [
         Component.text(' — '),
-        a(
-          href: readmeLink(anchor),
-          attributes: const {'target': '_blank', 'rel': 'noopener'},
-          [Component.text(linkText)],
-        ),
+        a(href: path, [Component.text(linkText)]),
       ]),
     ]),
   ]);

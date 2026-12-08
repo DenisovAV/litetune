@@ -1,6 +1,7 @@
 import 'package:jaspr/dom.dart';
 import 'package:jaspr/jaspr.dart';
 
+import '../docs/docs_index.dart';
 import '../landing/sections/nav_bar.dart';
 import '../landing/sections/site_footer.dart';
 import '../models/models_page.dart';
@@ -13,10 +14,18 @@ import '../theme/brand.dart';
 /// The page is rendered like the others so it carries the nav and footer, and
 /// it links every page the sitemap lists.
 class NotFoundPage extends StatelessComponent {
-  const NotFoundPage({required this.version, super.key});
+  const NotFoundPage({
+    required this.version,
+    this.docsTitles = const {},
+    super.key,
+  });
 
   /// The package version, shown in the nav bar.
   final String version;
+
+  /// Each docs page's title by name (`project.dart`'s `docsTitles`), the
+  /// label of its link here. A page missing from it is labelled by its name.
+  final Map<String, String> docsTitles;
 
   static const title = 'Page not found — litetune';
 
@@ -32,6 +41,13 @@ class NotFoundPage extends StatelessComponent {
     ('/changelog', 'Changelog'),
   ];
 
+  /// [links], then every docs page in reading order.
+  List<(String, String)> get allLinks => [
+    ...links,
+    for (final entry in kDocs)
+      (entry.path, 'Docs: ${docsTitles[entry.name] ?? entry.name}'),
+  ];
+
   @override
   Component build(BuildContext context) {
     return div(classes: 'page', [
@@ -45,7 +61,7 @@ class NotFoundPage extends StatelessComponent {
             ),
           ]),
           ul(classes: 'not-found-links', [
-            for (final (path, label) in links)
+            for (final (path, label) in allLinks)
               li([
                 a(href: path, [Component.text(label)]),
               ]),

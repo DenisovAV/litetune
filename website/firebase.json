@@ -10,6 +10,13 @@
       "packages/**"
     ],
     "cleanUrls": true,
+    "redirects": [
+      {
+        "source": "/docs",
+        "destination": "/docs/data",
+        "type": 302
+      }
+    ],
     "trailingSlash": false,
     "headers": [
       {
@@ -71,6 +78,16 @@
       },
       {
         "source": "/models/embeddings",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "public, max-age=0, must-revalidate"
+          }
+        ]
+      },
+      {
+        "comment": "The docs pages, for the reason `/changelog` has: under cleanUrls they are requested as `/docs/<name>`, which no extension rule matches, and they change with the files in docs/.",
+        "source": "/docs/**",
         "headers": [
           {
             "key": "Cache-Control",

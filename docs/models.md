@@ -1,6 +1,7 @@
 # What you start from: models and inputs
 
-The README's classifier starts from text and a language model. Below: which models
+The README's classifier ([From your data to a shippable bundle](../README.md#from-your-data-to-a-shippable-bundle))
+starts from text and a language model. Below: which models
 litetune takes, then the two kinds of rows that carry more than text — a picture,
 for Gemma 4 E2B and EmbeddingGemma 2, and an audio clip, for Gemma 4 E2B. The
 conditions some families carry are under [Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4);

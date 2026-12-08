@@ -10,6 +10,7 @@ library;
 
 import 'package:jaspr/server.dart';
 
+import 'docs/docs_index.dart';
 import 'landing/sections/formats.dart';
 import 'landing/sections/hero.dart';
 import 'landing/sections/quick_start.dart';
@@ -28,7 +29,13 @@ const String kLlmsFullTxtPath = '/llms-full.txt';
 const String kReadmeUrl = '$kRepositoryUrl/blob/main/README.md';
 
 /// `/llms.txt` for the package at [version].
-String llmsTxt({required String version}) {
+///
+/// [docsTitles] is each docs page's title by name (`project.dart`'s
+/// `docsTitles`), the text of its link.
+String llmsTxt({
+  required String version,
+  required Map<String, String> docsTitles,
+}) {
   String run(MeasuredRun model) => '- ${model.name} (`${model.hubId}`)';
 
   return [
@@ -76,8 +83,11 @@ String llmsTxt({required String version}) {
     '',
     '## Docs',
     '',
-    '- [README]($kReadmeUrl): install, the whole walk-through with every flag, '
-        'tasks, inputs and outputs, limitations and exit codes',
+    '- [README]($kReadmeUrl): what litetune is, install, a four-command '
+        'classifier example, the language-model matrix and the list of docs',
+    for (final entry in kDocs)
+      '- [${docsTitles[entry.name] ?? entry.name}]'
+          '($kSiteOrigin${entry.path}): ${kDocsDescriptions[entry.name]}',
     '- [Measurements]($kSiteOrigin/measurements): $kMeasurementsDescription',
     '- [Language models]($kSiteOrigin${ModelsTab.llm.path}): '
         '$kModelsDescription',
@@ -87,17 +97,21 @@ String llmsTxt({required String version}) {
     '',
     '## Optional',
     '',
-    '- [Full text]($kSiteOrigin$kLlmsFullTxtPath): README.md and '
-        'MEASUREMENTS.md in one file',
+    '- [Full text]($kSiteOrigin$kLlmsFullTxtPath): README.md, the docs '
+        'pages in reading order and MEASUREMENTS.md in one file',
     '- [Source]($kRepositoryUrl): the GitHub repository',
     '- [PyPI]($kPypiUrl): the published package',
     '',
   ].join('\n');
 }
 
-/// `/llms-full.txt`: the README and the measurements, as written.
-String llmsFullTxt({required String readme, required String measurements}) =>
-    '$readme\n\n$measurements';
+/// `/llms-full.txt`: the README, then [docs] -- each `docs/<name>.md` in
+/// reading order -- then the measurements, as written.
+String llmsFullTxt({
+  required String readme,
+  required List<String> docs,
+  required String measurements,
+}) => [readme, ...docs, measurements].join('\n\n');
 
 /// A route's whole response as plain text instead of a rendered page.
 ///

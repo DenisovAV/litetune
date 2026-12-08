@@ -12,8 +12,8 @@ import '../../theme/brand.dart';
 /// carry a qualifier in muted text rather than a claim: the platforms row says web is a text-only preview, the acceleration row keeps
 /// LiteRT-LM's runtime capabilities separate from the backends litetune can
 /// measure, and the models row says what has been measured end to end, which
-/// is less than what exports. The last two are in the README's limitations
-/// section and the first is in its opening; a compatibility table that quietly
+/// is less than what exports. The last two are on the docs page
+/// `/docs/limitations` and the first on `/docs/apps`; a compatibility table that quietly
 /// drops any of them would be the exact failure the tool was built to catch.
 ///
 /// The models row is cut to what was actually run, where cutting is what it
@@ -54,7 +54,7 @@ import '../../theme/brand.dart';
 /// four Qualcomm SoCs (SM8550, SM8650, SM8750, SM8850) on Linux x86-64: an
 /// EmbeddingGemma 2 graft's encoder, and a generation bundle for four
 /// language-model families at the sizes that have run on an SM8750 NPU
-/// (`gemma-3-text` 270M, `qwen-3` 0.6B, `qwen-2.5` 0.5B, `minicpm5` 1B; README,
+/// (`gemma-3-text` 270M, `qwen-3` 0.6B, `qwen-2.5` 0.5B, `minicpm5` 1B; docs/formats.md,
 /// *A generation bundle for a Qualcomm NPU*). It also compiles for two Intel
 /// NPUs (`PTL`, `LNL`) on Windows x86-64: an EmbeddingGemma 2 graft's encoder.
 /// Any other family or size is refused. `verify --backend npu` runs a Qualcomm
@@ -87,8 +87,8 @@ class Formats extends StatelessComponent {
 
   static const heading = 'Output formats: .litertlm, ONNX and .lora.tflite';
 
-  /// What `convert litertlm --for-base` writes (README, *Decisions as LoRA
-  /// files on one base (experimental)*): an adapter for a decision checkpoint
+  /// What `convert litertlm --for-base` writes (docs/formats.md, *Decisions as
+  /// LoRA files on one base (experimental)*): an adapter for a decision checkpoint
   /// trained with `tune --delivery adapter`, which LiteRT-LM attaches per
   /// session to a base `convert litertlm --lora-slots` exported, for the
   /// families that section accepts. Experimental, as its heading says.
@@ -100,7 +100,7 @@ class Formats extends StatelessComponent {
       'Qwen3.5 and Gemma 4 E2B';
 
   /// What `convert onnx` writes, for which families and where it runs
-  /// (README, *An ONNX folder for onnxruntime-genai*): the builder's folder,
+  /// (docs/formats.md, *An ONNX folder for onnxruntime-genai*): the builder's folder,
   /// fp32 or int8; the six sizes `onnx_convert.SIZES` takes, every other size
   /// and family refused, so every size is named;
   /// built for the CPU, and `verify` refuses any other backend for it; the

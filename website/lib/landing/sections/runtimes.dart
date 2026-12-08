@@ -14,8 +14,8 @@ import '../../theme/brand.dart';
 /// writes. The second note says "on the CPU" because that folder is built for
 /// onnxruntime's CPU execution provider (`onnx_convert.EXECUTION_PROVIDER`)
 /// and `verify` refuses any other backend for it, and it names the six sizes
-/// `onnx_convert.SIZES` accepts (README, *An ONNX folder for
-/// onnxruntime-genai*). The `flutter_gemma` plugin is deliberately NOT listed
+/// `onnx_convert.SIZES` accepts (docs/formats.md, *An ONNX folder
+/// for onnxruntime-genai*). The `flutter_gemma` plugin is deliberately NOT listed
 /// here: it embeds LiteRT-LM rather than being a runtime, and it appears under
 /// formats instead.
 class RuntimesStrip extends StatelessComponent {

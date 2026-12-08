@@ -3,7 +3,8 @@
 /// one HTML file per route -- `build/jaspr/index.html`,
 /// `build/jaspr/models/index.html`, `build/jaspr/models/embeddings/index.html`,
 /// `build/jaspr/changelog/index.html` and
-/// `build/jaspr/measurements/index.html` -- two text files,
+/// `build/jaspr/measurements/index.html`, one
+/// `build/jaspr/docs/<name>/index.html` per file in `docs/` -- two text files,
 /// `build/jaspr/llms.txt` and `build/jaspr/llms-full.txt` (`lib/llms_txt.dart`),
 /// and `build/jaspr/404.html`, which Firebase Hosting serves for an address
 /// the site does not have.
@@ -15,6 +16,8 @@ import 'package:jaspr/server.dart';
 import 'package:jaspr_router/jaspr_router.dart';
 
 import 'changelog/changelog_page.dart';
+import 'docs/docs_index.dart';
+import 'docs/docs_page.dart';
 import 'landing/landing_page.dart';
 import 'llms_txt.dart';
 import 'measurements/measurements_page.dart';
@@ -70,6 +73,39 @@ Route _modelsRoute(ModelsTab tab, String title, String description) => Route(
     ),
   ),
 );
+
+/// One docs page: `docs/<name>.md` at `/docs/<name>`, with its title and
+/// description from `seo.dart`.
+Route _docsRoute(DocsEntry entry) {
+  final title = kDocsTitles[entry.name]!;
+  final description = kDocsDescriptions[entry.name]!;
+  return Route(
+    path: entry.path,
+    builder: (context, state) => _Dated(
+      entry.path,
+      Document(
+        title: title,
+        lang: 'en',
+        meta: {'description': description},
+        head: [
+          ...fontLinks(),
+          ...seoHead(
+            title: title,
+            description: description,
+            version: packageVersion,
+            path: entry.path,
+          ),
+        ],
+        body: DocsPage(
+          version: packageVersion,
+          entry: entry,
+          markdown: docsMarkdown[entry.name]!,
+          titles: docsTitles,
+        ),
+      ),
+    ),
+  );
+}
 
 void main() {
   // `txt` beside jaspr's default suffixes, or the server answers 404 to
@@ -160,16 +196,19 @@ void main() {
             ),
           ),
         ),
+        for (final entry in kDocs) _docsRoute(entry),
         Route(
           path: kLlmsTxtPath,
-          builder: (context, state) =>
-              TextFile(llmsTxt(version: packageVersion)),
+          builder: (context, state) => TextFile(
+            llmsTxt(version: packageVersion, docsTitles: docsTitles),
+          ),
         ),
         Route(
           path: kLlmsFullTxtPath,
           builder: (context, state) => TextFile(
             llmsFullTxt(
               readme: readmeMarkdown,
+              docs: [for (final entry in kDocs) docsMarkdown[entry.name]!],
               measurements: measurementsMarkdown,
             ),
           ),
@@ -210,7 +249,7 @@ class _NotFound extends StatelessComponent {
           },
         ),
       ],
-      body: NotFoundPage(version: packageVersion),
+      body: NotFoundPage(version: packageVersion, docsTitles: docsTitles),
     );
   }
 }

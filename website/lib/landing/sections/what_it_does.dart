@@ -7,8 +7,9 @@ import '../../theme/brand.dart';
 ///
 /// They are listed rather than shown as a terminal transcript: a transcript
 /// implies a copy-pasteable happy path, and each of these takes flags that
-/// depend on the model and the task. The README is where the full invocations
-/// belong; `QuickStart` below quotes the first four from it, flags and all.
+/// depend on the model and the task. The README and the docs pages are where
+/// the full invocations belong; `QuickStart` below quotes the README's four,
+/// flags and all.
 class WhatItDoes extends StatelessComponent {
   const WhatItDoes({super.key});
 

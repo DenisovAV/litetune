@@ -67,12 +67,23 @@ Map<String, String> _sectionsByAnchor(List<String> lines) {
   return {for (final e in sections.entries) e.key: e.value.toString()};
 }
 
-File _readme() {
-  final file = File('${_measurements().parent.path}/README.md');
-  if (!file.existsSync()) {
+/// README.md and every file in docs/, as one text: the README names models
+/// in its matrix, and the docs pages name each checkpoint where they describe
+/// it.
+String _readmeAndDocs() {
+  final root = _measurements().parent;
+  final readme = File('${root.path}/README.md');
+  if (!readme.existsSync()) {
     throw StateError('cannot find README.md beside MEASUREMENTS.md');
   }
-  return file;
+  final docs =
+      Directory('${root.path}/docs')
+          .listSync()
+          .whereType<File>()
+          .where((file) => file.path.endsWith('.md'))
+          .toList()
+        ..sort((a, b) => a.path.compareTo(b.path));
+  return [readme, ...docs].map((file) => file.readAsStringSync()).join('\n');
 }
 
 /// Whether [section] names [model]'s checkpoint: the Hub id's last segment,
@@ -99,7 +110,7 @@ const _runtimeWords = {
 void main() {
   _slugs();
   final sections = _sectionsByAnchor(_measurements().readAsLinesSync());
-  final readme = _readme().readAsStringSync();
+  final readme = _readmeAndDocs();
   final ids = MeasurementsPage.idsIn(_measurements().readAsStringSync());
 
   test('the measurements page emits the ids the cards link to', () {
@@ -261,7 +272,7 @@ void main() {
 
   test('ONNX runs stay scoped to the two checkpoints run as folders', () {
     // *The same checkpoints as ONNX folders* trained and converted two
-    // checkpoints; README says the other four sizes `convert onnx` takes were
+    // checkpoints; docs/formats.md says the other four sizes `convert onnx` takes were
     // not measured on that path, so no other card may claim it.
     final withOnnx = [
       for (final model in allCards)
@@ -322,8 +333,8 @@ void main() {
     // The section names the repository but not always its owner --
     // MEASUREMENTS.md writes `functiongemma-270m-it` bare -- so the test
     // above would accept `another-owner/Qwen3-0.6B`, a re-upload nobody ran,
-    // and the panel's Hub link would go to it. README names all of them in
-    // full.
+    // and the panel's Hub link would go to it. README and docs/ name all of
+    // them in full.
     for (final model in allCards) {
       expect(
         readme,

@@ -13,6 +13,9 @@ library;
 
 import 'dart:io';
 
+import 'docs/docs_index.dart';
+import 'repo_markdown.dart';
+
 /// The repository root, found from the working directory `jaspr build` runs in.
 ///
 /// Both callers -- `deploy.sh` and the CI build -- run it from `website/`, so
@@ -84,17 +87,62 @@ final String readmeMarkdown = File(
   '${_root.path}/README.md',
 ).readAsStringSync();
 
+/// `docs/<name>.md` for every page in [kDocs], as written, keyed by name in
+/// reading order.
+///
+/// `docs/` and [kDocs] must name the same files: a file added there with no
+/// page here would be a page missing from the site, and one named here with no
+/// file a route with nothing to render. Refused rather than skipped.
+final Map<String, String> docsMarkdown = () {
+  final onDisk = {
+    for (final file in Directory('${_root.path}/docs').listSync())
+      if (file is File && file.path.endsWith('.md'))
+        file.uri.pathSegments.last.replaceAll(RegExp(r'\.md$'), ''),
+  };
+  final named = {for (final entry in kDocs) entry.name};
+  if (onDisk.length != named.length || !onDisk.containsAll(named)) {
+    throw StateError(
+      'docs/ holds ${onDisk.toList()..sort()} but lib/docs/docs_index.dart '
+      'names ${named.toList()..sort()}; add or remove the page there',
+    );
+  }
+  return {
+    for (final entry in kDocs)
+      entry.name: File('${_root.path}/${entry.source}').readAsStringSync(),
+  };
+}();
+
+/// Each docs page's title: its file's `# ` heading, as text. Refuses a file
+/// that opens with none, since the page would have no `<h1>`.
+final Map<String, String> docsTitles = {
+  for (final MapEntry(key: name, value: markdown) in docsMarkdown.entries)
+    name: () {
+      final title = RepoMarkdown.render(
+        markdown,
+        source: 'docs/$name.md',
+        page: '/docs/$name',
+      ).title;
+      if (title.isEmpty) {
+        throw StateError('docs/$name.md does not open with a `# ` title');
+      }
+      return title;
+    }(),
+};
+
 /// What each page in `sitemap.xml` is rendered from, as paths relative to the
 /// repository root: the page's own code, the markdown it renders if any, and
 /// `seo.dart`, which holds every page's title and description. `/` also takes
-/// `website/lib/models`, because its teaser counts the cards there.
+/// `website/lib/models`, because its teaser counts the cards there; the docs
+/// pages and `/measurements` take `website/lib/repo_markdown.dart`, which
+/// renders both. A docs page does not take the other files in `docs/`, though
+/// its nav shows their titles: a retitle would otherwise re-date all eight.
 ///
 /// Left out on purpose, because they change every page at once and a crawler
 /// shown every page as changed learns to ignore the date: the theme, and
 /// `_version.py`, whose number the nav and the JSON-LD show and which changes
 /// with every release, the only time the site deploys. The nav and the footer
 /// live under `website/lib/landing`, so a change to them re-dates `/` alone.
-const Map<String, List<String>> pageSources = {
+final Map<String, List<String>> pageSources = {
   '/': ['website/lib/landing', 'website/lib/models', 'website/lib/seo.dart'],
   '/models': ['website/lib/models', 'website/lib/seo.dart'],
   '/models/embeddings': ['website/lib/models', 'website/lib/seo.dart'],
@@ -106,8 +154,16 @@ const Map<String, List<String>> pageSources = {
   '/measurements': [
     'MEASUREMENTS.md',
     'website/lib/measurements',
+    'website/lib/repo_markdown.dart',
     'website/lib/seo.dart',
   ],
+  for (final entry in kDocs)
+    entry.path: [
+      entry.source,
+      'website/lib/docs',
+      'website/lib/repo_markdown.dart',
+      'website/lib/seo.dart',
+    ],
 };
 
 /// The committer date of the newest commit that touched any of [paths], as

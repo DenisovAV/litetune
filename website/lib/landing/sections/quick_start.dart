@@ -3,51 +3,61 @@ import 'package:jaspr/jaspr.dart';
 
 import '../../theme/brand.dart';
 
-/// The first four commands of the README's walk-through, as text a reader can
-/// copy and a search engine can read.
+/// The README's classifier example, as text a reader can copy and a search
+/// engine can read.
 ///
 /// Copied, not paraphrased: `test/seo_test.dart` requires every command line
 /// of [commands] to be a line of README.md, and every comment to begin one, so
 /// a flag renamed there fails the site's tests instead of leaving this block
-/// quietly wrong. The README's comments explain each step at length; the ones
-/// here are their opening sentences, plus step 2's `--dtype float32` advice
-/// for a CPU, which a reader without a GPU needs before running the line under
-/// it. `bundle`, the fifth step, needs inputs this block does
-/// not introduce, so the link to the README is where it is found.
+/// quietly wrong. The example is four of the five commands; `bundle`, the
+/// fifth, packages a model with the tools it is called with, and the docs show
+/// it on a tool-calling model (`docs/tasks.md`, *A tool-calling model, and the
+/// bundle step*), which is where [bundleStepPath] sends the reader.
 class QuickStart extends StatelessComponent {
   const QuickStart({super.key});
 
   static const heading = 'How to fine-tune a model for LiteRT-LM';
 
-  /// Where the full walk-through is, `bundle` and every flag included.
+  /// The example in the README, under the heading it has there.
   static const readmeUrl =
       'https://github.com/DenisovAV/litetune#from-your-data-to-a-shippable-bundle';
 
+  /// The fifth command, `bundle`, on the docs page that walks through it.
+  static const bundleStepPath =
+      '/docs/tasks#a-tool-calling-model-and-the-bundle-step';
+
+  /// README, *A classifier: text in, one label out*, and the caption of its
+  /// recording ("google/gemma-3-270m-it, LoRA, 2,800 banking77 rows"). Leaving
+  /// out `--method` is a full fine-tune: `full` is `tune`'s default
+  /// (`tune.METHODS`).
   static const intro =
-      'The README\'s example, prepare → tune → convert → verify: FunctionGemma '
-      '270M fine-tuned with LoRA (leave out --method for a full fine-tune, the '
-      'default), converted to .litertlm with two quantization recipes, and '
-      'compared with the float model on the held-out split.';
+      'The README\'s example, prepare → tune → convert → verify: a classifier '
+      'that takes a customer\'s message and answers one of 77 intent labels, '
+      'as in banking77. google/gemma-3-270m-it is fine-tuned with LoRA (leave '
+      'out --method for a full fine-tune, the default), converted to .litertlm '
+      'with two quantization recipes, and compared with the float model on the '
+      'held-out split with --scorer exact-text.';
 
   static const commands = [
-    '# 1. Validate and split the data. Seconds.',
-    r'litetune prepare --data raw.jsonl --output-dir data --context-length 1024 \',
-    '                 --tokenizer google/functiongemma-270m-it',
+    '# 1. Validate and split the data: a fifth is held out and never trained on.',
+    r'litetune prepare --data raw.jsonl --output-dir data --context-length 512 \',
+    '                 --tokenizer google/gemma-3-270m-it',
     '',
-    '# 2. Fine-tune. Chooses CUDA, then MPS on a Mac, then CPU.',
+    '# 2. Fine-tune with LoRA. Chooses CUDA, then MPS on a Mac, then CPU.',
     '#    On a CPU add --dtype float32: on the one CPU measured, bfloat16 ran single-threaded.',
-    r'litetune tune --model google/functiongemma-270m-it --data data/train.jsonl \',
-    r'              --output-dir tuned --method lora --prompt-mode prerendered \',
-    '              --revision <commit-sha>',
+    "#    The prompts are bare text, so the runtime applies the model's chat template.",
+    r'litetune tune --model google/gemma-3-270m-it --data data/train.jsonl \',
+    '              --output-dir tuned --method lora --prompt-mode runtime_rendered',
     '',
-    '# 3. Convert, sweeping recipes rather than trusting a default.',
+    '# 3. Convert with two quantization recipes.',
     r'litetune convert litertlm --model tuned/model --output-dir artifacts \',
     '                 --recipe dynamic_wi8_afp32 --recipe weight_only_wi8_afp32',
     '',
-    '# 4. Compare the converted model with its float twin.',
-    r'litetune verify --model artifacts/weight_only_wi8_afp32/<name>.litertlm \',
+    '# 4. Compare a converted model with the float model it came from.',
+    '#    Take <name> from the path step 3 prints for that recipe.',
+    r'litetune verify --model artifacts/dynamic_wi8_afp32/<name>.litertlm \',
     r'                --reference tuned/model --data data/heldout.jsonl \',
-    '                --json > manifest.json',
+    '                --scorer exact-text',
   ];
 
   @override
@@ -63,8 +73,12 @@ class QuickStart extends StatelessComponent {
           a(
             href: readmeUrl,
             attributes: const {'target': '_blank', 'rel': 'noopener'},
-            [Component.text('Every flag, and the bundle step, in the README')],
+            [Component.text('The example in the README')],
           ),
+          Component.text(' · '),
+          a(href: bundleStepPath, [
+            Component.text('The fifth step, bundle, on a tool-calling model'),
+          ]),
         ]),
       ]),
     ]);
