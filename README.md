@@ -367,7 +367,7 @@ with that checkpoint's conversion cost; the twelve are listed under
 | FunctionGemma 270M | [yes](MEASUREMENTS.md#the-headline-numbers) | yes | refused ([why](#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention, MLP | refused | no | no |
 | Gemma 3 270M | [yes](MEASUREMENTS.md#a-second-family-and-the-second-scorer) | yes | yes | attention, MLP | yes | no | no |
 | Gemma 3 1B | [yes](MEASUREMENTS.md#the-same-family-four-times-the-size) | yes | yes | attention, MLP | no | no | no |
-| Gemma 4 E2B | [yes](MEASUREMENTS.md#a-third-family-and-the-marker-the-vocabulary-did-not-know) | yes, the variant named | refused ([why](#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention only | no ([why](#known-to-be-broken)) | yes | yes |
+| Gemma 4 E2B | [yes](MEASUREMENTS.md#a-third-family-and-the-marker-the-vocabulary-did-not-know) | yes, the variant named | refused ([why](#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention only | no ([why](#known-to-be-broken)) | `google/gemma-4-E2B-it` only | `google/gemma-4-E2B-it` only |
 | Gemma 4 E4B | no | yes, the variant named | refused ([why](#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | refused ([why](#decisions-as-lora-files-on-one-base-experimental)) | no ([why](#known-to-be-broken)) | no | no |
 | Qwen3 0.6B | [yes](MEASUREMENTS.md#a-fourth-family-and-the-first-that-is-not-gemma) | yes | yes | attention, MLP | yes | no | no |
 | Qwen3 1.7B | [yes](MEASUREMENTS.md#the-two-qwen-families-one-size-up) | yes | yes | attention, MLP | no | no | no |
@@ -378,9 +378,11 @@ with that checkpoint's conversion cost; the twelve are listed under
 | Granite 4.1 3B | [yes](MEASUREMENTS.md#three-more-families-granite-41-minicpm5-and-qwen-35) | yes | no | refused ([why](#decisions-as-lora-files-on-one-base-experimental)) | no | no | no |
 
 - **`convert litertlm`**: the export flags each family needs are in the table
-  under [What it knows](#what-it-knows-that-a-shell-script-does-not); a bare
-  `gemma-4` is refused until you name `E2B` or `E4B`, and other sizes match no
-  rule and export under the unknown-family note.
+  under [What it knows](#what-it-knows-that-a-shell-script-does-not). The Gemma 3,
+  Qwen3, Qwen2.5, MiniCPM5 and Granite rules name their sizes, and another size of
+  those families matches no rule and exports under the unknown-family note; the
+  FunctionGemma and Qwen 3.5 rules take any size; a bare `gemma-4` is refused
+  until you name `E2B` or `E4B`.
 - **`convert onnx`**: a checkpoint trained on tool declarations, a decision
   checkpoint or a LoRA adapter is refused whatever its family
   ([the ONNX section](#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
@@ -389,8 +391,9 @@ with that checkpoint's conversion cost; the twelve are listed under
   some of these only ([the LoRA section](#decisions-as-lora-files-on-one-base-experimental)).
 - **NPU (Qualcomm)**: `convert litertlm --npu` takes the four checkpoints marked
   ([NPU targets](#npu-targets)).
-- **Pictures and audio**: rows that carry them are trained for Gemma 4 E2B
-  ([Pictures](#pictures), [Audio clips](#audio-clips)).
+- **Pictures and audio**: rows that carry them are trained for
+  `google/gemma-4-E2B-it` and checkpoints tuned from it; another id of the
+  family is refused ([Pictures](#pictures), [Audio clips](#audio-clips)).
 
 #### EmbeddingGemma 2: an embedding model
 
