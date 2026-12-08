@@ -424,8 +424,12 @@ the same form.
   have run on the PyPI wheel's CPU only.
 
 Measured in [MEASUREMENTS.md](../MEASUREMENTS.md#lora-files-on-one-base):
-parity, accuracy on three tasks, sizes, switching between adapters, and the
-same files through litertlm_dart on a Mac and a phone. With
+parity, accuracy on three tasks, sizes, switching between adapters, the same
+files through litertlm_dart on a Mac and a phone, and every task through a file
+on eight families: text, FunctionGemma's tool calls, decisions, and Gemma 4
+E2B's pictures and audio clips, each against the merged model and the float32
+reference. In float32 a generated answer through the file was the merged
+model's token for token (Gemma 3 270M, 200 rows and 8 long answers). With
 4 CPU threads, a session that prefills one short prompt and scores one target
 took 51 ms once its q, k, v, o adapter had been used (Gemma 3 270M, Mac).
 
