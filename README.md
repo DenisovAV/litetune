@@ -1201,13 +1201,16 @@ explained under [What it knows](#what-it-knows-that-a-shell-script-does-not):
 - the export flags its family needs, among them the model type that gives
   FunctionGemma its tool-call channel and a chat template the runtime can
   execute; every bundle's template is checked after export to hold a LiteRT-LM
-  conversation past its first message;
-- a SentencePiece tokenizer section rather than an HF one, which loses
-  FST-constrained decoding: `tune` copies `tokenizer.model` back beside the
-  checkpoint and records in `metrics.json` whether it managed to;
+  conversation past its first message, and a bundle that does not, or could not
+  be checked, says so in `convert litertlm`'s report;
+- for a checkpoint with a SentencePiece `tokenizer.model`, a SentencePiece
+  tokenizer section rather than an HF one, which would lose FST-constrained
+  decoding: `tune` copies the file back beside the checkpoint and records in
+  `metrics.json` whether it managed to;
 - `prefer_activation_type = fp32`, which `convert litertlm` writes into every
   bundle that does not already declare one: without it the GPU text executor
-  computes in F16 and returns `<pad>` floods
+  computes in F16 and returns `<pad>` floods. A bundle that could not be repacked
+  is named in the limitations
   ([Limits on the numbers](#limits-on-the-numbers));
 - for a Gemma 4 E2B tuned on pictures or audio clips, its vision or audio
   encoder ([Pictures](#pictures), [Audio clips](#audio-clips)).
@@ -1224,8 +1227,7 @@ was inconclusive ([Decisions](#decisions-a-model-that-chooses-among-options)).
 **What `verify` checks.** It runs the file on LiteRT-LM, on this machine's CPU or,
 with `--backend gpu`, its GPU, against the float twin on the held-out rows. In
 `runtime_rendered` it first checks that the runtime renders every held-out prompt
-to the reference's token ids; a turn marker its vocabulary does not know stops the
-run before scoring; then it reports the conversion cost with its interval and
+to the reference's token ids; then it reports the conversion cost with its interval and
 gives the verdict as the exit code ([Exit codes](#exit-codes)). With tool
 declarations, for a family whose runtime renders them, it asks the runtime for
 structured calls, with constrained decoding off and on ([Tool calling through the runtime](#tool-calling-through-the-runtime)).
