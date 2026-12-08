@@ -157,10 +157,14 @@ class RepoMarkdown {
         node.attributes['id'] = id;
         ids.add(id);
       }
-      if (node.tag == 'img' && !_hasScheme(node.attributes['src'] ?? '')) {
+      // No image renders on these pages: a relative `src` names a repository
+      // path the site does not serve, and an absolute one is dropped by the
+      // shared allowlist and blocked by `img-src 'self'`. So any image is
+      // refused, with the way out, rather than published as a broken one.
+      if (node.tag == 'img') {
         throw StateError(
-          '$source shows the image ${node.attributes['src']} by a relative '
-          'path, which this site does not serve -- link it by its URL',
+          '$source shows the image ${node.attributes['src']}, and the site '
+          'renders no image in repository markdown -- link to it instead',
         );
       }
       if (node.tag == 'a' && node.attributes['href'] != null) {

@@ -233,15 +233,30 @@ void main() {
       );
     });
 
-    test('an image by a relative path is refused', () {
-      expect(
-        () => RepoMarkdown.render(
-          '# T\n\n![a](../website/web/images/x.png)\n',
-          source: 'docs/x.md',
-          page: '/docs/x',
-        ),
-        throwsStateError,
-      );
+    test('any image is refused, relative or absolute', () {
+      // Neither form could render: the site does not serve repository paths,
+      // and the allowlist and `img-src 'self'` drop a remote one.
+      for (final src in [
+        '../website/web/images/x.png',
+        '/images/x.png',
+        'https://example.com/x.png',
+      ]) {
+        expect(
+          () => RepoMarkdown.render(
+            '# T\n\n![a]($src)\n',
+            source: 'docs/x.md',
+            page: '/docs/x',
+          ),
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'message',
+              contains('renders no image'),
+            ),
+          ),
+          reason: src,
+        );
+      }
     });
   });
 
