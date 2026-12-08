@@ -37,6 +37,28 @@ String _between(String text, String from, String to) {
   return text.substring(start, end);
 }
 
+/// Every section of [text] whose heading names [name], each from its heading
+/// to the next heading of the same level or higher, joined. Subsections are
+/// part of their section.
+String _sectionsNaming(String text, String name) {
+  final heading = RegExp(r'^(#{2,6}) (.*)$', multiLine: true);
+  final all = heading.allMatches(text).toList();
+  final out = StringBuffer();
+  for (var i = 0; i < all.length; i++) {
+    final level = all[i].group(1)!.length;
+    if (!all[i].group(2)!.contains(name)) continue;
+    var end = text.length;
+    for (var j = i + 1; j < all.length; j++) {
+      if (all[j].group(1)!.length <= level) {
+        end = all[j].start;
+        break;
+      }
+    }
+    out.writeln(text.substring(all[i].start, end));
+  }
+  return out.toString();
+}
+
 /// Every string the embeddings half renders, card and panel included.
 List<String> _embeddingsCopy() => [
   for (final run in EmbeddingModels.measured) ...[
@@ -85,11 +107,13 @@ void main() {
     '## The GPU on Windows and Linux',
     '\n## ',
   );
-  final readmeSource = _between(
-    readme,
-    '### Decisions on EmbeddingGemma 2',
-    '### Gemma 4 towers',
-  );
+  // README splits EmbeddingGemma 2 by axis -- the model, its decider, its
+  // pictures, its NPU files -- so every section whose heading names it, each
+  // up to the next heading of its own level or higher.
+  final readmeSource = _sectionsNaming(readme, 'EmbeddingGemma 2');
+  if (!readmeSource.contains('#### Decisions on EmbeddingGemma 2')) {
+    throw StateError('README has no EmbeddingGemma 2 decider section');
+  }
   final source = _normalise(
     [measurementsSource, npu, mac, pictures, gpu, readmeSource].join('\n'),
   );

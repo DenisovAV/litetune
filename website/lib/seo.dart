@@ -65,14 +65,16 @@ const String kSummary =
 /// both for a language model: `--method full`, the default, and `--method
 /// lora` (`tune.METHODS`). It says "LLMs" because EmbeddingGemma 2
 /// takes neither: its tune is a full fine-tune with a fixed recipe
-/// (`cli._LLM_ONLY_TUNE_FLAGS`).
+/// (`cli._LLM_ONLY_TUNE_FLAGS`). It names both runtimes because `convert`
+/// has one subcommand for each, as [kSummary] does; at 155 characters it is
+/// at the limit, hence "vs".
 const String kLandingTitle =
     'Fine-tune small language models for on-device use — litetune';
 
 const String kLandingDescription =
     'Open-source CLI: fine-tune Gemma, Qwen and other small LLMs (full or '
-    'LoRA), convert them for on-device LiteRT-LM and check them against the '
-    'float model.';
+    'LoRA), convert for on-device LiteRT-LM or onnxruntime-genai, check vs '
+    'the float model.';
 
 const String kChangelogTitle = 'litetune changelog — releases and fixes';
 

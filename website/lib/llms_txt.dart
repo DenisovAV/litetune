@@ -13,6 +13,7 @@ import 'package:jaspr/server.dart';
 import 'landing/sections/formats.dart';
 import 'landing/sections/hero.dart';
 import 'landing/sections/quick_start.dart';
+import 'landing/sections/tasks.dart';
 import 'landing/sections/what_it_does.dart';
 import 'models/embedding_models.dart';
 import 'models/llm_models.dart';
@@ -37,8 +38,8 @@ String llmsTxt({required String version}) {
     '',
     'Version $version, written in Python: ${Hero.compatibility}. '
         "`convert litertlm` writes a .litertlm file, the format LiteRT-LM, "
-        "Google's on-device runtime, loads; `convert onnx` writes "
-        '${Formats.onnx}.',
+        "Google's on-device runtime, loads; `convert litertlm --for-base` "
+        'writes ${Formats.loraFile}; `convert onnx` writes ${Formats.onnx}.',
     '',
     '## Pipeline',
     '',
@@ -47,6 +48,8 @@ String llmsTxt({required String version}) {
     '## Supported models',
     '',
     '- Families `convert litertlm` exports: ${Formats.models}.',
+    '- Tasks: ${Tasks.tasks}.',
+    '- Inputs: ${Tasks.inputs}.',
     // `tune.METHODS`; the embedding recipe refuses `--method`
     // (`cli._LLM_ONLY_TUNE_FLAGS`).
     '- Fine-tuning: a language model takes `tune --method full` (the default) '
@@ -73,7 +76,7 @@ String llmsTxt({required String version}) {
     '## Docs',
     '',
     '- [README]($kReadmeUrl): install, the whole walk-through with every flag, '
-        'recipes, limitations and exit codes',
+        'tasks, inputs and outputs, limitations and exit codes',
     '- [Measurements]($kSiteOrigin/measurements): $kMeasurementsDescription',
     '- [Language models]($kSiteOrigin${ModelsTab.llm.path}): '
         '$kModelsDescription',

@@ -130,6 +130,7 @@ void main() {
         'Qwen',
         'on-device',
         'LiteRT-LM',
+        'onnxruntime-genai',
         'float model',
       ]) {
         expect(kLandingDescription, contains(word));

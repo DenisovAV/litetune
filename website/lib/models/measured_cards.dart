@@ -34,6 +34,7 @@ typedef RanOn = ({RunTarget target, String anchor});
 /// The runtimes a panel can name, in the order it names them.
 enum RunTarget {
   cpu('CPU'),
+  onnxCpu('ONNX (CPU)'),
   windowsCpu('Windows CPU'),
   macGpu('Mac GPU'),
   windowsGpu('Windows GPU'),

@@ -83,8 +83,9 @@ class EmbeddingModels extends StatelessComponent {
       "rows through LiteRT-LM's EmbeddingEngine on an x86 host's CPU; the int8 "
       "files also on a Mac's CPU and GPU and, compiled for SM8750, on a "
       "phone's NPU, and the picture file on a Windows CPU and GPU and a Linux "
-      'NVIDIA GPU. The picture file, compiled by hand outside litetune, also '
-      'ran on Intel NPUs. ';
+      "NVIDIA GPU. On Intel's Panther Lake and Lunar Lake NPUs, litetune's own "
+      'convert --npu and verify --backend npu ran an int8 text file; the '
+      'picture file, compiled by hand outside litetune, ran there too. ';
 
   @override
   Component build(BuildContext context) {

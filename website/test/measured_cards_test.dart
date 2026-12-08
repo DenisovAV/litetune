@@ -87,6 +87,7 @@ bool _namesCheckpoint(String section, MeasuredRun model) {
 /// What a section has to say for a runtime link to it to be honest.
 const _runtimeWords = {
   RunTarget.cpu: ['CPU'],
+  RunTarget.onnxCpu: ['ONNX', 'CPU', 'onnxruntime-genai'],
   RunTarget.windowsCpu: ['Windows', 'CPU'],
   RunTarget.macGpu: ['Mac', 'GPU'],
   RunTarget.windowsGpu: ['Windows', 'GPU'],
@@ -257,6 +258,29 @@ void main() {
       }
     },
   );
+
+  test('ONNX runs stay scoped to the two checkpoints run as folders', () {
+    // *The same checkpoints as ONNX folders* trained and converted two
+    // checkpoints; README says the other four sizes `convert onnx` takes were
+    // not measured on that path, so no other card may claim it.
+    final withOnnx = [
+      for (final model in allCards)
+        if (model.runtimes.any((run) => run.target == RunTarget.onnxCpu))
+          model.hubId,
+    ];
+    expect(withOnnx, ['google/gemma-3-270m-it', 'Qwen/Qwen2.5-0.5B-Instruct']);
+    expect(
+      LlmModels.onnxFolders,
+      anchorFor('The same checkpoints as ONNX folders'),
+    );
+    for (final model in allCards) {
+      for (final run in model.runtimes) {
+        if (run.target == RunTarget.onnxCpu) {
+          expect(run.anchor, LlmModels.onnxFolders);
+        }
+      }
+    }
+  });
 
   test('each runtime links to a section that names the checkpoint and the '
       'runtime', () {

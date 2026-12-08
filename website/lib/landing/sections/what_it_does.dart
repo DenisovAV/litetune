@@ -15,9 +15,14 @@ class WhatItDoes extends StatelessComponent {
   static const prepareDescription =
       'validates your data and makes a reproducible train/held-out split';
 
+  /// `convert` takes its format as a subcommand and refuses to run without
+  /// one (`cli.CONVERT_FORMAT_REQUIRED`), so the gloss names both.
   static const convertDescription =
-      'turns the result into a file LiteRT-LM can load, or a folder '
-      'onnxruntime-genai loads';
+      'convert litertlm turns the result into a file LiteRT-LM loads, '
+      'convert onnx into a folder onnxruntime-genai loads';
+
+  static const verifyDescription =
+      'compares that file or folder with the model it came from';
 
   /// The five stages and what each does, in order. `/llms.txt` lists the
   /// same pairs.
@@ -25,7 +30,7 @@ class WhatItDoes extends StatelessComponent {
     ('prepare', prepareDescription),
     ('tune', 'fine-tunes it, with the settings the export step will need'),
     ('convert', convertDescription),
-    ('verify', 'compares that file with the model it came from'),
+    ('verify', verifyDescription),
     ('bundle', 'packages it together with what the comparison found'),
   ];
 

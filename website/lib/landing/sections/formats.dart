@@ -5,8 +5,9 @@ import '../../theme/brand.dart';
 
 /// What comes out of the pipeline, and what it is compatible with.
 ///
-/// The Output row's qualifier names the second format, `convert onnx`'s
-/// folder, and says the rows under it are about .litertlm. Three more rows
+/// The Output row's qualifier names the other two outputs, `convert litertlm
+/// --for-base`'s adapter file and `convert onnx`'s folder, and says the rows
+/// under it are about .litertlm. Three more rows
 /// carry a qualifier in muted text rather than a claim: the platforms row says web is a text-only preview, the acceleration row keeps
 /// LiteRT-LM's runtime capabilities separate from the backends litetune can
 /// measure, and the models row says what has been measured end to end, which
@@ -83,7 +84,19 @@ class Formats extends StatelessComponent {
       ' — fewer have been measured end to end than export; which, and how, is '
       'on ';
 
-  static const heading = 'Output formats: .litertlm and ONNX';
+  static const heading = 'Output formats: .litertlm, .lora.tflite and ONNX';
+
+  /// What `convert litertlm --for-base` writes (README, *Decisions as LoRA
+  /// files on one base (experimental)*): an adapter for a decision checkpoint
+  /// trained with `tune --delivery adapter`, which LiteRT-LM attaches per
+  /// session to a base `convert litertlm --lora-slots` exported, for the
+  /// families that section accepts. Experimental, as its heading says.
+  /// `/llms.txt` says the same.
+  static const loraFile =
+      'an experimental .lora.tflite adapter of a decision model, which '
+      'LiteRT-LM attaches per session to one shared .litertlm base, for '
+      'FunctionGemma 270M, Gemma 3 270M/1B, Qwen 3, Qwen 2.5, MiniCPM5, '
+      'Qwen 3.5 and Gemma 4 E2B';
 
   /// What `convert onnx` writes, for which families and where it runs
   /// (README, *An ONNX folder for onnxruntime-genai*): the builder's folder,
@@ -112,7 +125,11 @@ class Formats extends StatelessComponent {
           span(classes: 'mono', [Component.text('.litertlm')]),
           Component.text(' — the format LiteRT-LM loads'),
           span(classes: 'qualifier', [
-            Component.text(' — or, with '),
+            Component.text(' — with '),
+            span(classes: 'mono', [
+              Component.text('convert litertlm --for-base'),
+            ]),
+            Component.text(', $loraFile; with '),
             span(classes: 'mono', [Component.text('convert onnx')]),
             Component.text(', $onnx; the rows below are about .litertlm'),
           ]),

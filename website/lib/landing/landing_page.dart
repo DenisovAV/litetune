@@ -7,6 +7,7 @@ import 'sections/hero.dart';
 import 'sections/nav_bar.dart';
 import 'sections/quick_start.dart';
 import 'sections/site_footer.dart';
+import 'sections/tasks.dart';
 import 'sections/what_it_does.dart';
 import 'sections/where_to_run.dart';
 import 'sections/why_it_exists.dart';
@@ -26,6 +27,7 @@ class LandingPage extends StatelessComponent {
       main_(classes: 'content', [
         const Hero(),
         const WhyItExists(),
+        const Tasks(),
         const Formats(),
         const WhereToRun(),
         const WhatItDoes(),

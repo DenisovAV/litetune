@@ -10,7 +10,9 @@ import '../../theme/brand.dart';
 /// of [commands] to be a line of README.md, and every comment to begin one, so
 /// a flag renamed there fails the site's tests instead of leaving this block
 /// quietly wrong. The README's comments explain each step at length; the ones
-/// here are their opening sentences. `bundle`, the fifth step, needs inputs this block does
+/// here are their opening sentences, plus step 2's `--dtype float32` advice
+/// for a CPU, which a reader without a GPU needs before running the line under
+/// it. `bundle`, the fifth step, needs inputs this block does
 /// not introduce, so the link to the README is where it is found.
 class QuickStart extends StatelessComponent {
   const QuickStart({super.key});
@@ -33,6 +35,7 @@ class QuickStart extends StatelessComponent {
     '                 --tokenizer google/functiongemma-270m-it',
     '',
     '# 2. Fine-tune. Chooses CUDA, then MPS on a Mac, then CPU.',
+    '#    On a CPU add --dtype float32: bfloat16 runs single-threaded there.',
     r'litetune tune --model google/functiongemma-270m-it --data data/train.jsonl \',
     '              --output-dir tuned --method lora --prompt-mode prerendered',
     '',
