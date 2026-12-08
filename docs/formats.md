@@ -271,7 +271,7 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   bytes by one quantization step. On those 20 rows the Windows int8 folder answered one
   row differently from the Mac's.
 
-## LoRA files on one base
+## LoRA files on one base (experimental)
 
 Instead of one `.litertlm` per task, a task can ship as a small LoRA file that
 LiteRT-LM 0.20.0 attaches per session to one shared base: a decision, text in and
@@ -290,16 +290,20 @@ MiniCPM5-1B on Linux: float32 parity within 2.7e-4 nats, where Gemma 3 1B's was
 script and file writer). Qwen 3.5's attention slots sit on its full-attention layers only, six of
 Qwen3.5-0.8B's 24: the other 18 are linear-attention layers without q, k, v and o.
 `export_hf` has no LoRA inputs in the litert-torch litetune pins,
-so litetune adds them in the exporter's process, the way
-google-ai-edge/litert-torch#1321 (not yet merged) does, and refuses to when the
-installed litert-torch is not the one that was written against. Gemma 4 E2B
+so litetune adds them in the exporter's process, as
+google-ai-edge/litert-torch#1321 (not yet merged) does, but on the prefill and
+decode signatures themselves: #1321 adds signatures of its own, and LiteRT-LM
+0.20.0 then applies a file in prefill and drops it in decode (MEASUREMENTS.md,
+"A file dropped in decode"). litetune refuses to add them when the installed
+litert-torch is not the one that was written against. Gemma 4 E2B
 (`google/gemma-4-E2B-it`) exports through `export_hf` too, with two differences.
 Its slots are sized layer by layer: the full-attention layers have a head size of
 512 against 256, and its last 20 of 35 layers reuse earlier layers' keys and
 values and have no k or v projection, so they get q and o slots only (200 slots
-at any rank). And its base carries the vision encoder, exported as `convert
-litertlm` exports a checkpoint trained on pictures; a picture through such a base
-was measured on a CPU outside litetune, and in no app ([Pictures](models.md#pictures)).
+at any rank). And its base carries the vision and audio encoders
+(`--task=multimodal_lm`, both checked after the export); pictures and audio clips
+through such a base are measured by `verify --lora-file` on the CPU, and in no
+app ([Pictures](models.md#pictures)).
 Other families are refused by name: Gemma 4 E4B and the
 larger variants, and Granite 4.1, have not been exported with slots.
 
@@ -388,16 +392,30 @@ the same form.
   send the prompts by to get what was measured.
 - **How verify shows the file was used.** The runtime binds zeros to an input
   the session names no file for, and answers as the base. So `verify --lora-file`
-  scores a fixed target with the file, without it and without it again, on the
-  engine that answers, and refuses a file that moves the scores by no more than
-  the repeat does. With `--float-twin` (required for a base with MLP slots) the
-  float32 base with the file is compared with the float32 reference token by
-  token on the first four held-out rows' own completions, within the family's
-  tolerance (1e-3 nats, 2e-3 for FunctionGemma's tool calls, where the float32
-  export of a merged checkpoint is itself 1.07e-3 from PyTorch). Both are measured in text sessions; for rows with a picture
-  or an audio clip the generated answers are the evidence that the file is
-  applied there. Prompts are sent the way the runtime renders them
+  prefills one token and scores the rest of a fixed text with the file, without it
+  and without it again, on the engine that answers, and refuses a file that moves
+  the scores by no more than the repeat does: everything after the first token is
+  computed by decode, so a runtime that applied the file in prefill and dropped it
+  in decode is refused (measured on a base of that shape, MEASUREMENTS.md, "A file
+  dropped in decode"). On a family whose session puts a start token first, that
+  token is prefilled with the file too; so for any task but a decision `verify`
+  also requires `--float-twin`, and compares the float32 base with the file to
+  the float32 reference token by token on the first four held-out rows' expected
+  completions, each cut to 240 characters, within 1e-3 nats (2e-3 on
+  FunctionGemma's tool path, where the float32 export of a merged checkpoint is
+  itself 1.07e-3 from PyTorch). Prompts are sent the way the runtime renders them
   (`runtime_rendered`), and only on the CPU.
+- **What is measured and what is not.** Measured on LiteRT-LM 0.20.0's PyPI wheel
+  on a CPU, rank 16, one seed and one dataset per task (MEASUREMENTS.md, "Every
+  task through a file"): text on banking77 for FunctionGemma 270M, Gemma 3 270M and
+  1B, Qwen3-0.6B, Qwen2.5-0.5B-Instruct, MiniCPM5-1B, Qwen3.5-0.8B and Gemma 4 E2B;
+  FunctionGemma 270M's tool calls on mobile-actions; decisions on emotion for the
+  same models, Qwen3.5-0.8B's not yet by the abstain rule `verify` now applies; Gemma 4 E2B's pictures on beans and audio clips on Speech Commands.
+  Not measured: the larger sizes the rules accept (Qwen3 1.7B, Qwen2.5 1.5B) as
+  files; files on the seven projections on a GPU, an NPU or in an app; tool
+  calls, pictures and audio clips through a file anywhere but the wheel on a CPU;
+  ranks other than 16. The MLP slots rest on undocumented runtime behaviour
+  (google-ai-edge/LiteRT-LM#4827).
 - **Same function in float32, not in int8.** In float32, base plus adapter
   scored as the merged model (9.5e-5 nats for a q, k, v, o file on Gemma 3
   270M; 3.5e-5 to 9.0e-4 nats for seven-projection files on six models). On an

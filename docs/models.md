@@ -23,14 +23,14 @@ with that checkpoint's conversion cost; the twelve are listed under
 | Gemma 3 270M | [yes][measurements/a-second-family-and-the-second-scorer] | yes | yes | attention, MLP | yes | no | no |
 | Gemma 3 1B | [yes][measurements/the-same-family-four-times-the-size] | yes | yes | attention, MLP | no | no | no |
 | Gemma 4 E2B | [yes][measurements/a-third-family-and-the-marker-the-vocabulary-did-not-know] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention only | no ([why][limitations/known-to-be-broken]) | `google/gemma-4-E2B-it` only | `google/gemma-4-E2B-it` only |
-| Gemma 4 E4B | no | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no ([why][limitations/known-to-be-broken]) | no | no |
+| Gemma 4 E4B | no | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base-experimental]) | no ([why][limitations/known-to-be-broken]) | no | no |
 | Qwen3 0.6B | [yes][measurements/a-fourth-family-and-the-first-that-is-not-gemma] | yes | yes | attention, MLP | yes | no | no |
 | Qwen3 1.7B | [yes][measurements/the-two-qwen-families-one-size-up] | yes | yes | attention, MLP | no | no | no |
 | Qwen2.5 0.5B Instruct | [yes][measurements/a-fifth-family-and-the-first-where-channelwise-four-bits-answered] | yes | yes | attention, MLP | yes | no | no |
 | Qwen2.5 1.5B Instruct | [yes][measurements/the-two-qwen-families-one-size-up] | yes | yes | attention, MLP | no | no | no |
 | Qwen 3.5 | [0.8B and 2B][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | no | no | no |
 | MiniCPM5 1B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | yes | no | no |
-| Granite 4.1 3B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | no | refused ([why][formats/lora-files-on-one-base]) | no | no | no |
+| Granite 4.1 3B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | no | refused ([why][formats/lora-files-on-one-base-experimental]) | no | no | no |
 
 - **`convert litertlm`**: the export flags each family needs are in the table
   under [What it knows](verify.md#what-it-knows-that-a-shell-script-does-not). The Gemma 3,
@@ -41,11 +41,12 @@ with that checkpoint's conversion cost; the twelve are listed under
 - **`convert onnx`**: a checkpoint trained on tool declarations, a decision
   checkpoint or a LoRA adapter is refused whatever its family
   ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
-- **LoRA files** carry a task of these families on one shared base: text, tool
-  calls, decisions, and for Gemma 4 E2B rows with a picture or an audio clip. Slots
+- **LoRA files** (experimental) carry a task on one shared base: text and
+  decisions for the families marked, tool calls through the runtime for
+  FunctionGemma, and rows with a picture or an audio clip for Gemma 4 E2B. Slots
   for the seven projections by default, the MLP's under attention names, which rests
   on undocumented runtime behaviour; `--lora-slot-targets attention` gives q, k, v
-  and o only, and Gemma 4 E2B takes those only ([the LoRA section](formats.md#lora-files-on-one-base)).
+  and o only, and Gemma 4 E2B takes those only ([the LoRA section](formats.md#lora-files-on-one-base-experimental)).
 - **NPU (Qualcomm)**: `convert litertlm --npu` takes the four checkpoints marked
   ([NPU targets](formats.md#npu-targets)).
 - **Pictures and audio**: rows that carry them are trained for
@@ -460,7 +461,7 @@ a reference of 0.9284 on 656 held-out clips, an int8 bundle 0.0168 below it and 
 float32 bundle 0.0183 below it.
 
 [formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]: formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx
-[formats/lora-files-on-one-base]: formats.md#lora-files-on-one-base
+[formats/lora-files-on-one-base-experimental]: formats.md#lora-files-on-one-base-experimental
 [limitations/known-to-be-broken]: limitations.md#known-to-be-broken
 [limitations/not-built-yet]: limitations.md#not-built-yet
 [measurements/a-fifth-family-and-the-first-where-channelwise-four-bits-answered]: ../MEASUREMENTS.md#a-fifth-family-and-the-first-where-channelwise-four-bits-answered

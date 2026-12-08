@@ -50,11 +50,17 @@ void main() {
 
   test('the LoRA file output is scoped as docs/formats.md scopes it', () {
     expect(Formats.heading, contains('.lora.tflite'));
-    // Every task the families take, as the section's heading no longer limits it.
-    for (final task in ['text', 'tool calls', 'decisions', 'pictures', 'audio']) {
-      expect(Formats.loraFile, contains(task));
-    }
-    expect(Formats.loraFile, isNot(contains('experimental')));
+    // Each task with the families it was measured on, and experimental as the
+    // section's heading says.
+    expect(Formats.loraFile, contains('experimental'));
+    expect(
+      Formats.loraFile,
+      contains('tool calls through the runtime for FunctionGemma'),
+    );
+    expect(
+      Formats.loraFile,
+      contains('pictures and audio clips for Gemma 4 E2B'),
+    );
   });
 
   test('the demo recording carries no score', () {
