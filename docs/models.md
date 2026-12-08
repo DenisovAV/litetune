@@ -1,0 +1,457 @@
+# What you start from: models and inputs
+
+The README's quickstart starts from text and a language model. Below: which models
+litetune takes, then the two kinds of rows that carry more than text — a picture,
+for Gemma 4 E2B and EmbeddingGemma 2, and an audio clip, for Gemma 4 E2B. The
+conditions some families carry are under [Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4);
+what was measured is in [MEASUREMENTS.md](../MEASUREMENTS.md) and on
+[litetune.dev/models](https://litetune.dev/models).
+
+## Model families
+
+### Language models
+
+One row per family and size litetune has rules for, and what each path accepts
+as the code stands. "Measured end to end" links the section of MEASUREMENTS.md
+with that checkpoint's conversion cost; the twelve are listed under
+[Limits on the numbers](limitations.md#limits-on-the-numbers).
+
+| model | measured end to end | `convert litertlm` | `convert onnx` | LoRA files | NPU (Qualcomm) | pictures | audio |
+|---|---|---|---|---|---|---|---|
+| FunctionGemma 270M | [yes](../MEASUREMENTS.md#the-headline-numbers) | yes | refused ([why](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention, MLP | refused | no | no |
+| Gemma 3 270M | [yes](../MEASUREMENTS.md#a-second-family-and-the-second-scorer) | yes | yes | attention, MLP | yes | no | no |
+| Gemma 3 1B | [yes](../MEASUREMENTS.md#the-same-family-four-times-the-size) | yes | yes | attention, MLP | no | no | no |
+| Gemma 4 E2B | [yes](../MEASUREMENTS.md#a-third-family-and-the-marker-the-vocabulary-did-not-know) | yes, the variant named | refused ([why](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention only | no ([why](limitations.md#known-to-be-broken)) | `google/gemma-4-E2B-it` only | `google/gemma-4-E2B-it` only |
+| Gemma 4 E4B | no | yes, the variant named | refused ([why](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | refused ([why](formats.md#decisions-as-lora-files-on-one-base-experimental)) | no ([why](limitations.md#known-to-be-broken)) | no | no |
+| Qwen3 0.6B | [yes](../MEASUREMENTS.md#a-fourth-family-and-the-first-that-is-not-gemma) | yes | yes | attention, MLP | yes | no | no |
+| Qwen3 1.7B | [yes](../MEASUREMENTS.md#the-two-qwen-families-one-size-up) | yes | yes | attention, MLP | no | no | no |
+| Qwen2.5 0.5B Instruct | [yes](../MEASUREMENTS.md#a-fifth-family-and-the-first-where-channelwise-four-bits-answered) | yes | yes | attention, MLP | yes | no | no |
+| Qwen2.5 1.5B Instruct | [yes](../MEASUREMENTS.md#the-two-qwen-families-one-size-up) | yes | yes | attention, MLP | no | no | no |
+| Qwen 3.5 | [0.8B and 2B](../MEASUREMENTS.md#three-more-families-granite-41-minicpm5-and-qwen-35) | yes | refused ([why](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention, MLP | no | no | no |
+| MiniCPM5 1B | [yes](../MEASUREMENTS.md#three-more-families-granite-41-minicpm5-and-qwen-35) | yes | refused ([why](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | attention, MLP | yes | no | no |
+| Granite 4.1 3B | [yes](../MEASUREMENTS.md#three-more-families-granite-41-minicpm5-and-qwen-35) | yes | no | refused ([why](formats.md#decisions-as-lora-files-on-one-base-experimental)) | no | no | no |
+
+- **`convert litertlm`**: the export flags each family needs are in the table
+  under [What it knows](verify.md#what-it-knows-that-a-shell-script-does-not). The Gemma 3,
+  Qwen3, Qwen2.5, MiniCPM5 and Granite rules name their sizes, and another size of
+  those families matches no rule and exports under the unknown-family note; the
+  FunctionGemma and Qwen 3.5 rules take any size; a bare `gemma-4` is refused
+  until you name `E2B` or `E4B`.
+- **`convert onnx`**: a checkpoint trained on tool declarations, a decision
+  checkpoint or a LoRA adapter is refused whatever its family
+  ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
+- **LoRA files** are for decision models: q, k, v and o slots, and with
+  `--lora-slot-targets all` the MLP's too, which is experimental and measured on
+  some of these only ([the LoRA section](formats.md#decisions-as-lora-files-on-one-base-experimental)).
+- **NPU (Qualcomm)**: `convert litertlm --npu` takes the four checkpoints marked
+  ([NPU targets](formats.md#npu-targets)).
+- **Pictures and audio**: rows that carry them are trained for
+  `google/gemma-4-E2B-it` and checkpoints tuned from it; another id of the
+  family is refused ([Pictures](#pictures), [Audio clips](#audio-clips)).
+
+### EmbeddingGemma 2: an embedding model
+
+EmbeddingGemma 2 is the one embedding model litetune fine-tunes, and what it
+fine-tunes it for is a decision
+([Decisions on EmbeddingGemma 2](tasks.md#decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options)).
+litetune's path is for Google's EmbeddingGemma 2
+text tower, a 270M-parameter `.litertlm`: it fine-tunes that model on a
+decision's rows and writes the result into Google's own file, so the app loads
+one `.litertlm` and calls the same `createDecider` it already does. Nothing
+ships beside it.
+
+```bash
+litetune prepare --data rows.jsonl --questions questions.json --output-dir data \
+                 --context-length 128 --base-model google/embeddinggemma-2 \
+                 --tokenizer google/embeddinggemma-2 \
+                 --tokenizer-revision 914f7f89142e33e77833254d9c9b90c3cef7303b
+
+litetune tune --model google/embeddinggemma-2 --data data/train.jsonl \
+              --decision data/decision.json --output-dir tuned
+
+litetune convert litertlm --model tuned/model --output-dir artifacts            # int4, Google's size
+
+litetune verify --model artifacts/int4/model.litertlm --reference tuned/model \
+                --data data/heldout.jsonl --with-base --json > manifest.json
+```
+
+The rows and `questions.json` are the ones in
+[Decisions](tasks.md#decisions-a-model-that-chooses-among-options), for a
+`choice` question without a `none_option`; `noul`, `score` and a
+`none_option` are refused, since the embedding decider does not define them.
+
+- **prepare** measures every row's length behind the decider's prefix
+  (`task: sentence similarity | query: `) when given the tokenizer, and writes
+  no split when one is longer than `--context-length` or the recipe's 128
+  tokens, whichever is smaller. It names any option with fewer than ten
+  training rows, and says `verify` will refuse that split: its gated decider
+  is fitted on ten per option.
+- **tune** fine-tunes the whole text tower with a throwaway classification
+  head, in float32, with the one recipe that was measured: there are no
+  training flags, and the LLM ones are refused. It runs in an environment of
+  its own (torch 2.9.1, transformers 5.19.0, sentence-transformers 6.1.0),
+  whose torch publishes Linux wheels for glibc 2.28 and later and a macOS
+  wheel for Apple Silicon only.
+- **convert litertlm** checks Google's file and the base checkpoint by their sha256,
+  maps every weight and norm of the fine-tune onto Google's graph, writes them
+  as int4 (the default, 164,626,432 bytes, Google's size) or int8
+  (300,089,344), repacks with the LiteRT-LM builder, and reads the result back
+  against Google's file byte for byte outside what it wrote. It refuses a
+  weight it cannot place rather than leave Google's in the file.
+- **verify** embeds every training and held-out row with the float32
+  fine-tune (sentence-transformers) and with the file (LiteRT-LM's
+  `EmbeddingEngine`, CPU), and with `--with-base` with Google's file too. It
+  fits the centroid decider on ten examples per option, five draws, and gates
+  on the paired accuracy difference between the fine-tune and the file: it
+  passes when every draw's upper 95 % bound is within `--max-conversion-cost`
+  (0.01), fails when any draw's lower bound is above it, and is inconclusive
+  otherwise. With the `convert.json` that `convert litertlm` wrote beside the file, it
+  refuses a file grafted from another checkpoint; without it, it says the
+  file is not tied to the reference.
+- **bundle** does not apply: the path ends at `verify`, and the app loads
+  `model.litertlm`.
+
+## Pictures
+
+### Gemma 4 E2B tuned on pictures
+
+`google/gemma-4-E2B-it` can be tuned on rows that carry a picture and still take
+pictures after `convert litertlm`. Each row is a prompt, the answer, and a picture beside
+it, PNG or JPEG:
+
+```json
+{"prompt": "Which of these does this bean leaf show: angular_leaf_spot, bean_rust or healthy? Answer with the label only.", "target": "bean_rust", "image": "leaves/0412.jpg"}
+```
+
+```bash
+litetune prepare --data rows.jsonl --output-dir split --base-model google/gemma-4-E2B-it
+litetune tune --model google/gemma-4-E2B-it --data split/train.jsonl --output-dir run
+litetune convert litertlm --model run/model --recipe dynamic_wi8_afp32 --output-dir conv
+litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/model \
+                --data split/heldout.jsonl --scorer exact-text
+```
+
+- **prepare** copies each picture byte for byte as `images/<sha256>.<ext>` and keeps rows
+  that share a picture in the same half of the split. It refuses a picture it cannot
+  decode, a format other than PNG or JPEG, more than one picture in a row, rows with
+  and without pictures in one file, and rows with pictures when `--base-model` is not
+  given: pictures are used for `google/gemma-4-E2B-it` and for EmbeddingGemma 2 only.
+  For any other model an `image` field is left out and the report says so.
+- **tune** trains LoRA on the text tower (the seven projections), with the vision and
+  audio towers and the token embeddings frozen and checked unchanged after the merge.
+  The prompt is rendered with the template the converted bundle will carry --
+  `litert-community/gemma-4-E2B-it-litert-lm` at `b3ca0d2f`, sha256 `02b3091a...`,
+  refused if it differs -- with the picture before the text, as flutter_edge_ai sends
+  it, at up to 280 soft tokens per picture. That template puts blank lines around the
+  picture where the checkpoint's own template does not, so a model tuned on the
+  checkpoint's template would be trained on a prompt the app never sends. It runs in
+  the `train-vision` environment (`train` plus `torchvision==0.20.1` and
+  `pillow==12.3.0`; the Gemma 4 image processor does not load without torchvision).
+- **convert litertlm** exports the tuned checkpoint with its vision encoder (litert-torch's
+  `image_text_to_text` task, 280 soft tokens, `max_num_patches` 2520) in the
+  `export-vision` environment (`export` plus `torchvision==0.29.2`), reads the bundle
+  back for its vision sections, image markers, budget, template and any backend
+  constraints. It adds no constraint to the vision encoder or adapter. Google's
+  own E2B bundle at `b3ca0d2f` constrains its vision adapter to the CPU; litetune
+  does not copy that constraint.
+- **verify** gives the reference each picture through the checkpoint's processor and
+  the same template, and the candidate the picture's bytes in the message shape the
+  app sends. Verify gives its candidate vision backend the value from `--backend`
+  unless the bundle's vision encoder constraints exclude it; duplicate encoder
+  sections are intersected, while an unconstrained one allows both. If a CPU request
+  meets a GPU-only encoder, verify refuses before the candidate and says to pass
+  `--backend gpu` so the GPU safeguards apply. It records encoder and adapter
+  constraints, but leaves an adapter constraint to LiteRT-LM. When the adapter
+  excludes the backend given, the manifest states the measured limitation:
+  measured on one Mac with litert-lm 0.18.0: an EmbeddingGemma 2 file whose vision
+  adapter is constrained to cpu ran with a GPU vision backend; which device the
+  adapter used was not observed. Nothing litetune reads shows which device the vision encoder
+  itself ran on.
+  GPU picture verification uses the same platform observation and software-adapter
+  refusal rules as GPU text verification. On the beans bundle, CPU text and vision
+  scored 0.8867; GPU text with CPU vision and GPU text with GPU vision both scored
+  0.8800 on 300 held-out pictures on an NVIDIA A100 under Linux with LiteRT-LM 0.18.0,
+  and both on the GPU 0.8733 on an Apple M5 Pro against its CPU's 0.8833
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#two-more-seeds-int4-and-the-gpu)). GPU vision
+  has been measured for Gemma 4 on an A100 and M5 Pro, and for EmbeddingGemma 2
+  on an M5 Pro; an outside harness also measured EmbeddingGemma 2 on Intel GPUs.
+  It has not been measured on phones, on Windows GPUs for Gemma 4, or on Linux
+  GPUs for EmbeddingGemma 2.
+
+The bundle keeps the sampler the exporter writes, TOP_P with top_k 64 and
+temperature 1.0, as litetune's text bundles get the Gemma 4 family default from
+flutter_edge_ai: an app that passes no sampler samples. `verify` sends top_k 1 in
+its place, so its number is for an app that passes top_k 1 itself; for a label like
+the one above, pass it. What has been measured is in
+[MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-e2b-tuned-on-pictures-beans).
+
+### EmbeddingGemma 2 on images
+
+The same four stages fine-tune a decider whose inputs are pictures. Each row
+names an image file instead of a state, relative to the rows file or absolute;
+a rows file is all image rows or all text rows:
+
+```
+{"image": "leaves/0001.jpg", "label": "bean_rust"}
+{"image": "leaves/0002.png", "label": "healthy"}
+```
+
+An optional string `group`, on image or text rows, keeps related rows in one
+split. Picture identity still groups identical bytes, so a duplicate picture
+shared by two named groups joins those groups. A group's split is drawn from its
+name and `--seed` alone, not from the rest of the file, so rows files prepared
+with one seed put a group they share on the same side; the sizes come out near
+the fractions asked for rather than exact. Two cases depend on the rest of the
+file: a split that would otherwise be empty takes a group from another, which
+`prepare` names among its limitations, and groups joined by a shared picture
+are placed together by the smallest name among them. `tune --tasks` refuses a
+pair of files that put one group on two sides:
+
+```
+{"image": "frames/001.png", "label": "left", "group": "run-17"}
+```
+
+```bash
+litetune prepare --data rows.jsonl --questions questions.json --output-dir data \
+                 --base-model google/embeddinggemma-2
+
+litetune tune --model google/embeddinggemma-2 --data data/train.jsonl \
+              --decision data/decision.json --vision-tokens 70 --output-dir tuned
+
+litetune convert litertlm --model tuned/model --output-dir artifacts            # int8 for images
+
+litetune verify --model artifacts/int8/model.litertlm --reference tuned/model \
+                --data data/heldout.jsonl --with-base --json > manifest.json
+```
+
+A question about pictures whose mirror image means the same -- no text, no
+HUD, no light from one side -- can say so with `mirror`: every training picture
+is also trained as its horizontal mirror, and the two options of each pair are
+exchanged on the copy. `"mirror": []` flips without exchanging; without
+`mirror` there are no copies. Each id must be one of the question's options,
+in at most one pair. Held-out pictures are never mirrored:
+
+```json
+{"type": "choice", "question": "Which way does the path turn?",
+ "options": [{"id": "left"}, {"id": "right"}, {"id": "straight"}],
+ "mirror": [["left", "right"]]}
+```
+
+`prepare` checks it, refuses it on text rows, and writes it into
+`decision.json`, where `tune` reads it.
+
+Several image questions can share one text-tower fine-tune. Prepare each
+question's rows on its own, with the same `--seed`. Each task names the
+training split and the `decision.json` beside it, as `prepare` wrote them, with
+paths relative to `tasks.json`; the held-out split is the `heldout.jsonl` there,
+and each question's `mirror` comes from its `decision.json`:
+
+```json
+{"tasks": [
+  {"name": "zones", "data": "zones/data/train.jsonl", "decision": "zones/data/decision.json"},
+  {"name": "near", "data": "near/data/train.jsonl", "decision": "near/data/decision.json"},
+  {"name": "steer", "data": "steer/data/train.jsonl", "decision": "steer/data/decision.json"}
+]}
+```
+
+```bash
+litetune tune --model google/embeddinggemma-2 --tasks tasks.json \
+              --vision-tokens 70 --output-dir tuned
+```
+
+The run uses one head and class weights per task, shuffles all tasks' training
+items together, caches a shared picture input once, and trains three epochs
+where one question trains two. `--data`, `--heldout` and `--decision` are
+refused beside `--tasks`, and so are two tasks with one name or one decision. To verify one task, pass its
+held-out file; `verify` selects the recorded task by the `decision.json` beside
+that file, and refuses a training split other than the one the task was tuned
+on. Across all tasks, a picture or supplied `group` cannot occur in training
+rows of one task and held-out rows of another; `verify` refuses the same
+leakage against the training pictures and groups recorded by `tune`. A tune of
+several questions has one measurement, with linear probes on one game's frames
+([MEASUREMENTS.md](../MEASUREMENTS.md#embeddinggemma-2-on-images-several-questions)).
+
+`questions.json` is a `choice` question without a `none_option`, as for text.
+`--context-length` and `--tokenizer` are refused for image rows: there is no
+text to measure.
+
+- **prepare** opens every picture with the Pillow `tune` trains with and
+  accepts PNG and JPEG only (an MPO file, which some cameras write, is taken at
+  its first frame; any other file of more than one frame is refused). It copies
+  each picture byte for byte into the split, as `images/<sha256>.<ext>`, and
+  never re-encodes it. Rows that give the same bytes stay in one split, so no
+  held-out row scores a picture the model was trained on; the same picture
+  under two labels is refused.
+- **tune** needs `--vision-tokens`, 70 or 140: the most soft tokens a picture
+  becomes, the budget the model is tuned at. The processor keeps the aspect
+  ratio, so a picture may take fewer: at 70, each 500×500 picture of the run
+  below took 64. The vision tower, its adapter (`embed_vision`) and the token
+  embeddings are frozen, and each picture's input is computed once and cached
+  under the output directory (`embed_image_inputs`); the rest of the text tower
+  is trained, in float32, with a throwaway classification head on the mean
+  pool, with the question's `mirror` copies when it has one. The recipe comes from unpublished runs on one task family -- game
+  frames -- on Apple's GPU and on CUDA; litetune has measured it once, below.
+- **convert litertlm** writes `artifacts/int8/model.litertlm`: Google's
+  `embeddinggemma-2-text-vision-440m.litertlm` (checked by its sha256, revision
+  `e301f74d`, or given with `--base-litertlm-440m`) with its four text-tower
+  sections replaced by the fine-tune's graft and the other seven kept as Google
+  wrote them, read back against both inputs. The weights default to int8
+  (523,173,888 bytes); `--weights int4` writes 387,710,976, Google's size. It
+  first refuses a checkpoint whose frozen tensors differ from the base's, since
+  the vision sections it keeps are computed from them. With `--npu <SoC>` (int8,
+  Linux x86-64, as for text) it also compiles the graft's text encoder as in
+  [On a Qualcomm NPU](formats.md#on-a-qualcomm-npu-convert-litertlm---npu)
+  and writes `artifacts/int8-npu-<SoC>/model.litertlm`: Google's
+  `embeddinggemma-2-text-vision-440m_Qualcomm_<SoC>.litertlm` (same revision,
+  checked by its sha256) with only its compiled text encoder replaced. The vision
+  encoder there is Google's own NPU build, and the embedder Google's int4 one.
+  `verify --backend npu` runs it on a phone with that SoC
+  ([On a Qualcomm phone](formats.md#on-a-qualcomm-phone-verify---backend-npu)); one such file has run, by hand, on a Galaxy S25
+  Ultra's NPU (SM8750), measured in [MEASUREMENTS.md](../MEASUREMENTS.md).
+  With `--npu PTL|LNL` the Intel files are written as described in
+  [On an Intel NPU](formats.md#on-an-intel-npu-convert-litertlm---npu-ptllnl-and-verify---backend-npu), and `verify --backend npu` measures them.
+- **verify** embeds every picture with the float32 fine-tune (transformers, on
+  the device `tune` would use -- CUDA or MPS when there is one, the CPU with
+  `LITETUNE_DEVICE=cpu` -- with the checkpoint's own processor at the tuned
+  budget) and with
+  the file (LiteRT-LM's `EmbeddingEngine`, each picture given as its bytes),
+  and with `--with-base` with Google's 440m file. With `--backend gpu`, on
+  macOS, Windows and Linux as for text, litetune gives the GPU backend to both
+  the text tower and vision encoder unless the file's vision encoder constraints
+  exclude it. Adapter constraints are recorded and left to LiteRT-LM. `convert litertlm`
+  writes no vision constraint; Google's E2B bundle constrains only its adapter.
+  On one Mac that verify passed on the beans
+  file at 55.8 ms per picture, against 154.5 ms with the vision encoder on the
+  CPU ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-int8-file-on-a-macs-cpu-and-gpu-and-on-windows)); it has not
+  been run with the vision encoder on a Windows or Linux GPU. It refuses a picture
+  in both splits, a reference whose soft tokens for a picture differ from the
+  count `tune` recorded (the engine reports none, so the file's count is not
+  compared), and a `convert.json` that records another budget. Nothing litetune
+  reads shows which device the vision encoder itself ran on; the manifest records
+  the backend it gave the engine. On the CPU, LiteRT-LM 0.18.0 sets no thread count for the vision encoder, so the
+  file and Google's are embedded one after the other, and on a Mac whose CPU
+  has SME2, where litetune holds LiteRT-LM to one thread, the file is embedded
+  twice and a difference between the two runs fails the harness. GPU image runs
+  also repeat the candidate and fail on a difference. The gate is
+  the one for text.
+
+In the app, the budget has to be the one tuned at. flutter_edge_ai's
+`LiteRtEmbeddingBackend(visionTokensPerImage: N)` sets it, and its default is
+140 (flutter_edge_ai_litertlm 1.17.0,
+`lib/src/embedding/litert_embedding_backend.dart`); the `.litertlm` does not
+record it, so a file tuned at 70 and loaded at the default embeds at 140:
+
+```dart
+await FlutterEdgeAi.initialize(
+  embeddingBackends: const [LiteRtEmbeddingBackend(visionTokensPerImage: 70)],
+);
+final embedder = await FlutterEdgeAi.getActiveEmbedder(supportImage: true);
+```
+
+Options' examples are then `EmbeddingInput.image(bytes)`; the task prefix
+reaches text only, and litetune trains and verifies each picture with no task
+prompt. Train on the pictures in the format the app will give (the
+flutter_edge_ai_litertlm README's `uprightAndSmall` hands the engine a PNG):
+prepare keeps the bytes it is given, and on 1005 crops from an unpublished
+fine-tune, each embedded as PNG and as JPEG, the two vectors' mean cosine was
+0.918 (0.982 on the base model).
+
+What has and has not been measured
+([MEASUREMENTS.md](../MEASUREMENTS.md#embeddinggemma-2-on-images-beans)):
+
+- One run, on beans (three options, 1,295 leaf photos, 300 held out), at 70
+  vision tokens. On the 10-shot centroid decider the float32 fine-tune scored
+  0.9287, the int8 file 0.9347, the int4 file 0.9413 and Google's 440m file
+  0.8233. Both files' gate was inconclusive: the conversion cost per draw was
+  -0.0100 to -0.0033 (int8) and -0.0167 to -0.0067 (int4), with intervals of
+  ±0.016 to ±0.023 at 300 held-out rows, wider than the 0.01 threshold. Their
+  gain over Google's file, +0.1113 (int8) and +0.1180 (int4), was resolved in
+  every draw. This was litetune's first int4 image file.
+- The same int8 file was measured first with its text tower given a Mac's GPU
+  and vision encoder given the CPU, and later through verify with both given the
+  Mac's GPU. It was also measured on the Mac's and Windows' CPUs, and its SM8750
+  file on a Galaxy S25 Ultra's NPU.
+- Not measured here: 140 vision tokens, mirrored copies (one several-question
+  run used them, in [MEASUREMENTS.md](../MEASUREMENTS.md#embeddinggemma-2-on-images-several-questions)),
+  and flutter_edge_ai on the NPU file. Through flutter_edge_ai on a Galaxy S25
+  Ultra's and a Pixel 8a's CPU the int8 file's vectors matched the host's to
+  within 1.5e-7 per value, and the k=10 decider gave the host's answer on every
+  held-out picture in all five draws ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-int8-file-through-flutter_edge_ai-on-two-phones)).
+
+## Audio clips
+
+### Gemma 4 E2B tuned on audio clips
+
+`google/gemma-4-E2B-it` can also be tuned on rows that carry an audio clip, and
+take audio after `convert litertlm`. Each row is a prompt, the answer, and a clip: a WAV
+file of 16 kHz, mono, 16-bit PCM, from 161 samples (one soft token) to 8.16 s:
+
+```json
+{"prompt": "Which one of these words is spoken in the audio clip: yes, no, up, down? Answer with the word only.", "target": "yes", "audio": "clips/0412.wav"}
+```
+
+The commands are the picture ones; nothing tells litetune the rows are audio but
+the rows themselves:
+
+```bash
+litetune prepare --data rows.jsonl --output-dir split --base-model google/gemma-4-E2B-it
+litetune tune --model google/gemma-4-E2B-it --data split/train.jsonl --output-dir run
+litetune convert litertlm --model run/model --recipe dynamic_wi8_afp32 --output-dir conv
+litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/model \
+                --data split/heldout.jsonl --scorer exact-text
+```
+
+- **prepare** reads each clip and copies it byte for byte as `audio/<sha256>.wav`.
+  It keeps rows that share a clip in the same half of the split, and a `group`
+  (a speaker, say) keeps its rows together.
+  - It refuses any other format: MP3, FLAC, float or 8-bit WAV, stereo, another
+    sample rate. LiteRT-LM would decode and resample those itself, while the
+    reference's feature extractor takes samples and assumes 16 kHz, so the two
+    sides would not hear the same thing.
+  - It refuses a clip longer than 8.16 s, the one window the exported audio
+    encoder takes. LiteRT-LM cuts a longer clip into windows encoded apart, the
+    reference encodes it whole, and that has not been measured.
+  - It refuses a file whose samples are shorter than its header says, a row with
+    both a picture and a clip, rows with and without clips in one file, and rows
+    with clips when `--base-model` is not given or names another id of the
+    gemma-4-e2b family.
+  - For a model outside that family an `audio` field is left out and the report
+    says so.
+- **tune** trains as for pictures: LoRA on the text tower, the towers and token
+  embeddings frozen and checked unchanged after the merge, the bundle's template.
+  - The turn is the text and then the clip, the order flutter_edge_ai gives Gemma 4.
+  - It trains one clip per forward.
+  - It runs in the `train-audio` environment: `train-vision` with
+    `torch==2.9.1` and `torchvision==0.24.1`. transformers 5.16.1 builds the audio
+    tower's mask with a function torch 2.5.1 does not have. This environment
+    does not install on Intel Macs or on a glibc older than 2.28: torch 2.9.1
+    publishes no wheel for either.
+- **convert litertlm** exports the audio encoder (litert-torch's `multimodal_lm` task, no
+  vision encoder) in the `export-vision` environment. It reads the bundle back for
+  its audio sections, audio markers and template.
+- **verify** gives the reference each clip's samples through the checkpoint's
+  processor. It gives the candidate the clip's bytes in the message shape the app
+  sends, with LiteRT-LM's CPU audio backend; `--backend gpu` and `--backend npu`
+  are refused for audio clips, since only the CPU audio backend has been measured.
+
+**Gemma 4 audio under eager attention.** transformers 5.16.1 inverts the audio
+tower's attention mask when the model is loaded with `attn_implementation="eager"`,
+as litetune loads Gemma 4. The mask arrives as an additive float mask, and the
+audio attention applies `logical_not` to it, so it masks every position it should
+allow and allows every one it should mask. In a spike outside litetune, the inverted mask cut an untuned E2B's
+exact-match accuracy on held-out Speech Commands clips by more than half
+([MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-e2b-tuned-on-audio-clips-speech-commands)).
+
+- `tune` and `verify`'s reference give the audio tower a bool mask and leave the
+  text tower's attention as it is.
+- Before the first row, each checks that the mask the audio attention receives is
+  bool, and that padding a clip does not move the tower's output at the clip's
+  frames. Either failure stops the run.
+- transformers 5.20.0 changed the audio attention upstream
+  (huggingface/transformers#49404). litetune's fix must go when its pin reaches
+  that release, and the padding check stops a run in which it was left behind.
+
+What has been measured is in
+[MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-e2b-tuned-on-audio-clips-speech-commands):
+a reference of 0.9284 on 656 held-out clips, an int8 bundle 0.0168 below it and a
+float32 bundle 0.0183 below it.

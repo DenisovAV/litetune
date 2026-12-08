@@ -252,8 +252,8 @@ scored what the 0.17.1 bundle scored. Up to 0.3.0 neither Qwen rule adds a templ
 template passed by the caller carries the checkpoint's template alone, as these did. **A
 Qwen3 0.6B or Qwen2.5 0.5B Instruct bundle converted by litetune 0.3.0 or earlier
 without a template of the caller's has to be converted again for an application on
-LiteRT-LM 0.18.0**, as do some litetune 0.4.0 converted (the README's *From LiteRT-LM
-0.18.0 a template is handed a list of parts* says which); what was measured is the
+LiteRT-LM 0.18.0**, as do some litetune 0.4.0 converted (*From LiteRT-LM 0.18.0 a template is handed a list of parts* in
+[docs/verify.md](docs/verify.md#what-it-knows-that-a-shell-script-does-not) says which); what was measured is the
 checkpoints at the revisions the templates name. litetune after 0.4.0 no longer
 packages those two files: at export it puts the same block in front of whatever chat
 template the converted checkpoint's own tokenizer carries. On 2026-10-11 the four
@@ -535,7 +535,7 @@ declared model type, which the text-parsing measurement cannot observe:
 | Gap between recipes | 0.0235 | 0.0031 | 0.0031 |
 
 **On a phone.** The run-A `dynamic_wi8_afp32` bundle, repacked with
-`prefer_activation_type = fp32` (see README, Limitations), on one Snapdragon
+`prefer_activation_type = fp32` (see [docs/limitations.md](docs/limitations.md#limits-on-the-numbers)), on one Snapdragon
 Galaxy S24 (`SC-51E`, Android 16), native tool path, greedy, 640 rows:
 
 | | device CPU | reference (run A) |
@@ -608,7 +608,7 @@ The headline table therefore comes from two runs, not one. `verify` reports the
 missing figure as `unavailable` with the reason, rather than deriving it from
 the two points it has — deriving it is the mistake the third point exists to
 prevent. Composing the three into a single command is the first thing on the
-list after this alpha; the README's *Limitations* records what is not wired.
+list after this alpha; [docs/limitations.md](docs/limitations.md#not-built-yet) records what is not wired.
 
 ### The same model on an NPU
 
@@ -637,7 +637,7 @@ call, one to the wrong tool named first of two calls, six to a wrong or
 missing argument in an otherwise well-formed call. On
 SM8750 the 1024→896 difference tracks the compiled prefill graph's attention
 mask crossing ~1.0 MiB (litert-torch#1184; the rule is stated under Known to
-be broken in the README); LiteRT-LM#3508 has the full table across two SoCs,
+be broken in [docs/limitations.md](docs/limitations.md#known-to-be-broken)); LiteRT-LM#3508 has the full table across two SoCs,
 Google's bundles included, and one published bundle that works above the
 line. One SoC, base weights, 20 rows: a status, not a figure.
 
@@ -766,7 +766,7 @@ Four, paraphrased:
 
 - The candidate ran on litert-lm's CPU backend. The wording these manifests carry is the
   corrected one: litert-lm's GPU backend is a different executor and this number
-  does not predict it, pointing at README's limitations section rather than
+  does not predict it, pointing at the README's limitations section (now docs/limitations.md) rather than
   quoting figures. The earlier wording, which this run predates, said published
   reports put the GPU backend materially below CPU on identical artifacts. That
   was true of bundles without the GPU activation key and not of bundles with it:
@@ -1226,8 +1226,7 @@ that commit; its sha256 is with the run) ran the unconstrained copy.
   was right on three of four, the GPU on none.
 - The Mac's CPU and the Xeon's gave 8 different replies of 300 (0.8833 against 0.8867).
   The Mac's CPU ran at 8 threads; on a CPU with SME2 LiteRT-LM's results depend on
-  the thread count, which is why `verify` holds it to one there (README, *Which
-  runtime each version measures on*).
+  the thread count, which is why `verify` holds it to one there ([docs/reference.md](docs/reference.md#which-runtime-each-version-measures-on)).
 - On the Mac the GPU took a median 493 ms per picture and the CPU 1,287 ms, one run
   after the other. The A100's times are not given: a tune ran on the same GPU.
 
@@ -1307,13 +1306,12 @@ litetune (standalone scripts; transformers 5.16.1, `google/gemma-4-E2B-it` at
 `3e22461f`), the untuned checkpoint scored 0.1771 exact match on its 700 held-out
 Speech Commands clips with the audio attention mask transformers builds under eager
 attention, and 0.4171 with that mask made bool: −0.2400 ±0.0406, resolved. The bool
-mask is what `tune` and `verify`'s reference give the audio tower (README, *Gemma 4
-E2B tuned on audio clips*).
+mask is what `tune` and `verify`'s reference give the audio tower ([docs/models.md](docs/models.md#gemma-4-e2b-tuned-on-audio-clips)).
 
 **Tune.** LoRA r16/α32 on the seven projections of the text tower (205 modules,
 24,158,208 trainable parameters), lr 2e-4, 2 epochs, batch 8 as micro-batches of
 one clip, bfloat16, the audio tower's attention mask fixed for transformers 5.16.1
-(README, *Gemma 4 E2B tuned on audio clips*).
+([docs/models.md](docs/models.md#gemma-4-e2b-tuned-on-audio-clips)).
 
 - Each clip became 8 to 25 soft tokens.
 - The padding check on the first clip moved the audio tower's output by 3.5e-6 in
@@ -2178,7 +2176,7 @@ measurement could see, because the text scorer finds `call:` anywhere:
 `google/gemma-3-270m-it` at `ac82b4e8`, trained to answer a question about a
 text with one of a fixed list of options and scored the way flutter_edge_ai's
 proposed `createDecider` is to use it: every option's log-probability through
-the runtime, with no generation (the README's *Decisions* section). Four
+the runtime, with no generation ([docs/tasks.md](docs/tasks.md#decisions-a-model-that-chooses-among-options)). Four
 tasks, each one question over its own options. Every row of each dataset was
 used, split by `prepare` (seed 0) into the sizes of the dataset's own splits:
 

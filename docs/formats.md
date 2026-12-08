@@ -1,0 +1,618 @@
+# What you ship: formats, delivery, NPU targets
+
+In reading order:
+
+- a `.litertlm` for LiteRT-LM, one per recipe: the primary output;
+- an ONNX folder for onnxruntime-genai, the other format;
+- a decision delivered as a LoRA file on one shared `.litertlm` base;
+- a file compiled for an NPU: a language model's generation bundle for a Qualcomm
+  NPU, for four checkpoints, and an EmbeddingGemma 2 file for a Qualcomm or an
+  Intel NPU;
+- `towers`, which drops Gemma 4's vision and audio towers from a bundle or adds
+  them.
+
+## A `.litertlm` bundle for LiteRT-LM: `convert litertlm`
+
+The primary output, and the one both walkthroughs make: one `.litertlm` per
+recipe, under `<output-dir>/<recipe>/`, its path printed in `convert litertlm`'s
+summary. LiteRT-LM loads it natively on Android, iOS, macOS, Linux and Windows, on
+the CPU or the GPU; which apps load it is under
+[Load it in your app](apps.md#load-it-in-your-app). A file compiled for an NPU is a
+different one: [NPU targets](#npu-targets).
+
+**What litetune puts into it** beside the weights the recipe quantised, each
+explained under [What it knows](verify.md#what-it-knows-that-a-shell-script-does-not):
+
+- the export flags its family needs, among them the model type that gives
+  FunctionGemma its tool-call channel and a chat template the runtime can
+  execute; every bundle's template is checked after export to hold a LiteRT-LM
+  conversation past its first message, and a bundle that does not, or could not
+  be checked, says so in `convert litertlm`'s report;
+- for a checkpoint with a SentencePiece `tokenizer.model`, a SentencePiece
+  tokenizer section rather than an HF one, which would lose FST-constrained
+  decoding: `tune` copies the file back beside the checkpoint and records in
+  `metrics.json` whether it managed to;
+- `prefer_activation_type = fp32`, which `convert litertlm` writes into every
+  bundle that does not already declare one: without it the GPU text executor
+  computes in F16, which in the runs measured gave `<pad>` floods and other
+  invalid replies while the engine reported success. A bundle that could not be repacked
+  is named in the limitations
+  ([Limits on the numbers](limitations.md#limits-on-the-numbers));
+- for a Gemma 4 E2B tuned on pictures or audio clips, its vision or audio
+  encoder ([Pictures](models.md#pictures), [Audio clips](models.md#audio-clips)).
+
+**What travels beside it.** A bundle is model, declarations, contract and report,
+because the last three cannot be recovered from the file: `bundle`
+([the tool-calling example](tasks.md#a-tool-calling-model-and-the-bundle-step))
+writes the tool declarations as `declarations.json`, and a `contract.json` with
+the prompt mode the model must be called in, its stop tokens, the base model and
+its revision. The wrong prompt mode produces a fluent wrong answer, not an error.
+For a decision model `bundle` writes the question, the options and the
+calibration into the `.litertlm` itself, and only after a `verify` that passed or
+was inconclusive ([Decisions](tasks.md#decisions-a-model-that-chooses-among-options)).
+
+**What `verify` checks.** It runs the file on LiteRT-LM, on this machine's CPU or,
+with `--backend gpu`, its GPU, against the float twin on the held-out rows. In
+`runtime_rendered` it first checks that the runtime renders every held-out prompt
+to the reference's token ids; then it reports the conversion cost with its interval and
+gives the verdict as the exit code ([Exit codes](reference.md#exit-codes)). With tool
+declarations, for a family whose runtime renders them, it asks the runtime for
+structured calls, with constrained decoding off and on ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
+The conditions are under [Limits on the numbers](limitations.md#limits-on-the-numbers).
+
+### Recipes
+
+The recipes are
+[AI Edge Quantizer](https://github.com/google-ai-edge/ai-edge-quantizer)'s,
+applied by `litert-torch export_hf` during `convert litertlm`, and `--recipe` passes a
+name litetune does not know straight through to it. litetune defines exactly one
+of its own, shipped as a quantizer recipe file inside the package; what it adds
+to the rest is a measurement of what each costs on your task. The costs below
+were taken on litert-lm 0.16.1, the runtime 0.1.x pins, and the four-bit rows
+give 0.17.1's beside them, the runtime litetune 0.2.0 – 0.3.0 pin. The two runs
+differ in runtime, transport and possibly CPU; see
+[MEASUREMENTS.md](../MEASUREMENTS.md#four-bits-on-litert-lm-0171) for both.
+
+| recipe | |
+|---|---|
+| `dynamic_wi8_afp32` | the toolchain's default; its own docstring warns quality "may suffer" |
+| `weight_only_wi8_afp32` | dequantizes before compute, so slower by an unmeasured amount |
+| `dynamic_wi4_afp32` | 4-bit channelwise. On 0.16.1 refused on three of the four models measured — a leaked `<bos>` on gemma-3-270m, degenerate repetition on Qwen3 and, past the gate, on 65 of 600 rows on gemma-3-1b — and on Qwen2.5-0.5B it ran all 600 and cost +0.2567, a third of the model's accuracy. On 0.17.1 the same three refused, all for repetition, and Qwen2.5-0.5B cost +0.2683 |
+| `weight_only_wi4_afp32` | 4-bit channelwise, dequantised before compute. On 0.16.1 refused on all four, and always the same way: prompts that never finished; on Qwen2.5-0.5B the gate opened and one generation of 600 still hit litetune's 300 s per-prompt limit. On 0.17.1 the other three refused again, and Qwen2.5-0.5B cost +0.2500 against its float 0.7700, the transport no longer cutting a single prompt at 300 s but giving the split 300 s per prompt as one budget |
+| `dynamic_wi4b32_afp32` | 4-bit in blocks of 32. Reached a score on all four; cost +0.0350 on a tuned Qwen3-0.6B, +0.0767 on a tuned Qwen2.5-0.5B, +0.0883 on a tuned gemma-3-1b and +0.3483 on a tuned gemma-3-270m on 0.16.1, and +0.0283, +0.0767, +0.0833 and +0.3650 on 0.17.1 |
+| `dynamic_wi4b32_emb8_afp32` | litetune's own: those weights with int8 embeddings. +0.0550, +0.0917, +0.0883 and +0.3200 on the same four on 0.16.1, and +0.0500, +0.0833, +0.0783 and +0.4067 on 0.17.1 |
+
+`--recipe` has no default. A sweep of one is not a comparison. **At four bits,
+on litert-lm 0.16.1, every model measured here lost accuracy the sample
+resolves, and how much does not follow from its family or its parameter count:
+3.50 points on Qwen3-0.6B, 7.67 on Qwen2.5-0.5B, 8.83 on Gemma 3 1B and 34.83 on
+the 270M** — see [MEASUREMENTS.md](../MEASUREMENTS.md) for the intervals, the
+refusals and what those numbers do not establish.
+
+## An ONNX folder for onnxruntime-genai: `convert onnx`
+
+```
+litetune convert onnx --model ./tuned/model --train-metrics ./tuned/metrics.json \
+                 --recipe fp32 --recipe int8 --output-dir ./onnx
+litetune verify --model ./onnx/int8 --reference ./tuned/model --data ./prepared/heldout.jsonl \
+                --scorer exact-text
+```
+
+- **Writes** one folder per recipe, `onnx/fp32/` and `onnx/int8/`, laid out the way
+  onnxruntime-genai's model builder lays it out: `genai_config.json`, `model.onnx`,
+  `model.onnx.data`, the tokenizer files and the chat template, plus a `convert.json` with
+  every file's sha256. That folder is what `og.Model(folder)` loads, and the layout
+  flutter_edge_ai's ONNX package reads; no folder has been run in flutter_edge_ai.
+- **Built by** onnxruntime-genai 0.20.0's model builder for the CPU, in an environment of
+  its own (`onnx-export`: torch 2.15.0, transformers 5.26.0, onnxruntime 1.32.0); Python
+  3.11–3.14.
+- **Recipes:** `fp32` and `int8` (the builder's `-p int8`), and no default. `int4` is
+  refused: the builder's default int4 (RTN, block 32) cost a tuned gemma-3-270m-it 0.2583
+  exact match on banking77, resolved, in a research run before this command existed
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).
+- **Families:** gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B,
+  Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, from a local directory, each checked
+  against its own `config.json`. Refused with the reason: MiniCPM5 (onnxruntime-genai's
+  tokenizer rejects its tokenizer), FunctionGemma and any checkpoint trained with tool
+  declarations (onnxruntime-genai's template engine fails on tools), Qwen 3.5, Gemma 4,
+  EmbeddingGemma 2, decision checkpoints, LoRA adapters, a checkpoint trained on
+  pre-rendered prompts. The reasons for MiniCPM5, FunctionGemma, Qwen 3.5 and Gemma 4 were
+  observed on 2026-12-06 ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).
+  `convert litertlm`'s own flags are not `convert onnx`'s: its parser rejects them.
+- **Nothing local in the folder.** A tuned Gemma 3's `tokenizer_config.json` reached the
+  builder's folder with the absolute path of its tokenizer model (`vocab_file`); convert
+  removes that key, and refuses to publish a folder in which any file names a local path it
+  knows: the checkpoint's, the base model's, the output's or the home directory. A folder is
+  published whole or not at all.
+- **`genai_config.json` keeps the builder's sampling settings** (a Gemma 3 folder samples,
+  top_k 64), because that is what an app reads. `convert.json` names them, and where they
+  differ from the checkpoint's `generation_config.json` (Qwen2.5's `repetition_penalty` 1.1
+  arrives as 1.0).
+- **verify** recognises the folder by its `genai_config.json` and runs it through
+  onnxruntime-genai on the CPU as the candidate, against the same float reference as a
+  `.litertlm`: greedy, every search setting of the folder pinned to its greedy value, the
+  prompt rendered by the folder's own template and tokenizer and checked token for token
+  against transformers', and the generated ids decoded by the reference's own call, because
+  onnxruntime-genai's decoder drops special tokens. `--backend` other than `cpu`, decision,
+  embedding, tool and picture checks are refused for a folder.
+- **Measured:** banking77 fine-tunes of gemma-3-270m-it and Qwen2.5-0.5B-Instruct, 600
+  held-out rows: fp32 gave the reference's text on every row, int8's cost did not resolve
+  on either ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).
+  gemma-3-1b, Qwen 3 and Qwen2.5-1.5B were not measured on this path.
+- **Windows:** `convert onnx` and `verify` of its folders run on Windows x64, unlike
+  `convert litertlm`: every pin of both environments installs there. On a Panther Lake
+  laptop under Windows 11 with Python 3.12, a tuned gemma-3-270m-it converted at fp32 and
+  int8 and both folders verified on 20 held-out rows
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)). The folder is
+  not byte-identical to one built on a Mac: the rotary tables the builder computes differ
+  by at most one float32 step, and 146 of an int8 folder's 435,814,400 quantized weight
+  bytes by one quantization step. On those 20 rows the Windows int8 folder answered one
+  row differently from the Mac's.
+
+## Decisions as LoRA files on one base (experimental)
+
+Instead of one `.litertlm` per task, a decision can ship as a small LoRA file
+that LiteRT-LM 0.20.0 attaches per session to one shared base. On Gemma 3 270M
+at rank 16 the int8 base is 285 MB and each task's file 6 MB. A task merged
+through litetune's usual exporter (`export_hf`) is 456 MB; the same weights
+merged through the slotted base's converter (`--lora-slots 0`) are 284.3 MB, so
+the smaller size of one task is the exporter's doing. What LoRA delivery saves
+is every further task's copy of about 285 MB. Accepted for FunctionGemma 270M
+and Gemma 3 270M and 1B, exported through litert-torch's Gemma 3 builder, and
+for Qwen 3, Qwen 2.5, MiniCPM5 and Qwen 3.5, exported through `export_hf` as
+`convert litertlm` exports them (measured on Qwen3-0.6B, Qwen2.5-0.5B-Instruct and
+MiniCPM5-1B on Linux: float32 parity within 2.7e-4 nats, where Gemma 3 1B's was
+2.8e-4; Qwen3.5-0.8B's, within 5.7e-5 nats, was measured with the spike's own slots
+script and file writer). Qwen 3.5's attention slots sit on its full-attention layers only, six of
+Qwen3.5-0.8B's 24: the other 18 are linear-attention layers without q, k, v and o.
+`export_hf` has no LoRA inputs in the litert-torch litetune pins,
+so litetune adds them in the exporter's process, the way
+google-ai-edge/litert-torch#1321 (not yet merged) does, and refuses to when the
+installed litert-torch is not the one that was written against. Gemma 4 E2B
+(`google/gemma-4-E2B-it`) exports through `export_hf` too, with two differences.
+Its slots are sized layer by layer: the full-attention layers have a head size of
+512 against 256, and its last 20 of 35 layers reuse earlier layers' keys and
+values and have no k or v projection, so they get q and o slots only (200 slots
+at any rank). And its base carries the vision encoder, exported as `convert
+litertlm` exports a checkpoint trained on pictures; a picture through such a base
+was measured on a CPU outside litetune, and in no app ([Pictures](models.md#pictures)).
+Other families are refused by name: Gemma 4 E4B and the
+larger variants, and Granite 4.1, have not been exported with slots.
+
+```bash
+# Once per base model, recipe and rank: a base with LoRA inputs. Its revision
+# is the Hub commit it was exported from, `base_model_revision` in
+# bases/dynamic_wi8_afp32/<base>.json.
+litetune convert litertlm --model google/gemma-3-270m-it --lora-slots 16 \
+                 --recipe dynamic_wi8_afp32 --output-dir bases
+
+# Per task: train an adapter on that revision, write it for that base, verify, bundle.
+litetune tune --model google/gemma-3-270m-it --revision <revision> \
+              --data data/train.jsonl --decision data/decision.json \
+              --method lora --delivery adapter --output-dir tuned
+litetune convert litertlm --model tuned/adapter --for-base bases/dynamic_wi8_afp32/<base>.litertlm \
+                 --output-dir adapters
+litetune verify --model bases/dynamic_wi8_afp32/<base>.litertlm \
+                --lora-file adapters/<task>.<8hex>.lora.tflite --reference tuned/model \
+                --data data/heldout.jsonl --calibration data/calibration.jsonl --json > manifest.json
+litetune bundle --output-dir bundle --model bases/dynamic_wi8_afp32/<base>.litertlm \
+                --lora-file adapters/<task>.<8hex>.lora.tflite --verify-manifest manifest.json \
+                --base-model google/gemma-3-270m-it --base-model-revision <revision>
+```
+
+Each adapter file is named `<task>.<8hex>.lora.tflite`: `<task>` is the name of
+the tune run's output directory (`tuned` above, so name it after the task) and
+the hex the start of the file's sha256. `bundle` writes its copy under a name of
+the same form.
+
+- **Training targets.** LiteRT-LM names LoRA inputs for attention only, so
+  `--delivery adapter` trains q, k, v and o, where the merged path trains all
+  seven projections. On banking77 and CLINC150 that cost 2 to 8 points of the
+  float32 reference's accuracy. For FunctionGemma, Gemma 3, Qwen 3, Qwen 2.5,
+  MiniCPM5 and Qwen 3.5 (Gemma 4 E2B gets attention slots only),
+  `--adapter-targets all` together with `convert litertlm --lora-slot-targets all`
+  adds the MLP's gate, up and down under attention names with indices past the
+  last layer. Measured on real checkpoints for Gemma 3 270M, Qwen3-0.6B and
+  Qwen3.5-0.8B; for Qwen 2.5 and MiniCPM5 only on tiny random models; for
+  FunctionGemma and Gemma 3 1B not at all.
+  LiteRT-LM 0.20.0 binds those by name and size, but that is undocumented
+  behaviour, so `verify` then requires `--float-twin`. On Qwen 3.5 an attention
+  adapter reaches q, k, v and o of the six full-attention layers alone, so train
+  it with `--adapter-targets all`: that is the seven projections litetune's
+  merged Qwen 3.5 run trains. Gemma 4 E2B takes attention adapters only: its
+  KV-shared layers have an MLP twice as wide as the others, and no base with
+  MLP slots has been exported for it, so `--adapter-targets all` and
+  `--lora-slot-targets all` are refused for it.
+- **Pictures.** `tune --delivery adapter` refuses rows that carry a picture:
+  `verify --lora-file` measures a file on decision rows, and a decision on
+  picture rows is refused. The runtime itself applies a Gemma 4 E2B LoRA file in
+  a session that is sent a picture (beans, measured outside litetune; see
+  MEASUREMENTS.md).
+- **Matching.** The base carries a `litetune.lora_base` section and the adapter
+  a `litetune.adapter` entry. `convert litertlm --for-base` refuses an adapter whose
+  base model, revision, rank, targets or layers do not fit the base (the
+  revision is read from the tune run's `model/litetune.json` beside the
+  adapter, and a run that recorded none is refused). `verify`
+  and `bundle` refuse a file whose lineage, slots, rank or source run differ
+  (the source run: the PEFT adapter the reference merged), or whose
+  calibration was measured on another build of the base. The runtime checks
+  only each tensor's byte size and the rank, and fills an input the file has
+  no tensor for with zeros.
+- **The decision lives in the adapter.** The base is shared, so `bundle
+  --lora-file` writes the question, the options and the calibration into a copy
+  of the adapter, and only when `verify` passed or was inconclusive.
+- **Same function in float32, not in int8.** In float32, base plus adapter
+  scored as the merged model (9.5e-5 nats). On an int8 base the merged model
+  quantises W + BA, while the adapter adds a float32 BA to a quantised W. On
+  Gemma 3 270M, over four int8 comparisons, the adapter's accuracy was within 2
+  points of the merged model's; the largest gap on any family was Gemma 4 E2B's
+  on banking77, 3.0 points on 100 rows.
+- **Runtime.** The LoRA works in Google's PyPI wheel and in litertlm_dart
+  0.20.1, whose native libraries carry a backport that loads a text LoRA
+  (`ConversationConfig.loraConfig`, `EngineConfig.loraRank`). Through
+  litertlm_dart, with Gemma 3 270M, in a plain Dart program on a Mac's CPU and in a Flutter
+  app on a Galaxy S25 Ultra's CPU and GPU, base plus adapter scored as the merged model
+  in float32 (within 7.1e-5 nats), and in float32 on the CPU gave the same
+  answers on every row. On that phone's GPU litertlm_dart 0.20.1 wrote its
+  weight cache beside the model, so a model in a directory the app cannot write
+  needed `EngineConfig.cacheDir`. An app
+  whose LiteRT-LM is built from the public v0.20.0 source does not get the
+  adapter applied: that source answers a text LoRA with "Lora is not
+  supported." (`resource_manager.cc`). How an app or plugin on such a build
+  surfaces that error has not been checked. `verify --lora-file` runs on the
+  CPU only and refuses the GPU, and a base with slots is not compiled for an
+  NPU.
+
+Measured in [MEASUREMENTS.md](../MEASUREMENTS.md#decisions-as-lora-files-on-one-base):
+parity, accuracy on three tasks, sizes, switching between adapters, and the
+same files through litertlm_dart on a Mac and a phone. With
+4 CPU threads, a session that prefills one short prompt and scores one target
+took 51 ms once its adapter had been used.
+
+## NPU targets
+
+`convert litertlm --npu <SoC>` writes one file per SoC, and `--npu` repeats to
+compile for several SoCs of one vendor in one run (Qualcomm and Intel compile on
+different hosts, so a mix is refused): a generation bundle for a Qualcomm NPU, for the four
+language-model checkpoints it accepts (below), and an EmbeddingGemma 2 file for a
+Qualcomm or an Intel NPU. A Qualcomm compile runs on Linux x86-64, an Intel one on
+Windows x64. `verify --backend npu` measures what it wrote on the device.
+
+### A generation bundle for a Qualcomm NPU: `convert litertlm --npu`
+
+```
+litetune convert litertlm --model ./tuned/model --output-dir ./out --npu SM8750 \
+                 --calibration-data ./prepared/train.jsonl
+```
+
+- **Writes** `out/npu-SM8750/model.litertlm` and its own `convert.json` — the file's
+  sha256, the SoC, the cache length, the calibration set's length range, the exporter
+  flags and the toolchain versions — instead of the CPU/GPU bundles. `--npu` repeats for
+  SM8550, SM8650, SM8750 and SM8850; every SoC is compiled before any is published, and
+  each SoC's directory is created new and written whole.
+- **Families:** `gemma-3-text` (270M), `qwen-3` (0.6B), `qwen-2.5` (0.5B) and `minicpm5`
+  (1B), the families and sizes whose bundles have run on an SM8750 NPU through these stages
+  (how, under *What it cannot check*). A checkpoint is sized by the parameters in its own
+  safetensors besides the output layer, within 1% of its family's measured count (room for
+  added tokens), and by its name only when it has none; a larger size of the same family
+  is refused, as is any other family — Gemma 4 and Qwen 3.5 with the defect that stops
+  them, FunctionGemma because tool prompts have not been measured on this toolchain.
+  **Generation only:** a decision checkpoint is refused —
+  option scoring rewinds the session to the prompt once per option, and LiteRT-LM's NPU
+  executor rolls back one token only.
+- **How:** litert-torch's `npu_export` stages — export with a split KV cache, prefill
+  128 and `--cache-length` (default 1024), the family's own exporter flags; static-range
+  calibration; A16W8 quantization; the Qualcomm compile per SoC.
+- **Calibration decides the longest prompt it serves.** Half the 64 calibration prompts
+  are the data's own, half are packed from its examples up to `--cache-length` minus 128
+  tokens for the reply; each is rendered once with the template the bundle carries, its
+  text handed over as text parts the way LiteRT-LM hands it, and decoded for up to 128
+  steps, stopping at a stop token. The report records how many steps the
+  replies ran (`calibration.decode`), and when they fell short of 128 says that longer
+  replies reach positions the calibration saw less often or not at all. The longest prompt
+  must come within one prefill chunk (128 tokens) of that limit, or the run is refused.
+  A bundle calibrated on short prompts answered two-chunk prompts
+  and turned five-chunk ones into repetition; calibrated on prompts that long, the same
+  model answered them, and the boundary sat at the longest calibration prompt. The report
+  names that length (`longest_calibrated_tokens`); do not serve longer prompts. A training
+  prompt longer than the limit is refused — raise `--cache-length` (a multiple of 128 from
+  256 to 4096; only 1024 has run on a device, and any other carries a limitation).
+- **How long a reply holds is per family, and 128 tokens is not it.** The 128 tokens the
+  cache keeps free are a reservation. On an SM8750 NPU, Gemma 3 270M held to
+  classification-length answers (about five tokens) and turned most 128-token replies into
+  repetition; none of Qwen3-0.6B's replies of up to 128 tokens repeated itself;
+  MiniCPM5-1B's 128-token replies found what float32's found but left its wording early,
+  and one looped; the Qwen2.5 fine-tune was measured on its labels only. Each
+  report carries its family's line
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#llms-on-a-qualcomm-npu)).
+- **A fix of the exporter's output:** the prefill graph never reads the last layer's KV
+  cache, so the quantizer leaves those two inputs FLOAT32 where every other graph has
+  INT16, and the bundle does not load (Qwen and MiniCPM; Gemma 3 loads anyway, for a
+  reason not traced). litetune gives the two unused inputs their decode twins' type before
+  packing, and refuses a compiled bundle whose KV inputs are not all INT16.
+- **Linux x86-64 only**, with `libc++1`, `libatomic1` and `libvulkan1`; the first run builds the
+  `npu-llm` environment (the export pins plus Qualcomm's SDK, which downloads QAIRT
+  2.50.0.260828). On 32 vCPUs stages 1–3 took 4–8 min for a model whose calibration replies
+  stop early and 28–69 min for one that thinks through all 128 calibration steps (MiniCPM5,
+  Qwen3); each compile took 1–3 min.
+- **What it checks:** each compiled file's prefill/decode graph has exactly the `prefill_128`
+  and `decode` signatures and its aux graph the two mask signatures, each one `DISPATCH_OP`;
+  both graphs carry the SoC's stamp, the file names its QAIRT build, and its metadata,
+  tokenizer, chat template and stop tokens are the file's before the compile; every KV
+  input is INT16 with one quantization across graphs. A compiled file that fails any of
+  these, or cannot be read, fails the run.
+- **What it cannot check:** what a device does with the file — LiteRT-LM's CPU and GPU
+  cannot run its `DISPATCH_OP`s. `verify --backend npu` measures it on a phone (below). On a
+  device, only SM8750 has run such bundles: one Galaxy S25 Ultra, bundles of all four
+  families built by this path, and a banking77 fine-tune of each measured by `verify`
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#llms-on-a-qualcomm-npu)). For SM8550, SM8650 and
+  SM8850 the compiled files were only compared, in structure, with Google's gemma-3-270m-it
+  NPU files; none has run, and each of those bundles says so in its report.
+
+#### Measuring it on the phone: `verify --backend npu`
+
+```
+litetune verify --model ./out/npu-SM8750/model.litertlm --reference ./tuned/model \
+  --data ./prepared/heldout.jsonl --scorer exact-text --backend npu
+```
+
+The phone, the runner build and the clean-up are those of
+[the EmbeddingGemma 2 phone path](#on-a-qualcomm-phone-verify---backend-npu): a phone with
+the file's SoC that `adb` reaches, the runner APK built from `runners/android`, a directory
+of the run's own on the phone and nothing left there afterwards (what could not be removed
+is a limitation of the run). The runner drives LiteRT-LM 0.18.0's Engine and Conversation C
+API from the same `native-v0.18.0-h` archive; the float reference runs here, as it does for
+`--backend cpu`, and both are scored the same way, with the same paired interval.
+
+- **Every prompt, twice on the phone:** first rendered through the bundle's template and
+  tokenized as prefill tokenizes it, for the rendering check, which compares those ids and
+  the prefill count the runtime reports with the reference's on every prompt; then sent on
+  a conversation of its own with `top_k` 1 and the decoding cap. With declarations the tool
+  path runs both decoding modes, constrained decoding off and on, as on the CPU.
+- **Proof it ran on the NPU:** the runner's logcat must show `prefill_128`, `decode` and
+  both mask signatures each initialised with a QNN context, with the dispatch, QNN and the
+  HTP Skel from the runner's own APK; otherwise the run is not scored.
+- **Per row:** the manifest records milliseconds per prompt on the phone, from creating
+  its conversation to closing it.
+- **Refused before the phone is used:** a decision checkpoint (option scoring rewinds to
+  the prompt, and the NPU executor rolls back one token only), rows with pictures,
+  pre-rendered prompts and `--lora-file`. A prompt longer than the bundle's longest
+  calibration prompt is a limitation of the run.
+- **Measured:** banking77 fine-tunes of gemma-3-270m-it, Qwen3-0.6B, Qwen2.5-0.5B-Instruct
+  and MiniCPM5-1B on one Galaxy S25 Ultra (SM8750), 600 held-out rows each
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#verify---backend-npu-on-sm8750-a-banking77-fine-tune-of-each-family-2026-12-05)).
+  The tool path's two modes ran on that phone's NPU; no tool-calling model was measured
+  there.
+
+### EmbeddingGemma 2 on NPUs
+
+#### On a Qualcomm NPU: `convert litertlm --npu`
+
+Google's NPU files of EmbeddingGemma 2 hold the text encoder compiled for one SoC, so
+the graft has nothing to rewrite in them. `--npu` compiles the int8 graft's encoder
+instead, once per SoC, and keeps everything else of the graft:
+
+```
+litetune convert litertlm --model ./tuned/model --output-dir ./out --weights int8 --npu SM8750
+```
+
+- **Writes** `out/int8/model.litertlm` (the CPU/GPU file, as without `--npu`) and
+  `out/int8-npu-SM8750/model.litertlm` with its own `convert.json`, which names the
+  file's sha256, the SoC it is stamped for, the QNN context, the QAIRT build and the
+  graft it came from. `--npu` repeats; the SoCs are SM8550, SM8650, SM8750 and SM8850,
+  the four Google publishes NPU files for. Publishing starts once every SoC has compiled.
+  Each SoC's directory is then created new and written whole, model and report; a
+  failure stops the SoCs after it, nothing written is removed, and the main
+  `convert.json` says, from what is on disk, which SoCs were published and which
+  directories were written in part.
+- **int8 only.** The int4 encoder's int4 FULLY_CONNECTED ops stay on the CPU (194
+  partitions per signature), and that file did not load on a phone's NPU.
+- **Linux x86-64 only**, with the Debian packages `libc++1` and `libatomic1`. The first
+  run builds the `npu-qualcomm` environment, which downloads Qualcomm's QAIRT
+  2.50.0.260828 while it installs ai-edge-litert-sdk-qualcomm 2.3.0. A compile took
+  215–321 s per SoC on 32 vCPUs.
+- **What it checks:** every signature (128, 256, 512 and 1024 tokens, Google's four)
+  compiled to one `DISPATCH_OP`, all of them over one QNN context no larger than twice
+  the encoder's weight bytes, stamped for the SoC, its inputs and outputs unchanged; the
+  file read back section by section. The size bound is evidence of weight sharing, not
+  proof: the int8 graft's context was 1.24x its weights compiled with weight sharing and
+  4.29x without.
+- **What it cannot check here:** LiteRT-LM's CPU and GPU cannot run a `DISPATCH_OP`,
+  so `verify` on this machine refuses such a file; `verify --backend npu` runs it on a
+  phone with that SoC ([below](#on-a-qualcomm-phone-verify---backend-npu)),
+  with flutter_edge_ai's LiteRT-LM build and the QAIRT 2.50 runtime; an older runtime
+  was not tried.
+- **Measured once:** an SM8750 file of the banking77 fine-tune ran on a Galaxy S25
+  Ultra's NPU at a median of 9.6–10.3 ms per text over two runs, and its 10-shot centroid decider scored 0.9316
+  against 0.9312 for the float32 reference ([MEASUREMENTS.md](../MEASUREMENTS.md#embeddinggemma-2-on-a-qualcomm-npu)).
+  No other SoC's file has run on a device.
+
+#### On an Intel NPU: `convert litertlm --npu PTL|LNL` and `verify --backend npu`
+
+`--npu` takes Intel's Panther Lake (`PTL`) and Lunar Lake (`LNL`) beside the Qualcomm
+SoCs above. Both run on the Windows x86-64 machine you run litetune on: the compile on any
+such machine, no NPU needed; the measurement on one with the NPU the file was compiled for:
+
+```
+litetune convert litertlm --model ./tuned/model --output-dir ./out --weights int8 --npu PTL
+litetune verify --model ./out/int8-npu-PTL/model.litertlm --reference ./tuned/model \
+  --data ./split/heldout.jsonl --backend npu --with-base
+```
+
+- **The machine:** Windows x86-64; Python 3.12 exactly for `convert litertlm`: its compile
+  environment pins numpy 2.5.4, which has no wheel below 3.12, and its pack environment
+  numpy 2.0.2, which has none from 3.13; network access to PyPI and OpenVINO's archive
+  (`convert litertlm`) and to GitHub and Hugging Face (`verify`). Elsewhere both are refused. The run
+  needs the NPU generation the file was compiled for, read from the NPU's PCI id, and
+  refuses another. litetune started from a session over `ssh` reached the NPU on
+  a Panther Lake and a Lunar Lake laptop
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#embeddinggemma-2-convert---npu-and-verify---backend-npu-with-no-device-flags)).
+- **convert litertlm** writes `out/int8-npu-<SOC>/model.litertlm` with its own `convert.json`. It
+  cuts the int8 graft's text encoder, rewrites every RMSNorm to scale its input by 1/16
+  before squaring (the square overflowed float16 inside OpenVINO), compiles it with
+  ai-edge-litert 2.3.0 and ai-edge-litert-sdk-intel 2.3.0 (OpenVINO 2026.3.1; weight
+  sharing, `NPUW_ONLINE_PIPELINE=NONE`) in a stage environment of its own (`npu-intel`),
+  and packs and reads back the file. The SDK's source distribution is pinned by sha256,
+  every other package by version (checked again before the compile), the two NPU compiler
+  DLLs the SDK fetches by sha256. Checked: every signature one `DISPATCH_OP`, stamped
+  `IntelOpenVINO/<SOC>`, inputs and outputs unchanged. int8 only. The local half (the
+  cut, the RMSNorm rewrite, the pack) is tested on a synthetic file by
+  `tests/test_npu_intel_export_env.py`, a local check: CI does not provision the
+  environment it needs and skips it. For a checkpoint tuned on
+  images, `PTL` splices the compiled text encoder into Google's
+  `embeddinggemma-2-text-vision-440m_Intel_PTL.litertlm`; Google publishes no Lunar Lake
+  file, so `LNL` compiles the vision encoder too and packs both with the CPU file's other
+  sections.
+- **verify --backend npu** downloads flutter_edge_ai's `native-v0.18.0-h` Windows
+  libraries once into `~/.cache/litetune/intel-native` (under `XDG_CACHE_HOME` when set),
+  each file held to a pinned sha256 on every run, and embeds every input through
+  LiteRT-LM's C API (`LiteRtLm.dll`) on the NPU, in a process of its own; the decider, the
+  gate and the report are the CPU path's. It fails the run unless the runtime's log shows
+  NPU dispatch for every signature the run uses, the libraries were loaded from that
+  directory with their pinned bytes, and the first input embedded twice gave the same
+  vector. With `--with-base`, Google's Intel file for the SoC is downloaded and run the
+  same way (PTL only).
+- **Measured once**, by an earlier version of these commands that reached the machine over
+  `ssh`, on a Core Ultra X7 358H: the beans image
+  checkpoint's PTL file scored 0.9347 on the 10-shot decider against 0.9287 for the float32
+  reference and 0.8273 for Google's PTL file, 52.3 ms per picture; at 300 held-out pictures
+  the gate was inconclusive. No LNL image file has been converted or run by litetune.
+
+#### On a Qualcomm phone: `verify --backend npu`
+
+A file `convert litertlm --npu SM8550|SM8650|SM8750|SM8850` wrote, text or pictures, is measured on
+an Android phone with that SoC that `adb` reaches from the machine you run litetune on:
+
+```
+litetune verify --model ./out/int8-npu-SM8750/model.litertlm --reference ./tuned/model \
+  --data ./split/heldout.jsonl --backend npu --with-base
+```
+
+- **What you need here:** an Android SDK (`ANDROID_HOME`, or where Android Studio puts
+  it) and a JDK 17 to 24 (`JAVA_HOME`; on macOS Android Studio's own runtime and
+  Homebrew's `openjdk@21` and `@17` are also looked for), to build the runner; `adb`, on
+  PATH or in the SDK's `platform-tools`; network to GitHub, Maven Central, Google's Maven
+  repository and Gradle's servers for the first build.
+- **The phone:** arm64, Android 12 (API 31) or later, with USB debugging on, its
+  `ro.soc.model` the file's SoC (another is refused before anything is installed). litetune
+  uses the device `ANDROID_SERIAL` names whenever it is set (a forwarded `host:port` serial
+  works the same way), else the one device `adb devices` lists as ready; none, or several
+  without `ANDROID_SERIAL`, is refused with what `adb devices` listed. litetune only uses
+  a phone `adb` already reaches; it never reserves one.
+- **The runner** is an instrumentation APK built from `runners/android` in litetune's
+  package with Gradle 8.14.3: LiteRT-LM's EmbeddingEngine C API from flutter_edge_ai's
+  `native-v0.18.0-h` Android archive (`libLiteRtLm.so`, `libLiteRtDispatch_Qualcomm.so`)
+  through a JNI shim, and Qualcomm's QNN runtime 2.50.0 from Maven Central. The archive,
+  its three libraries, the QNN runtime and Gradle are each held to a pinned sha256 before
+  the build. It is a port of the harnesses the phone measurements above ran, with their
+  calls and settings. The APKs are kept in `~/.cache/litetune/android-runner` (under
+  `XDG_CACHE_HOME` when set), keyed by the runner's source and every pin, and built
+  again only when one of them changes. A build on an Apple M5 Pro took 46 s, the three
+  downloads included, with Gradle's own cache already holding the Android plugin.
+- **On the phone**, litetune takes a lock (`/data/local/tmp/litetune-verify.lock`) and
+  refuses a phone another verify holds, saying how to remove a lock a stopped run left;
+  refuses, without touching them, runner packages that are already installed, and says
+  how to uninstall them; installs both APKs, never over an installed one; after an
+  install that failed or lost its answer, uninstalls a runner package it finds there all
+  the same, since only this run can have put it there, and reports it; pushes the file, a spec and the inputs to a
+  directory of the run's own, `/data/local/tmp/litetune-verify-<run id>`, and reads each
+  back by size and sha256; runs `am instrument` once per file, the candidate first;
+  pulls each run's `vectors.bin` and `run.json`; then uninstalls the packages it
+  installed, removes its own directory and releases the lock. Whatever adb says on a
+  failure, a timeout included, is kept in the report; a cleanup that did not finish is
+  a limitation.
+- **What it checks:** the decider, the gate and the report are the CPU path's. A run
+  counts only when the runner's own logcat lines (its process id) show, for every
+  signature the run uses -- the four text encoder signatures, and `vision_<tokens>` for
+  pictures -- the dispatch initialising it followed by a QNN context, the Qualcomm
+  dispatch loaded from the APK, QNN loaded and a DSP session opened, as every NPU run of
+  the measurements logged them; when the runner says it read this run's spec, byte for
+  byte, so a run never takes another's output; when the libraries mapped into the
+  runner's process are the APK's, byte for byte; when the model it read has the sha256
+  that was pushed; when the engine's own vectors were unit length (within 1e-4; the
+  phone runs measured by hand were all within 1.1e-6), since the runner normalises
+  again before it writes them; and when its first input, embedded twice, gave the same
+  vector both times. The HTP Skel runs on the DSP, which no process map shows. FastRPC
+  logs two lines for it in the runner's process, the file it read for the DSP and the
+  module the DSP opened (both were there in every measured run); a Skel named in either
+  must be the SoC's (`libQnnHtpV79Skel.so` for SM8750), from the APK's directory, with
+  the APK's bytes, or the run fails. It is held only when both lines are there; with one
+  or neither, the report says that only the libraries in the runner's own process were
+  held. With `--with-base`,
+  Google's Qualcomm file for the SoC is downloaded here, held to its pinned sha256,
+  pushed and run the same way.
+- **Measured once,** on 2026-11-12, with the runner as it was before the lock, the
+  spec digest, the Skel check and the raw-norm check were added: a Galaxy S25 Ultra
+  (SM-S938U1, SM8750, Android API 35) reached through `adb`, a picture checkpoint with
+  three options at 70 vision tokens, 2,157 training and 3,386 held-out pictures,
+  `--with-base`. The runner's logcat showed a QNN context for `encoder_1x128`, `_256`,
+  `_512`, `_1024` and `vision_70`, for both files. The 10-shot decider scored 0.8679
+  against 0.8719 for the float32 reference; the five draws' costs, +0.0021 to +0.0059,
+  each ±0.0067 to ±0.0071, straddle the 0.01 threshold, so the gate was inconclusive.
+  Over Google's SM8750 text-vision file the candidate gained +0.3592
+  on the 10-shot decider (mean of five draws) and +0.2250 ±0.0187 on the centroid of
+  every training row. A median of 74.5 ms per picture, Google's file 71.6 ms.
+
+## Gemma 4 towers: drop them, or take them from another bundle
+
+Google's Gemma 4 E2B CPU/GPU bundle carries its vision and audio towers as six
+sections of their own. An application that only sends text can ship without
+them:
+
+```bash
+litetune towers --model gemma-4-E2B-it.litertlm --drop vision --drop audio \
+                --output gemma-4-E2B-it-text.litertlm
+```
+
+A section belongs to a tower by its `section_type` (a TFLite graph or its
+weights) together with a `model_type` litetune assigns to that tower, from the
+names litert-lm-builder 0.20.0's `get_all_tflite_model_types()` lists (the same as 0.19.1's); every other section is kept. The new file is read back before it
+is written to `--output`: every section, the metadata included, byte for byte
+against the section it came from. A file its own header does not fit -- cut
+short, or naming sections outside it or overlapping -- what the builder cannot
+write back (a section `unpack` leaves out, such as TTS or ASR metadata, or a
+model type it does not know), a tower the bundle does not carry and an existing
+output are refused. The work directory beside `--output` needs about the
+bundle's size plus the result's.
+
+On Google's bundle the six tower sections are 332,387,932 of 2,588,147,712
+bytes. The bundle `litetune towers --drop vision --drop audio` wrote from it
+answered eight greedy prompts on litert-lm 0.18.0's CPU backend exactly as the
+full bundle did, at a peak RSS within 1 MB of it, and every image or audio input
+to it through the Python API raised an error rather than producing text; opened
+with a vision backend, its engine is not created at all
+([MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-e2b-without-its-towers)). What your
+model answers is `verify`'s to say.
+
+The other way round, towers from one bundle into another — Google's E2B towers
+into a text-only build compiled for a Qualcomm NPU:
+
+```bash
+litetune towers --model gemma-4-E2B-it-npu.litertlm --add vision --add audio \
+                --from gemma-4-E2B-it.litertlm --metadata-from-donor \
+                --output gemma-4-E2B-it-npu-towers.litertlm
+```
+
+The bundle's own sections stay byte for byte. The donor must carry each whole
+tower, and each adapter it gives must write as many values per token as the
+bundle's embedder, as the graphs' signatures say: LiteRT-LM copies the one into
+the other without comparing them. The metadata kept must be Gemma 4's and name,
+as a string, the token each added tower's input starts with, and every
+`token_str` and token id it names must be the same piece, of the same type, at
+the same id in both tokenizers. `--metadata-from-donor` replaces the bundle's
+whole LlmMetadata with the donor's -- its prompt template, its stop tokens, its
+model type, which selects the runtime's model-specific code paths, and every
+other field the two differ in, each the builder's text form shows listed in the
+report as old → new. It is
+refused when the two differ in `max_num_tokens` or `kv_cache_init_value`, which
+LiteRT-LM's NPU executor reads, or in the settings of a tower the bundle keeps,
+and required when the bundle's own metadata is not Gemma 4's or names no such
+token, as the text-only build's did not. Without it, the bundle's settings for
+the added towers must equal the donor's. With `--add` the work directory needs
+the donor's size on top. This is not an operation LiteRT-LM offers; it was
+measured on one SM8850 phone, through flutter_gemma's LiteRT-LM 0.18.0 C API and
+Qualcomm dispatch with QNN 2.51.0 (not the `litertlm-android` AAR's `Backend.NPU`,
+which was not tried), where what this command wrote answered an image and an
+audio turn and its text answers did not change; a turn carrying both was
+answered for the image alone, as Google's own bundles answer it through the same
+runtime ([MEASUREMENTS.md](../MEASUREMENTS.md#towers-grafted-into-an-sm8850-npu-bundle)).

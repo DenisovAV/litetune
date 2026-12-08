@@ -2394,7 +2394,7 @@ def run_verify(
             "kernel on macOS and from the selected adapter's GPU engine counters on Windows, "
             "and on Linux takes the hardware adapter the runtime names together with nvidia-smi "
             "listing the process; only a reading that shows it establishes the GPU, and "
-            "README.md's limitations section says what each reading is"
+            "docs/limitations.md says what each reading is"
         )
     elif engine == onnx_verify.ENGINE:
         run.limitation(
@@ -2404,7 +2404,7 @@ def run_verify(
     elif not established or (engine.lower(), backend.lower()) != GPU_MEASURED:
         run.limitation(
             f"{measured_on}. litert-lm's GPU backend is a different executor and this "
-            "number does not predict it; README.md's limitations section carries what one "
+            "number does not predict it; docs/limitations.md carries what one "
             "bundle measured on each, and what has to be in a bundle for the comparison to "
             "mean anything"
         )
