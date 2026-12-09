@@ -61,13 +61,13 @@ for any text task: litetune does not put the schema into it.
   the `.litertlm` candidate a second time that way, in `runtime_rendered`, and
   records it under `structured_output.constrained` with its own paired
   comparison against the same reference and against the unconstrained run.
-  Each reply is sent with `verify`'s output-token cap, and the run has to show
-  the constraint held. Any reply that is not a JSON value the schema accepts
-  (empty, not JSON, unfinished, or a value the schema rejects) is the
-  harness's, and so is a run that does not complete: `failed_harness`, exit 4,
-  with the reason. LiteRT-LM 0.20 reports no finish reason, so a reply cut at
-  the token cap cannot be told apart from one the constraint did not hold, and
-  `verify` does not try. Replies that all conform but fail a liveness check (a
+  Each reply is sent the way the unconstrained run sends it, with no
+  output-token cap, and the run has to show the constraint held. Any reply
+  that is not a JSON value the schema accepts (empty, not JSON, unfinished, or
+  a value the schema rejects) is the harness's, and so is a run that does not
+  complete: `failed_harness`, exit 4, with the reason. LiteRT-LM 0.20 reports
+  no finish reason, so a reply cut short cannot be told apart from one the
+  constraint did not hold, and `verify` does not try. Replies that all conform but fail a liveness check (a
   leaked special token, a degenerate repetition) are the model's:
   `failed_smoke`, exit 1, as on the unconstrained run. Otherwise it is never
   gated: the gate stays on what the model writes when nothing holds it. It is LiteRT-LM's only: an ONNX folder, an

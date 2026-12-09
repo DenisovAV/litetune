@@ -12,7 +12,7 @@ import json
 import re
 import sys
 import types
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -491,13 +491,10 @@ class _ConstrainableBackend(LiteRtLmBackend):
     free: tuple[str, ...] = ()
     held: tuple[str, ...] = ()
     seen: list[Any] | None = None
-    caps: list[Any] | None = None
 
     def generate(self, prompts, events=None):
         if self.seen is not None:
             self.seen.append(self.response_schema)
-        if self.caps is not None:
-            self.caps.append(self.max_output_tokens)
         texts = self.held if self.response_schema is not None else self.free
         return [Generation(i, p, text=texts[i], returncode=0) for i, p in enumerate(prompts)]
 
@@ -672,7 +669,7 @@ def test_the_driver_opens_the_provider_without_the_tool_grammar_flag(monkeypatch
     script = _litertlm_script()
     engine = _Engine()
     out = (tmp_path / "out.jsonl").open("w", encoding="utf-8")
-    script["score_one"](engine, True, 0, "p", out, schema=SCHEMA, cap=64)
+    script["score_one"](engine, True, 0, "p", out, schema=SCHEMA)
     script["score_one"](engine, True, 1, "q", out)
     out.close()
 
@@ -683,9 +680,9 @@ def test_the_driver_opens_the_provider_without_the_tool_grammar_flag(monkeypatch
     assert constrained.constrained_decoding_config == module.ConstrainedDecodingConfig(
         enable=True, provider="llg"
     )
-    assert constrained.sent == [
-        {"response_format": module.ResponseFormat(SCHEMA), "max_output_tokens": 64}
-    ]
+    # The response format and nothing else: no output-token cap, as the
+    # unconstrained send has none.
+    assert constrained.sent == [{"response_format": module.ResponseFormat(SCHEMA)}]
     # Every other row is sent as it always was.
     assert "constrained_decoding_config" not in free.kwargs
     assert free.sent == [{}]
@@ -724,12 +721,16 @@ def test_the_spec_carries_the_schema_only_when_asked(monkeypatch, tmp_path):
             auto_provision=False,
             declared_prompt_mode=PromptMode.RUNTIME_RENDERED,
             response_schema=schema,
-            max_output_tokens=32 if schema else None,
         )
         backend.generate(["p"])
-    assert "response_schema" not in specs[0] and "max_output_tokens" not in specs[0]
+    assert "response_schema" not in specs[0]
     assert specs[1]["response_schema"] == SCHEMA
-    assert specs[1]["max_output_tokens"] == 32
+    # The constrained spec differs from the unconstrained one by the schema
+    # alone: no output-token cap, nor anything else.
+    per_run = ("response_schema", "out", "report", "cache_dir")
+    assert {k: v for k, v in specs[1].items() if k not in per_run} == {
+        k: v for k, v in specs[0].items() if k not in per_run
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1240,11 +1241,8 @@ def test_the_driver_main_sends_the_spec_schema_with_every_prompt(monkeypatch, tm
 
     seen: list[Any] = []
 
-    caps: list[Any] = []
-
     def record(engine, runtime_rendered, index, prompt, out, *args):
-        seen.append(args[-2])
-        caps.append(args[-1])
+        seen.append(args[-1])
         out.write(json.dumps({"index": index, "text": "{}"}) + "\n")
 
     monkeypatch.setitem(_litertlm_script(), "score_one", record)
@@ -1255,10 +1253,9 @@ def test_the_driver_main_sends_the_spec_schema_with_every_prompt(monkeypatch, tm
             ["a", "b"],
             monkeypatch=monkeypatch,
             engine_per_prompt=per_prompt,
-            extra={"response_schema": SCHEMA, "max_output_tokens": 64},
+            extra={"response_schema": SCHEMA},
         )
         assert seen == [SCHEMA, SCHEMA]
-        assert caps[-2:] == [64, 64]
     seen.clear()
     _run_script(tmp_path, ["a"], monkeypatch=monkeypatch)
     assert seen == [None]
@@ -1295,13 +1292,12 @@ def test_agreement_compares_json_values_for_schema_rows(tmp_path, capsys, write_
 # ---------------------------------------------------------------------------
 
 
-CAP = 256  # `evaluate.DEFAULT_MAX_TOKENS`, the cap a constrained reply is sent with
 # The reason verify gives for any constrained reply the schema does not accept,
 # up to the first such reply; `k` of the 4 rows `_run_constrained` writes.
 NOT_ACCEPTED = (
     "{k} of 4 constrained replies are not a JSON value the schema accepts, and LiteRT-LM 0.20 "
-    f"reports no finish reason, so a reply cut at the {CAP}-token cap cannot be told apart "
-    "from one the constraint did not hold; the first: "
+    "reports no finish reason, so a reply cut short cannot be told apart from one the "
+    "constraint did not hold; the first: "
 )
 
 
@@ -1531,12 +1527,6 @@ def test_the_section_says_whether_the_constrained_run_applied():
 # ---------------------------------------------------------------------------
 
 
-def test_the_constrained_run_is_sent_with_verify_s_token_cap():
-    from litetune.evaluate import DEFAULT_MAX_TOKENS
-
-    assert DEFAULT_MAX_TOKENS == CAP
-
-
 # A reply that runs on inside its value, long and repetitive: what a reply cut
 # at the cap can look like, and also what a constraint that let go can write.
 _RUNAWAY = '{"name": "N0", "tags": [' + ", ".join(['"again"'] * 400)
@@ -1754,12 +1744,24 @@ def test_verify_refuses_plain_rows_against_a_contract_with_a_schema(
     assert any("and the held-out rows give none" in c["detail"] for c in manifest["checks"])
 
 
-def test_the_constrained_backend_is_sent_the_cap(tmp_path, capsys, write_split, backends):
+def test_the_constrained_run_is_sent_as_the_unconstrained_one(
+    tmp_path, capsys, write_split, backends
+):
+    """The schema is the only difference: no output-token cap the unconstrained
+    run lacks, so a long reply cannot fail on one side alone."""
     rows = [row(i) for i in range(4)]
     right = _answers(rows)
-    caps: list[Any] = []
-    candidate = _runtime_candidate(tmp_path, right, right)
-    candidate.caps = caps
+    runs: list[Any] = []
+
+    @dataclass
+    class _Recording(_ConstrainableBackend):
+        def generate(self, prompts, events=None):
+            runs.append(replace(self, response_schema=None))
+            return super().generate(prompts, events)
+
+    candidate = _runtime_candidate(tmp_path, right, right, cls=_Recording)
     backends(candidate, FakeBackend(texts=right, prompt_mode=PromptMode.RUNTIME_RENDERED))
-    _verify(tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered")
-    assert caps == [None, CAP]
+    code, _ = _verify(tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered")
+    assert code == 0
+    unconstrained, constrained = runs
+    assert constrained == unconstrained

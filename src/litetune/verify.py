@@ -3239,7 +3239,6 @@ def run_verify(
             reference_metrics,
             reference_scored,
             request.thresholds,
-            request.decode.max_tokens,
             events,
         )
         run.manifest["structured_output"]["constrained"] = outcome.record
@@ -3352,7 +3351,6 @@ def _constrained_pass(
     reference: QualityMetrics,
     reference_scored: Sequence[str],
     thresholds: LivenessThresholds,
-    max_tokens: int,
     events: EventStream,
 ) -> _ConstrainedOutcome:
     """The candidate's constrained measurement, why it does not apply, or why it failed.
@@ -3376,7 +3374,9 @@ def _constrained_pass(
             f"the prompt mode is {candidate.prompt_mode.value}: a reply is constrained through "
             "a conversation, which renders the template, and this split's prompts carry their own"
         )
-    constrained = replace(candidate, response_schema=dict(schema), max_output_tokens=max_tokens)
+    # Sent as the unconstrained run is, with no output-token cap: a cap on
+    # this run alone would fail a long reply the unconstrained run passes.
+    constrained = replace(candidate, response_schema=dict(schema))
     try:
         point = evaluate(constrained, split, label="candidate constrained", events=events)
     except Exception as exc:  # noqa: BLE001 - the run's failure, recorded with its traceback
@@ -3408,15 +3408,15 @@ def _constrained_pass(
     # decoded: what the stream yields are messages it buffered and
     # transformed, not decoder tokens (`evaluate.text_from_conversation`). So
     # a reply the schema rejects is not classified by how it stopped -- one
-    # cut at the cap and one the constraint did not hold look the same -- and
+    # cut short and one the constraint did not hold look the same -- and
     # every one is the harness's.
     rejected = [j for j, ok in enumerate(metrics.conforms) if not ok]
     if rejected:
         return _constrained_failure(
             f"{len(rejected)} of {len(texts)} constrained replies are not a JSON value the "
-            "schema accepts, and LiteRT-LM 0.20 reports no finish reason, so a reply cut at "
-            f"the {max_tokens}-token cap cannot be told apart from one the constraint did not "
-            f"hold; the first: {texts[rejected[0]][:200]!r}",
+            "schema accepts, and LiteRT-LM 0.20 reports no finish reason, so a reply cut short "
+            "cannot be told apart from one the constraint did not hold; the first: "
+            f"{texts[rejected[0]][:200]!r}",
             held=held,
             candidate=metrics.as_dict(),
             liveness=live.as_dict(),

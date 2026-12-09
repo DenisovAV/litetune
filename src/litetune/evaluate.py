@@ -844,9 +844,6 @@ class LiteRtLmBackend:
     # LiteRT-LM's llguidance provider (`constrained_conversation` in the
     # script). `None` for every other run, which sends what it always sent.
     response_schema: Mapping[str, Any] | None = None
-    # The output-token cap each constrained reply is sent with: a bound on how
-    # long one reply decodes. Nothing reads back whether a reply reached it.
-    max_output_tokens: int | None = None
 
     name = "litert-lm"
     # litetune passes no decoding parameters to the runtime, so `decode` is a
@@ -1129,10 +1126,7 @@ class LiteRtLmBackend:
                         **audio_spec(self.audio),
                         **lora_spec(self.lora_file, self.lora_rank),
                         **(
-                            {
-                                "response_schema": dict(self.response_schema),
-                                "max_output_tokens": self.max_output_tokens,
-                            }
+                            {"response_schema": dict(self.response_schema)}
                             if self.response_schema is not None
                             else {}
                         ),
@@ -2970,7 +2964,7 @@ def text_from_session(session, prompt):
     return "".join(parts)
 
 
-def text_from_conversation(conversation, prompt, response_format=None, max_output_tokens=None):
+def text_from_conversation(conversation, prompt, response_format=None):
     """The runtime-rendered path, composed exactly the way the CLI composes stdout.
 
     Channel content reaches the score. `litert-lm run` prints it between
@@ -3015,10 +3009,9 @@ def text_from_conversation(conversation, prompt, response_format=None, max_outpu
     # (`constrained_conversation`); every other send is the call it always was.
     # A chunk is a `Message` the runtime buffered and transformed
     # (`runtime/conversation/internal_callback_util.cc` at v0.20.0), not a
-    # decoder token, so nothing here counts them.
+    # decoder token, so nothing here counts them. No output-token cap is sent,
+    # constrained or not: the unconstrained send never had one.
     sent = {"response_format": response_format} if response_format is not None else {}
-    if max_output_tokens is not None:
-        sent["max_output_tokens"] = max_output_tokens
     for chunk in conversation.send_message_async(prompt, **sent):
         content = chunk.get("content", []) or []
         if isinstance(content, str):
@@ -3151,7 +3144,7 @@ def constrained_conversation(schema):
 
 def score_one(
     engine, runtime_rendered, index, prompt, out, picture=None, sampler=None, clip=None, lora=None,
-    schema=None, cap=None,
+    schema=None,
 ):
     """One prompt on `engine`, its row written and flushed; with its picture or audio clip, when
     it has one, with `lora` (`lora_kwargs`) on its conversation or session, and constrained to
@@ -3183,9 +3176,7 @@ def score_one(
                     sampler_config=sampler_for(sampler), constrained_decoding_config=opened, **lora
                 ) as runner:
                     runner.constrained_decoding_config = checked
-                    text = text_from_conversation(
-                        runner, message, response_format, max_output_tokens=cap
-                    )
+                    text = text_from_conversation(runner, message, response_format)
             else:
                 with engine.create_conversation(
                     sampler_config=sampler_for(sampler), **lora
@@ -3267,7 +3258,6 @@ def main(spec_path):
     declared = bundle_sampler(spec["model"])
     sampler = spec.get("greedy_sampler") if sampler_replaced(declared) else None
     schema = spec.get("response_schema")
-    cap = spec.get("max_output_tokens")
 
     probed = {}
 
@@ -3337,7 +3327,7 @@ def main(spec_path):
                     write_report(at_engine, None, init)
                     score_one(
                         engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
-                        clips[index], lora, schema, cap,
+                        clips[index], lora, schema,
                     )
                     if last and spec.get("report"):
                         write_report(at_engine, device_report(), init)
@@ -3357,7 +3347,7 @@ def main(spec_path):
             for index, prompt in enumerate(prompts):
                 score_one(
                     engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
-                    clips[index], lora, schema, cap,
+                    clips[index], lora, schema,
                 )
             # Again after generating, with the engine still alive: a client
             # shows the runtime opened the GPU, and only its GPU time growing
