@@ -610,12 +610,12 @@ def test_a_scorer_refuses_rather_than_returning_a_degenerate_number():
         score_exact_text(["a", "b"], ["a"])
 
 
-def test_both_shipped_scorers_carry_their_own_name_and_meaning():
+def test_every_shipped_scorer_carries_its_own_name_and_meaning():
     """The manifest records which one ran; two manifests scored differently are
     not comparable, and nothing else in the file would say so."""
     from litetune.metrics import SCORERS
 
-    assert set(SCORERS) == {"tool-call", "exact-text"}
+    assert set(SCORERS) == {"tool-call", "exact-text", "json-schema"}
     for key, scorer in SCORERS.items():
         assert scorer.name == key
         assert scorer.describes.startswith("correct means")

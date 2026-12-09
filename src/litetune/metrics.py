@@ -24,6 +24,9 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from litetune import structured
+from litetune.structured import StructuredTarget
+
 # 95% two-sided normal quantile.
 Z95 = 1.959963985
 
@@ -302,6 +305,22 @@ def read_target(obj: Any) -> ToolCall | str | None:
     if isinstance(obj, str):
         return obj
     return ToolCall.from_target(obj)
+
+
+def read_row_target(row: Any) -> ToolCall | str | StructuredTarget | None:
+    """A held-out row's label, reading the row rather than its `target` alone.
+
+    A row that gives a `schema` is structured output (`structured`): its target
+    is a JSON value the schema accepts, scored by `json-schema`, whatever keys
+    it has -- an extracted record may well have a `name`, which `read_target`
+    would read as a tool call. Every other row is `read_target`'s.
+    """
+    if isinstance(row, dict) and "schema" in row:
+        try:
+            return structured.read_structured(row["schema"], row.get("target"))
+        except structured.SchemaError as exc:
+            raise ValueError(str(exc)) from exc
+    return read_target(row.get("target") if isinstance(row, dict) else None)
 
 
 def parse_call(text: str) -> ToolCall | None:
@@ -776,9 +795,16 @@ class QualityMetrics:
     # to read leaves them empty.
     parsed: tuple[ToolCall | None, ...] = ()
     name_correct: tuple[bool, ...] = ()
+    # For the `json-schema` scorer only: the share of outputs the schema
+    # accepts, the share of the targets' fields reproduced, and per example
+    # whether the output conformed. `None` and empty for every other scorer, so
+    # their manifests keep the shape they always had.
+    schema_valid: Proportion | None = None
+    field_accuracy: Proportion | None = None
+    conforms: tuple[bool, ...] = ()
 
     def as_dict(self) -> dict:
-        return {
+        out = {
             "n": self.n,
             "parse_rate": self.parse_rate.as_dict(),
             "name_accuracy": self.name_accuracy.as_dict(),
@@ -786,6 +812,12 @@ class QualityMetrics:
             "argument_accuracy_denominator": "examples whose operation name was correct",
             "exact_match": self.exact_match.as_dict(),
         }
+        if self.schema_valid is not None:
+            out["schema_valid"] = self.schema_valid.as_dict()
+        if self.field_accuracy is not None:
+            out["field_accuracy"] = self.field_accuracy.as_dict()
+            out["field_accuracy_denominator"] = FIELD_DENOMINATOR
+        return out
 
 
 class Scorer(Protocol):
@@ -952,6 +984,85 @@ def score_exact_text(targets: Sequence[Any], outputs: Sequence[str]) -> QualityM
     )
 
 
+FIELD_DENOMINATOR = (
+    "every field of every target: a top-level property of a target object, or the whole "
+    "target when it is not an object; a field counts when the output is an object giving the "
+    "same value under that key"
+)
+
+
+def read_json_output(text: str) -> tuple[bool, Any]:
+    """What an application reads out of a generation: `(True, value)` or `(False, None)`.
+
+    The generation with its trailing turn markers off (`_strip_terminators`, as
+    `exact-text` forgives them) must be exactly one JSON value: no code fence,
+    no prose before or after it. flutter_gemma's design validates the final
+    reply as it stands and raises on one that does not parse (design 2.6,
+    `NonConformingStructuredOutputException`), so a fence or a sentence around
+    the object is an answer that application refuses.
+    """
+    core, _ = _strip_terminators(text)
+    return structured.parse_json(core)
+
+
+def _fields(target: Any) -> list[tuple[str | None, Any]]:
+    if isinstance(target, dict):
+        return list(target.items())
+    return [(None, target)]
+
+
+def score_structured(targets: Sequence[Any], outputs: Sequence[str]) -> QualityMetrics:
+    """Correct means the output is one JSON value equal to the target, once canonicalised.
+
+    Equal as `structured.canonical` reads them: key order and `1.0` against `1`
+    are spelling; a string's whitespace is content. A target conforms to its
+    schema (`prepare` and the reader refuse one that does not), so an output
+    equal to it conforms too; `schema_valid` is reported beside it because a
+    wrong answer that conforms and one that does not are different failures --
+    the first an application accepts. `field_accuracy` is how much of each
+    target came back right: `FIELD_DENOMINATOR`.
+    """
+    n = _require_alignment(targets, outputs)
+    for target in targets:
+        if not isinstance(target, StructuredTarget):
+            raise ValueError(
+                "the json-schema scorer reads rows that give a 'schema'; a target here is "
+                f"{type(target).__name__}"
+            )
+    parsed_ok: list[bool] = []
+    conforms: list[bool] = []
+    correct: list[bool] = []
+    fields_hit = fields_total = 0
+    for target, text in zip(targets, outputs, strict=True):
+        ok, value = read_json_output(text)
+        parsed_ok.append(ok)
+        conforms.append(ok and not structured.validate(value, target.schema))
+        correct.append(ok and structured.same_json(value, target.value))
+        for key, expected in _fields(target.value):
+            fields_total += 1
+            if not ok:
+                continue
+            if key is None:
+                fields_hit += structured.same_json(value, expected)
+            elif isinstance(value, dict) and key in value:
+                fields_hit += structured.same_json(value[key], expected)
+    no_split = Unavailable(
+        "json-schema scoring has no operation/argument split; field_accuracy is its "
+        "decomposition"
+    )
+    return QualityMetrics(
+        n=n,
+        parse_rate=Proportion.of(sum(parsed_ok), n),
+        name_accuracy=no_split,
+        argument_accuracy=no_split,
+        exact_match=Proportion.of(sum(correct), n),
+        correct=tuple(correct),
+        schema_valid=Proportion.of(sum(conforms), n),
+        field_accuracy=Proportion.of(fields_hit, fields_total),
+        conforms=tuple(conforms),
+    )
+
+
 @dataclass(frozen=True)
 class NamedScorer:
     """A scoring function with the two things a report needs to say about it."""
@@ -982,13 +1093,23 @@ SCORERS: dict[str, NamedScorer] = {
         ),
         fn=score_exact_text,
     ),
+    structured.SCORER: NamedScorer(
+        name=structured.SCORER,
+        describes=(
+            "correct means the generation, its trailing turn markers off, is one JSON value "
+            "equal to the target once keys are sorted and integral numbers read as integers; "
+            "schema_valid and field_accuracy are reported beside it"
+        ),
+        fn=score_structured,
+    ),
 }
 """The scorers that ship. `verify` names the one it used in the manifest.
 
-Two, not one, because `tune` and `convert` were never specific to tool calls --
-only the measurement was. Two, not a plugin system, because which metrics people
-actually want is not yet known, and inventing an extension point for it would be
-guessing in public.
+`json-schema` is chosen by the data -- rows that give a `schema` -- and not by
+`--scorer`; see `verify`. Two text scorers, not one, because `tune` and
+`convert` were never specific to tool calls -- only the measurement was. Two,
+not a plugin system, because which metrics people actually want is not yet
+known, and inventing an extension point for it would be guessing in public.
 """
 
 

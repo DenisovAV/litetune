@@ -206,6 +206,11 @@ class Contract:
     # `.litertlm`, the payload's digest, and the call an app makes. `None` for
     # every other model.
     decision: Mapping[str, Any] | None = None
+    # A structured-output model's section (`structured.bundle_section`): the
+    # schema an application holds the answers to, its digest, the scorer, and
+    # whether a constrained reply was measured. `None` for every other model,
+    # whose contract keeps the keys it always had.
+    structured_output: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.prompt_mode is None:
@@ -279,6 +284,11 @@ class Contract:
             ),
             "notes": list(self.notes),
             "decision": dict(self.decision) if self.decision is not None else None,
+            **(
+                {"structured_output": dict(self.structured_output)}
+                if self.structured_output is not None
+                else {}
+            ),
         }
 
     @classmethod
@@ -313,6 +323,7 @@ class Contract:
             ),
             notes=data.get("notes") or (),
             decision=data.get("decision"),
+            structured_output=data.get("structured_output"),
         )
 
 
@@ -364,10 +375,18 @@ class BundleRequest:
     def __post_init__(self) -> None:
         object.__setattr__(self, "output_dir", Path(self.output_dir))
         object.__setattr__(self, "model", Path(self.model))
-        if self.declarations is None and self.decision is None:
+        # `getattr`: a test double may stand in for the contract here.
+        structured_output = getattr(self.contract, "structured_output", None) is not None
+        if self.declarations is None and self.decision is None and not structured_output:
             raise BundleError(
                 "a bundle needs the tool declarations its model is called with, or, for a "
-                "decision model, the decision section verify measured"
+                "decision model, the decision section verify measured, or, for a "
+                "structured-output model, the schema verify measured against"
+            )
+        if structured_output and (self.declarations is not None or self.decision is not None):
+            raise BundleError(
+                "a structured-output model answers with a JSON value its schema describes, so "
+                "its bundle carries the schema and no declarations or decision section"
             )
         if self.decision is not None and not self.decision:
             raise BundleError(

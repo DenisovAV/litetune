@@ -33,7 +33,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import IO, Any, NoReturn
 
-from litetune import calibration, envs, jsonfile, models, verify_rows
+from litetune import calibration, envs, jsonfile, models, structured, verify_rows
 from litetune._version import __version__
 from litetune.bundle import (
     BundleError,
@@ -3011,10 +3011,20 @@ def _bundle(args: argparse.Namespace) -> int:
                 "section only for a verify that passed or was inconclusive"
             )
         _check_decision(decision, manifest, recorded, prompt_mode, args.train_metrics)
-    if decision is None and args.declarations is None:
+    try:
+        structured_output = structured.bundle_section(manifest)
+    except structured.SchemaError as exc:
+        raise BundleInputError(f"{args.verify_manifest}: {exc}") from exc
+    if structured_output is not None and args.declarations is not None:
+        raise BundleInputError(
+            "--verify-manifest measured a structured-output model, which answers with a JSON "
+            "value its schema describes and calls no tools; drop --declarations"
+        )
+    if decision is None and structured_output is None and args.declarations is None:
         raise BundleInputError(
             "--declarations is required: the bundle records the tools its model is called with. "
-            "Only a decision model, whose --verify-manifest carries a decision section, has none"
+            "Only a decision model, whose --verify-manifest carries a decision section, and a "
+            "structured-output model, whose manifest carries its schema, have none"
         )
     if decision is not None and args.declarations is not None:
         raise BundleInputError(
@@ -3039,6 +3049,7 @@ def _bundle(args: argparse.Namespace) -> int:
         context_length=args.context_length,
         stop_tokens=stop_tokens,
         notes=tuple(args.note) + terminator_notes + (prompt_mode_note,),
+        structured_output=structured_output,
     )
     request = BundleRequest(
         output_dir=args.output_dir,

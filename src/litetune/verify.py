@@ -51,6 +51,7 @@ from litetune import (
     models,
     onnx_convert,
     onnx_verify,
+    structured,
     verify_rows,
 )
 from litetune.checks import Check, CheckSet, Outcome, guard
@@ -1946,6 +1947,40 @@ def _check_lora_generation(
     return None if failed else rank
 
 
+def structured_refusal(request: VerifyRequest, split: Split, contract: Any) -> str | None:
+    """Why a split and a request cannot be measured as structured output together, or `None`.
+
+    The rows decide whether this is structured output: a split whose rows give
+    a `schema` is scored by `json-schema`, and `--scorer` has nothing to choose
+    there except a scorer that would read the wrong thing.
+    """
+    if contract is None:
+        if request.scorer == structured.SCORER:
+            return (
+                f"--scorer {structured.SCORER} was asked, and no held-out row gives a 'schema'. "
+                "The json-schema scorer is chosen by rows that give one; for these rows pass "
+                "--scorer tool-call or exact-text"
+            )
+        return None
+    if request.scorer == "exact-text":
+        return (
+            "the held-out rows give a 'schema', and --scorer exact-text was asked. Rows with a "
+            f"schema are scored by {structured.SCORER}, which reads the answer as JSON; drop "
+            "--scorer"
+        )
+    if request.declarations is not None:
+        return (
+            "the held-out rows give a 'schema', and --declarations was given. A structured-output "
+            "model answers with a JSON value, never with a tool call"
+        )
+    if split.images or split.audio_clips:
+        return (
+            "the held-out rows give a 'schema' and media. litetune measures structured output on "
+            "text rows only"
+        )
+    return None
+
+
 def run_verify(
     request: VerifyRequest,
     events: EventStream | None = None,
@@ -2138,6 +2173,23 @@ def run_verify(
     if npu_bundle is not None and split.audio_clips:
         run.record(Check.failed("candidate", NPU_AUDIO))
         return run.finish(Status.FAILED_HARNESS)
+    # -- structured output: the rows name the scorer ------------------------
+    contract = split.structured_output
+    mismatch = structured_refusal(request, split, contract)
+    if mismatch is not None:
+        run.record(Check.failed("held-out data", mismatch))
+        return run.finish(Status.FAILED_HARNESS)
+    if contract is not None:
+        request = replace(request, scorer=structured.SCORER)
+        run.manifest["scorer"] = {
+            "name": structured.SCORER,
+            "means": SCORERS[structured.SCORER].describes,
+            "chosen_by": "the held-out rows give a 'schema'",
+        }
+        run.manifest["structured_output"] = {
+            "schema": dict(contract.schema),
+            "schema_sha256": contract.schema_sha256,
+        }
     if split.n < MIN_HELDOUT_EXAMPLES:
         run.limitation(
             f"held-out split has {split.n} examples, below {MIN_HELDOUT_EXAMPLES}: intervals here "
@@ -3115,7 +3167,85 @@ def run_verify(
         if not cost.resolved:
             run.limitation(cost.detail)
 
+    if contract is not None:
+        run.manifest["structured_output"]["constrained"] = _constrained_pass(
+            pair.candidate,
+            split,
+            contract.schema,
+            [e.index for e in labelled],
+            [e.target for e in labelled],
+            candidate_metrics,
+            reference_metrics,
+            events,
+        )
+
     return run.finish(_gate(run, request, cost))
+
+
+CONSTRAINED_NOTE = (
+    "the candidate again, every reply constrained to the schema by LiteRT-LM's llguidance "
+    "provider -- what an application gets that asks for the schema (flutter_gemma's design 2.6 "
+    "enforces it on CPU) -- against the same reference, which cannot be constrained. "
+    "Reported beside the unconstrained measurement and never gated: the gate stays on what "
+    "the model writes when nothing holds it to the schema"
+)
+
+
+def _constrained_pass(
+    candidate: GenerationBackend,
+    split: Split,
+    schema: Mapping[str, Any],
+    indices: Sequence[int],
+    targets: Sequence[Any],
+    unconstrained: QualityMetrics,
+    reference: QualityMetrics,
+    events: EventStream,
+) -> dict[str, Any]:
+    """The candidate's constrained measurement, or why there is none. Never raises."""
+    if not isinstance(candidate, LiteRtLmBackend):
+        return Unavailable(
+            f"the candidate runs on {candidate.name}; litetune constrains a reply to a schema "
+            "through a LiteRT-LM conversation only"
+        ).as_dict()
+    if not candidate.uses_template:
+        return Unavailable(
+            f"the prompt mode is {candidate.prompt_mode.value}: a reply is constrained through "
+            "a conversation, which renders the template, and this split's prompts carry their own"
+        ).as_dict()
+    constrained = replace(candidate, response_schema=dict(schema))
+    with guard("constrained candidate") as sink:
+        point = evaluate(constrained, split, label="candidate constrained", events=events)
+    if sink:
+        return Unavailable(f"the constrained pass did not run: {sink[0].detail}").as_dict()
+    failed = [point.generations[i] for i in indices if not point.generations[i].ok]
+    if failed:
+        first = failed[0]
+        said = first.harness_error or first.stderr.strip()[-300:] or f"exit {first.returncode}"
+        return Unavailable(
+            f"{len(failed)} of {len(indices)} constrained generations failed, the first: {said}"
+        ).as_dict()
+    texts = [strip_reasoning(point.generations[i].text) for i in indices]
+    with guard("constrained candidate scored") as sink:
+        metrics = SCORERS[structured.SCORER](targets, texts)
+    if sink:
+        said = sink[0].detail
+        return Unavailable(f"the constrained replies could not be scored: {said}").as_dict()
+    cost = paired_difference(reference.correct, metrics.correct)
+    effect = paired_difference(metrics.correct, unconstrained.correct)
+    events.metric("constrained_exact_match", metrics.exact_match.value)
+    return {
+        "available": True,
+        "candidate": metrics.as_dict(),
+        "conversion_cost": cost.as_dict(),
+        "constraint_effect": effect.as_dict(),
+        "sign": (
+            "positive conversion_cost means the constrained candidate scores below the reference; "
+            "positive constraint_effect means constraining scored above the unconstrained "
+            "candidate"
+        ),
+        "engine": constrained.describe(),
+        "note": CONSTRAINED_NOTE,
+    }
 
 
 ROWS_NOT_REACHED = (

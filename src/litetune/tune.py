@@ -1236,9 +1236,13 @@ def training_device(torch, given=None):
 
 
 def is_call_row(row):
-    """A row whose target is a tool call, as `prepare` writes one."""
+    """A row whose target is a tool call, as `prepare` writes one.
+
+    A row that gives a `schema` is structured output: its target is a JSON
+    value, which may have a `name` of its own, and it is answered as text.
+    """
     target = row.get("target")
-    return isinstance(target, dict) and "name" in target
+    return isinstance(target, dict) and "name" in target and "schema" not in row
 
 
 def call_terminator(tok, runtime_rendered, probe):

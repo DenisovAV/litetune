@@ -70,6 +70,7 @@ from typing import Any
 
 from litetune.evaluate import Example
 from litetune.metrics import QualityMetrics, ToolCall, comparable_form, same_answer
+from litetune.structured import StructuredTarget
 from litetune.toolpath import ToolPathRow
 
 logger = logging.getLogger(__name__)
@@ -104,7 +105,9 @@ def destination_refusal(path: Path) -> str | None:
     return None
 
 
-def _target(target: ToolCall | str | None) -> Any:
+def _target(target: ToolCall | str | StructuredTarget | None) -> Any:
+    if isinstance(target, StructuredTarget):
+        return target.value
     return target.as_dict() if isinstance(target, ToolCall) else target
 
 
@@ -129,6 +132,8 @@ def _text_side(text: str, scored: str, metrics: QualityMetrics, j: int) -> dict[
     if metrics.parsed:
         side["call"] = _call(metrics.parsed[j])
         side["name_correct"] = metrics.name_correct[j]
+    if metrics.conforms:
+        side["conforms"] = metrics.conforms[j]
     side["correct"] = metrics.correct[j]
     return side
 
