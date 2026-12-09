@@ -23,9 +23,9 @@ import 'runtimes.dart';
 /// litertlm --for-base`; "on CPU, GPU and NPU" is what `verify --backend`
 /// takes, the NPU for a file `convert litertlm --npu` compiled.
 ///
-/// The browser is deliberately not in the list. Web is a text-only preview
-/// with no function calling and no LoRA, so the model a reader has just been
-/// told how to fine-tune is the one case it cannot run. Naming it up here
+/// The browser is deliberately not in the list. In flutter_edge_ai web is a
+/// preview that applies no LoRA file to a .litertlm, Google's JavaScript API
+/// is an early preview, and litetune has run a file in neither. Naming it up here
 /// beside four that work would be the overclaim the qualifier below exists to
 /// prevent. It moves up when it works.
 class Hero extends StatelessComponent {

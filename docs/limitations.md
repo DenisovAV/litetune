@@ -312,7 +312,7 @@ output.
   model, and nothing about one has been measured.
 - **ONNX on other execution providers, and two provider–recipe pairs.** `convert onnx` builds
   for onnxruntime's CPU, CUDA and WebGPU providers. DirectML, TensorRT-RTX, QNN
-  and OpenVINO are not built: the builder has no QNN or OpenVINO target, and the
-  other two have not been run here. `cuda-fp32` and `cpu-fp16` are not built
+  and OpenVINO are not built: the builder has no QNN or OpenVINO target, and
+  litetune has not run the other two. `cuda-fp32` and `cpu-fp16` are not built
   either, each with its reason in the report
   ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
