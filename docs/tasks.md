@@ -65,7 +65,8 @@ for any text task: litetune does not put the schema into it.
   output-token cap, and the run has to show the constraint held. Any reply
   that is not a JSON value the schema accepts (empty, not JSON, unfinished, or
   a value the schema rejects) is the harness's, and so is a run that does not
-  complete: `failed_harness`, exit 4, with the reason. LiteRT-LM 0.20 reports
+  complete, including one that exits non-zero or is killed after writing every
+  reply: `failed_harness`, exit 4, with the reason. LiteRT-LM 0.20 reports
   no finish reason, so a reply cut short cannot be told apart from one the
   constraint did not hold, and `verify` does not try. Replies that all conform but fail a liveness check (a
   leaked special token, a degenerate repetition) are the model's:

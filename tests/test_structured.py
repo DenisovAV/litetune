@@ -1611,6 +1611,59 @@ def test_conforming_clean_replies_pass(tmp_path, capsys, write_split, backends):
     assert passed and passed[0]["outcome"] == "passed"
 
 
+def _exited_after_writing(prompts, texts):
+    """What `assemble_generations` makes of a script that wrote every row, then exited 1."""
+    import subprocess
+
+    from litetune.evaluate import assemble_generations
+
+    proc = subprocess.CompletedProcess(["driver"], 1, stdout="", stderr="Segmentation fault")
+    return assemble_generations(prompts, dict(enumerate(texts)), proc)
+
+
+def _killed_after_writing(prompts, texts):
+    """What `salvage_after_kill` makes of a split killed at its budget after every row."""
+    from litetune.evaluate import salvage_after_kill
+
+    return salvage_after_kill(
+        prompts, dict(enumerate(texts)), {}, "", "no result after 60s on the cpu backend (timeout)"
+    )
+
+
+@pytest.mark.parametrize(
+    "ended, said",
+    [
+        (_exited_after_writing, "exited 1 after writing them"),
+        (_killed_after_writing, "was killed before it ended"),
+    ],
+    ids=["exited-non-zero", "timed-out"],
+)
+def test_a_constrained_run_that_did_not_end_cleanly_fails_the_harness(
+    tmp_path, capsys, write_split, backends, ended, said
+):
+    """Every reply written and conforming, and the process still did not end
+    cleanly: the run did not complete, whatever its replies say."""
+
+    @dataclass
+    class _Unfinished(_ConstrainableBackend):
+        def generate(self, prompts, events=None):
+            if self.response_schema is None:
+                return super().generate(prompts, events)
+            return ended(prompts, self.held)
+
+    code, manifest = _run_constrained(
+        tmp_path, capsys, write_split, backends, lambda right: list(right), cls=_Unfinished
+    )
+    assert manifest["status"] == "failed_harness" and code == 4
+    constrained = manifest["structured_output"]["constrained"]
+    assert constrained["available"] is False and constrained["applicable"] is True
+    assert constrained["reason"].startswith(
+        f"the constrained run did not complete: 4 of 4 replies came from a process that {said}"
+    )
+    failed = [c for c in manifest["checks"] if c["name"] == "constrained run held the schema"]
+    assert failed and failed[0]["outcome"] == "failed"
+
+
 @pytest.mark.parametrize(
     "reply, check",
     [

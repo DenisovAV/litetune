@@ -63,6 +63,7 @@ from litetune.embedding_tune import DIRECTION as EMBEDDING_DIRECTION
 from litetune.embedding_tune import EMBEDDING_MODEL, model_dir_hint
 from litetune.evaluate import (
     AUDIO_BACKEND,
+    BATCH_KILLED,
     GENERATION_SETTINGS_NOT_APPLIED,
     GPU_IDLE_READING,
     GREEDY,
@@ -3393,6 +3394,23 @@ def _constrained_pass(
     if exited.outcome is not Outcome.PASSED:
         return _constrained_failure(
             f"the constrained run failed: {exited.name}: {exited.detail}", liveness=live.as_dict()
+        )
+    # A process that wrote every reply and then exited non-zero, or was killed
+    # after flushing them, leaves each reply `ok` with the exit only in
+    # `batch_returncode`, which `exit_status_check` does not read. The run did
+    # not complete, so nothing it wrote shows the constraint held.
+    if point.batch_failures:
+        first = next(g for g in point.generations if g.batch_returncode not in (None, 0))
+        how = (
+            "was killed before it ended"
+            if first.batch_returncode == BATCH_KILLED
+            else f"exited {first.batch_returncode} after writing them"
+        )
+        return _constrained_failure(
+            f"the constrained run did not complete: {point.batch_failures} of {point.n} replies "
+            f"came from a process that {how} "
+            f"({first.stderr.strip()[-200:] or 'no stderr'})",
+            liveness=live.as_dict(),
         )
     raw = [point.generations[i].text for i in indices]
     texts = [strip_reasoning(text) for text in raw]
