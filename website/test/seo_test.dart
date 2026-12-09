@@ -384,7 +384,13 @@ void main() {
           expect(_routes, contains(path), reason: '$link is not a route');
         } else {
           expect(
-            [kReadmeUrl, kRepositoryUrl, kPypiUrl],
+            [
+              kReadmeUrl,
+              kRepositoryUrl,
+              kPypiUrl,
+              for (final place in [...WhereToRun.liteRt, ...WhereToRun.onnx])
+                place.href,
+            ],
             contains(link),
             reason: '$link is not a known address',
           );
@@ -400,6 +406,20 @@ void main() {
         expect(links, contains('$kSiteOrigin$page'));
       }
       expect(links, contains(kReadmeUrl));
+    });
+
+    test('lists every place to run it, LiteRT-LM first, as the cards do', () {
+      expect(text, contains('## Where to run it'));
+      final liteRt = text.indexOf('### ${WhereToRun.liteRtHeading}\n');
+      final onnx = text.indexOf('### ${WhereToRun.onnxHeading}\n');
+      expect(liteRt, greaterThan(-1));
+      expect(onnx, greaterThan(liteRt));
+      for (final place in [...WhereToRun.liteRt, ...WhereToRun.onnx]) {
+        expect(
+          text,
+          contains('- [${place.name}](${place.href}): ${place.note}'),
+        );
+      }
     });
 
     test('is served as plain text and kept out of the sitemap', () async {

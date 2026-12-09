@@ -5,8 +5,8 @@
 | what you ship | runtime | in a Flutter app | backends |
 |---|---|---|---|
 | `.litertlm` ([`convert litertlm`](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)) | [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) | [`flutter_edge_ai`](https://pub.dev/packages/flutter_edge_ai) with [`flutter_edge_ai_litertlm`](https://pub.dev/packages/flutter_edge_ai_litertlm) (formerly flutter_gemma) | CPU, GPU; an NPU for a file compiled for one ([NPU targets](formats.md#npu-targets)) |
-| ONNX folder ([`convert onnx`](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | [onnxruntime-genai](https://github.com/microsoft/onnxruntime-genai) | [`flutter_edge_ai_onnx`](https://pub.dev/packages/flutter_edge_ai_onnx) reads the layout; no folder has been run in it | CPU, CUDA, WebGPU: the providers litetune builds a folder for |
-| `.lora.tflite` on a base `convert litertlm --lora-slots` exported ([LoRA files](formats.md#lora-files-on-one-base)) | LiteRT-LM 0.20.0's PyPI wheel, or litertlm_dart 0.20.1's native libraries (LiteRT-LM 0.20.1 with a LoRA backport); a build from the public v0.20.0 source does not apply the file | through litertlm_dart 0.20.1, measured in a Flutter app on one phone with q, k, v, o files on bases with attention slots only | CPU, and that phone's GPU, for those files; `verify --lora-file` measures the CPU only |
+| ONNX folder ([`convert onnx`](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | [onnxruntime-genai](https://github.com/microsoft/onnxruntime-genai) | [`flutter_edge_ai_onnx`](https://pub.dev/packages/flutter_edge_ai_onnx) reads the layout, and its bundled runtime is CPU-only; no folder has been run in it | CPU, CUDA, WebGPU: the providers litetune builds a folder for |
+| `.lora.tflite` on a base `convert litertlm --lora-slots` exported ([LoRA files](formats.md#lora-files-on-one-base)) | Google's prebuilt builds apply the file: LiteRT-LM 0.20.0's PyPI wheel and the C API library in LiteRT-LM's v0.20.1 release; so do litertlm_dart 0.20.1's native libraries (LiteRT-LM 0.20.1 with a LoRA backport). A build from the public v0.20.0 or v0.20.1 source refuses it ("Lora is not supported.", `resource_manager.cc`) | through litertlm_dart 0.20.1, measured in a Flutter app on one phone with q, k, v, o files on bases with attention slots only | CPU, and that phone's GPU, for those files; a Mac's CPU and GPU through the v0.20.1 C API library; `verify --lora-file` measures the CPU only |
 
 To try a `.litertlm` on a phone without writing an app, Google's
 [AI Edge Gallery](https://github.com/google-ai-edge/gallery) loads the file.
@@ -47,9 +47,11 @@ The output of `convert litertlm` is a `.litertlm` bundle: what [LiteRT-LM](https
 Android, iOS, macOS, Linux and Windows, with GPU acceleration on each (what litetune
 has measured on a GPU is under [Limits on the numbers](limitations.md#limits-on-the-numbers)). The
 `flutter_edge_ai` plugin (formerly flutter_gemma) runs it through the LiteRT-LM C API
-on all five. Web exists as a
-text-only preview that supports neither function calling nor LoRA, so a
-tuned tool-calling model is native-only for now. `convert litertlm --npu` also compiles a
+on all five through its `.litertlm` engine, `flutter_edge_ai_litertlm`. In
+flutter_edge_ai, web runs a `.litertlm` as a preview on Google's JavaScript API
+(its README: text, function calling and thinking; pictures and audio only with
+Gemma 4 E2B's GPU export), and LoRA for a `.litertlm` is native only; litetune
+has not run a file on the web. `convert litertlm --npu` also compiles a
 generation bundle for a Qualcomm NPU, for the families that have run on one
 ([NPU targets](formats.md#a-generation-bundle-for-a-qualcomm-npu-convert-litertlm---npu)), and `verify --backend
 npu` measures it on a phone with that SoC; an Intel Lunar
@@ -59,11 +61,51 @@ Lake NPUs, which `verify --backend npu` measures on the phone or the Windows mac
 that NPU ([EmbeddingGemma 2 on NPUs](formats.md#embeddinggemma-2-on-npus)). The conditions are under
 [Limitations](limitations.md#limitations).
 
+Google's own LiteRT-LM APIs load a `.litertlm` too
+([API overview](https://developers.google.com/edge/litert-lm/api_overview)); the status
+of each is Google's, from the
+[LiteRT-LM overview](https://developers.google.com/edge/litert-lm/overview):
+
+- **Python** ([guide](https://developers.google.com/edge/litert-lm/python)), the
+  `litert-lm-api` package, for Linux, macOS, Windows and Android, stable: the runtime
+  `verify` runs, for a `.litertlm` on the CPU or the GPU, a LoRA file on its base and an
+  EmbeddingGemma 2 file;
+- **C API**, prebuilt libraries and C headers (`engine.h`, `conversation.h` and others)
+  in `litert_lm_c_api-1.1.0.zip` in
+  [LiteRT-LM's v0.20.1 release](https://github.com/google-ai-edge/LiteRT-LM/releases/tag/v0.20.1),
+  for Android, Linux, macOS and Windows; it has no guide of its own. The macOS library
+  applied a LoRA file to its base on a Mac's CPU and GPU as the Python package does
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#lora-files-on-one-base), *Through the C API in
+  LiteRT-LM's release*); litetune has not run the other platforms' libraries;
+- **C++** ([guide](https://developers.google.com/edge/litert-lm/cpp)), built from
+  LiteRT-LM's source, stable; not yet run with a file litetune wrote;
+- **Kotlin** ([guide](https://developers.google.com/edge/litert-lm/android)), on Maven:
+  `litertlm-android` for Android apps, `litertlm-jvm` for the JVM on Linux, macOS and
+  Windows, stable ([Serving a tool-calling model](#serving-a-tool-calling-model) says how
+  to serve one through it);
+- **Swift** ([guide](https://developers.google.com/edge/litert-lm/swift)), for iOS and
+  macOS apps, an early preview; not yet run with a file litetune wrote;
+- **JavaScript** ([guide](https://developers.google.com/edge/litert-lm/js)), the
+  `@litert-lm/core` package, which loads a `.litertlm` in the browser, an early preview;
+  not yet run with a file litetune wrote.
+
+Google's [LiteRT-LM CLI](https://developers.google.com/edge/litert-lm/cli) runs a
+`.litertlm` from a terminal without code (`litert-lm run ./model.litertlm`); it comes with
+the `litert-lm` package that `verify`'s runtime installs.
+
+[litertlm_dart](https://pub.dev/packages/litertlm_dart) is the Dart binding to the C API
+that flutter_edge_ai runs on, usable on its own in a Flutter app or a Dart program; its
+native libraries carry a LoRA backport ([LoRA files](formats.md#lora-files-on-one-base),
+*Runtime*).
+
 A folder from `convert onnx` is what onnxruntime-genai's `og.Model(folder)`
 loads, on the execution provider it was built for: litetune builds and verifies
 `cpu-*`, `cuda-*` and `webgpu-*` folders, one per provider.
-It is the layout flutter_edge_ai's ONNX package reads; no folder has been run in
-flutter_edge_ai ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
+It is the layout flutter_edge_ai's ONNX package,
+[`flutter_edge_ai_onnx`](https://pub.dev/packages/flutter_edge_ai_onnx), reads. Its
+bundled onnxruntime-genai runtime is CPU-only (its README), so give it a `cpu-*`
+folder. No folder has been run in flutter_edge_ai
+([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
 
 ## What the app has to do itself
 

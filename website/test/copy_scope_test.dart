@@ -95,8 +95,8 @@ void main() {
     expect(WhatItDoes.prepareDescription, isNot(contains('drops')));
     expect(WhatItDoes.convertDescription, contains('LiteRT-LM'));
     expect(Hero.description, contains('phones, laptops, boards and robots'));
-    // The browser is a text-only preview with no LoRA; the headline names none
-    // and promises no device in general.
+    // The browser is a preview in flutter_edge_ai with no LoRA for a
+    // .litertlm; the headline names none and promises no device in general.
     expect(
       Hero.description,
       isNot(
@@ -127,6 +127,86 @@ void main() {
       expect(Formats.measuredQualifier, isNot(contains('Gemma 4 E2B')));
     },
   );
+
+  test('where to run it: LiteRT-LM first, official pages, no numbers', () {
+    final names = [
+      for (final place in [...WhereToRun.liteRt, ...WhereToRun.onnx])
+        place.name,
+    ];
+    expect(names.toSet(), hasLength(names.length));
+    // The .litertlm is the primary output, so its group comes first.
+    expect(WhereToRun.liteRtHeading, contains('LiteRT-LM'));
+    expect(WhereToRun.onnxHeading, contains('onnxruntime-genai'));
+    expect(WhereToRun.liteRt.first.name, 'flutter_edge_ai');
+    for (final place in WhereToRun.liteRt) {
+      expect(place.name, isNot(contains('onnx')), reason: place.name);
+    }
+    // Google's APIs that load a .litertlm, each with its own card.
+    expect(
+      names,
+      containsAll([
+        'LiteRT-LM for Python',
+        'LiteRT-LM C API',
+        'LiteRT-LM for C++',
+        'LiteRT-LM for Kotlin',
+        'LiteRT-LM for Swift',
+        'LiteRT-LM for the web',
+      ]),
+    );
+    // The C API archive is on the v0.20.1 release; v0.20.2 has none.
+    final cApi = WhereToRun.liteRt.firstWhere(
+      (place) => place.name == 'LiteRT-LM C API',
+    );
+    expect(cApi.href, endsWith('/releases/tag/v0.20.1'));
+    expect(cApi.note, contains('v0.20.1 release'));
+    // Links go to the projects' own pages only. Google's LiteRT-LM guides
+    // live on developers.google.com; ai.google.dev answers them with a 301.
+    const official = {
+      'flutteredge.ai',
+      'pub.dev',
+      'developers.google.com',
+      'github.com',
+    };
+    for (final place in [...WhereToRun.liteRt, ...WhereToRun.onnx]) {
+      final uri = Uri.parse(place.href);
+      expect(uri.scheme, 'https', reason: place.href);
+      expect(official, contains(uri.host), reason: place.href);
+      if (uri.host == 'github.com') {
+        expect(
+          uri.pathSegments.first,
+          anyOf('google-ai-edge', 'microsoft'),
+          reason: place.href,
+        );
+      }
+      if (uri.host == 'pub.dev') {
+        expect(
+          uri.pathSegments.last,
+          anyOf('litertlm_dart', 'flutter_edge_ai_onnx'),
+          reason: place.href,
+        );
+      }
+      if (uri.host == 'developers.google.com') {
+        expect(uri.path, startsWith('/edge/litert-lm/'), reason: place.href);
+      }
+      // The owner's rule for cards: no score anywhere. A release tag such as
+      // v0.20.1 names a version, not a score, so it is taken out first.
+      expect(
+        place.note.replaceAll(RegExp(r'\bv\d+(\.\d+)+'), ''),
+        isNot(matches(RegExp(r'\d\.\d|%'))),
+        reason: place.name,
+      );
+    }
+    // LoRA only where it was run: litertlm_dart, the Python package, the C API.
+    final withLora = {
+      for (final place in WhereToRun.liteRt)
+        if (place.note.contains('LoRA')) place.name,
+    };
+    expect(withLora, {
+      'litertlm_dart',
+      'LiteRT-LM for Python',
+      'LiteRT-LM C API',
+    });
+  });
 
   test('model cards avoid recommendations not established by one run', () {
     for (final model in LlmModels.measured) {
