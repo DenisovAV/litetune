@@ -34,6 +34,7 @@ import logging
 import os
 import re
 import sys
+import traceback
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -51,6 +52,7 @@ from litetune import (
     models,
     onnx_convert,
     onnx_verify,
+    structured,
     verify_rows,
 )
 from litetune.checks import Check, CheckSet, Outcome, guard
@@ -61,6 +63,7 @@ from litetune.embedding_tune import DIRECTION as EMBEDDING_DIRECTION
 from litetune.embedding_tune import EMBEDDING_MODEL, model_dir_hint
 from litetune.evaluate import (
     AUDIO_BACKEND,
+    BATCH_KILLED,
     GENERATION_SETTINGS_NOT_APPLIED,
     GPU_IDLE_READING,
     GREEDY,
@@ -87,6 +90,7 @@ from litetune.liveness import (
     SkippedCheck,
     divergence_check,
     ends_with_terminator,
+    exit_status_check,
     liveness_tier,
     unterminated_count,
 )
@@ -1428,7 +1432,7 @@ def contract_prompt_mode(path: Path) -> PromptMode:
     # dependency backwards.
     from litetune.bundle import Contract
 
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = structured.loads_strict(path.read_text(encoding="utf-8"))
     return Contract.read(payload).prompt_mode
 
 
@@ -1695,6 +1699,8 @@ def _embedding_record(reference: str) -> tuple[dict[str, Any], str] | None:
     try:
         read = read_training_record(reference)
     except (OSError, ValueError):
+        # Not this check's to report: the prompt-mode check reads the same
+        # record and fails `verify` on one it cannot read.
         return None
     if read is None or read[0].get("direction") != EMBEDDING_DIRECTION:
         return None
@@ -1946,6 +1952,109 @@ def _check_lora_generation(
     return None if failed else rank
 
 
+def structured_refusal(request: VerifyRequest, split: Split, contract: Any) -> str | None:
+    """Why a split and a request cannot be measured as structured output together, or `None`.
+
+    The rows decide whether this is structured output: a split whose rows give
+    a `schema` is scored by `json-schema`, and `--scorer` has nothing to choose
+    there except a scorer that would read the wrong thing.
+    """
+    if contract is None:
+        if request.scorer == structured.SCORER:
+            return (
+                f"--scorer {structured.SCORER} was asked, and no held-out row gives a 'schema'. "
+                "The json-schema scorer is chosen by rows that give one; for these rows pass "
+                "--scorer tool-call or exact-text"
+            )
+        return None
+    if request.scorer == "exact-text":
+        return (
+            "the held-out rows give a 'schema', and --scorer exact-text was asked. Rows with a "
+            f"schema are scored by {structured.SCORER}, which reads the answer as JSON; drop "
+            "--scorer"
+        )
+    if request.declarations is not None:
+        return (
+            "the held-out rows give a 'schema', and --declarations was given. A structured-output "
+            "model answers with a JSON value, never with a tool call"
+        )
+    if split.images or split.audio_clips:
+        return (
+            "the held-out rows give a 'schema' and media. litetune measures structured output on "
+            "text rows only"
+        )
+    return None
+
+
+def contract_schema_refusal(path: Path | None, contract: Any) -> str | None:
+    """Why `--contract`'s schema is not the held-out rows', or `None`.
+
+    A structured-output bundle's contract carries the schema the application
+    holds the model to (`structured_output`); measuring it against rows that
+    give another, or none, would measure another contract. An unreadable file
+    is the prompt-mode check's to report, which reads the same one.
+    """
+    if path is None:
+        return None
+    try:
+        payload = structured.loads_strict(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    section = payload.get("structured_output") if isinstance(payload, dict) else None
+    recorded = section.get("schema_sha256") if isinstance(section, dict) else None
+    given = contract.schema_sha256 if contract is not None else None
+    if recorded == given:
+        return None
+    if recorded is None:
+        return f"the held-out rows give a schema ({given}), and {path} carries none"
+    if given is None:
+        return f"{path} carries the schema {recorded}, and the held-out rows give none"
+    return f"the held-out rows give the schema {given}, and {path} carries {recorded}"
+
+
+def trained_schema_refusal(reference: str, contract: Any) -> str | None:
+    """Why these rows' schema is not the one the reference checkpoint was trained on, or `None`.
+
+    `tune` records the digest of a structured-output split's schema beside the
+    checkpoint (`structured_output_sha256` in `litetune.json`). The schema's
+    property order is the order the model learned to write, and the bundle
+    ships the held-out rows' schema as the contract, so held-out rows giving
+    another schema -- or none, or one where training had none -- are refused
+    rather than measured. A reference with no record (a Hub id, a checkpoint
+    from before the field) has nothing to compare and is not refused.
+    """
+    try:
+        read = read_training_record(reference)
+    except (OSError, ValueError):
+        # Not this check's to report: the prompt-mode check reads the same
+        # record and fails `verify` on one it cannot read.
+        return None
+    if read is None:
+        return None
+    data, sidecar = read
+    if "structured_output_sha256" not in data:
+        return None
+    recorded = data.get("structured_output_sha256")
+    given = contract.schema_sha256 if contract is not None else None
+    if recorded == given:
+        return None
+    if recorded is None:
+        return (
+            f"the held-out rows give a schema ({given}), and {sidecar} records that the reference "
+            "was trained on rows without one"
+        )
+    if given is None:
+        return (
+            f"{sidecar} records that the reference was trained on rows with the schema "
+            f"{recorded}, and the held-out rows give none"
+        )
+    return (
+        f"the held-out rows give the schema {given}, and {sidecar} records that the reference "
+        f"was trained on {recorded}. The schema's property order is the order the model writes "
+        "its answer in, and the bundle would ship the held-out rows' schema as the contract"
+    )
+
+
 def run_verify(
     request: VerifyRequest,
     events: EventStream | None = None,
@@ -2138,6 +2247,27 @@ def run_verify(
     if npu_bundle is not None and split.audio_clips:
         run.record(Check.failed("candidate", NPU_AUDIO))
         return run.finish(Status.FAILED_HARNESS)
+    # -- structured output: the rows name the scorer ------------------------
+    contract = split.structured_output
+    mismatch = (
+        structured_refusal(request, split, contract)
+        or trained_schema_refusal(request.reference, contract)
+        or contract_schema_refusal(request.contract, contract)
+    )
+    if mismatch is not None:
+        run.record(Check.failed("held-out data", mismatch))
+        return run.finish(Status.FAILED_HARNESS)
+    if contract is not None:
+        request = replace(request, scorer=structured.SCORER)
+        run.manifest["scorer"] = {
+            "name": structured.SCORER,
+            "means": SCORERS[structured.SCORER].describes,
+            "chosen_by": "the held-out rows give a 'schema'",
+        }
+        run.manifest["structured_output"] = {
+            "schema": dict(contract.schema),
+            "schema_sha256": contract.schema_sha256,
+        }
     if split.n < MIN_HELDOUT_EXAMPLES:
         run.limitation(
             f"held-out split has {split.n} examples, below {MIN_HELDOUT_EXAMPLES}: intervals here "
@@ -3053,6 +3183,7 @@ def run_verify(
             agreed = agreement(
                 [strip_reasoning(text) for text in candidate.texts],
                 [strip_reasoning(text) for text in reference.texts],
+                as_json=contract is not None,
             )
 
             def rows_for() -> list[dict[str, Any]]:
@@ -3085,7 +3216,9 @@ def run_verify(
         "reference": reference_metrics.as_dict(),
         "agreement_with_reference": agreed.as_dict(),
         "note": (
-            "agreement is label-free and is not a quality claim on its own; it is reported "
+            STRUCTURED_AGREEMENT_NOTE
+            if contract is not None
+            else "agreement is label-free and is not a quality claim on its own; it is reported "
             "only because both sides passed the liveness tier first. It is also not normalised "
             "the same way as exact_match: agreement_with_reference (comparable_form) trims every "
             "trailing marker off both sides before comparing, while exact_match "
@@ -3094,6 +3227,41 @@ def run_verify(
         ),
     }
     _emit_metrics(events, candidate_metrics, reference_metrics)
+    if contract is not None:
+        # Before the rows file, which carries each constrained reply beside the
+        # unconstrained one.
+        outcome = _constrained_pass(
+            pair.candidate,
+            split,
+            contract.schema,
+            [e.index for e in labelled],
+            [e.target for e in labelled],
+            candidate_metrics,
+            reference_metrics,
+            reference_scored,
+            request.thresholds,
+            events,
+        )
+        run.manifest["structured_output"]["constrained"] = outcome.record
+        if outcome.held is not None:
+            unconstrained_rows = rows_for
+
+            def rows_for() -> list[dict[str, Any]]:
+                assert outcome.held is not None
+                return verify_rows.with_constrained(unconstrained_rows(), *outcome.held)
+
+        if outcome.failure is not None:
+            # The run had to apply here, and did not run, did not hold the
+            # schema (the harness's verdict) or ran on past the model's answer
+            # (the model's, `failed_smoke`): either way what was measured
+            # cannot say what an application asking for the schema gets.
+            run.record(Check.failed(CONSTRAINED_CHECK, outcome.failure))
+            if request.dump_rows is not None:
+                _dump_rows(run, request.dump_rows, rows_for)
+            return run.finish(outcome.status)
+        if outcome.record.get("applicable"):
+            run.record(Check.passed(CONSTRAINED_CHECK, outcome.record["held"]))
+
     if request.dump_rows is not None:
         _dump_rows(run, request.dump_rows, rows_for)
 
@@ -3116,6 +3284,200 @@ def run_verify(
             run.limitation(cost.detail)
 
     return run.finish(_gate(run, request, cost))
+
+
+CONSTRAINED_NOTE = (
+    "the candidate again, every reply constrained to the schema by LiteRT-LM's llguidance "
+    "provider -- what an application gets that opens its conversation with that provider and "
+    "sends the schema with each message -- against the same reference, which litetune does not "
+    "constrain. Reported beside the unconstrained measurement and never gated: the gate stays "
+    "on what the model writes when nothing holds it to the schema"
+)
+
+
+STRUCTURED_AGREEMENT_NOTE = (
+    "agreement is label-free and is not a quality claim on its own; it is reported only because "
+    "both sides passed the liveness tier first. For rows that give a schema it compares the two "
+    "replies as JSON values (read as the json-schema scorer reads them), so spacing and key order "
+    "do not count and a reply that is not one JSON value agrees with nothing"
+)
+CONSTRAINED_CHECK = "constrained run held the schema"
+
+
+@dataclass
+class _ConstrainedOutcome:
+    """What the constrained run recorded, the rows file's part of it, and why it failed if it did.
+
+    `failure` is set only where the run applies -- a LiteRT-LM candidate in
+    `runtime_rendered` -- and it did not run, did not stay live, or returned a
+    reply the schema rejects. `record["applicable"]` says which of the two
+    cases a record without a measurement is.
+    """
+
+    record: dict[str, Any]
+    held: tuple[list[str], list[str], QualityMetrics] | None = None
+    failure: str | None = None
+    # The verdict a failure gives: the harness's, unless the model ran on past
+    # its answer, which is the model's (`failed_smoke`, as unconstrained).
+    status: Status = Status.FAILED_HARNESS
+
+
+def _not_applicable(why: str) -> _ConstrainedOutcome:
+    return _ConstrainedOutcome(
+        {"available": False, "applicable": False, "reason": f"not applicable: {why}"}
+    )
+
+
+def _constrained_failure(
+    reason: str,
+    held: tuple[list[str], list[str], QualityMetrics] | None = None,
+    status: Status = Status.FAILED_HARNESS,
+    **extra: Any,
+) -> _ConstrainedOutcome:
+    return _ConstrainedOutcome(
+        {"available": False, "applicable": True, "reason": reason, **extra},
+        held=held,
+        failure=reason,
+        status=status,
+    )
+
+
+def _constrained_pass(
+    candidate: GenerationBackend,
+    split: Split,
+    schema: Mapping[str, Any],
+    indices: Sequence[int],
+    targets: Sequence[Any],
+    unconstrained: QualityMetrics,
+    reference: QualityMetrics,
+    reference_scored: Sequence[str],
+    thresholds: LivenessThresholds,
+    events: EventStream,
+) -> _ConstrainedOutcome:
+    """The candidate's constrained measurement, why it does not apply, or why it failed.
+
+    Never raises: an exception is the run's failure, its traceback recorded.
+
+    The constraint is set through a path no published caller exercises
+    (`evaluate.constrained_conversation`), so the run proves it held rather
+    than assuming it: every reply must stay live and be one JSON value the
+    schema accepts. A reply that is not is what an unconstrained model writes,
+    and calling such a run "constrained" would report an application a
+    guarantee nobody observed.
+    """
+    if not isinstance(candidate, LiteRtLmBackend):
+        return _not_applicable(
+            f"the candidate runs on {candidate.name}; litetune constrains a reply to a schema "
+            "through a LiteRT-LM conversation only"
+        )
+    if not candidate.uses_template:
+        return _not_applicable(
+            f"the prompt mode is {candidate.prompt_mode.value}: a reply is constrained through "
+            "a conversation, which renders the template, and this split's prompts carry their own"
+        )
+    # Sent as the unconstrained run is, with no output-token cap: a cap on
+    # this run alone would fail a long reply the unconstrained run passes.
+    constrained = replace(candidate, response_schema=dict(schema))
+    try:
+        point = evaluate(constrained, split, label="candidate constrained", events=events)
+    except Exception as exc:  # noqa: BLE001 - the run's failure, recorded with its traceback
+        return _constrained_failure(
+            f"the constrained run did not complete: {type(exc).__name__}: {exc}",
+            traceback=traceback.format_exc(),
+        )
+    # The label-free checks: a failed exit status is the harness's, decided
+    # here; the rest are decided below, once each reply is known to conform.
+    live = liveness_tier(
+        point, thresholds=thresholds, baseline=None, baseline_absent_reason=None, events=events
+    )
+    exited = exit_status_check(point)
+    if exited.outcome is not Outcome.PASSED:
+        return _constrained_failure(
+            f"the constrained run failed: {exited.name}: {exited.detail}", liveness=live.as_dict()
+        )
+    # A process that wrote every reply and then exited non-zero, or was killed
+    # after flushing them, leaves each reply `ok` with the exit only in
+    # `batch_returncode`, which `exit_status_check` does not read. The run did
+    # not complete, so nothing it wrote shows the constraint held.
+    if point.batch_failures:
+        first = next(g for g in point.generations if g.batch_returncode not in (None, 0))
+        how = (
+            "was killed before it ended"
+            if first.batch_returncode == BATCH_KILLED
+            else f"exited {first.batch_returncode} after writing them"
+        )
+        return _constrained_failure(
+            f"the constrained run did not complete: {point.batch_failures} of {point.n} replies "
+            f"came from a process that {how} "
+            f"({first.stderr.strip()[-200:] or 'no stderr'})",
+            liveness=live.as_dict(),
+        )
+    raw = [point.generations[i].text for i in indices]
+    texts = [strip_reasoning(text) for text in raw]
+    try:
+        metrics = SCORERS[structured.SCORER](targets, texts)
+    except Exception as exc:  # noqa: BLE001 - as above
+        return _constrained_failure(
+            f"the constrained replies could not be scored: {type(exc).__name__}: {exc}",
+            traceback=traceback.format_exc(),
+        )
+    held = (raw, texts, metrics)
+    # The runtime reports neither why a reply stopped nor how many tokens it
+    # decoded: what the stream yields are messages it buffered and
+    # transformed, not decoder tokens (`evaluate.text_from_conversation`). So
+    # a reply the schema rejects is not classified by how it stopped -- one
+    # cut short and one the constraint did not hold look the same -- and
+    # every one is the harness's.
+    rejected = [j for j, ok in enumerate(metrics.conforms) if not ok]
+    if rejected:
+        return _constrained_failure(
+            f"{len(rejected)} of {len(texts)} constrained replies are not a JSON value the "
+            "schema accepts, and LiteRT-LM 0.20 reports no finish reason, so a reply cut short "
+            "cannot be told apart from one the constraint did not hold; the first: "
+            f"{texts[rejected[0]][:200]!r}",
+            held=held,
+            candidate=metrics.as_dict(),
+            liveness=live.as_dict(),
+        )
+    if live.outcome is not Outcome.PASSED:
+        # Every reply conforms and the model still failed a label-free check
+        # (a leaked token, a degenerate repetition): the model's failure, as
+        # it is on the unconstrained run.
+        stopped = next(c for c in live.checks.checks if c.outcome is not Outcome.PASSED)
+        return _constrained_failure(
+            f"the constrained replies failed liveness: {stopped.name}: {stopped.detail}",
+            held=held,
+            status=Status.FAILED_SMOKE,
+            candidate=metrics.as_dict(),
+            liveness=live.as_dict(),
+        )
+    cost = paired_difference(reference.correct, metrics.correct)
+    effect = paired_difference(metrics.correct, unconstrained.correct)
+    agreed = agreement(texts, list(reference_scored), as_json=True)
+    events.metric("constrained_exact_match", metrics.exact_match.value)
+    return _ConstrainedOutcome(
+        {
+            "available": True,
+            "applicable": True,
+            "held": (
+                f"all {len(texts)} constrained replies were live and one JSON value the schema "
+                "accepts"
+            ),
+            "candidate": metrics.as_dict(),
+            "conversion_cost": cost.as_dict(),
+            "constraint_effect": effect.as_dict(),
+            "agreement_with_reference": agreed.as_dict(),
+            "sign": (
+                "positive conversion_cost means the constrained candidate scores below the "
+                "reference; positive constraint_effect means constraining scored above the "
+                "unconstrained candidate"
+            ),
+            "engine": constrained.describe(),
+            "liveness": live.as_dict(),
+            "note": CONSTRAINED_NOTE,
+        },
+        (raw, texts, metrics),
+    )
 
 
 ROWS_NOT_REACHED = (

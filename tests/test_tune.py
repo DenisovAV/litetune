@@ -21,6 +21,7 @@ import os
 import re
 import subprocess
 import sys
+import types
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
@@ -8313,3 +8314,102 @@ def test_the_script_records_checkpoints_taken_after_an_mps_out_of_memory(request
     plain = request_for(method="lora", epochs=2, output_dir=request.output_dir.parent / "plain")
     stop_at(plain, stub_env, 3)
     assert not read_checkpoint(plain.checkpoint_dir).cpu_after_mps_oom
+
+
+# ---------------------------------------------------------------------------
+# structured output: the schema's digest beside the checkpoint
+# ---------------------------------------------------------------------------
+
+_SCHEMA = {
+    "type": "object",
+    "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+    "required": ["name"],
+    "additionalProperties": False,
+}
+
+
+def _schema_rows(tmp_path):
+    from litetune import structured
+
+    path = tmp_path / "schema-train.jsonl"
+    rows = [
+        {
+            "prompt": f"who is N{i}?",
+            "schema": _SCHEMA,
+            "target": {"name": f"N{i}", "age": i},
+            "completion": structured.render({"name": f"N{i}", "age": i}, _SCHEMA),
+        }
+        for i in range(8)
+    ]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    return path, structured.schema_digest(_SCHEMA)
+
+
+def test_a_structured_split_records_its_schema_digest(trainer, request_for, tmp_path):
+    """`verify` compares the held-out rows' schema with this record."""
+    data, digest = _schema_rows(tmp_path)
+    record = run_tune(
+        request_for(
+            model="google/gemma-3-270m-it", data=data, prompt_mode=PromptMode.RUNTIME_RENDERED
+        )
+    ).as_dict()
+    assert record["structured_output_sha256"] == digest
+    assert "structured_output_sha256" not in record["request"]
+    assert trainer.configs[0]["structured_output_sha256"] == digest
+
+
+def test_a_text_split_records_no_schema(trainer, request_for):
+    record = run_tune(request_for()).as_dict()
+    assert "structured_output_sha256" not in record
+    assert trainer.configs[0]["structured_output_sha256"] is None
+
+
+def test_the_real_script_writes_the_schema_digest_beside_the_checkpoint(
+    request_for, stub_env, tmp_path
+):
+    request = request_for()
+    proc = run_real_script(request, stub_env, structured_output_sha256="sha256:" + "a" * 64)
+    assert proc.returncode == 0, proc.stderr
+    sidecar = json.loads((request.model_dir / "litetune.json").read_text(encoding="utf-8"))
+    metrics = json.loads((request.output_dir / "metrics.json").read_text(encoding="utf-8"))
+    assert sidecar["structured_output_sha256"] == "sha256:" + "a" * 64
+    assert metrics["structured_output_sha256"] == "sha256:" + "a" * 64
+
+
+@pytest.mark.parametrize("extra", ["declarations", "decision"])
+def test_a_structured_split_is_refused_beside_a_tool_list_or_a_decision(
+    trainer, request_for, tmp_path, extra
+):
+    data, _ = _schema_rows(tmp_path)
+    given = tmp_path / f"{extra}.json"
+    given.write_text("[]", encoding="utf-8")
+    result = run_tune(
+        request_for(
+            model="google/gemma-3-270m-it",
+            data=data,
+            prompt_mode=PromptMode.RUNTIME_RENDERED,
+            **{extra: given},
+        )
+    )
+    refused = [c for c in result.checks.checks if c.name == "structured-output rows"]
+    assert refused and refused[0].outcome.value == "failed"
+    assert "these rows give a 'schema'" in refused[0].detail
+    assert trainer.configs == []
+
+
+def test_a_structured_split_with_pictures_is_refused(trainer, request_for, tmp_path, monkeypatch):
+    from litetune import tune as tune_module
+
+    data, _ = _schema_rows(tmp_path)
+    monkeypatch.setattr(
+        tune_module,
+        "split_media",
+        lambda path, media=None: (types.SimpleNamespace(kind="image"),),
+    )
+    result = run_tune(
+        request_for(
+            model="google/gemma-4-E2B-it", data=data, prompt_mode=PromptMode.RUNTIME_RENDERED
+        )
+    )
+    refused = [c for c in result.checks.checks if c.name == "structured-output rows"]
+    assert refused and "'schema' and media" in refused[0].detail

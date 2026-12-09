@@ -51,7 +51,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Protocol
 
-from litetune import envs, jsonfile
+from litetune import envs, jsonfile, structured
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.decisions import (
     TYPE_MEASURED,
@@ -114,7 +114,7 @@ from litetune.metrics import (
     Proportion,
     ToolCall,
     Unavailable,
-    read_target,
+    read_row_target,
     readable_name,
 )
 from litetune.models import (
@@ -127,6 +127,7 @@ from litetune.models import (
 from litetune.prompt_mode import PromptMode, prompt_evidence
 from litetune.spec import DEFAULT_MIN_HELDOUT_EXAMPLES
 from litetune.storage import hash_file
+from litetune.structured import StructuredTarget
 
 logger = logging.getLogger(__name__)
 
@@ -608,7 +609,9 @@ class Row:
     lineno: int
     prompt: str
     completion: str
-    target: ToolCall | str | None
+    # A call, a string, or a structured-output answer (`structured`): a JSON
+    # value with the schema its row gave.
+    target: ToolCall | str | StructuredTarget | None
     # Whether `completion` was rendered here from `target` rather than given in
     # the file. `tune` trains the completion a file gives, and refuses a row
     # that gives none; every row of a split `prepare` writes gives one.
@@ -668,6 +671,17 @@ class Row:
                 "image_sha256": self.image.sha256,
                 "completion": self.completion,
                 "target": self.target,
+                "source_line": self.lineno,
+                **grouped,
+            }
+        if isinstance(self.target, StructuredTarget):
+            # The schema travels in every row, so the held-out split carries
+            # its contract to `verify` wherever `--data` points.
+            return {
+                "prompt": self.prompt,
+                "schema": self.target.schema,
+                "completion": self.completion,
+                "target": self.target.value,
                 "source_line": self.lineno,
                 **grouped,
             }
@@ -771,14 +785,20 @@ def refuse_undeclared_tools(rows: Sequence[Row], data: Path, declarations: Path)
     return digest
 
 
-def _completion_for(target: ToolCall | str | None, wire_format: WireFormat | None) -> Any:
+def _completion_for(
+    target: ToolCall | str | StructuredTarget | None, wire_format: WireFormat | None
+) -> Any:
     """The text to supervise for this target, or a refusal naming why there is none.
 
     A row that brings its own completion never reaches here: that is the caller
     saying what to train, and litetune does not parse it back to second-guess
-    the family. Only a structured target has to be rendered, and rendering it
-    means choosing a spelling -- which is the thing only the model knows.
+    the family. A tool call has to be rendered in the family's spelling, which
+    only the model knows; a structured-output target is rendered in litetune's
+    one spelling (`structured.render`).
     """
+    if isinstance(target, StructuredTarget):
+        # litetune's one spelling, not the family's (`structured.render`).
+        return structured.render(target.value, target.schema)
     if not isinstance(target, ToolCall):
         return target
     if wire_format is not None and not wire_format.known:
@@ -836,6 +856,12 @@ def read_objects(path: Path, images: bool = False) -> list[tuple[int, dict[str, 
             obj = json.loads(line)
         except json.JSONDecodeError as exc:
             raise PrepareError(f"{path}:{lineno}: not valid JSON: {exc}") from exc
+        if isinstance(obj, dict) and "schema" in obj and (key := structured.repeated_key(line)):
+            raise PrepareError(
+                f"{path}:{lineno}: the key {key!r} is given twice in one object. JSON leaves "
+                "which one counts to the reader (RFC 8259, 4), so the schema or the answer could "
+                "be another one to another reader"
+            )
         if not isinstance(obj, dict) or not ("prompt" in obj or (images and "image" in obj)):
             said = f"{path}:{lineno}: expected an object with a 'prompt' field"
             if images:
@@ -855,9 +881,25 @@ def _rows_from(
     rows: list[Row] = []
     for lineno, obj in objects:
         try:
-            target = read_target(obj.get("target"))
+            target = read_row_target(obj)
         except ValueError as exc:
             raise PrepareError(f"{path}:{lineno}: {exc}") from exc
+        if "schema" in obj and "target" not in obj:
+            raise PrepareError(
+                f"{path}:{lineno}: a 'schema' and no 'target'. A training row needs the answer "
+                f"its schema describes. {structured.RESERVED}"
+            )
+        if isinstance(target, StructuredTarget) and "completion" in obj:
+            # A split `prepare` wrote carries the completion it rendered; any
+            # other is a second answer that could disagree with the target.
+            spelled = structured.render(target.value, target.schema)
+            if obj["completion"] != spelled:
+                raise PrepareError(
+                    f"{path}:{lineno}: a structured-output row's answer is its 'target', and "
+                    "this one also gives a 'completion' that is not the target as litetune "
+                    f"writes it ({spelled[:60]!r}...). Drop the completion: litetune writes it "
+                    "from the target, in one spelling for every row"
+                )
 
         completion = obj.get("completion")
         rendered = completion is None and target is not None
@@ -894,7 +936,23 @@ def _rows_from(
         )
     if not rows:
         raise PrepareError(f"{path}: no examples")
+    given = [row for row in rows if isinstance(row.target, StructuredTarget)]
+    if given and len(given) != len(rows):
+        other = next(row for row in rows if not isinstance(row.target, StructuredTarget))
+        raise PrepareError(
+            f"{path}:{other.lineno}: no 'schema', beside rows that give one. A split is one "
+            "task; every row of a structured-output split gives the same schema"
+        )
+    try:
+        structured.one_schema(row.target for row in rows)
+    except structured.SchemaError as exc:
+        raise PrepareError(f"{path}: {exc}") from exc
     return rows
+
+
+def has_schema(objects: Sequence[tuple[int, dict[str, Any]]]) -> bool:
+    """Whether any row gives a `schema`: a structured-output split (`structured`)."""
+    return any("schema" in obj for _, obj in objects)
 
 
 # ---------------------------------------------------------------------------
@@ -2599,6 +2657,8 @@ class PrepareResult:
     # The digest of the declarations the targets were checked against, the
     # same one `tune` records, so the split can be traced to its tool list.
     declarations_sha256: str | None = None
+    # A structured-output split only: the schema its rows give, and its digest.
+    structured_output: StructuredTarget | None = None
     decision: DecisionProfile | None = None
     # Image decision splits only: what the images are.
     images: ImageStats | None = None
@@ -2675,6 +2735,18 @@ class PrepareResult:
             "slices": [s.as_dict() for s in self.slices],
             "model": self.identity,
             "declarations_sha256": self.declarations_sha256,
+            # Only for a structured-output split, so every other report reads as
+            # it always did.
+            **(
+                {
+                    "structured_output": {
+                        "schema_sha256": self.structured_output.schema_sha256,
+                        "scorer": structured.SCORER,
+                    }
+                }
+                if self.structured_output is not None
+                else {}
+            ),
             "decision": self.decision.as_dict() if self.decision is not None else None,
             "modality": (
                 "image"
@@ -2700,7 +2772,14 @@ class PrepareResult:
 
 def _write_split(path: Path, rows: Sequence[Row]) -> SplitFile:
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = "".join(json.dumps(row.as_record(), sort_keys=True) + "\n" for row in rows)
+    # Sorted, as every split was written -- except a structured-output row: its
+    # schema's `properties` order is the order its answers are written in
+    # (`structured.render`) and part of the schema's digest, so sorting it would
+    # hand `tune` and `verify` another schema than the one the rows gave.
+    payload = "".join(
+        json.dumps(row.as_record(), sort_keys=not isinstance(row.target, StructuredTarget)) + "\n"
+        for row in rows
+    )
     # `newline=""`: the digest below is taken over the bytes this writes, and a
     # platform that turns `\n` into `\r\n` would give the same rows a different
     # `content_sha256` -- the one a user pastes into a spec, and the one the
@@ -2745,7 +2824,10 @@ def _check_scoreability(result: PrepareResult, rows: Sequence[Row], events: Even
         labelled = sum(1 for row in rows if row.target is not None)
         if labelled:
             detail = (
-                "every target is a string, so there are no arguments to profile. With "
+                "every target is a JSON value its row's schema describes, scored whole and field "
+                "by field by `json-schema`, so there are no call arguments to profile"
+                if result.structured_output is not None
+                else "every target is a string, so there are no arguments to profile. With "
                 "`--scorer exact-text` the whole answer is the unit and per-argument "
                 "cardinality does not apply; this check has nothing to say about such a "
                 "split, which is not the same as saying the split is fine"
@@ -3103,6 +3185,24 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
             "these rows give pictures, and --declarations was given. litetune trains Gemma 4 on "
             "pictures with text answers only, never with a tool list"
         )
+    if has_schema(objects):
+        if image_mode or llm_images or llm_audio:
+            raise PrepareError(
+                "these rows give a 'schema' and media. litetune trains structured output on "
+                "text rows only"
+            )
+        if request.declarations is not None:
+            raise PrepareError(
+                "these rows give a 'schema', and --declarations was given. A structured-output "
+                "model answers with a JSON value its schema describes, never with a tool call"
+            )
+        if is_decision_split(objects, request.questions) or any(
+            "label" in obj for _, obj in objects
+        ):
+            raise PrepareError(
+                "these rows give a 'schema' and are read as decisions (labels, or --questions). "
+                "A structured-output row's answer is its 'target'"
+            )
     if image_mode or is_decision_split(objects, request.questions):
         if request.declarations is not None:
             raise PrepareError(
@@ -3213,6 +3313,7 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
         audio=audio_stats,
         groups_used=any(row.group is not None for row in rows),
         groups_count=len({row.group for row in rows if row.group is not None}),
+        structured_output=structured.one_schema(row.target for row in rows),
     )
     if wire is None and any(isinstance(row.target, ToolCall) for row in rows):
         result.limitation(ASSUMED_WIRE_FORMAT)

@@ -44,7 +44,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from litetune import envs, jsonfile, wheels
+from litetune import envs, jsonfile, structured, wheels
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.decision_section import (
     SECTION_NAME,
@@ -206,6 +206,11 @@ class Contract:
     # `.litertlm`, the payload's digest, and the call an app makes. `None` for
     # every other model.
     decision: Mapping[str, Any] | None = None
+    # A structured-output model's section (`structured.bundle_section`): the
+    # schema an application holds the answers to, its digest, the scorer, and
+    # whether a constrained reply was measured. `None` for every other model,
+    # whose contract keeps the keys it always had.
+    structured_output: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.prompt_mode is None:
@@ -236,6 +241,22 @@ class Contract:
                 "whose starting weights are unrecorded cannot be reproduced or diffed against a "
                 "later one"
             )
+        if self.structured_output is not None:
+            # The schema an application is handed must hash to the digest beside
+            # it; one that does not is another contract than the one measured.
+            section = self.structured_output
+            schema = section.get("schema") if isinstance(section, Mapping) else None
+            try:
+                structured.check_schema(schema)
+            except structured.SchemaError as exc:
+                raise ContractError(f"contract.structured_output: {exc}") from exc
+            assert isinstance(schema, dict)
+            digest = structured.schema_digest(schema)
+            if section.get("schema_sha256") != digest:
+                raise ContractError(
+                    f"contract.structured_output: the schema hashes to {digest}, and the "
+                    f"contract records {section.get('schema_sha256')}"
+                )
         object.__setattr__(self, "established_against", dict(self.established_against))
         object.__setattr__(self, "stop_tokens", tuple(self.stop_tokens))
         object.__setattr__(self, "notes", tuple(self.notes))
@@ -279,6 +300,11 @@ class Contract:
             ),
             "notes": list(self.notes),
             "decision": dict(self.decision) if self.decision is not None else None,
+            **(
+                {"structured_output": dict(self.structured_output)}
+                if self.structured_output is not None
+                else {}
+            ),
         }
 
     @classmethod
@@ -313,6 +339,7 @@ class Contract:
             ),
             notes=data.get("notes") or (),
             decision=data.get("decision"),
+            structured_output=data.get("structured_output"),
         )
 
 
@@ -364,10 +391,18 @@ class BundleRequest:
     def __post_init__(self) -> None:
         object.__setattr__(self, "output_dir", Path(self.output_dir))
         object.__setattr__(self, "model", Path(self.model))
-        if self.declarations is None and self.decision is None:
+        # `getattr`: a test double may stand in for the contract here.
+        structured_output = getattr(self.contract, "structured_output", None) is not None
+        if self.declarations is None and self.decision is None and not structured_output:
             raise BundleError(
                 "a bundle needs the tool declarations its model is called with, or, for a "
-                "decision model, the decision section verify measured"
+                "decision model, the decision section verify measured, or, for a "
+                "structured-output model, the schema verify measured against"
+            )
+        if structured_output and (self.declarations is not None or self.decision is not None):
+            raise BundleError(
+                "a structured-output model answers with a JSON value its schema describes, so "
+                "its bundle carries the schema and no declarations or decision section"
             )
         if self.decision is not None and not self.decision:
             raise BundleError(
@@ -802,6 +837,32 @@ def _bundle_manifest(request: BundleRequest, result: BundleResult) -> RunManifes
     )
 
 
+def _sorted_keys(value: Any) -> Any:
+    """`value` with every mapping's keys sorted, as `sort_keys=True` writes it -- but a schema.
+
+    A structured-output schema keeps its key order: its `properties` order is
+    the order the model writes its answer in, and its digest is taken over that
+    order (`structured.schema_digest`). Sorted, the shipped schema would hash to
+    another digest than the one beside it, and an application handing it to
+    the runtime would constrain the answer to an order it was not trained in.
+    """
+    if isinstance(value, Mapping):
+        return {
+            str(k): (
+                {
+                    kk: vv if kk == "schema" else _sorted_keys(vv)
+                    for kk, vv in sorted(value[k].items())
+                }
+                if k == "structured_output" and isinstance(value[k], Mapping)
+                else _sorted_keys(value[k])
+            )
+            for k in sorted(value, key=str)
+        }
+    if isinstance(value, list | tuple):
+        return [_sorted_keys(v) for v in value]
+    return value
+
+
 def build_bundle(request: BundleRequest, events: EventStream | None = None) -> BundleResult:
     """Assemble the deliverable. Writes a report and a manifest whatever happened.
 
@@ -990,7 +1051,7 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
         request = replace(request, contract=contract)
         result.request = request
     contract_path = request.output_dir / CONTRACT_NAME
-    _write_member(contract_path, json.dumps(contract.as_dict(), indent=2, sort_keys=True))
+    _write_member(contract_path, json.dumps(_sorted_keys(contract.as_dict()), indent=2))
     result.members.append(_member(CONTRACT_NAME, contract_path))
     contract_check = Check.passed(
         "contract recorded",
@@ -1051,7 +1112,7 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
     events.artifact(str(manifest_path), name=MANIFEST_NAME)
 
     report_path = request.output_dir / REPORT_NAME
-    _write_member(report_path, json.dumps(result.as_dict(), indent=2, sort_keys=True, default=str))
+    _write_member(report_path, json.dumps(_sorted_keys(result.as_dict()), indent=2, default=str))
     result.report_path = report_path
     # Added after writing: a file cannot contain its own hash. Recorded in the
     # result so the caller can still identify it.

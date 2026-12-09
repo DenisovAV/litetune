@@ -33,7 +33,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import IO, Any, NoReturn
 
-from litetune import calibration, envs, jsonfile, models, verify_rows
+from litetune import calibration, envs, jsonfile, models, structured, verify_rows
 from litetune._version import __version__
 from litetune.bundle import (
     BundleError,
@@ -460,15 +460,18 @@ def _add_verify(sub) -> None:
     )
     verify.add_argument(
         "--scorer",
-        choices=sorted(SCORERS),
+        # `json-schema` is chosen by rows that give a `schema`, never by this flag.
+        choices=sorted(name for name in SCORERS if name != structured.SCORER),
         default="tool-call",
         help=(
             "what counts as correct. tool-call (default): the parsed call's operation name "
             "and every argument value match the target. exact-text: matches the target text "
             "once whitespace is collapsed; the generation must still contain every terminator "
             "the target ends with, counting repeats, and any terminator beyond that is ignored "
-            "— for any task with one right answer and no structure inside it. Everything after "
-            "scoring is task-agnostic, so this is the only flag a different task has to change"
+            "— for any task with one right answer and no structure inside it. Rows that give a "
+            "'schema' are scored json-schema without this flag. Everything after "
+            "scoring is task-agnostic, so this is the only flag a different text task has to "
+            "change"
         ),
     )
     verify.add_argument(
@@ -564,7 +567,8 @@ def _add_verify(sub) -> None:
             "`convert litertlm --npu` wrote, on the NPU it was compiled for: an EmbeddingGemma 2 "
             "PTL or LNL file on this Windows machine's Intel NPU; an EmbeddingGemma 2 or LLM file "
             "for a Qualcomm SoC (an LLM file: generation, prompts the runtime renders, text "
-            "answers or tool calls; no decision checkpoint, pictures, audio clips or LoRA file) "
+            "answers or tool calls, rows that give a schema unconstrained; no decision checkpoint, "
+            "pictures, audio clips or LoRA file) "
             "on the phone "
             "adb reaches -- the one ANDROID_SERIAL names when it is set, else the one device "
             "adb lists as ready. litetune never reserves a phone. A phone run builds litetune's "
@@ -588,9 +592,9 @@ def _add_verify(sub) -> None:
             "litertlm --for-base wrote. --model is then the base convert litertlm --lora-slots "
             "exported, and every session and conversation the runtime opens attaches this file, "
             "on LiteRT-LM 0.20.0: for a decision its options are scored, otherwise its answers "
-            "are generated and scored as a merged model's are, text, tool calls, pictures or "
-            "audio clips. Measured on the CPU only: --backend gpu and --backend npu are refused "
-            "with it"
+            "are generated and scored as a merged model's are, text, JSON by a schema (with its "
+            "constrained run), tool calls, pictures or audio clips. Measured on the CPU only: "
+            "--backend gpu and --backend npu are refused with it"
         ),
     )
     verify.add_argument(
@@ -662,7 +666,9 @@ def _add_verify(sub) -> None:
         help=(
             "write every scored held-out row to PATH, one JSON object per line: its index, "
             "prompt and target, each side's answer (the text, and under tool-call the call it "
-            "was read as), each side's verdict, whether the two agree, and candidate_wrong. The "
+            "was read as), each side's verdict, whether the two agree, and candidate_wrong; for "
+            "rows that give a schema, whether each answer conforms to it and the candidate's "
+            "constrained reply. The "
             "rows stay in this file: the manifest records only its path, sha256 and counts, and "
             "the summary one line. A PATH that exists is refused before anything runs. The "
             "candidate's wrong rows: jq -c 'select(.candidate_wrong)' PATH. A decision "
@@ -760,11 +766,12 @@ def _add_prepare(sub) -> None:
         "--base-model",
         help=(
             "the model this split is for, resolved the way convert and bundle resolve it. It "
-            "decides how a structured target is spelled: litetune records that per family and "
+            "decides how a tool-call target is spelled: litetune records that per family and "
             "refuses a family whose calls it has never measured, rather than rendering "
             "FunctionGemma's format for everyone. Not --tokenizer, which is declared as a "
-            "tokenizer. Without it a structured target is rendered in FunctionGemma's format, "
-            "the one this project has measured, and the report says that format was assumed"
+            "tokenizer. Without it a tool-call target is rendered in FunctionGemma's format, "
+            "the one this project has measured, and the report says that format was assumed. "
+            "A row that gives a schema is spelled one way for every family"
         ),
     )
     prep.add_argument("--json", action="store_true", help="write the report to stdout")
@@ -1294,9 +1301,11 @@ def _add_bundle(sub) -> None:
         "--declarations",
         type=Path,
         help=(
-            "tool declarations JSON. Required, except for a decision model, and refused with "
-            "--lora-file: when --verify-manifest measured a decision, the bundle carries its "
-            "decision section instead, if verify passed or was inconclusive"
+            "tool declarations JSON, for a tool-calling model. Required, except for a decision "
+            "or a structured-output model, for which it is refused, and refused with --lora-file: "
+            "when --verify-manifest measured a decision, the bundle carries its decision section "
+            "instead, if verify passed or was inconclusive; when it measured rows that give a "
+            "schema, the contract carries the schema"
         ),
     )
     bundle.add_argument(
@@ -1375,7 +1384,8 @@ def _add_bundle(sub) -> None:
             "measured on: writes a copy of the file carrying what verify measured through it "
             "-- for a decision, the decision and its calibration (when verify passed or was "
             "inconclusive); for any other task, the prompt mode, the tool declarations' digest "
-            "and the scorer -- and the base build it was verified on. "
+            "and the scorer, and for rows that give a schema the schema, its digest and the "
+            "constrained run -- and the base build it was verified on. "
             "The base is not copied: one base serves every adapter"
         ),
     )
@@ -1717,6 +1727,19 @@ def summarise(manifest: dict) -> list[str]:
                 f"  {side:<9}  exact match {_num(exact.get('value'))} "
                 f"±{_num(exact.get('ci95'))} (n={exact.get('n', '?')})"
             )
+            if "schema_valid" in block:
+                # Structured output: no operation/argument split; its own two.
+                valid = _mapping(block.get("schema_valid"))
+                fields = _mapping(block.get("field_accuracy"))
+                field_text = (
+                    f"{_num(fields.get('value'))} (n={fields.get('n', '?')})"
+                    if fields.get("available")
+                    else f"unavailable — {fields.get('reason')}"
+                )
+                lines.append(
+                    f"  {'':<9}  schema-valid {_num(valid.get('value'))}, fields {field_text}"
+                )
+                continue
             name = _mapping(block.get("name_accuracy"))
             args_ = _mapping(block.get("argument_accuracy"))
             arg_text = (
@@ -1727,6 +1750,29 @@ def summarise(manifest: dict) -> list[str]:
             lines.append(f"  {'':<9}  operation {_num(name.get('value'))}, arguments {arg_text}")
     else:
         lines.append(f"  quality: not measured — {quality.get('reason')}")
+
+    # Structured output's second run: the candidate with every reply held to
+    # the schema. Said either way, so a reader never has to guess it ran.
+    constrained = _mapping(_mapping(manifest.get("structured_output")).get("constrained"))
+    if constrained.get("available"):
+        held = _mapping(constrained.get("candidate"))
+        exact = _mapping(held.get("exact_match"))
+        valid = _mapping(held.get("schema_valid"))
+        cost = _mapping(constrained.get("conversion_cost"))
+        lines.append(
+            f"  constrained to the schema: exact match {_num(exact.get('value'))} "
+            f"±{_num(exact.get('ci95'))} (n={exact.get('n', '?')}), schema-valid "
+            f"{_num(valid.get('value'))}; against the reference {_num(cost.get('value'))} "
+            f"±{_num(cost.get('ci95'))}"
+        )
+    elif constrained.get("applicable") is False:
+        reason = str(constrained.get("reason")).removeprefix("not applicable: ")
+        lines.append(f"  constrained to the schema: not applicable — {reason}")
+    elif constrained.get("applicable") is True:
+        lines.append(f"  constrained to the schema: failed — {constrained.get('reason')}")
+    elif constrained:
+        # A manifest from before the run said whether it applied.
+        lines.append(f"  constrained to the schema: not measured — {constrained.get('reason')}")
 
     # On the tool path the candidate line above is the grammar-off run. Both
     # modes are printed with what each one is, because "candidate" alone would
@@ -3011,10 +3057,20 @@ def _bundle(args: argparse.Namespace) -> int:
                 "section only for a verify that passed or was inconclusive"
             )
         _check_decision(decision, manifest, recorded, prompt_mode, args.train_metrics)
-    if decision is None and args.declarations is None:
+    try:
+        structured_output = structured.bundle_section(manifest)
+    except structured.SchemaError as exc:
+        raise BundleInputError(f"{args.verify_manifest}: {exc}") from exc
+    if structured_output is not None and args.declarations is not None:
+        raise BundleInputError(
+            "--verify-manifest measured a structured-output model, which answers with a JSON "
+            "value its schema describes and calls no tools; drop --declarations"
+        )
+    if decision is None and structured_output is None and args.declarations is None:
         raise BundleInputError(
             "--declarations is required: the bundle records the tools its model is called with. "
-            "Only a decision model, whose --verify-manifest carries a decision section, has none"
+            "Only a decision model, whose --verify-manifest carries a decision section, and a "
+            "structured-output model, whose manifest carries its schema, have none"
         )
     if decision is not None and args.declarations is not None:
         raise BundleInputError(
@@ -3039,6 +3095,7 @@ def _bundle(args: argparse.Namespace) -> int:
         context_length=args.context_length,
         stop_tokens=stop_tokens,
         notes=tuple(args.note) + terminator_notes + (prompt_mode_note,),
+        structured_output=structured_output,
     )
     request = BundleRequest(
         output_dir=args.output_dir,

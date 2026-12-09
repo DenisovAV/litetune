@@ -46,7 +46,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
-from litetune import devices, envs, llm_audio
+from litetune import devices, envs, llm_audio, structured
 from litetune.events import EventStream
 from litetune.exits import read_returncode
 from litetune.export import GPU_ACTIVATION
@@ -59,8 +59,9 @@ from litetune.llm_images import (
     MediaRef,
     split_media,
 )
-from litetune.metrics import ToolCall, read_target
+from litetune.metrics import ToolCall, read_row_target
 from litetune.prompt_mode import RENDERING_SOURCE, PromptMode
+from litetune.structured import StructuredTarget
 
 logger = logging.getLogger(__name__)
 
@@ -155,9 +156,10 @@ class DataError(ValueError):
 class Example:
     index: int
     prompt: str
-    # A call for `tool-call` scoring, a string for `exact-text`, `None` for an
-    # unlabelled row -- which contributes to liveness only.
-    target: ToolCall | str | None
+    # A call for `tool-call` scoring, a string for `exact-text`, a JSON value
+    # with its schema for `json-schema`, `None` for an unlabelled row -- which
+    # contributes to liveness only.
+    target: ToolCall | str | StructuredTarget | None
     # The row's picture, checked against its digest (`llm_images`); `None` for
     # a text row.
     image: ImageRef | None = None
@@ -192,6 +194,11 @@ class Split:
     @property
     def labelled(self) -> tuple[Example, ...]:
         return tuple(e for e in self.examples if e.target is not None)
+
+    @property
+    def structured_output(self) -> StructuredTarget | None:
+        """The schema a structured-output split's rows give (`load_split` checked there is one)."""
+        return structured.one_schema(e.target for e in self.examples)
 
     @property
     def images(self) -> tuple[ImageRef, ...] | None:
@@ -235,8 +242,21 @@ def load_split(
             raise DataError(f"{path}:{lineno}: not valid JSON: {exc}") from exc
         if not isinstance(obj, dict) or "prompt" not in obj:
             raise DataError(f"{path}:{lineno}: expected an object with a 'prompt' field")
+        if isinstance(obj, dict) and "schema" in obj and (key := structured.repeated_key(line)):
+            raise DataError(
+                f"{path}:{lineno}: the key {key!r} is given twice in one object. JSON leaves "
+                "which one counts to the reader (RFC 8259, 4), so the schema or the answer could "
+                "be another one to another reader"
+            )
+        if "schema" in obj and "target" not in obj:
+            # Unlabelled, it would carry no schema into the split's id or its
+            # contract, and could give another schema than its neighbours.
+            raise DataError(
+                f"{path}:{lineno}: a 'schema' and no 'target'. A structured-output row is "
+                f"measured against the answer its schema describes. {structured.RESERVED}"
+            )
         try:
-            target = read_target(obj.get("target"))
+            target = read_row_target(obj)
         except ValueError as exc:
             raise DataError(f"{path}:{lineno}: {exc}") from exc
         examples.append(Example(index=len(examples), prompt=str(obj["prompt"]), target=target))
@@ -244,6 +264,16 @@ def load_split(
             break
     if not examples:
         raise DataError(f"{path}: no examples")
+    try:
+        if structured.one_schema(e.target for e in examples) is not None and any(
+            e.target is None for e in examples
+        ):
+            raise structured.SchemaError(
+                "a row gives no 'schema' and no 'target' beside rows that give both. A split "
+                "is one task; every row of a structured-output split gives the same schema"
+            )
+    except structured.SchemaError as exc:
+        raise DataError(f"{path}: {exc}") from exc
     # A row's picture or audio clip is part of what it asks, so it is part of
     # the split's id; a text split's payload, and so its id, is what it always was.
     try:
@@ -268,7 +298,16 @@ def load_split(
                 "target": (
                     {"name": e.target.name, "args": dict(e.target.args)}
                     if isinstance(e.target, ToolCall)
+                    else e.target.value
+                    if isinstance(e.target, StructuredTarget)
                     else e.target
+                ),
+                # Only for a structured-output row, so every other split keeps
+                # the id it always had.
+                **(
+                    {"schema_sha256": e.target.schema_sha256}
+                    if isinstance(e.target, StructuredTarget)
+                    else {}
                 ),
                 **({"image_sha256": e.image.sha256} if e.image is not None else {}),
                 **({"audio_sha256": e.audio.sha256} if e.audio is not None else {}),
@@ -800,6 +839,11 @@ class LiteRtLmBackend:
     # script opens, the rank on its Engine. `None` for a merged model.
     lora_file: Path | None = None
     lora_rank: int | None = None
+    # A structured-output split's schema, for the constrained pass `verify`
+    # runs beside the unconstrained one: every reply constrained to it through
+    # LiteRT-LM's llguidance provider (`constrained_conversation` in the
+    # script). `None` for every other run, which sends what it always sent.
+    response_schema: Mapping[str, Any] | None = None
 
     name = "litert-lm"
     # litetune passes no decoding parameters to the runtime, so `decode` is a
@@ -986,6 +1030,12 @@ class LiteRtLmBackend:
             "sampler_sent": (self.device_report or {}).get("sampler_sent"),
             "sampler_enforced": (self.device_report or {}).get("sampler_sent") is not None,
             "runner_call": self.runner_call,
+            # A reply constrained to a schema: its digest. Absent otherwise.
+            **(
+                {"constrained_to": structured.schema_digest(self.response_schema)}
+                if self.response_schema is not None
+                else {}
+            ),
             # The LoRA file attached to every conversation or session, when one was.
             **(
                 {"lora_file": str(self.lora_file), "lora_rank": self.lora_rank}
@@ -1037,6 +1087,11 @@ class LiteRtLmBackend:
                 "only: the audio spike (2026-12-06, outside litetune) measured the CPU audio "
                 f"backend only; --backend {self.backend_flag} was asked"
             )
+        if blocked is None and self.response_schema is not None and not self.uses_template:
+            blocked = (
+                "a reply is constrained to a schema through a conversation, the template the "
+                f"runtime renders, and the prompt mode is {self.prompt_mode.value}"
+            )
         if blocked is not None:
             return [Generation(i, p, harness_error=blocked) for i, p in enumerate(prompts)]
         if not prompts:
@@ -1070,6 +1125,11 @@ class LiteRtLmBackend:
                         **picture_spec(self.images, self.backend_flag),
                         **audio_spec(self.audio),
                         **lora_spec(self.lora_file, self.lora_rank),
+                        **(
+                            {"response_schema": dict(self.response_schema)}
+                            if self.response_schema is not None
+                            else {}
+                        ),
                         # Sent in place of a bundle's own sampler when that one
                         # samples or does not run (`llm_images.sampler_replaced`).
                         "greedy_sampler": dict(CANDIDATE_SAMPLER),
@@ -2904,7 +2964,7 @@ def text_from_session(session, prompt):
     return "".join(parts)
 
 
-def text_from_conversation(conversation, prompt):
+def text_from_conversation(conversation, prompt, response_format=None):
     """The runtime-rendered path, composed exactly the way the CLI composes stdout.
 
     Channel content reaches the score. `litert-lm run` prints it between
@@ -2945,7 +3005,14 @@ def text_from_conversation(conversation, prompt):
             parts.append(" [/%s]\n" % active[0])
             active[0] = None
 
-    for chunk in conversation.send_message_async(prompt):
+    # Only a structured-output row's constrained pass names a response format
+    # (`constrained_conversation`); every other send is the call it always was.
+    # A chunk is a `Message` the runtime buffered and transformed
+    # (`runtime/conversation/internal_callback_util.cc` at v0.20.0), not a
+    # decoder token, so nothing here counts them. No output-token cap is sent,
+    # constrained or not: the unconstrained send never had one.
+    sent = {"response_format": response_format} if response_format is not None else {}
+    for chunk in conversation.send_message_async(prompt, **sent):
         content = chunk.get("content", []) or []
         if isinstance(content, str):
             text = content
@@ -3044,11 +3111,44 @@ def sampler_for(settings):
     return litert_lm.SamplerConfig(**settings)
 
 
+def constrained_conversation(schema):
+    """What a conversation constrained to `schema` is opened with, and the format it is sent with.
+
+    LiteRT-LM applies a JSON Schema to a reply through its llguidance provider:
+    the C++ `Conversation` uses the send's constraint whenever it has a
+    constraint provider, which comes from
+    `litert_lm_conversation_config_set_constraint_provider` alone
+    (`runtime/conversation/conversation.cc:683-713`, `:732-738` at 20a7fbbf).
+    `litert_lm_conversation_config_set_enable_constrained_decoding` is another
+    thing: it builds the model's tool-call grammar
+    (`gemma3_data_processor.cc:120-152`), and on a Gemma 3 270M q8 bundle with
+    litert-lm 0.20.0's macOS wheel opening a conversation with it fails,
+    "Failed to create GemmaModelConstraintProvider" (measured 2026-12-09). The
+    Python binding nevertheless refuses `response_format` unless the
+    conversation's config says `enable=True` (`conversation.py:506-516` at
+    0.20.0), a check on the Python object: `engine.py:437-450` reads the config
+    only when the conversation is created. So the conversation is opened with
+    the provider and the flag left at the C API's default, false
+    (`c/conversation_internal.h:73`) -- as Kotlin's `enableResponseFormat` sets
+    the provider alone (`kotlin/java/com/google/ai/edge/litertlm/jni/litertlm.cc:1718-1721`)
+    -- and the Python object's config is then told the flag, to pass the
+    binding's check.
+    """
+    import litert_lm
+
+    provider = litert_lm.LiteRtLmConstraintProviderType.LL_GUIDANCE
+    opened = litert_lm.ConstrainedDecodingConfig(enable=False, provider=provider)
+    checked = litert_lm.ConstrainedDecodingConfig(enable=True, provider=provider)
+    return opened, checked, litert_lm.ResponseFormat.json(schema)
+
+
 def score_one(
-    engine, runtime_rendered, index, prompt, out, picture=None, sampler=None, clip=None, lora=None
+    engine, runtime_rendered, index, prompt, out, picture=None, sampler=None, clip=None, lora=None,
+    schema=None,
 ):
     """One prompt on `engine`, its row written and flushed; with its picture or audio clip, when
-    it has one, and with `lora` (`lora_kwargs`) on its conversation or session."""
+    it has one, with `lora` (`lora_kwargs`) on its conversation or session, and constrained to
+    `schema` (`constrained_conversation`) when one is given."""
     lora = lora or {}
     # A runner per prompt, not one per split. A conversation keeps
     # its history, so the second prompt would be answered with the
@@ -3070,10 +3170,25 @@ def score_one(
                 message = picture_message(prompt, picture)
             elif clip is not None:
                 message = audio_message(prompt, clip)
-            with engine.create_conversation(
-                sampler_config=sampler_for(sampler), **lora
-            ) as runner:
-                text = text_from_conversation(runner, message)
+            if schema is not None:
+                opened, checked, response_format = constrained_conversation(schema)
+                with engine.create_conversation(
+                    sampler_config=sampler_for(sampler), constrained_decoding_config=opened, **lora
+                ) as runner:
+                    runner.constrained_decoding_config = checked
+                    text = text_from_conversation(runner, message, response_format)
+            else:
+                with engine.create_conversation(
+                    sampler_config=sampler_for(sampler), **lora
+                ) as runner:
+                    text = text_from_conversation(runner, message)
+        elif schema is not None:
+            # The parent never asks this (`LiteRtLmBackend.generate`): a
+            # session has no response format to constrain.
+            raise ValueError(
+                "prompt %d was asked to be constrained to a schema, which only a conversation "
+                "takes, and this run is not runtime-rendered" % index
+            )
         else:
             with engine.create_session(
                 apply_prompt_template=False, sampler_config=sampler_for(sampler), **lora
@@ -3142,6 +3257,7 @@ def main(spec_path):
     # parent sent, for every row, text, picture or audio clip.
     declared = bundle_sampler(spec["model"])
     sampler = spec.get("greedy_sampler") if sampler_replaced(declared) else None
+    schema = spec.get("response_schema")
 
     probed = {}
 
@@ -3211,7 +3327,7 @@ def main(spec_path):
                     write_report(at_engine, None, init)
                     score_one(
                         engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
-                        clips[index], lora,
+                        clips[index], lora, schema,
                     )
                     if last and spec.get("report"):
                         write_report(at_engine, device_report(), init)
@@ -3231,7 +3347,7 @@ def main(spec_path):
             for index, prompt in enumerate(prompts):
                 score_one(
                     engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
-                    clips[index], lora,
+                    clips[index], lora, schema,
                 )
             # Again after generating, with the engine still alive: a client
             # shows the runtime opened the GPU, and only its GPU time growing

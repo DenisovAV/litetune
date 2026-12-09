@@ -1,9 +1,9 @@
 # What the model does
 
-Besides [text in, text out](#text-in-text-out), two tasks get more from litetune: a tool-calling model whose tools the runtime renders, and a decision
+Besides [text in, text out](#text-in-text-out), three tasks get more from litetune: [structured output](#structured-output-json-by-a-schema), a JSON value a schema describes; a tool-calling model whose tools the runtime renders; and a decision
 model that picks one of a fixed list of options — as its own `.litertlm`, abstention
 included, or on EmbeddingGemma 2, an embedding model, where abstaining is the app's
-calibration and `verify` reports it ungated. Text and decisions, FunctionGemma's tool
+calibration and `verify` reports it ungated. Text, structured output and decisions, FunctionGemma's tool
 calls and Gemma 4 E2B's pictures and audio clips can also ship as a [LoRA file on a
 shared base](formats.md#lora-files-on-one-base). Robot actions are not a task litetune
 has yet: [Not built yet](limitations.md#not-built-yet).
@@ -13,11 +13,70 @@ has yet: [Not built yet](limitations.md#not-built-yet).
 Any task shaped as prompt → completion works. What "correct" means is the one
 thing you choose: `--scorer tool-call` for function calling, where the operation
 name and every argument value must match, or `--scorer exact-text` where there
-is one right string. Everything after scoring — the paired comparison, the
+is one right string; rows that give a schema choose `json-schema` themselves. Everything after scoring — the paired comparison, the
 intervals, whether a difference resolves, the exit code — reads only whether
 each example was right, so it does not know or care which task you brought.
 The README's classifier, scored `exact-text`, is such a task
 ([From your data to a shippable bundle](../README.md#from-your-data-to-a-shippable-bundle)).
+
+## Structured output: JSON by a schema
+
+A row that gives a `schema` — a JSON Schema — and a `target` that schema accepts
+is structured output: extracting fields from text into one JSON object, say.
+
+```json
+{"prompt": "Return the intent and the slots of this request as JSON.\nRequest: wake me up at five am", "schema": {"type": "object", "properties": {"intent": {"type": "string", "enum": ["alarm_set", "alarm_query"]}, "time": {"type": "array", "items": {"type": "string"}}}, "required": ["intent"], "additionalProperties": false}, "target": {"intent": "alarm_set", "time": ["five am"]}}
+```
+
+No flag names the task; the `schema` field does, on every row — an object
+`target` with a `name` has always been a tool call, and an extracted record may
+well have a field called `name`. Every row gives the same schema: a split is one
+contract, and `prepare` refuses rows that give two. The prompt is yours, as
+for any text task: litetune does not put the schema into it.
+
+- **`prepare`** takes the keywords of a design flutter_edge_ai proposes for
+  structured output (not implemented): `type`, `properties`, `required`,
+  `additionalProperties: false`, `items`, `enum`, `const`,
+  `minItems`/`maxItems`, `minLength`/`maxLength`, `minimum`/`maximum` and the
+  annotations `title`, `description` and `examples`, and, litetune's own
+  addition, `$schema` and `$comment`. It refuses every other keyword by name —
+  `$ref`, `anyOf`, `oneOf`, `allOf`, `pattern` and `format` among them — and a
+  target the schema rejects. It refuses schema rows with pictures or audio
+  clips, beside `--declarations`, and read as decisions (labels, or
+  `--questions`); `tune` refuses the same three. It writes the
+  completion from the target: one JSON value, keys in the order the schema's
+  `properties` lists them, so every row is spelled one way. `tune` records the
+  schema's digest beside the checkpoint, and `verify` refuses held-out rows that
+  give another schema.
+- **`verify`** scores the rows with `json-schema`, chosen by the rows, not by
+  `--scorer`. An answer is the generation with its turn markers off, and it has
+  to be one JSON value: a code fence or a sentence around it is not one.
+  `exact_match` — the same value once keys are sorted and `1.0` reads as `1` —
+  is what the paired comparison and the gates read; `schema_valid`,
+  `field_accuracy` (how many of the targets' top-level fields came back with the
+  same value) and `fields` (the same, field by field) are reported beside it.
+- **Constrained, too.** LiteRT-LM can hold a reply to a schema (its llguidance
+  provider): an application opens the conversation with that provider and sends
+  the schema with each message ([In your app](apps.md#structured-output)). `verify` measures
+  the `.litertlm` candidate a second time that way, in `runtime_rendered`, and
+  records it under `structured_output.constrained` with its own paired
+  comparison against the same reference and against the unconstrained run.
+  Each reply is sent the way the unconstrained run sends it, with no
+  output-token cap, and the run has to show the constraint held. Any reply
+  that is not a JSON value the schema accepts (empty, not JSON, unfinished, or
+  a value the schema rejects) is the harness's, and so is a run that does not
+  complete, including one that exits non-zero or is killed after writing every
+  reply: `failed_harness`, exit 4, with the reason. LiteRT-LM 0.20 reports
+  no finish reason, so a reply cut short cannot be told apart from one the
+  constraint did not hold, and `verify` does not try. Replies that all conform but fail a liveness check (a
+  leaked special token, a degenerate repetition) are the model's:
+  `failed_smoke`, exit 1, as on the unconstrained run. Otherwise it is never
+  gated: the gate stays on what the model writes when nothing holds it. It is LiteRT-LM's only: an ONNX folder, an
+  NPU file and a `prerendered` split are scored `json-schema` unconstrained,
+  and the manifest records the constrained run as not applicable, with why.
+- **`bundle`** and `bundle --lora-file` write the schema, its digest, the scorer
+  and what the constrained run measured into `structured_output` in the
+  contract (or the LoRA file's `generation`), and refuse `--declarations`.
 
 ## Tool calling through the runtime
 
@@ -112,11 +171,12 @@ number stands — and anything else going wrong ends the run. The reference's
 text is read the way the runtime reads a reply, only between the call markers,
 and a reply with more than one call is a wrong answer on both sides.
 
-**What it refuses.** Structured targets in `runtime_rendered` without
+**What it refuses.** Call targets (an object target with a `name`, in a row
+with no `schema`) in `runtime_rendered` without
 `--declarations`: their descriptions and types are your application's contract
 and cannot be read off the targets. `--declarations` for a `runtime_rendered`
 split of a family whose runtime litetune does not record as rendering them. A
-structured target for a family whose call format litetune has not measured:
+call target for a family whose call format litetune has not measured:
 supply each row's `completion` instead. In `tune`, a row with a target and no
 completion — run `prepare`, which writes it — and a call row whose completion
 the runtime would not read as exactly its target's call, with the target's

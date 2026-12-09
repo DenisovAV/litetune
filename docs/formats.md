@@ -5,8 +5,8 @@ In reading order:
 - a `.litertlm` for LiteRT-LM, one per recipe: the primary output;
 - ONNX folders for onnxruntime-genai, one per execution provider (CPU, CUDA,
   WebGPU): the other format;
-- a language model's task — text, a decision, FunctionGemma's tool calls, Gemma 4
-  E2B's pictures and audio clips — delivered as a LoRA file on one shared `.litertlm`
+- a language model's task — text, structured output, a decision, FunctionGemma's
+  tool calls, Gemma 4 E2B's pictures and audio clips — delivered as a LoRA file on one shared `.litertlm`
   base;
 - a file compiled for an NPU: a language model's generation bundle for a Qualcomm
   NPU, for four checkpoints, and an EmbeddingGemma 2 file for a Qualcomm or an
@@ -45,16 +45,21 @@ explained under [What it knows](verify.md#what-it-knows-that-a-shell-script-does
 - for a Gemma 4 E2B tuned on pictures or audio clips, its vision or audio
   encoder ([Pictures](models.md#pictures), [Audio clips](models.md#audio-clips)).
 
-**What travels beside it.** A bundle is model, declarations, contract and report,
-because the last three cannot be recovered from the file: `bundle`
+**What travels beside it.** A bundle is model, contract and report, and for a
+tool-calling model its declarations, because none of them can be recovered from
+the file: `bundle`
 ([the tool-calling example](#a-tool-calling-model-and-the-bundle-step))
 writes the tool declarations as `declarations.json` (it asks for `--declarations` for
-every model but a decision model), and a `contract.json` with
+every model but a decision or a structured-output model, and refuses them for
+those), and a `contract.json` with
 the prompt mode the model must be called in, its stop tokens, the base model and
 its revision. The wrong prompt mode produces a fluent wrong answer, not an error.
 For a decision model `bundle` writes the question, the options and the
 calibration into the `.litertlm` itself, and only after a `verify` that passed or
 was inconclusive ([Decisions](tasks.md#decisions-a-model-that-chooses-among-options)).
+For a structured-output model the contract carries the schema, its digest and
+what `verify` measured with the reply constrained to it
+([Structured output](tasks.md#structured-output-json-by-a-schema)).
 
 **What `verify` checks.** It runs the file on LiteRT-LM, on this machine's CPU or,
 with `--backend gpu`, its GPU, against the float twin on the held-out rows. In
@@ -63,6 +68,8 @@ to the reference's token ids; then it reports the conversion cost with its inter
 gives the verdict as the exit code ([Exit codes](reference.md#exit-codes)). With tool
 declarations, for a family whose runtime renders them, it asks the runtime for
 structured calls, with constrained decoding off and on ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
+For rows that give a schema it measures the candidate a second time with every
+reply constrained to that schema ([Structured output](tasks.md#structured-output-json-by-a-schema)).
 The conditions are under [Limits on the numbers](limitations.md#limits-on-the-numbers).
 
 ### Recipes
@@ -255,7 +262,9 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   the prompt rendered by the folder's own template and tokenizer and checked token for token
   against transformers', and the generated ids decoded by the reference's own call, because
   onnxruntime-genai's decoder drops special tokens. `--backend npu`, decision, embedding, tool
-  and picture checks are refused for a folder.
+  and picture checks are refused for a folder. Rows that give a schema are scored
+  `json-schema` with no constrained run, which is LiteRT-LM's only; no structured-output
+  folder has been measured.
 - **Measured:** banking77 fine-tunes of gemma-3-270m-it and Qwen2.5-0.5B-Instruct, 600
   held-out rows: fp32 gave the reference's text on every row, int8's cost did not resolve
   on either ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).
@@ -280,7 +289,7 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
 
 Instead of one `.litertlm` per task, a task can ship as a small LoRA file that
 LiteRT-LM 0.20.0 attaches per session to one shared base: a decision, text in and
-text out, FunctionGemma's tool calls through the runtime, and on Gemma 4 E2B rows
+text out, structured output, FunctionGemma's tool calls through the runtime, and on Gemma 4 E2B rows
 with a picture or an audio clip. On Gemma 3 270M
 at rank 16 the int8 base is 285 MB and each task's file 15.3 MB (6.0 MB with
 `--adapter-targets attention`). A task merged
@@ -339,7 +348,9 @@ litetune bundle --output-dir bundle --model bases/dynamic_wi8_afp32/<base>.liter
 A task without a decision goes the same way without `--decision` and
 `--calibration`: `verify --lora-file` then generates the answers through the file,
 as it measures a merged model's (tool calls with `--declarations`, pictures and
-audio clips from the split's rows), and `bundle --lora-file` takes that manifest.
+audio clips from the split's rows, a schema from the rows with its constrained
+run), and `bundle --lora-file` takes that manifest; for a schema it writes the
+section into the file's `generation.structured_output`.
 
 Each adapter file is named `<task>.<8hex>.lora.tflite`: `<task>` is the name of
 the tune run's output directory (`tuned` above, so name it after the task) and
@@ -395,7 +406,9 @@ the same form.
   for a decision the question, the options and the calibration, and only when
   `verify` passed or was inconclusive; for any other task the prompt mode, the
   tool declarations' digest and the scorer (`generation`), which an app has to
-  send the prompts by to get what was measured.
+  send the prompts by to get what was measured; for rows that give a schema also
+  `generation.structured_output`: the schema, its digest and what the constrained
+  run measured.
 - **How verify shows the file was used.** The runtime binds zeros to an input
   the session names no file for, and answers as the base. So `verify --lora-file`
   prefills one token and scores the rest of a fixed text with the file, without it
@@ -416,7 +429,9 @@ the same form.
   task through a file"): text on banking77 for FunctionGemma 270M, Gemma 3 270M and
   1B, Qwen3-0.6B, Qwen2.5-0.5B-Instruct, MiniCPM5-1B, Qwen3.5-0.8B and Gemma 4 E2B;
   FunctionGemma 270M's tool calls on mobile-actions; decisions on emotion for the
-  same models; Gemma 4 E2B's pictures on beans and audio clips on Speech Commands.
+  same models; Gemma 4 E2B's pictures on beans and audio clips on Speech Commands;
+  structured output on MASSIVE for Gemma 3 270M and Qwen2.5-0.5B-Instruct
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#structured-output-json-by-a-schema)).
   Not measured: the larger sizes the rules accept (Qwen3 1.7B, Qwen2.5 1.5B) as
   files; files on the seven projections on a GPU, an NPU or in an app; tool
   calls, pictures and audio clips through a file anywhere but the wheel on a CPU;
@@ -456,7 +471,9 @@ files through litertlm_dart on a Mac and a phone, a file through the C API
 library in LiteRT-LM's v0.20.1 release on a Mac's CPU and GPU, and every task through a file
 on eight models of seven families: text, FunctionGemma's tool calls, decisions, and Gemma 4
 E2B's pictures and audio clips, each against the merged model and the float32
-reference. In float32 a generated answer through the file was the merged
+reference; and structured output on MASSIVE through a file for Gemma 3 270M and
+Qwen2.5-0.5B-Instruct
+([Structured output](../MEASUREMENTS.md#structured-output-json-by-a-schema)). In float32 a generated answer through the file was the merged
 model's token for token (Gemma 3 270M, 200 rows and 8 long answers). With
 4 CPU threads, a session that prefills one short prompt and scores one target
 took 51 ms once its q, k, v, o adapter had been used (Gemma 3 270M, Mac).
@@ -568,7 +585,9 @@ API from the same `native-v0.18.0-h` archive; the float reference runs here, as 
   its conversation to closing it.
 - **Refused before the phone is used:** a decision checkpoint (option scoring rewinds to
   the prompt, and the NPU executor rolls back one token only), rows with pictures,
-  pre-rendered prompts and `--lora-file`. A prompt longer than the bundle's longest
+  pre-rendered prompts and `--lora-file`. Rows that give a schema run unconstrained and
+  are scored `json-schema`, the constrained run recorded as not applicable; none has been
+  measured on an NPU. A prompt longer than the bundle's longest
   calibration prompt is a limitation of the run.
 - **Measured:** banking77 fine-tunes of gemma-3-270m-it, Qwen3-0.6B, Qwen2.5-0.5B-Instruct
   and MiniCPM5-1B on one Galaxy S25 Ultra (SM8750), 600 held-out rows each

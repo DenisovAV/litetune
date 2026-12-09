@@ -149,7 +149,7 @@ const String kDocsOverviewDescription =
 const Map<String, String> kDocsTitles = {
   'data': 'Training data for litetune: row format and held-out split',
   'models': 'Models and inputs litetune takes: LLMs, pictures, audio',
-  'tasks': 'Text, tool calling and decisions — what litetune tunes for',
+  'tasks': 'Text, JSON, tool calls, decisions: what litetune tunes for',
   'formats': 'What litetune ships: .litertlm, ONNX, LoRA files, NPU',
   'apps': 'Load a litetune model in your app: runtimes and setup',
   'verify': 'What litetune verify checks against the float model',
@@ -159,23 +159,23 @@ const Map<String, String> kDocsTitles = {
 
 const Map<String, String> kDocsDescriptions = {
   'data':
-      'The JSONL rows litetune reads, how the shape of the target declares '
-      'the task, what prepare checks, and how the held-out split is made.',
+      'The JSONL rows litetune reads, how a row\'s shape declares the task, '
+      'what prepare checks, and how the held-out split is made.',
   'models':
       'Which language models each litetune path accepts, EmbeddingGemma 2 as '
       'an embedding model, and rows that carry a picture or an audio clip.',
   'tasks':
-      'What a model tuned with litetune does: prompt to completion, tool '
-      'calling through the runtime, and decisions among a fixed list of '
+      'What a model tuned with litetune does: prompt to completion, JSON by '
+      'a schema, tool calls through the runtime, and decisions among fixed '
       'options.',
   'formats':
       'The .litertlm bundle and its quantization recipes, ONNX folders for '
       'onnxruntime-genai, LoRA files on one shared base, NPU targets, Gemma 4 '
       'towers.',
   'apps':
-      'Which runtimes and apps load what litetune converts, and what the app '
-      'has to set up: the Android OpenCL declaration, an output cap, a cache '
-      'directory.',
+      'Which runtimes and apps load what litetune converts, what the app sets '
+      'up (OpenCL, output cap, cache directory), and holding a reply to a '
+      'schema.',
   'verify':
       'How verify compares a converted model with its float twin, how to see '
       'which held-out rows were wrong, and what litetune checks for you.',

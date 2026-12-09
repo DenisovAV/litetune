@@ -99,7 +99,9 @@
   `Qwen/Qwen3-1.7B`, `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen2.5-1.5B-Instruct`,
   `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-2B`, `openbmb/MiniCPM5-1B`,
   `ibm-granite/granite-4.1-3b` and `google/gemma-4-E2B-it` with `exact-text`, each with a conversion
-  cost against its own float twin. Only FunctionGemma also has a training gain:
+  cost against its own float twin. `json-schema`, structured output, is measured on
+  `google/gemma-3-270m-it` and `Qwen/Qwen2.5-0.5B-Instruct` alone, on one dataset
+  ([Structured output](../MEASUREMENTS.md#structured-output-json-by-a-schema)). Only FunctionGemma also has a training gain:
   no banking77 run has an untuned base figure to subtract — Gemma 3 270M's base
   was run and refused to score, the 1B's and Qwen2.5 0.5B's scored 0.0000 on
   both sides, Qwen3 0.6B's never reached the base step at all, the Qwen3 1.7B
@@ -115,8 +117,8 @@
   embedding model, is measured in sections of its own.
   A Gemma 4 without its variant
   is still refused unless you supply the template override yourself.
-- **The turn-terminator vocabulary is a static list.** `exact-text` scoring and
-  the liveness checks both trim against a fixed set of strings, recorded
+- **The turn-terminator vocabulary is a static list.** `exact-text` and
+  `json-schema` scoring and the liveness checks all trim against a fixed set of strings, recorded
   verbatim at `harness.terminators` in every verify manifest. A family whose
   chat template closes a turn with a marker outside that list would otherwise
   have its reference score at zero, which is a fact about the vocabulary

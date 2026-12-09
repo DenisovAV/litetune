@@ -120,6 +120,41 @@ default, an LLM bundle compiled for an NPU 1024 by default) and a run that does 
 before the fp32 fix; capping at 1024 cut that to 6 s by cutting the garbage,
 not by fixing it). And give `EngineConfig.cacheDir` a writable directory.
 
+## Structured output
+
+A model trained on rows that give a schema
+([Structured output](tasks.md#structured-output-json-by-a-schema)) ships with
+that schema in its contract (`structured_output.schema`, digest beside it). The
+model was trained to write the keys in the schema's `properties` order with
+`json.dumps`'s spacing; compare a reply by value, not as text.
+
+To hold every reply to the schema, LiteRT-LM needs the conversation opened with
+its llguidance constraint provider and the schema sent with each message. With
+litert-lm 0.20.0's macOS wheel on a Mac's CPU and a Gemma 3 270M bundle:
+
+- set the provider only: opening the conversation with constrained decoding
+  *enabled* as well (`ConstrainedDecodingConfig(enable=True, ...)`, which builds
+  the model's tool-call grammar) failed with "Failed to create
+  GemmaModelConstraintProvider";
+- the Python binding refuses `response_format` unless the conversation's config
+  says `enable=True`, a check on the Python object only: open it with
+  `enable=False` and the provider, then set the object's config to `enable=True`
+  before sending — what `verify`'s constrained run does;
+- without the provider the runtime drops the schema and the reply is
+  unconstrained (`conversation.cc:683` at 20a7fbbf).
+
+The spacing is not kept on every family. In the MASSIVE runs, on an x86-64 Linux
+CPU with litert-lm 0.20.0, every constrained reply of a Qwen2.5-0.5B bundle came
+back without the spaces the model was trained to write between keys and values
+(`{"intent":"play_music"}`), 0 of 640 replies keeping them in each of three
+runs, where a Gemma 3 270M bundle kept them in all 640
+([MEASUREMENTS.md](../MEASUREMENTS.md#structured-output-json-by-a-schema)). The
+values still parse; compare by value.
+
+`verify` runs the constrained run on the backend it measures the `.litertlm` on,
+the GPU too with `--backend gpu`; only the CPU has been measured with it. An ONNX
+folder or an NPU file gets none.
+
 ## Decision models and prompt modes
 
 A decision model is made for flutter_edge_ai's `InferenceModel.createDecider`, which

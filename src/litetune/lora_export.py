@@ -70,7 +70,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, Literal
 
-from litetune import decision_section, envs, export, llm_images, lora, models
+from litetune import decision_section, envs, export, llm_images, lora, models, structured
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.storage import hash_file
@@ -1925,10 +1925,14 @@ def _generation_of(manifest: Mapping[str, Any]) -> dict[str, Any]:
     lora_record = manifest.get("lora")
     lora_record = lora_record if isinstance(lora_record, dict) else {}
     gates = manifest.get("gates")
+    # A structured-output manifest's schema and what was measured under it,
+    # checked against its digest; absent for every other task.
+    section = structured.bundle_section(manifest)
     return {
         "prompt_mode": harness.get("prompt_mode"),
         "declarations_sha256": harness.get("declarations_sha256"),
         "scorer": scorer.get("name"),
+        **({"structured_output": section} if section is not None else {}),
         "twin": lora_record.get("twin"),
         "gates": [
             {"name": g.get("name"), "outcome": g.get("outcome")}
@@ -2018,6 +2022,11 @@ def bundle_adapter(
         on_disk = hash_file(Path(base_artifact)).split(":", 1)[-1]
         if on_disk != str(model.get("sha256", "")).split(":", 1)[-1]:
             problems.append(f"{base_artifact} is not the base verify measured")
+    if is_generation:
+        try:
+            structured.bundle_section(manifest)
+        except structured.SchemaError as exc:
+            problems.append(str(exc))
     if problems:
         checks.add(Check.failed(BUNDLE_CHECK, "; ".join(problems)))
         return result, status
