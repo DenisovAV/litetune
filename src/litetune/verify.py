@@ -3404,43 +3404,20 @@ def _constrained_pass(
             traceback=traceback.format_exc(),
         )
     held = (raw, texts, metrics)
-    # A reply the schema rejects is told apart by how it stopped, which the
-    # runtime's stream says (`evaluate.text_from_conversation`: one chunk per
-    # token): one that reached the output cap is the model's failure -- it had
-    # not finished -- and one that stopped on its own is a reply no
-    # grammar-held decoder writes: the constraint did not hold. Where the count
-    # is missing, how it stopped is unknown, and it is the harness's.
-    tokens = constrained.reply_tokens or {}
-    broken: list[int] = []
-    cut: list[int] = []
-    for j, ok in enumerate(metrics.conforms):
-        if not ok:
-            reached = tokens.get(indices[j])
-            (cut if reached is not None and reached >= max_tokens else broken).append(j)
-    if broken:
-        first = texts[broken[0]]
-        unknown = sum(1 for j in broken if indices[j] not in tokens)
+    # The runtime reports neither why a reply stopped nor how many tokens it
+    # decoded: what the stream yields are messages it buffered and
+    # transformed, not decoder tokens (`evaluate.text_from_conversation`). So
+    # a reply the schema rejects is not classified by how it stopped -- one
+    # cut at the cap and one the constraint did not hold look the same -- and
+    # every one is the harness's.
+    rejected = [j for j, ok in enumerate(metrics.conforms) if not ok]
+    if rejected:
         return _constrained_failure(
-            f"constrained decoding did not hold the schema: {len(broken)} of {len(texts)} "
-            f"replies stopped before the {max_tokens}-token cap and are not one JSON value the "
-            "schema accepts"
-            + (
-                f" ({unknown} with no token count, so how they stopped is unknown)"
-                if unknown
-                else ""
-            )
-            + f", the first: {first[:200]!r}",
+            f"{len(rejected)} of {len(texts)} constrained replies are not a JSON value the "
+            "schema accepts, and LiteRT-LM 0.20 reports no finish reason, so a reply cut at "
+            f"the {max_tokens}-token cap cannot be told apart from one the constraint did not "
+            f"hold; the first: {texts[rejected[0]][:200]!r}",
             held=held,
-            candidate=metrics.as_dict(),
-            liveness=live.as_dict(),
-        )
-    if cut:
-        return _constrained_failure(
-            f"the model did not finish its reply within {max_tokens} tokens: {len(cut)} of "
-            f"{len(texts)} constrained replies reached the cap before the schema's value closed, "
-            f"the first ending: {texts[cut[0]][-200:]!r}",
-            held=held,
-            status=Status.FAILED_SMOKE,
             candidate=metrics.as_dict(),
             liveness=live.as_dict(),
         )
