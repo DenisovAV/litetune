@@ -19,6 +19,45 @@ each example was right, so it does not know or care which task you brought.
 The README's classifier, scored `exact-text`, is such a task
 ([From your data to a shippable bundle](../README.md#from-your-data-to-a-shippable-bundle)).
 
+## Structured output: JSON by a schema
+
+A row that gives a `schema` — a JSON Schema — and a `target` that schema accepts
+is structured output: extracting fields from text into one JSON object, say.
+
+```json
+{"prompt": "Return the intent and the slots of this request as JSON.\nRequest: wake me up at five am", "schema": {"type": "object", "properties": {"intent": {"type": "string", "enum": ["alarm_set", "alarm_query"]}, "time": {"type": "array", "items": {"type": "string"}}}, "required": ["intent"], "additionalProperties": false}, "target": {"intent": "alarm_set", "time": ["five am"]}}
+```
+
+No flag names the task; the `schema` field does, on every row — an object
+`target` alone has always been a tool call, and an extracted record may well
+have a field called `name`. Every row gives the same schema: a split is one
+contract, and `prepare` refuses rows that give two. The prompt is yours, as
+for any text task: litetune does not put the schema into it.
+
+- **`prepare`** refuses a schema outside the subset an application can enforce
+  — `type`, `properties`, `required`, `additionalProperties: false`, `items`,
+  `enum`, `const`, `minItems`/`maxItems`, `minLength`/`maxLength`,
+  `minimum`/`maximum` and annotations; `$ref`, `anyOf`, `oneOf`, `allOf`,
+  `pattern` and `format` are refused by name — and a target the schema rejects.
+  It writes the completion from the target: one JSON object, keys in the order
+  the schema's `properties` lists them, so every row is spelled one way.
+- **`verify`** scores the rows with `json-schema`, chosen by the rows, not by
+  `--scorer`. An answer is the generation with its turn markers off, and it has
+  to be one JSON value: a code fence or a sentence around it is not one.
+  `exact_match` — the same value once keys are sorted and `1.0` reads as `1` —
+  is what the paired comparison and the gates read; `schema_valid` and
+  `field_accuracy` (how many of the targets' top-level fields came back with the
+  same value) are reported beside it.
+- **Constrained, too.** LiteRT-LM can hold a reply to a schema (its llguidance
+  provider), which an application asks for per conversation. `verify` measures
+  the `.litertlm` candidate a second time that way, in `runtime_rendered`, and
+  records it under `structured_output.constrained` with its own paired
+  comparison against the same reference and against the unconstrained run. It
+  is never gated: the gate stays on what the model writes when nothing holds it.
+- **`bundle`** and `bundle --lora-file` write the schema, its digest, the scorer
+  and what the constrained run measured into `structured_output` in the
+  contract (or the LoRA file's `generation`), and need no `--declarations`.
+
 ## Tool calling through the runtime
 
 The tool-calling example in

@@ -467,7 +467,8 @@ def _add_verify(sub) -> None:
             "and every argument value match the target. exact-text: matches the target text "
             "once whitespace is collapsed; the generation must still contain every terminator "
             "the target ends with, counting repeats, and any terminator beyond that is ignored "
-            "— for any task with one right answer and no structure inside it. Everything after "
+            "— for any task with one right answer and no structure inside it. Rows that give a "
+            "'schema' are scored json-schema without this flag. Everything after "
             "scoring is task-agnostic, so this is the only flag a different task has to change"
         ),
     )

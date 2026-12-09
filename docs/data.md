@@ -21,6 +21,10 @@ Two shapes rather than a target plus a `--target-kind`, because those two could
 disagree and a shape cannot disagree with itself. Match it with `--scorer` when
 you get to `verify`.
 
+A row that also gives a `schema` is the third shape: its `target` is a JSON
+value that schema accepts, and `verify` picks its scorer from the rows —
+[Structured output](tasks.md#structured-output-json-by-a-schema).
+
 **The prompt is exactly what your application will send the model.** An
 application that renders the tool declarations and every turn marker into the
 prompt itself sends a prompt the runtime must not template again, and `tune`
