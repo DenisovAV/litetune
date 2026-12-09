@@ -1,6 +1,8 @@
-"""Draw `web/images/og-image.png`, the 1200x630 card link previews show.
+"""Draw `web/images/og-image-2.png`, the 1200x630 card link previews show.
 
-Run from `website/` when the wording or the palette changes, and commit the PNG:
+Run from `website/` when the wording or the palette changes, and commit the PNG
+under a new name (`firebase.json` caches images as immutable; `kOgImagePath` in
+`lib/seo.dart` names the file):
 
     uv run --with pillow==12.3.0 python tool/og_image.py <font-dir>
 
@@ -26,11 +28,13 @@ MUTED = "#9A968E"
 LINE = "#2A2A27"
 MARGIN = 96
 
-# The tagline names CPU and GPU, evaluate.CANDIDATE_BACKENDS; `verify --backend npu`
-# also runs a file `convert litertlm --npu` compiled, on the NPU it was compiled for.
+# The tagline is `kOgImageAlt` in lib/seo.dart: CPU and GPU are
+# evaluate.CANDIDATE_BACKENDS, and `verify --backend npu` runs a file
+# `convert litertlm --npu` compiled, on the NPU it was compiled for.
 TAGLINE = (
-    "Fine-tune small models, convert to LiteRT-LM,",
-    "verify against the float model on CPU and GPU.",
+    "Fine-tune small models, convert for LiteRT-LM",
+    "or ONNX, verify against the float model",
+    "on CPU, GPU and NPU.",
 )
 FOOTER = "litetune.dev"
 
@@ -53,7 +57,9 @@ def draw(font_dir: Path, out: Path) -> None:
             pen.text((x, 120), char, font=font, fill=INK)
             x += font.getlength(char) - 0.04 * font.size
 
-    y = 330
+    # Two lines start at 330; each more starts the block half a line higher,
+    # so the last stays clear of the rule at 500.
+    y = 330 - 31 * (len(TAGLINE) - 2)
     for line in TAGLINE:
         pen.text((MARGIN, y), line, font=sans, fill=BODY)
         y += 62
@@ -68,4 +74,4 @@ def draw(font_dir: Path, out: Path) -> None:
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         sys.exit(__doc__)
-    draw(Path(sys.argv[1]), Path(__file__).resolve().parent.parent / "web/images/og-image.png")
+    draw(Path(sys.argv[1]), Path(__file__).resolve().parent.parent / "web/images/og-image-2.png")

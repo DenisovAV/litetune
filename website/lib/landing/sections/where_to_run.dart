@@ -12,9 +12,9 @@ import '../../theme/brand.dart';
 class WhereToRun extends StatelessComponent {
   const WhereToRun({super.key});
 
-  /// flutter_gemma's site. fluttergemma.dev, which this used to link,
-  /// answers with a 301 to this address.
-  static const flutterGemmaUrl = 'https://flutteredge.ai';
+  /// flutter_edge_ai's site (the plugin was flutter_gemma). fluttergemma.dev,
+  /// which this used to link, answers with a 301 to this address.
+  static const flutterEdgeAiUrl = 'https://flutteredge.ai';
 
   static const galleryNote =
       "Google's Android, iOS and macOS app for running local models on the "
@@ -26,10 +26,11 @@ class WhereToRun extends StatelessComponent {
       h2(classes: 'label', [Component.text('Where to run it')]),
       div(classes: 'cards', [
         _card(
-          href: flutterGemmaUrl,
-          name: 'flutter_gemma',
+          href: flutterEdgeAiUrl,
+          name: 'flutter_edge_ai',
           note:
-              'A Flutter plugin that runs .litertlm through the LiteRT-LM C '
+              'Formerly flutter_gemma. A Flutter plugin that runs .litertlm '
+              'through the LiteRT-LM C '
               'API on five native platforms and a web preview. The same '
               'package also does embeddings and RAG.',
         ),

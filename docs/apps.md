@@ -5,7 +5,7 @@
 | what you ship | runtime | in a Flutter app | backends |
 |---|---|---|---|
 | `.litertlm` ([`convert litertlm`](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)) | [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) | [`flutter_edge_ai`](https://pub.dev/packages/flutter_edge_ai) with [`flutter_edge_ai_litertlm`](https://pub.dev/packages/flutter_edge_ai_litertlm) (formerly flutter_gemma) | CPU, GPU; an NPU for a file compiled for one ([NPU targets](formats.md#npu-targets)) |
-| ONNX folder ([`convert onnx`](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | [onnxruntime-genai](https://github.com/microsoft/onnxruntime-genai) | [`flutter_edge_ai_onnx`](https://pub.dev/packages/flutter_edge_ai_onnx) reads the layout; no folder has been run in it | CPU only |
+| ONNX folder ([`convert onnx`](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | [onnxruntime-genai](https://github.com/microsoft/onnxruntime-genai) | [`flutter_edge_ai_onnx`](https://pub.dev/packages/flutter_edge_ai_onnx) reads the layout; no folder has been run in it | CPU, CUDA, WebGPU (a folder per provider) |
 
 To try a `.litertlm` on a phone without writing an app, Google's
 [AI Edge Gallery](https://github.com/google-ai-edge/gallery) loads the file.
@@ -56,7 +56,8 @@ Lake NPU ran single-chunk prompts of a hand-compiled one. The conditions are und
 [Limitations](limitations.md#limitations).
 
 A folder from `convert onnx` is what onnxruntime-genai's `og.Model(folder)`
-loads, on the CPU, the one execution provider litetune builds for and verifies on.
+loads, on the execution provider it was built for: litetune builds and verifies
+`cpu-*`, `cuda-*` and `webgpu-*` folders, one per provider.
 It is the layout flutter_edge_ai's ONNX package reads; no folder has been run in
 flutter_edge_ai ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
 
@@ -114,12 +115,13 @@ to LiteRT-LM 0.16.1 the runtime reads every number in a call as a double, so an
 integer argument arrives as `7.0`; from 0.17.1 an integer that fits in 64 bits
 arrives as one (`fc_parser.rs`). Read it as a number either way.
 
-flutter_gemma uses this path for FunctionGemma on a `.litertlm` from core 1.8.4
-with `flutter_gemma_litertlm` 1.7.1: it hands the runtime the declarations
-(`_nativeToolsJson` in `lib/src/ffi/ffi_inference_model.dart`) and creates the
-conversation with constrained decoding on (`lib/src/ffi/litert_lm_client.dart`),
-so the grammar-on number is its path; releases before core 1.8.4 render
-FunctionGemma's declarations in Dart and are not served the way it is measured.
-`flutter_gemma_litertlm` 1.8.0 ships LiteRT-LM 0.17.1; `flutter_edge_ai_litertlm`
-1.22.0 runs LiteRT-LM 0.20.0 (its CHANGELOG; the native tag is `native-v0.20.0`), the
+flutter_edge_ai_litertlm uses this path for FunctionGemma on a `.litertlm`: it hands
+the runtime the declarations (`_nativeToolsJson` in
+`lib/src/ffi/ffi_inference_model.dart`) and creates the conversation with
+constrained decoding on (`lib/src/ffi/litert_lm_client.dart`; read in 1.19.1), so
+the grammar-on number is its path. Under its former name it took this path from
+flutter_gemma core 1.8.4 with `flutter_gemma_litertlm` 1.7.1; releases before core
+1.8.4 rendered FunctionGemma's declarations in Dart and are not served the way it is
+measured. `flutter_gemma_litertlm` 1.8.0 shipped LiteRT-LM 0.17.1;
+`flutter_edge_ai_litertlm` 1.22.0 runs LiteRT-LM 0.20.0 (its CHANGELOG; the native tag is `native-v0.20.0`), the
 runtime this litetune verifies on.

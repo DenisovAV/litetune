@@ -4,12 +4,13 @@
 
 **litetune is an open-source command-line tool that fine-tunes small language
 models such as Gemma and Qwen (full or LoRA) for on-device use, converts them to
-`.litertlm` for LiteRT-LM on native devices or to a folder onnxruntime-genai loads, and
-checks the converted model against the float model it came from.**
+`.litertlm` for LiteRT-LM on native devices — a whole model or a small LoRA file on
+a shared base — or to a folder onnxruntime-genai loads, and checks the converted
+model against the float model it came from, on CPU, GPU and NPU.**
 
 ![Terminal recording: litetune prepare, tune, convert and verify on google/gemma-3-270m-it, ending with the converted model checked against the float model](https://raw.githubusercontent.com/DenisovAV/litetune/main/website/web/images/litetune-0.9.1-demo.gif)
 
-*A real run of litetune 0.9.1 on an Apple M5 Pro: google/gemma-3-270m-it, LoRA, 2,800 banking77 rows to train on and 200 held out. The commands ran for nine and a half minutes; the recording cuts every pause to 1.5 s. In 0.11.0 `convert` is `convert litertlm`.*
+*A real run of litetune 0.9.1 on an Apple M5 Pro: google/gemma-3-270m-it, LoRA, 2,800 banking77 rows to train on and 200 held out. The commands ran for nine and a half minutes; the recording cuts every pause to 1.5 s. Since 0.11.0, `convert` is `convert litertlm`.*
 
 ## Install
 
@@ -96,14 +97,14 @@ litetune verify --model artifacts/dynamic_wi8_afp32/<name>.litertlm \
                 --scorer exact-text
 ```
 
-The same checkpoint as an ONNX folder for onnxruntime-genai, which runs it on the
-CPU only and needs Python 3.11 or newer; on Windows, where `convert litertlm` of a
-language model does not run, this is the path:
+The same checkpoint as ONNX folders for onnxruntime-genai, one per execution
+provider (CPU, CUDA, WebGPU) each recipe runs on, which needs Python 3.11 or newer; on
+Windows, where `convert litertlm` of a language model does not run, this is the path:
 
 ```bash
 litetune convert onnx --model tuned/model --train-metrics tuned/metrics.json \
                  --recipe fp32 --recipe int8 --output-dir onnx
-litetune verify --model onnx/int8 --reference tuned/model \
+litetune verify --model onnx/cpu-int8 --reference tuned/model \
                 --data data/heldout.jsonl --scorer exact-text
 ```
 
@@ -147,7 +148,7 @@ What each path accepts, as the code stands; the columns and the conditions are e
 | Qwen2.5 1.5B Instruct | [yes][measurements/the-two-qwen-families-one-size-up] | yes | yes | attention, MLP | no | no | no |
 | Qwen 3.5 | [0.8B and 2B][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | no | no | no |
 | MiniCPM5 1B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | yes | no | no |
-| Granite 4.1 3B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | no | refused ([why][formats/lora-files-on-one-base]) | no | no | no |
+| Granite 4.1 3B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no | no | no |
 
 ## Docs
 
@@ -193,7 +194,7 @@ anchor, so here is where each one is now:
 | Other flags that decide something | [docs/reference.md][reference/other-flags-that-decide-something] |
 | Tool calling through the runtime | [docs/tasks.md][tasks/tool-calling-through-the-runtime] |
 | Decisions: a model that chooses among options | [docs/tasks.md][tasks/decisions-a-model-that-chooses-among-options] |
-| Decisions as LoRA files on one base (experimental) | [docs/formats.md][formats/lora-files-on-one-base] |
+| Decisions as LoRA files on one base (experimental) (0.10.4 title) — LoRA files now carry every language-model task | [docs/formats.md][formats/lora-files-on-one-base] |
 | Decisions on EmbeddingGemma 2: an embedding model fine-tuned for your options | [docs/tasks.md][tasks/decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options] |
 | On a Qualcomm NPU: `convert --npu` | [docs/formats.md][formats/on-a-qualcomm-npu-convert-litertlm---npu] |
 | On an Intel NPU: `convert --npu PTL\|LNL` and `verify --backend npu` | [docs/formats.md][formats/on-an-intel-npu-convert-litertlm---npu-ptllnl-and-verify---backend-npu] |

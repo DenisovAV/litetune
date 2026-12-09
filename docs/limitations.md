@@ -303,5 +303,11 @@ output.
 - **No library API**, and no single `run` command.
 - **Robot actions (VLA).** A vision-language-action task — a policy such as
   SmolVLA that turns camera images, robot state and an instruction into actions —
-  is in development and is not in 0.11.1: no subcommand or flag takes such a
+  is in development and is not in a release: no subcommand or flag takes such a
   model, and nothing about one has been measured.
+- **ONNX on other execution providers, and two provider–recipe pairs.** `convert onnx` builds
+  for onnxruntime's CPU, CUDA and WebGPU providers. DirectML, TensorRT-RTX, QNN
+  and OpenVINO are not built: the builder has no QNN or OpenVINO target, and the
+  other two have not been run here. `cuda-fp32` and `cpu-fp16` are not built
+  either, each with its reason in the report
+  ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).

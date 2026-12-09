@@ -97,7 +97,9 @@ caches it. Measured on macOS:
 | `convert litertlm` | the `litert-torch` export toolchain | **1.6 GB** |
 | `bundle`, `prepare` | nothing | — |
 | `convert onnx` | onnxruntime-genai and the builder's toolchain (`torch`, `transformers`, `onnx`) | not measured |
-| `verify` of its folder | onnxruntime-genai's runtime, plus `tune`'s environment for the reference | not measured |
+| `verify` of a `cpu-*` folder | onnxruntime-genai's runtime, plus `tune`'s environment for the reference | not measured |
+| `verify` of a `webgpu-*` folder | the `cpu-*` one plus the `onnxruntime-ep-webgpu` plugin | not measured |
+| `verify` of a `cuda-*` folder | an environment of its own: onnxruntime-genai-cuda, onnxruntime-gpu and the CUDA 13 libraries from PyPI, plus `tune`'s for the reference | not measured |
 
 On Linux the training environment is larger: the `torch` wheel pulls its CUDA
 dependencies, several hundred megabytes each.
@@ -158,7 +160,8 @@ records the operating system, its version — macOS's product version on a Mac,
 and, on macOS only, the chip. `convert litertlm` currently uses litert-torch's CPU
 export path; the upstream command exposes no host-device flag, and litetune
 hides CUDA and HIP devices so that path also works on a runner with no GPU.
-`convert onnx` builds for onnxruntime-genai's CPU execution provider.
+`convert onnx` builds one folder per execution provider, CPU, CUDA and WebGPU, and
+needs no GPU to build any of them.
 Set `LITETUNE_DEVICE=cpu` in the shell
 you launch from to put `tune` and the reference on the CPU whatever the
 machine has. Unset, or `auto`, is the order above; any other value is refused
@@ -170,7 +173,7 @@ an Intel NPU, run on that Windows machine
 Qualcomm NPU, run on the phone `adb` reaches
 ([On a Qualcomm phone](formats.md#on-a-qualcomm-phone-verify---backend-npu)), and for an LLM file compiled for a
 Qualcomm NPU, on the same kind of phone
-([Measuring it on the phone](formats.md#measuring-it-on-the-phone-verify---backend-npu)); an ONNX folder: `cpu` only), and
+([Measuring it on the phone](formats.md#measuring-it-on-the-phone-verify---backend-npu)); an ONNX folder: `cpu` for a `cpu-*` folder, `gpu` for a `cuda-*` or `webgpu-*` one), and
 `LITETUNE_DEVICE` does not reach it. CPU alone is workable at 270M and the first thing you will want to change
 above about 1B.
 

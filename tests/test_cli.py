@@ -901,7 +901,9 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     wrong since `verify --backend npu` (0.10.3), replaced, and "a plain `convert`" in
     --externalize-embedder's help and "as convert does" in --lora-slots' spelled with
     `convert litertlm`, --lora-slot-targets' help turned to say that all is the default, and
-    --recipe's help naming the precision names, the fp16 recipe and what --npu takes."""
+    --recipe's help naming the precision names, the fp16 recipe and what --npu takes,
+    --lora-slots' saying Gemma 4 E2B's base carries the audio encoder too, and --output-dir's
+    naming convert onnx's folder per execution provider and recipe."""
     expected = json.loads(
         (Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json").read_text()
     )

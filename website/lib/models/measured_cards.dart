@@ -14,8 +14,8 @@ import '../theme/brand.dart';
 ///
 /// `runtimes` is where the checkpoint has run, each with the anchor of a
 /// section that names both the checkpoint and that runtime. Having run is all
-/// an entry says: the NPU runs were not scored on the task the card's own run
-/// was, and the panel's heading, "Where it has run", claims no more than that.
+/// an entry says: the NPU runs a panel links were not scored on the card's
+/// checkpoint, and the panel's heading, "Where it has run", claims no more than that.
 /// The panel lists them in [RunTarget] order whatever order they are written
 /// in.
 typedef MeasuredRun = ({

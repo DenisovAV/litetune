@@ -6,7 +6,7 @@ included, or on EmbeddingGemma 2, an embedding model, where abstaining is the ap
 calibration and `verify` reports it ungated. Text and decisions, FunctionGemma's tool
 calls and Gemma 4 E2B's pictures and audio clips can also ship as a [LoRA file on a
 shared base](formats.md#lora-files-on-one-base). Robot actions are not a task litetune
-0.11.1 has: [Not built yet](limitations.md#not-built-yet).
+has yet: [Not built yet](limitations.md#not-built-yet).
 
 ## Text in, text out
 

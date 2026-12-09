@@ -274,7 +274,8 @@ def _positive(text: str) -> int:
 
 CONVERT_FORMATS = (
     "`litetune convert litertlm` writes the .litertlm bundles LiteRT-LM loads; "
-    "`litetune convert onnx` writes the folder onnxruntime-genai loads"
+    "`litetune convert onnx` writes the folders onnxruntime-genai loads, one per execution "
+    "provider and recipe"
 )
 CONVERT_FORMAT_REQUIRED = f"convert needs a format, named as a subcommand: {CONVERT_FORMATS}"
 FORMAT_FLAG_GONE = f"`--format` is not a flag; the format is the subcommand: {CONVERT_FORMATS}"
@@ -365,8 +366,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(
         prog="litetune",
         description=(
-            "Fine-tune a small model, convert it for LiteRT-LM on native devices or for "
-            "onnxruntime-genai, and compare it with the model it came from."
+            "Fine-tune a small model, convert it for LiteRT-LM on native devices -- a whole "
+            "model or a LoRA file on a shared base -- or for onnxruntime-genai, and compare it "
+            "with the model it came from, on CPU, GPU or NPU."
         ),
     )
     # A real `--version`, because argparse's prefix matching gave it away.
@@ -602,8 +604,8 @@ def _add_verify(sub) -> None:
             "export of the same slotted base, given the file too; it is compared with the "
             "reference token by token on a few held-out rows (their completions, for a generative "
             "checkpoint), which shows the base plus the file computes the merged function. "
-            "Required for a base with MLP slots, which convert litertlm --lora-slots exports by "
-            "default"
+            "Required for any checkpoint but a decision, and for a decision on a base with MLP "
+            "slots, which convert litertlm --lora-slots exports by default"
         ),
     )
     verify.add_argument(
@@ -962,7 +964,12 @@ def _convert_shared(
     between them."""
     shared = _Parser(add_help=False)
     shared.add_argument("--model", required=True, help=model_help)
-    shared.add_argument("--output-dir", required=True, type=Path, help="one directory per recipe")
+    shared.add_argument(
+        "--output-dir",
+        required=True,
+        type=Path,
+        help="one directory per recipe (convert onnx: per execution provider and recipe)",
+    )
     shared.add_argument("--train-metrics", type=Path, help=train_metrics_help)
     shared.add_argument(
         "--base-model",
@@ -1224,7 +1231,8 @@ def _add_convert(sub) -> None:
             "the Hub id the adapters are trained on; a tuned checkpoint is refused. FunctionGemma "
             "and Gemma 3 270M/1B export through litert-torch's Gemma 3 builder; Qwen 3, Qwen 2.5, "
             "MiniCPM5, Qwen 3.5 and Gemma 4 E2B through export_hf, as convert litertlm does, with "
-            "the slots added in its process (Gemma 4 E2B's base also carries the vision encoder). "
+            "the slots added in its process (Gemma 4 E2B's base also carries the vision and audio "
+            "encoders). "
             "0: the same exporter without slots, for a tuned checkpoint too: the merged twin a "
             "base and adapter are compared with"
         ),
@@ -1280,9 +1288,9 @@ def _add_bundle(sub) -> None:
         "--declarations",
         type=Path,
         help=(
-            "tool declarations JSON. Required, except for a decision model: when "
-            "--verify-manifest measured one, the bundle carries its decision section instead, "
-            "if verify passed or was inconclusive"
+            "tool declarations JSON. Required, except for a decision model and with "
+            "--lora-file: when --verify-manifest measured a decision, the bundle carries its "
+            "decision section instead, if verify passed or was inconclusive"
         ),
     )
     bundle.add_argument(
@@ -1306,9 +1314,10 @@ def _add_bundle(sub) -> None:
         choices=[w.value for w in WireConvention],
         help=(
             "the order this model's tool declarations were rendered in. Two conventions are in "
-            "the field for the same model -- flutter_gemma renders properties in declaration "
-            "order, the jinja template inside the .litertlm sorts them -- and they disagree for "
-            "every declaration with more than one property. Measured twice on the base "
+            "the field for the same model -- flutter_gemma before core 1.8.4 rendered "
+            "properties in declaration order, the jinja template inside the .litertlm sorts "
+            "them -- and they disagree for every declaration with more than one property. "
+            "Measured twice on the base "
             "checkpoint, choosing wrong costs a resolved 0.019-0.036 exact match, and the "
             "failure is a wrong argument value rather than a reordered one. Left unset the "
             "bundle records that it does not know, which is the honest answer and not a default"
@@ -1356,8 +1365,10 @@ def _add_bundle(sub) -> None:
         type=Path,
         help=(
             "the .lora.tflite verify --lora-file measured, with --model the base it was "
-            "measured on: writes a copy of the file carrying the decision and its calibration "
-            "(when verify passed or was inconclusive) and the base build it was verified on. "
+            "measured on: writes a copy of the file carrying what verify measured through it "
+            "-- for a decision, the decision and its calibration (when verify passed or was "
+            "inconclusive); for any other task, the prompt mode, the tool declarations' digest "
+            "and the scorer -- and the base build it was verified on. "
             "The base is not copied: one base serves every adapter"
         ),
     )

@@ -35,7 +35,9 @@ void main() {
     final onnxNote = RuntimesStrip.runtimes.last.$2;
     expect(onnxNote, contains('convert onnx'));
     expect(onnxNote, contains('CPU'));
-    for (final text in [Hero.description, kLandingDescription, kSummary]) {
+    // The headline names neither (the owner's wording); the strip under it
+    // names both.
+    for (final text in [kLandingDescription, kSummary]) {
       expect(text, contains('LiteRT-LM'));
       expect(text, contains('onnxruntime-genai'));
     }
@@ -89,7 +91,7 @@ void main() {
   test('stage and platform summaries do not overstate their scope', () {
     expect(WhatItDoes.prepareDescription, isNot(contains('drops')));
     expect(WhatItDoes.convertDescription, contains('LiteRT-LM'));
-    expect(Hero.description, contains('supported native devices'));
+    expect(Hero.description, contains('phones, laptops, boards and robots'));
     expect(
       Hero.compatibility,
       contains("Windows except an LLM's convert litertlm"),
