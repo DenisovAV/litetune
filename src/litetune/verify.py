@@ -110,7 +110,6 @@ from litetune.metrics import (
     score_parsed,
     strip_reasoning,
     terminators_trimmed,
-    trim_terminator,
 )
 from litetune.models import identify, read_training_record, renders_declarations_for
 from litetune.prompt_mode import (
@@ -3240,6 +3239,7 @@ def run_verify(
             reference_metrics,
             reference_scored,
             request.thresholds,
+            request.decode.max_tokens,
             events,
         )
         run.manifest["structured_output"]["constrained"] = outcome.record
@@ -3352,6 +3352,7 @@ def _constrained_pass(
     reference: QualityMetrics,
     reference_scored: Sequence[str],
     thresholds: LivenessThresholds,
+    max_tokens: int,
     events: EventStream,
 ) -> _ConstrainedOutcome:
     """The candidate's constrained measurement, why it does not apply, or why it failed.
@@ -3375,7 +3376,7 @@ def _constrained_pass(
             f"the prompt mode is {candidate.prompt_mode.value}: a reply is constrained through "
             "a conversation, which renders the template, and this split's prompts carry their own"
         )
-    constrained = replace(candidate, response_schema=dict(schema))
+    constrained = replace(candidate, response_schema=dict(schema), max_output_tokens=max_tokens)
     try:
         point = evaluate(constrained, split, label="candidate constrained", events=events)
     except Exception as exc:  # noqa: BLE001 - the run's failure, recorded with its traceback
@@ -3383,10 +3384,8 @@ def _constrained_pass(
             f"the constrained run did not complete: {type(exc).__name__}: {exc}",
             traceback=traceback.format_exc(),
         )
-    # The label-free checks, recorded; only the exit status decides here. A
-    # leaked token or a repeated phrase inside a string the schema accepts is
-    # the model's text, not the constraint failing, and a reply that ran on
-    # until generation stopped is classified below by what it is.
+    # The label-free checks: a failed exit status is the harness's, decided
+    # here; the rest are decided below, once each reply is known to conform.
     live = liveness_tier(
         point, thresholds=thresholds, baseline=None, baseline_absent_reason=None, events=events
     )
@@ -3405,34 +3404,53 @@ def _constrained_pass(
             traceback=traceback.format_exc(),
         )
     held = (raw, texts, metrics)
-    # A reply the schema rejects is either cut off inside a value it would
-    # accept, or one no grammar-held decoder writes: empty, not JSON, or a
-    # complete value the schema rejects.
+    # A reply the schema rejects is told apart by how it stopped, which the
+    # runtime's stream says (`evaluate.text_from_conversation`: one chunk per
+    # token): one that reached the output cap is the model's failure -- it had
+    # not finished -- and one that stopped on its own is a reply no
+    # grammar-held decoder writes: the constraint did not hold. Where the count
+    # is missing, how it stopped is unknown, and it is the harness's.
+    tokens = constrained.reply_tokens or {}
     broken: list[int] = []
     cut: list[int] = []
     for j, ok in enumerate(metrics.conforms):
         if not ok:
-            core = trim_terminator(texts[j]).strip()
-            (cut if structured.is_json_prefix(core) else broken).append(j)
+            reached = tokens.get(indices[j])
+            (cut if reached is not None and reached >= max_tokens else broken).append(j)
     if broken:
-        # The constraint did not hold: the harness's failure, not the model's.
         first = texts[broken[0]]
+        unknown = sum(1 for j in broken if indices[j] not in tokens)
         return _constrained_failure(
-            f"constrained decoding did not hold the schema: {len(broken)} of "
-            f"{len(texts)} replies are empty, not JSON, or a complete value the schema rejects, "
-            f"the first: {first[:200]!r}",
+            f"constrained decoding did not hold the schema: {len(broken)} of {len(texts)} "
+            f"replies stopped before the {max_tokens}-token cap and are not one JSON value the "
+            "schema accepts"
+            + (
+                f" ({unknown} with no token count, so how they stopped is unknown)"
+                if unknown
+                else ""
+            )
+            + f", the first: {first[:200]!r}",
             held=held,
             candidate=metrics.as_dict(),
             liveness=live.as_dict(),
         )
     if cut:
-        # The schema was held to the last character written; the model wrote on
-        # until generation stopped. A model's failure, as a degenerate
-        # unconstrained reply is.
         return _constrained_failure(
-            f"the model did not finish its answer: {len(cut)} of {len(texts)} constrained "
-            "replies stop inside a JSON value the schema would accept, cut off when generation "
-            f"stopped, the first: {texts[cut[0]][-200:]!r}",
+            f"the model did not finish its reply within {max_tokens} tokens: {len(cut)} of "
+            f"{len(texts)} constrained replies reached the cap before the schema's value closed, "
+            f"the first ending: {texts[cut[0]][-200:]!r}",
+            held=held,
+            status=Status.FAILED_SMOKE,
+            candidate=metrics.as_dict(),
+            liveness=live.as_dict(),
+        )
+    if live.outcome is not Outcome.PASSED:
+        # Every reply conforms and the model still failed a label-free check
+        # (a leaked token, a degenerate repetition): the model's failure, as
+        # it is on the unconstrained run.
+        stopped = next(c for c in live.checks.checks if c.outcome is not Outcome.PASSED)
+        return _constrained_failure(
+            f"the constrained replies failed liveness: {stopped.name}: {stopped.detail}",
             held=held,
             status=Status.FAILED_SMOKE,
             candidate=metrics.as_dict(),

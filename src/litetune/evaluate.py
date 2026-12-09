@@ -533,6 +533,29 @@ def read_jsonl_results(results: Path) -> tuple[dict[int, str], dict[int, str]]:
     return texts, faults
 
 
+def _reply_tokens(results: Path) -> dict[int, int]:
+    """Each constrained reply's streamed token count, by prompt index (the driver's `tokens`).
+
+    Read beside `read_jsonl_results`, which owns the rows' texts and faults; a
+    row without a count, or with one that is not a non-negative integer, is
+    left out, and the parent then cannot tell how that reply stopped.
+    """
+    counts: dict[int, int] = {}
+    if not results.exists():
+        return counts
+    for line in results.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        index, tokens = row.get("index"), row.get("tokens")
+        if type(index) is int and type(tokens) is int and tokens >= 0:
+            counts[index] = tokens
+    return counts
+
+
 def report_stray(
     prompts: Sequence[str], texts: dict[int, str], faults: dict[int, str]
 ) -> list[int]:
@@ -844,6 +867,12 @@ class LiteRtLmBackend:
     # LiteRT-LM's llguidance provider (`constrained_conversation` in the
     # script). `None` for every other run, which sends what it always sent.
     response_schema: Mapping[str, Any] | None = None
+    # The output-token cap each constrained reply is sent with, so a reply
+    # that reached it can be told from one that stopped on its own.
+    max_output_tokens: int | None = None
+    # Per prompt index, the tokens each constrained reply streamed (the
+    # driver's `tokens`); `None` before a run and for an unconstrained one.
+    reply_tokens: dict[int, int] | None = field(default=None, init=False)
 
     name = "litert-lm"
     # litetune passes no decoding parameters to the runtime, so `decode` is a
@@ -1061,6 +1090,7 @@ class LiteRtLmBackend:
     ) -> list[Generation]:
         # First, before any return: this run's reading or none.
         self.device_report = None
+        self.reply_tokens = None
         self.cpu_threads = (
             devices.runtime_cpu_threads(self.threads) if self.backend_flag == "cpu" else None
         )
@@ -1126,7 +1156,10 @@ class LiteRtLmBackend:
                         **audio_spec(self.audio),
                         **lora_spec(self.lora_file, self.lora_rank),
                         **(
-                            {"response_schema": dict(self.response_schema)}
+                            {
+                                "response_schema": dict(self.response_schema),
+                                "max_output_tokens": self.max_output_tokens,
+                            }
                             if self.response_schema is not None
                             else {}
                         ),
@@ -1173,6 +1206,7 @@ class LiteRtLmBackend:
                 # flushes after each one, and a half-written last line fails to
                 # parse and is dropped by the reader.
                 texts, faults = read_jsonl_results(results)
+                self.reply_tokens = _reply_tokens(results) if self.response_schema else None
                 # `_run_guarded` kills the group and drains it precisely to put
                 # the child's last words on this exception; the first version
                 # of this discarded them, leaving the budget as the whole
@@ -1210,6 +1244,7 @@ class LiteRtLmBackend:
                 raise
 
             texts, faults = read_jsonl_results(results)
+            self.reply_tokens = _reply_tokens(results) if self.response_schema else None
             self.device_report = with_adapters(_read_device_report(report), proc.stderr)
         # Every row, answered or not: an answer computed on a software adapter
         # is the CPU's, and scoring it as the GPU's is the report this refuses.
@@ -2964,7 +2999,9 @@ def text_from_session(session, prompt):
     return "".join(parts)
 
 
-def text_from_conversation(conversation, prompt, response_format=None):
+def text_from_conversation(
+    conversation, prompt, response_format=None, max_output_tokens=None, counted=None
+):
     """The runtime-rendered path, composed exactly the way the CLI composes stdout.
 
     Channel content reaches the score. `litert-lm run` prints it between
@@ -3007,8 +3044,18 @@ def text_from_conversation(conversation, prompt, response_format=None):
 
     # Only a structured-output row's constrained pass names a response format
     # (`constrained_conversation`); every other send is the call it always was.
+    #
+    # `counted`, when given, gets one entry per chunk the stream yields: one
+    # per generated token, measured on litert-lm 0.20.0 (a reply held to the
+    # cap `max_output_tokens` sets yielded exactly that many chunks, 8 of 8 and
+    # 24 of 24; one that stopped on its own, fewer -- 13 under caps of 24 and
+    # 400; Gemma 3 270M q8, macOS wheel, CPU, 2026-12-09).
     sent = {"response_format": response_format} if response_format is not None else {}
+    if max_output_tokens is not None:
+        sent["max_output_tokens"] = max_output_tokens
     for chunk in conversation.send_message_async(prompt, **sent):
+        if counted is not None:
+            counted.append(1)
         content = chunk.get("content", []) or []
         if isinstance(content, str):
             text = content
@@ -3140,12 +3187,15 @@ def constrained_conversation(schema):
 
 def score_one(
     engine, runtime_rendered, index, prompt, out, picture=None, sampler=None, clip=None, lora=None,
-    schema=None,
+    schema=None, cap=None,
 ):
     """One prompt on `engine`, its row written and flushed; with its picture or audio clip, when
     it has one, with `lora` (`lora_kwargs`) on its conversation or session, and constrained to
     `schema` (`constrained_conversation`) when one is given."""
     lora = lora or {}
+    # The tokens a constrained reply streamed, against `cap`, for the parent
+    # to tell a reply that ran into the cap from one that stopped on its own.
+    counted = [] if schema is not None else None
     # A runner per prompt, not one per split. A conversation keeps
     # its history, so the second prompt would be answered with the
     # first still in context -- the CLI started a process per
@@ -3172,7 +3222,9 @@ def score_one(
                     sampler_config=sampler_for(sampler), constrained_decoding_config=opened, **lora
                 ) as runner:
                     runner.constrained_decoding_config = checked
-                    text = text_from_conversation(runner, message, response_format)
+                    text = text_from_conversation(
+                        runner, message, response_format, max_output_tokens=cap, counted=counted
+                    )
             else:
                 with engine.create_conversation(
                     sampler_config=sampler_for(sampler), **lora
@@ -3227,6 +3279,8 @@ def score_one(
         row = {"index": index, "error": "%s: %s" % (type(exc).__name__, exc)}
     else:
         row = {"index": index, "text": text}
+        if counted is not None:
+            row["tokens"] = len(counted)
     out.write(json.dumps(row) + "\n")
     out.flush()
 
@@ -3254,6 +3308,7 @@ def main(spec_path):
     declared = bundle_sampler(spec["model"])
     sampler = spec.get("greedy_sampler") if sampler_replaced(declared) else None
     schema = spec.get("response_schema")
+    cap = spec.get("max_output_tokens")
 
     probed = {}
 
@@ -3323,7 +3378,7 @@ def main(spec_path):
                     write_report(at_engine, None, init)
                     score_one(
                         engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
-                        clips[index], lora, schema,
+                        clips[index], lora, schema, cap,
                     )
                     if last and spec.get("report"):
                         write_report(at_engine, device_report(), init)
@@ -3343,7 +3398,7 @@ def main(spec_path):
             for index, prompt in enumerate(prompts):
                 score_one(
                     engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
-                    clips[index], lora, schema,
+                    clips[index], lora, schema, cap,
                 )
             # Again after generating, with the engine still alive: a client
             # shows the runtime opened the GPU, and only its GPU time growing

@@ -333,10 +333,10 @@ why there are five and not two.
 | | `verify` | `prepare` / `tune` / `convert` | `bundle` |
 |---|---|---|---|
 | **0** | passed | passed | passed |
-| **1** | failed: the converted model failed its smoke check, cost more than the threshold you set, or failed a gate (a decision's agreement, abstain rule or certifiable abstain threshold; an embedding file's gate) | failed | failed |
+| **1** | failed: the converted model failed its smoke check (for rows that give a schema, on the constrained run too: a reply cut off at the token cap, or conforming replies that fail a liveness check), cost more than the threshold you set, or failed a gate (a decision's agreement, abstain rule or certifiable abstain threshold; an embedding file's gate) | failed | failed |
 | **2** | inconclusive: the measurement cannot tell | — | **the default** |
 | **3** | nothing established: no labelled data, or a difference that cannot be attributed | — | carried in |
-| **4** | could not check — a harness fault (a float twin that disagrees with the reference among them), a bad command line, or a refused request | same | same |
+| **4** | could not check — a harness fault (a float twin that disagrees with the reference among them; a constrained run whose replies stopped on their own without a value the schema accepts), a bad command line, or a refused request | same | same |
 
 **4 is not a failure of the model.** It means no answer could be obtained: a
 missing shared library, a malformed input, a killed process — or a command line
