@@ -85,6 +85,15 @@ SUBSET_SOURCE = (
 MAX_DEPTH = 64
 
 
+# Said with every refusal of a row's schema: before structured output a
+# `schema` column was a field like any other, and a dataset may carry one that
+# is not a JSON Schema at all (a text-to-SQL row's `CREATE TABLE ...`).
+RESERVED = (
+    "A 'schema' field marks a structured-output row since litetune added that task; rename "
+    "the field if it is not a JSON Schema"
+)
+
+
 class SchemaError(ValueError):
     """A schema outside the supported subset, or a value it does not accept."""
 
@@ -124,7 +133,7 @@ class StructuredTarget:
 def check_schema(schema: Any, where: str = "$") -> None:
     """Refuse a schema outside the supported subset, naming where. Raises `SchemaError`."""
     if not isinstance(schema, dict):
-        raise SchemaError(f"the schema at {where} must be an object, got {json.dumps(schema)}")
+        raise SchemaError(f"the schema at {where} must be an object, got {_short(schema)}")
     if where == "$":
         # Python's reader takes `NaN` and `Infinity`, which JSON has no spelling
         # for (RFC 8259, 6); a schema carrying one has no text to digest or ship.
@@ -400,6 +409,25 @@ def parse_json(text: str) -> tuple[bool, Any]:
     return True, value
 
 
+def repeated_key(line: str) -> str | None:
+    """A key a structured-output row gives twice in one object, or `None`.
+
+    A row is read with Python's reader, which keeps the last of two values for
+    one key; RFC 8259, 4 leaves that to the reader, so a schema or a target
+    with a repeated key could be another contract to another reader. Asked
+    only of a row that names a `schema`, so every other row reads as before.
+    """
+    if '"schema"' not in line:
+        return None
+    try:
+        json.loads(line, object_pairs_hook=_no_repeats)
+    except _Repeated as exc:
+        return str(exc)
+    except ValueError:
+        return None
+    return None
+
+
 def read_structured(schema: Any, target: Any) -> StructuredTarget:
     """A row's schema and target, checked. Raises `SchemaError`.
 
@@ -508,6 +536,11 @@ def bundle_section(manifest: Mapping[str, Any]) -> dict[str, Any] | None:
     else:
         measured = {
             "measured": False,
+            **(
+                {"applicable": constrained["applicable"]}
+                if isinstance(constrained.get("applicable"), bool)
+                else {}
+            ),
             "reason": constrained.get("reason")
             or (
                 f"verify ended {manifest.get('status')} before the constrained run"

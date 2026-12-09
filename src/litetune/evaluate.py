@@ -242,6 +242,12 @@ def load_split(
             raise DataError(f"{path}:{lineno}: not valid JSON: {exc}") from exc
         if not isinstance(obj, dict) or "prompt" not in obj:
             raise DataError(f"{path}:{lineno}: expected an object with a 'prompt' field")
+        if isinstance(obj, dict) and "schema" in obj and (key := structured.repeated_key(line)):
+            raise DataError(
+                f"{path}:{lineno}: the key {key!r} is given twice in one object. JSON leaves "
+                "which one counts to the reader (RFC 8259, 4), so the schema or the answer could "
+                "be another one to another reader"
+            )
         if "schema" in obj and "target" not in obj:
             # Unlabelled, it would carry no schema into the split's id or its
             # contract, and could give another schema than its neighbours.

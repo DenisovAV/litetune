@@ -692,6 +692,39 @@ def _audio_record_check(metrics: TrainingMetrics | None) -> Check:
     )
 
 
+STRUCTURED_CHECK = "structured-output rows"
+
+
+def _structured_refusal(
+    request: TuneRequest, result: TuneResult, pictures: Any, clips: Any
+) -> Check | None:
+    """Refuse what `prepare` refuses beside rows that give a schema, for a split made by hand.
+
+    The same three refusals, in `prepare`'s words: a schema with media, with a
+    tool list, or with a decision.
+    """
+    if result.structured_output_sha256 is None:
+        return None
+    if pictures is not None or clips is not None:
+        said = (
+            "these rows give a 'schema' and media. litetune trains structured output on text "
+            "rows only"
+        )
+    elif request.declarations is not None:
+        said = (
+            "these rows give a 'schema', and --declarations was given. A structured-output model "
+            "answers with a JSON value its schema describes, never with a tool call"
+        )
+    elif request.decision is not None:
+        said = (
+            "these rows give a 'schema', and a decision was given. A structured-output row's "
+            "answer is its 'target'"
+        )
+    else:
+        return None
+    return Check.failed(STRUCTURED_CHECK, said, observed={"data": str(request.data)})
+
+
 def _refused(result: TuneResult, events: EventStream, check: Check) -> TuneResult:
     """End the stage on a refusal made before anything was attempted."""
     result.checks.add(check)
@@ -4502,6 +4535,8 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
         )
     pictures = media if media is not None and media[0].kind == "image" else None
     clips = media if media is not None and media[0].kind == "audio" else None
+    if (refusal := _structured_refusal(request, result, pictures, clips)) is not None:
+        return _refused(result, events, refusal)
     delivery_refusal = _refuse_adapter_delivery(
         request, rules, pictures is not None, clips is not None
     )

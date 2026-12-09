@@ -44,7 +44,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from litetune import envs, jsonfile, wheels
+from litetune import envs, jsonfile, structured, wheels
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.decision_section import (
     SECTION_NAME,
@@ -241,6 +241,22 @@ class Contract:
                 "whose starting weights are unrecorded cannot be reproduced or diffed against a "
                 "later one"
             )
+        if self.structured_output is not None:
+            # The schema an application is handed must hash to the digest beside
+            # it; one that does not is another contract than the one measured.
+            section = self.structured_output
+            schema = section.get("schema") if isinstance(section, Mapping) else None
+            try:
+                structured.check_schema(schema)
+            except structured.SchemaError as exc:
+                raise ContractError(f"contract.structured_output: {exc}") from exc
+            assert isinstance(schema, dict)
+            digest = structured.schema_digest(schema)
+            if section.get("schema_sha256") != digest:
+                raise ContractError(
+                    f"contract.structured_output: the schema hashes to {digest}, and the "
+                    f"contract records {section.get('schema_sha256')}"
+                )
         object.__setattr__(self, "established_against", dict(self.established_against))
         object.__setattr__(self, "stop_tokens", tuple(self.stop_tokens))
         object.__setattr__(self, "notes", tuple(self.notes))

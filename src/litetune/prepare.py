@@ -856,6 +856,12 @@ def read_objects(path: Path, images: bool = False) -> list[tuple[int, dict[str, 
             obj = json.loads(line)
         except json.JSONDecodeError as exc:
             raise PrepareError(f"{path}:{lineno}: not valid JSON: {exc}") from exc
+        if isinstance(obj, dict) and "schema" in obj and (key := structured.repeated_key(line)):
+            raise PrepareError(
+                f"{path}:{lineno}: the key {key!r} is given twice in one object. JSON leaves "
+                "which one counts to the reader (RFC 8259, 4), so the schema or the answer could "
+                "be another one to another reader"
+            )
         if not isinstance(obj, dict) or not ("prompt" in obj or (images and "image" in obj)):
             said = f"{path}:{lineno}: expected an object with a 'prompt' field"
             if images:

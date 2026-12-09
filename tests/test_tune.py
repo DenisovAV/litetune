@@ -21,6 +21,7 @@ import os
 import re
 import subprocess
 import sys
+import types
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
@@ -8373,3 +8374,42 @@ def test_the_real_script_writes_the_schema_digest_beside_the_checkpoint(
     metrics = json.loads((request.output_dir / "metrics.json").read_text(encoding="utf-8"))
     assert sidecar["structured_output_sha256"] == "sha256:" + "a" * 64
     assert metrics["structured_output_sha256"] == "sha256:" + "a" * 64
+
+
+@pytest.mark.parametrize("extra", ["declarations", "decision"])
+def test_a_structured_split_is_refused_beside_a_tool_list_or_a_decision(
+    trainer, request_for, tmp_path, extra
+):
+    data, _ = _schema_rows(tmp_path)
+    given = tmp_path / f"{extra}.json"
+    given.write_text("[]", encoding="utf-8")
+    result = run_tune(
+        request_for(
+            model="google/gemma-3-270m-it",
+            data=data,
+            prompt_mode=PromptMode.RUNTIME_RENDERED,
+            **{extra: given},
+        )
+    )
+    refused = [c for c in result.checks.checks if c.name == "structured-output rows"]
+    assert refused and refused[0].outcome.value == "failed"
+    assert "these rows give a 'schema'" in refused[0].detail
+    assert trainer.configs == []
+
+
+def test_a_structured_split_with_pictures_is_refused(trainer, request_for, tmp_path, monkeypatch):
+    from litetune import tune as tune_module
+
+    data, _ = _schema_rows(tmp_path)
+    monkeypatch.setattr(
+        tune_module,
+        "split_media",
+        lambda path, media=None: (types.SimpleNamespace(kind="image"),),
+    )
+    result = run_tune(
+        request_for(
+            model="google/gemma-4-E2B-it", data=data, prompt_mode=PromptMode.RUNTIME_RENDERED
+        )
+    )
+    refused = [c for c in result.checks.checks if c.name == "structured-output rows"]
+    assert refused and "'schema' and media" in refused[0].detail

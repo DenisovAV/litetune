@@ -581,13 +581,16 @@ def test_a_failed_constrained_generation_is_reported_not_scored(
         free=tuple(_answers(rows)),
     )
     backends(candidate, FakeBackend(texts=_answers(rows), prompt_mode=PromptMode.RUNTIME_RENDERED))
-    _, manifest = _verify(tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered")
-    assert manifest["status"] == "passed"
+    code, manifest = _verify(
+        tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered"
+    )
+    # The run applies here and did not run: the verdict is the harness's.
+    assert manifest["status"] == "failed_harness" and code == 4
     constrained = manifest["structured_output"]["constrained"]
-    assert constrained == {
-        "available": False,
-        "reason": "4 of 4 constrained generations failed, the first: RuntimeError: no llguidance",
-    }
+    assert constrained["available"] is False and constrained["applicable"] is True
+    assert constrained["reason"].startswith("the constrained run failed liveness: exit status")
+    failed = [c for c in manifest["checks"] if c["name"] == "constrained run held the schema"]
+    assert failed and failed[0]["outcome"] == "failed"
 
 
 def test_a_prerendered_backend_will_not_send_a_schema(tmp_path):
@@ -1029,18 +1032,22 @@ def test_a_matching_record_is_measured(tmp_path, capsys, write_split, backends):
     assert manifest["quality"]["candidate"]["exact_match"]["value"] == 1.0
 
 
-def test_an_unmeasured_constrained_run_is_a_limitation_and_in_the_summary(
+def test_a_constrained_run_that_does_not_apply_says_so_and_passes(
     tmp_path, capsys, write_split, backends
 ):
     from litetune.cli import summarise
 
     rows = [row(i) for i in range(4)]
     backends(FakeBackend(texts=_answers(rows)), FakeBackend(texts=_answers(rows)))
-    _, manifest = _verify(tmp_path, capsys, write_split(rows))
-    assert any("the constrained run was not measured" in x for x in manifest["limitations"])
+    code, manifest = _verify(tmp_path, capsys, write_split(rows))
+    assert manifest["status"] == "passed" and code == 0
+    constrained = manifest["structured_output"]["constrained"]
+    assert constrained["applicable"] is False
+    assert constrained["reason"].startswith("not applicable: the candidate runs on fake")
+    assert not any("constrained" in x for x in manifest["limitations"])
     lines = "\n".join(summarise(manifest))
     assert "schema-valid 1.0" in lines
-    assert "constrained to the schema: not measured — the candidate runs on fake" in lines
+    assert "constrained to the schema: not applicable — the candidate runs on fake" in lines
     assert "operation" not in lines
 
 
@@ -1268,3 +1275,218 @@ def test_agreement_compares_json_values_for_schema_rows(tmp_path, capsys, write_
     backends(FakeBackend(texts=respaced), FakeBackend(texts=right))
     _, manifest = _verify(tmp_path, capsys, write_split(rows))
     assert manifest["quality"]["agreement_with_reference"]["value"] == 1.0
+
+
+# ---------------------------------------------------------------------------
+# review round 3: the constrained run proves it held, or verify fails
+# ---------------------------------------------------------------------------
+
+
+def _runtime_candidate(tmp_path, free, held, cls=None):
+    return (cls or _ConstrainableBackend)(
+        model=tmp_path / "model.litertlm",
+        auto_provision=False,
+        declared_prompt_mode=PromptMode.RUNTIME_RENDERED,
+        free=tuple(free),
+        held=tuple(held),
+    )
+
+
+def _run_constrained(tmp_path, capsys, write_split, backends, held, cls=None):
+    rows = [row(i) for i in range(4)]
+    right = _answers(rows)
+    candidate = _runtime_candidate(tmp_path, right, held(right), cls)
+    backends(candidate, FakeBackend(texts=right, prompt_mode=PromptMode.RUNTIME_RENDERED))
+    return _verify(tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered")
+
+
+def test_a_constrained_reply_the_schema_rejects_fails_the_harness(
+    tmp_path, capsys, write_split, backends
+):
+    code, manifest = _run_constrained(
+        tmp_path, capsys, write_split, backends, lambda right: ['{"name": "x"}', *right[1:]]
+    )
+    assert manifest["status"] == "failed_harness" and code == 4
+    reason = manifest["structured_output"]["constrained"]["reason"]
+    assert reason.startswith("constrained decoding did not hold the schema: 1 of 4 replies")
+    assert '\'{"name": "x"}\'' in reason
+
+
+def test_constrained_replies_that_are_not_live_fail_the_harness(
+    tmp_path, capsys, write_split, backends
+):
+    code, manifest = _run_constrained(
+        tmp_path, capsys, write_split, backends, lambda right: [""] * len(right)
+    )
+    assert manifest["status"] == "failed_harness" and code == 4
+    reason = manifest["structured_output"]["constrained"]["reason"]
+    assert reason.startswith("the constrained run failed liveness: non-empty output")
+
+
+def test_an_exception_in_the_constrained_run_keeps_its_traceback(
+    tmp_path, capsys, write_split, backends
+):
+    @dataclass
+    class _Raising(_ConstrainableBackend):
+        def generate(self, prompts, events=None):
+            if self.response_schema is not None:
+                raise KeyError("llguidance")
+            return super().generate(prompts, events)
+
+    code, manifest = _run_constrained(
+        tmp_path, capsys, write_split, backends, lambda right: right, cls=_Raising
+    )
+    assert manifest["status"] == "failed_harness" and code == 4
+    constrained = manifest["structured_output"]["constrained"]
+    assert constrained["reason"] == ("the constrained run did not complete: KeyError: 'llguidance'")
+    assert "KeyError" in constrained["traceback"] and "generate" in constrained["traceback"]
+
+
+def test_a_held_constrained_run_records_its_proof_and_agreement(
+    tmp_path, capsys, write_split, backends
+):
+    code, manifest = _run_constrained(
+        tmp_path,
+        capsys,
+        write_split,
+        backends,
+        # Compact, as llguidance leaves Qwen2.5's replies: the same values.
+        lambda right: [json.dumps(json.loads(t), separators=(",", ":")) for t in right],
+    )
+    assert manifest["status"] == "passed" and code == 0
+    constrained = manifest["structured_output"]["constrained"]
+    assert constrained["held"] == (
+        "all 4 constrained replies were live and one JSON value the schema accepts"
+    )
+    assert constrained["agreement_with_reference"]["value"] == 1.0
+    assert constrained["liveness"]["outcome"] == "passed"
+    passed = [c for c in manifest["checks"] if c["name"] == "constrained run held the schema"]
+    assert passed and passed[0]["outcome"] == "passed"
+    assert "as JSON values" in manifest["quality"]["note"]
+
+
+def test_a_prerendered_candidate_is_not_applicable(tmp_path, capsys, write_split, backends):
+    rows = [row(i) for i in range(4)]
+    candidate = _ConstrainableBackend(
+        model=tmp_path / "model.litertlm",
+        auto_provision=False,
+        declared_prompt_mode=PromptMode.PRERENDERED,
+        free=tuple(_answers(rows)),
+    )
+    backends(candidate, FakeBackend(texts=_answers(rows)))
+    code, manifest = _verify(tmp_path, capsys, write_split(rows), "--prompt-mode", "prerendered")
+    assert manifest["status"] == "passed"
+    constrained = manifest["structured_output"]["constrained"]
+    assert constrained["applicable"] is False
+    assert constrained["reason"].startswith("not applicable: the prompt mode is prerendered")
+
+
+def test_a_text_split_keeps_its_agreement_note(tmp_path, capsys, write_split, backends):
+    rows = [{"prompt": "p", "target": "a"}] * 4
+    backends(FakeBackend(texts=["a"]), FakeBackend(texts=["a"]))
+    _, manifest = _verify(tmp_path, capsys, write_split(rows), "--scorer", "exact-text")
+    assert "comparable_form" in manifest["quality"]["note"]
+
+
+@pytest.mark.parametrize("reader", ["prepare", "verify"])
+def test_a_repeated_key_in_a_schema_row_is_refused(tmp_path, write_split, reader):
+    line = '{"prompt": "p", "schema": {"type": "object", "type": "string"}, "target": "x"}'
+    path = tmp_path / "rows.jsonl"
+    path.write_text(line + "\n", encoding="utf-8")
+    error = PrepareError if reader == "prepare" else DataError
+    with pytest.raises(error, match="the key 'type' is given twice"):
+        read_rows(path) if reader == "prepare" else load_split(path)
+
+
+def test_a_repeated_key_outside_a_schema_row_reads_as_before(tmp_path):
+    path = tmp_path / "rows.jsonl"
+    path.write_text('{"prompt": "p", "target": "a", "target": "b"}\n', encoding="utf-8")
+    assert read_rows(path)[0].target == "b"
+
+
+def test_a_schema_field_that_is_not_a_json_schema_says_how_to_keep_it():
+    with pytest.raises(ValueError) as caught:
+        read_row_target({"prompt": "p", "schema": "CREATE TABLE t (a int)", "target": "x"})
+    said = str(caught.value)
+    assert "must be an object" in said
+    assert "rename the field if it is not a JSON Schema" in said
+
+
+@pytest.mark.parametrize(
+    "contract_schema, said",
+    [
+        ({**SCHEMA, "title": "other"}, "carries sha256:"),
+        (None, "carries none"),
+    ],
+)
+def test_verify_refuses_a_contract_with_another_schema(
+    tmp_path, capsys, write_split, backends, contract_schema, said
+):
+    rows = [row(i) for i in range(4)]
+    backends(FakeBackend(texts=_answers(rows)), FakeBackend(texts=_answers(rows)))
+    contract = {
+        "prompt_mode": "prerendered",
+        "established_against": {"litert-lm": "0.20.0"},
+        "base_model": "g",
+        "base_model_revision": "r",
+    }
+    if contract_schema is not None:
+        contract["structured_output"] = {
+            "schema": contract_schema,
+            "schema_sha256": structured.schema_digest(contract_schema),
+        }
+    path = tmp_path / "contract.json"
+    path.write_text(json.dumps(contract), encoding="utf-8")
+    _, manifest = _verify(tmp_path, capsys, write_split(rows), "--contract", str(path))
+    assert manifest["status"] == "failed_harness"
+    assert any(said in c["detail"] for c in manifest["checks"])
+
+
+def test_verify_takes_a_contract_with_the_same_schema(tmp_path, capsys, write_split, backends):
+    rows = [row(i) for i in range(4)]
+    backends(FakeBackend(texts=_answers(rows)), FakeBackend(texts=_answers(rows)))
+    path = tmp_path / "contract.json"
+    path.write_text(
+        json.dumps(
+            {
+                "prompt_mode": "prerendered",
+                "established_against": {"litert-lm": "0.20.0"},
+                "base_model": "g",
+                "base_model_revision": "r",
+                "structured_output": {
+                    "schema": SCHEMA,
+                    "schema_sha256": structured.schema_digest(SCHEMA),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    _, manifest = _verify(tmp_path, capsys, write_split(rows), "--contract", str(path))
+    assert manifest["status"] == "passed"
+
+
+def test_a_contract_whose_schema_does_not_hash_to_its_digest_is_refused():
+    from litetune.bundle import Contract, ContractError
+
+    base = {
+        "prompt_mode": "runtime_rendered",
+        "established_against": {"litert-lm": "0.20.0"},
+        "base_model": "g",
+        "base_model_revision": "r",
+    }
+    edited = {
+        "schema": {**SCHEMA, "title": "edited"},
+        "schema_sha256": structured.schema_digest(SCHEMA),
+    }
+    with pytest.raises(ContractError, match="the schema hashes to"):
+        Contract.read({**base, "structured_output": edited})
+    with pytest.raises(ContractError, match="'pattern'"):
+        Contract.read(
+            {
+                **base,
+                "structured_output": {
+                    "schema": {"pattern": "a"},
+                    "schema_sha256": structured.schema_digest({"pattern": "a"}),
+                },
+            }
+        )

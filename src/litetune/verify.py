@@ -34,6 +34,7 @@ import logging
 import os
 import re
 import sys
+import traceback
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -1983,6 +1984,32 @@ def structured_refusal(request: VerifyRequest, split: Split, contract: Any) -> s
     return None
 
 
+def contract_schema_refusal(path: Path | None, contract: Any) -> str | None:
+    """Why `--contract`'s schema is not the held-out rows', or `None`.
+
+    A structured-output bundle's contract carries the schema the application
+    holds the model to (`structured_output`); measuring it against rows that
+    give another, or none, would measure another contract. An unreadable file
+    is the prompt-mode check's to report, which reads the same one.
+    """
+    if path is None:
+        return None
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    section = payload.get("structured_output") if isinstance(payload, dict) else None
+    recorded = section.get("schema_sha256") if isinstance(section, dict) else None
+    given = contract.schema_sha256 if contract is not None else None
+    if recorded == given:
+        return None
+    if recorded is None:
+        return f"the held-out rows give a schema ({given}), and {path} carries none"
+    if given is None:
+        return f"{path} carries the schema {recorded}, and the held-out rows give none"
+    return f"the held-out rows give the schema {given}, and {path} carries {recorded}"
+
+
 def trained_schema_refusal(reference: str, contract: Any) -> str | None:
     """Why these rows' schema is not the one the reference checkpoint was trained on, or `None`.
 
@@ -2220,8 +2247,10 @@ def run_verify(
         return run.finish(Status.FAILED_HARNESS)
     # -- structured output: the rows name the scorer ------------------------
     contract = split.structured_output
-    mismatch = structured_refusal(request, split, contract) or trained_schema_refusal(
-        request.reference, contract
+    mismatch = (
+        structured_refusal(request, split, contract)
+        or trained_schema_refusal(request.reference, contract)
+        or contract_schema_refusal(request.contract, contract)
     )
     if mismatch is not None:
         run.record(Check.failed("held-out data", mismatch))
@@ -3185,7 +3214,9 @@ def run_verify(
         "reference": reference_metrics.as_dict(),
         "agreement_with_reference": agreed.as_dict(),
         "note": (
-            "agreement is label-free and is not a quality claim on its own; it is reported "
+            STRUCTURED_AGREEMENT_NOTE
+            if contract is not None
+            else "agreement is label-free and is not a quality claim on its own; it is reported "
             "only because both sides passed the liveness tier first. It is also not normalised "
             "the same way as exact_match: agreement_with_reference (comparable_form) trims every "
             "trailing marker off both sides before comparing, while exact_match "
@@ -3197,7 +3228,7 @@ def run_verify(
     if contract is not None:
         # Before the rows file, which carries each constrained reply beside the
         # unconstrained one.
-        constrained, held = _constrained_pass(
+        outcome = _constrained_pass(
             pair.candidate,
             split,
             contract.schema,
@@ -3205,16 +3236,28 @@ def run_verify(
             [e.target for e in labelled],
             candidate_metrics,
             reference_metrics,
+            reference_scored,
+            request.thresholds,
             events,
         )
-        run.manifest["structured_output"]["constrained"] = constrained
-        if not constrained.get("available"):
-            run.limitation(f"the constrained run was not measured: {constrained.get('reason')}")
-        if held is not None:
+        run.manifest["structured_output"]["constrained"] = outcome.record
+        if outcome.held is not None:
             unconstrained_rows = rows_for
 
             def rows_for() -> list[dict[str, Any]]:
-                return verify_rows.with_constrained(unconstrained_rows(), *held)
+                assert outcome.held is not None
+                return verify_rows.with_constrained(unconstrained_rows(), *outcome.held)
+
+        if outcome.failure is not None:
+            # The run had to apply here, and did not run or did not hold the
+            # schema: what was measured cannot say what an application asking
+            # for the schema gets, so the verdict is the harness's.
+            run.record(Check.failed(CONSTRAINED_CHECK, outcome.failure))
+            if request.dump_rows is not None:
+                _dump_rows(run, request.dump_rows, rows_for)
+            return run.finish(Status.FAILED_HARNESS)
+        if outcome.record.get("applicable"):
+            run.record(Check.passed(CONSTRAINED_CHECK, outcome.record["held"]))
 
     if request.dump_rows is not None:
         _dump_rows(run, request.dump_rows, rows_for)
@@ -3249,6 +3292,42 @@ CONSTRAINED_NOTE = (
 )
 
 
+STRUCTURED_AGREEMENT_NOTE = (
+    "agreement is label-free and is not a quality claim on its own; it is reported only because "
+    "both sides passed the liveness tier first. For rows that give a schema it compares the two "
+    "replies as JSON values (read as the json-schema scorer reads them), so spacing and key order "
+    "do not count and a reply that is not one JSON value agrees with nothing"
+)
+CONSTRAINED_CHECK = "constrained run held the schema"
+
+
+@dataclass
+class _ConstrainedOutcome:
+    """What the constrained run recorded, the rows file's part of it, and why it failed if it did.
+
+    `failure` is set only where the run applies -- a LiteRT-LM candidate in
+    `runtime_rendered` -- and it did not run, did not stay live, or returned a
+    reply the schema rejects. `record["applicable"]` says which of the two
+    cases a record without a measurement is.
+    """
+
+    record: dict[str, Any]
+    held: tuple[list[str], list[str], QualityMetrics] | None = None
+    failure: str | None = None
+
+
+def _not_applicable(why: str) -> _ConstrainedOutcome:
+    return _ConstrainedOutcome(
+        {"available": False, "applicable": False, "reason": f"not applicable: {why}"}
+    )
+
+
+def _constrained_failure(reason: str, **extra: Any) -> _ConstrainedOutcome:
+    return _ConstrainedOutcome(
+        {"available": False, "applicable": True, "reason": reason, **extra}, failure=reason
+    )
+
+
 def _constrained_pass(
     candidate: GenerationBackend,
     split: Split,
@@ -3257,58 +3336,92 @@ def _constrained_pass(
     targets: Sequence[Any],
     unconstrained: QualityMetrics,
     reference: QualityMetrics,
+    reference_scored: Sequence[str],
+    thresholds: LivenessThresholds,
     events: EventStream,
-) -> tuple[dict[str, Any], tuple[list[str], list[str], QualityMetrics] | None]:
-    """The candidate's constrained measurement, or why there is none. Never raises.
+) -> _ConstrainedOutcome:
+    """The candidate's constrained measurement, why it does not apply, or why it failed.
 
-    With it, the replies, what was scored of them and their scores, for the
-    rows file; `None` when nothing was scored.
+    Never raises: an exception is the run's failure, its traceback recorded.
+
+    The constraint is set through a path no published caller exercises
+    (`evaluate.constrained_conversation`), so the run proves it held rather
+    than assuming it: every reply must stay live and be one JSON value the
+    schema accepts. A reply that is not is what an unconstrained model writes,
+    and calling such a run "constrained" would report an application a
+    guarantee nobody observed.
     """
     if not isinstance(candidate, LiteRtLmBackend):
-        return Unavailable(
+        return _not_applicable(
             f"the candidate runs on {candidate.name}; litetune constrains a reply to a schema "
             "through a LiteRT-LM conversation only"
-        ).as_dict(), None
+        )
     if not candidate.uses_template:
-        return Unavailable(
+        return _not_applicable(
             f"the prompt mode is {candidate.prompt_mode.value}: a reply is constrained through "
             "a conversation, which renders the template, and this split's prompts carry their own"
-        ).as_dict(), None
+        )
     constrained = replace(candidate, response_schema=dict(schema))
-    with guard("constrained candidate") as sink:
+    try:
         point = evaluate(constrained, split, label="candidate constrained", events=events)
-    if sink:
-        return Unavailable(f"the constrained pass did not run: {sink[0].detail}").as_dict(), None
-    failed = [point.generations[i] for i in indices if not point.generations[i].ok]
-    if failed:
-        first = failed[0]
-        said = first.harness_error or first.stderr.strip()[-300:] or f"exit {first.returncode}"
-        return Unavailable(
-            f"{len(failed)} of {len(indices)} constrained generations failed, the first: {said}"
-        ).as_dict(), None
+    except Exception as exc:  # noqa: BLE001 - the run's failure, recorded with its traceback
+        return _constrained_failure(
+            f"the constrained run did not complete: {type(exc).__name__}: {exc}",
+            traceback=traceback.format_exc(),
+        )
+    live = liveness_tier(
+        point, thresholds=thresholds, baseline=None, baseline_absent_reason=None, events=events
+    )
+    if live.outcome is not Outcome.PASSED:
+        stopped = next(c for c in live.checks.checks if c.outcome is not Outcome.PASSED)
+        return _constrained_failure(
+            f"the constrained run failed liveness: {stopped.name}: {stopped.detail}",
+            liveness=live.as_dict(),
+        )
     raw = [point.generations[i].text for i in indices]
     texts = [strip_reasoning(text) for text in raw]
-    with guard("constrained candidate scored") as sink:
+    try:
         metrics = SCORERS[structured.SCORER](targets, texts)
-    if sink:
-        said = sink[0].detail
-        return Unavailable(f"the constrained replies could not be scored: {said}").as_dict(), None
+    except Exception as exc:  # noqa: BLE001 - as above
+        return _constrained_failure(
+            f"the constrained replies could not be scored: {type(exc).__name__}: {exc}",
+            traceback=traceback.format_exc(),
+        )
+    broken = [j for j, ok in enumerate(metrics.conforms) if not ok]
+    if broken:
+        first = texts[broken[0]]
+        return _constrained_failure(
+            f"constrained decoding did not hold the schema: {len(broken)} of {len(texts)} "
+            f"replies are not one JSON value it accepts, the first: {first[:200]!r}",
+            candidate=metrics.as_dict(),
+        )
     cost = paired_difference(reference.correct, metrics.correct)
     effect = paired_difference(metrics.correct, unconstrained.correct)
+    agreed = agreement(texts, list(reference_scored), as_json=True)
     events.metric("constrained_exact_match", metrics.exact_match.value)
-    return {
-        "available": True,
-        "candidate": metrics.as_dict(),
-        "conversion_cost": cost.as_dict(),
-        "constraint_effect": effect.as_dict(),
-        "sign": (
-            "positive conversion_cost means the constrained candidate scores below the reference; "
-            "positive constraint_effect means constraining scored above the unconstrained "
-            "candidate"
-        ),
-        "engine": constrained.describe(),
-        "note": CONSTRAINED_NOTE,
-    }, (raw, texts, metrics)
+    return _ConstrainedOutcome(
+        {
+            "available": True,
+            "applicable": True,
+            "held": (
+                f"all {len(texts)} constrained replies were live and one JSON value the schema "
+                "accepts"
+            ),
+            "candidate": metrics.as_dict(),
+            "conversion_cost": cost.as_dict(),
+            "constraint_effect": effect.as_dict(),
+            "agreement_with_reference": agreed.as_dict(),
+            "sign": (
+                "positive conversion_cost means the constrained candidate scores below the "
+                "reference; positive constraint_effect means constraining scored above the "
+                "unconstrained candidate"
+            ),
+            "engine": constrained.describe(),
+            "liveness": live.as_dict(),
+            "note": CONSTRAINED_NOTE,
+        },
+        (raw, texts, metrics),
+    )
 
 
 ROWS_NOT_REACHED = (

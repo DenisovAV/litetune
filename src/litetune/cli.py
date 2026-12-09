@@ -1760,8 +1760,11 @@ def summarise(manifest: dict) -> list[str]:
             f"{_num(valid.get('value'))}; against the reference {_num(cost.get('value'))} "
             f"±{_num(cost.get('ci95'))}"
         )
+    elif constrained.get("applicable") is False:
+        reason = str(constrained.get("reason")).removeprefix("not applicable: ")
+        lines.append(f"  constrained to the schema: not applicable — {reason}")
     elif constrained:
-        lines.append(f"  constrained to the schema: not measured — {constrained.get('reason')}")
+        lines.append(f"  constrained to the schema: failed — {constrained.get('reason')}")
 
     # On the tool path the candidate line above is the grammar-off run. Both
     # modes are printed with what each one is, because "candidate" alone would

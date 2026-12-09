@@ -324,7 +324,7 @@ def read_row_target(row: Any) -> ToolCall | str | StructuredTarget | None:
             # `"target": null` is a value a schema may accept, not a missing label.
             return structured.read_structured(row["schema"], row["target"])
         except structured.SchemaError as exc:
-            raise ValueError(str(exc)) from exc
+            raise ValueError(f"{exc}. {structured.RESERVED}") from exc
     return read_target(row.get("target") if isinstance(row, dict) else None)
 
 
