@@ -128,6 +128,59 @@ void main() {
     },
   );
 
+  test('where to run it: LiteRT-LM first, official pages, no numbers', () {
+    final names = [
+      for (final place in [...WhereToRun.liteRt, ...WhereToRun.onnx])
+        place.name,
+    ];
+    expect(names.toSet(), hasLength(names.length));
+    // The .litertlm is the primary output, so its group comes first.
+    expect(WhereToRun.liteRtHeading, contains('LiteRT-LM'));
+    expect(WhereToRun.onnxHeading, contains('onnxruntime-genai'));
+    expect(WhereToRun.liteRt.first.name, 'flutter_edge_ai');
+    for (final place in WhereToRun.liteRt) {
+      expect(place.name, isNot(contains('onnx')), reason: place.name);
+    }
+    // Links go to the projects' own pages only.
+    const official = {
+      'flutteredge.ai',
+      'pub.dev',
+      'ai.google.dev',
+      'github.com',
+    };
+    for (final place in [...WhereToRun.liteRt, ...WhereToRun.onnx]) {
+      final uri = Uri.parse(place.href);
+      expect(uri.scheme, 'https', reason: place.href);
+      expect(official, contains(uri.host), reason: place.href);
+      if (uri.host == 'github.com') {
+        expect(
+          uri.pathSegments.first,
+          anyOf('google-ai-edge', 'microsoft'),
+          reason: place.href,
+        );
+      }
+      if (uri.host == 'pub.dev') {
+        expect(
+          uri.pathSegments.last,
+          anyOf('litertlm_dart', 'flutter_edge_ai_onnx'),
+          reason: place.href,
+        );
+      }
+      // The owner's rule for cards: no score anywhere.
+      expect(place.note, isNot(matches(RegExp(r'\d\.\d|%'))));
+    }
+    // LoRA only where it was run: litertlm_dart, the Python package, the C API.
+    final withLora = {
+      for (final place in WhereToRun.liteRt)
+        if (place.note.contains('LoRA')) place.name,
+    };
+    expect(withLora, {
+      'litertlm_dart',
+      'LiteRT-LM for Python',
+      'LiteRT-LM C API',
+    });
+  });
+
   test('model cards avoid recommendations not established by one run', () {
     for (final model in LlmModels.measured) {
       expect(model.what, isNot(contains('the one to try first')));

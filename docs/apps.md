@@ -5,8 +5,8 @@
 | what you ship | runtime | in a Flutter app | backends |
 |---|---|---|---|
 | `.litertlm` ([`convert litertlm`](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)) | [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) | [`flutter_edge_ai`](https://pub.dev/packages/flutter_edge_ai) with [`flutter_edge_ai_litertlm`](https://pub.dev/packages/flutter_edge_ai_litertlm) (formerly flutter_gemma) | CPU, GPU; an NPU for a file compiled for one ([NPU targets](formats.md#npu-targets)) |
-| ONNX folder ([`convert onnx`](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | [onnxruntime-genai](https://github.com/microsoft/onnxruntime-genai) | [`flutter_edge_ai_onnx`](https://pub.dev/packages/flutter_edge_ai_onnx) reads the layout; no folder has been run in it | CPU, CUDA, WebGPU: the providers litetune builds a folder for |
-| `.lora.tflite` on a base `convert litertlm --lora-slots` exported ([LoRA files](formats.md#lora-files-on-one-base)) | LiteRT-LM 0.20.0's PyPI wheel, or litertlm_dart 0.20.1's native libraries (LiteRT-LM 0.20.1 with a LoRA backport); a build from the public v0.20.0 source does not apply the file | through litertlm_dart 0.20.1, measured in a Flutter app on one phone with q, k, v, o files on bases with attention slots only | CPU, and that phone's GPU, for those files; `verify --lora-file` measures the CPU only |
+| ONNX folder ([`convert onnx`](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | [onnxruntime-genai](https://github.com/microsoft/onnxruntime-genai) | [`flutter_edge_ai_onnx`](https://pub.dev/packages/flutter_edge_ai_onnx) reads the layout, and its bundled runtime is CPU-only; no folder has been run in it | CPU, CUDA, WebGPU: the providers litetune builds a folder for |
+| `.lora.tflite` on a base `convert litertlm --lora-slots` exported ([LoRA files](formats.md#lora-files-on-one-base)) | LiteRT-LM 0.20.0's PyPI wheel, the prebuilt C API library in LiteRT-LM's v0.20.1 release (run on a Mac), or litertlm_dart 0.20.1's native libraries (LiteRT-LM 0.20.1 with a LoRA backport); a build from the public v0.20.0 source does not apply the file | through litertlm_dart 0.20.1, measured in a Flutter app on one phone with q, k, v, o files on bases with attention slots only | CPU, and that phone's GPU, for those files; `verify --lora-file` measures the CPU only |
 
 To try a `.litertlm` on a phone without writing an app, Google's
 [AI Edge Gallery](https://github.com/google-ai-edge/gallery) loads the file.
@@ -58,6 +58,28 @@ compiles the encoder for the four Qualcomm SoCs and for Intel's Panther Lake and
 Lake NPUs, which `verify --backend npu` measures on the phone or the Windows machine with
 that NPU ([EmbeddingGemma 2 on NPUs](formats.md#embeddinggemma-2-on-npus)). The conditions are under
 [Limitations](limitations.md#limitations).
+
+Google's own LiteRT-LM APIs load a `.litertlm` too, each with a guide on
+[ai.google.dev](https://ai.google.dev/edge/litert-lm/python):
+
+- **Python**, the `litert-lm-api` package, for Linux, macOS, Windows and Android: the
+  runtime `verify` runs, for a `.litertlm` on the CPU or the GPU, a LoRA file on its
+  base and an EmbeddingGemma 2 file;
+- **C API**, prebuilt libraries in [LiteRT-LM's releases](https://github.com/google-ai-edge/LiteRT-LM/releases)
+  for Android, Linux, macOS and Windows: the v0.20.1 library applied a LoRA file to its
+  base on a Mac's CPU and GPU as the Python package does (MEASUREMENTS.md, *Through the
+  C API in LiteRT-LM's release*); its other platforms' libraries have not been run here;
+- **Kotlin**, on Maven: `litertlm-android` for Android apps, `litertlm-jvm` for the JVM
+  on Linux, macOS and Windows
+  ([Serving a tool-calling model](#serving-a-tool-calling-model) says how to serve one
+  through it);
+- **Swift**, for iOS and macOS apps, an early preview by Google's own label; not run
+  here.
+
+[litertlm_dart](https://pub.dev/packages/litertlm_dart) is the Dart binding to the C API
+that flutter_edge_ai runs on, usable on its own in a Flutter app or a Dart program; its
+native libraries carry a LoRA backport ([LoRA files](formats.md#lora-files-on-one-base),
+*Runtime*).
 
 A folder from `convert onnx` is what onnxruntime-genai's `og.Model(folder)`
 loads, on the execution provider it was built for: litetune builds and verifies

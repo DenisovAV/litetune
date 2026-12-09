@@ -4259,6 +4259,18 @@ FunctionGemma 270M's failure is the reference's own: no abstain threshold on its
 be certified, so all three fail together. Gemma 3 270M's int8 file gave the reference's top option on
 0.990 of 200 rows and its answer, abstentions included, on 0.945, under the 0.95 the gate asks.
 
+**Through the C API in LiteRT-LM's release.** Measured 2026-12-09. Google's LiteRT-LM v0.20.1
+release on GitHub carries `litert_lm_c_api-1.1.0.zip`, prebuilt C API libraries for Android, Linux,
+macOS and Windows. Its macOS arm64 library, driven through the C API (rank 16 on the engine, the
+file on each session's config), took the float32 slotted Gemma 3 270M base above and its q, k, v, o
+adapter. On four held-out emotion rows a session with the file scored the six options up to 13.5
+nats away from a session without it, a second session without it scored as the first did, and the
+greedy answers with the file began with an option's id where those without it were prose or blank. On
+the Mac's CPU (one thread) and its GPU (fp32 activations; the process's GPU time grew), every score and answer, with
+the file and without, was the one the library inside Google's PyPI wheel 0.20.0 gave through the
+same calls on that backend, bit for bit; CPU and GPU were within 3.5e-5 nats of each other. The
+archive's other libraries were not run.
+
 **In an app, through litertlm_dart 0.20.1.** Measured 2026-12-05. litertlm_dart 0.20.1 from
 pub.dev fetches the native build `native-v0.20.1`: LiteRT-LM v0.20.1 with that package's
 patches, among them a backport of LiteRT-LM PR #2508 that loads a text LoRA. litetune 0.10.3

@@ -7,8 +7,23 @@ import '../../theme/brand.dart';
 ///
 /// This exists because the pipeline's output is a file, and a file is not a
 /// demo: without somewhere to load it, "runs on a phone" stays an assertion.
-/// Both destinations accept a local `.litertlm` — one to build an app around,
-/// one to try the file on a device without writing any code.
+///
+/// LiteRT-LM first, onnxruntime-genai after: the `.litertlm` is the primary
+/// output (owner, 2026-12-09). Each card says only what a source shows, and
+/// none carries a number (the cards rule; numbers are on /measurements):
+/// - flutter_edge_ai, litertlm_dart: docs/apps.md and docs/formats.md, *LoRA
+///   files on one base* (the backport, the Dart program and the phone);
+/// - the Python package: Google's Python guide (`litert-lm-api`, the four
+///   operating systems) and `envs.RUNTIME`, the wheel verify runs;
+/// - the C API: the v0.20.1 release's `litert_lm_c_api` archive and
+///   MEASUREMENTS.md, *Through the C API in LiteRT-LM's release*;
+/// - Kotlin and Swift: Google's guides (Maven `litertlm-android` and
+///   `litertlm-jvm`, Swift an early preview); no LoRA claim, none was run;
+/// - Gallery: its README (Google Play, App Store, a macOS download; "load your
+///   own custom models");
+/// - onnxruntime-genai and flutter_edge_ai_onnx: docs/formats.md, *An ONNX
+///   folder for onnxruntime-genai*, and flutter_edge_ai_onnx's README (a model
+///   is a directory; its bundled ORT-GenAI runtime is CPU-only).
 class WhereToRun extends StatelessComponent {
   const WhereToRun({super.key});
 
@@ -20,25 +35,109 @@ class WhereToRun extends StatelessComponent {
       "Google's Android, iOS and macOS app for running local models on the "
       'device. Import the file to try it without writing an app first.';
 
+  /// Where a `.litertlm`, or a LoRA file with its base, runs.
+  static const liteRt = <({String name, String href, String note})>[
+    (
+      name: 'flutter_edge_ai',
+      href: flutterEdgeAiUrl,
+      note:
+          'Formerly flutter_gemma. A Flutter plugin that runs .litertlm '
+          'through the LiteRT-LM C API on five native platforms and a web '
+          'preview. The same package also does embeddings and RAG.',
+    ),
+    (
+      name: 'litertlm_dart',
+      href: 'https://pub.dev/packages/litertlm_dart',
+      note:
+          'Dart bindings to the LiteRT-LM C API, the layer flutter_edge_ai '
+          'runs on, for a Flutter app or a plain Dart program. Its native '
+          'libraries carry a backport that applies a LoRA file to its base; '
+          'litetune has run that in a Dart program on a Mac and in a Flutter '
+          'app on a phone.',
+    ),
+    (
+      name: 'LiteRT-LM for Python',
+      href: 'https://ai.google.dev/edge/litert-lm/python',
+      note:
+          "Google's package, litert-lm-api, for Linux, macOS, Windows and "
+          'Android, and the runtime litetune verify runs: a .litertlm on the '
+          'CPU or the GPU, a LoRA file attached to its base, and '
+          'EmbeddingGemma 2 files through its embedding engine.',
+    ),
+    (
+      name: 'LiteRT-LM C API',
+      href: 'https://github.com/google-ai-edge/LiteRT-LM/releases',
+      note:
+          "Prebuilt libraries in LiteRT-LM's GitHub releases for Android, "
+          'Linux, macOS and Windows, to link into a native app. On a Mac\'s '
+          'CPU and GPU the release library applied a LoRA file to its base as '
+          'the Python package does; the other platforms\' libraries have not '
+          'been run here.',
+    ),
+    (
+      name: 'LiteRT-LM for Kotlin',
+      href: 'https://ai.google.dev/edge/litert-lm/android',
+      note:
+          "Google's Kotlin API on Maven: litertlm-android for Android apps, "
+          "litertlm-jvm for the JVM on Linux, macOS and Windows. litetune's docs say how to serve a tool-calling model "
+          'through it the way it was measured.',
+    ),
+    (
+      name: 'LiteRT-LM for Swift',
+      href: 'https://ai.google.dev/edge/litert-lm/swift',
+      note:
+          "Google's Swift API for iOS and macOS apps, an early preview by "
+          "Google's own label. Not yet run with a file litetune wrote.",
+    ),
+    (
+      name: 'Google AI Edge Gallery',
+      href: 'https://github.com/google-ai-edge/gallery',
+      note: galleryNote,
+    ),
+  ];
+
+  /// Where a folder `convert onnx` wrote runs.
+  static const onnx = <({String name, String href, String note})>[
+    (
+      name: 'onnxruntime-genai',
+      href: 'https://github.com/microsoft/onnxruntime-genai',
+      note:
+          "Microsoft's runtime for generative ONNX models. It opens a folder "
+          'convert onnx wrote on the execution provider the folder was built '
+          'for, the CPU, CUDA or WebGPU, and its Python package is what '
+          'litetune verify runs.',
+    ),
+    (
+      name: 'flutter_edge_ai_onnx',
+      href: 'https://pub.dev/packages/flutter_edge_ai_onnx',
+      note:
+          "flutter_edge_ai's ONNX engine, which loads an onnxruntime-genai "
+          'folder. Its bundled runtime is CPU-only, so a cpu folder is the one '
+          'to give it. No folder litetune wrote has been run in it yet.',
+    ),
+  ];
+
+  static const liteRtHeading =
+      'A .litertlm, or a LoRA file on its base: LiteRT-LM';
+  static const onnxHeading = 'An ONNX folder: onnxruntime-genai';
+
   @override
   Component build(BuildContext context) {
     return section(classes: 'row', [
       h2(classes: 'label', [Component.text('Where to run it')]),
-      div(classes: 'cards', [
-        _card(
-          href: flutterEdgeAiUrl,
-          name: 'flutter_edge_ai',
-          note:
-              'Formerly flutter_gemma. A Flutter plugin that runs .litertlm '
-              'through the LiteRT-LM C '
-              'API on five native platforms and a web preview. The same '
-              'package also does embeddings and RAG.',
-        ),
-        _card(
-          href: 'https://github.com/google-ai-edge/gallery',
-          name: 'Google AI Edge Gallery',
-          note: galleryNote,
-        ),
+      // One column beside the label, as the other rows have: `.row` is a
+      // flex row, so the groups go in one child.
+      div(classes: 'where-groups', [
+        for (final (heading, places) in [
+          (liteRtHeading, liteRt),
+          (onnxHeading, onnx),
+        ]) ...[
+          h3(classes: 'cards-heading', [Component.text(heading)]),
+          div(classes: 'cards', [
+            for (final place in places)
+              _card(href: place.href, name: place.name, note: place.note),
+          ]),
+        ],
       ]),
     ]);
   }
@@ -59,6 +158,20 @@ class WhereToRun extends StatelessComponent {
 
   @css
   static List<StyleRule> get styles => [
+    css('.where-groups').styles(
+      display: Display.flex,
+      flexDirection: FlexDirection.column,
+      raw: const {'width': '100%', 'max-width': '62ch', 'min-width': '0'},
+    ),
+    css(
+      '.cards-heading:first-child',
+    ).styles(margin: Margin.only(top: Unit.zero)),
+    css('.cards-heading').styles(
+      fontSize: 0.95.rem,
+      color: Brand.body,
+      margin: Margin.only(top: 1.5.rem, bottom: 0.9.rem),
+      raw: const {'font-weight': '400'},
+    ),
     css('.cards').styles(
       display: Display.flex,
       flexWrap: FlexWrap.wrap,
