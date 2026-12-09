@@ -276,11 +276,13 @@ def test_verify_carries_the_decision_flags_to_the_request(monkeypatch, tmp_path)
     assert (request.engine_rows, request.threads) == (50, 8)
 
 
-def test_the_decision_flags_default_to_two_hundred_rows_on_four_threads(monkeypatch):
+def test_the_decision_flags_default_to_two_hundred_rows_and_threads_left_to_the_path(monkeypatch):
     request = _captured_request(monkeypatch, "run_verify", list(_VERIFY_ARGV))
 
     assert (request.calibration, request.float_twin) == (None, None)
-    assert (request.engine_rows, request.threads) == (200, 4)
+    # Not given: each path resolves it (decision and embedding: DEFAULT_THREADS, 4; a VLA
+    # export: every CPU of the machine).
+    assert (request.engine_rows, request.threads) == (200, None)
 
 
 def test_verify_carries_the_backend_to_the_request(monkeypatch):

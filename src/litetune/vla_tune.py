@@ -1,0 +1,1553 @@
+"""`tune` for a SmolVLA policy on a LeRobot episode split (the VLA direction, docs/notes/vla.md).
+
+`litetune tune --model lerobot/smolvla_base --data D/split.json --output-dir T` lands here
+when `--data` is a VLA split (`vla_dataset.is_vla_split`). Training is LeRobot's own:
+`lerobot.scripts.lerobot_train` runs inside `envs.VLA` with the split's dataset at the
+revision prepare resolved and exactly the split's training episodes (`train_argv`). Nothing
+LeRobot trains is reimplemented here.
+
+**Defaults, and where each comes from.** LeRobot 0.7.0 is what `envs.VLA` pins; its docs are not
+in the wheel or the sdist, so the docs are cited at the v0.7.0 tag of huggingface/lerobot
+(commit 410c095), and the code at the 0.7.0 wheel:
+
+- batch 64: `docs/source/smolvla.mdx:62`, LeRobot's SmolVLA fine-tuning example.
+- full learning rate 1e-4: `SmolVLAConfig.optimizer_lr`,
+  `lerobot/policies/smolvla/configuration_smolvla.py:74`; its cosine schedule decays to
+  `scheduler_decay_lr` 2.5e-6 (`:83`), a fortieth of the peak, which is kept as a ratio when
+  the rate is given.
+- LoRA: rank 64, alpha 64, learning rate 1e-3 decaying to 1e-4
+  (`docs/source/peft_training.mdx:24-25,31-32`); "1e-4 normal, so 1e-3 using LoRA"
+  (`:63-64`). The targets are SmolVLA's own default
+  (`modeling_smolvla.py:473-482`): this module passes none.
+- 20,000 steps when `--epochs` is not given: LeRobot's fine-tuning example ("Training the model
+  for 20k steps will roughly take ~4 hrs on a single A100 GPU", `smolvla.mdx:50,62-63`, batch
+  64). It is a fixed step count, the same on every dataset, and a choice: nothing says it suits
+  a given dataset. The record keeps the epochs it implies (steps × batch / training frames) and
+  `steps_from: "default"`. With `--epochs` the steps are `ceil(epochs × training frames /
+  batch)` and `steps_from` is `"epochs"`. LeRobot writes one checkpoint, at the last step
+  (`--save_freq` = steps; `configs/train.py:170-172`).
+- seed 0: litetune's default for every tune path; LeRobot's own is 1000
+  (`lerobot/configs/train.py:143`).
+
+"Full" is LeRobot's SmolVLA default, not every weight: the action expert and the state
+projection train, the VLM and its vision encoder stay frozen (`configuration_smolvla.py:69-71`).
+The saved config's `train_expert_only` and `freeze_vision_encoder` are recorded as read back.
+
+**What is written.** `T/lerobot/` is LeRobot's run directory. LeRobot 0.7.0 saves a PEFT run's
+checkpoint as the adapter only (`adapter_model.safetensors`, `adapter_config.json`, no
+`model.safetensors`; `lerobot/common/train_utils.py:230-247,335-337`), so after training the
+script loads the base the adapter names, applies it and merges it (`merge_and_unload`), the way
+LeRobot itself loads an adapter (`lerobot/policies/factory.py:413-447`), and checks that the merge
+changed at least one of the base's tensors. `T/policy/` is a plain LeRobot policy directory
+either way, with the checkpoint's pre- and post-processor files beside it, and is loaded back
+with `SmolVLAPolicy.from_pretrained` and compared tensor by tensor with what was saved. It is
+built as `T/.policy.partial-<pid>` and renamed only once those checks pass, and removed when they
+do not. `T/litetune.json` records the run (`RECORD_SCHEMA`) with the sha256 of every file in
+`T/policy/`; `T/tune.json` is the report.
+
+**The dataset LeRobot loads.** LeRobot 0.7.0 reads a copy under `HF_LEROBOT_HOME/<repo_id>`
+before the pinned revision (`lerobot/datasets/dataset_metadata.py:118-152`). Before training, the
+script loads the metadata the same way and recomputes, at the root it loaded, the three digests
+prepare recorded, with the same code (`vla_dataset.DIGEST_SOURCE`, embedded in both scripts); a
+mismatch in any of them is refused, naming which.
+
+The training runs in `envs.VLA` as a generated script; this process imports neither torch nor
+lerobot.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import math
+import os
+import re
+import shutil
+import subprocess
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from litetune import devices, envs
+from litetune._version import __version__
+from litetune.checks import Check, CheckSet, Outcome, guard
+from litetune.events import EventStream
+from litetune.exits import read_returncode
+from litetune.tune import (
+    _GPU_FAILURE_RE,
+    DEVICE_CHECK,
+    ENV_CHECK,
+    METHODS,
+    RESUME_FLAG,
+    TRAINING_CHECK,
+    _mps_advice,
+    _tail,
+)
+from litetune.vla_dataset import (
+    DATASET_CHECK_SOURCE,
+    DIRECTION,
+    POLICY_TYPES,
+    PROCESSOR_FILES_SOURCE,
+    RECORD_NAME,
+    VlaError,
+    VlaSplit,
+    is_vla_policy,
+    processor_files,
+    read_split,
+)
+
+logger = logging.getLogger(__name__)
+
+# A Hub repo id, `org/name`: the shape `vla_dataset._HUB_ID` accepts for a dataset.
+_HUB_ID = re.compile(r"[A-Za-z0-9][\w.-]*/[\w.-]+")
+
+# LeRobot's own step counter as it logs it ("step:12K", `MetricsTracker.__str__`).
+_LOGGED_STEP = re.compile(r"\bstep:(\S+)")
+# The split's digests of the dataset (`vla_dataset.DIGEST_SOURCE`), all re-checked against the
+# copy LeRobot loads.
+DATASET_DIGESTS = ("info_sha256", "episodes_meta_sha256", "task_source_sha256")
+PARTIAL_PREFIX = ".policy.partial-"
+
+VLA_TUNE_SCHEMA = "litetune.tune-vla/1"
+RECORD_SCHEMA = "litetune.vla-policy/1"
+POLICY_TYPE = POLICY_TYPES[0]
+
+DEFAULT_MODEL = "lerobot/smolvla_base"
+DEFAULT_METHOD = "full"
+# The sources of each are in the module docstring.
+DEFAULT_BATCH_SIZE = 64
+DEFAULT_STEPS = 20_000
+DEFAULT_SEED = 0
+DEFAULT_LORA_RANK = 64
+DEFAULT_LORA_ALPHA = 64
+DEFAULT_LEARNING_RATE = {"full": 1e-4, "lora": 1e-3}
+# Where the cosine schedule ends, as a fraction of the peak: SmolVLAConfig's 2.5e-6 / 1e-4, and
+# peft_training.mdx's 1e-4 / 1e-3.
+DECAY_FRACTION = {"full": 2.5e-6 / 1e-4, "lora": 1e-4 / 1e-3}
+# LeRobot logs the running loss every `log_freq` steps, 200 by default (`configs/train.py:163`).
+# A shorter run logs at its last step instead, so that it reports a loss at all.
+LOG_FREQ = 200
+# A bound, not a measurement: LeRobot says 20k steps "will roughly take ~4 hrs on a single A100
+# GPU" (`smolvla.mdx:50`), and the LLM tune path's 6 h would kill the default run on any GPU
+# more than 1.5 times slower, with nothing saved (one checkpoint, at the last step). Nothing has
+# measured how long a run takes here.
+DEFAULT_TIMEOUT_S = 24 * 3600
+
+RUN_DIR_NAME = "lerobot"
+POLICY_DIR_NAME = "policy"
+SCRIPT_NAME = "vla_train_script.py"
+SPEC_NAME = "vla_train_spec.json"
+RESULT_NAME = "vla_train_result.json"
+TRAIN_LOG_NAME = "lerobot_train.log"
+TRAIN_MODULE = "lerobot.scripts.lerobot_train"
+
+# What `T/policy/` must hold to be loaded with its processors: `SmolVLAPolicy.from_pretrained`
+# reads `config.json` and `SAFETENSORS_SINGLE_FILE` (`huggingface_hub.constants`, imported at
+# `lerobot/policies/pretrained.py:26`, read at `:199`), and the processors are saved under the
+# names `policy_preprocessor` / `policy_postprocessor` (`lerobot/utils/constants.py:82-83`).
+POLICY_REQUIRED_FILES = (
+    "config.json",
+    "model.safetensors",
+    "policy_preprocessor.json",
+    "policy_postprocessor.json",
+)
+
+DATA_CHECK = "episode split"
+DATASET_CHECK = "dataset LeRobot loads is the split's"
+MODEL_CHECK = "base policy"
+POLICY_CHECK = "merged policy written"
+
+REFUSED_EXIT = 3
+_STDOUT_TAIL = 4000
+
+NOT_VERIFIED = (
+    "training completed and nothing has been measured: LeRobot's training loss says how the "
+    "policy fits the training episodes, not how it acts on the held-out ones. `litetune verify "
+    "--scorer action` on the split's held-out episodes is what measures it"
+)
+
+# The `tune` flags the VLA path does not read, by `argparse` dest, with the flag as typed
+# (`cli._add_tune`). Each is None (False for a switch) unless it was given, so the CLI can refuse
+# one that was given by name rather than ignore it. What the VLA path reads: --model, --data,
+# --output-dir, --method, --lora-rank, --lora-alpha, --learning-rate, --batch-size, --epochs,
+# --seed, --revision, --timeout-s, --no-provision, --json.
+LLM_ONLY_FLAGS: tuple[tuple[str, str], ...] = (
+    ("prompt_mode", "--prompt-mode"),
+    ("force_prompt_mode", "--force-prompt-mode"),
+    ("declarations", "--declarations"),
+    ("decision", "--decision"),
+    ("heldout", "--heldout"),
+    ("tasks", "--tasks"),
+    ("vision_tokens", "--vision-tokens"),
+    ("micro_batch_size", "--micro-batch-size"),
+    ("max_seq_length", "--max-seq-length"),
+    ("lora_dropout", "--lora-dropout"),
+    ("adapter_targets", "--adapter-targets"),
+    ("delivery", "--delivery"),
+    ("attn_implementation", "--attn-implementation"),
+    ("dtype", "--dtype"),
+    ("resume", RESUME_FLAG),
+)
+
+
+class VlaTuneError(VlaError):
+    """A VLA tune request that cannot run, with the reason. Not a statement about any policy."""
+
+
+def _vla_env() -> envs.StageEnv:
+    return envs.VLA
+
+
+@dataclass(frozen=True)
+class VlaTuneRequest:
+    """One SmolVLA fine-tune. A field left None takes the default its constant documents."""
+
+    data: Path
+    output_dir: Path
+    model: str = DEFAULT_MODEL
+    method: str = DEFAULT_METHOD
+    lora_rank: int | None = None
+    lora_alpha: int | None = None
+    learning_rate: float | None = None
+    batch_size: int | None = None
+    epochs: float | None = None
+    seed: int | None = None
+    # The base policy's Hub revision; None is what `main` resolves to when the run starts, and
+    # the commit it resolved to is what is recorded.
+    revision: str | None = None
+    timeout_s: int = DEFAULT_TIMEOUT_S
+    auto_provision: bool = True
+    env: envs.StageEnv = field(default_factory=_vla_env)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "data", Path(self.data))
+        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        if self.method not in METHODS:
+            raise VlaTuneError(
+                f"--method {self.method}: a SmolVLA run is one of {', '.join(METHODS)}"
+            )
+        if self.method != "lora":
+            given = [
+                flag
+                for flag, value in (
+                    ("--lora-rank", self.lora_rank),
+                    ("--lora-alpha", self.lora_alpha),
+                )
+                if value is not None
+            ]
+            if given:
+                raise VlaTuneError(
+                    f"{', '.join(given)}: read with --method lora only; this is a "
+                    f"{self.method} run"
+                )
+        for flag, value in (
+            ("--lora-rank", self.lora_rank),
+            ("--lora-alpha", self.lora_alpha),
+            ("--batch-size", self.batch_size),
+        ):
+            if value is not None and (isinstance(value, bool) or value < 1):
+                raise VlaTuneError(f"{flag} must be a positive integer, got {value!r}")
+        for flag, number in (("--learning-rate", self.learning_rate), ("--epochs", self.epochs)):
+            if number is not None and not (math.isfinite(number) and number > 0):
+                raise VlaTuneError(f"{flag} must be a positive number, got {number!r}")
+        if self.timeout_s < 1:
+            raise VlaTuneError(f"--timeout-s must be at least 1, got {self.timeout_s}")
+        if self.revision is not None and self.model_is_local:
+            raise VlaTuneError(
+                f"--revision {self.revision}: {self.model} is a local directory, which has no "
+                "revision to pin"
+            )
+
+    # -- what the run uses -------------------------------------------------
+
+    @property
+    def model_is_local(self) -> bool:
+        return Path(self.model).exists()
+
+    @property
+    def rate(self) -> float:
+        return (
+            self.learning_rate
+            if self.learning_rate is not None
+            else DEFAULT_LEARNING_RATE[self.method]
+        )
+
+    @property
+    def rate_is_default(self) -> bool:
+        return self.learning_rate is None
+
+    @property
+    def decay_rate(self) -> float:
+        return self.rate * DECAY_FRACTION[self.method]
+
+    @property
+    def batch(self) -> int:
+        return self.batch_size if self.batch_size is not None else DEFAULT_BATCH_SIZE
+
+    @property
+    def steps_from(self) -> str:
+        return "epochs" if self.epochs is not None else "default"
+
+    @property
+    def run_seed(self) -> int:
+        return self.seed if self.seed is not None else DEFAULT_SEED
+
+    @property
+    def rank(self) -> int | None:
+        if self.method != "lora":
+            return None
+        return self.lora_rank if self.lora_rank is not None else DEFAULT_LORA_RANK
+
+    @property
+    def alpha(self) -> int | None:
+        if self.method != "lora":
+            return None
+        return self.lora_alpha if self.lora_alpha is not None else DEFAULT_LORA_ALPHA
+
+    @property
+    def run_dir(self) -> Path:
+        return self.output_dir / RUN_DIR_NAME
+
+    @property
+    def policy_dir(self) -> Path:
+        return self.output_dir / POLICY_DIR_NAME
+
+    @property
+    def policy_path(self) -> str:
+        """What `--policy.path` is given: a local directory absolute, a Hub id as it is."""
+        return str(Path(self.model).resolve()) if self.model_is_local else self.model
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "direction": DIRECTION,
+            "model": self.model,
+            "revision": self.revision,
+            "data": str(self.data),
+            "output_dir": str(self.output_dir),
+            "method": self.method,
+            "lora_rank": self.rank,
+            "lora_alpha": self.alpha,
+            "learning_rate": self.rate,
+            "learning_rate_source": "default for the method" if self.rate_is_default else "given",
+            "scheduler_decay_lr": self.decay_rate,
+            "batch_size": self.batch,
+            "epochs": self.epochs,
+            "steps_from": self.steps_from,
+            "seed": self.run_seed,
+            "timeout_s": self.timeout_s,
+            "environment": {
+                "name": self.env.name,
+                "identity": self.env.identity,
+                "requirements": envs.shown_requirements(self.env.requirements),
+            },
+        }
+
+
+def plan_steps(epochs: float, frames: int, batch_size: int) -> int:
+    """Optimiser steps for `epochs` passes over `frames` at `batch_size`: ceil(e × f / b).
+
+    LeRobot counts one step per batch of frames (`MetricsTracker`'s `epch` is
+    samples / num_frames, `lerobot/utils/logging_utils.py`), so this many steps sees each
+    training frame `epochs` times on average.
+    """
+    if frames < 1 or batch_size < 1 or not epochs > 0:
+        raise VlaTuneError(
+            f"cannot plan steps for {epochs} epochs of {frames} frames at batch {batch_size}"
+        )
+    return max(1, math.ceil(epochs * frames / batch_size))
+
+
+@dataclass(frozen=True)
+class StepPlan:
+    """How long the run trains, and why: `steps_from` is "epochs" (given) or "default"."""
+
+    steps: int
+    epochs: float
+    steps_from: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"steps": self.steps, "epochs": self.epochs, "steps_from": self.steps_from}
+
+
+def plan_run(request: VlaTuneRequest, frames: int) -> StepPlan:
+    """`--epochs` turned into steps, or `DEFAULT_STEPS` and the epochs that many steps make."""
+    if request.epochs is not None:
+        steps = plan_steps(request.epochs, frames, request.batch)
+        return StepPlan(steps=steps, epochs=request.epochs, steps_from="epochs")
+    if frames < 1:
+        raise VlaTuneError(f"cannot plan a run over {frames} training frames")
+    return StepPlan(
+        steps=DEFAULT_STEPS,
+        epochs=DEFAULT_STEPS * request.batch / frames,
+        steps_from="default",
+    )
+
+
+def log_freq_for(steps: int) -> int:
+    return min(LOG_FREQ, steps)
+
+
+def _float_arg(value: float) -> str:
+    return repr(float(value))
+
+
+def dataset_args(split: VlaSplit) -> tuple[str, str | None, str | None]:
+    """`(repo_id, root, revision)` as LeRobot is given them, by `lerobot-train` and the script."""
+    repo_id = split.repo_id
+    local = split.local_path
+    if repo_id is None:
+        if local is None:
+            raise VlaTuneError(f"{split.path}: the dataset names neither a repo_id nor a path")
+        # `DatasetConfig.repo_id` is required (`lerobot/configs/default.py:35`); with `root`
+        # given the dataset is read from that directory and the id only names it.
+        repo_id = f"local/{Path(local).name}"
+    return repo_id, local, split.revision
+
+
+def train_argv(
+    request: VlaTuneRequest, split: VlaSplit, *, steps: int, device: str | None
+) -> list[str]:
+    """`lerobot-train`'s arguments, without `--policy.pretrained_revision`.
+
+    The script adds the revision once it has resolved the Hub's `main` to a commit; a local
+    policy directory has none. `--policy.input_features=null` and `output_features=null` are
+    what LeRobot's PEFT example passes (`peft_training.mdx:22-23`); `make_policy` then takes the
+    features from the dataset (`lerobot/policies/factory.py:338-341`), which is why no camera
+    rename map is passed. That is read from the code, not established by a run. `--policy.device`
+    is left out when the device probe could not answer; LeRobot then picks one itself.
+    """
+    repo_id, local, revision = dataset_args(split)
+    argv = [f"--dataset.repo_id={repo_id}"]
+    if local is not None:
+        argv.append(f"--dataset.root={local}")
+    if revision is not None:
+        argv.append(f"--dataset.revision={revision}")
+    argv += [
+        "--dataset.episodes=[" + ",".join(str(e) for e in split.train_episodes) + "]",
+        f"--policy.path={request.policy_path}",
+        "--policy.input_features=null",
+        "--policy.output_features=null",
+        "--policy.push_to_hub=false",
+        f"--policy.optimizer_lr={_float_arg(request.rate)}",
+        f"--policy.scheduler_decay_lr={_float_arg(request.decay_rate)}",
+    ]
+    if device is not None:
+        argv.append(f"--policy.device={device}")
+    argv += [
+        f"--batch_size={request.batch}",
+        f"--steps={steps}",
+        f"--seed={request.run_seed}",
+        f"--log_freq={log_freq_for(steps)}",
+        # One checkpoint, at the last step: LeRobot's default also saves every 20,000 steps.
+        f"--save_freq={steps}",
+        f"--output_dir={request.run_dir}",
+    ]
+    if request.method == "lora":
+        argv += [
+            "--peft.method_type=LORA",
+            f"--peft.r={request.rank}",
+            f"--peft.lora_alpha={request.alpha}",
+        ]
+    return argv
+
+
+# ---------------------------------------------------------------------------
+# The script that runs inside envs.VLA
+# ---------------------------------------------------------------------------
+#
+# Its helpers above `main` import nothing, so the tests `exec` them against plain values. The
+# dataset digests are `vla_dataset.DIGEST_SOURCE`, embedded as prepare embeds it: one algorithm.
+_VLA_TRAIN_SCRIPT = (
+    r'''
+"""litetune: SmolVLA fine-tune with lerobot-train, then a plain policy directory."""
+import hashlib
+import importlib.metadata
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+REFUSED_EXIT = 3
+POLICY_TYPE = "smolvla"
+ADAPTER_CONFIG = "adapter_config.json"
+ADAPTER_WEIGHTS = "adapter_model.safetensors"
+VERSIONED = (
+    "lerobot", "torch", "transformers", "peft", "accelerate", "huggingface-hub", "safetensors",
+    "draccus",
+)
+# `MetricsTracker.__str__`: "step:<n> smpl:<n> ep:<n> epch:<x> loss:<x> ..."
+# (lerobot/utils/logging_utils.py, AverageMeter "{name}:{avg:.3f}").
+LOSS_LINE = re.compile(r"\bstep:\S+\s.*?\bloss:(\S+)")
+TAIL = 4000
+
+
+def write(path, record):
+    Path(path).write_text(json.dumps(record, indent=2), encoding="utf-8")
+
+
+def last_loss(text):
+    """The last loss LeRobot logged, with its line, or (None, None)."""
+    found = None
+    for line in text.splitlines():
+        match = LOSS_LINE.search(line)
+        if match:
+            found = (match.group(1), line.strip())
+    if found is None:
+        return None, None
+    try:
+        return float(found[0]), found[1]
+    except ValueError:
+        return None, found[1]
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+'''
+    # The digests and the check of the dataset LeRobot loaded (`check_dataset`), shared with
+    # verify's offline script (`vla_dataset.DATASET_CHECK_SOURCE`).
+    + DATASET_CHECK_SOURCE
+    # `processor_files(directory)`: the processor files a policy needs, artifacts included
+    # (`vla_dataset.PROCESSOR_FILES_SOURCE`, the definition convert and verify use).
+    + PROCESSOR_FILES_SOURCE
+    + r'''
+
+def merge_change(before, after):
+    """How many tensors the merge changed, of those both state dicts hold."""
+    shared = sorted(set(before) & set(after))
+    changed = 0
+    worst = 0.0
+    for key in shared:
+        a = before[key].float()
+        b = after[key].detach().float().cpu()
+        if a.shape != b.shape:
+            continue
+        delta = (a - b).abs().max().item() if a.numel() else 0.0
+        if delta > 0:
+            changed += 1
+            worst = max(worst, delta)
+    return {"compared": len(shared), "changed_tensors": changed, "max_abs_change": worst}
+
+
+def versions():
+    out = {}
+    for name in VERSIONED:
+        try:
+            out[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            out[name] = None
+    return out
+
+
+def model_config(spec):
+    """The base policy's config.json and the commit it was read at (None for a local dir)."""
+    if spec["model_is_local"]:
+        path = Path(spec["policy_path"]) / "config.json"
+        if not path.is_file():
+            return None, None, f"{spec['policy_path']} has no config.json"
+        return json.loads(path.read_text(encoding="utf-8")), None, None
+    from huggingface_hub import HfApi, hf_hub_download
+
+    sha = HfApi().model_info(spec["model"], revision=spec["revision"]).sha
+    path = hf_hub_download(spec["model"], "config.json", revision=sha)
+    return json.loads(Path(path).read_text(encoding="utf-8")), sha, None
+
+
+def save_policy(checkpoint, policy_dir):
+    """Write `policy_dir` from a LeRobot checkpoint: the adapter merged, or the weights copied."""
+    from lerobot.configs.policies import PreTrainedConfig
+    from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+
+    policy_dir.mkdir(parents=True)
+    adapter = None
+    if (checkpoint / ADAPTER_CONFIG).is_file():
+        from peft import PeftConfig, PeftModel
+
+        config = PreTrainedConfig.from_pretrained(checkpoint)
+        peft_config = PeftConfig.from_pretrained(str(checkpoint))
+        base = SmolVLAPolicy.from_pretrained(
+            peft_config.base_model_name_or_path, config=config, revision=peft_config.revision
+        )
+        # A copy of the base: the merge writes into these tensors. If PEFT loads no adapter
+        # weights the merge changes nothing, and the "merged" policy is the base.
+        before = {k: v.detach().clone().cpu() for k, v in base.state_dict().items()}
+        merged = PeftModel.from_pretrained(base, str(checkpoint), config=peft_config)
+        policy = merged.merge_and_unload()
+        merge = merge_change(before, policy.state_dict())
+        del before
+        policy.config.use_peft = False
+        policy.save_pretrained(policy_dir)
+        raw = json.loads((checkpoint / ADAPTER_CONFIG).read_text(encoding="utf-8"))
+        targets = raw.get("target_modules")
+        adapter = {
+            "r": raw.get("r"),
+            "alpha": raw.get("lora_alpha"),
+            "targets": sorted(targets) if isinstance(targets, list) else targets,
+            "base_model_name_or_path": raw.get("base_model_name_or_path"),
+            "revision": raw.get("revision"),
+            "merge": merge,
+            "files": {
+                name: {
+                    "bytes": (checkpoint / name).stat().st_size,
+                    "sha256": digest(checkpoint / name),
+                }
+                for name in (ADAPTER_CONFIG, ADAPTER_WEIGHTS)
+                if (checkpoint / name).is_file()
+            },
+        }
+    else:
+        for name in ("config.json", "model.safetensors"):
+            shutil.copy2(checkpoint / name, policy_dir / name)
+        policy = SmolVLAPolicy.from_pretrained(checkpoint)
+    if (checkpoint / "train_config.json").is_file():
+        shutil.copy2(checkpoint / "train_config.json", policy_dir / "train_config.json")
+    copy_processors(checkpoint, policy_dir)
+    return policy, adapter
+
+
+def copy_processors(checkpoint, policy_dir):
+    """Copy exactly the processor files, artifact directories included, in their relative
+    layout: the tokenizer step's `tokenizer/` is required by `make_pre_post_processors`
+    (lerobot 0.7.0 processor/pipeline.py:1088-1092). Returns what was copied."""
+    names = processor_files(checkpoint)
+    for name in names:
+        # Never over a file already written (the merged config.json, say): "xb" refuses one.
+        (policy_dir / name).parent.mkdir(parents=True, exist_ok=True)
+        with open(checkpoint / name, "rb") as reader, open(policy_dir / name, "xb") as writer:
+            shutil.copyfileobj(reader, writer)
+    return names
+
+
+def reload_check(policy, policy_dir):
+    """Load `policy_dir` as LeRobot will and compare every tensor with what was saved."""
+    from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+
+    reloaded = SmolVLAPolicy.from_pretrained(policy_dir)
+    saved = policy.state_dict()
+    loaded = reloaded.state_dict()
+    shared = sorted(set(saved) & set(loaded))
+    worst = 0.0
+    for key in shared:
+        a = saved[key].detach().float().cpu()
+        b = loaded[key].detach().float().cpu()
+        if a.shape != b.shape:
+            worst = float("inf")
+            break
+        if a.numel():
+            worst = max(worst, (a - b).abs().max().item())
+    return {
+        "class": type(reloaded).__name__,
+        "tensors": len(loaded),
+        "only_in_saved": sorted(set(saved) - set(loaded))[:20],
+        "only_in_loaded": sorted(set(loaded) - set(saved))[:20],
+        "lora_keys": sum(1 for key in loaded if "lora_" in key),
+        "max_abs_diff": worst,
+    }
+
+
+def main():
+    spec = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    out = spec["result_out"]
+    result = {"stage": "model", "versions": versions()}
+    write(out, result)
+
+    config, sha, problem = model_config(spec)
+    if problem is None and config.get("type") != POLICY_TYPE:
+        problem = (
+            f"{spec['model']} is a {config.get('type')!r} policy (config.json 'type'); this "
+            f"path trains {POLICY_TYPE!r} only"
+        )
+    if problem is not None:
+        result.update(refused=problem, refused_check="model")
+        write(out, result)
+        print(problem, file=sys.stderr)
+        sys.exit(REFUSED_EXIT)
+    result.update(base_revision=sha, policy_type=config.get("type"), stage="dataset")
+    write(out, result)
+
+    found, problem = check_dataset(spec)
+    result["dataset"] = found
+    if problem is not None:
+        result.update(refused=problem, refused_check="dataset")
+        write(out, result)
+        print(problem, file=sys.stderr)
+        sys.exit(REFUSED_EXIT)
+
+    argv =[sys.executable, "-m", spec["train_module"], *spec["train_argv"]]
+    if sha is not None:
+        argv.append(f"--policy.pretrained_revision={sha}")
+    result.update(stage="train", argv=argv[3:])
+    write(out, result)
+    started = time.perf_counter()
+    with open(spec["train_log"], "w", encoding="utf-8", errors="replace") as log:
+        proc = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT)
+    result["train_seconds"] = time.perf_counter() - started
+    text = Path(spec["train_log"]).read_text(encoding="utf-8", errors="replace")
+    result["train_loss_last"], result["train_loss_line"] = last_loss(text)
+    result["train_returncode"] = proc.returncode
+    write(out, result)
+    if proc.returncode != 0:
+        sys.stderr.write(text[-TAIL:])
+        sys.stderr.flush()
+        if proc.returncode < 0 and hasattr(os, "kill"):
+            # Killed (the OOM killer, say): die by the same signal, so the parent reads a kill.
+            os.kill(os.getpid(), -proc.returncode)
+        sys.exit(proc.returncode)
+
+    last = Path(spec["run_dir"]) / "checkpoints" / "last"
+    checkpoint = last.resolve() / "pretrained_model"
+    step_file = last.resolve() / "training_state" / "training_step.json"
+    result.update(
+        stage="save",
+        checkpoint=str(checkpoint),
+        checkpoint_step=json.loads(step_file.read_text(encoding="utf-8")).get("step"),
+    )
+    write(out, result)
+
+    policy_dir = Path(spec["policy_dir"])
+    policy, adapter = save_policy(checkpoint, policy_dir)
+    result["adapter"] = adapter
+    result["reload"] = reload_check(policy, policy_dir)
+    saved = json.loads((policy_dir / "config.json").read_text(encoding="utf-8"))
+    result["saved_config"] = {
+        key: saved.get(key)
+        for key in ("type", "train_expert_only", "freeze_vision_encoder", "train_state_proj",
+                    "use_peft", "device")
+    }
+    result["stage"] = "done"
+    write(out, result)
+
+
+if __name__ == "__main__":
+    main()
+'''
+)
+
+
+# ---------------------------------------------------------------------------
+# The result and the report
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class VlaTuneResult:
+    """What the run produced. `verified` is a property, and False."""
+
+    request: VlaTuneRequest
+    checks: CheckSet
+    split: VlaSplit | None = None
+    train_frames: int | None = None
+    steps: int | None = None
+    plan: StepPlan | None = None
+    argv: list[str] | None = None
+    script_result: dict[str, Any] | None = None
+    record: dict[str, Any] | None = None
+    policy_dir: Path | None = None
+    device: str | None = None
+    device_probe: envs.DeviceProbe | None = None
+    host: dict[str, Any] | None = None
+    mps_memory: devices.MpsMemory | None = None
+    returncode: int | None = None
+    seconds: float | None = None
+    stderr: str = ""
+    stdout_tail: str = ""
+    limitations: list[str] = field(default_factory=list)
+
+    @property
+    def outcome(self) -> Outcome:
+        return self.checks.outcome
+
+    @property
+    def ok(self) -> bool:
+        return self.outcome is Outcome.PASSED
+
+    @property
+    def verified(self) -> bool:
+        return False
+
+    def limitation(self, text: str) -> None:
+        if text not in self.limitations:
+            self.limitations.append(text)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "schema": VLA_TUNE_SCHEMA,
+            "direction": DIRECTION,
+            "verified": False,
+            "unverified_reason": NOT_VERIFIED,
+            "outcome": self.outcome.value,
+            "request": self.request.as_dict(),
+            "split": (
+                {
+                    "path": str(self.split.path),
+                    "train_episodes": len(self.split.train_episodes),
+                    "heldout_episodes": len(self.split.heldout_episodes),
+                    "train_frames": self.train_frames,
+                }
+                if self.split is not None
+                else None
+            ),
+            "steps": self.steps,
+            "plan": self.plan.as_dict() if self.plan is not None else None,
+            "argv": self.argv,
+            "script_result": self.script_result,
+            "record": self.record,
+            "policy_dir": str(self.policy_dir) if self.policy_dir is not None else None,
+            "device": self.device,
+            "device_probe": self.device_probe.as_dict() if self.device_probe else None,
+            "host": self.host,
+            "mps_memory": self.mps_memory.as_dict() if self.mps_memory else None,
+            "returncode": self.returncode,
+            "seconds": round(self.seconds, 3) if self.seconds is not None else None,
+            "checks": self.checks.as_dict(),
+            "stderr": self.stderr,
+            "stdout_tail": self.stdout_tail,
+            "limitations": list(self.limitations),
+        }
+
+
+def write_report(result: VlaTuneResult, path: Path | None = None) -> Path:
+    """`tune.json`, written for a run that did not finish too."""
+    target = path or result.request.output_dir / "tune.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(result.as_dict(), indent=2, default=str), encoding="utf-8")
+    return target
+
+
+def summarise(result: VlaTuneResult) -> list[str]:
+    request = result.request
+    method = (
+        f"LoRA r {request.rank} alpha {request.alpha}"
+        if request.method == "lora"
+        else "full (LeRobot's SmolVLA default: expert and state projection)"
+    )
+    source = "default for the method" if request.rate_is_default else "given"
+    lines = [
+        f"outcome: {result.outcome.value}",
+        f"  SmolVLA fine-tune of {request.model}, {method}, learning rate {request.rate:g} "
+        f"({source}), batch {request.batch}",
+    ]
+    if result.split is not None and result.plan is not None:
+        plan = result.plan
+        how = (
+            f"{plan.epochs:g} epochs given"
+            if plan.steps_from == "epochs"
+            else f"the default step count, {plan.epochs:.2f} epochs of this split"
+        )
+        lines.append(
+            f"  {len(result.split.train_episodes)} training episodes, {result.train_frames} "
+            f"frames: {plan.steps} steps ({how})"
+        )
+    if result.record is not None:
+        loss = result.record.get("train_loss_last")
+        lines.append(
+            f"  last logged training loss {loss:.4f}"
+            if isinstance(loss, float)
+            else "  no training loss was logged"
+        )
+    if result.policy_dir is not None:
+        lines.append(f"  policy {result.policy_dir}")
+    for check in result.checks.checks:
+        if check.outcome is not Outcome.PASSED:
+            lines.append(f"  {check.outcome.value}: {check.name} — {check.detail}")
+    for text in result.limitations:
+        lines.append(f"  note: {text}")
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# The stage
+# ---------------------------------------------------------------------------
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def file_digests(directory: Path) -> dict[str, dict[str, Any]]:
+    """`{path: {bytes, sha256}}` for every regular file under `directory`, by sorted
+    `/`-separated relative path (a processor artifact directory such as `tokenizer/` included)."""
+    return {
+        path.relative_to(directory).as_posix(): {
+            "bytes": path.stat().st_size,
+            "sha256": _sha256(path),
+        }
+        for path in sorted(directory.rglob("*"))
+        if path.is_file()
+    }
+
+
+def _read_request(request: VlaTuneRequest) -> tuple[VlaSplit, int]:
+    """The split, its training frames, and the refusals that need no environment."""
+    try:
+        split = read_split(request.data)
+    except VlaError as exc:
+        raise VlaTuneError(f"--data {request.data}: {exc}") from exc
+    frames = split.raw.get("frames")
+    train_frames = frames.get("train") if isinstance(frames, Mapping) else None
+    if not isinstance(train_frames, int) or isinstance(train_frames, bool) or train_frames < 1:
+        raise VlaTuneError(
+            f"--data {request.data}: frames.train is {train_frames!r}, not a positive count; "
+            "the steps are planned from it"
+        )
+    model = Path(request.model)
+    if not request.model_is_local and _HUB_ID.fullmatch(request.model) is None:
+        raise VlaTuneError(
+            f"--model {request.model} is neither an existing policy directory nor a Hub id "
+            "(org/name)"
+        )
+    if request.model_is_local:
+        if not model.is_dir():
+            raise VlaTuneError(f"--model {request.model} is a file, not a policy directory")
+        if (
+            (model / POLICY_DIR_NAME).is_dir()
+            and is_vla_policy(model)
+            and not (model / "config.json").is_file()
+        ):
+            raise VlaTuneError(
+                f"--model {request.model} is a VLA tune's output directory; the policy it trained "
+                f"is {model / POLICY_DIR_NAME}"
+            )
+        config_path = model / "config.json"
+        try:
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise VlaTuneError(
+                f"--model {request.model}: no readable config.json ({exc}), so it is not a "
+                "LeRobot policy directory"
+            ) from exc
+        kind = config.get("type") if isinstance(config, dict) else None
+        if kind != POLICY_TYPE:
+            raise VlaTuneError(
+                f"--model {request.model} is a {kind!r} policy (config.json 'type'); the VLA path "
+                f"trains {POLICY_TYPE!r} only"
+            )
+    # `read_split` has refused a split without the digests tune re-checks (`_check_digests`).
+    for existing, what in (
+        (request.run_dir, "LeRobot's run directory"),
+        (request.policy_dir, "the policy directory"),
+    ):
+        if existing.exists():
+            raise VlaTuneError(
+                f"{existing} exists ({what} of an earlier run); LeRobot does not train into an "
+                "existing run directory and litetune does not overwrite a policy. Give another "
+                "--output-dir, or remove it"
+            )
+    return split, train_frames
+
+
+def _finish(
+    result: VlaTuneResult, events: EventStream, check: Check, attempted: bool
+) -> VlaTuneResult:
+    result.checks.add(check)
+    events.check(check)
+    events.stage_finished(result.outcome.value, attempted=attempted, direction=DIRECTION)
+    return result
+
+
+def _policy_problem(
+    request: VlaTuneRequest, script: Mapping[str, Any], policy_dir: Path
+) -> tuple[str, Any] | None:
+    """Why the saved policy is not the one this run asked for, with what was observed, or None."""
+    missing = [name for name in POLICY_REQUIRED_FILES if not (policy_dir / name).is_file()]
+    if missing:
+        present = sorted(p.name for p in policy_dir.iterdir()) if policy_dir.is_dir() else []
+        return (f"{policy_dir} has no {', '.join(missing)}", {"files": present})
+    try:
+        processor_files(policy_dir)
+    except VlaError as exc:
+        return (f"{policy_dir}: its processors cannot be loaded: {exc}", None)
+    saved = script.get("saved_config")
+    if not isinstance(saved, Mapping) or saved.get("type") != POLICY_TYPE or saved.get("use_peft"):
+        return (f"the saved config.json is not a plain {POLICY_TYPE} policy: {saved!r}", saved)
+    reload = script.get("reload")
+    if not isinstance(reload, Mapping):
+        return ("the script did not report loading the saved policy back", None)
+    if (
+        reload.get("only_in_saved")
+        or reload.get("only_in_loaded")
+        or reload.get("lora_keys")
+        or reload.get("max_abs_diff") != 0.0
+    ):
+        return (
+            "the policy loaded back from disk is not the one saved: "
+            f"{reload.get('lora_keys')!r} LoRA tensors, max |Δ| {reload.get('max_abs_diff')!r}, "
+            f"only saved {reload.get('only_in_saved')!r}, "
+            f"only loaded {reload.get('only_in_loaded')!r}",
+            dict(reload),
+        )
+    adapter = script.get("adapter")
+    if request.method == "lora":
+        if not isinstance(adapter, Mapping):
+            return ("a LoRA run whose checkpoint held no adapter to merge", None)
+        if (adapter.get("r"), adapter.get("alpha")) != (request.rank, request.alpha):
+            return (
+                f"the adapter is r {adapter.get('r')!r} alpha {adapter.get('alpha')!r}, not the "
+                f"r {request.rank} alpha {request.alpha} asked for",
+                dict(adapter),
+            )
+        merge = adapter.get("merge")
+        changed = merge.get("changed_tensors") if isinstance(merge, Mapping) else None
+        if not isinstance(changed, int) or isinstance(changed, bool) or changed < 1:
+            return (
+                f"merging the adapter changed {changed!r} of the base's tensors: no adapter "
+                "weights were applied, so the policy written is the base, not the tuned one",
+                merge,
+            )
+    elif adapter is not None:
+        return ("a full run whose checkpoint held a LoRA adapter", adapter)
+    return None
+
+
+def _discard(partial: Path) -> str | None:
+    """Remove a policy directory that did not pass; what is left behind, said, if it cannot be."""
+    try:
+        shutil.rmtree(partial)
+    except OSError as exc:
+        logger.exception("could not remove the unchecked policy directory %s", partial)
+        return (
+            f"{partial} holds a policy that did not pass its checks and could not be removed "
+            f"({type(exc).__name__}: {exc}); remove it by hand, it is not a trained policy"
+        )
+    return None
+
+
+def _last_logged_step(log: Path) -> str:
+    """The last `step:` LeRobot logged, as it formats it (`format_big_number`: "12K"), said."""
+    if not log.exists():
+        # The script stops before it opens the log: reading the model's or the dataset's metadata.
+        return f"LeRobot had not started: there is no {log}"
+    try:
+        text = log.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        logger.exception("could not read LeRobot's log %s", log)
+        return f"LeRobot's log {log} could not be read ({type(exc).__name__}: {exc})"
+    steps = _LOGGED_STEP.findall(text)
+    if not steps:
+        return f"LeRobot logged no training step in {log}"
+    return f"LeRobot had logged step {steps[-1]} (its {log.name})"
+
+
+def run_vla_tune(request: VlaTuneRequest, events: EventStream | None = None) -> VlaTuneResult:
+    """Fine-tune inside `request.env`. A refused request raises `VlaTuneError`; everything
+    that happens once the environment is involved is a check in the result.
+
+    The policy is written into `T/.policy.partial-<pid>` and renamed to `T/policy` only once
+    every check on it has passed; on any other ending it is removed, so that `convert` and
+    `verify`, which accept a bare LeRobot policy directory, never find an unchecked one there.
+    """
+    partial = request.output_dir / f"{PARTIAL_PREFIX}{os.getpid()}"
+    result: VlaTuneResult | None = None
+    try:
+        result = _run(request, events, partial)
+        return result
+    finally:
+        if partial.exists():
+            left = _discard(partial)
+            if left is not None and result is not None:
+                result.limitation(left)
+
+
+def _run(request: VlaTuneRequest, events: EventStream | None, partial: Path) -> VlaTuneResult:
+    envs.forget_reported_drops()
+    events = events or EventStream(echo_json=False)
+
+    # -- the request, before the environment is touched --------------------
+    split, train_frames = _read_request(request)
+    plan = plan_run(request, train_frames)
+    steps = plan.steps
+
+    events.stage_started("train", model=request.model, direction=DIRECTION)
+    result = VlaTuneResult(
+        request=request,
+        checks=CheckSet(name=f"train:{request.model}:{DIRECTION}"),
+        split=split,
+        train_frames=train_frames,
+        steps=steps,
+        plan=plan,
+    )
+    result.limitation(NOT_VERIFIED)
+    if plan.steps_from == "default":
+        result.limitation(
+            f"no --epochs: {DEFAULT_STEPS} steps, the length of LeRobot's SmolVLA fine-tuning "
+            f"example, which is {plan.epochs:.2f} epochs of this split; a choice, not a value "
+            "measured on this dataset"
+        )
+    data_check = Check.passed(
+        DATA_CHECK,
+        f"{len(split.train_episodes)} training episodes ({train_frames} frames) of "
+        f"{split.repo_id or split.local_path}"
+        + (f" at {split.revision[:12]}" if split.revision else "")
+        + f"; {len(split.heldout_episodes)} held out for verify",
+        observed={
+            "train_episodes": len(split.train_episodes),
+            "heldout_episodes": len(split.heldout_episodes),
+            "train_frames": train_frames,
+            **plan.as_dict(),
+        },
+    )
+    result.checks.add(data_check)
+    events.check(data_check)
+
+    try:
+        setting = devices.device_setting(os.environ)
+    except devices.DeviceSettingError as exc:
+        return _finish(
+            result,
+            events,
+            Check.unchecked(DEVICE_CHECK, f"training was not attempted: {exc}"),
+            attempted=False,
+        )
+
+    # -- the environment ---------------------------------------------------
+    with guard(ENV_CHECK) as sink:
+        if request.auto_provision:
+            request.env.provision(events=events)
+        if request.env.ready:
+            sink.append(
+                Check.passed(
+                    ENV_CHECK,
+                    f"{request.env.name} ({request.env.identity}) ready at {request.env.path}",
+                    observed={
+                        "name": request.env.name,
+                        "identity": request.env.identity,
+                        "requirements": envs.shown_requirements(request.env.requirements),
+                    },
+                )
+            )
+        else:
+            sink.append(
+                Check.unchecked(
+                    ENV_CHECK,
+                    f"environment {request.env.name!r} {request.env.unready_detail}",
+                    observed={"name": request.env.name, "identity": request.env.identity},
+                )
+            )
+    environment = result.checks.add(sink[0])
+    events.check(environment)
+    if not environment.conclusive:
+        result.limitation(f"training was not attempted: {environment.detail}")
+        events.stage_finished(result.outcome.value, attempted=False, direction=DIRECTION)
+        return result
+
+    # -- the device --------------------------------------------------------
+    probe = devices.apply_device_setting(envs.resolve_device(request.env, events=events), setting)
+    result.device = probe.device
+    result.device_probe = probe
+    if not probe.answered:
+        result.limitation(
+            f"{probe.detail}, so this run's device was not established before it started; "
+            "--policy.device was not given and LeRobot chose one itself"
+        )
+    elif probe.cuda_build_without_a_device or probe.cpu_on_macos:
+        result.limitation(probe.detail)
+    if probe.source == devices.DEVICE_VARIABLE:
+        result.limitation(probe.detail)
+        events.note(probe.detail, device=probe.device, source=probe.source)
+    result.host = devices.host_record(probe)
+
+    child_env: dict[str, str] | None = None
+    if probe.device == "mps":
+        try:
+            result.mps_memory = devices.prepare_mps(probe, os.environ)
+        except devices.MpsMemoryRefused as exc:
+            result.limitation(f"training was not attempted: {exc}")
+            return _finish(
+                result,
+                events,
+                Check.unchecked(
+                    DEVICE_CHECK,
+                    f"training was not attempted on mps: {exc}",
+                    observed={"device": probe.device, "host": result.host},
+                ),
+                attempted=False,
+            )
+        child_env = result.mps_memory.child_env
+        for text in result.mps_memory.limitations:
+            result.limitation(text)
+        events.note(
+            result.mps_memory.summary(),
+            **{k: v for k, v in result.mps_memory.variables.items() if v is not None},
+        )
+
+    # -- run it ------------------------------------------------------------
+    workspace = request.output_dir
+    workspace.mkdir(parents=True, exist_ok=True)
+    script = workspace / SCRIPT_NAME
+    script.write_text(_VLA_TRAIN_SCRIPT, encoding="utf-8")
+    result_out = workspace / RESULT_NAME
+    spec_path = workspace / SPEC_NAME
+    result.argv = train_argv(request, split, steps=steps, device=probe.device)
+    repo_id, root, revision = dataset_args(split)
+    if partial.exists():
+        # This process's id from an earlier run that was itself killed; nothing checked it.
+        if (left := _discard(partial)) is not None:
+            raise VlaTuneError(left)
+    spec = {
+        "model": request.model,
+        "model_is_local": request.model_is_local,
+        "policy_path": request.policy_path,
+        "revision": request.revision,
+        "train_module": TRAIN_MODULE,
+        "train_argv": result.argv,
+        "train_log": str(workspace / TRAIN_LOG_NAME),
+        "run_dir": str(request.run_dir),
+        "policy_dir": str(partial),
+        "result_out": str(result_out),
+        # What lerobot-train is given, and the digests prepare recorded for what it loads.
+        "dataset": {
+            "repo_id": repo_id,
+            "root": root,
+            "revision": revision,
+            "info_sha256": split.dataset["info_sha256"],
+            "episodes_meta_sha256": split.dataset["episodes_meta_sha256"],
+            "task_source": split.dataset["task_source"],
+            "task_source_sha256": split.dataset["task_source_sha256"],
+        },
+    }
+    spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+    # A previous attempt's result, or record, would be read as this one's.
+    result_out.unlink(missing_ok=True)
+    (workspace / RECORD_NAME).unlink(missing_ok=True)
+
+    events.note(
+        f"training {request.model} ({request.method}) on {len(split.train_episodes)} episodes, "
+        f"{steps} steps at batch {request.batch}",
+        device=probe.device,
+    )
+    started = time.perf_counter()
+    try:
+        proc = request.env.run(
+            ["python", str(script), str(spec_path)], timeout=request.timeout_s, env=child_env
+        )
+    except subprocess.TimeoutExpired:
+        result.seconds = time.perf_counter() - started
+        logger.warning("SmolVLA training timed out after %ss", request.timeout_s)
+        return _finish(
+            result,
+            events,
+            Check.unchecked(
+                TRAINING_CHECK,
+                f"no result after {request.timeout_s}s (timeout): the run did not finish, which "
+                "says nothing about the policy or the data. "
+                f"{_last_logged_step(workspace / TRAIN_LOG_NAME)} ({steps} steps planned); "
+                "LeRobot saves its "
+                "one checkpoint at the last step, so nothing was kept. Remove "
+                f"{request.run_dir} before running again: LeRobot does not train into an "
+                "existing run directory",
+                observed={"timeout_s": request.timeout_s, "steps": steps},
+            ),
+            attempted=True,
+        )
+    except OSError as exc:
+        logger.exception("could not start the SmolVLA training script")
+        result.seconds = time.perf_counter() - started
+        return _finish(
+            result,
+            events,
+            Check.unchecked(
+                TRAINING_CHECK,
+                f"the training script could not be started: {type(exc).__name__}: {exc}",
+            ),
+            attempted=False,
+        )
+    result.seconds = time.perf_counter() - started
+    result.returncode = proc.returncode
+    result.stderr = proc.stderr or ""
+    result.stdout_tail = (proc.stdout or "")[-_STDOUT_TAIL:]
+
+    script_error = ""
+    if result_out.is_file():
+        try:
+            loaded = json.loads(result_out.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            logger.exception("the SmolVLA training script wrote a result that could not be read")
+            script_error = f"{type(exc).__name__}: {exc}"
+        else:
+            if isinstance(loaded, dict):
+                result.script_result = loaded
+            else:
+                script_error = f"{result_out} does not hold a JSON object"
+    else:
+        script_error = f"no result file at {result_out}"
+    script_result = result.script_result or {}
+    # Where the script got to: a failure after training finished is the policy's, not training's.
+    failed_check = (
+        POLICY_CHECK if script_result.get("stage") in ("save", "done") else TRAINING_CHECK
+    )
+
+    reading = read_returncode(proc.returncode)
+    if not reading.conclusive:
+        return _finish(
+            result,
+            events,
+            Check.unchecked(
+                failed_check,
+                f"training was {reading.describe('the policy or the data')}. "
+                f"stderr: {_tail(result.stderr) or 'none'}",
+                observed=reading.as_dict() | {"seconds": round(result.seconds, 3)},
+            ),
+            attempted=True,
+        )
+    if (
+        proc.returncode == REFUSED_EXIT
+        and "refused" in script_result
+        and script_result.get("refused_check") == "dataset"
+    ):
+        return _finish(
+            result,
+            events,
+            Check.failed(
+                DATASET_CHECK,
+                str(script_result["refused"]),
+                observed={
+                    "split": {k: split.dataset.get(k) for k in DATASET_DIGESTS},
+                    "loaded": script_result.get("dataset"),
+                },
+            ),
+            attempted=True,
+        )
+    if proc.returncode == REFUSED_EXIT and "refused" in script_result:
+        return _finish(
+            result,
+            events,
+            Check.failed(
+                MODEL_CHECK,
+                f"the training script refused the model: {script_result['refused']}",
+                observed={"model": request.model, "revision": request.revision},
+            ),
+            attempted=True,
+        )
+    gpu_failure = _GPU_FAILURE_RE.search(result.stderr) if proc.returncode != 0 else None
+    if gpu_failure is not None:
+        return _finish(
+            result,
+            events,
+            Check.unchecked(
+                failed_check,
+                f"training exited {proc.returncode} on a machine failure "
+                f"({gpu_failure.group(0)}), which says nothing about the policy or the data"
+                f"{_mps_advice(result.stderr, result.mps_memory)}: "
+                f"{_tail(result.stderr) or 'no stderr'}",
+                observed={
+                    "returncode": proc.returncode,
+                    "matched": gpu_failure.group(0),
+                    "device": probe.device,
+                },
+            ),
+            attempted=True,
+        )
+    if proc.returncode != 0 and script_result.get("stage") == "model":
+        # The base policy's config could not be read (the Hub unreachable, a repo that is not
+        # there): nothing was trained, and no verdict on the model was reached either.
+        return _finish(
+            result,
+            events,
+            Check.unchecked(
+                MODEL_CHECK,
+                f"the base policy's config.json could not be read: "
+                f"{_tail(result.stderr) or 'no stderr'}",
+                observed={"model": request.model, "revision": request.revision},
+            ),
+            attempted=True,
+        )
+    if proc.returncode != 0 and script_result.get("stage") == "dataset":
+        # The dataset's metadata could not be loaded or hashed: nothing was trained.
+        return _finish(
+            result,
+            events,
+            Check.unchecked(
+                DATASET_CHECK,
+                f"the dataset's metadata could not be loaded as LeRobot loads it: "
+                f"{_tail(result.stderr) or 'no stderr'}",
+                observed={"dataset": split.repo_id or split.local_path},
+            ),
+            attempted=True,
+        )
+    if proc.returncode != 0:
+        return _finish(
+            result,
+            events,
+            Check.failed(
+                failed_check,
+                f"the training script exited {proc.returncode} at its "
+                f"{script_result.get('stage')!r} stage: {_tail(result.stderr) or 'no stderr'}",
+                observed={
+                    "returncode": proc.returncode,
+                    "stage": script_result.get("stage"),
+                    "stderr_tail": _tail(result.stderr, 2000),
+                },
+            ),
+            attempted=True,
+        )
+    if result.script_result is None or script_result.get("stage") != "done":
+        return _finish(
+            result,
+            events,
+            Check.failed(
+                POLICY_CHECK,
+                "the training script exited zero without reporting a saved policy "
+                f"({script_error or 'stage ' + repr(script_result.get('stage'))})",
+                observed={"result_out": str(result_out)},
+            ),
+            attempted=True,
+        )
+
+    loaded = script_result.get("dataset")
+    expected = {key: split.dataset.get(key) for key in DATASET_DIGESTS}
+    seen = (
+        {key: loaded.get(key) for key in DATASET_DIGESTS} if isinstance(loaded, Mapping) else None
+    )
+    if not isinstance(loaded, Mapping) or seen != expected:
+        return _finish(
+            result,
+            events,
+            Check.failed(
+                DATASET_CHECK,
+                f"the training script reports the dataset it loaded as {seen!r}, not the split's "
+                f"{expected!r}",
+                observed={"split": expected, "loaded": loaded},
+            ),
+            attempted=True,
+        )
+    dataset_check = Check.passed(
+        DATASET_CHECK,
+        f"LeRobot loaded {loaded.get('root')}, whose meta/info.json and episodes metadata hash "
+        "to the split's",
+        observed=dict(loaded),
+    )
+    result.checks.add(dataset_check)
+    events.check(dataset_check)
+
+    if script_result.get("checkpoint_step") != steps:
+        return _finish(
+            result,
+            events,
+            Check.failed(
+                TRAINING_CHECK,
+                f"LeRobot's last checkpoint is at step {script_result.get('checkpoint_step')!r}, "
+                f"not the {steps} steps planned",
+                observed={"checkpoint_step": script_result.get("checkpoint_step"), "steps": steps},
+            ),
+            attempted=True,
+        )
+    train_seconds = script_result.get("train_seconds")
+    trained = Check.passed(
+        TRAINING_CHECK,
+        f"LeRobot trained {steps} steps"
+        + (f" in {train_seconds:.1f}s" if isinstance(train_seconds, int | float) else ""),
+        observed={
+            "steps": steps,
+            "train_loss_last": script_result.get("train_loss_last"),
+            "train_loss_line": script_result.get("train_loss_line"),
+        },
+    )
+    result.checks.add(trained)
+    events.check(trained)
+
+    problem = _policy_problem(request, script_result, partial)
+    if problem is not None:
+        detail, observed = problem
+        return _finish(
+            result, events, Check.failed(POLICY_CHECK, detail, observed=observed), attempted=True
+        )
+
+    saved = script_result["saved_config"]
+    adapter = script_result.get("adapter")
+    record: dict[str, Any] = {
+        "schema": RECORD_SCHEMA,
+        "direction": DIRECTION,
+        "policy": POLICY_TYPE,
+        "base_model": request.model,
+        "base_revision": script_result.get("base_revision"),
+        "method": request.method,
+        "lora": (
+            {
+                "r": adapter.get("r"),
+                "alpha": adapter.get("alpha"),
+                "targets": adapter.get("targets"),
+            }
+            if isinstance(adapter, Mapping)
+            else None
+        ),
+        "adapter": (
+            {
+                "files": adapter.get("files"),
+                "base_model_name_or_path": adapter.get("base_model_name_or_path"),
+                "revision": adapter.get("revision"),
+                "merge": adapter.get("merge"),
+                "checkpoint": script_result.get("checkpoint"),
+            }
+            if isinstance(adapter, Mapping)
+            else None
+        ),
+        "train_expert_only": saved.get("train_expert_only"),
+        "freeze_vision_encoder": saved.get("freeze_vision_encoder"),
+        "train_state_proj": saved.get("train_state_proj"),
+        "split": {"path": str(request.data.resolve()), "sha256": _sha256(request.data)},
+        "dataset": dict(split.dataset),
+        "train_episodes": len(split.train_episodes),
+        "train_frames": train_frames,
+        "seed": request.run_seed,
+        "steps": steps,
+        "batch_size": request.batch,
+        "epochs": plan.epochs,
+        "steps_from": plan.steps_from,
+        "learning_rate": request.rate,
+        "scheduler_decay_lr": request.decay_rate,
+        "device": probe.as_dict() | {"trained_on": saved.get("device")},
+        "versions": script_result.get("versions"),
+        "train_loss_last": script_result.get("train_loss_last"),
+        "seconds": script_result.get("train_seconds"),
+        "litetune_version": __version__,
+        "lerobot_argv": script_result.get("argv"),
+        "policy_files": file_digests(partial),
+    }
+    try:
+        partial.rename(request.policy_dir)
+    except OSError as exc:
+        logger.exception("could not move %s to %s", partial, request.policy_dir)
+        return _finish(
+            result,
+            events,
+            Check.failed(
+                POLICY_CHECK,
+                f"the checked policy in {partial} could not be moved to {request.policy_dir}: "
+                f"{type(exc).__name__}: {exc}",
+            ),
+            attempted=True,
+        )
+    (workspace / RECORD_NAME).write_text(json.dumps(record, indent=2), encoding="utf-8")
+    result.record = record
+    result.policy_dir = request.policy_dir
+    events.artifact(str(request.policy_dir), name="policy", verified=False)
+    reload = script_result["reload"]
+    return _finish(
+        result,
+        events,
+        Check.passed(
+            POLICY_CHECK,
+            f"{request.policy_dir}: {len(record['policy_files'])} files, loaded back with "
+            f"{reload.get('class')} and identical in all {reload.get('tensors')} tensors"
+            + (" (LoRA merged)" if request.method == "lora" else "")
+            + " — trained, not verified",
+            observed={"policy_dir": str(request.policy_dir), "verified": False},
+        ),
+        attempted=True,
+    )

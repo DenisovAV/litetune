@@ -34,6 +34,10 @@ STAGES = (
     envs.ONNX_RUNTIME_CUDA,
     envs.ONNX_RUNTIME_WEBGPU,
     envs.ONNX_EXPORT,
+    envs.VLA,
+    envs.VLA_SIM,
+    envs.VLA_CUDA,
+    envs.VLA_SIM_CUDA,
 )
 
 

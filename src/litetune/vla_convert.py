@@ -1,0 +1,1500 @@
+"""`convert onnx` for a VLA policy: SmolVLA's `sample_actions` as one ONNX graph per recipe.
+
+What the graph is (docs/notes/vla.md, section 2): one `torch.onnx.export(..., dynamo=True,
+opset_version=18, external_data=True)` of a wrapper around `VLAFlowMatching.sample_actions`, the
+prefix pass and every flow-matching step unrolled, the noise an input. Its inputs are what
+`SmolVLAPolicy._get_action_chunk` hands `sample_actions` (lerobot 0.7.0,
+`policies/smolvla/modeling_smolvla.py:197-231`): each camera image already resized with padding
+and scaled to [-1, 1] (`prepare_images`, `:385-430`), the state zero-padded to `max_state_dim`
+(`prepare_state`, `:462-465`), and the language tokens and mask as the policy's preprocessor
+writes them, `tokenizer_max_length` wide. The output is the action chunk in normalized units,
+padded to `max_action_dim`, before the policy's postprocessor; its first `action_dim` columns
+are the action. So the policy's processor files are copied beside the graph, for whoever
+normalizes the inputs and unnormalizes the output (verify, an app).
+
+The language width is `tokenizer_max_length` and never narrower. arXiv 2609.14146's export
+traced language at 16 tokens and showed 56.7% → 33.0% LIBERO-Spatial success; its authors call
+the width an important contributor, not the whole difference. On the float model here a
+20-token instruction padded to 48 changed actions by at most 1.7e-6 while truncation to 16
+changed them by up to 1.30 (docs/notes/vla.md, `probe_padding.py`).
+
+Measured before this module existed (docs/notes/vla.md, 2026-12-08, `probe_export.py`):
+`lerobot/smolvla_base` exported this way ran in ONNX Runtime's CPU provider within max |Δ|
+5.7e-6 of torch fp32 on one random input with the same noise.
+
+Recipes: `fp32`, the export as it is; `int8`, `onnxruntime.quantization.quantize_dynamic` of it
+(weights QInt8, MatMul and Gemm, external data). Each recipe's graph is run in ONNX Runtime's CPU
+provider against torch CPU fp32 on `PARITY_INPUTS` seeded random inputs with the same noise, and
+the result is recorded with no threshold: a numeric bar for "the same policy" is verify's to
+measure in task terms, not convert's to invent. What fails a recipe here is a graph whose
+inputs or output are not the interface, an output that is not finite, and a written file whose
+operators contradict the recipe: arXiv 2609.14146 found another tool's "int8" to be a
+byte-identical fp32 graph, so an int8 file without both INT8 weights and MatMulInteger nodes
+fails ("requested int8, wrote float"). Parity is measured over the first `action_dim` columns,
+the action the policy emits; the numbers over the whole padded output are kept beside them.
+
+Publishing is `onnx_convert`'s: each recipe is assembled in a staging folder under the output
+folder and moved to `<output>/<recipe>` in one rename that refuses an existing destination
+(`onnx_convert.rename_no_replace`), after every file is hashed and searched for a local path.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import shutil
+import subprocess
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Final, NoReturn, TypeGuard
+
+from litetune import envs
+from litetune.checks import Check, CheckSet, Outcome
+from litetune.events import EventStream
+from litetune.exits import read_returncode
+from litetune.onnx_convert import (
+    FileDigest,
+    FolderDigest,
+    OnnxConvertError,
+    digest_and_search,
+    folder_digests,
+    local_paths,
+    rename_no_replace,
+    shareable_name,
+)
+from litetune.onnx_convert import recipe_problem as onnx_recipe_problem
+from litetune.vla_dataset import (
+    CONVERT_RECORD_NAME,
+    DIRECTION,
+    POLICY_TYPES,
+    RECORD_NAME,
+    VlaError,
+    is_vla_policy,
+    processor_files,
+)
+
+logger = logging.getLogger(__name__)
+
+VLA_ONNX_SCHEMA: Final = "litetune.convert.vla-onnx/1"
+REPORT_NAME: Final = CONVERT_RECORD_NAME
+SCRIPT_NAME: Final = "vla_onnx_export.py"
+MODEL_FILE: Final = "model.onnx"
+DATA_FILE: Final = "model.onnx.data"
+POLICY_SUBDIR: Final = "policy"
+RECIPES: Final = ("fp32", "int8")
+OPSET: Final = 18
+# The probe export of smolvla_base took 243 s on an M5 Pro Mac mini (docs/notes/vla.md), and
+# this module's export of it 914 s on the same machine while it was shared with other work
+# (2026-12-08, fp32 and int8 together 980 s); the budget is for the whole script.
+DEFAULT_TIMEOUT_S: Final = 3600
+PARITY_INPUTS: Final = 4
+PARITY_SEED: Final = 0
+
+REQUEST_CHECK: Final = "vla onnx request"
+ENV_CHECK: Final = "vla onnx environment"
+OUTPUT_CHECK: Final = "vla onnx output folder"
+EXPORT_CHECK: Final = "vla onnx export"
+INTERFACE_CHECK: Final = "vla onnx interface"
+BUILD_CHECK: Final = "vla onnx build {recipe}"
+PARITY_CHECK: Final = "vla onnx parity {recipe}"
+AUDIT_CHECK: Final = "vla onnx dtype audit {recipe}"
+FOLDER_CHECK: Final = "vla onnx folder {recipe}"
+PUBLISH_CHECK: Final = "vla onnx publish {recipe}"
+
+NOT_VERIFIED: Final = (
+    "convert checks that the graph is the policy's function on random inputs; what it costs in "
+    "task terms is measured by `litetune verify --model <folder> --reference <tune output> "
+    "--data <split.json> --scorer action`"
+)
+CPU_ONLY: Final = (
+    "the parity run used ONNX Runtime's CPU execution provider; other providers were not run"
+)
+RANDOM_INPUTS: Final = (
+    "parity inputs are seeded random tensors (images in [-1, 1], token ids below 1000, a "
+    "random language length), not observations from a dataset"
+)
+PATH_LEFT_OUT: Final = (
+    "a note that named a local path was left out of this report; the run's own result has it"
+)
+PUBLISH_WHERE: Final = (
+    "this report is written before the folder is published; the publish check is in the run's "
+    "own result"
+)
+
+# Phases of the script, and which of them are statements about the policy or the graph rather
+# than about the environment or the harness.
+TOP_PHASES: Final = ("import", "load", "interface", "inputs", "reference", "export")
+RECIPE_PHASES: Final = ("quantize", "session", "parity", "audit")
+MODEL_PHASES: Final = frozenset({"export", "quantize", "session", "parity"})
+
+
+class VlaConvertError(OnnxConvertError):
+    """A VLA `convert onnx` request that cannot be run as asked; said before anything runs."""
+
+
+def vla_recipe_problem(recipes: Sequence[str]) -> str | None:
+    """Why `recipes` cannot be built for a VLA policy, or None. No default, as `convert onnx`."""
+    if not recipes:
+        return onnx_recipe_problem(recipes)
+    for recipe in recipes:
+        if recipe not in RECIPES:
+            return (
+                f"convert onnx builds {', '.join(RECIPES)} for a VLA policy; {recipe!r} is not "
+                "one of them"
+            )
+    return None
+
+
+# -- the request ----------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class VlaOnnxExportRequest:
+    model: str
+    output_dir: Path
+    recipes: tuple[str, ...]
+    timeout_s: int = DEFAULT_TIMEOUT_S
+    auto_provision: bool = True
+    # None is `envs.VLA`; tests hand in an environment of their own.
+    env: envs.StageEnv | None = None
+
+    def __post_init__(self) -> None:
+        cleaned: list[str] = []
+        for recipe in self.recipes:
+            name = recipe.strip()
+            if name not in cleaned:
+                cleaned.append(name)
+        problem = vla_recipe_problem(cleaned)
+        if problem:
+            raise VlaConvertError(problem)
+        if not isinstance(self.timeout_s, int) or isinstance(self.timeout_s, bool):
+            raise VlaConvertError(f"--timeout-s must be a whole number, not {self.timeout_s!r}")
+        if self.timeout_s <= 0:
+            raise VlaConvertError(f"--timeout-s must be positive, not {self.timeout_s}")
+        object.__setattr__(self, "recipes", tuple(cleaned))
+        object.__setattr__(self, "output_dir", Path(self.output_dir))
+
+    @property
+    def stage_env(self) -> envs.StageEnv:
+        return self.env if self.env is not None else envs.VLA
+
+    def dir_for(self, recipe: str) -> Path:
+        assert recipe in self.recipes, recipe
+        return self.output_dir / recipe
+
+    def as_dict(self) -> dict[str, Any]:
+        env = self.stage_env
+        return {
+            "model": self.model,
+            "output_dir": str(self.output_dir),
+            "recipes": list(self.recipes),
+            "timeout_s": self.timeout_s,
+            "environment": {"name": env.name, "identity": env.identity},
+        }
+
+
+# -- the result -----------------------------------------------------------------------------------
+
+
+@dataclass
+class VlaOnnxExport:
+    """One recipe: its checks, and the folder when it was published."""
+
+    recipe: str
+    checks: CheckSet
+    folder: Path | None = None
+    files: FolderDigest | None = None
+    parity: Mapping[str, Any] | None = None
+    dtype_audit: Mapping[str, Any] | None = None
+    limitations: list[str] = field(default_factory=list)
+
+    @property
+    def outcome(self) -> Outcome:
+        return self.checks.outcome
+
+    @property
+    def published(self) -> bool:
+        return self.folder is not None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "recipe": self.recipe,
+            "outcome": self.outcome.value,
+            "published": self.published,
+            "folder": str(self.folder) if self.folder is not None else None,
+            "shipped_bytes": self.files.total_bytes if self.files is not None else None,
+            "files": self.files.as_dict() if self.files is not None else None,
+            "parity": dict(self.parity) if self.parity is not None else None,
+            "dtype_audit": dict(self.dtype_audit) if self.dtype_audit is not None else None,
+            "checks": self.checks.as_dict(),
+            "limitations": list(self.limitations),
+            "verified": False,
+        }
+
+
+@dataclass
+class VlaOnnxExportResult:
+    request: VlaOnnxExportRequest
+    checks: CheckSet = field(default_factory=lambda: CheckSet(name="convert:onnx:vla"))
+    policy: str | None = None
+    interface: dict[str, Any] | None = None
+    versions: dict[str, Any] | None = None
+    source: dict[str, Any] | None = None
+    exports: list[VlaOnnxExport] = field(default_factory=list)
+    not_attempted: tuple[str, ...] = ()
+    limitations: list[str] = field(default_factory=list)
+    seconds: dict[str, float] = field(default_factory=dict)
+
+    @property
+    def outcome(self) -> Outcome:
+        every = CheckSet(name="all", checks=list(self.checks.checks))
+        for export in self.exports:
+            every.checks.extend(export.checks.checks)
+        return every.outcome
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "schema": VLA_ONNX_SCHEMA,
+            "direction": DIRECTION,
+            "kind": "onnx",
+            "verified": False,
+            "outcome": self.outcome.value,
+            "policy": self.policy,
+            "interface": self.interface,
+            "source": self.source,
+            "versions": self.versions,
+            "exports": [e.as_dict() for e in self.exports],
+            "not_attempted": list(self.not_attempted),
+            "request": self.request.as_dict(),
+            "checks": self.checks.as_dict(),
+            "limitations": list(self.limitations),
+            "seconds": dict(self.seconds),
+        }
+
+
+def _add(checks: CheckSet, events: EventStream, check: Check) -> Check:
+    checks.add(check)
+    events.check(check)
+    return check
+
+
+class _RecipeStopped(Exception):
+    """One recipe stopped; its check is already recorded."""
+
+
+def _stop(checks: CheckSet, events: EventStream, check: Check) -> NoReturn:
+    _add(checks, events, check)
+    raise _RecipeStopped(check.name)
+
+
+def _refuse(result: VlaOnnxExportResult, events: EventStream, detail: str) -> VlaOnnxExportResult:
+    """A refusal of the request: could-not-check, nothing attempted."""
+    _add(result.checks, events, Check.unchecked(REQUEST_CHECK, detail))
+    result.not_attempted = tuple(result.request.recipes)
+    events.stage_finished(result.outcome.value, attempted=0)
+    return result
+
+
+def _stopped_before_recipes(
+    result: VlaOnnxExportResult, events: EventStream, check: Check
+) -> VlaOnnxExportResult:
+    _add(result.checks, events, check)
+    result.not_attempted = tuple(result.request.recipes)
+    events.stage_finished(result.outcome.value, attempted=0)
+    return result
+
+
+# -- what the checkpoint is -----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PolicySource:
+    """Where the LeRobot policy directory is, and the record of the run that made it."""
+
+    root: Path
+    policy_dir: Path
+    record: Mapping[str, Any] | None
+    config: Mapping[str, Any]
+    processor_files: tuple[str, ...]
+
+
+def _json_object(path: Path) -> dict[str, Any] | None:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def config_refusal(config: Mapping[str, Any]) -> str | None:
+    """Why a policy with this config.json is not exported here, or None.
+
+    Each refused setting moves work into or out of what the graph covers in a way no run here
+    has checked (lerobot 0.7.0, `policies/smolvla/modeling_smolvla.py`)."""
+    kind = config.get("type")
+    if kind not in POLICY_TYPES:
+        return f"the policy's config.json says type {kind!r}; convert onnx exports {POLICY_TYPES}"
+    width = config.get("tokenizer_max_length")
+    if not isinstance(width, int) or isinstance(width, bool) or width <= 0:
+        return f"the policy's config.json has no usable tokenizer_max_length ({width!r})"
+    features = config.get("input_features")
+    if not isinstance(features, dict) or not any(
+        isinstance(f, dict) and f.get("type") == "VISUAL" for f in features.values()
+    ):
+        return "the policy's config.json lists no VISUAL input feature; SmolVLA needs a camera"
+    if config.get("empty_cameras", 0) not in (0, None):
+        return (
+            f"the policy pads with {config.get('empty_cameras')} empty camera(s) "
+            "(empty_cameras); `prepare_images` fills them outside sample_actions, and no export "
+            "with them has been checked"
+        )
+    if config.get("adapt_to_pi_aloha"):
+        return (
+            "the policy sets adapt_to_pi_aloha: its state and actions are transformed outside "
+            "sample_actions, and no export with that has been checked"
+        )
+    rtc = config.get("rtc_config")
+    if isinstance(rtc, dict) and rtc.get("enabled"):
+        return (
+            "the policy enables real-time chunking (rtc_config.enabled); the graph would take "
+            "no previous chunk, so it would not be the policy that runs"
+        )
+    return None
+
+
+# What the exported folder names for itself. Compared casefolded: the file systems of macOS and
+# Windows are case-insensitive by default, so `Model.onnx` there is `model.onnx`.
+RESERVED_NAMES: Final = frozenset(n.casefold() for n in (MODEL_FILE, DATA_FILE, REPORT_NAME))
+
+
+def reserved_clashes(files: Sequence[str]) -> list[str]:
+    """The processor paths that are, or sit under a folder named like, a file the export writes:
+    their first component, casefolded (no reserved name holds a `/`)."""
+    return sorted(name for name in files if name.split("/", 1)[0].casefold() in RESERVED_NAMES)
+
+
+def copy_exclusive(source: Path, target: Path) -> None:
+    """Copy `source` to `target`, refusing (`FileExistsError`) a `target` that already exists,
+    rather than overwriting it: two processor paths that differ only in case land on one file on
+    a case-insensitive file system."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with source.open("rb") as reader, target.open("xb") as writer:
+        shutil.copyfileobj(reader, writer)
+
+
+def resolve_policy(model: Path) -> tuple[PolicySource | None, str | None]:
+    """The policy directory `model` names, or why it is not a VLA policy this path exports.
+
+    `tune`'s output keeps the LeRobot policy in `policy/` beside its litetune.json; a bare
+    LeRobot policy directory is its own policy directory."""
+    if not is_vla_policy(model):
+        return None, (
+            f"{shareable_name(str(model))} is not a VLA policy: it has no litetune.json with "
+            f"direction {DIRECTION!r} and no config.json of type {', '.join(POLICY_TYPES)}"
+        )
+    record = _json_object(model / RECORD_NAME)
+    if record is not None and record.get("direction") == DIRECTION:
+        policy_dir = model / POLICY_SUBDIR
+        if not policy_dir.is_dir():
+            return None, (
+                f"its {RECORD_NAME} says it is a VLA tune output, and it has no {POLICY_SUBDIR}/ "
+                "folder, where tune writes the policy"
+            )
+        kind = record.get("policy")
+        if kind is not None and kind not in POLICY_TYPES:
+            return None, f"its {RECORD_NAME} names policy {kind!r}; convert onnx exports smolvla"
+    else:
+        record, policy_dir = None, model
+    config = _json_object(policy_dir / "config.json")
+    if config is None:
+        return None, "the policy's config.json could not be read as a JSON object"
+    refused = config_refusal(config)
+    if refused:
+        return None, refused
+    if not (policy_dir / "model.safetensors").is_file():
+        return None, "the policy folder holds no model.safetensors"
+    try:
+        files = processor_files(policy_dir)
+    except VlaError as exc:
+        return None, (
+            f"the policy's processors are incomplete ({exc}): without them nothing can normalize "
+            "the graph's inputs or unnormalize its actions"
+        )
+    taken = reserved_clashes(files)
+    if taken:
+        return None, (
+            f"the policy's processors declare {', '.join(taken)}, a name the exported folder "
+            "uses for itself"
+        )
+    return PolicySource(model, policy_dir, record, config, tuple(files)), None
+
+
+def _source_block(source: PolicySource) -> dict[str, Any]:
+    """What the folder came from, by name and digest; no local path (the folder is shared)."""
+
+    def digest(path: Path) -> str | None:
+        return digest_and_search(path, ())[0].sha256 if path.is_file() else None
+
+    return {
+        "model": shareable_name(str(source.root)),
+        "kind": "tune output" if source.record is not None else "LeRobot policy directory",
+        "litetune_json_sha256": digest(source.root / RECORD_NAME),
+        "policy_config_sha256": digest(source.policy_dir / "config.json"),
+        "policy_weights_sha256": digest(source.policy_dir / "model.safetensors"),
+        "base_model": (source.record or {}).get("base_model"),
+    }
+
+
+# -- the interface --------------------------------------------------------------------------------
+
+
+def interface_block(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """The graph's interface from the numbers the script read off the loaded policy's config:
+    the inputs and output `sample_actions` is exported with, and what each one holds."""
+    cams = list(raw["camera_keys"])
+    height, width = raw["image_hw"]
+    width_lang = raw["lang_width"]
+    inputs = [
+        {"name": f"image{i}", "dtype": "float32", "shape": [1, 3, height, width]}
+        for i in range(len(cams))
+    ]
+    inputs += [
+        {"name": "image_mask", "dtype": "bool", "shape": [1, len(cams)]},
+        {"name": "lang_tokens", "dtype": "int64", "shape": [1, width_lang]},
+        {"name": "lang_mask", "dtype": "bool", "shape": [1, width_lang]},
+        {"name": "state", "dtype": "float32", "shape": [1, raw["max_state_dim"]]},
+        {
+            "name": "noise",
+            "dtype": "float32",
+            "shape": [1, raw["chunk_size"], raw["max_action_dim"]],
+        },
+    ]
+    return {
+        "inputs": inputs,
+        "outputs": [
+            {
+                "name": "actions",
+                "dtype": "float32",
+                "shape": [1, raw["chunk_size"], raw["max_action_dim"]],
+            }
+        ],
+        "camera_keys": cams,
+        "image_hw": [height, width],
+        "lang_width": width_lang,
+        "tokenizer": raw.get("tokenizer"),
+        "pad_language_to": raw.get("pad_language_to"),
+        "state_dim": raw.get("state_dim"),
+        "action_dim": raw.get("action_dim"),
+        "max_state_dim": raw["max_state_dim"],
+        "max_action_dim": raw["max_action_dim"],
+        "chunk_size": raw["chunk_size"],
+        "n_action_steps": raw.get("n_action_steps"),
+        "num_steps": raw.get("num_steps"),
+        "opset": OPSET,
+        "images": (
+            "image{i} is camera_keys[i], float32 in [-1, 1], resized with padding to image_hw "
+            "(SmolVLAPolicy.prepare_images); image_mask is True for a present camera"
+        ),
+        "language": (
+            "lang_tokens and lang_mask as the policy's preprocessor writes them, padded to "
+            "lang_width; an instruction longer than lang_width would be truncated"
+        ),
+        "state": "normalized by the preprocessor, zero-padded to max_state_dim",
+        "noise": "the flow-matching start, standard normal; the same noise gives the same actions",
+        "actions": (
+            "normalized, padded to max_action_dim, before the postprocessor; the first "
+            "action_dim columns are the action"
+        ),
+    }
+
+
+_RAW_INTEGERS: Final = ("lang_width", "max_state_dim", "max_action_dim", "chunk_size")
+
+
+def raw_interface_problem(raw: Any) -> str | None:
+    """Why the script's interface numbers are not usable, or None."""
+    if not isinstance(raw, dict):
+        return "the script's answer has no interface"
+    cams = raw.get("camera_keys")
+    if not (isinstance(cams, list) and cams and all(isinstance(c, str) for c in cams)):
+        return "the script's interface lists no camera keys"
+    hw = raw.get("image_hw")
+    if not (
+        isinstance(hw, list)
+        and len(hw) == 2
+        and all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in hw)
+    ):
+        return f"the script's interface has image_hw {hw!r}"
+    for key in _RAW_INTEGERS:
+        value = raw.get(key)
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            return f"the script's interface has {key} {value!r}"
+    return None
+
+
+def interface_check(raw: Mapping[str, Any], config: Mapping[str, Any]) -> Check:
+    """The exported language width against the policy's own `tokenizer_max_length`."""
+    wanted = config.get("tokenizer_max_length")
+    got = raw["lang_width"]
+    if got != wanted:
+        return Check.failed(
+            INTERFACE_CHECK,
+            f"the graph takes {got} language tokens and the policy's tokenizer_max_length is "
+            f"{wanted}; a narrower export truncates instructions the policy reads whole",
+        )
+    return Check.passed(
+        INTERFACE_CHECK,
+        f"{len(raw['camera_keys'])} camera(s) at {raw['image_hw'][0]}x{raw['image_hw'][1]}, "
+        f"language {got} tokens (tokenizer_max_length), state {raw['max_state_dim']}, actions "
+        f"{raw['chunk_size']}x{raw['max_action_dim']}",
+    )
+
+
+# -- verdicts on the script's answer --------------------------------------------------------------
+
+
+def _count(value: Any) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def unquantized_limitation(recipe: str, audit: Any) -> str | None:
+    """The sentence naming the MatMul/Gemm nodes an int8 graph still holds, or None."""
+    left = audit.get("unquantized_matmul_gemm") if isinstance(audit, dict) else None
+    if recipe != "int8" or not _count(left) or left == 0:
+        return None
+    return (
+        f"{left} MatMul/Gemm node(s) in the int8 graph were not quantized by quantize_dynamic; "
+        "only the MatMulInteger nodes run on int8 weights"
+    )
+
+
+def _number(value: Any) -> TypeGuard[int | float]:
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def parity_verdict(recipe: str, parity: Any, interface: Mapping[str, Any]) -> Check:
+    """The parity block as a check. Failed for a graph whose inputs or output are not the
+    interface, or whose output is not finite; could-not-check when the torch side itself is not
+    finite or the block does not say what it compared. Otherwise passed, numbers recorded and
+    no threshold applied."""
+    name = PARITY_CHECK.format(recipe=recipe)
+    if not isinstance(parity, dict):
+        return Check.unchecked(name, "the script's answer has no parity block")
+    observed_in, observed_out = parity.get("ort_inputs"), parity.get("ort_outputs")
+    if not (isinstance(observed_in, list) and isinstance(observed_out, list)):
+        return Check.unchecked(name, "the parity block does not say what the graph takes")
+    if observed_in != interface["inputs"]:
+        return Check.failed(
+            name,
+            "the graph's inputs are not the interface (names, dtypes or shapes differ)",
+            observed={"graph": observed_in, "interface": interface["inputs"]},
+        )
+    if observed_out != interface["outputs"]:
+        return Check.failed(
+            name,
+            "the graph's output is not the interface (name, dtype or shape differ)",
+            observed={"graph": observed_out, "interface": interface["outputs"]},
+        )
+    if parity.get("shape") != interface["outputs"][0]["shape"]:
+        return Check.failed(
+            name,
+            f"ONNX Runtime returned actions of shape {parity.get('shape')}, not "
+            f"{interface['outputs'][0]['shape']}",
+        )
+    fields = ("probe_inputs", "max_abs", "mean_abs", "reference_mean_abs")
+    if not all(_number(parity.get(k)) for k in fields) or not isinstance(
+        parity.get("finite"), bool
+    ):
+        return Check.unchecked(name, "the parity block does not say what it compared")
+    if parity.get("reference_finite") is not True:
+        return Check.unchecked(name, "the torch reference's actions are not finite")
+    if not parity["finite"] or not all(math.isfinite(parity[k]) for k in ("max_abs", "mean_abs")):
+        return Check.failed(name, "ONNX Runtime returned actions that are not finite")
+    return Check.passed(
+        name,
+        f"ONNX Runtime CPU against torch CPU fp32 on {parity['probe_inputs']} seeded random "
+        f"inputs, same noise, over the first {parity.get('action_dims')} action columns: max "
+        f"|Δ| {parity['max_abs']:.3g}, mean |Δ| {parity['mean_abs']:.3g} (mean |action| "
+        f"{parity['reference_mean_abs']:.3g}, normalized units); recorded, no threshold",
+    )
+
+
+def audit_verdict(recipe: str, audit: Any) -> Check:
+    """The written file's operators and weights against the recipe. int8 must hold INT8
+    initializers and MatMulInteger nodes, what `quantize_dynamic` writes for a QInt8 MatMul
+    (measured on smolvla_base, 2026-12-08: 216 INT8 initializers, 108 MatMulInteger); a file
+    without both is the failure arXiv 2609.14146 found in another tool. fp32 with any
+    quantization operator is the converse."""
+    name = AUDIT_CHECK.format(recipe=recipe)
+    if not isinstance(audit, dict):
+        return Check.unchecked(name, "the script's answer has no dtype audit")
+    quant, by_dtype = audit.get("quant_ops"), audit.get("initializers_by_dtype")
+    by_type = audit.get("quant_ops_by_type")
+    if not (
+        _count(quant)
+        and isinstance(by_dtype, dict)
+        and isinstance(by_type, dict)
+        and all(_count(v) for v in (*by_dtype.values(), *by_type.values()))
+    ):
+        return Check.unchecked(name, "the dtype audit does not say what the file holds")
+    shown = ", ".join(f"{k} {v}" for k, v in sorted(by_dtype.items())) or "none"
+    int8_weights, matmul_integer = by_dtype.get("INT8", 0), by_type.get("MatMulInteger", 0)
+    if recipe == "int8" and not (int8_weights > 0 and matmul_integer > 0):
+        return Check.failed(
+            name,
+            f"requested int8, wrote float: {int8_weights} INT8 initializer(s) and "
+            f"{matmul_integer} MatMulInteger node(s) in the written graph, where int8 needs both "
+            f"(initializers: {shown}; {quant} quantization operator(s) in all)",
+            observed=dict(audit),
+        )
+    if recipe == "fp32" and quant > 0:
+        return Check.failed(
+            name,
+            f"requested fp32, wrote {quant} quantization operator(s) (initializers: {shown})",
+            observed=dict(audit),
+        )
+    return Check.passed(name, f"{quant} quantization operator(s); initializers: {shown}")
+
+
+def _phase_check(name: str, answer: Mapping[str, Any], what: str) -> Check:
+    """A stopped phase as a check: failed when the phase is about the policy or the graph,
+    could-not-check when it is about the environment or the harness."""
+    phase = answer.get("phase")
+    reason = str(answer.get("reason"))[-600:]
+    if phase in MODEL_PHASES:
+        return Check.failed(name, f"{what} stopped at {phase}: {reason}")
+    return Check.unchecked(name, f"{what} stopped at {phase!r}, not at the policy: {reason}")
+
+
+# -- the run --------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Staging:
+    root: Path
+
+    def out(self, recipe: str) -> Path:
+        return self.root / recipe
+
+    @property
+    def script(self) -> Path:
+        return self.root / SCRIPT_NAME
+
+    @property
+    def spec(self) -> Path:
+        return self.root / "spec.json"
+
+    @property
+    def answer(self) -> Path:
+        return self.root / "answer.json"
+
+
+def run_vla_onnx_export(
+    request: VlaOnnxExportRequest, events: EventStream | None = None
+) -> VlaOnnxExportResult:
+    """Export, check and publish every requested recipe. Raises nothing about the policy: every
+    refusal and failure is a check in the result, and a recipe is published only when its own
+    checks passed."""
+    envs.forget_reported_drops()
+    events = events or EventStream(echo_json=False)
+    events.stage_started("convert-onnx-vla", model=request.model, recipes=list(request.recipes))
+    result = VlaOnnxExportResult(request=request)
+    env = request.stage_env
+
+    if not env.ready:
+        refusal = env.refusal()
+        if refusal:
+            return _refuse(result, events, refusal)
+    model = Path(request.model)
+    if not model.is_dir():
+        return _refuse(
+            result,
+            events,
+            f"convert onnx reads a local policy directory, and {shareable_name(request.model)} "
+            "is not one (a Hub id is not downloaded here)",
+        )
+    source, refused = resolve_policy(model)
+    if refused or source is None:
+        return _refuse(result, events, refused or "not a VLA policy")
+    result.policy = str(source.config["type"])
+    for recipe in request.recipes:
+        target = request.dir_for(recipe)
+        if target.exists() or target.is_symlink():
+            return _refuse(
+                result,
+                events,
+                f"{target} already exists; nothing is written over it. Use another --output-dir",
+            )
+    _add(
+        result.checks,
+        events,
+        Check.passed(
+            REQUEST_CHECK,
+            f"{result.policy} policy ({shareable_name(request.model)}), recipes "
+            f"{', '.join(request.recipes)}",
+        ),
+    )
+    try:
+        result.source = _source_block(source)
+    except OSError as exc:
+        logger.exception("could not hash the policy files of %s", source.policy_dir)
+        return _refuse(result, events, f"the policy's files could not be read: {exc}")
+
+    try:
+        if request.auto_provision:
+            env.provision(events=events)
+    except Exception as exc:  # noqa: BLE001 -- a provisioning failure is a check, not a crash
+        logger.exception("provisioning %s failed", env.name)
+        return _stopped_before_recipes(
+            result, events, Check.unchecked(ENV_CHECK, f"{env.name}: {type(exc).__name__}: {exc}")
+        )
+    if not env.ready:
+        return _stopped_before_recipes(
+            result,
+            events,
+            Check.unchecked(ENV_CHECK, f"environment {env.name!r} {env.unready_detail}"),
+        )
+    _add(result.checks, events, Check.passed(ENV_CHECK, f"{env.name} ({env.identity}) ready"))
+    try:
+        request.output_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        logger.exception("could not make %s", request.output_dir)
+        return _stopped_before_recipes(
+            result,
+            events,
+            Check.unchecked(OUTPUT_CHECK, f"{request.output_dir} could not be made: {exc}"),
+        )
+    staging = _Staging(request.output_dir / f".vla.partial-{os.getpid()}")
+    try:
+        staging.root.mkdir()
+    except OSError as exc:
+        logger.exception("could not make the staging folder %s", staging.root)
+        return _stopped_before_recipes(
+            result,
+            events,
+            Check.unchecked(OUTPUT_CHECK, f"the staging folder could not be made: {exc}"),
+        )
+    try:
+        answer = _run_script(request, result, source, staging, events)
+        if answer is not None:
+            for recipe in request.recipes:
+                export = VlaOnnxExport(
+                    recipe=recipe, checks=CheckSet(name=f"convert:onnx:vla:{recipe}")
+                )
+                result.exports.append(export)
+                _finish_one(request, result, source, export, answer, staging, events)
+        else:
+            result.not_attempted = tuple(request.recipes)
+    finally:
+        _remove_staging(result, staging)
+    events.stage_finished(result.outcome.value, attempted=len(result.exports))
+    return result
+
+
+def _remove_staging(result: VlaOnnxExportResult, staging: _Staging) -> None:
+    if not staging.root.exists():
+        return
+    try:
+        shutil.rmtree(staging.root)
+    except OSError as exc:
+        logger.exception("the staging folder %s was not removed", staging.root)
+        result.limitations.append(f"the staging folder {staging.root} was not removed: {exc}")
+
+
+def script_spec(
+    request: VlaOnnxExportRequest, source: PolicySource, staging: _Staging
+) -> dict[str, Any]:
+    """What the script is told: the policy, where each recipe goes, and the parity draw. The
+    fp32 export is always written (int8 is quantized from it) and is discarded with the
+    staging folder when fp32 was not asked for."""
+    dirs = {r: str(staging.out(r)) for r in ("fp32", *request.recipes)}
+    return {
+        "policy": str(source.policy_dir.absolute()),
+        "recipes": list(request.recipes),
+        "dirs": dirs,
+        "opset": OPSET,
+        "probe_inputs": PARITY_INPUTS,
+        "seed": PARITY_SEED,
+        "answer": str(staging.answer),
+    }
+
+
+def _run_script(
+    request: VlaOnnxExportRequest,
+    result: VlaOnnxExportResult,
+    source: PolicySource,
+    staging: _Staging,
+    events: EventStream,
+) -> dict[str, Any] | None:
+    """Run the export script; its answer when the export itself got through, else None with the
+    reason recorded as a check on the result."""
+    staging.script.write_text(_EXPORT_SCRIPT, encoding="utf-8")
+    staging.spec.write_text(json.dumps(script_spec(request, source, staging)), encoding="utf-8")
+    events.note(
+        f"exporting {', '.join(request.recipes)} in {request.stage_env.name}",
+        recipes=list(request.recipes),
+    )
+    started = time.monotonic()
+    try:
+        proc = request.stage_env.run(
+            ["python", str(staging.script), str(staging.spec)], timeout=request.timeout_s
+        )
+    except subprocess.TimeoutExpired:
+        _add(
+            result.checks,
+            events,
+            Check.unchecked(EXPORT_CHECK, f"no result within {request.timeout_s}s"),
+        )
+        return None
+    except OSError as exc:
+        logger.exception("the export script could not be started")
+        _add(
+            result.checks,
+            events,
+            Check.unchecked(
+                EXPORT_CHECK, f"the export script could not be started: {type(exc).__name__}: {exc}"
+            ),
+        )
+        return None
+    result.seconds["script"] = round(time.monotonic() - started, 3)
+    said = (proc.stderr or "").strip()[-600:] or "no stderr"
+    reading = read_returncode(proc.returncode)
+    if not reading.conclusive:
+        _add(
+            result.checks,
+            events,
+            Check.unchecked(EXPORT_CHECK, f"{reading.describe('the export script')}: {said}"),
+        )
+        return None
+    if proc.returncode != 0:
+        _add(
+            result.checks,
+            events,
+            Check.unchecked(EXPORT_CHECK, f"the export script exited {proc.returncode}: {said}"),
+        )
+        return None
+    try:
+        answer = json.loads(staging.answer.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        _add(
+            result.checks,
+            events,
+            Check.unchecked(
+                EXPORT_CHECK, f"the export script exited 0 with no readable answer ({exc}): {said}"
+            ),
+        )
+        return None
+    if not isinstance(answer, dict):
+        _add(
+            result.checks,
+            events,
+            Check.unchecked(EXPORT_CHECK, f"the export script's answer is not an object: {said}"),
+        )
+        return None
+    versions = answer.get("versions")
+    result.versions = dict(versions) if isinstance(versions, dict) else None
+    if answer.get("ok") is not True:
+        _add(result.checks, events, _phase_check(EXPORT_CHECK, answer, "the export"))
+        return None
+    raw = answer.get("interface")
+    problem = raw_interface_problem(raw)
+    if problem or not isinstance(raw, dict):
+        _add(result.checks, events, Check.unchecked(EXPORT_CHECK, problem or "no interface"))
+        return None
+    seconds = answer.get("export_seconds")
+    if _number(seconds):
+        result.seconds["export_fp32"] = float(seconds)
+    _add(
+        result.checks,
+        events,
+        Check.passed(
+            EXPORT_CHECK,
+            f"torch.onnx.export (dynamo, opset {OPSET}) of sample_actions"
+            + (f" in {seconds:.0f}s" if _number(seconds) else ""),
+        ),
+    )
+    result.interface = interface_block(raw)
+    checked = _add(result.checks, events, interface_check(raw, source.config))
+    if checked.outcome is not Outcome.PASSED:
+        return None
+    return answer
+
+
+def _finish_one(
+    request: VlaOnnxExportRequest,
+    result: VlaOnnxExportResult,
+    source: PolicySource,
+    export: VlaOnnxExport,
+    answer: Mapping[str, Any],
+    staging: _Staging,
+    events: EventStream,
+) -> None:
+    """Check, assemble and publish one recipe. Every outcome is a check on `export`."""
+    recipe = export.recipe
+    try:
+        out = _built(export, answer, staging, events)
+        got = answer["recipes"][recipe]
+        export.parity, export.dtype_audit = got.get("parity"), got.get("dtype_audit")
+        assert result.interface is not None
+        for check in (
+            parity_verdict(recipe, export.parity, result.interface),
+            audit_verdict(recipe, export.dtype_audit),
+        ):
+            if check.outcome is not Outcome.PASSED:
+                _stop(export.checks, events, check)
+            _add(export.checks, events, check)
+        left = unquantized_limitation(recipe, export.dtype_audit)
+        if left:
+            export.limitations.append(left)
+        # Exactly the policy's processor files (`vla_dataset.processor_files`), in their layout:
+        # a declared artifact directory such as `tokenizer/` is what `make_pre_post_processors`
+        # requires next to the configs (lerobot 0.7.0 processor/pipeline.py:1088-1092).
+        for name in source.processor_files:
+            copy_exclusive(source.policy_dir / name, out / name)
+        needles = local_paths(request.model, source.policy_dir, staging.root, request.output_dir)
+        files = _checked_files(export, events, out, needles)
+        report = folder_report(request, result, export, got, answer.get("scrubbed"), files, needles)
+        _publish(request, export, events, out, files, report, needles)
+    except _RecipeStopped:
+        pass
+    except Exception as exc:  # noqa: BLE001 -- one recipe's fault must not lose the others'
+        logger.exception("finishing %s stopped", recipe)
+        _add(
+            export.checks,
+            events,
+            Check.unchecked(
+                FOLDER_CHECK.format(recipe=recipe),
+                f"{type(exc).__name__}: {exc}; nothing published",
+            ),
+        )
+
+
+def _built(
+    export: VlaOnnxExport, answer: Mapping[str, Any], staging: _Staging, events: EventStream
+) -> Path:
+    name = BUILD_CHECK.format(recipe=export.recipe)
+    recipes = answer.get("recipes")
+    got = recipes.get(export.recipe) if isinstance(recipes, dict) else None
+    if not isinstance(got, dict):
+        _stop(
+            export.checks,
+            events,
+            Check.unchecked(name, f"the export script's answer says nothing of {export.recipe}"),
+        )
+    if got.get("ok") is not True:
+        _stop(export.checks, events, _phase_check(name, got, f"{export.recipe}"))
+    out = staging.out(export.recipe)
+    missing = [n for n in (MODEL_FILE, DATA_FILE) if not (out / n).is_file()]
+    if missing:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"the script reported {export.recipe} and wrote no {missing}"),
+        )
+    how = (
+        "torch.onnx.export, dynamo, external data"
+        if export.recipe == "fp32"
+        else "quantize_dynamic of the fp32 export, QInt8 weights, MatMul and Gemm, external data"
+    )
+    _add(export.checks, events, Check.passed(name, how))
+    return out
+
+
+def _checked_files(
+    export: VlaOnnxExport, events: EventStream, out: Path, needles: Sequence[bytes]
+) -> FolderDigest:
+    name = FOLDER_CHECK.format(recipe=export.recipe)
+    files, leaks = folder_digests(out, needles)
+    if leaks:
+        # Which file, never which path: the path is what must not travel.
+        _stop(
+            export.checks,
+            events,
+            Check.failed(
+                name,
+                f"{', '.join(sorted(leaks))} name a local path (the policy's, the output "
+                "folder's or the home folder's); nothing was published",
+            ),
+        )
+    _add(export.checks, events, Check.passed(name, f"{len(files)} files, no local path in any"))
+    return files
+
+
+def folder_report(
+    request: VlaOnnxExportRequest,
+    result: VlaOnnxExportResult,
+    export: VlaOnnxExport,
+    got: Mapping[str, Any],
+    scrubbed: Any,
+    files: FolderDigest,
+    needles: Sequence[bytes],
+) -> dict[str, Any]:
+    """The convert.json written into a recipe's folder, with no local path in it."""
+
+    def local(text: str) -> bool:
+        return any(n in text.encode("utf-8") for n in needles)
+
+    shareable = [t for t in result.limitations if not local(t)]
+    limitations = [NOT_VERIFIED, CPU_ONLY, RANDOM_INPUTS, *export.limitations, *shareable]
+    if len(shareable) < len(result.limitations):
+        limitations.append(PATH_LEFT_OUT)
+    checks = [*result.checks.checks, *export.checks.checks]
+    so_far = CheckSet(name="so far", checks=list(checks))
+    parity = dict(export.parity or {})
+    seconds = dict(result.seconds)
+    if _number(got.get("seconds")):
+        seconds["recipe"] = float(got["seconds"])
+    return {
+        "schema": VLA_ONNX_SCHEMA,
+        "direction": DIRECTION,
+        "kind": "onnx",
+        "policy": result.policy,
+        "recipe": export.recipe,
+        "verified": False,
+        "outcome": so_far.outcome.value,
+        "checks": [
+            c.as_dict() if not local(c.detail) else {**c.as_dict(), "detail": PATH_LEFT_OUT}
+            for c in checks
+        ],
+        "checks_note": PUBLISH_WHERE,
+        "interface": result.interface,
+        "source": result.source,
+        "exporter": {
+            "torch_onnx_export": {"dynamo": True, "opset_version": OPSET, "external_data": True},
+            "quantize_dynamic": (
+                {"weight_type": "QInt8", "op_types_to_quantize": ["MatMul", "Gemm"]}
+                if export.recipe == "int8"
+                else None
+            ),
+            "scrubbed": scrubbed,
+        },
+        "parity": {
+            "probe_inputs": parity.get("probe_inputs"),
+            "seed": parity.get("seed"),
+            "max_abs": parity.get("max_abs"),
+            "mean_abs": parity.get("mean_abs"),
+            "reference_mean_abs": parity.get("reference_mean_abs"),
+            "over": "the first action_dims columns of each chunk, the action the policy emits",
+            "action_dims": parity.get("action_dims"),
+            "padded": parity.get("padded"),
+            "per_input": parity.get("per_input"),
+            "runtime": "onnxruntime CPUExecutionProvider",
+            "reference": "torch CPU fp32",
+        },
+        "dtype_audit": dict(export.dtype_audit or {}),
+        "files": files.as_dict(),
+        "shipped_bytes": files.total_bytes,
+        "versions": result.versions,
+        "environment": {"name": request.stage_env.name, "identity": request.stage_env.identity},
+        "request": {
+            "model": shareable_name(request.model),
+            "recipe": export.recipe,
+            "timeout_s": request.timeout_s,
+        },
+        "seconds": seconds,
+        "limitations": limitations,
+    }
+
+
+def _publish(
+    request: VlaOnnxExportRequest,
+    export: VlaOnnxExport,
+    events: EventStream,
+    out: Path,
+    files: FolderDigest,
+    report: Mapping[str, Any],
+    needles: Sequence[bytes],
+) -> None:
+    name = PUBLISH_CHECK.format(recipe=export.recipe)
+    text = json.dumps(report, indent=2, ensure_ascii=False, default=str) + "\n"
+    if any(n in text.encode("utf-8") for n in needles):
+        # A defect here, not in the policy: the report is built from names, not paths.
+        _stop(export.checks, events, Check.unchecked(name, "the report would name a local path"))
+    target = request.dir_for(export.recipe)
+    (out / REPORT_NAME).write_text(text, encoding="utf-8")
+    try:
+        method = rename_no_replace(out, target)
+    except OSError as exc:
+        logger.exception("publishing %s failed", target)
+        _stop(
+            export.checks,
+            events,
+            Check.unchecked(name, f"{target} was not published: {exc}; nothing was published"),
+        )
+    export.folder, export.files = target, files
+    _add(
+        export.checks,
+        events,
+        Check.passed(
+            name, f"{target} ({files.total_bytes:,} bytes in {len(files)} files), by {method}"
+        ),
+    )
+    events.artifact(str(target), name=f"onnx vla {export.recipe}", verified=False)
+
+
+def summarise(result: VlaOnnxExportResult) -> list[str]:
+    lines = [
+        f"outcome: {result.outcome.value}",
+        f"  {result.request.model} ({result.policy or 'not a VLA policy'}): ONNX of "
+        f"sample_actions, {', '.join(result.request.recipes)}",
+    ]
+    if result.interface is not None:
+        lines.append(
+            f"  interface: {len(result.interface['camera_keys'])} camera(s) "
+            f"{result.interface['image_hw'][0]}x{result.interface['image_hw'][1]}, language "
+            f"{result.interface['lang_width']} tokens, actions "
+            f"{result.interface['chunk_size']}x{result.interface['max_action_dim']}"
+        )
+    for check in result.checks.checks:
+        if check.outcome is not Outcome.PASSED:
+            lines.append(f"  {check.outcome.value}: {check.name} — {check.detail}")
+    for export in result.exports:
+        if export.files is not None:
+            lines.append(f"  {export.recipe}: {export.files.total_bytes:,} bytes — {export.folder}")
+        parity = export.parity
+        if isinstance(parity, dict) and _number(parity.get("max_abs")):
+            lines.append(
+                f"  {export.recipe}: max |Δ| {parity['max_abs']:.3g}, mean |Δ| "
+                f"{parity.get('mean_abs', float('nan')):.3g} against torch fp32"
+            )
+        for text in export.limitations:
+            lines.append(f"  note: {export.recipe}: {text}")
+        for check in export.checks.checks:
+            if check.outcome is not Outcome.PASSED:
+                lines.append(f"  {check.outcome.value}: {check.name} — {check.detail}")
+    for text in result.limitations:
+        lines.append(f"  note: {text}")
+    if any(e.published for e in result.exports):
+        lines.append(f"  note: {NOT_VERIFIED}")
+    return lines
+
+
+__all__ = [
+    "DEFAULT_TIMEOUT_S",
+    "RECIPES",
+    "VLA_ONNX_SCHEMA",
+    "FileDigest",
+    "VlaConvertError",
+    "VlaOnnxExport",
+    "VlaOnnxExportRequest",
+    "VlaOnnxExportResult",
+    "audit_verdict",
+    "interface_block",
+    "parity_verdict",
+    "resolve_policy",
+    "run_vla_onnx_export",
+    "summarise",
+    "vla_recipe_problem",
+]
+
+
+# Runs inside envs.VLA. Spec: `script_spec`. Writes the answer:
+#   {"ok": true, "versions", "interface", "export_seconds", "scrubbed",
+#    "recipes": {recipe: {"ok": true, "parity", "dtype_audit", "seconds"}
+#                       | {"ok": false, "phase", "reason"}}}
+#   or {"ok": false, "phase": one of TOP_PHASES, "reason", "versions"}; exits 0 once written.
+_EXPORT_SCRIPT = r'''
+"""Export a SmolVLA policy's sample_actions to ONNX, compare it with torch, quantize it."""
+import importlib.metadata
+import json
+import sys
+import time
+import traceback
+
+VERSIONED = ("lerobot", "torch", "transformers", "onnx", "onnxruntime", "onnxscript", "onnx-ir",
+             "numpy", "peft")
+QUANT_PREFIXES = ("QLinear", "DynamicQuantize")
+QUANT_OPS = ("MatMulInteger", "MatMulNBits", "DequantizeLinear")
+FIXED_INPUTS = ("image_mask", "lang_tokens", "lang_mask", "state", "noise")
+# Token ids of the parity inputs are drawn below this, as the probe export drew them.
+TOKEN_BOUND = 1000
+ORT_TYPES = {"tensor(float)": "float32", "tensor(bool)": "bool", "tensor(int64)": "int64"}
+
+
+class Stopped(Exception):
+    def __init__(self, phase, exc):
+        super().__init__(f"{type(exc).__name__}: {exc}\n{traceback.format_exc()[-1500:]}")
+        self.phase = phase
+
+
+def phase(name, fn):
+    try:
+        return fn()
+    except Exception as exc:
+        raise Stopped(name, exc) from exc
+
+
+def versions():
+    out = {}
+    for name in VERSIONED:
+        try:
+            out[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            out[name] = None
+    return out
+
+
+def load(path):
+    import torch
+    from lerobot.configs.policies import PreTrainedConfig
+    from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+
+    # CPU before the weights load: from_pretrained moves the policy to config.device, which a
+    # checkpoint trained on a GPU names, and which on a Mac resolves to mps.
+    config = PreTrainedConfig.from_pretrained(path)
+    config.device = "cpu"
+    policy = SmolVLAPolicy.from_pretrained(path, config=config)
+    policy = policy.eval().to("cpu", torch.float32)
+    policy.config.device = "cpu"
+    return policy
+
+
+def interface(policy):
+    cfg = policy.config
+    # SmolVLA stores the target as (width, height) (modeling_smolvla.prepare_images).
+    width, height = cfg.resize_imgs_with_padding
+    state = cfg.robot_state_feature
+    action = cfg.action_feature
+    return {
+        "camera_keys": list(cfg.image_features),
+        "image_hw": [int(height), int(width)],
+        "lang_width": int(cfg.tokenizer_max_length),
+        "tokenizer": cfg.vlm_model_name,
+        "pad_language_to": cfg.pad_language_to,
+        "state_dim": int(state.shape[0]) if state is not None else None,
+        "action_dim": int(action.shape[0]) if action is not None else None,
+        "max_state_dim": int(cfg.max_state_dim),
+        "max_action_dim": int(cfg.max_action_dim),
+        "chunk_size": int(cfg.chunk_size),
+        "n_action_steps": int(cfg.n_action_steps),
+        "num_steps": int(cfg.num_steps),
+    }
+
+
+def input_names(n_cam):
+    return [*[f"image{i}" for i in range(n_cam)], *FIXED_INPUTS]
+
+
+def draw(torch, iface, generator, full_language):
+    n_cam = len(iface["camera_keys"])
+    height, width = iface["image_hw"]
+    width_lang = iface["lang_width"]
+    images = [torch.rand(1, 3, height, width, generator=generator) * 2 - 1 for _ in range(n_cam)]
+    if full_language:
+        n_tokens = width_lang
+    else:
+        n_tokens = int(torch.randint(1, width_lang + 1, (1,), generator=generator))
+    tokens = torch.randint(0, TOKEN_BOUND, (1, width_lang), generator=generator)
+    lang_mask = torch.arange(width_lang).unsqueeze(0) < n_tokens
+    state = torch.randn(1, iface["max_state_dim"], generator=generator)
+    noise = torch.randn(1, iface["chunk_size"], iface["max_action_dim"], generator=generator)
+    return (*images, torch.ones(1, n_cam, dtype=torch.bool), tokens, lang_mask, state, noise)
+
+
+def wrapper(torch, model, n_cam):
+    class Whole(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.m = model
+
+        def forward(self, *a):
+            images = list(a[:n_cam])
+            mask, lang, lang_mask, state, noise = a[n_cam:]
+            return self.m.sample_actions(images, [mask[:, i] for i in range(n_cam)], lang,
+                                         lang_mask, state, noise=noise)
+
+    return Whole().eval()
+
+
+def all_nodes(model):
+    def walk(nodes):
+        for node in nodes:
+            yield node
+            for attr in node.attribute:
+                if attr.HasField("g"):
+                    yield from walk(attr.g.node)
+                for graph in attr.graphs:
+                    yield from walk(graph.node)
+
+    yield from walk(model.graph.node)
+    for function in model.functions:
+        yield from walk(function.node)
+
+
+def scrub(path):
+    """Drop the exporter's per-node debug records (metadata_props, doc_string): torch 2.15.0
+    writes each node's fx node and Python stack trace there (torch/onnx/_internal/exporter/
+    _core.py:343-348), and a stack trace names the files the traced code came from. The weights
+    file is left as it is."""
+    import onnx
+
+    model = onnx.load(str(path), load_external_data=False)
+    props = docs = 0
+    for node in all_nodes(model):
+        props += len(node.metadata_props)
+        del node.metadata_props[:]
+        if node.doc_string:
+            docs += 1
+            node.doc_string = ""
+    if model.graph.doc_string:
+        docs += 1
+        model.graph.doc_string = ""
+    onnx.save(model, str(path))
+    return {"node_metadata_props": props, "doc_strings": docs}
+
+
+def quantize(src, dst):
+    from onnxruntime.quantization import QuantType, quantize_dynamic
+
+    quantize_dynamic(str(src), str(dst), op_types_to_quantize=["MatMul", "Gemm"],
+                     weight_type=QuantType.QInt8, use_external_data_format=True)
+
+
+def signature(items):
+    return [{"name": i.name, "dtype": ORT_TYPES.get(i.type, i.type),
+             "shape": [d if isinstance(d, int) else str(d) for d in i.shape]} for i in items]
+
+
+def stats(np, pairs):
+    """max and mean |Δ| over every element of `pairs` (got, reference), and the reference's
+    mean magnitude."""
+    diffs = [np.abs(g.astype(np.float64) - r.astype(np.float64)) for g, r in pairs]
+    count = sum(d.size for d in diffs)
+    return {
+        "max_abs": max(float(d.max()) for d in diffs) if diffs else 0.0,
+        "mean_abs": sum(float(d.sum()) for d in diffs) / count if count else None,
+        "reference_mean_abs": (float(np.mean([np.abs(r).mean() for _, r in pairs]))
+                               if pairs else None),
+    }
+
+
+def parity(np, path, names, probes, refs, seed, action_dim):
+    """ORT against torch on the probe inputs. The headline numbers are over the first
+    `action_dim` columns, the action the policy emits (`_get_action_chunk` drops the rest);
+    `padded` keeps the same numbers over the whole max_action_dim-wide output."""
+    import onnxruntime as ort
+
+    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    block = {"ort_inputs": signature(session.get_inputs()),
+             "ort_outputs": signature(session.get_outputs()),
+             "probe_inputs": len(probes), "seed": seed, "action_dims": action_dim}
+    if [i["name"] for i in block["ort_inputs"]] != names or [
+            o["name"] for o in block["ort_outputs"]] != ["actions"]:
+        return block
+    pairs, per_input, finite, shape = [], [], True, None
+    for args, ref in zip(probes, refs):
+        got = session.run(["actions"], dict(zip(names, (a.numpy() for a in args))))[0]
+        shape = list(got.shape)
+        if got.shape != ref.shape:
+            break
+        finite = finite and bool(np.isfinite(got).all())
+        pairs.append((got, ref))
+        one = stats(np, [(got[..., :action_dim], ref[..., :action_dim])])
+        per_input.append({"max_abs": one["max_abs"], "mean_abs": one["mean_abs"],
+                          "language_tokens": int(args[len(names) - 3].sum())})
+    block.update({
+        "shape": shape,
+        "finite": finite,
+        "reference_finite": all(bool(np.isfinite(r).all()) for r in refs),
+        **stats(np, [(g[..., :action_dim], r[..., :action_dim]) for g, r in pairs]),
+        "padded": stats(np, pairs),
+        "per_input": per_input,
+    })
+    return block
+
+
+def audit(path):
+    import collections
+
+    import onnx
+
+    model = onnx.load(str(path), load_external_data=False)
+    by_dtype = collections.Counter(
+        onnx.TensorProto.DataType.Name(t.data_type) for t in model.graph.initializer)
+    ops = collections.Counter(n.op_type for n in all_nodes(model))
+    quant = {op: n for op, n in sorted(ops.items())
+             if op.startswith(QUANT_PREFIXES) or op in QUANT_OPS}
+    return {"initializers_by_dtype": dict(sorted(by_dtype.items())),
+            "quant_ops": sum(quant.values()), "quant_ops_by_type": quant,
+            "unquantized_matmul_gemm": ops.get("MatMul", 0) + ops.get("Gemm", 0),
+            "nodes": sum(ops.values())}
+
+
+def recipe_answer(spec, recipe, np, names, probes, refs, action_dim):
+    from pathlib import Path
+
+    started = time.time()
+    src = Path(spec["dirs"]["fp32"]) / "model.onnx"
+    if recipe == "fp32":
+        path = src
+    else:
+        out = Path(spec["dirs"][recipe])
+        out.mkdir(parents=True, exist_ok=True)
+        path = out / "model.onnx"
+        phase("quantize", lambda: quantize(src, path))
+    block = phase("parity", lambda: parity(np, path, names, probes, refs, spec["seed"],
+                                           action_dim))
+    return {"ok": True, "parity": block, "dtype_audit": phase("audit", lambda: audit(path)),
+            "seconds": time.time() - started}
+
+
+def main(spec):
+    from pathlib import Path
+
+    answer = {"ok": True, "versions": versions(), "recipes": {}}
+    torch = phase("import", lambda: __import__("torch"))
+    np = phase("import", lambda: __import__("numpy"))
+    phase("import", lambda: __import__("onnx"))
+    phase("import", lambda: __import__("onnxruntime"))
+    policy = phase("load", lambda: load(spec["policy"]))
+    iface = phase("interface", lambda: interface(policy))
+    answer["interface"] = iface
+    n_cam = len(iface["camera_keys"])
+    names = input_names(n_cam)
+    generator = torch.Generator().manual_seed(spec["seed"])
+    trace = phase("inputs", lambda: draw(torch, iface, generator, True))
+    probes = phase("inputs", lambda: [draw(torch, iface, generator, False)
+                                      for _ in range(spec["probe_inputs"])])
+    whole = wrapper(torch, policy.model, n_cam)
+
+    def reference():
+        with torch.no_grad():
+            return [whole(*args).numpy() for args in probes]
+
+    refs = phase("reference", reference)
+    fp32 = Path(spec["dirs"]["fp32"])
+    fp32.mkdir(parents=True, exist_ok=True)
+
+    def export():
+        with torch.no_grad():
+            torch.onnx.export(whole, trace, str(fp32 / "model.onnx"), dynamo=True,
+                              opset_version=spec["opset"], external_data=True,
+                              input_names=names, output_names=["actions"])
+
+    started = time.time()
+    phase("export", export)
+    answer["export_seconds"] = time.time() - started
+    answer["scrubbed"] = phase("export", lambda: scrub(fp32 / "model.onnx"))
+    for recipe in spec["recipes"]:
+        try:
+            answer["recipes"][recipe] = recipe_answer(
+                spec, recipe, np, names, probes, refs,
+                iface["action_dim"] or iface["max_action_dim"])
+        except Stopped as exc:
+            answer["recipes"][recipe] = {"ok": False, "phase": exc.phase, "reason": str(exc)}
+    return answer
+
+
+if __name__ == "__main__":
+    spec = json.load(open(sys.argv[1], encoding="utf-8"))
+    try:
+        answer = main(spec)
+    except Stopped as exc:
+        answer = {"ok": False, "phase": exc.phase, "reason": str(exc), "versions": versions()}
+    with open(spec["answer"], "w", encoding="utf-8") as f:
+        json.dump(answer, f)
+'''
