@@ -145,8 +145,8 @@
   `measurements.<side>.reasoning_removed`, including generations that never
   closed it.
 - **The candidate runs on CPU unless you pass `--backend gpu`, or `--backend npu`
-  for a file `convert litertlm --npu` compiled (an ONNX folder runs on the provider
-  it was built for); the reference resolves its own device, and your users run on a
+  for a file `convert litertlm --npu` compiled (an ONNX folder takes its provider's
+  backend: a `cpu-*` folder the CPU, a `cuda-*` or `webgpu-*` one `--backend gpu`); the reference resolves its own device, and your users run on a
   phone.** On one Snapdragon
   Galaxy S24 (`SC-51E`), the `dynamic_wi8_afp32` bundle on the device's CPU
   scored 0.8703 ±0.026 on the 640 held-out rows against 0.8906 for the cloud

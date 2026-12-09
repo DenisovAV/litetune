@@ -6,7 +6,7 @@
 |---|---|---|---|
 | `.litertlm` ([`convert litertlm`](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)) | [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) | [`flutter_edge_ai`](https://pub.dev/packages/flutter_edge_ai) with [`flutter_edge_ai_litertlm`](https://pub.dev/packages/flutter_edge_ai_litertlm) (formerly flutter_gemma) | CPU, GPU; an NPU for a file compiled for one ([NPU targets](formats.md#npu-targets)) |
 | ONNX folder ([`convert onnx`](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | [onnxruntime-genai](https://github.com/microsoft/onnxruntime-genai) | [`flutter_edge_ai_onnx`](https://pub.dev/packages/flutter_edge_ai_onnx) reads the layout; no folder has been run in it | CPU, CUDA, WebGPU: the providers litetune builds a folder for |
-| `.lora.tflite` on a base `convert litertlm --lora-slots` exported ([LoRA files](formats.md#lora-files-on-one-base)) | LiteRT-LM 0.20.0: Google's PyPI wheel, or the native libraries of litertlm_dart 0.20.1; a build from the public v0.20.0 source does not apply the file | through litertlm_dart 0.20.1, measured in a Flutter app on one phone | CPU, and that phone's GPU; `verify --lora-file` measures the CPU only |
+| `.lora.tflite` on a base `convert litertlm --lora-slots` exported ([LoRA files](formats.md#lora-files-on-one-base)) | LiteRT-LM 0.20.0's PyPI wheel, or litertlm_dart 0.20.1's native libraries (LiteRT-LM 0.20.1 with a LoRA backport); a build from the public v0.20.0 source does not apply the file | through litertlm_dart 0.20.1, measured in a Flutter app on one phone with q, k, v, o files on bases with attention slots only | CPU, and that phone's GPU, for those files; `verify --lora-file` measures the CPU only |
 
 To try a `.litertlm` on a phone without writing an app, Google's
 [AI Edge Gallery](https://github.com/google-ai-edge/gallery) loads the file.
@@ -74,7 +74,7 @@ tries) or the runtime reports "Can not find OpenCL library on this device":
 in that case it is the missing declaration, not the device — though the
 same string covers devices with no public OpenCL at all. Set an output cap
 and a `maxNumTokens`: a bundle's KV cache is 4096 (a base with LoRA slots 2048 by
-default, an LLM bundle compiled for an NPU 1024) and a run that does not stop fills it (13 of 20 GPU rows ran to 3,500 `<pad>` tokens and 53 s each
+default, an LLM bundle compiled for an NPU 1024 by default) and a run that does not stop fills it (13 of 20 GPU rows ran to 3,500 `<pad>` tokens and 53 s each
 before the fp32 fix; capping at 1024 cut that to 6 s by cutting the garbage,
 not by fixing it). And give `EngineConfig.cacheDir` a writable directory.
 
@@ -121,9 +121,10 @@ arrives as one (`fc_parser.rs`). Read it as a number either way.
 
 flutter_edge_ai_litertlm uses this path for FunctionGemma on a `.litertlm`: it hands
 the runtime the declarations (`_nativeTools` in
-`lib/src/adapter/ffi_inference_model.dart`, read in 1.22.2), and the litertlm_dart it
-pins, 0.20.0+4, creates the conversation with constrained decoding on whenever tools
-are set (`lib/src/ffi/litert_lm_client.dart`), so the grammar-on number is its path. Under its former name it took this path from
+`lib/src/adapter/ffi_inference_model.dart`, read in 1.23.1), and the litertlm_dart it
+takes, 0.20.1+1 or later 0.20.x, creates the conversation with constrained decoding on
+whenever tools are set (`lib/src/ffi/litert_lm_client.dart`, read in 0.20.1+1), so the
+grammar-on number is its path. Under its former name it took this path from
 flutter_gemma core 1.8.4 with `flutter_gemma_litertlm` 1.7.1; releases before core
 1.8.4 rendered FunctionGemma's declarations in Dart and are not served the way it is
 measured. `flutter_gemma_litertlm` 1.8.0 shipped LiteRT-LM 0.17.1;

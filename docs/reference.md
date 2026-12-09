@@ -89,7 +89,7 @@ for the float reference, so it runs on 3.11 and 3.12, on 3.13 on Linux x86_64 on
 
 Each of `tune`, `convert litertlm`, `convert onnx`, `verify` and `towers` builds its environment on
 first use and caches it, and so does `bundle` for a decision model or a LoRA file, which writes its
-section in the export environment. The main ones, measured on macOS:
+section in the export environment. Measured on macOS:
 
 | stage | pulls | size |
 |---|---|---|
@@ -97,7 +97,8 @@ section in the export environment. The main ones, measured on macOS:
 | `tune` | `torch`, `transformers`, `peft` | 588 MB |
 | `convert litertlm` | the `litert-torch` export toolchain | **1.6 GB** |
 | `prepare`, and `bundle` of any other model | nothing | — |
-| `bundle` of a decision model or a LoRA file, `towers` | the export environment (`bundle`) or the runtime's (`towers`) | as for `convert litertlm` and `verify` |
+| `bundle` of a decision model or a LoRA file | the export environment | as for `convert litertlm` |
+| `towers` | the runtime environment alone, the candidate's half of `verify`'s | part of `verify`'s |
 | `convert onnx` | onnxruntime-genai and the builder's toolchain (`torch`, `transformers`, `onnx`) | not measured |
 | `verify` of a `cpu-*` folder | onnxruntime-genai's runtime, plus `tune`'s environment for the reference | not measured |
 | `verify` of a `webgpu-*` folder | an environment of its own: the `cpu-*` one's pins plus the `onnxruntime-ep-webgpu` plugin | not measured |
@@ -332,10 +333,10 @@ why there are five and not two.
 | | `verify` | `prepare` / `tune` / `convert` | `bundle` |
 |---|---|---|---|
 | **0** | passed | passed | passed |
-| **1** | failed: the converted model failed its smoke check, cost more than the threshold you set, or failed a gate (agreement, float twin, no certifiable abstain threshold) | failed | failed |
+| **1** | failed: the converted model failed its smoke check, cost more than the threshold you set, or failed a gate (a decision's agreement, abstain rule or certifiable abstain threshold; an embedding file's gate) | failed | failed |
 | **2** | inconclusive: the measurement cannot tell | — | **the default** |
 | **3** | nothing established: no labelled data, or a difference that cannot be attributed | — | carried in |
-| **4** | could not check — a harness fault, a bad command line, or a refused request | same | same |
+| **4** | could not check — a harness fault (a float twin that disagrees with the reference among them), a bad command line, or a refused request | same | same |
 
 **4 is not a failure of the model.** It means no answer could be obtained: a
 missing shared library, a malformed input, a killed process — or a command line

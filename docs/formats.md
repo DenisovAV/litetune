@@ -541,7 +541,7 @@ litetune convert litertlm --model ./tuned/model --output-dir ./out --npu SM8750 
 
 ```
 litetune verify --model ./out/npu-SM8750/model.litertlm --reference ./tuned/model \
-  --data ./prepared/heldout.jsonl --scorer exact-text --backend npu
+  --data ./data/heldout.jsonl --scorer exact-text --backend npu
 ```
 
 The phone, the runner build and the clean-up are those of

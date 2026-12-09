@@ -34,11 +34,10 @@ void main() {
     expect(names, ['LiteRT-LM', 'onnxruntime-genai']);
     final onnxNote = RuntimesStrip.runtimes.last.$2;
     expect(onnxNote, contains('convert onnx'));
-    // A folder per execution provider (`onnx_convert.EXECUTION_PROVIDERS`).
-    for (final provider in ['CPU', 'CUDA', 'WebGPU']) {
-      expect(onnxNote, contains(provider));
-      expect(Formats.onnx, contains(provider));
-    }
+    // A folder per execution provider (`onnx_convert.EXECUTION_PROVIDERS`),
+    // named as one list.
+    expect(onnxNote, contains('CPU, CUDA or WebGPU'));
+    expect(Formats.onnx, contains('(CPU, CUDA, WebGPU)'));
     // The headline names neither (the owner's wording); the strip under it
     // names both.
     for (final text in [kLandingDescription, kSummary]) {
