@@ -149,7 +149,7 @@ const String kDocsOverviewDescription =
 const Map<String, String> kDocsTitles = {
   'data': 'Training data for litetune: row format and held-out split',
   'models': 'Models and inputs litetune takes: LLMs, pictures, audio',
-  'tasks': 'Text, tool calling and decisions — what litetune tunes for',
+  'tasks': 'Text, JSON, tool calls, decisions: what litetune tunes for',
   'formats': 'What litetune ships: .litertlm, ONNX, LoRA files, NPU',
   'apps': 'Load a litetune model in your app: runtimes and setup',
   'verify': 'What litetune verify checks against the float model',
@@ -165,8 +165,8 @@ const Map<String, String> kDocsDescriptions = {
       'Which language models each litetune path accepts, EmbeddingGemma 2 as '
       'an embedding model, and rows that carry a picture or an audio clip.',
   'tasks':
-      'What a model tuned with litetune does: prompt to completion, tool '
-      'calling through the runtime, and decisions among a fixed list of '
+      'What a model tuned with litetune does: prompt to completion, JSON by '
+      'a schema, tool calls through the runtime, and decisions among fixed '
       'options.',
   'formats':
       'The .litertlm bundle and its quantization recipes, ONNX folders for '

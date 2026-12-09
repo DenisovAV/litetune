@@ -8,7 +8,7 @@ import '../../docs/docs_index.dart';
 /// runs).
 ///
 /// Each row names only what litetune does and links the docs page that says
-/// how: `/docs/tasks`, *What the model does* (tool calling, decisions,
+/// how: `/docs/tasks`, *What the model does* (structured output, tool calling, decisions,
 /// EmbeddingGemma 2's decider), and `/docs/models`, *What you start from:
 /// models and inputs* (pictures for Gemma 4 E2B and EmbeddingGemma 2, 16 kHz
 /// WAV clips for Gemma 4 E2B). No scores, as on every card: those are on
@@ -20,7 +20,8 @@ class Tasks extends StatelessComponent {
   static const heading = 'What you can tune it for: tasks and inputs';
 
   static const tasks =
-      'any prompt → completion; tool calling through the runtime, on '
+      'any prompt → completion; JSON a schema describes, such as fields '
+      'extracted from text; tool calling through the runtime, on '
       'FunctionGemma; decisions, '
       'one of a fixed list of options, on a language model (abstention '
       'included) or on EmbeddingGemma 2';

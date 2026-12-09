@@ -1297,9 +1297,11 @@ def _add_bundle(sub) -> None:
         "--declarations",
         type=Path,
         help=(
-            "tool declarations JSON. Required, except for a decision model, and refused with "
-            "--lora-file: when --verify-manifest measured a decision, the bundle carries its "
-            "decision section instead, if verify passed or was inconclusive"
+            "tool declarations JSON. Required, except for a decision or a structured-output "
+            "model, and refused with --lora-file: when --verify-manifest measured a decision, "
+            "the bundle carries its decision section instead, if verify passed or was "
+            "inconclusive; when it measured rows that give a schema, the contract carries the "
+            "schema"
         ),
     )
     bundle.add_argument(

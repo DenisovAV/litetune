@@ -17,7 +17,7 @@ A bare string is the answer itself:
 {"prompt": "classify the sentiment: it was fine", "target": "neutral"}
 ```
 
-Two shapes rather than a target plus a `--target-kind`, because those two could
+These two shapes rather than a target plus a `--target-kind`, because those two could
 disagree and a shape cannot disagree with itself. Match it with `--scorer` when
 you get to `verify`.
 

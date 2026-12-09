@@ -2173,6 +2173,72 @@ measurement could see, because the text scorer finds `call:` anywhere:
 - Without declarations in the prompt the text path measures nothing useful for
   this model: the reference itself degenerated on 50 of 640 generations.
 
+## Structured output: JSON by a schema
+
+Amazon MASSIVE 1.1, en-US (CC BY 4.0): each utterance becomes a row whose
+target is `{"intent": ..., "<slot type>": [values]}`, under one schema — the 60
+intents as an `enum`, the 55 slot types as optional arrays of strings,
+`additionalProperties: false`. 11,514 training rows; `prepare --heldout-size 640
+--seed 0` held out 640, the same rows for both models (split `01ddc4e2bacba16b`).
+Each model LoRA-tuned one epoch in float32 on a T4, `runtime_rendered`, then
+converted and measured against its own tuned float reference (transformers on
+cuda) by `verify` with the `json-schema` scorer; every candidate on LiteRT-LM
+0.20.0's CPU backend, an Intel Xeon at 2.30GHz with 8 cores. One run per row of
+the tables, 2026-12-09.
+
+`google/gemma-3-270m-it`:
+
+| candidate | exact match | schema-valid | fields | cost against the reference | constrained: exact match | constrained: cost |
+|---|---|---|---|---|---|---|
+| Float reference | 0.5969 | 0.9953 | 0.7743 | | | |
+| float32 `.litertlm` | 0.5969 | 0.9953 | 0.7743 | 0.0000 *(no discordant row)* | 0.5969 | 0.0000 *(no discordant row)* |
+| `dynamic_wi8_afp32` | 0.5969 | 0.9922 | 0.7791 | 0.0000 ±0.0184 *(unresolved, 36 discordant)* | 0.5938 | +0.0031 ±0.0173 *(unresolved, 32)* |
+| int8 base + LoRA file | 0.5922 | 0.9953 | 0.7743 | +0.0047 ±0.0171 *(unresolved, 31)* | 0.5891 | +0.0078 ±0.0165 *(unresolved, 29)* |
+
+`Qwen/Qwen2.5-0.5B-Instruct`:
+
+| candidate | exact match | schema-valid | fields | cost against the reference | constrained: exact match | constrained: cost |
+|---|---|---|---|---|---|---|
+| Float reference | 0.6156 | 0.9953 | 0.7823 | | | |
+| float32 `.litertlm` | 0.6156 | 0.9953 | 0.7823 | 0.0000 *(no discordant row)* | 0.6063 | +0.0094 ±0.0137 *(unresolved, 20)* |
+| `dynamic_wi8_afp32` | 0.6266 | 0.9969 | 0.7846 | −0.0109 ±0.0119 *(unresolved, 15)* | 0.6172 | −0.0016 ±0.0153 *(unresolved, 25)* |
+| int8 base + LoRA file | 0.6156 | 0.9953 | 0.7838 | 0.0000 ±0.0123 *(unresolved, 16)* | 0.6156 | 0.0000 ±0.0156 *(unresolved, 26)* |
+
+Exact match is the same JSON value as the target once keys are sorted; the
+95 % intervals of the exact-match proportions are ±0.038. "Fields" is the share
+of the targets' top-level fields given back with the same value. Every verify
+passed; no `--max-conversion-cost` was set, so the cost gate was not applied.
+
+### What the run established that the tables do not show
+
+- **Constrained, every reply conforms; nothing else moved.** With the reply
+  held to the schema by LiteRT-LM's llguidance provider, schema-valid was
+  1.0000 in all six runs, and no change in exact match against the same
+  candidate unconstrained resolved. Unconstrained, the 270M float32 model wrote
+  three replies the schema rejects — an intent or a slot type that does not
+  exist (`play_crime`, `time_of_day`); constrained it picked existing ones, and
+  all three were still wrong.
+- **On Qwen2.5 the constraint takes away the spaces.** Unconstrained, every
+  reply of both models carries the `", "` and `": "` it was trained on.
+  Constrained, Gemma 3 270M's float32 replies were byte-identical to its
+  unconstrained ones on 635 of 640 rows, spacing kept on all 640; Qwen2.5's kept
+  it on none of 640 in any of its three runs — `{"intent":"play_music"}` — while
+  spaces inside string values stayed. The values still parse.
+- **The bundles carry the schema as trained.** Both `contract.json` files and
+  both LoRA files' `generation.structured_output` give the schema in the rows'
+  property order, hashing to the digest `tune` recorded beside the checkpoint
+  (`sha256:e333b81a…`).
+- **Where the misses are.** Of the 258 rows the 270M float32 model got wrong,
+  112 had the wrong intent and 146 the right intent with a wrong slot.
+
+### Limitations carried by these numbers
+
+- One dataset, two models, one seed each; CPU only. No constrained run was taken
+  on a GPU or an NPU.
+- The reference runs on cuda and the candidates on a CPU, as every manifest
+  records; the float32 rows agree with the reference on all 640 rows regardless.
+- The untuned bases were not measured, so no training gain is reported.
+
 ## Decisions: a model that chooses among options
 
 `google/gemma-3-270m-it` at `ac82b4e8`, trained to answer a question about a

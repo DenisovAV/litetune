@@ -36,6 +36,7 @@ void main() {
     // The three tasks the row names, each a section of the file.
     expect(tasks, contains('Text in, text out'));
     expect(tasks, contains('Tool calling through the runtime'));
+    expect(tasks, contains('Structured output: JSON by a schema'));
     expect(
       tasks.any((h) => h.startsWith('Decisions on EmbeddingGemma 2')),
       isTrue,

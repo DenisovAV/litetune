@@ -94,7 +94,8 @@ class Formats extends StatelessComponent {
   /// `/llms.txt` says the same.
   static const loraFile =
       'a .lora.tflite adapter, which LiteRT-LM attaches per '
-      'session to one shared .litertlm base: text and decisions for '
+      'session to one shared .litertlm base: text, JSON by a schema and '
+      'decisions for '
       'FunctionGemma 270M, Gemma 3 270M/1B, Qwen3, Qwen2.5, MiniCPM5, Qwen3.5 '
       'and Gemma 4 E2B, tool calls through the runtime for FunctionGemma, '
       'pictures and audio clips for Gemma 4 E2B';
