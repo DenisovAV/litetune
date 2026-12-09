@@ -5,7 +5,7 @@ Newest first. Full notes for each release are on
 
 ## Unreleased
 - LoRA files on one base are no longer marked experimental (#168).
-- Rename a `schema` field in your rows that is not a JSON Schema: rows that give one are now structured output, prepared, scored by `json-schema` and measured with the reply constrained to the schema, and the bundle carries the schema (#???).
+- Rename a `schema` field in your rows that is not a JSON Schema: rows that give one are now structured output, prepared, scored by `json-schema` and measured with the reply constrained to the schema, and the bundle carries the schema (#171).
 
 ## 0.11.1 — 2026-12-09
 - Export a Gemma 4 E2B base again with `convert litertlm --lora-slots`, and convert its adapters for it, to send it audio clips: the base now carries the audio encoder beside the vision one; `verify --lora-file` and `bundle --lora-file` now take text, tool calls, pictures and audio clips as well as decisions, and `tune --delivery adapter` takes rows with a picture or a clip on Gemma 4 E2B (#166).
