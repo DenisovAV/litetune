@@ -50,9 +50,9 @@ void main() {
 
   test('the LoRA file output is scoped as docs/formats.md scopes it', () {
     expect(Formats.heading, contains('.lora.tflite'));
-    // Each task with the families it was measured on, and experimental as the
-    // section's heading says.
-    expect(Formats.loraFile, contains('experimental'));
+    // Each task with the families it was measured on, and no longer marked
+    // experimental.
+    expect(Formats.loraFile, isNot(contains('experimental')));
     expect(
       Formats.loraFile,
       contains('tool calls through the runtime for FunctionGemma'),

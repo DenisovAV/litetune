@@ -3877,7 +3877,7 @@ adapter used for the first time took 70 ms (median), with one already used 51 ms
 session without one. Peak resident memory (`ru_maxrss`, a high-water mark) rose by 2.6, 5.6 and
 6.9 MiB as each adapter was first used, and did not grow over rounds 1 to 3 (about +0.05 MiB).
 
-**Adapters on the MLP too (experimental).** LiteRT-LM 0.20.0 binds a LoRA input by name and
+**Adapters on the MLP too.** LiteRT-LM 0.20.0 binds a LoRA input by name and
 byte size only and never checks the layer number in its name, so `convert --lora-slot-targets
 all` adds gate, up and down slots named `lora_atten_q_{a,b}_prime_weight_<1000|2000|3000 +
 layer>`, and the PyPI wheel binds them. This is undocumented behaviour (asked upstream as

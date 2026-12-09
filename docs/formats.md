@@ -271,7 +271,7 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   bytes by one quantization step. On those 20 rows the Windows int8 folder answered one
   row differently from the Mac's.
 
-## LoRA files on one base (experimental)
+## LoRA files on one base
 
 Instead of one `.litertlm` per task, a task can ship as a small LoRA file that
 LiteRT-LM 0.20.0 attaches per session to one shared base: a decision, text in and

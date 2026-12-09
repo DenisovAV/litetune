@@ -3,6 +3,9 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
+## Unreleased
+- LoRA files on one base are no longer marked experimental (#168).
+
 ## 0.11.1 — 2026-12-09
 - Export a Gemma 4 E2B base again with `convert litertlm --lora-slots`, and convert its adapters for it, to send it audio clips: the base now carries the audio encoder beside the vision one; `verify --lora-file` and `bundle --lora-file` now take text, tool calls, pictures and audio clips as well as decisions, and `tune --delivery adapter` takes rows with a picture or a clip on Gemma 4 E2B (#166).
 - Point `verify --model` at `<output-dir>/cpu-int8` where it was `<output-dir>/int8`: `convert onnx` now builds fp32, fp16, int8 and int4 into a folder per execution provider each works on (`cpu-`, `cuda-`, `webgpu-`), `verify --backend gpu` measures the CUDA and WebGPU ones, and `convert litertlm --recipe` takes fp32, fp16, int8 and int4, `--npu` int8 and int4 (#165).
