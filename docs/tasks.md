@@ -5,7 +5,7 @@ model that picks one of a fixed list of options — as its own `.litertlm`, abst
 included, or on EmbeddingGemma 2, an embedding model, where abstaining is the app's
 calibration and `verify` reports it ungated. Text and decisions, FunctionGemma's tool
 calls and Gemma 4 E2B's pictures and audio clips can also ship as a [LoRA file on a
-shared base](formats.md#lora-files-on-one-base-experimental). Robot actions are not a task litetune
+shared base](formats.md#lora-files-on-one-base). Robot actions are not a task litetune
 0.11.1 has: [Not built yet](limitations.md#not-built-yet).
 
 ## Text in, text out

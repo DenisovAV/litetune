@@ -140,14 +140,14 @@ What each path accepts, as the code stands; the columns and the conditions are e
 | Gemma 3 270M | [yes][measurements/a-second-family-and-the-second-scorer] | yes | yes | attention, MLP | yes | no | no |
 | Gemma 3 1B | [yes][measurements/the-same-family-four-times-the-size] | yes | yes | attention, MLP | no | no | no |
 | Gemma 4 E2B | [yes][measurements/a-third-family-and-the-marker-the-vocabulary-did-not-know] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention only | no ([why][limitations/known-to-be-broken]) | `google/gemma-4-E2B-it` only | `google/gemma-4-E2B-it` only |
-| Gemma 4 E4B | no | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base-experimental]) | no ([why][limitations/known-to-be-broken]) | no | no |
+| Gemma 4 E4B | no | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no ([why][limitations/known-to-be-broken]) | no | no |
 | Qwen3 0.6B | [yes][measurements/a-fourth-family-and-the-first-that-is-not-gemma] | yes | yes | attention, MLP | yes | no | no |
 | Qwen3 1.7B | [yes][measurements/the-two-qwen-families-one-size-up] | yes | yes | attention, MLP | no | no | no |
 | Qwen2.5 0.5B Instruct | [yes][measurements/a-fifth-family-and-the-first-where-channelwise-four-bits-answered] | yes | yes | attention, MLP | yes | no | no |
 | Qwen2.5 1.5B Instruct | [yes][measurements/the-two-qwen-families-one-size-up] | yes | yes | attention, MLP | no | no | no |
 | Qwen 3.5 | [0.8B and 2B][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | no | no | no |
 | MiniCPM5 1B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | yes | no | no |
-| Granite 4.1 3B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | no | refused ([why][formats/lora-files-on-one-base-experimental]) | no | no | no |
+| Granite 4.1 3B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | no | refused ([why][formats/lora-files-on-one-base]) | no | no | no |
 
 ## Docs
 
@@ -193,7 +193,7 @@ anchor, so here is where each one is now:
 | Other flags that decide something | [docs/reference.md][reference/other-flags-that-decide-something] |
 | Tool calling through the runtime | [docs/tasks.md][tasks/tool-calling-through-the-runtime] |
 | Decisions: a model that chooses among options | [docs/tasks.md][tasks/decisions-a-model-that-chooses-among-options] |
-| Decisions as LoRA files on one base (experimental) | [docs/formats.md][formats/lora-files-on-one-base-experimental] |
+| Decisions as LoRA files on one base (experimental) | [docs/formats.md][formats/lora-files-on-one-base] |
 | Decisions on EmbeddingGemma 2: an embedding model fine-tuned for your options | [docs/tasks.md][tasks/decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options] |
 | On a Qualcomm NPU: `convert --npu` | [docs/formats.md][formats/on-a-qualcomm-npu-convert-litertlm---npu] |
 | On an Intel NPU: `convert --npu PTL\|LNL` and `verify --backend npu` | [docs/formats.md][formats/on-an-intel-npu-convert-litertlm---npu-ptllnl-and-verify---backend-npu] |
@@ -220,7 +220,7 @@ anchor, so here is where each one is now:
 [formats/a-litertlm-bundle-for-litert-lm-convert-litertlm]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm
 [formats/a-tool-calling-model-and-the-bundle-step]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#a-tool-calling-model-and-the-bundle-step
 [formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx
-[formats/lora-files-on-one-base-experimental]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#lora-files-on-one-base-experimental
+[formats/lora-files-on-one-base]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#lora-files-on-one-base
 [formats/gemma-4-towers-drop-them-or-take-them-from-another-bundle]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#gemma-4-towers-drop-them-or-take-them-from-another-bundle
 [formats/measuring-it-on-the-phone-verify---backend-npu]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#measuring-it-on-the-phone-verify---backend-npu
 [formats/on-a-qualcomm-npu-convert-litertlm---npu]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#on-a-qualcomm-npu-convert-litertlm---npu
