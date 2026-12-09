@@ -495,10 +495,13 @@ class _ConstrainableBackend(LiteRtLmBackend):
     # by default every reply stopped well inside the cap. `None` entries are
     # rows the driver reported no count for.
     held_tokens: tuple[int | None, ...] | None = None
+    caps: list[Any] | None = None
 
     def generate(self, prompts, events=None):
         if self.seen is not None:
             self.seen.append(self.response_schema)
+        if self.caps is not None:
+            self.caps.append(self.max_output_tokens)
         texts = self.held if self.response_schema is not None else self.free
         if self.response_schema is not None:
             counts = self.held_tokens or tuple(1 for _ in prompts)
@@ -1794,3 +1797,14 @@ def test_verify_refuses_plain_rows_against_a_contract_with_a_schema(
     )
     assert manifest["status"] == "failed_harness"
     assert any("and the held-out rows give none" in c["detail"] for c in manifest["checks"])
+
+
+def test_the_constrained_backend_is_sent_the_cap(tmp_path, capsys, write_split, backends):
+    rows = [row(i) for i in range(4)]
+    right = _answers(rows)
+    caps: list[Any] = []
+    candidate = _runtime_candidate(tmp_path, right, right)
+    candidate.caps = caps
+    backends(candidate, FakeBackend(texts=right, prompt_mode=PromptMode.RUNTIME_RENDERED))
+    _verify(tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered")
+    assert caps == [None, CAP]
