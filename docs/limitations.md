@@ -303,5 +303,5 @@ output.
 - **No library API**, and no single `run` command.
 - **Robot actions (VLA).** A vision-language-action task — a policy such as
   SmolVLA that turns camera images, robot state and an instruction into actions —
-  is in development and is not in 0.11.0: no subcommand or flag takes such a
+  is in development and is not in 0.11.1: no subcommand or flag takes such a
   model, and nothing about one has been measured.
