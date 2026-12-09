@@ -410,7 +410,7 @@ the same form.
   task through a file"): text on banking77 for FunctionGemma 270M, Gemma 3 270M and
   1B, Qwen3-0.6B, Qwen2.5-0.5B-Instruct, MiniCPM5-1B, Qwen3.5-0.8B and Gemma 4 E2B;
   FunctionGemma 270M's tool calls on mobile-actions; decisions on emotion for the
-  same models, Qwen3.5-0.8B's not yet by the abstain rule `verify` now applies; Gemma 4 E2B's pictures on beans and audio clips on Speech Commands.
+  same models; Gemma 4 E2B's pictures on beans and audio clips on Speech Commands.
   Not measured: the larger sizes the rules accept (Qwen3 1.7B, Qwen2.5 1.5B) as
   files; files on the seven projections on a GPU, an NPU or in an app; tool
   calls, pictures and audio clips through a file anywhere but the wheel on a CPU;

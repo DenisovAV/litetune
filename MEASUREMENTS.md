@@ -4248,7 +4248,7 @@ Decisions (emotion, the split above) as LoRA files, by the abstain rule of #163 
 | Qwen3-0.6B | passed | passed | passed |
 | Qwen2.5-0.5B-Instruct | passed | passed | passed |
 | MiniCPM5-1B | passed | passed | passed |
-| Qwen3.5-0.8B | not yet run by this rule | not yet run by this rule | not yet run by this rule |
+| Qwen3.5-0.8B | passed | passed | passed |
 | Gemma 4 E2B | passed | passed | passed |
 
 FunctionGemma 270M's failure is the reference's own: no abstain threshold on its calibration rows could
