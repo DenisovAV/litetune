@@ -95,8 +95,8 @@ void main() {
     expect(WhatItDoes.prepareDescription, isNot(contains('drops')));
     expect(WhatItDoes.convertDescription, contains('LiteRT-LM'));
     expect(Hero.description, contains('phones, laptops, boards and robots'));
-    // The browser is a text-only preview with no LoRA; the headline names none
-    // and promises no device in general.
+    // The browser is a preview in flutter_edge_ai with no LoRA for a
+    // .litertlm; the headline names none and promises no device in general.
     expect(
       Hero.description,
       isNot(
@@ -141,11 +141,30 @@ void main() {
     for (final place in WhereToRun.liteRt) {
       expect(place.name, isNot(contains('onnx')), reason: place.name);
     }
-    // Links go to the projects' own pages only.
+    // Google's APIs that load a .litertlm, each with its own card.
+    expect(
+      names,
+      containsAll([
+        'LiteRT-LM for Python',
+        'LiteRT-LM C API',
+        'LiteRT-LM for C++',
+        'LiteRT-LM for Kotlin',
+        'LiteRT-LM for Swift',
+        'LiteRT-LM for the web',
+      ]),
+    );
+    // The C API archive is on the v0.20.1 release; v0.20.2 has none.
+    final cApi = WhereToRun.liteRt.firstWhere(
+      (place) => place.name == 'LiteRT-LM C API',
+    );
+    expect(cApi.href, endsWith('/releases/tag/v0.20.1'));
+    expect(cApi.note, contains('v0.20.1 release'));
+    // Links go to the projects' own pages only. Google's LiteRT-LM guides
+    // live on developers.google.com; ai.google.dev answers them with a 301.
     const official = {
       'flutteredge.ai',
       'pub.dev',
-      'ai.google.dev',
+      'developers.google.com',
       'github.com',
     };
     for (final place in [...WhereToRun.liteRt, ...WhereToRun.onnx]) {
@@ -166,8 +185,16 @@ void main() {
           reason: place.href,
         );
       }
-      // The owner's rule for cards: no score anywhere.
-      expect(place.note, isNot(matches(RegExp(r'\d\.\d|%'))));
+      if (uri.host == 'developers.google.com') {
+        expect(uri.path, startsWith('/edge/litert-lm/'), reason: place.href);
+      }
+      // The owner's rule for cards: no score anywhere. A release tag such as
+      // v0.20.1 names a version, not a score, so it is taken out first.
+      expect(
+        place.note.replaceAll(RegExp(r'\bv\d+(\.\d+)+'), ''),
+        isNot(matches(RegExp(r'\d\.\d|%'))),
+        reason: place.name,
+      );
     }
     // LoRA only where it was run: litertlm_dart, the Python package, the C API.
     final withLora = {

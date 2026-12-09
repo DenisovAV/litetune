@@ -4259,18 +4259,6 @@ FunctionGemma 270M's failure is the reference's own: no abstain threshold on its
 be certified, so all three fail together. Gemma 3 270M's int8 file gave the reference's top option on
 0.990 of 200 rows and its answer, abstentions included, on 0.945, under the 0.95 the gate asks.
 
-**Through the C API in LiteRT-LM's release.** Measured 2026-12-09. Google's LiteRT-LM v0.20.1
-release on GitHub carries `litert_lm_c_api-1.1.0.zip`, prebuilt C API libraries for Android, Linux,
-macOS and Windows. Its macOS arm64 library, driven through the C API (rank 16 on the engine, the
-file on each session's config), took the float32 slotted Gemma 3 270M base above and its q, k, v, o
-adapter. On four held-out emotion rows a session with the file scored the six options up to 13.5
-nats away from a session without it, a second session without it scored as the first did, and the
-greedy answers with the file began with an option's id where those without it were prose or blank. On
-the Mac's CPU (one thread) and its GPU (fp32 activations; the process's GPU time grew), every score and answer, with
-the file and without, was the one the library inside Google's PyPI wheel 0.20.0 gave through the
-same calls on that backend, bit for bit; CPU and GPU were within 3.5e-5 nats of each other. The
-archive's other libraries were not run.
-
 **In an app, through litertlm_dart 0.20.1.** Measured 2026-12-05. litertlm_dart 0.20.1 from
 pub.dev fetches the native build `native-v0.20.1`: LiteRT-LM v0.20.1 with that package's
 patches, among them a backport of LiteRT-LM PR #2508 that loads a text LoRA. litetune 0.10.3
@@ -4329,11 +4317,27 @@ directory, int8 answers ran, identical with the runtime's default activations an
 Per row on the phone, int8, answers took 188 ms (adapter) and 185 ms (merged) on the CPU, and
 232 ms and 251 ms with the adapter on the GPU (float32 and default activations).
 
-This run adds a phone's GPU to what the paragraph before it lists as not measured. Still not
-measured: the NPU and a runtime built from the public source (both as that paragraph says;
+This run adds a phone's GPU to the list above that begins "Not measured: GPU, NPU". Still not
+measured: the NPU and a runtime built from the public source (both as that list says;
 litertlm_dart 0.20.1 also refuses an adapter on an NPU engine before any native call), iOS,
-litertlm_dart on Windows or Linux, a Mac's GPU, Gemma 3 1B and FunctionGemma on a Mac or through
-litertlm_dart, float32 answers on a phone's GPU, and ranks other than 16.
+litertlm_dart on Windows or Linux, a Mac's GPU through litertlm_dart, Gemma 3 1B and FunctionGemma
+on a Mac or through litertlm_dart, float32 answers on a phone's GPU, and ranks other than 16.
+
+**Through the C API in LiteRT-LM's release.** Measured 2026-12-09. Google's LiteRT-LM v0.20.1
+release on GitHub carries `litert_lm_c_api-1.1.0.zip`, prebuilt C API libraries for Android, Linux,
+macOS and Windows. Its macOS arm64 library, driven through the C API (rank 16 on the engine, the
+file on each session's config), took a float32 Gemma 3 270M base with rank-16 slots on the
+attention projections (sha256 `b9ee3006…`) and a rank-16 q, k, v, o adapter tuned on emotion for
+two epochs (`f128d059…`). They are not the files of the litertlm_dart run above. On four held-out
+emotion rows a session with the file scored the six options up to 13.5 nats away from a session
+without it, a second session without it scored as the first did, and the greedy answers with the
+file began with an option's id where those without it were prose or blank. On an Apple M5 Pro Mac
+mini's CPU (one thread) and its GPU (WebGPU on Metal, fp32 activations; the process's GPU time
+grew), every score and answer, with the file and without, was the one the library inside Google's
+litert-lm-api 0.20.0 wheel from PyPI gave through the same calls on that backend, bit for bit; CPU
+and GPU were within 3.5e-5 nats of each other. The archive's other libraries were not run, and a
+build from the public v0.20.1 source answers a text LoRA as v0.20.0's does, "Lora is not
+supported." (`resource_manager.cc`).
 
 ## The same checkpoints as ONNX folders
 

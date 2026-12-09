@@ -13,12 +13,25 @@ import '../../theme/brand.dart';
 /// none carries a number (the cards rule; numbers are on /measurements):
 /// - flutter_edge_ai, litertlm_dart: docs/apps.md and docs/formats.md, *LoRA
 ///   files on one base* (the backport, the Dart program and the phone);
+///   flutter_edge_ai's README (2.8.0) for its `.litertlm` engine,
+///   flutter_edge_ai_litertlm, and web as a preview;
 /// - the Python package: Google's Python guide (`litert-lm-api`, the four
 ///   operating systems) and `envs.RUNTIME`, the wheel verify runs;
-/// - the C API: the v0.20.1 release's `litert_lm_c_api` archive and
-///   MEASUREMENTS.md, *Through the C API in LiteRT-LM's release*;
-/// - Kotlin and Swift: Google's guides (Maven `litertlm-android` and
-///   `litertlm-jvm`, Swift an early preview); no LoRA claim, none was run;
+/// - the C API: the v0.20.1 release's `litert_lm_c_api-1.1.0.zip` (libraries
+///   for Android, Linux, macOS and Windows, and the headers, `engine.h` among
+///   them) and MEASUREMENTS.md, *Through the C API in LiteRT-LM's release*.
+///   The link is the v0.20.1 tag: v0.20.2 carries no C API archive, and its
+///   notes say the archives remain on v0.20.1;
+/// - C++, Kotlin, Swift and the web: Google's guides, and the status each has
+///   in the "Supported Language APIs" table of LiteRT-LM's README (v0.20.1)
+///   and in the LiteRT-LM overview: C++ and Kotlin stable, Swift and
+///   JavaScript (web) an early preview. The JavaScript guide loads a
+///   `.litertlm` through `@litert-lm/core`; the build guide runs one through
+///   the C++ engine's `litert_lm_main`. No LoRA claim on any of the four, and
+///   none was run;
+/// - the CLI: Google's CLI guide (Linux, macOS, Windows, Android, Raspberry
+///   Pi) and the `litert-lm` package `envs.RUNTIME` installs, whose `litert-lm
+///   run --help` gives `litert-lm run ./model.litertlm`;
 /// - Gallery: its README (Google Play, App Store, a macOS download; "load your
 ///   own custom models");
 /// - onnxruntime-genai and flutter_edge_ai_onnx: docs/formats.md, *An ONNX
@@ -41,9 +54,10 @@ class WhereToRun extends StatelessComponent {
       name: 'flutter_edge_ai',
       href: flutterEdgeAiUrl,
       note:
-          'Formerly flutter_gemma. A Flutter plugin that runs .litertlm '
-          'through the LiteRT-LM C API on five native platforms and a web '
-          'preview. The same package also does embeddings and RAG.',
+          'Formerly flutter_gemma. A Flutter plugin whose .litertlm engine, '
+          'flutter_edge_ai_litertlm, runs the file through the LiteRT-LM C '
+          'API on five native platforms, and on the web as a preview. The '
+          'same package also does embeddings and RAG.',
     ),
     (
       name: 'litertlm_dart',
@@ -57,7 +71,7 @@ class WhereToRun extends StatelessComponent {
     ),
     (
       name: 'LiteRT-LM for Python',
-      href: 'https://ai.google.dev/edge/litert-lm/python',
+      href: 'https://developers.google.com/edge/litert-lm/python',
       note:
           "Google's package, litert-lm-api, for Linux, macOS, Windows and "
           'Android, and the runtime litetune verify runs: a .litertlm on the '
@@ -66,28 +80,53 @@ class WhereToRun extends StatelessComponent {
     ),
     (
       name: 'LiteRT-LM C API',
-      href: 'https://github.com/google-ai-edge/LiteRT-LM/releases',
+      href: 'https://github.com/google-ai-edge/LiteRT-LM/releases/tag/v0.20.1',
       note:
-          "Prebuilt libraries in LiteRT-LM's GitHub releases for Android, "
-          'Linux, macOS and Windows, to link into a native app. On a Mac\'s '
-          'CPU and GPU the release library applied a LoRA file to its base as '
-          'the Python package does; the other platforms\' libraries have not '
-          'been run here.',
+          "Prebuilt libraries and C headers in LiteRT-LM's v0.20.1 release, "
+          "for Android, Linux, macOS and Windows, to link into a native app. "
+          "On a Mac's CPU and GPU the release library applied a LoRA file to "
+          'its base as the Python package does; litetune has not run the '
+          "other platforms' libraries.",
+    ),
+    (
+      name: 'LiteRT-LM for C++',
+      href: 'https://developers.google.com/edge/litert-lm/cpp',
+      note:
+          "Google's cross-platform C++ API, built from LiteRT-LM's source, "
+          "stable by Google's own label. Not yet run with a file litetune "
+          'wrote.',
     ),
     (
       name: 'LiteRT-LM for Kotlin',
-      href: 'https://ai.google.dev/edge/litert-lm/android',
+      href: 'https://developers.google.com/edge/litert-lm/android',
       note:
           "Google's Kotlin API on Maven: litertlm-android for Android apps, "
-          "litertlm-jvm for the JVM on Linux, macOS and Windows. litetune's docs say how to serve a tool-calling model "
-          'through it the way it was measured.',
+          'litertlm-jvm for the JVM on Linux, macOS and Windows. '
+          "litetune's docs say how to serve a tool-calling model through it "
+          'the way it was measured.',
     ),
     (
       name: 'LiteRT-LM for Swift',
-      href: 'https://ai.google.dev/edge/litert-lm/swift',
+      href: 'https://developers.google.com/edge/litert-lm/swift',
       note:
           "Google's Swift API for iOS and macOS apps, an early preview by "
           "Google's own label. Not yet run with a file litetune wrote.",
+    ),
+    (
+      name: 'LiteRT-LM for the web',
+      href: 'https://developers.google.com/edge/litert-lm/js',
+      note:
+          "Google's JavaScript API, @litert-lm/core, which loads a .litertlm "
+          "in the browser; an early preview by Google's own label. Not yet "
+          'run with a file litetune wrote.',
+    ),
+    (
+      name: 'LiteRT-LM CLI',
+      href: 'https://developers.google.com/edge/litert-lm/cli',
+      note:
+          "Google's litert-lm command, which runs a .litertlm from a terminal "
+          'without writing code: litert-lm run and the file. It comes with '
+          'the litert-lm package litetune verify installs.',
     ),
     (
       name: 'Google AI Edge Gallery',
@@ -104,7 +143,7 @@ class WhereToRun extends StatelessComponent {
       note:
           "Microsoft's runtime for generative ONNX models. It opens a folder "
           'convert onnx wrote on the execution provider the folder was built '
-          'for, the CPU, CUDA or WebGPU, and its Python package is what '
+          'for, the CPU, CUDA or WebGPU, and its Python packages are what '
           'litetune verify runs.',
     ),
     (
@@ -112,8 +151,8 @@ class WhereToRun extends StatelessComponent {
       href: 'https://pub.dev/packages/flutter_edge_ai_onnx',
       note:
           "flutter_edge_ai's ONNX engine, which loads an onnxruntime-genai "
-          'folder. Its bundled runtime is CPU-only, so a cpu folder is the one '
-          'to give it. No folder litetune wrote has been run in it yet.',
+          'folder. Its bundled runtime is CPU-only, so a cpu-* folder is the '
+          'one to give it. No folder litetune wrote has been run in it yet.',
     ),
   ];
 
@@ -180,7 +219,7 @@ class WhereToRun extends StatelessComponent {
     ),
     css('.card').styles(
       // Grows to share the row, but never narrower than a readable card — so
-      // the pair reflows to one column on a phone without a media query.
+      // the cards reflow to one column on a phone without a media query.
       flex: const Flex(grow: 1, shrink: 1, basis: Unit.pixels(240)),
       display: Display.flex,
       flexDirection: FlexDirection.column,

@@ -9,7 +9,10 @@ import '../../theme/brand.dart';
 /// names the other two, `convert onnx`'s folder (the other format) and then
 /// `convert litertlm --for-base`'s adapter file, and says the rows
 /// under it are about .litertlm. Three more rows
-/// carry a qualifier in muted text rather than a claim: the platforms row says web is a text-only preview, the acceleration row keeps
+/// carry a qualifier in muted text rather than a claim: the platforms row says
+/// that in flutter_edge_ai web is a preview with no LoRA for a .litertlm
+/// (its README, 2.8.0: "⚠️ preview", and LoRA for a .litertlm "natively"),
+/// with Google's JavaScript API a separate early preview, the acceleration row keeps
 /// LiteRT-LM's runtime capabilities separate from the backends litetune can
 /// measure, and the models row says what has been measured end to end, which
 /// is less than what exports. The last two are on the docs page
@@ -142,8 +145,9 @@ class Formats extends StatelessComponent {
           Component.text('Android, iOS, macOS, Linux and Windows natively'),
           span(classes: 'qualifier', [
             Component.text(
-              ' — web runs as a text-only preview with no function calling and '
-              'no LoRA, so a tuned tool-calling model is native-only for now',
+              ' — in flutter_edge_ai, web runs a .litertlm as a preview and '
+              "applies no LoRA file there; Google's JavaScript API is a "
+              'separate early preview, and litetune has run neither',
             ),
           ]),
         ]),

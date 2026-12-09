@@ -4,7 +4,8 @@
 ///
 /// Built from what the pages themselves render, not written out a second time:
 /// the stages from `WhatItDoes`, the families from `Formats`, the measured runs
-/// from the cards on `/models`, the install commands from the hero. A model
+/// from the cards on `/models`, the runtimes and apps from the cards of
+/// `WhereToRun`, the install commands from the hero. A model or a runtime
 /// added to the cards is a line added here, by the same build.
 library;
 
@@ -16,6 +17,7 @@ import 'landing/sections/hero.dart';
 import 'landing/sections/quick_start.dart';
 import 'landing/sections/tasks.dart';
 import 'landing/sections/what_it_does.dart';
+import 'landing/sections/where_to_run.dart';
 import 'models/embedding_models.dart';
 import 'models/llm_models.dart';
 import 'models/measured_cards.dart';
@@ -69,6 +71,18 @@ String llmsTxt({
     for (final model in LlmModels.measured) run(model),
     for (final model in EmbeddingModels.measured) run(model),
     '',
+    '## Where to run it',
+    '',
+    for (final (heading, places) in [
+      (WhereToRun.liteRtHeading, WhereToRun.liteRt),
+      (WhereToRun.onnxHeading, WhereToRun.onnx),
+    ]) ...[
+      '### $heading',
+      '',
+      for (final place in places)
+        '- [${place.name}](${place.href}): ${place.note}',
+      '',
+    ],
     '## Install',
     '',
     '```',

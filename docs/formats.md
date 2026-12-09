@@ -20,7 +20,7 @@ The primary output, and the one both the README's classifier and the tool-callin
 example ([below](#a-tool-calling-model-and-the-bundle-step)) make: one `.litertlm` per
 recipe, under `<output-dir>/<recipe>/`, its path printed in `convert litertlm`'s
 summary. LiteRT-LM loads it natively on Android, iOS, macOS, Linux and Windows, on
-the CPU or the GPU; which apps load it is under
+the CPU or the GPU; which APIs and apps load it is under
 [Load it in your app](apps.md#load-it-in-your-app). A file compiled for an NPU is a
 different one: [NPU targets](#npu-targets).
 
@@ -429,27 +429,31 @@ the same form.
   BA to a quantised W. On Gemma 3 270M, over four int8 comparisons, the
   adapter's accuracy was within 2 points of the merged model's; the largest gap
   on any family was Gemma 4 E2B's on banking77, 3.0 points on 100 rows.
-- **Runtime.** The LoRA works in Google's PyPI wheel and in litertlm_dart
+- **Runtime.** The LoRA works in Google's prebuilt builds, the PyPI wheel and
+  the C API library in LiteRT-LM's v0.20.1 release, and in litertlm_dart
   0.20.1, whose native libraries carry a backport that loads a text LoRA
-  (`ConversationConfig.loraConfig`, `EngineConfig.loraRank`). Through
+  (`ConversationConfig.loraConfig`, `EngineConfig.loraRank`). The release's
+  macOS C API library, on a Mac's CPU and GPU, gave the scores and answers the
+  wheel's library gives through the same calls, with the file and without. Through
   litertlm_dart, with Gemma 3 270M, in a plain Dart program on a Mac's CPU and in a Flutter
   app on a Galaxy S25 Ultra's CPU and GPU, base plus adapter scored as the merged model
   in float32 (within 7.1e-5 nats), and in float32 on the CPU gave the same
   answers on every row. On that phone's GPU litertlm_dart 0.20.1 wrote its
   weight cache beside the model, so a model in a directory the app cannot write
   needed `EngineConfig.cacheDir`. An app
-  whose LiteRT-LM is built from the public v0.20.0 source does not get the
-  adapter applied: that source answers a text LoRA with "Lora is not
+  whose LiteRT-LM is built from the public v0.20.0 or v0.20.1 source does not
+  get the adapter applied: both answer a text LoRA with "Lora is not
   supported." (`resource_manager.cc`). How an app or plugin on such a build
   surfaces that error has not been checked. `verify --lora-file` runs on the
   CPU only and refuses the GPU, and a base with slots is not compiled for an
-  NPU. The app, phone and GPU runs above used q, k, v, o files on bases with
+  NPU. The app, phone, C API and GPU runs above used q, k, v, o files on bases with
   attention slots only; in MEASUREMENTS.md, files on the seven projections
   have run on the PyPI wheel's CPU only.
 
 Measured in [MEASUREMENTS.md](../MEASUREMENTS.md#lora-files-on-one-base):
 parity, accuracy on three tasks, sizes, switching between adapters, the same
-files through litertlm_dart on a Mac and a phone, and every task through a file
+files through litertlm_dart on a Mac and a phone, a file through the C API
+library in LiteRT-LM's v0.20.1 release on a Mac's CPU and GPU, and every task through a file
 on eight models of seven families: text, FunctionGemma's tool calls, decisions, and Gemma 4
 E2B's pictures and audio clips, each against the merged model and the float32
 reference. In float32 a generated answer through the file was the merged

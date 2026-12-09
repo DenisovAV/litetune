@@ -87,7 +87,7 @@ class LandingPage extends StatelessComponent {
     // `stretch` there, not the `start` above. In a column, a start-aligned item
     // is as wide as its content asks rather than as wide as the column, and
     // two sections ask for more than a phone has: the 62ch paragraph and card
-    // grid in "Why it exists", and the two cards in "Where to run it". Both
+    // grid in "Why it exists", and the cards in "Where to run it". Both
     // ran off the right edge in a 390px frame -- the first on the live site,
     // the second in a build whose section code is the live one. `max-width`
     // on the content still sets the measure on wider screens.
