@@ -159,8 +159,8 @@ const Map<String, String> kDocsTitles = {
 
 const Map<String, String> kDocsDescriptions = {
   'data':
-      'The JSONL rows litetune reads, how the shape of the target declares '
-      'the task, what prepare checks, and how the held-out split is made.',
+      'The JSONL rows litetune reads, how a row\'s shape declares the task, '
+      'what prepare checks, and how the held-out split is made.',
   'models':
       'Which language models each litetune path accepts, EmbeddingGemma 2 as '
       'an embedding model, and rows that carry a picture or an audio clip.',
@@ -173,9 +173,9 @@ const Map<String, String> kDocsDescriptions = {
       'onnxruntime-genai, LoRA files on one shared base, NPU targets, Gemma 4 '
       'towers.',
   'apps':
-      'Which runtimes and apps load what litetune converts, and what the app '
-      'has to set up: the Android OpenCL declaration, an output cap, a cache '
-      'directory.',
+      'Which runtimes and apps load what litetune converts, what the app sets '
+      'up (OpenCL, output cap, cache directory), and holding a reply to a '
+      'schema.',
   'verify':
       'How verify compares a converted model with its float twin, how to see '
       'which held-out rows were wrong, and what litetune checks for you.',

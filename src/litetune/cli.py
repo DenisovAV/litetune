@@ -567,7 +567,8 @@ def _add_verify(sub) -> None:
             "`convert litertlm --npu` wrote, on the NPU it was compiled for: an EmbeddingGemma 2 "
             "PTL or LNL file on this Windows machine's Intel NPU; an EmbeddingGemma 2 or LLM file "
             "for a Qualcomm SoC (an LLM file: generation, prompts the runtime renders, text "
-            "answers or tool calls; no decision checkpoint, pictures, audio clips or LoRA file) "
+            "answers or tool calls, rows that give a schema unconstrained; no decision checkpoint, "
+            "pictures, audio clips or LoRA file) "
             "on the phone "
             "adb reaches -- the one ANDROID_SERIAL names when it is set, else the one device "
             "adb lists as ready. litetune never reserves a phone. A phone run builds litetune's "
@@ -591,9 +592,9 @@ def _add_verify(sub) -> None:
             "litertlm --for-base wrote. --model is then the base convert litertlm --lora-slots "
             "exported, and every session and conversation the runtime opens attaches this file, "
             "on LiteRT-LM 0.20.0: for a decision its options are scored, otherwise its answers "
-            "are generated and scored as a merged model's are, text, tool calls, pictures or "
-            "audio clips. Measured on the CPU only: --backend gpu and --backend npu are refused "
-            "with it"
+            "are generated and scored as a merged model's are, text, JSON by a schema (with its "
+            "constrained run), tool calls, pictures or audio clips. Measured on the CPU only: "
+            "--backend gpu and --backend npu are refused with it"
         ),
     )
     verify.add_argument(
@@ -665,7 +666,9 @@ def _add_verify(sub) -> None:
         help=(
             "write every scored held-out row to PATH, one JSON object per line: its index, "
             "prompt and target, each side's answer (the text, and under tool-call the call it "
-            "was read as), each side's verdict, whether the two agree, and candidate_wrong. The "
+            "was read as), each side's verdict, whether the two agree, and candidate_wrong; for "
+            "rows that give a schema, whether each answer conforms to it and the candidate's "
+            "constrained reply. The "
             "rows stay in this file: the manifest records only its path, sha256 and counts, and "
             "the summary one line. A PATH that exists is refused before anything runs. The "
             "candidate's wrong rows: jq -c 'select(.candidate_wrong)' PATH. A decision "
@@ -763,11 +766,12 @@ def _add_prepare(sub) -> None:
         "--base-model",
         help=(
             "the model this split is for, resolved the way convert and bundle resolve it. It "
-            "decides how a structured target is spelled: litetune records that per family and "
+            "decides how a tool-call target is spelled: litetune records that per family and "
             "refuses a family whose calls it has never measured, rather than rendering "
             "FunctionGemma's format for everyone. Not --tokenizer, which is declared as a "
-            "tokenizer. Without it a structured target is rendered in FunctionGemma's format, "
-            "the one this project has measured, and the report says that format was assumed"
+            "tokenizer. Without it a tool-call target is rendered in FunctionGemma's format, "
+            "the one this project has measured, and the report says that format was assumed. "
+            "A row that gives a schema is spelled one way for every family"
         ),
     )
     prep.add_argument("--json", action="store_true", help="write the report to stdout")
@@ -1297,11 +1301,11 @@ def _add_bundle(sub) -> None:
         "--declarations",
         type=Path,
         help=(
-            "tool declarations JSON. Required, except for a decision or a structured-output "
-            "model, and refused with --lora-file: when --verify-manifest measured a decision, "
-            "the bundle carries its decision section instead, if verify passed or was "
-            "inconclusive; when it measured rows that give a schema, the contract carries the "
-            "schema"
+            "tool declarations JSON, for a tool-calling model. Required, except for a decision "
+            "or a structured-output model, for which it is refused, and refused with --lora-file: "
+            "when --verify-manifest measured a decision, the bundle carries its decision section "
+            "instead, if verify passed or was inconclusive; when it measured rows that give a "
+            "schema, the contract carries the schema"
         ),
     )
     bundle.add_argument(
@@ -1380,7 +1384,8 @@ def _add_bundle(sub) -> None:
             "measured on: writes a copy of the file carrying what verify measured through it "
             "-- for a decision, the decision and its calibration (when verify passed or was "
             "inconclusive); for any other task, the prompt mode, the tool declarations' digest "
-            "and the scorer -- and the base build it was verified on. "
+            "and the scorer, and for rows that give a schema the schema, its digest and the "
+            "constrained run -- and the base build it was verified on. "
             "The base is not copied: one base serves every adapter"
         ),
     )

@@ -2,10 +2,11 @@
 
 One JSON object per line. Scoring rows need a `prompt` and a `target`; training
 rows add the `completion` text the model should produce, or let `prepare` derive
-it from the target.
+it from the target. A row that gives a `schema` gives no completion of its own:
+`prepare` always writes it from the target.
 
-**The shape of the target is how you declare the task.** An object with a `name`
-is a tool call:
+**The shape of the row is how you declare the task.** An object target with a
+`name` is a tool call:
 
 ```json
 {"prompt": "<start_of_turn>developer\nYou are a model that can do function calling with the following functions\n<start_function_declaration>declaration:set_alarm{description:<escape>Sets an alarm<escape>,parameters:{properties:{hour:{description:<escape>Hour of the alarm<escape>,type:<escape>STRING<escape>}},required:[<escape>hour<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\n<end_of_turn>\n<start_of_turn>user\nset an alarm for 7\n<end_of_turn>\n<start_of_turn>model\n", "target": {"name": "set_alarm", "args": {"hour": "7"}}}
@@ -23,7 +24,10 @@ you get to `verify`.
 
 A row that also gives a `schema` is the third shape: its `target` is a JSON
 value that schema accepts, and `verify` picks its scorer from the rows —
-[Structured output](tasks.md#structured-output-json-by-a-schema).
+[Structured output](tasks.md#structured-output-json-by-a-schema). The `schema`
+field is reserved for that: a dataset whose rows carry a `schema` that is not a
+JSON Schema (a table definition for text-to-SQL, say) is refused, and the
+refusal says to rename the field.
 
 **The prompt is exactly what your application will send the model.** An
 application that renders the tool declarations and every turn marker into the

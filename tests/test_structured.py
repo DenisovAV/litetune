@@ -1490,3 +1490,16 @@ def test_a_contract_whose_schema_does_not_hash_to_its_digest_is_refused():
                 },
             }
         )
+
+
+def test_the_section_says_whether_the_constrained_run_applied():
+    manifest = _structured_manifest(
+        {"available": False, "applicable": False, "reason": "not applicable: onnx"}
+    )
+    section = structured.bundle_section(manifest)
+    assert section is not None
+    assert section["constrained_decoding"] == {
+        "measured": False,
+        "applicable": False,
+        "reason": "not applicable: onnx",
+    }

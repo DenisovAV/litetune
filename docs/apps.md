@@ -87,8 +87,8 @@ model was trained to write the keys in the schema's `properties` order with
 `json.dumps`'s spacing; compare a reply by value, not as text.
 
 To hold every reply to the schema, LiteRT-LM needs the conversation opened with
-its llguidance constraint provider and the schema sent with each message. On
-litert-lm 0.20.0, measured on this Mac with a Gemma 3 270M bundle:
+its llguidance constraint provider and the schema sent with each message. With
+litert-lm 0.20.0's macOS wheel on a Mac's CPU and a Gemma 3 270M bundle:
 
 - set the provider only: opening the conversation with constrained decoding
   *enabled* as well (`ConstrainedDecodingConfig(enable=True, ...)`, which builds
@@ -101,14 +101,16 @@ litert-lm 0.20.0, measured on this Mac with a Gemma 3 270M bundle:
 - without the provider the runtime drops the schema and the reply is
   unconstrained (`conversation.cc:683` at 20a7fbbf).
 
-- on a Qwen2.5-0.5B bundle every constrained reply came back without the
-  spaces the model was trained to write between keys and values
-  (`{"intent":"play_music"}`), 0 of 640 replies keeping them, where a Gemma 3
-  270M bundle kept them in all 640 ([MEASUREMENTS.md](../MEASUREMENTS.md#structured-output-json-by-a-schema)).
-  The values still parse; compare by value.
+The spacing is not kept on every family. In the MASSIVE runs, on an x86-64 Linux
+CPU with litert-lm 0.20.0, every constrained reply of a Qwen2.5-0.5B bundle came
+back without the spaces the model was trained to write between keys and values
+(`{"intent":"play_music"}`), 0 of 640 replies keeping them in each of three
+runs, where a Gemma 3 270M bundle kept them in all 640
+([MEASUREMENTS.md](../MEASUREMENTS.md#structured-output-json-by-a-schema)). The
+values still parse; compare by value.
 
-`verify` reports the constrained run on the backend it ran on, the CPU unless
-`--backend gpu`; no other backend has been measured with it.
+Only the CPU has been measured with a constrained run; an ONNX folder or an NPU
+file gets none.
 
 ## Decision models and prompt modes
 

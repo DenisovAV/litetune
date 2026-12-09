@@ -8,9 +8,11 @@ section after them is another family: `gemma-3-270m-it` with the second scorer,
 `Qwen3-0.6B`, the first that is not a Gemma, `gemma-3-1b-it`, the other size one export rule claims, and
 `Qwen2.5-0.5B-Instruct`, the one checkpoint here on which channelwise four bits
 produced a score. Then `functiongemma-270m-it` again, measured through the
-runtime's tool path the way an application calls it, and last
+runtime's tool path the way an application calls it, `gemma-3-270m-it` and
+`Qwen2.5-0.5B-Instruct` trained to answer with JSON a schema describes, and
 `gemma-3-270m-it` trained to choose one of an application's options rather
-than to write an answer.
+than to write an answer; the sections after those cover EmbeddingGemma 2, NPUs,
+GPUs, LoRA files and ONNX folders.
 
 This file exists so the README and docs/ can be a usage guide. It is the longer story:
 what reproduced, what did not, and which published claims were withdrawn.
@@ -2178,12 +2180,13 @@ measurement could see, because the text scorer finds `call:` anywhere:
 Amazon MASSIVE 1.1, en-US (CC BY 4.0): each utterance becomes a row whose
 target is `{"intent": ..., "<slot type>": [values]}`, under one schema — the 60
 intents as an `enum`, the 55 slot types as optional arrays of strings,
-`additionalProperties: false`. 11,514 training rows; `prepare --heldout-size 640
---seed 0` held out 640, the same rows for both models (split `01ddc4e2bacba16b`).
+`additionalProperties: false`. 11,514 rows from MASSIVE's train partition;
+`prepare --heldout-size 640 --seed 0` held out 640 and left 10,874 to train on,
+the same rows for both models (split `01ddc4e2bacba16b`).
 Each model LoRA-tuned one epoch in float32 on a T4, `runtime_rendered`, then
 converted and measured against its own tuned float reference (transformers on
 cuda) by `verify` with the `json-schema` scorer; every candidate on LiteRT-LM
-0.20.0's CPU backend, an Intel Xeon at 2.30GHz with 8 cores. One run per row of
+0.20.0's CPU backend, an `Intel(R) Xeon(R) CPU @ 2.30GHz` with 8 vCPU. One run per row of
 the tables, 2026-12-09.
 
 `google/gemma-3-270m-it`:
@@ -2205,13 +2208,13 @@ the tables, 2026-12-09.
 | int8 base + LoRA file | 0.6156 | 0.9953 | 0.7838 | 0.0000 ±0.0123 *(unresolved, 16)* | 0.6156 | 0.0000 ±0.0156 *(unresolved, 26)* |
 
 Exact match is the same JSON value as the target once keys are sorted; the
-95 % intervals of the exact-match proportions are ±0.038. "Fields" is the share
+95 % intervals of the exact-match proportions are ±0.037 to ±0.038. "Fields" is the share
 of the targets' top-level fields given back with the same value. Every verify
 passed; no `--max-conversion-cost` was set, so the cost gate was not applied.
 
 ### What the run established that the tables do not show
 
-- **Constrained, every reply conforms; nothing else moved.** With the reply
+- **Constrained, every reply conforms; no change in exact match resolved.** With the reply
   held to the schema by LiteRT-LM's llguidance provider, schema-valid was
   1.0000 in all six runs, and no change in exact match against the same
   candidate unconstrained resolved. Unconstrained, the 270M float32 model wrote
@@ -2236,7 +2239,11 @@ passed; no `--max-conversion-cost` was set, so the cost gate was not applied.
 - One dataset, two models, one seed each; CPU only. No constrained run was taken
   on a GPU or an NPU.
 - The reference runs on cuda and the candidates on a CPU, as every manifest
-  records; the float32 rows agree with the reference on all 640 rows regardless.
+  records; the float32 candidates give the reference's verdict on all 640 rows
+  regardless (no discordant row). The text of two Qwen2.5 float32 replies is not
+  one JSON value on either side. These runs used commit 041cacf, whose
+  `agreement_with_reference` compared text; later code compares JSON values,
+  which would give those two rows as disagreeing.
 - The untuned bases were not measured, so no training gain is reported.
 
 ## Decisions: a model that chooses among options

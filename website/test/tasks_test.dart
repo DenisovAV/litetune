@@ -33,7 +33,7 @@ void main() {
   test('the tasks page is about tasks, the models page about inputs', () {
     final tasks = _headings(docsMarkdown['tasks']!);
     expect(tasks.first, 'What the model does');
-    // The three tasks the row names, each a section of the file.
+    // The four tasks the row names, each a section of the file.
     expect(tasks, contains('Text in, text out'));
     expect(tasks, contains('Tool calling through the runtime'));
     expect(tasks, contains('Structured output: JSON by a schema'));

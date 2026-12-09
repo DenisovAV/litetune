@@ -34,13 +34,16 @@ well have a field called `name`. Every row gives the same schema: a split is one
 contract, and `prepare` refuses rows that give two. The prompt is yours, as
 for any text task: litetune does not put the schema into it.
 
-- **`prepare`** refuses a schema outside the keyword set proposed for
-  flutter_edge_ai's structured output (design 2.6, not implemented) — it takes
-  `type`, `properties`, `required`, `additionalProperties: false`, `items`,
-  `enum`, `const`, `minItems`/`maxItems`, `minLength`/`maxLength`,
-  `minimum`/`maximum` and the annotations `title`, `description`, `examples`,
-  `$schema` and `$comment`; `$ref`, `anyOf`, `oneOf`, `allOf`, `pattern` and
-  `format` are refused by name — and a target the schema rejects. It writes the
+- **`prepare`** takes the keywords of a design flutter_edge_ai proposes for
+  structured output (not implemented): `type`, `properties`, `required`,
+  `additionalProperties: false`, `items`, `enum`, `const`,
+  `minItems`/`maxItems`, `minLength`/`maxLength`, `minimum`/`maximum` and the
+  annotations `title`, `description` and `examples`, and, litetune's own
+  addition, `$schema` and `$comment`. It refuses every other keyword by name —
+  `$ref`, `anyOf`, `oneOf`, `allOf`, `pattern` and `format` among them — and a
+  target the schema rejects. It refuses schema rows with pictures or audio
+  clips, beside `--declarations`, and read as decisions (labels, or
+  `--questions`); `tune` refuses the same three. It writes the
   completion from the target: one JSON value, keys in the order the schema's
   `properties` lists them, so every row is spelled one way. `tune` records the
   schema's digest beside the checkpoint, and `verify` refuses held-out rows that
@@ -57,11 +60,17 @@ for any text task: litetune does not put the schema into it.
   the schema with each message ([In your app](apps.md#structured-output)). `verify` measures
   the `.litertlm` candidate a second time that way, in `runtime_rendered`, and
   records it under `structured_output.constrained` with its own paired
-  comparison against the same reference and against the unconstrained run. It
-  is never gated: the gate stays on what the model writes when nothing holds it.
+  comparison against the same reference and against the unconstrained run.
+  The run has to show the constraint held: a constrained reply that is empty,
+  fails the liveness checks or is not one JSON value the schema accepts makes
+  `verify` fail as `failed_harness`, with the reason, and so does a run that
+  does not complete. Otherwise it is never gated: the gate stays on what the
+  model writes when nothing holds it. It is LiteRT-LM's only: an ONNX folder, an
+  NPU file and a `prerendered` split are scored `json-schema` unconstrained,
+  and the manifest records the constrained run as not applicable, with why.
 - **`bundle`** and `bundle --lora-file` write the schema, its digest, the scorer
   and what the constrained run measured into `structured_output` in the
-  contract (or the LoRA file's `generation`), and need no `--declarations`.
+  contract (or the LoRA file's `generation`), and refuse `--declarations`.
 
 ## Tool calling through the runtime
 
@@ -156,11 +165,12 @@ number stands — and anything else going wrong ends the run. The reference's
 text is read the way the runtime reads a reply, only between the call markers,
 and a reply with more than one call is a wrong answer on both sides.
 
-**What it refuses.** Structured targets in `runtime_rendered` without
+**What it refuses.** Call targets (an object target with a `name`, in a row
+with no `schema`) in `runtime_rendered` without
 `--declarations`: their descriptions and types are your application's contract
 and cannot be read off the targets. `--declarations` for a `runtime_rendered`
 split of a family whose runtime litetune does not record as rendering them. A
-structured target for a family whose call format litetune has not measured:
+call target for a family whose call format litetune has not measured:
 supply each row's `completion` instead. In `tune`, a row with a target and no
 completion — run `prepare`, which writes it — and a call row whose completion
 the runtime would not read as exactly its target's call, with the target's

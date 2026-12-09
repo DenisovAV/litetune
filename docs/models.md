@@ -41,7 +41,7 @@ with that checkpoint's conversion cost; the twelve are listed under
 - **`convert onnx`**: a checkpoint trained on tool declarations, a decision
   checkpoint or a LoRA adapter is refused whatever its family
   ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
-- **LoRA files** carry a task on one shared base: text and
+- **LoRA files** carry a task on one shared base: text, structured output and
   decisions for the families marked, tool calls through the runtime for
   FunctionGemma, and rows with a picture or an audio clip for Gemma 4 E2B. Slots
   for the seven projections by default, the MLP's under attention names, which rests
