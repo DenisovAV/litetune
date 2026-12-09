@@ -117,7 +117,7 @@ The families it takes and what `verify` checks for a folder:
 the held-out rows and exits with its verdict ([Exit codes][reference/exit-codes]). The
 `.litertlm` is what this classifier ships, and what an app loads
 ([Load it in your app][apps/load-it-in-your-app]).
-The fifth step, `bundle`, needs `--declarations` for every model but a decision one: [A tool-calling model, and the bundle step][formats/a-tool-calling-model-and-the-bundle-step].
+The fifth step, `bundle`, needs `--declarations` for every model but a decision or a structured-output one: [A tool-calling model, and the bundle step][formats/a-tool-calling-model-and-the-bundle-step].
 
 While step 2 trains, `tune` prints a progress line with the time left, and a run
 that stops part way continues with the same command and `--resume`:
@@ -155,7 +155,7 @@ What each path accepts, as the code stands; the columns and the conditions are e
 
 - [Your data][data]: the row format, what `prepare` checks, and the held-out split
 - [What you start from: models and inputs][models]: language models and what each path accepts, EmbeddingGemma 2, pictures, audio clips
-- [What the model does][tasks]: text, tool calling, decisions
+- [What the model does][tasks]: text, structured output (JSON by a schema), tool calling, decisions
 - [What you ship: formats, delivery, NPU targets][formats]: `.litertlm` and its recipes, the `bundle` step, ONNX folders, LoRA files, NPU files, Gemma 4 towers
 - [Load it in your app][apps]: which runtime to choose, a Flutter loading example, what the app has to do itself, serving a tool-calling model
 - [What verify checks, and what litetune checks for you][verify]: the float twin, which rows were wrong, and what litetune knows that a shell script does not

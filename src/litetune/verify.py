@@ -1696,6 +1696,8 @@ def _embedding_record(reference: str) -> tuple[dict[str, Any], str] | None:
     try:
         read = read_training_record(reference)
     except (OSError, ValueError):
+        # Not this check's to report: the prompt-mode check reads the same
+        # record and fails `verify` on one it cannot read.
         return None
     if read is None or read[0].get("direction") != EMBEDDING_DIRECTION:
         return None
@@ -1981,6 +1983,49 @@ def structured_refusal(request: VerifyRequest, split: Split, contract: Any) -> s
     return None
 
 
+def trained_schema_refusal(reference: str, contract: Any) -> str | None:
+    """Why these rows' schema is not the one the reference checkpoint was trained on, or `None`.
+
+    `tune` records the digest of a structured-output split's schema beside the
+    checkpoint (`structured_output_sha256` in `litetune.json`). The schema's
+    property order is the order the model learned to write, and the bundle
+    ships the held-out rows' schema as the contract, so held-out rows giving
+    another schema -- or none, or one where training had none -- are refused
+    rather than measured. A reference with no record (a Hub id, a checkpoint
+    from before the field) has nothing to compare and is not refused.
+    """
+    try:
+        read = read_training_record(reference)
+    except (OSError, ValueError):
+        # Not this check's to report: the prompt-mode check reads the same
+        # record and fails `verify` on one it cannot read.
+        return None
+    if read is None:
+        return None
+    data, sidecar = read
+    if "structured_output_sha256" not in data:
+        return None
+    recorded = data.get("structured_output_sha256")
+    given = contract.schema_sha256 if contract is not None else None
+    if recorded == given:
+        return None
+    if recorded is None:
+        return (
+            f"the held-out rows give a schema ({given}), and {sidecar} records that the reference "
+            "was trained on rows without one"
+        )
+    if given is None:
+        return (
+            f"{sidecar} records that the reference was trained on rows with the schema "
+            f"{recorded}, and the held-out rows give none"
+        )
+    return (
+        f"the held-out rows give the schema {given}, and {sidecar} records that the reference "
+        f"was trained on {recorded}. The schema's property order is the order the model writes "
+        "its answer in, and the bundle would ship the held-out rows' schema as the contract"
+    )
+
+
 def run_verify(
     request: VerifyRequest,
     events: EventStream | None = None,
@@ -2175,7 +2220,9 @@ def run_verify(
         return run.finish(Status.FAILED_HARNESS)
     # -- structured output: the rows name the scorer ------------------------
     contract = split.structured_output
-    mismatch = structured_refusal(request, split, contract)
+    mismatch = structured_refusal(request, split, contract) or trained_schema_refusal(
+        request.reference, contract
+    )
     if mismatch is not None:
         run.record(Check.failed("held-out data", mismatch))
         return run.finish(Status.FAILED_HARNESS)
@@ -3146,6 +3193,28 @@ def run_verify(
         ),
     }
     _emit_metrics(events, candidate_metrics, reference_metrics)
+    if contract is not None:
+        # Before the rows file, which carries each constrained reply beside the
+        # unconstrained one.
+        constrained, held = _constrained_pass(
+            pair.candidate,
+            split,
+            contract.schema,
+            [e.index for e in labelled],
+            [e.target for e in labelled],
+            candidate_metrics,
+            reference_metrics,
+            events,
+        )
+        run.manifest["structured_output"]["constrained"] = constrained
+        if not constrained.get("available"):
+            run.limitation(f"the constrained run was not measured: {constrained.get('reason')}")
+        if held is not None:
+            unconstrained_rows = rows_for
+
+            def rows_for() -> list[dict[str, Any]]:
+                return verify_rows.with_constrained(unconstrained_rows(), *held)
+
     if request.dump_rows is not None:
         _dump_rows(run, request.dump_rows, rows_for)
 
@@ -3167,27 +3236,15 @@ def run_verify(
         if not cost.resolved:
             run.limitation(cost.detail)
 
-    if contract is not None:
-        run.manifest["structured_output"]["constrained"] = _constrained_pass(
-            pair.candidate,
-            split,
-            contract.schema,
-            [e.index for e in labelled],
-            [e.target for e in labelled],
-            candidate_metrics,
-            reference_metrics,
-            events,
-        )
-
     return run.finish(_gate(run, request, cost))
 
 
 CONSTRAINED_NOTE = (
     "the candidate again, every reply constrained to the schema by LiteRT-LM's llguidance "
-    "provider -- what an application gets that asks for the schema (flutter_gemma's design 2.6 "
-    "enforces it on CPU) -- against the same reference, which cannot be constrained. "
-    "Reported beside the unconstrained measurement and never gated: the gate stays on what "
-    "the model writes when nothing holds it to the schema"
+    "provider -- what an application gets that opens its conversation with that provider and "
+    "sends the schema with each message -- against the same reference, which litetune does not "
+    "constrain. Reported beside the unconstrained measurement and never gated: the gate stays "
+    "on what the model writes when nothing holds it to the schema"
 )
 
 
@@ -3200,36 +3257,41 @@ def _constrained_pass(
     unconstrained: QualityMetrics,
     reference: QualityMetrics,
     events: EventStream,
-) -> dict[str, Any]:
-    """The candidate's constrained measurement, or why there is none. Never raises."""
+) -> tuple[dict[str, Any], tuple[list[str], list[str], QualityMetrics] | None]:
+    """The candidate's constrained measurement, or why there is none. Never raises.
+
+    With it, the replies, what was scored of them and their scores, for the
+    rows file; `None` when nothing was scored.
+    """
     if not isinstance(candidate, LiteRtLmBackend):
         return Unavailable(
             f"the candidate runs on {candidate.name}; litetune constrains a reply to a schema "
             "through a LiteRT-LM conversation only"
-        ).as_dict()
+        ).as_dict(), None
     if not candidate.uses_template:
         return Unavailable(
             f"the prompt mode is {candidate.prompt_mode.value}: a reply is constrained through "
             "a conversation, which renders the template, and this split's prompts carry their own"
-        ).as_dict()
+        ).as_dict(), None
     constrained = replace(candidate, response_schema=dict(schema))
     with guard("constrained candidate") as sink:
         point = evaluate(constrained, split, label="candidate constrained", events=events)
     if sink:
-        return Unavailable(f"the constrained pass did not run: {sink[0].detail}").as_dict()
+        return Unavailable(f"the constrained pass did not run: {sink[0].detail}").as_dict(), None
     failed = [point.generations[i] for i in indices if not point.generations[i].ok]
     if failed:
         first = failed[0]
         said = first.harness_error or first.stderr.strip()[-300:] or f"exit {first.returncode}"
         return Unavailable(
             f"{len(failed)} of {len(indices)} constrained generations failed, the first: {said}"
-        ).as_dict()
-    texts = [strip_reasoning(point.generations[i].text) for i in indices]
+        ).as_dict(), None
+    raw = [point.generations[i].text for i in indices]
+    texts = [strip_reasoning(text) for text in raw]
     with guard("constrained candidate scored") as sink:
         metrics = SCORERS[structured.SCORER](targets, texts)
     if sink:
         said = sink[0].detail
-        return Unavailable(f"the constrained replies could not be scored: {said}").as_dict()
+        return Unavailable(f"the constrained replies could not be scored: {said}").as_dict(), None
     cost = paired_difference(reference.correct, metrics.correct)
     effect = paired_difference(metrics.correct, unconstrained.correct)
     events.metric("constrained_exact_match", metrics.exact_match.value)
@@ -3245,7 +3307,7 @@ def _constrained_pass(
         ),
         "engine": constrained.describe(),
         "note": CONSTRAINED_NOTE,
-    }
+    }, (raw, texts, metrics)
 
 
 ROWS_NOT_REACHED = (

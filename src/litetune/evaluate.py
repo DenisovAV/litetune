@@ -242,6 +242,13 @@ def load_split(
             raise DataError(f"{path}:{lineno}: not valid JSON: {exc}") from exc
         if not isinstance(obj, dict) or "prompt" not in obj:
             raise DataError(f"{path}:{lineno}: expected an object with a 'prompt' field")
+        if "schema" in obj and "target" not in obj:
+            # Unlabelled, it would carry no schema into the split's id or its
+            # contract, and could give another schema than its neighbours.
+            raise DataError(
+                f"{path}:{lineno}: a 'schema' and no 'target'. A structured-output row is "
+                "measured against the answer its schema describes"
+            )
         try:
             target = read_row_target(obj)
         except ValueError as exc:
@@ -252,7 +259,13 @@ def load_split(
     if not examples:
         raise DataError(f"{path}: no examples")
     try:
-        structured.one_schema(e.target for e in examples)
+        if structured.one_schema(e.target for e in examples) is not None and any(
+            e.target is None for e in examples
+        ):
+            raise structured.SchemaError(
+                "a row gives no 'schema' and no 'target' beside rows that give both. A split "
+                "is one task; every row of a structured-output split gives the same schema"
+            )
     except structured.SchemaError as exc:
         raise DataError(f"{path}: {exc}") from exc
     # A row's picture or audio clip is part of what it asks, so it is part of
@@ -1011,6 +1024,12 @@ class LiteRtLmBackend:
             "sampler_sent": (self.device_report or {}).get("sampler_sent"),
             "sampler_enforced": (self.device_report or {}).get("sampler_sent") is not None,
             "runner_call": self.runner_call,
+            # A reply constrained to a schema: its digest. Absent otherwise.
+            **(
+                {"constrained_to": structured.schema_digest(self.response_schema)}
+                if self.response_schema is not None
+                else {}
+            ),
             # The LoRA file attached to every conversation or session, when one was.
             **(
                 {"lora_file": str(self.lora_file), "lora_rank": self.lora_rank}
@@ -3087,18 +3106,23 @@ def constrained_conversation(schema):
 
     LiteRT-LM applies a JSON Schema to a reply through its llguidance provider:
     the C++ `Conversation` uses the send's constraint whenever it has a
-    constraint provider, which comes from `set_constraint_provider` alone
-    (`runtime/conversation/conversation.cc:683-713`, `:731-737` at 20a7fbbf).
-    The flag `set_enable_constrained_decoding` is another thing: it builds the
-    model's tool-call grammar (`gemma3_data_processor.cc:120-152`), and on
-    Gemma 3 with litert-lm 0.20.0's macOS wheel opening a conversation with it
-    fails, "Failed to create GemmaModelConstraintProvider" (measured
-    2026-12-09). The Python binding nevertheless refuses `response_format`
-    unless the conversation's config says `enable=True`
-    (`conversation.py:506-516` at 0.20.0), a check on the Python object only.
-    So the conversation is opened with the provider and without the flag --
-    the calls an application makes through the C API -- and the Python
-    object's config is then told the flag, to pass the binding's check.
+    constraint provider, which comes from
+    `litert_lm_conversation_config_set_constraint_provider` alone
+    (`runtime/conversation/conversation.cc:683-713`, `:732-738` at 20a7fbbf).
+    `litert_lm_conversation_config_set_enable_constrained_decoding` is another
+    thing: it builds the model's tool-call grammar
+    (`gemma3_data_processor.cc:120-152`), and on a Gemma 3 270M q8 bundle with
+    litert-lm 0.20.0's macOS wheel opening a conversation with it fails,
+    "Failed to create GemmaModelConstraintProvider" (measured 2026-12-09). The
+    Python binding nevertheless refuses `response_format` unless the
+    conversation's config says `enable=True` (`conversation.py:506-516` at
+    0.20.0), a check on the Python object: `engine.py:437-450` reads the config
+    only when the conversation is created. So the conversation is opened with
+    the provider and the flag left at the C API's default, false
+    (`c/conversation_internal.h:73`) -- as Kotlin's `enableResponseFormat` sets
+    the provider alone (`kotlin/java/com/google/ai/edge/litertlm/jni/litertlm.cc:1718-1721`)
+    -- and the Python object's config is then told the flag, to pass the
+    binding's check.
     """
     import litert_lm
 

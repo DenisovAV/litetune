@@ -460,7 +460,8 @@ def _add_verify(sub) -> None:
     )
     verify.add_argument(
         "--scorer",
-        choices=sorted(SCORERS),
+        # `json-schema` is chosen by rows that give a `schema`, never by this flag.
+        choices=sorted(name for name in SCORERS if name != structured.SCORER),
         default="tool-call",
         help=(
             "what counts as correct. tool-call (default): the parsed call's operation name "
@@ -469,7 +470,8 @@ def _add_verify(sub) -> None:
             "the target ends with, counting repeats, and any terminator beyond that is ignored "
             "— for any task with one right answer and no structure inside it. Rows that give a "
             "'schema' are scored json-schema without this flag. Everything after "
-            "scoring is task-agnostic, so this is the only flag a different task has to change"
+            "scoring is task-agnostic, so this is the only flag a different text task has to "
+            "change"
         ),
     )
     verify.add_argument(
@@ -1718,6 +1720,19 @@ def summarise(manifest: dict) -> list[str]:
                 f"  {side:<9}  exact match {_num(exact.get('value'))} "
                 f"±{_num(exact.get('ci95'))} (n={exact.get('n', '?')})"
             )
+            if "schema_valid" in block:
+                # Structured output: no operation/argument split; its own two.
+                valid = _mapping(block.get("schema_valid"))
+                fields = _mapping(block.get("field_accuracy"))
+                field_text = (
+                    f"{_num(fields.get('value'))} (n={fields.get('n', '?')})"
+                    if fields.get("available")
+                    else f"unavailable — {fields.get('reason')}"
+                )
+                lines.append(
+                    f"  {'':<9}  schema-valid {_num(valid.get('value'))}, fields {field_text}"
+                )
+                continue
             name = _mapping(block.get("name_accuracy"))
             args_ = _mapping(block.get("argument_accuracy"))
             arg_text = (
@@ -1728,6 +1743,23 @@ def summarise(manifest: dict) -> list[str]:
             lines.append(f"  {'':<9}  operation {_num(name.get('value'))}, arguments {arg_text}")
     else:
         lines.append(f"  quality: not measured — {quality.get('reason')}")
+
+    # Structured output's second run: the candidate with every reply held to
+    # the schema. Said either way, so a reader never has to guess it ran.
+    constrained = _mapping(_mapping(manifest.get("structured_output")).get("constrained"))
+    if constrained.get("available"):
+        held = _mapping(constrained.get("candidate"))
+        exact = _mapping(held.get("exact_match"))
+        valid = _mapping(held.get("schema_valid"))
+        cost = _mapping(constrained.get("conversion_cost"))
+        lines.append(
+            f"  constrained to the schema: exact match {_num(exact.get('value'))} "
+            f"±{_num(exact.get('ci95'))} (n={exact.get('n', '?')}), schema-valid "
+            f"{_num(valid.get('value'))}; against the reference {_num(cost.get('value'))} "
+            f"±{_num(cost.get('ci95'))}"
+        )
+    elif constrained:
+        lines.append(f"  constrained to the schema: not measured — {constrained.get('reason')}")
 
     # On the tool path the candidate line above is the grammar-off run. Both
     # modes are printed with what each one is, because "candidate" alone would

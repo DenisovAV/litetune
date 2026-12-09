@@ -449,11 +449,29 @@ def test_verify_refuses_a_text_scorer_for_schema_rows(tmp_path, capsys, write_sp
 def test_verify_refuses_the_json_scorer_for_rows_without_a_schema(
     tmp_path, capsys, write_split, backends
 ):
+    # Not a value of `--scorer` at all: the rows choose it.
     rows = [{"prompt": "p", "target": "a"}] * 4
+    argv = ["verify", "--model", "m", "--reference", "r", "--data", str(write_split(rows))]
+    try:
+        code = main([*argv, "--scorer", "json-schema"])
+    except SystemExit as exc:
+        code = exc.code
+    assert code != 0
+    assert "invalid choice: 'json-schema'" in capsys.readouterr().err
+    # Asked of `run_verify` directly, it is refused with the reason.
+    from litetune.verify import VerifyRequest, run_verify
+
     backends(FakeBackend(texts=["a"]), FakeBackend(texts=["a"]))
-    _, manifest = _verify(tmp_path, capsys, write_split(rows), "--scorer", "json-schema")
-    assert manifest["status"] == "failed_harness"
-    assert any("no held-out row gives a 'schema'" in c["detail"] for c in manifest["checks"])
+    result = run_verify(
+        VerifyRequest(
+            model=tmp_path / "m.litertlm",
+            reference="org/r",
+            data=write_split(rows),
+            scorer="json-schema",
+        )
+    )
+    assert result.manifest["status"] == "failed_harness"
+    assert any("no held-out row gives a 'schema'" in c["detail"] for c in result.manifest["checks"])
 
 
 def test_verify_refuses_declarations_beside_schema_rows(tmp_path, capsys, write_split, backends):
@@ -749,7 +767,7 @@ def test_the_section_says_what_was_measured_under_the_schema():
 def test_a_schema_edited_after_verify_is_refused():
     manifest = _structured_manifest()
     manifest["structured_output"]["schema"] = {**SCHEMA, "title": "edited"}
-    with pytest.raises(SchemaError, match="edited after verify wrote it"):
+    with pytest.raises(SchemaError, match="does not match its recorded digest"):
         structured.bundle_section(manifest)
 
 
@@ -779,6 +797,16 @@ def test_the_contract_carries_the_schema_and_needs_no_declarations(tmp_path, cap
     main(_bundle_argv(tmp_path, _structured_manifest()))
     contract = json.loads((tmp_path / "out" / "contract.json").read_text(encoding="utf-8"))
     assert contract["structured_output"]["schema"] == SCHEMA
+    # Its key order too: `properties` is the order the answer is written in,
+    # and the digest beside it is taken over that order.
+    shipped = contract["structured_output"]["schema"]
+    assert list(shipped["properties"]) == ["name", "age", "tags", "kind"]
+    assert structured.schema_digest(shipped) == contract["structured_output"]["schema_sha256"]
+    # Everything else is written sorted, as before.
+    assert list(contract) == sorted(contract)
+    report = json.loads((tmp_path / "out" / "report.json").read_text(encoding="utf-8"))
+    as_reported = report["contract"]["structured_output"]["schema"]
+    assert list(as_reported["properties"]) == ["name", "age", "tags", "kind"]
     assert contract["structured_output"]["schema_sha256"] == structured.schema_digest(SCHEMA)
     assert contract["declarations_sha256"] is None
 
@@ -819,6 +847,7 @@ def test_a_lora_copy_carries_the_schema(tmp_path):
     assert copy.metadata is not None
     section = copy.metadata["generation"]["structured_output"]
     assert section["schema_sha256"] == structured.schema_digest(SCHEMA)
+    assert structured.schema_digest(section["schema"]) == section["schema_sha256"]
     assert section["constrained_decoding"]["measured"] is False
 
 
@@ -831,4 +860,402 @@ def test_a_lora_copy_refuses_an_edited_schema(tmp_path):
     }
     result, _ = bundle(base_artifact, lora_file, manifest, tmp_path / "out")
     assert result.artifact is None
-    assert "edited after verify wrote it" in result.checks.checks[0].detail
+    assert "does not match its recorded digest" in result.checks.checks[0].detail
+
+
+# ---------------------------------------------------------------------------
+# the review's cases: degenerate replies, nulls, mixed splits, records
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '{"name": "N1", "kind": "person", "age": 1' + "0" * 400 + "}",  # past a double
+        "[" * 900 + "]" * 900,  # deeper than MAX_DEPTH, within Python's reader
+        '{"name": "N1", "kind": "person", "age": 1e400}',  # overflows to inf
+    ],
+)
+def test_a_degenerate_reply_is_one_wrong_answer(reply):
+    target = read_row_target(row(1))
+    metrics = score_structured([target, target], [reply, json.dumps(target.value)])
+    assert metrics.correct == (False, True)
+
+
+def test_huge_integers_are_integers_not_overflows():
+    assert structured.validate(10**400, {"type": "integer", "minimum": 0}) == []
+    structured.check_schema({"minimum": 10**400})
+    assert structured.validate(True, {"type": "integer"}) == ["$: expected integer, got boolean"]
+
+
+def test_a_target_that_is_not_finite_or_too_deep_is_refused():
+    with pytest.raises(SchemaError, match="not finite"):
+        structured.read_structured({}, float("inf"))
+    with pytest.raises(SchemaError, match="nests deeper"):
+        structured.read_structured({}, json.loads("[" * 70 + "]" * 70))
+
+
+def test_a_null_target_is_an_answer_not_a_missing_label():
+    schema = {"type": ["string", "null"]}
+    target = read_row_target({"prompt": "p", "schema": schema, "target": None})
+    assert isinstance(target, StructuredTarget) and target.value is None
+    assert score_structured([target], ["null"]).correct == (True,)
+
+
+def test_an_integral_float_target_is_spelled_as_an_integer():
+    assert structured.render({"name": "a", "age": 3.0}, SCHEMA) == '{"name": "a", "age": 3}'
+    assert structured.render(3.0, {"type": "number"}) == "3.0"
+
+
+def test_the_digest_is_derived_from_the_schema():
+    assert StructuredTarget(1, SCHEMA).schema_sha256 == structured.schema_digest(SCHEMA)
+
+
+def test_fields_are_reported_one_by_one():
+    target = read_row_target(row(3))
+    metrics = score_structured(
+        [target, target],
+        ['{"name": "N3", "age": 3, "kind": "person"}', '{"name": "x", "age": 3, "kind": "pet"}'],
+    )
+    fields = dict(metrics.fields)
+    assert (fields["name"].value, fields["age"].value, fields["kind"].value) == (0.5, 1.0, 0.5)
+    assert set(metrics.as_dict()["fields"]) == {"name", "age", "kind"}
+
+
+def test_targets_with_no_fields_have_no_field_accuracy():
+    target = read_row_target({"prompt": "p", "schema": {"type": "object"}, "target": {}})
+    metrics = score_structured([target], ["{}"])
+    assert metrics.field_accuracy is not None and not metrics.field_accuracy.available
+    assert metrics.correct == (True,)
+
+
+def test_a_free_text_row_inside_a_schema_split_is_refused(tmp_path):
+    data = write_rows(tmp_path / "raw.jsonl", [row(1), {"prompt": "y", "completion": "free"}])
+    with pytest.raises(PrepareError, match=":2: no 'schema', beside rows that give one"):
+        read_rows(data)
+
+
+def test_held_out_rows_must_each_give_a_schema_and_a_target(write_split):
+    with pytest.raises(DataError, match="a 'schema' and no 'target'"):
+        load_split(write_split([row(1), {"prompt": "x", "schema": SCHEMA}]))
+    with pytest.raises(DataError, match="no 'schema' and no 'target' beside rows"):
+        load_split(write_split([row(1), {"prompt": "x"}]))
+
+
+def _reference_with_record(tmp_path: Path, **record: Any) -> Path:
+    reference = tmp_path / "tuned-model"
+    reference.mkdir()
+    (reference / "litetune.json").write_text(
+        json.dumps({"prompt_mode": "prerendered", **record}), encoding="utf-8"
+    )
+    return reference
+
+
+@pytest.mark.parametrize(
+    "recorded, rows_schema, said",
+    [
+        ("sha256:" + "0" * 64, SCHEMA, "was trained on sha256:000"),
+        (None, SCHEMA, "trained on rows without one"),
+    ],
+)
+def test_verify_refuses_rows_whose_schema_the_reference_was_not_trained_on(
+    tmp_path, capsys, write_split, backends, recorded, rows_schema, said
+):
+    rows = [row(i, schema=rows_schema) for i in range(4)]
+    backends(FakeBackend(texts=_answers(rows)), FakeBackend(texts=_answers(rows)))
+    reference = _reference_with_record(tmp_path, structured_output_sha256=recorded)
+    code = main(
+        [
+            "verify",
+            "--model",
+            str(tmp_path / "m.litertlm"),
+            "--reference",
+            str(reference),
+            "--data",
+            str(write_split(rows)),
+            "--json",
+        ]
+    )
+    manifest = json.loads(capsys.readouterr().out)
+    assert manifest["status"] == "failed_harness" and code != 0
+    assert any(said in c["detail"] for c in manifest["checks"])
+
+
+def test_verify_refuses_text_rows_for_a_reference_trained_on_a_schema(
+    tmp_path, capsys, write_split, backends
+):
+    rows = [{"prompt": "p", "target": "a"}] * 4
+    backends(FakeBackend(texts=["a"]), FakeBackend(texts=["a"]))
+    reference = _reference_with_record(
+        tmp_path, structured_output_sha256=structured.schema_digest(SCHEMA)
+    )
+    main(
+        [
+            "verify",
+            "--model",
+            str(tmp_path / "m.litertlm"),
+            "--reference",
+            str(reference),
+            "--data",
+            str(write_split(rows)),
+            "--scorer",
+            "exact-text",
+            "--json",
+        ]
+    )
+    manifest = json.loads(capsys.readouterr().out)
+    assert any("the held-out rows give none" in c["detail"] for c in manifest["checks"])
+
+
+def test_a_matching_record_is_measured(tmp_path, capsys, write_split, backends):
+    rows = [row(i) for i in range(4)]
+    backends(FakeBackend(texts=_answers(rows)), FakeBackend(texts=_answers(rows)))
+    reference = _reference_with_record(
+        tmp_path, structured_output_sha256=structured.schema_digest(SCHEMA)
+    )
+    main(
+        [
+            "verify",
+            "--model",
+            str(tmp_path / "m.litertlm"),
+            "--reference",
+            str(reference),
+            "--data",
+            str(write_split(rows)),
+            "--json",
+        ]
+    )
+    manifest = json.loads(capsys.readouterr().out)
+    assert manifest["quality"]["candidate"]["exact_match"]["value"] == 1.0
+
+
+def test_an_unmeasured_constrained_run_is_a_limitation_and_in_the_summary(
+    tmp_path, capsys, write_split, backends
+):
+    from litetune.cli import summarise
+
+    rows = [row(i) for i in range(4)]
+    backends(FakeBackend(texts=_answers(rows)), FakeBackend(texts=_answers(rows)))
+    _, manifest = _verify(tmp_path, capsys, write_split(rows))
+    assert any("the constrained run was not measured" in x for x in manifest["limitations"])
+    lines = "\n".join(summarise(manifest))
+    assert "schema-valid 1.0" in lines
+    assert "constrained to the schema: not measured — the candidate runs on fake" in lines
+    assert "operation" not in lines
+
+
+def test_the_rows_file_carries_each_constrained_reply_and_compares_values(
+    tmp_path, capsys, write_split, backends
+):
+    from litetune.cli import summarise
+
+    rows = [row(i) for i in range(4)]
+    right = _answers(rows)
+    candidate = _ConstrainableBackend(
+        model=tmp_path / "model.litertlm",
+        auto_provision=False,
+        declared_prompt_mode=PromptMode.RUNTIME_RENDERED,
+        # Spaced differently from the reference, keys in another order: the
+        # same values.
+        free=tuple(json.dumps(json.loads(t), sort_keys=True, indent=1) for t in right),
+        held=tuple(['{"name": "x", "kind": "pet"}', *right[1:]]),
+    )
+    backends(candidate, FakeBackend(texts=right, prompt_mode=PromptMode.RUNTIME_RENDERED))
+    dump = tmp_path / "rows.jsonl"
+    _, manifest = _verify(
+        tmp_path,
+        capsys,
+        write_split(rows),
+        "--prompt-mode",
+        "runtime_rendered",
+        "--dump-rows",
+        str(dump),
+    )
+    written = [json.loads(line) for line in dump.read_text().splitlines()]
+    body = [r for r in written if "index" in r]
+    assert [r["same_answer"] for r in body] == [True] * 4
+    assert [r["constrained"]["correct"] for r in body] == [False, True, True, True]
+    assert body[0]["constrained"]["conforms"] is True
+    assert "constrained to the schema: exact match 0.75" in "\n".join(summarise(manifest))
+
+
+def test_the_constrained_engine_says_what_it_was_held_to(tmp_path):
+    backend = LiteRtLmBackend(
+        model=tmp_path / "m.litertlm", auto_provision=False, response_schema=SCHEMA
+    )
+    assert backend.describe()["constrained_to"] == structured.schema_digest(SCHEMA)
+    plain = LiteRtLmBackend(model=tmp_path / "m.litertlm", auto_provision=False)
+    assert "constrained_to" not in plain.describe()
+
+
+def test_a_bundle_says_when_verify_stopped_before_the_constrained_run():
+    manifest = _structured_manifest()
+    manifest["status"] = "failed_smoke"
+    section = structured.bundle_section(manifest)
+    assert section is not None
+    assert section["constrained_decoding"]["reason"] == (
+        "verify ended failed_smoke before the constrained run"
+    )
+
+
+# ---------------------------------------------------------------------------
+# what mutation testing found unpinned
+# ---------------------------------------------------------------------------
+
+
+def test_required_naming_a_property_twice_is_refused():
+    with pytest.raises(SchemaError, match="names a property twice"):
+        structured.check_schema({"type": "object", "properties": {"a": {}}, "required": ["a", "a"]})
+
+
+def test_a_keyword_outside_the_subset_is_refused_under_items():
+    with pytest.raises(SchemaError, match=r"\$\.items uses 'pattern'"):
+        structured.check_schema({"type": "array", "items": {"pattern": "a"}})
+
+
+def test_bounds_are_inclusive():
+    assert structured.validate(3, {"maximum": 3}) == []
+    assert structured.validate(0, {"minimum": 0}) == []
+    assert structured.validate("abc", {"maxLength": 3, "minLength": 3}) == []
+    assert structured.validate([1], {"maxItems": 1, "minItems": 1}) == []
+
+
+def test_a_section_outside_the_subset_is_refused_even_with_a_matching_digest():
+    schema = {"type": "string", "pattern": "a"}
+    manifest = {
+        "structured_output": {"schema": schema, "schema_sha256": structured.schema_digest(schema)}
+    }
+    with pytest.raises(SchemaError, match="'pattern'"):
+        structured.bundle_section(manifest)
+
+
+@pytest.mark.parametrize("section", [{}, "x", {"schema": "x"}])
+def test_a_section_without_a_schema_is_refused(section):
+    with pytest.raises(SchemaError, match="carries no schema"):
+        structured.bundle_section({"structured_output": section})
+
+
+def test_targets_under_different_schemas_are_different_answers():
+    a = read_row_target(row(1))
+    b = read_row_target(row(1, schema={**SCHEMA, "title": "t"}))
+    assert a != b and hash(a) != hash(b)
+    respelled = read_row_target({**row(1), "target": {"age": 1.0, "name": "N1", "kind": "person"}})
+    assert a == respelled and hash(a) == hash(respelled)
+
+
+def test_the_manifest_carries_the_field_accuracy_value():
+    target = read_row_target(row(3))
+    record = score_structured([target], ['{"name": "N3", "age": 4, "kind": "person"}']).as_dict()
+    assert record["field_accuracy"]["value"] == pytest.approx(2 / 3, abs=1e-6)
+    assert record["field_accuracy"]["n"] == 3
+
+
+def test_prepare_refuses_media_beside_a_schema(tmp_path):
+    rows = [row(i, image="x.png") for i in range(20)]
+    data = write_rows(tmp_path / "raw.jsonl", rows)
+    with pytest.raises(PrepareError, match="'schema' and media"):
+        prepare(
+            PrepareRequest(
+                data=data,
+                output_dir=tmp_path / "o",
+                context_length=512,
+                base_model="google/gemma-4-E2B-it",
+            )
+        )
+
+
+def test_verify_refuses_schema_rows_with_media(
+    tmp_path, capsys, write_split, backends, monkeypatch
+):
+    rows = [row(i) for i in range(4)]
+    backends(FakeBackend(texts=_answers(rows)), FakeBackend(texts=_answers(rows)))
+    from litetune.evaluate import Split
+
+    monkeypatch.setattr(Split, "images", property(lambda self: ("a picture",)))
+    _, manifest = _verify(tmp_path, capsys, write_split(rows))
+    assert manifest["status"] == "failed_harness"
+    assert any("give a 'schema' and media" in c["detail"] for c in manifest["checks"])
+
+
+def test_the_constrained_replies_are_scored_without_their_reasoning(
+    tmp_path, capsys, write_split, backends
+):
+    rows = [row(i) for i in range(4)]
+    right = _answers(rows)
+    candidate = _ConstrainableBackend(
+        model=tmp_path / "model.litertlm",
+        auto_provision=False,
+        declared_prompt_mode=PromptMode.RUNTIME_RENDERED,
+        free=tuple(right),
+        held=tuple(f"<think>thinking</think>{t}" for t in right),
+    )
+    backends(candidate, FakeBackend(texts=right, prompt_mode=PromptMode.RUNTIME_RENDERED))
+    _, manifest = _verify(tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered")
+    held = manifest["structured_output"]["constrained"]["candidate"]
+    assert held["exact_match"]["value"] == 1.0
+
+
+def test_a_bundle_request_for_a_structured_contract_takes_no_declarations(tmp_path):
+    from litetune.bundle import BundleError, BundleRequest, Contract
+
+    section = structured.bundle_section(_structured_manifest())
+    contract = Contract(
+        prompt_mode=PromptMode.RUNTIME_RENDERED,
+        established_against={"litert-lm": "0.20.0"},
+        base_model="g",
+        base_model_revision="r",
+        structured_output=section,
+    )
+    (tmp_path / "d.json").write_text("[]", encoding="utf-8")
+    base = {"output_dir": tmp_path / "o", "model": tmp_path / "m", "contract": contract}
+    BundleRequest(**base, declarations=None)
+    for extra in (
+        {"declarations": tmp_path / "d.json"},
+        {"declarations": None, "decision": {"name": "x"}},
+    ):
+        with pytest.raises(BundleError, match="no declarations or decision section"):
+            BundleRequest(**base, **extra)
+    # And the contract reads back what it wrote.
+    assert Contract.read(contract.as_dict()).structured_output == section
+
+
+def test_the_driver_main_sends_the_spec_schema_with_every_prompt(monkeypatch, tmp_path):
+    from test_evaluate import _run_script
+
+    seen: list[Any] = []
+
+    def record(engine, runtime_rendered, index, prompt, out, *args):
+        seen.append(args[-1])
+        out.write(json.dumps({"index": index, "text": "{}"}) + "\n")
+
+    monkeypatch.setitem(_litertlm_script(), "score_one", record)
+    for per_prompt in (False, True):
+        seen.clear()
+        _run_script(
+            tmp_path,
+            ["a", "b"],
+            monkeypatch=monkeypatch,
+            engine_per_prompt=per_prompt,
+            extra={"response_schema": SCHEMA},
+        )
+        assert seen == [SCHEMA, SCHEMA]
+    seen.clear()
+    _run_script(tmp_path, ["a"], monkeypatch=monkeypatch)
+    assert seen == [None]
+
+
+def test_structured_rows_file_writes_the_plain_target(tmp_path, capsys, write_split, backends):
+    rows = [row(i) for i in range(4)]
+    backends(FakeBackend(texts=_answers(rows, wrong=1)), FakeBackend(texts=_answers(rows)))
+    dump = tmp_path / "rows.jsonl"
+    _verify(tmp_path, capsys, write_split(rows), "--dump-rows", str(dump))
+    body = [json.loads(x) for x in dump.read_text().splitlines()]
+    body = [r for r in body if "index" in r]
+    assert body[1]["target"] == rows[1]["target"]
+    assert [r["candidate"]["conforms"] for r in body] == [True] * 4
+    assert [r["candidate"]["correct"] for r in body] == [False, True, True, True]
+
+
+def test_a_schema_carrying_a_number_json_cannot_spell_is_refused():
+    with pytest.raises(SchemaError, match="not finite"):
+        structured.check_schema({"type": "number", "examples": [float("nan")]})

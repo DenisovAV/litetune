@@ -115,8 +115,8 @@
   embedding model, is measured in sections of its own.
   A Gemma 4 without its variant
   is still refused unless you supply the template override yourself.
-- **The turn-terminator vocabulary is a static list.** `exact-text` scoring and
-  the liveness checks both trim against a fixed set of strings, recorded
+- **The turn-terminator vocabulary is a static list.** `exact-text` and
+  `json-schema` scoring and the liveness checks all trim against a fixed set of strings, recorded
   verbatim at `harness.terminators` in every verify manifest. A family whose
   chat template closes a turn with a marker outside that list would otherwise
   have its reference score at zero, which is a fact about the vocabulary

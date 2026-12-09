@@ -68,8 +68,15 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from litetune import structured
 from litetune.evaluate import Example
-from litetune.metrics import QualityMetrics, ToolCall, comparable_form, same_answer
+from litetune.metrics import (
+    QualityMetrics,
+    ToolCall,
+    comparable_form,
+    read_json_output,
+    same_answer,
+)
 from litetune.structured import StructuredTarget
 from litetune.toolpath import ToolPathRow
 
@@ -168,13 +175,34 @@ def text_rows(
         row = _base(example)
         row["candidate"] = _text_side(candidate_texts[j], candidate_scored[j], candidate, j)
         row["reference"] = _text_side(reference_texts[j], reference_scored[j], reference, j)
-        row["same_answer"] = comparable_form(candidate_scored[j]) == comparable_form(
-            reference_scored[j]
-        )
+        row["same_answer"] = _same_text_answer(example, candidate_scored[j], reference_scored[j])
         row["same_verdict"] = candidate.correct[j] == reference.correct[j]
         row["candidate_wrong"] = not candidate.correct[j]
         out.append(row)
     return out
+
+
+def _same_text_answer(example: Example, candidate: str, reference: str) -> bool:
+    """Whether the two sides gave one answer: as JSON values for a structured-output row."""
+    if isinstance(example.target, StructuredTarget):
+        ok_c, value_c = read_json_output(candidate)
+        ok_r, value_r = read_json_output(reference)
+        return ok_c and ok_r and structured.same_json(value_c, value_r)
+    return comparable_form(candidate) == comparable_form(reference)
+
+
+def with_constrained(
+    rows: list[dict[str, Any]],
+    texts: Sequence[str],
+    scored: Sequence[str],
+    metrics: QualityMetrics,
+) -> list[dict[str, Any]]:
+    """`rows` with each one's constrained reply (`verify`'s second structured-output run)."""
+    if not len(rows) == len(texts) == len(scored) == len(metrics.correct):
+        raise ValueError("the constrained replies are not one per scored row")
+    for j, row in enumerate(rows):
+        row["constrained"] = _text_side(texts[j], scored[j], metrics, j)
+    return rows
 
 
 def _tool_path_side(row: ToolPathRow, metrics: QualityMetrics, j: int) -> dict[str, Any]:

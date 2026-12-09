@@ -29,7 +29,10 @@ each side's answer and verdict under `candidate` and `reference` (`text`,
 the tool path both sides also list `calls` -- what the runtime returned for the
 candidate, what litetune read from the reference's text -- and the candidate
 says why the runtime gave no reply), `same_answer`, `same_verdict` and
-`candidate_wrong`. On the text and tool paths `correct` is the verdict the
+`candidate_wrong`. For rows that give a schema, `target` is the JSON value,
+each side also says whether its answer `conforms` to the schema, `same_answer`
+compares the two answers as JSON values, and `constrained` holds the candidate's
+reply under the schema. On the text and tool paths `correct` is the verdict the
 scores were counted from. To see the converted model's misses:
 
 ```bash

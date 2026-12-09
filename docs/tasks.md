@@ -1,9 +1,9 @@
 # What the model does
 
-Besides [text in, text out](#text-in-text-out), two tasks get more from litetune: a tool-calling model whose tools the runtime renders, and a decision
+Besides [text in, text out](#text-in-text-out), three tasks get more from litetune: [structured output](#structured-output-json-by-a-schema), a JSON value a schema describes; a tool-calling model whose tools the runtime renders; and a decision
 model that picks one of a fixed list of options — as its own `.litertlm`, abstention
 included, or on EmbeddingGemma 2, an embedding model, where abstaining is the app's
-calibration and `verify` reports it ungated. Text and decisions, FunctionGemma's tool
+calibration and `verify` reports it ungated. Text, structured output and decisions, FunctionGemma's tool
 calls and Gemma 4 E2B's pictures and audio clips can also ship as a [LoRA file on a
 shared base](formats.md#lora-files-on-one-base). Robot actions are not a task litetune
 has yet: [Not built yet](limitations.md#not-built-yet).
@@ -13,7 +13,7 @@ has yet: [Not built yet](limitations.md#not-built-yet).
 Any task shaped as prompt → completion works. What "correct" means is the one
 thing you choose: `--scorer tool-call` for function calling, where the operation
 name and every argument value must match, or `--scorer exact-text` where there
-is one right string. Everything after scoring — the paired comparison, the
+is one right string; rows that give a schema choose `json-schema` themselves. Everything after scoring — the paired comparison, the
 intervals, whether a difference resolves, the exit code — reads only whether
 each example was right, so it does not know or care which task you brought.
 The README's classifier, scored `exact-text`, is such a task
@@ -29,27 +29,32 @@ is structured output: extracting fields from text into one JSON object, say.
 ```
 
 No flag names the task; the `schema` field does, on every row — an object
-`target` alone has always been a tool call, and an extracted record may well
-have a field called `name`. Every row gives the same schema: a split is one
+`target` with a `name` has always been a tool call, and an extracted record may
+well have a field called `name`. Every row gives the same schema: a split is one
 contract, and `prepare` refuses rows that give two. The prompt is yours, as
 for any text task: litetune does not put the schema into it.
 
-- **`prepare`** refuses a schema outside the subset an application can enforce
-  — `type`, `properties`, `required`, `additionalProperties: false`, `items`,
+- **`prepare`** refuses a schema outside the keyword set proposed for
+  flutter_edge_ai's structured output (design 2.6, not implemented) — it takes
+  `type`, `properties`, `required`, `additionalProperties: false`, `items`,
   `enum`, `const`, `minItems`/`maxItems`, `minLength`/`maxLength`,
-  `minimum`/`maximum` and annotations; `$ref`, `anyOf`, `oneOf`, `allOf`,
-  `pattern` and `format` are refused by name — and a target the schema rejects.
-  It writes the completion from the target: one JSON object, keys in the order
-  the schema's `properties` lists them, so every row is spelled one way.
+  `minimum`/`maximum` and the annotations `title`, `description`, `examples`,
+  `$schema` and `$comment`; `$ref`, `anyOf`, `oneOf`, `allOf`, `pattern` and
+  `format` are refused by name — and a target the schema rejects. It writes the
+  completion from the target: one JSON value, keys in the order the schema's
+  `properties` lists them, so every row is spelled one way. `tune` records the
+  schema's digest beside the checkpoint, and `verify` refuses held-out rows that
+  give another schema.
 - **`verify`** scores the rows with `json-schema`, chosen by the rows, not by
   `--scorer`. An answer is the generation with its turn markers off, and it has
   to be one JSON value: a code fence or a sentence around it is not one.
   `exact_match` — the same value once keys are sorted and `1.0` reads as `1` —
-  is what the paired comparison and the gates read; `schema_valid` and
+  is what the paired comparison and the gates read; `schema_valid`,
   `field_accuracy` (how many of the targets' top-level fields came back with the
-  same value) are reported beside it.
+  same value) and `fields` (the same, field by field) are reported beside it.
 - **Constrained, too.** LiteRT-LM can hold a reply to a schema (its llguidance
-  provider), which an application asks for per conversation. `verify` measures
+  provider): an application opens the conversation with that provider and sends
+  the schema with each message ([In your app](apps.md#structured-output)). `verify` measures
   the `.litertlm` candidate a second time that way, in `runtime_rendered`, and
   records it under `structured_output.constrained` with its own paired
   comparison against the same reference and against the unconstrained run. It

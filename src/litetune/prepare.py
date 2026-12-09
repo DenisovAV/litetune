@@ -792,10 +792,12 @@ def _completion_for(
 
     A row that brings its own completion never reaches here: that is the caller
     saying what to train, and litetune does not parse it back to second-guess
-    the family. Only a structured target has to be rendered, and rendering it
-    means choosing a spelling -- which is the thing only the model knows.
+    the family. A tool call has to be rendered in the family's spelling, which
+    only the model knows; a structured-output target is rendered in litetune's
+    one spelling (`structured.render`).
     """
     if isinstance(target, StructuredTarget):
+        # litetune's one spelling, not the family's (`structured.render`).
         return structured.render(target.value, target.schema)
     if not isinstance(target, ToolCall):
         return target
@@ -876,7 +878,7 @@ def _rows_from(
             target = read_row_target(obj)
         except ValueError as exc:
             raise PrepareError(f"{path}:{lineno}: {exc}") from exc
-        if "schema" in obj and target is None:
+        if "schema" in obj and "target" not in obj:
             raise PrepareError(
                 f"{path}:{lineno}: a 'schema' and no 'target'. A training row needs the answer "
                 "its schema describes"
@@ -928,6 +930,13 @@ def _rows_from(
         )
     if not rows:
         raise PrepareError(f"{path}: no examples")
+    given = [row for row in rows if isinstance(row.target, StructuredTarget)]
+    if given and len(given) != len(rows):
+        other = next(row for row in rows if not isinstance(row.target, StructuredTarget))
+        raise PrepareError(
+            f"{path}:{other.lineno}: no 'schema', beside rows that give one. A split is one "
+            "task; every row of a structured-output split gives the same schema"
+        )
     try:
         structured.one_schema(row.target for row in rows)
     except structured.SchemaError as exc:

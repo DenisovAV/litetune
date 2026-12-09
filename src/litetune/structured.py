@@ -13,16 +13,19 @@ names.
 hold the model to, so rows that give different schemas are refused rather than
 merged.
 
-**The subset is the one an application can enforce.** flutter_gemma's design
-for structured output (2.6, `doc/design/structured-output-2-6.md`, "Schema
-subset") accepts `type`, `properties`, `required`, `additionalProperties:
-false`, `items`, `enum`, `const`, `minItems`/`maxItems`,
-`minLength`/`maxLength`, `minimum`/`maximum` and annotations, and refuses
-`$ref`, `anyOf`, `oneOf`, `allOf`, `pattern` and `format` when a session is
-opened. A schema outside that set would train a contract no application built
-on it can ask for, so it is refused here, with the keyword named. The
-validator below implements exactly this subset, which is why litetune does not
-depend on a general JSON Schema library.
+**The subset is the one proposed for the application side.** The design for
+structured output in flutter_edge_ai 2.6 (`doc/design/structured-output-2-6.md`,
+section 4.2 "Schema check in core"; a proposal, not implemented, on the branch
+`design/structured-output-2-6`) checks `type`, `properties`, `required`,
+`additionalProperties: false`, `items`, `enum`, `const`,
+`minItems`/`maxItems`, `minLength`/`maxLength`, `minimum`/`maximum` and the
+annotations `title`, `description` and `examples`, and refuses `$ref`,
+`anyOf`, `oneOf`, `allOf`, `pattern` and `format` when a session is opened.
+litetune takes the same keywords, and `$schema` and `$comment` beside them,
+which describe a schema without changing what it accepts; anything else is
+refused with the keyword named. The validator below implements that set and
+nothing more, which is why litetune does not depend on a general JSON Schema
+library.
 
 **One spelling of the answer.** The supervised text is rendered from `target`:
 `json.dumps`'s default separators, UTF-8 left as UTF-8, and every object's keys
@@ -40,7 +43,7 @@ import hashlib
 import json
 import math
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 SCORER = "json-schema"
@@ -65,17 +68,21 @@ _CONSTRAINTS = frozenset(
         "maximum",
     }
 )
-_ANNOTATIONS = frozenset(
-    {"$schema", "$id", "$comment", "title", "description", "default", "examples"}
-)
+_ANNOTATIONS = frozenset({"$schema", "$comment", "title", "description", "examples"})
 SUPPORTED = (
     "type, properties, required, additionalProperties (false only), items, enum, const, "
     "minItems, maxItems, minLength, maxLength, minimum, maximum, and the annotations "
-    "title, description, default, examples, $schema, $id and $comment"
+    "title, description, examples, $schema and $comment"
 )
 SUBSET_SOURCE = (
-    "the subset flutter_gemma's structured output enforces (design 2.6, 'Schema subset')"
+    "the keyword set proposed for flutter_edge_ai's structured output (design 2.6, section "
+    "4.2), which litetune takes"
 )
+# How deep a value may nest. The validator and the canonical form recurse, and
+# Python's reader takes nesting far deeper than its own recursion limit, so a
+# degenerate generation could otherwise raise instead of scoring as one wrong
+# answer. A bound litetune chose, not one a schema or the runtime states.
+MAX_DEPTH = 64
 
 
 class SchemaError(ValueError):
@@ -84,11 +91,19 @@ class SchemaError(ValueError):
 
 @dataclass(frozen=True, eq=False)
 class StructuredTarget:
-    """A held-out answer that is a JSON value, with the schema it was written against."""
+    """A held-out answer that is a JSON value, with the schema it was written against.
+
+    `schema_sha256` is derived, never passed, as `metrics.ToolCall.raw` is: one
+    supplied beside the schema could disagree with it. `read_structured` is the
+    reader that also checks the schema and the value.
+    """
 
     value: Any
     schema: Mapping[str, Any]
-    schema_sha256: str
+    schema_sha256: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "schema_sha256", schema_digest(self.schema))
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, StructuredTarget):
@@ -100,9 +115,6 @@ class StructuredTarget:
     def __hash__(self) -> int:
         return hash((self.schema_sha256, canonical(self.value)))
 
-    def as_dict(self) -> dict[str, Any]:
-        return {"schema": dict(self.schema), "target": self.value}
-
 
 # ---------------------------------------------------------------------------
 # The schema
@@ -113,11 +125,20 @@ def check_schema(schema: Any, where: str = "$") -> None:
     """Refuse a schema outside the supported subset, naming where. Raises `SchemaError`."""
     if not isinstance(schema, dict):
         raise SchemaError(f"the schema at {where} must be an object, got {json.dumps(schema)}")
+    if where == "$":
+        # Python's reader takes `NaN` and `Infinity`, which JSON has no spelling
+        # for (RFC 8259, 6); a schema carrying one has no text to digest or ship.
+        try:
+            json.dumps(schema, allow_nan=False)
+        except ValueError as exc:
+            raise SchemaError(f"the schema carries a number that is not finite ({exc})") from exc
+        if depth(schema) > MAX_DEPTH:
+            raise SchemaError(f"the schema nests deeper than {MAX_DEPTH} levels")
     for key in schema:
         if key not in _CONSTRAINTS and key not in _ANNOTATIONS:
             raise SchemaError(
                 f"the schema at {where} uses {key!r}, which is outside {SUBSET_SOURCE}: "
-                f"{SUPPORTED}. An application could not ask the runtime for it"
+                f"{SUPPORTED}"
             )
     if "type" in schema:
         kinds = schema["type"] if isinstance(schema["type"], list) else [schema["type"]]
@@ -168,7 +189,10 @@ def _count(value: Any) -> bool:
 
 
 def _number(value: Any) -> bool:
-    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+    # An int is never converted: past about 309 digits `float(int)` overflows.
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
 
 
 def schema_digest(schema: Mapping[str, Any]) -> str:
@@ -179,11 +203,6 @@ def schema_digest(schema: Mapping[str, Any]) -> str:
     """
     text = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def canonical_schema_text(schema: Mapping[str, Any]) -> str:
-    """How a bundle writes the schema out: two-space JSON, key order kept."""
-    return json.dumps(schema, ensure_ascii=False, indent=2) + "\n"
 
 
 # ---------------------------------------------------------------------------
@@ -203,15 +222,18 @@ def _is_type(value: Any, kind: str) -> bool:
     if kind == "null":
         return value is None
     if kind == "integer":
-        return _number(value) and float(value).is_integer()
+        if isinstance(value, bool):
+            return False
+        return isinstance(value, int) or (_number(value) and float(value).is_integer())
     return _number(value)  # number
 
 
 def validate(value: Any, schema: Mapping[str, Any], where: str = "$") -> list[str]:
     """Every way `value` breaks `schema`, each naming the JSON path; empty when it conforms.
 
-    `schema` is one `check_schema` accepted. Numbers compare by value, so `1.0`
-    is an integer, as JSON Schema says (draft 2020-12, validation, 6.1.1).
+    `schema` is one `check_schema` accepted. `1.0` is an integer (JSON Schema
+    2020-12, validation 6.1.1), and `enum` and `const` compare numbers by value
+    (core 4.2.2).
     """
     errors: list[str] = []
     if "type" in schema:
@@ -241,7 +263,7 @@ def validate(value: Any, schema: Mapping[str, Any], where: str = "$") -> list[st
             for i, item in enumerate(value):
                 errors.extend(validate(item, schema["items"], f"{where}[{i}]"))
     if isinstance(value, str):
-        # Code points, as JSON Schema counts a string's length.
+        # Code points, as JSON Schema counts a string's length (validation 6.3.1).
         if "minLength" in schema and len(value) < schema["minLength"]:
             errors.append(f"{where}: shorter than {schema['minLength']} characters")
         if "maxLength" in schema and len(value) > schema["maxLength"]:
@@ -294,6 +316,11 @@ def same_json(a: Any, b: Any) -> bool:
 
 
 def _ordered(value: Any, schema: Mapping[str, Any] | None) -> Any:
+    kinds = (schema or {}).get("type")
+    kinds = kinds if isinstance(kinds, list) else [kinds]
+    if isinstance(value, float) and value.is_integer() and "integer" in kinds:
+        # One spelling: `3.0` and `3` are one integer, and it is written `3`.
+        return int(value)
     if isinstance(value, dict):
         properties = (schema or {}).get("properties", {})
         keys = [k for k in properties if k in value] + [k for k in value if k not in properties]
@@ -331,30 +358,64 @@ def _no_constant(name: str) -> Any:
     raise ValueError(f"{name} is not JSON")
 
 
+def _finite(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"{text} overflows a double")
+    return value
+
+
+def depth(value: Any) -> int:
+    """How deep `value` nests, counted without recursion."""
+    deepest, stack = 0, [(value, 1)]
+    while stack:
+        item, level = stack.pop()
+        if isinstance(item, dict | list):
+            deepest = max(deepest, level)
+            children = item.values() if isinstance(item, dict) else item
+            stack.extend((child, level + 1) for child in children)
+    return deepest
+
+
 def parse_json(text: str) -> tuple[bool, Any]:
     """`(True, value)` when `text` is exactly one JSON value, else `(False, None)`.
 
     Strict: surrounding whitespace is the only thing forgiven. A repeated key
     is not one value -- RFC 8259, 4, leaves which one counts to the reader, so
-    two applications could read two answers -- and `NaN` or `Infinity` are not
-    JSON at all, though Python's reader takes them.
+    two applications could read two answers. `NaN`, `Infinity` and a number
+    that overflows a double are not JSON numbers (RFC 8259, 6), though Python's
+    reader takes them. A value nested deeper than `MAX_DEPTH` is refused too.
     """
     try:
-        return True, json.loads(text, object_pairs_hook=_no_repeats, parse_constant=_no_constant)
+        value = json.loads(
+            text,
+            object_pairs_hook=_no_repeats,
+            parse_constant=_no_constant,
+            parse_float=_finite,
+        )
     except (ValueError, RecursionError):
         return False, None
+    if depth(value) > MAX_DEPTH:
+        return False, None
+    return True, value
 
 
-def read_structured(schema: Any, target: Any) -> StructuredTarget | None:
-    """A row's schema and target, checked. `None` for an unlabelled row. Raises `SchemaError`."""
+def read_structured(schema: Any, target: Any) -> StructuredTarget:
+    """A row's schema and target, checked. Raises `SchemaError`.
+
+    `target` is the row's value, `null` included: `null` is an answer a schema
+    may accept. Whether a row gives a target at all is the caller's question.
+    """
     check_schema(schema)
-    digest = schema_digest(schema)
-    if target is None:
-        return None
+    if depth(target) > MAX_DEPTH:
+        raise SchemaError(f"the target nests deeper than {MAX_DEPTH} levels")
     try:
-        canonical(target)
-    except (TypeError, ValueError) as exc:  # pragma: no cover - json.loads output is serialisable
-        raise SchemaError(f"the target is not a JSON value: {exc}") from exc
+        json.dumps(target, allow_nan=False)
+    except ValueError as exc:
+        raise SchemaError(
+            f"the target carries a number that is not finite ({exc}); RFC 8259, 6 has no "
+            "spelling for it, and the answer could never be read back"
+        ) from exc
     errors = validate(target, schema)
     if errors:
         raise SchemaError(
@@ -363,7 +424,7 @@ def read_structured(schema: Any, target: Any) -> StructuredTarget | None:
             + (f" (and {len(errors) - 3} more)" if len(errors) > 3 else "")
             + ". A model cannot be trained toward an answer its contract rejects"
         )
-    return StructuredTarget(value=target, schema=schema, schema_sha256=digest)
+    return StructuredTarget(value=target, schema=schema)
 
 
 def one_schema(targets: Iterable[Any]) -> StructuredTarget | None:
@@ -401,10 +462,11 @@ def one_schema(targets: Iterable[Any]) -> StructuredTarget | None:
 # ---------------------------------------------------------------------------
 
 ANSWER_RULE = (
-    "the model answers with one JSON value its schema accepts: json.dumps's default separators, "
-    "UTF-8 left as UTF-8, each object's keys in the order its schema's 'properties' lists them; "
-    f"verify scored it with {SCORER}, which compares values after sorting keys and reading "
-    "integral numbers as integers"
+    "the model was trained to answer with one JSON value its schema accepts, written with "
+    "json.dumps's default separators, UTF-8 left as UTF-8, each object's keys in the order its "
+    "schema's 'properties' lists them; a reply is not guaranteed to keep that spelling (a reply "
+    f"constrained by the runtime may space it differently), so compare by value: {SCORER} "
+    "compares values after sorting keys and reading integral numbers as integers"
 )
 
 
@@ -428,7 +490,7 @@ def bundle_section(manifest: Mapping[str, Any]) -> dict[str, Any] | None:
     if recorded.get("schema_sha256") != digest:
         raise SchemaError(
             f"the verify manifest's schema hashes to {digest}, and the manifest records "
-            f"{recorded.get('schema_sha256')}; the file was edited after verify wrote it"
+            f"{recorded.get('schema_sha256')}: the section does not match its recorded digest"
         )
     constrained = recorded.get("constrained")
     constrained = constrained if isinstance(constrained, Mapping) else {}
@@ -446,7 +508,12 @@ def bundle_section(manifest: Mapping[str, Any]) -> dict[str, Any] | None:
     else:
         measured = {
             "measured": False,
-            "reason": constrained.get("reason") or "verify recorded no constrained pass",
+            "reason": constrained.get("reason")
+            or (
+                f"verify ended {manifest.get('status')} before the constrained run"
+                if "constrained" not in recorded
+                else "verify recorded no reason"
+            ),
         }
     return {
         "schema": schema,

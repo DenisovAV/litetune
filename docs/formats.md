@@ -5,8 +5,8 @@ In reading order:
 - a `.litertlm` for LiteRT-LM, one per recipe: the primary output;
 - ONNX folders for onnxruntime-genai, one per execution provider (CPU, CUDA,
   WebGPU): the other format;
-- a language model's task — text, a decision, FunctionGemma's tool calls, Gemma 4
-  E2B's pictures and audio clips — delivered as a LoRA file on one shared `.litertlm`
+- a language model's task — text, structured output, a decision, FunctionGemma's
+  tool calls, Gemma 4 E2B's pictures and audio clips — delivered as a LoRA file on one shared `.litertlm`
   base;
 - a file compiled for an NPU: a language model's generation bundle for a Qualcomm
   NPU, for four checkpoints, and an EmbeddingGemma 2 file for a Qualcomm or an
@@ -49,12 +49,15 @@ explained under [What it knows](verify.md#what-it-knows-that-a-shell-script-does
 because the last three cannot be recovered from the file: `bundle`
 ([the tool-calling example](#a-tool-calling-model-and-the-bundle-step))
 writes the tool declarations as `declarations.json` (it asks for `--declarations` for
-every model but a decision model), and a `contract.json` with
+every model but a decision or a structured-output model), and a `contract.json` with
 the prompt mode the model must be called in, its stop tokens, the base model and
 its revision. The wrong prompt mode produces a fluent wrong answer, not an error.
 For a decision model `bundle` writes the question, the options and the
 calibration into the `.litertlm` itself, and only after a `verify` that passed or
 was inconclusive ([Decisions](tasks.md#decisions-a-model-that-chooses-among-options)).
+For a structured-output model the contract carries the schema, its digest and
+what `verify` measured with the reply constrained to it
+([Structured output](tasks.md#structured-output-json-by-a-schema)).
 
 **What `verify` checks.** It runs the file on LiteRT-LM, on this machine's CPU or,
 with `--backend gpu`, its GPU, against the float twin on the held-out rows. In
@@ -63,6 +66,8 @@ to the reference's token ids; then it reports the conversion cost with its inter
 gives the verdict as the exit code ([Exit codes](reference.md#exit-codes)). With tool
 declarations, for a family whose runtime renders them, it asks the runtime for
 structured calls, with constrained decoding off and on ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
+For rows that give a schema it measures the candidate a second time with every
+reply constrained to that schema ([Structured output](tasks.md#structured-output-json-by-a-schema)).
 The conditions are under [Limits on the numbers](limitations.md#limits-on-the-numbers).
 
 ### Recipes
@@ -280,7 +285,7 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
 
 Instead of one `.litertlm` per task, a task can ship as a small LoRA file that
 LiteRT-LM 0.20.0 attaches per session to one shared base: a decision, text in and
-text out, FunctionGemma's tool calls through the runtime, and on Gemma 4 E2B rows
+text out, structured output, FunctionGemma's tool calls through the runtime, and on Gemma 4 E2B rows
 with a picture or an audio clip. On Gemma 3 270M
 at rank 16 the int8 base is 285 MB and each task's file 15.3 MB (6.0 MB with
 `--adapter-targets attention`). A task merged
@@ -339,7 +344,9 @@ litetune bundle --output-dir bundle --model bases/dynamic_wi8_afp32/<base>.liter
 A task without a decision goes the same way without `--decision` and
 `--calibration`: `verify --lora-file` then generates the answers through the file,
 as it measures a merged model's (tool calls with `--declarations`, pictures and
-audio clips from the split's rows), and `bundle --lora-file` takes that manifest.
+audio clips from the split's rows, a schema from the rows with its constrained
+run), and `bundle --lora-file` takes that manifest; for a schema it writes the
+section into the file's `generation.structured_output`.
 
 Each adapter file is named `<task>.<8hex>.lora.tflite`: `<task>` is the name of
 the tune run's output directory (`tuned` above, so name it after the task) and

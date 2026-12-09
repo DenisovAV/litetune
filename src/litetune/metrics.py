@@ -298,7 +298,8 @@ def read_target(obj: Any) -> ToolCall | str | None:
 
     Two shapes rather than a schema, because the shape *is* the declaration of
     what the task is, and asking for both a target and a `--target-kind` would
-    let them disagree.
+    let them disagree. A row that gives a `schema` is read by `read_row_target`
+    before it gets here.
     """
     if obj is None:
         return None
@@ -317,7 +318,11 @@ def read_row_target(row: Any) -> ToolCall | str | StructuredTarget | None:
     """
     if isinstance(row, dict) and "schema" in row:
         try:
-            return structured.read_structured(row["schema"], row.get("target"))
+            if "target" not in row:
+                structured.check_schema(row["schema"])
+                return None
+            # `"target": null` is a value a schema may accept, not a missing label.
+            return structured.read_structured(row["schema"], row["target"])
         except structured.SchemaError as exc:
             raise ValueError(str(exc)) from exc
     return read_target(row.get("target") if isinstance(row, dict) else None)
@@ -800,7 +805,10 @@ class QualityMetrics:
     # whether the output conformed. `None` and empty for every other scorer, so
     # their manifests keep the shape they always had.
     schema_valid: Proportion | None = None
-    field_accuracy: Proportion | None = None
+    field_accuracy: Proportion | Unavailable | None = None
+    # The same, field by field: each top-level field's share over the targets
+    # that give it, in the order the fields are first met.
+    fields: tuple[tuple[str, Proportion], ...] = ()
     conforms: tuple[bool, ...] = ()
 
     def as_dict(self) -> dict:
@@ -817,6 +825,8 @@ class QualityMetrics:
         if self.field_accuracy is not None:
             out["field_accuracy"] = self.field_accuracy.as_dict()
             out["field_accuracy_denominator"] = FIELD_DENOMINATOR
+        if self.fields:
+            out["fields"] = {name: p.as_dict() for name, p in self.fields}
         return out
 
 
@@ -996,10 +1006,10 @@ def read_json_output(text: str) -> tuple[bool, Any]:
 
     The generation with its trailing turn markers off (`_strip_terminators`, as
     `exact-text` forgives them) must be exactly one JSON value: no code fence,
-    no prose before or after it. flutter_gemma's design validates the final
-    reply as it stands and raises on one that does not parse (design 2.6,
-    `NonConformingStructuredOutputException`), so a fence or a sentence around
-    the object is an answer that application refuses.
+    no prose before or after it. The structured-output design proposed for
+    flutter_edge_ai (2.6, section 4.1; not implemented) reads a reply the same
+    way: whitespace trimmed, the whole text decoded, no fence or prose
+    unwrapped, `NonConformingStructuredOutputException` otherwise.
     """
     core, _ = _strip_terminators(text)
     return structured.parse_json(core)
@@ -1033,19 +1043,26 @@ def score_structured(targets: Sequence[Any], outputs: Sequence[str]) -> QualityM
     conforms: list[bool] = []
     correct: list[bool] = []
     fields_hit = fields_total = 0
+    per_field: dict[str, list[int]] = {}
     for target, text in zip(targets, outputs, strict=True):
         ok, value = read_json_output(text)
         parsed_ok.append(ok)
         conforms.append(ok and not structured.validate(value, target.schema))
         correct.append(ok and structured.same_json(value, target.value))
         for key, expected in _fields(target.value):
+            hit = ok and (
+                structured.same_json(value, expected)
+                if key is None
+                else isinstance(value, dict)
+                and key in value
+                and structured.same_json(value[key], expected)
+            )
             fields_total += 1
-            if not ok:
-                continue
-            if key is None:
-                fields_hit += structured.same_json(value, expected)
-            elif isinstance(value, dict) and key in value:
-                fields_hit += structured.same_json(value[key], expected)
+            fields_hit += hit
+            if key is not None:
+                tally = per_field.setdefault(key, [0, 0])
+                tally[0] += hit
+                tally[1] += 1
     no_split = Unavailable(
         "json-schema scoring has no operation/argument split; field_accuracy is its "
         "decomposition"
@@ -1058,7 +1075,12 @@ def score_structured(targets: Sequence[Any], outputs: Sequence[str]) -> QualityM
         exact_match=Proportion.of(sum(correct), n),
         correct=tuple(correct),
         schema_valid=Proportion.of(sum(conforms), n),
-        field_accuracy=Proportion.of(fields_hit, fields_total),
+        field_accuracy=(
+            Proportion.of(fields_hit, fields_total)
+            if fields_total
+            else Unavailable("every target is an empty object, so there are no fields to count")
+        ),
+        fields=tuple((name, Proportion.of(*tally)) for name, tally in per_field.items()),
         conforms=tuple(conforms),
     )
 

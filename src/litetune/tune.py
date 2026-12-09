@@ -48,7 +48,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypeVar
 
-from litetune import devices, envs, models
+from litetune import devices, envs, models, structured
 from litetune._version import __version__
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.decisions import Decision, DecisionError, read_questions
@@ -2731,6 +2731,7 @@ def main() -> int:
                 "prompt_mode": spec["prompt_mode"],
                 "prompt_mode_decision": spec.get("prompt_mode_decision"),
                 "declarations_sha256": spec.get("declarations_sha256"),
+                "structured_output_sha256": spec.get("structured_output_sha256"),
                 "turn_terminator": terminator,
                 "sentencepiece": sentencepiece,
                 # The decision this checkpoint answers, whole: `convert`,
@@ -2838,6 +2839,8 @@ def main() -> int:
                 "prompt_mode_decision": spec.get("prompt_mode_decision"),
                 # Which tool declarations these calls were trained against.
                 "declarations_sha256": spec.get("declarations_sha256"),
+                # Which schema a structured-output split's rows gave.
+                "structured_output_sha256": spec.get("structured_output_sha256"),
                 # Which decision these rows were rendered with.
                 "decision_sha256": spec.get("decision_sha256"),
                 "n_examples": len(examples),
@@ -3208,6 +3211,7 @@ class TuneRequest:
         declarations_sha256: str | None = None,
         declarations: list | None = None,
         trained_decision: Decision | None = None,
+        structured_output_sha256: str | None = None,
         lora_container: str | None = None,
         device_probe: Mapping[str, Any] | None = None,
         host: Mapping[str, Any] | None = None,
@@ -3282,6 +3286,9 @@ class TuneRequest:
             # writes it beside the checkpoint, where `verify` reads it back
             # instead of being told which declarations a checkpoint knows.
             "declarations_sha256": declarations_sha256,
+            # The schema a structured-output split's rows give, by digest; the
+            # script writes it beside the checkpoint for `verify` to compare.
+            "structured_output_sha256": structured_output_sha256,
             # `tools`, not `declarations`: the file is the declarations, and
             # this is what the chat template's `tools=` receives. One key per
             # meaning, because the request record already carries the path
@@ -3403,6 +3410,7 @@ class TuneRequest:
         # write `None` into `request` on every report, beside the real digest at
         # the top level -- two fields in one record disagreeing about one fact.
         record.pop("declarations_sha256")
+        record.pop("structured_output_sha256")
         # The decision is the file's content, and the result's to report.
         record.pop("decision")
         record.pop("decision_sha256")
@@ -3765,6 +3773,10 @@ class TuneResult:
     # environment was touched. `None` when none were supplied, which is every
     # run that trains plain text.
     declarations_sha256: str | None = None
+    # The digest of the schema a structured-output split's rows give
+    # (`structured.schema_digest`), recorded beside the checkpoint so `verify`
+    # can refuse held-out rows that give another. `None` for every other split.
+    structured_output_sha256: str | None = None
     # The decision this run's rows were rendered with, read and checked before
     # the environment was touched. `None` for every run that is not a decision.
     trained_decision: Decision | None = None
@@ -3845,6 +3857,11 @@ class TuneResult:
             # Top-level for the same reason as the mode: a bundle's contract is
             # built from this, and a reader must not have to go looking for it.
             "declarations_sha256": self.declarations_sha256,
+            **(
+                {"structured_output_sha256": self.structured_output_sha256}
+                if self.structured_output_sha256 is not None
+                else {}
+            ),
             "decision": (
                 self.trained_decision.as_dict() if self.trained_decision is not None else None
             ),
@@ -4433,6 +4450,9 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
     try:
         rows = read_rows(request.data)
         prompts = [row.prompt for row in rows]
+        # `read_rows` has refused a split with two schemas, or schema rows beside others.
+        contract = structured.one_schema(row.target for row in rows)
+        result.structured_output_sha256 = contract.schema_sha256 if contract else None
         decision = decide_prompt_mode(prompts, request.prompt_mode, force=request.force_prompt_mode)
     except (TuneError, PrepareError, OSError) as exc:
         return _refused(
@@ -5132,6 +5152,7 @@ def _train(
         declarations_sha256=result.declarations_sha256,
         declarations=declarations,
         trained_decision=result.trained_decision,
+        structured_output_sha256=result.structured_output_sha256,
         lora_container=lora_container,
         device_probe=probe.as_dict(),
         host=result.host,

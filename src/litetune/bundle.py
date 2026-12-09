@@ -821,6 +821,32 @@ def _bundle_manifest(request: BundleRequest, result: BundleResult) -> RunManifes
     )
 
 
+def _sorted_keys(value: Any) -> Any:
+    """`value` with every mapping's keys sorted, as `sort_keys=True` writes it -- but a schema.
+
+    A structured-output schema keeps its key order: its `properties` order is
+    the order the model writes its answer in, and its digest is taken over that
+    order (`structured.schema_digest`). Sorted, the shipped schema would hash to
+    another digest than the one beside it, and an application handing it to
+    the runtime would constrain the answer to an order it was not trained in.
+    """
+    if isinstance(value, Mapping):
+        return {
+            str(k): (
+                {
+                    kk: vv if kk == "schema" else _sorted_keys(vv)
+                    for kk, vv in sorted(value[k].items())
+                }
+                if k == "structured_output" and isinstance(value[k], Mapping)
+                else _sorted_keys(value[k])
+            )
+            for k in sorted(value, key=str)
+        }
+    if isinstance(value, list | tuple):
+        return [_sorted_keys(v) for v in value]
+    return value
+
+
 def build_bundle(request: BundleRequest, events: EventStream | None = None) -> BundleResult:
     """Assemble the deliverable. Writes a report and a manifest whatever happened.
 
@@ -1009,7 +1035,7 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
         request = replace(request, contract=contract)
         result.request = request
     contract_path = request.output_dir / CONTRACT_NAME
-    _write_member(contract_path, json.dumps(contract.as_dict(), indent=2, sort_keys=True))
+    _write_member(contract_path, json.dumps(_sorted_keys(contract.as_dict()), indent=2))
     result.members.append(_member(CONTRACT_NAME, contract_path))
     contract_check = Check.passed(
         "contract recorded",
@@ -1070,7 +1096,7 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
     events.artifact(str(manifest_path), name=MANIFEST_NAME)
 
     report_path = request.output_dir / REPORT_NAME
-    _write_member(report_path, json.dumps(result.as_dict(), indent=2, sort_keys=True, default=str))
+    _write_member(report_path, json.dumps(_sorted_keys(result.as_dict()), indent=2, default=str))
     result.report_path = report_path
     # Added after writing: a file cannot contain its own hash. Recorded in the
     # result so the caller can still identify it.

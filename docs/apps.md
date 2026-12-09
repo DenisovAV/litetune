@@ -78,6 +78,32 @@ default, an LLM bundle compiled for an NPU 1024 by default) and a run that does 
 before the fp32 fix; capping at 1024 cut that to 6 s by cutting the garbage,
 not by fixing it). And give `EngineConfig.cacheDir` a writable directory.
 
+## Structured output
+
+A model trained on rows that give a schema
+([Structured output](tasks.md#structured-output-json-by-a-schema)) ships with
+that schema in its contract (`structured_output.schema`, digest beside it). The
+model was trained to write the keys in the schema's `properties` order with
+`json.dumps`'s spacing; compare a reply by value, not as text.
+
+To hold every reply to the schema, LiteRT-LM needs the conversation opened with
+its llguidance constraint provider and the schema sent with each message. On
+litert-lm 0.20.0, measured on this Mac with a Gemma 3 270M bundle:
+
+- set the provider only: opening the conversation with constrained decoding
+  *enabled* as well (`ConstrainedDecodingConfig(enable=True, ...)`, which builds
+  the model's tool-call grammar) failed with "Failed to create
+  GemmaModelConstraintProvider";
+- the Python binding refuses `response_format` unless the conversation's config
+  says `enable=True`, a check on the Python object only: open it with
+  `enable=False` and the provider, then set the object's config to `enable=True`
+  before sending — what `verify`'s constrained run does;
+- without the provider the runtime drops the schema and the reply is
+  unconstrained (`conversation.cc:683` at 20a7fbbf).
+
+`verify` reports the constrained run on the backend it ran on, the CPU unless
+`--backend gpu`; no other backend has been measured with it.
+
 ## Decision models and prompt modes
 
 A decision model is made for flutter_edge_ai's `InferenceModel.createDecider`, which
