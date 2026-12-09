@@ -1411,7 +1411,7 @@ That is the model-type trap `models.py` describes, seen from the other side: `qw
 is on the exporter's own list, so the config's `model_type` selects the right type
 with no override. `models.py` records it as `qwen-3`, scoped then to 0.6B, the one size
 run (it has also claimed 1.7B since its template was found to be 0.6B's byte for byte); from LiteRT-LM 0.18.0 that rule put a block in front of the checkpoint's own
-template, for the runtime rather than the exporter, and from 0.4.3 it hands the checkpoint
+template, for the runtime rather than the exporter, and from litetune 0.4.3 it hands the checkpoint
 LiteRT-LM's own Qwen 3 template where that renders single turns as the checkpoint's own does
 (*The 0.17.1 re-measurements again on litert-lm 0.18.0*).
 

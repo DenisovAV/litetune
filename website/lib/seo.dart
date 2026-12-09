@@ -191,7 +191,9 @@ const Map<String, String> kDocsDescriptions = {
 /// The social card, `web/images/og-image-2.png`, drawn by `tool/og_image.py`.
 ///
 /// The file name carries a number because `firebase.json` caches images as
-/// immutable for a year: a redrawn card needs a new name.
+/// immutable for a year: a redrawn card needs a new name. The previous
+/// `og-image.png` stays in `web/images/`, so previews that cached its URL
+/// still resolve.
 const String kOgImagePath = '/images/og-image-2.png';
 const int kOgImageWidth = 1200;
 const int kOgImageHeight = 630;

@@ -251,7 +251,7 @@ void main() {
         '![a](../website/web/images/x.png)',
         '![a](/images/x.png)',
         '![a](https://example.com/x.png)',
-        '<img src="/images/og-image.png">',
+        '<img src="/images/x.png">',
       ]) {
         expect(
           () => RepoMarkdown.render(

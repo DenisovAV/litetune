@@ -902,8 +902,7 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     --externalize-embedder's help and "as convert does" in --lora-slots' spelled with
     `convert litertlm`, --lora-slot-targets' help turned to say that all is the default, and
     --recipe's help naming the precision names, the fp16 recipe and what --npu takes,
-    --lora-slots' saying Gemma 4 E2B's base carries the audio encoder too, and --output-dir's
-    naming convert onnx's folder per execution provider and recipe."""
+    and --lora-slots' saying Gemma 4 E2B's base carries the audio encoder too."""
     expected = json.loads(
         (Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json").read_text()
     )
@@ -942,6 +941,13 @@ def test_convert_onnx_model_help_says_it_takes_a_local_directory():
     litertlm = {a.dest: a.help or "" for a in _convert_format(build_parser(), "litertlm")._actions}
     assert "local checkpoint directory" in onnx["model"] and "HF id" not in onnx["model"]
     assert litertlm["model"] == "HF id or path of the checkpoint"
+
+
+def test_convert_onnx_output_dir_help_names_a_folder_per_provider_and_recipe():
+    onnx = {a.dest: a.help or "" for a in _convert_format(build_parser(), "onnx")._actions}
+    litertlm = {a.dest: a.help or "" for a in _convert_format(build_parser(), "litertlm")._actions}
+    assert "per execution provider and recipe" in onnx["output_dir"]
+    assert litertlm["output_dir"] == "one directory per recipe"
 
 
 @pytest.mark.parametrize("given", [" int8", "int8 "])

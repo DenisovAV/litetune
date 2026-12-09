@@ -860,6 +860,7 @@ def test_a_lora_adapter_directory_is_refused(run, tmp_path):
         ("Qwen/Qwen3.5-0.8B", "empty <think> block"),
         ("google/gemma-4-E2B-it", "gemma-4-26B-A4B"),
         ("org/some-llama", "no rule of litetune's names this checkpoint's family"),
+        ("ibm-granite/granite-4.1-3b", "granite-4.1: litetune has a rule for this family but none"),
         ("google/gemma-3-4b-it", "this size is not one litetune's rules claim"),
         ("google/gemma-3-27b-it", "this size is not one litetune's rules claim"),
         ("Qwen/Qwen3-4B", "this size is not one litetune's rules claim"),

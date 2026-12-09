@@ -34,7 +34,11 @@ void main() {
     expect(names, ['LiteRT-LM', 'onnxruntime-genai']);
     final onnxNote = RuntimesStrip.runtimes.last.$2;
     expect(onnxNote, contains('convert onnx'));
-    expect(onnxNote, contains('CPU'));
+    // A folder per execution provider (`onnx_convert.EXECUTION_PROVIDERS`).
+    for (final provider in ['CPU', 'CUDA', 'WebGPU']) {
+      expect(onnxNote, contains(provider));
+      expect(Formats.onnx, contains(provider));
+    }
     // The headline names neither (the owner's wording); the strip under it
     // names both.
     for (final text in [kLandingDescription, kSummary]) {
@@ -92,6 +96,19 @@ void main() {
     expect(WhatItDoes.prepareDescription, isNot(contains('drops')));
     expect(WhatItDoes.convertDescription, contains('LiteRT-LM'));
     expect(Hero.description, contains('phones, laptops, boards and robots'));
+    // The browser is a text-only preview with no LoRA; the headline names none
+    // and promises no device in general.
+    expect(
+      Hero.description,
+      isNot(
+        matches(
+          RegExp(
+            r'\b(web|browser|any device|every device)\b',
+            caseSensitive: false,
+          ),
+        ),
+      ),
+    );
     expect(
       Hero.compatibility,
       contains("Windows except an LLM's convert litertlm"),

@@ -53,7 +53,7 @@ keywords = [
     "multimodal",
 ]
 # The classifiers list the Python versions every stage but the ONNX path provisions on
-# (README, Install: "Python 3.10-3.12"); 3.13 installs and runs `prepare` and `bundle`, but
+# (README, Install: the table's Python column, 3.10-3.12); 3.13 installs and runs `prepare` and `bundle`, but
 # not `convert litertlm` or `verify` of a `.litertlm` -- see `requires-python` above.
 # `convert onnx` provisions on 3.11-3.14; `verify` of its folders on 3.11-3.12, and on 3.13
 # on Linux x86_64. No license classifier: `license` is an SPDX expression, which PEP 639 says

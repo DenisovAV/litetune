@@ -144,8 +144,10 @@
   through the last `[/thought]` or `</think>`, and counted per side at
   `measurements.<side>.reasoning_removed`, including generations that never
   closed it.
-- **The candidate runs on CPU unless you pass `--backend gpu`; the reference
-  resolves its own device, and your users run on a phone.** On one Snapdragon
+- **The candidate runs on CPU unless you pass `--backend gpu`, or `--backend npu`
+  for a file `convert litertlm --npu` compiled (an ONNX folder runs on the provider
+  it was built for); the reference resolves its own device, and your users run on a
+  phone.** On one Snapdragon
   Galaxy S24 (`SC-51E`), the `dynamic_wi8_afp32` bundle on the device's CPU
   scored 0.8703 ±0.026 on the 640 held-out rows against 0.8906 for the cloud
   CPU run that produced it (run A in [MEASUREMENTS.md](../MEASUREMENTS.md); runs
@@ -162,7 +164,7 @@
   the conversion-cost number does not silently carry a hardware difference
   too. To put the reference on the CPU beside a CPU candidate, set
   `LITETUNE_DEVICE=cpu`.
-- **The GPU number is 20 rows.** Same device, same bundle, GPU backend: 20/20
+- **The phone GPU number is 20 rows.** Same device, same bundle, GPU backend: 20/20
   tool names and 15/20 exact (CPU: 20/20, 14/20) at 1.8× the CPU speed — with
   `prefer_activation_type = fp32` in the bundle. Without it the GPU text
   executor computes in F16 and returns `<pad>` floods and invented tool names
@@ -239,7 +241,10 @@
   budget and stops there if it gets no answer or names a software adapter.
   The tool path has no such
   check yet: there each decoding mode waits out its own budget, an hour.
-- **The NPU number is 20 rows on one SoC.** The same
+- **The tool-calling NPU number is 20 rows on one SoC, on a bundle built by hand.**
+  `verify --backend npu` has since measured generation bundles of four families on
+  600 rows each ([the NPU section](formats.md#measuring-it-on-the-phone-verify---backend-npu)).
+  The tool-calling one: the same
   `functiongemma-270m-it` (base weights, not the fine-tune) through
   litert-torch's `npu_export` stages for a Snapdragon 8 Elite (`SM8750`,
   Galaxy S25), on the phone's NPU through the LiteRT-LM C API, greedy,

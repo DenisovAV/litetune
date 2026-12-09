@@ -186,10 +186,10 @@ litetune bundle --output-dir bundle \
 ```
 litetune convert onnx --model ./tuned/model --train-metrics ./tuned/metrics.json \
                  --recipe fp16 --recipe int8 --output-dir ./onnx
-litetune verify --model ./onnx/cpu-int8 --reference ./tuned/model --data ./prepared/heldout.jsonl \
+litetune verify --model ./onnx/cpu-int8 --reference ./tuned/model --data ./data/heldout.jsonl \
                 --scorer exact-text
 litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
-                --data ./prepared/heldout.jsonl --scorer exact-text --backend gpu
+                --data ./data/heldout.jsonl --scorer exact-text --backend gpu
 ```
 
 - **Writes** one folder per recipe and execution provider, `onnx/<provider>-<recipe>/`
@@ -241,7 +241,8 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   `webgpu-*` folder `--backend gpu`; the other way round is refused, and so is a `cuda-*` folder
   on macOS, where onnxruntime-genai-cuda publishes no wheel. CUDA runs in an environment of
   its own (onnxruntime-genai-cuda 0.20.0, onnxruntime-gpu 1.32.0 and the CUDA 13 libraries
-  from PyPI), WebGPU in the CPU's plus the `onnxruntime-ep-webgpu` 0.6.0 plugin. Where the
+  from PyPI), WebGPU in one of its own, the CPU's pins plus the `onnxruntime-ep-webgpu` 0.6.0
+  plugin. Where the
   work ran is read as for a `.litertlm` on the GPU: the kernel's GPU time for the process on
   macOS, `nvidia-smi` listing it on Linux. onnxruntime names no adapter, so on Linux a WebGPU
   run first asks Vulkan for its devices and is refused when it lists none but a software one

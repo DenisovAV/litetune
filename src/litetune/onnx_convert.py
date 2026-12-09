@@ -229,6 +229,11 @@ GEMMA4_REFUSAL: Final = (
 UNKNOWN_FAMILY_REFUSAL: Final = (
     f"no rule of litetune's names this checkpoint's family; convert onnx takes {ACCEPTED}"
 )
+# A family litetune has a rule for (Granite 4.1, say), but not on this path.
+NO_ONNX_RULE_REFUSAL: Final = (
+    "litetune has a rule for this family but none on the ONNX path: it has not been built "
+    f"or measured through onnxruntime-genai's builder; convert onnx takes {ACCEPTED}"
+)
 
 # The one switch for a platform this path is refused on, by `sys.platform`. Empty: every pin of
 # both environments has a wheel for win_amd64, linux x86_64 and macOS arm64 (`wheels`); the
@@ -922,7 +927,7 @@ def family_refusal(family: str | None, identity: str) -> str | None:
         return f"{family}: {REFUSED_FAMILIES[family]}"
     if family.startswith("gemma-4"):
         return f"{family}: {GEMMA4_REFUSAL}"
-    return f"{family}: {UNKNOWN_FAMILY_REFUSAL}"
+    return f"{family}: {NO_ONNX_RULE_REFUSAL}"
 
 
 def _size_refusal(shown: str) -> str:

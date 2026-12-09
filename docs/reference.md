@@ -87,22 +87,28 @@ for the float reference, so it runs on 3.11 and 3.12, on 3.13 on Linux x86_64 on
 
 ### Stage environments
 
-Each of `tune`, `convert litertlm`, `convert onnx` and `verify` builds its environment on first use and
-caches it. Measured on macOS:
+Each of `tune`, `convert litertlm`, `convert onnx`, `verify` and `towers` builds its environment on
+first use and caches it, and so does `bundle` for a decision model or a LoRA file, which writes its
+section in the export environment. The main ones, measured on macOS:
 
 | stage | pulls | size |
 |---|---|---|
 | `verify` of a `.litertlm` | the runtime (`litert-lm`, `numpy`) for the candidate, and `tune`'s environment for the float reference | **~740 MB** for the two |
 | `tune` | `torch`, `transformers`, `peft` | 588 MB |
 | `convert litertlm` | the `litert-torch` export toolchain | **1.6 GB** |
-| `bundle`, `prepare` | nothing | — |
+| `prepare`, and `bundle` of any other model | nothing | — |
+| `bundle` of a decision model or a LoRA file, `towers` | the export environment (`bundle`) or the runtime's (`towers`) | as for `convert litertlm` and `verify` |
 | `convert onnx` | onnxruntime-genai and the builder's toolchain (`torch`, `transformers`, `onnx`) | not measured |
 | `verify` of a `cpu-*` folder | onnxruntime-genai's runtime, plus `tune`'s environment for the reference | not measured |
-| `verify` of a `webgpu-*` folder | the `cpu-*` one plus the `onnxruntime-ep-webgpu` plugin | not measured |
+| `verify` of a `webgpu-*` folder | an environment of its own: the `cpu-*` one's pins plus the `onnxruntime-ep-webgpu` plugin | not measured |
 | `verify` of a `cuda-*` folder | an environment of its own: onnxruntime-genai-cuda, onnxruntime-gpu and the CUDA 13 libraries from PyPI, plus `tune`'s for the reference | not measured |
 
 On Linux the training environment is larger: the `torch` wheel pulls its CUDA
 dependencies, several hundred megabytes each.
+
+The table lists the main ones. The others, none of them measured for size: `train-vision`,
+`train-audio` and `export-vision` (pictures and audio clips), `embed-train` and `embed-export`
+(EmbeddingGemma 2), and `npu-qualcomm`, `npu-llm` and `npu-intel` (`convert litertlm --npu`).
 
 `litetune env` shows what is on disk and `litetune env --clean` removes it; the
 next stage that needs one rebuilds it. Worth knowing because a provision that
@@ -326,7 +332,7 @@ why there are five and not two.
 | | `verify` | `prepare` / `tune` / `convert` | `bundle` |
 |---|---|---|---|
 | **0** | passed | passed | passed |
-| **1** | scored below the threshold you set | failed | failed |
+| **1** | failed: the converted model failed its smoke check, cost more than the threshold you set, or failed a gate (agreement, float twin, no certifiable abstain threshold) | failed | failed |
 | **2** | inconclusive: the measurement cannot tell | — | **the default** |
 | **3** | nothing established: no labelled data, or a difference that cannot be attributed | — | carried in |
 | **4** | could not check — a harness fault, a bad command line, or a refused request | same | same |

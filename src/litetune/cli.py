@@ -589,7 +589,8 @@ def _add_verify(sub) -> None:
             "exported, and every session and conversation the runtime opens attaches this file, "
             "on LiteRT-LM 0.20.0: for a decision its options are scored, otherwise its answers "
             "are generated and scored as a merged model's are, text, tool calls, pictures or "
-            "audio clips"
+            "audio clips. Measured on the CPU only: --backend gpu and --backend npu are refused "
+            "with it"
         ),
     )
     verify.add_argument(
@@ -956,19 +957,23 @@ def _add_tune(sub) -> None:
 
 
 def _convert_shared(
-    model_help: str, timeout_help: str, provision_help: str, train_metrics_help: str
+    model_help: str,
+    timeout_help: str,
+    provision_help: str,
+    train_metrics_help: str,
+    output_dir_help: str = "one directory per recipe",
 ) -> argparse.ArgumentParser:
     """The flags both formats of `convert` read, defined here once and given to each subcommand
-    as a parent. Four take their help text from the format: what --model may name, the
-    timeout's default, the environment provisioned and what the base model is used for differ
-    between them."""
+    as a parent. Five take their help text from the format: what --model may name, the
+    timeout's default, the environment provisioned, what the base model is used for and what
+    the output directory holds differ between them."""
     shared = _Parser(add_help=False)
     shared.add_argument("--model", required=True, help=model_help)
     shared.add_argument(
         "--output-dir",
         required=True,
         type=Path,
-        help="one directory per recipe (convert onnx: per execution provider and recipe)",
+        help=output_dir_help,
     )
     shared.add_argument("--train-metrics", type=Path, help=train_metrics_help)
     shared.add_argument(
@@ -1006,6 +1011,7 @@ def _add_convert_onnx(formats) -> None:
                 "the `metrics.json` a `tune` run wrote: the base model it names is the "
                 "checkpoint's identity, checked against its config.json. Pass `--base-model` "
                 "instead if you did not train here",
+                "one directory per execution provider and recipe, <provider>-<recipe>",
             )
         ],
         help="checkpoint to the folders onnxruntime-genai loads, one per provider and recipe",
@@ -1288,7 +1294,7 @@ def _add_bundle(sub) -> None:
         "--declarations",
         type=Path,
         help=(
-            "tool declarations JSON. Required, except for a decision model and with "
+            "tool declarations JSON. Required, except for a decision model, and refused with "
             "--lora-file: when --verify-manifest measured a decision, the bundle carries its "
             "decision section instead, if verify passed or was inconclusive"
         ),
@@ -1314,9 +1320,10 @@ def _add_bundle(sub) -> None:
         choices=[w.value for w in WireConvention],
         help=(
             "the order this model's tool declarations were rendered in. Two conventions are in "
-            "the field for the same model -- flutter_gemma before core 1.8.4 rendered "
-            "properties in declaration order, the jinja template inside the .litertlm sorts "
-            "them -- and they disagree for every declaration with more than one property. "
+            "the field for the same model -- an app that renders the declarations itself may keep "
+            "declaration order, as flutter_gemma before core 1.8.4 did; the jinja template inside "
+            "the .litertlm sorts them -- and they disagree for every declaration with more than "
+            "one property. "
             "Measured twice on the base "
             "checkpoint, choosing wrong costs a resolved 0.019-0.036 exact match, and the "
             "failure is a wrong argument value rather than a reordered one. Left unset the "

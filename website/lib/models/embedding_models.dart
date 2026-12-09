@@ -83,8 +83,8 @@ class EmbeddingModels extends StatelessComponent {
       'picture fine-tune, were compared with the float32 fine-tune on held-out '
       "rows through LiteRT-LM's EmbeddingEngine on an x86 host's CPU; the int8 "
       "files also on a Mac's CPU and GPU and, compiled for SM8750, on a "
-      "phone's NPU, and the picture file on a Windows CPU and GPU and a Linux "
-      "NVIDIA GPU. On Intel's Panther Lake and Lunar Lake NPUs, litetune's own "
+      "phone's NPU, and the picture file on a Windows CPU and GPU, a Linux "
+      "NVIDIA GPU and, through flutter_edge_ai, two phones' CPUs. On Intel's Panther Lake and Lunar Lake NPUs, litetune's own "
       'convert litertlm --npu and verify --backend npu ran an int8 text file; the '
       'picture file, compiled by hand outside litetune, ran there too. ';
 

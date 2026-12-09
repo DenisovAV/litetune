@@ -216,7 +216,7 @@
   "nargs": null,
   "required": true,
   "choices": null,
-  "help": "one directory per recipe (convert onnx: per execution provider and recipe)"
+  "help": "one directory per recipe"
  },
  {
   "option_strings": [

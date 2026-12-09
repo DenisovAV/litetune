@@ -5,7 +5,7 @@
 **litetune is an open-source command-line tool that fine-tunes small language
 models such as Gemma and Qwen (full or LoRA) for on-device use, converts them to
 `.litertlm` for LiteRT-LM on native devices — a whole model or a small LoRA file on
-a shared base — or to a folder onnxruntime-genai loads, and checks the converted
+a shared base — or to folders onnxruntime-genai loads, and checks the converted
 model against the float model it came from, on CPU, GPU and NPU.**
 
 ![Terminal recording: litetune prepare, tune, convert and verify on google/gemma-3-270m-it, ending with the converted model checked against the float model](https://raw.githubusercontent.com/DenisovAV/litetune/main/website/web/images/litetune-0.9.1-demo.gif)
@@ -24,8 +24,9 @@ Or through Homebrew, which brings its own Python 3.12:
 brew install DenisovAV/tap/litetune
 ```
 
-Each of `tune`, `convert` and `verify` installs what it needs into a cached
-environment of its own the first time it runs ([sizes][reference/stage-environments]).
+Each of `tune`, `convert`, `verify` and `towers`, and `bundle` for a decision model or a
+LoRA file, installs what it needs into a cached environment of its own the first time it
+runs ([sizes][reference/stage-environments]).
 Where each stage runs:
 
 | stage | Linux | macOS on Apple Silicon | Windows x64 | Python |
