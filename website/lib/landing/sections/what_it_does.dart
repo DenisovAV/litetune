@@ -20,7 +20,8 @@ class WhatItDoes extends StatelessComponent {
   /// one (`cli.CONVERT_FORMAT_REQUIRED`), so the gloss names both.
   static const convertDescription =
       'convert litertlm turns the result into a file LiteRT-LM loads, '
-      'convert onnx into a folder onnxruntime-genai loads';
+      'convert onnx into folders onnxruntime-genai loads, one per execution '
+      'provider';
 
   static const verifyDescription =
       'compares that file or folder with the model it came from';

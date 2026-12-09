@@ -11,13 +11,14 @@ import '../../theme/brand.dart';
 ///
 /// Two entries, one per `convert` subcommand: LiteRT-LM loads the `.litertlm`
 /// that `convert litertlm` writes, onnxruntime-genai the folder `convert onnx`
-/// writes. The second note says "on the CPU" because that folder is built for
-/// onnxruntime's CPU execution provider (`onnx_convert.EXECUTION_PROVIDER`)
-/// and `verify` refuses any other backend for it, and it names the six sizes
-/// `onnx_convert.SIZES` accepts (docs/formats.md, *An ONNX folder
-/// for onnxruntime-genai*). The `flutter_gemma` plugin is deliberately NOT listed
-/// here: it embeds LiteRT-LM rather than being a runtime, and it appears under
-/// formats instead.
+/// writes. The second note names the CPU, CUDA and WebGPU because `convert
+/// onnx` writes one folder per execution provider
+/// (`onnx_convert.EXECUTION_PROVIDERS`), and `verify` runs a `cpu-*` folder
+/// with `--backend cpu` and a `cuda-*` or `webgpu-*` one with `--backend gpu`;
+/// it names the six sizes `onnx_convert.SIZES` accepts (docs/formats.md, *An
+/// ONNX folder for onnxruntime-genai*). The `flutter_edge_ai` plugin is
+/// deliberately NOT listed here: it embeds LiteRT-LM rather than being a
+/// runtime, and it appears under *Where to run it* instead.
 class RuntimesStrip extends StatelessComponent {
   const RuntimesStrip({super.key});
 
@@ -26,7 +27,8 @@ class RuntimesStrip extends StatelessComponent {
     ('LiteRT-LM', "Google's on-device LLM runtime"),
     (
       'onnxruntime-genai',
-      'Loads, on the CPU, the folders convert onnx writes for Gemma 3 270M/1B, '
+      'Loads, on the CPU, CUDA or WebGPU, the folders convert onnx writes for '
+          'Gemma 3 270M/1B, '
           'Qwen3 0.6B/1.7B, Qwen2.5 0.5B/1.5B Instruct',
     ),
   ];

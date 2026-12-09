@@ -30,7 +30,7 @@ with that checkpoint's conversion cost; the twelve are listed under
 | Qwen2.5 1.5B Instruct | [yes][measurements/the-two-qwen-families-one-size-up] | yes | yes | attention, MLP | no | no | no |
 | Qwen 3.5 | [0.8B and 2B][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | no | no | no |
 | MiniCPM5 1B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | yes | no | no |
-| Granite 4.1 3B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | no | refused ([why][formats/lora-files-on-one-base]) | no | no | no |
+| Granite 4.1 3B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no | no | no |
 
 - **`convert litertlm`**: the export flags each family needs are in the table
   under [What it knows](verify.md#what-it-knows-that-a-shell-script-does-not). The Gemma 3,
@@ -59,7 +59,8 @@ EmbeddingGemma 2 is the one embedding model litetune fine-tunes, and what it
 fine-tunes it for is a decision
 ([Decisions on EmbeddingGemma 2](tasks.md#decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options)).
 litetune's path is for Google's EmbeddingGemma 2
-text tower, a 270M-parameter `.litertlm`: it fine-tunes that model on a
+text tower, a 270M-parameter `.litertlm` (for a checkpoint tuned on pictures,
+Google's 440m text-vision file): it fine-tunes that model on a
 decision's rows and writes the result into Google's own file, so the app loads
 one `.litertlm` and calls the same `createDecider` it already does. Nothing
 ships beside it.
@@ -104,7 +105,8 @@ The rows and `questions.json` are the ones in
   weight it cannot place rather than leave Google's in the file.
 - **verify** embeds every training and held-out row with the float32
   fine-tune (sentence-transformers) and with the file (LiteRT-LM's
-  `EmbeddingEngine`, CPU), and with `--with-base` with Google's file too. It
+  `EmbeddingEngine`, on the CPU unless `--backend gpu`, or `--backend npu` for a
+  file compiled for one), and with `--with-base` with Google's file too. It
   fits the centroid decider on ten examples per option, five draws, and gates
   on the paired accuracy difference between the fine-tune and the file: it
   passes when every draw's upper 95 % bound is within `--max-conversion-cost`
@@ -332,7 +334,7 @@ text to measure.
   count `tune` recorded (the engine reports none, so the file's count is not
   compared), and a `convert.json` that records another budget. Nothing litetune
   reads shows which device the vision encoder itself ran on; the manifest records
-  the backend it gave the engine. On the CPU, LiteRT-LM 0.18.0 sets no thread count for the vision encoder, so the
+  the backend it gave the engine. On the CPU, LiteRT-LM 0.18.0 to 0.20.0 set no thread count for the vision encoder, so the
   file and Google's are embedded one after the other, and on a Mac whose CPU
   has SME2, where litetune holds LiteRT-LM to one thread, the file is embedded
   twice and a difference between the two runs fails the harness. GPU image runs

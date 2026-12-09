@@ -35,9 +35,10 @@ import 'measured_cards.dart';
 /// FunctionGemma (*The CPU and the GPU on a Mac* names
 /// `google/functiongemma-270m-it`), and SM8750 for the four checkpoints
 /// *Bundles `convert --npu` built, on SM8750 (2026-11-02)* names and for
-/// FunctionGemma (*The same model on an NPU*, its base weights). The NPU runs
-/// were not banking77 or tool-call scores; the panel says "has run" and no
-/// more. Gemma 3 270M and Qwen2.5 0.5B Instruct also link *The same
+/// FunctionGemma (*The same model on an NPU*, its base weights). The runs
+/// those links name were not banking77 or tool-call scores of the card's
+/// checkpoint (a later section scores fresh banking77 fine-tunes of four of
+/// these bases on SM8750); the panel says "has run" and no more. Gemma 3 270M and Qwen2.5 0.5B Instruct also link *The same
 /// checkpoints as ONNX folders*, which ran a fine-tune of each as an ONNX
 /// folder on onnxruntime-genai's CPU.
 ///

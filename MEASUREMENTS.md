@@ -12,7 +12,7 @@ runtime's tool path the way an application calls it, and last
 `gemma-3-270m-it` trained to choose one of an application's options rather
 than to write an answer.
 
-This file exists so the README can be a usage guide. It is the longer story:
+This file exists so the README and docs/ can be a usage guide. It is the longer story:
 what reproduced, what did not, and which published claims were withdrawn.
 
 Commands recorded before litetune 0.11.0 omit the format, which `convert` did not take
@@ -469,7 +469,7 @@ question.
 
 **Read the base column with this in mind.** The declaration properties in every
 prompt above are rendered in *declaration order*, which is what the reference
-consumer (`flutter_gemma`) emits. The jinja template inside the `.litertlm` we
+consumer (`flutter_gemma`, now flutter_edge_ai) emitted when this was measured. The jinja template inside the `.litertlm` we
 ship renders them with `dictsort` — measured, eight occurrences, including on
 declaration properties. On this dataset the two orders disagree for **100% of
 rows**, so one bundle presents two different prompts depending on which path a
@@ -755,8 +755,8 @@ at the liveness tier — asked for one intent label it returned nothing at all o
 53 of 600 prompts, so `verify` stopped before scoring either side, as *The base
 model could not be scored at all* below describes. Training gain is therefore
 unattributed, and `prepare` could not identify slices where the base already
-scores at ceiling. The candidate ran on CPU only — no GPU or NPU figure for this
-family. Training ran in bfloat16 on the A100; the single-core bfloat16 behaviour
+scores at ceiling. The candidate ran on CPU only in this run; GPU and NPU figures for this model came
+later. Training ran in bfloat16 on the A100; the single-core bfloat16 behaviour
 that made an earlier run of this pair train in float32 is a property of that
 Mac's CPU and says nothing about this one.
 
@@ -772,7 +772,7 @@ Four, paraphrased:
   was true of bundles without the GPU activation key and not of bundles with it:
   on the one device measured, a repacked bundle at `prefer_activation_type =
   fp32` scored 15/20 against the CPU's 14/20 at 1.8× the speed, which at n=20 is
-  not a resolved difference — see the table in `export.py`. `convert` attempts
+  not a resolved difference — see the table in `export.py`. `convert litertlm` attempts
   that repack on every bundle, and names the ones where it could not, or where a
   different value was already declared; one already declaring `fp32` needs no
   warning and gets none. Figures belong in the documents, where the conditions
@@ -1410,9 +1410,10 @@ from litetune, and the tuned checkpoint's `config.json` names `model_type: qwen3
 That is the model-type trap `models.py` describes, seen from the other side: `qwen3`
 is on the exporter's own list, so the config's `model_type` selects the right type
 with no override. `models.py` records it as `qwen-3`, scoped then to 0.6B, the one size
-run (it has also claimed 1.7B since its template was found to be 0.6B's byte for byte); from LiteRT-LM 0.18.0 that rule puts a block in front of the checkpoint's own
-template, for the runtime rather than the exporter (*The 0.17.1 re-measurements again on
-litert-lm 0.18.0*).
+run (it has also claimed 1.7B since its template was found to be 0.6B's byte for byte); from LiteRT-LM 0.18.0 that rule put a block in front of the checkpoint's own
+template, for the runtime rather than the exporter, and from litetune 0.4.3 it hands the checkpoint
+LiteRT-LM's own Qwen 3 template where that renders single turns as the checkpoint's own does
+(*The 0.17.1 re-measurements again on litert-lm 0.18.0*).
 
 **The terminator is the template's close, and it is also the tokenizer's
 eos.** `generation_config.eos_token_id` is `[151645, 151643]` — `<|im_end|>`
@@ -1449,8 +1450,8 @@ earlier run met the same thing from the other side: a five-prompt `verify`
 given 900 seconds that did not finish. So training gain is unattributed here
 too. One run.
 The converted candidates ran on CPU in this run. The same artifacts were later run on a
-phone, on both its CPU and its GPU — see *What four bits cost*. No NPU figure
-for this family.
+phone, on both its CPU and its GPU — see *What four bits cost*. A Qwen3-0.6B fine-tune on a phone's NPU came
+later, in *`verify --backend npu` on SM8750*.
 
 ### Limitations carried by these manifests
 
@@ -1989,8 +1990,9 @@ host scores them with the same `exact-text` scorer and the same paired interval
 Paired over the same prompts, the GPU backend costs **+0.0317 ±0.0233** against
 the CPU one on the 8-bit bundle and **−0.0217 ±0.0142** on the mixed int4 bundle.
 Both resolve, and they point in opposite directions: which backend is better
-depends on the recipe. README's limitation — that litert-lm's GPU backend is a
-different executor and a CPU number does not predict it — has a size here.
+depends on the recipe. The limitation in
+[docs/limitations.md](docs/limitations.md#limits-on-the-numbers) — that the GPU and the CPU
+do not agree row for row — has a size here.
 
 What the phone run does not establish: the difference between it and the cloud
 CPU number for the same file (0.6817 against 0.6917) is two numbers, not a paired
@@ -2089,7 +2091,7 @@ picked the right tool on all 640.
 
 ### The same checkpoint on litert-lm 0.17.1
 
-The runtime flutter_gemma ships from `flutter_gemma_litertlm` 1.8.0, measured
+The runtime flutter_gemma (now flutter_edge_ai) shipped from `flutter_gemma_litertlm` 1.8.0, measured
 2026-09-27 by litetune at commit 9af0a90 (unreleased; it reports itself as
 0.1.9) with the checkpoint, the held-out split and the bundle the
 2026-09-19 run produced, so nothing was retrained: one A100-SXM4-40GB with 12
@@ -2542,7 +2544,7 @@ is a share of all 2,000 draws.
 ## EmbeddingGemma 2: a decider fine-tuned and grafted into Google's file
 
 `tune --model google/embeddinggemma-2` fine-tunes the text tower for one
-decision, and `convert` writes the result into Google's own
+decision, and `convert litertlm` writes the result into Google's own
 `embeddinggemma-2-text-270m.litertlm`
 (litert-community/embeddinggemma-2-text-270m-litert-lm, revision `9be6e8b9`,
 164,626,432 bytes) in place of Google's weights: we found no published path
@@ -2632,7 +2634,7 @@ embedding:
 
 - int4 cost 0.0027 (banking77) and 0.0017 (CLINC150) of the 10-shot centroid's
   accuracy, int8 0.0002 on both; no interval was computed for these (litetune's
-  `verify` computes a paired one). So `convert` writes int4 by default.
+  `verify` computes a paired one). So `convert litertlm` writes int4 by default.
 - An int4 encoder with an int8 embedder (231,735,296 bytes) scored within
   0.0007 of int4 on the 10-shot centroid on both (within 0.0013 on every
   decider), and is not offered.
@@ -2803,7 +2805,7 @@ Measured 2026-10-31. The banking77 fine-tune of *litetune end to end* above, its
 (300,089,344 bytes), with the text encoder compiled ahead of time for SM8750, run on a
 Galaxy S25 Ultra (SM-S938U1, SM8750, Hexagon V79, Android 15).
 
-**How the file was made** (what `convert --npu` does): the graft's text encoder with its
+**How the file was made** (what `convert litertlm --npu` does): the graft's text encoder with its
 external weights inline and only Google's four NPU signatures (128, 256, 512 and 1024
 tokens), compiled by LiteRT's `apply_plugin_main` with the Qualcomm plugin
 (ai-edge-litert 2.3.0, ai-edge-litert-sdk-qualcomm 2.3.0, QAIRT 2.50.0.260828) and
@@ -2820,7 +2822,7 @@ Qualcomm file.
 
 Both int8 compiles leave one QNN context that the four signatures' `DISPATCH_OP`s share; what
 tells them apart is its size against the encoder's 136,708,096 weight bytes, 1.24x with
-weight sharing and 4.29x without. `convert --npu` refuses a context larger than 2x, which is
+weight sharing and 4.29x without. `convert litertlm --npu` refuses a context larger than 2x, which is
 evidence of sharing, not a proof of it. The int4 file's QNN context did not load on the phone
 (`Failed to create QNN context: 1002`). SM8650 compiles the same way (224–293 s); its file has not run on a device.
 
@@ -3039,14 +3041,15 @@ cost.
 - Every picture was embedded on all three sides, none refused; each side embedded its first
   picture twice and got the same vector. Loading took 1.14 s (fine-tune, NPU), 1.19 s
   (Google's, NPU) and 1.59 s (CPU).
-- Not measured: the other three SoCs `convert --npu` writes a file for (SM8550, SM8650,
+- Not measured: the other three SoCs `convert litertlm --npu` writes a file for (SM8550, SM8650,
   SM8850), 140 vision tokens on the NPU, and this file through flutter_edge_ai.
 
 ### The same fine-tune on Intel Panther Lake and Lunar Lake
 
 Measured 2026-11-05 on two Windows 11 machines, a Panther Lake (Core Ultra X7 358H, Arc B390)
 and a Lunar Lake (Core Ultra 7 258V, Arc 140V), with the beans int8 file above and its 1,165
-pictures. Nothing here is a litetune stage: `convert --npu` compiles for Qualcomm only, and
+pictures. Nothing here is a litetune stage: `convert --npu` then compiled for Qualcomm only (Intel
+PTL and LNL came in 0.10.3), and
 these files were built by hand with scripts outside this repository: the text or vision
 encoder cut out of the int8 file with its weights inline, every RMSNorm composite inlined
 with x scaled by 1/16 before it is squared so the square stays inside float16's range, 776
@@ -3296,7 +3299,7 @@ FLOAT32 while the decode signature's and the cache-update graphs' are INT16, and
 runtime, which re-creates a host-memory KV buffer from the decode signature, rejects the
 FLOAT32 prefill tensor (`Custom allocation is too small for tensor idx: 54` on Qwen3-0.6B,
 index 54 being `kv_cache_k_27`). Retyping the two unused inputs to their decode twins (what
-`convert --npu` does) changes no computation and no byte count of the compiled file
+`convert litertlm --npu` does) changes no computation and no byte count of the compiled file
 (781,881,235 B for Qwen3-0.6B either way).
 
 | model | unfixed | with the two inputs retyped, two chunks (s1 / fq / ff) | float32 |
@@ -3330,7 +3333,7 @@ The failures are not lost chunks but fluent-looking repetition ("The main. The m
 looping `<|im_start|>`) on rows the float32 model answers. Calibrated on prompts reaching
 the test prompts' length, they are answered; three-chunk calibration does not help five or
 seven chunks; Gemma calibrated up to 848 tokens answers 600-token prompts and fails
-857–861-token ones. Half the set long was enough for Qwen3. So `convert --npu` packs half its
+857–861-token ones. Half the set long was enough for Qwen3. So `convert litertlm --npu` packs half its
 calibration prompts up to `cache_length` minus 128 and reports the longest; gemma-3's
 `fq` sets are uninformative past two chunks because its float32 model does not carry the
 code that far.
@@ -3355,7 +3358,7 @@ rows cannot resolve a two-row difference. The prompts are single-chunk (at most 
 tokens), well inside the calibrated range. Medians over the 100 rows: prefill ~1,860 tokens/s,
 decode ~47 tokens/s, time to first token 52 ms.
 
-**What the bundles above differ in from `convert --npu` as it is now.** Only the fine-tune
+**What the bundles above differ in from `convert litertlm --npu` as it is now.** Only the fine-tune
 above went through `convert --npu`, and through an earlier revision: its calibration
 prompts were wrapped in a chat template a second time by litert-torch's `calibrate`
 (which formats by default), and every bundle above was calibrated with 32 decode steps.
@@ -3848,8 +3851,9 @@ int8 rows the adapter's accuracy is 1.8 points below the merged model's once and
 either way otherwise; no difference was tested for significance.
 
 **What the training targets cost.** The runtime names LoRA inputs for attention only
-(`lora_atten_(q|k|v|o)_…`), so an adapter trains q, k, v and o, where litetune's merged path
-trains all seven projections. The float32 reference of each, one seed per arm:
+(`lora_atten_(q|k|v|o)_…`), so in these runs an adapter trained q, k, v and o, where
+litetune's merged path trains all seven projections (since #164 an adapter trains all seven
+by default: *Seven projections by default*, below). The float32 reference of each, one seed per arm:
 
 | | emotion | banking77 | CLINC150 |
 |---|---|---|---|
@@ -3878,8 +3882,8 @@ session without one. Peak resident memory (`ru_maxrss`, a high-water mark) rose 
 6.9 MiB as each adapter was first used, and did not grow over rounds 1 to 3 (about +0.05 MiB).
 
 **Adapters on the MLP too.** LiteRT-LM 0.20.0 binds a LoRA input by name and
-byte size only and never checks the layer number in its name, so `convert --lora-slot-targets
-all` adds gate, up and down slots named `lora_atten_q_{a,b}_prime_weight_<1000|2000|3000 +
+byte size only and never checks the layer number in its name, so `convert litertlm
+--lora-slot-targets all` adds gate, up and down slots named `lora_atten_q_{a,b}_prime_weight_<1000|2000|3000 +
 layer>`, and the PyPI wheel binds them. This is undocumented behaviour (asked upstream as
 google-ai-edge/LiteRT-LM#4827). On emotion, 1,000 rows, a seven-projection adapter against the
 seven-projection merged model: float32 max 5.1e-5 nats, top option identical on every row, accuracy

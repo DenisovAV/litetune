@@ -110,7 +110,7 @@ done
 # Then the social card, which every page's head names, and the two text files
 # for language models (lib/llms_txt.dart): nothing on a page shows any of the
 # three missing.
-for artefact in main.client.dart.js favicon.svg images/og-image.png llms.txt llms-full.txt; do
+for artefact in main.client.dart.js favicon.svg images/og-image-2.png llms.txt llms-full.txt; do
   [ -s "$BUILD_DIR/$artefact" ] || fail "$artefact is missing or empty"
 done
 

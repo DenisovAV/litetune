@@ -6,19 +6,22 @@ import 'runtimes.dart';
 
 /// The first screen: one descriptive sentence, the runtimes, how to install it.
 ///
-/// The headline names no file format on purpose — that is a proper noun a
-/// reader either knows or does not, and a sentence that opens with one loses
-/// everybody in the second group. It names the two runtimes, LiteRT-LM and
-/// onnxruntime-genai, as README's opening and `kSummary` do, but not first.
-/// The details follow immediately, in blocks that are labelled and skimmable.
+/// The headline is the owner's wording (2026-12-09). It names no file format
+/// and no runtime -- the runtimes strip right under it names both, LiteRT-LM
+/// and onnxruntime-genai -- because a proper noun is one a reader either knows
+/// or does not, and a sentence that opens with one loses everybody in the
+/// second group. It names form factors rather than operating systems for the
+/// same reason.
 ///
-/// It names form factors rather than operating systems for the same reason,
-/// and it names four rather than one because "a phone", which is what this
-/// line used to say, contradicted the Platforms row two screens down: the
-/// runtime is native on Android, iOS, macOS, Linux and Windows, and a robot
-/// or an embedded board is a Linux box. This is a claim about where the file
-/// can run, not about where anything was measured -- the Platforms row and
-/// the Measured row carry that, each with its own qualifier.
+/// "phones, laptops, boards and robots" says where the converted file can
+/// run, not what it does: LiteRT-LM is native on Android, iOS, macOS, Linux
+/// and Windows, and a robot or an embedded board is a Linux box. It is not a
+/// robot-action task, which is not in a release (docs/limitations.md, *Not
+/// built yet*), and not where anything was measured -- the Platforms row and
+/// the models page carry that, each with its own qualifier. "a whole model or
+/// a small LoRA file on a shared base" is `convert litertlm` and `convert
+/// litertlm --for-base`; "on CPU, GPU and NPU" is what `verify --backend`
+/// takes, the NPU for a file `convert litertlm --npu` compiled.
 ///
 /// The browser is deliberately not in the list. Web is a text-only preview
 /// with no function calling and no LoRA, so the model a reader has just been
@@ -29,10 +32,10 @@ class Hero extends StatelessComponent {
   const Hero({super.key});
 
   static const description =
-      'litetune fine-tunes a small language model, converts it into a file '
-      'that runs through LiteRT-LM on supported native devices — phone, '
-      'desktop, embedded board, robot — or into a folder onnxruntime-genai '
-      'loads, and checks that the converted model still does the job.';
+      'litetune fine-tunes small language models on your data, converts them '
+      'to run on phones, laptops, boards and robots — a whole model or a '
+      'small LoRA file on a shared base — and checks the converted model '
+      'against the one it came from, on CPU, GPU and NPU.';
 
   /// README, *Install*: Python 3.10–3.12; `convert onnx` runs on 3.11–3.14 and
   /// `verify` of its folders on 3.11–3.12, and 3.13 on Linux x86_64 only; an
@@ -56,7 +59,8 @@ class Hero extends StatelessComponent {
   static const demoCaption =
       'A real run of litetune 0.9.1 on an Apple M5 Pro: google/gemma-3-270m-it, '
       'LoRA, 2,800 banking77 rows to train on and 200 held out. The commands '
-      'ran for nine and a half minutes; the recording cuts every pause to 1.5 s.';
+      'ran for nine and a half minutes; the recording cuts every pause to 1.5 s. '
+      'Since 0.11.0, convert is convert litertlm.';
 
   /// The two ways to install it. `/llms.txt` lists the same commands.
   static const installCommands = [

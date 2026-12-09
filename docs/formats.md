@@ -3,8 +3,11 @@
 In reading order:
 
 - a `.litertlm` for LiteRT-LM, one per recipe: the primary output;
-- an ONNX folder for onnxruntime-genai, the other format;
-- a decision delivered as a LoRA file on one shared `.litertlm` base;
+- ONNX folders for onnxruntime-genai, one per execution provider (CPU, CUDA,
+  WebGPU): the other format;
+- a language model's task — text, a decision, FunctionGemma's tool calls, Gemma 4
+  E2B's pictures and audio clips — delivered as a LoRA file on one shared `.litertlm`
+  base;
 - a file compiled for an NPU: a language model's generation bundle for a Qualcomm
   NPU, for four checkpoints, and an EmbeddingGemma 2 file for a Qualcomm or an
   Intel NPU;
@@ -183,10 +186,10 @@ litetune bundle --output-dir bundle \
 ```
 litetune convert onnx --model ./tuned/model --train-metrics ./tuned/metrics.json \
                  --recipe fp16 --recipe int8 --output-dir ./onnx
-litetune verify --model ./onnx/cpu-int8 --reference ./tuned/model --data ./prepared/heldout.jsonl \
+litetune verify --model ./onnx/cpu-int8 --reference ./tuned/model --data ./data/heldout.jsonl \
                 --scorer exact-text
 litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
-                --data ./prepared/heldout.jsonl --scorer exact-text --backend gpu
+                --data ./data/heldout.jsonl --scorer exact-text --backend gpu
 ```
 
 - **Writes** one folder per recipe and execution provider, `onnx/<provider>-<recipe>/`
@@ -219,7 +222,8 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   tokenizer rejects its tokenizer), FunctionGemma and any checkpoint trained with tool
   declarations (onnxruntime-genai's template engine fails on tools), Qwen 3.5, Gemma 4,
   EmbeddingGemma 2, decision checkpoints, LoRA adapters, a checkpoint trained on
-  pre-rendered prompts. The reasons for MiniCPM5, FunctionGemma, Qwen 3.5 and Gemma 4 were
+  pre-rendered prompts, and Granite 4.1, which has no rule on this path and has not
+  been tried on it. The reasons for MiniCPM5, FunctionGemma, Qwen 3.5 and Gemma 4 were
   observed on 2026-12-06 ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).
   `convert litertlm`'s own flags are not `convert onnx`'s: its parser rejects them.
 - **Nothing local in the folder.** A tuned Gemma 3's `tokenizer_config.json` reached the
@@ -237,7 +241,8 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   `webgpu-*` folder `--backend gpu`; the other way round is refused, and so is a `cuda-*` folder
   on macOS, where onnxruntime-genai-cuda publishes no wheel. CUDA runs in an environment of
   its own (onnxruntime-genai-cuda 0.20.0, onnxruntime-gpu 1.32.0 and the CUDA 13 libraries
-  from PyPI), WebGPU in the CPU's plus the `onnxruntime-ep-webgpu` 0.6.0 plugin. Where the
+  from PyPI), WebGPU in one of its own, the CPU's pins plus the `onnxruntime-ep-webgpu` 0.6.0
+  plugin. Where the
   work ran is read as for a `.litertlm` on the GPU: the kernel's GPU time for the process on
   macOS, `nvidia-smi` listing it on Linux. onnxruntime names no adapter, so on Linux a WebGPU
   run first asks Vulkan for its devices and is refused when it lists none but a software one
@@ -275,7 +280,8 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
 
 Instead of one `.litertlm` per task, a task can ship as a small LoRA file that
 LiteRT-LM 0.20.0 attaches per session to one shared base: a decision, text in and
-text out, tool calls, and on Gemma 4 E2B rows with a picture or an audio clip. On Gemma 3 270M
+text out, FunctionGemma's tool calls through the runtime, and on Gemma 4 E2B rows
+with a picture or an audio clip. On Gemma 3 270M
 at rank 16 the int8 base is 285 MB and each task's file 15.3 MB (6.0 MB with
 `--adapter-targets attention`). A task merged
 through litetune's usual exporter (`export_hf`) is 456 MB; the same weights
@@ -535,7 +541,7 @@ litetune convert litertlm --model ./tuned/model --output-dir ./out --npu SM8750 
 
 ```
 litetune verify --model ./out/npu-SM8750/model.litertlm --reference ./tuned/model \
-  --data ./prepared/heldout.jsonl --scorer exact-text --backend npu
+  --data ./data/heldout.jsonl --scorer exact-text --backend npu
 ```
 
 The phone, the runner build and the clean-up are those of
@@ -792,7 +798,7 @@ and required when the bundle's own metadata is not Gemma 4's or names no such
 token, as the text-only build's did not. Without it, the bundle's settings for
 the added towers must equal the donor's. With `--add` the work directory needs
 the donor's size on top. This is not an operation LiteRT-LM offers; it was
-measured on one SM8850 phone, through flutter_gemma's LiteRT-LM 0.18.0 C API and
+measured on one SM8850 phone, through flutter_gemma's (now flutter_edge_ai's) LiteRT-LM 0.18.0 C API and
 Qualcomm dispatch with QNN 2.51.0 (not the `litertlm-android` AAR's `Backend.NPU`,
 which was not tried), where what this command wrote answered an image and an
 audio turn and its text answers did not change; a turn carrying both was

@@ -335,8 +335,8 @@ void main() {
     });
   });
 
-  test('flutter_gemma is linked where it lives, not through a redirect', () {
-    expect(WhereToRun.flutterGemmaUrl, 'https://flutteredge.ai');
+  test('flutter_edge_ai is linked where it lives, not through a redirect', () {
+    expect(WhereToRun.flutterEdgeAiUrl, 'https://flutteredge.ai');
   });
 
   group('/llms.txt', () {

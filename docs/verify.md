@@ -1,7 +1,10 @@
 # What verify checks, and what litetune checks for you
 
 `verify` compares a converted model with its **float twin** — the same weights
-before conversion, passed as `--reference` — on held-out rows. That is what makes
+before conversion, passed as `--reference` — on held-out rows. The converted model
+is a `.litertlm`, a folder `convert onnx` wrote, or a base with a LoRA file
+(`--lora-file`), run on the CPU, on the GPU (`--backend gpu`), or on the NPU a file
+was compiled for (`--backend npu`). That is what makes
 the difference between the two the conversion cost rather than a mixture of that
 and whatever training did, and the verdict is the exit code
 ([Exit codes](reference.md#exit-codes)). Point it at a different checkpoint — an
@@ -9,8 +12,8 @@ untuned base, say — and pass `--reference-role untuned_base`, and both the
 training gain and the conversion cost come back unavailable, because one number
 cannot separate two effects.
 
-If you already have a `.litertlm` and the checkpoint it came from, `verify` runs on
-its own; `--dump-rows rows.jsonl` lists the rows the converted model got wrong
+If you already have a `.litertlm` or an ONNX folder and the checkpoint it came from,
+`verify` runs on its own; `--dump-rows rows.jsonl` lists the rows the converted model got wrong
 ([Which rows were wrong](#which-rows-were-wrong)). Packaging the model with what
 `verify` measured is `bundle`'s job:
 [A tool-calling model, and the bundle step](formats.md#a-tool-calling-model-and-the-bundle-step).

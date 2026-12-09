@@ -38,6 +38,8 @@ const List<String> kKeywords = [
   'NPU',
   'small language models',
   'ONNX',
+  'onnxruntime-genai',
+  'multimodal',
   'Android',
   'Flutter',
 ];
@@ -49,9 +51,10 @@ const List<String> kKeywords = [
 /// pyproject.toml, which PyPI shows, say the same in their own words.
 const String kSummary =
     'litetune is an open-source command-line tool that fine-tunes small '
-    'language models for on-device use, converts them for LiteRT-LM or '
-    'onnxruntime-genai and checks the converted model against the float model '
-    'it came from.';
+    'language models for on-device use, converts them for LiteRT-LM — a whole '
+    'model or a small LoRA file on a shared base — or for onnxruntime-genai, '
+    'and checks the converted model against the float model it came from, on '
+    'CPU, GPU and NPU.';
 
 /// Each page's `<title>` and meta description. Public because `/llms.txt`
 /// describes the pages with the same words.
@@ -88,13 +91,16 @@ const String kMeasurementsTitle =
 /// Names no recipe beside a backend: int4 is measured on CPUs and a GPU
 /// ("What four bits cost"), but the NPU files are int8 (the Qualcomm NPU
 /// sections), so "int4 on CPU, GPU and NPU" would claim a run that was not
-/// made.
+/// made. The backends are LiteRT-LM's: the ONNX folders were measured on CPUs
+/// and GPUs, none on an NPU. Granite 4.1 is measured too and left out: naming
+/// it as well takes the description past 155 characters.
 const String kMeasurementsDescription =
-    'Accuracy of fine-tuned Gemma, Qwen and EmbeddingGemma 2 before and after '
-    'conversion and quantization, on CPU, GPU and NPU, with intervals.';
+    'Accuracy of fine-tuned Gemma, Qwen, MiniCPM5 and EmbeddingGemma 2 before '
+    'and after conversion for LiteRT-LM (CPU, GPU, NPU) and ONNX, with '
+    'intervals.';
 
 const String kModelsTitle =
-    'Gemma, Qwen and other small LLMs for LiteRT-LM — litetune';
+    'Gemma, Qwen and other LLMs for LiteRT-LM and ONNX — litetune';
 
 const String kEmbeddingsTitle =
     'Fine-tune EmbeddingGemma 2 for on-device use — litetune';
@@ -115,8 +121,8 @@ String _list(List<String> items) => items.length < 2
 
 /// Read from the cards, so a card added to `/models` is named here too.
 final String kModelsDescription =
-    '${_list(_families(LlmModels.measured))}, converted to .litertlm and '
-    'checked against the float model.';
+    '${_list(_families(LlmModels.measured))}, converted to .litertlm or ONNX '
+    'and checked against the float model.';
 
 /// What the one card says: a decider fine-tuned on text or on pictures,
 /// written into Google's .litertlm, and run on a CPU, a GPU and a Qualcomm
@@ -182,13 +188,18 @@ const Map<String, String> kDocsDescriptions = {
       'which device each stage uses, --resume, other flags and exit codes.',
 };
 
-/// The social card, `web/images/og-image.png`, drawn by `tool/og_image.py`.
-const String kOgImagePath = '/images/og-image.png';
+/// The social card, `web/images/og-image-2.png`, drawn by `tool/og_image.py`.
+///
+/// The file name carries a number because `firebase.json` caches images as
+/// immutable for a year: a redrawn card needs a new name. The previous
+/// `og-image.png` stays in `web/images/`, so previews that cached its URL
+/// still resolve.
+const String kOgImagePath = '/images/og-image-2.png';
 const int kOgImageWidth = 1200;
 const int kOgImageHeight = 630;
 const String kOgImageAlt =
-    'litetune: fine-tune small models, convert to LiteRT-LM, verify against '
-    'the float model on CPU and GPU.';
+    'litetune: fine-tune small models, convert for LiteRT-LM or ONNX, verify '
+    'against the float model on CPU, GPU and NPU.';
 
 /// Google Fonts for the two Plex faces the page uses.
 ///

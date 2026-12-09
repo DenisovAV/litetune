@@ -101,15 +101,18 @@ class Formats extends StatelessComponent {
 
   /// What `convert onnx` writes, for which families and where it runs
   /// (docs/formats.md, *An ONNX folder for onnxruntime-genai*): the builder's folder,
-  /// fp32 or int8; the six sizes `onnx_convert.SIZES` takes, every other size
-  /// and family refused, so every size is named;
-  /// built for the CPU, and `verify` refuses any other backend for it; the
-  /// two models MEASUREMENTS.md reports this path on, by name only.
+  /// one per execution provider (`onnx_convert.EXECUTION_PROVIDERS`) and recipe,
+  /// fp32, fp16, int8 or int4, every recipe built for each provider it works
+  /// on (`cuda-fp32` and `cpu-fp16` are not); the six sizes
+  /// `onnx_convert.SIZES` takes, every other size and family refused, so every
+  /// size is named; the two models MEASUREMENTS.md reports this path on, by
+  /// name only.
   /// `/llms.txt` says the same.
   static const onnx =
-      'an onnxruntime-genai folder (fp32 or int8) for Gemma 3 270M/1B, '
-      'Qwen3 0.6B/1.7B and Qwen2.5 0.5B/1.5B Instruct, run on the CPU and '
-      'measured on Gemma 3 270M and Qwen2.5 0.5B Instruct';
+      'an onnxruntime-genai folder per execution provider (CPU, CUDA, '
+      'WebGPU), fp32 to int4 where that provider runs it, for Gemma 3 '
+      '270M/1B, Qwen3 0.6B/1.7B and Qwen2.5 0.5B/1.5B Instruct, measured on '
+      'Gemma 3 270M and Qwen2.5 0.5B Instruct';
 
   /// The families `convert litertlm` exports. `/llms.txt` lists the same line.
   static const models =
