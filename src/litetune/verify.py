@@ -3152,6 +3152,7 @@ def run_verify(
             agreed = agreement(
                 [strip_reasoning(text) for text in candidate.texts],
                 [strip_reasoning(text) for text in reference.texts],
+                as_json=contract is not None,
             )
 
             def rows_for() -> list[dict[str, Any]]:

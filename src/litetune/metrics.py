@@ -1304,14 +1304,24 @@ def comparable_form(text: str) -> tuple:
     return ("call", call.name, tuple(sorted(call.args.items())))
 
 
-def agreement(a: Sequence[str], b: Sequence[str]) -> Proportion:
+def agreement(a: Sequence[str], b: Sequence[str], as_json: bool = False) -> Proportion:
     """Share of prompts on which two models produced the same call.
 
     Label-free, and therefore never a quality claim on its own: three identical
     empty outputs agree perfectly. Callers must establish liveness on both sides
-    first -- see liveness.py.
+    first -- see liveness.py. `as_json`, for structured output: the same JSON
+    value (`read_json_output`, `structured.same_json`), whatever its spacing or
+    key order, and never two outputs that are not JSON.
     """
     if len(a) != len(b):
         raise ValueError(f"{len(a)} outputs against {len(b)}: not the same prompts")
-    same = sum(1 for x, y in zip(a, b, strict=True) if comparable_form(x) == comparable_form(y))
+    same = sum(1 for x, y in zip(a, b, strict=True) if _agree(x, y, as_json))
     return Proportion.of(same, len(a))
+
+
+def _agree(x: str, y: str, as_json: bool) -> bool:
+    if not as_json:
+        return comparable_form(x) == comparable_form(y)
+    ok_x, value_x = read_json_output(x)
+    ok_y, value_y = read_json_output(y)
+    return ok_x and ok_y and structured.same_json(value_x, value_y)

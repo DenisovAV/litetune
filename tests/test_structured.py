@@ -1259,3 +1259,12 @@ def test_structured_rows_file_writes_the_plain_target(tmp_path, capsys, write_sp
 def test_a_schema_carrying_a_number_json_cannot_spell_is_refused():
     with pytest.raises(SchemaError, match="not finite"):
         structured.check_schema({"type": "number", "examples": [float("nan")]})
+
+
+def test_agreement_compares_json_values_for_schema_rows(tmp_path, capsys, write_split, backends):
+    rows = [row(i) for i in range(4)]
+    right = _answers(rows)
+    respaced = [json.dumps(json.loads(t), sort_keys=True, indent=1) for t in right]
+    backends(FakeBackend(texts=respaced), FakeBackend(texts=right))
+    _, manifest = _verify(tmp_path, capsys, write_split(rows))
+    assert manifest["quality"]["agreement_with_reference"]["value"] == 1.0
