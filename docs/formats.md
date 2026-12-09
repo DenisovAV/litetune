@@ -271,10 +271,11 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   bytes by one quantization step. On those 20 rows the Windows int8 folder answered one
   row differently from the Mac's.
 
-## Decisions as LoRA files on one base (experimental)
+## LoRA files on one base (experimental)
 
-Instead of one `.litertlm` per task, a decision can ship as a small LoRA file
-that LiteRT-LM 0.20.0 attaches per session to one shared base. On Gemma 3 270M
+Instead of one `.litertlm` per task, a task can ship as a small LoRA file that
+LiteRT-LM 0.20.0 attaches per session to one shared base: a decision, text in and
+text out, tool calls, and on Gemma 4 E2B rows with a picture or an audio clip. On Gemma 3 270M
 at rank 16 the int8 base is 285 MB and each task's file 15.3 MB (6.0 MB with
 `--adapter-targets attention`). A task merged
 through litetune's usual exporter (`export_hf`) is 456 MB; the same weights
@@ -289,16 +290,20 @@ MiniCPM5-1B on Linux: float32 parity within 2.7e-4 nats, where Gemma 3 1B's was
 script and file writer). Qwen 3.5's attention slots sit on its full-attention layers only, six of
 Qwen3.5-0.8B's 24: the other 18 are linear-attention layers without q, k, v and o.
 `export_hf` has no LoRA inputs in the litert-torch litetune pins,
-so litetune adds them in the exporter's process, the way
-google-ai-edge/litert-torch#1321 (not yet merged) does, and refuses to when the
-installed litert-torch is not the one that was written against. Gemma 4 E2B
+so litetune adds them in the exporter's process, as
+google-ai-edge/litert-torch#1321 (not yet merged) does, but on the prefill and
+decode signatures themselves: #1321 adds signatures of its own, and LiteRT-LM
+0.20.0 then applies a file in prefill and drops it in decode (MEASUREMENTS.md,
+"A file dropped in decode"). litetune refuses to add them when the installed
+litert-torch is not the one that was written against. Gemma 4 E2B
 (`google/gemma-4-E2B-it`) exports through `export_hf` too, with two differences.
 Its slots are sized layer by layer: the full-attention layers have a head size of
 512 against 256, and its last 20 of 35 layers reuse earlier layers' keys and
 values and have no k or v projection, so they get q and o slots only (200 slots
-at any rank). And its base carries the vision encoder, exported as `convert
-litertlm` exports a checkpoint trained on pictures; a picture through such a base
-was measured on a CPU outside litetune, and in no app ([Pictures](models.md#pictures)).
+at any rank). And its base carries the vision and audio encoders
+(`--task=multimodal_lm`, both checked after the export); pictures and audio clips
+through such a base are measured by `verify --lora-file` on the CPU, and in no
+app ([Pictures](models.md#pictures)).
 Other families are refused by name: Gemma 4 E4B and the
 larger variants, and Granite 4.1, have not been exported with slots.
 
@@ -325,6 +330,11 @@ litetune bundle --output-dir bundle --model bases/dynamic_wi8_afp32/<base>.liter
                 --base-model google/gemma-3-270m-it --base-model-revision <revision>
 ```
 
+A task without a decision goes the same way without `--decision` and
+`--calibration`: `verify --lora-file` then generates the answers through the file,
+as it measures a merged model's (tool calls with `--declarations`, pictures and
+audio clips from the split's rows), and `bundle --lora-file` takes that manifest.
+
 Each adapter file is named `<task>.<8hex>.lora.tflite`: `<task>` is the name of
 the tune run's output directory (`tuned` above, so name it after the task) and
 the hex the start of the file's sha256. `bundle` writes its copy under a name of
@@ -348,7 +358,7 @@ the same form.
   base, the runtime's answers with a seven-projection file met `verify`'s
   agreement gate on all 12 emotion runs measured, against 10 of 12 with q, k, v
   and o, and on banking77 for 2 of 5 models against none, at a file 2.2 to 4.4
-  times the size ([MEASUREMENTS.md](../MEASUREMENTS.md#decisions-as-lora-files-on-one-base),
+  times the size ([MEASUREMENTS.md](../MEASUREMENTS.md#lora-files-on-one-base),
   "Seven projections by default"). `--adapter-targets attention` and
   `--lora-slot-targets attention` give the q, k, v and o of earlier releases.
   An attention adapter binds on either base; a seven-projection adapter on a
@@ -358,11 +368,12 @@ the same form.
   KV-shared layers have an MLP twice as wide as the others, and no base with MLP
   slots has been exported for it, so its default is attention, and
   `--adapter-targets all` and `--lora-slot-targets all` are refused for it.
-- **Pictures.** `tune --delivery adapter` refuses rows that carry a picture:
-  `verify --lora-file` measures a file on decision rows, and a decision on
-  picture rows is refused. The runtime itself applies a Gemma 4 E2B LoRA file in
-  a session that is sent a picture (beans, measured outside litetune; see
-  MEASUREMENTS.md).
+- **Pictures and audio.** `tune --delivery adapter` takes rows with a picture or
+  an audio clip for Gemma 4 E2B, whose base `convert litertlm --lora-slots`
+  exports with its vision and audio encoders (`--task=multimodal_lm`), and
+  refuses them for a family whose base keeps neither. A Gemma 4 E2B base exported
+  by an earlier litetune carries the vision encoder only: export it again for
+  audio clips, and convert each adapter for the new base.
 - **Matching.** The base carries a `litetune.lora_base` section and the adapter
   a `litetune.adapter` entry. `convert litertlm --for-base` refuses an adapter whose
   base model, revision, rank, targets or layers do not fit the base (the
@@ -373,9 +384,38 @@ the same form.
   calibration was measured on another build of the base. The runtime checks
   only each tensor's byte size and the rank, and fills an input the file has
   no tensor for with zeros.
-- **The decision lives in the adapter.** The base is shared, so `bundle
-  --lora-file` writes the question, the options and the calibration into a copy
-  of the adapter, and only when `verify` passed or was inconclusive.
+- **What verify measured travels in the adapter.** The base is shared, so `bundle
+  --lora-file` writes into a copy of the adapter what verify measured through it:
+  for a decision the question, the options and the calibration, and only when
+  `verify` passed or was inconclusive; for any other task the prompt mode, the
+  tool declarations' digest and the scorer (`generation`), which an app has to
+  send the prompts by to get what was measured.
+- **How verify shows the file was used.** The runtime binds zeros to an input
+  the session names no file for, and answers as the base. So `verify --lora-file`
+  prefills one token and scores the rest of a fixed text with the file, without it
+  and without it again, on the engine that answers, and refuses a file that moves
+  the scores by no more than the repeat does: everything after the first token is
+  computed by decode, so a runtime that applied the file in prefill and dropped it
+  in decode is refused (measured on a base of that shape, MEASUREMENTS.md, "A file
+  dropped in decode"). On a family whose session puts a start token first, that
+  token is prefilled with the file too; so for any task but a decision `verify`
+  also requires `--float-twin`, and compares the float32 base with the file to
+  the float32 reference token by token on the first four held-out rows' expected
+  completions, each cut to 240 characters, within 1e-3 nats (2e-3 on
+  FunctionGemma's tool path, where the float32 export of a merged checkpoint is
+  itself 1.07e-3 from PyTorch). Prompts are sent the way the runtime renders them
+  (`runtime_rendered`), and only on the CPU.
+- **What is measured and what is not.** Measured on LiteRT-LM 0.20.0's PyPI wheel
+  on a CPU, rank 16, one seed and one dataset per task (MEASUREMENTS.md, "Every
+  task through a file"): text on banking77 for FunctionGemma 270M, Gemma 3 270M and
+  1B, Qwen3-0.6B, Qwen2.5-0.5B-Instruct, MiniCPM5-1B, Qwen3.5-0.8B and Gemma 4 E2B;
+  FunctionGemma 270M's tool calls on mobile-actions; decisions on emotion for the
+  same models; Gemma 4 E2B's pictures on beans and audio clips on Speech Commands.
+  Not measured: the larger sizes the rules accept (Qwen3 1.7B, Qwen2.5 1.5B) as
+  files; files on the seven projections on a GPU, an NPU or in an app; tool
+  calls, pictures and audio clips through a file anywhere but the wheel on a CPU;
+  ranks other than 16. The MLP slots rest on undocumented runtime behaviour
+  (google-ai-edge/LiteRT-LM#4827).
 - **Same function in float32, not in int8.** In float32, base plus adapter
   scored as the merged model (9.5e-5 nats for a q, k, v, o file on Gemma 3
   270M; 3.5e-5 to 9.0e-4 nats for seven-projection files on six models). On an
@@ -401,9 +441,13 @@ the same form.
   attention slots only; in MEASUREMENTS.md, files on the seven projections
   have run on the PyPI wheel's CPU only.
 
-Measured in [MEASUREMENTS.md](../MEASUREMENTS.md#decisions-as-lora-files-on-one-base):
-parity, accuracy on three tasks, sizes, switching between adapters, and the
-same files through litertlm_dart on a Mac and a phone. With
+Measured in [MEASUREMENTS.md](../MEASUREMENTS.md#lora-files-on-one-base):
+parity, accuracy on three tasks, sizes, switching between adapters, the same
+files through litertlm_dart on a Mac and a phone, and every task through a file
+on eight models of seven families: text, FunctionGemma's tool calls, decisions, and Gemma 4
+E2B's pictures and audio clips, each against the merged model and the float32
+reference. In float32 a generated answer through the file was the merged
+model's token for token (Gemma 3 270M, 200 rows and 8 long answers). With
 4 CPU threads, a session that prefills one short prompt and scores one target
 took 51 ms once its q, k, v, o adapter had been used (Gemma 3 270M, Mac).
 

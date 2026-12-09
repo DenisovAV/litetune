@@ -2174,3 +2174,18 @@ def test_only_qwen35_holds_a_decision_twin_to_its_own_tolerance():
         for r in models.RULES
         if r.decision_twin_tolerance is None
     )
+
+
+def test_only_functiongemma_has_a_tool_path_twin_tolerance():
+    """M14: the measurement behind it was FunctionGemma's tool calls, and nothing else's."""
+    from litetune import models
+
+    with_one = {r.family: r for r in models.RULES if r.tool_path_twin_tolerance is not None}
+    assert set(with_one) == {"functiongemma"}
+    assert with_one["functiongemma"].tool_path_twin_tolerance == 2e-3
+    assert "1.07e-3" in with_one["functiongemma"].tool_path_twin_tolerance_reason
+    assert all(
+        not r.tool_path_twin_tolerance_reason
+        for r in models.RULES
+        if r.tool_path_twin_tolerance is None
+    )

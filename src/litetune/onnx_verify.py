@@ -126,9 +126,9 @@ NVIDIA_EVIDENCE: Final = (
     "not a reading of each operation"
 )
 DECISION_REFUSAL: Final = (
-    "an ONNX folder is measured by generation: option scoring of a decision checkpoint, "
-    "--calibration, --float-twin, --lora-file, --engine-rows and --threads have no ONNX runtime "
-    "side here"
+    "an ONNX folder is measured by generation, and `convert onnx` builds no LoRA slots: option "
+    "scoring of a decision checkpoint, --calibration, --float-twin, --lora-file, --engine-rows "
+    "and --threads have no ONNX runtime side here"
 )
 EMBEDDING_REFUSAL: Final = (
     "--model is an ONNX folder of a generation model; {why}. The embedding path does not read "

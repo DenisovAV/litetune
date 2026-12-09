@@ -261,6 +261,10 @@ for _old, _new in (
         "        _log('conversation', lora_config and lora_config.lora_path)\n",
     ),
     (
+        "    def run_prefill(self, parts):\n",
+        "    def run_prefill(self, parts):\n" "        _log('prefill', list(parts))\n",
+    ),
+    (
         "    def __init__(self, bos=None):\n",
         "    def __init__(self, bos=None, lora_config=None):\n"
         "        self.shift = (\n"
@@ -321,7 +325,7 @@ def _lora_run(tmp_path, *, method="rewind", effect=None, **spec_extra):
         **spec_extra,
     )
     assert proc.returncode == 0, proc.stderr
-    seen: dict[str, list[Any]] = {"engine": [], "session": [], "conversation": []}
+    seen: dict[str, list[Any]] = {"engine": [], "session": [], "conversation": [], "prefill": []}
     for line in log.read_text().splitlines():
         entry = json.loads(line)
         seen[entry["kind"]].append(entry["value"])
@@ -396,7 +400,7 @@ def test_without_a_lora_file_nothing_lora_related_is_passed(tmp_path):
     assert len(rows) == len(PROMPTS)
     assert "lora" not in report
     assert seen["engine"] and seen["session"] and seen["conversation"]
-    assert all(v is None for values in seen.values() for v in values)
+    assert all(v is None for kind, values in seen.items() if kind != "prefill" for v in values)
 
 
 # ---------------------------------------------------------------------------
@@ -914,19 +918,170 @@ def test_a_merged_reference_is_not_read_for_slots(split, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_a_lora_file_on_a_reference_without_a_decision_is_a_harness_failure(tmp_path):
+def _generative_lora_run(
+    tmp_path, monkeypatch, checks, *, rank=4, backends="fake", probe_real=False, **request_kwargs
+):
+    """`run_verify` with `--lora-file` on a checkpoint without a decision, the file's probe
+    answered by `checks` and both sides by canned text."""
+    from conftest import FakeBackend
+
+    from litetune.prompt_mode import PromptMode
+    from litetune.verify import BackendPair
+
+    rows = [{"prompt": f"classify {i}", "target": f"label_{i % 5}"} for i in range(40)]
+    data = tmp_path / "held.jsonl"
+    data.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    seen: list[Any] = []
+
+    def probe(job, record, prompts, targets, events):
+        seen.append((job, prompts, targets))
+        return checks, {"rank_slots": rank}, rank, ["a probe limitation"]
+
+    if probe_real:
+        real = decision_verify_module.verify_lora_generation
+
+        def probe(job, record, prompts, targets, events):  # noqa: F811
+            seen.append((job, prompts, targets))
+            return real(job, record, prompts, targets, events)
+
+    monkeypatch.setattr(decision_verify_module, "verify_lora_generation", probe)
+    candidate = FakeBackend(texts=[r["target"] for r in rows])
+    # A tune run's directory: its record is what the file is checked against.
+    reference = tmp_path / "tuned-model"
+    reference.mkdir(exist_ok=True)
+    (reference / "litetune.json").write_text(json.dumps({"delivery": "adapter"}), "utf-8")
+    request = VerifyRequest(
+        model=tmp_path / "base.litertlm",
+        reference=str(reference),
+        data=data,
+        lora_file=tmp_path / "task.lora.tflite",
+        scorer="exact-text",
+        prompt_mode=request_kwargs.pop("prompt_mode", PromptMode.RUNTIME_RENDERED),
+        **request_kwargs,
+    )
+    pair = BackendPair(
+        candidate=candidate,
+        reference=FakeBackend(model=str(reference), texts=[r["target"] for r in rows]),
+    )
+    return run_verify(request, backends=pair if backends else None), seen, candidate, rows
+
+
+def test_a_generative_lora_run_probes_the_file_then_generates(tmp_path, monkeypatch):
+    passed = [Check.passed(LORA_CHECK, "bound")]
+
+    result, seen, candidate, rows = _generative_lora_run(tmp_path, monkeypatch, passed)
+
+    assert result.status is Status.PASSED, result.manifest["checks"]
+    assert result.manifest["lora"] == {"rank_slots": 4}
+    assert "a probe limitation" in result.manifest["limitations"]
+    ((job, prompts, targets),) = seen
+    assert job.lora_file == tmp_path / "task.lora.tflite" and job.calibration is None
+    assert prompts == [r["prompt"] for r in rows]
+    assert targets == [r["target"] for r in rows]
+    assert candidate.prompts_seen
+
+
+def test_a_float_twin_beside_a_lora_file_stays_on_the_generative_path(tmp_path, monkeypatch):
+    passed = [Check.passed(LORA_CHECK, "bound")]
+    twin = tmp_path / "twin.litertlm"
+
+    result, seen, candidate, _ = _generative_lora_run(
+        tmp_path, monkeypatch, passed, float_twin=twin
+    )
+
+    assert result.status is Status.PASSED, result.manifest["checks"]
+    ((job, _, _),) = seen
+    assert job.float_twin == twin
+    assert candidate.prompts_seen
+
+
+def test_a_failed_lora_check_ends_the_run_before_any_generation(tmp_path, monkeypatch):
+    failed = [Check.failed(LORA_CHECK, "the runtime did not bind it")]
+
+    result, _, candidate, _ = _generative_lora_run(tmp_path, monkeypatch, failed)
+
+    assert result.status is Status.FAILED_HARNESS
+    assert any(c["detail"] == "the runtime did not bind it" for c in result.manifest["checks"])
+    assert candidate.prompts_seen == []
+
+
+def test_a_prerendered_checkpoint_is_not_probed(tmp_path, monkeypatch):
+    from litetune.prompt_mode import PromptMode
+
+    result, seen, candidate, _ = _generative_lora_run(
+        tmp_path, monkeypatch, [], prompt_mode=PromptMode.PRERENDERED
+    )
+
+    assert result.status is Status.FAILED_HARNESS
+    assert seen == [] and candidate.prompts_seen == []
+    assert any(
+        "a pre-rendered prompt would get twice" in c["detail"] for c in result.manifest["checks"]
+    )
+
+
+def test_a_lora_file_on_the_npu_is_refused(tmp_path):
     request = VerifyRequest(
         model=tmp_path / "base.litertlm",
         reference="org/reference",
         data=tmp_path / "held.jsonl",
         lora_file=tmp_path / "task.lora.tflite",
+        backend="npu",
     )
 
     result = run_verify(request)
 
     assert result.status is Status.FAILED_HARNESS
-    details = [c["detail"] for c in result.manifest["checks"]]
-    assert any("--lora-file is measured on decision checkpoints" in d for d in details)
+    assert any("compiles no LoRA slots" in c["detail"] for c in result.manifest["checks"])
+
+
+def test_the_rank_the_probe_read_reaches_the_backends(tmp_path, monkeypatch):
+    """Without backends given, `build_backends` gets the request with the base's slot rank."""
+    from conftest import FakeBackend
+
+    from litetune import verify as verify_module
+    from litetune.verify import BackendPair
+
+    seen: list[Any] = []
+
+    def build(request, declarations=None, pictures=None, audio=None):
+        seen.append(request)
+        rows = [{"prompt": f"classify {i}", "target": f"label_{i % 5}"} for i in range(40)]
+        texts = [r["target"] for r in rows]
+        return BackendPair(candidate=FakeBackend(texts=texts), reference=FakeBackend(texts=texts))
+
+    monkeypatch.setattr(verify_module, "build_backends", build)
+    passed = [Check.passed(LORA_CHECK, "bound")]
+
+    result, _, _, _ = _generative_lora_run(tmp_path, monkeypatch, passed, rank=8, backends=None)
+
+    (request,) = seen
+    assert request.lora_rank == 8
+    assert result.status is Status.PASSED, result.manifest["checks"]
+
+
+def test_the_probe_reads_each_rows_completion_and_the_limit(tmp_path, monkeypatch):
+    rows = [
+        {"prompt": f"p{i}", "completion": f"written {i}", "target": f"scored {i}"} for i in range(5)
+    ] + [{"prompt": "p5", "target": "only a target"}]
+    data = tmp_path / "rows.jsonl"
+    data.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    from litetune.verify import _lora_probe_rows
+
+    prompts, targets = _lora_probe_rows(data, None)
+    assert targets == [f"written {i}" for i in range(5)] + ["only a target"]
+    assert prompts == [r["prompt"] for r in rows]
+    assert _lora_probe_rows(data, 2) == (["p0", "p1"], ["written 0", "written 1"])
+
+
+def test_a_reference_without_a_training_record_is_refused_with_that_reason(tmp_path, monkeypatch):
+    from litetune import verify as verify_module
+
+    monkeypatch.setattr(verify_module, "read_training_record", lambda ref: None)
+    result, seen, candidate, _ = _generative_lora_run(tmp_path, monkeypatch, [], probe_real=True)
+
+    assert result.status is Status.FAILED_HARNESS
+    assert seen == [] and candidate.prompts_seen == []
+    assert any("has no litetune.json" in c["detail"] for c in result.manifest["checks"])
 
 
 @pytest.fixture
@@ -1287,3 +1442,87 @@ def test_check_lora_reports_a_read_that_timed_out(tmp_path, adapter):
     job = lora_job(tmp_path, lora_file, [], export_env=StuckEnv(None))
 
     assert "no answer after" in _refusal(check_lora(job))
+
+
+@pytest.mark.parametrize(
+    ("family_model", "tool_path", "tolerance", "reason"),
+    [
+        # Measured on FunctionGemma's tool calls only: its text runs keep the default.
+        ("google/functiongemma-270m-it", True, 2e-3, "fourth token"),
+        ("google/functiongemma-270m-it", False, 1e-3, ""),
+        ("google/gemma-3-270m-it", False, 1e-3, ""),
+        # Qwen3.5's 5e-2 is for its decisions' option scores, not a generative twin.
+        ("Qwen/Qwen3.5-0.8B", False, 1e-3, ""),
+    ],
+)
+def test_the_generative_twin_is_held_to_the_tolerance_measured_for_its_path(
+    tmp_path, monkeypatch, family_model, tool_path, tolerance, reason
+):
+    from litetune import models
+    from litetune import verify as verify_module
+
+    monkeypatch.setattr(
+        verify_module, "_model_rules", lambda request: (family_model, models.identify(family_model))
+    )
+    monkeypatch.setattr(verify_module, "_tool_path_reason", lambda request, decl: (tool_path, ""))
+    passed = [Check.passed(LORA_CHECK, "bound")]
+
+    _, seen, _, _ = _generative_lora_run(tmp_path, monkeypatch, passed)
+
+    ((job, _, _),) = seen
+    assert job.twin_tolerance == tolerance
+    assert reason in job.twin_tolerance_reason
+
+
+def test_the_decision_probe_prefills_one_token_and_scores_the_rest(tmp_path):
+    """The decision path's binding probe, as the generation scripts': one token prefilled,
+    so every scored token is computed by decode (MEASUREMENTS.md, "A file dropped in decode")."""
+    import re
+
+    def pieces(text):
+        # The fake's tokenizer: a `<...>` marker is one token, a word one, any other
+        # character one.
+        return re.findall(r"<[a-z_]+>|[A-Za-z_]+|.", text, flags=re.S)
+
+    lora_file = str(tmp_path / "task.0123abcd.lora.tflite")
+
+    _, report, _ = _lora_run(tmp_path, lora_file=lora_file, lora_rank=16)
+
+    log = [json.loads(x) for x in (tmp_path / "lora-log.jsonl").read_text().splitlines()]
+    without = [i for i, e in enumerate(log) if e["kind"] == "session" and e["value"] is None]
+    assert len(without) == 2
+    # The probe's session with the file is the session just before the first without it.
+    with_file = max(i for i in range(without[0]) if log[i]["kind"] == "session")
+    assert log[with_file]["value"] == lora_file
+    for i in (with_file, *without):
+        prefill = next(e for e in log[i + 1 :] if e["kind"] == "prefill")["value"]
+        assert len(prefill) == 1 and len(pieces(prefill[0])) == 1, prefill
+    assert len(pieces(report["lora"]["prefill"])) == 1
+
+
+def test_a_decision_keeps_its_twin_tolerance_on_a_family_with_a_tool_path_one(
+    tmp_path, captured_job
+):
+    """M13: FunctionGemma's tool-path tolerance never reaches its decisions."""
+    from litetune.decision_verify import TWIN_TOLERANCE
+
+    reference = tmp_path / "checkpoint"
+    reference.mkdir()
+    record = {
+        "base_model": "google/functiongemma-270m-it",
+        "delivery": "adapter",
+        "decision": {"type": "choice", "question": "Which?", "options": [{"id": "a"}]},
+    }
+    (reference / "litetune.json").write_text(json.dumps(record), encoding="utf-8")
+    request = VerifyRequest(
+        model=tmp_path / "functiongemma.litertlm",
+        reference=str(reference),
+        data=tmp_path / "held.jsonl",
+        lora_file=tmp_path / "task.lora.tflite",
+    )
+
+    run_verify(request)
+
+    (job,) = captured_job
+    assert job.twin_tolerance == TWIN_TOLERANCE
+    assert job.twin_tolerance_reason == ""

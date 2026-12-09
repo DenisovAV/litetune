@@ -3821,7 +3821,7 @@ text driver passed) writes its GPU caches beside the model, named after the file
 - Not run: a cache built on one hardware GPU read on another, Windows and macOS caches,
   litert-lm 0.19.0.
 
-## Decisions as LoRA files on one base
+## LoRA files on one base
 
 Measured 2026-11-25 to 2026-11-26 on a Mac mini's CPU (Apple M5 Pro), LiteRT-LM 0.20.0 from
 PyPI, with `google/gemma-3-270m-it` (FunctionGemma 270M's architecture). Every adapter is
@@ -4077,8 +4077,9 @@ twin 5,071.8 MB. Each adapter file is 21.5 MB. Switching on that machine, 8 thre
 took 602 ms on an adapter's first use, 580 ms on a switch between them and 581 ms without one. The
 first prefill raised peak resident memory by 320 MiB and the two adapters by 15.8 MiB each.
 
-Pictures were measured outside litetune, which refuses an adapter on picture rows because `verify`
-measures a file on decision rows only: an adapter on the same four projections, trained on beans
+Pictures were first measured outside litetune, which then refused an adapter on picture rows because
+`verify` measured a file on decision rows only (it measures pictures through a file since; "Every task
+through a file", below): an adapter on the same four projections, trained on beans
 pictures (865 rows, two epochs) at revision `3e22461f` and written as a file for a base exported
 with the same slots by a standalone script, gave, on 300 held-out
 pictures on the CPU, the merged twin's text on 293 rows in int8 (exact answers 0.917 merged, 0.933
@@ -4150,6 +4151,109 @@ stopped after two hours). On this evidence `--delivery adapter` trains the seven
 
 Not measured here: a GPU or NPU, a seven-projection file through litertlm_dart or on a phone, ranks
 other than 16, CLINC150, and the spread over seeds on banking77 or on the other four models.
+
+**Every task through a file: generation.** Measured 2026-12-08 from wheels of branch
+`feat/lora-all-tasks` (each run's wheel by commit in the record), on the machine kind of the Linux
+paragraphs above (LiteRT-LM 0.20.0 from PyPI on an `Intel(R) Xeon(R) CPU @ 2.30GHz`, 4 threads;
+training and the float32 reference on an NVIDIA T4 in float32). Rank 16, seven projections, seed 0,
+`runtime_rendered`, the banking77 split of the rows above trained as text without `--decision` (one
+epoch), scored `exact-text` on the 600 held-out rows.
+
+First, with LiteRT-LM's Python API directly (greedy, one conversation per prompt, up to 128 tokens),
+Gemma 3 270M @ `ac82b4e8`, 200 held-out rows and 8 prompts outside the task whose answers run long:
+
+| | float32 | int8 |
+|---|---|---|
+| base + file, answer text identical to the merged model's | 200 of 200 rows, 8 of 8 long answers | 175 of 200 rows, 1 of 8 long answers |
+| base without the file, answer text identical to the merged model's | 0 of 200 | 0 of 200 |
+| exact match: merged / base + file / base alone | 0.600 / 0.600 / 0.010 | 0.575 / 0.575 / 0.005 |
+
+In float32 the long answers were 67 to 206 characters, identical character for character; without the
+file they left the merged model's at character 0 to 92. Every generated text of base + file was the
+merged model's, so on this base the file reached every decode step and not prefill alone. In int8 the
+two differ by construction, as for decisions: the merged model quantises W + BA, the base adds a
+float32 BA to a quantised W.
+
+**A file dropped in decode.** A random tiny Qwen3 (2 layers, hidden 64) exported by
+google-ai-edge/litert-torch#1321 puts its LoRA inputs on the prefill signatures only; LiteRT-LM 0.20.0
+then applies a file in prefill and runs a decode signature without it. With a random rank-16 file, on
+the CPU: prefilling a prompt with the file and without it and scoring three tokens after it moved the
+scores by 0.247 nats on that base, and by 0.203 on the same model exported with LoRA inputs on prefill
+and decode, so such a probe cannot tell the two apart. Prefilling one token and scoring the 13 after it
+moved them by 0.0 on the #1321 base and by 0.299 on the other: the token after the first is computed by
+decode. Greedy text from that one-token prefill was the same with the file and without it on the #1321
+base, and differed on the other. `verify`'s binding probe now prefills one token and scores the rest
+(`evaluate.lora_probe`, and the decision path's probe likewise); `evaluate.lora_probe` refuses the #1321
+base with this file and passes the other (0.0 and 0.299 nats). On a family whose session puts a start token first, that token is prefilled with the file too,
+which is why `verify` requires `--float-twin` for a generative `--lora-file`: the twin's target tokens
+are scored by decode on every family.
+
+**The twin's tolerance on tool calls.** `verify --lora-file` compares the float32 base with the file to
+the PyTorch reference token by token on the first four held-out rows' expected completions, each cut to
+240 characters. On FunctionGemma 270M's tool calls (mobile-actions, `--declarations`) that difference
+was 1.02e-3 nats, over the 1e-3 the decision path holds its twin to. The same four rows and targets,
+scored by the same scripts on the float32 export of the merged checkpoint, with no file, were 1.07e-3
+from PyTorch, and 1.06e-3 with the targets cut to 64 characters: the largest difference on the fourth
+token of every call both times. The difference is the runtime's arithmetic on this text, not the
+file's, so `verify` holds FunctionGemma's twin to 2e-3 on a tool-path run; its text runs and its
+decisions keep 1e-3.
+
+**Every task through a file: the matrix.** The same machines, from wheels of the branch at the
+commits each run's record names. Per family and task: `tune --delivery adapter` (the seven
+projections; q, k, v and o on Gemma 4 E2B), `convert litertlm --for-base` for the int8
+(`dynamic_wi8_afp32`) and the float32 base of the family, the merged path (`convert litertlm` of the
+same tune run's model), `verify` of each against the float32 reference, and `bundle --lora-file`.
+Text: the banking77 rows above, one epoch in float32, 600 held out (200 on Gemma 4 E2B). Tool calls:
+FunctionGemma 270M on google/mobile-actions through the tool path (`--declarations`), one epoch in
+float32, micro-batch 2, 640 held out. Pictures: beans, 300 held out; audio clips: Speech Commands, 300
+of 700 held out; both two epochs, batch 8, one picture or clip per forward, in bfloat16, `tune`'s
+default. Decisions: emotion, two epochs in float32. Gemma 4 E2B trained on an A100 40GB, the rest on
+the T4; every runtime number on the 4-thread CPU. Exact match, call accuracy for tool calls; in
+brackets the conversion cost against the reference, * where the paired interval resolves it; "file =
+merged" counts the rows where the int8 base with the file gave the merged int8 bundle's answer (its
+text, or on the tool path its parsed calls):
+
+| model | task | reference | merged int8 | base int8 + file | base fp32 + file | file = merged (int8) | statuses |
+|---|---|---|---|---|---|---|---|
+| FunctionGemma 270M | text | 0.593 | 0.602 (-0.008) | 0.605 (-0.012) | 0.593 (+0.000) | 522/600 | passed/passed/passed |
+| FunctionGemma 270M | tool calls | 0.919 | 0.906 (+0.013*) | 0.911 (+0.008) | 0.919 (+0.000) | 626/640 | passed/passed/passed |
+| Gemma 3 270M | text | 0.623 | 0.603 (+0.020*) | 0.622 (+0.002) | 0.623 (+0.000) | 525/600 | passed/passed/passed |
+| Gemma 3 1B | text | 0.665 | 0.677 (-0.012) | 0.670 (-0.005) | 0.665 (+0.000) | 545/600 | passed/passed/passed |
+| Qwen3-0.6B | text | 0.723 | 0.717 (+0.007) | 0.718 (+0.005) | 0.723 (+0.000) | 562/600 | passed/passed/passed |
+| Qwen2.5-0.5B-Instruct | text | 0.697 | 0.702 (-0.005) | 0.703 (-0.007) | 0.697 (+0.000) | 571/600 | passed/passed/passed |
+| MiniCPM5-1B | text | 0.702 | 0.703 (-0.002) | 0.710 (-0.008) | 0.702 (+0.000) | 579/600 | passed/passed/passed |
+| Qwen3.5-0.8B | text | 0.762 | 0.758 (+0.003) | 0.762 (+0.000) | 0.762 (+0.000) | 578/600 | passed/passed/passed |
+| Gemma 4 E2B | text | 0.850 | 0.845 (+0.005) | 0.850 (+0.000) | 0.850 (+0.000) | 196/200 | passed/passed/passed |
+| Gemma 4 E2B | pictures | 0.960 | 0.963 (-0.003) | 0.960 (+0.000) | 0.963 (-0.003) | 297/300 | passed/passed/passed |
+| Gemma 4 E2B | audio clips | 0.937 | 0.927 (+0.010) | 0.923 (+0.013*) | 0.927 (+0.010) | 297/300 | passed/passed/passed |
+
+Every file was shown bound by the probe of these runs' wheels, which prefilled a prompt and so did not
+yet isolate decode (above): with the file against without it, 2.5 to 32.3 nats against 0.0 between two
+runs without it, and 1.7 to 12.7 nats on the runs whose wheel also probed the engine that
+generated. The float32 base with the file was within 6.2e-5 to 6.1e-4 nats per token of the reference
+on text, pictures and audio clips, and 1.02e-3 on tool calls (above). It gave the reference's answer on
+every text row of every family and scored as the reference on tool calls (0.919 both); its answer was
+the reference's on 0.997 of the beans rows and 0.980 of the Speech Commands rows. The merged float32
+export of the beans checkpoint was not made: the disk ran out, and the file's float32 run does not
+need it.
+
+Decisions (emotion, the split above) as LoRA files, by the abstain rule of #163 (a wheel of main at
+`ff57717`), each verify on the file's tune run, merged and as a file on both bases:
+
+| model | merged int8 | base int8 + file | base fp32 + file |
+|---|---|---|---|
+| FunctionGemma 270M | failed_gate: the abstain threshold is certified | failed_gate: the abstain threshold is certified | failed_gate: the abstain threshold is certified |
+| Gemma 3 270M | passed | failed_gate: runtime answers agree with the reference | passed |
+| Gemma 3 1B | passed | passed | passed |
+| Qwen3-0.6B | passed | passed | passed |
+| Qwen2.5-0.5B-Instruct | passed | passed | passed |
+| MiniCPM5-1B | passed | passed | passed |
+| Qwen3.5-0.8B | passed | passed | passed |
+| Gemma 4 E2B | passed | passed | passed |
+
+FunctionGemma 270M's failure is the reference's own: no abstain threshold on its calibration rows could
+be certified, so all three fail together. Gemma 3 270M's int8 file gave the reference's top option on
+0.990 of 200 rows and its answer, abstentions included, on 0.945, under the 0.95 the gate asks.
 
 **In an app, through litertlm_dart 0.20.1.** Measured 2026-12-05. litertlm_dart 0.20.1 from
 pub.dev fetches the native build `native-v0.20.1`: LiteRT-LM v0.20.1 with that package's

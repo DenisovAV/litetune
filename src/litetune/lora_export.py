@@ -65,7 +65,7 @@ import logging
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -1256,6 +1256,25 @@ def _through_builder(
     )
 
 
+def base_media_flags(audio: bool) -> tuple[str, ...]:
+    """The exporter flags for a base that keeps its vision encoder, and with `audio` its audio
+    encoder too.
+
+    Pictures alone are `convert`'s picture flags (`llm_images.EXPORT_FLAGS`). With
+    audio: the audio task and encoder of `llm_audio.EXPORT_FLAGS`, but with
+    `--export_vision_encoder=True` where `convert` turns it off for an audio
+    checkpoint, and the picture budget of `llm_images.EXPORT_FLAGS`.
+    """
+    if not audio:
+        return llm_images.EXPORT_FLAGS
+    return (
+        "--task=multimodal_lm",
+        "--export_audio_encoder=True",
+        "--export_vision_encoder=True",
+        f"--gemma4_vision_max_soft_tokens={llm_images.VISION_TOKENS}",
+    )
+
+
 def _through_export_hf(
     request: LoraBaseRequest,
     rules: models.ModelRules,
@@ -1286,6 +1305,7 @@ def _through_export_hf(
     # it as `convert` exports a checkpoint trained on pictures; the merged twin
     # (rank 0) is exported as `convert` exports that checkpoint.
     vision = bool(request.rank and rules.lora_base_vision)
+    audio = bool(vision and rules.lora_base_audio)
     env = request.vision_env if vision else request.env
     out_dir = request.output_dir / request.recipe
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1315,7 +1335,7 @@ def _through_export_hf(
             f"--cache_length={request.kv_cache_length}",
         )
         if vision:
-            flags += llm_images.EXPORT_FLAGS
+            flags += base_media_flags(audio)
         common: dict[str, Any] = {
             "model": str(checkpoint),
             "output_dir": work / "export",
@@ -1397,6 +1417,20 @@ def _through_export_hf(
             sampler = (carried or {}).get("sampler")
             if sampler:
                 limitations.append(llm_images.sampler_note(sampler))
+        if audio:
+            # What a checkpoint trained on audio clips is held to
+            # (`export._audio_carried`): the audio sections, Gemma 4's audio
+            # markers where named, and the template audio trains with, which is
+            # the pictures' (`llm_audio.record_problem`).
+            refused, _ = export._audio_carried(
+                EXPORT_CHECK,
+                Path(one.artifact),
+                {"template_sha256": llm_images.TEMPLATE_SHA256},
+                one.bundle_template,
+            )
+            if refused is not None:
+                checks.add(refused)
+                return None
         shutil.move(str(one.artifact), artifact)
         try:
             config = json.loads((Path(checkpoint) / "config.json").read_text("utf-8"))
@@ -1875,6 +1909,35 @@ def file_stem(task: object) -> str:
 DECISION_STATUSES = ("passed", "inconclusive")
 
 
+def _generation_of(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """What a generative verify manifest says an app must reproduce, and what verify found.
+
+    The prompt mode verify generated in (`harness.prompt_mode`, which marks the
+    manifest generative, `bundle_adapter`), the declarations' digest (`None` when it
+    measured none), the scorer's name; the float twin's comparison with the
+    reference (`None` when there was none) and each gate's outcome as verify wrote
+    it, so that a copy says what it was held to and not only that it was measured.
+    """
+    harness = manifest.get("harness")
+    harness = harness if isinstance(harness, dict) else {}
+    scorer = manifest.get("scorer")
+    scorer = scorer if isinstance(scorer, dict) else {}
+    lora_record = manifest.get("lora")
+    lora_record = lora_record if isinstance(lora_record, dict) else {}
+    gates = manifest.get("gates")
+    return {
+        "prompt_mode": harness.get("prompt_mode"),
+        "declarations_sha256": harness.get("declarations_sha256"),
+        "scorer": scorer.get("name"),
+        "twin": lora_record.get("twin"),
+        "gates": [
+            {"name": g.get("name"), "outcome": g.get("outcome")}
+            for g in (gates if isinstance(gates, list) else [])
+            if isinstance(g, dict)
+        ],
+    }
+
+
 def tensors_sha256(adapter_path: Path, adapter: lora.AdapterFile) -> str:
     """The digest `ADAPTER_SCRIPT` reports as `tensors_sha256`: names, shapes and bytes."""
     digest = hashlib.sha256()
@@ -1918,18 +1981,37 @@ def bundle_adapter(
     measured = manifest.get("lora") if isinstance(manifest.get("lora"), dict) else None
     model: dict[str, Any] = manifest["model"] if isinstance(manifest.get("model"), dict) else {}
     section = ((manifest.get("decision") or {}).get("section") or {}).get("payload")
+    # A decision manifest carries `decision` once verify read the decision; a
+    # generative one (text, tool calls, pictures, audio) carries the prompt mode
+    # it generated in (`harness.prompt_mode`, written once the answers were
+    # measured), and its copy carries `generation` instead. A manifest with
+    # neither stopped before measuring anything.
+    is_decision = isinstance(manifest.get("decision"), dict)
+    harness = manifest.get("harness")
+    is_generation = (
+        not is_decision and isinstance(harness, dict) and harness.get("prompt_mode") is not None
+    )
     problems = []
     if status not in {s.value for s in Status}:
         problems.append(
             f"the verify manifest's status is {manifest.get('status')!r}, not one verify writes"
         )
-    elif status in DECISION_STATUSES and not (isinstance(section, dict) and section):
+    elif (
+        status in DECISION_STATUSES
+        and not is_generation
+        and not (isinstance(section, dict) and section)
+    ):
         problems.append(
-            f"verify's status is {status} and its manifest carries no decision section: the "
-            "copy would ship as verified without the decision verify measured"
+            f"verify's status is {status} and its manifest carries no decision section and no "
+            "generated answers: the copy would ship as verified without what verify measured"
         )
     if measured is None:
         problems.append("the verify manifest measured no LoRA file (`verify --lora-file`)")
+    elif measured.get("sha256") is None:
+        problems.append(
+            f"verify did not get as far as measuring the LoRA file (status {status}): its "
+            "manifest records no digest of it"
+        )
     else:
         if hash_file(Path(lora_file)) != measured.get("sha256"):
             problems.append(f"{lora_file} is not the LoRA file verify measured")
@@ -1966,7 +2048,8 @@ def bundle_adapter(
         base_model=base.get("base_model"),
         targets=tuple(targets),
     )
-    with_decision = status in DECISION_STATUSES
+    with_decision = status in DECISION_STATUSES and is_decision
+    generation = _generation_of(manifest) if is_generation else None
     metadata = lora.adapter_metadata(
         base,
         peft,
@@ -1979,6 +2062,7 @@ def bundle_adapter(
             "status": status,
         },
         source_sha256=source.get("source_sha256"),
+        generation=generation,
     )
     text = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     if len(text.encode("utf-8")) > lora.ADAPTER_METADATA_MAX:
@@ -2039,6 +2123,7 @@ def bundle_adapter(
         "base_artifact": str(base_artifact),
         "verify_status": status,
         "decision_written": with_decision,
+        "generation_written": generation is not None,
         "metadata": metadata,
     }
     final.with_suffix(".json").write_text(json.dumps(result.record, indent=2), encoding="utf-8")
@@ -2049,9 +2134,17 @@ def bundle_adapter(
             + (
                 "with the decision and its calibration"
                 if with_decision
-                else f"without a decision (verify's status is {status})"
+                else (
+                    f"with how verify generated and what it found (status {status})"
+                    if generation is not None
+                    else f"without a decision (verify's status is {status})"
+                )
             ),
         )
     )
+    # A generative copy is announced as a merged bundle is, unverified: its verify
+    # status passes on a measurement with no bar set (the conversion-cost gate is
+    # could_not_check without one), so it says what was measured, not that it met
+    # a bar.
     events.artifact(str(final), name=final.name, verified=with_decision)
     return result, status

@@ -365,8 +365,11 @@ def test_a_manifest_that_measured_no_lora_file_is_refused(tmp_path):
     assert env.calls == []
 
 
-def test_another_lora_file_than_the_one_measured_is_refused(tmp_path):
+@pytest.mark.parametrize("kind", ["decision", "generation"])
+def test_another_lora_file_than_the_one_measured_is_refused(tmp_path, kind):
     lora_file, base_artifact, manifest = measured(tmp_path)
+    if kind == "generation":
+        manifest = generative(manifest)
     manifest["lora"]["sha256"] = "sha256:" + "0" * 64
     env = HostEnv()
 
@@ -376,9 +379,12 @@ def test_another_lora_file_than_the_one_measured_is_refused(tmp_path):
     assert env.calls == []
 
 
+@pytest.mark.parametrize("kind", ["decision", "generation"])
 @pytest.mark.parametrize("prefixed", [True, False])
-def test_another_base_than_the_one_measured_is_refused(tmp_path, prefixed):
+def test_another_base_than_the_one_measured_is_refused(tmp_path, prefixed, kind):
     lora_file, base_artifact, manifest = measured(tmp_path)
+    if kind == "generation":
+        manifest = generative(manifest)
     manifest["model"]["sha256"] = ("sha256:" if prefixed else "") + "0" * 64
     env = HostEnv()
 
@@ -397,8 +403,11 @@ def test_a_bare_base_digest_in_the_manifest_is_the_same_base(tmp_path):
     assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
 
 
-def test_both_mismatches_are_named_at_once(tmp_path):
+@pytest.mark.parametrize("kind", ["decision", "generation"])
+def test_both_mismatches_are_named_at_once(tmp_path, kind):
     lora_file, base_artifact, manifest = measured(tmp_path)
+    if kind == "generation":
+        manifest = generative(manifest)
     manifest["lora"]["sha256"] = "sha256:" + "0" * 64
     manifest["model"]["sha256"] = "sha256:" + "0" * 64
 
@@ -633,3 +642,125 @@ def test_a_task_name_from_a_file_never_becomes_a_path(task, stem):
     from litetune.lora_export import file_stem
 
     assert file_stem(task) == stem
+
+
+# ---------------------------------------------------------------------------
+# a generative manifest: text, tool calls, pictures, audio
+# ---------------------------------------------------------------------------
+
+
+def generative(manifest: dict[str, Any], declarations: str | None = None) -> dict[str, Any]:
+    """`manifest` as a generative verify writes it: no `decision`, the scorer and the mode."""
+    out = {k: v for k, v in manifest.items() if k != "decision"}
+    out["scorer"] = {"name": "exact-text", "means": "..."}
+    # The keys verify writes: `harness.prompt_mode` and `harness.prompt_mode_decision`
+    # (verify.py, `run_verify`), `scorer` (`_Run`).
+    out["lora"] = {**out["lora"], "twin": {"max_abs_token": 3.7e-4, "rows": 4}}
+    out["gates"] = [{"name": "conversion_cost", "outcome": "could_not_check", "detail": "x"}]
+    out["harness"] = {
+        "prompt_mode": "runtime_rendered",
+        "prompt_mode_decision": {"prompt_mode": "runtime_rendered", "source": "checkpoint"},
+        **({"declarations_sha256": declarations} if declarations else {}),
+    }
+    return out
+
+
+@pytest.mark.parametrize("status", ["passed", "inconclusive", "failed_gate"])
+def test_a_generative_manifest_writes_how_verify_generated(tmp_path, status):
+    lora_file, base_artifact, manifest = measured(tmp_path, status)
+    manifest = generative(manifest, declarations="sha256:abc")
+
+    result, returned = bundle(base_artifact, lora_file, manifest, tmp_path / "out")
+
+    assert returned == status
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert result.artifact is not None
+    copy = lora.read_adapter(result.artifact)
+    assert copy.metadata is not None
+    assert copy.metadata["decision"] is None
+    assert copy.metadata["generation"] == {
+        "prompt_mode": "runtime_rendered",
+        "declarations_sha256": "sha256:abc",
+        "scorer": "exact-text",
+        "twin": {"max_abs_token": 3.7e-4, "rows": 4},
+        "gates": [{"name": "conversion_cost", "outcome": "could_not_check"}],
+    }
+    assert copy.metadata["verified_against"]["status"] == status
+    assert lora.check_adapter_file(copy, manifest["lora"]["base"]) == []
+    assert result.record["decision_written"] is False
+    assert result.record["generation_written"] is True
+    assert f"with how verify generated and what it found (status {status})" in (
+        result.checks.checks[0].detail
+    )
+
+
+def test_a_decision_copy_carries_no_generation_field(tmp_path):
+    lora_file, base_artifact, manifest = measured(tmp_path)
+
+    result, _ = bundle(base_artifact, lora_file, manifest, tmp_path / "out")
+
+    assert result.artifact is not None
+    copy = lora.read_adapter(result.artifact)
+    assert copy.metadata is not None and "generation" not in copy.metadata
+    assert result.record["generation_written"] is False
+
+
+@pytest.mark.parametrize("status", ["passed", "inconclusive"])
+def test_a_verified_manifest_with_neither_a_decision_nor_answers_is_refused(tmp_path, status):
+    """A decision run that stopped before reading its decision writes no `decision`, and no
+    generative run wrote `harness.prompt_mode`: shipped as verified, it would carry nothing."""
+    lora_file, base_artifact, manifest = measured(tmp_path, status)
+    manifest = {k: v for k, v in manifest.items() if k != "decision"}
+    env = HostEnv()
+    out = tmp_path / "out"
+
+    result, _ = bundle(base_artifact, lora_file, manifest, out, env)
+
+    assert "no decision section and no generated answers" in refused(result, out)
+    assert env.calls == []
+
+
+def test_a_failed_run_that_measured_nothing_writes_the_copy_bare(tmp_path):
+    lora_file, base_artifact, manifest = measured(tmp_path, "failed_harness")
+    manifest = {k: v for k, v in manifest.items() if k != "decision"}
+
+    result, _ = bundle(base_artifact, lora_file, manifest, tmp_path / "out")
+
+    assert result.metadata is not None
+    assert result.metadata["decision"] is None and "generation" not in result.metadata
+    assert result.record["generation_written"] is False
+
+
+def test_a_manifest_whose_file_was_never_measured_says_so(tmp_path):
+    lora_file, base_artifact, manifest = measured(tmp_path, "failed_harness")
+    manifest["lora"] = {}
+    out = tmp_path / "out"
+
+    result, _ = bundle(base_artifact, lora_file, manifest, out)
+
+    assert "verify did not get as far as measuring the LoRA file" in refused(result, out)
+
+
+@pytest.mark.parametrize(("status", "verified"), [("passed", False), ("failed_gate", False)])
+def test_a_generative_copy_is_announced_unverified_as_a_merged_bundle_is(
+    tmp_path, status, verified
+):
+    from litetune.events import EventStream
+
+    lora_file, base_artifact, manifest = measured(tmp_path, status)
+    manifest = generative(manifest)
+    events = EventStream(echo_json=False)
+    announced: list[dict[str, Any]] = []
+    events.artifact = lambda path, **kw: announced.append(kw)
+
+    bundle_adapter(
+        base_artifact,
+        lora_file,
+        manifest,
+        tmp_path / "out",
+        env=HostEnv(),
+        auto_provision=False,
+        events=events,
+    )
+
+    assert [a["verified"] for a in announced] == [verified]

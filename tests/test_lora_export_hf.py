@@ -156,8 +156,10 @@ class FakeRunExport:
         limitations: tuple[str, ...] = (),
         vision: dict[str, Any] | None = None,
         template: str | None = "{{ messages }}",
+        audio: dict[str, Any] | None = None,
     ):
         self.vision = vision
+        self.audio = audio
         self.template = template
         self.failed = failed
         self.unchecked = unchecked
@@ -194,7 +196,9 @@ class FakeRunExport:
             bundle_template=(
                 None
                 if self.template is None
-                else SimpleNamespace(text=self.template, vision=self.vision, unread=None)
+                else SimpleNamespace(
+                    text=self.template, vision=self.vision, audio=self.audio, unread=None
+                )
             ),
         )
         work_path = str(artifact)
@@ -1056,12 +1060,35 @@ def carried_vision(sections=("vision_encoder", "vision_adapter", "end_of_vision"
     }
 
 
+def carried_audio(sections=("audio_encoder_hw", "audio_adapter", "end_of_audio")):
+    """What the repack reads back from a bundle exported with the audio encoder."""
+    from litetune import llm_audio
+
+    return {
+        "section_types": ["prefill_decode", "embedder", *sections],
+        "gemma4": {
+            "start_of_audio_token": llm_audio.START_OF_AUDIO,
+            "end_of_audio_token": llm_audio.END_OF_AUDIO,
+        },
+        "sampler": None,
+    }
+
+
 def gemma4_base(
-    tmp_path, run_export, monkeypatch, *, template_matches=True, mlp=False, vision=None, events=None
+    tmp_path,
+    run_export,
+    monkeypatch,
+    *,
+    template_matches=True,
+    mlp=False,
+    vision=None,
+    audio=None,
+    events=None,
 ):
     from litetune import llm_images
 
     run_export.vision = carried_vision() if vision is None else vision
+    run_export.audio = carried_audio() if audio is None else audio
 
     if template_matches:
         # FakeRunExport's bundle carries this text as its template.
@@ -1094,8 +1121,15 @@ def test_a_gemma4_base_exports_its_vision_encoder_beside_its_slots(
     assert outcome_of(result, SLOTS_CHECK)[0] is Outcome.PASSED, result.checks.checks
     (plan,) = run_export.plans
     assert plan.env is vision
-    for flag in llm_images.EXPORT_FLAGS:
+    # Both encoders: the audio task, with the vision encoder asked for and its budget kept.
+    for flag in (
+        "--task=multimodal_lm",
+        "--export_audio_encoder=True",
+        "--export_vision_encoder=True",
+        f"--gemma4_vision_max_soft_tokens={llm_images.VISION_TOKENS}",
+    ):
         assert flag in plan.extra_flags
+    assert "--task=image_text_to_text" not in plan.extra_flags
     assert result.payload is not None
     geometry = result.payload["geometry"]
     assert geometry["kv_shared_from"] == 3
@@ -1138,6 +1172,26 @@ def test_a_gemma4_base_without_its_vision_sections_is_refused(tmp_path, run_expo
     assert "vision_encoder" in detail
     assert result.artifact is None
     assert not any((tmp_path / "bases").rglob("*.litertlm"))
+
+
+def test_a_gemma4_base_without_its_audio_sections_is_refused(tmp_path, run_export, monkeypatch):
+    """export_hf handed --export_audio_encoder may still write a bundle without the tower."""
+    result, _ = gemma4_base(
+        tmp_path, run_export, monkeypatch, audio=carried_audio(sections=("audio_adapter",))
+    )
+
+    outcome, detail = outcome_of(result, EXPORT_CHECK)
+    assert outcome is Outcome.FAILED
+    assert "audio_encoder_hw" in detail
+    assert result.artifact is None
+    assert not any((tmp_path / "bases").rglob("*.litertlm"))
+
+
+def test_the_pictures_only_flags_stay_convert_s_picture_flags():
+    from litetune import llm_images
+    from litetune.lora_export import base_media_flags
+
+    assert base_media_flags(False) == llm_images.EXPORT_FLAGS
 
 
 def test_mlp_slots_on_gemma4_are_refused_before_anything_is_exported(

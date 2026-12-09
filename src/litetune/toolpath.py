@@ -69,6 +69,8 @@ from litetune.evaluate import (
     gpu_evidence,
     gpu_observed,
     gpu_unused,
+    lora_spec,
+    lora_unbound,
     runtime_engine_spec,
     software_adapter,
     software_adapter_refusal,
@@ -82,6 +84,9 @@ from litetune.prompt_mode import PromptMode
 logger = logging.getLogger(__name__)
 
 TOOL_PATH_TIMEOUT_S = 3600
+# Added to a run's budget for the LoRA file's binding probe (`evaluate.lora_probe`): a
+# choice, the budget one prompt of the text path gets (`LiteRtLmBackend.timeout_s`).
+LORA_PROBE_TIMEOUT_S = 300
 
 
 class ToolPathError(RuntimeError):
@@ -355,6 +360,8 @@ def main():
         "constrained_decoding_config": litert_lm.ConstrainedDecodingConfig(
             enable=spec["constrained"]
         ),
+        # The LoRA file, on every conversation, when one is measured.
+        **lora_kwargs(spec),
     }
 
     refused = grammar_refusal(spec)
@@ -385,6 +392,10 @@ def main():
             quiet()
         # Once the engine exists, which is when a GPU engine opens the GPU.
         at_engine = device_report()
+        # The LoRA file's binding on this engine, before the first prompt.
+        import contextlib
+
+        probed = lora_probe(spec, lambda: contextlib.nullcontext(engine))
         for index, prompt in enumerate(spec["prompts"]):
             # One conversation per prompt: each row is a first turn, the way
             # every other measurement in this project asks it.
@@ -429,6 +440,8 @@ def main():
         # Inside the engine's lifetime: its GPU time is read off a client
         # that exists only while the engine does.
         device = run_report(spec, at_engine, device_report())
+        if probed is not None:
+            device["lora"] = probed
     Path(spec["out"]).write_text(
         json.dumps({"runtime_version": version, "rows": rows, "device": device}),
         encoding="utf-8",
@@ -581,6 +594,9 @@ class ToolPathProbe:
     # The CPU engine's thread count, from `devices.runtime_cpu_threads`; `None`
     # passes none and leaves the runtime's default. Ignored on the GPU.
     thread_count: int | None = None
+    # The LoRA file every conversation is opened with, and the slots' rank.
+    lora_file: Path | None = None
+    lora_rank: int | None = None
     # What the script saw of its process after building the engine.
     device_report: dict[str, Any] | None = field(default=None, init=False)
     # Filled by `observe`, from the runtime's own metadata: which runtime
@@ -620,6 +636,7 @@ class ToolPathProbe:
                         "constrained": constrained,
                         "cache_dir": cache_dir,
                         **runtime_engine_spec(self.backend_flag, self.thread_count),
+                        **lora_spec(self.lora_file, self.lora_rank),
                         "out": str(out),
                         "log": str(log),
                         "mark": mark,
@@ -636,10 +653,17 @@ class ToolPathProbe:
                     constrained=constrained,
                 )
             try:
-                proc = self.env.run(["python", str(script), str(spec)], timeout=self.timeout_s)
+                proc = self.env.run(
+                    ["python", str(script), str(spec)],
+                    timeout=self.timeout_s
+                    + (LORA_PROBE_TIMEOUT_S if self.lora_file is not None else 0),
+                )
             except subprocess.TimeoutExpired as expired:
+                budget = self.timeout_s + (
+                    LORA_PROBE_TIMEOUT_S if self.lora_file is not None else 0
+                )
                 said = (
-                    f"the tool-path script gave no result after {self.timeout_s}s on the "
+                    f"the tool-path script gave no result after {budget}s on the "
                     f"{self.backend_flag} backend"
                 )
                 raise ToolPathError(self._adapter_first(expired.stderr, said)) from None
@@ -682,6 +706,14 @@ class ToolPathProbe:
         self.device_report = with_adapters(
             device if isinstance(device, dict) else None, proc.stderr
         )
+        if self.lora_file is not None:
+            # Read off the probe the script ran on the engine that answered
+            # (`evaluate.lora_probe`): without it every call could be the base's.
+            unbound = lora_unbound(
+                device if isinstance(device, dict) else {}, "the tool path's runtime"
+            )
+            if unbound is not None:
+                raise ToolPathError(unbound)
         # Rows from a software adapter are the CPU's, which the runtime reports
         # as a success; none of them is a GPU row. On Linux a finished run must
         # also have named a hardware adapter (`evaluate.adapter_refusal`).
@@ -791,6 +823,10 @@ class ToolPathBackend:
     # The CPU threads asked for; `None` asks for none, the runtime's default.
     # On a CPU with SME2 both modes get one (`devices.runtime_cpu_threads`).
     threads: int | None = None
+    # A LoRA file for `model`, a base with LoRA slots, and the slots' rank
+    # (`verify --lora-file`); `None` for a merged model.
+    lora_file: Path | None = None
+    lora_rank: int | None = None
     # What both modes' CPU engines used; `None` before a run and on the GPU.
     cpu_threads: devices.CpuThreads | None = field(default=None, init=False)
     # One `ToolPathProbe.device_report` per decoding mode that ran.
@@ -866,6 +902,11 @@ class ToolPathBackend:
             "engine": "litert-lm",
             "backend": self.backend_flag,
             BACKEND_OBSERVED: self.backend_observed,
+            **(
+                {"lora_file": str(self.lora_file), "lora_rank": self.lora_rank}
+                if self.lora_file is not None
+                else {}
+            ),
             "activation_data_type": runtime_engine_spec(self.backend_flag)["activation_data_type"],
             # One per decoding mode that ran, verbatim; see `backend_observed`.
             "device_reports": list(self.device_reports),
@@ -956,6 +997,8 @@ class ToolPathBackend:
             timeout_s=self.timeout_s,
             backend_flag=self.backend_flag,
             thread_count=self.cpu_threads.used if self.cpu_threads else None,
+            lora_file=self.lora_file,
+            lora_rank=self.lora_rank,
         )
         self.rows, self.unavailable, self.runtime_version = {}, {}, None
         self.runtime_versions = []

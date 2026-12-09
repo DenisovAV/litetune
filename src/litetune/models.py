@@ -349,6 +349,13 @@ class ModelRules:
     # exports a checkpoint trained on pictures (`llm_images.EXPORT_FLAGS`, in
     # `envs.EXPORT_VISION`), so that one base serves both text and pictures.
     lora_base_vision: bool = False
+    # And the audio encoder, with the vision encoder kept (`--task=multimodal_lm`,
+    # `--export_audio_encoder=True`, `lora_export.base_media_flags`), so that one
+    # base serves text, pictures and audio clips. A Gemma 4 E2B export with those
+    # flags and slots carried the vision and audio sections byte-identical to the
+    # same export without slots (MEASUREMENTS.md, "LoRA files on one base", the
+    # paragraph "Gemma 4 E2B, through `export_hf`").
+    lora_base_audio: bool = False
 
     # The tool path, recorded together because one measurement establishes both:
     # whether this family's serving runtime renders tool declarations into the
@@ -398,6 +405,13 @@ class ModelRules:
     # that tolerance. The reason says what measured it, and `verify` records it.
     decision_twin_tolerance: float | None = None
     decision_twin_tolerance_reason: str = ""
+    # The same for the twin `verify --lora-file` compares on a generative
+    # checkpoint's own completions (`decision_verify.verify_lora_generation`), on a
+    # run measured through the runtime's tool path only, where the completions are
+    # tool calls; `None`, and on every other generative run, the default
+    # `decision_verify.TWIN_TOLERANCE`, never the decision tolerance above.
+    tool_path_twin_tolerance: float | None = None
+    tool_path_twin_tolerance_reason: str = ""
 
     def matches(self, text: str) -> bool:
         return any(re.search(pattern, text) for pattern in self.patterns)
@@ -440,6 +454,7 @@ class ModelRules:
             "lora_slots_exporter": self.lora_slots_exporter,
             "lora_mlp_refused": self.lora_mlp_refused,
             "lora_base_vision": self.lora_base_vision,
+            "lora_base_audio": self.lora_base_audio,
             "renders_declarations": self.renders_declarations,
             "wire_format": self.wire_format,
             "tool_path_reason": self.tool_path_reason,
@@ -571,6 +586,13 @@ _ENGINE_PER_PROMPT_REASON = (
     "recorded in the manifest"
 )
 
+_FUNCTIONGEMMA_TOOL_TWIN_REASON = (
+    "the float32 export of a merged FunctionGemma 270M checkpoint, with no LoRA file, differs "
+    "from its PyTorch reference by up to 1.07e-3 nats per token on its own tool calls, on the "
+    "fourth token of each (MEASUREMENTS.md, \"The twin's tolerance on tool calls\"): the runtime's "
+    "arithmetic, which a LoRA file's check cannot hold to 1e-3"
+)
+
 _QWEN35_TWIN_REASON = (
     "Qwen 3.5's float32 bundle is further from the model than its float32 PyTorch is. On the "
     "four twin rows of a tuned Qwen3.5-0.8B (2026-10-21, 60 option tokens) the runtime, on an "
@@ -664,11 +686,13 @@ def _gemma4(
         stop_token_reason=_GEMMA4_STOP_REASON,
         lora_container="language_model",
         lora_container_reason=_GEMMA4_LORA_CONTAINER_REASON,
-        # Measured on E2B only (MEASUREMENTS.md, "LoRA files for Gemma 4 E2B"): the
+        # Measured on E2B only (MEASUREMENTS.md, "LoRA files on one base",
+        # the paragraph "Gemma 4 E2B, through `export_hf`"): the
         # other variants' export with slots has not been run.
         lora_slots_exporter="export_hf" if lora_slots else None,
         lora_mlp_refused=_GEMMA4_LORA_MLP_REASON if lora_slots else "",
         lora_base_vision=lora_slots,
+        lora_base_audio=lora_slots,
     )
 
 
@@ -1192,6 +1216,8 @@ RULES: tuple[ModelRules, ...] = (
         family="functiongemma",
         lora_container_reason=_NO_CONTAINER_UPSTREAM,
         lora_slots_exporter="gemma3",
+        tool_path_twin_tolerance=2e-3,
+        tool_path_twin_tolerance_reason=_FUNCTIONGEMMA_TOOL_TWIN_REASON,
         patterns=(r"function-?gemma",),
         required_flags=(
             RequiredFlag(
@@ -1798,6 +1824,18 @@ def provenance_error(model: str) -> str | None:
 def lora_slot_families() -> tuple[str, ...]:
     """The families whose base `convert litertlm --lora-slots` exports, in rule order."""
     return tuple(r.family for r in RULES if r.lora_slots_exporter is not None)
+
+
+def lora_vision_base_families() -> tuple[str, ...]:
+    """The families whose base with LoRA slots keeps a vision encoder, in rule order."""
+    return tuple(
+        r.family for r in RULES if r.lora_slots_exporter is not None and r.lora_base_vision
+    )
+
+
+def lora_audio_base_families() -> tuple[str, ...]:
+    """The families whose base with LoRA slots keeps an audio encoder, in rule order."""
+    return tuple(r.family for r in RULES if r.lora_slots_exporter is not None and r.lora_base_audio)
 
 
 def same_family(a: str | None, b: str | None) -> bool:

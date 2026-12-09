@@ -33,6 +33,7 @@ import functools
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -794,6 +795,11 @@ class LiteRtLmBackend:
     # audio backend (`AUDIO_BACKEND`), without which LiteRT-LM 0.20.0 refuses
     # audio ("Audio options should not be null.", `resource_manager.cc:914-916`).
     audio: tuple[Mapping[str, str], ...] | None = None
+    # A LoRA file for `model`, a base exported with LoRA slots, and the slots'
+    # rank (`verify --lora-file`): the file on every conversation or session the
+    # script opens, the rank on its Engine. `None` for a merged model.
+    lora_file: Path | None = None
+    lora_rank: int | None = None
 
     name = "litert-lm"
     # litetune passes no decoding parameters to the runtime, so `decode` is a
@@ -980,6 +986,12 @@ class LiteRtLmBackend:
             "sampler_sent": (self.device_report or {}).get("sampler_sent"),
             "sampler_enforced": (self.device_report or {}).get("sampler_sent") is not None,
             "runner_call": self.runner_call,
+            # The LoRA file attached to every conversation or session, when one was.
+            **(
+                {"lora_file": str(self.lora_file), "lora_rank": self.lora_rank}
+                if self.lora_file is not None
+                else {}
+            ),
             "prompt_mode": self.prompt_mode.value,
             "prompt_mode_declared": self.declared_prompt_mode is not None,
             "template_flag": None if self.uses_template else "apply_prompt_template=False",
@@ -1057,6 +1069,7 @@ class LiteRtLmBackend:
                         **runtime_engine_spec(self.backend_flag, thread_count),
                         **picture_spec(self.images, self.backend_flag),
                         **audio_spec(self.audio),
+                        **lora_spec(self.lora_file, self.lora_rank),
                         # Sent in place of a bundle's own sampler when that one
                         # samples or does not run (`llm_images.sampler_replaced`).
                         "greedy_sampler": dict(CANDIDATE_SAMPLER),
@@ -1086,10 +1099,10 @@ class LiteRtLmBackend:
                 # that finished, so the granularity bought nothing there.
                 proc = self.env.run(
                     ["python", str(script), str(spec)],
-                    timeout=self.timeout_s * len(prompts),
+                    timeout=self.timeout_s * self._operations(len(prompts)),
                 )
             except subprocess.TimeoutExpired as expired:
-                budget = self.timeout_s * len(prompts)
+                budget = self.timeout_s * self._operations(len(prompts))
                 logger.warning("litert-lm generation timed out after %ss", budget)
                 # Read what the script had already flushed, rather than
                 # discarding it. The docstring promises a run killed at prompt
@@ -1110,6 +1123,14 @@ class LiteRtLmBackend:
                 self.device_report = with_adapters(_read_device_report(report), killed)
                 software = self._software_adapter(killed, finished=False)
                 killed = killed[-2000:]
+                # Before salvaging the rows already written: rows from an engine the
+                # file was not shown bound on are the base's, whatever ended the run.
+                unbound = self._lora_unbound()
+                if unbound is not None:
+                    return [
+                        Generation(i, p, stderr=killed, harness_error=unbound)
+                        for i, p in enumerate(prompts)
+                    ]
                 if software is not None:
                     return [
                         Generation(i, p, stderr=killed, harness_error=software)
@@ -1139,7 +1160,29 @@ class LiteRtLmBackend:
                 Generation(i, p, returncode=proc.returncode, stderr=stderr, harness_error=software)
                 for i, p in enumerate(prompts)
             ]
+        # The file's binding, read off the probe the script ran on the engine that
+        # generated (`lora_probe`), whatever the exit code: without it every row
+        # written could be the base's.
+        unbound = self._lora_unbound()
+        if unbound is not None:
+            return [
+                Generation(i, p, returncode=proc.returncode, harness_error=unbound)
+                for i, p in enumerate(prompts)
+            ]
         return assemble_generations(prompts, texts, proc, faults)
+
+    def _lora_unbound(self) -> str | None:
+        """Why the run's report does not show the LoRA file applied, or None (and None
+        without a file)."""
+        if self.lora_file is None:
+            return None
+        return lora_unbound(self.device_report or {}, "the runtime that generated")
+
+    def _operations(self, prompts: int) -> int:
+        """How many `timeout_s` budgets a split gets: one per prompt, and with a LoRA file one
+        per session of the binding probe (`lora_probe`), each on an Engine of its own for a
+        family that loads one per prompt."""
+        return prompts + (LORA_PROBE_SESSIONS if self.lora_file is not None else 0)
 
     def _software_adapter(self, stderr: str | bytes | None, finished: bool) -> str | None:
         """Why a GPU run is refused for the adapter its stderr names, or None (`adapter_refusal`).
@@ -1184,6 +1227,7 @@ class LiteRtLmBackend:
                         "cache_dir": str(cache),
                         **runtime_engine_spec(self.backend_flag),
                         **picture_spec(self.images[:1] if self.images else None, self.backend_flag),
+                        **lora_spec(self.lora_file, self.lora_rank),
                         "greedy_sampler": dict(CANDIDATE_SAMPLER),
                         "out": str(work / "generations.jsonl"),
                     }
@@ -1244,6 +1288,64 @@ class LiteRtLmBackend:
 # The backends a litert-lm candidate can be asked for, in the word both the
 # CLI's `--backend` and `verify --backend` use.
 CANDIDATE_BACKENDS = ("cpu", "gpu")
+
+
+# What the binding probe's effect must exceed: this many times the difference
+# between two scorings of the probe without the file, and never less than the
+# floor. Both are choices, not measurements: a file the runtime bound moves the
+# probe's scores by far more than a repeat does, and one it zero-filled moves
+# them by no more than a repeat.
+LORA_EFFECT_REPEAT_FACTOR = 10.0
+LORA_EFFECT_MIN_NATS = 1e-3
+
+
+def lora_unbound(report: Mapping[str, Any], label: str) -> str | None:
+    """Why `report` does not show the LoRA file bound, or None when it does.
+
+    A runtime script scores one probe target three times: with the file,
+    without it, and without it again (`decision_scripts.ENGINE_SCRIPT`, and
+    `lora_probe` in the generation scripts, on the engine that generates). The
+    file is bound when the largest per-token difference between the first two,
+    `effect_nats`, exceeds `LORA_EFFECT_REPEAT_FACTOR` times the largest
+    between the last two, `repeat_nats`, and `LORA_EFFECT_MIN_NATS`.
+    """
+    said = report.get("lora")
+    if not isinstance(said, dict):
+        return f"{label} did not report attaching the LoRA file"
+    effect, repeat = said.get("effect_nats"), said.get("repeat_nats")
+    if not (
+        isinstance(effect, int | float)
+        and isinstance(repeat, int | float)
+        and math.isfinite(effect)
+        and math.isfinite(repeat)
+        and repeat >= 0
+    ):
+        return (
+            f"{label} did not report the probe's effect and repeat difference as numbers "
+            f"(effect {effect}, repeat {repeat}): whether the LoRA file was bound is unknown"
+        )
+    floor = max(LORA_EFFECT_REPEAT_FACTOR * repeat, LORA_EFFECT_MIN_NATS)
+    if not effect > floor:
+        return (
+            f"{label} scored the probe at most {effect} nats apart with the LoRA file and "
+            f"without it, not above {floor:.3g} ({LORA_EFFECT_REPEAT_FACTOR:g} times the {repeat} "
+            f"nats between two runs without it, and at least {LORA_EFFECT_MIN_NATS:g}): the file "
+            "was not shown to be bound, and every score could be the base's"
+        )
+    return None
+
+
+# The sessions `lora_probe` opens: with the file, without it, without it again.
+LORA_PROBE_SESSIONS = 3
+
+
+def lora_spec(lora_file: Path | None, lora_rank: int | None) -> dict[str, Any]:
+    """The spec keys a runtime script reads a LoRA file from (`engine_kwargs`, `lora_kwargs`)."""
+    if lora_file is None:
+        return {}
+    if lora_rank is None:
+        raise ValueError("a LoRA file needs the rank of the base's slots")
+    return {"lora_file": str(Path(lora_file).absolute()), "lora_rank": int(lora_rank)}
 
 
 def picture_spec(
@@ -2020,6 +2122,15 @@ def engine_kwargs(spec):
         # driver gave both; `Engine` passes a CPU audio backend's count on as
         # its own setting (`engine.py:177-186` at litert-lm 0.20.0).
         kwargs["audio_backend"] = backend_for(spec["audio_backend"], spec.get("thread_count"))
+    if spec.get("lora_file"):
+        # A LoRA file (`verify --lora-file`): the rank on the Engine, the file on
+        # every session and conversation (`lora_kwargs`). LiteRT-LM binds zeros to
+        # a slotted base's LoRA inputs when a session names no file, which answers
+        # as the base does -- so a session that missed the file would not fail, it
+        # would measure the wrong model.
+        from litert_lm import LoraRankConfig
+
+        kwargs["lora_rank_config"] = LoraRankConfig(lora_rank=int(spec["lora_rank"]))
     requested = spec.get("activation_data_type")
     if requested is not None:
         from litert_lm import ActivationDataType
@@ -2029,6 +2140,86 @@ def engine_kwargs(spec):
             raise SystemExit("unknown activation data type %r" % (requested,))
         kwargs["activation_data_type"] = kind
     return kwargs
+
+
+def lora_kwargs(spec):
+    """What every session and conversation is opened with for the spec's LoRA file, if any."""
+    if not spec.get("lora_file"):
+        return {}
+    from litert_lm import LoraConfig
+
+    return {"lora_config": LoraConfig(lora_path=spec["lora_file"])}
+
+
+# The text the binding probe scores. Its first token is the session's prefill, and every
+# token after it is scored one decode step at a time.
+LORA_PROBE_TEXT = "The quick brown fox jumps over the lazy dog. The answer is"
+
+
+def lora_probe_split(engine, text=LORA_PROBE_TEXT):
+    """`text` as (one-token prefill, scored remainder) on `engine`'s tokenizer."""
+    ids = list(engine.tokenize(text))
+    first = engine.detokenize(ids[:1])
+    if text.startswith(first) and list(engine.tokenize(first)) == ids[:1]:
+        return first, text[len(first):]
+    return first, engine.detokenize(ids[1:])
+
+
+def nan_max(values):
+    """The largest of `values`, NaN when any is NaN (`max` keeps whichever comes first)."""
+    out = None
+    for v in values:
+        if v != v:
+            return float("nan")
+        out = v if out is None or v > out else out
+    return out
+
+
+def lora_probe(spec, engine_for):
+    """That the spec's LoRA file is applied in the decode steps of the engine that generates.
+
+    One token is prefilled -- on LiteRT-LM 0.18 and after it is held as pending, and
+    every later token is computed by decode -- and the rest of `LORA_PROBE_TEXT` is
+    scored in a session with the file, without it, and without it once more.
+    Prefilling the whole prompt instead would carry the file's effect in its cache
+    into every score, and a runtime that applied the file in prefill and dropped it
+    in decode would pass (MEASUREMENTS.md, "Every task through a file": a base
+    exported with LoRA inputs on its prefill signatures only moved such a probe by
+    0.247 nats, and this one by 0.0). On a family whose session puts a start token
+    first, that token is prefilled too. `engine_for()` gives the engine for each
+    session as a context manager (the same one, or a new one where a family's
+    sessions carry state, `engine_per_prompt`). Returns the `lora` record the parent
+    reads (`lora_unbound`), or None without a file.
+    """
+    if not spec.get("lora_file"):
+        return None
+    lora = lora_kwargs(spec)
+    scored = {}
+    split = None
+    for label, with_file in (("with", True), ("without", False), ("without_again", False)):
+        with engine_for() as engine:
+            prefix, target = split = split or lora_probe_split(engine)
+            with engine.create_session(
+                apply_prompt_template=False, **(lora if with_file else {})
+            ) as session:
+                session.run_prefill([prefix])
+                result = session.run_text_scoring([target], store_token_lengths=True)
+                scores = getattr(result, "token_scores", None)
+                scored[label] = [float(v) for v in scores[0]] if scores else None
+
+    def largest(a, b):
+        if not scored[a] or not scored[b] or len(scored[a]) != len(scored[b]):
+            return None
+        return nan_max(abs(x - y) for x, y in zip(scored[a], scored[b]))
+
+    return {
+        "file": spec["lora_file"],
+        "rank": int(spec["lora_rank"]),
+        "prefill": split[0] if split else None,
+        "probe": scored,
+        "effect_nats": largest("with", "without"),
+        "repeat_nats": largest("without", "without_again"),
+    }
 
 
 def device_report():
@@ -2853,9 +3044,12 @@ def sampler_for(settings):
     return litert_lm.SamplerConfig(**settings)
 
 
-def score_one(engine, runtime_rendered, index, prompt, out, picture=None, sampler=None, clip=None):
+def score_one(
+    engine, runtime_rendered, index, prompt, out, picture=None, sampler=None, clip=None, lora=None
+):
     """One prompt on `engine`, its row written and flushed; with its picture or audio clip, when
-    it has one."""
+    it has one, and with `lora` (`lora_kwargs`) on its conversation or session."""
+    lora = lora or {}
     # A runner per prompt, not one per split. A conversation keeps
     # its history, so the second prompt would be answered with the
     # first still in context -- the CLI started a process per
@@ -2876,11 +3070,13 @@ def score_one(engine, runtime_rendered, index, prompt, out, picture=None, sample
                 message = picture_message(prompt, picture)
             elif clip is not None:
                 message = audio_message(prompt, clip)
-            with engine.create_conversation(sampler_config=sampler_for(sampler)) as runner:
+            with engine.create_conversation(
+                sampler_config=sampler_for(sampler), **lora
+            ) as runner:
                 text = text_from_conversation(runner, message)
         else:
             with engine.create_session(
-                apply_prompt_template=False, sampler_config=sampler_for(sampler)
+                apply_prompt_template=False, sampler_config=sampler_for(sampler), **lora
             ) as runner:
                 text = text_from_session(runner, prompt)
     except MemoryError:
@@ -2925,6 +3121,7 @@ def score_one(engine, runtime_rendered, index, prompt, out, picture=None, sample
 
 
 def main(spec_path):
+    import contextlib
     import time
 
     import litert_lm
@@ -2937,6 +3134,7 @@ def main(spec_path):
         requested = spec.get("backend", "cpu")
         spec["vision_backend"], vision_reason = choose_vision_backend(requested, constraints)
     engine_args = engine_kwargs(spec)
+    lora = lora_kwargs(spec)
     prompts = spec["prompts"]
     pictures = spec.get("images") or [None] * len(prompts)
     clips = spec.get("audio") or [None] * len(prompts)
@@ -2944,6 +3142,8 @@ def main(spec_path):
     # parent sent, for every row, text, picture or audio clip.
     declared = bundle_sampler(spec["model"])
     sampler = spec.get("greedy_sampler") if sampler_replaced(declared) else None
+
+    probed = {}
 
     def write_report(at_engine, after=None, init=None):
         if spec.get("report"):
@@ -2958,6 +3158,13 @@ def main(spec_path):
                     report["vision_backend_reason"] = vision_reason
             if spec.get("audio"):
                 report["audio_backend"] = spec["audio_backend"]
+            if spec.get("lora_file"):
+                # The probe's record once it ran (`lora_probe`); before, only
+                # what was asked, which the parent refuses as unbound.
+                report["lora"] = probed.get("lora") or {
+                    "file": spec["lora_file"],
+                    "rank": int(spec["lora_rank"]),
+                }
             Path(spec["report"]).write_text(json.dumps(report), encoding="utf-8")
 
     # Before Engine construction: a runtime failure while opening the model
@@ -2984,6 +3191,12 @@ def main(spec_path):
             # (google-ai-edge/LiteRT-LM#3165), the second prompt would
             # otherwise be answered from the first one's state.
             at_engine, init = None, []
+            # The binding probe on Engines of their own, one per session, as
+            # every prompt here gets one.
+            probed["lora"] = lora_probe(
+                spec,
+                lambda: litert_lm.Engine(spec["model"], cache_dir=spec["cache_dir"], **engine_args),
+            )
             for index, prompt in enumerate(prompts):
                 started = time.monotonic()
                 with litert_lm.Engine(
@@ -2998,7 +3211,7 @@ def main(spec_path):
                     write_report(at_engine, None, init)
                     score_one(
                         engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
-                        clips[index],
+                        clips[index], lora,
                     )
                     if last and spec.get("report"):
                         write_report(at_engine, device_report(), init)
@@ -3012,11 +3225,13 @@ def main(spec_path):
             # Not for the one-prompt preflight, which writes no report: on Windows
             # a reading is a PowerShell query, inside that prompt's budget.
             at_engine = device_report() if spec.get("report") else None
+            # On the Engine that generates, before the first prompt.
+            probed["lora"] = lora_probe(spec, lambda: contextlib.nullcontext(engine))
             write_report(at_engine)
             for index, prompt in enumerate(prompts):
                 score_one(
                     engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
-                    clips[index],
+                    clips[index], lora,
                 )
             # Again after generating, with the engine still alive: a client
             # shows the runtime opened the GPU, and only its GPU time growing

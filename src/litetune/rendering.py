@@ -47,6 +47,7 @@ from typing import Any, Protocol
 
 from litetune import devices, envs, llm_audio
 from litetune.checks import Check
+from litetune.evaluate import lora_spec
 from litetune.events import EventStream
 from litetune.exits import read_returncode
 from litetune.prompt_mode import RENDERING_SOURCE
@@ -187,6 +188,9 @@ def main():
     # nothing new: the adapter below is built only when there are tools, so a
     # runtime without a `Tool` base is never asked for one on that path.
     conversation_args = {"sampler_config": greedy, "max_output_tokens": 1}
+    if spec.get("lora_file"):
+        # The candidate's file on every conversation, as the generation script has it.
+        conversation_args["lora_config"] = litert_lm.LoraConfig(lora_path=spec["lora_file"])
     declared = spec.get("tools")
     if declared:
 
@@ -229,6 +233,8 @@ def main():
     pictures = spec.get("images")
     clips = spec.get("audio")
     engine_args = {"backend": cpu, "enable_benchmark": True}
+    if spec.get("lora_file"):
+        engine_args["lora_rank_config"] = litert_lm.LoraRankConfig(lora_rank=int(spec["lora_rank"]))
     if pictures or clips:
         # Rows with a picture or an audio clip: which sections the bundle
         # carries, read from its header before an engine is asked for -- one
@@ -719,6 +725,11 @@ class RenderingProbe:
     # placeholder one token on both sides. The bundle must carry
     # every `llm_audio.AUDIO_SECTIONS`. `None` for text and pictures.
     audio: tuple[Mapping[str, str], ...] | None = None
+    # A LoRA file for `model`, a base with slots, and their rank (`verify --lora-file`):
+    # the prompts the sample sends are answered as the candidate answers them, with
+    # the file, so the prefill they report is the candidate's.
+    lora_file: Path | None = None
+    lora_rank: int | None = None
 
     def observe(
         self, prompts: Sequence[str], events: EventStream | None = None
@@ -733,6 +744,7 @@ class RenderingProbe:
             "prefill_sample": 0 if pictures or clips else self.prefill_sample,
             "tools": self.declarations,
             "thread_count": threads.used,
+            **lora_spec(self.lora_file, self.lora_rank),
         }
         if pictures:
             runtime_spec["images"] = [

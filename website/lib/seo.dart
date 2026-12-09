@@ -164,7 +164,7 @@ const Map<String, String> kDocsDescriptions = {
       'options.',
   'formats':
       'The .litertlm bundle and its quantization recipes, ONNX folders for '
-      'onnxruntime-genai, decisions as LoRA files, NPU targets, Gemma 4 '
+      'onnxruntime-genai, LoRA files on one shared base, NPU targets, Gemma 4 '
       'towers.',
   'apps':
       'Which runtimes and apps load what litetune converts, and what the app '
