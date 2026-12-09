@@ -207,7 +207,7 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   load on WebGPU, and one built for WebGPU failed at its first token on the CPU. No other pair
   was tried. The providers are onnxruntime's CPU, CUDA and
   WebGPU. DirectML, TensorRT-RTX, QNN and OpenVINO are not built: the builder has no QNN or
-  OpenVINO target, and the other two have not been run here.
+  OpenVINO target, and litetune has not run the other two.
 - **Recipes:** `fp32`, `fp16`, `int8` and `int4`, and no default; every recipe is built for
   every provider it works on. `int4` is k_quant with the lm_head at int8
   (`--extra_options algo_config=k_quant_last`). In a research run outside litetune it cost
