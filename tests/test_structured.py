@@ -588,7 +588,7 @@ def test_a_failed_constrained_generation_is_reported_not_scored(
     assert manifest["status"] == "failed_harness" and code == 4
     constrained = manifest["structured_output"]["constrained"]
     assert constrained["available"] is False and constrained["applicable"] is True
-    assert constrained["reason"].startswith("the constrained run failed liveness: exit status")
+    assert constrained["reason"].startswith("the constrained run failed: exit status")
     failed = [c for c in manifest["checks"] if c["name"] == "constrained run held the schema"]
     assert failed and failed[0]["outcome"] == "failed"
 
@@ -1312,15 +1312,13 @@ def test_a_constrained_reply_the_schema_rejects_fails_the_harness(
     assert '\'{"name": "x"}\'' in reason
 
 
-def test_constrained_replies_that_are_not_live_fail_the_harness(
-    tmp_path, capsys, write_split, backends
-):
+def test_an_empty_constrained_reply_fails_the_harness(tmp_path, capsys, write_split, backends):
     code, manifest = _run_constrained(
-        tmp_path, capsys, write_split, backends, lambda right: [""] * len(right)
+        tmp_path, capsys, write_split, backends, lambda right: ["", *right[1:]]
     )
     assert manifest["status"] == "failed_harness" and code == 4
     reason = manifest["structured_output"]["constrained"]["reason"]
-    assert reason.startswith("the constrained run failed liveness: non-empty output")
+    assert reason.startswith("constrained decoding did not hold the schema: 1 of 4")
 
 
 def test_an_exception_in_the_constrained_run_keeps_its_traceback(
@@ -1503,3 +1501,198 @@ def test_the_section_says_whether_the_constrained_run_applied():
         "applicable": False,
         "reason": "not applicable: onnx",
     }
+
+
+# ---------------------------------------------------------------------------
+# review round 4: which constrained failure is whose
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text, prefix",
+    [
+        ('{"a": "b', True),
+        ('{"a": ["x", "x", "x"', True),
+        ('{"a":', True),
+        ('{"a', True),
+        ('{"a": 1,', True),
+        ('{"a": tr', True),
+        ('{"a": "b\\', True),
+        ("[1, 2", True),
+        ('{"a": 1}', False),
+        ("hello", False),
+        ('{"a": 1}} x', False),
+        ("{]", False),
+        ('{"a" 1', False),
+        ("", False),
+    ],
+)
+def test_a_json_prefix_is_told_from_text_that_breaks_the_grammar(text, prefix):
+    assert structured.is_json_prefix(text) is prefix
+
+
+def test_a_reply_cut_inside_its_json_is_the_model_s_failure(
+    tmp_path, capsys, write_split, backends
+):
+    """The schema held to the last character; the model ran on (a repeated
+    value here) until generation stopped: `failed_smoke`, exit 1."""
+    runaway = '{"name": "N0", "tags": [' + ", ".join(['"again"'] * 40)
+    code, manifest = _run_constrained(
+        tmp_path, capsys, write_split, backends, lambda right: [runaway, *right[1:]]
+    )
+    assert manifest["status"] == "failed_smoke" and code == 1
+    reason = manifest["structured_output"]["constrained"]["reason"]
+    assert reason.startswith("the model did not finish its answer: 1 of 4 constrained replies")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        '{"name": "N0", "kind": "robot"}',  # complete, the schema rejects it
+        "Sure! Here is the JSON",  # not JSON, not a prefix of it
+        '{"name" "N0"',  # breaks the grammar
+    ],
+)
+def test_a_reply_a_grammar_could_not_have_written_fails_the_harness(
+    tmp_path, capsys, write_split, backends, bad
+):
+    code, manifest = _run_constrained(
+        tmp_path, capsys, write_split, backends, lambda right: [bad, *right[1:]]
+    )
+    assert manifest["status"] == "failed_harness" and code == 4
+    assert "did not hold the schema" in manifest["structured_output"]["constrained"]["reason"]
+
+
+def test_a_cut_reply_beside_a_broken_one_is_the_harness_s(tmp_path, capsys, write_split, backends):
+    code, manifest = _run_constrained(
+        tmp_path,
+        capsys,
+        write_split,
+        backends,
+        lambda right: ['{"name": "N0"', "not json", *right[2:]],
+    )
+    assert manifest["status"] == "failed_harness" and code == 4
+
+
+def test_repetition_inside_a_value_the_schema_accepts_does_not_fail(
+    tmp_path, capsys, write_split, backends
+):
+    rows = [row(i) for i in range(4)]
+    right = _answers(rows)
+    looping = json.dumps({"name": " ".join(["N0"] * 60), "kind": "person", "age": 0})
+    candidate = _runtime_candidate(tmp_path, right, [looping, *right[1:]])
+    backends(candidate, FakeBackend(texts=right, prompt_mode=PromptMode.RUNTIME_RENDERED))
+    code, manifest = _verify(
+        tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered"
+    )
+    assert manifest["status"] == "passed" and code == 0
+    constrained = manifest["structured_output"]["constrained"]
+    assert constrained["available"] is True
+    assert constrained["liveness"]["outcome"] != "passed"  # recorded, not decisive
+
+
+def test_the_rows_file_carries_the_constrained_replies_of_a_failed_run(
+    tmp_path, capsys, write_split, backends
+):
+    rows = [row(i) for i in range(4)]
+    right = _answers(rows)
+    candidate = _runtime_candidate(tmp_path, right, ['{"name": "N0"}', *right[1:]])
+    backends(candidate, FakeBackend(texts=right, prompt_mode=PromptMode.RUNTIME_RENDERED))
+    dump = tmp_path / "rows.jsonl"
+    code, _ = _verify(
+        tmp_path,
+        capsys,
+        write_split(rows),
+        "--prompt-mode",
+        "runtime_rendered",
+        "--dump-rows",
+        str(dump),
+    )
+    assert code == 4
+    body = [json.loads(x) for x in dump.read_text().splitlines()]
+    body = [r for r in body if "index" in r]
+    assert body[0]["constrained"]["text"] == '{"name": "N0"}'
+    assert body[0]["constrained"]["conforms"] is False
+
+
+def test_a_repeated_key_is_found_when_the_schema_key_is_escaped(tmp_path):
+    line = '{"prompt": "p", "sch\\u0065ma": {"type": "object", "type": "string"}, "target": "x"}'
+    path = tmp_path / "rows.jsonl"
+    path.write_text(line + "\n", encoding="utf-8")
+    with pytest.raises(PrepareError, match="the key 'type' is given twice"):
+        read_rows(path)
+
+
+def test_a_contract_with_a_repeated_key_is_refused(tmp_path, capsys, write_split, backends):
+    rows = [row(i) for i in range(4)]
+    backends(FakeBackend(texts=_answers(rows)), FakeBackend(texts=_answers(rows)))
+    path = tmp_path / "contract.json"
+    path.write_text(
+        '{"prompt_mode": "prerendered", "prompt_mode": "runtime_rendered", '
+        '"established_against": {"litert-lm": "0.20.0"}, "base_model": "g", '
+        '"base_model_revision": "r"}',
+        encoding="utf-8",
+    )
+    _, manifest = _verify(tmp_path, capsys, write_split(rows), "--contract", str(path))
+    assert manifest["status"] == "failed_harness"
+    assert any("'prompt_mode' is given twice" in c["detail"] for c in manifest["checks"])
+
+
+@pytest.mark.parametrize(
+    "constrained, said",
+    [
+        ({"available": False, "applicable": True, "reason": "r"}, "failed — r"),
+        (
+            {"available": False, "applicable": False, "reason": "not applicable: r"},
+            "not applicable — r",
+        ),
+        ({"available": False, "reason": "r"}, "not measured — r"),
+    ],
+)
+def test_the_summary_tells_failed_from_not_applicable_from_unrecorded(constrained, said):
+    from litetune.cli import summarise
+
+    manifest = {"status": "passed", "structured_output": {"constrained": constrained}}
+    assert f"constrained to the schema: {said}" in "\n".join(summarise(manifest))
+
+
+def test_the_rename_hint_is_given_only_for_a_schema_that_is_not_one():
+    with pytest.raises(ValueError) as rejected:
+        read_row_target({**row(1), "target": {"name": "N1", "kind": "robot"}})
+    assert "rename the field" not in str(rejected.value)
+    with pytest.raises(ValueError) as not_a_schema:
+        read_row_target({"prompt": "p", "schema": {"tables": []}, "target": "x"})
+    assert "rename the field" in str(not_a_schema.value)
+
+
+def test_a_held_out_schema_row_without_a_target_gets_the_hint(write_split):
+    with pytest.raises(DataError, match="rename the field"):
+        load_split(write_split([{"prompt": "x", "schema": "CREATE TABLE t (a int)"}]))
+
+
+def test_verify_refuses_plain_rows_against_a_contract_with_a_schema(
+    tmp_path, capsys, write_split, backends
+):
+    rows = [{"prompt": "p", "target": "a"}] * 4
+    backends(FakeBackend(texts=["a"]), FakeBackend(texts=["a"]))
+    path = tmp_path / "contract.json"
+    path.write_text(
+        json.dumps(
+            {
+                "prompt_mode": "prerendered",
+                "established_against": {"litert-lm": "0.20.0"},
+                "base_model": "g",
+                "base_model_revision": "r",
+                "structured_output": {
+                    "schema": SCHEMA,
+                    "schema_sha256": structured.schema_digest(SCHEMA),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    _, manifest = _verify(
+        tmp_path, capsys, write_split(rows), "--contract", str(path), "--scorer", "exact-text"
+    )
+    assert manifest["status"] == "failed_harness"
+    assert any("and the held-out rows give none" in c["detail"] for c in manifest["checks"])

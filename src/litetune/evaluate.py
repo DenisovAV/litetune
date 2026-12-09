@@ -253,7 +253,7 @@ def load_split(
             # contract, and could give another schema than its neighbours.
             raise DataError(
                 f"{path}:{lineno}: a 'schema' and no 'target'. A structured-output row is "
-                "measured against the answer its schema describes"
+                f"measured against the answer its schema describes. {structured.RESERVED}"
             )
         try:
             target = read_row_target(obj)

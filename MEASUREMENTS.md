@@ -2240,8 +2240,9 @@ passed; no `--max-conversion-cost` was set, so the cost gate was not applied.
   on a GPU or an NPU.
 - The reference runs on cuda and the candidates on a CPU, as every manifest
   records; the float32 candidates give the reference's verdict on all 640 rows
-  regardless (no discordant row). The text of two Qwen2.5 float32 replies is not
-  one JSON value on either side. These runs used commit 041cacf, whose
+  regardless (no discordant row). Two Qwen2.5 float32 rows, the same text on both
+  sides, are not one JSON value on either: one closes a string with a brace, the
+  other gives a key twice. These runs used commit 041cacf, whose
   `agreement_with_reference` compared text; later code compares JSON values,
   which would give those two rows as disagreeing.
 - The untuned bases were not measured, so no training gain is reported.

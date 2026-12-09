@@ -109,8 +109,9 @@ runs, where a Gemma 3 270M bundle kept them in all 640
 ([MEASUREMENTS.md](../MEASUREMENTS.md#structured-output-json-by-a-schema)). The
 values still parse; compare by value.
 
-Only the CPU has been measured with a constrained run; an ONNX folder or an NPU
-file gets none.
+`verify` runs the constrained run on the backend it measures the `.litertlm` on,
+the GPU too with `--backend gpu`; only the CPU has been measured with it. An ONNX
+folder or an NPU file gets none.
 
 ## Decision models and prompt modes
 

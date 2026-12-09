@@ -89,6 +89,7 @@ from litetune.liveness import (
     SkippedCheck,
     divergence_check,
     ends_with_terminator,
+    exit_status_check,
     liveness_tier,
     unterminated_count,
 )
@@ -109,6 +110,7 @@ from litetune.metrics import (
     score_parsed,
     strip_reasoning,
     terminators_trimmed,
+    trim_terminator,
 )
 from litetune.models import identify, read_training_record, renders_declarations_for
 from litetune.prompt_mode import (
@@ -1430,7 +1432,7 @@ def contract_prompt_mode(path: Path) -> PromptMode:
     # dependency backwards.
     from litetune.bundle import Contract
 
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = structured.loads_strict(path.read_text(encoding="utf-8"))
     return Contract.read(payload).prompt_mode
 
 
@@ -1995,7 +1997,7 @@ def contract_schema_refusal(path: Path | None, contract: Any) -> str | None:
     if path is None:
         return None
     try:
-        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        payload = structured.loads_strict(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     section = payload.get("structured_output") if isinstance(payload, dict) else None
@@ -3249,13 +3251,14 @@ def run_verify(
                 return verify_rows.with_constrained(unconstrained_rows(), *outcome.held)
 
         if outcome.failure is not None:
-            # The run had to apply here, and did not run or did not hold the
-            # schema: what was measured cannot say what an application asking
-            # for the schema gets, so the verdict is the harness's.
+            # The run had to apply here, and did not run, did not hold the
+            # schema (the harness's verdict) or ran on past the model's answer
+            # (the model's, `failed_smoke`): either way what was measured
+            # cannot say what an application asking for the schema gets.
             run.record(Check.failed(CONSTRAINED_CHECK, outcome.failure))
             if request.dump_rows is not None:
                 _dump_rows(run, request.dump_rows, rows_for)
-            return run.finish(Status.FAILED_HARNESS)
+            return run.finish(outcome.status)
         if outcome.record.get("applicable"):
             run.record(Check.passed(CONSTRAINED_CHECK, outcome.record["held"]))
 
@@ -3314,6 +3317,9 @@ class _ConstrainedOutcome:
     record: dict[str, Any]
     held: tuple[list[str], list[str], QualityMetrics] | None = None
     failure: str | None = None
+    # The verdict a failure gives: the harness's, unless the model ran on past
+    # its answer, which is the model's (`failed_smoke`, as unconstrained).
+    status: Status = Status.FAILED_HARNESS
 
 
 def _not_applicable(why: str) -> _ConstrainedOutcome:
@@ -3322,9 +3328,17 @@ def _not_applicable(why: str) -> _ConstrainedOutcome:
     )
 
 
-def _constrained_failure(reason: str, **extra: Any) -> _ConstrainedOutcome:
+def _constrained_failure(
+    reason: str,
+    held: tuple[list[str], list[str], QualityMetrics] | None = None,
+    status: Status = Status.FAILED_HARNESS,
+    **extra: Any,
+) -> _ConstrainedOutcome:
     return _ConstrainedOutcome(
-        {"available": False, "applicable": True, "reason": reason, **extra}, failure=reason
+        {"available": False, "applicable": True, "reason": reason, **extra},
+        held=held,
+        failure=reason,
+        status=status,
     )
 
 
@@ -3369,14 +3383,17 @@ def _constrained_pass(
             f"the constrained run did not complete: {type(exc).__name__}: {exc}",
             traceback=traceback.format_exc(),
         )
+    # The label-free checks, recorded; only the exit status decides here. A
+    # leaked token or a repeated phrase inside a string the schema accepts is
+    # the model's text, not the constraint failing, and a reply that ran on
+    # until generation stopped is classified below by what it is.
     live = liveness_tier(
         point, thresholds=thresholds, baseline=None, baseline_absent_reason=None, events=events
     )
-    if live.outcome is not Outcome.PASSED:
-        stopped = next(c for c in live.checks.checks if c.outcome is not Outcome.PASSED)
+    exited = exit_status_check(point)
+    if exited.outcome is not Outcome.PASSED:
         return _constrained_failure(
-            f"the constrained run failed liveness: {stopped.name}: {stopped.detail}",
-            liveness=live.as_dict(),
+            f"the constrained run failed: {exited.name}: {exited.detail}", liveness=live.as_dict()
         )
     raw = [point.generations[i].text for i in indices]
     texts = [strip_reasoning(text) for text in raw]
@@ -3387,13 +3404,39 @@ def _constrained_pass(
             f"the constrained replies could not be scored: {type(exc).__name__}: {exc}",
             traceback=traceback.format_exc(),
         )
-    broken = [j for j, ok in enumerate(metrics.conforms) if not ok]
+    held = (raw, texts, metrics)
+    # A reply the schema rejects is either cut off inside a value it would
+    # accept, or one no grammar-held decoder writes: empty, not JSON, or a
+    # complete value the schema rejects.
+    broken: list[int] = []
+    cut: list[int] = []
+    for j, ok in enumerate(metrics.conforms):
+        if not ok:
+            core = trim_terminator(texts[j]).strip()
+            (cut if structured.is_json_prefix(core) else broken).append(j)
     if broken:
+        # The constraint did not hold: the harness's failure, not the model's.
         first = texts[broken[0]]
         return _constrained_failure(
-            f"constrained decoding did not hold the schema: {len(broken)} of {len(texts)} "
-            f"replies are not one JSON value it accepts, the first: {first[:200]!r}",
+            f"constrained decoding did not hold the schema: {len(broken)} of "
+            f"{len(texts)} replies are empty, not JSON, or a complete value the schema rejects, "
+            f"the first: {first[:200]!r}",
+            held=held,
             candidate=metrics.as_dict(),
+            liveness=live.as_dict(),
+        )
+    if cut:
+        # The schema was held to the last character written; the model wrote on
+        # until generation stopped. A model's failure, as a degenerate
+        # unconstrained reply is.
+        return _constrained_failure(
+            f"the model did not finish its answer: {len(cut)} of {len(texts)} constrained "
+            "replies stop inside a JSON value the schema would accept, cut off when generation "
+            f"stopped, the first: {texts[cut[0]][-200:]!r}",
+            held=held,
+            status=Status.FAILED_SMOKE,
+            candidate=metrics.as_dict(),
+            liveness=live.as_dict(),
         )
     cost = paired_difference(reference.correct, metrics.correct)
     effect = paired_difference(metrics.correct, unconstrained.correct)

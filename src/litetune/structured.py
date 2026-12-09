@@ -42,6 +42,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -409,16 +410,90 @@ def parse_json(text: str) -> tuple[bool, Any]:
     return True, value
 
 
+_CLOSE = {"{": "}", "[": "]"}
+_PARTIAL_TOKEN = re.compile(r"[A-Za-z0-9.+\-]*$")
+
+
+def is_json_prefix(text: str) -> bool:
+    """Whether `text` is the start of a JSON object or array that never closed.
+
+    What a reply held to a schema looks like when generation stopped before
+    the value did: every character a grammar allowed, the closing ones never
+    reached. Decided by scanning the brackets and strings, then completing the
+    text with what could still follow -- a value, the rest of a key, the
+    brackets left open -- and asking the JSON reader. A complete value is not
+    a prefix of one here; neither is text that breaks the grammar.
+    """
+    body = text.strip()
+    if not body or body[0] not in "{[":
+        return False
+    stack: list[str] = []
+    in_string = escaped = False
+    for ch in body:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in _CLOSE:
+            stack.append(ch)
+        elif ch in "}]":
+            if not stack or _CLOSE[stack.pop()] != ch:
+                return False
+            if not stack:
+                return False  # the value closed: complete, or text after it
+    if not stack:
+        return False
+    closers = "".join(_CLOSE[c] for c in reversed(stack))
+    if escaped:
+        body = body[:-1]
+    stems = {body, body.rstrip(), body.rstrip().rstrip(",")}
+    # A number or literal still being written, where a value may stand: after
+    # a colon, a comma or an opening bracket, and nowhere else.
+    unfinished = _PARTIAL_TOKEN.sub("", body)
+    if unfinished.rstrip()[-1:] in (":", ",", "["):
+        stems.add(unfinished)
+    fillers = ('"', '": null', '": 0') if in_string else ("", "null", " null", ": null", '"": null')
+    for stem in stems:
+        for filler in fillers:
+            try:
+                json.loads(stem + filler + closers)
+                return True
+            except (ValueError, RecursionError):
+                continue
+    return False
+
+
+def loads_strict(text: str) -> Any:
+    """`json.loads`, refusing a key given twice in one object, at any depth.
+
+    For a file that states a contract (a bundle's `contract.json`): RFC 8259,
+    4 leaves which of two values counts to the reader. Raises `ValueError`
+    naming the key.
+    """
+    try:
+        return json.loads(text, object_pairs_hook=_no_repeats)
+    except _Repeated as exc:
+        raise ValueError(
+            f"the key {str(exc)!r} is given twice in one object; JSON leaves which one counts "
+            "to the reader (RFC 8259, 4)"
+        ) from exc
+
+
 def repeated_key(line: str) -> str | None:
     """A key a structured-output row gives twice in one object, or `None`.
 
     A row is read with Python's reader, which keeps the last of two values for
     one key; RFC 8259, 4 leaves that to the reader, so a schema or a target
     with a repeated key could be another contract to another reader. Asked
-    only of a row that names a `schema`, so every other row reads as before.
+    only of a row that names a `schema` -- the caller decoded it -- so every
+    other row reads as before.
     """
-    if '"schema"' not in line:
-        return None
     try:
         json.loads(line, object_pairs_hook=_no_repeats)
     except _Repeated as exc:

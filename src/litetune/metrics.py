@@ -318,13 +318,18 @@ def read_row_target(row: Any) -> ToolCall | str | StructuredTarget | None:
     """
     if isinstance(row, dict) and "schema" in row:
         try:
-            if "target" not in row:
-                structured.check_schema(row["schema"])
-                return None
+            structured.check_schema(row["schema"])
+        except structured.SchemaError as exc:
+            # Only here: a schema that is not one may be a column of another
+            # name's meaning; a target the schema rejects is not that.
+            raise ValueError(f"{exc}. {structured.RESERVED}") from exc
+        if "target" not in row:
+            return None
+        try:
             # `"target": null` is a value a schema may accept, not a missing label.
             return structured.read_structured(row["schema"], row["target"])
         except structured.SchemaError as exc:
-            raise ValueError(f"{exc}. {structured.RESERVED}") from exc
+            raise ValueError(str(exc)) from exc
     return read_target(row.get("target") if isinstance(row, dict) else None)
 
 

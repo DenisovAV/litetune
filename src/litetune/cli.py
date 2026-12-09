@@ -1768,8 +1768,11 @@ def summarise(manifest: dict) -> list[str]:
     elif constrained.get("applicable") is False:
         reason = str(constrained.get("reason")).removeprefix("not applicable: ")
         lines.append(f"  constrained to the schema: not applicable — {reason}")
-    elif constrained:
+    elif constrained.get("applicable") is True:
         lines.append(f"  constrained to the schema: failed — {constrained.get('reason')}")
+    elif constrained:
+        # A manifest from before the run said whether it applied.
+        lines.append(f"  constrained to the schema: not measured — {constrained.get('reason')}")
 
     # On the tool path the candidate line above is the grammar-off run. Both
     # modes are printed with what each one is, because "candidate" alone would

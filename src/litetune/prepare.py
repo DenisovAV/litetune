@@ -887,7 +887,7 @@ def _rows_from(
         if "schema" in obj and "target" not in obj:
             raise PrepareError(
                 f"{path}:{lineno}: a 'schema' and no 'target'. A training row needs the answer "
-                "its schema describes"
+                f"its schema describes. {structured.RESERVED}"
             )
         if isinstance(target, StructuredTarget) and "completion" in obj:
             # A split `prepare` wrote carries the completion it rendered; any
