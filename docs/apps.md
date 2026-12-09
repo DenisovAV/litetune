@@ -101,6 +101,12 @@ litert-lm 0.20.0, measured on this Mac with a Gemma 3 270M bundle:
 - without the provider the runtime drops the schema and the reply is
   unconstrained (`conversation.cc:683` at 20a7fbbf).
 
+- on a Qwen2.5-0.5B bundle every constrained reply came back without the
+  spaces the model was trained to write between keys and values
+  (`{"intent":"play_music"}`), 0 of 640 replies keeping them, where a Gemma 3
+  270M bundle kept them in all 640 ([MEASUREMENTS.md](../MEASUREMENTS.md#structured-output-json-by-a-schema)).
+  The values still parse; compare by value.
+
 `verify` reports the constrained run on the backend it ran on, the CPU unless
 `--backend gpu`; no other backend has been measured with it.
 
