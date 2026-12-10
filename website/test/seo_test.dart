@@ -137,7 +137,7 @@ void main() {
         'Qwen',
         'on-device',
         'LiteRT-LM',
-        'onnxruntime-genai',
+        'ONNX Runtime GenAI',
         'float model',
       ]) {
         expect(kLandingDescription, contains(word));
@@ -388,8 +388,8 @@ void main() {
               kReadmeUrl,
               kRepositoryUrl,
               kPypiUrl,
-              for (final place in [...WhereToRun.liteRt, ...WhereToRun.onnx])
-                place.href,
+              for (final place in WhereToRun.all)
+                for (final (_, href) in place.links) href,
             ],
             contains(link),
             reason: '$link is not a known address',
@@ -408,17 +408,19 @@ void main() {
       expect(links, contains(kReadmeUrl));
     });
 
-    test('lists every place to run it, LiteRT-LM first, as the cards do', () {
+    test('lists every place to run it, grouped as the cards are', () {
       expect(text, contains('## Where to run it'));
-      final liteRt = text.indexOf('### ${WhereToRun.liteRtHeading}\n');
-      final onnx = text.indexOf('### ${WhereToRun.onnxHeading}\n');
-      expect(liteRt, greaterThan(-1));
-      expect(onnx, greaterThan(liteRt));
-      for (final place in [...WhereToRun.liteRt, ...WhereToRun.onnx]) {
-        expect(
-          text,
-          contains('- [${place.name}](${place.href}): ${place.note}'),
-        );
+      var at = -1;
+      for (final group in WhereToRun.groups) {
+        final heading = text.indexOf('### ${group.heading}\n');
+        expect(heading, greaterThan(at), reason: group.heading);
+        at = heading;
+        for (final place in group.places) {
+          expect(text, contains('- ${place.name}: ${place.note} '));
+          for (final (label, href) in place.links) {
+            expect(text, contains('[$label]($href)'));
+          }
+        }
       }
     });
 

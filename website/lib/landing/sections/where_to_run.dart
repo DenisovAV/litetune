@@ -37,6 +37,9 @@ import '../../theme/brand.dart';
 /// - onnxruntime-genai and flutter_edge_ai_onnx: docs/formats.md, *An ONNX
 ///   folder for onnxruntime-genai*, and flutter_edge_ai_onnx's README (a model
 ///   is a directory; its bundled ORT-GenAI runtime is CPU-only).
+/// One card: what it is, and a link to each runtime's own page.
+typedef Place = ({String name, String note, List<(String, String)> links});
+
 class WhereToRun extends StatelessComponent {
   const WhereToRun({super.key});
 
@@ -48,117 +51,133 @@ class WhereToRun extends StatelessComponent {
       "Google's Android, iOS and macOS app for running local models on the "
       'device. Import the file to try it without writing an app first.';
 
-  /// Where a `.litertlm`, or a LoRA file with its base, runs.
-  static const liteRt = <({String name, String href, String note})>[
+  static const _ortGenAi = 'https://github.com/microsoft/onnxruntime-genai';
+
+  /// The places, grouped by how a reader reaches them: Flutter and Dart,
+  /// a language API, or no code at all. A card names every runtime it covers
+  /// and links each, LiteRT-LM first. ONNX Runtime GenAI's APIs are its
+  /// README's table: Python, C#, C/C++ and Java ("requires build from
+  /// source") on Linux, Windows, Mac and Android, Objective-C on iOS.
+  static const groups = <({String heading, List<Place> places})>[
     (
-      name: 'flutter_edge_ai',
-      href: flutterEdgeAiUrl,
-      note:
-          'Formerly flutter_gemma. A Flutter plugin whose .litertlm engine, '
-          'flutter_edge_ai_litertlm, runs the file through the LiteRT-LM C '
-          'API on five native platforms, and on the web as a preview. The '
-          'same package also does embeddings and RAG.',
+      heading: 'Flutter and Dart',
+      places: [
+        (
+          name: 'flutter_edge_ai',
+          note:
+              'Formerly flutter_gemma. A Flutter plugin that runs a .litertlm '
+              'through LiteRT-LM on five native platforms, and an ONNX folder '
+              'through ONNX Runtime GenAI on the CPU.',
+          links: [
+            ('flutter_edge_ai', flutterEdgeAiUrl),
+            ('ONNX engine', 'https://pub.dev/packages/flutter_edge_ai_onnx'),
+          ],
+        ),
+        (
+          name: 'litertlm_dart',
+          note:
+              'Dart bindings to the LiteRT-LM C API, for a Flutter app or a '
+              'plain Dart program. Its libraries apply a LoRA file to its base.',
+          links: [('pub.dev', 'https://pub.dev/packages/litertlm_dart')],
+        ),
+      ],
     ),
     (
-      name: 'litertlm_dart',
-      href: 'https://pub.dev/packages/litertlm_dart',
-      note:
-          'Dart bindings to the LiteRT-LM C API, the layer flutter_edge_ai '
-          'runs on, for a Flutter app or a plain Dart program. Its native '
-          'libraries carry a backport that applies a LoRA file to its base; '
-          'litetune has run that in a Dart program on a Mac and in a Flutter '
-          'app on a phone.',
+      heading: 'Language APIs',
+      places: [
+        (
+          name: 'Python',
+          note:
+              'litert-lm-api and onnxruntime-genai, the two runtimes litetune '
+              'verify runs, a LoRA file on its base included.',
+          links: [
+            (
+              'LiteRT-LM',
+              'https://developers.google.com/edge/litert-lm/python',
+            ),
+            ('ONNX Runtime GenAI', _ortGenAi),
+          ],
+        ),
+        (
+          name: 'C and C++',
+          note:
+              "LiteRT-LM's C API, prebuilt in its v0.20.1 release, where it "
+              "applied a LoRA file on a Mac, and its C++ API; ONNX Runtime "
+              "GenAI's C/C++ API.",
+          links: [
+            (
+              'LiteRT-LM C',
+              'https://github.com/google-ai-edge/LiteRT-LM/releases/tag/v0.20.1',
+            ),
+            (
+              'LiteRT-LM C++',
+              'https://developers.google.com/edge/litert-lm/cpp',
+            ),
+            ('ONNX Runtime GenAI', _ortGenAi),
+          ],
+        ),
+        (
+          name: 'Kotlin and Java',
+          note:
+              "LiteRT-LM's Kotlin API on Maven for Android and the JVM; ONNX "
+              "Runtime GenAI's Java API, built from source.",
+          links: [
+            (
+              'LiteRT-LM',
+              'https://developers.google.com/edge/litert-lm/android',
+            ),
+            ('ONNX Runtime GenAI', _ortGenAi),
+          ],
+        ),
+        (
+          name: 'Swift and Objective-C',
+          note:
+              "LiteRT-LM's Swift API for iOS and macOS, an early preview; ONNX "
+              "Runtime GenAI's Objective-C API for iOS.",
+          links: [
+            ('LiteRT-LM', 'https://developers.google.com/edge/litert-lm/swift'),
+            ('ONNX Runtime GenAI', _ortGenAi),
+          ],
+        ),
+        (
+          name: 'C#',
+          note: "ONNX Runtime GenAI's C# API, on NuGet, for .NET apps.",
+          links: [('ONNX Runtime GenAI', _ortGenAi)],
+        ),
+        (
+          name: 'JavaScript',
+          note:
+              "LiteRT-LM's @litert-lm/core, which loads a .litertlm in the "
+              'browser, an early preview.',
+          links: [
+            ('LiteRT-LM', 'https://developers.google.com/edge/litert-lm/js'),
+          ],
+        ),
+      ],
     ),
     (
-      name: 'LiteRT-LM for Python',
-      href: 'https://developers.google.com/edge/litert-lm/python',
-      note:
-          "Google's package, litert-lm-api, for Linux, macOS, Windows and "
-          'Android, and the runtime litetune verify runs: a .litertlm on the '
-          'CPU or the GPU, a LoRA file attached to its base, and '
-          'EmbeddingGemma 2 files through its embedding engine.',
-    ),
-    (
-      name: 'LiteRT-LM C API',
-      href: 'https://github.com/google-ai-edge/LiteRT-LM/releases/tag/v0.20.1',
-      note:
-          "Prebuilt libraries and C headers in LiteRT-LM's v0.20.1 release, "
-          "for Android, Linux, macOS and Windows, to link into a native app. "
-          "On a Mac's CPU and GPU the release library applied a LoRA file to "
-          'its base as the Python package does; litetune has not run the '
-          "other platforms' libraries.",
-    ),
-    (
-      name: 'LiteRT-LM for C++',
-      href: 'https://developers.google.com/edge/litert-lm/cpp',
-      note:
-          "Google's cross-platform C++ API, built from LiteRT-LM's source, "
-          "stable by Google's own label. Not yet run with a file litetune "
-          'wrote.',
-    ),
-    (
-      name: 'LiteRT-LM for Kotlin',
-      href: 'https://developers.google.com/edge/litert-lm/android',
-      note:
-          "Google's Kotlin API on Maven: litertlm-android for Android apps, "
-          'litertlm-jvm for the JVM on Linux, macOS and Windows. '
-          "litetune's docs say how to serve a tool-calling model through it "
-          'the way it was measured.',
-    ),
-    (
-      name: 'LiteRT-LM for Swift',
-      href: 'https://developers.google.com/edge/litert-lm/swift',
-      note:
-          "Google's Swift API for iOS and macOS apps, an early preview by "
-          "Google's own label. Not yet run with a file litetune wrote.",
-    ),
-    (
-      name: 'LiteRT-LM for the web',
-      href: 'https://developers.google.com/edge/litert-lm/js',
-      note:
-          "Google's JavaScript API, @litert-lm/core, which loads a .litertlm "
-          "in the browser; an early preview by Google's own label. Not yet "
-          'run with a file litetune wrote.',
-    ),
-    (
-      name: 'LiteRT-LM CLI',
-      href: 'https://developers.google.com/edge/litert-lm/cli',
-      note:
-          "Google's litert-lm command, which runs a .litertlm from a terminal "
-          'without writing code: litert-lm run and the file. It comes with '
-          'the litert-lm package litetune verify installs.',
-    ),
-    (
-      name: 'Google AI Edge Gallery',
-      href: 'https://github.com/google-ai-edge/gallery',
-      note: galleryNote,
+      heading: 'Without writing code',
+      places: [
+        (
+          name: 'LiteRT-LM CLI',
+          note:
+              'litert-lm run and the file, from a terminal. It comes with the '
+              'package litetune verify installs.',
+          links: [
+            ('LiteRT-LM', 'https://developers.google.com/edge/litert-lm/cli'),
+          ],
+        ),
+        (
+          name: 'Google AI Edge Gallery',
+          note: galleryNote,
+          links: [('GitHub', 'https://github.com/google-ai-edge/gallery')],
+        ),
+      ],
     ),
   ];
 
-  /// Where a folder `convert onnx` wrote runs.
-  static const onnx = <({String name, String href, String note})>[
-    (
-      name: 'onnxruntime-genai',
-      href: 'https://github.com/microsoft/onnxruntime-genai',
-      note:
-          "Microsoft's runtime for generative ONNX models. It opens a folder "
-          'convert onnx wrote on the execution provider the folder was built '
-          'for, the CPU, CUDA or WebGPU, and its Python packages are what '
-          'litetune verify runs.',
-    ),
-    (
-      name: 'flutter_edge_ai_onnx',
-      href: 'https://pub.dev/packages/flutter_edge_ai_onnx',
-      note:
-          "flutter_edge_ai's ONNX engine, which loads an onnxruntime-genai "
-          'folder. Its bundled runtime is CPU-only, so a cpu-* folder is the '
-          'one to give it. No folder litetune wrote has been run in it yet.',
-    ),
-  ];
-
-  static const liteRtHeading =
-      'A .litertlm, or a LoRA file on its base: LiteRT-LM';
-  static const onnxHeading = 'An ONNX folder: onnxruntime-genai';
+  /// Every place, in the order the page shows them.
+  static List<Place> get all => [for (final g in groups) ...g.places];
 
   @override
   Component build(BuildContext context) {
@@ -167,33 +186,29 @@ class WhereToRun extends StatelessComponent {
       // One column beside the label, as the other rows have: `.row` is a
       // flex row, so the groups go in one child.
       div(classes: 'where-groups', [
-        for (final (heading, places) in [
-          (liteRtHeading, liteRt),
-          (onnxHeading, onnx),
-        ]) ...[
-          h3(classes: 'cards-heading', [Component.text(heading)]),
+        for (final group in groups) ...[
+          h3(classes: 'cards-heading', [Component.text(group.heading)]),
           div(classes: 'cards', [
-            for (final place in places)
-              _card(href: place.href, name: place.name, note: place.note),
+            for (final place in group.places) _card(place),
           ]),
         ],
       ]),
     ]);
   }
 
-  static Component _card({
-    required String href,
-    required String name,
-    required String note,
-  }) => a(
-    href: href,
-    classes: 'card',
-    attributes: const {'target': '_blank', 'rel': 'noopener'},
-    [
-      div(classes: 'card-name', [Component.text(name)]),
-      div(classes: 'card-note', [Component.text(note)]),
-    ],
-  );
+  static Component _card(Place place) => div(classes: 'card', [
+    div(classes: 'card-name', [Component.text(place.name)]),
+    div(classes: 'card-note', [Component.text(place.note)]),
+    div(classes: 'card-links', [
+      for (final (label, href) in place.links)
+        a(
+          href: href,
+          classes: 'card-link',
+          attributes: const {'target': '_blank', 'rel': 'noopener'},
+          [Component.text('$label ↗')],
+        ),
+    ]),
+  ]);
 
   @css
   static List<StyleRule> get styles => [
@@ -230,9 +245,19 @@ class WhereToRun extends StatelessComponent {
       radius: BorderRadius.circular(0.6.rem),
       textDecoration: TextDecoration.none,
     ),
-    css('.card:hover').styles(
-      border: Border.all(color: Brand.muted, width: 1.px),
+    css('.card-links').styles(
+      display: Display.flex,
+      flexWrap: FlexWrap.wrap,
+      gap: Gap(row: 0.35.rem, column: 1.1.rem),
+      margin: Margin.only(top: Unit.auto),
     ),
+    css('.card-link').styles(
+      fontFamily: Brand.fontMono,
+      fontSize: 0.8.rem,
+      color: Brand.body,
+      textDecoration: TextDecoration.none,
+    ),
+    css('.card-link:hover').styles(color: Brand.ink),
     css('.card-name').styles(
       fontFamily: Brand.fontMono,
       fontSize: 1.05.rem,

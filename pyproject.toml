@@ -59,7 +59,6 @@ keywords = [
 # on Linux x86_64. No license classifier: `license` is an SPDX expression, which PEP 639 says
 # replaces them.
 classifiers = [
-    "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",

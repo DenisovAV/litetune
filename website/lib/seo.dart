@@ -52,7 +52,7 @@ const List<String> kKeywords = [
 const String kSummary =
     'litetune is an open-source command-line tool that fine-tunes small '
     'language models for on-device use, converts them for LiteRT-LM — a whole '
-    'model or a small LoRA file on a shared base — or for onnxruntime-genai, '
+    'model or a small LoRA file on a shared base — or for ONNX Runtime GenAI, '
     'and checks the converted model against the float model it came from, on '
     'CPU, GPU and NPU.';
 
@@ -76,7 +76,7 @@ const String kLandingTitle =
 
 const String kLandingDescription =
     'Open-source CLI: fine-tune Gemma, Qwen and other small LLMs (full or '
-    'LoRA), convert for on-device LiteRT-LM or for onnxruntime-genai, check '
+    'LoRA), convert for on-device LiteRT-LM or ONNX Runtime GenAI, check '
     'vs float model.';
 
 const String kChangelogTitle = 'litetune changelog — releases and fixes';
@@ -170,7 +170,7 @@ const Map<String, String> kDocsDescriptions = {
       'options.',
   'formats':
       'The .litertlm bundle and its quantization recipes, ONNX folders for '
-      'onnxruntime-genai, LoRA files on one shared base, NPU targets, Gemma 4 '
+      'ONNX Runtime GenAI, LoRA files on one shared base, NPU targets, Gemma 4 '
       'towers.',
   'apps':
       'Which runtimes and apps load what litetune converts, what the app sets '

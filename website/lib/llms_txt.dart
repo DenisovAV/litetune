@@ -73,14 +73,12 @@ String llmsTxt({
     '',
     '## Where to run it',
     '',
-    for (final (heading, places) in [
-      (WhereToRun.liteRtHeading, WhereToRun.liteRt),
-      (WhereToRun.onnxHeading, WhereToRun.onnx),
-    ]) ...[
-      '### $heading',
+    for (final group in WhereToRun.groups) ...[
+      '### ${group.heading}',
       '',
-      for (final place in places)
-        '- [${place.name}](${place.href}): ${place.note}',
+      for (final place in group.places)
+        '- ${place.name}: ${place.note} '
+            '${[for (final (label, href) in place.links) '[$label]($href)'].join(', ')}',
       '',
     ],
     '## Install',

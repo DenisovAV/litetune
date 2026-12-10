@@ -164,13 +164,13 @@ What each path accepts, as the code stands; the columns and the conditions are e
 
 ## Status
 
-> **Alpha.** Measured end to end on twelve language models and on EmbeddingGemma 2, all in [MEASUREMENTS.md][measurements];
+> Measured end to end on twelve language models and on EmbeddingGemma 2, all in [MEASUREMENTS.md][measurements];
 > which ones, and the conditions Qwen 3.5 and Gemma 4 carry: [Limitations][limitations/limits-on-the-numbers].
 
 ## Contributing
 
 Issues and pull requests welcome, particularly measurements on models other
-than the twelve language models measured so far — that is the gap this alpha most needs closed.
+than the twelve language models measured so far — that is the gap most worth closing.
 How to run the checks, and what CI runs: [CONTRIBUTING.md][contributing].
 
 ## License
