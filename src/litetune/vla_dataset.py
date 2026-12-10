@@ -240,6 +240,18 @@ def is_vla_onnx_folder(path: Path) -> bool:
     return record is not None and record.get("direction") == DIRECTION
 
 
+def is_vla_litert_folder(path: Path) -> bool:
+    """A folder `convert litertlm` wrote for a VLA checkpoint (`vla_litert`)."""
+    if not path.is_dir() or not (path / "model.tflite").is_file():
+        return False
+    record = _json_object(path / CONVERT_RECORD_NAME)
+    return (
+        record is not None
+        and record.get("direction") == DIRECTION
+        and record.get("format") == "litert"
+    )
+
+
 # The processor files of a LeRobot policy directory: the two pipeline configs
 # `make_pre_post_processors` loads, each step's `state_file` (lerobot 0.7.0
 # `processor/pipeline.py:470-482`, a `.safetensors` beside the config) and each step's declared

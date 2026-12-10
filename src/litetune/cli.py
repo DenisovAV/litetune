@@ -2567,9 +2567,61 @@ def _convert_vla_onnx(args: argparse.Namespace) -> int:
     return OUTCOME_EXIT_CODES[result.outcome]
 
 
+# `convert litertlm`'s flags for an LLM or an embedding checkpoint, which a VLA policy's export
+# does not read: it reads --recipe, --output-dir, --timeout-s and --no-provision (`vla_litert`).
+_NOT_FOR_VLA_LITERT = (
+    ("train_metrics", "--train-metrics"),
+    ("base_model", "--base-model"),
+    ("externalize_embedder", "--externalize-embedder"),
+    ("flag", "--flag"),
+    ("weights", "--weights"),
+    ("npu", "--npu"),
+    ("calibration_data", "--calibration-data"),
+    ("cache_length", "--cache-length"),
+    ("base_litertlm", "--base-litertlm"),
+    ("base_litertlm_440m", "--base-litertlm-440m"),
+    ("lora_slots", "--lora-slots"),
+    ("lora_slot_targets", "--lora-slot-targets"),
+    ("for_base", "--for-base"),
+    ("kv_cache_length", "--kv-cache-length"),
+)
+
+
+def _convert_vla_litert(args: argparse.Namespace) -> int:
+    """`convert litertlm --model <VLA policy>`: one LiteRT graph per recipe (`vla_litert`),
+    chosen by what the checkpoint is, not by a flag."""
+    from litetune import vla_litert
+
+    given = [
+        flag
+        for name, flag in _NOT_FOR_VLA_LITERT
+        # `False` is `--no-externalize-embedder`, given; `[]` is no `--flag`.
+        if getattr(args, name) is not None and getattr(args, name) != []
+    ]
+    if given:
+        raise vla_litert.VlaLitertConvertError(
+            f"{', '.join(given)}: {args.model} is a VLA policy, whose LiteRT export reads only "
+            "--recipe, --output-dir, --timeout-s and --no-provision; these flags apply to LLM "
+            "and embedding checkpoints"
+        )
+    request = vla_litert.VlaLitertExportRequest(
+        model=args.model,
+        output_dir=args.output_dir,
+        recipes=tuple(args.recipe or ()),
+        timeout_s=args.timeout_s if args.timeout_s is not None else vla_litert.DEFAULT_TIMEOUT_S,
+        auto_provision=not args.no_provision,
+    )
+    result = vla_litert.run_vla_litert_export(request, events=_stream())
+    if not _report(result.as_dict(), lambda: vla_litert.summarise(result), args.json):
+        return EXIT_CODES[Status.ERROR]
+    return OUTCOME_EXIT_CODES[result.outcome]
+
+
 def _convert(args: argparse.Namespace) -> int:
     if args.format == "onnx":
         return _convert_onnx(args)
+    if is_vla_policy(Path(args.model)):
+        return _convert_vla_litert(args)
     if args.lora_slot_targets is not None and args.lora_slots is None:
         # Refused rather than ignored: a plain convert or `--for-base` would
         # otherwise run as if the MLP slots had been asked for and not given.

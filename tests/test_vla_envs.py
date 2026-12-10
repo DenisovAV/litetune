@@ -321,3 +321,84 @@ def test_the_cuda_variants_are_claimed_in_the_cache_listing(monkeypatch, tmp_pat
 def test_replacing_a_missing_cpu_runtime_is_refused():
     with pytest.raises(ValueError, match="CPU onnxruntime pin"):
         envs._with_cuda_runtime(("torch==2.15.0",))
+
+
+# ---------------------------------------------------------------------------
+# The LiteRT runtime in the VLA environments, and the LiteRT export environment
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "env", [VLA, VLA_SIM, envs.VLA_CUDA, envs.VLA_SIM_CUDA], ids=lambda e: e.name
+)
+def test_every_vla_runtime_environment_carries_ai_edge_litert_230(env):
+    """verify serves a LiteRT VLA folder from the environment that serves the ONNX one."""
+    assert _pins(env)["ai-edge-litert"] == "2.3.0"
+
+
+def test_the_litert_export_environment_pins_what_the_probe_converted_with():
+    env = envs.VLA_LITERT_EXPORT
+    assert env.name == "vla-litert-export"
+    for requirement in env.requirements:
+        assert wheels.pin(requirement) is not None, requirement
+        assert Requirement(requirement).marker is None, requirement
+    lerobot = Requirement(env.requirements[0])
+    assert (lerobot.name, str(lerobot.specifier), lerobot.extras) == (
+        "lerobot",
+        "==0.7.0",
+        {"smolvla"},
+    )
+    pins = _pins(env)
+    assert {
+        k: pins[k]
+        for k in ("torch", "litert-torch", "ai-edge-litert", "ai-edge-quantizer", "jax", "jaxlib")
+    } == {
+        "torch": "2.14.1",
+        "litert-torch": "0.10.0",
+        "ai-edge-litert": "2.3.0",
+        "ai-edge-quantizer": "0.10.1",
+        "jax": "0.11.2",
+        "jaxlib": "0.11.2",
+    }
+    # litert-torch 0.10.0's own ranges (its `requires_dist`, PyPI's JSON API, read 2026-12-09).
+    assert pins["torch"] in SpecifierSet(">=2.4.0,<2.15.0")
+    assert pins["ai-edge-quantizer"] in SpecifierSet("==0.10.*")
+    assert pins["litert-converter"] in SpecifierSet("==0.5.*")
+    assert pins["ai-edge-litert"] in SpecifierSet(">=2.3.0,<2.4.0")
+    # lerobot 0.7.0's.
+    assert pins["torch"] in SpecifierSet(">=2.7,<2.16.0")
+    assert pins["transformers"] in SpecifierSet(">=5.22.0,<5.23.0")
+    assert pins["numpy"] in SpecifierSet(">=2.0.0,<2.3.0")
+    # The policy is loaded by the transformers and numpy the VLA environment tunes with.
+    vla = _pins(VLA)
+    for name in ("transformers", "tokenizers", "safetensors", "numpy", "ai-edge-litert"):
+        assert pins[name] == vla[name], name
+    assert env.python_floor == (3, 12)
+    assert env.identity not in {VLA.identity, VLA_SIM.identity}
+
+
+@pytest.mark.parametrize("name", ["macosx_arm64", "linux_x86_64"])
+def test_the_litert_export_environment_builds_on_macos_arm64_and_linux_x86_64(monkeypatch, name):
+    _host(monkeypatch, name, (3, 12))
+    assert envs.VLA_LITERT_EXPORT.refusal() is None
+
+
+@pytest.mark.parametrize("name", ["win_amd64", "linux_aarch64"])
+def test_the_litert_export_environment_is_refused_where_litert_converter_has_no_wheel(
+    monkeypatch, tmp_path, name
+):
+    monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path))
+    reached = _tripwires(monkeypatch)
+    _host(monkeypatch, name, (3, 12))
+    refusal = envs.VLA_LITERT_EXPORT.refusal()
+    assert refusal is not None and "litert-converter==0.5.0" in refusal
+    with pytest.raises(RuntimeError):
+        envs.VLA_LITERT_EXPORT.provision()
+    assert reached == []
+
+
+def test_the_litert_export_environment_is_claimed_in_the_cache_listing(monkeypatch, tmp_path):
+    monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path))
+    mark_provisioned(envs.VLA_LITERT_EXPORT)
+    claimed = {e.path.name: e.stage for e in envs.cached_environments()}
+    assert claimed[envs.VLA_LITERT_EXPORT.path.name] == "vla-litert-export"

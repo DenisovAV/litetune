@@ -3746,21 +3746,23 @@ def _gate(run: _Run, request: VerifyRequest, cost: Difference | Unavailable) -> 
 
 def _is_vla_run(request: VerifyRequest) -> bool:
     """The scorer is `action`, or the candidate or the reference is a VLA artifact."""
-    from litetune.vla_dataset import is_vla_onnx_folder, is_vla_policy
+    from litetune.vla_dataset import is_vla_litert_folder, is_vla_onnx_folder, is_vla_policy
 
     return (
         request.scorer == VLA_SCORER
         or is_vla_onnx_folder(Path(request.model))
+        or is_vla_litert_folder(Path(request.model))
         or is_vla_policy(Path(request.reference))
     )
 
 
 def _verify_vla(request: VerifyRequest, events: EventStream) -> VerifyResult:
-    """`verify` of a VLA ONNX folder against its float policy (`vla_verify`)."""
-    from litetune.vla_dataset import is_vla_onnx_folder, is_vla_policy
+    """`verify` of a VLA ONNX or LiteRT folder against its float policy (`vla_verify`)."""
+    from litetune.vla_dataset import is_vla_litert_folder, is_vla_onnx_folder, is_vla_policy
     from litetune.vla_verify import VlaVerifyRequest, run_vla_verify
 
-    vla_model = is_vla_onnx_folder(Path(request.model))
+    litert = is_vla_litert_folder(Path(request.model))
+    vla_model = litert or is_vla_onnx_folder(Path(request.model))
     vla_reference = is_vla_policy(Path(request.reference))
     mismatch = None
     if request.scorer != VLA_SCORER:
@@ -3770,7 +3772,8 @@ def _verify_vla(request: VerifyRequest, events: EventStream) -> VerifyResult:
         )
     elif not (vla_model and vla_reference):
         mismatch = (
-            f"--scorer {VLA_SCORER} needs a VLA ONNX folder from `convert onnx` as --model "
+            f"--scorer {VLA_SCORER} needs a VLA folder from `convert litertlm` or `convert onnx` "
+            "as --model "
             f"({'it is' if vla_model else 'it is not'}) and the VLA policy it was converted "
             f"from as --reference ({'it is' if vla_reference else 'it is not'})"
         )
@@ -3801,11 +3804,13 @@ def _verify_vla(request: VerifyRequest, events: EventStream) -> VerifyResult:
             ("--train-data", request.train_data is not None),
             ("--base-litertlm", request.base_litertlm is not None),
             ("--with-base", request.with_base),
-            ("--backend", request.backend != "cpu"),
+            # A LiteRT folder runs on the accelerator --backend names; an ONNX one on the CPU.
+            ("--backend", request.backend != "cpu" and not litert),
         )
         if given
     )
     job = VlaVerifyRequest(
+        backend=request.backend,
         model=Path(request.model),
         reference=Path(request.reference),
         data=request.data,

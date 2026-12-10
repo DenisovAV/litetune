@@ -295,6 +295,146 @@ Traps found by running (each now handled in code):
 - A Hugging Face cache snapshot is a folder of symlinks; litetune refuses symlinked policy files, so
   copy a Hub policy out first (`snapshot_download(local_dir=...)`).
 
+## LiteRT
+
+The VLA path's main format (owner, 2026-12-09); ONNX is the second. `litetune convert litertlm
+--model <SmolVLA policy> --recipe ... --output-dir C` takes the LiteRT path by what `--model` is and
+refuses the LLM and embedding flags by name. It runs in its own environment, `vla-litert-export`
+(torch 2.14.1, because litert-torch 0.10.0 requires `torch<2.15.0`; litert-torch 0.10.0,
+ai-edge-quantizer 0.10.1, ai-edge-litert 2.3.0, jax/jaxlib 0.11.2), exports `sample_actions` as one
+graph with nine rewrites (`vla_litert.PATCHES`, each with its reason), quantizes it per recipe with
+ai-edge-quantizer as `export_hf` quantizes a `.litertlm` (`fp32` = none; `fp16`, `int8` and
+`int4` are the LLM recipes with one change each, see below and "Quantized files on the Metal GPU";
+or any quantizer recipe by name), runs each file in CompiledModel on the CPU against the patched torch model, audits the
+flatbuffer's constant tensors against the recipe, and writes `C/<recipe>/` with `model.tflite`,
+the processor files and `convert.json` (`"format": "litert"`). The `vla` and `vla-sim`
+environments carry ai-edge-litert 2.3.0 for verify.
+
+Run 2026-12-10, `lerobot/smolvla_base` (3 cameras, 48 language tokens, 6 action columns), a Mac
+mini, CPU only, through the CLI, with the first five rewrites. Conversion 111 s, whole script
+314 s. The rewrites changed the
+torch policy's actions by max |Δ| 3.1e-6 (mean 2.2e-7). Parity against the patched torch model on 4
+seeded random inputs with the same noise, over the action columns, in normalised units (mean
+|action| 0.646), on one CPU thread (litetune uses one where the CPU has SME2 or that is unknown):
+
+| recipe | file | max \|Δ\| | mean \|Δ\| | constants |
+|---|---|---|---|---|
+| fp32 | 1.58 GB | 1.3e-5 | 9.0e-7 | FLOAT32 433, no quantized |
+| fp16 (weight_only_wf16_afp32) | 793 MB | 1.1e-3 | 2.5e-4 | FLOAT16 299, FLOAT32 134 |
+| int8 (dynamic_wi8_afp32) | 403 MB | 0.188 | 0.055 | INT8 300 quantized |
+| int4 (dynamic_wi4b32_fb8_emb8_afp32) | 278 MB | 2.32 | 0.253 | INT4 231 blockwise, INT8 68 |
+| dynamic_wi4b32_emb8_afp32 (the LLM's int4) | not built | | | |
+| dynamic_wi4_afp32 | 206 MB | 3.65 | 0.43 | INT4 300 quantized |
+
+The LLM's int4 stops in the quantizer: "Quantized dimension 720 in tensor shape (720, 720) is not
+divisible by block size 32". ai-edge-quantizer 0.10.1 has no block below 32 and XNNPACK takes
+multiples of 32; 720 is a multiple of none of 32, 64, 128 or 256. So the VLA path's `int4` is
+dynamic_wi4b32_fb8_emb8_afp32: the LLM's rules, then int8 channelwise for every fully connected
+weight whose input dimension 32 does not divide, a list read off the float graph's shapes. On
+smolvla_base that is 66 weights (2048x720 32, 960x720 16, 320x720 16, 720x720 1, 32x720 1): the
+action expert's attention projections and MLP, action_out_proj and action_time_mlp_out, each used
+by the ten Euler steps (660 ops). Channelwise 4-bit everywhere (`dynamic_wi4_afp32`) builds too,
+and is further off.
+
+`verify --scorer action` takes a `convert litertlm` folder and serves `sample_actions` through
+CompiledModel on the accelerator `--backend` names, with no CPU in the accelerator set. Offline on
+this Mac, `lerobot/smolvla_libero` converted the same way (2 cameras, 7 action columns; fp32
+parity on random inputs 8.1e-6, int8 2.01 / 0.027, int4 2.0 / 0.148), against the torch policy on
+the first 2 held-out episodes of `lerobot/libero` (11 chunks, the same frames and noise on both
+sides, CPU, one LiteRT thread), normalised units:
+
+| recipe | mean \|Δ\| | max \|Δ\| | raw units mean / max |
+|---|---|---|---|
+| fp32 | 6.8e-7 | 7.7e-6 | 1.5e-7 / 2.7e-6 |
+| int8 | 0.0163 | 0.438 | 0.0036 / 0.037 |
+| int4 | 0.125 | 2.05 | 0.031 / 2.05 |
+
+That policy was trained on all of `lerobot/libero`, held-out episodes included (see "Runs"), so
+these frames are real, not unseen. `--backend npu` on this Mac is refused with the runtime's own
+error ("Some ops are not accelerated. Add kLiteRtHwAcceleratorCpu ...").
+
+### The Metal GPU
+
+Inside the agent sandbox Metal segfaults; outside it, it compiles. The graph above was refused by
+the GPU delegate with no CPU in the accelerator set: 1,342 of 12,010 ops took the GPU, and the
+rest stopped on 412 5-D RESHAPEs (the 5-D repeat of the key/value heads), 219 BROADCAST_TO (that
+repeat, the image masks, the timestep embedding, the prefix pad mask), one CUMSUM over the
+boolean pad mask and one SUM of two constants (the vision tower's all-ones patch mask). Four more
+rewrites remove them (`vla_litert.PATCHES`, the last four): the full patch grid's position ids as
+a host constant, grouped-query attention with each key/value head's query group stacked along the
+sequence, expand by a matmul with ones, and cumsum in float32. Together the nine moved the torch
+policy's actions by max 9.5e-7 (mean 1.3e-7) on smolvla_libero, and the CPU parity of the fp32
+file is unchanged (8.05e-6 on random inputs, as before).
+
+`lerobot/smolvla_libero` with the nine (2026-12-10, conversion 281 s):
+
+| recipe | file on the GPU, no CPU in the set | CPU parity, random inputs, max / mean |
+|---|---|---|
+| fp32 | fully accelerated | 8.05e-6 / 6.1e-7 |
+| int8 (dynamic_wi8_afp32) | refused: "Failed to modify graph with delegate" (ml_drift: "Unable to parse bc coord for BATCH axis") | 0.187 / 0.019 |
+| int4 (dynamic_wi4b32_fb8_emb8_afp32) | the process segfaults while the delegate builds (exit -11) | 2.02 / 0.156 |
+
+Off the record of a recipe, on the same fp32 file: weight_only_wf16_afp32 is refused (DEQUANTIZE,
+and EMBEDDING_LOOKUP "Empty quantization params"), weight_only_wi8_afp32 segfaults too.
+
+The fp32 file on the GPU, 3 random inputs, against LiteRT on one CPU thread: with the GPU's
+default float16 activations max |Δ| 1.88, mean 0.24; with `GpuOptions(enforce_f32=True)` max
+1.4e-4, mean 1.0e-6. verify asks for float32 and records it (`gpu_precision`). One call took
+0.15 s on the GPU in float16 and 0.18 s in float32, after a 64 s and a 126 s compile, against
+4.0 to 16 s on one CPU thread and 5.4 to 7.4 s on four (an LFM job shared the CPU at the time).
+Offline verify `--backend gpu`, the same 2 held-out episodes and 11 chunks as above, against the
+torch policy: mean |Δ| 7.1e-7, max 6.8e-6 (raw 1.6e-7 / 1.8e-6), where the CPU gives 6.8e-7 /
+7.7e-6.
+
+### Quantized files on the Metal GPU
+
+The LLM recipes do not run on the Metal GPU, each for its own reason, found by quantizing subsets
+of the fully accelerated fp32 file of smolvla_libero (2026-12-10, ai-edge-litert 2.3.0):
+
+- fp16 (weight_only_wf16_afp32): the float16 embedding table is refused ("EMBEDDING_LOOKUP: Empty
+  quantization params", with its DEQUANTIZE). float16 on the fully connected weights alone runs.
+- int8 (dynamic_wi8_afp32): only the fully connected ops are refused, and of them only the 52
+  (22 weights) that take a 3-D input and give a 2-D output (the vision fc2, action_out_proj,
+  action_time_mlp_out, 8 attention projections). Quantizing the other 1,225 runs; a one-op model
+  (input [1, 64, 96], output [64, 32]) reproduces "Unable to parse bc coord for BATCH axis", and
+  neither `allow_src_quantized_fc_conv_ops` nor `enforce_f32` helps. CONV_2D and EMBEDDING_LOOKUP
+  in int8 run.
+- int4 (blockwise 32): not on this GPU. A one-Linear model (2048 -> 720 on [1, 50, 2048]) compiled
+  in some processes and died with SIGTRAP in others, the same file. On SmolVLA the vision tower's
+  weights did not finish compiling in 300 s, the expert's aligned ones crashed, the text model's
+  compiled. Weight-only int8 crashed or failed too. Drafts for upstream reports, not filed:
+  `~/Work/.scratch/vla-smolvla/upstream-drafts/`.
+
+So `fp16` is now weight_only_wf16_fc_afp32 (the embedding table stays float32) and `int8`
+dynamic_wi8_flat16_afp32 (those 22 weights float16), one file for every backend; the LLM recipes
+stay reachable by their names. `int4` is unchanged and runs on the CPU.
+
+smolvla_libero, the nine rewrites, conversion 216 s:
+
+| recipe | file | GPU, no CPU in the set | CPU parity, random inputs, max / mean |
+|---|---|---|---|
+| fp16 (weight_only_wf16_fc_afp32) | 890 MB | fully accelerated, 3 of 3 compiles | 9.5e-4 / 1.0e-4 |
+| int8 (dynamic_wi8_flat16_afp32) | 437 MB | fully accelerated, 3 of 3 compiles | 0.137 / 0.016 |
+
+(The int8 of the LLM recipe on the same graph: 403 MB, 0.187 / 0.019.) On random inputs, GPU in
+float32 against LiteRT on one CPU thread on the same file: fp16 max 5.5e-5, mean 6.4e-7; int8 max
+1.88, mean 0.023. The int8 GPU output is the closer one to the fp32 file (max 0.13, mean 0.010,
+where the CPU's int8 is max 1.75, mean 0.020): the CPU quantizes the activations of a dynamic
+int8 op, and the GPU result behaves as if it did not; why is not established here. One call:
+0.175 s on the GPU for both (after a 21–22 s compile), 1.0–1.8 s on one CPU thread.
+
+Offline verify, the same 2 held-out episodes and 11 chunks, against the torch policy, normalised
+(raw):
+
+| recipe | `--backend gpu` mean / max | `--backend cpu` mean / max |
+|---|---|---|
+| fp16 | 9.0e-5 / 9.0e-4 (2.1e-5 / 2.2e-4) | 9.0e-5 / 9.0e-4 (2.1e-5 / 2.3e-4) |
+| int8 | 0.0065 / 0.101 (0.0015 / 0.016) | 0.0138 / 0.178 (0.0031 / 0.037) |
+
+Not done: the closed-loop LIBERO run of a LiteRT folder, which needs a Linux GPU machine; it is
+wired (`--backend` and the runtime record reach the rollout children) and tested against fakes
+only.
+
 ## Plan for π0.5 and GR00T
 
 Not started. Both are LeRobot policies in the git tree read for this note (`policies/pi05`,

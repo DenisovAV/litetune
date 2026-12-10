@@ -1578,7 +1578,7 @@ def test_closed_loop_script_sets_render_and_libero_config_before_any_import(func
     assert statements[1].strip().startswith("libero_config = write_libero_config(")
     body = "\n".join(lines)
     configured = body.index("write_libero_config(")
-    for later in ("import ", "serve_with_onnx(", "lerobot_eval.main()"):
+    for later in ("import ", "serve_candidate(", "lerobot_eval.main()"):
         if later in body:
             assert configured < body.index(later), later
     # The script's report carries what it chose; the host copies it into the manifest.

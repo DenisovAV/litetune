@@ -330,14 +330,15 @@ def _json_object(path: Path) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
-def config_refusal(config: Mapping[str, Any]) -> str | None:
+def config_refusal(config: Mapping[str, Any], command: str = "convert onnx") -> str | None:
     """Why a policy with this config.json is not exported here, or None.
 
     Each refused setting moves work into or out of what the graph covers in a way no run here
-    has checked (lerobot 0.7.0, `policies/smolvla/modeling_smolvla.py`)."""
+    has checked (lerobot 0.7.0, `policies/smolvla/modeling_smolvla.py`). `command` is the
+    command a refusal names: `convert onnx`, or `convert litertlm` (`vla_litert`)."""
     kind = config.get("type")
     if kind not in POLICY_TYPES:
-        return f"the policy's config.json says type {kind!r}; convert onnx exports {POLICY_TYPES}"
+        return f"the policy's config.json says type {kind!r}; {command} exports {POLICY_TYPES}"
     width = config.get("tokenizer_max_length")
     if not isinstance(width, int) or isinstance(width, bool) or width <= 0:
         return f"the policy's config.json has no usable tokenizer_max_length ({width!r})"
@@ -371,10 +372,10 @@ def config_refusal(config: Mapping[str, Any]) -> str | None:
 RESERVED_NAMES: Final = frozenset(n.casefold() for n in (MODEL_FILE, DATA_FILE, REPORT_NAME))
 
 
-def reserved_clashes(files: Sequence[str]) -> list[str]:
+def reserved_clashes(files: Sequence[str], reserved: frozenset[str] = RESERVED_NAMES) -> list[str]:
     """The processor paths that are, or sit under a folder named like, a file the export writes:
     their first component, casefolded (no reserved name holds a `/`)."""
-    return sorted(name for name in files if name.split("/", 1)[0].casefold() in RESERVED_NAMES)
+    return sorted(name for name in files if name.split("/", 1)[0].casefold() in reserved)
 
 
 def copy_exclusive(source: Path, target: Path) -> None:
@@ -386,11 +387,14 @@ def copy_exclusive(source: Path, target: Path) -> None:
         shutil.copyfileobj(reader, writer)
 
 
-def resolve_policy(model: Path) -> tuple[PolicySource | None, str | None]:
+def resolve_policy(
+    model: Path, command: str = "convert onnx", reserved: frozenset[str] = RESERVED_NAMES
+) -> tuple[PolicySource | None, str | None]:
     """The policy directory `model` names, or why it is not a VLA policy this path exports.
 
     `tune`'s output keeps the LeRobot policy in `policy/` beside its litetune.json; a bare
-    LeRobot policy directory is its own policy directory."""
+    LeRobot policy directory is its own policy directory. `command` is the command a refusal
+    names and `reserved` the casefolded names the exported folder uses for itself."""
     if not is_vla_policy(model):
         return None, (
             f"{shareable_name(str(model))} is not a VLA policy: it has no litetune.json with "
@@ -406,13 +410,13 @@ def resolve_policy(model: Path) -> tuple[PolicySource | None, str | None]:
             )
         kind = record.get("policy")
         if kind is not None and kind not in POLICY_TYPES:
-            return None, f"its {RECORD_NAME} names policy {kind!r}; convert onnx exports smolvla"
+            return None, f"its {RECORD_NAME} names policy {kind!r}; {command} exports smolvla"
     else:
         record, policy_dir = None, model
     config = _json_object(policy_dir / "config.json")
     if config is None:
         return None, "the policy's config.json could not be read as a JSON object"
-    refused = config_refusal(config)
+    refused = config_refusal(config, command)
     if refused:
         return None, refused
     if not (policy_dir / "model.safetensors").is_file():
@@ -424,7 +428,7 @@ def resolve_policy(model: Path) -> tuple[PolicySource | None, str | None]:
             f"the policy's processors are incomplete ({exc}): without them nothing can normalize "
             "the graph's inputs or unnormalize its actions"
         )
-    taken = reserved_clashes(files)
+    taken = reserved_clashes(files, reserved)
     if taken:
         return None, (
             f"the policy's processors declare {', '.join(taken)}, a name the exported folder "

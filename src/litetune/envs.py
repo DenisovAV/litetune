@@ -2936,6 +2936,7 @@ def cached_environments() -> list[CachedEnv]:
             VLA_SIM,
             VLA_CUDA,
             VLA_SIM_CUDA,
+            VLA_LITERT_EXPORT,
         )
     }
     out = [
@@ -4268,8 +4269,55 @@ VLA = StageEnv(
         "onnx-ir==1.2.0",
         "onnxscript==0.7.2",
         "onnxruntime==1.32.0",
+        # The LiteRT runtime `verify` serves a `convert litertlm` VLA folder with (`vla_verify`).
+        # Added to the same `uv pip compile` inputs (uv 0.13.1, 2026-12-09, Python 3.12, macOS 14
+        # arm64 and manylinux_2_28 x86-64, and VLA_SIM's and VLA_SIM_CUDA's on Linux): it
+        # co-resolves, moving no pin above and adding only backports-strenum.
+        "ai-edge-litert==2.3.0",
     ),
     system_requirements=("ffmpeg",),
+    python_floor=(3, 12),
+)
+
+# `convert litertlm` of a VLA policy (`vla_litert.run_vla_litert_export`): SmolVLA's
+# `sample_actions` through litert-torch into one .tflite, quantized by ai-edge-quantizer, and run
+# with ai-edge-litert's CompiledModel for parity. Its own environment because litert-torch 0.10.0
+# requires `torch<2.15.0` and VLA pins torch 2.15.0. The probe behind docs/notes/vla.md ("LiteRT")
+# ran these versions on an M5 Pro Mac (2026-12-09; lerobot 0.7.1 there): the graph converted
+# after the rewrites in `vla_litert` and ran on the CPU within max |Δ| 8.8e-6 of torch.
+# jax and jaxlib 0.11.2 because litert-torch requires jax unpinned, and with jax 0.12.1 that
+# conversion stopped on `vhlo.fma_v1` (lowered from the exact GELU). ai-edge-quantizer 0.10.1 and
+# litert-converter 0.5.0 are what litert-torch 0.10.0's `==0.10.*` and `==0.5.*` resolved to;
+# pinned so neither floats. Resolved with `uv pip compile` (uv 0.13.1, 2026-12-09) of
+# `lerobot[smolvla]==0.7.0 torch==2.14.1 torchvision transformers==5.22.2 litert-torch==0.10.0
+# ai-edge-litert==2.3.0 ai-edge-quantizer jax==0.11.2 jaxlib==0.11.2` for Python 3.12 on macOS 14
+# arm64 and on manylinux_2_28 x86-64; the two agree on every package they share (Linux adds
+# torch's CUDA wheels and triton). lerobot 0.7.0 asks for `torch>=2.7,<2.16.0`, so 2.14.1 is in
+# its range. Pinned here: what the export script imports or hands data through, at those
+# versions. litert-converter 0.5.0 publishes wheels for macOS arm64 and Linux x86-64 only, and
+# jaxlib 0.11.2 for CPython 3.12 and later; `wheels` refuses other hosts by that.
+VLA_LITERT_EXPORT = StageEnv(
+    name="vla-litert-export",
+    requirements=(
+        "lerobot[smolvla]==0.7.0",
+        "torch==2.14.1",
+        "torchvision==0.29.2",
+        "transformers==5.22.2",
+        "tokenizers==0.23.3",
+        "safetensors==0.8.0",
+        "accelerate==1.16.0",
+        "num2words==0.5.14",
+        "huggingface-hub==2.6.0",
+        "numpy==2.2.6",
+        "draccus==0.11.6",
+        "pillow==13.0.0",
+        "litert-torch==0.10.0",
+        "litert-converter==0.5.0",
+        "ai-edge-litert==2.3.0",
+        "ai-edge-quantizer==0.10.1",
+        "jax==0.11.2",
+        "jaxlib==0.11.2",
+    ),
     python_floor=(3, 12),
 )
 

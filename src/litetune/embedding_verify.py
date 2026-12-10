@@ -1388,7 +1388,7 @@ def _tail(text: str | None, limit: int = 2000) -> str:
 SHADOWABLE_MODULES = frozenset(sys.stdlib_module_names) | frozenset(
     {
         "OpenGL", "PIL", "ai_edge_litert", "ai_edge_litert_sdk_intel",
-        "ai_edge_litert_sdk_qualcomm",
+        "ai_edge_litert_sdk_qualcomm", "ai_edge_quantizer",
         "flatbuffers", "google",
         "huggingface_hub", "jinja2", "litert_lm", "litert_lm_builder", "litert_torch",
         "lerobot", "libero", "litetune", "mujoco", "numpy", "onnx", "onnxruntime",

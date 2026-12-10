@@ -1,8 +1,12 @@
-"""`verify` for a SmolVLA ONNX export: the same actions offline, the same successes in LIBERO.
+"""`verify` for a SmolVLA export: the same actions offline, the same successes in LIBERO.
 
-`litetune verify --scorer action` lands here when the model is a folder `convert onnx` wrote for a
-VLA checkpoint (`vla_dataset.is_vla_onnx_folder`) and the reference is that checkpoint
-(`vla_dataset.is_vla_policy`). Two measurements, as docs/notes/vla.md section 3 lays them out:
+`litetune verify --scorer action` lands here when the model is a folder `convert litertlm`
+(`vla_dataset.is_vla_litert_folder`) or `convert onnx` (`is_vla_onnx_folder`) wrote for a VLA
+checkpoint and the reference is that checkpoint (`vla_dataset.is_vla_policy`). Wherever ONNX
+Runtime is named below, a LiteRT folder is served by ai-edge-litert's CompiledModel instead, on
+the accelerator `--backend` names (cpu, gpu or npu) and nothing else (`CANDIDATE_SOURCE`); the
+accelerator that ran is checked against the one asked for and recorded. Two measurements, as
+docs/notes/vla.md section 3 lays them out:
 
 - **offline** (`OFFLINE_SCRIPT`, in `envs.VLA`, CPU, float32): the held-out episodes of the split,
   loaded with LeRobot's own `LeRobotDataset` at the split's revision, one sample every
@@ -55,6 +59,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
+from litetune import devices as cpu_devices
 from litetune import envs
 from litetune._version import __version__
 from litetune.checks import Check, CheckSet, Outcome
@@ -72,6 +77,7 @@ from litetune.vla_dataset import (
     VlaError,
     VlaSplit,
     _json_object,
+    is_vla_litert_folder,
     is_vla_onnx_folder,
     is_vla_policy,
     processor_files,
@@ -111,13 +117,17 @@ SEED_SOURCE = "derived from the protocol: start_seed + episode index at batch si
 
 # Names of what the export takes and returns (the convert contract, `vla_convert`).
 ONNX_NAME = "model.onnx"
+LITERT_NAME = "model.tflite"
+# `--backend` for a LiteRT folder: CompiledModel's HardwareAccelerator of that name, alone.
+ACCELERATORS = ("cpu", "gpu", "npu")
 POLICY_CONFIG = "config.json"
 POLICY_WEIGHTS = "model.safetensors"
 
 REFUSED_EXIT = 3
 
 REQUEST_CHECK = "the request can be measured"
-MODEL_CHECK = "the candidate is a VLA ONNX folder"
+MODEL_CHECK = "the candidate is a VLA ONNX or LiteRT folder"
+ACCELERATOR_CHECK = "the export runs on the accelerator asked for"
 FILES_CHECK = "the candidate's files are the ones convert wrote"
 REFERENCE_CHECK = "the reference is a VLA policy"
 TIED_CHECK = "the candidate was converted from the reference"
@@ -126,7 +136,7 @@ DATASET_CHECK = "the dataset LeRobot loaded is the split's"
 PROCESSOR_CHECK = "the candidate's processors are the reference's"
 ENV_CHECK = "stage environment"
 OFFLINE_CHECK = "offline actions"
-SERVED_CHECK = "the candidate served every sample through ONNX Runtime"
+SERVED_CHECK = "the candidate served every sample through the export"
 FINITE_CHECK = "offline actions are finite"
 WIDTH_CHECK = "every instruction fits the export width"
 CLOSED_LOOP_CHECK = "closed-loop episodes"
@@ -170,9 +180,8 @@ CEILING = (
     "a candidate that falls, and a floor leaves no room to fall"
 )
 DEVICE_ARITHMETIC = (
-    "the reference's sample_actions ran on CUDA and the candidate's on ONNX Runtime CPU; the "
-    "success drop includes the difference between the two devices' arithmetic, not only the "
-    "conversion"
+    "the reference's sample_actions ran on CUDA and the candidate's on {runtime}; the success "
+    "drop includes the difference between the two devices' arithmetic, not only the conversion"
 )
 
 
@@ -219,6 +228,9 @@ class VlaVerifyRequest:
     auto_provision: bool = True
     reference_role: str = "float_twin"
     not_applicable: tuple[str, ...] = ()
+    # The LiteRT accelerator a `convert litertlm` folder runs on (`ACCELERATORS`); an ONNX folder
+    # runs on ONNX Runtime's CPU execution provider and takes only "cpu".
+    backend: str = "cpu"
     # `None` is `envs.VLA` / `envs.VLA_SIM`; tests hand in fakes.
     offline_env: StageEnvLike | None = None
     sim_env: StageEnvLike | None = None
@@ -245,6 +257,141 @@ class VlaVerifyResult:
 # The scripts
 # ---------------------------------------------------------------------------
 
+# The export as both scripts serve it: `open_candidate(spec, threads)` gives an object with
+# `image_names` (image0 ...), `width` (the language tokens it takes), `run(feeds)` taking the
+# inputs by their role (image0 ..., image_mask, lang_tokens, lang_mask, state, noise) and
+# returning the actions as numpy, and `runtime` (what ran, for the report). spec["litert"], when
+# present, is a `convert litertlm` folder's graph: {path, accelerator, threads, inputs: [{name,
+# role}], output}; else spec["onnx"] is a `convert onnx` graph, run by ONNX Runtime's CPU
+# execution provider. LiteRT runs through CompiledModel on exactly the accelerator asked for:
+# no CPU in the accelerator set, so an op the GPU or NPU cannot take is the runtime's refusal
+# ("Some ops are not accelerated", ai-edge-litert 2.3.0), never a silent CPU fallback. `Refused`
+# is the including script's.
+CANDIDATE_SOURCE = r'''
+NAMED_INPUTS = ("image_mask", "lang_tokens", "lang_mask", "state", "noise")
+
+
+class OnnxCandidate:
+    def __init__(self, path, threads):
+        import onnxruntime as ort
+
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = threads
+        self.session = ort.InferenceSession(path, options, providers=["CPUExecutionProvider"])
+        inputs = {i.name: i for i in self.session.get_inputs()}
+        self.image_names = sorted(
+            (n for n in inputs if n.startswith("image") and n[5:].isdigit()),
+            key=lambda n: int(n[5:]),
+        )
+        missing = [n for n in NAMED_INPUTS if n not in inputs]
+        if missing or not self.image_names:
+            raise RuntimeError(f"the export lacks inputs {missing or ['image0']}: {sorted(inputs)}")
+        self.width = inputs["lang_tokens"].shape[1]
+        if not isinstance(self.width, int):
+            raise RuntimeError(f"the export's lang_tokens width is not fixed: {self.width!r}")
+        self.runtime = {"name": "onnxruntime", "providers": self.session.get_providers()}
+
+    def run(self, feeds):
+        return self.session.run(["actions"], feeds)[0]
+
+
+class LitertCandidate:
+    SIGNATURE = "serving_default"
+
+    def __init__(self, litert, threads):
+        import numpy as np
+        from ai_edge_litert.compiled_model import CompiledModel
+        from ai_edge_litert.hardware_accelerator import HardwareAccelerator
+        from ai_edge_litert.options import CpuOptions, GpuOptions, Options
+
+        self.np = np
+        accelerator = litert["accelerator"]
+        chosen = {"cpu": HardwareAccelerator.CPU, "gpu": HardwareAccelerator.GPU,
+                  "npu": HardwareAccelerator.NPU}[accelerator]
+        # spec["litert"]["threads"] is the host's choice (one on a CPU with SME2, as convert's
+        # parity runs); None leaves the process's own share, as the closed loop's children get.
+        threads = litert["threads"] if litert.get("threads") is not None else threads
+        # The GPU computes in float32 (enforce_f32): its default float16 activations moved
+        # SmolVLA's actions by up to 1.88 against the CPU on random inputs, float32 by 1.4e-4
+        # (lerobot/smolvla_libero fp32, Metal, ai-edge-litert 2.3.0, 2026-12-10).
+        options = Options(hardware_accelerators=chosen,
+                          cpu_options=CpuOptions(num_threads=threads),
+                          gpu_options=GpuOptions(enforce_f32=True))
+        try:
+            self.model = CompiledModel.from_file(litert["path"], options=options)
+        except Exception as exc:
+            said = f"{type(exc).__name__}: {exc}"
+            raise Refused(
+                f"LiteRT could not compile the export for the {accelerator} accelerator, with "
+                f"no CPU fallback: {said}",
+                {"kind": "accelerator", "accelerator": accelerator, "error": said[-1500:]},
+            ) from exc
+        signatures = self.model.get_signature_list()
+        if self.SIGNATURE not in signatures:
+            raise RuntimeError(
+                f"the export has no {self.SIGNATURE} signature: {sorted(signatures)}"
+            )
+        names = list(signatures[self.SIGNATURE]["inputs"])
+        outputs = list(signatures[self.SIGNATURE]["outputs"])
+        roles = {e["name"]: e["role"] for e in litert["inputs"]}
+        if names != [e["name"] for e in litert["inputs"]] or outputs != [litert["output"]]:
+            raise RuntimeError(
+                f"the export's signature takes {names} and returns {outputs}; its convert.json "
+                f"says {[e['name'] for e in litert['inputs']]} and {litert['output']}"
+            )
+        self.details = self.model.get_input_tensor_details(self.SIGNATURE)
+        out = self.model.get_output_tensor_details(self.SIGNATURE)[litert["output"]]
+        self.out_shape = [int(x) for x in out["shape"]]
+        self.names, self.roles, self.output = names, roles, litert["output"]
+        self.image_names = [roles[n] for n in names if roles[n].startswith("image")
+                            and roles[n][5:].isdigit()]
+        missing = [r for r in NAMED_INPUTS if r not in roles.values()]
+        if missing or not self.image_names:
+            raise RuntimeError(f"the export's interface lacks {missing or ['image0']}")
+        lang = next(n for n in names if roles[n] == "lang_tokens")
+        self.width = int(self.details[lang]["shape"][1])
+        fully = self.model.is_fully_accelerated()
+        self.runtime = {"name": "ai-edge-litert", "api": "CompiledModel",
+                        "accelerator": accelerator, "threads": threads,
+                        "fully_accelerated": bool(fully),
+                        "gpu_precision": "float32" if accelerator == "gpu" else None}
+
+    def run(self, feeds):
+        np = self.np
+        buffers = {}
+        for name in self.names:
+            dtype = np.dtype(str(self.details[name]["dtype"]))
+            buffer = self.model.create_input_buffer_by_name(self.SIGNATURE, name)
+            buffer.write(np.ascontiguousarray(np.asarray(feeds[self.roles[name]]).astype(dtype)))
+            buffers[name] = buffer
+        out = {self.output: self.model.create_output_buffer_by_name(self.SIGNATURE, self.output)}
+        self.model.run_by_name(self.SIGNATURE, buffers, out)
+        count = int(np.prod(self.out_shape))
+        return out[self.output].read(count, np.float32).reshape(self.out_shape)
+
+
+def open_candidate(spec, threads):
+    if spec.get("litert"):
+        return LitertCandidate(spec["litert"], threads)
+    return OnnxCandidate(spec["onnx"], threads)
+
+
+def candidate_width(spec):
+    """The language width without loading the graph's weights."""
+    if spec.get("litert"):
+        for entry in spec["litert"]["inputs"]:
+            if entry["role"] == "lang_tokens":
+                return int(entry["shape"][1])
+        raise RuntimeError("the export's interface has no lang_tokens input")
+    import onnx
+
+    graph = onnx.load(spec["onnx"], load_external_data=False).graph
+    for value in graph.input:
+        if value.name == "lang_tokens":
+            return value.type.tensor_type.shape.dim[1].dim_value
+    raise RuntimeError("the export has no lang_tokens input")
+'''
+
 _OFFLINE_SOURCE = r'''
 """Offline action comparison: the reference policy against its ONNX export, same inputs, same noise.
 
@@ -262,8 +409,7 @@ import time
 from pathlib import Path
 
 REFUSED_EXIT = 3
-VERSIONED = ("lerobot", "torch", "transformers", "onnxruntime", "numpy")
-NAMED_INPUTS = ("image_mask", "lang_tokens", "lang_mask", "state", "noise")
+VERSIONED = ("lerobot", "torch", "transformers", "onnxruntime", "ai-edge-litert", "numpy")
 
 
 class Refused(Exception):
@@ -336,7 +482,6 @@ def clone(batch):
 
 def run(spec):
     import numpy as np
-    import onnxruntime as ort
     import torch
     from torch.utils.data import default_collate
 
@@ -362,19 +507,8 @@ def run(spec):
         preprocessor_overrides={"device_processor": {"device": "cpu"}},
     )
 
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = spec["threads"]
-    session = ort.InferenceSession(spec["onnx"], options, providers=["CPUExecutionProvider"])
-    inputs = {i.name: i for i in session.get_inputs()}
-    image_names = sorted(
-        (n for n in inputs if n.startswith("image") and n[5:].isdigit()), key=lambda n: int(n[5:])
-    )
-    missing = [n for n in NAMED_INPUTS if n not in inputs]
-    if missing or not image_names:
-        raise RuntimeError(f"the export lacks inputs {missing or ['image0']}: {sorted(inputs)}")
-    width = inputs["lang_tokens"].shape[1]
-    if not isinstance(width, int):
-        raise RuntimeError(f"the export's lang_tokens width is not fixed: {width!r}")
+    candidate = open_candidate(spec, spec["threads"])
+    image_names, width = candidate.image_names, candidate.width
 
     step = tokenizer_step(pre)
     tokens = {task: token_count(step, task) for task in spec["tasks"]}
@@ -429,7 +563,7 @@ def run(spec):
         feeds["lang_mask"] = pad_(lang_masks, (0, pad), value=False).cpu().numpy().astype(bool)
         feeds["state"] = state.detach().cpu().numpy().astype(np.float32)
         feeds["noise"] = noise.detach().cpu().numpy().astype(np.float32)
-        out = session.run(["actions"], feeds)[0]
+        out = candidate.run(feeds)
         captured["served"] = captured.get("served", 0) + 1
         return torch.from_numpy(out).to(state.device)
 
@@ -501,6 +635,7 @@ def run(spec):
         "rows": len(rows),
         "skipped": skipped,
         "onnx_calls": captured.get("served", 0),
+        "runtime": candidate.runtime,
         "samples": samples,
         "nonfinite": nonfinite,
         "seconds": time.monotonic() - started,
@@ -524,9 +659,9 @@ if __name__ == "__main__":
 
 # The dataset check tune's script runs too, with the digest code prepare ran (`vla_dataset`),
 # first so that `check_metadata` is defined when `main` runs.
-OFFLINE_SCRIPT = DATASET_CHECK_SOURCE + _OFFLINE_SOURCE
+OFFLINE_SCRIPT = DATASET_CHECK_SOURCE + CANDIDATE_SOURCE + _OFFLINE_SOURCE
 
-CLOSED_LOOP_SCRIPT = r'''
+_CLOSED_LOOP_SOURCE = r'''
 """The closed loop in LIBERO: list the tasks, or run one side of LeRobot's own lerobot-eval.
 
 Reads JSON from argv[1]. mode "tasks" {policy, onnx, suites, libero_config_dir, report}: choose
@@ -555,7 +690,8 @@ import time
 from pathlib import Path
 
 REFUSED_EXIT = 3
-VERSIONED = ("lerobot", "torch", "transformers", "onnxruntime", "numpy", "mujoco", "hf-libero")
+VERSIONED = ("lerobot", "torch", "transformers", "onnxruntime", "ai-edge-litert", "numpy", "mujoco",
+             "hf-libero")
 PROBE_TIMEOUT_S = 300
 RENDER_VARIABLES = ("MUJOCO_GL", "PYOPENGL_PLATFORM", "MUJOCO_EGL_DEVICE_ID")
 RENDER_MODULES = ("mujoco", "OpenGL", "robosuite", "libero.libero")
@@ -735,16 +871,6 @@ def token_count(step, task):
     return len(step.input_tokenizer(text, truncation=False)["input_ids"])
 
 
-def export_width(path):
-    import onnx
-
-    graph = onnx.load(path, load_external_data=False).graph
-    for value in graph.input:
-        if value.name == "lang_tokens":
-            return value.type.tensor_type.shape.dim[1].dim_value
-    raise RuntimeError("the export has no lang_tokens input")
-
-
 def list_tasks(spec):
     render = choose_render(None)
     libero_config = write_libero_config(spec["libero_config_dir"])
@@ -783,25 +909,20 @@ def list_tasks(spec):
         # sim/integrations/libero.py:134-140), which LiberoEnv applies (:225-229).
         "step_limits": {name: TASK_SUITE_MAX_STEPS.get(name) for name in spec["suites"]},
         "suites": suites,
-        "width": export_width(spec["onnx"]),
+        "width": candidate_width(spec),
         "max_length": step.max_length,
         "versions": versions(),
     }
 
 
-def serve_with_onnx(spec, served):
-    import onnxruntime as ort
+def serve_candidate(spec, served):
+    """Replace VLAFlowMatching.sample_actions with the export (`open_candidate`); its width."""
     import torch
     from lerobot.policies.smolvla import modeling_smolvla
 
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = spec["threads"]
-    session = ort.InferenceSession(spec["onnx"], options, providers=["CPUExecutionProvider"])
-    names = [i.name for i in session.get_inputs()]
-    width = session.get_inputs()[names.index("lang_tokens")].shape[1]
-    image_names = sorted(
-        (n for n in names if n.startswith("image") and n[5:].isdigit()), key=lambda n: int(n[5:])
-    )
+    candidate = open_candidate(spec, spec["threads"])
+    width, image_names = candidate.width, candidate.image_names
+    served["runtime"] = candidate.runtime
 
     def sample_actions(self, images, img_masks, lang_tokens, lang_masks, state, noise=None, **kw):
         batch = state.shape[0]
@@ -825,7 +946,7 @@ def serve_with_onnx(spec, served):
         feeds["lang_mask"] = pad_(lang_masks, (0, pad), value=False).cpu().numpy().astype(bool)
         feeds["state"] = state.detach().float().cpu().numpy()
         feeds["noise"] = noise.detach().float().cpu().numpy()
-        out = session.run(["actions"], feeds)[0]
+        out = candidate.run(feeds)
         served["calls"] += 1
         return torch.from_numpy(out).to(state.device)
 
@@ -1331,6 +1452,7 @@ def merge_reports(spec, start, reports, seconds):
         "render": spec["render"],
         "onnx_width": reports[names[0]]["onnx_width"],
         "onnx_calls": sum(reports[n]["onnx_calls"] for n in names) if candidate else None,
+        "runtime": reports[names[0]].get("runtime"),
         "libero_config": {name: reports[name]["libero_config"] for name in names},
         "argv": {name: reports[name]["argv"] for name in names},
         "episodes": episodes,
@@ -1503,7 +1625,7 @@ def run_child(spec):
         raise RuntimeError("told to run on cuda, and this process's torch sees no GPU")
     torch.set_num_threads(spec["threads"])
     served = {"calls": 0}
-    width = serve_with_onnx(spec, served) if spec["side"] == "candidate" else None
+    width = serve_candidate(spec, served) if spec["side"] == "candidate" else None
     from lerobot.scripts import lerobot_eval
 
     current = {"suite": None}
@@ -1547,6 +1669,7 @@ def run_child(spec):
         "render": render,
         "onnx_width": width,
         "onnx_calls": served["calls"] if spec["side"] == "candidate" else None,
+        "runtime": served.get("runtime"),
         "libero_config": libero_config,
         "argv": argvs,
         "episodes": episodes,
@@ -1575,6 +1698,9 @@ def main():
 if __name__ == "__main__":
     main()
 '''
+
+# The export's runtime first, so that `open_candidate` is defined when `main` runs.
+CLOSED_LOOP_SCRIPT = CANDIDATE_SOURCE + _CLOSED_LOOP_SOURCE
 
 
 # ---------------------------------------------------------------------------
@@ -2488,12 +2614,13 @@ def binding_problem(source: Any, policy: Path) -> str | None:
     return None
 
 
-def files_problem(folder: Path, recorded: Any) -> str | None:
-    """Whether every file convert.json lists is in `folder` with the bytes it recorded."""
+def files_problem(folder: Path, recorded: Any, graph: str = ONNX_NAME) -> str | None:
+    """Whether every file convert.json lists is in `folder` with the bytes it recorded; `graph`
+    is the export's own file, which it must list."""
     if not isinstance(recorded, dict) or not recorded:
         return f"its {CONVERT_RECORD_NAME} lists no files"
-    if ONNX_NAME not in recorded:
-        return f"its {CONVERT_RECORD_NAME} does not list {ONNX_NAME}"
+    if graph not in recorded:
+        return f"its {CONVERT_RECORD_NAME} does not list {graph}"
     for name, entry in sorted(recorded.items()):
         digest = entry.get("sha256") if isinstance(entry, dict) else None
         if not isinstance(digest, str):
@@ -2511,6 +2638,79 @@ def files_problem(folder: Path, recorded: Any) -> str | None:
         if actual != _hex(digest):
             return f"{name} hashes to {actual}, {CONVERT_RECORD_NAME} recorded {digest}"
     return None
+
+
+LITERT_ROLES = ("image_mask", "lang_tokens", "lang_mask", "state", "noise")
+
+
+def litert_graph(model: Path, interface: Mapping[str, Any], backend: str) -> dict[str, Any] | str:
+    """What the scripts need to serve a `convert litertlm` folder (`CANDIDATE_SOURCE`), read off
+    its convert.json interface (`vla_litert.litert_interface_block`), or why it cannot be.
+
+    `threads` is None here: the offline run sets it (`run_vla_verify`), the closed loop's
+    children use their own share."""
+    inputs, outputs = interface.get("inputs"), interface.get("outputs")
+    if not (isinstance(inputs, list) and isinstance(outputs, list) and len(outputs) == 1):
+        return f"its {CONVERT_RECORD_NAME} interface lists no inputs or not one output"
+    entries: list[dict[str, Any]] = []
+    for entry in inputs:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        role = entry.get("role") if isinstance(entry, dict) else None
+        shape = entry.get("shape") if isinstance(entry, dict) else None
+        if not (isinstance(name, str) and isinstance(role, str) and isinstance(shape, list)):
+            return f"its {CONVERT_RECORD_NAME} interface has an input without name, role or shape"
+        entries.append({"name": name, "role": role, "shape": shape})
+    roles = [e["role"] for e in entries]
+    images = [r for r in roles if r.startswith("image") and r[5:].isdigit()]
+    missing = [r for r in LITERT_ROLES if r not in roles]
+    if missing or not images or len(set(roles)) != len(roles):
+        return (
+            f"its {CONVERT_RECORD_NAME} interface roles are {roles}: it needs image0 ... and "
+            f"{', '.join(LITERT_ROLES)}, each once"
+        )
+    output = outputs[0].get("name") if isinstance(outputs[0], dict) else None
+    if not isinstance(output, str):
+        return f"its {CONVERT_RECORD_NAME} interface names no output"
+    return {
+        "path": str(model / LITERT_NAME),
+        "accelerator": backend,
+        "threads": None,
+        "inputs": entries,
+        "output": output,
+    }
+
+
+def runtime_problem(runtime: Mapping[str, Any], backend: str) -> str | None:
+    """Whether a script's `runtime` record says LiteRT ran on the accelerator asked for. On the
+    GPU or the NPU every op must have run there: the accelerator set holds no CPU, and a record
+    that says otherwise is not the run that was asked for. The CPU accelerator's own
+    `is_fully_accelerated` is not read (ai-edge-litert 2.3.0 reports False for a model that ran
+    whole on it, 2026-12-10)."""
+    if runtime.get("name") != "ai-edge-litert":
+        return f"the script does not say LiteRT served the export (runtime {dict(runtime)!r})"
+    if runtime.get("accelerator") != backend:
+        return (
+            f"--backend {backend} was asked for and the script reports the "
+            f"{runtime.get('accelerator')!r} accelerator"
+        )
+    if backend != "cpu" and runtime.get("fully_accelerated") is not True:
+        return (
+            f"LiteRT compiled the export for {backend} and reports it not fully accelerated "
+            f"(is_fully_accelerated {runtime.get('fully_accelerated')!r}): some of it would run "
+            "elsewhere"
+        )
+    return None
+
+
+def describe_runtime(runtime: Mapping[str, Any]) -> str:
+    if runtime.get("name") == "ai-edge-litert":
+        return (
+            f"ai-edge-litert CompiledModel, {runtime.get('accelerator')} accelerator only, "
+            f"{runtime.get('threads')} CPU thread(s)"
+            + (", fully accelerated" if runtime.get("fully_accelerated") is True else "")
+        )
+    providers = runtime.get("providers")
+    return f"ONNX Runtime {', '.join(providers) if isinstance(providers, list) else ''}".strip()
 
 
 def processor_problem(folder: Path, policy: Path) -> tuple[str | None, list[str]]:
@@ -2659,17 +2859,35 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
 
     # -- the candidate -------------------------------------------------------------
     model = Path(request.model)
-    if not is_vla_onnx_folder(model):
+    litert = is_vla_litert_folder(model)
+    if not (litert or is_vla_onnx_folder(model)):
         return refuse(
             MODEL_CHECK,
-            f"{model} is not a folder `convert onnx` wrote for a VLA checkpoint: it needs "
-            f"{ONNX_NAME} and a {CONVERT_RECORD_NAME} whose direction is {DIRECTION!r}",
+            f"{model} is not a folder `convert litertlm` or `convert onnx` wrote for a VLA "
+            f"checkpoint: it needs {LITERT_NAME} or {ONNX_NAME} and a {CONVERT_RECORD_NAME} "
+            f"whose direction is {DIRECTION!r}",
+        )
+    if request.backend not in ACCELERATORS or (not litert and request.backend != "cpu"):
+        return refuse(
+            REQUEST_CHECK,
+            f"--backend {request.backend}: a LiteRT folder runs on {', '.join(ACCELERATORS)}, "
+            "an ONNX folder on ONNX Runtime's CPU execution provider only",
         )
     convert = _json_object(model / CONVERT_RECORD_NAME) or {}
     interface = _mapping(convert.get("interface"))
+    candidate: dict[str, Any] = {"onnx": str(model / ONNX_NAME)}
+    if litert:
+        graph = litert_graph(model, interface, request.backend)
+        if isinstance(graph, str):
+            return refuse(MODEL_CHECK, f"{model}: {graph}")
+        candidate = {"litert": graph}
+        manifest["model"]["kind"] = "vla-litert"
+    manifest["model"]["backend"] = request.backend
     manifest["model"].update(
         {
+            "format": "litert" if litert else "onnx",
             "recipe": convert.get("recipe"),
+            "recipe_name": convert.get("recipe_name"),
             "interface": convert.get("interface"),
             "parity": convert.get("parity"),
             "dtype_audit": convert.get("dtype_audit"),
@@ -2677,7 +2895,7 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
             "convert_json_sha256": _sha256_text(model / CONVERT_RECORD_NAME),
         }
     )
-    problem = files_problem(model, convert.get("files"))
+    problem = files_problem(model, convert.get("files"), LITERT_NAME if litert else ONNX_NAME)
     if problem is not None:
         return refuse(FILES_CHECK, f"{model}: {problem}")
     state.add(
@@ -2795,13 +3013,21 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
     if blocked is not None:
         state.add(Check.unchecked(ENV_CHECK, blocked))
         return finish(Status.FAILED_HARNESS)
+    offline_candidate = dict(candidate)
+    if litert and request.backend == "cpu":
+        # As convert's parity runs: one thread on a CPU with SME2 or where that is unknown.
+        cpu = cpu_devices.runtime_cpu_threads(request.threads)
+        offline_candidate["litert"] = {**candidate["litert"], "threads": cpu.used}
+        said = cpu.limitation("the offline run's export")
+        if said:
+            state.limitations.append(said.replace("LiteRT-LM", "LiteRT"))
     with tempfile.TemporaryDirectory(prefix="litetune-vla-verify-") as tmp:
         offline = run_script(
             offline_env,
             OFFLINE_SCRIPT,
             {
                 "policy": str(policy),
-                "onnx": str(model / ONNX_NAME),
+                **offline_candidate,
                 "dataset": dataset_spec,
                 "episodes": episodes,
                 "tasks": tasks,
@@ -2815,7 +3041,9 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
     if offline.failure is not None:
         if offline.refused:
             manifest["offline"] = {"status": "refused", "refusal": offline.refusal}
-            name = DATASET_CHECK if offline.refusal.get("kind") == "dataset" else WIDTH_CHECK
+            name = {"dataset": DATASET_CHECK, "accelerator": ACCELERATOR_CHECK}.get(
+                str(offline.refusal.get("kind")), WIDTH_CHECK
+            )
             return refuse(name, offline.failure, observed=offline.refusal)
         manifest["offline"] = {"status": "failed", "reason": offline.failure}
         state.add(Check.unchecked(OFFLINE_CHECK, offline.failure))
@@ -2847,8 +3075,20 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
         manifest["offline"] = {"status": "failed", "reason": unserved}
         state.add(Check.unchecked(SERVED_CHECK, unserved))
         return finish(Status.FAILED_HARNESS)
+    runtime = _mapping(report.get("runtime"))
+    if litert:
+        ran = runtime_problem(runtime, request.backend)
+        if ran is not None:
+            manifest["offline"] = {"status": "failed", "reason": ran, "runtime": runtime or None}
+            state.add(Check.unchecked(ACCELERATOR_CHECK, ran))
+            return finish(Status.FAILED_HARNESS)
+        state.add(Check.passed(ACCELERATOR_CHECK, describe_runtime(runtime)))
     state.add(
-        Check.passed(SERVED_CHECK, f"{report.get('onnx_calls')} samples, each through the export")
+        Check.passed(
+            SERVED_CHECK,
+            f"{report.get('onnx_calls')} samples, each through the export "
+            f"({describe_runtime(runtime) if runtime else 'ONNX Runtime CPU'})",
+        )
     )
     loaded = _mapping(report.get("dataset"))
     state.add(
@@ -2887,6 +3127,7 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
         "camera_inputs": report.get("camera_inputs"),
         "instruction_tokens": report.get("tokens"),
         "onnx_calls": report.get("onnx_calls"),
+        "runtime": runtime or None,
         "seconds": report.get("seconds"),
         **summary,
     }
@@ -2908,7 +3149,9 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
     )
 
     # -- closed loop -------------------------------------------------------------------
-    return _closed_loop(request, state, manifest, finish, refuse, split, model, policy, interface)
+    return _closed_loop(
+        request, state, manifest, finish, refuse, split, model, policy, interface, candidate
+    )
 
 
 def _not_closed(
@@ -2941,6 +3184,7 @@ def _closed_loop(
     model: Path,
     policy: Path,
     interface: Mapping[str, Any],
+    candidate: Mapping[str, Any],
 ) -> VlaVerifyResult:
     events = state.events
     libero, libero_why = is_libero(split)
@@ -2982,7 +3226,7 @@ def _closed_loop(
     }
     common = {
         "policy": str(policy),
-        "onnx": str(model / ONNX_NAME),
+        **candidate,
         "suites": list(LIBERO_SUITES),
     }
     timeout = request.timeout_s or CLOSED_LOOP_TIMEOUT_S
@@ -3178,9 +3422,14 @@ def _closed_loop(
     if not isinstance(calls, int) or isinstance(calls, bool) or calls <= 0:
         return failed(
             SERVED_CHECK,
-            f"the candidate side reports {calls!r} ONNX Runtime calls: its episodes were not the "
-            "export's",
+            f"the candidate side reports {calls!r} calls to the export: its episodes were not "
+            "the export's",
         )
+    runtime = _mapping(sides["candidate"].report.get("runtime"))
+    if "litert" in candidate:
+        ran = runtime_problem(runtime, request.backend)
+        if ran is not None:
+            return failed(ACCELERATOR_CHECK, f"closed loop: {ran}")
     expected = listed.expected_episodes(split.seed)
     for side, run in sides.items():
         problem = protocol_problem(run.report, side, expected)
@@ -3215,6 +3464,7 @@ def _closed_loop(
         "success_drop": cost.as_dict(),
         "reference_device": reference_device,
         "candidate_onnx_calls": calls,
+        "candidate_runtime_record": runtime or None,
         "assignment": {side: run.report.get("assignment") for side, run in sides.items()},
         "cpu_count": {side: run.report.get("cpu_count") for side, run in sides.items()},
         "timings": timings,
@@ -3222,7 +3472,10 @@ def _closed_loop(
         "renderer": renderers,
         "stopped_by": None,
         "precision": "float32, --policy.use_amp=false --tf32=false",
-        "candidate_runtime": "ONNX Runtime CPU serves sample_actions; the rest is LeRobot's",
+        "candidate_runtime": (
+            f"{describe_runtime(runtime) if runtime else 'ONNX Runtime CPU'} serves "
+            "sample_actions; the rest is LeRobot's"
+        ),
         "seconds": {side: run.report.get("seconds") for side, run in sides.items()},
         # Files in this run's temporary directory, gone after the run; recorded so the
         # manifest says LIBERO read litetune's config and not the host's ~/.libero.
@@ -3245,7 +3498,11 @@ def _closed_loop(
     events.metric("conversion_cost", cost.value, ci95=cost.ci95, resolved=cost.resolved)
     state.limitations.extend(LIMITATIONS)
     if reference_device == "cuda":
-        state.limitations.append(DEVICE_ARITHMETIC)
+        state.limitations.append(
+            DEVICE_ARITHMETIC.format(
+                runtime=describe_runtime(runtime) if runtime else "ONNX Runtime CPU"
+            )
+        )
     if request.limit is not None:
         state.limitations.append(
             f"--limit {request.limit} applies to the offline episodes; the closed loop runs its "
