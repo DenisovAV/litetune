@@ -138,7 +138,7 @@ class WhereToRun extends StatelessComponent {
   /// Where a folder `convert onnx` wrote runs.
   static const onnx = <({String name, String href, String note})>[
     (
-      name: 'onnxruntime-genai',
+      name: 'ONNX Runtime GenAI',
       href: 'https://github.com/microsoft/onnxruntime-genai',
       note:
           "Microsoft's runtime for generative ONNX models. It opens a folder "
@@ -150,7 +150,7 @@ class WhereToRun extends StatelessComponent {
       name: 'flutter_edge_ai_onnx',
       href: 'https://pub.dev/packages/flutter_edge_ai_onnx',
       note:
-          "flutter_edge_ai's ONNX engine, which loads an onnxruntime-genai "
+          "flutter_edge_ai's ONNX engine, which loads an ONNX Runtime GenAI "
           'folder. Its bundled runtime is CPU-only, so a cpu-* folder is the '
           'one to give it. No folder litetune wrote has been run in it yet.',
     ),
@@ -158,7 +158,7 @@ class WhereToRun extends StatelessComponent {
 
   static const liteRtHeading =
       'A .litertlm, or a LoRA file on its base: LiteRT-LM';
-  static const onnxHeading = 'An ONNX folder: onnxruntime-genai';
+  static const onnxHeading = 'An ONNX folder: ONNX Runtime GenAI';
 
   @override
   Component build(BuildContext context) {

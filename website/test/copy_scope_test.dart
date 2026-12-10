@@ -31,18 +31,19 @@ void main() {
 
   test('both runtimes are named wherever the output is described', () {
     final names = [for (final (name, _) in RuntimesStrip.runtimes) name];
-    expect(names, ['LiteRT-LM', 'onnxruntime-genai']);
-    final onnxNote = RuntimesStrip.runtimes.last.$2;
-    expect(onnxNote, contains('convert onnx'));
+    expect(names, ['LiteRT-LM', 'ONNX Runtime GenAI']);
+    // The two notes are one short line of the same shape; the providers and
+    // sizes are under *Output formats*.
+    final notes = [for (final (_, note) in RuntimesStrip.runtimes) note];
+    expect(notes, everyElement(endsWith('on-device LLM runtime')));
     // A folder per execution provider (`onnx_convert.EXECUTION_PROVIDERS`),
     // named as one list.
-    expect(onnxNote, contains('CPU, CUDA or WebGPU'));
     expect(Formats.onnx, contains('(CPU, CUDA, WebGPU)'));
     // The headline names neither (the owner's wording); the strip under it
     // names both.
     for (final text in [kLandingDescription, kSummary]) {
       expect(text, contains('LiteRT-LM'));
-      expect(text, contains('onnxruntime-genai'));
+      expect(text, contains('ONNX Runtime GenAI'));
     }
   });
 
@@ -136,7 +137,7 @@ void main() {
     expect(names.toSet(), hasLength(names.length));
     // The .litertlm is the primary output, so its group comes first.
     expect(WhereToRun.liteRtHeading, contains('LiteRT-LM'));
-    expect(WhereToRun.onnxHeading, contains('onnxruntime-genai'));
+    expect(WhereToRun.onnxHeading, contains('ONNX Runtime GenAI'));
     expect(WhereToRun.liteRt.first.name, 'flutter_edge_ai');
     for (final place in WhereToRun.liteRt) {
       expect(place.name, isNot(contains('onnx')), reason: place.name);
