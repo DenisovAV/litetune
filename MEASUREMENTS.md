@@ -12,7 +12,8 @@ runtime's tool path the way an application calls it, `gemma-3-270m-it` and
 `Qwen2.5-0.5B-Instruct` trained to answer with JSON a schema describes, and
 `gemma-3-270m-it` trained to choose one of an application's options rather
 than to write an answer; the sections after those cover EmbeddingGemma 2, NPUs,
-GPUs, LoRA files and ONNX folders.
+GPUs, LoRA files, ONNX folders and `.litertlm` files with float32 and float16
+weights.
 
 This file exists so the README and docs/ can be a usage guide. It is the longer story:
 what reproduced, what did not, and which published claims were withdrawn.
@@ -123,6 +124,7 @@ are `verify` numbers taken on 0.16.1, and the phone runs ran on the device.
 | 0.10.0 – 0.10.2 | `litert-lm==0.20.0` | unchanged | unchanged |
 | 0.10.3 – 0.10.4 | `litert-lm==0.20.0` | unchanged for an LLM; an EmbeddingGemma 2 checkpoint converts in an environment of its own, without `litert-torch`: `litert-lm-builder==0.18.0`, `numpy==2.0.2`, `huggingface-hub==1.33.0`, `protobuf==7.36.2`, `flatbuffers==25.12.19` and `ai-edge-litert==2.3.0`; `convert --npu PTL|LNL` (`convert litertlm --npu PTL|LNL` from 0.11.0) compiles with `ai-edge-litert==2.3.0`, `ai-edge-litert-sdk-intel==2.3.0`, `openvino==2026.3.1` and the versions `envs.NPU_INTEL` pins beside them | unchanged |
 | 0.11.0 | `litert-lm==0.20.0`; an ONNX folder runs on `onnxruntime-genai==0.20.0`, `onnxruntime==1.32.0` and `numpy==2.4.6` | unchanged for `convert litertlm`; `convert onnx` builds in an environment of its own with those three plus `torch==2.15.0`, `transformers==5.26.0`, `onnx==1.23.2`, `onnx-ir==1.1.0` and `onnxscript==0.7.2`; a Gemma 4 checkpoint tuned on audio clips exports with the picture pins of 0.8.0 | unchanged; a Gemma 4 checkpoint tuned on audio clips trains in an environment of its own: the training pins with `torch==2.9.1` in place of 2.5.1, plus `torchvision==0.24.1` and `pillow==12.3.0` |
+| 0.11.1 – 0.11.2 | `litert-lm==0.20.0`; a `cpu-*` ONNX folder runs on the 0.11.0 pins, a `webgpu-*` folder on those plus `onnxruntime-ep-webgpu==0.6.0`, and a `cuda-*` folder on `onnxruntime-genai-cuda==0.20.0`, `onnxruntime-gpu==1.32.0`, `numpy==2.4.6` and the CUDA 13 libraries from PyPI at the versions `envs.ONNX_RUNTIME_CUDA` pins | unchanged | unchanged |
 
 To reproduce a published number, install the release that took it: every section
 of this file that `verify` produced on litert-lm 0.16.1 was taken with
