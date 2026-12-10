@@ -55,7 +55,7 @@ void main() {
   });
 
   test('the LoRA file output is scoped as docs/formats.md scopes it', () {
-    expect(Formats.heading, contains('.lora.tflite'));
+    expect(Formats.heading, 'Output formats');
     // Each task with the families it was measured on, and no longer marked
     // experimental.
     expect(Formats.loraFile, isNot(contains('experimental')));
