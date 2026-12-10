@@ -124,15 +124,6 @@ class Formats extends StatelessComponent {
       'Qwen2.5 0.5B/1.5B Instruct, Qwen3.5, MiniCPM5 1B, Granite 4.1 3B, '
       'FunctionGemma, and EmbeddingGemma 2 as a decider';
 
-  /// The LoRA-file picture: one base model installed once, a small LoRA file
-  /// tuned on the user's data and swapped on the device. The owner's own
-  /// artwork (2400×1350).
-  static const loraPicturePath = '/images/lora-one-base.png';
-  static const loraPictureAlt =
-      'A base model is installed on the phone once; your data is fine-tuned '
-      'into a small LoRA file that the app swaps at any time, and new data '
-      'from the device goes back into the next fine-tune.';
-
   @override
   Component build(BuildContext context) {
     return section(classes: 'row', [
@@ -172,15 +163,6 @@ class Formats extends StatelessComponent {
             a(href: '/models', [Component.text('the models page')]),
           ]),
         ]),
-        figure(classes: 'lora-picture', [
-          img(
-            src: loraPicturePath,
-            alt: loraPictureAlt,
-            width: 2400,
-            height: 1350,
-            attributes: const {'loading': 'lazy'},
-          ),
-        ]),
       ]),
     ]);
   }
@@ -194,14 +176,6 @@ class Formats extends StatelessComponent {
 
   @css
   static List<StyleRule> get styles => [
-    css('.lora-picture').styles(margin: Margin.only(top: 1.5.rem)),
-    css('.lora-picture img').styles(
-      display: Display.block,
-      width: 100.percent,
-      height: Unit.auto,
-      border: Border.all(color: Brand.line, width: 1.px),
-      radius: BorderRadius.circular(0.5.rem),
-    ),
     css('.defs').styles(
       display: Display.flex,
       flexDirection: FlexDirection.column,

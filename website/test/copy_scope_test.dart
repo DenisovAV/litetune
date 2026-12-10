@@ -129,65 +129,74 @@ void main() {
     },
   );
 
-  test('where to run it: LiteRT-LM first, official pages, no numbers', () {
-    final names = [
-      for (final place in [...WhereToRun.liteRt, ...WhereToRun.onnx])
-        place.name,
-    ];
+  test('where to run it: grouped by SDK, LiteRT-LM first, official pages, '
+      'no numbers', () {
+    final names = [for (final place in WhereToRun.all) place.name];
     expect(names.toSet(), hasLength(names.length));
-    // The .litertlm is the primary output, so its group comes first.
-    expect(WhereToRun.liteRtHeading, contains('LiteRT-LM'));
-    expect(WhereToRun.onnxHeading, contains('ONNX Runtime GenAI'));
-    expect(WhereToRun.liteRt.first.name, 'flutter_edge_ai');
-    for (final place in WhereToRun.liteRt) {
-      expect(place.name, isNot(contains('onnx')), reason: place.name);
-    }
-    // Google's APIs that load a .litertlm, each with its own card.
     expect(
-      names,
-      containsAll([
-        'LiteRT-LM for Python',
-        'LiteRT-LM C API',
-        'LiteRT-LM for C++',
-        'LiteRT-LM for Kotlin',
-        'LiteRT-LM for Swift',
-        'LiteRT-LM for the web',
-      ]),
+      [for (final group in WhereToRun.groups) group.heading],
+      ['Flutter and Dart', 'Language APIs', 'Without writing code'],
     );
+    expect(names.first, 'flutter_edge_ai');
+    // Every card that covers both runtimes links LiteRT-LM first.
+    for (final place in WhereToRun.all) {
+      final labels = [for (final (label, _) in place.links) label];
+      final lite = labels.indexWhere((l) => l.startsWith('LiteRT-LM'));
+      final ort = labels.indexOf('ONNX Runtime GenAI');
+      if (lite >= 0 && ort >= 0) {
+        expect(lite, lessThan(ort), reason: place.name);
+      }
+    }
+    // ONNX Runtime GenAI is linked wherever its README lists the language.
+    for (final name in [
+      'Python',
+      'C and C++',
+      'Kotlin and Java',
+      'Swift and Objective-C',
+      'C#',
+    ]) {
+      final place = WhereToRun.all.firstWhere((p) => p.name == name);
+      expect(
+        [for (final (label, _) in place.links) label],
+        contains('ONNX Runtime GenAI'),
+        reason: name,
+      );
+    }
     // The C API archive is on the v0.20.1 release; v0.20.2 has none.
-    final cApi = WhereToRun.liteRt.firstWhere(
-      (place) => place.name == 'LiteRT-LM C API',
-    );
-    expect(cApi.href, endsWith('/releases/tag/v0.20.1'));
-    expect(cApi.note, contains('v0.20.1 release'));
-    // Links go to the projects' own pages only. Google's LiteRT-LM guides
-    // live on developers.google.com; ai.google.dev answers them with a 301.
+    final c = WhereToRun.all.firstWhere((p) => p.name == 'C and C++');
+    expect([
+      for (final (_, href) in c.links) href,
+    ], contains(endsWith('/releases/tag/v0.20.1')));
+    // Links go to the projects' own pages only.
     const official = {
       'flutteredge.ai',
       'pub.dev',
       'developers.google.com',
       'github.com',
     };
-    for (final place in [...WhereToRun.liteRt, ...WhereToRun.onnx]) {
-      final uri = Uri.parse(place.href);
-      expect(uri.scheme, 'https', reason: place.href);
-      expect(official, contains(uri.host), reason: place.href);
-      if (uri.host == 'github.com') {
-        expect(
-          uri.pathSegments.first,
-          anyOf('google-ai-edge', 'microsoft'),
-          reason: place.href,
-        );
-      }
-      if (uri.host == 'pub.dev') {
-        expect(
-          uri.pathSegments.last,
-          anyOf('litertlm_dart', 'flutter_edge_ai_onnx'),
-          reason: place.href,
-        );
-      }
-      if (uri.host == 'developers.google.com') {
-        expect(uri.path, startsWith('/edge/litert-lm/'), reason: place.href);
+    for (final place in WhereToRun.all) {
+      expect(place.links, isNotEmpty, reason: place.name);
+      for (final (_, href) in place.links) {
+        final uri = Uri.parse(href);
+        expect(uri.scheme, 'https', reason: href);
+        expect(official, contains(uri.host), reason: href);
+        if (uri.host == 'github.com') {
+          expect(
+            uri.pathSegments.first,
+            anyOf('google-ai-edge', 'microsoft'),
+            reason: href,
+          );
+        }
+        if (uri.host == 'pub.dev') {
+          expect(
+            uri.pathSegments.last,
+            anyOf('litertlm_dart', 'flutter_edge_ai_onnx'),
+            reason: href,
+          );
+        }
+        if (uri.host == 'developers.google.com') {
+          expect(uri.path, startsWith('/edge/litert-lm/'), reason: href);
+        }
       }
       // The owner's rule for cards: no score anywhere. A release tag such as
       // v0.20.1 names a version, not a score, so it is taken out first.
@@ -199,14 +208,10 @@ void main() {
     }
     // LoRA only where it was run: litertlm_dart, the Python package, the C API.
     final withLora = {
-      for (final place in WhereToRun.liteRt)
+      for (final place in WhereToRun.all)
         if (place.note.contains('LoRA')) place.name,
     };
-    expect(withLora, {
-      'litertlm_dart',
-      'LiteRT-LM for Python',
-      'LiteRT-LM C API',
-    });
+    expect(withLora, {'litertlm_dart', 'Python', 'C and C++'});
   });
 
   test('model cards avoid recommendations not established by one run', () {

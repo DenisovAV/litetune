@@ -68,6 +68,15 @@ class Hero extends StatelessComponent {
     'brew install DenisovAV/tap/litetune',
   ];
 
+  /// The LoRA-file picture: one base model installed once, a small LoRA file
+  /// tuned on the user's data and swapped on the device. The owner's own
+  /// artwork (2400×1350).
+  static const loraPicturePath = '/images/lora-one-base.png';
+  static const loraPictureAlt =
+      'A base model is installed on the phone once; your data is fine-tuned '
+      'into a small LoRA file that the app swaps at any time, and new data '
+      'from the device goes back into the next fine-tune.';
+
   @override
   Component build(BuildContext context) {
     return section(classes: 'hero', [
@@ -81,6 +90,14 @@ class Hero extends StatelessComponent {
           ]),
       ]),
       p(classes: 'hero-meta', [Component.text(compatibility)]),
+      figure(classes: 'hero-demo', [
+        img(
+          src: loraPicturePath,
+          alt: loraPictureAlt,
+          width: 2400,
+          height: 1350,
+        ),
+      ]),
       figure(classes: 'hero-demo', [
         img(src: demoPath, alt: demoAlt, width: demoWidth, height: demoHeight),
         figcaption([Component.text(demoCaption)]),
