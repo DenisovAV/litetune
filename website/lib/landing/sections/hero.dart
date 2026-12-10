@@ -44,7 +44,7 @@ class Hero extends StatelessComponent {
   static const compatibility =
       'Apache-2.0 · Python 3.10–3.12; ONNX: convert 3.11–3.14, verify '
       '3.11–3.12 (3.13 on Linux x86_64) · Linux x86_64 and Apple Silicon '
-      'macOS · Windows except an LLM\'s convert litertlm · alpha';
+      'macOS · Windows except an LLM\'s convert litertlm';
 
   /// A recorded run of litetune 0.9.1, the same file the README shows. The
   /// name carries the version because `firebase.json` caches images as
