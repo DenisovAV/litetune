@@ -15,7 +15,7 @@ import '../../theme/brand.dart';
 /// onnx` writes one folder per execution provider
 /// (`onnx_convert.EXECUTION_PROVIDERS`), and `verify` runs a `cpu-*` folder
 /// with `--backend cpu` and a `cuda-*` or `webgpu-*` one with `--backend gpu`;
-/// it names the six sizes `onnx_convert.SIZES` accepts (docs/formats.md, *An
+/// it names the eight sizes `onnx_convert.SIZES` accepts (docs/formats.md, *An
 /// ONNX folder for onnxruntime-genai*). The `flutter_edge_ai` plugin is
 /// deliberately NOT listed here: it embeds LiteRT-LM rather than being a
 /// runtime, and it appears under *Where to run it* instead.
@@ -29,7 +29,7 @@ class RuntimesStrip extends StatelessComponent {
       'onnxruntime-genai',
       'Loads, on the CPU, CUDA or WebGPU, the folders convert onnx writes for '
           'Gemma 3 270M/1B, '
-          'Qwen3 0.6B/1.7B, Qwen2.5 0.5B/1.5B Instruct',
+          'Qwen3 0.6B/1.7B, Qwen2.5 0.5B/1.5B Instruct, LFM2.5 350M/1.2B Instruct',
     ),
   ];
 

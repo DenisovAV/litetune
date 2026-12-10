@@ -638,15 +638,16 @@ def slot_table(root, targets):
     """[(slot index, letter, module)]: q, k, v, o on every layer with self_attn under the
     layer's own index; with `all`, every layer's gate, up and down under the MLP offsets.
     A layer without self_attn must be a linear-attention layer (linear_attn), as Qwen 3.5's
-    are; anything else is refused."""
+    are, or a short convolution (conv), as LFM2's are; anything else is refused. o is
+    o_proj, or out_proj where the attention has no o_proj (LFM2's)."""
     table = []
     layers = decoder_layers(root)
     for i, layer in enumerate(layers):
         attn = getattr(layer, "self_attn", None)
         if attn is None:
-            if getattr(layer, "linear_attn", None) is None:
+            if getattr(layer, "linear_attn", None) is None and getattr(layer, "conv", None) is None:
                 raise SystemExit(
-                    f"layer {i} of {len(layers)} has neither self_attn nor linear_attn"
+                    f"layer {i} of {len(layers)} has neither self_attn nor linear_attn nor conv"
                 )
             continue
         # A layer that shares an earlier layer's keys and values computes none and
@@ -659,7 +660,8 @@ def slot_table(root, targets):
                         f"layer {i} shares an earlier layer's keys and values but has {name}"
                     )
                 continue
-            table.append((i, name[0], linear(attn, "self_attn", name, i)))
+            own = "out_proj" if name == "o_proj" and getattr(attn, name, None) is None else name
+            table.append((i, name[0], linear(attn, "self_attn", own, i)))
     if not table:
         raise SystemExit("no layer has self_attn")
     if targets == "all":
@@ -1825,6 +1827,7 @@ def convert_adapter(
             int(base["rank"]),
             tuple(base.get("targets") or lora.PROJECTIONS),
             mlp_refused=family_rules.lora_mlp_refused if family_rules is not None else "",
+            attention_names=family_rules.lora_attention_names if family_rules is not None else (),
         )
         weights = adapter_dir / "adapter_model.safetensors"
         source_sha256 = hash_file(weights)
@@ -1837,6 +1840,11 @@ def convert_adapter(
             peft.targets,
             attention_layers=geometry.attention_layers,
             kv_layers=geometry.kv_layer_indices,
+            o_name=(
+                family_rules.lora_attention_names[3]
+                if family_rules is not None and family_rules.lora_attention_names
+                else "o_proj"
+            ),
         )
     except (lora.LoraError, OSError, ValueError, KeyError) as exc:
         checks.add(Check.failed(ADAPTER_CHECK, str(exc)))

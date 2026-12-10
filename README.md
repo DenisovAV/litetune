@@ -150,6 +150,8 @@ What each path accepts, as the code stands; the columns and the conditions are e
 | Qwen 3.5 | [0.8B and 2B][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | no | no | no |
 | MiniCPM5 1B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | yes | no | no |
 | Granite 4.1 3B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no | no | no |
+| LFM2.5 350M | [yes][measurements/liquidai-lfm25] | yes | yes | attention only | no | no | no |
+| LFM2.5 1.2B Instruct | no | yes | yes | attention only | no | no | no |
 
 ## Docs
 
@@ -159,18 +161,18 @@ What each path accepts, as the code stands; the columns and the conditions are e
 - [What you ship: formats, delivery, NPU targets][formats]: `.litertlm` and its recipes, the `bundle` step, ONNX folders, LoRA files, NPU files, Gemma 4 towers
 - [Load it in your app][apps]: which runtime to choose, a Flutter loading example, Google's LiteRT-LM APIs and the Flutter packages, what the app has to do itself, holding a reply to a schema, serving a tool-calling model
 - [What verify checks, and what litetune checks for you][verify]: the float twin, which rows were wrong, and what litetune knows that a shell script does not
-- [Limitations][limitations]: what is broken, the limits on the numbers, what is not built yet
+- [Limitations][limitations]: what is broken, the limits on the numbers, the conditions on Qwen 3.5, Gemma 4 and LFM2.5, what is not built yet
 - [Reference][reference]: install in detail, runtime versions, device selection, `--resume`, flags, exit codes
 
 ## Status
 
-> **Alpha.** Measured end to end on twelve language models and on EmbeddingGemma 2, all in [MEASUREMENTS.md][measurements];
-> which ones, and the conditions Qwen 3.5 and Gemma 4 carry: [Limitations][limitations/limits-on-the-numbers].
+> **Alpha.** Measured end to end on thirteen language models and on EmbeddingGemma 2, all in [MEASUREMENTS.md][measurements];
+> which ones, and the conditions Qwen 3.5, Gemma 4 and LFM2.5 carry: [Limitations][limitations/limits-on-the-numbers].
 
 ## Contributing
 
 Issues and pull requests welcome, particularly measurements on models other
-than the twelve language models measured so far — that is the gap this alpha most needs closed.
+than the thirteen language models measured so far — that is the gap this alpha most needs closed.
 How to run the checks, and what CI runs: [CONTRIBUTING.md][contributing].
 
 ## License
@@ -243,6 +245,7 @@ anchor, so here is where each one is now:
 [measurements/the-same-family-four-times-the-size]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#the-same-family-four-times-the-size
 [measurements/the-two-qwen-families-one-size-up]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#the-two-qwen-families-one-size-up
 [measurements/three-more-families-granite-41-minicpm5-and-qwen-35]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#three-more-families-granite-41-minicpm5-and-qwen-35
+[measurements/liquidai-lfm25]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#liquidai-lfm25
 [models]: https://github.com/DenisovAV/litetune/blob/main/docs/models.md
 [models/embeddinggemma-2-on-images]: https://github.com/DenisovAV/litetune/blob/main/docs/models.md#embeddinggemma-2-on-images
 [models/gemma-4-e2b-tuned-on-pictures]: https://github.com/DenisovAV/litetune/blob/main/docs/models.md#gemma-4-e2b-tuned-on-pictures

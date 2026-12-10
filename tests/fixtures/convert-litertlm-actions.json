@@ -144,7 +144,7 @@
    "attention",
    "all"
   ],
-  "help": "with --lora-slots: all (the default) gives q, k, v and o slots, the ones LiteRT-LM names, and the MLP's gate, up and down under attention slot names with indices past the last layer, which a stock LiteRT-LM 0.20.0 binds by name and size (undocumented; recorded in the base's litetune.lora_base section); attention gives the four alone. Gemma 4 E2B is attention-only: its default is attention, and all is refused"
+  "help": "with --lora-slots: all (the default) gives q, k, v and o slots, the ones LiteRT-LM names, and the MLP's gate, up and down under attention slot names with indices past the last layer, which a stock LiteRT-LM 0.20.0 binds by name and size (undocumented; recorded in the base's litetune.lora_base section); attention gives the four alone. Gemma 4 E2B and LFM2.5 are attention-only: their default is attention, and all is refused"
  },
  {
   "option_strings": [
@@ -157,7 +157,7 @@
   "nargs": null,
   "required": false,
   "choices": null,
-  "help": "export a base for LiteRT-LM's session-level LoRA: --model's weights, with LoRA inputs of this rank on prefill and decode (one of [4, 8, 12, 16, 24, 32, 48, 64, 96, 128]; 16 matches tune's --lora-rank). --model is the Hub id the adapters are trained on; a tuned checkpoint is refused. FunctionGemma and Gemma 3 270M/1B export through litert-torch's Gemma 3 builder; Qwen 3, Qwen 2.5, MiniCPM5, Qwen 3.5 and Gemma 4 E2B through export_hf, as convert litertlm does, with the slots added in its process (Gemma 4 E2B's base also carries the vision and audio encoders). 0: the same exporter without slots, for a tuned checkpoint too: the merged twin a base and adapter are compared with"
+  "help": "export a base for LiteRT-LM's session-level LoRA: --model's weights, with LoRA inputs of this rank on prefill and decode (one of [4, 8, 12, 16, 24, 32, 48, 64, 96, 128]; 16 matches tune's --lora-rank). --model is the Hub id the adapters are trained on; a tuned checkpoint is refused. FunctionGemma and Gemma 3 270M/1B export through litert-torch's Gemma 3 builder; Qwen 3, Qwen 2.5, MiniCPM5, Qwen 3.5, LFM2.5 and Gemma 4 E2B through export_hf, as convert litertlm does, with the slots added in its process (Gemma 4 E2B's base also carries the vision and audio encoders). 0: the same exporter without slots, for a tuned checkpoint too: the merged twin a base and adapter are compared with"
  },
  {
   "option_strings": [

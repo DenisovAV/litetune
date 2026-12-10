@@ -595,10 +595,27 @@ class _Tokenizer:
         )
 
 
+class _Generation(jinja2.ext.Extension):
+    # transformers 5.16.1's `AssistantTracker` (`utils/chat_template_utils.py`)
+    # with no tracker active, as `apply_chat_template` renders a prompt: a
+    # `{% generation %}` block renders as its body. LiquidAI/LFM2.5-350M's
+    # template wraps every assistant turn in one.
+    tags = {"generation"}
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+        call = self.call_method("_generation_support")
+        return jinja2.nodes.CallBlock(call, [], [], body).set_lineno(lineno)
+
+    def _generation_support(self, caller):
+        return caller()
+
+
 @functools.lru_cache(maxsize=16)
 def _compiled(template):
     env = ImmutableSandboxedEnvironment(
-        trim_blocks=True, lstrip_blocks=True, extensions=[jinja2.ext.loopcontrols]
+        trim_blocks=True, lstrip_blocks=True, extensions=[jinja2.ext.loopcontrols, _Generation]
     )
     env.filters["tojson"] = _tojson
     env.globals["raise_exception"] = _raise_exception

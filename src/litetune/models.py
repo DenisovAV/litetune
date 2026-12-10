@@ -345,6 +345,17 @@ class ModelRules:
     # Why this family's base gets no MLP slots (`--adapter-targets all`,
     # `--lora-slot-targets all`); empty where they are exported.
     lora_mlp_refused: str = ""
+    # The module names a merged LoRA run adapts on this family, where its layers
+    # are not named as `tune.DEFAULT_LORA_TARGETS` names them; empty for every
+    # family whose attention and MLP project through those seven names. The
+    # reason says where the names were read.
+    lora_targets: tuple[str, ...] = ()
+    lora_targets_reason: str = ""
+    # The module names of q, k, v and o, in that order, where they are not
+    # `tune.ADAPTER_LORA_TARGETS`: what `tune --delivery adapter --adapter-targets
+    # attention` adapts, scoped to `self_attn` because one of the names is another
+    # layer's too (`lora.ATTENTION_SCOPED_TARGETS_RE`). Empty for every other family.
+    lora_attention_names: tuple[str, ...] = ()
     # The base with slots also carries the vision encoder, exported as `convert`
     # exports a checkpoint trained on pictures (`llm_images.EXPORT_FLAGS`, in
     # `envs.EXPORT_VISION`), so that one base serves both text and pictures.
@@ -398,6 +409,12 @@ class ModelRules:
     # scored on an Engine of its own per option, never rewound
     # (`decision_verify.METHOD_FRESH_ENGINE`), and its section says so.
     engine_per_prompt_reason: str = ""
+    # Why a score the runtime computes after rewinding a session -- a decision's
+    # options, a LoRA file's twin -- is not taken for this family, where verify
+    # still shares one Engine across prompts; empty for every other family. Such
+    # scoring then goes an Engine per option (`decision_verify.METHOD_FRESH_ENGINE`),
+    # as for a family with an `engine_per_prompt_reason`.
+    rewind_refused_reason: str = ""
 
     # The largest per-token difference, in nats, a decision's float twin may
     # have from the reference, for a family whose float32 bundle is measured
@@ -415,6 +432,11 @@ class ModelRules:
 
     def matches(self, text: str) -> bool:
         return any(re.search(pattern, text) for pattern in self.patterns)
+
+    @property
+    def fresh_engine_reason(self) -> str:
+        """Why scoring is never rewound on this family, or empty where it may be."""
+        return self.engine_per_prompt_reason or self.rewind_refused_reason
 
     @property
     def lora_mlp_default(self) -> bool:
@@ -459,6 +481,17 @@ class ModelRules:
             "wire_format": self.wire_format,
             "tool_path_reason": self.tool_path_reason,
             "canonical_template": self.canonical_template,
+            # Only where set: a family without them reads as it did before they existed.
+            **{
+                key: value
+                for key, value in (
+                    ("lora_targets", list(self.lora_targets)),
+                    ("lora_targets_reason", self.lora_targets_reason),
+                    ("lora_attention_names", list(self.lora_attention_names)),
+                    ("rewind_refused_reason", self.rewind_refused_reason),
+                )
+                if value
+            },
         }
 
 
@@ -793,6 +826,16 @@ MINICPM5_CANONICAL_TEMPLATE = "litert-lm-v0.18.0-minicpm5-litetune.jinja"
 QWEN35_CANONICAL_TEMPLATE = "litert-lm-v0.18.0-qwen3_5-litetune.jinja"
 """LiteRT-LM v0.18.0's `models/qwen3_5/chat_template.jinja` with `CANONICAL_EDITS`' edits."""
 
+LFM2_CANONICAL_TEMPLATE = "litert-lm-v0.20.0-lfm2.jinja"
+"""LiteRT-LM v0.20.0's `models/lfm2/chat_template.jinja`, as packaged here.
+
+From v0.20.0 rather than v0.18.0, the tag the other packaged templates come from:
+v0.20.0's reads `messages[0]` only when there is one (LiteRT-LM d3bcc69c, "guard
+messages[0] against empty messages in model chat templates"), and prints an image
+part as `<image>`, which litetune's text path never sends. Nothing else differs
+(`git diff v0.18.0 v0.20.0 -- models/lfm2/chat_template.jinja`).
+"""
+
 # sha256 of each packaged canonical template's text after its provenance
 # comment: the upstream file the comment names by path and git blob, byte for
 # byte or with the edits `CANONICAL_EDITS` lists for it.
@@ -801,6 +844,7 @@ CANONICAL_TEMPLATES = {
     QWEN3_CANONICAL_TEMPLATE: "4315c96833e8b2a21b878d70e8d2f6415416d5e23ed8ee0ae0a111a540d844f7",
     MINICPM5_CANONICAL_TEMPLATE: "4ef4aad4540889fa9904246ac89261940ac3c9d397c85a4aaeec2c6be5f81d8d",
     QWEN35_CANONICAL_TEMPLATE: "a25cb17845462872f17aee8f7debdc26b40ee8d155f2c499f38a3a4721e8f6d7",
+    LFM2_CANONICAL_TEMPLATE: "9a9e26c49f13fc5fd4db9e0e01f68d728d3a2605cb0335e990eb115eca7c0366",
 }
 
 # The edits a packaged canonical template makes to the upstream file, as
@@ -919,6 +963,16 @@ CANONICAL_UPSTREAM: dict[str, dict[str, str]] = {
         "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80": (
             "Qwen/Qwen3.5-0.8B's own at 2fc06364715b967f1860aea9cf38778875588b17 "
             "(chat_template.jinja; tests/fixtures/qwen3.5-0.8b-2fc0636.chat_template.jinja)"
+        ),
+    },
+    # Read from the Hub on 2026-12-10: LiquidAI/LFM2.5-350M at 9921cd4d and
+    # LiquidAI/LFM2.5-1.2B-Instruct at b9d816ab ship the same chat_template.jinja,
+    # and no `chat_template` in tokenizer_config.json.
+    LFM2_CANONICAL_TEMPLATE: {
+        "ba551d58630afa3190b1be3602e28301f3d2e9bbac978dfc49d6d825171648b6": (
+            "LiquidAI/LFM2.5-350M's own at 9921cd4d82c0e3986887aa4b376f9446729ef8a3 and "
+            "LiquidAI/LFM2.5-1.2B-Instruct's at b9d816ab510f9a28dca37cb182e9da8b0226e13c "
+            "(chat_template.jinja; tests/fixtures/lfm2.5-350m-9921cd4.chat_template.jinja)"
         ),
     },
 }
@@ -1118,6 +1172,76 @@ _QWEN35_TEMPLATE_REASON = (
     "Qwen 3.5's own chat format, which LiteRT-LM " "publishes its template for",
 )
 
+
+# Sourced: the fixtures `lfm2.5-350m-9921cd4.chat_template.jinja` and
+# `litert-lm-v0.20.0-lfm2.chat_template.jinja`, rendered in
+# tests/test_template_checks.py.
+_LFM2_TEMPLATE_REASON = (
+    "LFM2.5's own chat template reads each message with `.get()`, which LiteRT-LM's MiniJinja "
+    "does not take on a message, so behind litetune's text-parts block it fails every "
+    "single-turn case checked. LiteRT-LM v0.20.0 publishes its own LFM2 template "
+    "(models/lfm2/chat_template.jinja), which reads a list of parts, renders every single-turn "
+    "case checked -- tools included -- as the checkpoint's own renders it through "
+    "transformers, and holds a conversation. litetune packages it unchanged as "
+    f"{LFM2_CANONICAL_TEMPLATE}, its sha256 pinned. Like the checkpoint's own it prints the "
+    "BOS, so the exporter writes `<|startoftext|>` as the bundle's start token. Past the "
+    "first turn the two part (tests/test_lfm.py): an earlier reply keeps its think block in "
+    "LiteRT-LM's and loses it in the checkpoint's, which is what lets each rendering of a "
+    "conversation begin with the one before, and a reply with tool calls puts the calls first, "
+    "writes their arguments as JSON sorted by name and brackets a tool response, where the "
+    "checkpoint's puts its text first and writes Python-style arguments in their order. "
+) + _canonical_said(
+    "that template",
+    "it",
+    "LiquidAI/LFM2.5-350M",
+    "LFM2.5's own chat format, which LiteRT-LM publishes its template for",
+)
+
+# Sourced: transformers 5.16.1's `models/lfm2/modeling_lfm2.py` (`Lfm2Attention`,
+# `Lfm2ShortConv`, `Lfm2MLP`) and Liquid AI's TRL recipe
+# (docs.liquid.ai/lfm/fine-tuning/trl, read 2026-12-10), which passes
+# `target_modules="all-linear"` and warns that "names copied from Llama/Qwen
+# recipes do not necessarily exist in LFMs".
+_LFM2_LORA_TARGETS_REASON = (
+    "LFM2's layers are not named as the seven projections are. In transformers 5.16.1 its "
+    "attention layers project through q_proj, k_proj, v_proj and out_proj, its short-"
+    "convolution layers through in_proj and out_proj around a Conv1d, and every layer's MLP "
+    "through w1, w2 and w3; of the seven names only q_proj, k_proj and v_proj exist, and only "
+    "in the attention layers. Liquid AI's own LoRA recipe passes target_modules='all-linear', "
+    "which peft resolves to every nn.Linear but the output layer: these eight names, `out_proj` "
+    "reaching both kinds of layer. The Conv1d itself is not adapted, as all-linear does not "
+    "adapt it"
+)
+
+# Sourced: transformers 5.16.1's `models/lfm2/modeling_lfm2.py`: `Lfm2DecoderLayer`
+# keeps its MLP as `feed_forward`, and `Lfm2MLP` sizes w1, w3 and w2 from
+# `intermediate_size` through `block_auto_adjust_ff_dim`.
+_LFM2_MLP_SLOTS_REFUSED = (
+    "LFM2's base gets attention slots only: its MLP sits under `feed_forward` and projects "
+    "through w1, w3 and w2, not the gate_proj, up_proj and down_proj under `mlp` that "
+    "litetune's MLP slots hook, and it is not config.json's intermediate_size wide -- with "
+    "block_auto_adjust_ff_dim transformers 5.16.1 sizes it to two thirds of it, rounded up to "
+    "a multiple of block_multiple_of, 4,608 on LFM2.5-350M where config.json says 6,656. MLP "
+    "slots have not been exported for this family"
+)
+
+# Sourced: LiteRT-LM e1f86b05 (in v0.20.0), whose message says its zeroing of the
+# state buffers covers a new sequence and a rewind to step 0 and that "Rewinds to a
+# step > 0 ... are not covered here"; and the run in MEASUREMENTS.md, "LiquidAI LFM2.5".
+_LFM2_REWIND_REASON = (
+    "LFM2's short-convolution layers carry a state that a rewind does not take back: LiteRT-LM "
+    "v0.20.0 zeroes it for a new conversation and a rewind to step 0 (e1f86b05), and its own "
+    "commit message says rewinds to a later step are not covered. Measured on a decision "
+    "fine-tune of LFM2.5-350M (2026-12-10): scored by rewinding one session to the prompt after "
+    "each option, the float32 bundle was up to 6.67 nats per token from the PyTorch reference "
+    "on every option of the four twin rows"
+)
+
+_LFM2_NO_CONTAINER = (
+    "no container is needed: `Lfm2ForCausalLM` is a text-only decoder with no second tower, so "
+    "the projection names alone decide what is adapted. Read off transformers 5.16.1's "
+    "modeling_lfm2.py; peft 0.20.0 has no entry for this architecture to compare against"
+)
 
 _FUNCTION_TEMPLATE_REASON = (
     "FunctionGemma's own chat template uses `macro` and `dictsort`, and LiteRT-LM renders "
@@ -1536,6 +1660,56 @@ RULES: tuple[ModelRules, ...] = (
             ),
         ),
         canonical_template=MINICPM5_CANONICAL_TEMPLATE,
+    ),
+    ModelRules(
+        family="lfm2.5",
+        lora_container_reason=_LFM2_NO_CONTAINER,
+        # No type override. `config.json` at 9921cd4d declares `model_type: "lfm2"`
+        # and `Lfm2ForCausalLM`, which the pinned exporter has no case for
+        # (`litert_lm_builder.py:345-376`, litert-torch-nightly 0.10.0.dev20260926),
+        # so it packs `generic_model`; it exports the model through its own
+        # `model_ext/lfm2` (the short-convolution state as cache inputs). LiteRT-LM
+        # 0.20.0 has an `lfm2` type, reachable only by a metadata override, which
+        # litetune refuses; what it adds is a tool-call parser
+        # (`lfm2_data_processor.cc`) litetune's text path does not use.
+        #
+        # No `engine_per_prompt_reason`, unlike qwen-3.5, though LFM2's short-
+        # convolution layers carry state from token to token as Qwen 3.5's
+        # gated-delta-net layers do (google-ai-edge/LiteRT-LM#3165; its fix,
+        # e1f86b05, is in LiteRT-LM v0.20.0). Measured 2026-12-10 on litert-lm
+        # 0.20.0's CPU backend: `verify` of a banking77 fine-tune of LFM2.5-350M at
+        # int8, on one Engine for all 600 held-out prompts and on an Engine per
+        # prompt, gave the same text on every prompt (MEASUREMENTS.md, "LiquidAI
+        # LFM2.5").
+        #
+        # By size and variant, with the qwen-2.5 rule's tail, for its reasons: the
+        # 350M and the 1.2B Instruct are the two this project has read. LiquidAI
+        # publishes -Base, -Thinking, -JP, -DSpark, -ONNX, -GGUF and -MLX builds
+        # beside them (the Hub's listing, 2026-12-10), whose templates and weights
+        # nothing here has read. A local checkpoint's hint ends in
+        # `-lfm2-lfm2forcausallm`.
+        patterns=(
+            r"lfm-?2-5-(?:350m|1-2b-instruct)(?:-snapshots-[0-9a-f]{40})?(?:$|-lfm2(?!-vl)\b)",
+        ),
+        repack_guard=True,
+        required_flags=(
+            RequiredFlag(
+                name=TEMPLATE_FLAG,
+                value=CANONICAL_OR_COMPOSED_TEMPLATE,
+                reason=_LFM2_TEMPLATE_REASON,
+            ),
+        ),
+        canonical_template=LFM2_CANONICAL_TEMPLATE,
+        lora_targets=("q_proj", "k_proj", "v_proj", "out_proj", "in_proj", "w1", "w2", "w3"),
+        lora_targets_reason=_LFM2_LORA_TARGETS_REASON,
+        # LoRA slots on the attention layers' q, k, v and out_proj, which the
+        # runtime's `o` slot carries; the short-convolution layers' in_proj and
+        # out_proj and every MLP get none (`kLoRAInputNamePattern`, LiteRT-LM
+        # v0.20.0 runtime/util/lora_util.cc, names q, k, v and o only).
+        lora_slots_exporter="export_hf",
+        lora_mlp_refused=_LFM2_MLP_SLOTS_REFUSED,
+        lora_attention_names=("q_proj", "k_proj", "v_proj", "out_proj"),
+        rewind_refused_reason=_LFM2_REWIND_REASON,
     ),
     ModelRules(
         family="gemma3-text-unidentified",

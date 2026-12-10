@@ -84,6 +84,7 @@ Each of these was paid for once, by an artifact that looked fine and was not.
 | `qwen-3.5` | `--jinja_chat_template_override=<LiteRT-LM's Qwen 3.5 template with four edits if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
 | `minicpm5` (MiniCPM5 1B) | `--jinja_chat_template_override=<LiteRT-LM's MiniCPM5 template with one edit if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
 | `granite-4.1` (granite-4.1 3B) | `--jinja_chat_template_override=<the checkpoint's own chat template behind litetune's text-parts block>` |
+| `lfm2.5` (LFM2.5 350M and 1.2B Instruct) | `--jinja_chat_template_override=<LiteRT-LM's LFM2 template if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
 
 **A LoRA scope keyed on model identity.** On a multimodal checkpoint the
 vision and audio towers use the same projection names as the text layers, so
@@ -101,7 +102,9 @@ container". `tune` reports it on the run, in plain output as well as
 What
 the projection set is worth was measured once: the seven names litetune uses
 against the two peft's own Gemma 4 default would have chosen, 24 points apart
-on banking77, in [MEASUREMENTS.md](../MEASUREMENTS.md).
+on banking77, in [MEASUREMENTS.md](../MEASUREMENTS.md). LFM2.5's layers are not
+named as those seven are, so on it `--method lora` adapts the eight linear
+projections it has instead, which `tune` says on the run.
 
 Without the first, FunctionGemma exports as a generic model — its `config.json`
 says `gemma3_text`, which the exporter does not recognise, so it falls through a

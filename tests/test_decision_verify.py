@@ -1023,7 +1023,17 @@ def test_settle_keeps_the_scores_most_readings_gave():
     assert settle([{0: w}, {0: w}], [0]) == ({0: w}, [])
 
 
-def test_a_family_that_needs_an_engine_per_prompt_is_scored_on_fresh_engines(split, tmp_path):
+@pytest.mark.parametrize(
+    ("family", "rewind_refused", "says"),
+    [
+        ("qwen-3.5", False, "this family's rule gives every prompt an Engine of its own: "),
+        # LFM2.5 generates on one Engine; only its scoring never rewinds.
+        ("lfm2.5", True, "this family's rule scores nothing by rewinding a session: "),
+    ],
+)
+def test_a_family_that_needs_an_engine_per_prompt_is_scored_on_fresh_engines(
+    split, tmp_path, family, rewind_refused, says
+):
     """Option scoring rewinds within one session, which is the mechanism an
     Engine per prompt exists to avoid; such a family is scored on an Engine per
     option instead, and the section says so."""
@@ -1034,7 +1044,8 @@ def test_a_family_that_needs_an_engine_per_prompt_is_scored_on_fresh_engines(spl
         s,
         tmp_path,
         engine_per_prompt_reason="state survives a rewind",
-        family="qwen-3.5",
+        rewind_refused=rewind_refused,
+        family=family,
         float_twin=twin,
     )
 
@@ -1049,6 +1060,7 @@ def test_a_family_that_needs_an_engine_per_prompt_is_scored_on_fresh_engines(spl
     assert "re-prefill" not in fields["cost"]["measures"]
     said = [t for t in fields["limitations"] if "state survives a rewind" in t]
     assert len(said) == 1 and "an Engine load per option per decision" in said[0]
+    assert said[0].startswith(says + "state survives a rewind.")
 
 
 def test_without_an_engine_per_prompt_the_section_says_rewind(split, tmp_path):
@@ -2697,7 +2709,13 @@ def test_a_litetune_device_litetune_does_not_accept_stops_a_decision_run(
 
 
 @pytest.mark.parametrize(
-    ("base", "needs"), [("Qwen/Qwen3.5-0.8B", True), ("google/gemma-3-270m-it", False)]
+    ("base", "needs"),
+    [
+        ("Qwen/Qwen3.5-0.8B", True),
+        ("google/gemma-3-270m-it", False),
+        # Its generation shares an Engine; its scoring never rewinds.
+        ("LiquidAI/LFM2.5-350M", True),
+    ],
 )
 def test_run_verify_hands_the_rules_engine_per_prompt_reason_over(
     tmp_path, monkeypatch, base, needs
@@ -2717,19 +2735,28 @@ def test_run_verify_hands_the_rules_engine_per_prompt_reason_over(
         tmp_path,
         {"base_model": base, "decision": {"question": "Q?", "options": [{"id": "a"}]}},
     )
-    config = {"model_type": "qwen3_5"} if needs else {"model_type": "gemma3_text"}
+    config = {
+        "model_type": {"Qwen/Qwen3.5-0.8B": "qwen3_5", "LiquidAI/LFM2.5-350M": "lfm2"}.get(
+            base, "gemma3_text"
+        )
+    }
     (cp / "config.json").write_text(json.dumps(config), encoding="utf-8")
     model = tmp_path / "model.litertlm"
     model.write_bytes(b"bundle")
     run_verify(VerifyRequest(model=model, reference=str(cp), data=tmp_path / "heldout.jsonl"))
     assert bool(seen["job"].engine_per_prompt_reason) is needs
-    if needs:
+    assert seen["job"].rewind_refused is base.startswith("LiquidAI")
+    if base.startswith("LiquidAI"):
+        assert "e1f86b05" in seen["job"].engine_per_prompt_reason
+        assert seen["job"].twin_tolerance == TWIN_TOLERANCE
+    elif needs:
         assert seen["job"].twin_tolerance == 5e-2
         assert "2.65e-02" in seen["job"].twin_tolerance_reason
     else:
         assert seen["job"].twin_tolerance == TWIN_TOLERANCE
         assert seen["job"].twin_tolerance_reason == ""
-    assert seen["job"].family == ("qwen-3.5" if needs else "gemma-3-text")
+    families = {"Qwen/Qwen3.5-0.8B": "qwen-3.5", "LiquidAI/LFM2.5-350M": "lfm2.5"}
+    assert seen["job"].family == families.get(base, "gemma-3-text")
 
 
 # -- the reference script's end of turn, with torch and transformers faked -----------

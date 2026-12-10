@@ -92,8 +92,8 @@ const String kMeasurementsTitle =
 /// ("What four bits cost"), but the NPU files are int8 (the Qualcomm NPU
 /// sections), so "int4 on CPU, GPU and NPU" would claim a run that was not
 /// made. The backends are LiteRT-LM's: the ONNX folders were measured on CPUs
-/// and GPUs, none on an NPU. Granite 4.1 is measured too and left out: naming
-/// it as well takes the description past 155 characters.
+/// and GPUs, none on an NPU. Granite 4.1 and LFM2.5 are measured too and left
+/// out: naming them as well takes the description past 155 characters.
 const String kMeasurementsDescription =
     'Accuracy of fine-tuned Gemma, Qwen, MiniCPM5 and EmbeddingGemma 2 before '
     'and after conversion for LiteRT-LM (CPU, GPU, NPU) and ONNX, with '
@@ -121,8 +121,8 @@ String _list(List<String> items) => items.length < 2
 
 /// Read from the cards, so a card added to `/models` is named here too.
 final String kModelsDescription =
-    '${_list(_families(LlmModels.measured))}, converted to .litertlm or ONNX '
-    'and checked against the float model.';
+    '${_list(_families(LlmModels.measured))}, tuned for .litertlm or ONNX, '
+    'checked against the float model.';
 
 /// What the one card says: a decider fine-tuned on text or on pictures,
 /// written into Google's .litertlm, and run on a CPU, a GPU and a Qualcomm
@@ -181,8 +181,8 @@ const Map<String, String> kDocsDescriptions = {
       'which held-out rows were wrong, and what litetune checks for you.',
   'limitations':
       'What is known to be broken in litetune, the limits on the numbers it '
-      'reports, the conditions on Qwen 3.5 and Gemma 4, and what is not built '
-      'yet.',
+      'reports, the conditions on Qwen 3.5, Gemma 4 and LFM2.5, and what is '
+      'not built yet.',
   'reference':
       'Install in detail, which runtime each litetune version measures on, '
       'which device each stage uses, --resume, other flags and exit codes.',

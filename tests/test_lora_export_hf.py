@@ -683,6 +683,16 @@ HOOK_DRIVER = textwrap.dedent(
         if family == "gemma4_stray":
             # A layer flagged as sharing keys and values that still has a k_proj.
             model.model.language_model.layers[3].self_attn.k_proj = torch.nn.Linear(16, 8)
+    elif family == "lfm2":
+        # Short-convolution layers between two attention layers, whose output
+        # projection is out_proj, as LFM2.5's are.
+        from transformers import Lfm2Config, Lfm2ForCausalLM
+        config = Lfm2Config(
+            vocab_size=64, hidden_size=16, intermediate_size=48, num_hidden_layers=4,
+            layer_types=["conv", "full_attention", "conv", "full_attention"],
+            num_attention_heads=2, num_key_value_heads=1, conv_L_cache=3)
+        model = Lfm2ForCausalLM(config).eval()
+        traced = model
     else:
         # Qwen 3.5's exportable traces a static copy of the checkpoint, not the checkpoint.
         from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
@@ -791,6 +801,7 @@ HOOK_GEOMETRY = {
     "gemma4": lora.AttentionGeometry(
         5, 16, 2, 1, 8, 32, full_layers=(2, 4), global_head_dim=16, kv_shared_from=3
     ),
+    "lfm2": lora.AttentionGeometry(4, 16, 2, 1, 8, 48, attention_layers=(1, 3)),
 }
 
 
@@ -813,6 +824,8 @@ def _indices(names: list[str]) -> list[int]:
         ),
         # q and o on all five layers, k and v on the three that compute keys and values.
         ("gemma4", "attention", 2 * (5 * 2 + 3 * 2), [0, 1, 2, 3, 4]),
+        # q, k, v and out_proj on the two attention layers; the conv layers get none.
+        ("lfm2", "attention", 2 * 4 * 2, [1, 3]),
     ],
 )
 def test_the_hooks_add_the_bound_adapter_as_merged_weights_would(

@@ -40,7 +40,9 @@ import 'measured_cards.dart';
 /// checkpoint (a later section scores fresh banking77 fine-tunes of four of
 /// these bases on SM8750); the panel says "has run" and no more. Gemma 3 270M and Qwen2.5 0.5B Instruct also link *The same
 /// checkpoints as ONNX folders*, which ran a fine-tune of each as an ONNX
-/// folder on onnxruntime-genai's CPU.
+/// folder on onnxruntime-genai's CPU. LFM2.5 350M links its own section for
+/// both, *LiquidAI LFM2.5*, which ran its fine-tune as a `.litertlm` and as ONNX
+/// folders on a Mac's CPU.
 ///
 /// The note under the cards says what the cards are and where the numbers
 /// are, and nothing about how the runs came out: a sentence there that sums
@@ -289,6 +291,22 @@ class LlmModels extends StatelessComponent {
           target: RunTarget.cpu,
           anchor: 'three-more-families-granite-41-minicpm5-and-qwen-35',
         ),
+      ],
+    ),
+    (
+      name: 'LFM2.5 350M',
+      how: 'exact-text scoring, the same 600 held-out rows',
+      what:
+          '350M parameters, text only, from Liquid AI: 6 attention layers '
+          'between 10 short convolutions. It takes LiteRT-LM\'s own LFM2 '
+          'template, LoRA reaches its eight linear projections, and a LoRA '
+          'file on a shared base its attention only.',
+      hubId: 'LiquidAI/LFM2.5-350M',
+      revision: '9921cd4d',
+      anchor: 'liquidai-lfm25',
+      runtimes: [
+        (target: RunTarget.cpu, anchor: 'liquidai-lfm25'),
+        (target: RunTarget.onnxCpu, anchor: 'liquidai-lfm25'),
       ],
     ),
     (

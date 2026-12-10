@@ -794,6 +794,9 @@ class DecisionVerify:
     # The family rule's `engine_per_prompt_reason`: option scoring rewinds
     # within one session, which no Engine of its own per prompt can make safe.
     engine_per_prompt_reason: str = ""
+    # Set where that reason is the rule's `rewind_refused_reason` (LFM2.5's): its
+    # generation keeps one Engine, and only scoring takes an Engine of its own.
+    rewind_refused: bool = False
     # The family rule's `decision_twin_tolerance`, and why, for a family whose
     # float32 bundle is measured further from its model than `TWIN_TOLERANCE`.
     twin_tolerance: float = TWIN_TOLERANCE
@@ -966,8 +969,12 @@ def verify_decision(
         )
     if method == METHOD_FRESH_ENGINE:
         state.limitations.append(
-            "this family's rule gives every prompt an Engine of its own: "
-            f"{job.engine_per_prompt_reason}. Option scoring rewinds a session to the prompt "
+            (
+                "this family's rule scores nothing by rewinding a session: "
+                if job.rewind_refused
+                else "this family's rule gives every prompt an Engine of its own: "
+            )
+            + f"{job.engine_per_prompt_reason}. Option scoring rewinds a session to the prompt "
             "for every option, so here each option is scored on an Engine and a session of "
             f"its own, never rewound (method {METHOD_FRESH_ENGINE}, which the section carries "
             "for the decider): an Engine load per option per decision, here and on a device. "
