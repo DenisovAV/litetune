@@ -19,6 +19,15 @@ the tests check it.
 | `litert-lm-v0.18.0-qwen2_5.chat_template.jinja` | `models/qwen2_5/chat_template.jinja` | `154f74aaeac0427d24bb789270fd060f90028a0b` |
 | `litert-lm-v0.18.0-qwen3-testdata/` | `models/qwen3/testdata/` (three inputs, six goldens) | one per file, in `test_template_checks.py` |
 
+`lfm2.5-350m-9921cd4.chat_template.jinja` is `LiquidAI/LFM2.5-350M`'s
+`chat_template.jinja` at `9921cd4d82c0e3986887aa4b376f9446729ef8a3`, byte for
+byte, and `lfm2.5-350m-9921cd4.config.json` its `config.json` at the same
+revision; `LiquidAI/LFM2.5-1.2B-Instruct` at `b9d816ab510f9a28dca37cb182e9da8b0226e13c`
+ships the same bytes. `litert-lm-v0.20.0-lfm2.chat_template.jinja` is
+LiteRT-LM's `models/lfm2/chat_template.jinja` at tag `v0.20.0` (commit
+`95df4c2a932b4917ace66fcfef6c154e8d2a6699`, git blob
+`7025b0189d946d693811095167b15bda54e580ba`); `test_lfm.py` checks both.
+
 The goldens are what LiteRT-LM's own `chat_template_test_runner.cc` compares
 `PromptTemplate::Apply` -- MiniJinja, after `EditTemplateForMinijinja` -- with,
 for `models/qwen3/chat_template.jinja`: `<name>.txt` with `enable_thinking`

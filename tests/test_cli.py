@@ -902,7 +902,8 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     --externalize-embedder's help and "as convert does" in --lora-slots' spelled with
     `convert litertlm`, --lora-slot-targets' help turned to say that all is the default, and
     --recipe's help naming the precision names, the fp16 recipe and what --npu takes,
-    and --lora-slots' saying Gemma 4 E2B's base carries the audio encoder too."""
+    and --lora-slots' saying Gemma 4 E2B's base carries the audio encoder too, and both
+    naming LFM2.5 beside Gemma 4 E2B."""
     expected = json.loads(
         (Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json").read_text()
     )

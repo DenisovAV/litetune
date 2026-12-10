@@ -4,7 +4,8 @@ The README's classifier ([From your data to a shippable bundle](../README.md#fro
 starts from text and a language model. Below: which models
 litetune takes, then the two kinds of rows that carry more than text — a picture,
 for Gemma 4 E2B and EmbeddingGemma 2, and an audio clip, for Gemma 4 E2B. The
-conditions some families carry are under [Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4);
+conditions some families carry are under [Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4)
+and [LiquidAI LFM2.5](limitations.md#liquidai-lfm25);
 what was measured is in [MEASUREMENTS.md](../MEASUREMENTS.md) and on
 [litetune.dev/models](https://litetune.dev/models).
 
@@ -14,7 +15,7 @@ what was measured is in [MEASUREMENTS.md](../MEASUREMENTS.md) and on
 
 One row per family and size litetune has rules for, and what each path accepts
 as the code stands. "Measured end to end" links the section of MEASUREMENTS.md
-with that checkpoint's conversion cost; the twelve are listed under
+with that checkpoint's conversion cost; the thirteen are listed under
 [Limits on the numbers](limitations.md#limits-on-the-numbers).
 
 | model | measured end to end | `convert litertlm` | `convert onnx` | LoRA files | NPU (Qualcomm) | pictures | audio |
@@ -31,10 +32,12 @@ with that checkpoint's conversion cost; the twelve are listed under
 | Qwen 3.5 | [0.8B and 2B][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | no | no | no |
 | MiniCPM5 1B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | yes | no | no |
 | Granite 4.1 3B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no | no | no |
+| LFM2.5 350M | [yes][measurements/liquidai-lfm25] | yes | yes | attention only | no | no | no |
+| LFM2.5 1.2B Instruct | no | yes | yes | attention only | no | no | no |
 
 - **`convert litertlm`**: the export flags each family needs are in the table
   under [What it knows](verify.md#what-it-knows-that-a-shell-script-does-not). The Gemma 3,
-  Qwen3, Qwen2.5, MiniCPM5 and Granite rules name their sizes, and another size of
+  Qwen3, Qwen2.5, MiniCPM5, Granite and LFM2.5 rules name their sizes, and another size of
   those families matches no rule and exports under the unknown-family note; the
   FunctionGemma and Qwen 3.5 rules take any size; a bare `gemma-4` is refused
   until you name `E2B` or `E4B`.
@@ -46,7 +49,7 @@ with that checkpoint's conversion cost; the twelve are listed under
   FunctionGemma, and rows with a picture or an audio clip for Gemma 4 E2B. Slots
   for the seven projections by default, the MLP's under attention names, which rests
   on undocumented runtime behaviour; `--lora-slot-targets attention` gives q, k, v
-  and o only, and Gemma 4 E2B takes those only ([the LoRA section](formats.md#lora-files-on-one-base)).
+  and o only, and Gemma 4 E2B and LFM2.5 take those only ([the LoRA section](formats.md#lora-files-on-one-base)).
 - **NPU (Qualcomm)**: `convert litertlm --npu` takes the four checkpoints marked
   ([NPU targets](formats.md#npu-targets)).
 - **Pictures and audio**: rows that carry them are trained for
@@ -474,3 +477,4 @@ float32 bundle 0.0183 below it.
 [measurements/the-same-family-four-times-the-size]: ../MEASUREMENTS.md#the-same-family-four-times-the-size
 [measurements/the-two-qwen-families-one-size-up]: ../MEASUREMENTS.md#the-two-qwen-families-one-size-up
 [measurements/three-more-families-granite-41-minicpm5-and-qwen-35]: ../MEASUREMENTS.md#three-more-families-granite-41-minicpm5-and-qwen-35
+[measurements/liquidai-lfm25]: ../MEASUREMENTS.md#liquidai-lfm25

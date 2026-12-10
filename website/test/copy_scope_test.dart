@@ -85,7 +85,7 @@ void main() {
   });
 
   test('measured-model copy covers every card', () {
-    expect(LlmModels.measured, hasLength(12));
+    expect(LlmModels.measured, hasLength(13));
     expect(
       LlmModels.measured.map((model) => model.name),
       contains('Qwen2.5 0.5B Instruct'),
@@ -120,7 +120,7 @@ void main() {
   test(
     'the landing page counts the cards on /models rather than listing them',
     () {
-      expect(WhyItExists.teaser, contains('12 language models'));
+      expect(WhyItExists.teaser, contains('13 language models'));
       expect(WhyItExists.teaser, contains('1 embedding model,'));
       for (final model in LlmModels.measured) {
         expect(WhyItExists.teaser, isNot(contains(model.name)));

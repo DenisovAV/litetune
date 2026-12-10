@@ -319,12 +319,14 @@ What has and has not been measured:
 - Decisions are trained and measured on several tasks on
   `google/gemma-3-270m-it`, and on one task, emotion with six options, on
   `gemma-3-1b-it`, `functiongemma-270m-it`, `gemma-4-E2B-it`, Qwen3 0.6B and
-  1.7B, Qwen2.5 0.5B and 1.5B Instruct, `MiniCPM5-1B`, `granite-4.1-3b` and
-  `Qwen3.5-0.8B`.
+  1.7B, Qwen2.5 0.5B and 1.5B Instruct, `MiniCPM5-1B`, `granite-4.1-3b`,
+  `Qwen3.5-0.8B` and `LFM2.5-350M`.
   Each passed `verify` but `gemma-3-1b-it`, whose abstain rule was wrong on
   more held-out rows than its budget allowed
   ([MEASUREMENTS.md](../MEASUREMENTS.md#every-family-on-emotion)); those runs
-  used the threshold rule the certified one replaced. Another model
+  used the threshold rule the certified one replaced. `LFM2.5-350M` was measured
+  later, with the certified rule, its options scored on an Engine each
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#liquidai-lfm25)). Another model
   of a family litetune has a rule for is accepted with a limitation saying
   which of its family's models were measured; for every family but Gemma 3
   text `verify` also needs `--float-twin`, which checks the runtime's scoring

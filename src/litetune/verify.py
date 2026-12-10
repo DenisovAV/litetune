@@ -1812,7 +1812,8 @@ def _verify_decision(
     job = DecisionVerify(
         model=request.model,
         reference=request.reference,
-        engine_per_prompt_reason=rules.engine_per_prompt_reason if rules else "",
+        engine_per_prompt_reason=rules.fresh_engine_reason if rules else "",
+        rewind_refused=bool(rules and rules.rewind_refused_reason),
         twin_tolerance=(rules.decision_twin_tolerance if rules else None) or TWIN_TOLERANCE,
         twin_tolerance_reason=rules.decision_twin_tolerance_reason if rules else "",
         family=rules.family if rules else None,
@@ -1916,7 +1917,7 @@ def _check_lora_generation(
         float_twin=request.float_twin,
         threads=request.threads,
         backend=request.backend,
-        engine_per_prompt_reason=rules.engine_per_prompt_reason if rules else "",
+        engine_per_prompt_reason=rules.fresh_engine_reason if rules else "",
         # The family's tool-path tolerance on a tool-path run, where it was measured;
         # the default on every other generative run. Never the decision tolerance,
         # which was measured on option scores.

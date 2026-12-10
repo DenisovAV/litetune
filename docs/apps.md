@@ -161,6 +161,12 @@ A decision model is made for flutter_edge_ai's `InferenceModel.createDecider`, w
 is a proposal ([Decisions](tasks.md#decisions-a-model-that-chooses-among-options)); an
 EmbeddingGemma 2 file for its `EmbeddingModel.createDecider`
 ([Decisions on EmbeddingGemma 2](tasks.md#decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options)).
+The section's `method` says how its options were scored: `rewind`, one session
+rewound to the prompt after each option, or `fresh_engine`, each option on an Engine
+and session of its own, never rewound. A decider has to score them that way;
+Qwen 3.5's and LFM2.5's sections say `fresh_engine`, because a rewound session keeps
+their recurrent and short-convolution state
+([LiquidAI LFM2.5](limitations.md#liquidai-lfm25)).
 
 A model trained on prompts the app renders (`prerendered`) has to be called that way, and a tool-calling model
 measured through the runtime's tool path has to be served the way it was measured:

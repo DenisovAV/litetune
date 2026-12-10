@@ -3,6 +3,9 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
+## Unreleased
+- LiquidAI's LFM2.5-350M and LFM2.5-1.2B-Instruct through `tune`, `convert litertlm`, `convert onnx`, LoRA files (attention only) and decisions (#PR).
+
 ## 0.11.2 — 2026-12-10
 - Rename a `schema` field in your rows that is not a JSON Schema: rows that give one are now structured output, prepared, scored by `json-schema` and measured with the reply constrained to the schema, and the bundle carries the schema (#171).
 - LoRA files on one base are no longer marked experimental (#168).

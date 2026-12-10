@@ -1363,6 +1363,26 @@ def test_the_container_reaches_the_script_that_uses_it(trainer, request_for):
     assert trainer.configs[0]["lora_container"] == "language_model"
 
 
+def test_an_lfm_run_hands_the_script_its_own_names_and_says_so(trainer, request_for):
+    """LFM2's layers project through other names than the seven (`models.ModelRules.
+    lora_targets`): the script is handed the family's, and the report says why."""
+    names = ["q_proj", "k_proj", "v_proj", "out_proj", "in_proj", "w1", "w2", "w3"]
+    result = run_tune(request_for(model="LiquidAI/LFM2.5-350M", method="lora"))
+
+    assert trainer.configs[0]["lora_targets"] == names
+    (said,) = [t for t in result.limitations if "this family's own names" in t]
+    assert "all-linear" in said
+
+
+def test_a_family_with_the_seven_names_is_not_told_otherwise(trainer, request_for):
+    result = run_tune(request_for(method="lora"))
+
+    from litetune.tune import DEFAULT_LORA_TARGETS
+
+    assert trainer.configs[0]["lora_targets"] == list(DEFAULT_LORA_TARGETS)
+    assert not any("this family's own names" in t for t in result.limitations)
+
+
 def test_a_text_only_family_hands_the_script_no_container(trainer, request_for):
     run_tune(request_for(method="lora"))
 
@@ -6755,6 +6775,31 @@ def test_gemma_4_e2b_defaults_to_attention_without_a_refusal(trainer, request_fo
     names = [c.name for c in result.checks.checks]
     assert "the adapter can be delivered at session level" not in names
     assert trainer.calls != []
+
+
+def test_an_lfm_adapter_is_scoped_to_self_attn_as_the_converter_reads_it(request_for):
+    """LFM2's attention output is `out_proj`, which its short convolutions also have:
+    the script is told to scope the adapter to `self_attn`, with the regex
+    `lora.ATTENTION_SCOPED_TARGETS_RE` reads back when the adapter is converted."""
+    import re
+
+    from litetune import lora, tune
+
+    request = request_for(model="LiquidAI/LFM2.5-350M", method="lora", delivery="adapter")
+    config = request.config(Path("m.json"))
+    assert config["lora_targets"] == ["q_proj", "k_proj", "v_proj", "out_proj"]
+    assert config["lora_attention_scoped"] is True
+    assert "lora_attention_scoped" not in request_for(method="lora", delivery="adapter").config(
+        Path("m.json")
+    )
+    line = 'target_modules = r"(?:.*\\.)?self_attn\\.(%s)" % "|".join('
+    assert line in tune._TRAIN_SCRIPT
+    names = config["lora_targets"]
+    regex = r"(?:.*\.)?self_attn\.({})".format("|".join(re.escape(n) for n in names))
+    assert regex == lora.attention_scoped_targets(names)
+    assert lora.ATTENTION_SCOPED_TARGETS_RE.fullmatch(regex)
+    assert re.fullmatch(regex, "base_model.model.model.layers.2.self_attn.out_proj")
+    assert not re.fullmatch(regex, "base_model.model.model.layers.0.conv.out_proj")
 
 
 def test_a_merged_run_still_takes_an_explicit_attention(request_for):

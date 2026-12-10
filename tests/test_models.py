@@ -225,6 +225,7 @@ def test_only_a_multimodal_family_scopes_lora_at_all():
         "gemma-4-e2b",
         "gemma-4-e4b",
         "granite-4.1",
+        "lfm2.5",
         "minicpm5",
         "qwen-2.5",
         "qwen-3",
@@ -405,13 +406,14 @@ def test_a_qwen_export_asks_for_its_own_template_composed_and_no_type_override(m
 def test_no_checkpoints_template_ships_in_the_package():
     """A checkpoint's template is read at export, never packaged: the package
     carries litetune's block, FunctionGemma's template and LiteRT-LM's Qwen 3,
-    MiniCPM5 and Qwen 3.5 templates, the last two edited (`CANONICAL_EDITS`),
-    which their rules hand over only when they render single turns as the
-    checkpoint's own does."""
+    MiniCPM5, Qwen 3.5 and LFM2 templates, MiniCPM5's and Qwen 3.5's edited
+    (`CANONICAL_EDITS`), which their rules hand over only when they render single
+    turns as the checkpoint's own does."""
     templates = Path(models.packaged_template(models.TEXT_PARTS_BLOCK)).parent
     assert sorted(p.name for p in templates.iterdir()) == sorted(
         [
             "functiongemma.jinja",
+            models.LFM2_CANONICAL_TEMPLATE,
             models.MINICPM5_CANONICAL_TEMPLATE,
             models.QWEN35_CANONICAL_TEMPLATE,
             models.QWEN3_CANONICAL_TEMPLATE,

@@ -110,6 +110,10 @@ GENERIC_QUESTION = "Which option applies?"
 # (tests/fixtures/minicpm5-1b-87179e5.chat_template.jinja).
 # Gemma 4: `<|turn>` (in `TURN_MARKERS`) and `<turn|>`, which closes its turn
 # (`models._gemma4`'s stop tokens).
+# LFM2.5: ChatML's markers, `<think>` and `</think>`, and `<|startoftext|>`, its
+# BOS, which its template prints first, and `<|tool_call_start|>` and
+# `<|tool_call_end|>`, around a call (tests/fixtures/lfm2.5-350m-9921cd4.chat_template.jinja;
+# LiquidAI/LFM2.5-350M's tokenizer_config.json at 9921cd4d names the BOS).
 CONTROL_TEXT = tuple(
     dict.fromkeys(
         (
@@ -128,6 +132,9 @@ CONTROL_TEXT = tuple(
             "<s>",
             "</s>",
             "<turn|>",
+            "<|startoftext|>",
+            "<|tool_call_start|>",
+            "<|tool_call_end|>",
         )
     )
 )

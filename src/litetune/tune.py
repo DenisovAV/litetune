@@ -2360,6 +2360,14 @@ def main() -> int:
             re.escape(container),
             "|".join(re.escape(name) for name in target_modules),
         )
+    elif spec.get("lora_attention_scoped"):
+        # An adapter on a family whose attention output shares its name with
+        # another layer's (LFM2's `out_proj`, in its short convolutions too):
+        # only the projections under `self_attn` have slots in the base, so only
+        # they are adapted (`lora.ATTENTION_SCOPED_TARGETS_RE` reads this back).
+        target_modules = r"(?:.*\.)?self_attn\.(%s)" % "|".join(
+            re.escape(name) for name in target_modules
+        )
     matched_modules: list[str] | None = None
     match_note = None
     if spec["method"] == "lora":
@@ -3142,6 +3150,17 @@ class TuneRequest:
     resume: bool = field(default=False, kw_only=True)
 
     @property
+    def attention_scoped(self) -> bool:
+        """Whether the adapter is scoped to `self_attn`: on a family whose attention
+        names are another layer's too (`models.ModelRules.lora_attention_names`)."""
+        rules = models.identify(self.model) if self.delivery == "adapter" else None
+        return bool(
+            rules is not None
+            and rules.lora_attention_names
+            and tuple(self.lora_targets) == rules.lora_attention_names
+        )
+
+    @property
     def resolved_adapter_targets(self) -> str:
         """The adapter's target set: the one asked for, else the family's default."""
         return self.adapter_targets or default_adapter_targets(self.model)
@@ -3157,7 +3176,9 @@ class TuneRequest:
                     f"--delivery adapter ships a LoRA adapter, and --method {self.method} trains "
                     "none; pass --method lora"
                 )
-            if tuple(self.lora_targets) not in (DEFAULT_LORA_TARGETS, ADAPTER_LORA_TARGETS):
+            family = models.identify(self.model)
+            own = (family.lora_attention_names,) if family and family.lora_attention_names else ()
+            if tuple(self.lora_targets) not in (DEFAULT_LORA_TARGETS, ADAPTER_LORA_TARGETS, *own):
                 raise TuneError(
                     "--delivery adapter adapts "
                     f"{', '.join(ADAPTER_LORA_TARGETS)} (--adapter-targets attention) or all "
@@ -3177,10 +3198,26 @@ class TuneRequest:
                     else ADAPTER_LORA_TARGETS
                 ),
             )
+            rules = models.identify(self.model)
+            if (
+                self.resolved_adapter_targets == "attention"
+                and rules is not None
+                and rules.lora_attention_names
+            ):
+                # The base's q, k, v and o slots under this family's own names
+                # (`models.ModelRules.lora_attention_names`).
+                object.__setattr__(self, "lora_targets", rules.lora_attention_names)
         elif self.adapter_targets not in (None, "attention"):
             # `attention` alone passes: it was the default until the seven
             # projections became one, and a merged run's command line may carry it.
             raise TuneError("--adapter-targets is read only with --delivery adapter")
+        elif tuple(self.lora_targets) == DEFAULT_LORA_TARGETS:
+            # A family whose layers are not named as the seven projections are
+            # (`models.ModelRules.lora_targets`) is adapted under its own names, or
+            # the run would adapt a fraction of the model and say it adapted the set.
+            rules = models.identify(self.model)
+            if rules is not None and rules.lora_targets:
+                object.__setattr__(self, "lora_targets", rules.lora_targets)
         if self.prompt_mode is not None and not isinstance(self.prompt_mode, PromptMode):
             raise TuneError(
                 f"prompt_mode must be a PromptMode, got {self.prompt_mode!r}. The two conventions "
@@ -3308,6 +3345,7 @@ class TuneRequest:
             # prompt mode, so a run says what it is about to adapt while there
             # is still something to do about it.
             "lora_container": lora_container,
+            **({"lora_attention_scoped": True} if self.attention_scoped else {}),
             "dtype": dtype.dtype,
             "dtype_source": dtype.source,
             "attn_implementation": self.attn_implementation,
@@ -4787,6 +4825,16 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
             f"{rules.lora_container_reason}. The projection set is unchanged, so this run is "
             f"comparable with the other families here; an unscoped run on this checkpoint would "
             f"not be"
+        )
+    if (
+        request.method == "lora"
+        and rules is not None
+        and rules.lora_targets
+        and tuple(request.lora_targets) == rules.lora_targets
+    ):
+        result.limitation(
+            f"LoRA adapted {', '.join(rules.lora_targets)}, this family's own names, not the "
+            f"seven projections the other families are adapted under: {rules.lora_targets_reason}"
         )
 
     # -- where will this run? -----------------------------------------------

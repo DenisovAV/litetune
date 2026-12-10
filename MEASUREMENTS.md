@@ -7,7 +7,8 @@ section after them is another family: `gemma-3-270m-it` with the second scorer,
 `gemma-4-E2B-it`, converted from its base weights and then fine-tuned,
 `Qwen3-0.6B`, the first that is not a Gemma, `gemma-3-1b-it`, the other size one export rule claims, and
 `Qwen2.5-0.5B-Instruct`, the one checkpoint here on which channelwise four bits
-produced a score. Then `functiongemma-270m-it` again, measured through the
+produced a score, then the larger Qwen sizes, Granite 4.1, MiniCPM5, Qwen 3.5 and
+LiquidAI's `LFM2.5-350M`. Then `functiongemma-270m-it` again, measured through the
 runtime's tool path the way an application calls it, `gemma-3-270m-it` and
 `Qwen2.5-0.5B-Instruct` trained to answer with JSON a schema describes, and
 `gemma-3-270m-it` trained to choose one of an application's options rather
@@ -1825,6 +1826,143 @@ driver, not an app.
 `linear_attention`, whose projections are not among the seven names `tune`
 targets. The adapter covers every layer's MLP and those six layers' attention:
 96 modules on both sizes.
+
+## LiquidAI LFM2.5
+
+`LiquidAI/LFM2.5-350M`, 354,483,968 parameters, run on 2026-12-10 with the code
+that first claims it in the `lfm2.5` rule: the banking77 table with the tree that
+became commit d7f1409, the ONNX, LoRA-file and decision runs with the trees that
+became e056a2b and 93f58b9. The banking77 run named no revision and its record
+says none; it read the only snapshot in its cache, `9921cd4d`, which the LoRA-file
+and decision runs pinned. On an Apple M5 Pro Mac mini: training on its GPU (MPS,
+`--dtype float32` given on the command line), every conversion and every candidate
+on its CPU, the banking77 references on its CPU (`LITETUNE_DEVICE=cpu`). Training environment `torch==2.5.1`,
+`transformers==5.16.1`, `peft==0.20.0`; export environment `litert-torch-nightly`
+0.10.0.dev20260926, litert-lm-builder 0.18.0; candidates on litert-lm 0.20.0.
+
+The task, the rows and the scorer are the banking77 runs': the same 2,400
+training and 600 held-out rows of split `0c7505b2b6f69ab1` (`prepare` with this
+model's tokenizer wrote the same two files, content `c556354c…` and `11d96ea6…`),
+LoRA α32, rank 16, lr 2e-4, one epoch, batch 8 as microbatches of 1,
+`max_seq_length` 256, `--scorer exact-text`, prompt mode `runtime_rendered`. 92
+modules adapted, 5,996,544 trained parameters, final loss 0.3652, 393 s. On all
+four verifies the runtime and the reference rendered identical token ids on all
+600 prompts.
+
+| | float | fp32 (`none`) | fp16 (`weight_only_wf16_afp32`) | int8 (`dynamic_wi8_afp32`) | int4 (`dynamic_wi4b32_emb8_afp32`) |
+|---|---|---|---|---|---|
+| LFM2.5-350M, fine-tuned | **0.7383** ±0.0352 | 0.7383 ±0.0352 | 0.7383 ±0.0352 | 0.7450 ±0.0349 | 0.7000 ±0.0367 |
+| Cost of conversion | — | 0.0000 *(0 discordant)* | 0.0000 *(0 discordant)* | −0.0067 ±0.0122 *(unresolved, 14 discordant)* | **+0.0383** ±0.0242 *(resolved, 55 discordant)* |
+| Same answer as the float model | — | 600 of 600 | 600 of 600 | 578 of 600 | 510 of 600 |
+
+Sizes 1,688,784,772, 845,844,576, 431,804,336 and 270,831,536 bytes, each exported
+in 41-57 s; each verify took 10 to 12 minutes. The untuned base was not scored.
+
+**LoRA adapts LFM2's own names.** Of the seven projections `tune` adapts on the
+other families, LFM2 has only `q_proj`, `k_proj` and `v_proj`, and only in its 6
+attention layers; its 10 short-convolution layers project through `in_proj` and
+`out_proj`, its attention through `out_proj`, every MLP through `w1`, `w2` and
+`w3`. The rule names those eight, which is what peft's `all-linear` -- Liquid
+AI's own recipe -- resolves to: 92 modules on the 350M. The convolution itself
+is not adapted.
+
+**The template is LiteRT-LM's.** The checkpoint's own chat template calls
+`.get()` on a message, which LiteRT-LM's MiniJinja does not take, so behind the
+text-parts block it fails every single-turn case. LiteRT-LM v0.20.0's
+`models/lfm2/chat_template.jinja` rendered all 96 single-turn cases as the
+checkpoint's own (`chat_template.source` `canonical`; `ba551d58…` is the digest of
+the checkpoint's template, and every bundle carries the packaged one, `7f0e82ec…`
+with its comment), and every bundle passed the conversation check after export.
+The bundle's side of both checks is rendered by the export environment's Jinja2
+configured as LiteRT-LM's MiniJinja, not by LiteRT-LM; on every verify the runtime's
+own prompt ids were the reference's. Past the first turn the two templates part:
+an earlier reply keeps its `<think>` block in LiteRT-LM's and loses it in the
+checkpoint's, and a reply with tool calls puts the calls before its text, writes the
+arguments as JSON sorted by name and brackets a tool response, where the
+checkpoint's puts the text first and writes Python-style arguments in their order
+(`tests/test_lfm.py`, rendered the same two ways). Single-message prompts, which is
+what litetune trains and measures, render alike. There is one BOS: training and
+the reference render the turn with `<|startoftext|>` and tokenise it without adding
+another (the first held-out prompt, 45 ids, one of them id 1), the runtime renders
+with an empty `bos_token` and puts the start token in front, and it prefilled 45
+tokens for that prompt. The exporter has no `lfm2` case and types the bundles
+`generic_model`; their start token is `<|startoftext|>`.
+
+**One Engine for every prompt answers as an Engine per prompt does.** LFM2's
+short convolutions carry state from token to token, as Qwen 3.5's
+linear-attention layers do (above). The int8 file through `verify`'s driver on one
+Engine for all 600 held-out prompts, and again with an Engine per prompt (a
+private copy of the rule with `engine_per_prompt_reason` set), gave the same
+text on all 600, on litert-lm 0.20.0, which carries LiteRT-LM's fix for #3165
+(e1f86b05). The rule therefore gives `verify` no Engine per prompt. An Engine
+took 0.048 s to load, median.
+
+**The same checkpoint as ONNX folders.** `convert onnx` (onnxruntime-genai 0.20.0's
+builder, `onnx-export` environment) built all ten folders it builds -- fp32, fp16,
+int8 and int4 for the CPU, CUDA and WebGPU, less `cuda-fp32` and `cpu-fp16` --
+and its probe rendered one message through each folder's
+template as transformers does, text and ids. `verify` of the CPU folders on
+onnxruntime-genai 0.20.0, against the same float reference and rows:
+
+| | fp32 | int8 | int4 |
+|---|---|---|---|
+| LFM2.5-350M, `cpu-*` | 0.7383 ±0.0352 | 0.7417 ±0.0350 | 0.7533 ±0.0345 |
+| Cost of conversion | 0.0000 *(0 discordant)* | −0.0033 ±0.0065 *(unresolved, 4 discordant)* | −0.0150 ±0.0188 *(unresolved, 33 discordant)* |
+| Same answer as the float model | 600 of 600 | 595 of 600 | 549 of 600 |
+
+Folders of 1,455,587,713, 512,155,703 and 299,605,673 bytes. On every verify the
+runtime and the reference rendered identical token ids on all 600 prompts. The CUDA
+and WebGPU folders were built, not run.
+
+**A LoRA file on one base, attention only.** LiteRT-LM 0.20.0 names LoRA inputs
+for attention q, k, v and o only, and 10 of LFM2.5-350M's 16 layers are short
+convolutions, so `convert litertlm --lora-slots 16` gave the base slots on the 6
+attention layers (`out_proj` in the `o` slot) and none elsewhere, and `tune
+--delivery adapter` trained those 24 modules alone, 688,128 parameters, on the same
+2,400 rows (300 s on the Mac's GPU). The int8 base is 431,735,598 bytes, the file
+2,818,048. The slot check passed; the file moved the runtime's probe by 11.79 nats
+against 0.0 without it; with it the float32 base was within 7.91e-05 nats of the
+float32 merged reference on its own completions, on 4 held-out rows (verify scores
+those on an Engine per completion for this family: `rewind_refused_reason`, below,
+which its manifest records).
+
+| | float (merged in float32) | int8 base + LoRA file |
+|---|---|---|
+| LFM2.5-350M, attention-only adapter | **0.5867** ±0.0394 | 0.5817 ±0.0395 |
+| Cost of conversion | — | +0.0050 ±0.0157 *(unresolved, 23 discordant)* |
+
+552 of 600 answers were the float model's. The adapter trains 24 of the merged run's
+92 modules, 688,128 of its 5,996,544 parameters, and scored 0.5867 against the merged
+run's 0.7383 on the same rows;
+that is two trainings, not a conversion cost, and no interval is computed between them.
+
+**A decision: scored on an Engine per option, not by rewinding.** E5's emotion
+question with six options, from the "Every family on emotion" rows and flags (16,000
+training, 2,000 calibration and 2,000 held-out rows; `tune --decision`, LoRA, two
+epochs; int8 candidate on 300 rows on one thread, which `verify` chose on this
+SME2 CPU where four were asked; `fp32` bundle as the float twin),
+trained on the Mac's GPU in two legs (stopped at step 2,000 of 4,000 and resumed
+from its checkpoint with the same training script), 5,996,544 trained parameters.
+
+| scored by | verify | reference accuracy, 2,000 rows | runtime accuracy, 300 rows | top option the reference's | answer the reference's | mean KL | ms per decision, median | float twin, largest per-token difference |
+|---|---|---|---|---|---|---|---|---|
+| rewinding one session | **failed_harness** | 0.9295 | 0.9500 | 0.9867 | 0.9800 | 1.07e-02 | 249.0 | 6.67e+00 |
+| an Engine per option | passed | 0.9295 | 0.9567 | 0.9967 | 0.9933 | 6.18e-04 | 9257.3 | 9.97e-05 |
+
+The first reference ran on the CPU, the second on the Mac's GPU; both gave 0.9295.
+Rewinding failed on the float twin, every option of its four rows: LiteRT-LM v0.20.0
+zeroes the short-convolution state for a new sequence and a rewind to step 0
+(e1f86b05) and, as that commit says, not for a rewind to a later step, which option
+scoring is. The `lfm2.5` rule therefore sets `rewind_refused_reason`, and verify
+scores each option, and a LoRA file's twin, on an Engine of its own (1,813 Engine loads
+here), while generation keeps one Engine. The abstain threshold was certified on both
+runs (0.6240). `bundle` wrote the section into the passing file.
+
+**The 1.2B Instruct exports; nothing more was run on it.** `LiquidAI/LFM2.5-1.2B-Instruct`
+@ `b9d816ab`, untuned, through `convert litertlm --recipe int8` with no training record:
+LiteRT-LM's template was offered on the checkpoint's template digest (the 350M's bytes)
+and chosen, the conversation check held, and the bundle is 1,319,423,920 bytes (162 s).
+It was not tuned or verified.
 
 ## What four bits cost
 

@@ -901,8 +901,8 @@ def _add_tune(sub) -> None:
             "with --delivery adapter: all (the default) trains the seven projections, for a base "
             "with MLP slots, which convert litertlm --lora-slots exports by default; attention "
             "trains q, k, v and o, which fit any slotted base, including one exported with "
-            "--lora-slot-targets attention. Gemma 4 E2B's base is attention-only: its default "
-            "is attention, and all is refused"
+            "--lora-slot-targets attention. Gemma 4 E2B's and LFM2.5's bases are attention-only: "
+            "their default is attention, and all is refused"
         ),
     )
     tune.add_argument(
@@ -910,7 +910,7 @@ def _add_tune(sub) -> None:
         choices=list(DELIVERIES),
         help=(
             "default merged. adapter: adapt the seven projections (q, k, v and o with "
-            "--adapter-targets attention, and on Gemma 4 E2B) and keep the adapter for "
+            "--adapter-targets attention, and on Gemma 4 E2B and LFM2.5) and keep the adapter for "
             "LiteRT-LM's session-level "
             "LoRA (convert litertlm --lora-slots builds the base). Pass --revision: "
             "convert litertlm --for-base requires the revision the base was exported from"
@@ -1243,7 +1243,8 @@ def _add_convert(sub) -> None:
             f"{list(SLOT_RANKS)}; {DEFAULT_SLOT_RANK} matches tune's --lora-rank). --model is "
             "the Hub id the adapters are trained on; a tuned checkpoint is refused. FunctionGemma "
             "and Gemma 3 270M/1B export through litert-torch's Gemma 3 builder; Qwen 3, Qwen 2.5, "
-            "MiniCPM5, Qwen 3.5 and Gemma 4 E2B through export_hf, as convert litertlm does, with "
+            "MiniCPM5, Qwen 3.5, LFM2.5 and Gemma 4 E2B through export_hf, as convert litertlm "
+            "does, with "
             "the slots added in its process (Gemma 4 E2B's base also carries the vision and audio "
             "encoders). "
             "0: the same exporter without slots, for a tuned checkpoint too: the merged twin a "
@@ -1258,7 +1259,8 @@ def _add_convert(sub) -> None:
             "names, and the MLP's gate, up and down under attention slot names with indices past "
             "the last layer, which a stock LiteRT-LM 0.20.0 binds by name and size (undocumented; "
             "recorded in the base's litetune.lora_base section); attention gives the four alone. "
-            "Gemma 4 E2B is attention-only: its default is attention, and all is refused"
+            "Gemma 4 E2B and LFM2.5 are attention-only: their default is attention, and all is "
+            "refused"
         ),
     )
     convert.add_argument(

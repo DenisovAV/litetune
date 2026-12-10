@@ -4153,3 +4153,21 @@ def test_a_minicpm5_bundle_must_carry_the_start_token_its_turns_were_checked_wit
     assert (export.check.outcome is Outcome.PASSED) is passes, export.check.detail
     if not passes:
         assert f"carries the start token {carried!r}" in export.check.detail
+
+
+def test_an_lfm_export_packs_litert_lms_template(toolchain, qwen_request, tmp_path):
+    """LFM2.5-350M's own template, with no training record: offered LiteRT-LM's LFM2
+    template on its digest, chosen because its single turns render alike, the BOS the
+    exporter will write predicted."""
+    toolchain.chat_template = (
+        Path(__file__).parent / "fixtures" / "lfm2.5-350m-9921cd4.chat_template.jinja"
+    ).read_text(encoding="utf-8")
+    toolchain.special_tokens = {"bos_token": "<|startoftext|>", "eos_token": "<|im_end|>"}
+    toolchain.start_token_embedded = "<|startoftext|>"
+    result = run_export(qwen_request(model="LiquidAI/LFM2.5-350M"))
+
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert result.chat_template is not None
+    assert result.chat_template.source == "canonical"
+    assert result.chat_template.canonical == models.LFM2_CANONICAL_TEMPLATE
+    assert result.chat_template.start_token == "<|startoftext|>"

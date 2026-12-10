@@ -155,7 +155,8 @@ class Size:
 # Each claimed by `models.RULES`'s patterns for its family. The shapes are from config.json of:
 # google/gemma-3-270m-it (ac82b4e), a gemma-3-1b-it tuned by litetune (the run MEASUREMENTS.md
 # reports for Gemma 3 1B), Qwen/Qwen3-0.6B (c1899de), Qwen/Qwen3-1.7B (70d244c),
-# Qwen/Qwen2.5-0.5B-Instruct (7ae5576) and Qwen/Qwen2.5-1.5B-Instruct (main, read 2026-12-06).
+# Qwen/Qwen2.5-0.5B-Instruct (7ae5576) and Qwen/Qwen2.5-1.5B-Instruct (main, read 2026-12-06),
+# LiquidAI/LFM2.5-350M (9921cd4) and LiquidAI/LFM2.5-1.2B-Instruct (b9d816a, read 2026-12-10).
 SIZES: Final[tuple[Size, ...]] = (
     Size("gemma-3-text", "gemma-3-270m", r"gemma-?3-270m", "gemma3_text", 640, 18),
     Size("gemma-3-text", "gemma-3-1b", r"gemma-?3-1b", "gemma3_text", 1152, 26),
@@ -163,10 +164,12 @@ SIZES: Final[tuple[Size, ...]] = (
     Size("qwen-3", "Qwen3-1.7B", r"qwen-?3-1-7b", "qwen3", 2048, 28),
     Size("qwen-2.5", "Qwen2.5-0.5B-Instruct", r"qwen-?2-5-0-5b-instruct", "qwen2", 896, 24),
     Size("qwen-2.5", "Qwen2.5-1.5B-Instruct", r"qwen-?2-5-1-5b-instruct", "qwen2", 1536, 28),
+    Size("lfm2.5", "LFM2.5-350M", r"lfm-?2-5-350m", "lfm2", 1024, 16),
+    Size("lfm2.5", "LFM2.5-1.2B-Instruct", r"lfm-?2-5-1-2b-instruct", "lfm2", 2048, 16),
 )
 ACCEPTED: Final = (
     "gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B, "
-    "Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct"
+    "Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, LFM2.5-350M and LFM2.5-1.2B-Instruct"
 )
 # A family named, at a size `SIZES` does not hold.
 FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
@@ -174,6 +177,7 @@ FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
         "gemma-3-text": r"gemma-?3(?![\d])",
         "qwen-3": r"qwen-?3(?!-?5(?![\d]))(?![\d])",
         "qwen-2.5": r"qwen-?2-5",
+        "lfm2.5": r"lfm-?2-5",
     }
 )
 
@@ -191,6 +195,12 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "a Qwen2.5-0.5B-Instruct tuned on banking77, 600 held-out rows, fp32 the same text "
             "as the float reference on every row, int8 cost -0.0017 ±0.0057, unresolved; the "
             "1.5B was not measured on this path"
+        ),
+        "lfm2.5": (
+            "measured through convert onnx and verify (2026-12-10, MEASUREMENTS.md): "
+            "a LFM2.5-350M tuned on banking77, 600 held-out rows, fp32 the same answer as the "
+            "float reference on every row, int8 cost -0.0033 ±0.0065 and int4 -0.0150 ±0.0188, "
+            "both unresolved; the 1.2B Instruct was not measured on this path"
         ),
         "qwen-3": (
             "measured with onnxruntime-genai 0.20.0's builder and runtime (2026-12-06): "

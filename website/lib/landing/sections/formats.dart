@@ -99,30 +99,34 @@ class Formats extends StatelessComponent {
       'a .lora.tflite adapter, which LiteRT-LM attaches per '
       'session to one shared .litertlm base: text, JSON by a schema and '
       'decisions for '
-      'FunctionGemma 270M, Gemma 3 270M/1B, Qwen3, Qwen2.5, MiniCPM5, Qwen3.5 '
-      'and Gemma 4 E2B, tool calls through the runtime for FunctionGemma, '
+      'FunctionGemma 270M, Gemma 3 270M/1B, Qwen3, Qwen2.5, MiniCPM5, Qwen3.5, '
+      'LFM2.5 (attention only) and Gemma 4 E2B (attention only), tool calls '
+      'through the runtime '
+      'for FunctionGemma, '
       'pictures and audio clips for Gemma 4 E2B';
 
   /// What `convert onnx` writes, for which families and where it runs
   /// (docs/formats.md, *An ONNX folder for onnxruntime-genai*): the builder's folder,
   /// one per execution provider (`onnx_convert.EXECUTION_PROVIDERS`) and recipe,
   /// fp32, fp16, int8 or int4, every recipe built for each provider it works
-  /// on (`cuda-fp32` and `cpu-fp16` are not); the six sizes
+  /// on (`cuda-fp32` and `cpu-fp16` are not); the eight sizes
   /// `onnx_convert.SIZES` takes, every other size and family refused, so every
-  /// size is named; the two models MEASUREMENTS.md reports this path on, by
+  /// size is named; the three models MEASUREMENTS.md reports this path on, by
   /// name only.
   /// `/llms.txt` says the same.
   static const onnx =
       'an ONNX Runtime GenAI folder per execution provider (CPU, CUDA, '
       'WebGPU), fp32 to int4 where that provider runs it, for Gemma 3 '
-      '270M/1B, Qwen3 0.6B/1.7B and Qwen2.5 0.5B/1.5B Instruct, measured on '
-      'Gemma 3 270M and Qwen2.5 0.5B Instruct';
+      '270M/1B, Qwen3 0.6B/1.7B, Qwen2.5 0.5B/1.5B Instruct and LFM2.5 '
+      '350M/1.2B Instruct, measured on Gemma 3 270M, Qwen2.5 0.5B Instruct '
+      'and LFM2.5 350M';
 
   /// The families `convert litertlm` exports. `/llms.txt` lists the same line.
   static const models =
       'Gemma 3 (text), Gemma 4 E2B/E4B, Qwen3 0.6B/1.7B, '
       'Qwen2.5 0.5B/1.5B Instruct, Qwen3.5, MiniCPM5 1B, Granite 4.1 3B, '
-      'FunctionGemma, and EmbeddingGemma 2 as a decider';
+      'LFM2.5 350M/1.2B Instruct, FunctionGemma, and EmbeddingGemma 2 as a '
+      'decider';
 
   @override
   Component build(BuildContext context) {

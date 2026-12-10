@@ -71,6 +71,11 @@ FORMAT_VERSION = 1
 
 PROJECTIONS = ("q", "k", "v", "o")
 PEFT_PROJECTIONS = {"q": "q_proj", "k": "k_proj", "v": "v_proj", "o": "o_proj"}
+# LFM2's attention writes its output through `out_proj` (transformers 5.16.1,
+# modeling_lfm2.py, Lfm2Attention), which the runtime's `o` slot carries on its
+# base (`models.ModelRules.lora_attention_names`); its short-convolution layers
+# have an `out_proj` too, which no slot carries, so an adapter on these names is
+# scoped to `self_attn` (`ATTENTION_SCOPED_TARGETS_RE`).
 
 # MLP slots. The runtime has no name for them: `kLoRAInputNamePattern` admits
 # `lora_atten_{q,k,v,o}_{a,b}_prime_weight_<digits>` and nothing else, and
@@ -138,14 +143,17 @@ def check_slot_rank(rank: int) -> int:
 # self_attn.{q,k,v,o}_proj. Gemma 3 names its layers sliding_attention and
 # full_attention, both attention; Qwen 3.5 interleaves linear_attention layers,
 # a gated delta net projecting through in_proj_* and out_proj, which have none
-# (transformers 5.16.1, modeling_qwen3_5.py, Qwen3_5DecoderLayer).
+# (transformers 5.16.1, modeling_qwen3_5.py, Qwen3_5DecoderLayer). LFM2 interleaves
+# `conv` layers, a short convolution between in_proj and out_proj, which have none
+# either (modeling_lfm2.py, Lfm2DecoderLayer builds `conv` where the layer type is
+# not full_attention).
 FULL_ATTENTION = "full_attention"
 # Gemma 4's text decoder, whose full-attention layers have their own head size
 # (`_gemma4_full_layers`); 512 is `Gemma4TextConfig`'s default for it.
 GEMMA4_TEXT_MODEL_TYPES = frozenset({"gemma4_text"})
 GEMMA4_GLOBAL_HEAD_DIM_DEFAULT = 512
 ATTENTION_LAYER_TYPES = frozenset({FULL_ATTENTION, "sliding_attention"})
-NO_ATTENTION_LAYER_TYPES = frozenset({"linear_attention"})
+NO_ATTENTION_LAYER_TYPES = frozenset({"linear_attention", "conv"})
 # Text-decoder model types whose q_proj writes the query and an output gate,
 # 2 * num_attention_heads * head_dim wide. transformers 5.16.1's Qwen3_5Attention
 # sizes it so unconditionally (modeling_qwen3_5.py, `num_attention_heads *
@@ -565,6 +573,7 @@ def check_adapter_config(
     slot_targets: Sequence[str] = PROJECTIONS,
     *,
     mlp_refused: str = "",
+    attention_names: Sequence[str] = (),
 ) -> PeftAdapter:
     """The adapter's rank and scale, or a refusal naming every reason.
 
@@ -577,6 +586,9 @@ def check_adapter_config(
     `mlp_refused`: why the base's family takes no MLP slots
     (`models.ModelRules.lora_mlp_refused`), empty where it does; it decides
     which way out a refused seven-projection adapter is told.
+    `attention_names`: the family's own names for q, k, v and o
+    (`models.ModelRules.lora_attention_names`), empty for the usual four; an
+    adapter on any other family's names is refused.
     """
     reasons: list[str] = []
     if str(config.get("peft_type", "")).upper() != "LORA":
@@ -599,8 +611,12 @@ def check_adapter_config(
         # (`ModelRules.lora_container`) with exactly this regex; the names in it
         # are the projections trained, and the keys peft writes say which layers.
         targets = scoped["names"].split("|")
+    elif isinstance(targets, str) and (attention := ATTENTION_SCOPED_TARGETS_RE.fullmatch(targets)):
+        # `tune` scopes an adapter to `self_attn` where the attention's names are
+        # another layer's too (LFM2's `out_proj`), with exactly this regex.
+        targets = attention["names"].split("|")
     # Attention alone fits any base; attention and the MLP need a base with MLP slots.
-    allowed = [set(PEFT_PROJECTIONS.values())]
+    allowed = [set(attention_names) if attention_names else set(PEFT_PROJECTIONS.values())]
     if tuple(slot_targets) == ALL_TARGETS:
         allowed.append(set(PEFT_NAMES.values()))
     trained: tuple[str, ...] = PROJECTIONS
@@ -655,9 +671,24 @@ SCOPED_TARGETS_RE = re.compile(
 )
 
 
+# `tune --delivery adapter`'s `target_modules` on a family whose attention
+# projections share a name with another layer's (`models.ModelRules.
+# lora_attention_names`): `(?:.*\.)?self_attn\.(<name>|<name>...)`.
+ATTENTION_SCOPED_TARGETS_RE = re.compile(
+    r"\(\?:\.\*\\\.\)\?self_attn\\\.\((?P<names>[a-z_]+(?:\|[a-z_]+)*)\)"
+)
+
+
+def attention_scoped_targets(names: Sequence[str]) -> str:
+    """The `target_modules` regex that reaches `names` under `self_attn` and nowhere else."""
+    return r"(?:.*\.)?self_attn\.({})".format("|".join(re.escape(n) for n in names))
+
+
+# `out` is LFM2's o, under `self_attn` only.
 PEFT_KEY_RE = re.compile(
-    r"^(?P<prefix>.*?)\.(?P<layer>\d+)\.(?:self_attn|mlp)\."
-    r"(?P<proj>[qkvo]|gate|up|down)_proj\.lora_(?P<half>[AB])\.weight$"
+    r"^(?P<prefix>.*?)\.(?P<layer>\d+)\."
+    r"(?:(?:self_attn|mlp)\.(?P<proj>[qkvo]|gate|up|down)|self_attn\.(?P<out>out))"
+    r"_proj\.lora_(?P<half>[AB])\.weight$"
 )
 
 
@@ -667,6 +698,7 @@ def peft_keys(
     targets: Sequence[str] = PROJECTIONS,
     attention_layers: Sequence[int] | None = None,
     kv_layers: Sequence[int] | None = None,
+    o_name: str = "o_proj",
 ) -> dict[tuple[str, str, int], str]:
     """Each `(projection, half, layer)` to its safetensors key, or a refusal.
 
@@ -683,8 +715,15 @@ def peft_keys(
         if match is None:
             strays.append(key)
             continue
+        name = match["out"] or match["proj"]
+        if name in ("o", "out") and f"{name}_proj" != o_name:
+            # The o slot is `o_name` on this family's base (`out_proj` on LFM2's):
+            # the other name is a projection the base has no slot for.
+            strays.append(key)
+            continue
         prefixes.add(match["prefix"])
-        found[(match["proj"], match["half"].lower(), int(match["layer"]))] = key
+        proj = "o" if name == "out" else name
+        found[(proj, match["half"].lower(), int(match["layer"]))] = key
     # Attention on the layers that have it (`AttentionGeometry.attention_layers`),
     # the MLP on every layer.
     attn = range(layers) if attention_layers is None else attention_layers

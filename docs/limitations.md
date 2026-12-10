@@ -93,25 +93,25 @@
   [The headline numbers](../MEASUREMENTS.md#the-headline-numbers),
   [A second family](../MEASUREMENTS.md#a-second-family-and-the-second-scorer) and
   [A fourth family](../MEASUREMENTS.md#a-fourth-family-and-the-first-that-is-not-gemma).
-- **Measured on twelve language models, all twelve fine-tuned here.**
+- **Measured on thirteen language models, all thirteen fine-tuned here.**
   `google/functiongemma-270m-it` with the tool-call scorer, and
   `google/gemma-3-270m-it`, `google/gemma-3-1b-it`, `Qwen/Qwen3-0.6B`,
   `Qwen/Qwen3-1.7B`, `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen2.5-1.5B-Instruct`,
   `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-2B`, `openbmb/MiniCPM5-1B`,
-  `ibm-granite/granite-4.1-3b` and `google/gemma-4-E2B-it` with `exact-text`, each with a conversion
+  `ibm-granite/granite-4.1-3b`, `LiquidAI/LFM2.5-350M` and `google/gemma-4-E2B-it` with `exact-text`, each with a conversion
   cost against its own float twin. `json-schema`, structured output, is measured on
   `google/gemma-3-270m-it` and `Qwen/Qwen2.5-0.5B-Instruct` alone, on one dataset
   ([Structured output](../MEASUREMENTS.md#structured-output-json-by-a-schema)). Only FunctionGemma also has a training gain:
   no banking77 run has an untuned base figure to subtract — Gemma 3 270M's base
   was run and refused to score, the 1B's and Qwen2.5 0.5B's scored 0.0000 on
   both sides, Qwen3 0.6B's never reached the base step at all, the Qwen3 1.7B
-  and Qwen2.5 1.5B runs did not score one, nor did the Qwen3.5, MiniCPM5 and
-  granite runs, and Gemma 4's tuned run records no
+  and Qwen2.5 1.5B runs did not score one, nor did the Qwen3.5, MiniCPM5,
+  granite and LFM2.5 runs, and Gemma 4's tuned run records no
   base figure either — and every one of those manifests
   records the gain as unavailable. `gemma-4-E2B-it` carries a second,
   earlier run as well: two conversions of its untouched base weights against
   the float reference, on prompts that list all 77 labels rather than the
-  prompts the tuned runs use, so that figure is not comparable with the eleven
+  prompts the tuned runs use, so that figure is not comparable with the twelve
   above it. Every headline candidate was evaluated on LiteRT-LM's CPU backend,
   and two Qwen3 artifacts also on a phone's CPU and GPU. EmbeddingGemma 2, an
   embedding model, is measured in sections of its own.
@@ -276,11 +276,41 @@ own (google-ai-edge/LiteRT-LM#3165). Gemma 4 exports once you name the variant
 to pass if you want to choose the template yourself. It carries two numbers
 the others do not: an earlier conversion cost measured on its untouched base
 weights, which used prompts listing all 77 labels and so does not sit beside
-the other eleven models' runs, and a comparison of two LoRA runs that differ only in
+the other twelve models' runs, and a comparison of two LoRA runs that differ only in
 which projections they adapt — the seven litetune names against the two peft
 would have chosen, which is 24 points apart. On a multimodal checkpoint
 litetune keeps a LoRA run inside the text tower; `tune` says so in its own
 output.
+
+## LiquidAI LFM2.5
+
+The rule claims `LiquidAI/LFM2.5-350M` and `LiquidAI/LFM2.5-1.2B-Instruct` by
+name; only the 350M is measured. Another LFM2 checkpoint (the -Base, -Thinking
+or -JP builds, LFM2, a VL model) matches no rule. Its LoRA runs adapt the eight
+linear projections Liquid AI's own recipe reaches (`q_proj`, `k_proj`, `v_proj`,
+`out_proj`, `in_proj`, `w1`, `w2`, `w3`), not the seven names the other families
+are adapted under, which LFM2 mostly does not have; the short convolutions
+themselves are not adapted. LoRA files on one base reach less of it: LiteRT-LM
+names LoRA inputs for attention only, so a base gets slots on the 6 attention
+layers of the 350M's 16 (q, k, v and `out_proj`) and none on the 10
+short-convolution layers or any MLP, and an adapter trains those 24 modules
+alone. On banking77 that adapter scored 0.5867 where the merged eight-projection
+run scored 0.7383 ([MEASUREMENTS.md](../MEASUREMENTS.md#liquidai-lfm25)).
+
+A decision scores its options on an Engine of its own each, because a rewound
+LiteRT-LM session keeps LFM2's short-convolution state: 9.3 s a decision on one
+thread of an Apple M5 Pro's CPU, where rewinding took 0.25 s and missed its float
+twin by 6.67 nats. An app has to score them the same way: the decision section
+`bundle` writes says so (`method` `fresh_engine`).
+
+The bundle's chat template is LiteRT-LM's, which renders a single message as the
+checkpoint's own does. Past the first turn they part: an earlier reply keeps its
+`<think>` block in the bundle's template and loses it in the checkpoint's, and a
+reply with tool calls is written in another order and spelling. Text and
+decisions are measured on it; rows with a JSON Schema take the same generation
+path and are accepted, but neither their plain nor their constrained run has been
+measured on this family, and, as on every family but FunctionGemma, its rule
+records no call format, so a tool call's completion is trained as written.
 
 ## Not built yet
 
