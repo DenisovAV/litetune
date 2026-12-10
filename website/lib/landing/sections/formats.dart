@@ -88,7 +88,7 @@ class Formats extends StatelessComponent {
       ' — fewer have been measured end to end than export; which, and how, is '
       'on ';
 
-  static const heading = 'Output formats: .litertlm, ONNX and .lora.tflite';
+  static const heading = 'Output formats';
 
   /// What `convert litertlm --for-base` writes (docs/formats.md, *LoRA files on
   /// one base*): an adapter trained with `tune --delivery adapter`, which
@@ -115,7 +115,7 @@ class Formats extends StatelessComponent {
   /// name only.
   /// `/llms.txt` says the same.
   static const onnx =
-      'an onnxruntime-genai folder per execution provider (CPU, CUDA, '
+      'an ONNX Runtime GenAI folder per execution provider (CPU, CUDA, '
       'WebGPU), fp32 to int4 where that provider runs it, for Gemma 3 '
       '270M/1B, Qwen3 0.6B/1.7B, Qwen2.5 0.5B/1.5B Instruct and LFM2.5 '
       '350M/1.2B Instruct, measured on Gemma 3 270M, Qwen2.5 0.5B Instruct '
@@ -133,17 +133,19 @@ class Formats extends StatelessComponent {
     return section(classes: 'row', [
       h2(classes: 'label', [Component.text(heading)]),
       div(classes: 'defs', [
-        _row('Output', [
+        _row('LiteRT-LM', [
           span(classes: 'mono', [Component.text('.litertlm')]),
-          Component.text(' — the format LiteRT-LM loads'),
+          Component.text(
+            ' — a whole model, or a small LoRA file (.lora.tflite) on one '
+            'shared .litertlm base',
+          ),
+        ]),
+        _row('ONNX Runtime GenAI', [
+          Component.text(
+            'An ONNX folder per execution provider: CPU, CUDA or WebGPU',
+          ),
           span(classes: 'qualifier', [
-            Component.text(' — with '),
-            span(classes: 'mono', [Component.text('convert onnx')]),
-            Component.text(', $onnx; with '),
-            span(classes: 'mono', [
-              Component.text('convert litertlm --for-base'),
-            ]),
-            Component.text(', $loraFile; the rows below are about .litertlm'),
+            Component.text(' — the rows below are about .litertlm'),
           ]),
         ]),
         _row('Platforms', [

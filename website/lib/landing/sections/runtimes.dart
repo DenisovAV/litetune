@@ -10,13 +10,10 @@ import '../../theme/brand.dart';
 /// whether the tool is relevant at all, so it sits above the install line.
 ///
 /// Two entries, one per `convert` subcommand: LiteRT-LM loads the `.litertlm`
-/// that `convert litertlm` writes, onnxruntime-genai the folder `convert onnx`
-/// writes. The second note names the CPU, CUDA and WebGPU because `convert
-/// onnx` writes one folder per execution provider
-/// (`onnx_convert.EXECUTION_PROVIDERS`), and `verify` runs a `cpu-*` folder
-/// with `--backend cpu` and a `cuda-*` or `webgpu-*` one with `--backend gpu`;
-/// it names the eight sizes `onnx_convert.SIZES` accepts (docs/formats.md, *An
-/// ONNX folder for onnxruntime-genai*). The `flutter_edge_ai` plugin is
+/// that `convert litertlm` writes, ONNX Runtime GenAI (the
+/// `onnxruntime-genai` package) the folder `convert onnx` writes. Both notes
+/// are one short line of the same shape; which sizes, providers and recipes
+/// each takes is under *Output formats* and on /docs/formats. The `flutter_edge_ai` plugin is
 /// deliberately NOT listed here: it embeds LiteRT-LM rather than being a
 /// runtime, and it appears under *Where to run it* instead.
 class RuntimesStrip extends StatelessComponent {
@@ -25,12 +22,7 @@ class RuntimesStrip extends StatelessComponent {
   /// Each runtime and the line under its name, in the order they show.
   static const runtimes = [
     ('LiteRT-LM', "Google's on-device LLM runtime"),
-    (
-      'onnxruntime-genai',
-      'Loads, on the CPU, CUDA or WebGPU, the folders convert onnx writes for '
-          'Gemma 3 270M/1B, '
-          'Qwen3 0.6B/1.7B, Qwen2.5 0.5B/1.5B Instruct, LFM2.5 350M/1.2B Instruct',
-    ),
+    ('ONNX Runtime GenAI', "Microsoft's on-device LLM runtime"),
   ];
 
   @override
@@ -80,8 +72,8 @@ class RuntimesStrip extends StatelessComponent {
       lineHeight: 1.em,
       color: Brand.ink,
     ),
-    // Capped so the onnxruntime-genai note, with its sizes, wraps under its
-    // name instead of pushing the strip into one wide row.
+    // Capped so a longer note wraps under its name instead of pushing the
+    // strip into one wide row.
     css('.runtime-note').styles(
       fontSize: 0.9.rem,
       color: Brand.muted,
