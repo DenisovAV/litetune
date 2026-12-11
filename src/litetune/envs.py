@@ -78,6 +78,17 @@ def env_cache_root() -> Path:
     return _cache_root()
 
 
+def litetune_cache_root() -> Path:
+    """Where litetune keeps what it measured and may reuse (not environments, which live under
+    `env_cache_root`): `LITETUNE_CACHE_DIR`, else `litetune` under the XDG cache home, the folder
+    `env_cache_root` defaults to a subfolder of. Copying this folder to another machine is how a
+    measurement made there is reused (`vla_verify`'s closed-loop reference)."""
+    override = os.environ.get("LITETUNE_CACHE_DIR")
+    if override:
+        return Path(override)
+    return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "litetune"
+
+
 def _cache_root() -> Path:
     override = os.environ.get("LITETUNE_ENV_DIR")
     if override:

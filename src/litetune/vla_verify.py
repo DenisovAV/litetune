@@ -793,12 +793,22 @@ def choose_render(given):
     """Set the rendering backend for this process: `given` as it is, or probed here.
 
     EGL on the first device robosuite can open, else OSMesa; both sides of the closed loop are
-    handed the listing run's choice, since pixels can differ between backends.
+    handed the listing run's choice, since pixels can differ between backends. MUJOCO_GL=osmesa
+    in the environment asks for OSMesa without trying EGL: a closed loop split across a GPU
+    machine and a CPU-only one (the reference cache) renders with the same software renderer on
+    both, where EGL would be the GPU on one and something else on the other.
     """
     if given is not None:
         apply_render(given["variables"])
         return {"variables": dict(given["variables"]), "probe": "given by the listing run"}
     tried = {}
+    if os.environ.get("MUJOCO_GL") == "osmesa":
+        out, error = probe(OSMESA_PROBE, {"MUJOCO_GL": "osmesa", "PYOPENGL_PLATFORM": "osmesa"})
+        if out is None:
+            raise RuntimeError(f"MUJOCO_GL=osmesa was asked for; OSMesa does not render: {error}")
+        variables = {"MUJOCO_GL": "osmesa", "PYOPENGL_PLATFORM": "osmesa"}
+        apply_render(variables)
+        return {"variables": variables, "probe": {"osmesa": {"asked": True, "rendered": True}}}
     out, error = probe(EGL_PROBE, {"MUJOCO_GL": "egl", "PYOPENGL_PLATFORM": "egl"})
     usable = json.loads(out) if out is not None else []
     tried["egl"] = {"usable_devices": usable, "error": error}
@@ -858,6 +868,59 @@ def write_libero_config(directory):
     return str(config)
 
 
+# hf-libero 0.1.5 ships no scene or object files: get_assets_path (libero/libero/__init__.py:68-95)
+# uses libero/libero/assets when present, which the wheel has not, else downloads the Hub dataset
+# lerobot/libero-assets into ~/.cache/libero/assets (utils/download_utils.py:109-161), and when the
+# download fails it prints a warning and returns the missing package path, so the failure surfaces
+# only as a FileNotFoundError on a scene XML once an episode builds its arena (measured: a cloud VM
+# with HF_HUB_OFFLINE=1, 2026-12-11). The five subdirectories are the ones
+# download_assets_from_huggingface lists (:137-138).
+LIBERO_ASSET_DIRS = (
+    "articulated_objects",
+    "stable_scanned_objects",
+    "turbosquid_objects",
+    "stable_hope_objects",
+    "scenes",
+)
+
+
+def libero_assets():
+    """Where LIBERO's assets are, downloaded now if they are not; stops when any is missing.
+
+    Runs in the listing, before any episode, with the call the arenas make, so the children
+    find what it put in place, and a machine that cannot get the assets (HF_HUB_OFFLINE, no
+    network) stops here rather than in every child after its policy has loaded.
+    """
+    from libero.libero import get_assets_path
+
+    path = os.path.abspath(get_assets_path())
+    missing = [
+        name
+        for name in LIBERO_ASSET_DIRS
+        if not os.path.isdir(os.path.join(path, name)) or not os.listdir(os.path.join(path, name))
+    ]
+    if missing:
+        offline = os.environ.get("HF_HUB_OFFLINE")
+        why = (
+            f"HF_HUB_OFFLINE={offline} is set, so it was not downloaded"
+            if offline
+            else "the download did not complete"
+        )
+        raise Stopped(
+            {
+                "error": (
+                    f"LIBERO's assets are not at {path}: missing or empty {', '.join(missing)}. "
+                    "hf-libero ships none and downloads the Hugging Face dataset "
+                    "lerobot/libero-assets into ~/.cache/libero/assets on first use; "
+                    f"{why}. Run once with network access, or put the dataset there."
+                ),
+                "libero_assets": path,
+                "missing": missing,
+            }
+        )
+    return path
+
+
 def tokenizer_step(preprocessor):
     for step in preprocessor.steps:
         if type(step).__name__ == "TokenizerProcessorStep":
@@ -880,6 +943,7 @@ def list_tasks(spec):
     from lerobot.policies import make_pre_post_processors
     from lerobot.sim.integrations.libero import TASK_SUITE_MAX_STEPS
 
+    assets = libero_assets()
     config = PreTrainedConfig.from_pretrained(spec["policy"])
     pre, _ = make_pre_post_processors(
         policy_cfg=config,
@@ -903,6 +967,7 @@ def list_tasks(spec):
         "mode": "tasks",
         "render": render,
         "libero_config": libero_config,
+        "libero_assets": assets,
         "cuda_available": bool(torch.cuda.is_available()),
         "torch_cuda_build": torch.version.cuda,
         # Each suite's episode step limit, from LeRobot's own table (lerobot 0.7.0
@@ -1211,14 +1276,32 @@ def threads_per_child(threads, children):
 CPUS_PER_CHILD = 3
 
 
+# Memory per child process, a bound and not a measurement of a child: one process holding
+# lerobot/smolvla_libero's torch policy and the LiteRT fp32 graph peaked at 9.1 GiB on macOS
+# arm64 (4.8 GiB with the int8 graph; ru_maxrss, ai-edge-litert 2.3.0, 2026-12-11), and a
+# child also holds LIBERO's MuJoCo env.
+MEMORY_PER_CHILD = 10 * 2**30
+
+
 def cpu_count():
     return os.cpu_count()
 
 
-def child_count(units, cpus):
-    """How many child processes: one per CPUS_PER_CHILD vCPUs, at least one, at most one per
-    unit of work."""
-    return max(1, min(units, (cpus or 0) // CPUS_PER_CHILD))
+def memory_bytes():
+    """This machine's physical memory, or None where the platform does not say."""
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (AttributeError, ValueError, OSError):
+        return None
+
+
+def child_count(units, cpus, memory=None):
+    """How many child processes: one per CPUS_PER_CHILD vCPUs and, when the memory is known,
+    one per MEMORY_PER_CHILD bytes, at least one, at most one per unit of work."""
+    count = (cpus or 0) // CPUS_PER_CHILD
+    if memory:
+        count = min(count, int(memory) // MEMORY_PER_CHILD)
+    return max(1, min(units, count))
 
 
 def pack_units(units, weights, children):
@@ -1472,7 +1555,7 @@ def merge_reports(spec, start, reports, seconds):
     }
 
 
-def assignment(spec, cpus):
+def assignment(spec, cpus, memory=None):
     """The side's (suite, task) units packed into child processes: {name: grouped units}.
 
     With tasks_per_suite, a unit is one task, weighted by its suite's step limit
@@ -1487,7 +1570,7 @@ def assignment(spec, cpus):
         units = [(suite, None) for suite in suites]
     limits = spec.get("step_limits") or {}
     weights = {suite: limits.get(suite) or 1 for suite in suites}
-    bins = pack_units(units, weights, child_count(len(units), cpus))
+    bins = pack_units(units, weights, child_count(len(units), cpus, memory))
     return {f"child-{k}": grouped(b, suites) for k, b in enumerate(bins) if b}
 
 
@@ -1521,9 +1604,11 @@ def rollouts(spec):
     render = choose_render(spec["render"])
     started = time.monotonic()
     cpus = cpu_count()
-    plan = assignment(spec, cpus)
+    memory = memory_bytes()
+    plan = assignment(spec, cpus, memory)
     threads = threads_per_child(spec["threads"], len(plan))
     start = side_start(spec, render, threads, len(plan))
+    start["memory_bytes"] = memory
     progress = spec.get("progress_out")
     if progress:
         append_progress(progress, start)
@@ -1653,6 +1738,11 @@ def run_child(spec):
             argv.append(task_ids_arg(ids))
         if spec["rename_map"]:
             argv.append(f"--rename_map={json.dumps(spec['rename_map'])}")
+        hw = spec.get("observation_hw")
+        if hw:
+            # The cameras rendered at the size the checkpoint declares (LeRobot's LIBERO default
+            # is 360x360, LiberoEnvConfig).
+            argv += [f"--env.observation_height={hw[0]}", f"--env.observation_width={hw[1]}"]
         current["suite"] = suite
         sys.argv = argv
         lerobot_eval.main()
@@ -2263,6 +2353,7 @@ DEVICE_FIELDS = (
     "gpu_name",
     "threads_per_child",
     "children",
+    "memory_bytes",
 )
 RENDERER_FIELDS = ("gl_vendor", "gl_renderer", "gl_unread", "render")
 
@@ -2295,15 +2386,20 @@ REFERENCE_ON_CPU = (
 )
 
 
-def device_problem(cuda_seen: bool, starts: Mapping[str, Mapping[str, Any] | None]) -> str | None:
+def device_problem(
+    cuda_seen: bool, starts: Mapping[str, Mapping[str, Any] | None], reused: bool = False
+) -> str | None:
     """Why the sides' devices cannot be measured as they ran, or None.
 
     The reference on the CPU where the listing's torch saw a GPU; or the two sides on different
-    devices, which would put device arithmetic into the success drop.
-    """
+    devices, which would put device arithmetic into the success drop. A reference reused from
+    the cache ran where it ran: a candidate on a CPU-only host is paired with it, and the
+    manifest's limitations say the devices differ."""
     reference = starts.get("reference")
     if cuda_seen and reference is not None and reference.get("device") == "cpu":
         return REFERENCE_ON_CPU
+    if reused:
+        return None
     devices = {side: s.get("device") for side, s in starts.items() if s is not None}
     if len(set(devices.values())) > 1:
         return f"the two sides ran their policies on different devices: {devices}"
@@ -2531,6 +2627,52 @@ def is_libero(split: VlaSplit) -> tuple[str | None, str]:
     )
 
 
+def declared_camera_shapes(config: Any) -> list[Any] | None:
+    """The cameras the policy's config.json declares (`input_features` of type VISUAL), each as
+    (channels, height, width) whichever order it is listed in: SmolVLA lists channels first
+    (`lerobot/smolvla_libero`: [3, 256, 256]), a GR00T checkpoint height x width x channels
+    ([256, 256, 3]). None when the config declares no camera."""
+    if not isinstance(config, Mapping):
+        return None
+    features = config.get("input_features")
+    if not isinstance(features, Mapping):
+        return None
+    shapes: list[Any] = []
+    for feature in features.values():
+        if not isinstance(feature, Mapping) or feature.get("type") != "VISUAL":
+            continue
+        shape = feature.get("shape")
+        if (
+            isinstance(shape, list)
+            and len(shape) == 3
+            and shape[-1] in (1, 3)
+            and shape[0] not in (1, 3)
+        ):
+            shape = [shape[2], shape[0], shape[1]]
+        shapes.append(shape)
+    return shapes or None
+
+
+def observation_hw(camera_shapes: Any) -> list[int] | None:
+    """The (height, width) every camera takes, from channels-first `camera_shapes`; None when
+    they are missing or not all one size."""
+    if not isinstance(camera_shapes, list) or not camera_shapes:
+        return None
+    sizes = set()
+    for shape in camera_shapes:
+        if not (
+            isinstance(shape, list)
+            and len(shape) == 3
+            and all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in shape)
+        ):
+            return None
+        sizes.add((shape[1], shape[2]))
+    if len(sizes) != 1:
+        return None
+    (size,) = sizes
+    return list(size)
+
+
 def camera_rename_map(camera_keys: Any) -> dict[str, str]:
     """LIBERO's camera observations onto the policy's camera keys, for lerobot-eval's --rename_map.
 
@@ -2741,6 +2883,190 @@ def processor_problem(folder: Path, policy: Path) -> tuple[str | None, list[str]
             return f"{name} beside the export differs from the reference's", compared
         compared.append(name)
     return None, compared
+
+
+# ---------------------------------------------------------------------------
+# The closed loop's reference side, kept for reuse
+# ---------------------------------------------------------------------------
+#
+# The reference side of the closed loop is the float policy in LIBERO, and it does not depend on
+# the candidate: every recipe of one policy is paired against the same 400 reference episodes. A
+# complete reference side is written to `reference_cache_dir()` under a key of everything that
+# decides its per-episode outcomes (`reference_key_fields`), before the candidate side starts,
+# and a later verify with the same key reuses it instead of running it again. Copying the cache
+# folder to another machine (LITETUNE_CACHE_DIR) is how a GPU machine's reference is paired with
+# candidates run on CPU-only machines. Nothing in the cache is ever deleted here.
+
+REFERENCE_CACHE_SCHEMA = "litetune.vla.closed-loop-reference/1"
+REFERENCE_CACHE_FOLDER = "vla-reference"
+# Changes when what the cache key leaves out changes the reference's outcome.
+REFERENCE_KEY_VERSION = 1
+REFERENCE_PRECISION = "float32, --policy.use_amp=false --tf32=false"
+REUSED_REFERENCE = (
+    "the reference side was not run now: its {episodes} episodes were reused from a complete "
+    "reference run made at {at} on {host} with the same key ({key}). A float policy on CUDA can "
+    "give different episodes from one run to the next, so a rerun could pair differently; and "
+    "the candidate's random draws are not the reference run's (another run, possibly another "
+    "machine, device or packing of tasks into processes), so the pairing is on the start state"
+)
+
+
+def reference_cache_dir() -> Path:
+    """Where complete reference sides are kept: `vla-reference` under litetune's cache root
+    (`envs.litetune_cache_root`, LITETUNE_CACHE_DIR when set)."""
+    return envs.litetune_cache_root() / REFERENCE_CACHE_FOLDER
+
+
+def _digests(root: Path, names: Sequence[str]) -> dict[str, str]:
+    return {name: _hex(hash_file(root / name)) for name in sorted(names)}
+
+
+def reference_key_fields(
+    *,
+    policy: Path,
+    processors: Sequence[str],
+    protocol: Mapping[str, Any],
+    listed: LiberoTasks,
+    listing_versions: Any,
+    render: Mapping[str, Any],
+    sim_env: StageEnvLike,
+    device: str,
+    threads: int | None,
+) -> dict[str, Any]:
+    """Everything that decides the reference side's per-episode outcomes, as a JSON object:
+    the policy's config and weights and its processor files by digest; the protocol (suites,
+    episodes per task, init states, hard reset, batch size, start seed and its rule, the camera
+    rename map, every task and its language, each suite's step limit, the precision); the
+    simulation environment (its name, pinned identity and the versions the listing read); the
+    rendering backend the listing chose (not its EGL device number); the reference's device, and
+    on the CPU its thread count; and the closed-loop code (litetune's version, the script's
+    digest, `REFERENCE_KEY_VERSION`). Not the candidate, and not the machine's name or size."""
+    keep: tuple[str, ...] = (
+        "suites",
+        "episodes_per_task",
+        "init_states",
+        "hard_reset",
+        "batch_size",
+        "start_seed",
+        "seed_source",
+        "rename_map",
+    )
+    # The rendered camera size, when the run sets one (`observation_hw`); a protocol without one
+    # renders at LeRobot's default and keys as it did before the field existed.
+    if protocol.get("observation_hw"):
+        keep = (*keep, "observation_hw")
+    return {
+        "policy": _digests(policy, (POLICY_CONFIG, POLICY_WEIGHTS)),
+        "processors": _digests(policy, processors),
+        "protocol": {
+            **{k: protocol.get(k) for k in keep},
+            "tasks": {
+                suite: [[task_id, language] for task_id, language, _ in rows]
+                for suite, rows in sorted(listed.tasks.items())
+            },
+            "step_limits": dict(sorted(listed.step_limits.items())),
+            "precision": REFERENCE_PRECISION,
+        },
+        "sim_env": {
+            "name": sim_env.name,
+            "identity": getattr(sim_env, "identity", None),
+            "versions": listing_versions,
+        },
+        # The backend, not which EGL device carries it: the device number differs between
+        # machines, and the renderer string both sides report is compared by RENDER_CHECK.
+        "render": {
+            k: v
+            for k, v in sorted(dict(render.get("variables") or {}).items())
+            if k != "MUJOCO_EGL_DEVICE_ID"
+        },
+        "device": {"device": device, "threads": threads if device == "cpu" else None},
+        "code": {
+            "litetune": __version__,
+            "closed_loop_script_sha256": hashlib.sha256(
+                CLOSED_LOOP_SCRIPT.encode("utf-8")
+            ).hexdigest(),
+            "key_version": REFERENCE_KEY_VERSION,
+        },
+    }
+
+
+def reference_key(fields: Mapping[str, Any]) -> str:
+    text = json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def reference_cache_path(key: str, root: Path | None = None) -> Path:
+    return (root if root is not None else reference_cache_dir()) / f"{key}.json"
+
+
+def load_reference(
+    fields: Mapping[str, Any], root: Path | None = None
+) -> tuple[dict[str, Any] | None, str | None]:
+    """The cached reference side for these key fields, or (None, why not) -- `why` is None for a
+    plain miss and a reason for an entry that is there and unusable."""
+    key = reference_key(fields)
+    path = reference_cache_path(key, root)
+    if not path.is_file():
+        return None, None
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return None, f"{path} could not be read ({type(exc).__name__}: {exc})"
+    if not isinstance(record, dict) or record.get("schema") != REFERENCE_CACHE_SCHEMA:
+        return None, f"{path} is not a {REFERENCE_CACHE_SCHEMA} record"
+    if record.get("key") != key or record.get("fields") != json.loads(json.dumps(fields)):
+        return None, f"{path} was written for other key fields"
+    report = record.get("report")
+    if not isinstance(report, dict) or not isinstance(report.get("episodes"), list):
+        return None, f"{path} holds no reference episodes"
+    if not isinstance(record.get("side_start"), dict) or not isinstance(
+        record.get("produced"), dict
+    ):
+        return None, f"{path} does not say where and how the reference ran"
+    return record, None
+
+
+def store_reference(
+    fields: Mapping[str, Any],
+    report: Mapping[str, Any],
+    timings: Any,
+    side_start: Mapping[str, Any],
+    root: Path | None = None,
+) -> tuple[Path | None, str | None]:
+    """Write a complete reference side under its key; never over an entry already there.
+    Returns (the path, None) or (None, why it was not written)."""
+    import datetime
+    import socket
+
+    key = reference_key(fields)
+    path = reference_cache_path(key, root)
+    if path.exists():
+        return None, f"{path} already holds this key; left as it is"
+    record = {
+        "schema": REFERENCE_CACHE_SCHEMA,
+        "key": key,
+        "fields": fields,
+        "produced": {
+            "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "host": socket.gethostname(),
+            "litetune": __version__,
+        },
+        "side_start": dict(side_start),
+        "timings": timings,
+        "report": dict(report),
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_name(f".{path.name}.{_os.getpid()}.partial")
+        partial.write_text(json.dumps(record), encoding="utf-8")
+        if path.exists():
+            partial.unlink()
+            return None, f"{path} appeared while this run wrote it; left as it is"
+        _os.replace(partial, path)
+    except OSError as exc:
+        logger.exception("could not write the reference cache entry %s", path)
+        return None, f"{path} could not be written: {type(exc).__name__}: {exc}"
+    return path, None
 
 
 # ---------------------------------------------------------------------------
@@ -3174,6 +3500,37 @@ def _not_closed(
     return finish(Status.UNMEASURED)
 
 
+def _cache_reference(
+    run: ScriptRun,
+    timings: Any,
+    start: Mapping[str, Any] | None,
+    expected: set[EpisodeKey],
+    key_fields: Callable[[str], dict[str, Any]],
+    reference_run: dict[str, Any],
+) -> None:
+    """Write the reference side just run to the cache when it is complete: it finished, said
+    where it ran, and holds every episode of the protocol. A partial side is never written."""
+    if start is None:
+        reference_run["cache_note"] = "not cached: the reference side wrote no side_start line"
+        return
+    problem = protocol_problem(run.report, "reference", expected)
+    if problem is not None:
+        reference_run["cache_note"] = f"not cached: {problem}"
+        return
+    try:
+        fields = key_fields(str(start.get("device")))
+    except (OSError, VlaError) as exc:
+        logger.exception("could not compute the reference's cache key")
+        reference_run["cache_note"] = f"not cached: no cache key: {type(exc).__name__}: {exc}"
+        return
+    path, why = store_reference(fields, run.report, timings, start)
+    reference_run["cache_key"] = reference_key(fields)
+    if path is None:
+        reference_run["cache_note"] = f"not cached: {why}"
+        return
+    reference_run["cache_path"] = str(path)
+
+
 def _closed_loop(
     request: VlaVerifyRequest,
     state: _State,
@@ -3229,18 +3586,34 @@ def _closed_loop(
         **candidate,
         "suites": list(LIBERO_SUITES),
     }
+    # The cameras rendered at the size the checkpoint declares and was trained on; LeRobot's
+    # LIBERO env renders 360x360 unless told (LiberoEnvConfig), and lerobot-eval's
+    # validate_checkpoint compares only the channels of a channels-first camera.
+    declared = declared_camera_shapes(_json_object(policy / POLICY_CONFIG))
+    hw = observation_hw(declared)
+    if hw is not None:
+        protocol["observation_hw"] = hw
+        common["observation_hw"] = hw
+    else:
+        state.limitations.append(
+            f"the policy's {POLICY_CONFIG} declares no single camera size ({declared}); LIBERO "
+            "rendered at LeRobot's default"
+        )
     timeout = request.timeout_s or CLOSED_LOOP_TIMEOUT_S
     sides: dict[str, ScriptRun] = {}
     timings: dict[str, Any] = {}
     starts: dict[str, dict[str, Any] | None] = {}
     devices: dict[str, Any] = {}
     renderers: dict[str, Any] = {}
+    # Whether the reference side ran now or came from the cache (`reference_cache_dir`).
+    reference_run: dict[str, Any] = {"source": "run", "cache_dir": str(reference_cache_dir())}
 
     def closed_failed(**extra: Any) -> dict[str, Any]:
         """The closed-loop block of a run that stopped: everything known so far."""
         block = {
             "status": "failed",
             "protocol": protocol,
+            "reference_run": reference_run,
             "timings": timings,
             "devices": devices,
             "renderer": renderers,
@@ -3274,6 +3647,7 @@ def _closed_loop(
         protocol["listing_cuda_available"] = listing.report.get("cuda_available")
         protocol["render_backend"] = render.get("variables")
         protocol["render_probe"] = render.get("probe")
+        protocol["libero_assets"] = listing.report.get("libero_assets")
         if libero == "features":
             foreign = sorted(set(split.tasks) - listed.languages)
             if foreign:
@@ -3313,7 +3687,63 @@ def _closed_loop(
                 f"{listed.width}",
             )
         )
+        expected = listed.expected_episodes(split.seed)
+
+        def key_fields(device: str) -> dict[str, Any]:
+            return reference_key_fields(
+                policy=policy,
+                processors=processor_files(policy),
+                protocol=protocol,
+                listed=listed,
+                listing_versions=listing.report.get("versions"),
+                render=render,
+                sim_env=sim_env,
+                device=device,
+                threads=request.threads,
+            )
+
+        # The reference this host would run is on CUDA when the listing's torch saw a GPU, else
+        # on the CPU; a CPU-only host also takes a reference a GPU host left in the cache.
+        cached: dict[str, Any] | None = None
+        try:
+            for device in ("cuda",) if cuda_seen else ("cuda", "cpu"):
+                fields = key_fields(device)
+                record, unusable = load_reference(fields)
+                if unusable is not None:
+                    state.limitations.append(f"a cached reference was not used: {unusable}")
+                if record is not None:
+                    cached = record
+                    break
+        except (OSError, VlaError) as exc:
+            logger.exception("could not compute the reference's cache key")
+            reference_run["cache_note"] = f"no cache key: {type(exc).__name__}: {exc}"
+        if cached is not None:
+            reference_run.update(
+                {
+                    "source": "reused",
+                    "cache_key": cached["key"],
+                    "cache_path": str(reference_cache_path(cached["key"])),
+                    "produced": cached["produced"],
+                    "key_fields": cached["fields"],
+                }
+            )
+            events.note(f"reference reused from {reference_run['cache_path']}")
+        else:
+            # Said before the side starts, so whoever split the run across machines can stop a
+            # host that was meant to reuse a reference and is about to run it.
+            events.note("no cached reference for this key: the reference side runs here")
         for side in ("reference", "candidate"):
+            if side == "reference" and cached is not None:
+                sides[side] = ScriptRun(report=dict(cached["report"]))
+                timings[side] = cached.get("timings")
+                starts[side] = dict(cached["side_start"])
+                devices[side] = _picked(starts[side], DEVICE_FIELDS)
+                renderers[side] = _picked(starts[side], RENDERER_FIELDS)
+                events.note(
+                    f"reference reused from {reference_run['cache_path']} (made "
+                    f"{cached['produced'].get('at')} on {cached['produced'].get('host')})"
+                )
+                continue
             progress_out = work / f"progress-{side}.jsonl"
             with EpisodeWatcher(progress_out, events):
                 sides[side] = run_script(
@@ -3349,7 +3779,7 @@ def _closed_loop(
             devices[side] = _picked(starts[side], DEVICE_FIELDS)
             renderers[side] = _picked(starts[side], RENDERER_FIELDS)
             run = sides[side]
-            wrong_device = device_problem(cuda_seen, starts)
+            wrong_device = device_problem(cuda_seen, starts, reused=cached is not None)
             if wrong_device is not None:
                 manifest["closed_loop"] = closed_failed(
                     side=side, reason=wrong_device, run_failure=run.failure
@@ -3379,6 +3809,12 @@ def _closed_loop(
                 manifest["closed_loop"]["reason"] = reason
                 state.add(Check.unchecked(CLOSED_LOOP_CHECK, f"{side}: {reason}"))
                 return finish(Status.FAILED_HARNESS)
+            if side == "reference":
+                _cache_reference(
+                    run, timings[side], starts[side], expected, key_fields, reference_run
+                )
+                if reference_run.get("cache_path"):
+                    events.note(f"reference cached at {reference_run['cache_path']}")
 
     def failed(name: str, detail: str) -> VlaVerifyResult:
         manifest["closed_loop"] = closed_failed(reason=detail)
@@ -3463,7 +3899,8 @@ def _closed_loop(
         "per_suite": per_suite,
         "success_drop": cost.as_dict(),
         "reference_device": reference_device,
-        "candidate_onnx_calls": calls,
+        "candidate_policy_calls": calls,
+        "reference_run": reference_run,
         "candidate_runtime_record": runtime or None,
         "assignment": {side: run.report.get("assignment") for side, run in sides.items()},
         "cpu_count": {side: run.report.get("cpu_count") for side, run in sides.items()},
@@ -3497,6 +3934,16 @@ def _closed_loop(
         events.metric(f"{label}.success", rate.value, ci95=rate.ci95, n=rate.n)
     events.metric("conversion_cost", cost.value, ci95=cost.ci95, resolved=cost.resolved)
     state.limitations.extend(LIMITATIONS)
+    if reference_run["source"] == "reused":
+        produced = _mapping(reference_run.get("produced"))
+        state.limitations.append(
+            REUSED_REFERENCE.format(
+                episodes=len(keys),
+                at=produced.get("at"),
+                host=produced.get("host"),
+                key=reference_run.get("cache_key"),
+            )
+        )
     if reference_device == "cuda":
         state.limitations.append(
             DEVICE_ARITHMETIC.format(
@@ -3590,6 +4037,13 @@ def summarise(manifest: dict[str, Any]) -> list[str]:
             )
             + ")"
         )
+        reference_run = _mapping(closed.get("reference_run"))
+        if reference_run.get("source") == "reused":
+            produced = _mapping(reference_run.get("produced"))
+            lines.append(
+                f"  reference reused, not run: {reference_run.get('cache_path')} (made "
+                f"{produced.get('at')} on {produced.get('host')})"
+            )
     elif closed:
         lines.append(
             f"  closed loop: {closed.get('status')} — {closed.get('reason') or ''}".rstrip()

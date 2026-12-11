@@ -295,10 +295,12 @@ def make_tree(
     features: dict | None = None,
     camera_keys: list[str] | None = None,
     task_source_sha256: str | None = None,
+    input_features: dict | None = None,
 ) -> tuple[Path, Path, Path]:
     """A split, a tune output and a convert folder tied to each other, as the contract has them.
 
-    A `task_source_sha256` makes the split one whose tasks were read from data/."""
+    A `task_source_sha256` makes the split one whose tasks were read from data/. The policy's
+    config declares `input_features`, by default the cameras as `lerobot/smolvla_libero` does."""
     split = _write_json(
         tmp_path / "D" / "split.json",
         {
@@ -325,7 +327,15 @@ def make_tree(
         },
     )
     tune = tmp_path / "T"
-    config = _write_json(tune / "policy" / "config.json", {"type": "smolvla"})
+    cameras = camera_keys or ["observation.images.camera1", "observation.images.camera2"]
+    if input_features is None:
+        input_features = {
+            **{key: {"type": "VISUAL", "shape": [3, 256, 256]} for key in cameras},
+            "observation.state": {"type": "STATE", "shape": [8]},
+        }
+    config = _write_json(
+        tune / "policy" / "config.json", {"type": "smolvla", "input_features": input_features}
+    )
     weights = tune / "policy" / "model.safetensors"
     weights.write_bytes(b"policy weights")
     processors = write_processors(tune / "policy")
@@ -1013,10 +1023,12 @@ def test_both_sides_at_the_ceiling_are_gated_with_a_note(tmp_path: Path) -> None
     assert "The drop is still gated: only a reference at the floor" in text
 
 
-def test_a_reference_on_cuda_is_named_in_the_limitations(tmp_path: Path) -> None:
+def test_a_reference_on_cuda_is_named_in_the_limitations(tmp_path: Path, monkeypatch) -> None:
     sim = FakeEnv("vla-sim", sim_handler(*_closed_loop(0), device="cuda"))
     result = run_vla_verify(request(make_tree(tmp_path), ok_offline(), sim))
     assert any("ran on CUDA" in t for t in result.manifest["limitations"])
+    # A cache of its own: the CUDA reference above would be reused on this CPU-only listing.
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "other-cache"))
     cpu = run_vla_verify(request(make_tree(tmp_path / "cpu"), ok_offline()))
     assert not any("ran on CUDA" in t for t in cpu.manifest["limitations"])
 
@@ -1535,6 +1547,24 @@ def test_choose_render_refuses_when_nothing_renders(monkeypatch: pytest.MonkeyPa
         ns["choose_render"](None)
 
 
+def test_choose_render_takes_osmesa_when_the_environment_asks_for_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ns, seen = _with_probes(monkeypatch, {"egl": ("[true]", None), "osmesa": ("ok", None)})
+    monkeypatch.setitem(os.environ, "MUJOCO_GL", "osmesa")
+    got = ns["choose_render"](None)
+    assert got["variables"] == {"MUJOCO_GL": "osmesa", "PYOPENGL_PLATFORM": "osmesa"}
+    assert [v["MUJOCO_GL"] for v in seen] == ["osmesa"]
+    assert "MUJOCO_EGL_DEVICE_ID" not in os.environ
+    ns, _ = _with_probes(monkeypatch, {"osmesa": (None, "no libOSMesa")})
+    monkeypatch.setitem(os.environ, "MUJOCO_GL", "osmesa")
+    with pytest.raises(RuntimeError, match="MUJOCO_GL=osmesa"):
+        ns["choose_render"](None)
+    ns, seen = _with_probes(monkeypatch, {"egl": ("[true]", None)})
+    monkeypatch.setitem(os.environ, "MUJOCO_GL", "egl")
+    assert ns["choose_render"](None)["variables"]["MUJOCO_GL"] == "egl"
+
+
 def test_choose_render_given_a_choice_does_not_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     ns, seen = _with_probes(monkeypatch, {})
     got = ns["choose_render"](EGL)
@@ -1656,6 +1686,126 @@ def test_libero_config_refuses_when_libero_was_already_imported(
     ns = _script_namespace(CLOSED_LOOP_SCRIPT)
     with pytest.raises(RuntimeError, match="before its config was written"):
         ns["write_libero_config"](tmp_path)
+
+
+def _fake_libero_assets(root: Path, assets: Path) -> None:
+    """A `libero.libero` whose get_assets_path returns `assets`, as hf-libero 0.1.5's does
+    after a download, or after a failed one (the path, whether or not anything is there)."""
+    (root / "libero" / "libero").mkdir(parents=True)
+    (root / "libero" / "__init__.py").write_text("\n", encoding="utf-8")
+    (root / "libero" / "libero" / "__init__.py").write_text(
+        f"def get_assets_path():\n    return {str(assets)!r}\n", encoding="utf-8"
+    )
+
+
+def _assets_namespace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, present: Mapping[str, bool]
+) -> tuple[dict[str, Any], Path]:
+    """The closed-loop script, with a LIBERO whose asset folder holds the subdirectories
+    `present` marks True (with a file in each) and empty ones for those marked False."""
+    assets = tmp_path / "assets"
+    for name, filled in present.items():
+        (assets / name).mkdir(parents=True)
+        if filled:
+            (assets / name / "a.xml").write_text("<mujoco/>", encoding="utf-8")
+    _fake_libero_assets(tmp_path / "site", assets)
+    monkeypatch.syspath_prepend(str(tmp_path / "site"))
+    for name in ("libero", "libero.libero"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    return _script_namespace(CLOSED_LOOP_SCRIPT), assets
+
+
+ASSET_DIRS = (
+    "articulated_objects",
+    "stable_scanned_objects",
+    "turbosquid_objects",
+    "stable_hope_objects",
+    "scenes",
+)
+
+
+def test_libero_assets_all_present_gives_their_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ns, assets = _assets_namespace(tmp_path, monkeypatch, dict.fromkeys(ASSET_DIRS, True))
+    assert ns["LIBERO_ASSET_DIRS"] == ASSET_DIRS
+    assert ns["libero_assets"]() == str(assets)
+
+
+@pytest.mark.parametrize("gone", ASSET_DIRS)
+def test_libero_assets_stop_when_one_folder_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gone: str
+) -> None:
+    present = {name: True for name in ASSET_DIRS if name != gone}
+    ns, assets = _assets_namespace(tmp_path, monkeypatch, present)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    with pytest.raises(ns["Stopped"]) as stopped:
+        ns["libero_assets"]()
+    report = stopped.value.report
+    assert report["missing"] == [gone]
+    assert report["libero_assets"] == str(assets)
+    assert f"LIBERO's assets are not at {assets}: missing or empty {gone}." in report["error"]
+    assert "lerobot/libero-assets" in report["error"]
+    assert "the download did not complete" in report["error"]
+
+
+def test_libero_assets_stop_on_an_empty_folder_and_name_hf_hub_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ns, _ = _assets_namespace(
+        tmp_path, monkeypatch, {name: name != "scenes" for name in ASSET_DIRS}
+    )
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    with pytest.raises(ns["Stopped"]) as stopped:
+        ns["libero_assets"]()
+    assert stopped.value.report["missing"] == ["scenes"]
+    assert "HF_HUB_OFFLINE=1 is set, so it was not downloaded" in stopped.value.report["error"]
+
+
+def test_libero_assets_stop_when_the_folder_does_not_exist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # hf-libero's fallback after a failed download: the package path, with nothing there.
+    ns, _ = _assets_namespace(tmp_path, monkeypatch, {})
+    with pytest.raises(ns["Stopped"]) as stopped:
+        ns["libero_assets"]()
+    assert stopped.value.report["missing"] == list(ASSET_DIRS)
+
+
+def test_the_listing_checks_libero_s_assets_and_reports_them() -> None:
+    body = _function_body(CLOSED_LOOP_SCRIPT, "list_tasks")
+    assert "    assets = libero_assets()\n" in body
+    # After LIBERO's config is written (the import reads it), before the policy loads.
+    assert body.index("write_libero_config(") < body.index("libero_assets()")
+    assert body.index("libero_assets()") < body.index("PreTrainedConfig.from_pretrained(")
+    assert '"libero_assets": assets,' in body
+
+
+def test_missing_libero_assets_stop_the_closed_loop_before_any_episode(tmp_path: Path) -> None:
+    said = "LIBERO's assets are not at /x/assets: missing or empty scenes."
+    ref, cand = _closed_loop(0)
+    inner = sim_handler(ref, cand)
+
+    def handler(spec: dict[str, Any]) -> tuple[int, dict[str, Any] | None]:
+        if spec["mode"] == "tasks":
+            return 1, {"error": said, "libero_assets": "/x/assets", "missing": ["scenes"]}
+        return inner(spec)
+
+    sim = FakeEnv("vla-sim", handler)
+    result = run_vla_verify(request(make_tree(tmp_path), ok_offline(), sim))
+    assert result.status is Status.FAILED_HARNESS
+    assert [s["mode"] for s in sim.specs] == ["tasks"]
+    assert said in result.manifest["closed_loop"]["reason"]
+    assert outcomes(result.manifest)[vla_verify.CLOSED_LOOP_CHECK] == "could_not_check"
+
+
+def test_the_manifest_records_where_libero_s_assets_were(tmp_path: Path) -> None:
+    ref, cand = _closed_loop(0)
+    tasks = {**listing(), "libero_assets": "/home/lt/.cache/libero/assets"}
+    sim = FakeEnv("vla-sim", sim_handler(ref, cand, tasks=tasks))
+    result = run_vla_verify(request(make_tree(tmp_path), ok_offline(), sim))
+    protocol = result.manifest["closed_loop"]["protocol"]
+    assert protocol["libero_assets"] == "/home/lt/.cache/libero/assets"
 
 
 def test_each_side_gets_its_own_libero_config_and_the_manifest_records_it(
@@ -2935,3 +3085,155 @@ def test_progress_lines_are_one_write_each_and_bounded(tmp_path: Path) -> None:
     ]
     with pytest.raises(ValueError, match="kept under 4096"):
         ns["append_progress"](str(path), {"side": "x" * 5000})
+
+
+# ---------------------------------------------------------------------------
+# The rendered camera size: what the checkpoint declares
+# ---------------------------------------------------------------------------
+
+
+def test_declared_camera_shapes_reads_visual_features_channels_first() -> None:
+    shapes = vla_verify.declared_camera_shapes
+    smolvla = {
+        "input_features": {
+            "observation.state": {"type": "STATE", "shape": [8]},
+            "observation.images.camera1": {"type": "VISUAL", "shape": [3, 256, 256]},
+            "observation.images.camera2": {"type": "VISUAL", "shape": [3, 256, 256]},
+        }
+    }
+    assert shapes(smolvla) == [[3, 256, 256], [3, 256, 256]]
+    groot = {"input_features": {"wrist": {"type": "VISUAL", "shape": [256, 256, 3]}}}
+    assert shapes(groot) == [[3, 256, 256]]
+    # height x width x channels for a gray camera too; a channels-first gray one stays as it is
+    assert shapes({"input_features": {"a": {"type": "VISUAL", "shape": [224, 160, 1]}}}) == [
+        [1, 224, 160]
+    ]
+    assert shapes({"input_features": {"a": {"type": "VISUAL", "shape": [1, 224, 160]}}}) == [
+        [1, 224, 160]
+    ]
+    # a channels-first camera three pixels wide is not turned around
+    assert shapes({"input_features": {"a": {"type": "VISUAL", "shape": [3, 224, 3]}}}) == [
+        [3, 224, 3]
+    ]
+    # a 3 x 3 x 3 camera is read channels first, as LeRobot lists its own features
+    assert shapes({"input_features": {"a": {"type": "VISUAL", "shape": [3, 3, 3]}}}) == [[3, 3, 3]]
+    assert shapes({"input_features": {"s": {"type": "STATE", "shape": [8]}}}) is None
+    assert shapes({"type": "smolvla"}) is None
+    assert shapes(None) is None
+
+
+def test_observation_hw_reads_one_size_for_every_camera() -> None:
+    hw = vla_verify.observation_hw
+    assert hw([[3, 256, 256], [3, 256, 256]]) == [256, 256]
+    assert hw([[3, 256, 320]]) == [256, 320]
+    assert hw([[3, 256, 256], [3, 224, 224]]) is None
+    assert hw([[3, 256]]) is None
+    assert hw([[3, 256, True]]) is None
+    assert hw([[3, 0, 256]]) is None
+    assert hw([]) is None
+    assert hw(None) is None
+
+
+def test_a_smolvla_closed_loop_renders_at_the_size_its_checkpoint_declares(
+    tmp_path: Path,
+) -> None:
+    """smolvla_libero declares [3, 256, 256] cameras; LeRobot's LIBERO env renders 360 x 360
+    unless told, which lerobot-eval's channels-only camera check let through."""
+    sim = FakeEnv("vla-sim", sim_handler(*_closed_loop(0)))
+    result = vla_verify.run_vla_verify(request(make_tree(tmp_path), ok_offline(), sim))
+    rollouts = [s for s in sim.specs if s["mode"] == "rollouts"]
+    assert rollouts and all(s["observation_hw"] == [256, 256] for s in rollouts)
+    assert result.manifest["closed_loop"]["protocol"]["observation_hw"] == [256, 256]
+    assert not any("camera size" in t for t in result.manifest["limitations"])
+
+
+def test_a_policy_without_one_declared_size_renders_at_lerobots_default_and_says_so(
+    tmp_path: Path,
+) -> None:
+    features = {
+        "observation.images.camera1": {"type": "VISUAL", "shape": [3, 256, 256]},
+        "observation.images.camera2": {"type": "VISUAL", "shape": [3, 224, 224]},
+    }
+    sim = FakeEnv("vla-sim", sim_handler(*_closed_loop(0)))
+    tree = make_tree(tmp_path, input_features=features)
+    result = vla_verify.run_vla_verify(request(tree, ok_offline(), sim))
+    rollouts = [s for s in sim.specs if s["mode"] == "rollouts"]
+    assert rollouts and all("observation_hw" not in s for s in rollouts)
+    assert "observation_hw" not in result.manifest["closed_loop"]["protocol"]
+    assert any(
+        "declares no single camera size" in t and "LeRobot's default" in t
+        for t in result.manifest["limitations"]
+    )
+
+
+def test_the_rendered_size_is_in_the_key_only_when_set(tmp_path: Path) -> None:
+    from test_vla_reference_cache import _fields, _policy
+
+    policy = _policy(tmp_path)
+    plain = _fields(policy)
+    assert "observation_hw" not in plain["protocol"]
+    assert _fields(policy, protocol={"observation_hw": None}) == plain
+    sized = _fields(policy, protocol={"observation_hw": [256, 256]})
+    assert sized["protocol"]["observation_hw"] == [256, 256]
+    assert vla_verify.reference_key(sized) != vla_verify.reference_key(plain)
+    other = _fields(policy, protocol={"observation_hw": [224, 224]})
+    assert vla_verify.reference_key(other) != vla_verify.reference_key(sized)
+
+
+def _run_child_argv(tmp_path: Path, monkeypatch, **spec: Any) -> list[list[str]]:
+    """run_child with the rendering, LIBERO's config, torch and lerobot-eval faked: the argv
+    each lerobot-eval run was given."""
+    ns = _script_namespace(CLOSED_LOOP_SCRIPT)
+    ns["choose_render"] = lambda given: {"variables": {}}
+    ns["write_libero_config"] = lambda directory: str(directory)
+    ns["eval_info_episodes"] = lambda info, seed: []
+    ns["versions"] = lambda: {}
+    seen: list[list[str]] = []
+
+    def main() -> None:
+        seen.append(list(sys.argv))
+        out = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--output_dir="))
+        Path(out).mkdir(parents=True, exist_ok=True)
+        (Path(out) / "eval_info.json").write_text("{}", encoding="utf-8")
+
+    torch = types.SimpleNamespace(set_num_threads=lambda n: None)
+    eval_mod = types.ModuleType("lerobot.scripts.lerobot_eval")
+    eval_mod.main = main  # type: ignore[attr-defined]
+    scripts = types.ModuleType("lerobot.scripts")
+    scripts.lerobot_eval = eval_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "lerobot", types.ModuleType("lerobot"))
+    monkeypatch.setitem(sys.modules, "lerobot.scripts", scripts)
+    monkeypatch.setitem(sys.modules, "lerobot.scripts.lerobot_eval", eval_mod)
+    monkeypatch.setattr(sys, "argv", list(sys.argv))
+    ns["run_child"](
+        {
+            "render": None,
+            "libero_config_dir": str(tmp_path / "cfg"),
+            "device": "cpu",
+            "threads": 1,
+            "side": "reference",
+            "policy": str(tmp_path / "policy"),
+            "units": [["libero_spatial", None], ["libero_10", [0, 2]]],
+            "output_dir": str(tmp_path / "out"),
+            "episodes_per_task": 10,
+            "seed": 0,
+            "rename_map": {},
+            **spec,
+        }
+    )
+    return seen
+
+
+def test_a_child_tells_lerobot_eval_the_declared_camera_size(tmp_path: Path, monkeypatch) -> None:
+    seen = _run_child_argv(tmp_path, monkeypatch, observation_hw=[256, 224])
+    assert len(seen) == 2
+    for argv in seen:
+        assert "--env.observation_height=256" in argv
+        assert "--env.observation_width=224" in argv
+
+
+def test_a_child_without_a_size_keeps_lerobots_default(tmp_path: Path, monkeypatch) -> None:
+    for spec in ({}, {"observation_hw": None}):
+        seen = _run_child_argv(tmp_path, monkeypatch, **spec)
+        assert seen and not any(a.startswith("--env.observation_") for v in seen for a in v)

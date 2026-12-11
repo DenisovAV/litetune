@@ -230,10 +230,19 @@ No new flags. Each stage recognises the VLA path by what it is given.
   and the dataset still hashes to the split. Offline: the same held-out frames and the same noise
   into both sides, mean and max |Δ| per action dimension (normalised and robot units), interval over
   episodes. Closed loop (Linux x86-64, `vla-sim` environment): LIBERO's four suites × 10 tasks × 10
-  episodes per side on the same initial states and seeds, camera names mapped onto LIBERO's, an EGL
-  device robosuite can initialise (else OSMesa, the same on both sides); per-episode success paired
+  episodes per side on the same initial states and seeds, camera names mapped onto LIBERO's, the
+  cameras rendered at the size the policy's `config.json` declares (`lerobot/smolvla_libero`:
+  [3, 256, 256], as `lerobot/libero`'s frames are; LeRobot's LIBERO env renders 360 x 360 unless
+  told, and lerobot-eval compares only a channels-first camera's channels, so runs before
+  2026-12-11 rendered at 360), an EGL device robosuite can initialise (else OSMesa, the same on
+  both sides); per-episode success paired
   (McNemar), the drop gated by `--max-conversion-cost`. Without a closed-loop result verify ends
   `unmeasured`, never `passed`.
+  LIBERO's scene and object files are not in hf-libero 0.1.5: on first use it downloads the Hub
+  dataset `lerobot/libero-assets` into `~/.cache/libero/assets`, and when it cannot (a cloud run with
+  `HF_HUB_OFFLINE=1`, 2026-12-11) every episode failed on a missing scene XML after the policy had
+  loaded, 0 episodes. The listing fetches the assets and stops the closed loop, before any episode,
+  when one of the five folders hf-libero names is missing or empty.
 
 Not done: the `fp16` and `int4` recipes (decided, see "Decisions"), TensorRT (engines are built per
 board), MSE (offline reports L1), a Jetson.

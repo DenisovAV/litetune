@@ -118,6 +118,26 @@ and because the cache key includes the Python version — running litetune under
 two Python versions builds two sets, while two interpreters of the same version
 share one.
 
+### Where litetune keeps things
+
+- `LITETUNE_ENV_DIR`: the stage environments. Default `~/.cache/litetune/envs` (under
+  `XDG_CACHE_HOME` when set).
+- `LITETUNE_CACHE_DIR`: what litetune measured and may reuse. Default `~/.cache/litetune` (under
+  `XDG_CACHE_HOME` when set). Today it holds one thing: `vla-reference/`, the float policy's
+  side of a VLA closed-loop `verify` in LIBERO, one JSON file per key. A complete reference side
+  is written there before the candidate side starts, and a later `verify` with the same key
+  (the policy's and processors' digests, the LIBERO protocol and tasks, the simulation
+  environment's pins, the rendering backend, the reference's device, the closed-loop code) runs
+  the candidate side only. The manifest's `closed_loop.reference_run` says whether the reference
+  ran or was reused, from which file, made when and where. litetune never deletes an entry;
+  remove the folder to measure the reference again.
+
+The reference cache is how a closed loop is split across machines: run `verify` on a machine
+with a GPU until `reference cached at ...` is printed, copy `vla-reference/` to the machine
+that runs the candidate, and point `LITETUNE_CACHE_DIR` at its parent there. A machine without
+a GPU takes a reference made on CUDA. Both machines must choose the same rendering backend, or
+the key differs and the reference runs again.
+
 ## Which runtime each version measures on
 
 A number from `verify` belongs to the runtime *and* the CPU that produced it --

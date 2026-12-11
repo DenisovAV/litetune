@@ -141,6 +141,9 @@ def _isolated_env_cache(monkeypatch, tmp_path):
     guarantees they start from a machine with none.
     """
     monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path / "litetune-envs"))
+    # And litetune's own cache (the closed loop's reference sides, `vla_verify`): a test must
+    # neither reuse a developer's real reference nor leave one behind.
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "litetune-cache"))
 
 
 @pytest.fixture(autouse=True)
