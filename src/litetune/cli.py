@@ -123,7 +123,7 @@ from litetune.lora_export import (
     export_lora_base,
 )
 from litetune.manifest import RunStatus
-from litetune.metrics import SCORERS
+from litetune.metrics import SCORERS, cost_warnings, warning_lines
 from litetune.npu_intel import INTEL_SOCS
 from litetune.onnx_convert import (
     ACCEPTED as ONNX_ACCEPTED,
@@ -1662,7 +1662,7 @@ def _num(value: object, *, signed: bool = False) -> str:
 
 def summarise_decision(manifest: dict) -> list[str]:
     """A decision checkpoint's result: what it answers, how well on each side, at what cost."""
-    lines = [f"status: {manifest.get('status')}"]
+    lines = [f"status: {manifest.get('status')}", *warning_lines(manifest.get("limitations"))]
     decision = _mapping(manifest.get("decision"))
     asked = _mapping(decision.get("decision"))
     fit = _mapping(decision.get("fit"))
@@ -1715,7 +1715,7 @@ def summarise_decision(manifest: dict) -> list[str]:
         check = _mapping(check)
         if check.get("outcome") != "passed":
             lines.append(f"  {check.get('outcome')}: {check.get('name')} — {check.get('detail')}")
-    for text in manifest.get("limitations") or []:
+    for text in cost_warnings(manifest.get("limitations"))[1]:
         lines.append(f"  note: {text}")
     return lines
 
@@ -1731,7 +1731,7 @@ def summarise(manifest: dict) -> list[str]:
     if _mapping(manifest.get("scorer")).get("name") == VLA_SCORER:
         return summarise_vla_verify(manifest) + rows_lines
     status = manifest.get("status")
-    lines = [f"status: {status}"]
+    lines = [f"status: {status}", *warning_lines(manifest.get("limitations"))]
     onnx = _mapping(_mapping(manifest.get("harness")).get("onnx"))
     if onnx:
         lines.append(
@@ -1878,7 +1878,7 @@ def summarise(manifest: dict) -> list[str]:
         lines.append(f"  reasoning removed before scoring: {', '.join(reasoning)}")
     lines.extend(rows_lines)
 
-    for limitation in manifest.get("limitations", []):
+    for limitation in cost_warnings(manifest.get("limitations"))[1]:
         lines.append(f"  note: {limitation}")
     if status != Status.PASSED.value:
         lines.append("  this model is not verified; see the manifest for what was and was not run")

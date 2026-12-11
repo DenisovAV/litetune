@@ -765,6 +765,43 @@ def paired_difference(a: Sequence[bool], b: Sequence[bool]) -> Difference:
     )
 
 
+# How a resolved conversion cost begins in a manifest's limitations; the summaries print these
+# first, marked, instead of among the notes.
+COST_RESOLVED = "conversion cost resolved"
+
+
+def resolved_cost_limitation(
+    cost: Difference, *, candidate: str, metric: str, where: str = ""
+) -> str | None:
+    """The limitation a resolved conversion cost earns, or None.
+
+    `cost` is reference minus candidate, so positive is the candidate scoring worse. Only a
+    cost whose 95 % interval excludes zero on that side earns one: an unresolved difference
+    or a resolved improvement does not. Informational: it changes no status, the
+    --max-conversion-cost gate stays the only one.
+    """
+    if not cost.resolved or cost.value <= 0:
+        return None
+    discordant = f", {cost.discordant} discordant" if cost.discordant is not None else ""
+    return (
+        f"{COST_RESOLVED}: {candidate} loses {cost.value:.4f} of {metric} "
+        f"(±{cost.ci95:.4f} at 95 %, n={cost.n_a}{discordant}){where} — not a drop-in "
+        "replacement"
+    )
+
+
+def cost_warnings(limitations: Any) -> tuple[list[str], list[str]]:
+    """A manifest's limitations split into the resolved conversion costs and the rest."""
+    texts = [t for t in limitations or () if isinstance(t, str)]
+    warned = [t for t in texts if t.startswith(COST_RESOLVED)]
+    return warned, [t for t in texts if not t.startswith(COST_RESOLVED)]
+
+
+def warning_lines(limitations: Any) -> list[str]:
+    """The summary's lines for the resolved conversion costs, printed under the status."""
+    return [f"  ⚠ {text}" for text in cost_warnings(limitations)[0]]
+
+
 # ---------------------------------------------------------------------------
 # Task metrics
 # ---------------------------------------------------------------------------

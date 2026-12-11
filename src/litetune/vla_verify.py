@@ -64,7 +64,15 @@ from litetune import envs
 from litetune._version import __version__
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
-from litetune.metrics import Z95, Difference, Proportion, paired_difference
+from litetune.metrics import (
+    Z95,
+    Difference,
+    Proportion,
+    cost_warnings,
+    paired_difference,
+    resolved_cost_limitation,
+    warning_lines,
+)
 from litetune.progress import POLL_S
 from litetune.storage import hash_file
 from litetune.verify import EXIT_CODES, MANIFEST_SCHEMA, NEAR_ZERO, Status
@@ -3968,6 +3976,11 @@ def _closed_loop(
         return finish(Status.UNMEASURED)
     if min(ref_rate.value, cand_rate.value) >= 1 - NEAR_ZERO:
         state.limitations.append(CEILING.format(bound=1 - NEAR_ZERO))
+    said = resolved_cost_limitation(
+        cost, candidate=candidate_label(manifest["model"]), metric="LIBERO task success"
+    )
+    if said is not None:
+        state.limitations.append(said)
     status, check, entry = gate(cost, request.max_conversion_cost)
     if check is not None:
         state.add(check)
@@ -3988,9 +4001,16 @@ def _fmt(value: Any, spec: str = ".4g") -> str:
     )
 
 
+def candidate_label(model: Any) -> str:
+    """The candidate as a warning names it: its format and recipe ("LiteRT int4")."""
+    model = _mapping(model)
+    fmt = {"litert": "LiteRT", "onnx": "ONNX"}.get(model.get("format"), "the converted policy")
+    return f"{fmt} {model.get('recipe') or 'of unknown recipe'}"
+
+
 def summarise(manifest: dict[str, Any]) -> list[str]:
     """A VLA verification: offline |Δ|, closed-loop success on each side, the gate."""
-    lines = [f"status: {manifest.get('status')}"]
+    lines = [f"status: {manifest.get('status')}", *warning_lines(manifest.get("limitations"))]
     model = _mapping(manifest.get("model"))
     lines.append(f"  SmolVLA ONNX, recipe {model.get('recipe') or 'unknown'}")
     offline = _mapping(manifest.get("offline"))
@@ -4060,6 +4080,6 @@ def summarise(manifest: dict[str, Any]) -> list[str]:
         check = _mapping(check)
         if check and check.get("outcome") != Outcome.PASSED.value:
             lines.append(f"  {check.get('outcome')}: {check.get('name')} — {check.get('detail')}")
-    for text in manifest.get("limitations") or []:
+    for text in cost_warnings(manifest.get("limitations"))[1]:
         lines.append(f"  note: {text}")
     return lines

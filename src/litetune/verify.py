@@ -107,6 +107,7 @@ from litetune.metrics import (
     carries_reasoning,
     paired_difference,
     reasoning_unclosed,
+    resolved_cost_limitation,
     runtime_calls,
     score_parsed,
     strip_reasoning,
@@ -3296,6 +3297,11 @@ def run_verify(
         events.metric("conversion_cost", cost.value, ci95=cost.ci95, resolved=cost.resolved)
         if not cost.resolved:
             run.limitation(cost.detail)
+        said = resolved_cost_limitation(
+            cost, candidate=f"the converted model {request.model.name}", metric="exact match"
+        )
+        if said is not None:
+            run.limitation(said)
 
     return run.finish(_gate(run, request, cost))
 

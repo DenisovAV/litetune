@@ -3237,3 +3237,46 @@ def test_a_child_without_a_size_keeps_lerobots_default(tmp_path: Path, monkeypat
     for spec in ({}, {"observation_hw": None}):
         seen = _run_child_argv(tmp_path, monkeypatch, **spec)
         assert seen and not any(a.startswith("--env.observation_") for v in seen for a in v)
+
+
+# ---------------------------------------------------------------------------
+# A resolved success drop is said loudly; the gate alone decides the status
+# ---------------------------------------------------------------------------
+
+
+def test_a_resolved_success_drop_is_said_loudly_and_leaves_the_status_alone(
+    tmp_path: Path,
+) -> None:
+    from litetune.metrics import COST_RESOLVED
+
+    sim = FakeEnv("vla-sim", sim_handler(*_closed_loop(100)))
+    result = vla_verify.run_vla_verify(
+        request(make_tree(tmp_path), ok_offline(), sim, max_conversion_cost=0.9)
+    )
+    drop = result.manifest["closed_loop"]["success_drop"]
+    assert drop["resolved"] and drop["value"] == pytest.approx(0.25)
+    assert result.status is Status.PASSED
+    (loud,) = [t for t in result.manifest["limitations"] if t.startswith(COST_RESOLVED)]
+    assert loud.startswith(f"{COST_RESOLVED}: ONNX fp32 loses 0.2500 of LIBERO task success (±")
+    assert "100 discordant" in loud and "not a drop-in replacement" in loud
+    lines = vla_verify.summarise(result.manifest)
+    assert lines[1] == f"  ⚠ {loud}"
+    assert f"  note: {loud}" not in lines
+
+
+def test_a_resolved_success_gain_is_not_warned_about(tmp_path: Path) -> None:
+    from litetune.metrics import COST_RESOLVED
+
+    reference, candidate = _closed_loop(100)
+    sim = FakeEnv("vla-sim", sim_handler(candidate, reference))
+    result = vla_verify.run_vla_verify(request(make_tree(tmp_path), ok_offline(), sim))
+    drop = result.manifest["closed_loop"]["success_drop"]
+    assert drop["resolved"] and drop["value"] < 0
+    assert not [t for t in result.manifest["limitations"] if t.startswith(COST_RESOLVED)]
+
+
+def test_the_candidate_is_named_by_format_and_recipe() -> None:
+    label = vla_verify.candidate_label
+    assert label({"format": "litert", "recipe": "int4"}) == "LiteRT int4"
+    assert label({"format": "onnx", "recipe": "fp32"}) == "ONNX fp32"
+    assert label({}) == "the converted policy of unknown recipe"

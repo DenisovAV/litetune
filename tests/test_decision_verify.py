@@ -443,6 +443,14 @@ def test_a_runtime_that_answers_differently_is_refused(split, tmp_path):
 
     assert status == "failed_gate"
     assert check(fields, AGREEMENT_CHECK)["outcome"] == "failed"
+    # The runtime is worse, resolved: said loudly, naming the metric and the interval.
+    from litetune.metrics import COST_RESOLVED
+
+    (loud,) = [t for t in fields["limitations"] if t.startswith(COST_RESOLVED)]
+    difference = fields["quality"]["accuracy_difference"]
+    assert difference["value"] < 0 and difference["resolved"]
+    assert f"the runtime loses {-difference['value']:.4f} of decision accuracy" in loud
+    assert f"±{difference['ci95']:.4f} at 95 %" in loud
 
 
 def test_a_self_check_that_cannot_decide_is_a_harness_failure(split, tmp_path):

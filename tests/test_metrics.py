@@ -1006,3 +1006,50 @@ def test_equal_calls_hash_alike():
     """A number the runtime hands back as a double is the integer it equals,
     and a set of the two holds one call."""
     assert len({ToolCall("f", {"x": 7}), ToolCall("f", {"x": 7.0})}) == 1
+
+
+# -- a resolved conversion cost is said loudly --------------------------------
+
+
+def test_a_resolved_cost_earns_a_limitation_naming_metric_value_and_interval():
+    from litetune.metrics import COST_RESOLVED, paired_difference, resolved_cost_limitation
+
+    cost = paired_difference([True] * 100, [True] * 80 + [False] * 20)
+    text = resolved_cost_limitation(cost, candidate="LiteRT int4", metric="task success")
+    assert text == (
+        f"{COST_RESOLVED}: LiteRT int4 loses 0.2000 of task success (±{cost.ci95:.4f} at 95 %, "
+        "n=100, 20 discordant) — not a drop-in replacement"
+    )
+    where = resolved_cost_limitation(cost, candidate="c", metric="m", where=" in draw 2")
+    assert where is not None and "20 discordant) in draw 2 — not" in where
+
+
+def test_an_unresolved_cost_or_a_resolved_improvement_earns_none():
+    from litetune.metrics import paired_difference, resolved_cost_limitation
+
+    better = paired_difference([True] * 80 + [False] * 20, [True] * 100)
+    assert better.resolved and better.value < 0
+    assert resolved_cost_limitation(better, candidate="c", metric="m") is None
+    unresolved = paired_difference([True] * 99 + [False], [True] * 98 + [False, True])
+    assert not unresolved.resolved
+    assert resolved_cost_limitation(unresolved, candidate="c", metric="m") is None
+    edge = replace(unresolved, value=0.02, ci95=0.02)
+    assert resolved_cost_limitation(edge, candidate="c", metric="m") is None
+    assert resolved_cost_limitation(replace(edge, value=0.0201), candidate="c", metric="m")
+
+
+def test_an_unpaired_cost_names_no_discordant_count():
+    from litetune.metrics import Difference, resolved_cost_limitation
+
+    cost = Difference(value=0.3, ci95=0.1, n_a=50, n_b=60, detail="")
+    text = resolved_cost_limitation(cost, candidate="c", metric="m")
+    assert text is not None and "n=50)" in text and "discordant" not in text
+
+
+def test_the_warnings_are_split_from_the_notes_and_marked():
+    from litetune.metrics import COST_RESOLVED, cost_warnings, warning_lines
+
+    limitations = ["a note", f"{COST_RESOLVED}: x", 3, "another"]
+    assert cost_warnings(limitations) == ([f"{COST_RESOLVED}: x"], ["a note", "another"])
+    assert cost_warnings(None) == ([], [])
+    assert warning_lines(limitations) == [f"  ⚠ {COST_RESOLVED}: x"]

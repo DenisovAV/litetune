@@ -859,6 +859,33 @@ def test_kshot_costs_pair_each_draw_reference_minus_candidate():
     assert centroid_cost(correct, "reference", "candidate").value == pytest.approx(0.01)
 
 
+def test_resolved_costs_name_the_worst_resolved_draw_and_the_centroid():
+    from litetune.embedding_verify import resolved_costs
+    from litetune.metrics import COST_RESOLVED
+
+    worse = paired_difference([True] * 100, [False] * 20 + [True] * 80)
+    worst = paired_difference([True] * 100, [False] * 30 + [True] * 70)
+    unresolved = paired_difference([True] * 100, [False] + [True] * 99)
+    better = paired_difference([False] * 20 + [True] * 80, [True] * 100)
+    said = resolved_costs([unresolved, worse, worst, better, unresolved], worse)
+    assert len(said) == 2 and all(t.startswith(COST_RESOLVED) for t in said)
+    assert f"loses 0.3000 of {GATED_K}-shot centroid accuracy" in said[0]
+    assert "in draw 2, 2 of 5 draws resolved worse" in said[0]
+    assert "loses 0.2000 of centroid accuracy (every training row)" in said[1]
+    assert resolved_costs([unresolved, better], better) == []
+    assert resolved_costs([unresolved], unresolved) == []
+
+
+def test_the_embedding_summary_puts_a_resolved_cost_under_the_status():
+    from litetune.embedding_verify import summarise
+    from litetune.metrics import COST_RESOLVED
+
+    loud = f"{COST_RESOLVED}: the candidate loses 0.2 of x"
+    lines = summarise({"status": "passed", "limitations": ["a note", loud]})
+    assert lines[:2] == ["status: passed", f"  ⚠ {loud}"]
+    assert "  note: a note" in lines and f"  note: {loud}" not in lines
+
+
 def test_kshot_costs_refuse_unequal_draws():
     correct = {
         "reference": {"centroid_k10": [[1]] * 5},
@@ -1345,6 +1372,11 @@ def test_a_file_that_embeds_otherwise_fails_the_gate(fake, tmp_path):
     assert result.status is Status.FAILED_GATE
     assert _checks(result.manifest)[GATE_CHECK]["outcome"] == "failed"
     assert result.manifest["quality"]["cosine"]["reference|candidate"]["mean"] < 0.9
+    # The cost it resolved is said loudly as well (`resolved_costs`).
+    from litetune.metrics import COST_RESOLVED
+
+    said = [t for t in result.manifest["limitations"] if t.startswith(COST_RESOLVED)]
+    assert said and all("the candidate loses" in t for t in said)
 
 
 def test_an_explicit_threshold_is_used(fake, tmp_path):
