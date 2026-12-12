@@ -935,6 +935,16 @@ def groot_tree(tmp_path: Path, **tree: Any) -> tuple[Path, Path, Path]:
     for g in GRAPHS:
         (folder / GRAPH_FILES[g]).write_bytes(f"TFL3 {g}".encode())
         files[GRAPH_FILES[g]] = {"bytes": 1, "sha256": _sha(folder / GRAPH_FILES[g])}
+    # The preprocessor names GR00T's processor model, as a GR00T checkpoint's does.
+    for where in (tune / "policy", folder):
+        pre = where / "policy_preprocessor.json"
+        steps = json.loads(pre.read_text(encoding="utf-8"))
+        steps["steps"] = [*steps["steps"], PREPROCESSOR["steps"][-1]]
+        _write_json(pre, steps)
+    files["policy_preprocessor.json"] = {
+        "bytes": (folder / "policy_preprocessor.json").stat().st_size,
+        "sha256": _sha(folder / "policy_preprocessor.json"),
+    }
     convert["source"]["policy_config_sha256"] = _sha(config)
     convert.update(
         {
@@ -1368,7 +1378,14 @@ def test_a_groot_closed_loop_on_libero_spatial_data_runs_that_suite_only(tmp_pat
     _write_json(tree[0] / "convert.json", convert)
     offline = FakeEnv("vla-groot", lambda spec: (0, offline_report(runtime=groot_runtime())))
     ref, cand = ([e for e in side if e["suite"] == "libero_spatial"] for side in _closed_loop(0))
-    inner = sim_handler(ref, cand, tasks=listing(languages=names))
+    # The listing plans the reference's threads for each number of tasks: 3 for all forty, 7 for
+    # the one suite this split covers.
+    tasks = {
+        **listing(languages=names),
+        "threads_per_child": 3,
+        "threads_per_child_by_units": {"10": 7, "20": 5, "30": 4, "40": 3},
+    }
+    inner = sim_handler(ref, cand, tasks=tasks)
 
     def handler(spec):
         code, report = inner(spec)
@@ -1383,6 +1400,9 @@ def test_a_groot_closed_loop_on_libero_spatial_data_runs_that_suite_only(tmp_pat
     assert closed["protocol"]["suites"] == ["libero_spatial"]
     rollouts = [s for s in sim.specs if s["mode"] == "rollouts"]
     assert all(s["suites"] == ["libero_spatial"] for s in rollouts)
+    # The reference ran on the CPU in processes planned for those ten tasks: the key says so.
+    cached = json.loads(Path(closed["reference_run"]["cache_path"]).read_text("utf-8"))
+    assert cached["fields"]["device"] == {"device": "cpu", "threads_per_child": 7}
     assert rollouts[0]["rename_map"] == {
         "observation.images.image2": "observation.images.wrist_image"
     }
@@ -1576,9 +1596,10 @@ def _groot_litert_modules(monkeypatch) -> dict[str, Any]:
     return seen
 
 
+@pytest.mark.parametrize("table_int8", [False, True])
 @pytest.mark.parametrize("accelerator", ["cpu", "gpu"])
-def test_each_graph_shares_constants_on_the_gpu_exactly_when_its_tables_are_int8(
-    tmp_path, monkeypatch, accelerator
+def test_each_graph_shares_constants_on_the_gpu_unless_it_holds_a_float_table(
+    tmp_path, monkeypatch, accelerator, table_int8
 ):
     seen = _groot_litert_modules(monkeypatch)
     folder, _, _ = groot_tree(tmp_path)
@@ -1587,20 +1608,23 @@ def test_each_graph_shares_constants_on_the_gpu_exactly_when_its_tables_are_int8
     assert isinstance(served, dict)
     ns = _namespace(vla_verify.GROOT_CLOSED_LOOP_SCRIPT)
     asked: list[str] = []
-    # Only the embed graph holds a table; it is int8 here.
-    ns["embedding_tables_int8"] = lambda path: asked.append(Path(path).stem) or (
-        Path(path).stem == "embed"
-    )
+
+    # Only the embed graph holds a table; vision, llm and head hold none (and, in int4, the
+    # blockwise weights the Metal delegate builds correctly only with sharing).
+    def no_float_table(path: str) -> bool:
+        asked.append(Path(path).stem)
+        return table_int8 if Path(path).stem == "embed" else True
+
+    ns["no_float_embedding_table"] = no_float_table
     candidate = ns["GrootCandidate"](served, 4)
     gpu = accelerator == "gpu"
-    sharing = {g: seen["options"][g].gpu.constant_tensor_sharing for g in GRAPHS}
-    assert sharing == {g: gpu and g == "embed" for g in GRAPHS}
+    expected = {g: gpu and (table_int8 if g == "embed" else True) for g in GRAPHS}
+    assert {g: seen["options"][g].gpu.constant_tensor_sharing for g in GRAPHS} == expected
     assert all(seen["options"][g].gpu.enforce_f32 for g in GRAPHS)
     assert asked == (list(GRAPHS) if gpu else [])
-    expected = {g: g == "embed" for g in GRAPHS} if gpu else None
-    assert candidate.runtime["constant_tensor_sharing"] == expected
+    assert candidate.runtime["constant_tensor_sharing"] == (expected if gpu else None)
     # The offline script carries the rule too.
-    assert "def embedding_tables_int8(path):" in OFFLINE_SCRIPT
+    assert "def no_float_embedding_table(path):" in OFFLINE_SCRIPT
 
 
 def test_a_groot_child_draws_its_noise_per_episode_on_both_sides(monkeypatch):
@@ -1631,9 +1655,11 @@ def test_a_groot_child_draws_its_noise_per_episode_on_both_sides(monkeypatch):
             drawn[current["key"]] = groot_n1_7.sample_noise((1, 40, 132), "cpu", dtype="float32")
 
         lerobot_eval = types.SimpleNamespace(run_one=run_one, rollout=rollout)
-        ns["seed_groot_noise"](lerobot_eval, groot_n1_7)
+        counted = ns["seed_groot_noise"](lerobot_eval, groot_n1_7)
         for suite, task in units:
             lerobot_eval.run_one(suite, task, env=None)
+        # Every draw went through the per-episode sampler, and the child reports how many.
+        assert counted["draws"] == 2 * len(units)
         return drawn
 
     together = one_process([("libero_spatial", 0), ("libero_spatial", 4)])
@@ -1654,3 +1680,178 @@ def test_the_export_script_audits_every_weight_with_the_vanishing_ones_marked():
     assert 'vanishing_of(g, src, entry["weight_block"])' in body
     assert 'weight_audit(str(dst), entry["weight_block"], set(marked))' in body
     assert 'for extra in entry["generated"]:' in body
+
+
+def test_a_groot_closed_loop_checks_the_candidates_accelerator(tmp_path):
+    tree = groot_tree(tmp_path)
+    offline = FakeEnv("vla-groot", lambda spec: (0, offline_report(runtime=groot_runtime())))
+    inner = sim_handler(*_closed_loop(0))
+
+    def handler(spec):
+        code, report = inner(spec)
+        if report is not None and spec.get("side") == "candidate":
+            # The rollouts say their graphs ran on another accelerator than --backend cpu.
+            report["runtime"] = groot_runtime("gpu")
+        return code, report
+
+    sim = FakeEnv("vla-groot-sim", handler)
+    result = vla_verify.run_vla_verify(request(tree, offline, sim))
+    said = [
+        c
+        for c in result.manifest["checks"]
+        if c["name"] == vla_verify.ACCELERATOR_CHECK and c["detail"].startswith("closed loop:")
+    ]
+    assert said and said[0]["outcome"] != "passed"
+    assert "'gpu' accelerator" in said[0]["detail"]
+    assert result.manifest["closed_loop"]["status"] == "failed"
+
+
+def test_the_embed_audit_reads_each_table_weight_by_weight():
+    ops = ["EMBEDDING_LOOKUP", "RESHAPE"]
+    # An int8 constant somewhere in the file is not enough: the table itself must be int8.
+    left_float = audit_of(
+        {"FLOAT32": 1, "INT8": 1},
+        {"INT8": 1},
+        {},
+        [[LOOKUP, "FLOAT32", False, False, False, False, False, False, 1]],
+    )
+    check = graph_audit_verdict("int4", "embed", left_float, ops)
+    assert check.outcome is Outcome.FAILED and "1 EMBEDDING_LOOKUP table(s) are FLOAT32" in (
+        check.detail
+    )
+    # A table the converter lowered to GATHER is read too. No int4 rule names GATHER, so the
+    # quantizer leaves that table float32, which is then what it must be.
+    floating = [["GATHER", "FLOAT32", False, False, False, False, False, False, 1]]
+    left = audit_of({"FLOAT32": 2}, {}, {}, floating)
+    check = graph_audit_verdict("int4", "embed", left, ["GATHER"])
+    assert check.outcome is Outcome.PASSED and "left float32" in check.detail
+    eight = [["GATHER", "INT8", True, False, False, False, False, False, 1]]
+    odd = audit_of({"FLOAT32": 2}, {}, {}, eight)
+    check = graph_audit_verdict("int4", "embed", odd, ["GATHER"])
+    assert check.outcome is Outcome.FAILED and "GATHER" in check.detail
+    # An audit that lists no table weight is not judged.
+    none = audit_of({"FLOAT32": 1, "INT8": 1}, {"INT8": 1}, {}, [])
+    assert graph_audit_verdict("int4", "embed", none, ops).outcome is Outcome.UNCHECKED
+
+
+def test_the_changelog_says_what_the_limitations_say_of_groot_tune():
+    root = Path(__file__).resolve().parent.parent
+    limitations = (root / "docs" / "limitations.md").read_text(encoding="utf-8")
+    assert "**`tune` has not run on GR00T.**" in limitations
+    unreleased = (root / "CHANGELOG.md").read_text(encoding="utf-8").split("\n## ")[1]
+    (line,) = [ln for ln in unreleased.splitlines() if "GR00T N1.7" in ln]
+    # The line may name `tune` only as not run yet.
+    if "`tune`" in line:
+        assert "has not been run" in line.split("`tune`", 1)[1].split(";")[0]
+
+
+def test_both_sides_build_groots_processor_at_the_commit_the_listing_resolved(tmp_path):
+    from test_vla_verify import PROCESSOR_COMMIT
+
+    tree = groot_tree(tmp_path)
+    offline = FakeEnv("vla-groot", lambda spec: (0, offline_report(runtime=groot_runtime())))
+    inner = sim_handler(*_closed_loop(0))
+
+    def handler(spec):
+        code, report = inner(spec)
+        if report is not None and spec.get("side") == "candidate":
+            report["runtime"] = groot_runtime()
+        return code, report
+
+    sim = FakeEnv("vla-groot-sim", handler)
+    result = vla_verify.run_vla_verify(request(tree, offline, sim))
+    closed = result.manifest["closed_loop"]
+    assert closed["status"] == "measured", closed
+    pinned = {"model": "nvidia/Cosmos-Reason2-2B", "revision": PROCESSOR_COMMIT}
+    (listing_spec,) = [s for s in sim.specs if s["mode"] == "tasks"]
+    assert listing_spec["groot_processor_model"] == "nvidia/Cosmos-Reason2-2B"
+    rollouts = [s for s in sim.specs if s["mode"] == "rollouts"]
+    assert rollouts and all(s["groot_processor"] == pinned for s in rollouts)
+    cached = json.loads(Path(closed["reference_run"]["cache_path"]).read_text("utf-8"))
+    assert cached["fields"]["protocol"]["groot_processor"] == pinned
+
+
+def test_a_listing_that_resolves_no_processor_commit_stops_the_closed_loop(tmp_path):
+    tree = groot_tree(tmp_path)
+    offline = FakeEnv("vla-groot", lambda spec: (0, offline_report(runtime=groot_runtime())))
+    unresolved = {**listing(), "groot_processor": {"model": "nvidia/Cosmos-Reason2-2B"}}
+    sim = FakeEnv("vla-groot-sim", sim_handler(*_closed_loop(0), tasks=unresolved))
+    result = vla_verify.run_vla_verify(request(tree, offline, sim))
+    assert result.manifest["closed_loop"]["status"] == "failed"
+    assert "processor model" in result.manifest["closed_loop"]["reason"]
+    assert not [s for s in sim.specs if s["mode"] == "rollouts"]
+
+
+def test_the_processor_commit_is_in_the_reference_key(tmp_path):
+    from test_vla_reference_cache import _fields, _policy
+
+    policy = _policy(tmp_path)
+    one = _fields(policy, protocol={"groot_processor": {"model": "m", "revision": "a" * 40}})
+    other = _fields(policy, protocol={"groot_processor": {"model": "m", "revision": "b" * 40}})
+    assert vla_verify.reference_key(one) != vla_verify.reference_key(other)
+
+
+def test_the_scripts_pin_the_processor_before_lerobot_builds_it(monkeypatch, tmp_path):
+    import types
+
+    built: list[Any] = []
+    processor_groot = types.SimpleNamespace(
+        GROOT_N1_7_BACKBONE_MODEL="nvidia/Cosmos-Reason2-2B",
+        _build_n1_7_processor=lambda model_name: built.append(model_name) or "processor",
+    )
+    fetched: list[dict[str, Any]] = []
+
+    def snapshot_download(repo, revision=None, allow_patterns=None):
+        fetched.append({"repo": repo, "revision": revision, "patterns": allow_patterns})
+        return str(tmp_path / "snapshots" / revision)
+
+    def hf_hub_download(repo, filename):
+        return str(tmp_path / "snapshots" / ("c" * 40) / filename)
+
+    hub = types.SimpleNamespace(
+        snapshot_download=snapshot_download, hf_hub_download=hf_hub_download
+    )
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    groot_pkg = types.SimpleNamespace(processor_groot=processor_groot)
+    monkeypatch.setitem(sys.modules, "lerobot.policies.groot", groot_pkg)
+    monkeypatch.setitem(sys.modules, "lerobot.policies.groot.processor_groot", processor_groot)
+    ns = _namespace(vla_verify.GROOT_CLOSED_LOOP_SCRIPT)
+    assert ns["groot_processor_revision"]("nvidia/Cosmos-Reason2-2B") == "c" * 40
+    ns["groot_pin_processor"]("nvidia/Cosmos-Reason2-2B", "c" * 40)
+    assert processor_groot._build_n1_7_processor("nvidia/Cosmos-Reason2-2B") == "processor"
+    assert fetched[0]["revision"] == "c" * 40 and "*.json" in fetched[0]["patterns"]
+    assert built == [str(tmp_path / "snapshots" / ("c" * 40))]
+    with pytest.raises(RuntimeError, match="pinned"):
+        processor_groot._build_n1_7_processor("someone/else")
+    # Both the listing and every child pin it before LeRobot builds the processor.
+    source = vla_verify.GROOT_CLOSED_LOOP_SCRIPT
+    listing_body = source[source.index("def list_tasks(spec):") :]
+    assert listing_body.index("groot_pin_processor(") < listing_body.index(
+        "make_pre_post_processors("
+    )
+    child = source[source.index("def run_child(spec):") :]
+    child = child[: child.index("\ndef ")]
+    assert 'groot_pin_processor(spec["groot_processor"]["model"]' in child
+    assert child.index("groot_pin_processor(") < child.index("lerobot_eval.main()")
+
+
+@pytest.mark.parametrize("side", ["reference", "candidate"])
+def test_a_side_that_drew_no_noise_per_episode_fails_the_closed_loop(tmp_path, side):
+    tree = groot_tree(tmp_path)
+    offline = FakeEnv("vla-groot", lambda spec: (0, offline_report(runtime=groot_runtime())))
+    inner = sim_handler(*_closed_loop(0))
+
+    def handler(spec):
+        code, report = inner(spec)
+        if report is not None and spec.get("side") == "candidate":
+            report["runtime"] = groot_runtime()
+        if report is not None and spec.get("side") == side:
+            # Its policy drew through LeRobot's own sampler: no draw reached the episode's one.
+            report["noise_draws"] = 0
+        return code, report
+
+    sim = FakeEnv("vla-groot-sim", handler)
+    result = vla_verify.run_vla_verify(request(tree, offline, sim))
+    assert result.manifest["closed_loop"]["status"] == "failed"
+    (check,) = [c for c in result.manifest["checks"] if c["name"] == vla_verify.NOISE_CHECK]
+    assert check["outcome"] != "passed" and f"the {side} side reports 0" in check["detail"]

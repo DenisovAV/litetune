@@ -177,6 +177,9 @@ def suite_rows(suite: str, tasks: int, tokens: int = 12, first: str | None = Non
 STEP_LIMITS = {"libero_spatial": 280, "libero_object": 280, "libero_goal": 300, "libero_10": 520}
 
 
+PROCESSOR_COMMIT = "5f2b0c1d" * 5
+
+
 def listing(
     tokens: int = 12,
     languages: Mapping[str, str] | None = None,
@@ -256,7 +259,12 @@ def sim_handler(
 
     def handler(spec: dict[str, Any]) -> tuple[int, dict[str, Any] | None]:
         if spec["mode"] == "tasks":
-            return 0, tasks if tasks is not None else listing()
+            report = tasks if tasks is not None else listing()
+            if spec.get("groot_processor_model") and "groot_processor" not in report:
+                # A GR00T listing resolves its processor model's commit (`list_tasks`).
+                pinned = {"model": spec["groot_processor_model"], "revision": PROCESSOR_COMMIT}
+                report = {**report, "groot_processor": pinned}
+            return 0, report
         start = (starts or {}).get(spec["side"], start_line(spec["side"], device))
         if start is not None and spec.get("progress_out"):
             with open(spec["progress_out"], "a", encoding="utf-8") as handle:
@@ -271,6 +279,7 @@ def sim_handler(
             "device": device,
             "render": render or spec["render"],
             "onnx_calls": calls if candidate_side else None,
+            "noise_draws": 3 * len(eps),
             "episodes": eps,
             "versions": {},
             "assignment": {"child-0": [[suite, None] for suite in spec["suites"]]},
@@ -2476,6 +2485,7 @@ def _suite_report(suite_tasks: list[tuple[str, int, list[bool]]], **extra: Any) 
         "threads": 4,
         "onnx_width": 48,
         "onnx_calls": 10,
+        "noise_draws": 30,
         "libero_config": "/c.yaml",
         "argv": {},
         "versions": {"lerobot": "0.7.0"},
@@ -2510,6 +2520,7 @@ def test_merged_children_have_the_list_one_process_gives() -> None:
     keys = {(e["suite"], e["task_id"], e["episode_index"], e["seed"]) for e in merged["episodes"]}
     assert ("libero_object", 1, 1, SEED + 1) in keys and len(keys) == 8
     assert merged["onnx_calls"] == 20 and merged["device"] == "cpu"
+    assert merged["noise_draws"] == 60
     assert merged["assignment"] == {
         "child-0": [["libero_object", [1]], ["libero_spatial", [0]]],
         "child-1": [["libero_object", [0]], ["libero_spatial", [1]]],
@@ -3259,7 +3270,7 @@ def _run_child_argv(tmp_path: Path, monkeypatch, **spec: Any) -> list[list[str]]
     monkeypatch.setitem(sys.modules, "lerobot.policies", policies)
     monkeypatch.setitem(sys.modules, "lerobot.policies.smolvla", smolvla)
     monkeypatch.setitem(sys.modules, "lerobot.policies.smolvla.modeling_smolvla", modeling)
-    ns["seed_episode_noise"] = lambda lerobot_eval, modeling: None
+    ns["seed_episode_noise"] = lambda lerobot_eval, modeling: {"draws": 0}
     monkeypatch.setattr(sys, "argv", list(sys.argv))
     ns["run_child"](
         {

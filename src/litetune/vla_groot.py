@@ -680,7 +680,32 @@ def graph_audit_verdict(recipe: str, graph: str, audit: Any, embed_ops: Sequence
                     f"embed graph holds no {wanted} constant (constants: {constants})",
                     observed=dict(audit),
                 )
-            return Check.passed(name, f"the table written as {wanted}, as the recipe's rule asks")
+            # Every table, weight by weight: what the rule writes, quantized unless float16.
+            tables = [
+                row
+                for row in audit.get("weights") or []
+                if isinstance(row, list) and row and row[0] in _EMBEDDING_OPS
+            ]
+            if not tables:
+                return Check.unchecked(name, "the dtype audit lists no embedding table weight")
+            want = (wanted, wanted != "FLOAT16", False)
+            odd = [row for row in tables if (row[1], bool(row[2]), bool(row[3])) != want]
+            if odd:
+                return Check.failed(
+                    name,
+                    f"requested {recipe}, whose rule for the table's op writes {wanted}; "
+                    + "; ".join(
+                        f"{row[-1]} {row[0]} table(s) are {row[1]}"
+                        f"{' quantized' if row[2] else ''}{' blockwise' if row[3] else ''}"
+                        for row in odd
+                    ),
+                    observed=dict(audit),
+                )
+            return Check.passed(
+                name,
+                f"{sum(row[-1] for row in tables)} table(s) written as {wanted}, as the recipe's "
+                "rule asks",
+            )
     return Check(name=name, outcome=check.outcome, detail=check.detail, observed=check.observed)
 
 
@@ -1415,6 +1440,22 @@ def groot_graphs(model: Path, interface: Mapping[str, Any], backend: str) -> dic
             },
         },
     }
+
+
+def groot_processor_model(policy: Path) -> str | None:
+    """The processor model a GR00T policy's preprocessor names: the `model_name` of its
+    `groot_n1_7_vlm_encode_v1` step in policy_preprocessor.json; None when it names none."""
+    config = _json_object(policy / "policy_preprocessor.json")
+    steps = config.get("steps") if config is not None else None
+    for step in steps if isinstance(steps, list) else []:
+        if isinstance(step, dict) and step.get("registry_name") == "groot_n1_7_vlm_encode_v1":
+            name = _mapping_of(step.get("config")).get("model_name")
+            return name if isinstance(name, str) and name else None
+    return None
+
+
+def _mapping_of(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
 
 
 # LeRobot's LIBERO environment names its two cameras (lerobot 0.7.0
@@ -2540,7 +2581,7 @@ GROOT_EXPORT_SCRIPT: Final = (
 
 # The GR00T folder as verify serves it, offline and in LIBERO (`vla_verify`): the policy loaded
 # as the export loaded it, the four graphs chained (`GrootCandidate`), GR00TN17.get_action
-# served by them (`groot_serve`). Uses the `Refused` and the `embedding_tables_int8`
+# served by them (`groot_serve`). Uses the `Refused` and the `no_float_embedding_table`
 # (`vla_litert.EMBEDDING_TABLES_SOURCE`) of the script it is put into.
 _GROOT_CANDIDATE: Final = r'''
 GROOT_SIGNATURE = "serving_default"
@@ -2577,10 +2618,10 @@ class GrootCandidate:
         fully, sharing = {}, {}
         for g in GROOT_GRAPHS:
             # The GPU in float32 (enforce_f32), and constant_tensor_sharing on it exactly when the
-            # graph's embedding tables are all int8, SmolVLA's rule (`embedding_tables_int8`,
-            # `vla_verify.LitertCandidate`) applied to each graph: a graph with no table runs
-            # without it.
-            sharing[g] = accelerator == "gpu" and embedding_tables_int8(groot["paths"][g])
+            # graph holds no float embedding table (`no_float_embedding_table`, SmolVLA's rule):
+            # vision, llm and head have no table and hold the blockwise int4 weights the Metal
+            # delegate builds correctly only with sharing; embed shares only when its table is int8.
+            sharing[g] = accelerator == "gpu" and no_float_embedding_table(groot["paths"][g])
             options = Options(hardware_accelerators=chosen,
                               cpu_options=CpuOptions(num_threads=threads),
                               gpu_options=GpuOptions(enforce_f32=True,
@@ -2720,6 +2761,46 @@ def groot_camera_shape(feature):
     if len(shape) == 3 and shape[-1] in (1, 3) and shape[0] not in (1, 3):
         return [shape[2], shape[0], shape[1]]
     return shape
+
+
+# The files of GR00T's processor model that LeRobot's processor reads (tokenizer, image and video
+# processors, chat template): the Hub repository's weights are not fetched for it.
+GROOT_PROCESSOR_FILES = ("*.json", "*.txt", "*.jinja", "*.py", "*.model", "*.tiktoken")
+
+
+def groot_processor_revision(model):
+    """The commit of `model` on the Hub that the processor files resolve to here: the snapshot
+    huggingface_hub fetches its tokenizer_config.json into (the cached one when offline)."""
+    from pathlib import Path
+
+    from huggingface_hub import hf_hub_download
+
+    return Path(hf_hub_download(model, "tokenizer_config.json")).parent.name
+
+
+def groot_pin_processor(model, revision):
+    """LeRobot builds GR00T's Qwen3-VL processor from the Hub id its preprocessor step names, at
+    whatever that id's main is when the step is built (lerobot 0.7.0
+    policies/groot/processor_groot.py:1330-1343, called at :2036). Build it from `model` at
+    `revision` instead, a local snapshot of its processor files, so that every side and every
+    host tokenizes with one processor; a step naming another model is refused."""
+    from huggingface_hub import snapshot_download
+    from lerobot.policies.groot import processor_groot
+
+    original = processor_groot._build_n1_7_processor
+
+    def build(model_name=processor_groot.GROOT_N1_7_BACKBONE_MODEL):
+        if model_name != model:
+            raise RuntimeError(
+                f"the preprocessor names processor model {model_name!r}; this run pinned {model!r}"
+            )
+        path = snapshot_download(
+            model_name, revision=revision, allow_patterns=list(GROOT_PROCESSOR_FILES)
+        )
+        return original(path)
+
+    processor_groot._build_n1_7_processor = build
+    return build
 
 
 def groot_prompt_tokens(pre, config, language):

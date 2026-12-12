@@ -698,9 +698,7 @@ def test_the_protocol_records_the_noise_rule_the_renderer_and_the_assets(tmp_pat
 def test_the_listing_plans_the_threads_as_rollouts_does():
     body = CLOSED_LOOP_SCRIPT[CLOSED_LOOP_SCRIPT.index("def list_tasks(spec):") :]
     body = body[: body.index("\ndef ")]
-    assert (
-        'side_children({**spec, "side": "reference"}, units, cpu_count(), memory_bytes())' in body
-    )
+    assert "threads_by_units(spec, sizes, cpu_count(), memory_bytes())" in body
     rollouts = CLOSED_LOOP_SCRIPT[CLOSED_LOOP_SCRIPT.index("def assignment(spec, cpus") :]
     rollouts = rollouts[: rollouts.index("\ndef ")]
     assert "side_children(spec, len(units), cpus, memory)" in rollouts
@@ -762,3 +760,49 @@ def test_the_key_digests_the_closed_loop_script_that_runs(tmp_path):
     smol = reference_key(_fields(policy, device="cpu"))
     assert reference_key(_fields(policy, device="cpu", script=CLOSED_LOOP_SCRIPT)) == smol
     assert reference_key(_fields(policy, device="cpu", script=GROOT_CLOSED_LOOP_SCRIPT)) != smol
+
+
+def test_a_containers_memory_limit_bounds_what_the_children_are_sized_by(tmp_path, monkeypatch):
+    from test_vla_verify import _script_namespace
+
+    ns = _script_namespace(CLOSED_LOOP_SCRIPT)
+    physical = 256 * 2**30
+    page = 16384
+    monkeypatch.setattr(
+        ns["os"], "sysconf", lambda name: page if name == "SC_PAGE_SIZE" else physical // page
+    )
+    v2, v1 = tmp_path / "memory.max", tmp_path / "memory.limit_in_bytes"
+    ns["CGROUP_MEMORY_LIMITS"] = (str(v2), str(v1))
+    # No cgroup file: the physical memory.
+    assert ns["memory_bytes"]() == physical
+    # cgroup v2 with no limit, v1 with its no-limit value: still the physical memory.
+    v2.write_text("max\n", encoding="ascii")
+    v1.write_text("9223372036854771712\n", encoding="ascii")
+    assert ns["memory_bytes"]() == physical
+    # A container limited to 48 GiB: that, so the children are sized by it.
+    v2.write_text(f"{48 * 2**30}\n", encoding="ascii")
+    assert ns["memory_bytes"]() == 48 * 2**30
+    v2.unlink()
+    v1.write_text(f"{32 * 2**30}\n", encoding="ascii")
+    assert ns["memory_bytes"]() == 32 * 2**30
+    units = 40
+    cpus = 128
+    assert ns["child_count"](units, cpus, ns["memory_bytes"]()) < ns["child_count"](
+        units, cpus, physical
+    )
+
+
+def test_the_listing_plans_threads_for_every_number_of_tasks_the_loop_can_run():
+    from test_vla_verify import _script_namespace
+
+    ns = _script_namespace(CLOSED_LOOP_SCRIPT)
+    assert ns["subset_sums"]([10, 10, 10, 10]) == [0, 10, 20, 30, 40]
+    assert ns["subset_sums"]([10, 4]) == [0, 4, 10, 14]
+    # Each number of tasks planned on its own: ten tasks run in ten processes of four threads,
+    # forty in forty of one, as `rollouts` would plan either (128 vCPUs, ample memory).
+    spec = {"threads": 48, "suites": ["libero_spatial"]}
+    planned = ns["threads_by_units"](spec, [10, 10, 10, 10], 128, 2**40)
+    assert planned == {"10": 4, "20": 2, "30": 1, "40": 1}
+    for units, threads in planned.items():
+        children = ns["side_children"]({**spec, "side": "reference"}, int(units), 128, 2**40)
+        assert threads == ns["threads_per_child"](48, children)

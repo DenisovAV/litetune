@@ -94,7 +94,12 @@ from litetune.vla_dataset import (
     processor_files,
     read_split,
 )
-from litetune.vla_groot import GROOT_CANDIDATE_SOURCE, groot_graphs, libero_rename_map
+from litetune.vla_groot import (
+    GROOT_CANDIDATE_SOURCE,
+    groot_graphs,
+    groot_processor_model,
+    libero_rename_map,
+)
 from litetune.vla_groot import OFFLINE_SCRIPT as GROOT_OFFLINE_SCRIPT
 from litetune.vla_litert import EMBEDDING_TABLES_SOURCE
 from litetune.vla_tune import POLICY_DIR_NAME
@@ -156,6 +161,7 @@ REFUSED_EXIT = 3
 REQUEST_CHECK = "the request can be measured"
 MODEL_CHECK = "the candidate is a VLA ONNX or LiteRT folder"
 ACCELERATOR_CHECK = "the export runs on the accelerator asked for"
+NOISE_CHECK = "each side drew its policy's noise per episode"
 FILES_CHECK = "the candidate's files are the ones convert wrote"
 REFERENCE_CHECK = "the reference is a VLA policy"
 TIED_CHECK = "the candidate was converted from the reference"
@@ -351,12 +357,12 @@ class LitertCandidate:
         # The GPU computes in float32 (enforce_f32): its default float16 activations moved
         # SmolVLA's actions by up to 1.88 against the CPU on random inputs, float32 by 1.4e-4
         # (lerobot/smolvla_libero fp32, Metal, ai-edge-litert 2.3.0, 2026-12-10).
-        # constant_tensor_sharing on the GPU exactly when every embedding table is int8: with it,
+        # constant_tensor_sharing on the GPU exactly when no embedding table is float: with it,
         # ai-edge-litert 2.3.0's Metal delegate builds blockwise int4 fully connected weights
         # through its external-weights path, where without it building them overran a heap
         # buffer; with it, a float32 embedding table stops the process ("EMBEDDING_LOOKUP:
         # Unsupported external weights type: 1"), and the int8 one compiles (2026-12-12).
-        sharing = accelerator == "gpu" and embedding_tables_int8(litert["path"])
+        sharing = accelerator == "gpu" and no_float_embedding_table(litert["path"])
         options = Options(hardware_accelerators=chosen,
                           cpu_options=CpuOptions(num_threads=threads),
                           gpu_options=GpuOptions(enforce_f32=True,
@@ -1010,6 +1016,13 @@ def list_tasks(spec):
     from lerobot.sim.integrations.libero import TASK_SUITE_MAX_STEPS
 
     assets = libero_assets()
+    processor = None
+    if spec.get("groot"):
+        # GR00T's processor model at the commit it resolves to here, pinned for this listing
+        # and for every side (`groot_pin_processor`), and keyed with the reference.
+        model = spec["groot_processor_model"]
+        processor = {"model": model, "revision": groot_processor_revision(model)}
+        groot_pin_processor(processor["model"], processor["revision"])
     config = PreTrainedConfig.from_pretrained(spec["policy"])
     pre, _ = make_pre_post_processors(
         policy_cfg=config,
@@ -1042,17 +1055,19 @@ def list_tasks(spec):
             }
             for i in range(len(suite.tasks))
         ]
-    units = sum(len(rows) for rows in suites.values())
+    sizes = [len(rows) for rows in suites.values()]
+    by_units = threads_by_units(spec, sizes, cpu_count(), memory_bytes())
     return {
         "mode": "tasks",
         "render": render,
+        "groot_processor": processor,
         # What this host renders with, read before any side runs, for the reference key.
         "gl": gl_strings(),
-        # The threads each process of a side gets on this host, as `rollouts` plans them.
-        "threads_per_child": threads_per_child(
-            spec["threads"],
-            side_children({**spec, "side": "reference"}, units, cpu_count(), memory_bytes()),
-        ),
+        # The threads each process of the reference side gets on this host, as `rollouts` plans
+        # them, for every number of tasks the closed loop can run: the host narrows the suites
+        # to those the split covers after this listing (`covered_suites`).
+        "threads_per_child": by_units.get(str(sum(sizes))),
+        "threads_per_child_by_units": by_units,
         "libero_config": libero_config,
         "libero_assets": assets,
         "libero_assets_sha256": tree_sha256(assets),
@@ -1066,6 +1081,28 @@ def list_tasks(spec):
         "max_length": max_length,
         "versions": versions(),
     }
+
+
+def threads_by_units(spec, sizes, cpus, memory):
+    """The threads each process of the reference side gets for every number of tasks a subset
+    of the suites (`sizes`, tasks per suite) holds: {str(units): threads}, as `rollouts` plans
+    a side of that many units (`side_children`, `threads_per_child`)."""
+    reference = {**spec, "side": "reference"}
+    return {
+        str(units): threads_per_child(
+            spec["threads"], side_children(reference, units, cpus, memory)
+        )
+        for units in subset_sums(sizes)
+        if units
+    }
+
+
+def subset_sums(sizes):
+    """Every total a subset of `sizes` adds up to, 0 included, sorted."""
+    totals = {0}
+    for size in sizes:
+        totals |= {t + size for t in totals}
+    return sorted(totals)
 
 
 def serve_candidate(spec, served):
@@ -1188,10 +1225,12 @@ def episode_noise(lerobot_eval):
     and moved to the policy's device, so the reference and the candidate draw the same noise for
     the same episode on any host, device or packing, until their trajectories part. A draw
     outside a rollout, or a rollout whose task is unknown, is refused rather than taken from the
-    global generator."""
+    global generator. `draw.counted["draws"]` counts the draws, which the child reports: a side
+    whose policy drew none did not draw through this sampler."""
     import torch
 
     local = threading.local()
+    counted = {"draws": 0}
     run_one, rollout = lerobot_eval.run_one, lerobot_eval.rollout
 
     def named_run_one(task_group, task_id, env, **kwargs):
@@ -1220,23 +1259,26 @@ def episode_noise(lerobot_eval):
         generator = getattr(local, "generator", None)
         if generator is None:
             raise RuntimeError("flow-matching noise was asked for outside a seeded episode")
+        counted["draws"] += 1
         return torch.randn(shape, generator=generator, dtype=torch.float32).to(device)
 
     lerobot_eval.run_one = named_run_one
     lerobot_eval.rollout = seeded_rollout
+    draw.counted = counted
     return draw
 
 
 def seed_episode_noise(lerobot_eval, modeling):
     """Draw every episode's SmolVLA noise per episode (`episode_noise`): LeRobot draws it in
     `VLAFlowMatching.sample_noise` (lerobot 0.7.0 policies/smolvla/modeling_smolvla.py:598-599,
-    from policies/common/flow_matching.py:137), which is replaced."""
+    from policies/common/flow_matching.py:137), which is replaced. Returns the draw count."""
     draw = episode_noise(lerobot_eval)
 
     def sample_noise(self, shape, device):
         return draw(shape, device)
 
     modeling.VLAFlowMatching.sample_noise = sample_noise
+    return draw.counted
 
 
 def seed_groot_noise(lerobot_eval, groot_n1_7):
@@ -1255,6 +1297,7 @@ def seed_groot_noise(lerobot_eval, groot_n1_7):
         return draw(shape, device).to(dtype)
 
     groot_n1_7.sample_noise = sample_noise
+    return draw.counted
 
 
 def watch_episodes(lerobot_eval, spec, progress, current=None):
@@ -1472,12 +1515,32 @@ def cpu_count():
     return os.cpu_count()
 
 
+# Where a Linux container's memory limit is read: cgroup v2's memory.max, cgroup v1's
+# memory.limit_in_bytes. "max" (v2) and v1's no-limit value leave the physical memory in force.
+CGROUP_MEMORY_LIMITS = (
+    "/sys/fs/cgroup/memory.max",
+    "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+)
+
+
 def memory_bytes():
-    """This machine's physical memory, or None where the platform does not say."""
+    """The memory this process's children may use: the machine's physical memory, or a cgroup's
+    limit where one is set and lower (a container sees the host's memory through sysconf, so
+    children sized by it would be killed for memory); None where neither says."""
+    known = []
     try:
-        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        known.append(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
     except (AttributeError, ValueError, OSError):
-        return None
+        pass
+    for path in CGROUP_MEMORY_LIMITS:
+        try:
+            with open(path, encoding="ascii") as f:
+                text = f.read().strip()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if text.isdigit() and int(text) > 0:
+            known.append(int(text))
+    return min(known) if known else None
 
 
 def child_count(units, cpus, memory=None):
@@ -1720,6 +1783,7 @@ def merge_reports(spec, start, reports, seconds):
         "render": spec["render"],
         "onnx_width": reports[names[0]]["onnx_width"],
         "onnx_calls": sum(reports[n]["onnx_calls"] for n in names) if candidate else None,
+        "noise_draws": sum(reports[n]["noise_draws"] for n in names),
         "runtime": reports[names[0]].get("runtime"),
         "libero_config": {name: reports[name]["libero_config"] for name in names},
         "argv": {name: reports[name]["argv"] for name in names},
@@ -1931,17 +1995,19 @@ def run_child(spec):
         # compares its cameras, declared height x width x channels, by their channels.
         groot_base_from_defaults()
         groot_channels_first_check()
+        # The processor model at the commit the listing resolved (`groot_pin_processor`).
+        groot_pin_processor(spec["groot_processor"]["model"], spec["groot_processor"]["revision"])
     width = serve_candidate(spec, served) if spec["side"] == "candidate" else None
     from lerobot.scripts import lerobot_eval
 
     if spec.get("groot"):
         from lerobot.policies.groot import groot_n1_7
 
-        seed_groot_noise(lerobot_eval, groot_n1_7)
+        noise = seed_groot_noise(lerobot_eval, groot_n1_7)
     else:
         from lerobot.policies.smolvla import modeling_smolvla
 
-        seed_episode_noise(lerobot_eval, modeling_smolvla)
+        noise = seed_episode_noise(lerobot_eval, modeling_smolvla)
     current = {"suite": None}
     if spec.get("progress_out"):
         watch_episodes(lerobot_eval, spec, spec["progress_out"], current)
@@ -1991,6 +2057,8 @@ def run_child(spec):
         "render": render,
         "onnx_width": width,
         "onnx_calls": served["calls"] if spec["side"] == "candidate" else None,
+        # How many noise draws went through the per-episode sampler (`episode_noise`).
+        "noise_draws": noise["draws"],
         "runtime": served.get("runtime"),
         "libero_config": libero_config,
         "argv": argvs,
@@ -3261,6 +3329,9 @@ def reference_key_fields(
         # The rendered camera size, None where the run renders at LeRobot's default.
         "observation_hw",
         "noise_rule",
+        # GR00T's processor model and the commit both sides built it from; None for SmolVLA,
+        # whose processor files are the policy's own (`processors`).
+        "groot_processor",
     )
     return {
         "policy": _digests(policy, (POLICY_CONFIG, POLICY_WEIGHTS)),
@@ -3297,6 +3368,17 @@ def reference_key_fields(
             "key_version": REFERENCE_KEY_VERSION,
         },
     }
+
+
+def planned_threads(listing: Mapping[str, Any], listed: LiberoTasks) -> Any:
+    """The threads each reference process runs with for the tasks the closed loop runs
+    (`listed`, after `covered_suites`), as the listing planned them for that many tasks; the
+    listing's whole-set figure only when it plans no other."""
+    units = sum(len(rows) for rows in listed.tasks.values())
+    by_units = listing.get("threads_per_child_by_units")
+    if isinstance(by_units, Mapping):
+        return by_units.get(str(units))
+    return listing.get("threads_per_child")
 
 
 def reference_key(fields: Mapping[str, Any]) -> str:
@@ -3922,7 +4004,19 @@ def _closed_loop(
         "suites": list(LIBERO_SUITES),
         # What one GR00T child holds (`memory_children`), for the listing's plan and the sides'.
         **({"groot_memory": groot_memory(policy, model)} if groot else {}),
+        # The processor model GR00T's preprocessor names; the listing resolves its commit.
+        **({"groot_processor_model": groot_processor_model(policy)} if groot else {}),
     }
+    if groot and common["groot_processor_model"] is None:
+        return _not_closed(
+            state,
+            manifest,
+            finish,
+            "not_applicable",
+            "the policy's policy_preprocessor.json names no processor model "
+            "(groot_n1_7_vlm_encode_v1 model_name): which processor both sides would build is "
+            "not known",
+        )
     # The cameras rendered at the size the checkpoint declares and was trained on; LeRobot's
     # LIBERO env renders 360x360 unless told (LiberoEnvConfig), and lerobot-eval's
     # validate_checkpoint compares only the channels of a channels-first camera.
@@ -3984,6 +4078,23 @@ def _closed_loop(
             manifest["closed_loop"] = {"status": "failed", "protocol": protocol, "reason": str(exc)}
             state.add(Check.unchecked(PROTOCOL_CHECK, f"listing LIBERO's tasks: {exc}"))
             return finish(Status.FAILED_HARNESS)
+        if groot:
+            processor = _mapping(listing.report.get("groot_processor"))
+            if not (
+                processor.get("model") == common.get("groot_processor_model")
+                and isinstance(processor.get("revision"), str)
+                and processor["revision"]
+            ):
+                reason = (
+                    "listing LIBERO's tasks: the listing did not say which commit of GR00T's "
+                    f"processor model it resolved ({dict(processor)!r})"
+                )
+                manifest["closed_loop"] = {"status": "failed", "protocol": protocol}
+                manifest["closed_loop"]["reason"] = reason
+                state.add(Check.unchecked(CLOSED_LOOP_CHECK, reason))
+                return finish(Status.FAILED_HARNESS)
+            common["groot_processor"] = dict(processor)
+            protocol["groot_processor"] = dict(processor)
         render = _mapping(listing.report.get("render"))
         cuda_seen = listing.report.get("cuda_available") is True
         protocol["listing_cuda_available"] = listing.report.get("cuda_available")
@@ -4058,7 +4169,7 @@ def _closed_loop(
                 render=render,
                 sim_env=sim_env,
                 device=device,
-                threads_per_child=listing.report.get("threads_per_child"),
+                threads_per_child=planned_threads(listing.report, listed),
                 listing_gl=_mapping(listing.report.get("gl")),
                 assets_sha256=listing.report.get("libero_assets_sha256"),
                 script=script,
@@ -4228,8 +4339,23 @@ def _closed_loop(
             f"the candidate side reports {calls!r} calls to the export: its episodes were not "
             "the export's",
         )
+    for side, run in sides.items():
+        draws = run.report.get("noise_draws")
+        if not isinstance(draws, int) or isinstance(draws, bool) or draws <= 0:
+            return failed(
+                NOISE_CHECK,
+                f"the {side} side reports {draws!r} noise draws through the per-episode sampler: "
+                "its policy did not draw its noise per episode",
+            )
+    state.add(
+        Check.passed(
+            NOISE_CHECK,
+            ", ".join(f"{side} {run.report['noise_draws']}" for side, run in sides.items())
+            + " draws, each from its episode's generator",
+        )
+    )
     runtime = _mapping(sides["candidate"].report.get("runtime"))
-    if "litert" in candidate:
+    if "litert" in candidate or "groot" in candidate:
         ran = runtime_problem(runtime, request.backend)
         if ran is not None:
             return failed(ACCELERATOR_CHECK, f"closed loop: {ran}")

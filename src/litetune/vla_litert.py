@@ -1510,13 +1510,18 @@ __all__ = [
 ]
 
 
-# Whether a LiteRT file's embedding tables are all int8: the verify scripts' rule for
-# constant_tensor_sharing on the GPU (`vla_verify.CANDIDATE_SOURCE` and GR00T's candidate, which
-# applies it to each of its graphs). Script source; it imports what it uses.
+# Whether a LiteRT file holds no embedding table other than an int8 one: the verify scripts' rule
+# for constant_tensor_sharing on the GPU (`vla_verify.CANDIDATE_SOURCE` and GR00T's candidate,
+# which applies it to each of its graphs). Script source; it imports what it uses.
 EMBEDDING_TABLES_SOURCE: Final = r'''
-def embedding_tables_int8(path):
-    """Whether the file has an EMBEDDING_LOOKUP and every one reads an INT8 quantized table
-    (through a DEQUANTIZE, as a weight-only file holds it), read from the flatbuffer."""
+def no_float_embedding_table(path):
+    """Whether every embedding table of the file is INT8 quantized (read through a DEQUANTIZE, as a
+    weight-only file holds it): the table of each EMBEDDING_LOOKUP (its second input) and of each
+    GATHER on a constant (its first), read from the flatbuffer; True for a file with no table.
+    ai-edge-litert 2.3.0's Metal delegate stops the process on a float table with
+    constant_tensor_sharing ("EMBEDDING_LOOKUP: Unsupported external weights type"), and builds
+    blockwise int4 weights correctly only with it, so sharing is on exactly when this holds: a
+    SmolVLA file always has its table; of GR00T's graphs only `embed` has one."""
     import mmap
 
     from ai_edge_litert import schema_py_generated as schema
@@ -1536,13 +1541,20 @@ def embedding_tables_int8(path):
                     dequantized[op.Outputs(0)] = op.Inputs(0)
             for o in range(sub.OperatorsLength()):
                 op = sub.Operators(o)
-                if codes[op.OpcodeIndex()] != schema.BuiltinOperator.EMBEDDING_LOOKUP:
+                code = codes[op.OpcodeIndex()]
+                if code == schema.BuiltinOperator.EMBEDDING_LOOKUP:
+                    slot = 1
+                elif code == schema.BuiltinOperator.GATHER:
+                    slot = 0
+                else:
                     continue
-                table = sub.Tensors(dequantized.get(op.Inputs(1), op.Inputs(1)))
+                table = sub.Tensors(dequantized.get(op.Inputs(slot), op.Inputs(slot)))
+                if code == schema.BuiltinOperator.GATHER and table.Buffer() <= 0:
+                    continue
                 q = table.Quantization()
                 tables.append(table.Type() == schema.TensorType.INT8 and q is not None
                               and (q.ScaleLength() > 0 or q.DetailsType() != 0))
-    return bool(tables) and all(tables)
+    return all(tables)
 '''
 
 # The measuring and quantizing half of the VLA export scripts, shared by SmolVLA's (`EXPORT_SCRIPT`)
@@ -1634,7 +1646,8 @@ def audit(path):
 
 
 def weight_audit(path, block, marked=None):
-    """Every weight a FULLY_CONNECTED or EMBEDDING_LOOKUP op reads, as the file holds it, counted
+    """Every weight a FULLY_CONNECTED, EMBEDDING_LOOKUP or GATHER op reads (a GATHER's table is
+    its first input, the others' weight their second), as the file holds it, counted
     by kind: [op, dtype, quantized, blockwise, unaligned, single_block, flattening, count]. A weight
     read through a DEQUANTIZE is that DEQUANTIZE's constant input. `unaligned` is a 2-D weight
     whose shape[1] `block` does not divide; `single_block` one whose shape[1] is `block`;
@@ -1649,8 +1662,9 @@ def weight_audit(path, block, marked=None):
         return [int(x) for x in tensor.ShapeAsNumpy()] if tensor.ShapeLength() else []
 
     names = {v: k for k, v in vars(schema.TensorType).items() if not k.startswith("_")}
-    read_by = {schema.BuiltinOperator.FULLY_CONNECTED: "FULLY_CONNECTED",
-               schema.BuiltinOperator.EMBEDDING_LOOKUP: "EMBEDDING_LOOKUP"}
+    read_by = {schema.BuiltinOperator.FULLY_CONNECTED: ("FULLY_CONNECTED", 1),
+               schema.BuiltinOperator.EMBEDDING_LOOKUP: ("EMBEDDING_LOOKUP", 1),
+               schema.BuiltinOperator.GATHER: ("GATHER", 0)}
     found = {}
     with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
         model = schema.Model.GetRootAs(buf, 0)
@@ -1666,10 +1680,10 @@ def weight_audit(path, block, marked=None):
                     dequantized[op.Outputs(0)] = op.Inputs(0)
             for o in range(sub.OperatorsLength()):
                 op = sub.Operators(o)
-                kind = read_by.get(codes[op.OpcodeIndex()])
-                if kind is None or op.InputsLength() < 2 or op.Inputs(1) < 0:
+                kind, slot = read_by.get(codes[op.OpcodeIndex()], (None, None))
+                if kind is None or op.InputsLength() < 2 or op.Inputs(slot) < 0:
                     continue
-                index = dequantized.get(op.Inputs(1), op.Inputs(1))
+                index = dequantized.get(op.Inputs(slot), op.Inputs(slot))
                 weight = sub.Tensors(index)
                 if weight.Buffer() <= 0:
                     continue
