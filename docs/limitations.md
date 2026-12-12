@@ -373,15 +373,19 @@ records no call format, so a tool call's completion is trained as written.
   offline only. Those runs drew the flow-matching noise once per process, not per episode as
   `verify` now does, and NVIDIA trained the checkpoint on every episode of the data the split was
   cut from, so the held-out frames are not unseen.
-- **CPU only so far.** The graphs have run on LiteRT's CPU; `--backend gpu` and `npu` have not
-  run a GR00T folder, and the embedding graph's 1.2 GB table has not been tried on a GPU.
+- **GPU offline only; no NPU.** All four recipes run fully on a Mac's Metal GPU offline, int4
+  only with the constant tensor sharing `verify` turns on itself
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-graphs-on-a-mac-cpu-and-metal-gpu)); the closed
+  loop has run its candidates on the CPU only, and `--backend npu` has not run a GR00T folder.
 - **One embodiment per file.** The action head is cut to the embodiment the policy was trained
   for (`libero_sim` on the LIBERO checkpoint); another robot needs a policy trained for it.
 - **`tune` has not run on GR00T.** It is wired with GR00T's own defaults and LoRA targets, from a
   local policy directory; no run has been made. A LoRA run leaves the embodiment tables as they
   are, so it suits an embodiment the policy already has.
 - **`convert onnx` refuses GR00T**, and the policy's tokenizer, `nvidia/Cosmos-Reason2-2B`, is
-  fetched from the Hub by LeRobot rather than shipped in the folder.
+  fetched from the Hub rather than shipped in the folder. The closed loop resolves it to one
+  commit, builds both sides from that commit and keys the cached reference on it; the offline
+  run and `convert` take whatever the Hub's `main` is at the time.
 
 ## Not built yet
 

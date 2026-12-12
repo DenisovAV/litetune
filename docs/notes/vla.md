@@ -489,15 +489,27 @@ chunks: mean |Δ| 7.3e-7, max 8.2e-5 normalised (robot units 4.3e-7 / 1.6e-5); p
 once). The four recipes offline on a Linux x86-64 machine with an A100 (LiteRT on 12 CPU threads)
 are in MEASUREMENTS.md, *A robot policy: GR00T N1.7 in LIBERO*.
 
-`--backend gpu` has not run a GR00T folder. What the GPU did on the probe's own files (2026-12-10,
+What the GPU did on the probe's own files (2026-12-10,
 the same rewrites, a width of 192, ten real LIBERO-Spatial frames, `enforce_f32`): all three graphs
 fully accelerated, end to end against LeRobot max |Δ| 8.7e-6 in float32 (vision 0.064 s, llm
 0.054 s, head 0.148 s per call), and float16 weights 1.4e-4; plain dynamic int8 of the vision and
 the head was refused by the delegate ("Failed to modify graph with delegate"), which is what the VLA
-int8's float16 rule is for. Whether the embed graph's 1.2 GB lookup table runs on the GPU is not
-known: verify asks for every graph on the accelerator named, with no CPU fallback. verify applies
-SmolVLA's constant tensor sharing rule to each graph: sharing on the GPU exactly when the graph's
-embedding tables are all int8, so only `embed` in int8 and int4 runs with it.
+int8's float16 rule is for.
+
+`verify --backend gpu` on the Mac (2026-12-12, the four recipes converted again with this code):
+every graph of every recipe fully accelerated, offline |Δ| beside the CPU's (MEASUREMENTS.md, *The
+same graphs on a Mac*). Sharing is on for every graph with no float embedding table
+(`no_float_embedding_table`): vision, llm and head always, embed in int8 and int4. A first rule,
+sharing only where every table is int8 (so never on a graph with no table), left int4's vision,
+llm and head without it, and the Metal delegate died building them: SIGSEGV for each, one compile
+of the head spinning in an absl hash table for ten minutes, and under Guard Malloc
+(`DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib MALLOC_STRICT_SIZE=1`) the vision graph stops on
+a write past an allocation in `RearrangeWeightsInt8AsUint4` under
+`GpuModelBuilder::FullyConnected(FullyConnectedInt4Attributes)`, the same overflow SmolVLA's
+blockwise int4 hit (section "Quantized files on the Metal GPU"). With sharing each compiles clean
+and runs. fp32, fp16 and int8's vision, llm and head give the same outputs with and without
+sharing on seeded random inputs; fp32's float32 embed aborts with it (SIGABRT), as SmolVLA's float
+table did.
 
 The closed loop serves GR00TN17.get_action from the graphs on the candidate side, loads both sides
 with the defaults loader, runs the reference without bfloat16 autocast, maps LIBERO's wrist camera
@@ -511,7 +523,13 @@ reference key digests `GROOT_CLOSED_LOOP_SCRIPT`, so GR00T's reference never ans
 SmolVLA's. A GR00T child holds the whole float32 policy, so each side runs at most as many children
 as its memory holds (`memory_children`: 1.3x the weights file on the GPU and in RAM, plus 2.4x the
 graphs for the candidate, from the 41.6 GB peak above), and the task listing plans the reference's
-threads with the same bound.
+threads with the same bound, for each number of tasks the loop can run, since the suites are
+narrowed to those the split covers after the listing. The memory is the host's or a container's
+cgroup limit, whichever is lower. GR00T's processor model (`nvidia/Cosmos-Reason2-2B`, which
+LeRobot fetches from the Hub by name) is resolved to one commit by the listing, built from that
+commit on both sides (`groot_pin_processor`) and recorded in the reference key. Each side reports
+how many noise draws went through the per-episode sampler, and a side that reports none fails the
+closed loop.
 
 The closed loop ran on 2026-12-11, libero_spatial, 100 episodes per side, the reference on an A100
 and the candidates on a 32-vCPU host: fp32, int8 and int4 cost nothing that resolves

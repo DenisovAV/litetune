@@ -524,7 +524,8 @@ GR00T's action call, both sides loading the policy from its own weights in float
 onnx` refuses it; and `tune` uses GR00T's own defaults (batch 32, 10,000 steps unless
 `--epochs` says otherwise), with LoRA on the action head's attention. Its runs need Linux
 x86-64 for the closed loop as SmolVLA's do, and the policy's tokenizer,
-`nvidia/Cosmos-Reason2-2B`, is fetched from the Hub. What was measured, on
+`nvidia/Cosmos-Reason2-2B`, is fetched from the Hub, in the closed loop at one commit both sides
+use and the reference key records. What was measured, on
 `nvidia/gr00t17-lerobot-libero_spatial-640`:
 [A robot policy: GR00T N1.7 in LIBERO](../MEASUREMENTS.md#a-robot-policy-gr00t-n17-in-libero);
 its conditions are under [GR00T N1.7](limitations.md#gr00t-n17).

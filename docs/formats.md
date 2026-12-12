@@ -958,8 +958,10 @@ and parity against LeRobot's own module, and the four chained against the policy
 256 tokens is refused, not cut. GR00T's `int4` also writes int8 channelwise every fully
 connected weight with a block of 32 whose int4 scale would be 0 in float16, which XNNPACK
 refuses (one weight of `nvidia/gr00t17-lerobot-libero_spatial-640`'s vision tower), and the
-audit checks each such weight. On the GPU, `verify` applies the sharing rule above to each
-graph: only a graph with an int8 embedding table (`embed`, in `int8` and `int4`) runs with it.
+audit checks each such weight. On the GPU, `verify` turns constant tensor sharing on for every
+graph that holds no float embedding table: `vision`, `llm` and `head` always (they hold no table,
+and in `int4` they hold the blockwise weights the Metal delegate builds correctly only with it),
+`embed` in `int8` and `int4`.
 `convert onnx` refuses a GR00T policy: it has no exporter for the four graphs.
 
 ```bash

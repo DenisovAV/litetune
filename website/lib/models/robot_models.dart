@@ -14,8 +14,8 @@ import 'measured_cards.dart';
 /// CPU and Mac GPU the same files ran on. "About 450M parameters" is the
 /// SmolVLA paper's and LeRobot's figure, as docs/notes/vla.md section 1 cites it.
 /// GR00T's card comes from *A robot policy: GR00T N1.7 in LIBERO*: the
-/// checkpoint, the 100 LIBERO-Spatial episodes per side and the CPU its graphs
-/// ran on; "about 3B parameters" is the size its base names (GR00T-N1.7-3B,
+/// checkpoint, the 100 LIBERO-Spatial episodes per side, and the CPU and Mac
+/// GPU its graphs ran on; "about 3B parameters" is the size its base names (GR00T-N1.7-3B,
 /// the checkpoint's `base_model_path`).
 class RobotModels extends StatelessComponent {
   const RobotModels({super.key});
@@ -52,12 +52,17 @@ class RobotModels extends StatelessComponent {
     hubId: 'nvidia/gr00t17-lerobot-libero_spatial-640',
     revision: null,
     anchor: _grootSection,
-    runtimes: [(target: RunTarget.cpu, anchor: _grootSection)],
+    runtimes: [
+      (target: RunTarget.cpu, anchor: _grootSection),
+      (target: RunTarget.macGpu, anchor: _grootMac),
+    ],
   );
 
   static const _section = 'a-robot-policy-smolvla-in-libero';
 
   static const _grootSection = 'a-robot-policy-gr00t-n17-in-libero';
+
+  static const _grootMac = 'the-same-graphs-on-a-mac-cpu-and-metal-gpu';
 
   static const _mac = 'the-same-files-on-a-mac-cpu-and-metal-gpu';
 
@@ -71,8 +76,8 @@ class RobotModels extends StatelessComponent {
       'float policy in LIBERO, the float policy on a CUDA GPU and the files on '
       "an x86 host's CPU, and offline on recorded frames on a Mac's CPU and "
       "GPU, with an fp16 file there too. GR00T N1.7's fp32, int8 and int4 "
-      'graphs were compared the same way in LIBERO on one suite, and offline '
-      "with an fp16 set, all on a CPU. ";
+      'graphs were compared the same way in LIBERO on one suite with the graphs '
+      "on a CPU, and all four recipes offline on a Mac's CPU and GPU. ";
 
   @override
   Component build(BuildContext context) {

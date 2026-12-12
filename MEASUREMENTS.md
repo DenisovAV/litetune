@@ -5084,6 +5084,34 @@ The llm graph's large maxima are on a hidden state whose mean magnitude is 2.35,
 actions. `int4` writes one vision weight int8 channelwise: it has blocks whose largest |w| is
 down to 1.9e-12, whose int4 scale is 0 in float16, which XNNPACK refuses.
 
+### The same graphs on a Mac: CPU and Metal GPU
+
+`nvidia/gr00t17-lerobot-libero_spatial-640`'s four recipes converted again on 2026-12-12 with this
+release's code on an Apple M5 Pro
+(fp32 10,674,451,599 bytes, fp16 5,970,384,347, int8 3,165,032,011, int4 1,659,668,059; the
+int8 and int4 `llm` and `embed` graphs have the sha256 of the files the closed loop above ran),
+then offline `verify` of each on the CPU (LiteRT on one thread, this CPU having SME2) and on the
+Metal GPU (float32), the first 2 held-out episodes and 18 chunks, against the float policy in
+torch on the CPU, mean / max |Δ| in normalised units, and one call's vision + llm + head:
+
+| recipe | CPU | Metal GPU | CPU call | GPU call |
+|---|---|---|---|---|
+| fp32 | 7.3e-7 / 8.2e-5 | 1.5e-6 / 1.5e-4, fully accelerated | 0.36 + 0.38 + 0.56 s | 0.09 + 0.10 + 0.26 s |
+| fp16 | 3.9e-5 / 5.9e-3 | 3.8e-5 / 5.4e-3, fully accelerated | 0.30 + 0.28 + 0.35 s | 0.09 + 0.11 + 0.26 s |
+| int8 | 0.013 / 1.86 | 0.0083 / 1.87, fully accelerated | 0.25 + 0.19 + 0.26 s | 0.08 + 0.07 + 0.19 s |
+| int4 | 0.028 / 1.99 | 0.026 / 2.00, fully accelerated | 1.30 + 1.53 + 1.67 s | 0.08 + 0.08 + 0.17 s |
+
+On the GPU every graph without a float embedding table runs with constant tensor sharing:
+`vision`, `llm` and `head` in every recipe, `embed` in int8 and int4. That is what makes int4
+run there. Without sharing, int4's `vision`, `llm` and `head` stopped the process while the
+Metal delegate built them (SIGSEGV, and once a compile that spun for ten minutes); under Guard
+Malloc the `vision` graph stops on a write past an allocation in the delegate's int4 weight
+rearrangement (`RearrangeWeightsInt8AsUint4`, from `FullyConnectedInt4`), the heap overflow the
+SmolVLA int4 file hit, and with sharing it compiles clean and fully accelerated. With sharing,
+fp32 and fp16's `vision`, `llm` and `head` give the same outputs as without it, on seeded random
+inputs; a float32 `embed` stops the process with it, so it runs without. Closed-loop task
+success has not been measured on the GPU.
+
 ### Limitations carried by these numbers
 
 - One policy, one suite, 100 episodes a side, one seed per episode; LIBERO's own task set, not
@@ -5093,4 +5121,5 @@ down to 1.9e-12, whose int4 scale is 0 in float16, which XNNPACK refuses.
   the first differing action, so the pairing is on the start state, not on the trajectory.
 - The noise was drawn once per process, not per episode: the reference and the candidates,
   packed into different processes, did not draw the same noise for the same episode.
-- CPU only: no GR00T graph has run on a GPU or an NPU through `verify`.
+- The closed loop ran its candidates on a CPU only; the Metal GPU was measured offline, and no
+  NPU has run a GR00T graph.
