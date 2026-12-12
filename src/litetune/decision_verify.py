@@ -77,7 +77,7 @@ from litetune.evaluate import (
     with_adapters,
 )
 from litetune.events import EventStream
-from litetune.metrics import paired_difference
+from litetune.metrics import paired_difference, resolved_cost_limitation
 from litetune.prepare import DECISION_FAMILY, DECISION_MEASURED_ONCE
 from litetune.storage import hash_file
 
@@ -1551,6 +1551,18 @@ def verify_decision(
             else None
         ),
     }
+    if in_scope:
+        # Reference minus runtime, the sign every conversion cost has.
+        loud = resolved_cost_limitation(
+            paired_difference(
+                [sub_ref.choice[i] == targets[i] for i in in_scope],
+                [sub_eng.choice[i] == targets[i] for i in in_scope],
+            ),
+            candidate="the runtime",
+            metric="decision accuracy",
+        )
+        if loud is not None:
+            state.limitations.append(loud)
     # Mode `once` re-prefills the prompt's last token; `plain` scores right after
     # the prefill (`decision_scripts`, `decide`).
     reprefill = ", the re-prefill of mode 'once'" if mode == "once" else ""

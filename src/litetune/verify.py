@@ -107,6 +107,7 @@ from litetune.metrics import (
     carries_reasoning,
     paired_difference,
     reasoning_unclosed,
+    resolved_cost_limitation,
     runtime_calls,
     score_parsed,
     strip_reasoning,
@@ -166,6 +167,12 @@ UNMEASURED_REASON = (
 )
 
 
+# The VLA scorer (`vla_verify.SCORER`): the converted policy's actions against the float
+# policy's, offline and in closed-loop simulation. Named here rather than imported because
+# `vla_verify` imports this module; a test pins the two equal.
+VLA_SCORER = "action"
+
+
 class Status(str, Enum):
     PASSED = "passed"
     FAILED_SMOKE = "failed_smoke"
@@ -221,9 +228,9 @@ class VerifyRequest:
     scorer: str = "tool-call"
 
     def __post_init__(self) -> None:
-        if self.scorer not in SCORERS:
+        if self.scorer not in SCORERS and self.scorer != VLA_SCORER:
             raise DataError(
-                f"unknown scorer {self.scorer!r}. Known: {sorted(SCORERS)}. "
+                f"unknown scorer {self.scorer!r}. Known: {sorted({*SCORERS, VLA_SCORER})}. "
                 "The scorer decides what 'correct' means; litetune will not guess it"
             )
 
@@ -266,7 +273,9 @@ class VerifyRequest:
     # against it; set by `run_verify`, never by a caller.
     lora_rank: int | None = None
     engine_rows: int = DEFAULT_ENGINE_ROWS
-    threads: int = DEFAULT_THREADS
+    # None: not given. The decision and embedding paths read it as DEFAULT_THREADS; the VLA path
+    # as every CPU of the machine (`vla_verify.VlaVerifyRequest.threads`).
+    threads: int | None = None
     # An embedding checkpoint (`tune --model google/embeddinggemma-2`) only. The
     # split the decider's examples are drawn from (`None`: train.jsonl beside
     # `data`), and Google's file to measure the gain over: a local copy, or
@@ -1370,7 +1379,7 @@ def _onnx_refusal(request: VerifyRequest, folder: onnx_convert.OnnxFolder) -> st
         or request.float_twin is not None
         or request.lora_file is not None
         or request.engine_rows != DEFAULT_ENGINE_ROWS
-        or request.threads != DEFAULT_THREADS
+        or (request.threads is not None and request.threads != DEFAULT_THREADS)
     ):
         return onnx_verify.DECISION_REFUSAL
     if request.declarations is not None:
@@ -1755,7 +1764,7 @@ def _verify_embedding(
         train=request.train_data,
         base_litertlm=request.base_litertlm,
         with_base=request.with_base,
-        threads=request.threads,
+        threads=request.threads if request.threads is not None else DEFAULT_THREADS,
         max_conversion_cost=request.max_conversion_cost,
         backend=request.backend,
         reference_role=request.reference_role.value,
@@ -1821,7 +1830,7 @@ def _verify_decision(
         calibration=request.calibration,
         float_twin=request.float_twin,
         engine_rows=request.engine_rows,
-        threads=request.threads,
+        threads=request.threads if request.threads is not None else DEFAULT_THREADS,
         backend=request.backend,
         reference_role=request.reference_role.value,
         lora_file=request.lora_file,
@@ -1915,7 +1924,7 @@ def _check_lora_generation(
         heldout=request.data,
         calibration=None,
         float_twin=request.float_twin,
-        threads=request.threads,
+        threads=request.threads if request.threads is not None else DEFAULT_THREADS,
         backend=request.backend,
         engine_per_prompt_reason=rules.fresh_engine_reason if rules else "",
         # The family's tool-path tolerance on a tool-path run, where it was measured;
@@ -2075,6 +2084,11 @@ def run_verify(
     # first one's "already said that" and reports nothing.
     envs.forget_reported_drops()
     events.stage_started("verify", model=str(request.model), reference=request.reference)
+    # -- a VLA policy and its ONNX export: actions, not text ---------------------
+    # First, because `_Run` resolves the scorer against the text scorers and has no
+    # entry for "action". Recognised by what was given (`vla_dataset`), not by a flag.
+    if _is_vla_run(request):
+        return _verify_vla(request, events)
     run = _Run(request=request, events=events)
 
     # -- an LLM bundle compiled for an NPU runs on a phone's NPU, or not at all ---
@@ -3262,6 +3276,14 @@ def run_verify(
             return run.finish(outcome.status)
         if outcome.record.get("applicable"):
             run.record(Check.passed(CONSTRAINED_CHECK, outcome.record["held"]))
+        if outcome.cost is not None:
+            said = resolved_cost_limitation(
+                outcome.cost,
+                candidate=f"the converted model {request.model.name}, constrained to the schema",
+                metric="exact match, constrained",
+            )
+            if said is not None:
+                run.limitation(said)
 
     if request.dump_rows is not None:
         _dump_rows(run, request.dump_rows, rows_for)
@@ -3283,6 +3305,11 @@ def run_verify(
         events.metric("conversion_cost", cost.value, ci95=cost.ci95, resolved=cost.resolved)
         if not cost.resolved:
             run.limitation(cost.detail)
+        said = resolved_cost_limitation(
+            cost, candidate=f"the converted model {request.model.name}", metric="exact match"
+        )
+        if said is not None:
+            run.limitation(said)
 
     return run.finish(_gate(run, request, cost))
 
@@ -3321,6 +3348,8 @@ class _ConstrainedOutcome:
     # The verdict a failure gives: the harness's, unless the model ran on past
     # its answer, which is the model's (`failed_smoke`, as unconstrained).
     status: Status = Status.FAILED_HARNESS
+    # The constrained candidate's cost against the reference, when it was measured.
+    cost: Difference | None = None
 
 
 def _not_applicable(why: str) -> _ConstrainedOutcome:
@@ -3478,6 +3507,7 @@ def _constrained_pass(
             "note": CONSTRAINED_NOTE,
         },
         (raw, texts, metrics),
+        cost=cost,
     )
 
 
@@ -3729,3 +3759,83 @@ def _gate(run: _Run, request: VerifyRequest, cost: Difference | Unavailable) -> 
         | observed
     )
     return status
+
+
+def _is_vla_run(request: VerifyRequest) -> bool:
+    """The scorer is `action`, or the candidate or the reference is a VLA artifact."""
+    from litetune.vla_dataset import is_vla_litert_folder, is_vla_onnx_folder, is_vla_policy
+
+    return (
+        request.scorer == VLA_SCORER
+        or is_vla_onnx_folder(Path(request.model))
+        or is_vla_litert_folder(Path(request.model))
+        or is_vla_policy(Path(request.reference))
+    )
+
+
+def _verify_vla(request: VerifyRequest, events: EventStream) -> VerifyResult:
+    """`verify` of a VLA ONNX or LiteRT folder against its float policy (`vla_verify`)."""
+    from litetune.vla_dataset import is_vla_litert_folder, is_vla_onnx_folder, is_vla_policy
+    from litetune.vla_verify import VlaVerifyRequest, run_vla_verify
+
+    litert = is_vla_litert_folder(Path(request.model))
+    vla_model = litert or is_vla_onnx_folder(Path(request.model))
+    vla_reference = is_vla_policy(Path(request.reference))
+    mismatch = None
+    if request.scorer != VLA_SCORER:
+        mismatch = (
+            f"--scorer {request.scorer}: {request.model} and {request.reference} are a VLA "
+            f"export and policy, whose output is actions; use --scorer {VLA_SCORER}"
+        )
+    elif not (vla_model and vla_reference):
+        mismatch = (
+            f"--scorer {VLA_SCORER} needs a VLA folder from `convert litertlm` or `convert onnx` "
+            "as --model "
+            f"({'it is' if vla_model else 'it is not'}) and the VLA policy it was converted "
+            f"from as --reference ({'it is' if vla_reference else 'it is not'})"
+        )
+    if mismatch is not None:
+        manifest: dict[str, Any] = {
+            "schema": MANIFEST_SCHEMA,
+            "status": Status.FAILED_HARNESS.value,
+            "model": str(request.model),
+            "reference": request.reference,
+            "scorer": {"name": request.scorer},
+            "checks": [Check.failed("scorer", mismatch).as_dict()],
+        }
+        events.stage_finished(Status.FAILED_HARNESS.value)
+        return VerifyResult(status=Status.FAILED_HARNESS, manifest=manifest)
+    not_applicable = tuple(
+        flag
+        for flag, given in (
+            ("--prompt-mode", request.prompt_mode is not None),
+            ("--contract", request.contract is not None),
+            ("--declarations", request.declarations is not None),
+            ("--max-tokens", request.decode != GREEDY),
+            ("the liveness thresholds", request.thresholds != DEFAULT_THRESHOLDS),
+            ("--calibration", request.calibration is not None),
+            ("--float-twin", request.float_twin is not None),
+            ("--lora-file", request.lora_file is not None),
+            ("--engine-rows", request.engine_rows != DEFAULT_ENGINE_ROWS),
+            ("--dump-rows", request.dump_rows is not None),
+            ("--train-data", request.train_data is not None),
+            ("--base-litertlm", request.base_litertlm is not None),
+            ("--with-base", request.with_base),
+            # A LiteRT folder runs on the accelerator --backend names; an ONNX one on the CPU.
+            ("--backend", request.backend != "cpu" and not litert),
+        )
+        if given
+    )
+    job = VlaVerifyRequest(
+        backend=request.backend,
+        model=Path(request.model),
+        reference=Path(request.reference),
+        data=request.data,
+        limit=request.limit,
+        max_conversion_cost=request.max_conversion_cost,
+        threads=request.threads,
+        reference_role=request.reference_role.value,
+        not_applicable=not_applicable,
+    )
+    result = run_vla_verify(job, events)
+    return VerifyResult(status=result.status, manifest=result.manifest)

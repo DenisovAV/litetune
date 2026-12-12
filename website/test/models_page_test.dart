@@ -12,6 +12,7 @@ import 'package:litetune_website/models/embedding_models.dart';
 import 'package:litetune_website/models/llm_models.dart';
 import 'package:litetune_website/models/measured_cards.dart';
 import 'package:litetune_website/models/models_page.dart';
+import 'package:litetune_website/models/robot_models.dart';
 import 'package:test/test.dart';
 
 Directory _root() {
@@ -194,7 +195,11 @@ void main() {
 
   test('no two cards on /models share a panel id', () {
     final slugs = [
-      for (final run in [...LlmModels.measured, ...EmbeddingModels.measured])
+      for (final run in [
+        ...LlmModels.measured,
+        ...EmbeddingModels.measured,
+        ...RobotModels.measured,
+      ])
         MeasuredCards.slugFor(run),
     ];
     expect(slugs.toSet(), hasLength(slugs.length));
@@ -204,6 +209,7 @@ void main() {
   test('the switch links the two routes main.server.dart registers', () {
     expect(ModelsTab.llm.path, '/models');
     expect(ModelsTab.embeddings.path, '/models/embeddings');
+    expect(ModelsTab.robots.path, '/models/robots');
     final server = File(
       '${root.path}/website/lib/main.server.dart',
     ).readAsStringSync();

@@ -33,8 +33,9 @@ void main() {
   test('the tasks page is about tasks, the models page about inputs', () {
     final tasks = _headings(docsMarkdown['tasks']!);
     expect(tasks.first, 'What the model does');
-    // The four tasks the row names, each a section of the file.
+    // The tasks the row names, each a section of the file.
     expect(tasks, contains('Text in, text out'));
+    expect(tasks, contains('Robot actions: a VLA policy'));
     expect(tasks, contains('Tool calling through the runtime'));
     expect(tasks, contains('Structured output: JSON by a schema'));
     expect(
@@ -47,7 +48,10 @@ void main() {
     );
     final models = _headings(docsMarkdown['models']!);
     expect(models.first, 'What you start from: models and inputs');
-    expect(models, containsAll(['Pictures', 'Audio clips']));
+    expect(
+      models,
+      containsAll(['Pictures', 'Audio clips', 'Robot policies: SmolVLA']),
+    );
   });
 
   test('the classes its rows use are styled', () {

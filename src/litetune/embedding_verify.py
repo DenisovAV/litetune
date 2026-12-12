@@ -155,7 +155,13 @@ from litetune.evaluate import (
 )
 from litetune.events import EventStream
 from litetune.llm_images import VISION_BACKEND_SOURCE
-from litetune.metrics import Difference, paired_difference
+from litetune.metrics import (
+    Difference,
+    cost_warnings,
+    paired_difference,
+    resolved_cost_limitation,
+    warning_lines,
+)
 from litetune.prepare import (
     PrepareError,
     read_objects,
@@ -1387,11 +1393,13 @@ def _tail(text: str | None, limit: int = 2000) -> str:
 # source's imports).
 SHADOWABLE_MODULES = frozenset(sys.stdlib_module_names) | frozenset(
     {
-        "PIL", "ai_edge_litert", "ai_edge_litert_sdk_intel", "ai_edge_litert_sdk_qualcomm",
+        "OpenGL", "PIL", "ai_edge_litert", "ai_edge_litert_sdk_intel",
+        "ai_edge_litert_sdk_qualcomm", "ai_edge_quantizer",
         "flatbuffers", "google",
         "huggingface_hub", "jinja2", "litert_lm", "litert_lm_builder", "litert_torch",
-        "litetune", "numpy", "onnxruntime", "onnxruntime_ep_webgpu", "onnxruntime_genai",
-        "openvino", "packaging", "peft",
+        "lerobot", "libero", "litetune", "mujoco", "numpy", "onnx", "onnxruntime",
+        "onnxruntime_ep_webgpu", "onnxruntime_genai", "openvino",
+        "packaging", "peft", "pyarrow",
         "sentence_transformers", "tokenizers", "tomli",
         "torch",
         "transformers", "yaml",
@@ -1661,6 +1669,29 @@ def gate(costs: Sequence[Difference], threshold: float) -> tuple[str, Check]:
         "rows cannot resolve the gate",
         observed=observed,
     )
+
+
+def resolved_costs(k_costs: Sequence[Difference], all_cost: Difference) -> list[str]:
+    """The resolved conversion costs (`metrics.resolved_cost_limitation`): the centroid of every
+    training row, and of the k-shot draws the worst one resolved, with how many were."""
+    said = []
+    worse = [i for i, d in enumerate(k_costs) if d.resolved and d.value > 0]
+    if worse:
+        worst = max(worse, key=lambda i: k_costs[i].value)
+        said.append(
+            resolved_cost_limitation(
+                k_costs[worst],
+                candidate="the candidate",
+                metric=f"{GATED_K}-shot centroid accuracy",
+                where=f" in draw {worst}, {len(worse)} of {len(k_costs)} draws resolved worse",
+            )
+        )
+    said.append(
+        resolved_cost_limitation(
+            all_cost, candidate="the candidate", metric="centroid accuracy (every training row)"
+        )
+    )
+    return [text for text in said if text is not None]
 
 
 def mean_value(costs: Sequence[Difference]) -> float:
@@ -2891,6 +2922,9 @@ def verify_embedding(
             ),
         }
 
+    for said in resolved_costs(k_costs, all_cost):
+        state.limitation(said)
+
     # -- the gate --------------------------------------------------------------------
     status, check = gate(k_costs, threshold)
     state.add(check, events)
@@ -3028,7 +3062,7 @@ def _mapping(value: object) -> dict[str, Any]:
 
 def summarise(manifest: dict[str, Any]) -> list[str]:
     """An embedding checkpoint's result: accuracy on each side, the cost, the gate."""
-    lines = [f"status: {manifest.get('status')}"]
+    lines = [f"status: {manifest.get('status')}", *warning_lines(manifest.get("limitations"))]
     embedding = _mapping(manifest.get("embedding"))
     if embedding:
         if embedding.get("modality") == "image":
@@ -3067,6 +3101,6 @@ def summarise(manifest: dict[str, Any]) -> list[str]:
             lines.append(f"  {check.get('outcome')}: {check.get('name')} — {check.get('detail')}")
         elif check.get("name") == GATE_CHECK:
             lines.append(f"  {check.get('detail')}")
-    for text in manifest.get("limitations") or []:
+    for text in cost_warnings(manifest.get("limitations"))[1]:
         lines.append(f"  note: {text}")
     return lines

@@ -22,6 +22,7 @@ import 'models/embedding_models.dart';
 import 'models/llm_models.dart';
 import 'models/measured_cards.dart';
 import 'models/models_page.dart';
+import 'models/robot_models.dart';
 import 'seo.dart';
 
 const String kLlmsTxtPath = '/llms.txt';
@@ -49,7 +50,9 @@ String llmsTxt({
         "`convert litertlm` writes a .litertlm file, the format LiteRT-LM, "
         "Google's on-device runtime, loads; `convert onnx` writes "
         '${Formats.onnx}; `convert litertlm --for-base` writes '
-        '${Formats.loraFile}.',
+        '${Formats.loraFile}. For a SmolVLA robot policy, `convert litertlm` '
+        "writes a LiteRT file for LiteRT's CompiledModel and `convert onnx` "
+        'an ONNX graph, one per recipe.',
     '',
     '## Pipeline',
     '',
@@ -64,12 +67,14 @@ String llmsTxt({
     // (`cli._LLM_ONLY_TUNE_FLAGS`).
     '- Fine-tuning: a language model takes `tune --method full` (the default) '
         'or `--method lora`; EmbeddingGemma 2 is a full fine-tune with a '
-        'fixed recipe.',
+        'fixed recipe; a SmolVLA policy trains through LeRobot, `--method '
+        'full` (the default) or `--method lora`, merged.',
     '',
     'Converted and compared with their float references end to end:',
     '',
     for (final model in LlmModels.measured) run(model),
     for (final model in EmbeddingModels.measured) run(model),
+    for (final model in RobotModels.measured) run(model),
     '',
     '## Where to run it',
     '',
@@ -106,6 +111,8 @@ String llmsTxt({
         '$kModelsDescription',
     '- [Embedding models]($kSiteOrigin${ModelsTab.embeddings.path}): '
         '$kEmbeddingsDescription',
+    '- [Robot policies]($kSiteOrigin${ModelsTab.robots.path}): '
+        '$kRobotsDescription',
     '- [Changelog]($kSiteOrigin/changelog): $kChangelogDescription',
     '',
     '## Optional',

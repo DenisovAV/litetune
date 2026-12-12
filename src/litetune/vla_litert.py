@@ -1,0 +1,2246 @@
+"""`convert litertlm` for a VLA policy: SmolVLA's `sample_actions` as one LiteRT graph per recipe.
+
+LiteRT is the VLA path's main format; `convert onnx` (`vla_convert`) is the other. Nothing chooses
+it but what `--model` is: `convert litertlm --model <VLA policy>` lands here
+(`vla_dataset.is_vla_policy`).
+
+What the graph is: the same function `vla_convert` exports to ONNX -- a wrapper around
+`VLAFlowMatching.sample_actions`, the prefix pass, the KV cache and every flow-matching step
+inside, the noise an input, the language at the policy's own `tokenizer_max_length` -- converted by
+`litert_torch.convert` (litert-torch 0.10.0, `enable_x64=False`) into one `.tflite` with the
+signature `serving_default`. Its inputs keep litert-torch's names, `args_0` ... in the order the
+wrapper takes them (one image per camera, the image mask, the language tokens and mask, the state,
+the noise), and its output is `output_0`; `convert.json`'s interface names each one's role.
+`enable_x64=False` turns the int64 language tokens into int32 at the boundary (litert-torch's own
+warning, "downcasts 64-bit model I/O to 32-bit"), so the graph takes int32 tokens.
+
+The conversion needs the rewrites in `PATCHES`, applied in the export process only and never to
+the policy a user runs. The probe behind them (2026-12-09, an M5 Pro Mac, litert-torch 0.10.0,
+torch 2.14.1, transformers 5.22.2, `lerobot/smolvla_base`) listed every aten op litert-torch had
+no lowering for and every dtype the converter refused; after the first five, the one graph
+converted and ran in LiteRT's CompiledModel on the CPU within max |Δ| 8.8e-6 (mean 3.2e-7) of the
+patched torch model. Three of those are the same arithmetic written in ops that lower; two compute
+in float32 what LeRobot and transformers compute in float64, which TFLite has no kernels for: the
+vision patch fractions and the timestep embedding. The other four make the graph one LiteRT's
+GPU delegate takes whole (every tensor at most 4-D, no BROADCAST_TO, CUMSUM over float, no SUM of
+constants): with them the fp32 file of lerobot/smolvla_libero compiled on the Metal GPU with no
+CPU in the accelerator set and was fully accelerated (2026-12-10). Each run measures what the
+rewrites changed: the torch policy with and without them on the same seeded inputs and noise
+(`patches.effect` in the report). The parity reference is the patched torch model, so parity
+measures the conversion and the rewrites' effect is beside it. On `lerobot/smolvla_base`
+(2026-12-10, a Mac mini) that effect was max |Δ| 3.1e-6 over the action columns, and each recipe's
+parity is in docs/notes/vla.md.
+
+Recipes are the LLM path's (`litetune.recipes`), applied as `export_hf` applies them to a
+.litertlm (`export_lib.quantize_model`, litert-torch 0.10.0): ai-edge-quantizer's `Quantizer` on
+the float file, a recipe defined by litetune as its rules, any other name as the quantizer's own
+recipe function of that name. A name the quantizer cannot build is that recipe's failure, with
+the quantizer's error. `fp32` is no quantization. The three other precision names stand for VLA
+recipes (`ALIASES`), each the LLM's with one change, one file for every backend; the LLM recipes
+stay reachable by their full names.
+
+`fp16` is `VLA_FP16`, weight_only_wf16_fc_afp32: litetune's weight_only_wf16_afp32 without its
+EMBEDDING_LOOKUP rule. LiteRT's Metal GPU delegate refused the float16 embedding table
+("EMBEDDING_LOOKUP: Empty quantization params"); with the table left float32 the file of
+lerobot/smolvla_libero ran on the GPU fully accelerated (ai-edge-litert 2.3.0, 2026-12-10).
+
+`int8` is `VLA_INT8`, dynamic_wi8_flat16_afp32: dynamic_wi8_afp32, then float16 for the weights of
+every fully connected op that takes a 3-D input and gives a 2-D output (the script reads them off
+the float graph and records them; 22 weights, 59 ops on lerobot/smolvla_libero). The Metal GPU
+delegate cannot build such an op as dynamic int8 ("Unable to parse bc coord for BATCH axis"; a
+one-op model reproduces it, and quantizing every other fully connected op does not); with those
+weights in float16 the file ran on the GPU fully accelerated.
+
+`int4` differs, and only by being made total. The LLM's int4, dynamic_wi4b32_emb8_afp32 (fully
+connected weights int4 in blocks of 32, embeddings int8), stops on SmolVLA: "Quantized dimension
+720 in tensor shape (720, 720) is not divisible by block size 32" (lerobot/smolvla_base,
+2026-12-10). ai-edge-quantizer 0.10.1 offers no block below 32, XNNPACK takes blocks that are
+multiples of 32, and 720 is a multiple of none of 32, 64, 128 or 256. So on the VLA path `int4` is
+`VLA_INT4`, dynamic_wi4b32_fb8_emb8_afp32: the LLM rules, then int8 channelwise for every fully
+connected op whose weight's input dimension is not a multiple of 32 -- a list the script reads
+off the float graph's shapes, not off names, and records. On lerobot/smolvla_base that is 66
+weights, all 720 wide on the input side (the action expert's projections and MLP, and
+action_out_proj and action_time_mlp_out), each used by the ten Euler steps: 660 ops.
+
+Each recipe's file is run in CompiledModel on the CPU against the patched torch model on
+`PARITY_INPUTS` seeded random inputs with the same noise, over the action columns, and recorded
+with no threshold, as on the ONNX path. Its flatbuffer is audited: every tensor's type, the
+constant tensors' types and bytes, the quantized and the blockwise tensors and the operators, and
+a file whose weights contradict its recipe fails ("requested int8, wrote float", the failure
+arXiv 2609.14146 found in another tool's int8 export).
+
+Each recipe's folder, `<output-dir>/<recipe as given>/`, holds `model.tflite`, the policy's
+processor files (`vla_dataset.processor_files`) and `convert.json` with `"format": "litert"`;
+`verify --scorer action` measures it (`vla_verify`). Publishing is as on the ONNX path: staged
+under the output folder, every file hashed and searched for a local path, moved into place in one
+rename that refuses an existing destination.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import shutil
+import subprocess
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Final, NoReturn, TypeGuard
+
+from litetune import devices, envs, recipes
+from litetune.checks import Check, CheckSet, Outcome
+from litetune.events import EventStream
+from litetune.exits import read_returncode
+from litetune.onnx_convert import (
+    FolderDigest,
+    folder_digests,
+    local_paths,
+    rename_no_replace,
+    shareable_name,
+)
+from litetune.vla_convert import (
+    PARITY_INPUTS,
+    PARITY_SEED,
+    PolicySource,
+    copy_exclusive,
+    interface_block,
+    raw_interface_problem,
+    resolve_policy,
+)
+from litetune.vla_convert import _source_block as source_block
+from litetune.vla_dataset import CONVERT_RECORD_NAME, DIRECTION, VlaError
+
+logger = logging.getLogger(__name__)
+
+VLA_LITERT_SCHEMA: Final = "litetune.convert.vla-litert/1"
+FORMAT: Final = "litert"
+COMMAND: Final = "convert litertlm"
+SCRIPT_NAME: Final = "vla_litert_export.py"
+MODEL_FILE: Final = "model.tflite"
+SIGNATURE: Final = "serving_default"
+OUTPUT_NAME: Final = "output_0"
+FLOAT_DIR: Final = "_float"
+RESERVED: Final = frozenset(n.casefold() for n in (MODEL_FILE, CONVERT_RECORD_NAME))
+# A bound on the whole script, not a measurement of it. The probe's conversion alone took 224 s on
+# an M5 Pro Mac (2026-12-09); each recipe adds a quantization and a parity run.
+DEFAULT_TIMEOUT_S: Final = 3 * 3600
+
+REQUEST_CHECK: Final = "vla litert request"
+ENV_CHECK: Final = "vla litert environment"
+OUTPUT_CHECK: Final = "vla litert output folder"
+EXPORT_CHECK: Final = "vla litert export"
+INTERFACE_CHECK: Final = "vla litert interface"
+BUILD_CHECK: Final = "vla litert build {recipe}"
+PARITY_CHECK: Final = "vla litert parity {recipe}"
+AUDIT_CHECK: Final = "vla litert dtype audit {recipe}"
+FOLDER_CHECK: Final = "vla litert folder {recipe}"
+PUBLISH_CHECK: Final = "vla litert publish {recipe}"
+
+# Phases of the script that are statements about the policy or the graph, not the environment.
+MODEL_PHASES: Final = frozenset({"patch", "export", "quantize", "compile", "parity"})
+
+# The VLA path's precisions (module docstring). Each is the LLM path's recipe with one change, the
+# same file for every backend:
+# - int4: the LLM's int4 rules, plus int8 channelwise for the fully connected weights a block of
+#   32 does not divide (the quantizer refuses them), and int4 channelwise for those whose input
+#   dimension is one block (LiteRT 2.3.0's Metal delegate refuses a blockwise weight of a single
+#   block with constant_tensor_sharing: "Linear layout can not have more than one non-linear
+#   dimension", 2026-12-12; channelwise int4 is the same granularity there and compiles);
+# - int8: ai-edge-quantizer's dynamic_wi8_afp32, plus float16 for the weights of the fully
+#   connected ops that take a 3-D input and give a 2-D output (LiteRT's Metal GPU delegate cannot
+#   build those as dynamic int8: "Unable to parse bc coord for BATCH axis", 2026-12-10);
+# - fp16: litetune's weight_only_wf16_afp32 without its EMBEDDING_LOOKUP rule (the Metal GPU
+#   delegate refuses a float16 embedding table: "EMBEDDING_LOOKUP: Empty quantization params").
+VLA_INT4: Final = "dynamic_wi4b32_fb8_emb8_afp32"
+LLM_INT4: Final = "dynamic_wi4b32_emb8_afp32"
+VLA_INT8: Final = "dynamic_wi8_flat16_afp32"
+LLM_INT8: Final = "dynamic_wi8_afp32"
+VLA_FP16: Final = "weight_only_wf16_fc_afp32"
+LLM_FP16: Final = "weight_only_wf16_afp32"
+INT4_BLOCK: Final = 32
+ALIASES: Final[Mapping[str, str]] = {
+    **recipes.ALIASES,
+    "fp16": VLA_FP16,
+    "int8": VLA_INT8,
+    "int4": VLA_INT4,
+}
+VLA_RECIPES: Final = frozenset({VLA_INT4, VLA_INT8, VLA_FP16})
+_INT8_CHANNELWISE: Final[Mapping[str, Any]] = {
+    "weight_tensor_config": {
+        "num_bits": 8,
+        "symmetric": True,
+        "granularity": "CHANNELWISE",
+        "dtype": "INT",
+    },
+    "compute_precision": "INTEGER",
+    "explicit_dequantize": False,
+    "skip_checks": False,
+    "min_weight_elements": 0,
+}
+# The rules appended for those weights; each regex is generated by the script from the float graph
+# (one alternation of the ops' scopes, each anchored as `^<scope>;$`: ai-edge-quantizer matches a
+# rule's regex with re.search against the op's scope). Every op of a chosen weight is in it: the
+# quantizer stops on one weight given two configurations.
+UNALIGNED_INT8_RULE: Final[Mapping[str, Any]] = {
+    "regex": "<generated: the FULLY_CONNECTED ops whose weight's input dimension is not a "
+    f"multiple of {INT4_BLOCK}>",
+    "operation": "FULLY_CONNECTED",
+    "algorithm_key": "min_max_uniform_quantize",
+    "op_config": dict(_INT8_CHANNELWISE),
+}
+SINGLE_BLOCK_INT4_RULE: Final[Mapping[str, Any]] = {
+    "regex": "<generated: the FULLY_CONNECTED ops whose weight's input dimension is one block, "
+    f"{INT4_BLOCK}>",
+    "operation": "FULLY_CONNECTED",
+    "algorithm_key": "min_max_uniform_quantize",
+    "op_config": {
+        **_INT8_CHANNELWISE,
+        "weight_tensor_config": {
+            "num_bits": 4,
+            "symmetric": True,
+            "granularity": "CHANNELWISE",
+            "dtype": "INT",
+        },
+    },
+}
+FLATTENING_FP16_RULE: Final[Mapping[str, Any]] = {
+    "regex": "<generated: the FULLY_CONNECTED ops of every weight one of whose ops takes a 3-D "
+    "input and gives a 2-D output>",
+    "operation": "FULLY_CONNECTED",
+    "algorithm_key": "float_casting",
+    "op_config": {
+        "weight_tensor_config": {"num_bits": 16, "dtype": "FLOAT"},
+        "compute_precision": "FLOAT",
+        "explicit_dequantize": False,
+        "skip_checks": False,
+        "min_weight_elements": 0,
+    },
+}
+# A recipe whose last rules the script generates, in order: which weights each selects, and the
+# rule. The selections of one recipe are disjoint (an unaligned weight is never one block).
+GENERATED: Final[Mapping[str, tuple[tuple[str, Mapping[str, Any]], ...]]] = {
+    VLA_INT4: (("unaligned", UNALIGNED_INT8_RULE), ("single_block", SINGLE_BLOCK_INT4_RULE)),
+    VLA_INT8: (("flattening", FLATTENING_FP16_RULE),),
+}
+
+
+def resolve(recipe: str) -> str:
+    """The recipe a name stands for on the VLA path: `recipes.resolve`, but the precision names
+    stand for the VLA recipes (`ALIASES`)."""
+    return ALIASES.get(recipe, recipe)
+
+
+def source_of(recipe: str) -> str:
+    resolved = resolve(recipe)
+    return recipes.LITETUNE if resolved in VLA_RECIPES else recipes.source_of(resolved)
+
+
+def definition_of(recipe: str) -> list[dict[str, Any]] | None:
+    """The rules recorded for a recipe. A VLA recipe's: its base's rules (a toolchain recipe as
+    `{"toolchain_recipe": name}`) and, for a generated one, the rule whose regex the script's
+    answer fills in (`recipe_rules`)."""
+    resolved = resolve(recipe)
+    if resolved == VLA_FP16:
+        rules = recipes.definition_of(LLM_FP16) or []
+        return [r for r in rules if r.get("operation") != "EMBEDDING_LOOKUP"]
+    if resolved == VLA_INT4:
+        return [
+            *(recipes.definition_of(LLM_INT4) or []),
+            dict(UNALIGNED_INT8_RULE),
+            dict(SINGLE_BLOCK_INT4_RULE),
+        ]
+    if resolved == VLA_INT8:
+        return [{"toolchain_recipe": LLM_INT8}, dict(FLATTENING_FP16_RULE)]
+    return recipes.definition_of(resolved)
+
+
+def recipe_rules(recipe: str, generated: Any) -> list[dict[str, Any]] | None:
+    """The rules a recipe was quantized with: `definition_of`, with each generated regex the
+    script reported in place of its placeholder, a generated rule no weight needed left out (the
+    script did not append it), and the placeholder kept where the script reported nothing."""
+    rules = definition_of(recipe)
+    if rules is None or resolve(recipe) not in GENERATED:
+        return rules
+    n = len(GENERATED[resolve(recipe)])
+    if not (isinstance(generated, list) and len(generated) == n):
+        return rules
+    out = rules[:-n]
+    for got, rule in zip(generated, rules[-n:], strict=True):
+        regex = got.get("regex") if isinstance(got, dict) else None
+        if regex:
+            out.append({**rule, "regex": regex})
+        elif not (isinstance(got, dict) and got.get("ops") == []):
+            out.append(rule)
+    return out
+
+
+def quantizer_argument(recipe: str) -> str | list[dict[str, Any]] | None:
+    """What the script hands ai-edge-quantizer: None for no quantization, a rules file, the
+    quantizer's own recipe name, or (`VLA_FP16`) the rules themselves. A generated recipe starts
+    from its base: the LLM int4 rules file, or dynamic_wi8_afp32."""
+    resolved = resolve(recipe)
+    if resolved == recipes.NO_QUANTIZATION:
+        return None
+    if resolved == VLA_FP16:
+        return definition_of(VLA_FP16)
+    base = {VLA_INT4: LLM_INT4, VLA_INT8: LLM_INT8}.get(resolved, resolved)
+    return recipes.toolchain_argument(base)
+
+
+# The constant tensors a recipe's weights must be written as, keyed by the recipe it resolves to
+# (`resolve`): ai-edge-quantizer's own recipe functions (`recipe.py`, 0.10.1), the two
+# litetune defines (`litetune/recipes/*.json`) and the VLA recipes. `None` is no quantization: no
+# quantized and no 16-bit float constant may be in the file. A recipe not named here must hold at
+# least one quantized or 16-bit float constant.
+EXPECTED_WEIGHTS: Final[Mapping[str, str | None]] = {
+    recipes.NO_QUANTIZATION: None,
+    "weight_only_wf16_afp32": "FLOAT16",
+    "dynamic_wi8_afp32": "INT8",
+    "weight_only_wi8_afp32": "INT8",
+    "dynamic_wi4_afp32": "INT4",
+    "weight_only_wi4_afp32": "INT4",
+    "dynamic_wi4b32_afp32": "INT4",
+    LLM_INT4: "INT4",
+    VLA_INT4: "INT4",
+    VLA_INT8: "INT8",
+    VLA_FP16: "FLOAT16",
+}
+# The recipes whose int4 weights are written in blocks: the file must hold blockwise INT4 tensors
+# (TFLite's BlockwiseQuantization details), not only channelwise ones.
+BLOCKWISE: Final = frozenset({"dynamic_wi4b32_afp32", LLM_INT4, VLA_INT4})
+NARROW_DTYPES: Final = ("FLOAT16", "INT8", "INT4", "UINT8", "INT16")
+
+# The rewrites the conversion needs, in the order the script applies them. `effect` is what the
+# probe measured; every run measures it again (`patches.effect` in the report).
+PATCHES: Final = (
+    {
+        "name": "smolvlm_vision_position_ids",
+        "where": "transformers.models.smolvlm.modeling_smolvlm.SmolVLMVisionEmbeddings.forward",
+        "why": "torch.bucketize has no litert-torch lowering (`Lowering not found: "
+        "aten.bucketize.Tensor`), nor has the boolean index assignment after it",
+        "how": "bucketize(x, b, right=True) as the count of boundaries <= x, the boolean index "
+        "assignment as torch.where",
+        "effect": "the same arithmetic",
+    },
+    {
+        "name": "smolvlm_patch_fractions_float32",
+        "where": "transformers.models.smolvlm.modeling_smolvlm.SmolVLMVisionEmbeddings.forward",
+        "why": "1/nb_patches is computed in float64, which TFLite has no kernels for",
+        "how": "the patch fractions in float32 (the same replacement forward as above)",
+        "effect": "not measured on its own; the rewrites together are (patches.effect)",
+    },
+    {
+        "name": "apply_rope",
+        "where": "lerobot.policies.smolvla.smolvlm_with_expert.apply_rope",
+        "why": "torch.empty_like followed by slice assignment does not lower",
+        "how": "the two rotated halves joined with torch.cat",
+        "effect": "the same arithmetic",
+    },
+    {
+        "name": "conv2d_valid_padding",
+        "where": "every torch.nn.Conv2d of the policy with padding='valid'",
+        "why": "padding='valid' traces to aten.conv2d.padding, which has no litert-torch lowering",
+        "how": "padding=(0, 0), what 'valid' means",
+        "effect": "the same arithmetic",
+    },
+    {
+        "name": "timestep_embedding_float32",
+        "where": "lerobot.policies.smolvla.modeling_smolvla.create_sinusoidal_pos_embedding",
+        "why": "LeRobot builds the sinusoidal timestep table and multiplies by it in float64 on "
+        "the CPU; TFLite has no float64 pow or division",
+        "how": "the frequency table computed on the host in float64 and folded into the graph as "
+        "a float32 constant, the product, sine and cosine in float32",
+        "effect": "the embedding moves by up to 1.0e-4 at the ten timesteps 1.0 ... 0.1 "
+        "(lerobot/smolvla_base: width 720, periods 4e-3 to 4.0; float32 rounding of arguments up "
+        "to ~1570 rad); the actions, with all the rewrites, by what patches.effect records "
+        "(probe: 8.3e-7 on one input)",
+    },
+    # The four below are for LiteRT's GPU delegate, which refused the graph without them
+    # (ai-edge-litert 2.3.0, Metal, lerobot/smolvla_libero, 2026-12-10): "RESHAPE: Tensor
+    # dimensions must be less than 5" (412 ops), BROADCAST_TO "Operation is not supported" (219),
+    # CUMSUM "Input/output must be float type" (1) and SUM "Expected 1 const input tensor(s), but
+    # node has 2" (1). The CPU runs the graph either way.
+    {
+        "name": "smolvlm_full_grid_position_ids",
+        "where": "transformers.models.smolvlm.modeling_smolvlm.SmolVLMVisionTransformer.forward",
+        "why": "SmolVLA always calls the vision tower without a patch mask, so transformers builds "
+        "an all-ones mask inside the graph and sums it: a SUM whose inputs are both constant, "
+        "which the GPU delegate refuses",
+        "how": "when the tower is called without a mask, the position ids of the full patch grid "
+        "are computed once on the host by transformers' own formula and folded in as a constant",
+        "effect": "the same position ids",
+    },
+    {
+        "name": "grouped_query_attention_4d",
+        "where": "lerobot.policies.smolvla.smolvlm_with_expert.SmolVLMWithExpertModel"
+        ".eager_attention_forward",
+        "why": "LeRobot repeats each key/value head for its query group through a 5-D expand and "
+        "reshape; the GPU delegate takes no tensor above 4-D and no BROADCAST_TO",
+        "how": "the query heads of one key/value head are stacked along the sequence instead "
+        "(batch, kv heads, groups x queries, head dim), so each key/value head is used once, "
+        "the mask repeated per group by concatenation; the same dot products and softmax rows",
+        "effect": "the same arithmetic in another order of operands",
+    },
+    {
+        "name": "expand_by_matmul",
+        "where": "torch.Tensor.expand and expand_as, called from lerobot or transformers code "
+        "inside VLAFlowMatching.sample_actions",
+        "why": "an expand that reaches the graph becomes BROADCAST_TO, which the GPU delegate does "
+        "not take (the image masks, the timestep embedding, the prefix pad mask)",
+        "how": "each size-1 dimension widened by a matmul with a row of ones, in float32, and cast "
+        "back to the tensor's dtype: x * 1.0 summed over one term, exact for float32, booleans "
+        "and integers below 2**24, except that a negative zero comes back as zero",
+        "effect": "the same values",
+    },
+    {
+        "name": "cumsum_float32",
+        "where": "torch.cumsum called from lerobot code inside VLAFlowMatching.sample_actions",
+        "why": "LeRobot sums the boolean pad mask into position ids; the GPU delegate takes "
+        "CUMSUM over float only",
+        "how": "the cumulative sum in float32 and cast to int64, what torch.cumsum of a boolean "
+        "returns; exact below 2**24 (the prefix is a few hundred tokens)",
+        "effect": "the same position ids",
+    },
+)
+
+NOT_VERIFIED: Final = (
+    "convert checks that the graph is the policy's function on random inputs; what it costs in "
+    "task terms is measured by `litetune verify --model <folder> --reference <tune output> "
+    "--data <split.json> --scorer action`"
+)
+CPU_ONLY: Final = (
+    "the parity run used LiteRT's CompiledModel with the CPU accelerator; the GPU and NPU "
+    "accelerators were not run here (verify --backend gpu|npu runs them)"
+)
+RANDOM_INPUTS: Final = (
+    "parity inputs are seeded random tensors (images in [-1, 1], token ids below 1000, a "
+    "random language length), not observations from a dataset"
+)
+PATCHED_REFERENCE: Final = (
+    "parity is against the torch policy with the conversion's rewrites applied; what the rewrites "
+    "themselves changed is measured separately (patches.effect)"
+)
+PATH_LEFT_OUT: Final = (
+    "a note that named a local path was left out of this report; the run's own result has it"
+)
+PUBLISH_WHERE: Final = (
+    "this report is written before the folder is published; the publish check is in the run's "
+    "own result"
+)
+
+
+class VlaLitertConvertError(VlaError):
+    """A VLA `convert litertlm` request that cannot be run as asked; said before anything runs."""
+
+
+_RECIPE_NAME = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
+
+
+def recipe_problem(names: Sequence[str]) -> str | None:
+    """Why `names` cannot be built for a VLA policy, or None. No default, as on the LLM path."""
+    import re
+
+    if not names:
+        aliases = ", ".join(f"{a} = {r}" for a, r in ALIASES.items())
+        return (
+            "convert litertlm needs --recipe for a VLA policy, and there is no default: what a "
+            f"recipe costs is verify's to measure. A precision name stands for a recipe: {aliases}"
+        )
+    for name in names:
+        if not re.fullmatch(_RECIPE_NAME, name):
+            return (
+                f"--recipe {name!r} is not a recipe name: it names the output folder, so it "
+                "must start with a letter or digit and hold only letters, digits, '_', '.' and '-'"
+            )
+    return None
+
+
+# -- the request ----------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class VlaLitertExportRequest:
+    model: str
+    output_dir: Path
+    recipes: tuple[str, ...]
+    timeout_s: int = DEFAULT_TIMEOUT_S
+    auto_provision: bool = True
+    # The CPU threads of the parity runs; None is every CPU this machine reports, or one on a CPU
+    # with SME2 (`devices.runtime_cpu_threads`).
+    threads: int | None = None
+    # None is `envs.VLA_LITERT_EXPORT`; tests hand in an environment of their own.
+    env: envs.StageEnv | None = None
+
+    def __post_init__(self) -> None:
+        cleaned: list[str] = []
+        for recipe in self.recipes:
+            name = recipe.strip()
+            if name not in cleaned:
+                cleaned.append(name)
+        problem = recipe_problem(cleaned)
+        if problem:
+            raise VlaLitertConvertError(problem)
+        if not isinstance(self.timeout_s, int) or isinstance(self.timeout_s, bool):
+            raise VlaLitertConvertError(
+                f"--timeout-s must be a whole number, not {self.timeout_s!r}"
+            )
+        if self.timeout_s <= 0:
+            raise VlaLitertConvertError(f"--timeout-s must be positive, not {self.timeout_s}")
+        object.__setattr__(self, "recipes", tuple(cleaned))
+        object.__setattr__(self, "output_dir", Path(self.output_dir))
+
+    @property
+    def stage_env(self) -> envs.StageEnv:
+        return self.env if self.env is not None else envs.VLA_LITERT_EXPORT
+
+    def dir_for(self, recipe: str) -> Path:
+        assert recipe in self.recipes, recipe
+        return self.output_dir / recipe
+
+    def as_dict(self) -> dict[str, Any]:
+        env = self.stage_env
+        return {
+            "model": self.model,
+            "output_dir": str(self.output_dir),
+            "recipes": list(self.recipes),
+            "timeout_s": self.timeout_s,
+            "environment": {"name": env.name, "identity": env.identity},
+        }
+
+
+# -- the result -----------------------------------------------------------------------------------
+
+
+@dataclass
+class VlaLitertExport:
+    """One recipe: its checks, and the folder when it was published."""
+
+    recipe: str
+    checks: CheckSet
+    folder: Path | None = None
+    files: FolderDigest | None = None
+    parity: Mapping[str, Any] | None = None
+    dtype_audit: Mapping[str, Any] | None = None
+    limitations: list[str] = field(default_factory=list)
+
+    @property
+    def recipe_name(self) -> str:
+        return resolve(self.recipe)
+
+    @property
+    def outcome(self) -> Outcome:
+        return self.checks.outcome
+
+    @property
+    def published(self) -> bool:
+        return self.folder is not None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "recipe": self.recipe,
+            "recipe_name": self.recipe_name,
+            "outcome": self.outcome.value,
+            "published": self.published,
+            "folder": str(self.folder) if self.folder is not None else None,
+            "shipped_bytes": self.files.total_bytes if self.files is not None else None,
+            "files": self.files.as_dict() if self.files is not None else None,
+            "parity": dict(self.parity) if self.parity is not None else None,
+            "dtype_audit": dict(self.dtype_audit) if self.dtype_audit is not None else None,
+            "checks": self.checks.as_dict(),
+            "limitations": list(self.limitations),
+            "verified": False,
+        }
+
+
+@dataclass
+class VlaLitertExportResult:
+    request: VlaLitertExportRequest
+    checks: CheckSet = field(default_factory=lambda: CheckSet(name="convert:litertlm:vla"))
+    policy: str | None = None
+    interface: dict[str, Any] | None = None
+    versions: dict[str, Any] | None = None
+    source: dict[str, Any] | None = None
+    patches: dict[str, Any] | None = None
+    threads: devices.CpuThreads | None = None
+    exports: list[VlaLitertExport] = field(default_factory=list)
+    not_attempted: tuple[str, ...] = ()
+    limitations: list[str] = field(default_factory=list)
+    seconds: dict[str, float] = field(default_factory=dict)
+
+    @property
+    def outcome(self) -> Outcome:
+        every = CheckSet(name="all", checks=list(self.checks.checks))
+        for export in self.exports:
+            every.checks.extend(export.checks.checks)
+        return every.outcome
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "schema": VLA_LITERT_SCHEMA,
+            "direction": DIRECTION,
+            "format": FORMAT,
+            "kind": FORMAT,
+            "verified": False,
+            "outcome": self.outcome.value,
+            "policy": self.policy,
+            "interface": self.interface,
+            "source": self.source,
+            "versions": self.versions,
+            "patches": self.patches,
+            "parity_threads": self.threads.as_dict() if self.threads is not None else None,
+            "exports": [e.as_dict() for e in self.exports],
+            "not_attempted": list(self.not_attempted),
+            "request": self.request.as_dict(),
+            "checks": self.checks.as_dict(),
+            "limitations": list(self.limitations),
+            "seconds": dict(self.seconds),
+        }
+
+
+def _add(checks: CheckSet, events: EventStream, check: Check) -> Check:
+    checks.add(check)
+    events.check(check)
+    return check
+
+
+class _RecipeStopped(Exception):
+    """One recipe stopped; its check is already recorded."""
+
+
+def _stop(checks: CheckSet, events: EventStream, check: Check) -> NoReturn:
+    _add(checks, events, check)
+    raise _RecipeStopped(check.name)
+
+
+def _stopped(
+    result: VlaLitertExportResult, events: EventStream, check: Check
+) -> VlaLitertExportResult:
+    """The run stopped before any recipe: `check` says why, nothing was attempted."""
+    _add(result.checks, events, check)
+    result.not_attempted = tuple(result.request.recipes)
+    events.stage_finished(result.outcome.value, attempted=0)
+    return result
+
+
+# -- the interface --------------------------------------------------------------------------------
+
+
+def litert_interface_block(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """The graph's interface: the ONNX path's description of each input, under the names and
+    dtypes litert-torch gives them (`args_<i>` in the wrapper's order, int32 tokens, `output_0`),
+    each with its role."""
+    block = interface_block(raw)
+    block.pop("opset", None)
+    inputs = []
+    for i, entry in enumerate(block["inputs"]):
+        dtype = "int32" if entry["dtype"] == "int64" else entry["dtype"]
+        inputs.append(
+            {"name": f"args_{i}", "role": entry["name"], "dtype": dtype, "shape": entry["shape"]}
+        )
+    (out,) = block["outputs"]
+    block["inputs"] = inputs
+    block["outputs"] = [{**out, "name": OUTPUT_NAME, "role": out["name"]}]
+    block["signature"] = SIGNATURE
+    block["language"] = (
+        "lang_tokens (int32: litert-torch converts int64 graph inputs to int32) and lang_mask as "
+        "the policy's preprocessor writes them, padded to lang_width; an instruction longer than "
+        "lang_width would be truncated"
+    )
+    return block
+
+
+def interface_check(raw: Mapping[str, Any], config: Mapping[str, Any]) -> Check:
+    """The exported language width against the policy's own `tokenizer_max_length`."""
+    wanted = config.get("tokenizer_max_length")
+    got = raw["lang_width"]
+    if got != wanted:
+        return Check.failed(
+            INTERFACE_CHECK,
+            f"the graph takes {got} language tokens and the policy's tokenizer_max_length is "
+            f"{wanted}; a narrower export truncates instructions the policy reads whole",
+        )
+    return Check.passed(
+        INTERFACE_CHECK,
+        f"{len(raw['camera_keys'])} camera(s) at {raw['image_hw'][0]}x{raw['image_hw'][1]}, "
+        f"language {got} tokens (tokenizer_max_length), state {raw['max_state_dim']}, actions "
+        f"{raw['chunk_size']}x{raw['max_action_dim']}",
+    )
+
+
+# -- verdicts on the script's answer --------------------------------------------------------------
+
+
+def _number(value: Any) -> TypeGuard[int | float]:
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def _count(value: Any) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _signature_only(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    return [{"name": e["name"], "dtype": e["dtype"], "shape": e["shape"]} for e in entries]
+
+
+def parity_verdict(recipe: str, parity: Any, interface: Mapping[str, Any]) -> Check:
+    """The parity block as a check. Failed for a graph whose inputs or output are not the
+    interface, or whose output is not finite; could-not-check when the torch side itself is not
+    finite or the block does not say what it compared. Otherwise passed, numbers recorded and no
+    threshold applied."""
+    name = PARITY_CHECK.format(recipe=recipe)
+    if not isinstance(parity, dict):
+        return Check.unchecked(name, "the script's answer has no parity block")
+    observed_in, observed_out = parity.get("litert_inputs"), parity.get("litert_outputs")
+    if not (isinstance(observed_in, list) and isinstance(observed_out, list)):
+        return Check.unchecked(name, "the parity block does not say what the graph takes")
+    wanted_in = _signature_only(interface["inputs"])
+    wanted_out = _signature_only(interface["outputs"])
+    if observed_in != wanted_in:
+        return Check.failed(
+            name,
+            "the graph's inputs are not the interface (names, dtypes or shapes differ)",
+            observed={"graph": observed_in, "interface": wanted_in},
+        )
+    if observed_out != wanted_out:
+        return Check.failed(
+            name,
+            "the graph's output is not the interface (name, dtype or shape differ)",
+            observed={"graph": observed_out, "interface": wanted_out},
+        )
+    if parity.get("shape") != wanted_out[0]["shape"]:
+        return Check.failed(
+            name,
+            f"LiteRT returned actions of shape {parity.get('shape')}, not {wanted_out[0]['shape']}",
+        )
+    fields = ("probe_inputs", "max_abs", "mean_abs", "reference_mean_abs")
+    if not all(_number(parity.get(k)) for k in fields) or not isinstance(
+        parity.get("finite"), bool
+    ):
+        return Check.unchecked(name, "the parity block does not say what it compared")
+    if parity.get("reference_finite") is not True:
+        return Check.unchecked(name, "the torch reference's actions are not finite")
+    if not parity["finite"] or not all(math.isfinite(parity[k]) for k in ("max_abs", "mean_abs")):
+        return Check.failed(name, "LiteRT returned actions that are not finite")
+    return Check.passed(
+        name,
+        f"LiteRT CompiledModel CPU ({parity.get('threads')} thread(s)) against patched torch CPU "
+        f"fp32 on {parity['probe_inputs']} seeded random inputs, same noise, over the first "
+        f"{parity.get('action_dims')} action columns: max |Δ| {parity['max_abs']:.3g}, mean |Δ| "
+        f"{parity['mean_abs']:.3g} (mean |action| {parity['reference_mean_abs']:.3g}, normalized "
+        "units); recorded, no threshold",
+    )
+
+
+def _counts(value: Any) -> dict[str, int] | None:
+    if not isinstance(value, dict) or not all(
+        isinstance(k, str) and _count(v) for k, v in value.items()
+    ):
+        return None
+    return value
+
+
+# What each weight of a VLA recipe's file must be, by what its rules select (`definition_of`):
+# (dtype, quantized, blockwise) for a weight of `op` that is unaligned to INT4_BLOCK or not, one
+# block wide or not, and flattening or not (`weight_audit`). Read from the rules, and checked
+# against the files lerobot/smolvla_libero converted to on 2026-12-10 and 2026-12-12 (298
+# weights each).
+def expected_weight(
+    resolved: str, op: str, unaligned: bool, single_block: bool, flattening: bool
+) -> tuple[str, bool, bool] | None:
+    """The weight a VLA recipe must have written, or None for a recipe this table does not hold."""
+    if resolved == recipes.NO_QUANTIZATION:
+        return ("FLOAT32", False, False)
+    if resolved == VLA_FP16:
+        return ("FLOAT16", False, False) if op == "FULLY_CONNECTED" else ("FLOAT32", False, False)
+    if resolved == VLA_INT8:
+        if op == "FULLY_CONNECTED" and flattening:
+            return ("FLOAT16", False, False)
+        return ("INT8", True, False)
+    if resolved == VLA_INT4:
+        if op != "FULLY_CONNECTED" or unaligned:
+            return ("INT8", True, False)
+        if single_block:
+            return ("INT4", True, False)
+        return ("INT4", True, True)
+    return None
+
+
+def weight_problems(resolved: str, weights: Any) -> list[str] | None:
+    """Each kind of weight whose dtype is not what the recipe selects, with its count; [] when
+    every weight is; None when the audit has no weights a VLA recipe can be checked against."""
+    if not isinstance(weights, list) or not weights:
+        return None
+    problems = []
+    for row in weights:
+        if not (isinstance(row, list) and len(row) == 8):
+            return None
+        op, dtype, quantized, blockwise, unaligned, single_block, flattening, count = row
+        wanted = expected_weight(
+            resolved, op, bool(unaligned), bool(single_block), bool(flattening)
+        )
+        if wanted is None:
+            return None
+        if (dtype, bool(quantized), bool(blockwise)) != wanted:
+            flags = (
+                ("unaligned", unaligned),
+                ("single block", single_block),
+                ("flattening", flattening),
+            )
+            what = ", ".join([w for w, on in flags if on])
+            problems.append(
+                f"{count} {op} weight(s){f' ({what})' if what else ''} are {dtype}"
+                f"{' quantized' if quantized else ''}{' blockwise' if blockwise else ''}, "
+                f"not {wanted[0]}{' quantized' if wanted[1] else ''}"
+                f"{' blockwise' if wanted[2] else ''}"
+            )
+    return problems
+
+
+def audit_verdict(recipe: str, audit: Any) -> Check:
+    """The written file's constant tensors against the recipe it resolves to (`EXPECTED_WEIGHTS`).
+
+    A quantizing recipe must have written constants of its type (quantized, for an integer type);
+    no quantization must have written no quantized and no 16-bit float constant; a recipe not
+    in the table must have written at least one narrow (`NARROW_DTYPES`) or quantized constant."""
+    name = AUDIT_CHECK.format(recipe=recipe)
+    if not isinstance(audit, dict):
+        return Check.unchecked(name, "the script's answer has no dtype audit")
+    constants = _counts(audit.get("constants_by_dtype"))
+    quantized = _counts(audit.get("quantized_constants_by_dtype"))
+    nbytes = _counts(audit.get("constant_bytes_by_dtype"))
+    if constants is None or quantized is None or nbytes is None:
+        return Check.unchecked(name, "the dtype audit does not say what the file holds")
+    resolved = resolve(recipe)
+    shown = ", ".join(f"{k} {v}" for k, v in sorted(constants.items())) or "none"
+    if expected_weight(resolved, "FULLY_CONNECTED", False, False, False) is not None:
+        # A VLA recipe: every weight its rules select, not only one of each type.
+        problems = weight_problems(resolved, audit.get("weights"))
+        if problems is None:
+            return Check.unchecked(
+                name, "the dtype audit does not list the weights the recipe's rules select"
+            )
+        if problems:
+            return Check.failed(
+                name,
+                f"requested {recipe} ({resolved}): " + "; ".join(problems),
+                observed=dict(audit),
+            )
+    narrow = {k: v for k, v in constants.items() if k in NARROW_DTYPES and v > 0}
+    n_quantized = sum(quantized.values())
+    if resolved in EXPECTED_WEIGHTS and EXPECTED_WEIGHTS[resolved] is None:
+        if n_quantized or narrow:
+            return Check.failed(
+                name,
+                f"requested {recipe} (no quantization), wrote {n_quantized} quantized constant(s) "
+                f"and narrow constants {narrow} (constants: {shown})",
+                observed=dict(audit),
+            )
+        return Check.passed(name, f"no quantized constant; constants: {shown}")
+    wanted = EXPECTED_WEIGHTS.get(resolved)
+    if wanted is not None:
+        have = constants.get(wanted, 0)
+        if wanted != "FLOAT16":
+            have = min(have, quantized.get(wanted, 0))
+        if have == 0:
+            return Check.failed(
+                name,
+                f"requested {recipe} ({resolved}), wrote float: no {wanted} "
+                f"{'' if wanted == 'FLOAT16' else 'quantized '}constant in the written file "
+                f"(constants: {shown}; {n_quantized} quantized)",
+                observed=dict(audit),
+            )
+        if resolved in BLOCKWISE:
+            blockwise = _counts(audit.get("blockwise_constants_by_dtype"))
+            if blockwise is None:
+                return Check.unchecked(
+                    name, "the dtype audit does not say which tensors are blockwise"
+                )
+            if not blockwise.get("INT4"):
+                return Check.failed(
+                    name,
+                    f"requested {recipe} ({resolved}), int4 in blocks, and the file holds no "
+                    f"blockwise INT4 constant (constants: {shown}; {n_quantized} quantized)",
+                    observed=dict(audit),
+                )
+    elif not (n_quantized or narrow):
+        return Check.failed(
+            name,
+            f"requested {recipe}, wrote float: no quantized and no narrow constant in the written "
+            f"file (constants: {shown})",
+            observed=dict(audit),
+        )
+    total = sum(nbytes.values()) or 1
+    float_share = nbytes.get("FLOAT32", 0) / total
+    blocks = _counts(audit.get("blockwise_constants_by_dtype")) or {}
+    in_blocks = f", {sum(blocks.values())} of them blockwise" if sum(blocks.values()) else ""
+    return Check.passed(
+        name,
+        f"{n_quantized} quantized constant(s){in_blocks}; constants: {shown}; {float_share:.1%} of "
+        "constant bytes still float32",
+    )
+
+
+def _reason(text: Any, tail: int = 900) -> str:
+    """The script's reason, `<error>\\n<traceback>`, cut to its first line and the traceback's
+    end: the error itself leads, and the frame that raised it stays."""
+    text = str(text)
+    head, _, rest = text.partition("\n")
+    if len(text) <= len(head) + tail + 1:
+        return text
+    return f"{head[:600]}\n…{rest[-tail:]}"
+
+
+def _phase_check(name: str, answer: Mapping[str, Any], what: str) -> Check:
+    """A stopped phase as a check: failed when the phase is about the policy or the graph,
+    could-not-check when it is about the environment or the harness."""
+    phase = answer.get("phase")
+    reason = _reason(answer.get("reason"))
+    if phase in MODEL_PHASES:
+        return Check.failed(name, f"{what} stopped at {phase}: {reason}")
+    return Check.unchecked(name, f"{what} stopped at {phase!r}, not at the policy: {reason}")
+
+
+# -- the run --------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Staging:
+    root: Path
+
+    def out(self, recipe: str) -> Path:
+        return self.root / recipe
+
+    @property
+    def float_file(self) -> Path:
+        return self.root / FLOAT_DIR / MODEL_FILE
+
+    @property
+    def script(self) -> Path:
+        return self.root / SCRIPT_NAME
+
+    @property
+    def spec(self) -> Path:
+        return self.root / "spec.json"
+
+    @property
+    def answer(self) -> Path:
+        return self.root / "answer.json"
+
+
+def script_spec(
+    request: VlaLitertExportRequest,
+    source: PolicySource,
+    staging: _Staging,
+    threads: int,
+) -> dict[str, Any]:
+    """What the script is told: the policy, each recipe's rules and file, and the parity draw.
+    The float file is always written (every recipe is quantized from it) and is discarded with
+    the staging folder."""
+    return {
+        "policy": str(source.policy_dir.absolute()),
+        "float": str(staging.float_file),
+        "recipes": [
+            {
+                "name": recipe,
+                "resolved": resolve(recipe),
+                "quantizer": quantizer_argument(recipe),
+                # The rules the script generates from the float graph's shapes (`GENERATED`), in
+                # order; None for a recipe without one.
+                "generated": (
+                    [
+                        {"select": select, "block": INT4_BLOCK, "rule": dict(rule)}
+                        for select, rule in GENERATED[resolve(recipe)]
+                    ]
+                    if resolve(recipe) in GENERATED
+                    else None
+                ),
+                "out": str(staging.out(recipe) / MODEL_FILE),
+                # The block the audit reads each weight's alignment against (`weight_audit`).
+                "weight_block": INT4_BLOCK,
+            }
+            for recipe in request.recipes
+        ],
+        "probe_inputs": PARITY_INPUTS,
+        "seed": PARITY_SEED,
+        "threads": threads,
+        "answer": str(staging.answer),
+    }
+
+
+def run_vla_litert_export(
+    request: VlaLitertExportRequest, events: EventStream | None = None
+) -> VlaLitertExportResult:
+    """Export, check and publish every requested recipe. Raises nothing about the policy: every
+    refusal and failure is a check in the result, and a recipe is published only when its own
+    checks passed."""
+    envs.forget_reported_drops()
+    events = events or EventStream(echo_json=False)
+    events.stage_started("convert-litertlm-vla", model=request.model, recipes=list(request.recipes))
+    result = VlaLitertExportResult(request=request)
+    env = request.stage_env
+
+    if not env.ready:
+        refusal = env.refusal()
+        if refusal:
+            return _stopped(result, events, Check.unchecked(REQUEST_CHECK, refusal))
+    model = Path(request.model)
+    if not model.is_dir():
+        return _stopped(
+            result,
+            events,
+            Check.unchecked(
+                REQUEST_CHECK,
+                f"{COMMAND} reads a local policy directory for a VLA policy, and "
+                f"{shareable_name(request.model)} is not one (a Hub id is not downloaded here)",
+            ),
+        )
+    source, refused = resolve_policy(model, COMMAND, RESERVED)
+    if refused or source is None:
+        return _stopped(
+            result, events, Check.unchecked(REQUEST_CHECK, refused or "not a VLA policy")
+        )
+    result.policy = str(source.config["type"])
+    for recipe in request.recipes:
+        target = request.dir_for(recipe)
+        if target.exists() or target.is_symlink():
+            return _stopped(
+                result,
+                events,
+                Check.unchecked(
+                    REQUEST_CHECK,
+                    f"{target} already exists; nothing is written over it. Use another "
+                    "--output-dir",
+                ),
+            )
+    _add(
+        result.checks,
+        events,
+        Check.passed(
+            REQUEST_CHECK,
+            f"{result.policy} policy ({shareable_name(request.model)}), recipes "
+            + ", ".join(r if resolve(r) == r else f"{r} ({resolve(r)})" for r in request.recipes),
+        ),
+    )
+    try:
+        result.source = source_block(source)
+    except OSError as exc:
+        logger.exception("could not hash the policy files of %s", source.policy_dir)
+        return _stopped(
+            result,
+            events,
+            Check.unchecked(REQUEST_CHECK, f"the policy's files could not be read: {exc}"),
+        )
+    try:
+        for recipe in request.recipes:
+            definition_of(recipe)
+    except recipes.RecipeDefinitionError as exc:
+        return _stopped(result, events, Check.unchecked(REQUEST_CHECK, str(exc)))
+
+    try:
+        if request.auto_provision:
+            env.provision(events=events)
+    except Exception as exc:  # noqa: BLE001 -- a provisioning failure is a check, not a crash
+        logger.exception("provisioning %s failed", env.name)
+        return _stopped(
+            result, events, Check.unchecked(ENV_CHECK, f"{env.name}: {type(exc).__name__}: {exc}")
+        )
+    if not env.ready:
+        return _stopped(
+            result,
+            events,
+            Check.unchecked(ENV_CHECK, f"environment {env.name!r} {env.unready_detail}"),
+        )
+    _add(result.checks, events, Check.passed(ENV_CHECK, f"{env.name} ({env.identity}) ready"))
+    result.threads = devices.runtime_cpu_threads(request.threads or os.cpu_count() or 1)
+    said = result.threads.limitation("the parity runs")
+    if said:
+        result.limitations.append(said.replace("LiteRT-LM", "LiteRT"))
+    try:
+        request.output_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        logger.exception("could not make %s", request.output_dir)
+        return _stopped(
+            result,
+            events,
+            Check.unchecked(OUTPUT_CHECK, f"{request.output_dir} could not be made: {exc}"),
+        )
+    staging = _Staging(request.output_dir / f".vla-litert.partial-{os.getpid()}")
+    try:
+        staging.root.mkdir()
+    except OSError as exc:
+        logger.exception("could not make the staging folder %s", staging.root)
+        return _stopped(
+            result,
+            events,
+            Check.unchecked(OUTPUT_CHECK, f"the staging folder could not be made: {exc}"),
+        )
+    try:
+        answer = _run_script(request, result, source, staging, events)
+        if answer is not None:
+            for recipe in request.recipes:
+                export = VlaLitertExport(
+                    recipe=recipe, checks=CheckSet(name=f"convert:litertlm:vla:{recipe}")
+                )
+                result.exports.append(export)
+                _finish_one(request, result, source, export, answer, staging, events)
+        else:
+            result.not_attempted = tuple(request.recipes)
+    finally:
+        _remove_staging(result, staging)
+    events.stage_finished(result.outcome.value, attempted=len(result.exports))
+    return result
+
+
+def _remove_staging(result: VlaLitertExportResult, staging: _Staging) -> None:
+    if not staging.root.exists():
+        return
+    try:
+        shutil.rmtree(staging.root)
+    except OSError as exc:
+        logger.exception("the staging folder %s was not removed", staging.root)
+        result.limitations.append(f"the staging folder {staging.root} was not removed: {exc}")
+
+
+def _run_script(
+    request: VlaLitertExportRequest,
+    result: VlaLitertExportResult,
+    source: PolicySource,
+    staging: _Staging,
+    events: EventStream,
+) -> dict[str, Any] | None:
+    """Run the export script; its answer when the export itself got through, else None with the
+    reason recorded as a check on the result."""
+    assert result.threads is not None
+    staging.script.write_text(EXPORT_SCRIPT, encoding="utf-8")
+    spec = script_spec(request, source, staging, result.threads.used or 1)
+    staging.spec.write_text(json.dumps(spec), encoding="utf-8")
+    events.note(
+        f"exporting {', '.join(request.recipes)} to LiteRT in {request.stage_env.name}",
+        recipes=list(request.recipes),
+    )
+    started = time.monotonic()
+    try:
+        proc = request.stage_env.run(
+            ["python", str(staging.script), str(staging.spec)], timeout=request.timeout_s
+        )
+    except subprocess.TimeoutExpired:
+        _add(
+            result.checks,
+            events,
+            Check.unchecked(EXPORT_CHECK, f"no result within {request.timeout_s}s"),
+        )
+        return None
+    except OSError as exc:
+        logger.exception("the export script could not be started")
+        _add(
+            result.checks,
+            events,
+            Check.unchecked(
+                EXPORT_CHECK, f"the export script could not be started: {type(exc).__name__}: {exc}"
+            ),
+        )
+        return None
+    result.seconds["script"] = round(time.monotonic() - started, 3)
+    said = (proc.stderr or "").strip()[-600:] or "no stderr"
+    reading = read_returncode(proc.returncode)
+    if not reading.conclusive:
+        _add(
+            result.checks,
+            events,
+            Check.unchecked(EXPORT_CHECK, f"{reading.describe('the export script')}: {said}"),
+        )
+        return None
+    if proc.returncode != 0:
+        _add(
+            result.checks,
+            events,
+            Check.unchecked(EXPORT_CHECK, f"the export script exited {proc.returncode}: {said}"),
+        )
+        return None
+    try:
+        answer = json.loads(staging.answer.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        _add(
+            result.checks,
+            events,
+            Check.unchecked(
+                EXPORT_CHECK, f"the export script exited 0 with no readable answer ({exc}): {said}"
+            ),
+        )
+        return None
+    if not isinstance(answer, dict):
+        _add(
+            result.checks,
+            events,
+            Check.unchecked(EXPORT_CHECK, f"the export script's answer is not an object: {said}"),
+        )
+        return None
+    versions = answer.get("versions")
+    result.versions = dict(versions) if isinstance(versions, dict) else None
+    patches = answer.get("patches")
+    if isinstance(patches, dict):
+        result.patches = {"applied": [dict(p) for p in PATCHES], "effect": patches.get("effect")}
+    if answer.get("ok") is not True:
+        _add(result.checks, events, _phase_check(EXPORT_CHECK, answer, "the export"))
+        return None
+    raw = answer.get("interface")
+    problem = raw_interface_problem(raw)
+    if problem or not isinstance(raw, dict):
+        _add(result.checks, events, Check.unchecked(EXPORT_CHECK, problem or "no interface"))
+        return None
+    seconds = answer.get("export_seconds")
+    if _number(seconds):
+        result.seconds["export_float"] = float(seconds)
+    _add(
+        result.checks,
+        events,
+        Check.passed(
+            EXPORT_CHECK,
+            f"litert_torch.convert of sample_actions with {len(PATCHES)} rewrites"
+            + (f" in {seconds:.0f}s" if _number(seconds) else ""),
+        ),
+    )
+    result.interface = litert_interface_block(raw)
+    checked = _add(result.checks, events, interface_check(raw, source.config))
+    if checked.outcome is not Outcome.PASSED:
+        return None
+    return answer
+
+
+def _finish_one(
+    request: VlaLitertExportRequest,
+    result: VlaLitertExportResult,
+    source: PolicySource,
+    export: VlaLitertExport,
+    answer: Mapping[str, Any],
+    staging: _Staging,
+    events: EventStream,
+) -> None:
+    """Check, assemble and publish one recipe. Every outcome is a check on `export`."""
+    recipe = export.recipe
+    try:
+        out, got = _built(export, answer, staging, events)
+        export.parity, export.dtype_audit = got.get("parity"), got.get("dtype_audit")
+        assert result.interface is not None
+        for check in (
+            parity_verdict(recipe, export.parity, result.interface),
+            audit_verdict(recipe, export.dtype_audit),
+        ):
+            if check.outcome is not Outcome.PASSED:
+                _stop(export.checks, events, check)
+            _add(export.checks, events, check)
+        for name in source.processor_files:
+            copy_exclusive(source.policy_dir / name, out / name)
+        needles = local_paths(request.model, source.policy_dir, staging.root, request.output_dir)
+        files = _checked_files(export, events, out, needles)
+        report = folder_report(request, result, export, got, files, needles)
+        _publish(request, export, events, out, files, report, needles)
+    except _RecipeStopped:
+        pass
+    except Exception as exc:  # noqa: BLE001 -- one recipe's fault must not lose the others'
+        logger.exception("finishing %s stopped", recipe)
+        _add(
+            export.checks,
+            events,
+            Check.unchecked(
+                FOLDER_CHECK.format(recipe=recipe),
+                f"{type(exc).__name__}: {exc}; nothing published",
+            ),
+        )
+
+
+def _built(
+    export: VlaLitertExport, answer: Mapping[str, Any], staging: _Staging, events: EventStream
+) -> tuple[Path, Mapping[str, Any]]:
+    name = BUILD_CHECK.format(recipe=export.recipe)
+    built = answer.get("recipes")
+    got = built.get(export.recipe) if isinstance(built, dict) else None
+    if not isinstance(got, dict):
+        _stop(
+            export.checks,
+            events,
+            Check.unchecked(name, f"the export script's answer says nothing of {export.recipe}"),
+        )
+    if got.get("ok") is not True:
+        _stop(export.checks, events, _phase_check(name, got, export.recipe))
+    out = staging.out(export.recipe)
+    if not (out / MODEL_FILE).is_file():
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"the script reported {export.recipe} and wrote no {MODEL_FILE}"),
+        )
+    resolved = export.recipe_name
+    how = (
+        "litert_torch.convert, no quantization"
+        if resolved == recipes.NO_QUANTIZATION
+        else f"ai-edge-quantizer {resolved} ({source_of(export.recipe)} recipe) of the "
+        "float file"
+    )
+    generated = got.get("generated")
+    for one in generated if isinstance(generated, list) else []:
+        if not (isinstance(one, dict) and _count(one.get("weights"))):
+            continue
+        chosen = {
+            "unaligned": f"whose input dimension {one.get('block')} does not divide",
+            "single_block": f"whose input dimension is one block of {one.get('block')}",
+            "flattening": "with an op taking a 3-D input to a 2-D output",
+        }.get(str(one.get("select")), "chosen by the graph's shapes")
+        written = {
+            "unaligned": "int8 channelwise",
+            "single_block": "int4 channelwise",
+            "flattening": "float16",
+        }.get(str(one.get("select")), "by the generated rule")
+        how += (
+            f", with {one['weights']} fully connected weight(s) {chosen} "
+            f"({len(one.get('ops') or [])} ops) as {written}"
+        )
+    _add(export.checks, events, Check.passed(name, how))
+    return out, got
+
+
+def _checked_files(
+    export: VlaLitertExport, events: EventStream, out: Path, needles: Sequence[bytes]
+) -> FolderDigest:
+    name = FOLDER_CHECK.format(recipe=export.recipe)
+    files, leaks = folder_digests(out, needles)
+    if leaks:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(
+                name,
+                f"{', '.join(sorted(leaks))} name a local path (the policy's, the output "
+                "folder's or the home folder's); nothing was published",
+            ),
+        )
+    _add(export.checks, events, Check.passed(name, f"{len(files)} files, no local path in any"))
+    return files
+
+
+def folder_report(
+    request: VlaLitertExportRequest,
+    result: VlaLitertExportResult,
+    export: VlaLitertExport,
+    got: Mapping[str, Any],
+    files: FolderDigest,
+    needles: Sequence[bytes],
+) -> dict[str, Any]:
+    """The convert.json written into a recipe's folder, with no local path in it."""
+
+    def local(text: str) -> bool:
+        return any(n in text.encode("utf-8") for n in needles)
+
+    shareable = [t for t in result.limitations if not local(t)]
+    limitations = [
+        NOT_VERIFIED,
+        CPU_ONLY,
+        RANDOM_INPUTS,
+        PATCHED_REFERENCE,
+        *export.limitations,
+        *shareable,
+    ]
+    if len(shareable) < len(result.limitations):
+        limitations.append(PATH_LEFT_OUT)
+    checks = [*result.checks.checks, *export.checks.checks]
+    so_far = CheckSet(name="so far", checks=list(checks))
+    parity = dict(export.parity or {})
+    seconds = dict(result.seconds)
+    for key in ("seconds", "quantize_seconds"):
+        if _number(got.get(key)):
+            seconds[f"recipe_{key}" if key != "seconds" else "recipe"] = float(got[key])
+    resolved = export.recipe_name
+    return {
+        "schema": VLA_LITERT_SCHEMA,
+        "direction": DIRECTION,
+        "format": FORMAT,
+        "kind": FORMAT,
+        "policy": result.policy,
+        "recipe": export.recipe,
+        "recipe_name": resolved,
+        "recipe_source": source_of(export.recipe),
+        "recipe_rules": recipe_rules(export.recipe, got.get("generated")),
+        "generated_rule": got.get("generated"),
+        "verified": False,
+        "outcome": so_far.outcome.value,
+        "checks": [
+            c.as_dict() if not local(c.detail) else {**c.as_dict(), "detail": PATH_LEFT_OUT}
+            for c in checks
+        ],
+        "checks_note": PUBLISH_WHERE,
+        "interface": result.interface,
+        "source": result.source,
+        "exporter": {
+            "litert_torch_convert": {"enable_x64": False, "signature": SIGNATURE},
+            "quantizer": (
+                None
+                if resolved == recipes.NO_QUANTIZATION
+                else {"package": "ai-edge-quantizer", "recipe": resolved}
+            ),
+        },
+        "patches": result.patches,
+        "parity": {
+            "probe_inputs": parity.get("probe_inputs"),
+            "seed": parity.get("seed"),
+            "max_abs": parity.get("max_abs"),
+            "mean_abs": parity.get("mean_abs"),
+            "reference_mean_abs": parity.get("reference_mean_abs"),
+            "over": "the first action_dims columns of each chunk, the action the policy emits",
+            "action_dims": parity.get("action_dims"),
+            "padded": parity.get("padded"),
+            "per_input": parity.get("per_input"),
+            "threads": parity.get("threads"),
+            "runtime": "ai-edge-litert CompiledModel, HardwareAccelerator.CPU",
+            "reference": "torch CPU fp32 with the conversion's rewrites applied",
+        },
+        "dtype_audit": dict(export.dtype_audit or {}),
+        "files": files.as_dict(),
+        "shipped_bytes": files.total_bytes,
+        "versions": result.versions,
+        "environment": {"name": request.stage_env.name, "identity": request.stage_env.identity},
+        "request": {
+            "model": shareable_name(request.model),
+            "recipe": export.recipe,
+            "timeout_s": request.timeout_s,
+        },
+        "seconds": seconds,
+        "limitations": limitations,
+    }
+
+
+def _publish(
+    request: VlaLitertExportRequest,
+    export: VlaLitertExport,
+    events: EventStream,
+    out: Path,
+    files: FolderDigest,
+    report: Mapping[str, Any],
+    needles: Sequence[bytes],
+) -> None:
+    name = PUBLISH_CHECK.format(recipe=export.recipe)
+    text = json.dumps(report, indent=2, ensure_ascii=False, default=str) + "\n"
+    if any(n in text.encode("utf-8") for n in needles):
+        _stop(export.checks, events, Check.unchecked(name, "the report would name a local path"))
+    target = request.dir_for(export.recipe)
+    (out / CONVERT_RECORD_NAME).write_text(text, encoding="utf-8")
+    try:
+        method = rename_no_replace(out, target)
+    except OSError as exc:
+        logger.exception("publishing %s failed", target)
+        _stop(
+            export.checks,
+            events,
+            Check.unchecked(name, f"{target} was not published: {exc}; nothing was published"),
+        )
+    export.folder, export.files = target, files
+    _add(
+        export.checks,
+        events,
+        Check.passed(
+            name, f"{target} ({files.total_bytes:,} bytes in {len(files)} files), by {method}"
+        ),
+    )
+    events.artifact(str(target), name=f"litert vla {export.recipe}", verified=False)
+
+
+def summarise(result: VlaLitertExportResult) -> list[str]:
+    lines = [
+        f"outcome: {result.outcome.value}",
+        f"  {result.request.model} ({result.policy or 'not a VLA policy'}): LiteRT of "
+        f"sample_actions, {', '.join(result.request.recipes)}",
+    ]
+    if result.interface is not None:
+        lines.append(
+            f"  interface: {len(result.interface['camera_keys'])} camera(s) "
+            f"{result.interface['image_hw'][0]}x{result.interface['image_hw'][1]}, language "
+            f"{result.interface['lang_width']} tokens, actions "
+            f"{result.interface['chunk_size']}x{result.interface['max_action_dim']}"
+        )
+    effect = (result.patches or {}).get("effect")
+    if isinstance(effect, dict) and _number(effect.get("max_abs")):
+        lines.append(
+            f"  rewrites: max |Δ| {effect['max_abs']:.3g} on the torch policy's actions "
+            "(with against without)"
+        )
+    for check in result.checks.checks:
+        if check.outcome is not Outcome.PASSED:
+            lines.append(f"  {check.outcome.value}: {check.name} — {check.detail}")
+    for export in result.exports:
+        label = export.recipe
+        if export.recipe_name != export.recipe:
+            label += f" ({export.recipe_name})"
+        if export.files is not None:
+            lines.append(f"  {label}: {export.files.total_bytes:,} bytes — {export.folder}")
+        parity = export.parity
+        if isinstance(parity, dict) and _number(parity.get("max_abs")):
+            lines.append(
+                f"  {label}: max |Δ| {parity['max_abs']:.3g}, mean |Δ| "
+                f"{parity.get('mean_abs', float('nan')):.3g} against patched torch fp32"
+            )
+        for text in export.limitations:
+            lines.append(f"  note: {label}: {text}")
+        for check in export.checks.checks:
+            if check.outcome is not Outcome.PASSED:
+                lines.append(f"  {check.outcome.value}: {check.name} — {check.detail}")
+    for text in result.limitations:
+        lines.append(f"  note: {text}")
+    if any(e.published for e in result.exports):
+        lines.append(f"  note: {NOT_VERIFIED}")
+    return lines
+
+
+__all__ = [
+    "DEFAULT_TIMEOUT_S",
+    "EXPECTED_WEIGHTS",
+    "PATCHES",
+    "VLA_LITERT_SCHEMA",
+    "VlaLitertConvertError",
+    "VlaLitertExport",
+    "VlaLitertExportRequest",
+    "VlaLitertExportResult",
+    "audit_verdict",
+    "litert_interface_block",
+    "parity_verdict",
+    "recipe_problem",
+    "run_vla_litert_export",
+    "summarise",
+]
+
+
+# Runs inside envs.VLA_LITERT_EXPORT. Spec: `script_spec`. Writes the answer:
+#   {"ok": true, "versions", "interface", "patches": {"effect"}, "export_seconds",
+#    "recipes": {name: {"ok": true, "parity", "dtype_audit", "seconds", "quantize_seconds"}
+#                     | {"ok": false, "phase", "reason"}}}
+#   or {"ok": false, "phase", "reason", "versions"}; exits 0 once written.
+EXPORT_SCRIPT: Final = r'''
+"""Export a SmolVLA policy's sample_actions to LiteRT, quantize it per recipe, compare it."""
+import collections
+import importlib.metadata
+import json
+import math
+import mmap
+import os
+import sys
+import time
+import traceback
+
+VERSIONED = ("lerobot", "torch", "transformers", "litert-torch", "litert-converter",
+             "ai-edge-litert", "ai-edge-quantizer", "jax", "jaxlib", "numpy")
+# Token ids of the parity inputs are drawn below this, as the probe export drew them.
+TOKEN_BOUND = 1000
+SIGNATURE = "serving_default"
+
+
+class Stopped(Exception):
+    def __init__(self, phase, exc):
+        super().__init__(f"{type(exc).__name__}: {exc}\n{traceback.format_exc()[-1500:]}")
+        self.phase = phase
+
+
+def phase(name, fn):
+    try:
+        return fn()
+    except Stopped:
+        raise
+    except Exception as exc:
+        raise Stopped(name, exc) from exc
+
+
+def versions():
+    out = {}
+    for name in VERSIONED:
+        try:
+            out[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            out[name] = None
+    return out
+
+
+def load(path):
+    import torch
+    from lerobot.configs.policies import PreTrainedConfig
+    from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+
+    # CPU before the weights load: from_pretrained moves the policy to config.device, which a
+    # checkpoint trained on a GPU names, and which on a Mac resolves to mps.
+    config = PreTrainedConfig.from_pretrained(path)
+    config.device = "cpu"
+    policy = SmolVLAPolicy.from_pretrained(path, config=config)
+    policy = policy.eval().to("cpu", torch.float32)
+    policy.config.device = "cpu"
+    return policy
+
+
+def interface(policy):
+    cfg = policy.config
+    # SmolVLA stores the target as (width, height) (modeling_smolvla.prepare_images).
+    width, height = cfg.resize_imgs_with_padding
+    state = cfg.robot_state_feature
+    action = cfg.action_feature
+    return {
+        "camera_keys": list(cfg.image_features),
+        "image_hw": [int(height), int(width)],
+        "lang_width": int(cfg.tokenizer_max_length),
+        "tokenizer": cfg.vlm_model_name,
+        "pad_language_to": cfg.pad_language_to,
+        "state_dim": int(state.shape[0]) if state is not None else None,
+        "action_dim": int(action.shape[0]) if action is not None else None,
+        "max_state_dim": int(cfg.max_state_dim),
+        "max_action_dim": int(cfg.max_action_dim),
+        "chunk_size": int(cfg.chunk_size),
+        "n_action_steps": int(cfg.n_action_steps),
+        "num_steps": int(cfg.num_steps),
+    }
+
+
+def draw(torch, iface, generator, full_language):
+    n_cam = len(iface["camera_keys"])
+    height, width = iface["image_hw"]
+    width_lang = iface["lang_width"]
+    images = [torch.rand(1, 3, height, width, generator=generator) * 2 - 1 for _ in range(n_cam)]
+    if full_language:
+        n_tokens = width_lang
+    else:
+        n_tokens = int(torch.randint(1, width_lang + 1, (1,), generator=generator))
+    tokens = torch.randint(0, TOKEN_BOUND, (1, width_lang), generator=generator)
+    lang_mask = torch.arange(width_lang).unsqueeze(0) < n_tokens
+    state = torch.randn(1, iface["max_state_dim"], generator=generator)
+    noise = torch.randn(1, iface["chunk_size"], iface["max_action_dim"], generator=generator)
+    return (*images, torch.ones(1, n_cam, dtype=torch.bool), tokens, lang_mask, state, noise)
+
+
+def wrapper(torch, model, n_cam):
+    class Whole(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.m = model
+
+        def forward(self, *a):
+            images = list(a[:n_cam])
+            mask, lang, lang_mask, state, noise = a[n_cam:]
+            return self.m.sample_actions(images, [mask[:, i] for i in range(n_cam)], lang,
+                                         lang_mask, state, noise=noise)
+
+    return Whole().eval()
+
+
+# -- the rewrites (vla_litert.PATCHES says why each one is needed) -------------------------------
+
+
+def _bucketize_right(x, boundaries):
+    """torch.bucketize(x, boundaries, right=True): the number of boundaries <= x."""
+    return (x[..., None] >= boundaries).sum(-1)
+
+
+def smolvlm_vision_embeddings_forward(self, pixel_values, patch_attention_mask):
+    """SmolVLMVisionEmbeddings.forward of transformers 5.22.2 (modeling_smolvlm.py:90-133) with
+    bucketize written as a comparison and a sum, the boolean index assignment as torch.where and
+    the patch fractions in float32."""
+    import torch
+
+    batch_size, _, max_im_h, max_im_w = pixel_values.shape
+    patch_embeds = self.patch_embedding(pixel_values)
+    embeddings = patch_embeds.flatten(2).transpose(1, 2)
+    grid = getattr(self, "_litetune_full_grid", None)
+    if grid is not None and batch_size == 1 and tuple(patch_attention_mask.shape[1:]) == grid[0]:
+        # The tower was called without a mask (smolvlm_full_grid_position_ids): every patch is
+        # valid, and the ids are the host-computed constant.
+        return embeddings + self.position_embedding(grid[1])
+    boundaries = torch.arange(1 / self.num_patches_per_side, 1.0, 1 / self.num_patches_per_side,
+                              device=pixel_values.device)
+    nb_patches_h = patch_attention_mask[:, :, 0].sum(dim=1)
+    nb_patches_w = patch_attention_mask[:, 0, :].sum(dim=1)
+    step_h = 1.0 / nb_patches_h.to(torch.float32)
+    step_w = 1.0 / nb_patches_w.to(torch.float32)
+    h_indices = torch.arange(patch_attention_mask.size(1), device=pixel_values.device,
+                             dtype=torch.float32)
+    w_indices = torch.arange(patch_attention_mask.size(2), device=pixel_values.device,
+                             dtype=torch.float32)
+    fh = torch.clamp(h_indices[None, :] * step_h[:, None], max=(1.0 - 1e-6))
+    fw = torch.clamp(w_indices[None, :] * step_w[:, None], max=(1.0 - 1e-6))
+    bh = _bucketize_right(fh, boundaries)
+    bw = _bucketize_right(fw, boundaries)
+    pos_ids = (bh[:, :, None] * self.num_patches_per_side + bw[:, None, :]).reshape(batch_size, -1)
+    mask = patch_attention_mask.view(batch_size, -1)
+    position_ids = torch.where(mask, pos_ids, 0)
+    return embeddings + self.position_embedding(position_ids)
+
+
+def apply_rope(x, positions, max_wavelength=10_000):
+    """lerobot 0.7.0 smolvlm_with_expert.apply_rope with torch.cat in place of empty_like and
+    slice assignment; the same arithmetic."""
+    import torch
+
+    d_half = x.shape[-1] // 2
+    dtype = x.dtype
+    x = x.to(torch.float32)
+    freq_exponents = (2.0 / x.shape[-1]) * torch.arange(d_half, dtype=torch.float32,
+                                                        device=x.device)
+    timescale = max_wavelength**freq_exponents
+    radians = positions[..., None].to(torch.float32) / timescale[None, None, :].to(torch.float32)
+    radians = radians[..., None, :]
+    sin, cos = torch.sin(radians), torch.cos(radians)
+    x1, x2 = x.split(d_half, dim=-1)
+    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1).to(dtype)
+
+
+def sinusoidal_float32(time, dimension, min_period, max_period, device="cpu"):
+    """lerobot 0.7.0 common/vla_utils.create_sinusoidal_pos_embedding with the float64 frequency
+    table computed on the host and folded into the graph as a float32 constant, and the product,
+    sine and cosine in float32."""
+    import numpy as np
+    import torch
+
+    if dimension % 2 != 0:
+        raise ValueError(f"dimension ({dimension}) must be divisible by 2")
+    fraction = np.linspace(0.0, 1.0, dimension // 2, dtype=np.float64)
+    scaling = (1.0 / (min_period * (max_period / min_period) ** fraction) * 2 * math.pi)
+    scaling = torch.from_numpy(scaling.astype(np.float32)).to(time.device)
+    x = time.to(torch.float32)[..., None] * scaling
+    return torch.cat([torch.sin(x), torch.cos(x)], dim=-1)
+
+
+def full_grid_position_ids(embeddings, n_h, n_w):
+    """The position ids transformers 5.22.2 gives a batch of one with every patch valid
+    (SmolVLMVisionEmbeddings.forward, modeling_smolvlm.py:90-133, its own arithmetic and
+    torch.bucketize), computed eagerly on the host: [1, n_h * n_w] int64."""
+    import torch
+
+    with torch.no_grad():
+        mask = torch.ones(1, n_h, n_w, dtype=torch.bool)
+        side = embeddings.num_patches_per_side
+        boundaries = torch.arange(1 / side, 1.0, 1 / side)
+        step_h = 1.0 / mask[:, :, 0].sum(dim=1)
+        step_w = 1.0 / mask[:, 0, :].sum(dim=1)
+        fh = torch.arange(n_h, dtype=torch.float32)[None, :] * step_h[:, None]
+        fw = torch.arange(n_w, dtype=torch.float32)[None, :] * step_w[:, None]
+        bh = torch.bucketize(torch.clamp(fh, max=(1.0 - 1e-6)), boundaries, right=True)
+        bw = torch.bucketize(torch.clamp(fw, max=(1.0 - 1e-6)), boundaries, right=True)
+        return (bh[:, :, None] * side + bw[:, None, :]).reshape(1, -1).clone()
+
+
+def vision_transformer_forward(original):
+    """SmolVLMVisionTransformer.forward that, called without a patch mask, tells its embeddings
+    the full grid's host-computed ids for that one call (smolvlm_full_grid_position_ids)."""
+
+    def forward(self, pixel_values, patch_attention_mask=None, **kwargs):
+        grids = getattr(self.embeddings, "_litetune_grids", {})
+        shape = (pixel_values.size(2) // self.patch_size, pixel_values.size(3) // self.patch_size)
+        if patch_attention_mask is not None or shape not in grids:
+            return original(self, pixel_values, patch_attention_mask, **kwargs)
+        self.embeddings._litetune_full_grid = (shape, grids[shape])
+        try:
+            return original(self, pixel_values, None, **kwargs)
+        finally:
+            self.embeddings._litetune_full_grid = None
+
+    return forward
+
+
+def grouped_attention_forward(self, attention_mask, batch_size, head_dim, query_states,
+                              key_states, value_states):
+    """lerobot 0.7.0 SmolVLMWithExpertModel.eager_attention_forward without the 5-D repeat of
+    the key/value heads: query head h = kv * groups + g is row g * q_len + s of key/value head kv
+    (the order LeRobot's expand and reshape give), the mask concatenated once per group."""
+    import torch
+    from torch import nn
+
+    heads = self.num_attention_heads
+    kv_heads = self.num_key_value_heads
+    groups = heads // kv_heads
+    q_len = query_states.shape[1]
+    query = query_states.to(dtype=torch.float32).transpose(1, 2)
+    query = query.reshape(batch_size, kv_heads, groups * q_len, head_dim)
+    key = key_states.to(dtype=torch.float32).transpose(1, 2)
+    value = value_states.transpose(1, 2)
+    att_weights = torch.matmul(query, key.transpose(2, 3))
+    att_weights *= head_dim**-0.5
+    att_weights = att_weights.to(dtype=torch.float32)
+    big_neg = torch.finfo(att_weights.dtype).min
+    mask = torch.cat([attention_mask] * groups, dim=1)[:, None, :, :]
+    probs = nn.functional.softmax(torch.where(mask, att_weights, big_neg), dim=-1)
+    probs = probs.to(dtype=value.dtype)
+    att_output = torch.matmul(probs, value).reshape(batch_size, heads, q_len, head_dim)
+    att_output = att_output.permute(0, 2, 1, 3)
+    return att_output.reshape(batch_size, -1, heads * head_dim)
+
+
+SCOPED_CALLERS = ("lerobot.", "transformers.")
+
+
+def _from_model_code():
+    """Whether the caller of the patched torch function is LeRobot's or transformers' code (two
+    frames up: the patched function, then its caller), so torch's own Python is left alone."""
+    name = sys._getframe(2).f_globals.get("__name__", "")
+    return name.startswith(SCOPED_CALLERS)
+
+
+def expand_by_matmul(original, x, sizes):
+    """x.expand(*sizes) with every widened size-1 dimension made by a matmul with ones, in
+    float32 and cast back (expand_by_matmul in vla_litert.PATCHES)."""
+    import torch
+
+    if len(sizes) == 1 and isinstance(sizes[0], (tuple, list, torch.Size)):
+        sizes = tuple(sizes[0])
+    sizes = [int(s) for s in sizes]
+    lead = len(sizes) - x.dim()
+    if lead < 0:
+        return original(x, *sizes)
+    target = [x.shape[i - lead] if s == -1 and i >= lead else s for i, s in enumerate(sizes)]
+    y = x.reshape([1] * lead + list(x.shape)) if lead else x
+    widen = [d for d in range(len(target)) if y.shape[d] != target[d]]
+    if not widen or any(y.shape[d] != 1 for d in widen):
+        return original(y, *target)
+    dtype = y.dtype
+    z = y if dtype == torch.float32 else y.to(torch.float32)
+    for d in widen:
+        ones = torch.ones(1, target[d], dtype=torch.float32, device=z.device)
+        z = torch.matmul(z.movedim(d, -1), ones).movedim(-1, d)
+    return z if dtype == torch.float32 else z.to(dtype)
+
+
+def cumsum_float32(original, x, dim, **kwargs):
+    """torch.cumsum of a boolean or integer tensor, summed in float32 and returned as the int64
+    torch.cumsum gives (cumsum_float32 in vla_litert.PATCHES)."""
+    import torch
+
+    if x.is_floating_point() or kwargs.get("dtype") is not None:
+        return original(x, dim, **kwargs)
+    return original(x.to(torch.float32), dim).to(torch.int64)
+
+
+def gpu_scope(fn):
+    """`fn` with torch.Tensor.expand, expand_as and torch.cumsum replaced, for calls from
+    LeRobot's or transformers' code, while it runs."""
+    import functools
+    import torch
+
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        expand, expand_as, cumsum = torch.Tensor.expand, torch.Tensor.expand_as, torch.cumsum
+
+        def new_expand(self, *sizes):
+            if not _from_model_code():
+                return expand(self, *sizes)
+            return expand_by_matmul(expand, self, sizes)
+
+        def new_expand_as(self, other):
+            if not _from_model_code():
+                return expand_as(self, other)
+            return expand_by_matmul(expand, self, (tuple(other.shape),))
+
+        def new_cumsum(x, dim=None, **kw):
+            if not _from_model_code():
+                return cumsum(x, dim, **kw)
+            return cumsum_float32(cumsum, x, dim, **kw)
+
+        torch.Tensor.expand, torch.Tensor.expand_as, torch.cumsum = (
+            new_expand, new_expand_as, new_cumsum)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            torch.Tensor.expand, torch.Tensor.expand_as, torch.cumsum = expand, expand_as, cumsum
+
+    return wrapped
+
+
+def apply_patches(model):
+    import torch
+    from lerobot.policies.smolvla import modeling_smolvla, smolvlm_with_expert
+    from transformers.models.smolvlm import modeling_smolvlm
+
+    modeling_smolvlm.SmolVLMVisionEmbeddings.forward = smolvlm_vision_embeddings_forward
+    smolvlm_with_expert.apply_rope = apply_rope
+    changed = 0
+    grids = 0
+    for module in model.modules():
+        if isinstance(module, torch.nn.Conv2d) and module.padding == "valid":
+            module.padding = (0, 0)
+            changed += 1
+        if isinstance(module, modeling_smolvlm.SmolVLMVisionEmbeddings):
+            side = module.num_patches_per_side
+            module._litetune_grids = {(side, side): full_grid_position_ids(module, side, side)}
+            module._litetune_full_grid = None
+            grids += 1
+    modeling_smolvla.create_sinusoidal_pos_embedding = sinusoidal_float32
+    tower = modeling_smolvlm.SmolVLMVisionTransformer
+    tower.forward = vision_transformer_forward(tower.forward)
+    smolvlm_with_expert.SmolVLMWithExpertModel.eager_attention_forward = grouped_attention_forward
+    flow = modeling_smolvla.VLAFlowMatching
+    flow.sample_actions = gpu_scope(flow.sample_actions)
+    return {"conv2d_valid_padding": changed, "full_grid_embeddings": grids}
+
+
+# -- measuring -----------------------------------------------------------------------------------
+
+
+def stats(np, pairs):
+    """max and mean |Δ| over every element of `pairs` (got, reference), and the reference's
+    mean magnitude."""
+    diffs = [np.abs(g.astype(np.float64) - r.astype(np.float64)) for g, r in pairs]
+    count = sum(d.size for d in diffs)
+    return {
+        "max_abs": max(float(d.max()) for d in diffs) if diffs else 0.0,
+        "mean_abs": sum(float(d.sum()) for d in diffs) / count if count else None,
+        "reference_mean_abs": (float(np.mean([np.abs(r).mean() for _, r in pairs]))
+                               if pairs else None),
+    }
+
+
+def open_cpu(path, threads):
+    from ai_edge_litert.compiled_model import CompiledModel
+    from ai_edge_litert.hardware_accelerator import HardwareAccelerator
+    from ai_edge_litert.options import CpuOptions, Options
+
+    options = Options(hardware_accelerators=HardwareAccelerator.CPU,
+                      cpu_options=CpuOptions(num_threads=threads))
+    return CompiledModel.from_file(str(path), options=options)
+
+
+def details(entries):
+    return [{"name": n, "dtype": str(d["dtype"]), "shape": [int(x) for x in d["shape"]]}
+            for n, d in entries]
+
+
+def parity(np, path, probes, refs, seed, action_dim, threads):
+    """LiteRT on the CPU against the patched torch model on the probe inputs. The headline numbers
+    are over the first `action_dim` columns, the action the policy emits; `padded` keeps them over
+    the whole max_action_dim-wide output. Inputs are written in the signature's order, which is
+    the wrapper's, each cast to the dtype the graph declares (the int64 tokens to int32)."""
+    model = phase("compile", lambda: open_cpu(path, threads))
+    signatures = model.get_signature_list()
+    if SIGNATURE not in signatures:
+        raise Stopped("compile", RuntimeError(f"no {SIGNATURE} signature: {sorted(signatures)}"))
+    names = signatures[SIGNATURE]["inputs"]
+    outputs = signatures[SIGNATURE]["outputs"]
+    ind = model.get_input_tensor_details(SIGNATURE)
+    outd = model.get_output_tensor_details(SIGNATURE)
+    block = {"litert_inputs": details((n, ind[n]) for n in names),
+             "litert_outputs": details((n, outd[n]) for n in outputs),
+             "signature": SIGNATURE, "probe_inputs": len(probes), "seed": seed,
+             "action_dims": action_dim, "threads": threads, "accelerator": "cpu"}
+    if len(names) != len(probes[0]) or len(outputs) != 1:
+        return block
+    out_name = outputs[0]
+    out_shape = [int(x) for x in outd[out_name]["shape"]]
+    pairs, per_input, finite, shape = [], [], True, None
+    for args, ref in zip(probes, refs):
+        inputs = {}
+        for name, value in zip(names, args):
+            array = np.ascontiguousarray(value.numpy().astype(np.dtype(str(ind[name]["dtype"]))))
+            buffer = model.create_input_buffer_by_name(SIGNATURE, name)
+            buffer.write(array)
+            inputs[name] = buffer
+        output = {out_name: model.create_output_buffer_by_name(SIGNATURE, out_name)}
+        model.run_by_name(SIGNATURE, inputs, output)
+        got = output[out_name].read(int(np.prod(out_shape)), np.float32).reshape(out_shape)
+        shape = list(got.shape)
+        if got.shape != ref.shape:
+            break
+        finite = finite and bool(np.isfinite(got).all())
+        pairs.append((got, ref))
+        one = stats(np, [(got[..., :action_dim], ref[..., :action_dim])])
+        per_input.append({"max_abs": one["max_abs"], "mean_abs": one["mean_abs"],
+                          "language_tokens": int(args[len(names) - 3].sum())})
+    block.update({
+        "shape": shape,
+        "finite": finite,
+        "reference_finite": all(bool(np.isfinite(r).all()) for r in refs),
+        **stats(np, [(g[..., :action_dim], r[..., :action_dim]) for g, r in pairs]),
+        "padded": stats(np, pairs),
+        "per_input": per_input,
+    })
+    return block
+
+
+def audit(path):
+    """Every tensor's type, the constant tensors' types and bytes, the quantized constants and the
+    operators, read from the flatbuffer itself (ai_edge_litert's generated schema)."""
+    from ai_edge_litert import schema_py_generated as schema
+
+    dtype_names = {v: k for k, v in vars(schema.TensorType).items() if not k.startswith("_")}
+    op_names = {v: k for k, v in vars(schema.BuiltinOperator).items() if not k.startswith("_")}
+    tensors, constants, nbytes = (collections.Counter() for _ in range(3))
+    quantized, blockwise, ops = (collections.Counter() for _ in range(3))
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
+        model = schema.Model.GetRootAs(buf, 0)
+        codes = []
+        for i in range(model.OperatorCodesLength()):
+            code = model.OperatorCodes(i)
+            builtin = max(code.BuiltinCode(), code.DeprecatedBuiltinCode())
+            if builtin == schema.BuiltinOperator.CUSTOM:
+                custom = code.CustomCode()
+                codes.append("CUSTOM:" + (custom.decode() if custom else "?"))
+            else:
+                codes.append(op_names.get(builtin, f"BUILTIN_{builtin}"))
+        subgraphs = model.SubgraphsLength()
+        for g in range(subgraphs):
+            sub = model.Subgraphs(g)
+            for t in range(sub.TensorsLength()):
+                tensor = sub.Tensors(t)
+                kind = dtype_names.get(tensor.Type(), f"TYPE_{tensor.Type()}")
+                tensors[kind] += 1
+                index = tensor.Buffer()
+                if index <= 0:
+                    continue
+                buffer = model.Buffers(index)
+                size = buffer.DataLength() or (buffer.Size() if buffer.Offset() > 1 else 0)
+                if not size:
+                    continue
+                constants[kind] += 1
+                nbytes[kind] += int(size)
+                q = tensor.Quantization()
+                if q is not None and (q.ScaleLength() > 0 or q.DetailsType() != 0):
+                    quantized[kind] += 1
+                    if q.DetailsType() == schema.QuantizationDetails.BlockwiseQuantization:
+                        blockwise[kind] += 1
+            for o in range(sub.OperatorsLength()):
+                ops[codes[sub.Operators(o).OpcodeIndex()]] += 1
+    return {"tensors_by_dtype": dict(sorted(tensors.items())),
+            "constants_by_dtype": dict(sorted(constants.items())),
+            "constant_bytes_by_dtype": dict(sorted(nbytes.items())),
+            "quantized_constants_by_dtype": dict(sorted(quantized.items())),
+            "blockwise_constants_by_dtype": dict(sorted(blockwise.items())),
+            "ops": dict(sorted(ops.items())), "operators": sum(ops.values()),
+            "subgraphs": subgraphs, "file_bytes": os.path.getsize(path)}
+
+
+def weight_audit(path, block):
+    """Every weight a FULLY_CONNECTED or EMBEDDING_LOOKUP op reads, as the file holds it, counted
+    by kind: [op, dtype, quantized, blockwise, unaligned, single_block, flattening, count]. A weight
+    read through a DEQUANTIZE is that DEQUANTIZE's constant input. `unaligned` is a 2-D weight
+    whose shape[1] `block` does not divide; `single_block` one whose shape[1] is `block`;
+    `flattening` a weight one of whose FULLY_CONNECTED ops takes a 3-D input to a 2-D output: the
+    selections `generated_fully_connected` makes on the float file."""
+    from ai_edge_litert import schema_py_generated as schema
+
+    def dims(tensor):
+        return [int(x) for x in tensor.ShapeAsNumpy()] if tensor.ShapeLength() else []
+
+    names = {v: k for k, v in vars(schema.TensorType).items() if not k.startswith("_")}
+    read_by = {schema.BuiltinOperator.FULLY_CONNECTED: "FULLY_CONNECTED",
+               schema.BuiltinOperator.EMBEDDING_LOOKUP: "EMBEDDING_LOOKUP"}
+    found = {}
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
+        model = schema.Model.GetRootAs(buf, 0)
+        codes = [max(model.OperatorCodes(i).BuiltinCode(),
+                     model.OperatorCodes(i).DeprecatedBuiltinCode())
+                 for i in range(model.OperatorCodesLength())]
+        for g in range(model.SubgraphsLength()):
+            sub = model.Subgraphs(g)
+            dequantized = {}
+            for o in range(sub.OperatorsLength()):
+                op = sub.Operators(o)
+                if codes[op.OpcodeIndex()] == schema.BuiltinOperator.DEQUANTIZE:
+                    dequantized[op.Outputs(0)] = op.Inputs(0)
+            for o in range(sub.OperatorsLength()):
+                op = sub.Operators(o)
+                kind = read_by.get(codes[op.OpcodeIndex()])
+                if kind is None or op.InputsLength() < 2 or op.Inputs(1) < 0:
+                    continue
+                index = dequantized.get(op.Inputs(1), op.Inputs(1))
+                weight = sub.Tensors(index)
+                if weight.Buffer() <= 0:
+                    continue
+                q = weight.Quantization()
+                quantized = q is not None and (q.ScaleLength() > 0 or q.DetailsType() != 0)
+                blockwise = bool(quantized and q.DetailsType()
+                                 == schema.QuantizationDetails.BlockwiseQuantization)
+                shape = dims(weight)
+                flattening = (kind == "FULLY_CONNECTED"
+                              and len(dims(sub.Tensors(op.Inputs(0)))) == 3
+                              and len(dims(sub.Tensors(op.Outputs(0)))) == 2)
+                entry = found.setdefault((g, index), [
+                    kind, names.get(weight.Type(), f"TYPE_{weight.Type()}"), quantized, blockwise,
+                    len(shape) == 2 and shape[1] % block != 0,
+                    len(shape) == 2 and shape[1] == block, False])
+                entry[6] = entry[6] or flattening
+    counts = collections.Counter(tuple(v) for v in found.values())
+    return [[*k, n] for k, n in sorted(counts.items(), key=str)]
+
+
+def quantizer_recipe(rules):
+    """What `Quantizer.load_quantization_recipe` takes for `rules`, as export_lib.quantize_model
+    reads it (litert-torch 0.10.0): a rules file by its path, else the quantizer's own recipe
+    function of that name, called. A list is the rules themselves (a VLA recipe defined inline)."""
+    from ai_edge_quantizer import recipe as recipe_lib
+
+    if isinstance(rules, list):
+        return rules
+    if rules.endswith(".json"):
+        return rules
+    if callable(getattr(recipe_lib, rules, None)):
+        return getattr(recipe_lib, rules)()
+    raise ValueError(f"ai-edge-quantizer {versions().get('ai-edge-quantizer')} has no recipe "
+                     f"named {rules!r} (ai_edge_quantizer.recipe)")
+
+
+def generated_fully_connected(path, select, block):
+    """The FULLY_CONNECTED ops of the float file that a generated rule covers, chosen by weight:
+    "unaligned", a constant 2-D weight whose input dimension (shape[1]) `block` does not divide;
+    "flattening", a constant weight one of whose ops takes a 3-D input to a 2-D output. Every op
+    of a chosen weight is covered (the quantizer stops on one weight given two configurations).
+    Their scopes (the op's output tensor name, which ai-edge-quantizer matches a rule's regex
+    against, followed by ';'), the distinct weights and their shapes, and one regex matching
+    exactly those scopes."""
+    import re
+    from ai_edge_litert import schema_py_generated as schema
+
+    def dims(tensor):
+        return [int(x) for x in tensor.ShapeAsNumpy()] if tensor.ShapeLength() else []
+
+    uses = []
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
+        model = schema.Model.GetRootAs(buf, 0)
+        codes = [max(model.OperatorCodes(i).BuiltinCode(),
+                     model.OperatorCodes(i).DeprecatedBuiltinCode())
+                 for i in range(model.OperatorCodesLength())]
+        for g in range(model.SubgraphsLength()):
+            sub = model.Subgraphs(g)
+            for o in range(sub.OperatorsLength()):
+                op = sub.Operators(o)
+                if codes[op.OpcodeIndex()] != schema.BuiltinOperator.FULLY_CONNECTED:
+                    continue
+                if op.InputsLength() < 2 or op.Inputs(1) < 0:
+                    continue
+                weight = sub.Tensors(op.Inputs(1))
+                if weight.Buffer() <= 0 or len(dims(weight)) != 2:
+                    continue
+                uses.append({"weight": (g, op.Inputs(1)), "shape": dims(weight),
+                             "rank_in": len(dims(sub.Tensors(op.Inputs(0)))),
+                             "rank_out": len(dims(sub.Tensors(op.Outputs(0)))),
+                             "scope": sub.Tensors(op.Outputs(0)).Name().decode()})
+    if select == "unaligned":
+        chosen = {u["weight"] for u in uses if u["shape"][1] % block}
+    elif select == "single_block":
+        chosen = {u["weight"] for u in uses if u["shape"][1] == block}
+    elif select == "flattening":
+        chosen = {u["weight"] for u in uses if u["rank_in"] == 3 and u["rank_out"] == 2}
+    else:
+        raise ValueError(f"no selection named {select!r}")
+    ops = sorted({u["scope"] for u in uses if u["weight"] in chosen})
+    shapes = collections.Counter()
+    for key in chosen:
+        shape = next(u["shape"] for u in uses if u["weight"] == key)
+        shapes["x".join(map(str, shape))] += 1
+    regex = ("^(?:" + "|".join(re.escape(n) for n in ops) + ");$") if ops else None
+    return {"select": select, "block": block, "ops": ops, "weights": len(chosen),
+            "weight_shapes": dict(sorted(shapes.items())), "regex": regex}
+
+
+def with_generated(recipe, generated, rule):
+    """`recipe` (a rules file or a list of rules) with `rule` for the generated ops appended last:
+    ai-edge-quantizer lets a later rule override an earlier one for the ops both match."""
+    rules = json.load(open(recipe, encoding="utf-8")) if isinstance(recipe, str) else list(recipe)
+    if generated["regex"] is None:
+        return rules
+    return [*rules, {**rule, "regex": generated["regex"]}]
+
+
+def quantize(src, dst, recipe):
+    from ai_edge_quantizer import quantizer
+
+    qt = quantizer.Quantizer(str(src))
+    qt.load_quantization_recipe(recipe)
+    qt.quantize().export_model(str(dst), overwrite=True)
+
+
+def recipe_answer(spec, entry, np, probes, refs, action_dim):
+    import shutil
+    from pathlib import Path
+
+    started = time.time()
+    out = Path(entry["out"])
+    out.parent.mkdir(parents=True, exist_ok=True)
+    quantize_seconds = None
+    generated = None
+    if entry["quantizer"] is None:
+        phase("quantize", lambda: shutil.copyfile(spec["float"], out))
+    else:
+        recipe = phase("recipe", lambda: quantizer_recipe(entry["quantizer"]))
+        if entry.get("generated"):
+            generated = []
+            for extra in entry["generated"]:
+                one = phase("recipe", lambda: generated_fully_connected(
+                    spec["float"], extra["select"], extra["block"]))
+                recipe = phase("recipe", lambda: with_generated(recipe, one, extra["rule"]))
+                generated.append(one)
+        began = time.time()
+        phase("quantize", lambda: quantize(spec["float"], out, recipe))
+        quantize_seconds = time.time() - began
+    block = phase("parity", lambda: parity(np, out, probes, refs, spec["seed"], action_dim,
+                                           spec["threads"]))
+    return {"ok": True, "parity": block,
+            "dtype_audit": phase("audit", lambda: {
+                **audit(out), "weights": weight_audit(out, entry["weight_block"])}),
+            "seconds": time.time() - started, "quantize_seconds": quantize_seconds,
+            "generated": generated}
+
+
+def main(spec, answer):
+    from pathlib import Path
+
+    torch = phase("import", lambda: __import__("torch"))
+    np = phase("import", lambda: __import__("numpy"))
+    litert_torch = phase("import", lambda: __import__("litert_torch"))
+    phase("import", lambda: __import__("ai_edge_litert.compiled_model"))
+    phase("import", lambda: __import__("ai_edge_quantizer.quantizer"))
+    policy = phase("load", lambda: load(spec["policy"]))
+    iface = phase("interface", lambda: interface(policy))
+    answer["interface"] = iface
+    n_cam = len(iface["camera_keys"])
+    action_dim = iface["action_dim"] or iface["max_action_dim"]
+    generator = torch.Generator().manual_seed(spec["seed"])
+    trace = phase("inputs", lambda: draw(torch, iface, generator, True))
+    probes = phase("inputs", lambda: [draw(torch, iface, generator, False)
+                                      for _ in range(spec["probe_inputs"])])
+    whole = wrapper(torch, policy.model, n_cam)
+
+    def reference():
+        with torch.no_grad():
+            return [whole(*args).numpy() for args in probes]
+
+    unpatched = phase("reference", reference)
+    answer["patches"] = {"counts": phase("patch", lambda: apply_patches(policy.model))}
+    refs = phase("reference", reference)
+    effect = stats(np, [(p[..., :action_dim], u[..., :action_dim])
+                        for p, u in zip(refs, unpatched)])
+    answer["patches"]["effect"] = {
+        **effect, "padded": stats(np, list(zip(refs, unpatched))),
+        "over": "the first action_dims columns, torch with the rewrites against torch without",
+        "action_dims": action_dim, "probe_inputs": len(probes), "seed": spec["seed"],
+        "finite": all(bool(np.isfinite(r).all()) for r in refs + unpatched)}
+    path = Path(spec["float"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def export():
+        with torch.no_grad():
+            converted = litert_torch.convert(whole, trace, enable_x64=False)
+        converted.export(str(path))
+
+    started = time.time()
+    phase("export", export)
+    answer["export_seconds"] = time.time() - started
+    for entry in spec["recipes"]:
+        try:
+            answer["recipes"][entry["name"]] = recipe_answer(spec, entry, np, probes, refs,
+                                                             action_dim)
+        except Stopped as exc:
+            answer["recipes"][entry["name"]] = {"ok": False, "phase": exc.phase,
+                                                "reason": str(exc)}
+    return answer
+
+
+if __name__ == "__main__":
+    spec = json.load(open(sys.argv[1], encoding="utf-8"))
+    answer = {"ok": True, "versions": versions(), "recipes": {}}
+    try:
+        answer = main(spec, answer)
+    except Stopped as exc:
+        answer.update({"ok": False, "phase": exc.phase, "reason": str(exc)})
+    with open(spec["answer"], "w", encoding="utf-8") as f:
+        json.dump(answer, f)
+'''

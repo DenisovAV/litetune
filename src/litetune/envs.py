@@ -78,6 +78,17 @@ def env_cache_root() -> Path:
     return _cache_root()
 
 
+def litetune_cache_root() -> Path:
+    """Where litetune keeps what it measured and may reuse (not environments, which live under
+    `env_cache_root`): `LITETUNE_CACHE_DIR`, else `litetune` under the XDG cache home, the folder
+    `env_cache_root` defaults to a subfolder of. Copying this folder to another machine is how a
+    measurement made there is reused (`vla_verify`'s closed-loop reference)."""
+    override = os.environ.get("LITETUNE_CACHE_DIR")
+    if override:
+        return Path(override)
+    return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "litetune"
+
+
 def _cache_root() -> Path:
     override = os.environ.get("LITETUNE_ENV_DIR")
     if override:
@@ -2699,11 +2710,16 @@ class _HostVerdict:
 
 
 def _host_verdict(env: StageEnv) -> _HostVerdict:
-    """The Python floor, then PyPI's file lists."""
+    """The hosts the environment is for, the Python floor, then PyPI's file lists."""
     host = wheels.current_host()
-    if host.python < STAGE_PYTHON_MIN:
+    if env.only_on is not None and not env.only_on[0](host):
         return _HostVerdict(
-            f"needs at least python{STAGE_PYTHON_MIN[0]}.{STAGE_PYTHON_MIN[1]}; this is "
+            f"is built on {env.only_on[1]} only; this is {_platform_named(host.platform)}"
+        )
+    floor = env.lowest_python
+    if host.python < floor:
+        return _HostVerdict(
+            f"needs at least python{floor[0]}.{floor[1]}; this is "
             f"python{host.python[0]}.{host.python[1]}"
         )
     reason = env.unprovisionable(host)
@@ -2762,7 +2778,9 @@ def _platform_named(platform: str) -> str:
     return platform
 
 
-def _pythons_that_work(requirements: Sequence[str], host: wheels.Host) -> list[int]:
+def _pythons_that_work(
+    requirements: Sequence[str], host: wheels.Host, floor: tuple[int, int] = STAGE_PYTHON_MIN
+) -> list[int]:
     """The Python 3 minors, from the floor up, for which every applying pin has a wheel here.
 
     Asked of each minor a pinned wheel names, on `host`'s own platforms: a pin
@@ -2773,12 +2791,14 @@ def _pythons_that_work(requirements: Sequence[str], host: wheels.Host) -> list[i
     return [
         minor
         for minor in wheels.named_minors()
-        if minor >= STAGE_PYTHON_MIN[1]
+        if (3, minor) >= floor
         and not wheels.gaps(requirements, wheels.Host.of(host.platforms, (3, minor)))
     ]
 
 
-def _host_refusal(requirements: Sequence[str], host: wheels.Host) -> str | None:
+def _host_refusal(
+    requirements: Sequence[str], host: wheels.Host, floor: tuple[int, int] = STAGE_PYTHON_MIN
+) -> str | None:
     """Why `requirements` cannot be installed on `host`; None if nothing says so.
 
     A pin with no wheel for the platform is said first: no version of it this
@@ -2788,7 +2808,7 @@ def _host_refusal(requirements: Sequence[str], host: wheels.Host) -> str | None:
     found = wheels.gaps(requirements, host)
     if not found:
         return None
-    working = _pythons_that_work(requirements, host)
+    working = _pythons_that_work(requirements, host, floor)
     elsewhere = (
         ". On this platform every pin has its wheel for "
         + ", ".join(f"python3.{m}" for m in working)
@@ -2923,6 +2943,9 @@ def cached_environments() -> list[CachedEnv]:
             ONNX_RUNTIME_CUDA,
             ONNX_RUNTIME_WEBGPU,
             ONNX_EXPORT,
+            VLA,
+            VLA_SIM,
+            VLA_LITERT_EXPORT,
         )
     }
     out = [
@@ -2981,6 +3004,18 @@ class StageEnv:
     # Glob patterns, relative to the environment, that must each match a file once pip
     # has finished: a package whose own build can fail quietly is not ready without them.
     installed_files: tuple[str, ...] = field(default=())
+    # The lowest Python this environment is built on, where that is above
+    # STAGE_PYTHON_MIN; None for every environment that has no floor of its own.
+    # A pin's `requires-python` is not in the wheel table: a `py3-none-any` wheel
+    # such as lerobot 0.7.0's (`requires_python >=3.12`, PyPI's JSON API) matches
+    # every interpreter there, and pip would refuse it only after resolving.
+    # Not part of `identity`: the interpreter's version already is.
+    python_floor: tuple[int, int] | None = None
+    # The hosts this environment is built on, as a test of the host and the words
+    # that name them; None for every environment that builds wherever its wheels
+    # install. A rule of litetune's own, so `LITETUNE_ALLOW_MISSING_WHEELS` does
+    # not lift it. Not part of `identity`.
+    only_on: tuple[Callable[[wheels.Host], bool], str] | None = None
 
     def __post_init__(self) -> None:
         unpinned = [r for r in self.requirements if not _is_pinned(r)]
@@ -3112,7 +3147,14 @@ class StageEnv:
         interpreter running this, which is what the environment is built from;
         it is a parameter so that a machine nobody has can still be asked about.
         """
-        return _host_refusal(self.requirements, host or wheels.current_host())
+        return _host_refusal(
+            self.requirements, host or wheels.current_host(), floor=self.lowest_python
+        )
+
+    @property
+    def lowest_python(self) -> tuple[int, int]:
+        """The lowest Python this environment is built on: its own floor, or litetune's."""
+        return max(STAGE_PYTHON_MIN, self.python_floor or STAGE_PYTHON_MIN)
 
     def system_requirements_on(self, platform: str | None = None) -> tuple[str, ...]:
         """The system packages to name on `platform`, a `sys.platform` value (this one by default).
@@ -4185,4 +4227,130 @@ ONNX_EXPORT = StageEnv(
         "onnx-ir==1.1.0",
         "onnxscript==0.7.2",
     ),
+)
+
+# The VLA direction (docs/notes/vla.md): LeRobot 0.7.0 with SmolVLA, LoRA and its dataset
+# reader, and the ONNX exporter and runtime `convert onnx` and offline `verify` use. Used by
+# `prepare` (the dataset's metadata), `tune` (`lerobot-train`), `convert` and offline `verify`.
+#
+# One resolved set: `uv pip compile` (uv 0.13.1, 2026-12-08) of
+# `lerobot[smolvla,peft,dataset]==0.7.0 onnx==1.23.2 onnxscript==0.7.2 onnxruntime==1.32.0
+# torch==2.15.0` for Python 3.12 on macOS 14 arm64 and on manylinux_2_28 x86-64. The two
+# resolutions agree on every package they share; Linux adds torch's CUDA wheels and triton.
+# Pinned here: what litetune's VLA scripts import or hand data through (lerobot, torch,
+# torchvision, torchcodec and av for video frames, transformers, tokenizers, safetensors, peft,
+# accelerate, num2words, huggingface-hub, datasets, pyarrow, pandas, numpy, draccus for
+# `lerobot-train`'s config, pillow, onnx, onnx-ir, onnxscript, onnxruntime), at the versions that
+# resolution chose; the rest of the closure is left to pip. The `dataset` extra is what brings
+# datasets, pyarrow, pandas and torchcodec (lerobot 0.7.0's `requires_dist`, PyPI's JSON API);
+# `smolvla` and `peft` alone do not. torch, transformers, onnx, onnx-ir, onnxscript and
+# onnxruntime are the versions the 2026-12-08 SmolVLA export was measured with
+# (measurements/2026-12-08-vla-smolvla; the probe environment's dist-info). numpy 2.2.6 is
+# lerobot's `numpy<2.3.0`, not ONNX_RUNTIME's 2.4.6.
+#
+# lerobot 0.7.0 is `py3-none-any` with `requires_python >=3.12` (PyPI's JSON API), which the
+# wheel table cannot see; hence the floor. LeRobot decodes video with torchcodec where it has a
+# wheel (`lerobot/datasets/video_utils.py`, 0.7.0), and torchcodec "uses the version of FFmpeg
+# you already have installed" (its 0.17.0 description on PyPI): on Linux that is the system's
+# ffmpeg.
+VLA = StageEnv(
+    name="vla",
+    requirements=(
+        "lerobot[smolvla,peft,dataset]==0.7.0",
+        "torch==2.15.0",
+        "torchvision==0.29.2",
+        "torchcodec==0.17.0",
+        "av==15.1.0",
+        "transformers==5.22.2",
+        "tokenizers==0.23.3",
+        "safetensors==0.8.0",
+        "peft==0.22.0",
+        "accelerate==1.16.0",
+        "num2words==0.5.14",
+        "huggingface-hub==2.6.0",
+        "datasets==5.2.0",
+        "pyarrow==26.0.1",
+        "pandas==2.3.3",
+        "numpy==2.2.6",
+        "draccus==0.11.6",
+        "pillow==13.0.0",
+        "onnx==1.23.2",
+        "onnx-ir==1.2.0",
+        "onnxscript==0.7.2",
+        "onnxruntime==1.32.0",
+        # The LiteRT runtime `verify` serves a `convert litertlm` VLA folder with (`vla_verify`).
+        # Added to the same `uv pip compile` inputs (uv 0.13.1, 2026-12-09, Python 3.12, macOS 14
+        # arm64 and manylinux_2_28 x86-64, and VLA_SIM's on Linux): it
+        # co-resolves, moving no pin above and adding only backports-strenum.
+        "ai-edge-litert==2.3.0",
+    ),
+    system_requirements=("ffmpeg",),
+    python_floor=(3, 12),
+)
+
+# `convert litertlm` of a VLA policy (`vla_litert.run_vla_litert_export`): SmolVLA's
+# `sample_actions` through litert-torch into one .tflite, quantized by ai-edge-quantizer, and run
+# with ai-edge-litert's CompiledModel for parity. Its own environment because litert-torch 0.10.0
+# requires `torch<2.15.0` and VLA pins torch 2.15.0. The probe behind docs/notes/vla.md ("LiteRT")
+# ran these versions on an M5 Pro Mac (2026-12-09; lerobot 0.7.1 there): the graph converted
+# after the rewrites in `vla_litert` and ran on the CPU within max |Δ| 8.8e-6 of torch.
+# jax and jaxlib 0.11.2 because litert-torch requires jax unpinned, and with jax 0.12.1 that
+# conversion stopped on `vhlo.fma_v1` (lowered from the exact GELU). ai-edge-quantizer 0.10.1 and
+# litert-converter 0.5.0 are what litert-torch 0.10.0's `==0.10.*` and `==0.5.*` resolved to;
+# pinned so neither floats. Resolved with `uv pip compile` (uv 0.13.1, 2026-12-09) of
+# `lerobot[smolvla]==0.7.0 torch==2.14.1 torchvision transformers==5.22.2 litert-torch==0.10.0
+# ai-edge-litert==2.3.0 ai-edge-quantizer jax==0.11.2 jaxlib==0.11.2` for Python 3.12 on macOS 14
+# arm64 and on manylinux_2_28 x86-64; the two agree on every package they share (Linux adds
+# torch's CUDA wheels and triton). lerobot 0.7.0 asks for `torch>=2.7,<2.16.0`, so 2.14.1 is in
+# its range. Pinned here: what the export script imports or hands data through, at those
+# versions. litert-converter 0.5.0 publishes wheels for macOS arm64 and Linux x86-64 only, and
+# jaxlib 0.11.2 for CPython 3.12 and later; `wheels` refuses other hosts by that.
+VLA_LITERT_EXPORT = StageEnv(
+    name="vla-litert-export",
+    requirements=(
+        "lerobot[smolvla]==0.7.0",
+        "torch==2.14.1",
+        "torchvision==0.29.2",
+        "transformers==5.22.2",
+        "tokenizers==0.23.3",
+        "safetensors==0.8.0",
+        "accelerate==1.16.0",
+        "num2words==0.5.14",
+        "huggingface-hub==2.6.0",
+        "numpy==2.2.6",
+        "draccus==0.11.6",
+        "pillow==13.0.0",
+        "litert-torch==0.10.0",
+        "litert-converter==0.5.0",
+        "ai-edge-litert==2.3.0",
+        "ai-edge-quantizer==0.10.1",
+        "jax==0.11.2",
+        "jaxlib==0.11.2",
+    ),
+    python_floor=(3, 12),
+)
+
+# Closed-loop `verify` in LIBERO: VLA's pins with LeRobot's `libero` extra. Resolved as VLA was,
+# with `libero` added to the extras, for Python 3.12 on manylinux_2_28 x86-64 (uv 0.13.1,
+# 2026-12-08): the same versions for every package VLA pins, plus hf-libero 0.1.5, mujoco 3.8.1
+# and scipy 1.18.1, pinned here. LIBERO is Linux-only (LeRobot's docs/source/libero.mdx:40, and
+# `sys_platform == "linux"` on hf-libero in lerobot 0.7.0's `libero` extra). Built on Linux x86-64
+# only: hf-libero 0.1.5 requires bddl==1.0.1 exactly, a source distribution only, and `wheels`
+# records its source build for Linux x86-64, the platform the closed loop was run on (a cloud VM,
+# 2026-12-08). The system packages are a subset of what that VM installed: libgl1 is the one shown
+# to be needed (without it the import fails on libGL.so.1), and libosmesa6 is the software
+# renderer the closed loop falls back to where EGL cannot open a display (measured there:
+# robosuite's "Cannot initialize a EGL device display" with MUJOCO_GL=egl as a non-root user).
+VLA_SIM = StageEnv(
+    name="vla-sim",
+    requirements=(
+        "lerobot[smolvla,peft,dataset,libero]==0.7.0",
+        *VLA.requirements[1:],
+        "hf-libero==0.1.5",
+        "mujoco==3.8.1",
+        "scipy==1.18.1",
+    ),
+    system_requirements=("libegl1", "libgl1", "libosmesa6", "libglib2.0-0", "ffmpeg"),
+    python_floor=(3, 12),
+    only_on=(wheels.linux_x86_64, "Linux x86-64"),
 )

@@ -30,6 +30,7 @@ from litetune.evaluate import (
     HuggingFaceBackend,
     LiteRtLmBackend,
 )
+from litetune.metrics import COST_RESOLVED
 from litetune.prompt_mode import PromptMode
 from litetune.verify import (
     DEVICE_CHECK,
@@ -227,6 +228,27 @@ def test_conversion_cost_is_measured_and_attributed(write_split):
     assert cost["value"] == pytest.approx(0.05)
     assert cost["resolved"]
     assert cost["discordant"] == 20
+    # Said loudly, and the status is the gate's alone (no threshold here: passed).
+    (loud,) = [t for t in result.manifest["limitations"] if t.startswith(COST_RESOLVED)]
+    assert "loses 0.0500 of exact match" in loud and "20 discordant" in loud
+    from litetune.cli import summarise
+
+    lines = summarise(result.manifest)
+    assert lines[1] == f"  ⚠ {loud}"
+    assert not any(line.startswith("  note: ") and COST_RESOLVED in line for line in lines)
+
+
+def test_a_resolved_improvement_is_not_warned_about(write_split):
+    rows = labelled_rows(400)
+    result = verify(
+        write_split,
+        rows,
+        candidate=FakeBackend(texts=correct_texts(rows)),
+        reference=FakeBackend(model="org/reference", texts=wrong_texts(rows, 20)),
+    )
+    cost = result.manifest["attribution"]["conversion_cost"]
+    assert cost["resolved"] and cost["value"] == pytest.approx(-0.05)
+    assert not [t for t in result.manifest["limitations"] if t.startswith(COST_RESOLVED)]
 
 
 def test_training_gain_is_unavailable_rather_than_inferred(write_split):

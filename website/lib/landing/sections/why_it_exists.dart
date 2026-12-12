@@ -4,6 +4,7 @@ import 'package:jaspr/jaspr.dart';
 import '../../models/embedding_models.dart';
 import '../../models/llm_models.dart';
 import '../../models/models_page.dart';
+import '../../models/robot_models.dart';
 import '../../theme/brand.dart';
 
 /// The one paragraph that explains the tool's reason to exist, and a pointer
@@ -26,10 +27,12 @@ class WhyItExists extends StatelessComponent {
   static String get teaser {
     final llms = LlmModels.measured.length;
     final embeddings = EmbeddingModels.measured.length;
+    final robots = RobotModels.measured.length;
     return 'Measured end to end so far: $llms language '
-        '${llms == 1 ? 'model' : 'models'} and $embeddings embedding '
-        '${embeddings == 1 ? 'model' : 'models'}, each converted and compared '
-        'with its float reference on held-out data.';
+        '${llms == 1 ? 'model' : 'models'}, $embeddings embedding '
+        '${embeddings == 1 ? 'model' : 'models'} and $robots robot '
+        '${robots == 1 ? 'policy' : 'policies'}, each converted and compared '
+        'with its float reference.';
   }
 
   @override
@@ -53,6 +56,7 @@ class WhyItExists extends StatelessComponent {
             a(href: ModelsTab.embeddings.path, [
               Component.text('Embedding models'),
             ]),
+            a(href: ModelsTab.robots.path, [Component.text('Robot policies')]),
             a(href: '/measurements', [Component.text('The numbers')]),
           ]),
         ]),

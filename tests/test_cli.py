@@ -276,11 +276,13 @@ def test_verify_carries_the_decision_flags_to_the_request(monkeypatch, tmp_path)
     assert (request.engine_rows, request.threads) == (50, 8)
 
 
-def test_the_decision_flags_default_to_two_hundred_rows_on_four_threads(monkeypatch):
+def test_the_decision_flags_default_to_two_hundred_rows_and_threads_left_to_the_path(monkeypatch):
     request = _captured_request(monkeypatch, "run_verify", list(_VERIFY_ARGV))
 
     assert (request.calibration, request.float_twin) == (None, None)
-    assert (request.engine_rows, request.threads) == (200, 4)
+    # Not given: each path resolves it (decision and embedding: DEFAULT_THREADS, 4; a VLA
+    # export: every CPU of the machine).
+    assert (request.engine_rows, request.threads) == (200, None)
 
 
 def test_verify_carries_the_backend_to_the_request(monkeypatch):
@@ -3136,3 +3138,13 @@ def test_a_bundle_names_the_cpus_features_beside_its_name():
         {"runtime_version": "0.17.1", "cpu": {"model": "Apple M4 Pro"}}
     )
     assert "cpu_features" not in _runtime_established(no_flags, {"litert-lm": "0.17.1"})[0]
+
+
+def test_the_decision_summary_puts_a_resolved_cost_under_the_status():
+    from litetune.cli import summarise_decision
+    from litetune.metrics import COST_RESOLVED
+
+    loud = f"{COST_RESOLVED}: the runtime loses 0.2 of decision accuracy"
+    lines = summarise_decision({"status": "passed", "limitations": ["a note", loud]})
+    assert lines[:2] == ["status: passed", f"  ⚠ {loud}"]
+    assert "  note: a note" in lines and f"  note: {loud}" not in lines

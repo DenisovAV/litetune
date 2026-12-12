@@ -15,10 +15,10 @@ import 'runtimes.dart';
 ///
 /// "phones, laptops, boards and robots" says where the converted file can
 /// run, not what it does: LiteRT-LM is native on Android, iOS, macOS, Linux
-/// and Windows, and a robot or an embedded board is a Linux box. It is not a
-/// robot-action task, which is not in a release (docs/limitations.md, *Not
-/// built yet*), and not where anything was measured -- the Platforms row and
-/// the models page carry that, each with its own qualifier. "a whole model or
+/// and Windows, and a robot or an embedded board is a Linux box. It is not
+/// the robot-action task (a SmolVLA policy, docs/tasks.md, *Robot actions*),
+/// and not where anything was measured -- the Platforms row and the models
+/// page carry that, each with its own qualifier. "a whole model or
 /// a small LoRA file on a shared base" is `convert litertlm` and `convert
 /// litertlm --for-base`; "on CPU, GPU and NPU" is what `verify --backend`
 /// takes, the NPU for a file `convert litertlm --npu` compiled.
@@ -40,11 +40,15 @@ class Hero extends StatelessComponent {
   /// README, *Install*: Python 3.10–3.12; `convert onnx` runs on 3.11–3.14 and
   /// `verify` of its folders on 3.11–3.12, and 3.13 on Linux x86_64 only; an
   /// LLM's `convert litertlm` needs Linux x86_64 or an Apple Silicon Mac, and is
-  /// the one stage Windows does not run.
+  /// one of the two stages Windows does not run. A robot policy's environments
+  /// need Python 3.12 and install on 3.13 (`envs.VLA*`, lerobot 0.7.0's floor);
+  /// its `convert litertlm` is the other stage Windows does not run, since
+  /// litert-converter 0.5.0 has no Windows wheel.
   static const compatibility =
       'Apache-2.0 · Python 3.10–3.12; ONNX: convert 3.11–3.14, verify '
-      '3.11–3.12 (3.13 on Linux x86_64) · Linux x86_64 and Apple Silicon '
-      'macOS · Windows except an LLM\'s convert litertlm';
+      '3.11–3.12 (3.13 on Linux x86_64); robot policies 3.12–3.13 · Linux '
+      'x86_64 and Apple Silicon macOS · Windows except convert litertlm of an '
+      'LLM or a robot policy';
 
   /// A recorded run of litetune 0.9.1, the same file the README shows. The
   /// name carries the version because `firebase.json` caches images as
@@ -77,6 +81,19 @@ class Hero extends StatelessComponent {
       'into a small LoRA file that the app swaps at any time, and new data '
       'from the device goes back into the next fine-tune.';
 
+  /// The robot-policy picture: recorded robot demonstrations fine-tune a
+  /// policy, convert turns it into LiteRT or ONNX files, verify runs each in a
+  /// simulator paired with the float policy, and the file runs on the robot's
+  /// CPU or GPU, drawn as a humanoid, a robot dog and a robot arm. The owner's
+  /// own artwork (2400×1350), saved as RGB like the LoRA picture. The alt text
+  /// says what the picture shows and what litetune does, nothing more.
+  static const vlaPicturePath = '/images/vla-flow.png';
+  static const vlaPictureAlt =
+      'Robot demonstrations fine-tune a policy; litetune converts it to LiteRT '
+      'and ONNX and verifies each file in simulation, paired with the float '
+      'model; the file runs on-device, on the CPU or GPU of a robot, drawn as '
+      'a humanoid, a robot dog and a robot arm.';
+
   @override
   Component build(BuildContext context) {
     return section(classes: 'hero', [
@@ -97,6 +114,9 @@ class Hero extends StatelessComponent {
           width: 2400,
           height: 1350,
         ),
+      ]),
+      figure(classes: 'hero-demo', [
+        img(src: vlaPicturePath, alt: vlaPictureAlt, width: 2400, height: 1350),
       ]),
       figure(classes: 'hero-demo', [
         img(src: demoPath, alt: demoAlt, width: demoWidth, height: demoHeight),

@@ -123,7 +123,7 @@ from litetune.lora_export import (
     export_lora_base,
 )
 from litetune.manifest import RunStatus
-from litetune.metrics import SCORERS
+from litetune.metrics import SCORERS, cost_warnings, warning_lines
 from litetune.npu_intel import INTEL_SOCS
 from litetune.onnx_convert import (
     ACCEPTED as ONNX_ACCEPTED,
@@ -167,6 +167,9 @@ from litetune.tune import (
     write_report,
 )
 from litetune.verify import EXIT_CODES, ReferenceRole, Status, VerifyRequest, run_verify
+from litetune.vla_dataset import VlaError, is_vla_policy, is_vla_split, looks_like_lerobot_dataset
+from litetune.vla_verify import SCORER as VLA_SCORER
+from litetune.vla_verify import summarise as summarise_vla_verify
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +201,9 @@ class BundleInputError(BundleError):
 
 REFUSALS = (
     models.FlagRefused,
+    # A VLA (LeRobot) dataset, split, policy or export litetune cannot use, or an LLM flag
+    # given on that path (`vla_dataset.VlaError` and its subclasses in vla_*.py).
+    VlaError,
     NoRecipesRequested,
     BundleError,
     TuneError,
@@ -232,7 +238,8 @@ REFUSALS = (
 # different text.
 EXIT_CODE_HELP = (
     "Exit codes: 0 passed, 1 failed, 2 inconclusive, 3 nothing was established "
-    "(no labelled data, or a difference that cannot be attributed), 4 could not check "
+    "(no labelled data, a difference that cannot be attributed, or for a robot policy no "
+    "task-success result), 4 could not check "
     "(including a request litetune refused to run)."
 )
 STAGE_EXIT_CODE_HELP = (
@@ -368,7 +375,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Fine-tune a small model, convert it for LiteRT-LM on native devices -- a whole "
             "model or a LoRA file on a shared base -- or for onnxruntime-genai, and compare it "
-            "with the model it came from, on CPU, GPU or NPU."
+            "with the model it came from, on CPU, GPU or NPU. A SmolVLA robot policy goes the "
+            "same way, to LiteRT or ONNX, compared on its actions and in a simulator."
         ),
     )
     # A real `--version`, because argparse's prefix matching gave it away.
@@ -423,7 +431,8 @@ def _add_verify(sub) -> None:
         help="measure what conversion cost, on held-out data",
         description=(
             "Evaluate a converted .litertlm model or `convert onnx` folder against a float "
-            f"reference on held-out data. {EXIT_CODE_HELP}"
+            "reference on held-out data, or a robot policy's converted folder against the "
+            f"policy (--scorer action). {EXIT_CODE_HELP}"
         ),
     )
     verify.add_argument(
@@ -434,13 +443,17 @@ def _add_verify(sub) -> None:
             "path to the .litertlm artifact, or to a folder onnxruntime-genai loads (one holding "
             "genai_config.json, as `convert onnx` writes): measured through onnxruntime-genai on "
             "the execution provider its genai_config.json names, with --backend cpu for a cpu-* "
-            "folder and --backend gpu for a cuda-* or webgpu-* one"
+            "folder and --backend gpu for a cuda-* or webgpu-* one; or a folder `convert "
+            "litertlm` or `convert onnx` wrote for a robot policy (SmolVLA), with --scorer action"
         ),
     )
     verify.add_argument(
         "--reference",
         required=True,
-        help="HF id or path of the float model to compare against",
+        help=(
+            "HF id or path of the float model to compare against (a robot policy: the folder "
+            "tune wrote, or the policy directory it was converted from)"
+        ),
     )
     verify.add_argument(
         "--reference-role",
@@ -452,16 +465,18 @@ def _add_verify(sub) -> None:
             "the difference confounds training with conversion and neither is attributed"
         ),
     )
-    verify.add_argument("--data", required=True, type=Path, help="held-out JSONL")
+    verify.add_argument(
+        "--data", required=True, type=Path, help="held-out JSONL, or a VLA split.json from prepare"
+    )
     verify.add_argument(
         "--limit",
         type=_positive,
-        help="use only the first N examples",
+        help="use only the first N examples (VLA: held-out episodes, offline part only)",
     )
     verify.add_argument(
         "--scorer",
         # `json-schema` is chosen by rows that give a `schema`, never by this flag.
-        choices=sorted(name for name in SCORERS if name != structured.SCORER),
+        choices=sorted({*(name for name in SCORERS if name != structured.SCORER), VLA_SCORER}),
         default="tool-call",
         help=(
             "what counts as correct. tool-call (default): the parsed call's operation name "
@@ -471,14 +486,17 @@ def _add_verify(sub) -> None:
             "— for any task with one right answer and no structure inside it. Rows that give a "
             "'schema' are scored json-schema without this flag. Everything after "
             "scoring is task-agnostic, so this is the only flag a different text task has to "
-            "change"
+            "change. "
+            "action: a robot policy's LiteRT or ONNX export against the float policy -- action "
+            "error offline, and task success in LIBERO's simulator in closed loop (Linux x86-64)"
         ),
     )
     verify.add_argument(
         "--max-conversion-cost",
         type=float,
         help=(
-            "fail if conversion costs more than this much exact match. A threshold finer than "
+            "fail if conversion costs more than this much exact match (VLA: task success). A "
+            "threshold finer than "
             "the split's confidence interval returns inconclusive, not a verdict. For an "
             "embedding checkpoint: accuracy of the 10-shot centroid decider, every draw "
             "(default 0.01 there)"
@@ -533,7 +551,9 @@ def _add_verify(sub) -> None:
         choices=(*CANDIDATE_BACKENDS, "npu"),
         default="cpu",
         help=(
-            "backend for the converted model (default cpu). A folder `convert onnx` wrote runs on "
+            "backend for the converted model (default cpu). A robot policy's LiteRT file runs "
+            "through LiteRT's CompiledModel on the accelerator named, with no CPU fallback, gpu "
+            "in float32; its ONNX folder on the CPU. A folder `convert onnx` wrote runs on "
             "the provider it was built for: cpu for a cpu-* folder, gpu for a cuda-* or webgpu-* "
             "one; litetune reads its GPU work from the kernel on macOS and from nvidia-smi on "
             "Linux, and refuses a WebGPU folder on a Linux host whose Vulkan lists no GPU. The "
@@ -626,10 +646,11 @@ def _add_verify(sub) -> None:
     verify.add_argument(
         "--threads",
         type=_positive,
-        default=DEFAULT_THREADS,
+        default=None,
         help=(
             "decision and embedding checkpoints: the runtime's CPU threads (default "
-            f"{DEFAULT_THREADS}). On a Mac whose CPU has SME2, or whose answer cannot be read, "
+            f"{DEFAULT_THREADS}; a VLA export: every CPU of the machine). On a Mac whose CPU "
+            "has SME2, or whose answer cannot be read, "
             "every LiteRT-LM CPU run uses one thread instead and the manifest says so; an "
             "embedding checkpoint's torch reference keeps this count"
         ),
@@ -686,10 +707,16 @@ def _add_prepare(sub) -> None:
         help="split a dataset and report every reason it might not be measurable",
         description=(
             "Read a raw JSONL dataset, profile it, and write a content-keyed train/held-out "
-            f"split. Runs before anyone books a GPU. {STAGE_EXIT_CODE_HELP}"
+            "split; or split a LeRobot dataset by episode for a robot policy. Runs before anyone "
+            f"books a GPU. {STAGE_EXIT_CODE_HELP}"
         ),
     )
-    prep.add_argument("--data", required=True, type=Path, help="raw JSONL dataset")
+    prep.add_argument(
+        "--data",
+        required=True,
+        type=Path,
+        help="raw JSONL dataset, or a LeRobot dataset (a directory or a Hub id), split by episode",
+    )
     prep.add_argument("--output-dir", required=True, type=Path, help="where the splits are written")
     prep.add_argument(
         "--context-length",
@@ -788,11 +815,15 @@ def _add_tune(sub) -> None:
             "--decision instead, with none of the LLM flags: on text rows with its measured "
             "recipe, on image rows with a recipe litetune has measured on one dataset; "
             "--tasks trains several image decisions into one fine-tune, one head each. "
+            "--data a split.json prepare wrote from a LeRobot dataset trains a SmolVLA policy "
+            "with LeRobot's lerobot-train, full or LoRA (merged). "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )
     tune.add_argument("--model", required=True, help="HF id or path of the base checkpoint")
-    tune.add_argument("--data", type=Path, help="training JSONL")
+    tune.add_argument(
+        "--data", type=Path, help="training JSONL, or a VLA split.json (trains a LeRobot policy)"
+    )
     tune.add_argument("--output-dir", required=True, type=Path)
     tune.add_argument(
         "--tasks",
@@ -879,7 +910,7 @@ def _add_tune(sub) -> None:
         type=float,
         help="default is per method: 1e-5 for full, 2e-4 for lora",
     )
-    tune.add_argument("--epochs", type=float, help="default 1")
+    tune.add_argument("--epochs", type=float, help="default 1 (VLA: 20,000 steps)")
     tune.add_argument("--batch-size", type=int, help="default 8")
     tune.add_argument(
         "--micro-batch-size",
@@ -951,7 +982,14 @@ def _add_tune(sub) -> None:
             "LLM runs only"
         ),
     )
-    tune.add_argument("--timeout-s", type=int, default=TuneRequest.timeout_s)
+    # None, resolved per path: the LLM and embedding paths take `TuneRequest.timeout_s`, the VLA
+    # path its own `vla_tune.DEFAULT_TIMEOUT_S`.
+    tune.add_argument(
+        "--timeout-s",
+        type=int,
+        default=None,
+        help=f"default {TuneRequest.timeout_s} (VLA: 86400)",
+    )
     tune.add_argument(
         "--no-provision",
         action="store_true",
@@ -1021,7 +1059,8 @@ def _add_convert_onnx(formats) -> None:
                 "one directory per execution provider and recipe, <provider>-<recipe>",
             )
         ],
-        help="checkpoint to the folders onnxruntime-genai loads, one per provider and recipe",
+        help="checkpoint to the folders onnxruntime-genai loads, one per provider and recipe; a "
+        "robot policy to an ONNX graph per recipe",
         description=(
             f"A local checkpoint directory of {ONNX_ACCEPTED} as the folders onnxruntime-genai "
             "loads (genai_config.json, model.onnx, the tokenizer files and a convert.json), built "
@@ -1029,7 +1068,8 @@ def _add_convert_onnx(formats) -> None:
             "provider it works on -- the CPU, CUDA and WebGPU -- into <output-dir>/<provider>-"
             "<recipe>/; its genai_config.json opens the session on that provider. "
             "`litetune verify --model <folder>` measures it, with --backend gpu for a cuda-* or "
-            "webgpu-* folder. "
+            "webgpu-* folder. A robot policy's directory (SmolVLA) is exported instead as one "
+            "ONNX graph per recipe, fp32 or int8, into <output-dir>/<recipe>/. "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )
@@ -1051,10 +1091,11 @@ def _add_convert(sub) -> None:
     formats = sub.add_parser(
         "convert",
         help="checkpoint to .litertlm bundles (convert litertlm) or onnxruntime-genai folders "
-        "(convert onnx)",
+        "(convert onnx); a robot policy to LiteRT or ONNX files",
         description=(
             "Convert a checkpoint into one artifact per recipe. The format is a subcommand: "
-            f"{CONVERT_FORMATS}."
+            f"{CONVERT_FORMATS}. A robot policy (SmolVLA) takes both: a LiteRT file for "
+            "LiteRT's CompiledModel, or an ONNX graph."
         ),
     ).add_subparsers(dest="format", parser_class=_Parser, metavar="{litertlm,onnx}")
     no_provision = (
@@ -1080,7 +1121,8 @@ def _add_convert(sub) -> None:
         parents=[
             _convert_shared("HF id or path of the checkpoint", timeout, no_provision, train_metrics)
         ],
-        help="checkpoint to .litertlm, one artifact per candidate recipe",
+        help="checkpoint to .litertlm, one artifact per candidate recipe; a robot policy to a "
+        "LiteRT file per recipe",
         description=(
             "Sweep quantization recipes and report what each one produced. A produced file is "
             "not a verified model: run `litetune verify` on each artifact against held-out data. "
@@ -1093,6 +1135,9 @@ def _add_convert(sub) -> None:
             "report, and gets the F16 default on the GPU in an app that passes no activation "
             "type. "
             "--json records what each bundle carries as exports[].gpu_activation. "
+            "A robot policy's directory (SmolVLA) is exported instead as one LiteRT file per "
+            "recipe for LiteRT's CompiledModel, model.tflite in <output-dir>/<recipe>/, where "
+            "fp16, int8 and int4 stand for the policy path's own recipes (docs/formats.md). "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )
@@ -1636,7 +1681,7 @@ def _num(value: object, *, signed: bool = False) -> str:
 
 def summarise_decision(manifest: dict) -> list[str]:
     """A decision checkpoint's result: what it answers, how well on each side, at what cost."""
-    lines = [f"status: {manifest.get('status')}"]
+    lines = [f"status: {manifest.get('status')}", *warning_lines(manifest.get("limitations"))]
     decision = _mapping(manifest.get("decision"))
     asked = _mapping(decision.get("decision"))
     fit = _mapping(decision.get("fit"))
@@ -1689,7 +1734,7 @@ def summarise_decision(manifest: dict) -> list[str]:
         check = _mapping(check)
         if check.get("outcome") != "passed":
             lines.append(f"  {check.get('outcome')}: {check.get('name')} — {check.get('detail')}")
-    for text in manifest.get("limitations") or []:
+    for text in cost_warnings(manifest.get("limitations"))[1]:
         lines.append(f"  note: {text}")
     return lines
 
@@ -1702,8 +1747,10 @@ def summarise(manifest: dict) -> list[str]:
         return summarise_decision(manifest) + rows_lines
     if _mapping(manifest.get("scorer")).get("name") == EMBEDDING_SCORER:
         return summarise_embedding_verify(manifest) + rows_lines
+    if _mapping(manifest.get("scorer")).get("name") == VLA_SCORER:
+        return summarise_vla_verify(manifest) + rows_lines
     status = manifest.get("status")
-    lines = [f"status: {status}"]
+    lines = [f"status: {status}", *warning_lines(manifest.get("limitations"))]
     onnx = _mapping(_mapping(manifest.get("harness")).get("onnx"))
     if onnx:
         lines.append(
@@ -1850,7 +1897,7 @@ def summarise(manifest: dict) -> list[str]:
         lines.append(f"  reasoning removed before scoring: {', '.join(reasoning)}")
     lines.extend(rows_lines)
 
-    for limitation in manifest.get("limitations", []):
+    for limitation in cost_warnings(manifest.get("limitations"))[1]:
         lines.append(f"  note: {limitation}")
     if status != Status.PASSED.value:
         lines.append("  this model is not verified; see the manifest for what was and was not run")
@@ -1895,6 +1942,8 @@ def _token_counter(args: argparse.Namespace) -> HuggingFaceTokenCounter | None:
 
 
 def _prepare(args: argparse.Namespace) -> int:
+    if looks_like_lerobot_dataset(args.data):
+        return _prepare_vla(args)
     events = _stream()
     counter = _token_counter(args)
     request = PrepareRequest(
@@ -1918,6 +1967,46 @@ def _prepare(args: argparse.Namespace) -> int:
     if not delivered:
         # The report is the deliverable when `--json` is on, and a run whose
         # result could not be written has not been reported.
+        return EXIT_CODES[Status.ERROR]
+    return OUTCOME_EXIT_CODES[result.outcome]
+
+
+def _prepare_vla(args: argparse.Namespace) -> int:
+    """`prepare --data <LeRobot dataset or Hub id>`: an episode-level split (`vla_prepare`).
+
+    Chosen by what `--data` is, not by a flag. The LLM-only flags are refused by name.
+    """
+    from litetune import vla_prepare
+
+    given = [
+        flag
+        for name, flag in (
+            ("context_length", "--context-length"),
+            ("tokenizer", "--tokenizer"),
+            ("tokenizer_revision", "--tokenizer-revision"),
+            ("declarations", "--declarations"),
+            ("questions", "--questions"),
+            ("base_model", "--base-model"),
+            ("calibration_fraction", "--calibration-fraction"),
+            ("calibration_size", "--calibration-size"),
+        )
+        if getattr(args, name) is not None
+    ]
+    if given:
+        raise vla_prepare.VlaPrepareError(
+            f"{', '.join(given)}: --data is a LeRobot dataset, split by episode; "
+            "these flags apply to JSONL rows only"
+        )
+    request = vla_prepare.VlaPrepareRequest(
+        data=str(args.data),
+        output_dir=args.output_dir,
+        seed=args.seed,
+        heldout_fraction=args.heldout_fraction,
+        heldout_size=args.heldout_size,
+        min_heldout_examples=args.min_heldout_examples,
+    )
+    result = vla_prepare.run_vla_prepare(request, _stream())
+    if not _report(result.as_dict(), lambda: vla_prepare.summarise(result), args.json):
         return EXIT_CODES[Status.ERROR]
     return OUTCOME_EXIT_CODES[result.outcome]
 
@@ -2008,6 +2097,8 @@ _TUNE_DEFAULTED = (
 def _tune(args: argparse.Namespace) -> int:
     if args.model == EMBEDDING_MODEL:
         return _tune_embedding(args)
+    if args.data is not None and is_vla_split(args.data):
+        return _tune_vla(args)
     if args.heldout is not None:
         raise TuneError(f"--heldout is read only with --model {EMBEDDING_MODEL}")
     if args.tasks is not None:
@@ -2037,7 +2128,7 @@ def _tune(args: argparse.Namespace) -> int:
         force_prompt_mode=args.force_prompt_mode,
         declarations=args.declarations,
         decision=args.decision,
-        timeout_s=args.timeout_s,
+        timeout_s=args.timeout_s if args.timeout_s is not None else TuneRequest.timeout_s,
         auto_provision=not args.no_provision,
         resume=args.resume,
         **given,
@@ -2168,7 +2259,7 @@ def _tune_embedding(args: argparse.Namespace) -> int:
         decision=args.decision,
         output_dir=args.output_dir,
         revision=args.revision,
-        timeout_s=args.timeout_s,
+        timeout_s=args.timeout_s if args.timeout_s is not None else TuneRequest.timeout_s,
         auto_provision=not args.no_provision,
         vision_tokens=args.vision_tokens,
     )
@@ -2176,6 +2267,46 @@ def _tune_embedding(args: argparse.Namespace) -> int:
     report = write_embedding_report(result)
     events.artifact(str(report), name="tune.json")
     if not _report(result.as_dict(), lambda: summarise_embedding_tune(result), args.json):
+        return EXIT_CODES[Status.ERROR]
+    return OUTCOME_EXIT_CODES[result.outcome]
+
+
+def _tune_vla(args: argparse.Namespace) -> int:
+    """`tune --data <VLA split.json>`: a LeRobot policy trained with `lerobot-train` (`vla_tune`).
+
+    Chosen by the split prepare wrote, not by a flag. Every LLM flag that was given is
+    refused by name rather than ignored.
+    """
+    from litetune import vla_tune
+
+    given = [
+        flag for name, flag in vla_tune.LLM_ONLY_FLAGS if getattr(args, name) not in (None, False)
+    ]
+    if given:
+        raise vla_tune.VlaTuneError(
+            f"{', '.join(given)}: --data is a VLA split, which trains a LeRobot policy; "
+            "these flags apply to the LLM path only"
+        )
+    request = vla_tune.VlaTuneRequest(
+        model=args.model,
+        data=args.data,
+        output_dir=args.output_dir,
+        method=args.method or vla_tune.DEFAULT_METHOD,
+        lora_rank=args.lora_rank,
+        lora_alpha=args.lora_alpha,
+        learning_rate=args.learning_rate,
+        batch_size=args.batch_size,
+        epochs=args.epochs,
+        seed=args.seed,
+        revision=args.revision,
+        timeout_s=args.timeout_s if args.timeout_s is not None else vla_tune.DEFAULT_TIMEOUT_S,
+        auto_provision=not args.no_provision,
+    )
+    events = _stream()
+    result = vla_tune.run_vla_tune(request, events)
+    report = vla_tune.write_report(result)
+    events.artifact(str(report), name="tune.json")
+    if not _report(result.as_dict(), lambda: vla_tune.summarise(result), args.json):
         return EXIT_CODES[Status.ERROR]
     return OUTCOME_EXIT_CODES[result.outcome]
 
@@ -2410,8 +2541,10 @@ def _convert_lora(args: argparse.Namespace) -> int:
 
 
 def _convert_onnx(args: argparse.Namespace) -> int:
-    """`convert onnx`: one onnxruntime-genai folder per recipe. Its parser takes none of
-    `convert litertlm`'s flags, so there is nothing here to refuse."""
+    """`convert onnx`: one onnxruntime-genai folder per recipe, or for a VLA policy one ONNX
+    graph per recipe (`vla_convert`). Its parser takes none of `convert litertlm`'s flags."""
+    if is_vla_policy(Path(args.model)):
+        return _convert_vla_onnx(args)
     request = OnnxExportRequest(
         model=args.model,
         output_dir=args.output_dir,
@@ -2426,9 +2559,88 @@ def _convert_onnx(args: argparse.Namespace) -> int:
     return OUTCOME_EXIT_CODES[result.outcome]
 
 
+def _convert_vla_onnx(args: argparse.Namespace) -> int:
+    """`convert onnx --model <VLA policy>`: chosen by what the checkpoint is, not by a flag."""
+    from litetune import vla_convert
+
+    given = [
+        flag
+        for name, flag in (("base_model", "--base-model"), ("train_metrics", "--train-metrics"))
+        if getattr(args, name) is not None
+    ]
+    if given:
+        raise vla_convert.VlaConvertError(
+            f"{', '.join(given)}: {args.model} is a VLA policy, which records its own base; "
+            "these flags apply to LLM checkpoints only"
+        )
+    request = vla_convert.VlaOnnxExportRequest(
+        model=args.model,
+        output_dir=args.output_dir,
+        recipes=tuple(args.recipe or ()),
+        timeout_s=args.timeout_s if args.timeout_s is not None else vla_convert.DEFAULT_TIMEOUT_S,
+        auto_provision=not args.no_provision,
+    )
+    result = vla_convert.run_vla_onnx_export(request, events=_stream())
+    if not _report(result.as_dict(), lambda: vla_convert.summarise(result), args.json):
+        return EXIT_CODES[Status.ERROR]
+    return OUTCOME_EXIT_CODES[result.outcome]
+
+
+# `convert litertlm`'s flags for an LLM or an embedding checkpoint, which a VLA policy's export
+# does not read: it reads --recipe, --output-dir, --timeout-s and --no-provision (`vla_litert`).
+_NOT_FOR_VLA_LITERT = (
+    ("train_metrics", "--train-metrics"),
+    ("base_model", "--base-model"),
+    ("externalize_embedder", "--externalize-embedder"),
+    ("flag", "--flag"),
+    ("weights", "--weights"),
+    ("npu", "--npu"),
+    ("calibration_data", "--calibration-data"),
+    ("cache_length", "--cache-length"),
+    ("base_litertlm", "--base-litertlm"),
+    ("base_litertlm_440m", "--base-litertlm-440m"),
+    ("lora_slots", "--lora-slots"),
+    ("lora_slot_targets", "--lora-slot-targets"),
+    ("for_base", "--for-base"),
+    ("kv_cache_length", "--kv-cache-length"),
+)
+
+
+def _convert_vla_litert(args: argparse.Namespace) -> int:
+    """`convert litertlm --model <VLA policy>`: one LiteRT graph per recipe (`vla_litert`),
+    chosen by what the checkpoint is, not by a flag."""
+    from litetune import vla_litert
+
+    given = [
+        flag
+        for name, flag in _NOT_FOR_VLA_LITERT
+        # `False` is `--no-externalize-embedder`, given; `[]` is no `--flag`.
+        if getattr(args, name) is not None and getattr(args, name) != []
+    ]
+    if given:
+        raise vla_litert.VlaLitertConvertError(
+            f"{', '.join(given)}: {args.model} is a VLA policy, whose LiteRT export reads only "
+            "--recipe, --output-dir, --timeout-s and --no-provision; these flags apply to LLM "
+            "and embedding checkpoints"
+        )
+    request = vla_litert.VlaLitertExportRequest(
+        model=args.model,
+        output_dir=args.output_dir,
+        recipes=tuple(args.recipe or ()),
+        timeout_s=args.timeout_s if args.timeout_s is not None else vla_litert.DEFAULT_TIMEOUT_S,
+        auto_provision=not args.no_provision,
+    )
+    result = vla_litert.run_vla_litert_export(request, events=_stream())
+    if not _report(result.as_dict(), lambda: vla_litert.summarise(result), args.json):
+        return EXIT_CODES[Status.ERROR]
+    return OUTCOME_EXIT_CODES[result.outcome]
+
+
 def _convert(args: argparse.Namespace) -> int:
     if args.format == "onnx":
         return _convert_onnx(args)
+    if is_vla_policy(Path(args.model)):
+        return _convert_vla_litert(args)
     if args.lora_slot_targets is not None and args.lora_slots is None:
         # Refused rather than ignored: a plain convert or `--for-base` would
         # otherwise run as if the MLP slots had been asked for and not given.

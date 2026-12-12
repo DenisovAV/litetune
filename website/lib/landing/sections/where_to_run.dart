@@ -89,7 +89,8 @@ class WhereToRun extends StatelessComponent {
           name: 'Python',
           note:
               'litert-lm-api and onnxruntime-genai, the two runtimes litetune '
-              'verify runs, a LoRA file on its base included.',
+              'verify runs a language model on, a LoRA file on its base '
+              'included.',
           links: [
             (
               'LiteRT-LM',

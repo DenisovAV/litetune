@@ -3,7 +3,8 @@
 `verify` compares a converted model with its **float twin** — the same weights
 before conversion, passed as `--reference` — on held-out rows. The converted model
 is a `.litertlm`, a folder `convert onnx` wrote, or a base with a LoRA file
-(`--lora-file`), run on the CPU, on the GPU (`--backend gpu`), or on the NPU a file
+(`--lora-file`) — or a robot policy's LiteRT or ONNX folder, compared on its actions and on the
+tasks it completes in a simulator ([Robot actions](tasks.md#robot-actions-a-vla-policy)) — run on the CPU, on the GPU (`--backend gpu`), or on the NPU a file
 was compiled for (`--backend npu`). That is what makes
 the difference between the two the conversion cost rather than a mixture of that
 and whatever training did, and the verdict is the exit code
@@ -11,6 +12,15 @@ and whatever training did, and the verdict is the exit code
 untuned base, say — and pass `--reference-role untuned_base`, and both the
 training gain and the conversion cost come back unavailable, because one number
 cannot separate two effects.
+
+When the converted model scores worse than its float twin and the 95 % interval of
+that difference excludes zero, the summary says so on the line under the status,
+marked `⚠ conversion cost resolved: …`, with the metric, the value, the interval and
+the number of rows (for a VLA policy, episodes) the two sides disagreed on; the
+manifest carries the same text among its `limitations`. That holds on every path:
+every scorer of a language model's answers (`exact-text`, `tool-call` and `json-schema`, a LoRA
+file included), decisions, embeddings and VLA policies. It is a warning, not a verdict: it changes no status
+and no exit code, and a resolved improvement is not warned about.
 
 If you already have a `.litertlm` or an ONNX folder and the checkpoint it came from,
 `verify` runs on its own; `--dump-rows rows.jsonl` lists the rows the converted model got wrong

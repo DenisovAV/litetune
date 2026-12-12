@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "litetune"
 dynamic = ["version"]
-description = "Fine-tune small language models for on-device use, convert them for LiteRT-LM (a whole model or a LoRA file on a shared base) or onnxruntime-genai, and check the result against the float model it came from on CPU, GPU and NPU."
+description = "Fine-tune small language models for on-device use, convert them for LiteRT-LM (a whole model or a LoRA file on a shared base) or onnxruntime-genai, and check the result against the float model it came from on CPU, GPU and NPU. A SmolVLA robot policy goes the same way, to LiteRT or ONNX, checked on its actions and on the tasks it completes in a simulator."
 readme = "README.md"
 # No upper bound, deliberately, and this was tried the other way first.
 #
@@ -51,6 +51,10 @@ keywords = [
     "onnx",
     "onnxruntime-genai",
     "multimodal",
+    "robotics",
+    "vla",
+    "smolvla",
+    "lerobot",
 ]
 # The classifiers list the Python versions every stage but the ONNX path provisions on
 # (README, Install: the table's Python column, 3.10-3.12); 3.13 installs and runs `prepare` and `bundle`, but

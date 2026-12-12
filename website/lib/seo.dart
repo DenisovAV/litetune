@@ -42,6 +42,10 @@ const List<String> kKeywords = [
   'multimodal',
   'Android',
   'Flutter',
+  'robotics',
+  'VLA',
+  'SmolVLA',
+  'LeRobot',
 ];
 
 /// The one sentence that says what litetune is, in the "X is a Y that Z"
@@ -54,7 +58,9 @@ const String kSummary =
     'language models for on-device use, converts them for LiteRT-LM — a whole '
     'model or a small LoRA file on a shared base — or for ONNX Runtime GenAI, '
     'and checks the converted model against the float model it came from, on '
-    'CPU, GPU and NPU.';
+    'CPU, GPU and NPU. A SmolVLA robot policy goes the same way, to LiteRT or '
+    'ONNX, checked on its actions and on the tasks it completes in a '
+    'simulator.';
 
 /// Each page's `<title>` and meta description. Public because `/llms.txt`
 /// describes the pages with the same words.
@@ -88,15 +94,15 @@ const String kChangelogDescription =
 const String kMeasurementsTitle =
     'What quantization costs fine-tuned small models — litetune';
 
-/// Names no recipe beside a backend: int4 is measured on CPUs and a GPU
-/// ("What four bits cost"), but the NPU files are int8 (the Qualcomm NPU
-/// sections), so "int4 on CPU, GPU and NPU" would claim a run that was not
-/// made. The backends are LiteRT-LM's: the ONNX folders were measured on CPUs
-/// and GPUs, none on an NPU. Granite 4.1 and LFM2.5 are measured too and left
-/// out: naming them as well takes the description past 155 characters.
+/// Names no recipe and no backend: int4 is measured on CPUs and a GPU
+/// ("What four bits cost") but the NPU files are int8, so a recipe beside a
+/// backend would claim a run that was not made. SmolVLA is named by what was
+/// measured on it, task success in LIBERO. Granite 4.1 and LFM2.5 are measured
+/// too and left out: naming them as well takes the description past 155
+/// characters.
 const String kMeasurementsDescription =
-    'Accuracy of fine-tuned Gemma, Qwen, MiniCPM5 and EmbeddingGemma 2 before '
-    'and after conversion for LiteRT-LM (CPU, GPU, NPU) and ONNX, with '
+    'Accuracy of fine-tuned Gemma, Qwen, MiniCPM5 and EmbeddingGemma 2 after '
+    "conversion for LiteRT-LM and ONNX, and SmolVLA's task success, with "
     'intervals.';
 
 const String kModelsTitle =
@@ -104,6 +110,9 @@ const String kModelsTitle =
 
 const String kEmbeddingsTitle =
     'Fine-tune EmbeddingGemma 2 for on-device use — litetune';
+
+const String kRobotsTitle =
+    'Robot policies (VLA) for LiteRT and ONNX — litetune';
 
 /// The families on the cards, in card order: each card's name without its
 /// size and variant -- `Gemma 3 270M` and `Gemma 3 1B` are `Gemma 3`.
@@ -132,6 +141,13 @@ final String kEmbeddingsDescription =
     'decider on text or pictures, written into a .litertlm and checked '
     'against float on CPU, GPU and NPU.';
 
+/// What the one card says: SmolVLA converted to LiteRT and checked against the
+/// float policy offline and by task success in LIBERO (`RobotModels.summary`).
+const String kRobotsDescription =
+    'SmolVLA, a robot policy, converted to LiteRT and checked against the '
+    'float policy on recorded frames and by the tasks it completes in '
+    "LIBERO's simulator.";
+
 /// `/docs`, the overview: the eight pages in reading order, named by what
 /// README.md's *Docs* list names them for.
 const String kDocsOverviewTitle =
@@ -147,10 +163,10 @@ const String kDocsOverviewDescription =
 /// headings; none carries a number, since the pages' numbers are the files'
 /// own and `/measurements` is where a score is read.
 const Map<String, String> kDocsTitles = {
-  'data': 'Training data for litetune: row format and held-out split',
-  'models': 'Models and inputs litetune takes: LLMs, pictures, audio',
-  'tasks': 'Text, JSON, tool calls, decisions: what litetune tunes for',
-  'formats': 'What litetune ships: .litertlm, ONNX, LoRA files, NPU',
+  'data': 'Training data for litetune: JSONL rows, LeRobot episodes',
+  'models': 'Models litetune takes: LLMs, SmolVLA, pictures, audio clips',
+  'tasks': 'Text, JSON, tool calls, decisions, robot actions: litetune',
+  'formats': 'What litetune ships: .litertlm, ONNX, LoRA, NPU, LiteRT',
   'apps': 'Load a litetune model in your app: runtimes and setup',
   'verify': 'What litetune verify checks against the float model',
   'limitations': 'litetune limitations: what is broken, what is not built',
@@ -160,18 +176,20 @@ const Map<String, String> kDocsTitles = {
 const Map<String, String> kDocsDescriptions = {
   'data':
       'The JSONL rows litetune reads, how a row\'s shape declares the task, '
-      'what prepare checks, and how the held-out split is made.',
+      'what prepare checks, the held-out split, and LeRobot datasets split by '
+      'episode.',
   'models':
-      'Which language models each litetune path accepts, EmbeddingGemma 2 as '
-      'an embedding model, and rows that carry a picture or an audio clip.',
+      'Which language models each litetune path accepts, EmbeddingGemma 2, '
+      'SmolVLA as a robot policy, and rows that carry a picture or an audio '
+      'clip.',
   'tasks':
       'What a model tuned with litetune does: prompt to completion, JSON by '
-      'a schema, tool calls through the runtime, and decisions among fixed '
-      'options.',
+      'a schema, tool calls, decisions among options, and a SmolVLA '
+      "policy's actions.",
   'formats':
-      'The .litertlm bundle and its quantization recipes, ONNX folders for '
-      'ONNX Runtime GenAI, LoRA files on one shared base, NPU targets, Gemma 4 '
-      'towers.',
+      'The .litertlm bundle and its recipes, ONNX folders for ONNX Runtime '
+      'GenAI, LoRA files, NPU targets, Gemma 4 towers, and a robot '
+      "policy's LiteRT file.",
   'apps':
       'Which runtimes and apps load what litetune converts, what the app sets '
       'up (OpenCL, output cap, cache directory), and holding a reply to a '
@@ -181,8 +199,8 @@ const Map<String, String> kDocsDescriptions = {
       'which held-out rows were wrong, and what litetune checks for you.',
   'limitations':
       'What is known to be broken in litetune, the limits on the numbers it '
-      'reports, the conditions on Qwen 3.5, Gemma 4 and LFM2.5, and what is '
-      'not built yet.',
+      'reports, the conditions on Qwen 3.5, Gemma 4, LFM2.5 and SmolVLA, what '
+      'is not built.',
   'reference':
       'Install in detail, which runtime each litetune version measures on, '
       'which device each stage uses, --resume, other flags and exit codes.',

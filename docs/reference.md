@@ -4,7 +4,9 @@
 
 **Linux, macOS on Apple Silicon or Windows on x64**, Python 3.10–3.12 — with
 an LLM's `convert litertlm` needing Linux x86_64 or an Apple Silicon Mac, for the reason below,
-and `convert onnx` and `verify` of its folders Python 3.11 or newer (the ceilings are below).
+and `convert onnx` and `verify` of its folders Python 3.11 or newer (the ceilings are below);
+a robot policy's stages need Python 3.12 or newer
+([Python versions](#python-versions)).
 The pinned wheels set the minimums. On Linux: glibc 2.27 for `convert litertlm`,
 `verify` of a `.litertlm` and `towers` (`litert-lm-api` and `litert-converter` are
 `manylinux_2_27`), and 2.28 for `convert onnx` and `verify` of its folders (`onnxruntime`
@@ -85,10 +87,14 @@ refuses 3.10, by the wheels `onnxruntime==1.32.0`, `onnxruntime-genai==0.20.0` a
 for the float reference, so it runs on 3.11 and 3.12, on 3.13 on Linux x86_64 only, and on
 3.14 nowhere.
 
+A robot policy's environments (`vla`, `vla-litert-export`, `vla-sim`) need Python 3.12 or
+newer: LeRobot 0.7.0 requires it. They have been built and run on Python 3.12, on macOS on Apple
+Silicon and on Linux x86-64; `vla-sim`, LIBERO's simulator, is built on Linux x86-64 only.
+
 ### Stage environments
 
-Each of `tune`, `convert litertlm`, `convert onnx`, `verify` and `towers` builds its environment on
-first use and caches it, and so does `bundle` for a decision model or a LoRA file, which writes its
+Each of `tune`, `convert litertlm`, `convert onnx`, `verify` and `towers`, and `prepare` of a
+LeRobot dataset, builds its environment on first use and caches it, and so does `bundle` for a decision model or a LoRA file, which writes its
 section in the export environment. Measured on macOS:
 
 | stage | pulls | size |
@@ -109,7 +115,11 @@ dependencies, several hundred megabytes each.
 
 The table lists the main ones. The others, none of them measured for size: `train-vision`,
 `train-audio` and `export-vision` (pictures and audio clips), `embed-train` and `embed-export`
-(EmbeddingGemma 2), and `npu-qualcomm`, `npu-llm` and `npu-intel` (`convert litertlm --npu`).
+(EmbeddingGemma 2), `npu-qualcomm`, `npu-llm` and `npu-intel` (`convert litertlm --npu`), and a
+robot policy's: `vla` (LeRobot with SmolVLA, ONNX Runtime and ai-edge-litert; `prepare` of a
+LeRobot dataset, `tune`, `convert onnx` and the offline half of `verify`), `vla-litert-export`
+(`convert litertlm` of a policy) and `vla-sim` (`vla`'s pins with LIBERO and MuJoCo, the closed
+loop of `verify`).
 
 `litetune env` shows what is on disk and `litetune env --clean` removes it; the
 next stage that needs one rebuilds it. Worth knowing because a provision that
@@ -117,6 +127,30 @@ died halfway leaves a directory that looks like a working one from the outside,
 and because the cache key includes the Python version — running litetune under
 two Python versions builds two sets, while two interpreters of the same version
 share one.
+
+### Where litetune keeps things
+
+- `LITETUNE_ENV_DIR`: the stage environments. Default `~/.cache/litetune/envs` (under
+  `XDG_CACHE_HOME` when set).
+- `LITETUNE_CACHE_DIR`: what litetune measured and may reuse. Default `~/.cache/litetune` (under
+  `XDG_CACHE_HOME` when set). Today it holds one thing: `vla-reference/`, the float policy's
+  side of a VLA closed-loop `verify` in LIBERO, one JSON file per key. A complete reference side
+  is written there before the candidate side starts, and a later `verify` with the same key
+  (the policy's and processors' digests, the LIBERO protocol and tasks, the rule the policy's
+  noise is drawn by, the simulation environment's pins, a digest of LIBERO's asset files, the
+  rendering backend and the GL renderer this host reports, the reference's device and, on a CPU,
+  the threads each of its processes gets, the closed-loop code) runs the candidate side only. The manifest's `closed_loop.reference_run` says whether the reference
+  ran or was reused, from which file, made when and where. litetune never deletes an entry;
+  remove the folder to measure the reference again.
+
+The reference cache is how a closed loop is split across machines: run `verify` on a machine
+with a GPU until `reference cached at ...` is printed, copy `vla-reference/` to the machine
+that runs the candidate, and point `LITETUNE_CACHE_DIR` at its parent there. A machine without
+a GPU takes a reference made on CUDA. Both machines must choose the same rendering backend, or
+the key differs and the reference runs again: set `MUJOCO_GL=osmesa` on both, and each renders
+with OSMesa, the software renderer, without trying EGL. A key that matches no file says so
+before the reference side starts ("no cached reference for this key"), so a machine meant to
+reuse a reference can be stopped before it runs one.
 
 ## Which runtime each version measures on
 
@@ -181,7 +215,11 @@ Qualcomm NPU, run on the phone `adb` reaches
 ([On a Qualcomm phone](formats.md#on-a-qualcomm-phone-verify---backend-npu)), and for an LLM file compiled for a
 Qualcomm NPU, on the same kind of phone
 ([Measuring it on the phone](formats.md#measuring-it-on-the-phone-verify---backend-npu)); an ONNX folder: `cpu` for a `cpu-*` folder, `gpu` for a `cuda-*` or `webgpu-*` one), and
-`LITETUNE_DEVICE` does not reach it. CPU alone is workable at 270M and the first thing you will want to change
+`LITETUNE_DEVICE` does not reach it. A robot policy's `tune` resolves its device in the order
+above; `verify`'s offline half runs the float policy on the CPU in float32, and its closed loop
+runs it on CUDA when the machine has it, else on the CPU, in float32 with AMP and TF32 off; the
+converted policy runs where `--backend` says, a LiteRT file through CompiledModel on `cpu`,
+`gpu` or `npu`, an ONNX folder on the CPU. CPU alone is workable at 270M and the first thing you will want to change
 above about 1B.
 
 Before a training or reference run starts on `mps`, litetune sets torch's MPS
@@ -321,7 +359,7 @@ EmbeddingGemma 2 runs keep no checkpoint and refuse `--resume`.
 | `--dtype` | Training precision for `tune`. Default `bfloat16`, except on `mps`, where it is `float32`, the dtype the float reference loads at; pass `--dtype bfloat16` to train in it there. Only the float32 default has had a guarded MPS training run, reported in #63, and neither dtype has an MPS model-quality result. The report's `request` records what you passed (`dtype_declared`), what the run trained in (`dtype`) and why (`dtype_source`); a run that stopped before its device was known, or was refused on `mps`, records `dtype: null` and an `undecided` source. On the one CPU measured, bfloat16 matmuls ran single-threaded, and `--dtype float32` trains on every core instead of one. It is not a mismatch with the rest of the pipeline — export passes no dtype at all, and the float reference always loads at float32 whatever this flag says. What it changes is comparability with a particular published run: [MEASUREMENTS.md](../MEASUREMENTS.md) records the banking77 runs' dtype — bfloat16, trained on a GPU where this flag's reason does not apply — and says nothing about the headline table's, so the report records yours. |
 | `--micro-batch-size` | Examples in one training forward. `--batch-size` remains the optimiser batch: losses are weighted by their number of supervised tokens, gradients accumulate across its microbatches, and the optimiser still steps once per effective batch. The default is 1 on MPS to bound unified-memory use and the full `--batch-size` on CPU and CUDA, preserving their previous path. |
 | `--base-model-revision` | Takes a commit sha. `main` and other moving refs are refused: they resolve to different weights on different days while the bundle reads identically. |
-| `--scorer` | What counts as correct, on `verify`. `tool-call` (default) or `exact-text`. It has to match the shape of your targets; nothing else in the pipeline changes. Rows that give a `schema` are scored `json-schema` without it, and `--scorer exact-text` is refused for them ([Structured output](tasks.md#structured-output-json-by-a-schema)). The manifest records which one ran, because two manifests scored differently are not comparable. |
+| `--scorer` | What counts as correct, on `verify`. `tool-call` (default) or `exact-text`, or `action` for a robot policy ([Robot actions](tasks.md#robot-actions-a-vla-policy)). It has to match the shape of your targets; nothing else in the pipeline changes. Rows that give a `schema` are scored `json-schema` without it, and `--scorer exact-text` is refused for them ([Structured output](tasks.md#structured-output-json-by-a-schema)). The manifest records which one ran, because two manifests scored differently are not comparable. |
 | `--wire-convention` | Which property order your tool declarations were rendered in. Optional; unset is recorded as unknown rather than guessed. It applies to prompts your application renders. When the runtime renders the declarations, litetune settles the order itself — see [Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime). See [MEASUREMENTS.md](../MEASUREMENTS.md). |
 
 ## Exit codes
@@ -335,7 +373,7 @@ why there are five and not two.
 | **0** | passed | passed | passed |
 | **1** | failed: the converted model failed its smoke check (for rows that give a schema, on the constrained run too: replies that all conform to the schema but fail a liveness check), cost more than the threshold you set, or failed a gate (a decision's agreement, abstain rule or certifiable abstain threshold; an embedding file's gate) | failed | failed |
 | **2** | inconclusive: the measurement cannot tell | — | **the default** |
-| **3** | nothing established: no labelled data, or a difference that cannot be attributed | — | carried in |
+| **3** | nothing established: no labelled data, a difference that cannot be attributed, or for a robot policy no task-success result (no closed loop on this host or dataset, or a reference at the floor) | — | carried in |
 | **4** | could not check — a harness fault (a float twin that disagrees with the reference among them; a constrained run with a reply that is not a JSON value the schema accepts, since LiteRT-LM 0.20 reports no finish reason and a reply cut short cannot be told apart from one the constraint did not hold), a bad command line, or a refused request | same | same |
 
 **4 is not a failure of the model.** It means no answer could be obtained: a

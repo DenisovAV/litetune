@@ -541,6 +541,34 @@ def test_verify_measures_the_candidate_again_with_the_reply_constrained(
     assert all("constrained" not in name for name in gates)
 
 
+def test_a_resolved_constrained_cost_is_said_loudly_and_changes_no_status(
+    tmp_path, capsys, write_split, backends
+):
+    from litetune.metrics import COST_RESOLVED
+
+    rows = [row(i) for i in range(40)]
+    right = _answers(rows)
+    # Unconstrained every answer is right; constrained, ten values are wrong.
+    held = tuple(
+        ['{"name": "N' + str(i) + '", "kind": "pet"}' for i in range(10)] + list(right[10:])
+    )
+    candidate = _ConstrainableBackend(
+        model=tmp_path / "model.litertlm",
+        auto_provision=False,
+        declared_prompt_mode=PromptMode.RUNTIME_RENDERED,
+        free=tuple(right),
+        held=held,
+    )
+    backends(candidate, FakeBackend(texts=right, prompt_mode=PromptMode.RUNTIME_RENDERED))
+    _, manifest = _verify(tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered")
+    cost = manifest["structured_output"]["constrained"]["conversion_cost"]
+    assert cost["resolved"] and cost["value"] == pytest.approx(0.25)
+    (loud,) = [t for t in manifest["limitations"] if t.startswith(COST_RESOLVED)]
+    assert "constrained to the schema" in loud and "of exact match, constrained" in loud
+    assert "10 discordant" in loud
+    assert manifest["status"] == "passed"
+
+
 def test_a_prerendered_candidate_is_not_constrained(tmp_path, capsys, write_split, backends):
     rows = [row(i) for i in range(4)]
     seen: list[Any] = []

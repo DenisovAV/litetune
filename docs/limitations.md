@@ -99,7 +99,9 @@
   `Qwen/Qwen3-1.7B`, `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen2.5-1.5B-Instruct`,
   `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-2B`, `openbmb/MiniCPM5-1B`,
   `ibm-granite/granite-4.1-3b`, `LiquidAI/LFM2.5-350M` and `google/gemma-4-E2B-it` with `exact-text`, each with a conversion
-  cost against its own float twin. `json-schema`, structured output, is measured on
+  cost against its own float twin. Beside them, one robot policy, `lerobot/smolvla_libero`,
+  converted rather than tuned here and measured by the tasks it completes in LIBERO
+  ([SmolVLA](#smolvla)). `json-schema`, structured output, is measured on
   `google/gemma-3-270m-it` and `Qwen/Qwen2.5-0.5B-Instruct` alone, on one dataset
   ([Structured output](../MEASUREMENTS.md#structured-output-json-by-a-schema)). Only FunctionGemma also has a training gain:
   no banking77 run has an untuned base figure to subtract — Gemma 3 270M's base
@@ -312,6 +314,35 @@ path and are accepted, but neither their plain nor their constrained run has bee
 measured on this family, and, as on every family but FunctionGemma, its rule
 records no call format, so a tool call's completion is trained as written.
 
+## SmolVLA
+
+- **int4 breaks `lerobot/smolvla_libero`.** In LIBERO its task success fell from 0.8275 to
+  0.4450, a cost of +0.3825 ±0.0652 that resolves, in every suite
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#a-robot-policy-smolvla-in-libero)). That was the earlier
+  int4 file; the current recipe writes two weights one block wide int4 channelwise instead of in
+  blocks, and has not run in LIBERO yet. fp32 and int8 cost
+  nothing that resolves there; fp16 has not run in closed loop. `verify` prints a resolved cost
+  under the status and, without `--max-conversion-cost`, still says `passed`.
+- **Task success is measured in LIBERO only, on Linux x86-64.** The closed loop runs LeRobot's
+  LIBERO environment, which is Linux-only; on another host, or for a dataset that is not
+  LIBERO, `verify` reports the offline action difference and ends `unmeasured`. Offline |Δ| has
+  no threshold.
+- **One policy measured, converted rather than tuned here.** The numbers are
+  `lerobot/smolvla_libero`'s, which LeRobot trained on all of `lerobot/libero`, the held-out
+  episodes included. `tune` has run, LoRA and merged, as a check of the pipeline, and no policy
+  `tune` wrote has been measured in closed loop.
+- **The reference and the candidate run on different devices** when the machine has a GPU: the
+  float policy on CUDA, the converted one on the CPU or the GPU `--backend` names. Each cost
+  includes that difference; the manifest says so.
+- **Where each file runs.** fp32, fp16 and int8 run fully on a Mac's Metal GPU and on the CPU;
+  so does int4, on the GPU with constant tensor sharing, which `verify` turns on itself for a file
+  whose embedding table is int8; the current int4 file has not run in LIBERO yet, only the
+  earlier one. `--backend npu` on a Mac was
+  refused by the runtime for an int8 file of the LLM path's recipe; the VLA recipes' files were
+  not tried there. An ONNX folder runs on ONNX Runtime's CPU execution provider
+  only, and no ONNX folder has finished a closed loop: both runs tried ended when the reference
+  side ran out of its 24-hour budget.
+
 ## Not built yet
 
 - **Nothing here configures the app that loads the bundle**: see
@@ -338,10 +369,10 @@ records no call format, so a tool call's completion is trained as written.
   row, single-chunk included. For a tool-calling model, "NPU" here means the
   four NPU bullets under *Known to be broken*, not a flag.
 - **No library API**, and no single `run` command.
-- **Robot actions (VLA).** A vision-language-action task — a policy such as
-  SmolVLA that turns camera images, robot state and an instruction into actions —
-  is in development and is not in a release: no subcommand or flag takes such a
-  model, and nothing about one has been measured.
+- **Robot policies other than SmolVLA**, and robot hardware. `prepare` splits any LeRobot
+  dataset, but `tune`, `convert` and `verify` take SmolVLA only (a policy whose `config.json`
+  says `smolvla`), not π0, π0.5, GR00T, ACT or Diffusion Policy. No VLA file has run on a phone, a Jetson or another robot
+  board, through TensorRT, or on an ONNX execution provider other than the CPU.
 - **ONNX on other execution providers, and two provider–recipe pairs.** `convert onnx` builds
   for onnxruntime's CPU, CUDA and WebGPU providers. DirectML, TensorRT-RTX, QNN
   and OpenVINO are not built: the builder has no QNN or OpenVINO target, and

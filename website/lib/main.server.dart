@@ -155,6 +155,7 @@ void main() {
           kEmbeddingsTitle,
           kEmbeddingsDescription,
         ),
+        _modelsRoute(ModelsTab.robots, kRobotsTitle, kRobotsDescription),
         Route(
           path: '/changelog',
           builder: (context, state) => _Dated(
