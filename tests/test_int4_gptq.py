@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -256,6 +258,7 @@ class GptqFake:
         self.gptq_runs: list[dict] = []
         self.compares: list[dict] = []
         self.gptq_returncode = 0
+        self.gptq_raises: BaseException | None = None
         self.gptq_report: dict = {
             "method": "gptq",
             "rows": 256,
@@ -272,7 +275,9 @@ class GptqFake:
     def __call__(self, args, timeout: int = 3600, **kwargs) -> subprocess.CompletedProcess:
         if args[0] == "python" and Path(args[1]).name == "litetune_gptq.py":
             spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
-            self.gptq_runs.append(spec)
+            self.gptq_runs.append(spec | {"timeout": timeout})
+            if self.gptq_raises is not None:
+                raise self.gptq_raises
             if self.gptq_returncode:
                 code = self.gptq_returncode
                 return subprocess.CompletedProcess(args, code, "", "Traceback\nBoom")
@@ -385,6 +390,17 @@ def test_a_failed_gptq_step_rounds_and_records_its_exit(gptq_fake, request_for, 
     assert export.int4 is not None and "exited 3: Boom" in export.int4["reason"]
 
 
+def test_a_gptq_step_out_of_time_rounds_and_says_so(gptq_fake, request_for, split):  # noqa: F811
+    gptq_fake.gptq_raises = subprocess.TimeoutExpired(["python"], 5)
+    result = run_export(gptq_request(request_for, split))
+    (export,) = result.exports
+    assert export.ok
+    assert export.int4 is not None
+    assert export.int4["reason"] == f"the GPTQ step did not finish in {int4_gptq.GPTQ_TIMEOUT_S} s"
+    # Its own limit, not the export's 1,800 s.
+    assert gptq_fake.gptq_runs[0]["timeout"] == int4_gptq.GPTQ_TIMEOUT_S
+
+
 def test_a_gptq_step_that_declines_gives_its_reason(gptq_fake, request_for, split):  # noqa: F811
     gptq_fake.gptq_report = {"method": "round_to_nearest", "reason": "no stack of decoder layers"}
     result = run_export(gptq_request(request_for, split))
@@ -451,3 +467,155 @@ def test_calibration_data_without_an_int4_recipe_is_refused(gptq_fake, tmp_path,
     assert convert(tmp_path, "--recipe", "int8", "--calibration-data", str(split)) == 4
     assert "--calibration-data is read with --npu, or by the int4" in capsys.readouterr().err
     assert gptq_fake.toolchain.calls == [] and not gptq_fake.gptq_runs
+
+
+# ---------------------------------------------------------------------------
+# The comparison script itself, with stand-ins for ai-edge-quantizer and safetensors
+# ---------------------------------------------------------------------------
+
+FAKE_LITERTLM = r"""
+import json
+from types import SimpleNamespace as NS
+
+import numpy as np
+
+
+class LiteRTLMFile:
+    def __init__(self, path):
+        self.spec = json.load(open(path))
+        self.sections = self.spec["sections"]
+
+    def get_model_type(self, i):
+        return self.sections[i]["type"]
+
+    def get_section_buffer(self, i):
+        raise AssertionError("every buffer of the fake bundle is inline")
+
+    def read_model(self, i):
+        sec = self.sections[i]
+        buffers, tensors, ops = [], [], []
+        for w in sec["weights"]:
+            buffers.append(NS(data=np.array(w["ints"], np.uint8), offset=0, size=0))
+            scale_bytes = np.frombuffer(bytes.fromhex(w["scales"]), np.uint8)
+            buffers.append(NS(data=scale_bytes, offset=0, size=0))
+            scales = len(tensors) + 1
+            q = NS(detailsType=2, details=NS(blockSize=32, scales=scales))
+            tensors.append(NS(type=17, shape=w["shape"], buffer=len(buffers) - 2,
+                              name=w["name"].encode(), quantization=q))
+            tensors.append(NS(type=1, shape=[w["shape"][0], w["shape"][1] // 32],
+                              buffer=len(buffers) - 1, name=b"s", quantization=None))
+            ops.append(NS(opcodeIndex=0, inputs=[-1, len(tensors) - 2]))
+            ops.append(NS(opcodeIndex=0, inputs=[-1, len(tensors) - 2]))  # a second signature
+        graph = NS(operators=ops, tensors=tensors)
+        return NS(subgraphs=[graph], buffers=buffers, operatorCodes=[NS(builtinCode=9)])
+"""
+
+
+def pack_int4(q: np.ndarray) -> list[int]:
+    flat = q.reshape(-1).astype(np.int16) & 0x0F
+    if len(flat) % 2:
+        flat = np.append(flat, 0)
+    return (flat[0::2] | (flat[1::2] << 4)).astype(np.uint8).tolist()
+
+
+def run_compare(
+    tmp_path: Path, shipped, checkpoint: dict[str, np.ndarray], on_grid: Sequence[str] = ()
+) -> dict:
+    fake = tmp_path / "fake"
+    (fake / "ai_edge_quantizer" / "utils").mkdir(parents=True)
+    (fake / "safetensors").mkdir()
+    (fake / "ai_edge_quantizer" / "__init__.py").write_text("")
+    (fake / "ai_edge_quantizer" / "utils" / "__init__.py").write_text("")
+    (fake / "ai_edge_quantizer" / "utils" / "litertlm_utils.py").write_text(FAKE_LITERTLM)
+    (fake / "ai_edge_quantizer" / "utils" / "tfl_flatbuffer_utils.py").write_text(
+        "TFL_OP_CODE_TO_NAME = {9: 'FULLY_CONNECTED'}\n"
+    )
+    (fake / "safetensors" / "__init__.py").write_text("")
+    (fake / "safetensors" / "numpy.py").write_text(
+        "import numpy as np\n\n\ndef load_file(path):\n    return dict(np.load(path))\n"
+    )
+    ckpt = tmp_path / "checkpoint"
+    ckpt.mkdir()
+    with open(ckpt / "model.safetensors", "wb") as handle:
+        savez: Any = np.savez  # numpy's stubs type **kwds as its keyword options
+        savez(handle, **checkpoint)
+    weights = [
+        {
+            "name": name,
+            "shape": list(q.shape),
+            "ints": pack_int4(q),
+            "scales": s.astype(np.float16).tobytes().hex(),
+        }
+        for name, q, s in shipped
+    ]
+    bundle = tmp_path / "model.litertlm"
+    bundle.write_text(
+        json.dumps(
+            {
+                "sections": [
+                    {"type": "tf_lite_embedder", "weights": []},
+                    {"type": "tf_lite_prefill_decode", "weights": weights},
+                ]
+            }
+        )
+    )
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "gptq_core.py").write_bytes(int4_gptq.CORE_FILE.read_bytes())
+    script = work / "litetune_int4_compare.py"
+    script.write_text(int4_gptq.COMPARE_SCRIPT, encoding="utf-8")
+    spec = work / "spec.json"
+    spec.write_text(
+        json.dumps({"bundle": str(bundle), "checkpoint": str(ckpt), "on_grid": list(on_grid)})
+    )
+    result = work / "result.json"
+    import os
+    import sys
+
+    env = dict(os.environ, PYTHONPATH=str(fake))
+    proc = subprocess.run(
+        [sys.executable, str(script), str(spec), str(result)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(result.read_text(encoding="utf-8"))
+
+
+def grid_weight(seed: int, rows: int = 8, cols: int = 64):
+    w, h = correlated(rows, cols, seed)
+    q, s = gptq_core.gptq(w, h)
+    q, _ = gptq_core.make_recoverable(q, s, w)
+    return q, s, gptq_core.dequantize(q, s)
+
+
+def test_the_comparison_finds_weights_by_value_whatever_they_are_named(tmp_path):
+    q0, s0, w0 = grid_weight(0)
+    q1, s1, w1 = grid_weight(1)
+    report = run_compare(
+        tmp_path,
+        [("exporter/layer0/Linear_in_proj_qkv;", q0, s0), ("exporter/lm_head;", q1, s1)],
+        # transformers saved them under names GPTQ never saw, beside a float table
+        {
+            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight": w0,
+            "lm_head.weight": w1,
+            "model.language_model.embed_tokens.weight": w1 + 1,
+        },
+        # the module names the GPTQ step recorded
+        on_grid=["model.layers.0.linear_attn.in_proj_qkv.weight", "lm_head.weight"],
+    )
+    assert int4_gptq.judge(report).passed, report
+    assert report["shipped"] == 2 and report["equal"] == 2
+
+
+def test_the_comparison_fails_one_integer_off(tmp_path):
+    q0, s0, w0 = grid_weight(0)
+    shipped = q0.copy()
+    shipped[3, 5] = shipped[3, 5] + (1 if shipped[3, 5] < 7 else -1)
+    report = run_compare(tmp_path, [("t", shipped, s0)], {"w.weight": w0})
+    verdict = int4_gptq.judge(report)
+    assert not verdict.passed
+    assert report["unmatched"][0]["closest"] == "w.weight"
+    assert report["unmatched"][0]["max_abs_diff"] == pytest.approx(float(s0[3, 0]))

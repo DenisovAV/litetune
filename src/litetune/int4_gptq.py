@@ -717,11 +717,13 @@ def main(spec_path, result_path):
     from safetensors.numpy import load_file
 
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
-    wanted = set(spec["on_grid"])
+    # Every 2-D float tensor of the checkpoint, matched by value: the names on file are not
+    # always the module names GPTQ saw (transformers renames some on save, Qwen3.5's under
+    # `model.language_model`), and a weight is found by what it holds.
     checkpoint = {}
     for path in sorted(Path(spec["checkpoint"]).glob("*.safetensors")):
         for name, value in load_file(str(path)).items():
-            if value.ndim == 2 and (not wanted or name in wanted):
+            if value.ndim == 2 and value.dtype.kind == "f":
                 checkpoint[name] = value.astype(np.float32)
     bundle = litertlm_utils.LiteRTLMFile(spec["bundle"])
     shipped, other, seen = [], [], set()
