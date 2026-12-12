@@ -283,8 +283,8 @@
 - **The GPTQ step takes time and memory the rounded export does not.** On a 64-vCPU
   machine with nothing else running it took 206 s for LFM2.5-350M and 634 s for
   gemma-3-1b-it, at up to 16.8 GB of peak memory (20.8 GB for the whole convert); beside
-  other work it took up to 1,753 s. It has a time limit of its own of four hours, and one
-  that runs out rounds to nearest and says so.
+  other work it took up to 1,753 s. `--timeout-s` bounds it as it bounds each export
+  (default 1,800 s); one that runs out rounds to nearest and says so.
 - **The NPU path is unchanged.** `--npu --recipe int4` is channelwise w4a16, built by the
   NPU exporter, and gets no GPTQ.
 

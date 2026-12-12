@@ -242,7 +242,7 @@
   "nargs": null,
   "required": false,
   "choices": null,
-  "help": "seconds the conversion may run (default 1800; 3600 for an embedding checkpoint's graft). With --npu it also bounds each SoC's compile (default 3600). Provisioning an environment has its own budget, 1800 s"
+  "help": "seconds the conversion may run (default 1800; 3600 for an embedding checkpoint's graft). For the int4 block-32 recipes it also bounds the GPTQ step and the bundle check, each. With --npu it also bounds each SoC's compile (default 3600). Provisioning an environment has its own budget, 1800 s"
  },
  {
   "option_strings": [

@@ -20,6 +20,7 @@ few blocks it would read wrong, so that the bundle holds exactly the integers co
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterable, Mapping
 
 import numpy as np
@@ -96,6 +97,14 @@ def rtn(w: np.ndarray, clip: bool = True) -> tuple[np.ndarray, np.ndarray]:
     return q, scales
 
 
+def inverse_factor(h: np.ndarray, damp: float = DAMP) -> np.ndarray:
+    """The upper Cholesky factor of the damped inverse Hessian GPTQ updates with.
+
+    Weights that share an input (q, k and v; gate and up) share it: computed once per input.
+    """
+    return _inverse_cholesky_upper(h, damp)
+
+
 def _inverse_cholesky_upper(h: np.ndarray, damp: float) -> np.ndarray:
     h = np.array(h, dtype=np.float64)
     diag = np.diag(h).copy()
@@ -114,6 +123,7 @@ def gptq(
     damp: float = DAMP,
     blocksize: int = BLOCKSIZE,
     clip: bool = True,
+    hinv: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """GPTQ (Frantar et al., 2022) of `w` (rows, cols) given the input Hessian `h` (cols, cols).
 
@@ -130,7 +140,8 @@ def gptq(
     if blocksize % GROUP:
         raise ValueError(f"blocksize {blocksize} is not a multiple of {GROUP}")
     w[:, np.diag(h) == 0] = 0
-    hinv = _inverse_cholesky_upper(h, damp)
+    if hinv is None:
+        hinv = _inverse_cholesky_upper(h, damp)
     q = np.zeros((rows, cols), dtype=np.int8)
     scales = np.zeros((rows, cols // GROUP), dtype=np.float32)
     s = np.zeros(rows, dtype=np.float32)
@@ -246,26 +257,33 @@ def unpack_int4(raw: np.ndarray, count: int) -> np.ndarray:
 def match_exact(
     shipped: Iterable[tuple[str, np.ndarray]], checkpoint: Mapping[str, np.ndarray]
 ) -> dict:
-    """Pair each shipped weight with a checkpoint weight it equals exactly, value for value.
+    """Pair the shipped weights with the checkpoint's one to one, value for value.
 
     `shipped` are the dequantised int4 weights read out of the bundle; `checkpoint` the float
-    weights the GPTQ step wrote. A shipped weight equal to none is `unmatched`; a checkpoint
-    weight no shipped one equals is `absent` (a layer the exporter did not keep, or one it
-    changed).
+    weights the GPTQ step put on the grid. A shipped weight byte-identical to one already seen
+    (the exporter storing one weight twice) is counted once, under `duplicates`. Every other
+    shipped weight takes a checkpoint weight it equals that no other has taken; one with none
+    left is `unmatched`. A checkpoint weight no shipped one took is `absent`: GPTQ wrote it and
+    the bundle does not hold it.
     """
     by_shape: dict[tuple[int, ...], list[str]] = {}
     for name, arr in checkpoint.items():
         by_shape.setdefault(tuple(arr.shape), []).append(name)
     used: set[str] = set()
+    seen: dict[tuple[tuple[int, ...], bytes], str] = {}
     pairs: list[dict] = []
     unmatched: list[dict] = []
+    duplicates: list[dict] = []
     for label, arr in shipped:
+        digest = (tuple(arr.shape), hashlib.sha256(np.ascontiguousarray(arr).tobytes()).digest())
+        if digest in seen:
+            duplicates.append({"tensor": label, "same_as": seen[digest]})
+            continue
+        seen[digest] = label
         hit = None
-        # A weight the exporter stored twice is equal to one checkpoint weight twice.
-        candidates = sorted(by_shape.get(tuple(arr.shape), []), key=lambda n: n in used)
-        for name in candidates:
+        for name in by_shape.get(tuple(arr.shape), []):
             ref = checkpoint[name]
-            if ref[0].tobytes() == arr[0].tobytes() and np.array_equal(ref, arr):
+            if name not in used and np.array_equal(ref, arr):
                 hit = name
                 break
         if hit is None:
@@ -289,6 +307,49 @@ def match_exact(
         "shipped": len(pairs) + len(unmatched),
         "equal": len(pairs),
         "unmatched": unmatched,
+        "duplicates": duplicates,
         "absent": sorted(set(checkpoint) - used),
         "pairs": pairs,
     }
+
+
+def in_groups(order: list[str], inputs: Mapping[str, object]) -> list[list[str]]:
+    """Weights in the order the forward reached them, consecutive ones that read the same
+    input tensor (q, k and v; gate and up) in one group."""
+    groups: list[list[str]] = []
+    for name in order:
+        if groups and inputs[groups[-1][0]] == inputs[name]:
+            groups[-1].append(name)
+        else:
+            groups.append([name])
+    return groups
+
+
+def sequential(groups: list[list[str]], measure, quantise) -> None:
+    """GPTQ within a layer, in order: each group's input is measured only after every group
+    before it is quantised, so o_proj sees the quantised q, k and v, and down_proj the
+    quantised gate and up. `measure(names)` returns the group's Hessian; `quantise(names, h)`
+    puts the group on the grid."""
+    for names in groups:
+        quantise(names, measure(names))
+
+
+def keys_by_value(grid: Mapping[str, str], saved: Iterable[tuple[str, str]]) -> tuple[list, list]:
+    """The keys the on-grid weights were saved under, found by digest.
+
+    `grid` maps each weight GPTQ wrote to the digest of its values; `saved` is (key, digest)
+    of each tensor on file. Returns (keys found, weights not found). transformers saves some
+    weights under other names than the modules hold them (Qwen3.5's under
+    `model.language_model`), so a name says nothing and the values say which is which.
+    """
+    wanted: dict[str, list[str]] = {}
+    for name, value in grid.items():
+        wanted.setdefault(value, []).append(name)
+    keys = []
+    for key, value in saved:
+        names = wanted.get(value)
+        if names:
+            names.pop()
+            keys.append(key)
+    missing = sorted(n for names in wanted.values() for n in names)
+    return keys, missing

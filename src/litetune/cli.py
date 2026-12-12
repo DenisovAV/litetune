@@ -1105,7 +1105,8 @@ def _add_convert(sub) -> None:
     )
     timeout = (
         f"seconds the conversion may run (default {ExportRequest.timeout_s}; "
-        f"{GRAFT_TIMEOUT_S} for an embedding checkpoint's graft). With --npu it also bounds "
+        f"{GRAFT_TIMEOUT_S} for an embedding checkpoint's graft). For the int4 block-32 recipes "
+        "it also bounds the GPTQ step and the bundle check, each. With --npu it also bounds "
         f"each SoC's compile (default {NPU_TIMEOUT_S}). Provisioning an environment has its "
         f"own budget, {PROVISION_TIMEOUT_S} s"
     )

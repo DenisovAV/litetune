@@ -7,6 +7,7 @@ need torch and ai-edge-quantizer, which the test environment does not have, so t
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 from collections.abc import Sequence
@@ -67,6 +68,16 @@ def test_gptq_beats_rounding_on_the_error_the_hessian_weighs():
     err_rtn = gptq_core.weighted_error(w, gptq_core.dequantize(qr, sr), h)
     assert err_gptq < 0.7 * err_rtn
     assert q.min() >= -8 and q.max() <= 7
+
+
+def test_gptq_carries_the_error_across_its_column_blocks():
+    # Lazy column blocks are an implementation detail: the result must not depend on them,
+    # which holds only if each block's error reaches the columns of the blocks after it.
+    w, h = correlated(cols=256)
+    hinv = gptq_core.inverse_factor(h)
+    q32, s32 = gptq_core.gptq(w, h, blocksize=32, hinv=hinv)
+    q128, s128 = gptq_core.gptq(w, h, blocksize=128, hinv=hinv)
+    assert np.array_equal(q32, q128) and np.array_equal(s32, s128)
 
 
 def test_gptq_zeroes_columns_the_inputs_never_reached():
@@ -137,18 +148,91 @@ def test_unpack_int4_reads_the_low_nibble_first_and_signs_it():
     assert gptq_core.unpack_int4(raw, 3).tolist() == [-1, -8, 1]
 
 
-def test_match_exact_pairs_equal_weights_and_names_the_rest():
+def test_match_exact_pairs_one_to_one_and_names_the_rest():
     a = np.arange(64, dtype=np.float32).reshape(2, 32)
     b = a + 1
     checkpoint = {"x.weight": a, "y.weight": b, "z.weight": a * 3}
     report = gptq_core.match_exact(
         [("t0", b.copy()), ("t1", a.copy()), ("t2", a.copy()), ("t3", a + 0.5)], checkpoint
     )
-    assert report["shipped"] == 4 and report["equal"] == 3
-    assert [p["weight"] for p in report["pairs"]] == ["y.weight", "x.weight", "x.weight"]
+    # t2 is t1 stored twice: counted once, as a duplicate, not as a second match of x
+    assert [d["tensor"] for d in report["duplicates"]] == ["t2"]
+    assert report["shipped"] == 3 and report["equal"] == 2
+    assert [p["weight"] for p in report["pairs"]] == ["y.weight", "x.weight"]
     assert report["unmatched"][0]["tensor"] == "t3"
     assert report["unmatched"][0]["max_abs_diff"] == 0.5
     assert report["absent"] == ["z.weight"]
+
+
+def test_one_checkpoint_weight_cannot_stand_for_two_different_shipped_ones():
+    # k shipped where v belongs: equal to k, so it may not take k a second time.
+    k = np.arange(64, dtype=np.float32).reshape(2, 32)
+    v = k * 2
+    report = gptq_core.match_exact([("k", k), ("v-slot", k.copy())], {"k.weight": k, "v.weight": v})
+    verdict = int4_gptq.judge(report | {"not_int4_block32": []})
+    assert not verdict.passed and "v.weight" in verdict.detail
+
+
+def test_a_checkpoint_weight_is_taken_once_even_by_values_equal_but_not_identical():
+    # -0.0 equals 0.0 but is other bytes: not a duplicate, and still not a second match of x.
+    a = np.zeros((2, 32), dtype=np.float32)
+    a[0, 1] = 0.5
+    negative_zero = a.copy()
+    negative_zero[1, 3] = -0.0
+    report = gptq_core.match_exact(
+        [("t0", a), ("t1", negative_zero)], {"x.weight": a, "y.weight": a + 1}
+    )
+    assert report["equal"] == 1 and report["unmatched"][0]["tensor"] == "t1"
+
+
+def test_two_checkpoint_weights_with_equal_values_are_each_matched_once():
+    a = np.arange(64, dtype=np.float32).reshape(2, 32)
+    report = gptq_core.match_exact([("t0", a.copy())], {"x.weight": a, "y.weight": a.copy()})
+    # the bundle stored one tensor for both: one of the two is absent, and that is said
+    assert report["equal"] == 1 and len(report["absent"]) == 1
+
+
+def test_saved_keys_are_found_by_value_whatever_transformers_named_them():
+    keys, missing = gptq_core.keys_by_value(
+        {"model.layers.0.q_proj": "d1", "model.layers.0.k_proj": "d2", "lm_head": "d3"},
+        [
+            ("model.language_model.layers.0.q_proj.weight", "d1"),
+            ("model.language_model.embed_tokens.weight", "dx"),
+            ("lm_head.weight", "d3"),
+        ],
+    )
+    assert keys == ["model.language_model.layers.0.q_proj.weight", "lm_head.weight"]
+    assert missing == ["model.layers.0.k_proj"]
+
+
+def test_weights_with_equal_values_take_one_saved_key_each():
+    keys, missing = gptq_core.keys_by_value(
+        {"a": "d", "b": "d"}, [("a.weight", "d"), ("b.weight", "d"), ("c.weight", "d")]
+    )
+    assert keys == ["a.weight", "b.weight"] and missing == []
+
+
+# ---------------------------------------------------------------------------
+# Within a layer, in order
+# ---------------------------------------------------------------------------
+
+
+def test_weights_reading_one_input_are_grouped_in_forward_order():
+    groups = gptq_core.in_groups(
+        ["q", "k", "v", "o", "gate", "up", "down"],
+        {"q": 1, "k": 1, "v": 1, "o": 2, "gate": 3, "up": 3, "down": 4},
+    )
+    assert groups == [["q", "k", "v"], ["o"], ["gate", "up"], ["down"]]
+
+
+def test_each_group_is_measured_after_the_groups_before_it_are_quantised():
+    events: list[str] = []
+    gptq_core.sequential(
+        [["q", "k", "v"], ["o"]],
+        lambda names: events.append("measure " + names[0]) or names[0],
+        lambda names, h: events.append(f"quantise {','.join(names)} with {h}"),
+    )
+    assert events == ["measure q", "quantise q,k,v with q", "measure o", "quantise o with o"]
 
 
 # ---------------------------------------------------------------------------
@@ -182,6 +266,52 @@ def test_a_relative_recorded_split_is_read_beside_the_record(tmp_path):
     (model.parent / "split.jsonl").write_text("{}\n", encoding="utf-8")
     source = int4_gptq.calibration_source(str(model), None)
     assert source.path == model.parent / "split.jsonl"
+
+
+def test_a_relative_recorded_split_is_never_read_from_the_working_directory(tmp_path, monkeypatch):
+    model = tuned(tmp_path, data="split.jsonl")
+    elsewhere = tmp_path / "another-project"
+    elsewhere.mkdir()
+    (elsewhere / "split.jsonl").write_text("{}\n", encoding="utf-8")
+    monkeypatch.chdir(elsewhere)
+    source = int4_gptq.calibration_source(str(model), None)
+    assert source.path is None and "not on this machine" in source.detail
+
+
+def test_the_calibration_record_carries_the_file_digest(tmp_path):
+    split = tmp_path / "train.jsonl"
+    split.write_bytes(b'{"prompt": "p"}\n')
+    model = tuned(tmp_path, data=str(split))
+    shown = int4_gptq.calibration_source(str(model), None).as_dict()
+    assert shown["path"] == str(split)
+    assert shown["sha256"] == "sha256:" + hashlib.sha256(b'{"prompt": "p"}\n').hexdigest()
+
+
+def test_the_rendering_comes_from_tunes_own_config(tmp_path):
+    model = tuned(tmp_path)
+    tools = [{"type": "function", "function": {"name": "f"}}]
+    (model.parent / "train_config.json").write_text(
+        json.dumps(
+            {
+                "model_dir": str(model),
+                "prompt_mode": "runtime_rendered",
+                "tools": tools,
+                "call_probe": {"name": "probe", "text": "call:probe{}"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    shown = int4_gptq.rendering_of(str(model), "prerendered")
+    assert shown["runtime_rendered"] is True and shown["tools"] == tools
+    assert shown["call_probe"] == {"name": "probe", "text": "call:probe{}"}
+    assert shown["source"] == "train_config.json"
+
+
+def test_without_tunes_config_the_recorded_mode_renders(tmp_path):
+    model = tuned(tmp_path)
+    shown = int4_gptq.rendering_of(str(model), "prerendered")
+    assert shown["runtime_rendered"] is False and shown["tools"] is None
+    assert int4_gptq.rendering_of("Qwen/Qwen3-0.6B", None)["runtime_rendered"] is None
 
 
 def test_the_flag_wins_over_the_record(tmp_path):
@@ -241,8 +371,30 @@ def test_judge_fails_a_bundle_with_one_foreign_weight():
 
 
 def test_judge_passes_a_bundle_whose_weights_all_match():
-    verdict = int4_gptq.judge({"shipped": 3, "equal": 3, "unmatched": [], "pairs": [1, 2, 3]})
+    verdict = int4_gptq.judge(
+        {"shipped": 3, "equal": 3, "unmatched": [], "absent": [], "pairs": [1, 2, 3]}
+    )
     assert verdict.passed and "pairs" not in verdict.observed
+
+
+def test_judge_fails_a_bundle_missing_a_weight_gptq_wrote():
+    verdict = int4_gptq.judge(
+        {"shipped": 2, "equal": 2, "unmatched": [], "absent": ["model.layers.0.v_proj.weight"]}
+    )
+    assert not verdict.passed and "v_proj" in verdict.detail
+
+
+def test_judge_fails_a_fully_connected_weight_left_off_the_int4_grid():
+    verdict = int4_gptq.judge(
+        {
+            "shipped": 3,
+            "equal": 3,
+            "unmatched": [],
+            "absent": [],
+            "not_int4_block32": [{"tensor": "lm_head", "type": 9}],
+        }
+    )
+    assert not verdict.passed and "not int4" in verdict.detail
 
 
 # ---------------------------------------------------------------------------
@@ -265,17 +417,28 @@ class GptqFake:
             "tokens": 1000,
             "layers_gptq": 3,
             "layers_rounded": [],
-            "on_grid": ["a.weight"],
+            "on_grid": ["model.language_model.layers.0.q_proj.weight"],
             "seconds": 1.0,
             "peak_rss_bytes": 1,
         }
         self.write_checkpoint = True
-        self.compare_report: dict = {"shipped": 3, "equal": 3, "unmatched": [], "pairs": []}
+        self.compare_report: dict = {
+            "shipped": 3,
+            "equal": 3,
+            "unmatched": [],
+            "absent": [],
+            "pairs": [],
+        }
+        self.compare_raises: BaseException | None = None
+        self.partial_checkpoint = False
 
     def __call__(self, args, timeout: int = 3600, **kwargs) -> subprocess.CompletedProcess:
         if args[0] == "python" and Path(args[1]).name == "litetune_gptq.py":
             spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
             self.gptq_runs.append(spec | {"timeout": timeout})
+            if self.partial_checkpoint:
+                Path(spec["out"]).mkdir(parents=True)
+                (Path(spec["out"]) / "model.safetensors").write_bytes(b"half")
             if self.gptq_raises is not None:
                 raise self.gptq_raises
             if self.gptq_returncode:
@@ -288,6 +451,8 @@ class GptqFake:
             return subprocess.CompletedProcess(args, 0, "", "")
         if args[0] == "python" and Path(args[1]).name == "litetune_int4_compare.py":
             self.compares.append(json.loads(Path(args[2]).read_text(encoding="utf-8")))
+            if self.compare_raises is not None:
+                raise self.compare_raises
             Path(args[3]).write_text(json.dumps(self.compare_report), encoding="utf-8")
             return subprocess.CompletedProcess(args, 0, "", "")
         return self.toolchain(args, timeout, **kwargs)
@@ -396,9 +561,9 @@ def test_a_gptq_step_out_of_time_rounds_and_says_so(gptq_fake, request_for, spli
     (export,) = result.exports
     assert export.ok
     assert export.int4 is not None
-    assert export.int4["reason"] == f"the GPTQ step did not finish in {int4_gptq.GPTQ_TIMEOUT_S} s"
-    # Its own limit, not the export's 1,800 s.
-    assert gptq_fake.gptq_runs[0]["timeout"] == int4_gptq.GPTQ_TIMEOUT_S
+    assert export.int4["reason"] == ("the GPTQ step did not finish within --timeout-s (1800 s)")
+    # --timeout-s bounds the step, as it bounds each export.
+    assert gptq_fake.gptq_runs[0]["timeout"] == 1800
 
 
 def test_a_gptq_step_that_declines_gives_its_reason(gptq_fake, request_for, split):  # noqa: F811
@@ -413,6 +578,67 @@ def test_a_gptq_step_that_writes_no_checkpoint_is_not_believed(gptq_fake, reques
     result = run_export(gptq_request(request_for, split))
     (export,) = result.exports
     assert export.int4 is not None and "wrote no checkpoint" in export.int4["reason"]
+
+
+def test_the_comparison_is_given_the_keys_gptq_saved(gptq_fake, request_for, split):  # noqa: F811
+    run_export(gptq_request(request_for, split))
+    assert gptq_fake.compares[0]["on_grid"] == ["model.language_model.layers.0.q_proj.weight"]
+
+
+def test_a_comparison_out_of_time_fails_the_bundle_and_cleans_up(gptq_fake, request_for, split):  # noqa: F811
+    gptq_fake.compare_raises = subprocess.TimeoutExpired(["python"], 5)
+    result = run_export(gptq_request(request_for, split))
+    (export,) = result.exports
+    assert export.check.outcome is Outcome.FAILED
+    assert "could not be compared within 1800 s" in export.check.detail
+    out = Path(gptq_fake.gptq_runs[0]["out"])
+    # nothing unchecked where a bundle would be, and no float copy of the model left behind
+    assert not list(request_for(("int4",)).dir_for("int4").glob("*.litertlm"))
+    assert not out.exists()
+
+
+def test_a_comparison_that_cannot_start_fails_the_bundle(gptq_fake, request_for, split):  # noqa: F811
+    gptq_fake.compare_raises = OSError("no interpreter")
+    result = run_export(gptq_request(request_for, split))
+    assert "could not be started: no interpreter" in result.exports[0].check.detail
+
+
+def test_the_checkpoint_goes_even_when_the_sweep_is_interrupted(
+    gptq_fake,
+    request_for,  # noqa: F811
+    split,
+):
+    gptq_fake.compare_raises = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        run_export(gptq_request(request_for, split))
+    assert not Path(gptq_fake.gptq_runs[0]["out"]).exists()
+
+
+@pytest.mark.parametrize("how", ["exit", "timeout"])
+def test_a_failed_gptq_step_leaves_no_partial_checkpoint(gptq_fake, request_for, split, how):  # noqa: F811
+    gptq_fake.partial_checkpoint = True
+    if how == "exit":
+        gptq_fake.gptq_returncode = 2
+    else:
+        gptq_fake.gptq_raises = subprocess.TimeoutExpired(["python"], 5)
+    result = run_export(gptq_request(request_for, split))
+    assert result.exports[0].int4 is not None
+    assert result.exports[0].int4["method"] == int4_gptq.ROUND_TO_NEAREST
+    assert not Path(gptq_fake.gptq_runs[0]["out"]).exists()
+
+
+def test_an_export_of_gptq_weights_out_of_time_still_says_how_they_were_made(
+    gptq_fake,
+    request_for,  # noqa: F811
+    split,
+):
+    gptq_fake.toolchain.runs = {
+        str(readback_recipe("int4")): RecipeRun(raises=subprocess.TimeoutExpired(["x"], 5))
+    }
+    result = run_export(gptq_request(request_for, split))
+    (export,) = result.exports
+    assert export.check.outcome is not Outcome.PASSED
+    assert export.int4 is not None and export.int4["method"] == "gptq"
 
 
 def test_other_callers_and_other_recipes_get_no_gptq(gptq_fake, request_for, split):  # noqa: F811
@@ -500,7 +726,7 @@ class LiteRTLMFile:
             buffers.append(NS(data=scale_bytes, offset=0, size=0))
             scales = len(tensors) + 1
             q = NS(detailsType=2, details=NS(blockSize=32, scales=scales))
-            tensors.append(NS(type=17, shape=w["shape"], buffer=len(buffers) - 2,
+            tensors.append(NS(type=w["type"], shape=w["shape"], buffer=len(buffers) - 2,
                               name=w["name"].encode(), quantization=q))
             tensors.append(NS(type=1, shape=[w["shape"][0], w["shape"][1] // 32],
                               buffer=len(buffers) - 1, name=b"s", quantization=None))
@@ -545,8 +771,9 @@ def run_compare(
             "shape": list(q.shape),
             "ints": pack_int4(q),
             "scales": s.astype(np.float16).tobytes().hex(),
+            "type": kind[0] if kind else 17,
         }
-        for name, q, s in shipped
+        for name, q, s, *kind in shipped
     ]
     bundle = tmp_path / "model.litertlm"
     bundle.write_text(
@@ -591,31 +818,124 @@ def grid_weight(seed: int, rows: int = 8, cols: int = 64):
     return q, s, gptq_core.dequantize(q, s)
 
 
-def test_the_comparison_finds_weights_by_value_whatever_they_are_named(tmp_path):
+def test_the_comparison_passes_a_bundle_holding_exactly_the_saved_grid_weights(tmp_path):
     q0, s0, w0 = grid_weight(0)
     q1, s1, w1 = grid_weight(1)
+    qkv = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"
     report = run_compare(
         tmp_path,
         [("exporter/layer0/Linear_in_proj_qkv;", q0, s0), ("exporter/lm_head;", q1, s1)],
-        # transformers saved them under names GPTQ never saw, beside a float table
-        {
-            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight": w0,
-            "lm_head.weight": w1,
-            "model.language_model.embed_tokens.weight": w1 + 1,
-        },
-        # the module names the GPTQ step recorded
-        on_grid=["model.layers.0.linear_attn.in_proj_qkv.weight", "lm_head.weight"],
+        # beside a float table GPTQ did not touch, which is not among the saved grid keys
+        {qkv: w0, "lm_head.weight": w1, "model.language_model.embed_tokens.weight": w1 + 1},
+        on_grid=[qkv, "lm_head.weight"],
     )
     assert int4_gptq.judge(report).passed, report
-    assert report["shipped"] == 2 and report["equal"] == 2
+    assert report["shipped"] == 2 and report["equal"] == 2 and report["absent"] == []
 
 
 def test_the_comparison_fails_one_integer_off(tmp_path):
     q0, s0, w0 = grid_weight(0)
     shipped = q0.copy()
     shipped[3, 5] = shipped[3, 5] + (1 if shipped[3, 5] < 7 else -1)
-    report = run_compare(tmp_path, [("t", shipped, s0)], {"w.weight": w0})
+    report = run_compare(tmp_path, [("t", shipped, s0)], {"w.weight": w0}, on_grid=["w.weight"])
     verdict = int4_gptq.judge(report)
     assert not verdict.passed
     assert report["unmatched"][0]["closest"] == "w.weight"
     assert report["unmatched"][0]["max_abs_diff"] == pytest.approx(float(s0[3, 0]))
+
+
+def test_the_comparison_fails_one_weight_shipped_in_place_of_another(tmp_path):
+    qk, sk, wk = grid_weight(0)
+    _, _, wv = grid_weight(1)
+    report = run_compare(
+        tmp_path,
+        [("k_proj;", qk, sk), ("v_proj;", qk.copy(), sk)],
+        {"k.weight": wk, "v.weight": wv},
+        on_grid=["k.weight", "v.weight"],
+    )
+    verdict = int4_gptq.judge(report)
+    assert not verdict.passed and "v.weight" in verdict.detail
+
+
+def test_the_comparison_fails_a_fully_connected_weight_not_int4(tmp_path):
+    q0, s0, w0 = grid_weight(0)
+    report = run_compare(
+        tmp_path,
+        [("t", q0, s0), ("head;", q0, s0, 9)],
+        {"w.weight": w0},
+        on_grid=["w.weight"],
+    )
+    verdict = int4_gptq.judge(report)
+    assert not verdict.passed and "not int4" in verdict.detail
+
+
+# ---------------------------------------------------------------------------
+# The calibration rows are the sequences training saw
+# ---------------------------------------------------------------------------
+
+
+class WordTokenizer:
+    """Splits on spaces, so a prompt and a completion tokenized together differ from apart."""
+
+    eos_token_id = 2
+
+    def __init__(self) -> None:
+        self.vocab: dict[str, int] = {"<bos>": 1, "<eos>": 2}
+
+    def __call__(self, text: str, add_special_tokens: bool = True) -> dict:
+        ids = [self.vocab.setdefault(w, len(self.vocab) + 1) for w in text.split()]
+        return {"input_ids": ([1] if add_special_tokens else []) + ids}
+
+    def decode(self, ids) -> str:
+        words = {v: k for k, v in self.vocab.items()}
+        return " ".join(words[i] for i in ids)
+
+    def apply_chat_template(
+        self, messages, tools=None, tokenize=False, add_generation_prompt=False, **_
+    ):
+        text = "<bos>"
+        if tools:
+            text += " <tools> " + " ".join(t["function"]["name"] for t in tools)
+        for m in messages:
+            if m["role"] == "user":
+                text += f" <user> {m['content']} <end>"
+            else:
+                text += f" <model>{m['content']} <end>"
+        return text + (" <model>" if add_generation_prompt else "")
+
+
+@pytest.fixture
+def gptq_script_module(tmp_path):
+    import importlib.util
+
+    (tmp_path / "gptq_core.py").write_bytes(int4_gptq.CORE_FILE.read_bytes())
+    path = tmp_path / "litetune_gptq.py"
+    path.write_text(int4_gptq.gptq_script(), encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("_litetune_gptq_under_test", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_calibration_rows_are_rendered_and_tokenized_as_training_does(gptq_script_module):
+    tok = WordTokenizer()
+    tools = [{"type": "function", "function": {"name": "lookup"}}]
+    rows = [{"prompt": "card declined", "completion": "card_declined"}]
+    ids, terminator = gptq_script_module.calibration_ids(
+        tok, rows, {"runtime_rendered": True, "tools": tools, "call_probe": None}, 512
+    )
+    prompt = tok("<bos> <tools> lookup <user> card declined <end> <model>", False)["input_ids"]
+    answer = tok("card_declined", False)["input_ids"]  # on its own, not joined to "<model>"
+    end = tok("<end>", False)["input_ids"]  # the turn's terminator, from the template
+    assert ids == [prompt + answer + end]
+    assert terminator["source"] == "chat_template"
+
+
+def test_prerendered_calibration_rows_are_the_prompt_as_given(gptq_script_module):
+    tok = WordTokenizer()
+    rows = [{"prompt": "<start> card declined", "completion": "card_declined"}]
+    ids, _ = gptq_script_module.calibration_ids(
+        tok, rows, {"runtime_rendered": False, "tools": None, "call_probe": None}, 3
+    )
+    assert ids == [tok("<start> card declined", True)["input_ids"][:3]]

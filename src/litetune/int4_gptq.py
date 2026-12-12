@@ -30,6 +30,7 @@ named in the report.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import shutil
@@ -39,7 +40,7 @@ from pathlib import Path
 from typing import Any
 
 from litetune import envs, models
-from litetune.prompt_mode import PromptMode
+from litetune.prompt_mode import RENDERING_SOURCE, PromptMode
 
 logger = logging.getLogger(__name__)
 
@@ -61,12 +62,8 @@ SEED = 0
 MAX_TOKENS = 512
 BATCH = 8
 
-# The GPTQ step's own time limit, apart from the export's: on 64 shared vCPUs it took 232 s for
-# gemma-3-270m-it and longer than the export's 1,800 s default for Qwen2.5-0.5B-Instruct when two
-# ran at once (measurements behind MEASUREMENTS.md, int4 by GPTQ).
-GPTQ_TIMEOUT_S = 4 * 3600
-
 TUNE_REPORT = "tune.json"
+TRAIN_CONFIG = "train_config.json"
 FROM_FLAG = "--calibration-data"
 FROM_TUNE = "tune record"
 
@@ -80,36 +77,65 @@ class CalibrationSource:
     detail: str
 
     def as_dict(self) -> dict[str, Any]:
+        digest = None
+        if self.path is not None and self.path.is_file():
+            digest = "sha256:" + hashlib.sha256(self.path.read_bytes()).hexdigest()
         return {
             "path": str(self.path) if self.path is not None else None,
+            "sha256": digest,
             "origin": self.origin,
             "detail": self.detail,
         }
 
 
-def _recorded_split(model: Path) -> tuple[Path | None, str]:
-    """The training data `tune` recorded for the checkpoint at `model`, or why there is none."""
+def _tune_records(model: Path) -> tuple[list[tuple[Path, dict[str, Any]]], str]:
+    """What `tune` wrote beside the checkpoint at `model`: its config and its report's request,
+    each with the file it came from, those that belong to this checkpoint; or why there are none.
+    """
     if not (model / models.PROVENANCE_NAME).is_file():
-        return None, f"{model} has no {models.PROVENANCE_NAME}, so `tune` did not write it"
-    report = model.parent / TUNE_REPORT
-    if not report.is_file():
-        return None, f"no {TUNE_REPORT} beside the checkpoint ({report})"
-    try:
-        request = json.loads(report.read_text(encoding="utf-8")).get("request") or {}
-    except (OSError, ValueError, AttributeError) as exc:
-        return None, f"{report} could not be read: {exc}"
-    if not isinstance(request, dict):
-        return None, f"{report} records no request"
-    model_dir = request.get("model_dir")
-    if isinstance(model_dir, str) and Path(model_dir).name != model.name:
-        return None, f"{report} is the record of {model_dir}, not of {model}"
-    data = request.get("data")
-    if not isinstance(data, str) or not data:
-        return None, f"{report} records no training data"
-    for candidate in (Path(data), report.parent / data):
+        return [], f"{model} has no {models.PROVENANCE_NAME}, so `tune` did not write it"
+    found: list[tuple[Path, dict[str, Any]]] = []
+    said = []
+    for name in (TRAIN_CONFIG, TUNE_REPORT):
+        path = model.parent / name
+        if not path.is_file():
+            said.append(f"no {name} beside the checkpoint")
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            said.append(f"{path} could not be read: {exc}")
+            continue
+        record = data.get("request") if name == TUNE_REPORT else data
+        if not isinstance(record, dict):
+            said.append(f"{path} records no request")
+            continue
+        model_dir = record.get("model_dir")
+        if isinstance(model_dir, str) and Path(model_dir).name != model.name:
+            said.append(f"{path} is the record of {model_dir}, not of {model}")
+            continue
+        found.append((path, record))
+    return found, "; ".join(said)
+
+
+def _recorded_split(model: Path) -> tuple[Path | None, str]:
+    """The training data `tune` recorded for the checkpoint at `model`, or why there is none.
+
+    An absolute path is taken as recorded; a relative one only beside the record, never
+    against the directory `convert` happens to run in.
+    """
+    records, said = _tune_records(model)
+    if not records:
+        return None, said
+    for path, record in records:
+        data = record.get("data")
+        if not isinstance(data, str) or not data:
+            continue
+        candidate = Path(data) if Path(data).is_absolute() else path.parent / data
         if candidate.is_file():
-            return candidate, f"the training split {report} records"
-    return None, f"{report} records the training split {data}, which is not on this machine"
+            return candidate, f"the training split {path} records"
+        return None, f"{path} records the training split {data}, which is not on this machine"
+    return None, f"{records[0][0]} records no training data"
 
 
 def calibration_source(model: str, given: Path | None) -> CalibrationSource:
@@ -124,6 +150,33 @@ def calibration_source(model: str, given: Path | None) -> CalibrationSource:
     if path is not None:
         return CalibrationSource(path, FROM_TUNE, detail)
     return CalibrationSource(None, None, f"no {FROM_FLAG}, and {detail}")
+
+
+def rendering_of(model: str, prompt_mode: str | None) -> dict[str, Any]:
+    """How training rendered a row, for the GPTQ step to render its rows the same way.
+
+    From `tune`'s config beside the checkpoint: the prompt mode, the tool declarations the
+    template was given and the call probe (`tune.build_examples`). Without it, the mode the
+    checkpoint's `litetune.json` records and no declarations; with no mode at all the step
+    uses the chat template when the tokenizer has one.
+    """
+    records, _ = _tune_records(Path(model))
+    config = next((r for p, r in records if p.name == TRAIN_CONFIG), None)
+    if config is not None and config.get("prompt_mode") in [m.value for m in PromptMode]:
+        return {
+            "runtime_rendered": config["prompt_mode"] == PromptMode.RUNTIME_RENDERED.value,
+            "tools": config.get("tools"),
+            "call_probe": config.get("call_probe"),
+            "source": TRAIN_CONFIG,
+        }
+    if prompt_mode in [m.value for m in PromptMode]:
+        return {
+            "runtime_rendered": prompt_mode == PromptMode.RUNTIME_RENDERED.value,
+            "tools": None,
+            "call_probe": None,
+            "source": models.PROVENANCE_NAME,
+        }
+    return {"runtime_rendered": None, "tools": None, "call_probe": None, "source": None}
 
 
 @dataclass
@@ -149,6 +202,7 @@ class Int4Weights:
             "method": self.method,
             "reason": self.reason,
             "calibration": self.calibration.as_dict() if self.calibration else None,
+            "rendering": report.get("rendering"),
             "report": str(self.report_path) if self.report_path else None,
             "rows": report.get("rows"),
             "tokens": report.get("tokens"),
@@ -184,18 +238,31 @@ def _last_line(text: str) -> str:
     return next((ln for ln in reversed(text.splitlines()) if ln.strip()), "no stderr")
 
 
+def gptq_script() -> str:
+    """`GPTQ_SCRIPT` with training's own rendering and tokenization pasted in ahead of it."""
+    from litetune.tune import EXAMPLES_SOURCE
+
+    return (
+        GPTQ_HEADER + "\nIGNORE_INDEX = -100\n" + RENDERING_SOURCE + EXAMPLES_SOURCE + GPTQ_SCRIPT
+    )
+
+
 def run_gptq(
     env: envs.StageEnv,
     model: str,
     source: CalibrationSource,
     work: Path,
     *,
-    prompt_mode: str | None,
+    rendering: dict[str, Any],
     untie_head: bool,
     timeout: int,
     environ: dict[str, str] | None = None,
 ) -> Int4Weights:
-    """Run `GPTQ_SCRIPT` in `env` on `model`; the checkpoint lands in `work/checkpoint`."""
+    """Run the GPTQ script in `env` on `model`; the checkpoint lands in `work/checkpoint`.
+
+    Whatever it leaves when it does not succeed -- a checkpoint half written, one written
+    before the step failed -- is removed: only a GPTQ result carries a checkpoint.
+    """
     if source.path is None:
         return rounded(f"no calibration rows: {source.detail}", source)
     work.mkdir(parents=True, exist_ok=True)
@@ -204,7 +271,7 @@ def run_gptq(
         shutil.rmtree(checkpoint)
     shutil.copyfile(CORE_FILE, work / CORE_FILE.name)
     script = work / "litetune_gptq.py"
-    script.write_text(GPTQ_SCRIPT, encoding="utf-8")
+    script.write_text(gptq_script(), encoding="utf-8")
     spec = work / "gptq_spec.json"
     result = work / REPORT_NAME
     result.unlink(missing_ok=True)
@@ -219,18 +286,34 @@ def run_gptq(
                 "seed": SEED,
                 "max_tokens": MAX_TOKENS,
                 "batch": BATCH,
-                "prerendered": prompt_mode == PromptMode.PRERENDERED.value,
+                "rendering": rendering,
                 "untie_head": untie_head,
             }
         ),
         encoding="utf-8",
     )
+    weights = _run(env, script, spec, result, checkpoint, source, timeout, environ)
+    if not weights.gptq and checkpoint.exists():
+        shutil.rmtree(checkpoint, ignore_errors=True)
+    return weights
+
+
+def _run(
+    env: envs.StageEnv,
+    script: Path,
+    spec: Path,
+    result: Path,
+    checkpoint: Path,
+    source: CalibrationSource,
+    timeout: int,
+    environ: dict[str, str] | None,
+) -> Int4Weights:
     try:
         proc = env.run(
             ["python", str(script), str(spec), str(result)], timeout=timeout, env=environ
         )
     except subprocess.TimeoutExpired:
-        return rounded(f"the GPTQ step did not finish in {timeout} s", source)
+        return rounded(f"the GPTQ step did not finish within --timeout-s ({timeout} s)", source)
     except OSError as exc:
         return rounded(f"the GPTQ step could not be started: {exc}", source)
     stderr = proc.stderr or ""
@@ -246,7 +329,9 @@ def run_gptq(
         weights.report, weights.report_path, weights.returncode = report, result, 0
         return weights
     if not (checkpoint / "config.json").is_file():
-        return rounded(f"the GPTQ step reported success and wrote no checkpoint in {checkpoint}")
+        return rounded(
+            f"the GPTQ step reported success and wrote no checkpoint in {checkpoint}", source
+        )
     return Int4Weights(
         method=GPTQ,
         calibration=source,
@@ -267,27 +352,49 @@ class BundleCheck:
 
 
 def judge(report: dict[str, Any]) -> BundleCheck:
-    """The verdict on `COMPARE_SCRIPT`'s report."""
+    """The verdict on `COMPARE_SCRIPT`'s report.
+
+    Passes only when the bundle's fully connected weights and the GPTQ step's are the same
+    set: every fully connected weight int4 in blocks of 32, each equal to a different weight
+    GPTQ wrote, and every weight GPTQ wrote among them.
+    """
     shipped = int(report.get("shipped") or 0)
     equal = int(report.get("equal") or 0)
     unmatched = report.get("unmatched") or []
+    absent = report.get("absent") or []
+    other = report.get("not_int4_block32") or []
     summary = {k: v for k, v in report.items() if k != "pairs"}
     if shipped == 0:
         return BundleCheck(
             False, "the bundle holds no int4 block-32 fully connected weight to compare", summary
+        )
+    if other:
+        return BundleCheck(
+            False,
+            f"{len(other)} fully connected weights in the bundle are not int4 in blocks of 32 "
+            f"(first: {other[0].get('tensor')}), where GPTQ put every one on that grid",
+            summary,
         )
     if unmatched:
         first = unmatched[0]
         return BundleCheck(
             False,
             f"{len(unmatched)} of {shipped} int4 fully connected weights in the bundle equal no "
-            f"weight the GPTQ step wrote (first: {first.get('tensor')}, closest "
-            f"{first.get('closest')}, max |diff| {first.get('max_abs_diff')})",
+            f"weight the GPTQ step wrote that another has not already matched (first: "
+            f"{first.get('tensor')}, closest {first.get('closest')}, max |diff| "
+            f"{first.get('max_abs_diff')})",
+            summary,
+        )
+    if absent:
+        return BundleCheck(
+            False,
+            f"{len(absent)} weights the GPTQ step wrote are not in the bundle (first: "
+            f"{absent[0]})",
             summary,
         )
     return BundleCheck(
         True,
-        f"all {equal} int4 fully connected weights in the bundle equal the GPTQ step's",
+        f"the bundle's {equal} int4 fully connected weights are the {equal} the GPTQ step wrote",
         summary,
     )
 
@@ -301,7 +408,11 @@ def check_bundle(
     timeout: int,
     environ: dict[str, str] | None = None,
 ) -> BundleCheck:
-    """Run `COMPARE_SCRIPT` on `artifact` against the checkpoint `weights` wrote."""
+    """Run `COMPARE_SCRIPT` on `artifact` against the checkpoint `weights` wrote.
+
+    Its own time limit; a comparison that does not finish or does not start is a failed
+    check, so the bundle is set aside rather than shipped unchecked.
+    """
     assert weights.checkpoint is not None
     work.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(CORE_FILE, work / CORE_FILE.name)
@@ -320,7 +431,14 @@ def check_bundle(
         ),
         encoding="utf-8",
     )
-    proc = env.run(["python", str(script), str(spec), str(result)], timeout=timeout, env=environ)
+    try:
+        proc = env.run(
+            ["python", str(script), str(spec), str(result)], timeout=timeout, env=environ
+        )
+    except subprocess.TimeoutExpired:
+        return BundleCheck(False, f"the bundle could not be compared within {timeout} s")
+    except OSError as exc:
+        return BundleCheck(False, f"the comparison could not be started: {exc}")
     if proc.returncode != 0 or not result.is_file():
         return BundleCheck(
             False,
@@ -342,8 +460,13 @@ def discard_checkpoint(weights: Int4Weights | None) -> None:
 # The scripts, run with the export environment's interpreter beside a copy of gptq_core.py.
 # ---------------------------------------------------------------------------
 
-GPTQ_SCRIPT = r'''
-"""litetune: GPTQ of a causal LM onto the int4 block-32 grid (`litetune.int4_gptq`)."""
+GPTQ_HEADER = r'''
+"""litetune: GPTQ of a causal LM onto the int4 block-32 grid (`litetune.int4_gptq`).
+
+`render_prompt` and `build_examples` below are training's own (`prompt_mode.RENDERING_SOURCE`,
+`tune.EXAMPLES_SOURCE`): the calibration rows are the sequences `tune` trained on.
+"""
+import hashlib
 import json
 import random
 import shutil
@@ -357,6 +480,9 @@ import numpy as np  # noqa: E402
 import gptq_core as core  # noqa: E402
 
 STARTED = time.time()
+'''
+
+GPTQ_SCRIPT = r"""
 
 
 def peak_rss_bytes():
@@ -380,6 +506,7 @@ class Stop(Exception):
 
 
 def rows_of(path):
+    "The rows training reads: a prompt and a completion, both text."
     rows = []
     for line in Path(path).read_text(encoding="utf-8").splitlines():
         if not line.strip():
@@ -388,15 +515,20 @@ def rows_of(path):
             row = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(row, dict) or not isinstance(row.get("prompt"), str):
-            continue
-        answer = row.get("completion")
-        if not isinstance(answer, str):
-            answer = row.get("target") if isinstance(row.get("target"), str) else None
-        if answer is None:
-            continue
-        rows.append((row["prompt"], answer))
+        if isinstance(row, dict) and isinstance(row.get("prompt"), str) and isinstance(
+            row.get("completion"), str
+        ):
+            rows.append(row)
     return rows
+
+
+def calibration_ids(tok, rows, rendering, max_tokens):
+    "Each row as training tokenized it (`build_examples`), cut to `max_tokens`."
+    examples, _, _, terminator = build_examples(
+        tok, rows, 1 << 30, rendering["runtime_rendered"], rendering.get("tools"),
+        rendering.get("call_probe"),
+    )
+    return [list(ids)[:max_tokens] for ids, _ in examples], terminator
 
 
 def decoder_layers(model, torch):
@@ -408,6 +540,10 @@ def decoder_layers(model, torch):
                 if best is None or len(module) > len(best):
                     best = module
     return best
+
+
+def digest(array):
+    return hashlib.sha256(np.ascontiguousarray(array, dtype=np.float32).tobytes()).hexdigest()
 
 
 def main(spec_path, result_path):
@@ -437,17 +573,16 @@ def main(spec_path, result_path):
         rounded(f"the checkpoint did not load as a causal LM: {type(exc).__name__}: {exc}")
     model.eval()
 
-    def ids_of(prompt, answer):
-        if spec["prerendered"] or not getattr(tok, "chat_template", None):
-            ids = tok(prompt + answer)["input_ids"]
-        else:
-            prefix = tok.apply_chat_template(
-                [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True
-            )
-            ids = tok(prefix + answer, add_special_tokens=False)["input_ids"]
-        return list(ids)[: spec["max_tokens"]]
-
-    calib = sorted((ids_of(p, a) for p, a in rows), key=len)
+    rendering = dict(spec["rendering"])
+    if rendering.get("runtime_rendered") is None:
+        rendering["runtime_rendered"] = bool(getattr(tok, "chat_template", None))
+    try:
+        # Training's own: prompt rendered and tokenized, completion tokenized on its own and
+        # closed by the template's terminator; no length limit there, rows cut here instead.
+        calib, terminator = calibration_ids(tok, rows, rendering, spec["max_tokens"])
+    except Exception as exc:  # noqa: BLE001 -- rows training could not render either
+        rounded(f"the calibration rows could not be rendered as training renders them: {exc}")
+    calib = sorted(calib, key=len)
     tokens = sum(len(c) for c in calib)
     pad = tok.pad_token_id if tok.pad_token_id is not None else 0
 
@@ -489,18 +624,23 @@ def main(spec_path, result_path):
 
     state = {}
     report = {"method": "gptq", "rows": len(calib), "tokens": tokens,
+              "rendering": {"runtime_rendered": rendering["runtime_rendered"],
+                            "tools": bool(rendering.get("tools")),
+                            "source": rendering.get("source"), "terminator": terminator},
               "torch": torch.__version__, "transformers": transformers.__version__,
               "layers_gptq": 0, "layers_rounded": [], "repaired_blocks": 0,
               "weighted_error": {"gptq": 0.0, "round_to_nearest": 0.0}, "on_grid": []}
+    grid = {}  # module name -> digest of the on-grid weight
 
     def put(name, module, q, scales, w):
         q, changed = core.make_recoverable(q, scales, w)
         report["repaired_blocks"] += changed
-        module.weight.data.copy_(torch.from_numpy(core.dequantize(q, scales)))
-        report["on_grid"].append(f"{name}.weight")
+        values = core.dequantize(q, scales)
+        module.weight.data.copy_(torch.from_numpy(values))
+        grid[name] = digest(values)
 
     def hessians(targets, run):
-        """2/N X^T X of each target's input over the calibration tokens `run` feeds it."""
+        "2/N X^T X of each target's input over the calibration tokens `run` feeds it."
         sums = {n: None for n in targets}
         counts = {n: 0 for n in targets}
 
@@ -524,10 +664,10 @@ def main(spec_path, result_path):
         return {
             n: (None if not counts[n] else (2.0 / counts[n]) * sums[n].numpy())
             for n in targets
-        }, counts
+        }
 
-    def forward_until(stop_at):
-        """The whole model on every batch, cut after `stop_at` (None: to the logits)."""
+    def forward_until(stop_at, only_first=False):
+        "The whole model on every batch (or the first), cut after `stop_at` (None: the logits)."
         def run():
             hooks = []
             if stop_at is not None:
@@ -541,6 +681,8 @@ def main(spec_path, result_path):
                         model(input_ids=ids, attention_mask=mask, use_cache=False)
                     except Stop:
                         pass
+                    if only_first:
+                        break
             finally:
                 for h in hooks:
                     h.remove()
@@ -558,9 +700,9 @@ def main(spec_path, result_path):
         return output[0] if isinstance(output, (tuple, list)) else output
 
     def capture():
-        """Each layer's call on each batch, from one pass with float weights: the layer's own
-        arguments (masks, positions) depend on the inputs alone, so a layer can be run again
-        on the quantised previous layer's output without the layers before it."""
+        # Each layer's call on each batch, from one pass with float weights: the layer's own
+        # arguments (masks, positions) depend on the inputs alone, so a layer can be run again
+        # on the quantised previous layer's output without the layers before it.
         calls = [[] for _ in layers]
         masks = []
 
@@ -598,29 +740,64 @@ def main(spec_path, result_path):
                 raise ValueError("replaying a layer did not give the next layer's input")
         return calls, masks
 
-    def quantise(name, module, h):
-        w = module.weight.detach().float().numpy().copy()
-        rq, rs = core.rtn(w, clip=False)
-        if h is None or not np.any(np.diag(h)):
-            report["layers_rounded"].append(name)
-            q, s = core.rtn(w)
-        else:
-            q, s = core.gptq(w, h)
-            report["layers_gptq"] += 1
-            report["weighted_error"]["gptq"] += core.weighted_error(w, core.dequantize(q, s), h)
-            report["weighted_error"]["round_to_nearest"] += core.weighted_error(
-                w, core.dequantize(rq, rs), h
-            )
-        put(name, module, q, s, w)
+    def quantise_group(names, h):
+        "GPTQ for weights that read one input: one Hessian, one inverse factor, shared."
+        hinv = None
+        if h is not None and np.any(np.diag(h)):
+            hinv = core.inverse_factor(h)
+        for name in names:
+            module = linears[name]
+            w = module.weight.detach().float().numpy().copy()
+            if hinv is None:
+                report["layers_rounded"].append(name)
+                q, s = core.rtn(w)
+            else:
+                q, s = core.gptq(w, h, hinv=hinv)
+                rq, rs = core.rtn(w, clip=False)
+                report["layers_gptq"] += 1
+                report["weighted_error"]["gptq"] += core.weighted_error(
+                    w, core.dequantize(q, s), h)
+                report["weighted_error"]["round_to_nearest"] += core.weighted_error(
+                    w, core.dequantize(rq, rs), h)
+            put(name, module, q, s, w)
+
+    def groups_in(targets, run_first):
+        "The layer's weights in the order its forward reaches them, grouped by shared input."
+        order, inputs, alive = [], {}, []
+
+        def hook_for(name):
+            def hook(mod, args):
+                if name not in inputs:
+                    order.append(name)
+                    # The input tensor itself is kept until the grouping is done: an id (or an
+                    # address) of one already freed can be handed to the next.
+                    alive.append(args[0])
+                    inputs[name] = id(args[0])
+            return hook
+
+        hooks = [targets[n].register_forward_pre_hook(hook_for(n)) for n in targets]
+        try:
+            with torch.no_grad():
+                run_first()
+        finally:
+            for h in hooks:
+                h.remove()
+        groups = core.in_groups(order, inputs)
+        alive.clear()
+        return groups, [n for n in targets if n not in inputs]
 
     in_layers = set()
     try:
         calls, masks = capture()
-        report["hessians"] = "each layer replayed on the quantised previous layer's output"
+        report["hessians"] = (
+            "each layer replayed on the quantised previous layer's output; within a layer, "
+            "each group of weights reading one input quantised before the next is measured"
+        )
     except Exception as exc:  # noqa: BLE001 -- any failure means: the slower, general path
         calls = masks = None
         report["hessians"] = (
-            f"the whole model run up to each layer (replaying layers failed: "
+            f"the whole model run up to each layer, each group of weights reading one input "
+            f"quantised before the next is measured (replaying layers failed: "
             f"{type(exc).__name__}: {exc})"
         )
     hidden = [hidden_of(*c) for c in calls[0]] if calls else None
@@ -628,16 +805,25 @@ def main(spec_path, result_path):
         targets = {n: m for n, m in linears.items() if any(m is x for x in layer.modules())}
         in_layers.update(targets)
         if calls is None:
-            hs, _ = hessians(targets, forward_until(layer))
+            run_all, run_first = forward_until(layer), forward_until(layer, only_first=True)
         else:
-            def replay(index=index, layer=layer):
+            def replay(index=index, layer=layer, only_first=False):
                 for b, (args, kwargs) in enumerate(calls[index]):
                     state["mask"] = masks[b]
                     a, k = with_hidden(args, kwargs, hidden[b])
                     layer(*a, **k)
-            hs, _ = hessians(targets, replay)
-        for name, module in targets.items():
-            quantise(name, module, hs[name])
+                    if only_first:
+                        break
+            run_all = replay
+            run_first = lambda replay=replay: replay(only_first=True)  # noqa: E731
+        groups, missed = groups_in(targets, run_first)
+        core.sequential(
+            groups + [[n] for n in missed],
+            lambda names, run_all=run_all, targets=targets: hessians(
+                {names[0]: targets[names[0]]}, run_all
+            )[names[0]],
+            quantise_group,
+        )
         if calls is not None:
             with torch.no_grad():
                 for b, (args, kwargs) in enumerate(calls[index]):
@@ -646,9 +832,8 @@ def main(spec_path, result_path):
         print(f"layer {index} done {time.time() - STARTED:.0f}s", flush=True)
     calls = hidden = None
 
-    for name, module in linears.items():
-        if name not in in_layers and name != head_name:
-            quantise(name, module, None)
+    for name in [n for n in linears if n not in in_layers and n != head_name]:
+        quantise_group([name], None)
 
     if head is not None and head_name is not None:
         if tied:
@@ -660,14 +845,31 @@ def main(spec_path, result_path):
                 keys = model._tied_weights_keys
                 model._tied_weights_keys = {} if isinstance(keys, dict) else None
             head.weight = torch.nn.Parameter(head.weight.detach().clone())
-        hs, counts = hessians({head_name: head}, forward_until(None))
-        quantise(head_name, head, hs[head_name])
+        h = hessians({head_name: head}, forward_until(None))[head_name]
+        quantise_group([head_name], h)
         report["head"] = {"name": head_name, "tied": tied, "untied": tied,
                           "rows": int(head.weight.shape[0])}
 
     out = Path(spec["out"])
     model.save_pretrained(out)
     tok.save_pretrained(out)
+    # The names on file are not always the module names (transformers renames some on save):
+    # each on-grid weight is found in what was written by its value, and recorded by its key.
+    from safetensors.numpy import load_file
+
+    saved = [
+        (key, digest(value))
+        for path in sorted(out.glob("*.safetensors"))
+        for key, value in load_file(str(path)).items()
+        if value.ndim == 2 and value.dtype.kind == "f"
+    ]
+    report["on_grid"], missing = core.keys_by_value(grid, saved)
+    if missing:
+        shutil.rmtree(out, ignore_errors=True)
+        rounded(
+            f"{len(missing)} weights GPTQ wrote are not in the saved checkpoint (first: "
+            f"{missing[0]})"
+        )
     source = Path(spec["model"])
     if not source.is_dir():  # a Hub id: its snapshot in the local cache, as loaded above
         from huggingface_hub import snapshot_download
@@ -685,7 +887,7 @@ def main(spec_path, result_path):
 
 if __name__ == "__main__":
     main(sys.argv[1], sys.argv[2])
-'''
+"""
 
 COMPARE_SCRIPT = r'''
 """litetune: are the bundle's int4 weights the GPTQ step's? (`litetune.int4_gptq`)"""
@@ -717,14 +919,15 @@ def main(spec_path, result_path):
     from safetensors.numpy import load_file
 
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
-    # Every 2-D float tensor of the checkpoint, matched by value: the names on file are not
-    # always the module names GPTQ saw (transformers renames some on save, Qwen3.5's under
-    # `model.language_model`), and a weight is found by what it holds.
+    # The weights GPTQ put on the grid, by the keys they were saved under (the GPTQ step found
+    # each by its value in what it wrote: transformers renames some on save).
+    wanted = set(spec["on_grid"])
     checkpoint = {}
     for path in sorted(Path(spec["checkpoint"]).glob("*.safetensors")):
         for name, value in load_file(str(path)).items():
-            if value.ndim == 2 and value.dtype.kind == "f":
+            if name in wanted:
                 checkpoint[name] = value.astype(np.float32)
+    missing = sorted(wanted - set(checkpoint))
     bundle = litertlm_utils.LiteRTLMFile(spec["bundle"])
     shipped, other, seen = [], [], set()
     for section in range(len(bundle.sections)):
@@ -759,6 +962,7 @@ def main(spec_path, result_path):
                     (name, core.dequantize(ints.reshape(rows, cols), scales.reshape(rows, -1)))
                 )
     report = core.match_exact(shipped, checkpoint)
+    report["absent"] = sorted(set(report["absent"]) | set(missing))
     report["not_int4_block32"] = other
     report["checkpoint_weights"] = len(checkpoint)
     Path(result_path).write_text(json.dumps(report, indent=1), encoding="utf-8")

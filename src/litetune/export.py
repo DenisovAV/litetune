@@ -794,9 +794,12 @@ class ExportRequest:
                 self.model,
                 source,
                 self.output_dir / int4_gptq.WORK_DIR_NAME,
-                prompt_mode=mode if isinstance(mode, str) else None,
+                rendering=int4_gptq.rendering_of(
+                    self.model, mode if isinstance(mode, str) else None
+                ),
                 untie_head=bool(self._externalized),  # type: ignore[attr-defined]
-                timeout=max(self.timeout_s, int4_gptq.GPTQ_TIMEOUT_S),
+                # --timeout-s bounds the GPTQ step as it bounds each export.
+                timeout=self.timeout_s,
                 environ=_cpu_only_environ(),
             )
         object.__setattr__(self, "_int4", weights)
@@ -3098,6 +3101,10 @@ def export_recipe(
         done = _export_recipe(request, recipe, composed)
         return replace(done, int4=weights.as_dict(), check=_with_int4(done.check, weights))
     done = _export_recipe(request, recipe, composed, weights)
+    if done.int4 is None:
+        # An export that never ran to an exit (a timeout, a process that did not start)
+        # still says how its weights were made.
+        done = replace(done, int4=weights.as_dict())
     if done.returncode is None or done.returncode == 0:
         return done
     # The exporter refused the readback (a weight it changed on the way, an op the rules
@@ -3333,14 +3340,14 @@ def _export_recipe(
     if refused is None and request.audio is not None:
         refused, audio = _audio_carried(name, artifact, request.audio, repack.template)
     if refused is None and weights is not None:
-        # The file that ships holds GPTQ's integers, or it is not shipped.
-        remaining = max(1, int(request.timeout_s - (time.perf_counter() - started)))
+        # The file that ships holds GPTQ's integers, or it is not shipped. The comparison has
+        # a limit of its own, --timeout-s, apart from what the export used.
         held = int4_gptq.check_bundle(
             request.env,
             artifact,
             weights,
             request.output_dir / int4_gptq.WORK_DIR_NAME,
-            timeout=remaining,
+            timeout=request.timeout_s,
             environ=_cpu_only_environ(),
         )
         base["int4"] = (base["int4"] or {}) | {
@@ -3877,31 +3884,42 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
         result.chat_template = composed
 
     # -- the sweep ---------------------------------------------------------
-    for recipe in request.recipes:
-        events.note(f"exporting {recipe} on cpu", recipe=recipe, model=request.model)
-        with guard(check_name(recipe)) as sink:
-            export = export_recipe(request, recipe, composed)
-        if sink:
-            path = composed.path if composed is not None else None
-            export = RecipeExport(
-                recipe=recipe, argv=tuple(request.argv(recipe, path)), check=sink[0]
-            )
-        result.exports.append(export)
-        result.checks.add(export.check)
-        events.check(export.check)
-        if export.artifact is not None:
-            events.artifact(
-                str(export.artifact),
-                recipe=recipe,
-                bytes=export.artifact_bytes,
-                sha256=export.sha256,
-                gpu_activation=export.gpu_activation,
-                verified=False,
-            )
-            events.metric(f"{recipe} bytes", export.artifact_bytes, recipe=recipe)
+    try:
+        for recipe in request.recipes:
+            events.note(f"exporting {recipe} on cpu", recipe=recipe, model=request.model)
+            with guard(check_name(recipe)) as sink:
+                export = export_recipe(request, recipe, composed)
+            if sink:
+                path = composed.path if composed is not None else None
+                held = (
+                    request._int4  # type: ignore[attr-defined]
+                    if request.gptq_applies(recipe)
+                    else None
+                )
+                export = RecipeExport(
+                    recipe=recipe,
+                    argv=tuple(request.argv(recipe, path)),
+                    check=sink[0],
+                    int4=held.as_dict() if held is not None else None,
+                )
+            result.exports.append(export)
+            result.checks.add(export.check)
+            events.check(export.check)
+            if export.artifact is not None:
+                events.artifact(
+                    str(export.artifact),
+                    recipe=recipe,
+                    bytes=export.artifact_bytes,
+                    sha256=export.sha256,
+                    gpu_activation=export.gpu_activation,
+                    verified=False,
+                )
+                events.metric(f"{recipe} bytes", export.artifact_bytes, recipe=recipe)
+    finally:
+        # The GPTQ checkpoint is a float copy of the model, removed however the sweep ends;
+        # its report stays beside the recipes.
+        int4_gptq.discard_checkpoint(request._int4)  # type: ignore[attr-defined]
 
-    # The GPTQ checkpoint is a float copy of the model; its report stays beside the recipes.
-    int4_gptq.discard_checkpoint(request._int4)  # type: ignore[attr-defined]
     rounded = sorted(
         {
             e.int4["reason"]

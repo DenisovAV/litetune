@@ -119,13 +119,16 @@ scales, the embedding table as the recipe asks. The runtime, the ops and the fil
 size do not change. How:
 
 - **Calibration rows.** `--calibration-data`, when given; otherwise the training
-  split `tune` recorded beside the checkpoint (`<output>/tune.json`, its
-  `request.data`), when that file is on this machine. 256 rows are drawn at random
-  (seed 0) and rendered as training rendered them: the chat template around the
-  prompt, then the completion.
+  split `tune` recorded beside the checkpoint (`<output>/train_config.json` or
+  `<output>/tune.json`; a relative path is read beside that file only), when it is on
+  this machine. 256 rows are drawn at random (seed 0) and become the sequences
+  training built from them, by training's own code: the prompt rendered with the
+  chat template and the tool declarations `tune` was given, the completion tokenized
+  on its own and closed with the turn's terminator.
 - **GPTQ.** In torch, inside the export environment, layer by layer: each layer's
-  input statistics are taken with the layers before it already quantised, each
-  weight's rounding error is spread over the columns not yet quantised, and each
+  input statistics are taken with the layers before it already quantised, and within a
+  layer each group of weights that read one input (q, k and v; gate and up) with the
+  groups before it already quantised; each weight's rounding error is spread over the columns not yet quantised, and each
   block's scale is the clip ratio (1.0 to 0.7) of least error, rounded as the
   quantizer stores it. The output projection is quantised the same way; when it
   shares its weights with the embedding table, it gets its own copy, which costs no
@@ -133,9 +136,11 @@ size do not change. How:
 - **Export.** The checkpoint GPTQ wrote is exported with rules that read its
   integers back (ai-edge-quantizer's `dequantized_weight_recovery`) instead of
   rounding them.
-- **Check.** `convert` reads the int4 fully connected weights out of the
-  `.litertlm` and requires every one of them to equal a weight GPTQ wrote, value
-  for value. A bundle that does not is failed and set aside.
+- **Check.** `convert` reads every fully connected weight out of the `.litertlm` and
+  requires them to be the weights GPTQ wrote, one to one, value for value: each int4
+  in blocks of 32, each equal to a different weight GPTQ wrote, and none GPTQ wrote
+  missing. A bundle that fails, or that cannot be compared within `--timeout-s`, is
+  failed and set aside.
 
 Where GPTQ cannot run, the recipe is exported rounded to nearest, as before, and
 the report says why in `exports[].int4.reason` and in its limitations: no
@@ -143,10 +148,12 @@ calibration rows (a checkpoint `tune` did not write, and no `--calibration-data`
 fewer than 16 usable rows; a checkpoint trained on pictures or audio; one that does
 not load as a causal language model; a fully connected weight whose input width 32
 does not divide; an output projection tied to the embedding table with
-`--no-externalize-embedder`; a GPTQ step that fails or runs past four hours; an
+`--no-externalize-embedder`; a GPTQ step that fails or does not finish within
+`--timeout-s`, which bounds it as it bounds each export; an
 export the readback rules are refused by. Layers the calibration rows never reach
 are rounded to nearest on the same grid and named in `exports[].int4.layers_rounded`.
-`exports[].int4` also records the calibration source, the rows and tokens, the GPTQ
+`exports[].int4` also records the calibration source (path and sha256), how the rows
+were rendered, the rows and tokens, the GPTQ
 step's seconds and peak memory, and the bundle check. The measurements are in
 [MEASUREMENTS.md](../MEASUREMENTS.md#int4-by-gptq).
 
