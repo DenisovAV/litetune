@@ -4777,9 +4777,10 @@ from a development build of this change (the manifests say 0.11.1). Conversion i
 `vla-litert-export` environment: litert-torch 0.10.0, torch 2.14.1, ai-edge-quantizer 0.10.1,
 ai-edge-litert 2.3.0; verify with lerobot 0.7.0, torch 2.15.0, ai-edge-litert 2.3.0.
 
-The three files the closed loop ran have the same sha256 as the files converted on the Mac
-below. fp32 and int8 were verified offline there; int4 was not run on the Metal GPU, and the
-Mac CPU's int4 run was of an earlier conversion, not of this file.
+The fp32 and int8 files the closed loop ran have the same sha256 as the files converted and
+verified on the Mac below. Its int4 file is an earlier recipe's, before int4 gave a weight one
+block wide int4 channelwise (`2d18a697`); the Mac's int4 below is the current recipe
+(`c9dbde96`), which has not run in LIBERO yet.
 
 ### Task success in LIBERO
 
@@ -4818,8 +4819,9 @@ candidate completed:
   completed more episodes than the reference, and that does not resolve either.
 - **int4 breaks the policy.** It lost in every suite, and 55.5 % of its episodes ran to the
   step limit, against 17.25 % of the reference's (fp32 18.0 %, int8 15.0 %). The file is the
-  LLM's int4 rules (blocks of 32, embeddings int8) plus int8 channelwise for the 66 fully
-  connected weights 32 does not divide. Its parity check at conversion, on four random inputs
+  earlier int4 recipe: the LLM's int4 rules (blocks of 32, embeddings int8) plus int8
+  channelwise for the 66 fully connected weights 32 does not divide. The current recipe also
+  writes the two weights one block wide int4 channelwise; it has not run in LIBERO yet. Its parity check at conversion, on four random inputs
   in normalised action units, was already 2.02 max off the float graph: mean 0.148 where it was
   converted again on the Linux GPU machine (twelve threads, the same bytes), 0.156 on the Mac
   (one thread).
@@ -4839,24 +4841,33 @@ difference depends on the CPU that ran it: 0.18 on the Mac's CPU on one thread (
 ### The same files on a Mac: CPU and Metal GPU
 
 Offline `verify` of `lerobot/smolvla_libero`'s files on an Apple M5 Pro against the float policy
-in torch on the CPU, the same 2
-held-out episodes and 11 chunks; the CPU runs LiteRT on one thread (this CPU has SME2, see
-[Which runtime each version measures on](docs/reference.md#which-runtime-each-version-measures-on)), the GPU in float32. verify
-asks for float32 because on the fp32 file, with three random inputs, the GPU's float16 default
-differed from LiteRT on one CPU thread by up to 1.88 (mean 0.24) over the action columns. Mean /
-max |Δ|, normalised units:
+in torch on the CPU, the same 2 held-out episodes and 11 chunks, with the files converted again
+on 2026-12-12 by this release's code (fp32, fp16 and int8 byte for byte the earlier ones). The
+CPU runs LiteRT on one thread (this CPU has SME2, see
+[Which runtime each version measures on](docs/reference.md#which-runtime-each-version-measures-on)),
+the GPU in float32. verify asks for float32 because on the fp32 file, with three random inputs,
+the GPU's float16 default differed from LiteRT on one CPU thread by up to 1.88 (mean 0.24) over
+the action columns; and for a file whose embedding table is int8 (int8, int4) it turns on the
+GPU's constant tensor sharing, which the manifest records. Mean / max |Δ|, normalised units:
 
 | recipe | file | CPU | Metal GPU |
 |---|---|---|---|
 | fp32 | 1,579 MB | 6.8e-7 / 7.7e-6 | 7.1e-7 / 6.8e-6, fully accelerated |
 | fp16 (`weight_only_wf16_fc_afp32`) | 890 MB | 9.0e-5 / 9.0e-4 | 9.0e-5 / 9.0e-4, fully accelerated |
-| int8 (`dynamic_wi8_flat16_afp32`) | 437 MB | 0.014 / 0.18 | 0.0065 / 0.10, fully accelerated |
-| int4 (`dynamic_wi4b32_fb8_emb8_afp32`) | 282 MB | not run on this file | not run on the Metal GPU yet |
+| int8 (`dynamic_wi8_flat16_afp32`) | 437 MB | 0.014 / 0.18 | 0.0065 / 0.10, fully accelerated, sharing on |
+| int4 (`dynamic_wi4b32_fb8_emb8_afp32`) | 282 MB | 0.13 / 2.04 | 0.12 / 2.05, fully accelerated, sharing on |
 
 The fp16 and int8 recipes are the VLA path's own, one file for every backend: the GPU delegate
 refuses the LLM path's fp16 for its float16 embedding table and the LLM path's int8
 (`dynamic_wi8_afp32`) for its dynamic-int8 fully connected ops that take a 3-D input to a 2-D
 output, so the VLA fp16 keeps the embedding float32 and the VLA int8 gives those weights float16.
+With sharing on, the LLM path's int8 also compiles fully, but its CPU parity at conversion is
+worse (max 0.187, mean 0.019 against 0.137 and 0.016 on four random inputs), so the VLA int8
+keeps the float16 weights. int4 runs on this GPU only with sharing: building its blockwise int4
+weights without it, ai-edge-litert 2.3.0's Metal delegate writes past a heap buffer, and with it
+a weight one block wide (input 32) is refused, which is why the int4 recipe writes those two
+weights int4 channelwise (the cause and a repro are in docs/notes/vla.md, "Quantized files on
+the Metal GPU").
 `--backend npu` on this Mac was refused with the runtime's own error ("Some ops are not
 accelerated"), on an int8 file of the LLM path's recipe (`dynamic_wi8_afp32`); the VLA recipes'
 files were not tried there. No phone, Jetson or NPU has run a VLA file.

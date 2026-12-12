@@ -309,6 +309,37 @@ class OnnxCandidate:
         return self.session.run(["actions"], feeds)[0]
 
 
+def embedding_tables_int8(path):
+    """Whether the file has an EMBEDDING_LOOKUP and every one reads an INT8 quantized table
+    (through a DEQUANTIZE, as a weight-only file holds it), read from the flatbuffer."""
+    import mmap
+
+    from ai_edge_litert import schema_py_generated as schema
+
+    tables = []
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
+        model = schema.Model.GetRootAs(buf, 0)
+        codes = [max(model.OperatorCodes(i).BuiltinCode(),
+                     model.OperatorCodes(i).DeprecatedBuiltinCode())
+                 for i in range(model.OperatorCodesLength())]
+        for g in range(model.SubgraphsLength()):
+            sub = model.Subgraphs(g)
+            dequantized = {}
+            for o in range(sub.OperatorsLength()):
+                op = sub.Operators(o)
+                if codes[op.OpcodeIndex()] == schema.BuiltinOperator.DEQUANTIZE:
+                    dequantized[op.Outputs(0)] = op.Inputs(0)
+            for o in range(sub.OperatorsLength()):
+                op = sub.Operators(o)
+                if codes[op.OpcodeIndex()] != schema.BuiltinOperator.EMBEDDING_LOOKUP:
+                    continue
+                table = sub.Tensors(dequantized.get(op.Inputs(1), op.Inputs(1)))
+                q = table.Quantization()
+                tables.append(table.Type() == schema.TensorType.INT8 and q is not None
+                              and (q.ScaleLength() > 0 or q.DetailsType() != 0))
+    return bool(tables) and all(tables)
+
+
 class LitertCandidate:
     SIGNATURE = "serving_default"
 
@@ -328,9 +359,16 @@ class LitertCandidate:
         # The GPU computes in float32 (enforce_f32): its default float16 activations moved
         # SmolVLA's actions by up to 1.88 against the CPU on random inputs, float32 by 1.4e-4
         # (lerobot/smolvla_libero fp32, Metal, ai-edge-litert 2.3.0, 2026-12-10).
+        # constant_tensor_sharing on the GPU exactly when every embedding table is int8: with it,
+        # ai-edge-litert 2.3.0's Metal delegate builds blockwise int4 fully connected weights
+        # through its external-weights path, where without it building them overran a heap
+        # buffer; with it, a float32 embedding table stops the process ("EMBEDDING_LOOKUP:
+        # Unsupported external weights type: 1"), and the int8 one compiles (2026-12-12).
+        sharing = accelerator == "gpu" and embedding_tables_int8(litert["path"])
         options = Options(hardware_accelerators=chosen,
                           cpu_options=CpuOptions(num_threads=threads),
-                          gpu_options=GpuOptions(enforce_f32=True))
+                          gpu_options=GpuOptions(enforce_f32=True,
+                                                 constant_tensor_sharing=sharing))
         try:
             self.model = CompiledModel.from_file(litert["path"], options=options)
         except Exception as exc:
@@ -368,7 +406,8 @@ class LitertCandidate:
         self.runtime = {"name": "ai-edge-litert", "api": "CompiledModel",
                         "accelerator": accelerator, "threads": threads,
                         "fully_accelerated": bool(fully),
-                        "gpu_precision": "float32" if accelerator == "gpu" else None}
+                        "gpu_precision": "float32" if accelerator == "gpu" else None,
+                        "constant_tensor_sharing": sharing if accelerator == "gpu" else None}
 
     def run(self, feeds):
         np = self.np

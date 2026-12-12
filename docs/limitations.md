@@ -318,7 +318,9 @@ records no call format, so a tool call's completion is trained as written.
 
 - **int4 breaks `lerobot/smolvla_libero`.** In LIBERO its task success fell from 0.8275 to
   0.4450, a cost of +0.3825 ±0.0652 that resolves, in every suite
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#a-robot-policy-smolvla-in-libero)). fp32 and int8 cost
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#a-robot-policy-smolvla-in-libero)). That was the earlier
+  int4 file; the current recipe writes two weights one block wide int4 channelwise instead of in
+  blocks, and has not run in LIBERO yet. fp32 and int8 cost
   nothing that resolves there; fp16 has not run in closed loop. `verify` prints a resolved cost
   under the status and, without `--max-conversion-cost`, still says `passed`.
 - **Task success is measured in LIBERO only, on Linux x86-64.** The closed loop runs LeRobot's
@@ -333,7 +335,9 @@ records no call format, so a tool call's completion is trained as written.
   float policy on CUDA, the converted one on the CPU or the GPU `--backend` names. Each cost
   includes that difference; the manifest says so.
 - **Where each file runs.** fp32, fp16 and int8 run fully on a Mac's Metal GPU and on the CPU;
-  int4 has run on the CPU and has not been run on the Metal GPU yet. `--backend npu` on a Mac was
+  so does int4, on the GPU with constant tensor sharing, which `verify` turns on itself for a file
+  whose embedding table is int8; the current int4 file has not run in LIBERO yet, only the
+  earlier one. `--backend npu` on a Mac was
   refused by the runtime for an int8 file of the LLM path's recipe; the VLA recipes' files were
   not tried there. An ONNX folder runs on ONNX Runtime's CPU execution provider
   only, and no ONNX folder has finished a closed loop: both runs tried ended when the reference

@@ -880,12 +880,15 @@ The precision names stand for the VLA path's own recipes, each one file for ever
 | `fp32` | `none` | no quantization | CPU; Metal GPU, fully |
 | `fp16` | `weight_only_wf16_fc_afp32` | float16 weights for the fully connected ops; the embedding table stays float32, which the Metal GPU delegate needs | CPU; Metal GPU, fully |
 | `int8` | `dynamic_wi8_flat16_afp32` | dynamic int8, except float16 for the weights of the fully connected ops that take a 3-D input to a 2-D output, which the Metal GPU delegate refuses as dynamic int8 | CPU; Metal GPU, fully |
-| `int4` | `dynamic_wi4b32_fb8_emb8_afp32` | int4 in blocks of 32, embeddings int8, and int8 channelwise for every fully connected weight whose input dimension 32 does not divide (SmolVLA's action expert is 720 wide); the list is read off the float graph and recorded | CPU only; it breaks `lerobot/smolvla_libero` ([SmolVLA](limitations.md#smolvla)) |
+| `int4` | `dynamic_wi4b32_fb8_emb8_afp32` | int4 in blocks of 32, embeddings int8, int8 channelwise for every fully connected weight whose input dimension 32 does not divide (SmolVLA's action expert is 720 wide), and int4 channelwise for one whose input is a single block of 32, which the Metal GPU delegate refuses in blocks; both lists are read off the float graph and recorded | CPU; Metal GPU, fully, with constant tensor sharing. The earlier int4 broke `lerobot/smolvla_libero` in LIBERO ([SmolVLA](limitations.md#smolvla)) |
 
 A recipe name the LLM path takes (`dynamic_wi8_afp32`, say) is taken here too. `verify --model
 <output-dir>/<recipe>` runs the file on `--backend cpu`, `gpu` or `npu` through CompiledModel, with
 no CPU in the accelerator set: a file the accelerator cannot compile whole is refused with the
-runtime's error, not measured on a mixture. On the GPU it asks for float32 activations.
+runtime's error, not measured on a mixture. On the GPU it asks for float32 activations, and turns
+on constant tensor sharing for a file whose embedding table is int8 (`int8`, `int4`): the Metal
+delegate builds blockwise int4 weights correctly only with it, and stops on a float32 embedding
+table with it, so `fp32` and `fp16` run without it. The manifest records which.
 
 ```bash
 litetune convert onnx --model policy --output-dir onnx --recipe fp32 --recipe int8

@@ -81,6 +81,19 @@ class Hero extends StatelessComponent {
       'into a small LoRA file that the app swaps at any time, and new data '
       'from the device goes back into the next fine-tune.';
 
+  /// The robot-policy picture: recorded robot demonstrations fine-tune a
+  /// policy, convert turns it into LiteRT or ONNX files, verify runs each in a
+  /// simulator paired with the float policy, and the file runs on the robot's
+  /// CPU or GPU, drawn as a humanoid, a robot dog and a robot arm. The owner's
+  /// own artwork (2400×1350), saved as RGB like the LoRA picture. The alt text
+  /// says what the picture shows and what litetune does, nothing more.
+  static const vlaPicturePath = '/images/vla-flow.png';
+  static const vlaPictureAlt =
+      'Robot demonstrations fine-tune a policy; litetune converts it to LiteRT '
+      'and ONNX and verifies each file in simulation, paired with the float '
+      'model; the file runs on-device, on the CPU or GPU of a robot, drawn as '
+      'a humanoid, a robot dog and a robot arm.';
+
   @override
   Component build(BuildContext context) {
     return section(classes: 'hero', [
@@ -101,6 +114,9 @@ class Hero extends StatelessComponent {
           width: 2400,
           height: 1350,
         ),
+      ]),
+      figure(classes: 'hero-demo', [
+        img(src: vlaPicturePath, alt: vlaPictureAlt, width: 2400, height: 1350),
       ]),
       figure(classes: 'hero-demo', [
         img(src: demoPath, alt: demoAlt, width: demoWidth, height: demoHeight),

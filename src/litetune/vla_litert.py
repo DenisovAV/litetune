@@ -145,7 +145,10 @@ MODEL_PHASES: Final = frozenset({"patch", "export", "quantize", "compile", "pari
 # The VLA path's precisions (module docstring). Each is the LLM path's recipe with one change, the
 # same file for every backend:
 # - int4: the LLM's int4 rules, plus int8 channelwise for the fully connected weights a block of
-#   32 does not divide (the quantizer refuses them);
+#   32 does not divide (the quantizer refuses them), and int4 channelwise for those whose input
+#   dimension is one block (LiteRT 2.3.0's Metal delegate refuses a blockwise weight of a single
+#   block with constant_tensor_sharing: "Linear layout can not have more than one non-linear
+#   dimension", 2026-12-12; channelwise int4 is the same granularity there and compiles);
 # - int8: ai-edge-quantizer's dynamic_wi8_afp32, plus float16 for the weights of the fully
 #   connected ops that take a 3-D input and give a 2-D output (LiteRT's Metal GPU delegate cannot
 #   build those as dynamic int8: "Unable to parse bc coord for BATCH axis", 2026-12-10);
@@ -188,6 +191,21 @@ UNALIGNED_INT8_RULE: Final[Mapping[str, Any]] = {
     "algorithm_key": "min_max_uniform_quantize",
     "op_config": dict(_INT8_CHANNELWISE),
 }
+SINGLE_BLOCK_INT4_RULE: Final[Mapping[str, Any]] = {
+    "regex": "<generated: the FULLY_CONNECTED ops whose weight's input dimension is one block, "
+    f"{INT4_BLOCK}>",
+    "operation": "FULLY_CONNECTED",
+    "algorithm_key": "min_max_uniform_quantize",
+    "op_config": {
+        **_INT8_CHANNELWISE,
+        "weight_tensor_config": {
+            "num_bits": 4,
+            "symmetric": True,
+            "granularity": "CHANNELWISE",
+            "dtype": "INT",
+        },
+    },
+}
 FLATTENING_FP16_RULE: Final[Mapping[str, Any]] = {
     "regex": "<generated: the FULLY_CONNECTED ops of every weight one of whose ops takes a 3-D "
     "input and gives a 2-D output>",
@@ -201,10 +219,11 @@ FLATTENING_FP16_RULE: Final[Mapping[str, Any]] = {
         "min_weight_elements": 0,
     },
 }
-# A recipe whose last rule the script generates: which weights it selects, and the rule.
-GENERATED: Final[Mapping[str, tuple[str, Mapping[str, Any]]]] = {
-    VLA_INT4: ("unaligned", UNALIGNED_INT8_RULE),
-    VLA_INT8: ("flattening", FLATTENING_FP16_RULE),
+# A recipe whose last rules the script generates, in order: which weights each selects, and the
+# rule. The selections of one recipe are disjoint (an unaligned weight is never one block).
+GENERATED: Final[Mapping[str, tuple[tuple[str, Mapping[str, Any]], ...]]] = {
+    VLA_INT4: (("unaligned", UNALIGNED_INT8_RULE), ("single_block", SINGLE_BLOCK_INT4_RULE)),
+    VLA_INT8: (("flattening", FLATTENING_FP16_RULE),),
 }
 
 
@@ -228,23 +247,34 @@ def definition_of(recipe: str) -> list[dict[str, Any]] | None:
         rules = recipes.definition_of(LLM_FP16) or []
         return [r for r in rules if r.get("operation") != "EMBEDDING_LOOKUP"]
     if resolved == VLA_INT4:
-        return [*(recipes.definition_of(LLM_INT4) or []), dict(UNALIGNED_INT8_RULE)]
+        return [
+            *(recipes.definition_of(LLM_INT4) or []),
+            dict(UNALIGNED_INT8_RULE),
+            dict(SINGLE_BLOCK_INT4_RULE),
+        ]
     if resolved == VLA_INT8:
         return [{"toolchain_recipe": LLM_INT8}, dict(FLATTENING_FP16_RULE)]
     return recipes.definition_of(resolved)
 
 
 def recipe_rules(recipe: str, generated: Any) -> list[dict[str, Any]] | None:
-    """The rules a recipe was quantized with: `definition_of`, with the generated regex the
-    script reported in place of the placeholder (or the placeholder kept when it reported none)."""
+    """The rules a recipe was quantized with: `definition_of`, with each generated regex the
+    script reported in place of its placeholder, a generated rule no weight needed left out (the
+    script did not append it), and the placeholder kept where the script reported nothing."""
     rules = definition_of(recipe)
     if rules is None or resolve(recipe) not in GENERATED:
         return rules
-    regex = generated.get("regex") if isinstance(generated, dict) else None
-    if not regex:
-        # No weight needed it: the rule was not appended.
-        return rules[:-1] if isinstance(generated, dict) and generated.get("ops") == [] else rules
-    return [*rules[:-1], {**rules[-1], "regex": regex}]
+    n = len(GENERATED[resolve(recipe)])
+    if not (isinstance(generated, list) and len(generated) == n):
+        return rules
+    out = rules[:-n]
+    for got, rule in zip(generated, rules[-n:], strict=True):
+        regex = got.get("regex") if isinstance(got, dict) else None
+        if regex:
+            out.append({**rule, "regex": regex})
+        elif not (isinstance(got, dict) and got.get("ops") == []):
+            out.append(rule)
+    return out
 
 
 def quantizer_argument(recipe: str) -> str | list[dict[str, Any]] | None:
@@ -713,11 +743,12 @@ def _counts(value: Any) -> dict[str, int] | None:
 
 
 # What each weight of a VLA recipe's file must be, by what its rules select (`definition_of`):
-# (dtype, quantized, blockwise) for a weight of `op` that is unaligned to INT4_BLOCK or not and
-# flattening or not (`weight_audit`). Read from the rules, and checked against the files
-# lerobot/smolvla_libero converted to on 2026-12-10 (298 weights each).
+# (dtype, quantized, blockwise) for a weight of `op` that is unaligned to INT4_BLOCK or not, one
+# block wide or not, and flattening or not (`weight_audit`). Read from the rules, and checked
+# against the files lerobot/smolvla_libero converted to on 2026-12-10 and 2026-12-12 (298
+# weights each).
 def expected_weight(
-    resolved: str, op: str, unaligned: bool, flattening: bool
+    resolved: str, op: str, unaligned: bool, single_block: bool, flattening: bool
 ) -> tuple[str, bool, bool] | None:
     """The weight a VLA recipe must have written, or None for a recipe this table does not hold."""
     if resolved == recipes.NO_QUANTIZATION:
@@ -729,9 +760,11 @@ def expected_weight(
             return ("FLOAT16", False, False)
         return ("INT8", True, False)
     if resolved == VLA_INT4:
-        if op == "FULLY_CONNECTED" and not unaligned:
-            return ("INT4", True, True)
-        return ("INT8", True, False)
+        if op != "FULLY_CONNECTED" or unaligned:
+            return ("INT8", True, False)
+        if single_block:
+            return ("INT4", True, False)
+        return ("INT4", True, True)
     return None
 
 
@@ -742,16 +775,21 @@ def weight_problems(resolved: str, weights: Any) -> list[str] | None:
         return None
     problems = []
     for row in weights:
-        if not (isinstance(row, list) and len(row) == 7):
+        if not (isinstance(row, list) and len(row) == 8):
             return None
-        op, dtype, quantized, blockwise, unaligned, flattening, count = row
-        wanted = expected_weight(resolved, op, bool(unaligned), bool(flattening))
+        op, dtype, quantized, blockwise, unaligned, single_block, flattening, count = row
+        wanted = expected_weight(
+            resolved, op, bool(unaligned), bool(single_block), bool(flattening)
+        )
         if wanted is None:
             return None
         if (dtype, bool(quantized), bool(blockwise)) != wanted:
-            what = ", ".join(
-                [w for w, on in (("unaligned", unaligned), ("flattening", flattening)) if on]
+            flags = (
+                ("unaligned", unaligned),
+                ("single block", single_block),
+                ("flattening", flattening),
             )
+            what = ", ".join([w for w, on in flags if on])
             problems.append(
                 f"{count} {op} weight(s){f' ({what})' if what else ''} are {dtype}"
                 f"{' quantized' if quantized else ''}{' blockwise' if blockwise else ''}, "
@@ -777,7 +815,7 @@ def audit_verdict(recipe: str, audit: Any) -> Check:
         return Check.unchecked(name, "the dtype audit does not say what the file holds")
     resolved = resolve(recipe)
     shown = ", ".join(f"{k} {v}" for k, v in sorted(constants.items())) or "none"
-    if expected_weight(resolved, "FULLY_CONNECTED", False, False) is not None:
+    if expected_weight(resolved, "FULLY_CONNECTED", False, False, False) is not None:
         # A VLA recipe: every weight its rules select, not only one of each type.
         problems = weight_problems(resolved, audit.get("weights"))
         if problems is None:
@@ -909,14 +947,13 @@ def script_spec(
                 "name": recipe,
                 "resolved": resolve(recipe),
                 "quantizer": quantizer_argument(recipe),
-                # The rule the script generates from the float graph's shapes (`GENERATED`);
-                # None for a recipe without one.
+                # The rules the script generates from the float graph's shapes (`GENERATED`), in
+                # order; None for a recipe without one.
                 "generated": (
-                    {
-                        "select": GENERATED[resolve(recipe)][0],
-                        "block": INT4_BLOCK,
-                        "rule": dict(GENERATED[resolve(recipe)][1]),
-                    }
+                    [
+                        {"select": select, "block": INT4_BLOCK, "rule": dict(rule)}
+                        for select, rule in GENERATED[resolve(recipe)]
+                    ]
                     if resolve(recipe) in GENERATED
                     else None
                 ),
@@ -1244,17 +1281,22 @@ def _built(
         "float file"
     )
     generated = got.get("generated")
-    if isinstance(generated, dict) and _count(generated.get("weights")):
+    for one in generated if isinstance(generated, list) else []:
+        if not (isinstance(one, dict) and _count(one.get("weights"))):
+            continue
         chosen = {
-            "unaligned": f"whose input dimension {generated.get('block')} does not divide",
+            "unaligned": f"whose input dimension {one.get('block')} does not divide",
+            "single_block": f"whose input dimension is one block of {one.get('block')}",
             "flattening": "with an op taking a 3-D input to a 2-D output",
-        }.get(str(generated.get("select")), "chosen by the graph's shapes")
-        written = {"unaligned": "int8 channelwise", "flattening": "float16"}.get(
-            str(generated.get("select")), "by the generated rule"
-        )
+        }.get(str(one.get("select")), "chosen by the graph's shapes")
+        written = {
+            "unaligned": "int8 channelwise",
+            "single_block": "int4 channelwise",
+            "flattening": "float16",
+        }.get(str(one.get("select")), "by the generated rule")
         how += (
-            f", with {generated['weights']} fully connected weight(s) {chosen} "
-            f"({len(generated.get('ops') or [])} ops) as {written}"
+            f", with {one['weights']} fully connected weight(s) {chosen} "
+            f"({len(one.get('ops') or [])} ops) as {written}"
         )
     _add(export.checks, events, Check.passed(name, how))
     return out, got
@@ -1968,10 +2010,11 @@ def audit(path):
 
 def weight_audit(path, block):
     """Every weight a FULLY_CONNECTED or EMBEDDING_LOOKUP op reads, as the file holds it, counted
-    by kind: [op, dtype, quantized, blockwise, unaligned, flattening, count]. A weight read through
-    a DEQUANTIZE is that DEQUANTIZE's constant input. `unaligned` is a 2-D weight whose shape[1]
-    `block` does not divide; `flattening` is a weight one of whose FULLY_CONNECTED ops takes a 3-D
-    input to a 2-D output: the selections `generated_fully_connected` makes on the float file."""
+    by kind: [op, dtype, quantized, blockwise, unaligned, single_block, flattening, count]. A weight
+    read through a DEQUANTIZE is that DEQUANTIZE's constant input. `unaligned` is a 2-D weight
+    whose shape[1] `block` does not divide; `single_block` one whose shape[1] is `block`;
+    `flattening` a weight one of whose FULLY_CONNECTED ops takes a 3-D input to a 2-D output: the
+    selections `generated_fully_connected` makes on the float file."""
     from ai_edge_litert import schema_py_generated as schema
 
     def dims(tensor):
@@ -2012,8 +2055,9 @@ def weight_audit(path, block):
                               and len(dims(sub.Tensors(op.Outputs(0)))) == 2)
                 entry = found.setdefault((g, index), [
                     kind, names.get(weight.Type(), f"TYPE_{weight.Type()}"), quantized, blockwise,
-                    len(shape) == 2 and shape[1] % block != 0, False])
-                entry[5] = entry[5] or flattening
+                    len(shape) == 2 and shape[1] % block != 0,
+                    len(shape) == 2 and shape[1] == block, False])
+                entry[6] = entry[6] or flattening
     counts = collections.Counter(tuple(v) for v in found.values())
     return [[*k, n] for k, n in sorted(counts.items(), key=str)]
 
@@ -2071,6 +2115,8 @@ def generated_fully_connected(path, select, block):
                              "scope": sub.Tensors(op.Outputs(0)).Name().decode()})
     if select == "unaligned":
         chosen = {u["weight"] for u in uses if u["shape"][1] % block}
+    elif select == "single_block":
+        chosen = {u["weight"] for u in uses if u["shape"][1] == block}
     elif select == "flattening":
         chosen = {u["weight"] for u in uses if u["rank_in"] == 3 and u["rank_out"] == 2}
     else:
@@ -2115,11 +2161,13 @@ def recipe_answer(spec, entry, np, probes, refs, action_dim):
         phase("quantize", lambda: shutil.copyfile(spec["float"], out))
     else:
         recipe = phase("recipe", lambda: quantizer_recipe(entry["quantizer"]))
-        extra = entry.get("generated")
-        if extra:
-            generated = phase("recipe", lambda: generated_fully_connected(
-                spec["float"], extra["select"], extra["block"]))
-            recipe = phase("recipe", lambda: with_generated(recipe, generated, extra["rule"]))
+        if entry.get("generated"):
+            generated = []
+            for extra in entry["generated"]:
+                one = phase("recipe", lambda: generated_fully_connected(
+                    spec["float"], extra["select"], extra["block"]))
+                recipe = phase("recipe", lambda: with_generated(recipe, one, extra["rule"]))
+                generated.append(one)
         began = time.time()
         phase("quantize", lambda: quantize(spec["float"], out, recipe))
         quantize_seconds = time.time() - began

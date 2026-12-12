@@ -376,8 +376,11 @@ def _litert_modules(monkeypatch, np, *, fails: str | None = None, names=None) ->
             self.accelerators, self.cpu, self.gpu = hardware_accelerators, cpu_options, gpu_options
 
     class GpuOptions:
-        def __init__(self, enforce_f32: bool = False) -> None:
+        def __init__(
+            self, enforce_f32: bool = False, constant_tensor_sharing: bool = False
+        ) -> None:
             self.enforce_f32 = enforce_f32
+            self.constant_tensor_sharing = constant_tensor_sharing
 
     class CpuOptions:
         def __init__(self, num_threads: int) -> None:
@@ -422,11 +425,17 @@ def test_the_script_compiles_for_that_accelerator_alone(monkeypatch, accelerator
     np = pytest.importorskip("numpy")
     seen = _litert_modules(monkeypatch, np)
     ns = _candidate_namespace()
+    asked: list[str] = []
+    ns["embedding_tables_int8"] = lambda path: asked.append(path) or True
     candidate = ns["open_candidate"](_litert_spec(accelerator, threads=None), 6)
     assert seen["options"].accelerators == code  # no CPU added to the set
     assert seen["options"].cpu.num_threads == 6  # None: the process's own count
     # Float32 on the GPU: its float16 default moved the actions by up to 1.88 (2026-12-10).
     assert seen["options"].gpu.enforce_f32 is True
+    # Sharing on the GPU alone, and there only for a file whose embedding tables are int8.
+    gpu = accelerator == "gpu"
+    assert seen["options"].gpu.constant_tensor_sharing is gpu
+    assert len(asked) == int(gpu)
     assert candidate.width == 48 and candidate.image_names == ["image0", "image1"]
     assert candidate.runtime == {
         "name": "ai-edge-litert",
@@ -434,8 +443,148 @@ def test_the_script_compiles_for_that_accelerator_alone(monkeypatch, accelerator
         "accelerator": accelerator,
         "threads": 6,
         "fully_accelerated": True,
-        "gpu_precision": "float32" if accelerator == "gpu" else None,
+        "gpu_precision": "float32" if gpu else None,
+        "constant_tensor_sharing": True if gpu else None,
     }
+
+
+def test_a_float_embedding_table_keeps_the_gpu_from_sharing_constants(monkeypatch):
+    np = pytest.importorskip("numpy")
+    seen = _litert_modules(monkeypatch, np)
+    ns = _candidate_namespace()
+    ns["embedding_tables_int8"] = lambda path: False
+    candidate = ns["open_candidate"](_litert_spec("gpu", threads=None), 6)
+    assert seen["options"].gpu.constant_tensor_sharing is False
+    assert candidate.runtime["constant_tensor_sharing"] is False
+
+
+class _Quant:
+    def __init__(self, scales: int) -> None:
+        self.scales = scales
+
+    def ScaleLength(self) -> int:  # noqa: N802 -- flatbuffers' spelling
+        return self.scales
+
+    def DetailsType(self) -> int:  # noqa: N802
+        return 0
+
+
+class _Tensor:
+    def __init__(self, kind: int, scales: int = 0) -> None:
+        self.kind, self.quant = kind, (_Quant(scales) if scales else None)
+
+    def Type(self) -> int:  # noqa: N802
+        return self.kind
+
+    def Quantization(self) -> _Quant | None:  # noqa: N802
+        return self.quant
+
+
+class _Op:
+    def __init__(self, code: int, inputs: list[int], output: int) -> None:
+        self.code, self.inputs, self.output = code, inputs, output
+
+    def OpcodeIndex(self) -> int:  # noqa: N802
+        return self.code
+
+    def Inputs(self, i: int) -> int:  # noqa: N802
+        return self.inputs[i]
+
+    def Outputs(self, i: int) -> int:  # noqa: N802
+        return self.output
+
+
+FLOAT32, INT8 = 0, 9
+EMBEDDING_LOOKUP, DEQUANTIZE, FULLY_CONNECTED = 7, 6, 9
+
+
+def _embedding_file(monkeypatch, tmp_path, tensors: list[_Tensor], ops: list[_Op]) -> str:
+    codes = [EMBEDDING_LOOKUP, DEQUANTIZE, FULLY_CONNECTED]
+
+    class Code:
+        def __init__(self, builtin: int) -> None:
+            self.builtin = builtin
+
+        def BuiltinCode(self) -> int:  # noqa: N802
+            return self.builtin
+
+        def DeprecatedBuiltinCode(self) -> int:  # noqa: N802
+            return 0
+
+    class Sub:
+        def OperatorsLength(self) -> int:  # noqa: N802
+            return len(ops)
+
+        def Operators(self, i: int) -> _Op:  # noqa: N802
+            return ops[i]
+
+        def Tensors(self, i: int) -> _Tensor:  # noqa: N802
+            return tensors[i]
+
+    class Model:
+        @staticmethod
+        def GetRootAs(buf: Any, offset: int) -> Any:  # noqa: N802
+            return Model()
+
+        def OperatorCodesLength(self) -> int:  # noqa: N802
+            return len(codes)
+
+        def OperatorCodes(self, i: int) -> Code:  # noqa: N802
+            return Code(codes[i])
+
+        def SubgraphsLength(self) -> int:  # noqa: N802
+            return 1
+
+        def Subgraphs(self, i: int) -> Sub:  # noqa: N802
+            return Sub()
+
+    schema = type(sys)("ai_edge_litert.schema_py_generated")
+    schema.Model = Model  # type: ignore[attr-defined]
+    schema.BuiltinOperator = type(  # type: ignore[attr-defined]
+        "BuiltinOperator",
+        (),
+        {"EMBEDDING_LOOKUP": EMBEDDING_LOOKUP, "DEQUANTIZE": DEQUANTIZE},
+    )
+    schema.TensorType = type("TensorType", (), {"INT8": INT8, "FLOAT32": FLOAT32})  # type: ignore[attr-defined]
+    package = type(sys)("ai_edge_litert")
+    package.schema_py_generated = schema  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ai_edge_litert", package)
+    monkeypatch.setitem(sys.modules, "ai_edge_litert.schema_py_generated", schema)
+    path = tmp_path / "model.tflite"
+    path.write_bytes(b"TFL3" * 16)
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    "tensors, ops, shares",
+    [
+        # An int8 quantized table: sharing.
+        ([_Tensor(FLOAT32), _Tensor(INT8, 1), _Tensor(FLOAT32)], [_Op(0, [0, 1], 2)], True),
+        # A float32 table: never (the delegate stops the process on it with sharing).
+        ([_Tensor(FLOAT32), _Tensor(FLOAT32), _Tensor(FLOAT32)], [_Op(0, [0, 1], 2)], False),
+        # An int8 table read through a DEQUANTIZE.
+        (
+            [_Tensor(FLOAT32), _Tensor(INT8, 1), _Tensor(FLOAT32), _Tensor(FLOAT32)],
+            [_Op(1, [1], 3), _Op(0, [0, 3], 2)],
+            True,
+        ),
+        # INT8 without quantization parameters is not a quantized table.
+        ([_Tensor(FLOAT32), _Tensor(INT8), _Tensor(FLOAT32)], [_Op(0, [0, 1], 2)], False),
+        # No embedding at all: nothing says sharing is safe there.
+        ([_Tensor(FLOAT32), _Tensor(INT8, 1), _Tensor(FLOAT32)], [_Op(2, [0, 1], 2)], False),
+        # Two tables, one float32: not every table is int8.
+        (
+            [_Tensor(FLOAT32), _Tensor(INT8, 1), _Tensor(FLOAT32), _Tensor(FLOAT32)],
+            [_Op(0, [0, 1], 2), _Op(0, [0, 3], 2)],
+            False,
+        ),
+    ],
+)
+def test_the_candidate_reads_whether_every_embedding_table_is_int8(
+    monkeypatch, tmp_path, tensors, ops, shares
+):
+    path = _embedding_file(monkeypatch, tmp_path, tensors, ops)
+    assert _candidate_namespace()["embedding_tables_int8"](path) is shares
 
 
 def test_the_script_feeds_each_input_by_its_role_with_int32_tokens(monkeypatch):

@@ -140,36 +140,41 @@ QUANTIZED: dict[str, dict[str, int]] = {"int8": {"INT8": 400}, "int4": {"INT4": 
 BLOCKS: dict[str, dict[str, int]] = {"int4": {"INT4": 231}}
 
 
-# What `weight_audit` read off the files lerobot/smolvla_libero converted to on 2026-12-10
-# (Apple M5 Pro, the nine rewrites): [op, dtype, quantized, blockwise, unaligned, flattening, n].
+# What `weight_audit` read off lerobot/smolvla_libero's files (Apple M5 Pro, the nine rewrites):
+# fp32, fp16 and int8 converted on 2026-12-10, int4 with the single-block rule on 2026-12-12.
+# [op, dtype, quantized, blockwise, unaligned, single_block, flattening, n].
 WEIGHTS: dict[str, list[list[Any]]] = {
     "fp32": [
-        ["EMBEDDING_LOOKUP", "FLOAT32", False, False, False, False, 1],
-        ["FULLY_CONNECTED", "FLOAT32", False, False, False, False, 211],
-        ["FULLY_CONNECTED", "FLOAT32", False, False, False, True, 20],
-        ["FULLY_CONNECTED", "FLOAT32", False, False, True, False, 64],
-        ["FULLY_CONNECTED", "FLOAT32", False, False, True, True, 2],
+        ["EMBEDDING_LOOKUP", "FLOAT32", False, False, False, False, False, 1],
+        ["FULLY_CONNECTED", "FLOAT32", False, False, False, False, False, 209],
+        ["FULLY_CONNECTED", "FLOAT32", False, False, False, False, True, 20],
+        ["FULLY_CONNECTED", "FLOAT32", False, False, False, True, False, 2],
+        ["FULLY_CONNECTED", "FLOAT32", False, False, True, False, False, 64],
+        ["FULLY_CONNECTED", "FLOAT32", False, False, True, False, True, 2],
     ],
     "fp16": [
-        ["EMBEDDING_LOOKUP", "FLOAT32", False, False, False, False, 1],
-        ["FULLY_CONNECTED", "FLOAT16", False, False, False, False, 211],
-        ["FULLY_CONNECTED", "FLOAT16", False, False, False, True, 20],
-        ["FULLY_CONNECTED", "FLOAT16", False, False, True, False, 64],
-        ["FULLY_CONNECTED", "FLOAT16", False, False, True, True, 2],
+        ["EMBEDDING_LOOKUP", "FLOAT32", False, False, False, False, False, 1],
+        ["FULLY_CONNECTED", "FLOAT16", False, False, False, False, False, 209],
+        ["FULLY_CONNECTED", "FLOAT16", False, False, False, False, True, 20],
+        ["FULLY_CONNECTED", "FLOAT16", False, False, False, True, False, 2],
+        ["FULLY_CONNECTED", "FLOAT16", False, False, True, False, False, 64],
+        ["FULLY_CONNECTED", "FLOAT16", False, False, True, False, True, 2],
     ],
     "int8": [
-        ["EMBEDDING_LOOKUP", "INT8", True, False, False, False, 1],
-        ["FULLY_CONNECTED", "FLOAT16", False, False, False, True, 20],
-        ["FULLY_CONNECTED", "FLOAT16", False, False, True, True, 2],
-        ["FULLY_CONNECTED", "INT8", True, False, False, False, 211],
-        ["FULLY_CONNECTED", "INT8", True, False, True, False, 64],
+        ["EMBEDDING_LOOKUP", "INT8", True, False, False, False, False, 1],
+        ["FULLY_CONNECTED", "FLOAT16", False, False, False, False, True, 20],
+        ["FULLY_CONNECTED", "FLOAT16", False, False, True, False, True, 2],
+        ["FULLY_CONNECTED", "INT8", True, False, False, False, False, 209],
+        ["FULLY_CONNECTED", "INT8", True, False, False, True, False, 2],
+        ["FULLY_CONNECTED", "INT8", True, False, True, False, False, 64],
     ],
     "int4": [
-        ["EMBEDDING_LOOKUP", "INT8", True, False, False, False, 1],
-        ["FULLY_CONNECTED", "INT4", True, True, False, False, 211],
-        ["FULLY_CONNECTED", "INT4", True, True, False, True, 20],
-        ["FULLY_CONNECTED", "INT8", True, False, True, False, 64],
-        ["FULLY_CONNECTED", "INT8", True, False, True, True, 2],
+        ["EMBEDDING_LOOKUP", "INT8", True, False, False, False, False, 1],
+        ["FULLY_CONNECTED", "INT4", True, False, False, True, False, 2],
+        ["FULLY_CONNECTED", "INT4", True, True, False, False, False, 209],
+        ["FULLY_CONNECTED", "INT4", True, True, False, False, True, 20],
+        ["FULLY_CONNECTED", "INT8", True, False, True, False, False, 64],
+        ["FULLY_CONNECTED", "INT8", True, False, True, False, True, 2],
     ],
 }
 
@@ -377,14 +382,24 @@ def test_the_spec_resolves_each_recipe_as_the_llm_path_does(run, tmp_path):
     # int8: dynamic_wi8_afp32, then float16 for the weights of the flattening ops.
     assert entries["int8"]["resolved"] == vla_litert.VLA_INT8 == "dynamic_wi8_flat16_afp32"
     assert entries["int8"]["quantizer"] == "dynamic_wi8_afp32"
-    flat = entries["int8"]["generated"]
+    (flat,) = entries["int8"]["generated"]
     assert flat["select"] == "flattening" and flat["rule"]["algorithm_key"] == "float_casting"
     assert flat["rule"]["operation"] == "FULLY_CONNECTED"
     assert flat["rule"]["op_config"]["weight_tensor_config"] == {"num_bits": 16, "dtype": "FLOAT"}
-    # int4 is the LLM's int4 rules file made total: int8 channelwise where 32 does not divide.
+    # int4 is the LLM's int4 rules file made total: int8 channelwise where 32 does not divide,
+    # then int4 channelwise where a weight's input is one block of 32.
     assert entries["int4"]["resolved"] == vla_litert.VLA_INT4 == "dynamic_wi4b32_fb8_emb8_afp32"
     assert entries["int4"]["quantizer"].endswith("dynamic_wi4b32_emb8_afp32.json")
-    extra = entries["int4"]["generated"]
+    extra, single = entries["int4"]["generated"]
+    assert single["select"] == "single_block" and single["block"] == 32
+    assert single["rule"]["algorithm_key"] == "min_max_uniform_quantize"
+    assert single["rule"]["op_config"]["weight_tensor_config"] == {
+        "num_bits": 4,
+        "symmetric": True,
+        "granularity": "CHANNELWISE",
+        "dtype": "INT",
+    }
+    assert single["rule"]["op_config"]["compute_precision"] == "INTEGER"
     assert extra["select"] == "unaligned" and extra["block"] == 32
     assert extra["rule"]["operation"] == "FULLY_CONNECTED"
     assert extra["rule"]["op_config"]["weight_tensor_config"] == {
@@ -421,24 +436,36 @@ def test_the_int4_folder_records_the_rules_it_was_quantized_with(run, tmp_path):
         "weight_shapes": {"720x720": 2},
         "regex": "^(?:a\\;b|c);$",
     }
+    single = {
+        "select": "single_block",
+        "block": 32,
+        "ops": ["d"],
+        "weights": 1,
+        "weight_shapes": {"960x32": 1},
+        "regex": "^(?:d);$",
+    }
     run.recipe_answer["int4"] = {
         "ok": True,
         "parity": _parity(litert_interface_block(_raw_interface()), max_abs=2.3, mean_abs=0.25),
         "dtype_audit": _audit("int4"),
         "seconds": 60.0,
         "quantize_seconds": 42.0,
-        "generated": unaligned,
+        "generated": [unaligned, single],
     }
     result = run_vla_litert_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int4",)))
     assert result.outcome is Outcome.PASSED, result.as_dict()
-    assert "2 fully connected weight(s)" in _detail(result, "vla litert build int4")
+    built = _detail(result, "vla litert build int4")
+    assert "2 fully connected weight(s) whose input dimension 32 does not divide" in built
+    assert "1 fully connected weight(s) whose input dimension is one block of 32" in built
+    assert built.endswith("(1 ops) as int4 channelwise")
     assert "231 of them blockwise" in _detail(result, "vla litert dtype audit int4")
     report = json.loads((tmp_path / "out" / "int4" / CONVERT_RECORD_NAME).read_text("utf-8"))
     assert report["recipe_name"] == vla_litert.VLA_INT4 and report["recipe_source"] == "litetune"
-    assert report["generated_rule"] == unaligned
+    assert report["generated_rule"] == [unaligned, single]
     rules = report["recipe_rules"]
-    assert rules[:-1] == recipes.definition_of("dynamic_wi4b32_emb8_afp32")
-    assert rules[-1] == {**vla_litert.UNALIGNED_INT8_RULE, "regex": unaligned["regex"]}
+    assert rules[:-2] == recipes.definition_of("dynamic_wi4b32_emb8_afp32")
+    assert rules[-2] == {**vla_litert.UNALIGNED_INT8_RULE, "regex": unaligned["regex"]}
+    assert rules[-1] == {**vla_litert.SINGLE_BLOCK_INT4_RULE, "regex": single["regex"]}
 
 
 def test_the_int8_folder_says_which_weights_went_float16(run, tmp_path):
@@ -456,7 +483,7 @@ def test_the_int8_folder_says_which_weights_went_float16(run, tmp_path):
         "dtype_audit": _audit("int8"),
         "seconds": 60.0,
         "quantize_seconds": 20.0,
-        "generated": flat,
+        "generated": [flat],
     }
     result = run_vla_litert_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int8",)))
     detail = _detail(result, "vla litert build int8")
@@ -464,18 +491,29 @@ def test_the_int8_folder_says_which_weights_went_float16(run, tmp_path):
     assert "2 fully connected weight(s) with an op taking a 3-D input to a 2-D output" in detail
     assert detail.endswith("(3 ops) as float16")
     report = json.loads((tmp_path / "out" / "int8" / CONVERT_RECORD_NAME).read_text("utf-8"))
-    assert report["generated_rule"] == flat
+    assert report["generated_rule"] == [flat]
     assert report["recipe_rules"][-1]["regex"] == "^(?:a|b|c);$"
 
 
-def test_int4_with_nothing_unaligned_records_only_the_llm_rules():
-    rules = vla_litert.recipe_rules("int4", {"ops": [], "regex": None})
+def test_int4_with_nothing_generated_records_only_the_llm_rules():
+    none = {"ops": [], "regex": None}
+    rules = vla_litert.recipe_rules("int4", [none, none])
     assert rules == recipes.definition_of("dynamic_wi4b32_emb8_afp32")
-    assert vla_litert.recipe_rules("dynamic_wi8_afp32", None) is None
-    assert vla_litert.recipe_rules("int8", {"ops": [], "regex": None}) == [
-        {"toolchain_recipe": "dynamic_wi8_afp32"}
+    # Only the single-block rule applied: the unaligned one is left out, not left as a placeholder.
+    rules = vla_litert.recipe_rules("int4", [none, {"ops": ["d"], "regex": "^(?:d);$"}])
+    assert rules[-1] == {**vla_litert.SINGLE_BLOCK_INT4_RULE, "regex": "^(?:d);$"}
+    assert (
+        vla_litert.UNALIGNED_INT8_RULE not in rules
+        and len(rules) == len(recipes.definition_of("dynamic_wi4b32_emb8_afp32") or []) + 1
+    )
+    # A report that does not say: the placeholders stay.
+    assert vla_litert.recipe_rules("int4", None)[-2:] == [
+        dict(vla_litert.UNALIGNED_INT8_RULE),
+        dict(vla_litert.SINGLE_BLOCK_INT4_RULE),
     ]
-    flat = vla_litert.recipe_rules("int8", {"ops": ["a"], "regex": "^(?:a);$"})
+    assert vla_litert.recipe_rules("dynamic_wi8_afp32", None) is None
+    assert vla_litert.recipe_rules("int8", [none]) == [{"toolchain_recipe": "dynamic_wi8_afp32"}]
+    flat = vla_litert.recipe_rules("int8", [{"ops": ["a"], "regex": "^(?:a);$"}])
     assert flat == [
         {"toolchain_recipe": "dynamic_wi8_afp32"},
         {**vla_litert.FLATTENING_FP16_RULE, "regex": "^(?:a);$"},
@@ -601,13 +639,45 @@ def test_each_precisions_honest_file_passes_the_audit(recipe):
     [
         # One aligned weight left float32 among int4 blocks: one quantized constant of the right
         # type is no longer enough.
-        ("int4", 1, ["FULLY_CONNECTED", "FLOAT32", False, False, False, False, 1], "FLOAT32"),
-        ("int4", 3, ["FULLY_CONNECTED", "INT4", True, True, True, False, 64], "(unaligned)"),
-        ("int8", 1, ["FULLY_CONNECTED", "INT8", True, False, False, True, 20], "(flattening)"),
-        ("int8", 0, ["EMBEDDING_LOOKUP", "FLOAT32", False, False, False, False, 1], "EMBEDDING"),
-        ("fp16", 0, ["EMBEDDING_LOOKUP", "FLOAT16", False, False, False, False, 1], "EMBEDDING"),
-        ("fp16", 3, ["FULLY_CONNECTED", "FLOAT32", False, False, True, False, 64], "64 "),
-        ("fp32", 2, ["FULLY_CONNECTED", "INT8", True, False, False, True, 20], "not FLOAT32"),
+        (
+            "int4",
+            2,
+            ["FULLY_CONNECTED", "FLOAT32", False, False, False, False, False, 1],
+            "FLOAT32",
+        ),
+        ("int4", 4, ["FULLY_CONNECTED", "INT4", True, True, True, False, False, 64], "(unaligned)"),
+        # A one-block weight left blockwise: what the Metal delegate refuses with sharing.
+        (
+            "int4",
+            1,
+            ["FULLY_CONNECTED", "INT4", True, True, False, True, False, 2],
+            "(single block)",
+        ),
+        (
+            "int8",
+            1,
+            ["FULLY_CONNECTED", "INT8", True, False, False, False, True, 20],
+            "(flattening)",
+        ),
+        (
+            "int8",
+            0,
+            ["EMBEDDING_LOOKUP", "FLOAT32", False, False, False, False, False, 1],
+            "EMBEDD",
+        ),
+        (
+            "fp16",
+            0,
+            ["EMBEDDING_LOOKUP", "FLOAT16", False, False, False, False, False, 1],
+            "EMBEDD",
+        ),
+        ("fp16", 4, ["FULLY_CONNECTED", "FLOAT32", False, False, True, False, False, 64], "64 "),
+        (
+            "fp32",
+            2,
+            ["FULLY_CONNECTED", "INT8", True, False, False, False, True, 20],
+            "not FLOAT32",
+        ),
     ],
 )
 def test_each_weight_the_rules_select_is_audited(recipe, row, value, said):
@@ -1306,6 +1376,156 @@ def test_the_script_lists_every_op_of_a_weight_one_of_whose_ops_flattens(monkeyp
     assert got["weights"] == 1 and got["weight_shapes"] == {"32x720": 1}
     with pytest.raises(ValueError, match="no selection named"):
         ns["generated_fully_connected"](str(graph), "everything", 32)
+
+
+def test_the_script_picks_the_weights_one_block_wide(monkeypatch, tmp_path):
+    ns = _script()
+    tensors = [
+        _FbTensor("state", [1, 32], 0),
+        _FbTensor("x", [1, 64], 0),
+        _FbTensor("w_one", [960, 32], 5),  # input dimension 32: one block
+        _FbTensor("w_two", [720, 64], 6),  # two blocks
+        _FbTensor("w_odd", [720, 720], 7),  # unaligned, not one block
+        _FbTensor("proj/state", [1, 960], 0),
+        _FbTensor("proj/x", [1, 720], 0),
+        _FbTensor("proj/odd", [1, 720], 0),
+    ]
+    ops = [_FbOp(0, [0, 2], 5), _FbOp(0, [1, 3], 6), _FbOp(0, [6, 4], 7)]
+    _fake_schema(monkeypatch, tensors, ops)
+    graph = tmp_path / "model.tflite"
+    graph.write_bytes(b"TFL3" * 16)
+    got = ns["generated_fully_connected"](str(graph), "single_block", 32)
+    assert got["select"] == "single_block" and got["ops"] == ["proj/state"]
+    assert got["weights"] == 1 and got["weight_shapes"] == {"960x32": 1}
+    odd = ns["generated_fully_connected"](str(graph), "unaligned", 32)
+    assert odd["ops"] == ["proj/odd"]
+
+
+class _WTensor:
+    """A tensor as `weight_audit` reads it: type, shape, constant buffer, quantization."""
+
+    def __init__(self, kind: int, shape: list[int], buffer: int, q: Any = None) -> None:
+        self.kind, self.shape, self.buffer, self.q = kind, shape, buffer, q
+
+    def Type(self) -> int:  # noqa: N802 -- flatbuffers' spelling
+        return self.kind
+
+    def ShapeLength(self) -> int:  # noqa: N802
+        return len(self.shape)
+
+    def ShapeAsNumpy(self) -> list[int]:  # noqa: N802
+        return self.shape
+
+    def Buffer(self) -> int:  # noqa: N802
+        return self.buffer
+
+    def Quantization(self) -> Any:  # noqa: N802
+        return self.q
+
+
+class _WQuant:
+    def __init__(self, details: int = 0) -> None:
+        self.details = details
+
+    def ScaleLength(self) -> int:  # noqa: N802
+        return 1
+
+    def DetailsType(self) -> int:  # noqa: N802
+        return self.details
+
+
+def test_the_script_audits_each_weight_with_its_flags(monkeypatch, tmp_path):
+    ns = _script()
+    fc, emb, deq = 9, 7, 6
+    f32, f16, i8, i4 = 0, 1, 9, 17
+    block = 3  # BlockwiseQuantization's DetailsType
+    tensors = [
+        _WTensor(f32, [1, 50, 64], 0),  # 0 a 3-D input
+        _WTensor(f32, [50, 960], 0),  # 1 its 2-D output: flattening
+        _WTensor(i4, [960, 32], 5, _WQuant()),  # 2 one block, channelwise int4
+        _WTensor(i4, [720, 64], 6, _WQuant(block)),  # 3 two blocks, blockwise
+        _WTensor(i8, [720, 720], 7, _WQuant()),  # 4 unaligned, int8
+        _WTensor(f16, [720, 64], 8),  # 5 a float16 constant behind a DEQUANTIZE
+        _WTensor(f32, [720, 64], 0),  # 6 that DEQUANTIZE's output
+        _WTensor(f32, [1, 720], 0),  # 7 an output
+        _WTensor(i8, [1000, 64], 9, _WQuant()),  # 8 an int8 embedding table
+        _WTensor(f32, [1, 50, 720], 0),  # 9 a 3-D output
+    ]
+    ops = [
+        _FbOp(0, [0, 2], 1),  # 3-D in, 2-D out: weight 2 is single-block and flattening
+        _FbOp(0, [7, 3], 7),
+        _FbOp(0, [7, 4], 9),
+        _FbOp(2, [5], 6),  # DEQUANTIZE 5 -> 6
+        _FbOp(0, [7, 6], 7),  # reads weight 5 through it
+        _FbOp(1, [7, 8], 9),  # EMBEDDING_LOOKUP of table 8
+    ]
+    codes = [fc, emb, deq]
+
+    class Code:
+        def __init__(self, builtin: int) -> None:
+            self.builtin = builtin
+
+        def BuiltinCode(self) -> int:  # noqa: N802
+            return self.builtin
+
+        def DeprecatedBuiltinCode(self) -> int:  # noqa: N802
+            return 0
+
+    class Sub:
+        def OperatorsLength(self) -> int:  # noqa: N802
+            return len(ops)
+
+        def Operators(self, i: int) -> _FbOp:  # noqa: N802
+            return ops[i]
+
+        def Tensors(self, i: int) -> _WTensor:  # noqa: N802
+            return tensors[i]
+
+    class Model:
+        @staticmethod
+        def GetRootAs(buf: Any, offset: int) -> Any:  # noqa: N802
+            return Model()
+
+        def OperatorCodesLength(self) -> int:  # noqa: N802
+            return len(codes)
+
+        def OperatorCodes(self, i: int) -> Code:  # noqa: N802
+            return Code(codes[i])
+
+        def SubgraphsLength(self) -> int:  # noqa: N802
+            return 1
+
+        def Subgraphs(self, i: int) -> Sub:  # noqa: N802
+            return Sub()
+
+    schema = type(sys)("ai_edge_litert.schema_py_generated")
+    schema.Model = Model
+    schema.BuiltinOperator = type(
+        "BuiltinOperator",
+        (),
+        {"FULLY_CONNECTED": fc, "EMBEDDING_LOOKUP": emb, "DEQUANTIZE": deq},
+    )
+    schema.TensorType = type(
+        "TensorType", (), {"FLOAT32": f32, "FLOAT16": f16, "INT8": i8, "INT4": i4}
+    )
+    schema.QuantizationDetails = type("QuantizationDetails", (), {"BlockwiseQuantization": block})
+    package = type(sys)("ai_edge_litert")
+    package.schema_py_generated = schema
+    monkeypatch.setitem(sys.modules, "ai_edge_litert", package)
+    monkeypatch.setitem(sys.modules, "ai_edge_litert.schema_py_generated", schema)
+    graph = tmp_path / "model.tflite"
+    graph.write_bytes(b"TFL3" * 16)
+    rows = ns["weight_audit"](str(graph), 32)
+    assert sorted(rows, key=str) == sorted(
+        [
+            ["FULLY_CONNECTED", "INT4", True, False, False, True, True, 1],
+            ["FULLY_CONNECTED", "INT4", True, True, False, False, False, 1],
+            ["FULLY_CONNECTED", "INT8", True, False, True, False, False, 1],
+            ["FULLY_CONNECTED", "FLOAT16", False, False, False, False, False, 1],
+            ["EMBEDDING_LOOKUP", "INT8", True, False, False, False, False, 1],
+        ],
+        key=str,
+    )
 
 
 def test_the_unaligned_rule_is_appended_last_and_only_when_some_weight_needs_it(tmp_path):

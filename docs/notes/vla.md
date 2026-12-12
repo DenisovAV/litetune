@@ -343,11 +343,27 @@ of the fully accelerated fp32 file of smolvla_libero (2026-12-10, ai-edge-litert
   (input [1, 64, 96], output [64, 32]) reproduces "Unable to parse bc coord for BATCH axis", and
   neither `allow_src_quantized_fc_conv_ops` nor `enforce_f32` helps. CONV_2D and EMBEDDING_LOOKUP
   in int8 run.
-- int4 (blockwise 32): not run on this GPU; whether and how it can be is not established here.
+- int4 (blockwise 32), read on 2026-12-12 (repro, logs and a draft upstream report, not filed:
+  `measurements/2026-12-12-vla-int4-metal/`): building a blockwise int4 fully connected weight,
+  ai-edge-litert 2.3.0's Metal delegate writes past the end of a heap buffer
+  (`RearrangeWeightsInt8AsUint4`, through an XNNPACK transpose). Under macOS Guard Malloc it does
+  so on every blockwise shape tried; channelwise int4 and int8 weights are clean. Without the
+  guard the same file compiles in some processes and not in others. With
+  `GpuOptions(constant_tensor_sharing=True)` the delegate builds those weights through its
+  external-weights path, which is clean under the guard, and it compiles the 3-D -> 2-D fully
+  connected ops as well. Two limits with sharing: a blockwise weight that is a single block (input
+  dimension 32) is refused ("Linear layout can not have more than one non-linear dimension"), and a
+  float32 embedding table stops the process ("EMBEDDING_LOOKUP: Unsupported external weights
+  type: 1"); an int8 table compiles.
 
 So `fp16` is now weight_only_wf16_fc_afp32 (the embedding table stays float32) and `int8`
 dynamic_wi8_flat16_afp32 (those 22 weights float16), one file for every backend; the LLM recipes
-stay reachable by their names. `int4` is unchanged and runs on the CPU.
+stay reachable by their names. `int4` gives a single-block weight int4 channelwise (the same
+granularity, which the delegate takes), and `verify --backend gpu` turns sharing on for a file
+whose embedding tables are int8 (int8 and int4), never for fp32 or fp16. With sharing the int8
+recipe still compiles fully, and LLM int8 (`dynamic_wi8_afp32`) does too, but its CPU parity on
+random inputs is worse (max 0.187, mean 0.019, against 0.137 and 0.016), so int8 keeps the float16
+weights.
 
 smolvla_libero, the nine rewrites, conversion 216 s:
 

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:litetune_website/landing/sections/formats.dart';
 import 'package:litetune_website/landing/sections/hero.dart';
 import 'package:litetune_website/landing/sections/runtimes.dart';
@@ -67,6 +69,33 @@ void main() {
       Formats.loraFile,
       contains('pictures and audio clips for Gemma 4 E2B'),
     );
+  });
+
+  test('the hero pictures are on disk at the size the page reserves', () {
+    for (final path in [Hero.loraPicturePath, Hero.vlaPicturePath]) {
+      final file = File('web$path');
+      expect(file.existsSync(), isTrue, reason: path);
+      // PNG IHDR: width and height, big-endian, at bytes 16..23.
+      final bytes = file.readAsBytesSync();
+      int at(int i) =>
+          (bytes[i] << 24) |
+          (bytes[i + 1] << 16) |
+          (bytes[i + 2] << 8) |
+          bytes[i + 3];
+      expect([at(16), at(20)], [2400, 1350], reason: path);
+    }
+    for (final word in [
+      'LiteRT',
+      'ONNX',
+      'simulation',
+      'float model',
+      'humanoid',
+      'robot dog',
+      'robot arm',
+    ]) {
+      expect(Hero.vlaPictureAlt, contains(word));
+    }
+    expect(Hero.vlaPictureAlt, isNot(matches(RegExp(r'\d\.\d|%'))));
   });
 
   test('the demo recording carries no score', () {
