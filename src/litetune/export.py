@@ -39,7 +39,7 @@ from typing import Any
 
 from packaging.requirements import InvalidRequirement, Requirement
 
-from litetune import envs, llm_audio, llm_images, models, template_checks, wheels
+from litetune import envs, int4_gptq, llm_audio, llm_images, models, template_checks, wheels
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.events import EventStream
 from litetune.exits import read_returncode
@@ -48,6 +48,8 @@ from litetune.recipes import (
     DEFINED_RECIPES,
     RecipeDefinitionError,
     definition_of,
+    readback_definition,
+    readback_recipe,
     resolve,
     source_of,
     toolchain_argument,
@@ -485,6 +487,13 @@ class ExportRequest:
     env: envs.StageEnv = envs.EXPORT
     auto_provision: bool = True
     hash_artifacts: bool = True
+    # GPTQ for the block-32 int4 recipes (`int4_gptq`): what `convert litertlm` does for
+    # them. Off for every other caller of this class -- the NPU stage, the LoRA bases --
+    # which export the recipe as the toolchain rounds it.
+    gptq: bool = False
+    # The rows GPTQ calibrates on, when the caller names them; otherwise the training split
+    # `tune` recorded beside the checkpoint (`int4_gptq.calibration_source`).
+    calibration_data: Path | None = None
     # Where a checkpoint `tune` trained on pictures or on audio exports, with its
     # vision or audio encoder: EXPORT plus torchvision (`envs.EXPORT_VISION`).
     # `__post_init__` puts it in `env` for such a checkpoint; for any other it is
@@ -661,6 +670,7 @@ class ExportRequest:
         object.__setattr__(self, "extra_flags", tuple(flags))
         object.__setattr__(self, "_externalize_source", source)
         object.__setattr__(self, "_externalized", externalized)
+        object.__setattr__(self, "_int4", None)
         object.__setattr__(self, "_plan", plan)
 
     @property
@@ -760,7 +770,46 @@ class ExportRequest:
         name = f"{COMPOSED_TEMPLATE_PREFIX}{composed_sha256[:12]}.jinja"
         return (self.output_dir / name).absolute()
 
-    def argv(self, recipe: str, chat_template: Path | None = None) -> list[str]:
+    def gptq_applies(self, recipe: str) -> bool:
+        """Whether `recipe` is a block-32 int4 recipe this request runs GPTQ for."""
+        return self.gptq and readback_recipe(recipe) is not None
+
+    def int4_weights(self) -> int4_gptq.Int4Weights:
+        """The GPTQ step's outcome for this checkpoint, run once and shared by every recipe."""
+        cached = self._int4  # type: ignore[attr-defined]
+        if cached is not None:
+            return cached
+        source = int4_gptq.calibration_source(self.model, self.calibration_data)
+        reason = int4_gptq.skip_reason(images=self.images is not None, audio=self.audio is not None)
+        if reason is not None:
+            weights = int4_gptq.rounded(reason, source)
+        else:
+            try:
+                record = models.read_training_record(self.model)
+            except (OSError, ValueError):
+                record = None
+            mode = record[0].get("prompt_mode") if record is not None else None
+            weights = int4_gptq.run_gptq(
+                self.env,
+                self.model,
+                source,
+                self.output_dir / int4_gptq.WORK_DIR_NAME,
+                prompt_mode=mode if isinstance(mode, str) else None,
+                untie_head=bool(self._externalized),  # type: ignore[attr-defined]
+                timeout=self.timeout_s,
+                environ=_cpu_only_environ(),
+            )
+        object.__setattr__(self, "_int4", weights)
+        return weights
+
+    def argv(
+        self,
+        recipe: str,
+        chat_template: Path | None = None,
+        *,
+        model: str | None = None,
+        quantization: str | None = None,
+    ) -> list[str]:
         """The exporter's command line, with the written template in place of the marker.
 
         A plan carrying one of `models.WRITTEN_AT_EXPORT` needs `chat_template`,
@@ -790,9 +839,9 @@ class ExportRequest:
         return [
             "litert-torch",
             "export_hf",
-            f"--model={self.model}",
+            f"--model={model if model is not None else self.model}",
             f"--output_dir={self.dir_for(recipe)}",
-            f"--quantization_recipe={toolchain_argument(recipe)}",
+            f"--quantization_recipe={quantization or toolchain_argument(recipe)}",
             *flags,
         ]
 
@@ -978,6 +1027,13 @@ class RecipeExport:
     # The same for a checkpoint trained on audio: its sections, Gemma 4's audio
     # markers, sampler and template digest. `None` for every other bundle.
     audio: dict[str, Any] | None = None
+    # A block-32 int4 recipe under `convert litertlm`: how its weights were made (GPTQ or
+    # rounded to nearest, and why), and the check that the bundle holds them
+    # (`int4_gptq.Int4Weights.as_dict`). `None` for every other export.
+    int4: dict[str, Any] | None = None
+    # The rules the toolchain received in the recipe's place: the readback rules when GPTQ
+    # wrote the weights.
+    toolchain_override: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -998,8 +1054,9 @@ class RecipeExport:
 
     @property
     def toolchain_recipe(self) -> str:
-        """The recipe `recipe` names: itself, or the one an alias such as `fp16` stands for."""
-        return resolve(self.recipe)
+        """The recipe `recipe` names: itself, or the one an alias such as `fp16` stands for;
+        the readback rules' file when GPTQ wrote the weights."""
+        return self.toolchain_override or resolve(self.recipe)
 
     @property
     def verified(self) -> bool:
@@ -1040,6 +1097,9 @@ class RecipeExport:
         # Only for an audio bundle: a text or picture record stays as it was.
         if self.audio is not None:
             shown["audio"] = self.audio
+        # Only for a block-32 int4 recipe under `convert litertlm`.
+        if self.int4 is not None:
+            shown["int4"] = self.int4
         return shown
 
 
@@ -3025,6 +3085,57 @@ def _set_aside(check: Check, artifact: Path) -> Check:
 def export_recipe(
     request: ExportRequest, recipe: str, composed: ComposedTemplate | None = None
 ) -> RecipeExport:
+    """Run one export; for a block-32 int4 recipe under `convert`, with GPTQ's weights.
+
+    GPTQ that could not run leaves the recipe rounded to nearest, and says why. An export of
+    GPTQ's weights the exporter rejects is repeated rounded to nearest, and says so. A bundle
+    whose int4 weights are not GPTQ's is failed: that is not a fallback, it is a wrong file.
+    """
+    if not request.gptq_applies(recipe):
+        return _export_recipe(request, recipe, composed)
+    weights = request.int4_weights()
+    if not weights.gptq:
+        done = _export_recipe(request, recipe, composed)
+        return replace(done, int4=weights.as_dict(), check=_with_int4(done.check, weights))
+    done = _export_recipe(request, recipe, composed, weights)
+    if done.returncode is None or done.returncode == 0:
+        return done
+    # The exporter refused the readback (a weight it changed on the way, an op the rules
+    # reached that GPTQ did not put on the grid): the recipe as it was before, said plainly.
+    fallback = int4_gptq.rounded(
+        f"the export of GPTQ's weights exited {done.returncode}, so the recipe was exported "
+        f"again rounded to nearest: {_tail(done.stderr) or 'no stderr'}",
+        weights.calibration,
+    )
+    again = _export_recipe(request, recipe, composed)
+    record = fallback.as_dict() | {"gptq_attempt": weights.as_dict()}
+    return replace(again, int4=record, check=_with_int4(again.check, fallback))
+
+
+def _with_int4(check: Check, weights: int4_gptq.Int4Weights) -> Check:
+    """A passed check's detail with how its int4 weights were made appended."""
+    if check.outcome is not Outcome.PASSED:
+        return check
+    return replace(check, detail=f"{check.detail}; {_int4_said(weights)}")
+
+
+def _int4_said(weights: int4_gptq.Int4Weights) -> str:
+    if weights.gptq:
+        report = weights.report or {}
+        source = weights.calibration.origin if weights.calibration else None
+        return (
+            f"int4 weights by GPTQ on {report.get('rows')} calibration rows ({source}), "
+            f"{len(report.get('layers_rounded') or [])} layers rounded to nearest"
+        )
+    return f"int4 weights rounded to nearest, GPTQ skipped: {weights.reason}"
+
+
+def _export_recipe(
+    request: ExportRequest,
+    recipe: str,
+    composed: ComposedTemplate | None = None,
+    weights: int4_gptq.Int4Weights | None = None,
+) -> RecipeExport:
     """Run one export. A non-zero exit is recorded, not raised.
 
     `composed` is what `compose_chat_template` wrote, for a plan that asks for
@@ -3043,9 +3154,17 @@ def export_recipe(
                 observed={"recipe": recipe},
             ),
         )
-    argv = tuple(request.argv(recipe, composed.path if composed is not None else None))
+    readback = readback_recipe(recipe) if weights is not None else None
+    argv = tuple(
+        request.argv(
+            recipe,
+            composed.path if composed is not None else None,
+            model=str(weights.checkpoint) if weights is not None else None,
+            quantization=str(readback) if readback is not None else None,
+        )
+    )
     try:
-        definition = definition_of(recipe)
+        definition = readback_definition(recipe) if weights is not None else definition_of(recipe)
     except RecipeDefinitionError as exc:
         # A fact about this installation, not about the recipe: nothing ran,
         # and no other recipe is exported in its place.
@@ -3117,6 +3236,8 @@ def export_recipe(
         "returncode": proc.returncode,
         "stderr": stderr,
         "stdout_tail": stdout[-_STDOUT_TAIL:],
+        "int4": weights.as_dict() if weights is not None else None,
+        "toolchain_override": readback.name if readback is not None else None,
     }
 
     reading = read_returncode(proc.returncode)
@@ -3211,6 +3332,26 @@ def export_recipe(
     audio = None
     if refused is None and request.audio is not None:
         refused, audio = _audio_carried(name, artifact, request.audio, repack.template)
+    if refused is None and weights is not None:
+        # The file that ships holds GPTQ's integers, or it is not shipped.
+        remaining = max(1, int(request.timeout_s - (time.perf_counter() - started)))
+        held = int4_gptq.check_bundle(
+            request.env,
+            artifact,
+            weights,
+            request.output_dir / int4_gptq.WORK_DIR_NAME,
+            timeout=remaining,
+            environ=_cpu_only_environ(),
+        )
+        base["int4"] = (base["int4"] or {}) | {
+            "bundle_check": {"passed": held.passed, "detail": held.detail} | held.observed
+        }
+        if not held.passed:
+            refused = Check.failed(
+                name,
+                f"{artifact.name} does not hold the int4 weights GPTQ wrote: {held.detail}",
+                observed=observed | {"artifact": str(artifact)},
+            )
     if refused is not None:
         # Not handed on as an artifact, and not left where one would be.
         return RecipeExport(**base, check=_set_aside(refused, artifact))
@@ -3260,6 +3401,7 @@ def export_recipe(
                 if audio is not None
                 else ""
             )
+            + (f"; {_int4_said(weights)}" if weights is not None else "")
             + " — produced, not verified",
             observed=observed
             | {
@@ -3757,6 +3899,22 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
                 verified=False,
             )
             events.metric(f"{recipe} bytes", export.artifact_bytes, recipe=recipe)
+
+    # The GPTQ checkpoint is a float copy of the model; its report stays beside the recipes.
+    int4_gptq.discard_checkpoint(request._int4)  # type: ignore[attr-defined]
+    rounded = sorted(
+        {
+            e.int4["reason"]
+            for e in result.exports
+            if e.int4 is not None and e.int4.get("method") == int4_gptq.ROUND_TO_NEAREST
+        }
+    )
+    for reason in rounded:
+        result.limitations.append(
+            f"int4 weights were rounded to nearest, not computed by GPTQ: {reason}. Rounded "
+            "block-32 int4 cost a tuned gemma-3-270m-it 0.430 exact match on banking77 "
+            "(MEASUREMENTS.md, int4 by GPTQ)"
+        )
 
     _check_conversations(result, request, events)
 

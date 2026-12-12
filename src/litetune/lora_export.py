@@ -1559,8 +1559,15 @@ class SlottedExportRequest(export.ExportRequest):
     slot_targets: SlotTargets = field(default=SLOT_TARGETS_ATTENTION, kw_only=True)
     slots_script: Path = field(default=Path("slots.py"), kw_only=True)
 
-    def argv(self, recipe: str, chat_template: Path | None = None) -> list[str]:
-        exporter = super().argv(recipe, chat_template)
+    def argv(
+        self,
+        recipe: str,
+        chat_template: Path | None = None,
+        *,
+        model: str | None = None,
+        quantization: str | None = None,
+    ) -> list[str]:
+        exporter = super().argv(recipe, chat_template, model=model, quantization=quantization)
         return [
             "python",
             str(self.slots_script),
