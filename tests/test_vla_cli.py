@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from litetune import cli, verify, vla_convert, vla_prepare, vla_tune, vla_verify
+from litetune import cli, verify, vla_convert, vla_dataset, vla_prepare, vla_tune, vla_verify
 from litetune.checks import Outcome
 from litetune.verify import EXIT_CODES, Status
 
@@ -75,7 +75,9 @@ def test_prepare_takes_a_hub_id_that_is_not_a_path(tmp_path: Path, monkeypatch) 
     monkeypatch.setattr(vla_prepare, "summarise", lambda result: ["ok"])
     monkeypatch.chdir(tmp_path)
     assert cli.main(["prepare", "--data", "lerobot/libero", "--output-dir", "out"]) == 0
-    assert seen.requests[0].data == "lerobot/libero"
+    # The CLI hands `--data` on as a path (`lerobot\libero` on Windows); the prepare path reads
+    # it back as the Hub id.
+    assert vla_dataset.hub_dataset_id(seen.requests[0].data) == "lerobot/libero"
 
 
 def test_prepare_refuses_llm_flags_on_a_lerobot_dataset(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -229,6 +230,7 @@ def test_a_windows_spelled_hub_id_comes_back_with_slashes(tmp_path, monkeypatch)
     assert hub_dataset_id(".\\lerobot\\libero") is None
 
 
+@pytest.mark.skipif(os.name == "nt", reason="on Windows a backslash is a separator")
 def test_a_backslash_is_not_a_separator_on_posix(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     assert hub_dataset_id("lerobot\\libero") is None

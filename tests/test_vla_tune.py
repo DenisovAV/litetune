@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import types
@@ -910,7 +911,11 @@ def test_a_vla_tune_output_is_refused_naming_its_policy(toolchain, split, tmp_pa
     tuned = tmp_path / "earlier"
     (tuned / "policy").mkdir(parents=True)
     (tuned / "litetune.json").write_text('{"direction": "vla"}', encoding="utf-8")
-    _refused(toolchain, _request(split, tmp_path, model=str(tuned)), "earlier/policy")
+    _refused(
+        toolchain,
+        _request(split, tmp_path, model=str(tuned)),
+        re.escape(str(Path("earlier", "policy"))),
+    )
 
 
 def test_a_model_that_is_neither_a_directory_nor_a_hub_id_is_refused(toolchain, split, tmp_path):

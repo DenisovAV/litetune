@@ -2716,8 +2716,8 @@ def test_rollouts_pack_tasks_into_children_and_merge_them(
         assert child["mode"] == "child" and child["child"] == f"child-{k}"
         assert child["threads"] == 2 and child["device"] == "cpu"  # 9 threads // 4 children
         assert child["render"]["variables"] == EGL["variables"] and child["seed"] == 7
-        assert child["output_dir"].endswith(f"eval/child-{k}")
-        assert child["libero_config_dir"].endswith(f"libero/child-{k}")
+        assert Path(child["output_dir"]).parts[-2:] == ("eval", f"child-{k}")
+        assert Path(child["libero_config_dir"]).parts[-2:] == ("libero", f"child-{k}")
         assert child["progress_out"] == str(tmp_path / "progress.jsonl")
     assert out["episodes"] == _script_namespace(CLOSED_LOOP_SCRIPT)["eval_info_episodes"](
         _info(TASKS), SEED
