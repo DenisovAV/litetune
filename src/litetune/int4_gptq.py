@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import logging
 import shutil
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -59,6 +60,11 @@ MIN_ROWS = 16
 SEED = 0
 MAX_TOKENS = 512
 BATCH = 8
+
+# The GPTQ step's own time limit, apart from the export's: on 64 shared vCPUs it took 232 s for
+# gemma-3-270m-it and longer than the export's 1,800 s default for Qwen2.5-0.5B-Instruct when two
+# ran at once (measurements behind MEASUREMENTS.md, int4 by GPTQ).
+GPTQ_TIMEOUT_S = 4 * 3600
 
 TUNE_REPORT = "tune.json"
 FROM_FLAG = "--calibration-data"
@@ -219,7 +225,14 @@ def run_gptq(
         ),
         encoding="utf-8",
     )
-    proc = env.run(["python", str(script), str(spec), str(result)], timeout=timeout, env=environ)
+    try:
+        proc = env.run(
+            ["python", str(script), str(spec), str(result)], timeout=timeout, env=environ
+        )
+    except subprocess.TimeoutExpired:
+        return rounded(f"the GPTQ step did not finish in {timeout} s", source)
+    except OSError as exc:
+        return rounded(f"the GPTQ step could not be started: {exc}", source)
     stderr = proc.stderr or ""
     if proc.returncode != 0 or not result.is_file():
         logger.warning("the GPTQ step failed:\n%s", stderr[-2000:])
@@ -486,7 +499,8 @@ def main(spec_path, result_path):
         module.weight.data.copy_(torch.from_numpy(core.dequantize(q, scales)))
         report["on_grid"].append(f"{name}.weight")
 
-    def hessians(targets, stop_at):
+    def hessians(targets, run):
+        """2/N X^T X of each target's input over the calibration tokens `run` feeds it."""
         sums = {n: None for n in targets}
         counts = {n: 0 for n in targets}
 
@@ -501,23 +515,88 @@ def main(spec_path, result_path):
             return hook
 
         hooks = [targets[n].register_forward_pre_hook(hook_for(n)) for n in targets]
-        if stop_at is not None:
-            def stop(mod, inputs, output):
-                raise Stop()
-            hooks.append(stop_at.register_forward_hook(stop))
-        with torch.no_grad():
-            for ids, mask in batches():
-                state["mask"] = mask
-                try:
-                    model(input_ids=ids, attention_mask=mask)
-                except Stop:
-                    pass
-        for h in hooks:
-            h.remove()
+        try:
+            with torch.no_grad():
+                run()
+        finally:
+            for h in hooks:
+                h.remove()
         return {
             n: (None if not counts[n] else (2.0 / counts[n]) * sums[n].numpy())
             for n in targets
         }, counts
+
+    def forward_until(stop_at):
+        """The whole model on every batch, cut after `stop_at` (None: to the logits)."""
+        def run():
+            hooks = []
+            if stop_at is not None:
+                def stop(mod, inputs, output):
+                    raise Stop()
+                hooks.append(stop_at.register_forward_hook(stop))
+            try:
+                for ids, mask in batches():
+                    state["mask"] = mask
+                    try:
+                        model(input_ids=ids, attention_mask=mask, use_cache=False)
+                    except Stop:
+                        pass
+            finally:
+                for h in hooks:
+                    h.remove()
+        return run
+
+    def hidden_of(args, kwargs):
+        return args[0] if args else kwargs["hidden_states"]
+
+    def with_hidden(args, kwargs, hidden):
+        if args:
+            return (hidden, *args[1:]), kwargs
+        return args, {**kwargs, "hidden_states": hidden}
+
+    def first(output):
+        return output[0] if isinstance(output, (tuple, list)) else output
+
+    def capture():
+        """Each layer's call on each batch, from one pass with float weights: the layer's own
+        arguments (masks, positions) depend on the inputs alone, so a layer can be run again
+        on the quantised previous layer's output without the layers before it."""
+        calls = [[] for _ in layers]
+        masks = []
+
+        def hook_for(index):
+            def hook(mod, args, kwargs):
+                calls[index].append((args, dict(kwargs)))
+            return hook
+
+        hooks = [layer.register_forward_pre_hook(hook_for(i), with_kwargs=True)
+                 for i, layer in enumerate(layers)]
+        def stop(mod, inputs, output):
+            raise Stop()
+        hooks.append(layers[len(layers) - 1].register_forward_hook(stop))
+        try:
+            with torch.no_grad():
+                for ids, mask in batches():
+                    masks.append(mask)
+                    try:
+                        model(input_ids=ids, attention_mask=mask, use_cache=False)
+                    except Stop:
+                        pass
+        finally:
+            for h in hooks:
+                h.remove()
+        if any(len(c) != len(masks) for c in calls):
+            raise ValueError("a layer was not called once per batch")
+        if len(layers) > 1:
+            # The replay must give back what the model computed: layer 0 run again on its
+            # captured input equals layer 1's captured input.
+            with torch.no_grad():
+                args, kwargs = calls[0][0]
+                again = first(layers[0](*args, **kwargs))
+            want = hidden_of(*calls[1][0])
+            if not torch.allclose(again, want, rtol=1e-4, atol=1e-5):
+                raise ValueError("replaying a layer did not give the next layer's input")
+        return calls, masks
 
     def quantise(name, module, h):
         w = module.weight.detach().float().numpy().copy()
@@ -535,13 +614,37 @@ def main(spec_path, result_path):
         put(name, module, q, s, w)
 
     in_layers = set()
+    try:
+        calls, masks = capture()
+        report["hessians"] = "each layer replayed on the quantised previous layer's output"
+    except Exception as exc:  # noqa: BLE001 -- any failure means: the slower, general path
+        calls = masks = None
+        report["hessians"] = (
+            f"the whole model run up to each layer (replaying layers failed: "
+            f"{type(exc).__name__}: {exc})"
+        )
+    hidden = [hidden_of(*c) for c in calls[0]] if calls else None
     for index, layer in enumerate(layers):
         targets = {n: m for n, m in linears.items() if any(m is x for x in layer.modules())}
         in_layers.update(targets)
-        hs, _ = hessians(targets, layer)
+        if calls is None:
+            hs, _ = hessians(targets, forward_until(layer))
+        else:
+            def replay(index=index, layer=layer):
+                for b, (args, kwargs) in enumerate(calls[index]):
+                    state["mask"] = masks[b]
+                    a, k = with_hidden(args, kwargs, hidden[b])
+                    layer(*a, **k)
+            hs, _ = hessians(targets, replay)
         for name, module in targets.items():
             quantise(name, module, hs[name])
+        if calls is not None:
+            with torch.no_grad():
+                for b, (args, kwargs) in enumerate(calls[index]):
+                    a, k = with_hidden(args, kwargs, hidden[b])
+                    hidden[b] = first(layer(*a, **k))
         print(f"layer {index} done {time.time() - STARTED:.0f}s", flush=True)
+    calls = hidden = None
 
     for name, module in linears.items():
         if name not in in_layers and name != head_name:
@@ -557,7 +660,7 @@ def main(spec_path, result_path):
                 keys = model._tied_weights_keys
                 model._tied_weights_keys = {} if isinstance(keys, dict) else None
             head.weight = torch.nn.Parameter(head.weight.detach().clone())
-        hs, counts = hessians({head_name: head}, None)
+        hs, counts = hessians({head_name: head}, forward_until(None))
         quantise(head_name, head, hs[head_name])
         report["head"] = {"name": head_name, "tied": tied, "untied": tied,
                           "rows": int(head.weight.shape[0])}

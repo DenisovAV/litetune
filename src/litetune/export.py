@@ -796,7 +796,7 @@ class ExportRequest:
                 self.output_dir / int4_gptq.WORK_DIR_NAME,
                 prompt_mode=mode if isinstance(mode, str) else None,
                 untie_head=bool(self._externalized),  # type: ignore[attr-defined]
-                timeout=self.timeout_s,
+                timeout=max(self.timeout_s, int4_gptq.GPTQ_TIMEOUT_S),
                 environ=_cpu_only_environ(),
             )
         object.__setattr__(self, "_int4", weights)
