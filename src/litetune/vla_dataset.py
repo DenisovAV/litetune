@@ -19,7 +19,9 @@ from typing import Any
 SPLIT_KIND = "lerobot-episodes"
 SPLIT_SCHEMA = 1
 DIRECTION = "vla"
-POLICY_TYPES = ("smolvla",)
+# SmolVLA is the whole VLA path; GR00T N1.7 has `convert litertlm` and `verify` of its LiteRT
+# folder (`vla_groot`), and `tune` (`vla_tune`).
+POLICY_TYPES = ("smolvla", "groot")
 RECORD_NAME = "litetune.json"
 CONVERT_RECORD_NAME = "convert.json"
 
@@ -241,15 +243,38 @@ def is_vla_onnx_folder(path: Path) -> bool:
 
 
 def is_vla_litert_folder(path: Path) -> bool:
-    """A folder `convert litertlm` wrote for a VLA checkpoint (`vla_litert`)."""
-    if not path.is_dir() or not (path / "model.tflite").is_file():
+    """A folder `convert litertlm` wrote for a VLA checkpoint: SmolVLA's one `model.tflite`
+    (`vla_litert`), or GR00T's graphs, each named in its convert.json interface (`vla_groot`)."""
+    if not path.is_dir():
         return False
     record = _json_object(path / CONVERT_RECORD_NAME)
+    if record is None or record.get("direction") != DIRECTION or record.get("format") != "litert":
+        return False
+    if (path / "model.tflite").is_file():
+        return True
     return (
-        record is not None
-        and record.get("direction") == DIRECTION
-        and record.get("format") == "litert"
+        record.get("policy") == "groot"
+        and bool(groot_graph_files(record))
+        and all((path / name).is_file() for name in groot_graph_files(record))
     )
+
+
+def groot_graph_files(record: dict[str, Any]) -> list[str]:
+    """The graph files a GR00T convert.json's interface names, in its order; [] when it names
+    none or names one that is not a plain file name."""
+    interface = record.get("interface")
+    graphs = interface.get("graphs") if isinstance(interface, dict) else None
+    order = interface.get("order") if isinstance(interface, dict) else None
+    if not isinstance(graphs, dict) or not isinstance(order, list) or not order:
+        return []
+    files = []
+    for name in order:
+        entry = graphs.get(name) if isinstance(name, str) else None
+        file = entry.get("file") if isinstance(entry, dict) else None
+        if not isinstance(file, str) or not file or PurePath(file).name != file or "\\" in file:
+            return []
+        files.append(file)
+    return files
 
 
 # The processor files of a LeRobot policy directory: the two pipeline configs

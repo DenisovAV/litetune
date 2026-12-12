@@ -375,8 +375,9 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Fine-tune a small model, convert it for LiteRT-LM on native devices -- a whole "
             "model or a LoRA file on a shared base -- or for onnxruntime-genai, and compare it "
-            "with the model it came from, on CPU, GPU or NPU. A SmolVLA robot policy goes the "
-            "same way, to LiteRT or ONNX, compared on its actions and in a simulator."
+            "with the model it came from, on CPU, GPU or NPU. A SmolVLA or GR00T N1.7 robot "
+            "policy goes the same way, to LiteRT (SmolVLA also to ONNX), compared on its actions "
+            "and in a simulator."
         ),
     )
     # A real `--version`, because argparse's prefix matching gave it away.
@@ -444,7 +445,8 @@ def _add_verify(sub) -> None:
             "genai_config.json, as `convert onnx` writes): measured through onnxruntime-genai on "
             "the execution provider its genai_config.json names, with --backend cpu for a cpu-* "
             "folder and --backend gpu for a cuda-* or webgpu-* one; or a folder `convert "
-            "litertlm` or `convert onnx` wrote for a robot policy (SmolVLA), with --scorer action"
+            "litertlm` or `convert onnx` wrote for a robot policy (SmolVLA, or GR00T N1.7's "
+            "LiteRT graphs), with --scorer action"
         ),
     )
     verify.add_argument(
@@ -815,8 +817,9 @@ def _add_tune(sub) -> None:
             "--decision instead, with none of the LLM flags: on text rows with its measured "
             "recipe, on image rows with a recipe litetune has measured on one dataset; "
             "--tasks trains several image decisions into one fine-tune, one head each. "
-            "--data a split.json prepare wrote from a LeRobot dataset trains a SmolVLA policy "
-            "with LeRobot's lerobot-train, full or LoRA (merged). "
+            "--data a split.json prepare wrote from a LeRobot dataset trains a SmolVLA policy, "
+            "or a local GR00T N1.7 policy directory given as --model, with LeRobot's "
+            "lerobot-train, full or LoRA (merged). "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )
@@ -1094,8 +1097,9 @@ def _add_convert(sub) -> None:
         "(convert onnx); a robot policy to LiteRT or ONNX files",
         description=(
             "Convert a checkpoint into one artifact per recipe. The format is a subcommand: "
-            f"{CONVERT_FORMATS}. A robot policy (SmolVLA) takes both: a LiteRT file for "
-            "LiteRT's CompiledModel, or an ONNX graph."
+            f"{CONVERT_FORMATS}. A SmolVLA robot policy takes both: a LiteRT file for "
+            "LiteRT's CompiledModel, or an ONNX graph; a GR00T N1.7 policy takes litertlm, four "
+            "LiteRT graphs."
         ),
     ).add_subparsers(dest="format", parser_class=_Parser, metavar="{litertlm,onnx}")
     no_provision = (
@@ -1122,8 +1126,8 @@ def _add_convert(sub) -> None:
         parents=[
             _convert_shared("HF id or path of the checkpoint", timeout, no_provision, train_metrics)
         ],
-        help="checkpoint to .litertlm, one artifact per candidate recipe; a robot policy to a "
-        "LiteRT file per recipe",
+        help="checkpoint to .litertlm, one artifact per candidate recipe; a robot policy to "
+        "LiteRT files per recipe",
         description=(
             "Sweep quantization recipes and report what each one produced. A produced file is "
             "not a verified model: run `litetune verify` on each artifact against held-out data. "
@@ -1138,7 +1142,9 @@ def _add_convert(sub) -> None:
             "--json records what each bundle carries as exports[].gpu_activation. "
             "A robot policy's directory (SmolVLA) is exported instead as one LiteRT file per "
             "recipe for LiteRT's CompiledModel, model.tflite in <output-dir>/<recipe>/, where "
-            "fp16, int8 and int4 stand for the policy path's own recipes (docs/formats.md). "
+            "fp16, int8 and int4 stand for the policy path's own recipes (docs/formats.md); a "
+            "GR00T N1.7 policy's as four graphs per recipe, embed.tflite, vision.tflite, "
+            "llm.tflite and head.tflite. "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )
@@ -2629,13 +2635,23 @@ def _convert_vla_litert(args: argparse.Namespace) -> int:
             "--recipe, --output-dir, --timeout-s and --no-provision; these flags apply to LLM "
             "and embedding checkpoints"
         )
+    from litetune import vla_groot
+
+    groot = vla_groot.is_groot_policy(Path(args.model))
+    default_timeout = vla_groot.DEFAULT_TIMEOUT_S if groot else vla_litert.DEFAULT_TIMEOUT_S
     request = vla_litert.VlaLitertExportRequest(
         model=args.model,
         output_dir=args.output_dir,
         recipes=tuple(args.recipe or ()),
-        timeout_s=args.timeout_s if args.timeout_s is not None else vla_litert.DEFAULT_TIMEOUT_S,
+        timeout_s=args.timeout_s if args.timeout_s is not None else default_timeout,
         auto_provision=not args.no_provision,
     )
+    if groot:
+        # GR00T N1.7: four graphs, its own environment and report (`vla_groot`).
+        grooted = vla_groot.run_groot_litert_export(request, events=_stream())
+        if not _report(grooted.as_dict(), lambda: vla_groot.summarise(grooted), args.json):
+            return EXIT_CODES[Status.ERROR]
+        return OUTCOME_EXIT_CODES[grooted.outcome]
     result = vla_litert.run_vla_litert_export(request, events=_stream())
     if not _report(result.as_dict(), lambda: vla_litert.summarise(result), args.json):
         return EXIT_CODES[Status.ERROR]

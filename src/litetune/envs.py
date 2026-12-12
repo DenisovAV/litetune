@@ -2946,6 +2946,8 @@ def cached_environments() -> list[CachedEnv]:
             VLA,
             VLA_SIM,
             VLA_LITERT_EXPORT,
+            VLA_GROOT,
+            VLA_GROOT_SIM,
         )
     }
     out = [
@@ -4330,6 +4332,52 @@ VLA_LITERT_EXPORT = StageEnv(
     python_floor=(3, 12),
 )
 
+# GR00T N1.7 (LeRobot policy `groot`, docs/notes/vla.md "GR00T N1.7"): `convert litertlm`
+# (`vla_groot.run_groot_litert_export`), offline `verify` of its LiteRT folder and `tune`. One
+# environment for the three because the export needs litert-torch 0.10.0, which requires
+# `torch<2.15.0`, and the reference `verify` compares against must be the same LeRobot code.
+# Not VLA_LITERT_EXPORT with an extra: lerobot 0.7.0's `groot` extra asks for
+# `diffusers>=0.38.0,<0.40.0`, and diffusers 0.38/0.39 require `huggingface-hub<2.0`, where VLA and
+# VLA_LITERT_EXPORT pin 2.6.0; adding it there would move SmolVLA's pins. Resolved with
+# `uv pip compile` (uv 0.13.1, 2026-12-11) of `lerobot[groot]==0.7.0` and VLA_LITERT_EXPORT's pins
+# but huggingface-hub, for Python 3.12 on macOS 14 arm64 and on manylinux_2_28 x86-64: it chose
+# huggingface-hub 1.33.0, diffusers 0.39.0 and dm-tree 0.1.10, and VLA_LITERT_EXPORT's versions for
+# every other package both pin. Pinned here: what the GR00T scripts import or hand data through
+# (lerobot, torch, transformers, diffusers for the action head's attention, dm-tree for
+# `GR00TN17.prepare_input`, the dataset reader, the converter, quantizer and runtime).
+VLA_GROOT = StageEnv(
+    name="vla-groot",
+    requirements=(
+        "lerobot[groot]==0.7.0",
+        "torch==2.14.1",
+        "torchvision==0.29.2",
+        "torchcodec==0.17.0",
+        "av==15.1.0",
+        "transformers==5.22.2",
+        "tokenizers==0.23.3",
+        "safetensors==0.8.0",
+        "peft==0.22.0",
+        "accelerate==1.16.0",
+        "huggingface-hub==1.33.0",
+        "datasets==5.2.0",
+        "pyarrow==26.0.1",
+        "pandas==2.3.3",
+        "numpy==2.2.6",
+        "draccus==0.11.6",
+        "pillow==13.0.0",
+        "diffusers==0.39.0",
+        "dm-tree==0.1.10",
+        "litert-torch==0.10.0",
+        "litert-converter==0.5.0",
+        "ai-edge-litert==2.3.0",
+        "ai-edge-quantizer==0.10.1",
+        "jax==0.11.2",
+        "jaxlib==0.11.2",
+    ),
+    system_requirements=("ffmpeg",),
+    python_floor=(3, 12),
+)
+
 # Closed-loop `verify` in LIBERO: VLA's pins with LeRobot's `libero` extra. Resolved as VLA was,
 # with `libero` added to the extras, for Python 3.12 on manylinux_2_28 x86-64 (uv 0.13.1,
 # 2026-12-08): the same versions for every package VLA pins, plus hf-libero 0.1.5, mujoco 3.8.1
@@ -4351,6 +4399,24 @@ VLA_SIM = StageEnv(
         "scipy==1.18.1",
     ),
     system_requirements=("libegl1", "libgl1", "libosmesa6", "libglib2.0-0", "ffmpeg"),
+    python_floor=(3, 12),
+    only_on=(wheels.linux_x86_64, "Linux x86-64"),
+)
+
+# Closed-loop `verify` of a GR00T LiteRT folder in LIBERO: VLA_GROOT's pins with LeRobot's `libero`
+# extra and VLA_SIM's simulator pins. `uv pip compile` (uv 0.13.1, 2026-12-11) of exactly these
+# requirements for Python 3.12 on manylinux_2_28 x86-64 resolved (robosuite 1.4.0, bddl 1.0.1).
+# Built and run on Linux x86-64 (2026-12-11; docs/notes/vla.md, GR00T N1.7).
+VLA_GROOT_SIM = StageEnv(
+    name="vla-groot-sim",
+    requirements=(
+        "lerobot[groot,libero]==0.7.0",
+        *VLA_GROOT.requirements[1:],
+        "hf-libero==0.1.5",
+        "mujoco==3.8.1",
+        "scipy==1.18.1",
+    ),
+    system_requirements=VLA_SIM.system_requirements,
     python_floor=(3, 12),
     only_on=(wheels.linux_x86_64, "Linux x86-64"),
 )

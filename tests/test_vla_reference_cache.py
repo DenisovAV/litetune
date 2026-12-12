@@ -698,7 +698,12 @@ def test_the_protocol_records_the_noise_rule_the_renderer_and_the_assets(tmp_pat
 def test_the_listing_plans_the_threads_as_rollouts_does():
     body = CLOSED_LOOP_SCRIPT[CLOSED_LOOP_SCRIPT.index("def list_tasks(spec):") :]
     body = body[: body.index("\ndef ")]
-    assert "child_count(units, cpu_count(), memory_bytes())" in body
+    assert (
+        'side_children({**spec, "side": "reference"}, units, cpu_count(), memory_bytes())' in body
+    )
+    rollouts = CLOSED_LOOP_SCRIPT[CLOSED_LOOP_SCRIPT.index("def assignment(spec, cpus") :]
+    rollouts = rollouts[: rollouts.index("\ndef ")]
+    assert "side_children(spec, len(units), cpus, memory)" in rollouts
     assert '"gl": gl_strings()' in body
     assert "tree_sha256(assets)" in body
 
@@ -748,3 +753,12 @@ def test_the_offline_block_names_the_candidates_calls_by_what_served_them(tmp_pa
     result = run_vla_verify(request(make_tree(tmp_path), ok_offline(), _sim()))
     offline = result.manifest["offline"]
     assert offline["candidate_policy_calls"] == 2 and "onnx_calls" not in offline
+
+
+def test_the_key_digests_the_closed_loop_script_that_runs(tmp_path):
+    from litetune.vla_verify import GROOT_CLOSED_LOOP_SCRIPT
+
+    policy = _policy(tmp_path)
+    smol = reference_key(_fields(policy, device="cpu"))
+    assert reference_key(_fields(policy, device="cpu", script=CLOSED_LOOP_SCRIPT)) == smol
+    assert reference_key(_fields(policy, device="cpu", script=GROOT_CLOSED_LOOP_SCRIPT)) != smol

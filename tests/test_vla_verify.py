@@ -906,11 +906,16 @@ def test_libero_shapes_with_foreign_tasks_are_not_applicable(tmp_path: Path) -> 
 
 def test_libero_shapes_with_libero_s_tasks_are_measured(tmp_path: Path) -> None:
     names = {"libero_spatial": "pick the bowl", "libero_object": "open the drawer"}
-    sim = FakeEnv("vla-sim", sim_handler(*_closed_loop(0), tasks=listing(languages=names)))
+    # A local dataset is measured on the suites its tasks come from, not all four.
+    ref, cand = ([e for e in side if e["suite"] in names] for side in _closed_loop(0))
+    sim = FakeEnv("vla-sim", sim_handler(ref, cand, tasks=listing(languages=names)))
     tree = make_tree(tmp_path, repo_id=None, features=LIBERO_FEATURES)
     result = run_vla_verify(request(tree, ok_offline(), sim))
     assert result.status is Status.PASSED
     assert result.manifest["closed_loop"]["status"] == "measured"
+    assert result.manifest["closed_loop"]["protocol"]["suites"] == list(names)
+    rollouts = [spec for spec in sim.specs if spec["mode"] == "rollouts"]
+    assert rollouts and all(spec["suites"] == list(names) for spec in rollouts)
 
 
 def test_a_policy_with_more_cameras_than_libero_is_not_applicable(tmp_path: Path) -> None:

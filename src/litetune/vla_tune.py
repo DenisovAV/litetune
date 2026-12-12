@@ -98,6 +98,7 @@ from litetune.vla_dataset import (
     processor_files,
     read_split,
 )
+from litetune.vla_groot import GROOT_LOADER_SOURCE
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +115,26 @@ PARTIAL_PREFIX = ".policy.partial-"
 VLA_TUNE_SCHEMA = "litetune.tune-vla/1"
 RECORD_SCHEMA = "litetune.vla-policy/1"
 POLICY_TYPE = POLICY_TYPES[0]
+# GR00T N1.7 (LeRobot `groot`), trained by the same lerobot-train run in envs.VLA_GROOT, from a
+# local policy directory (`VlaTuneRequest.policy_type`). Its defaults are GrootConfig's own
+# (lerobot 0.7.0 `policies/groot/configuration_groot.py:342-377`): batch 32, learning rate 1e-4,
+# a cosine schedule to zero after a warmup of 5% of `max_steps` (`get_scheduler_preset`, :514-525;
+# `--policy.max_steps` is set to the run's steps, so the warmup is 5% of this run). "Full" is that
+# config's trainable set (tune_projector, tune_diffusion_model, tune_vlln; the language model and
+# vision tower frozen). LoRA (LeRobot's PEFT; GrootConfig's own lora_* fields are not wired, :359-
+# 369) needs explicit targets, since GrootPolicy names none (`_get_default_peft_targets`): the
+# attention projections of the DiT and of the VL self-attention, `GROOT_LORA_TARGETS`. The
+# embodiment tables (state encoder, action encoder and decoder) are CategorySpecificLinear
+# parameters, not nn.Linear modules, which LoRA does not wrap: a LoRA run keeps them as they are,
+# so it suits an embodiment the policy already has; a new robot needs the full run.
+GROOT = "groot"
+GROOT_DEFAULT_BATCH_SIZE = 32
+# GrootConfig.max_steps (`configuration_groot.py:376`).
+GROOT_DEFAULT_STEPS = 10_000
+GROOT_LORA_TARGETS = (
+    r".*\.action_head\.(model|vl_self_attention)\.transformer_blocks\.\d+\.attn1\."
+    r"(to_q|to_k|to_v|to_out\.0)"
+)
 
 DEFAULT_MODEL = "lerobot/smolvla_base"
 DEFAULT_METHOD = "full"
@@ -201,6 +222,15 @@ def _vla_env() -> envs.StageEnv:
     return envs.VLA
 
 
+def _config_type(model: Path) -> str | None:
+    try:
+        config = json.loads((model / "config.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    kind = config.get("type") if isinstance(config, dict) else None
+    return kind if isinstance(kind, str) else None
+
+
 @dataclass(frozen=True)
 class VlaTuneRequest:
     """One SmolVLA fine-tune. A field left None takes the default its constant documents."""
@@ -260,6 +290,16 @@ class VlaTuneRequest:
                 f"--revision {self.revision}: {self.model} is a local directory, which has no "
                 "revision to pin"
             )
+        if self.policy_type == GROOT and self.env is envs.VLA:
+            object.__setattr__(self, "env", envs.VLA_GROOT)
+
+    @property
+    def policy_type(self) -> str:
+        """`groot` for a local GR00T policy directory; `smolvla` otherwise (a Hub id is read as
+        SmolVLA here, and the script refuses one of another type)."""
+        if self.model_is_local and _config_type(Path(self.model)) == GROOT:
+            return GROOT
+        return POLICY_TYPE
 
     # -- what the run uses -------------------------------------------------
 
@@ -285,7 +325,9 @@ class VlaTuneRequest:
 
     @property
     def batch(self) -> int:
-        return self.batch_size if self.batch_size is not None else DEFAULT_BATCH_SIZE
+        if self.batch_size is not None:
+            return self.batch_size
+        return GROOT_DEFAULT_BATCH_SIZE if self.policy_type == GROOT else DEFAULT_BATCH_SIZE
 
     @property
     def steps_from(self) -> str:
@@ -321,7 +363,7 @@ class VlaTuneRequest:
         return str(Path(self.model).resolve()) if self.model_is_local else self.model
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "direction": DIRECTION,
             "model": self.model,
             "revision": self.revision,
@@ -344,6 +386,11 @@ class VlaTuneRequest:
                 "requirements": envs.shown_requirements(self.env.requirements),
             },
         }
+        if self.policy_type == GROOT:
+            out["policy"] = GROOT
+            out["scheduler_decay_lr"] = None
+            out["lora_targets"] = GROOT_LORA_TARGETS if self.method == "lora" else None
+        return out
 
 
 def plan_steps(epochs: float, frames: int, batch_size: int) -> int:
@@ -379,9 +426,10 @@ def plan_run(request: VlaTuneRequest, frames: int) -> StepPlan:
         return StepPlan(steps=steps, epochs=request.epochs, steps_from="epochs")
     if frames < 1:
         raise VlaTuneError(f"cannot plan a run over {frames} training frames")
+    default = GROOT_DEFAULT_STEPS if request.policy_type == GROOT else DEFAULT_STEPS
     return StepPlan(
-        steps=DEFAULT_STEPS,
-        epochs=DEFAULT_STEPS * request.batch / frames,
+        steps=default,
+        epochs=default * request.batch / frames,
         steps_from="default",
     )
 
@@ -432,8 +480,13 @@ def train_argv(
         "--policy.output_features=null",
         "--policy.push_to_hub=false",
         f"--policy.optimizer_lr={_float_arg(request.rate)}",
-        f"--policy.scheduler_decay_lr={_float_arg(request.decay_rate)}",
     ]
+    if request.policy_type == GROOT:
+        # GrootConfig has no decay floor: its cosine runs to zero, warmed up over 5% of
+        # max_steps, which is set to this run's steps.
+        argv.append(f"--policy.max_steps={steps}")
+    else:
+        argv.append(f"--policy.scheduler_decay_lr={_float_arg(request.decay_rate)}")
     if device is not None:
         argv.append(f"--policy.device={device}")
     argv += [
@@ -451,6 +504,8 @@ def train_argv(
             f"--peft.r={request.rank}",
             f"--peft.lora_alpha={request.alpha}",
         ]
+        if request.policy_type == GROOT:
+            argv.append(f"--peft.target_modules={GROOT_LORA_TARGETS}")
     return argv
 
 
@@ -476,6 +531,7 @@ from pathlib import Path
 
 REFUSED_EXIT = 3
 POLICY_TYPE = "smolvla"
+TRAIN_MODULE = "lerobot.scripts.lerobot_train"
 ADAPTER_CONFIG = "adapter_config.json"
 ADAPTER_WEIGHTS = "adapter_model.safetensors"
 VERSIONED = (
@@ -522,6 +578,9 @@ def digest(path):
     # `processor_files(directory)`: the processor files a policy needs, artifacts included
     # (`vla_dataset.PROCESSOR_FILES_SOURCE`, the definition convert and verify use).
     + PROCESSOR_FILES_SOURCE
+    # `groot_load` and `groot_base_from_defaults`: how a GR00T policy is loaded without the base
+    # its config names (`vla_groot.PATCHES`), the export's and verify's own code.
+    + GROOT_LOADER_SOURCE
     + r'''
 
 def merge_change(before, after):
@@ -565,10 +624,33 @@ def model_config(spec):
     return json.loads(Path(path).read_text(encoding="utf-8")), sha, None
 
 
-def save_policy(checkpoint, policy_dir):
+def policy_class(kind):
+    """The LeRobot policy class of `kind`; for GR00T, with the loader that reads no base."""
+    if kind == "groot":
+        from lerobot.policies.groot import GrootPolicy
+
+        groot_base_from_defaults()
+        return GrootPolicy
+    from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+
+    return SmolVLAPolicy
+
+
+def lerobot_train():
+    """`python <this script> --lerobot-train <args>`: lerobot-train in this process, GR00T's
+    loader in place first (lerobot-train builds the policy with GrootPolicy.from_pretrained)."""
+    import runpy
+
+    groot_base_from_defaults()
+    sys.argv = [TRAIN_MODULE, *sys.argv[2:]]
+    runpy.run_module(TRAIN_MODULE, run_name="__main__", alter_sys=True)
+
+
+def save_policy(checkpoint, policy_dir, kind=POLICY_TYPE):
     """Write `policy_dir` from a LeRobot checkpoint: the adapter merged, or the weights copied."""
     from lerobot.configs.policies import PreTrainedConfig
-    from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+
+    cls = policy_class(kind)
 
     policy_dir.mkdir(parents=True)
     adapter = None
@@ -577,7 +659,7 @@ def save_policy(checkpoint, policy_dir):
 
         config = PreTrainedConfig.from_pretrained(checkpoint)
         peft_config = PeftConfig.from_pretrained(str(checkpoint))
-        base = SmolVLAPolicy.from_pretrained(
+        base = cls.from_pretrained(
             peft_config.base_model_name_or_path, config=config, revision=peft_config.revision
         )
         # A copy of the base: the merge writes into these tensors. If PEFT loads no adapter
@@ -610,7 +692,7 @@ def save_policy(checkpoint, policy_dir):
     else:
         for name in ("config.json", "model.safetensors"):
             shutil.copy2(checkpoint / name, policy_dir / name)
-        policy = SmolVLAPolicy.from_pretrained(checkpoint)
+        policy = cls.from_pretrained(checkpoint)
     if (checkpoint / "train_config.json").is_file():
         shutil.copy2(checkpoint / "train_config.json", policy_dir / "train_config.json")
     copy_processors(checkpoint, policy_dir)
@@ -630,11 +712,11 @@ def copy_processors(checkpoint, policy_dir):
     return names
 
 
-def reload_check(policy, policy_dir):
+def reload_check(policy, policy_dir, kind=POLICY_TYPE):
     """Load `policy_dir` as LeRobot will and compare every tensor with what was saved."""
-    from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+    cls = policy_class(kind)
 
-    reloaded = SmolVLAPolicy.from_pretrained(policy_dir)
+    reloaded = cls.from_pretrained(policy_dir)
     saved = policy.state_dict()
     loaded = reloaded.state_dict()
     shared = sorted(set(saved) & set(loaded))
@@ -663,12 +745,18 @@ def main():
     result = {"stage": "model", "versions": versions()}
     write(out, result)
 
+    kind = spec.get("policy_type", POLICY_TYPE)
     config, sha, problem = model_config(spec)
-    if problem is None and config.get("type") != POLICY_TYPE:
+    if problem is None and config.get("type") != kind:
         problem = (
             f"{spec['model']} is a {config.get('type')!r} policy (config.json 'type'); this "
-            f"path trains {POLICY_TYPE!r} only"
+            f"run trains {kind!r}"
         )
+        if config.get("type") == "groot" and not spec["model_is_local"]:
+            problem += (
+                ": a GR00T policy is trained from a local directory (download it first and "
+                "give the directory as --model)"
+            )
     if problem is not None:
         result.update(refused=problem, refused_check="model")
         write(out, result)
@@ -685,7 +773,10 @@ def main():
         print(problem, file=sys.stderr)
         sys.exit(REFUSED_EXIT)
 
-    argv =[sys.executable, "-m", spec["train_module"], *spec["train_argv"]]
+    if kind == "groot":
+        argv = [sys.executable, __file__, "--lerobot-train", *spec["train_argv"]]
+    else:
+        argv = [sys.executable, "-m", spec["train_module"], *spec["train_argv"]]
     if sha is not None:
         argv.append(f"--policy.pretrained_revision={sha}")
     result.update(stage="train", argv=argv[3:])
@@ -717,21 +808,25 @@ def main():
     write(out, result)
 
     policy_dir = Path(spec["policy_dir"])
-    policy, adapter = save_policy(checkpoint, policy_dir)
+    policy, adapter = save_policy(checkpoint, policy_dir, kind)
     result["adapter"] = adapter
-    result["reload"] = reload_check(policy, policy_dir)
+    result["reload"] = reload_check(policy, policy_dir, kind)
     saved = json.loads((policy_dir / "config.json").read_text(encoding="utf-8"))
-    result["saved_config"] = {
-        key: saved.get(key)
-        for key in ("type", "train_expert_only", "freeze_vision_encoder", "train_state_proj",
-                    "use_peft", "device")
-    }
+    keys = ("type", "train_expert_only", "freeze_vision_encoder", "train_state_proj",
+            "use_peft", "device")
+    if kind == "groot":
+        keys = ("type", "tune_llm", "tune_visual", "tune_projector", "tune_diffusion_model",
+                "tune_vlln", "use_peft", "device")
+    result["saved_config"] = {key: saved.get(key) for key in keys}
     result["stage"] = "done"
     write(out, result)
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 1 and sys.argv[1] == "--lerobot-train":
+        lerobot_train()
+    else:
+        main()
 '''
 )
 
@@ -828,15 +923,18 @@ def write_report(result: VlaTuneResult, path: Path | None = None) -> Path:
 
 def summarise(result: VlaTuneResult) -> list[str]:
     request = result.request
-    method = (
-        f"LoRA r {request.rank} alpha {request.alpha}"
-        if request.method == "lora"
+    groot = request.policy_type == GROOT
+    full = (
+        "full (GrootConfig's default: projector, DiT and vlln)"
+        if groot
         else "full (LeRobot's SmolVLA default: expert and state projection)"
     )
+    method = f"LoRA r {request.rank} alpha {request.alpha}" if request.method == "lora" else full
     source = "default for the method" if request.rate_is_default else "given"
     lines = [
         f"outcome: {result.outcome.value}",
-        f"  SmolVLA fine-tune of {request.model}, {method}, learning rate {request.rate:g} "
+        f"  {'GR00T N1.7' if groot else 'SmolVLA'} fine-tune of {request.model}, {method}, "
+        f"learning rate {request.rate:g} "
         f"({source}), batch {request.batch}",
     ]
     if result.split is not None and result.plan is not None:
@@ -933,10 +1031,10 @@ def _read_request(request: VlaTuneRequest) -> tuple[VlaSplit, int]:
                 "LeRobot policy directory"
             ) from exc
         kind = config.get("type") if isinstance(config, dict) else None
-        if kind != POLICY_TYPE:
+        if kind not in (POLICY_TYPE, GROOT):
             raise VlaTuneError(
                 f"--model {request.model} is a {kind!r} policy (config.json 'type'); the VLA path "
-                f"trains {POLICY_TYPE!r} only"
+                f"trains {POLICY_TYPE!r} and {GROOT!r}"
             )
     # `read_split` has refused a split without the digests tune re-checks (`_check_digests`).
     for existing, what in (
@@ -974,8 +1072,9 @@ def _policy_problem(
     except VlaError as exc:
         return (f"{policy_dir}: its processors cannot be loaded: {exc}", None)
     saved = script.get("saved_config")
-    if not isinstance(saved, Mapping) or saved.get("type") != POLICY_TYPE or saved.get("use_peft"):
-        return (f"the saved config.json is not a plain {POLICY_TYPE} policy: {saved!r}", saved)
+    kind = request.policy_type
+    if not isinstance(saved, Mapping) or saved.get("type") != kind or saved.get("use_peft"):
+        return (f"the saved config.json is not a plain {kind} policy: {saved!r}", saved)
     reload = script.get("reload")
     if not isinstance(reload, Mapping):
         return ("the script did not report loading the saved policy back", None)
@@ -1083,7 +1182,13 @@ def _run(request: VlaTuneRequest, events: EventStream | None, partial: Path) -> 
         plan=plan,
     )
     result.limitation(NOT_VERIFIED)
-    if plan.steps_from == "default":
+    if plan.steps_from == "default" and request.policy_type == GROOT:
+        result.limitation(
+            f"no --epochs: {plan.steps} steps, GrootConfig's max_steps, which is "
+            f"{plan.epochs:.2f} epochs of this split; a choice, not a value measured on this "
+            "dataset"
+        )
+    elif plan.steps_from == "default":
         result.limitation(
             f"no --epochs: {DEFAULT_STEPS} steps, the length of LeRobot's SmolVLA fine-tuning "
             f"example, which is {plan.epochs:.2f} epochs of this split; a choice, not a value "
@@ -1201,6 +1306,7 @@ def _run(request: VlaTuneRequest, events: EventStream | None, partial: Path) -> 
             raise VlaTuneError(left)
     spec = {
         "model": request.model,
+        "policy_type": request.policy_type,
         "model_is_local": request.model_is_local,
         "policy_path": request.policy_path,
         "revision": request.revision,
@@ -1473,7 +1579,7 @@ def _run(request: VlaTuneRequest, events: EventStream | None, partial: Path) -> 
     record: dict[str, Any] = {
         "schema": RECORD_SCHEMA,
         "direction": DIRECTION,
-        "policy": POLICY_TYPE,
+        "policy": request.policy_type,
         "base_model": request.model,
         "base_revision": script_result.get("base_revision"),
         "method": request.method,
