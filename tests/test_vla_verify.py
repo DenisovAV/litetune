@@ -2684,6 +2684,7 @@ def test_rollouts_pack_tasks_into_children_and_merge_them(
     ns = _script_namespace(CLOSED_LOOP_SCRIPT)
     ns["gl_strings"] = lambda: {"gl_vendor": "v", "gl_renderer": "r", "gl_unread": None}
     ns["cpu_count"] = lambda: 12  # four children, one per task here
+    ns["memory_bytes"] = lambda: None  # the CPUs alone decide here, not this host's memory
     started: list[dict[str, Any]] = []
     ns["subprocess"] = types.SimpleNamespace(
         Popen=_child_popen(started), STDOUT=-2, TimeoutExpired=subprocess.TimeoutExpired
@@ -2787,6 +2788,7 @@ def test_a_child_failure_makes_the_side_exit_with_the_suite_named(
         return processes[-1]
 
     ns["cpu_count"] = lambda: 6
+    ns["memory_bytes"] = lambda: None  # the CPUs alone decide here, not this host's memory
     ns["subprocess"] = types.SimpleNamespace(
         Popen=recording, STDOUT=-2, TimeoutExpired=subprocess.TimeoutExpired
     )
