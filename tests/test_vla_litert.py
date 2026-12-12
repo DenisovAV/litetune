@@ -700,7 +700,7 @@ def test_a_vla_recipe_without_its_weights_is_could_not_check():
 
 
 def test_the_export_script_audits_every_weight():
-    body = EXPORT_SCRIPT[EXPORT_SCRIPT.index("def weight_audit(path, block):") :]
+    body = EXPORT_SCRIPT[EXPORT_SCRIPT.index("def weight_audit(path, block, marked=None):") :]
     body = body[: body.index("\ndef ")]
     # Through a DEQUANTIZE to its constant, as a float16 or weight-only file holds it.
     assert "schema.BuiltinOperator.DEQUANTIZE" in body
