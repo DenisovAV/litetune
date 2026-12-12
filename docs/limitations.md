@@ -267,6 +267,27 @@
   checkpoint, near-free after fine-tuning; `contract.json` records which you
   used. See [MEASUREMENTS.md](../MEASUREMENTS.md).
 
+## int4 by GPTQ
+
+- **Measured on five tuned models, one task, one draw of calibration rows** each
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-by-gptq)). The rows GPTQ calibrates on are
+  the task's own training rows; a checkpoint calibrated on rows from elsewhere is not
+  measured, and neither is a model litetune did not tune.
+- **Without calibration rows int4 is rounded to nearest, as before.** A checkpoint `tune`
+  did not write, or whose recorded training split is not on the converting machine, gets
+  GPTQ only with `--calibration-data`; otherwise the report says GPTQ was skipped and why.
+  So do checkpoints trained on pictures or audio, an output projection tied to the
+  embedding table under `--no-externalize-embedder`, and models that do not load as a
+  causal language model. Of the families `convert` has rules for, FunctionGemma,
+  Qwen3.5 and MiniCPM5 were converted this way without a measurement, and Gemma 4 not at all.
+- **The GPTQ step takes time and memory the rounded export does not.** On a 64-vCPU
+  machine with nothing else running it took 206 s for LFM2.5-350M and 634 s for
+  gemma-3-1b-it, at up to 16.8 GB of peak memory (20.8 GB for the whole convert); beside
+  other work it took up to 1,753 s. It has a time limit of its own of four hours, and one
+  that runs out rounds to nearest and says so.
+- **The NPU path is unchanged.** `--npu --recipe int4` is channelwise w4a16, built by the
+  NPU exporter, and gets no GPTQ.
+
 ## Qwen 3.5 and Gemma 4
 
 Qwen3.5's rule hands the exporter LiteRT-LM's Qwen 3.5 chat template, edited
