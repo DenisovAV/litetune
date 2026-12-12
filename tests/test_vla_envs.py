@@ -238,99 +238,11 @@ def test_vla_sim_on_linux_x86_64_below_the_floor_names_the_floor(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# The CUDA variants
-# ---------------------------------------------------------------------------
-
-# torch 2.15.0's CUDA 13.2 libraries, which onnxruntime-gpu 1.32.0's extras accept.
-_TORCH_CUDA = {
-    "nvidia-cuda-runtime": "13.2.86",
-    "nvidia-cuda-nvrtc": "13.2.86",
-    "nvidia-cublas": "13.4.1.3",
-    "nvidia-cudnn-cu13": "9.26.0.51",
-    "nvidia-cufft": "12.2.0.57",
-    "nvidia-curand": "10.4.5.76",
-    "nvidia-nvjitlink": "13.5.79",
-}
-
-
-@pytest.mark.parametrize(
-    ("cuda", "cpu"), [(envs.VLA_CUDA, VLA), (envs.VLA_SIM_CUDA, VLA_SIM)], ids=["vla", "sim"]
-)
-def test_a_cuda_variant_is_its_cpu_env_with_the_cuda_runtime(cuda, cpu):
-    gpu = Requirement(next(r for r in cuda.requirements if r.startswith("onnxruntime-gpu")))
-    assert gpu.extras == {"cuda", "cudnn"} and str(gpu.specifier) == "==1.32.0"
-    assert "onnxruntime==1.32.0" not in cuda.requirements
-    rest = [r for r in cuda.requirements if not r.startswith(("onnxruntime-gpu", "nvidia-"))]
-    assert rest == [r for r in cpu.requirements if r != "onnxruntime==1.32.0"]
-    pins = _pins(cuda)
-    assert {k: pins[k] for k in _TORCH_CUDA} == _TORCH_CUDA
-    assert pins["torch"] == "2.15.0"
-    assert cuda.python_floor == (3, 12)
-    assert cuda.system_requirements == cpu.system_requirements
-    assert cuda.identity != cpu.identity
-
-
-@pytest.mark.parametrize("env", [envs.VLA_CUDA, envs.VLA_SIM_CUDA], ids=lambda e: e.name)
-def test_the_cuda_libraries_are_the_ones_onnxruntime_gpu_accepts(env):
-    """onnxruntime-gpu 1.32.0's extras (PyPI's JSON API, read 2026-12-09)."""
-    accepts = {
-        "nvidia-cuda-runtime": SpecifierSet("~=13.0"),
-        "nvidia-cuda-nvrtc": SpecifierSet("~=13.0"),
-        "nvidia-cufft": SpecifierSet("~=12.0"),
-        "nvidia-curand": SpecifierSet("~=10.0"),
-        "nvidia-cudnn-cu13": SpecifierSet("~=9.0"),
-    }
-    pins = _pins(env)
-    for name, spec in accepts.items():
-        assert pins[name] in spec, name
-
-
-@pytest.mark.parametrize("env", [envs.VLA_CUDA, envs.VLA_SIM_CUDA], ids=lambda e: e.name)
-@pytest.mark.parametrize("name", ["macosx_arm64", "win_amd64", "linux_aarch64"])
-def test_a_cuda_variant_is_built_on_linux_x86_64_only(monkeypatch, tmp_path, env, name):
-    monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path))
-    reached = _tripwires(monkeypatch)
-    host = _host(monkeypatch, name, (3, 12))
-    with pytest.raises(RuntimeError) as caught:
-        env.provision()
-    assert str(caught.value).startswith(
-        f"environment {env.name!r} is built on Linux x86-64 only; this is {host.platform}"
-    )
-    assert reached == []
-
-
-@pytest.mark.parametrize("env", [envs.VLA_CUDA, envs.VLA_SIM_CUDA], ids=lambda e: e.name)
-def test_a_cuda_variant_builds_on_linux_x86_64_from_312(monkeypatch, env):
-    _host(monkeypatch, "linux_x86_64", (3, 12))
-    assert env.refusal() is None
-    _host(monkeypatch, "linux_x86_64", (3, 11))
-    assert (
-        env.refusal() == f"environment {env.name!r} needs at least python3.12; this is python3.11"
-    )
-
-
-def test_the_cuda_variants_are_claimed_in_the_cache_listing(monkeypatch, tmp_path):
-    monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path))
-    for env in (envs.VLA_CUDA, envs.VLA_SIM_CUDA):
-        mark_provisioned(env)
-    claimed = {e.path.name: e.stage for e in envs.cached_environments()}
-    assert claimed[envs.VLA_CUDA.path.name] == "vla-cuda"
-    assert claimed[envs.VLA_SIM_CUDA.path.name] == "vla-sim-cuda"
-
-
-def test_replacing_a_missing_cpu_runtime_is_refused():
-    with pytest.raises(ValueError, match="CPU onnxruntime pin"):
-        envs._with_cuda_runtime(("torch==2.15.0",))
-
-
-# ---------------------------------------------------------------------------
 # The LiteRT runtime in the VLA environments, and the LiteRT export environment
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "env", [VLA, VLA_SIM, envs.VLA_CUDA, envs.VLA_SIM_CUDA], ids=lambda e: e.name
-)
+@pytest.mark.parametrize("env", [VLA, VLA_SIM], ids=lambda e: e.name)
 def test_every_vla_runtime_environment_carries_ai_edge_litert_230(env):
     """verify serves a LiteRT VLA folder from the environment that serves the ONNX one."""
     assert _pins(env)["ai-edge-litert"] == "2.3.0"

@@ -499,8 +499,9 @@ the policy's own preprocessor and then through both sides with the same noise, a
 mean and max |Δ| of the actions, per dimension, in normalised and in robot units, with an
 interval over episodes; this has no threshold. In closed loop, on a LIBERO split, it runs
 LeRobot's LIBERO protocol — four suites × 10 tasks × 10 episodes per side, from the same initial
-states and seeds, with the cameras rendered at the size the policy's `config.json` declares —
-and pairs the episodes. The task-success difference is the conversion cost
+states and seeds, with the cameras rendered at the size the policy's `config.json` declares and
+each episode's noise drawn from a generator seeded by its suite, task and seed, the same on both
+sides — and pairs the episodes. The task-success difference is the conversion cost
 `--max-conversion-cost` gates, and a resolved cost is printed under the status
 ([What verify checks](verify.md#what-verify-checks-and-what-litetune-checks-for-you)). Where the
 closed loop cannot run (not Linux x86-64, or a dataset that is not LIBERO) the run ends

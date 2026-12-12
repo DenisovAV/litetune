@@ -36,8 +36,6 @@ STAGES = (
     envs.ONNX_EXPORT,
     envs.VLA,
     envs.VLA_SIM,
-    envs.VLA_CUDA,
-    envs.VLA_SIM_CUDA,
     envs.VLA_LITERT_EXPORT,
 )
 

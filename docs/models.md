@@ -6,7 +6,7 @@ litetune takes, then the two kinds of rows that carry more than text — a pictu
 for Gemma 4 E2B and EmbeddingGemma 2, and an audio clip, for Gemma 4 E2B. One family is not a
 language model: [SmolVLA](#robot-policies-smolvla), a robot policy. The
 conditions some families carry are under [Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4)
-and [LiquidAI LFM2.5](limitations.md#liquidai-lfm25);
+and [LiquidAI LFM2.5](limitations.md#liquidai-lfm25), SmolVLA's under [SmolVLA](limitations.md#smolvla);
 what was measured is in [MEASUREMENTS.md](../MEASUREMENTS.md) and on
 [litetune.dev/models](https://litetune.dev/models).
 

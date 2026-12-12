@@ -188,7 +188,10 @@ def listing(
     return {
         "mode": "tasks",
         "render": EGL,
+        "gl": {"gl_vendor": "NVIDIA Corporation", "gl_renderer": "NVIDIA Tesla T4/PCIe/SSE2"},
+        "threads_per_child": 3,
         "libero_config": "/tmp/x/config.yaml",
+        "libero_assets_sha256": "a" * 64,
         "cuda_available": cuda,
         "torch_cuda_build": "12.8",
         "step_limits": dict(STEP_LIMITS),
@@ -1005,14 +1008,50 @@ def test_sides_that_rendered_differently_are_refused(tmp_path: Path) -> None:
 def test_a_floored_reference_is_unmeasured_not_passed(tmp_path: Path) -> None:
     ref, cand = _closed_loop(0, ref_failures=390)  # 10/400 succeed
     sim = FakeEnv("vla-sim", sim_handler(ref, cand))
-    result = run_vla_verify(
-        request(make_tree(tmp_path), ok_offline(), sim, max_conversion_cost=0.05)
-    )
+    result = run_vla_verify(request(make_tree(tmp_path), ok_offline(), sim))
     assert result.status is Status.UNMEASURED
     assert "at or near zero" in result.manifest["gates"][0]["detail"]
     text = "\n".join(summarise(result.manifest))
     assert "at or near zero" in text and "near the ceiling is still gated" in text
     assert result.manifest["closed_loop"]["status"] == "measured"
+
+
+def test_a_threshold_on_a_floored_reference_is_a_harness_outcome(tmp_path: Path) -> None:
+    # As `verify._gate`: a threshold that cannot be applied fails the harness, not unmeasured.
+    ref, cand = _closed_loop(0, ref_failures=390)
+    sim = FakeEnv("vla-sim", sim_handler(ref, cand))
+    result = run_vla_verify(
+        request(make_tree(tmp_path), ok_offline(), sim, max_conversion_cost=0.05)
+    )
+    assert result.status is Status.FAILED_HARNESS
+    assert outcomes(result.manifest)[vla_verify.GATE_CHECK] == "could_not_check"
+    assert "threshold 0.05 could not be applied" in json.dumps(result.manifest["checks"])
+
+
+@pytest.mark.parametrize(
+    "threshold, status",
+    [(0.0, Status.INCONCLUSIVE), (0.005, Status.INCONCLUSIVE), (0.0075, Status.PASSED)],
+)
+def test_no_discordant_episode_does_not_prove_a_zero_cost(threshold, status) -> None:
+    from litetune.metrics import paired_difference
+
+    same = [True] * 330 + [False] * 70
+    cost = paired_difference(same, same)
+    assert cost.discordant == 0 and cost.ci95 == 0  # the shared helper, unchanged
+    got, check, entry = vla_verify.gate(cost, threshold)
+    assert got is status
+    assert entry["ci95"] == pytest.approx(3 / 400)
+    assert entry["ci95_rule"].startswith("rule of three")
+
+
+def test_with_discordant_episodes_the_gate_reads_the_paired_interval() -> None:
+    from litetune.metrics import paired_difference
+
+    a = [True] * 330 + [False] * 70
+    b = [False] * 4 + [True] * 326 + [False] * 70
+    cost = paired_difference(a, b)
+    _, _, entry = vla_verify.gate(cost, 0.5)
+    assert entry["ci95"] == cost.ci95 and "ci95_rule" not in entry
 
 
 def test_both_sides_at_the_ceiling_are_gated_with_a_note(tmp_path: Path) -> None:
@@ -3166,12 +3205,12 @@ def test_a_policy_without_one_declared_size_renders_at_lerobots_default_and_says
     )
 
 
-def test_the_rendered_size_is_in_the_key_only_when_set(tmp_path: Path) -> None:
+def test_the_rendered_size_is_in_the_key_none_when_not_set(tmp_path: Path) -> None:
     from test_vla_reference_cache import _fields, _policy
 
     policy = _policy(tmp_path)
     plain = _fields(policy)
-    assert "observation_hw" not in plain["protocol"]
+    assert plain["protocol"]["observation_hw"] is None
     assert _fields(policy, protocol={"observation_hw": None}) == plain
     sized = _fields(policy, protocol={"observation_hw": [256, 256]})
     assert sized["protocol"]["observation_hw"] == [256, 256]
@@ -3205,6 +3244,15 @@ def _run_child_argv(tmp_path: Path, monkeypatch, **spec: Any) -> list[list[str]]
     monkeypatch.setitem(sys.modules, "lerobot", types.ModuleType("lerobot"))
     monkeypatch.setitem(sys.modules, "lerobot.scripts", scripts)
     monkeypatch.setitem(sys.modules, "lerobot.scripts.lerobot_eval", eval_mod)
+    modeling = types.ModuleType("lerobot.policies.smolvla.modeling_smolvla")
+    smolvla = types.ModuleType("lerobot.policies.smolvla")
+    smolvla.modeling_smolvla = modeling  # type: ignore[attr-defined]
+    policies = types.ModuleType("lerobot.policies")
+    policies.smolvla = smolvla  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "lerobot.policies", policies)
+    monkeypatch.setitem(sys.modules, "lerobot.policies.smolvla", smolvla)
+    monkeypatch.setitem(sys.modules, "lerobot.policies.smolvla.modeling_smolvla", modeling)
+    ns["seed_episode_noise"] = lambda lerobot_eval, modeling: None
     monkeypatch.setattr(sys, "argv", list(sys.argv))
     ns["run_child"](
         {

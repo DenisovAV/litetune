@@ -2945,8 +2945,6 @@ def cached_environments() -> list[CachedEnv]:
             ONNX_EXPORT,
             VLA,
             VLA_SIM,
-            VLA_CUDA,
-            VLA_SIM_CUDA,
             VLA_LITERT_EXPORT,
         )
     }
@@ -4282,7 +4280,7 @@ VLA = StageEnv(
         "onnxruntime==1.32.0",
         # The LiteRT runtime `verify` serves a `convert litertlm` VLA folder with (`vla_verify`).
         # Added to the same `uv pip compile` inputs (uv 0.13.1, 2026-12-09, Python 3.12, macOS 14
-        # arm64 and manylinux_2_28 x86-64, and VLA_SIM's and VLA_SIM_CUDA's on Linux): it
+        # arm64 and manylinux_2_28 x86-64, and VLA_SIM's on Linux): it
         # co-resolves, moving no pin above and adding only backports-strenum.
         "ai-edge-litert==2.3.0",
     ),
@@ -4353,59 +4351,6 @@ VLA_SIM = StageEnv(
         "scipy==1.18.1",
     ),
     system_requirements=("libegl1", "libgl1", "libosmesa6", "libglib2.0-0", "ffmpeg"),
-    python_floor=(3, 12),
-    only_on=(wheels.linux_x86_64, "Linux x86-64"),
-)
-
-# The VLA environments with onnxruntime's CUDA build in place of the CPU one, for `convert onnx`'s
-# and `verify`'s CUDA execution provider on a VLA policy (`vla_convert`, `vla_verify`).
-# onnxruntime-gpu 1.32.0's `cuda` and `cudnn` extras ask for nvidia-cuda-runtime, nvidia-cuda-nvrtc,
-# nvidia-cufft and nvidia-curand ~=13.0/~=12.0/~=10.0 and nvidia-cudnn-cu13 ~=9.0 (its
-# `requires_dist`, PyPI's JSON API, 2026-12-09); torch 2.15.0 on Linux asks for
-# `cuda-toolkit[...]==13.2.2` and nvidia-cudnn-cu13==9.26.0.51 exactly, and cuda-toolkit 13.2.2
-# fixes the libraries at CUDA 13.2 (cublas 13.4.1.3, runtime and nvrtc 13.2.86, cufft 12.2.0.57).
-# So the two co-resolve, at torch's versions, not ONNX_RUNTIME_CUDA's newer ones: `uv pip compile`
-# (uv 0.13.1, 2026-12-09) of VLA's and VLA_SIM's inputs with `onnxruntime-gpu[cuda,cudnn]==1.32.0`
-# for onnxruntime==1.32.0, Python 3.12 on manylinux_2_28 x86-64, gave the CPU resolutions plus
-# onnxruntime-gpu and nvidia-curand 10.4.5.76 (only onnxruntime-gpu asks for curand), with a few
-# packages outside these pins moved to their newer releases. The nvidia-* libraries onnxruntime-gpu
-# loads are pinned here at those versions. Not yet run on a GPU. Built on Linux x86-64 only, the
-# one platform both resolutions and the closed loop have been read or run on.
-_CUDA_RUNTIME_PINS = (
-    "onnxruntime-gpu[cuda,cudnn]==1.32.0",
-    "nvidia-cuda-runtime==13.2.86",
-    "nvidia-cuda-nvrtc==13.2.86",
-    "nvidia-cublas==13.4.1.3",
-    "nvidia-cudnn-cu13==9.26.0.51",
-    "nvidia-cufft==12.2.0.57",
-    "nvidia-curand==10.4.5.76",
-    "nvidia-nvjitlink==13.5.79",
-)
-
-
-def _with_cuda_runtime(requirements: tuple[str, ...]) -> tuple[str, ...]:
-    """`requirements` with onnxruntime==1.32.0 replaced by its CUDA build and the libraries."""
-    if "onnxruntime==1.32.0" not in requirements:
-        raise ValueError("the CPU onnxruntime pin to replace is not there")
-    return tuple(
-        pin
-        for r in requirements
-        for pin in (_CUDA_RUNTIME_PINS if r == "onnxruntime==1.32.0" else (r,))
-    )
-
-
-VLA_CUDA = StageEnv(
-    name="vla-cuda",
-    requirements=_with_cuda_runtime(VLA.requirements),
-    system_requirements=VLA.system_requirements,
-    python_floor=(3, 12),
-    only_on=(wheels.linux_x86_64, "Linux x86-64"),
-)
-
-VLA_SIM_CUDA = StageEnv(
-    name="vla-sim-cuda",
-    requirements=_with_cuda_runtime(VLA_SIM.requirements),
-    system_requirements=VLA_SIM.system_requirements,
     python_floor=(3, 12),
     only_on=(wheels.linux_x86_64, "Linux x86-64"),
 )

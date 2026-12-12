@@ -122,6 +122,12 @@ LIBERO_STATE_DIM = 8
 LIBERO_ACTION_DIM = 7
 LIBERO_CAMERAS = ("observation.images.image", "observation.images.image2")
 SEED_SOURCE = "derived from the protocol: start_seed + episode index at batch size 1"
+# How each closed-loop episode's flow-matching noise is drawn (the script's `seed_episode_noise`):
+# in the protocol and the reference key, so a change to the rule is a new name.
+NOISE_RULE = (
+    "per episode: a CPU torch.Generator seeded by sha256('{suite}:{task_id}:{seed}'), first 8 "
+    "bytes"
+)
 
 # Names of what the export takes and returns (the convert contract, `vla_convert`).
 ONNX_NAME = "model.onnx"
@@ -688,6 +694,7 @@ export cannot take whole is exit 3; a stopped side is exit 1 with {"error", ...}
 progress_out, every process appends JSON lines to that file: the side's device and renderer
 first, then one per env build and one per episode (`watch_episodes`).
 """
+import hashlib
 import importlib.metadata
 import json
 import os
@@ -892,6 +899,23 @@ LIBERO_ASSET_DIRS = (
 )
 
 
+def tree_sha256(root):
+    """One digest of every file under `root`: its path relative to `root` and its bytes, in
+    sorted order. LIBERO's scenes and objects come from the Hub dataset lerobot/libero-assets,
+    unpinned (`libero_assets`), so the reference key holds what was on disk."""
+    digest = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in sorted(filenames):
+            path = os.path.join(dirpath, name)
+            digest.update(os.path.relpath(path, root).encode("utf-8") + b"\0")
+            with open(path, "rb") as f:
+                for block in iter(lambda: f.read(1 << 20), b""):
+                    digest.update(block)
+            digest.update(b"\0")
+    return digest.hexdigest()
+
+
 def libero_assets():
     """Where LIBERO's assets are, downloaded now if they are not; stops when any is missing.
 
@@ -971,11 +995,19 @@ def list_tasks(spec):
             }
             for i in range(len(suite.tasks))
         ]
+    units = sum(len(rows) for rows in suites.values())
     return {
         "mode": "tasks",
         "render": render,
+        # What this host renders with, read before any side runs, for the reference key.
+        "gl": gl_strings(),
+        # The threads each process of a side gets on this host, as `rollouts` plans them.
+        "threads_per_child": threads_per_child(
+            spec["threads"], child_count(units, cpu_count(), memory_bytes())
+        ),
         "libero_config": libero_config,
         "libero_assets": assets,
+        "libero_assets_sha256": tree_sha256(assets),
         "cuda_available": bool(torch.cuda.is_available()),
         "torch_cuda_build": torch.version.cuda,
         # Each suite's episode step limit, from LeRobot's own table (lerobot 0.7.0
@@ -1081,6 +1113,64 @@ def episode_record(side, task, seeds, start_seed, data, seconds, limit, unread):
         "max_steps": limit,
         "max_steps_unread": unread,
     }
+
+
+def episode_noise_seed(suite, task_id, seed):
+    """The noise seed of one episode: its suite, task id and episode seed, nothing about the
+    process that runs it."""
+    digest = hashlib.sha256(f"{suite}:{task_id}:{seed}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") & (2**63 - 1)
+
+
+def seed_episode_noise(lerobot_eval, modeling):
+    """Draw every episode's flow-matching noise from a CPU generator seeded by the episode.
+
+    LeRobot draws SmolVLA's noise from torch's global generator (`VLAFlowMatching.sample_noise`,
+    lerobot 0.7.0 policies/common/flow_matching.py:137), which every lerobot-eval run seeds once
+    (scripts/lerobot_eval.py:833): an episode's noise then depends on which episodes its process
+    ran before it, so on two hosts that pack the tasks into different processes the same episode
+    starts from different noise. Here each rollout -- one episode at batch 1 -- gets a generator
+    seeded by (suite, task id, episode seed) (`episode_noise_seed`), drawn on the CPU and moved to
+    the policy's device, so the reference and the candidate draw the same noise for the same
+    episode on any host, device or packing, until their trajectories part. A draw outside a
+    rollout, or a rollout whose task is unknown, is refused rather than taken from the global
+    generator."""
+    import torch
+
+    local = threading.local()
+    run_one, rollout = lerobot_eval.run_one, lerobot_eval.rollout
+
+    def named_run_one(task_group, task_id, env, **kwargs):
+        local.task = (task_group, int(task_id))
+        try:
+            return run_one(task_group, task_id, env, **kwargs)
+        finally:
+            local.task = None
+
+    def seeded_rollout(*args, **kwargs):
+        task = getattr(local, "task", None)
+        seeds = list(kwargs.get("seeds") or [])
+        if task is None or len(seeds) != 1:
+            raise RuntimeError(
+                f"an episode's noise needs its task and one seed; got task {task}, seeds {seeds}"
+            )
+        local.generator = torch.Generator(device="cpu").manual_seed(
+            episode_noise_seed(task[0], task[1], seeds[0])
+        )
+        try:
+            return rollout(*args, **kwargs)
+        finally:
+            local.generator = None
+
+    def sample_noise(self, shape, device):
+        generator = getattr(local, "generator", None)
+        if generator is None:
+            raise RuntimeError("flow-matching noise was asked for outside a seeded episode")
+        return torch.randn(shape, generator=generator, dtype=torch.float32).to(device)
+
+    lerobot_eval.run_one = named_run_one
+    lerobot_eval.rollout = seeded_rollout
+    modeling.VLAFlowMatching.sample_noise = sample_noise
 
 
 def watch_episodes(lerobot_eval, spec, progress, current=None):
@@ -1605,9 +1695,8 @@ def rollouts(spec):
     516-534 keep each task's own id), every task's eval_policy gets the same start_seed
     (scripts/lerobot_eval.py:1143-1160, :990) and seeds episode i with start_seed + i at batch 1
     (:580-585, reset at :233), and each task's env picks init state i for its i-th reset
-    (sim/integrations/libero.py:209-211, 380-382). What differs: every lerobot-eval run calls
-    set_seed(seed) itself (scripts/lerobot_eval.py:833), so the policy's noise draws are not
-    the ones one process running all four suites would make; both sides run the same way.
+    (sim/integrations/libero.py:209-211, 380-382). The policy's noise is drawn per episode
+    (`seed_episode_noise`), so it does not depend on how the tasks are packed either.
     """
     render = choose_render(spec["render"])
     started = time.monotonic()
@@ -1721,6 +1810,9 @@ def run_child(spec):
     width = serve_candidate(spec, served) if spec["side"] == "candidate" else None
     from lerobot.scripts import lerobot_eval
 
+    from lerobot.policies.smolvla import modeling_smolvla
+
+    seed_episode_noise(lerobot_eval, modeling_smolvla)
     current = {"suite": None}
     if spec.get("progress_out"):
         watch_episodes(lerobot_eval, spec, spec["progress_out"], current)
@@ -2377,10 +2469,11 @@ SOFTWARE_RENDERING = (
     "CPU, and the same way; rendering competes with the policies for the CPU"
 )
 PARALLEL_SUITES = (
-    "each LIBERO suite ran in its own process, {children} at once with {threads} thread(s) "
-    "each; every process seeds torch itself (lerobot 0.7.0 scripts/lerobot_eval.py:833), so the "
-    "policy's noise draws are not those of one process running all suites, while the start "
-    "states and seeds are the same; both sides ran the same way"
+    "the reference side ran the suites' tasks spread across {ref_children} process(es) of "
+    "{ref_threads} thread(s), the candidate side across {cand_children} of {cand_threads}; each "
+    "episode draws its flow-matching noise from a generator seeded by its suite, task and seed, "
+    "so how the tasks were packed does not change it, while torch's other draws are each "
+    "process's own"
 )
 
 
@@ -2567,6 +2660,13 @@ def gate(cost: Difference, threshold: float | None) -> tuple[Status, Check | Non
     inconclusive when it straddles. No threshold: passed with the gate recorded as unchecked, as
     `verify._gate` does for a measured cost. Returns the status, the check (None without a
     threshold) and the manifest's gate entry.
+
+    With no discordant episode `metrics.paired_difference` gives 0 ± 0, and a zero-width interval
+    would pass `--max-conversion-cost 0` on 400 episodes as if they proved no cost at all. Here
+    the half-width is then the rule of three instead, 3/n: the 95 % upper bound on the share of
+    discordant pairs when none of n was seen (Hanley and Lippman-Hand, JAMA 1983), which bounds
+    the difference. Only the gate reads it; the reported success drop stays the shared one,
+    which the LLM, decision and embedding paths also use.
     """
     if threshold is None:
         return (
@@ -2574,9 +2674,14 @@ def gate(cost: Difference, threshold: float | None) -> tuple[Status, Check | Non
             None,
             {"name": "conversion_cost", "outcome": Outcome.UNCHECKED.value, "detail": NO_THRESHOLD},
         )
-    low, high = cost.value - cost.ci95, cost.value + cost.ci95
-    observed = {"threshold": threshold, "value": cost.value, "ci95": cost.ci95}
-    shown = f"success drop {cost.value:+.4f} ±{cost.ci95:.4f}"
+    half = cost.ci95
+    if cost.discordant == 0 and cost.n_a:
+        half = 3 / cost.n_a
+    low, high = cost.value - half, cost.value + half
+    observed: dict[str, Any] = {"threshold": threshold, "value": cost.value, "ci95": half}
+    if half != cost.ci95:
+        observed["ci95_rule"] = "rule of three: no discordant episode, 3/n"
+    shown = f"success drop {cost.value:+.4f} ±{half:.4f}"
     if low > threshold:
         status, check = (
             Status.FAILED_GATE,
@@ -2908,7 +3013,7 @@ def processor_problem(folder: Path, policy: Path) -> tuple[str | None, list[str]
 REFERENCE_CACHE_SCHEMA = "litetune.vla.closed-loop-reference/1"
 REFERENCE_CACHE_FOLDER = "vla-reference"
 # Changes when what the cache key leaves out changes the reference's outcome.
-REFERENCE_KEY_VERSION = 1
+REFERENCE_KEY_VERSION = 2
 REFERENCE_PRECISION = "float32, --policy.use_amp=false --tf32=false"
 REUSED_REFERENCE = (
     "the reference side was not run now: its {episodes} episodes were reused from a complete "
@@ -2929,6 +3034,13 @@ def _digests(root: Path, names: Sequence[str]) -> dict[str, str]:
     return {name: _hex(hash_file(root / name)) for name in sorted(names)}
 
 
+def render_backend(variables: Any) -> dict[str, Any]:
+    """The rendering variables without MUJOCO_EGL_DEVICE_ID: which backend, not which device."""
+    return {
+        k: v for k, v in sorted(dict(_mapping(variables)).items()) if k != "MUJOCO_EGL_DEVICE_ID"
+    }
+
+
 def reference_key_fields(
     *,
     policy: Path,
@@ -2939,16 +3051,20 @@ def reference_key_fields(
     render: Mapping[str, Any],
     sim_env: StageEnvLike,
     device: str,
-    threads: int | None,
+    threads_per_child: int | None,
+    listing_gl: Mapping[str, Any],
+    assets_sha256: str | None,
 ) -> dict[str, Any]:
     """Everything that decides the reference side's per-episode outcomes, as a JSON object:
     the policy's config and weights and its processor files by digest; the protocol (suites,
     episodes per task, init states, hard reset, batch size, start seed and its rule, the camera
     rename map, every task and its language, each suite's step limit, the precision); the
     simulation environment (its name, pinned identity and the versions the listing read); the
-    rendering backend the listing chose (not its EGL device number); the reference's device, and
-    on the CPU its thread count; and the closed-loop code (litetune's version, the script's
-    digest, `REFERENCE_KEY_VERSION`). Not the candidate, and not the machine's name or size."""
+    rendering backend the listing chose (not its EGL device number) and the GL renderer it read;
+    the digest of LIBERO's asset tree; the reference's device, and on the CPU the threads each of
+    its processes runs with; and the closed-loop code (litetune's version, the script's digest,
+    `REFERENCE_KEY_VERSION`; the script carries `NOISE_RULE`). Not the candidate, and not the
+    machine's name or size."""
     keep: tuple[str, ...] = (
         "suites",
         "episodes_per_task",
@@ -2958,11 +3074,10 @@ def reference_key_fields(
         "start_seed",
         "seed_source",
         "rename_map",
+        # The rendered camera size, None where the run renders at LeRobot's default.
+        "observation_hw",
+        "noise_rule",
     )
-    # The rendered camera size, when the run sets one (`observation_hw`); a protocol without one
-    # renders at LeRobot's default and keys as it did before the field existed.
-    if protocol.get("observation_hw"):
-        keep = (*keep, "observation_hw")
     return {
         "policy": _digests(policy, (POLICY_CONFIG, POLICY_WEIGHTS)),
         "processors": _digests(policy, processors),
@@ -2981,13 +3096,15 @@ def reference_key_fields(
             "versions": listing_versions,
         },
         # The backend, not which EGL device carries it: the device number differs between
-        # machines, and the renderer string both sides report is compared by RENDER_CHECK.
-        "render": {
-            k: v
-            for k, v in sorted(dict(render.get("variables") or {}).items())
-            if k != "MUJOCO_EGL_DEVICE_ID"
+        # machines. The GL renderer the listing read on this host is keyed too, so a host that
+        # would render differently (llvmpipe against a GPU's driver) misses the entry.
+        "render": render_backend(render.get("variables")),
+        "renderer": {k: listing_gl.get(k) for k in ("gl_vendor", "gl_renderer")},
+        "libero_assets_sha256": assets_sha256,
+        "device": {
+            "device": device,
+            "threads_per_child": threads_per_child if device == "cpu" else None,
         },
-        "device": {"device": device, "threads": threads if device == "cpu" else None},
         "code": {
             "litetune": __version__,
             "closed_loop_script_sha256": hashlib.sha256(
@@ -3063,9 +3180,9 @@ def store_reference(
         "timings": timings,
         "report": dict(report),
     }
+    partial = path.with_name(f".{path.name}.{_os.getpid()}.partial")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        partial = path.with_name(f".{path.name}.{_os.getpid()}.partial")
         partial.write_text(json.dumps(record), encoding="utf-8")
         if path.exists():
             partial.unlink()
@@ -3073,6 +3190,11 @@ def store_reference(
         _os.replace(partial, path)
     except OSError as exc:
         logger.exception("could not write the reference cache entry %s", path)
+        # A half-written file is not left beside the entries for a later run to trip on.
+        try:
+            partial.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("could not remove %s", partial)
         return None, f"{path} could not be written: {type(exc).__name__}: {exc}"
     return path, None
 
@@ -3460,7 +3582,8 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
         "num_steps": report.get("num_steps"),
         "camera_inputs": report.get("camera_inputs"),
         "instruction_tokens": report.get("tokens"),
-        "onnx_calls": report.get("onnx_calls"),
+        # The candidate's calls, whichever runtime served them (LiteRT or ONNX Runtime).
+        "candidate_policy_calls": report.get("onnx_calls"),
         "runtime": runtime or None,
         "seconds": report.get("seconds"),
         **summary,
@@ -3586,6 +3709,7 @@ def _closed_loop(
         "batch_size": 1,
         "start_seed": split.seed,
         "seed_source": SEED_SOURCE,
+        "noise_rule": NOISE_RULE,
         "rename_map": rename_map,
         "libero_why": libero_why,
     }
@@ -3634,7 +3758,12 @@ def _closed_loop(
         listing = run_script(
             sim_env,
             CLOSED_LOOP_SCRIPT,
-            {**common, "mode": "tasks", "libero_config_dir": str(work / "libero-config-tasks")},
+            {
+                **common,
+                "mode": "tasks",
+                "threads": request.threads,
+                "libero_config_dir": str(work / "libero-config-tasks"),
+            },
             work,
             "vla_libero_tasks",
             request.timeout_s or LISTING_TIMEOUT_S,
@@ -3654,6 +3783,8 @@ def _closed_loop(
         cuda_seen = listing.report.get("cuda_available") is True
         protocol["listing_cuda_available"] = listing.report.get("cuda_available")
         protocol["render_backend"] = render.get("variables")
+        protocol["listing_gl_renderer"] = _mapping(listing.report.get("gl")).get("gl_renderer")
+        protocol["libero_assets_sha256"] = listing.report.get("libero_assets_sha256")
         protocol["render_probe"] = render.get("probe")
         protocol["libero_assets"] = listing.report.get("libero_assets")
         if libero == "features":
@@ -3707,7 +3838,9 @@ def _closed_loop(
                 render=render,
                 sim_env=sim_env,
                 device=device,
-                threads=request.threads,
+                threads_per_child=listing.report.get("threads_per_child"),
+                listing_gl=_mapping(listing.report.get("gl")),
+                assets_sha256=listing.report.get("libero_assets_sha256"),
             )
 
         # The reference this host would run is on CUDA when the listing's torch saw a GPU, else
@@ -3849,15 +3982,20 @@ def _closed_loop(
         state.limitations.append(SOFTWARE_RENDERING.format(renderer=shown))
     state.limitations.append(
         PARALLEL_SUITES.format(
-            children=_mapping(devices.get("reference")).get("children"),
-            threads=_mapping(devices.get("reference")).get("threads_per_child"),
+            ref_children=_mapping(devices.get("reference")).get("children"),
+            ref_threads=_mapping(devices.get("reference")).get("threads_per_child"),
+            cand_children=_mapping(devices.get("candidate")).get("children"),
+            cand_threads=_mapping(devices.get("candidate")).get("threads_per_child"),
         )
     )
 
     used = {
         side: _mapping(run.report.get("render")).get("variables") for side, run in sides.items()
     }
-    if any(variables != render.get("variables") for variables in used.values()):
+    # The backend, as the key has it: a reused reference made on another machine opened its own
+    # EGL device number.
+    chosen = render_backend(render.get("variables"))
+    if any(render_backend(variables) != chosen for variables in used.values()):
         return failed(
             RENDER_CHECK, f"the listing chose {render.get('variables')}; sides used {used}"
         )
@@ -3973,6 +4111,16 @@ def _closed_loop(
             }
         )
         state.limitations.append(floored)
+        if request.max_conversion_cost is not None:
+            # As `verify._gate` does: a threshold that could not be applied to a cost that was
+            # never established is a harness outcome, not an unmeasured pass of the gate.
+            state.add(
+                Check.unchecked(
+                    GATE_CHECK,
+                    f"threshold {request.max_conversion_cost} could not be applied: {floored}",
+                )
+            )
+            return finish(Status.FAILED_HARNESS)
         return finish(Status.UNMEASURED)
     if min(ref_rate.value, cand_rate.value) >= 1 - NEAR_ZERO:
         state.limitations.append(CEILING.format(bound=1 - NEAR_ZERO))

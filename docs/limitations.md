@@ -99,7 +99,9 @@
   `Qwen/Qwen3-1.7B`, `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen2.5-1.5B-Instruct`,
   `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-2B`, `openbmb/MiniCPM5-1B`,
   `ibm-granite/granite-4.1-3b`, `LiquidAI/LFM2.5-350M` and `google/gemma-4-E2B-it` with `exact-text`, each with a conversion
-  cost against its own float twin. `json-schema`, structured output, is measured on
+  cost against its own float twin. Beside them, one robot policy, `lerobot/smolvla_libero`,
+  converted rather than tuned here and measured by the tasks it completes in LIBERO
+  ([SmolVLA](#smolvla)). `json-schema`, structured output, is measured on
   `google/gemma-3-270m-it` and `Qwen/Qwen2.5-0.5B-Instruct` alone, on one dataset
   ([Structured output](../MEASUREMENTS.md#structured-output-json-by-a-schema)). Only FunctionGemma also has a training gain:
   no banking77 run has an untuned base figure to subtract — Gemma 3 270M's base
@@ -331,8 +333,9 @@ records no call format, so a tool call's completion is trained as written.
   float policy on CUDA, the converted one on the CPU or the GPU `--backend` names. Each cost
   includes that difference; the manifest says so.
 - **Where each file runs.** fp32, fp16 and int8 run fully on a Mac's Metal GPU and on the CPU;
-  int4 runs on the CPU only, and LiteRT's GPU delegate crashes building it. `--backend npu` on a
-  Mac is refused by the runtime. An ONNX folder runs on ONNX Runtime's CPU execution provider
+  int4 has run on the CPU and has not been run on the Metal GPU yet. `--backend npu` on a Mac was
+  refused by the runtime for an int8 file of the LLM path's recipe; the VLA recipes' files were
+  not tried there. An ONNX folder runs on ONNX Runtime's CPU execution provider
   only, and no ONNX folder has finished a closed loop: both runs tried ended when the reference
   side ran out of its 24-hour budget.
 

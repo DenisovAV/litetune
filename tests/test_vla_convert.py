@@ -130,6 +130,8 @@ def _audit(recipe: str) -> dict[str, Any]:
             "quant_ops_by_type": {"DynamicQuantizeLinear": 200, "MatMulInteger": 200},
             "unquantized_matmul_gemm": 37,
             "nodes": 9000,
+            "quantizable_weights": 108,
+            "float_weights": [],
         }
     return {
         "initializers_by_dtype": {"FLOAT": 600, "INT64": 30},
@@ -438,6 +440,36 @@ def test_int8_needs_both_int8_weights_and_integer_matmuls(run, tmp_path, audit, 
     detail = _detail(result, "vla onnx dtype audit int8")
     assert "requested int8, wrote float" in detail and said in detail
     assert _published(tmp_path) == []
+
+
+def test_every_weight_of_the_fp32_graph_must_be_quantized_in_int8(run, tmp_path):
+    # One weight left float is enough: one MatMulInteger and one INT8 initializer are not.
+    run.audit_over["int8"] = {"float_weights": ["m.state_proj.weight"]}
+    result = run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int8",)))
+    assert _checks(result)["vla onnx dtype audit int8"] == "failed"
+    detail = _detail(result, "vla onnx dtype audit int8")
+    assert "1 of the fp32 graph's 108 MatMul/Gemm weights are still float" in detail
+    assert "m.state_proj.weight" in detail
+    assert _published(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "over", [{"float_weights": None}, {"quantizable_weights": 0}, {"quantizable_weights": None}]
+)
+def test_an_int8_audit_without_the_weight_comparison_is_could_not_check(run, tmp_path, over):
+    run.audit_over["int8"] = over
+    result = run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int8",)))
+    assert _checks(result)["vla onnx dtype audit int8"] == "could_not_check"
+    assert _published(tmp_path) == []
+
+
+def test_the_export_script_compares_int8_with_the_fp32_graph():
+    from litetune.vla_convert import _EXPORT_SCRIPT
+
+    assert 'weight_coverage(src, path) if recipe == "int8"' in _EXPORT_SCRIPT
+    body = _EXPORT_SCRIPT[_EXPORT_SCRIPT.index("def weight_coverage(src, path):") :]
+    body = body[: body.index("\ndef ")]
+    assert "_Transposed_quantized" in body and '"MatMulInteger" in readers' in body
 
 
 def test_fp32_with_quantization_operators_fails(run, tmp_path):

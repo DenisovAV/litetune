@@ -22,6 +22,7 @@ import 'models/embedding_models.dart';
 import 'models/llm_models.dart';
 import 'models/measured_cards.dart';
 import 'models/models_page.dart';
+import 'models/robot_models.dart';
 import 'seo.dart';
 
 const String kLlmsTxtPath = '/llms.txt';
@@ -73,6 +74,7 @@ String llmsTxt({
     '',
     for (final model in LlmModels.measured) run(model),
     for (final model in EmbeddingModels.measured) run(model),
+    for (final model in RobotModels.measured) run(model),
     '',
     '## Where to run it',
     '',
@@ -109,6 +111,8 @@ String llmsTxt({
         '$kModelsDescription',
     '- [Embedding models]($kSiteOrigin${ModelsTab.embeddings.path}): '
         '$kEmbeddingsDescription',
+    '- [Robot policies]($kSiteOrigin${ModelsTab.robots.path}): '
+        '$kRobotsDescription',
     '- [Changelog]($kSiteOrigin/changelog): $kChangelogDescription',
     '',
     '## Optional',

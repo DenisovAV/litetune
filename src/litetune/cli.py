@@ -238,7 +238,8 @@ REFUSALS = (
 # different text.
 EXIT_CODE_HELP = (
     "Exit codes: 0 passed, 1 failed, 2 inconclusive, 3 nothing was established "
-    "(no labelled data, or a difference that cannot be attributed), 4 could not check "
+    "(no labelled data, a difference that cannot be attributed, or for a robot policy no "
+    "task-success result), 4 could not check "
     "(including a request litetune refused to run)."
 )
 STAGE_EXIT_CODE_HELP = (
@@ -1058,7 +1059,8 @@ def _add_convert_onnx(formats) -> None:
                 "one directory per execution provider and recipe, <provider>-<recipe>",
             )
         ],
-        help="checkpoint to the folders onnxruntime-genai loads, one per provider and recipe",
+        help="checkpoint to the folders onnxruntime-genai loads, one per provider and recipe; a "
+        "robot policy to an ONNX graph per recipe",
         description=(
             f"A local checkpoint directory of {ONNX_ACCEPTED} as the folders onnxruntime-genai "
             "loads (genai_config.json, model.onnx, the tokenizer files and a convert.json), built "
@@ -1092,7 +1094,8 @@ def _add_convert(sub) -> None:
         "(convert onnx); a robot policy to LiteRT or ONNX files",
         description=(
             "Convert a checkpoint into one artifact per recipe. The format is a subcommand: "
-            f"{CONVERT_FORMATS}."
+            f"{CONVERT_FORMATS}. A robot policy (SmolVLA) takes both: a LiteRT file for "
+            "LiteRT's CompiledModel, or an ONNX graph."
         ),
     ).add_subparsers(dest="format", parser_class=_Parser, metavar="{litertlm,onnx}")
     no_provision = (
@@ -1118,7 +1121,8 @@ def _add_convert(sub) -> None:
         parents=[
             _convert_shared("HF id or path of the checkpoint", timeout, no_provision, train_metrics)
         ],
-        help="checkpoint to .litertlm, one artifact per candidate recipe",
+        help="checkpoint to .litertlm, one artifact per candidate recipe; a robot policy to a "
+        "LiteRT file per recipe",
         description=(
             "Sweep quantization recipes and report what each one produced. A produced file is "
             "not a verified model: run `litetune verify` on each artifact against held-out data. "

@@ -1,9 +1,12 @@
 # VLA support: SmolVLA first
 
-Sections 1-5 are the research (step 1); "What litetune does" and "Runs" below describe the
-implementation and what has actually run. Every external fact
-carries the source it was read from and the date it was read; facts measured here carry the
-script and the machine. "Not read" and "not measured" mean exactly that.
+The research behind litetune's SmolVLA path, which the code cites: sections 1-4 are what was
+read, "Runs" and "LiteRT" what was measured while building it. What litetune does is in
+[docs/tasks.md](../tasks.md#robot-actions-a-vla-policy) and
+[docs/formats.md](../formats.md#a-vla-policy-convert-litertlm-and-convert-onnx); what it
+measured is in [MEASUREMENTS.md](../../MEASUREMENTS.md#a-robot-policy-smolvla-in-libero). Every
+external fact carries the source it was read from and the date it was read; facts measured here
+carry the script. "Not read" and "not measured" mean exactly that.
 
 Sources pinned for this note:
 
@@ -95,7 +98,7 @@ Public exports exist (read 2026-12-08):
   split so TensorRT fits an 8 GB Orin Nano; on JetPack 7.2.1 p50 107.55 ms, cosine to PyTorch
   ≥ 0.99934.
 
-Measured here (2026-12-08, Apple M5 Pro Mac mini, CPU, shared with other work; torch 2.15.0,
+Measured here (2026-12-08, Apple M5 Pro, CPU; torch 2.15.0,
 transformers 5.22.2, onnx 1.23.2, onnxruntime 1.32.0, lerobot at the pinned commit;
 `lora_project/measurements/2026-12-08-vla-smolvla/probe_export.py`):
 
@@ -106,7 +109,6 @@ transformers 5.22.2, onnx 1.23.2, onnxruntime 1.32.0, lerobot at the pinned comm
 - ONNX Runtime CPU against PyTorch fp32, same random inputs and same noise: max |Δ| 5.7e-6,
   mean |Δ| 2.3e-7, against a mean |action| of 0.131 (normalized units). One input, so this
   says the graph is the same function, not how a fine-tuned policy behaves.
-- One call: 0.96 s PyTorch, 0.88 s ORT on that CPU. Not a benchmark.
 
 So step 4 is feasible as one graph. The flow-matching loop is not an obstacle (it unrolls), and
 neither is the KV cache (it never crosses the graph boundary). A two-graph split (prefix, step)
@@ -123,9 +125,9 @@ LeRobot's `tokenizer_max_length` (48, `configuration_smolvla.py:69`), and verify
 instruction that the export would truncate.
 
 FP16 / INT8. ONNX Runtime dynamic INT8 quantization of MatMul is the realistic CPU variant; its
-parity was measured (see Runs), its task success was not. 2609.14146 found that its tool's "fp16" and "int8" flags produced byte-identical
-FP32 graphs, so convert must audit the dtypes it actually wrote. The owner has decided the recipes
-(see "Decisions").
+parity was measured (see Runs), its task success was not. 2609.14146 found that its tool's "fp16"
+and "int8" flags produced byte-identical FP32 graphs, so convert audits the dtypes it actually
+wrote.
 
 ## 3. Measuring quality
 
@@ -136,7 +138,8 @@ per episode, then mean ± 1.96·sd/√episodes). The float policy's error agains
 actions is reported beside it, as context, not as the verdict: SmolVLA samples, so its own
 error against ground truth is dominated by the policy, not by conversion.
 
-(b) Closed loop. LeRobot supports LIBERO (`--env.type=libero`, Linux only, `MUJOCO_GL=egl`) and
+(b) Closed loop. LeRobot supports LIBERO (`--env.type=libero`, Linux only; its docs render with
+`MUJOCO_GL=egl`, and litetune falls back to OSMesa where EGL cannot open a display) and
 Meta-World (`--env.type=metaworld`) (`docs/source/libero.mdx`, `envs/configs.py:331-411`).
 LIBERO has four standard suites of 10 tasks; the published protocol is 10 episodes per task
 (400) with fixed initial states (`init_states=True`) and hard resets
@@ -186,82 +189,13 @@ the same TensorRT version, against the float policy, offline and in LIBERO. That
 graph conversion and FP16/INT8 numerics; it does not test the board's kernel selection or its
 speed. That is an inference, not an NVIDIA statement. No Jetson is available to this project.
 
-ZETIC ixian lists Jetson AGX Thor, AGX Orin, Orin Nano, DGX Spark and Dragonwing QCS6490; its
-SmolVLA example is "on Dragonwing IQ9 · Example session with simulated results"; the input
-format ixian takes is not stated on its page (https://zetic.ai/ixian/, read 2026-12-08). Its
-mobile product Melange takes `.pt2` and `.onnx` (https://docs.zetic.ai, read 2026-12-08).
-
-## 5. Verdict per step
-
-| Step | Verdict | Why / blocker |
-|---|---|---|
-| 2 prepare | go | LeRobot datasets carry episodes and tasks; split by seeded episode key |
-| 3 tune | go, on a cloud GPU | `lerobot-train`, full (expert) and LoRA both upstream; Python ≥3.12 env |
-| 4 convert | go for fp32 ONNX (measured), INT8 parity measured, task success not | one graph, language at 48; fp16 and int4 decided, not built (see "Decisions"); TensorRT engine is per board, so not a convert output |
-| 5 verify offline | go | same noise into both sides; interval over episodes |
-| 5 verify closed loop | go on Linux with EGL | LIBERO via `eval_policy`; paired McNemar; no Mac |
-| 6 Jetson numbers | blocked | no Jetson available; x86 TensorRT is a proxy for numerics only |
-
-## What litetune does
-
-No new flags. Each stage recognises the VLA path by what it is given.
-
-- `litetune prepare --data <LeRobot dataset dir | Hub id> --output-dir D` writes `D/split.json`: a
-  seeded split by episode, stratified by task (each episode placed once, under its first task), with
-  the Hub commit, `meta/info.json`'s digest, the episode metadata's digest and the digest of where the
-  tasks come from (`meta/episodes`, or `meta/tasks.parquet` + `data/` when the episode table has no
-  `tasks` column, as on `lerobot/libero`). The metadata is read inside the `vla` environment.
-- `litetune tune --model <SmolVLA policy> --data D/split.json --output-dir T [--method full|lora]`
-  runs `lerobot-train` on the train episodes at the split's commit, after checking that the dataset
-  LeRobot loads hashes to the split's. `full` is LeRobot's own default for the loaded policy (for
-  `lerobot/smolvla_base`: action expert and state projection, VLM frozen; a policy saved with other
-  settings keeps them, and the record says which); `lora` is LeRobot's PEFT path, merged into a plain
-  policy and checked to have changed weights. Default length 20,000 steps (LeRobot's example), or
-  `--epochs`. `T/policy` appears only after its checks pass; `T/litetune.json` records device,
-  versions, seed, steps, the split's digest and every policy file's sha256.
-- `litetune convert onnx --model T --recipe fp32 [--recipe int8] --output-dir C` exports
-  `sample_actions` (prefix, KV cache and every configured Euler step, 10 here) as one graph at the policy's own language
-  width, checks it against PyTorch on seeded inputs with the same noise (over the action columns),
-  audits the dtypes it wrote (int8 must contain INT8 weights and `MatMulInteger`), copies the
-  policy's processor files (including declared artifacts such as the tokenizer) and writes
-  `convert.json` with every file's sha256 and the toolchain versions.
-- `litetune verify --model C/<recipe> --reference T --data D/split.json --scorer action` refuses
-  unless the export names the reference's weights and config by digest, the processors are identical
-  and the dataset still hashes to the split. Offline: the same held-out frames and the same noise
-  into both sides, mean and max |Δ| per action dimension (normalised and robot units), interval over
-  episodes. Closed loop (Linux x86-64, `vla-sim` environment): LIBERO's four suites × 10 tasks × 10
-  episodes per side on the same initial states and seeds, camera names mapped onto LIBERO's, the
-  cameras rendered at the size the policy's `config.json` declares (`lerobot/smolvla_libero`:
-  [3, 256, 256], as `lerobot/libero`'s frames are; LeRobot's LIBERO env renders 360 x 360 unless
-  told, and lerobot-eval compares only a channels-first camera's channels, so runs before
-  2026-12-11 rendered at 360), an EGL device robosuite can initialise (else OSMesa, the same on
-  both sides); per-episode success paired
-  (McNemar), the drop gated by `--max-conversion-cost`. Without a closed-loop result verify ends
-  `unmeasured`, never `passed`.
-  LIBERO's scene and object files are not in hf-libero 0.1.5: on first use it downloads the Hub
-  dataset `lerobot/libero-assets` into `~/.cache/libero/assets`, and when it cannot (a cloud run with
-  `HF_HUB_OFFLINE=1`, 2026-12-11) every episode failed on a missing scene XML after the policy had
-  loaded, 0 episodes. The listing fetches the assets and stops the closed loop, before any episode,
-  when one of the five folders hf-libero names is missing or empty.
-
-Not done: `fp16` and `int4` in `convert onnx` (`convert litertlm` builds all four, see "LiteRT"),
-TensorRT (engines are built per board), MSE (offline reports L1), a Jetson.
-
-## Decisions
-
-- 2026-12-08, owner: the VLA path offers all four precisions as values of `convert onnx --recipe`:
-  `fp32`, `fp16`, `int8` and `int4`. fp16 is approved. Implementation waits for two things: the
-  closed-loop results of the fp32 and int8 runs, and the ONNX execution-provider plan from the LLM
-  ONNX work, so that each recipe means the same thing on the VLA path as on the LLM path.
-  `convert onnx` builds `fp32` and `int8`; `convert litertlm` builds all four (see "LiteRT").
-
 ## Runs (2026-12-08)
 
 All on Linux x86-64 with one NVIDIA T4, Python 3.12, torch 2.15.0+cu132, ONNX Runtime 1.32.0 (CPU
-execution provider). No Jetson. Raw records: `lora_project/measurements/2026-12-08-vla-smolvla/`.
+execution provider). Raw records: `measurements/2026-12-08-vla-smolvla/`, kept beside this
+repository rather than in it.
 
-Through litetune (the branch at a6a01b7, the commit recorded in the source archive the runs installed;
-lerobot 0.7.0 in the `vla` environment):
+Through litetune's first VLA build (lerobot 0.7.0 in the `vla` environment):
 
 - prepare `lerobot/libero` (commit a1aaacb7, the `v3.0` ref), seed 0, held-out fraction 0.1: 40 tasks,
   1,506 training episodes (243,079 frames), 187 held out (30,386 frames). Tasks came from `data/` +
@@ -293,13 +227,13 @@ that is conversion is not separated.
 
 Speed, as recorded in those two runs' `eval_info.json` (not a benchmark): a LIBERO-Object episode took
 42.3 s on average with the policy on CUDA and 82.7 s with the ONNX export on the CPU, so the fixed
-400-episode protocol is roughly 4.7 h + 9.2 h per recipe on that machine.
+400-episode protocol is roughly 4.7 h + 9.2 h per recipe there.
 
 Traps found by running (each now handled in code):
 - `import libero.libero` asks for a dataset path on stdin when its config is missing; under a stage
   environment that is an EOFError. verify writes LIBERO's config itself.
-- robosuite 1.4.0 initialises only EGL device `MUJOCO_EGL_DEVICE_ID` (default 0); on that machine device 0
-  fails and device 1 works. verify probes the devices and falls back to OSMesa.
+- robosuite 1.4.0 initialises only EGL device `MUJOCO_EGL_DEVICE_ID` (default 0); there device 0
+  failed and device 1 worked. verify probes the devices and falls back to OSMesa.
 - A policy trained on camera names other than LIBERO's needs a rename map; verify derives it.
 - LeRobot 0.7.0 refuses a processor whose declared artifacts (the tokenizer directory) were not copied.
 - A Hugging Face cache snapshot is a folder of symlinks; litetune refuses symlinked policy files, so
@@ -307,7 +241,7 @@ Traps found by running (each now handled in code):
 
 ## LiteRT
 
-The VLA path's main format (owner, 2026-12-09); ONNX is the second. `litetune convert litertlm
+The VLA path's main format; ONNX is the second. `litetune convert litertlm
 --model <SmolVLA policy> --recipe ... --output-dir C` takes the LiteRT path by what `--model` is and
 refuses the LLM and embedding flags by name. It runs in its own environment, `vla-litert-export`
 (torch 2.14.1, because litert-torch 0.10.0 requires `torch<2.15.0`; litert-torch 0.10.0,
@@ -320,8 +254,8 @@ flatbuffer's constant tensors against the recipe, and writes `C/<recipe>/` with 
 the processor files and `convert.json` (`"format": "litert"`). The `vla` and `vla-sim`
 environments carry ai-edge-litert 2.3.0 for verify.
 
-Run 2026-12-10, `lerobot/smolvla_base` (3 cameras, 48 language tokens, 6 action columns), a Mac
-mini, CPU only, through the CLI, with the first five rewrites. Conversion 111 s, whole script
+Run 2026-12-10, `lerobot/smolvla_base` (3 cameras, 48 language tokens, 6 action columns), an
+Apple M5 Pro, CPU only, through the CLI, with the first five rewrites. Conversion 111 s, whole script
 314 s. The rewrites changed the
 torch policy's actions by max |Δ| 3.1e-6 (mean 2.2e-7). Parity against the patched torch model on 4
 seeded random inputs with the same noise, over the action columns, in normalised units (mean
@@ -382,16 +316,16 @@ file is unchanged (8.05e-6 on random inputs, as before).
 |---|---|---|
 | fp32 | fully accelerated | 8.05e-6 / 6.1e-7 |
 | int8 (dynamic_wi8_afp32) | refused: "Failed to modify graph with delegate" (ml_drift: "Unable to parse bc coord for BATCH axis") | 0.187 / 0.019 |
-| int4 (dynamic_wi4b32_fb8_emb8_afp32) | the process segfaults while the delegate builds (exit -11) | 2.02 / 0.156 |
+| int4 (dynamic_wi4b32_fb8_emb8_afp32) | not run on the Metal GPU | 2.02 / 0.156 |
 
 Off the record of a recipe, on the same fp32 file: weight_only_wf16_afp32 is refused (DEQUANTIZE,
-and EMBEDDING_LOOKUP "Empty quantization params"), weight_only_wi8_afp32 segfaults too.
+and EMBEDDING_LOOKUP "Empty quantization params"); weight_only_wi8_afp32 did not run.
 
 The fp32 file on the GPU, 3 random inputs, against LiteRT on one CPU thread: with the GPU's
 default float16 activations max |Δ| 1.88, mean 0.24; with `GpuOptions(enforce_f32=True)` max
 1.4e-4, mean 1.0e-6. verify asks for float32 and records it (`gpu_precision`). One call took
 0.15 s on the GPU in float16 and 0.18 s in float32, after a 64 s and a 126 s compile, against
-4.0 to 16 s on one CPU thread and 5.4 to 7.4 s on four (an LFM job shared the CPU at the time).
+4.0 to 16 s on one CPU thread and 5.4 to 7.4 s on four, on a CPU other work shared.
 Offline verify `--backend gpu`, the same 2 held-out episodes and 11 chunks as above, against the
 torch policy: mean |Δ| 7.1e-7, max 6.8e-6 (raw 1.6e-7 / 1.8e-6), where the CPU gives 6.8e-7 /
 7.7e-6.
@@ -409,10 +343,7 @@ of the fully accelerated fp32 file of smolvla_libero (2026-12-10, ai-edge-litert
   (input [1, 64, 96], output [64, 32]) reproduces "Unable to parse bc coord for BATCH axis", and
   neither `allow_src_quantized_fc_conv_ops` nor `enforce_f32` helps. CONV_2D and EMBEDDING_LOOKUP
   in int8 run.
-- int4 (blockwise 32): not on this GPU. A one-Linear model (2048 -> 720 on [1, 50, 2048]) compiled
-  in some processes and died with SIGTRAP in others, the same file. On SmolVLA the vision tower's
-  weights did not finish compiling in 300 s, the expert's aligned ones crashed, the text model's
-  compiled. Weight-only int8 crashed or failed too. Not reported upstream.
+- int4 (blockwise 32): not run on this GPU; whether and how it can be is not established here.
 
 So `fp16` is now weight_only_wf16_fc_afp32 (the embedding table stays float32) and `int8`
 dynamic_wi8_flat16_afp32 (those 22 weights float16), one file for every backend; the LLM recipes

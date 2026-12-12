@@ -95,8 +95,9 @@ def test_a_complete_reference_is_cached_before_the_candidate_runs(tmp_path):
     (path,) = _cache_files()
     record = json.loads(path.read_text("utf-8"))
     assert record["schema"] == REFERENCE_CACHE_SCHEMA and path.stem == record["key"]
-    # A CPU reference's key holds its thread count: os.cpu_count() when none is given.
-    assert record["fields"]["device"] == {"device": "cpu", "threads": os.cpu_count()}
+    # A CPU reference's key holds the threads each of its processes runs with, as the listing
+    # planned them on this host.
+    assert record["fields"]["device"] == {"device": "cpu", "threads_per_child": 3}
     assert len(record["report"]["episodes"]) == 400
     assert record["side_start"]["side"] == "reference"
     assert set(record["produced"]) == {"at", "host", "litetune"}
@@ -267,7 +268,9 @@ def _fields(policy: Path, **over: Any) -> dict[str, Any]:
         "render": {"variables": {"MUJOCO_GL": "egl"}, "probe": {"ignored": 1}},
         "sim_env": _Env(),
         "device": "cuda",
-        "threads": 16,
+        "threads_per_child": 16,
+        "listing_gl": {"gl_vendor": "Mesa", "gl_renderer": "llvmpipe (LLVM 15.0.7, 256 bits)"},
+        "assets_sha256": "a" * 64,
     }
     args.update(over)
     return reference_key_fields(**args)
@@ -284,7 +287,10 @@ def test_the_key_is_stable_and_ignores_what_does_not_decide_the_episodes(tmp_pat
     device_1 = {"variables": {"MUJOCO_GL": "egl", "MUJOCO_EGL_DEVICE_ID": "1"}}
     assert reference_key(_fields(policy, render=device_1)) == base
     # On CUDA the host's thread count is not part of the reference.
-    assert reference_key(_fields(policy, threads=90)) == base
+    assert reference_key(_fields(policy, threads_per_child=90)) == base
+    # A renderer string outside vendor and name does not count.
+    gl = {"gl_vendor": "Mesa", "gl_renderer": "llvmpipe (LLVM 15.0.7, 256 bits)", "gl_unread": "x"}
+    assert reference_key(_fields(policy, listing_gl=gl)) == base
 
 
 @pytest.mark.parametrize(
@@ -307,6 +313,10 @@ def test_the_key_is_stable_and_ignores_what_does_not_decide_the_episodes(tmp_pat
         "env_identity",
         "env_name",
         "render",
+        "renderer",
+        "assets",
+        "noise_rule",
+        "observation_hw",
         "device",
         "cpu_threads",
         "script",
@@ -353,20 +363,28 @@ def test_every_key_component_changes_the_key(tmp_path, monkeypatch, change):
         over["sim_env"] = env
     elif change == "env_name":
         env = _Env()
-        env.name = "vla-sim-cuda"
+        env.name = "vla-sim-other"
         over["sim_env"] = env
     elif change == "render":
         over["render"] = {"variables": {"MUJOCO_GL": "osmesa"}}
     elif change == "device":
         over["device"] = "cuda"
+    elif change == "renderer":
+        over["listing_gl"] = {"gl_vendor": "NVIDIA Corporation", "gl_renderer": "Tesla T4"}
+    elif change == "assets":
+        over["assets_sha256"] = "b" * 64
+    elif change == "noise_rule":
+        over["protocol"] = {"noise_rule": "another rule"}
+    elif change == "observation_hw":
+        over["protocol"] = {"observation_hw": [256, 256]}
     elif change == "cpu_threads":
-        over["threads"] = 4
+        over["threads_per_child"] = 4
     elif change == "script":
         monkeypatch.setattr(vla_verify, "CLOSED_LOOP_SCRIPT", CLOSED_LOOP_SCRIPT + "\n# changed\n")
     elif change == "litetune":
         monkeypatch.setattr(vla_verify, "__version__", "9.9.9")
     elif change == "key_version":
-        monkeypatch.setattr(vla_verify, "REFERENCE_KEY_VERSION", 2)
+        monkeypatch.setattr(vla_verify, "REFERENCE_KEY_VERSION", 99)
     assert reference_key(_fields(policy, **over)) != base
 
 
@@ -495,3 +513,238 @@ def test_the_event_stream_says_whether_the_reference_runs_here_or_is_reused(tmp_
     second = notes_of(lambda s: run_vla_verify(request(tree, ok_offline(), _sim()), s))
     assert any(n.startswith("reference reused from") for n in second)
     assert "no cached reference for this key: the reference side runs here" not in second
+
+
+# ---------------------------------------------------------------------------
+# Review fixes: per-episode noise, what the key holds, how the render check reads a reuse
+# ---------------------------------------------------------------------------
+
+
+class _FakeGenerator:
+    """torch.Generator over numpy: manual_seed starts a stream, randn draws from it."""
+
+    def __init__(self, device: str = "cpu") -> None:
+        assert device == "cpu"
+        self.rng: Any = None
+
+    def manual_seed(self, seed: int) -> _FakeGenerator:
+        import numpy as np
+
+        self.rng = np.random.default_rng(seed)
+        return self
+
+
+class _Drawn:
+    def __init__(self, values: Any) -> None:
+        self.values, self.device = values, "cpu"
+
+    def to(self, device: str) -> _Drawn:
+        moved = _Drawn(self.values)
+        moved.device = device
+        return moved
+
+
+def _fake_torch() -> Any:
+    import types
+
+    return types.SimpleNamespace(
+        Generator=_FakeGenerator,
+        float32="float32",
+        randn=lambda shape, generator, dtype: _Drawn(generator.rng.standard_normal(shape)),
+    )
+
+
+def _process_noise(monkeypatch, units: list[tuple[str, int]], device: str = "cpu") -> dict:
+    """One lerobot-eval process, faked: for each (suite, task) it runs episodes 0-2 at batch 1,
+    and each episode draws its noise twice, as two policy steps would. The noise per episode."""
+    import sys
+    import types
+
+    from test_vla_verify import _script_namespace
+
+    monkeypatch.setitem(sys.modules, "torch", _fake_torch())
+    ns = _script_namespace(CLOSED_LOOP_SCRIPT)
+    drawn: dict[tuple[str, int, int], list[Any]] = {}
+
+    class VLAFlowMatching:
+        def sample_noise(self, shape, device):  # replaced by seed_episode_noise
+            raise AssertionError("the global generator was used")
+
+    modeling = types.SimpleNamespace(VLAFlowMatching=VLAFlowMatching)
+    current: dict[str, Any] = {}
+
+    def run_one(task_group, task_id, env, **kwargs):
+        for i in range(3):
+            current["key"] = (task_group, task_id, i)
+            lerobot_eval.rollout(env=env, seeds=[7 + i])
+
+    def rollout(**kwargs):
+        policy = VLAFlowMatching()
+        drawn[current["key"]] = [policy.sample_noise((1, 50, 32), device) for _ in range(2)]
+
+    lerobot_eval = types.SimpleNamespace(run_one=run_one, rollout=rollout)
+    ns["seed_episode_noise"](lerobot_eval, modeling)
+    for suite, task in units:
+        lerobot_eval.run_one(suite, task, env=None)
+    return drawn
+
+
+def test_an_episodes_noise_does_not_depend_on_how_the_tasks_are_packed(monkeypatch):
+    import numpy as np
+
+    # One process running two tasks, against two processes running one each, and a GPU side.
+    together = _process_noise(monkeypatch, [("libero_goal", 0), ("libero_goal", 3)])
+    alone = _process_noise(monkeypatch, [("libero_goal", 3)])
+    on_cuda = _process_noise(monkeypatch, [("libero_goal", 3), ("libero_10", 1)], "cuda")
+    for i in range(3):
+        key = ("libero_goal", 3, i)
+        for a, b, c in zip(together[key], alone[key], on_cuda[key], strict=True):
+            assert np.array_equal(a.values, b.values) and np.array_equal(a.values, c.values)
+        assert on_cuda[key][0].device == "cuda"
+        # Two draws within an episode continue one stream; they are not the same draw.
+        assert not np.array_equal(together[key][0].values, together[key][1].values)
+    # Different episodes, tasks and suites draw differently.
+    assert not np.array_equal(
+        together[("libero_goal", 3, 0)][0].values, together[("libero_goal", 3, 1)][0].values
+    )
+    assert not np.array_equal(
+        together[("libero_goal", 0, 0)][0].values, together[("libero_goal", 3, 0)][0].values
+    )
+    ns_seed = _script_namespace_seed()
+    assert ns_seed("libero_goal", 3, 7) != ns_seed("libero_10", 3, 7)
+
+
+def _script_namespace_seed() -> Any:
+    from test_vla_verify import _script_namespace
+
+    return _script_namespace(CLOSED_LOOP_SCRIPT)["episode_noise_seed"]
+
+
+def test_noise_outside_a_seeded_episode_is_refused(monkeypatch):
+    import sys
+    import types
+
+    from test_vla_verify import _script_namespace
+
+    monkeypatch.setitem(sys.modules, "torch", _fake_torch())
+    ns = _script_namespace(CLOSED_LOOP_SCRIPT)
+
+    class VLAFlowMatching:
+        pass
+
+    lerobot_eval = types.SimpleNamespace(run_one=lambda *a, **k: None, rollout=lambda **k: None)
+    ns["seed_episode_noise"](lerobot_eval, types.SimpleNamespace(VLAFlowMatching=VLAFlowMatching))
+    with pytest.raises(RuntimeError, match="outside a seeded episode"):
+        VLAFlowMatching().sample_noise((1, 2), "cpu")
+    with pytest.raises(RuntimeError, match="needs its task and one seed"):
+        lerobot_eval.rollout(seeds=[1])
+
+
+def test_every_child_draws_its_noise_per_episode():
+    body = CLOSED_LOOP_SCRIPT[CLOSED_LOOP_SCRIPT.index("def run_child(spec):") :]
+    body = body[: body.index("\ndef ")]
+    assert "seed_episode_noise(lerobot_eval, modeling_smolvla)" in body
+    # Installed before the progress watcher, whatever the side.
+    assert body.index("seed_episode_noise(") < body.index("watch_episodes(")
+
+
+def _listing_with(**over: Any) -> dict[str, Any]:
+    return {**listing(), **over}
+
+
+def test_a_reference_made_on_another_egl_device_is_reused_and_passes(tmp_path):
+    def egl(device: str) -> dict[str, Any]:
+        variables = {"MUJOCO_GL": "egl", "PYOPENGL_PLATFORM": "egl", "MUJOCO_EGL_DEVICE_ID": device}
+        return _listing_with(render={"variables": variables, "probe": {}})
+
+    tree = make_tree(tmp_path)
+    first = run_vla_verify(request(tree, ok_offline(), _sim(tasks=egl("0"))))
+    assert first.status is Status.PASSED
+    sim = _sim(tasks=egl("1"))
+    second = run_vla_verify(request(tree, ok_offline(), sim))
+    assert second.manifest["closed_loop"]["reference_run"]["source"] == "reused"
+    assert _sides(sim) == ["candidate"]
+    assert second.status is Status.PASSED, second.manifest["checks"]
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"gl": {"gl_vendor": "Mesa", "gl_renderer": "llvmpipe (LLVM 15.0.7, 256 bits)"}},
+        {"libero_assets_sha256": "c" * 64},
+        {"threads_per_child": 8},
+    ],
+    ids=["renderer", "assets", "threads_per_child"],
+)
+def test_a_host_that_would_run_the_reference_differently_misses_the_cache(tmp_path, over):
+    tree = make_tree(tmp_path)
+    run_vla_verify(request(tree, ok_offline(), _sim()))
+    sim = _sim(tasks=_listing_with(**over))
+    second = run_vla_verify(request(tree, ok_offline(), sim))
+    assert second.manifest["closed_loop"]["reference_run"]["source"] == "run"
+    assert _sides(sim) == ["reference", "candidate"]
+    assert len(_cache_files()) == 2
+
+
+def test_the_protocol_records_the_noise_rule_the_renderer_and_the_assets(tmp_path):
+    tree = make_tree(tmp_path)
+    result = run_vla_verify(request(tree, ok_offline(), _sim()))
+    protocol = result.manifest["closed_loop"]["protocol"]
+    assert protocol["noise_rule"] == vla_verify.NOISE_RULE
+    assert protocol["listing_gl_renderer"] == "NVIDIA Tesla T4/PCIe/SSE2"
+    assert protocol["libero_assets_sha256"] == "a" * 64
+
+
+def test_the_listing_plans_the_threads_as_rollouts_does():
+    body = CLOSED_LOOP_SCRIPT[CLOSED_LOOP_SCRIPT.index("def list_tasks(spec):") :]
+    body = body[: body.index("\ndef ")]
+    assert "child_count(units, cpu_count(), memory_bytes())" in body
+    assert '"gl": gl_strings()' in body
+    assert "tree_sha256(assets)" in body
+
+
+def test_the_asset_digest_reads_every_files_path_and_bytes(tmp_path):
+    from test_vla_verify import _script_namespace
+
+    digest = _script_namespace(CLOSED_LOOP_SCRIPT)["tree_sha256"]
+    root = tmp_path / "assets"
+    (root / "scenes").mkdir(parents=True)
+    (root / "scenes" / "a.xml").write_bytes(b"<mujoco/>")
+    (root / "b.obj").write_bytes(b"v 0 0 0")
+    base = digest(str(root))
+    assert digest(str(root)) == base
+    (root / "b.obj").write_bytes(b"v 0 0 1")
+    changed = digest(str(root))
+    assert changed != base
+    (root / "b.obj").rename(root / "c.obj")
+    assert digest(str(root)) not in (base, changed)
+
+
+def test_the_parallel_limitation_names_both_sides_packing(tmp_path):
+    tree = make_tree(tmp_path)
+    result = run_vla_verify(request(tree, ok_offline(), _sim()))
+    (said,) = [t for t in result.manifest["limitations"] if "spread across" in t]
+    assert "the reference side" in said and "the candidate side" in said
+    assert "its own process" not in said
+
+
+def test_a_failed_write_leaves_no_partial_file(tmp_path, monkeypatch):
+    fields, report, start = _record_parts()
+    real_replace = os.replace
+
+    def failing_replace(src, dst):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(vla_verify._os, "replace", failing_replace)
+    path, why = store_reference(fields, report, None, start, root=tmp_path)
+    assert path is None and "could not be written" in why and "No space left" in why
+    assert list(tmp_path.iterdir()) == []
+    monkeypatch.setattr(vla_verify._os, "replace", real_replace)
+    path, why = store_reference(fields, report, None, start, root=tmp_path)
+    assert why is None and [p.name for p in tmp_path.iterdir()] == [path.name]
+
+
+def test_the_offline_block_names_the_candidates_calls_by_what_served_them(tmp_path):
+    result = run_vla_verify(request(make_tree(tmp_path), ok_offline(), _sim()))
+    offline = result.manifest["offline"]
+    assert offline["candidate_policy_calls"] == 2 and "onnx_calls" not in offline

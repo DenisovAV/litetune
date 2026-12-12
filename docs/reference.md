@@ -4,7 +4,9 @@
 
 **Linux, macOS on Apple Silicon or Windows on x64**, Python 3.10–3.12 — with
 an LLM's `convert litertlm` needing Linux x86_64 or an Apple Silicon Mac, for the reason below,
-and `convert onnx` and `verify` of its folders Python 3.11 or newer (the ceilings are below).
+and `convert onnx` and `verify` of its folders Python 3.11 or newer (the ceilings are below);
+a robot policy's stages need Python 3.12 or newer
+([Python versions](#python-versions)).
 The pinned wheels set the minimums. On Linux: glibc 2.27 for `convert litertlm`,
 `verify` of a `.litertlm` and `towers` (`litert-lm-api` and `litert-converter` are
 `manylinux_2_27`), and 2.28 for `convert onnx` and `verify` of its folders (`onnxruntime`
@@ -134,9 +136,10 @@ share one.
   `XDG_CACHE_HOME` when set). Today it holds one thing: `vla-reference/`, the float policy's
   side of a VLA closed-loop `verify` in LIBERO, one JSON file per key. A complete reference side
   is written there before the candidate side starts, and a later `verify` with the same key
-  (the policy's and processors' digests, the LIBERO protocol and tasks, the simulation
-  environment's pins, the rendering backend, the reference's device, the closed-loop code) runs
-  the candidate side only. The manifest's `closed_loop.reference_run` says whether the reference
+  (the policy's and processors' digests, the LIBERO protocol and tasks, the rule the policy's
+  noise is drawn by, the simulation environment's pins, a digest of LIBERO's asset files, the
+  rendering backend and the GL renderer this host reports, the reference's device and, on a CPU,
+  the threads each of its processes gets, the closed-loop code) runs the candidate side only. The manifest's `closed_loop.reference_run` says whether the reference
   ran or was reused, from which file, made when and where. litetune never deletes an entry;
   remove the folder to measure the reference again.
 
@@ -370,7 +373,7 @@ why there are five and not two.
 | **0** | passed | passed | passed |
 | **1** | failed: the converted model failed its smoke check (for rows that give a schema, on the constrained run too: replies that all conform to the schema but fail a liveness check), cost more than the threshold you set, or failed a gate (a decision's agreement, abstain rule or certifiable abstain threshold; an embedding file's gate) | failed | failed |
 | **2** | inconclusive: the measurement cannot tell | — | **the default** |
-| **3** | nothing established: no labelled data, or a difference that cannot be attributed | — | carried in |
+| **3** | nothing established: no labelled data, a difference that cannot be attributed, or for a robot policy no task-success result (no closed loop on this host or dataset, or a reference at the floor) | — | carried in |
 | **4** | could not check — a harness fault (a float twin that disagrees with the reference among them; a constrained run with a reply that is not a JSON value the schema accepts, since LiteRT-LM 0.20 reports no finish reason and a reply cut short cannot be told apart from one the constraint did not hold), a bad command line, or a refused request | same | same |
 
 **4 is not a failure of the model.** It means no answer could be obtained: a

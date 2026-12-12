@@ -4773,11 +4773,13 @@ action` against the float policy it came from. The split is `prepare --data lero
 --seed 0` at the dataset's commit `a1aaacb7`: 40 tasks, 1,340 training episodes, 353 held out.
 The policy was trained by LeRobot on all of `lerobot/libero`, held-out episodes included, so this
 measures conversion, not a fine-tune litetune ran. Runs of 2026-12-10 to 2026-12-12, litetune
-from a development build of this change (the manifests say 0.11.1), lerobot 0.7.0, torch 2.15.0,
-ai-edge-litert 2.3.0.
+from a development build of this change (the manifests say 0.11.1). Conversion in the
+`vla-litert-export` environment: litert-torch 0.10.0, torch 2.14.1, ai-edge-quantizer 0.10.1,
+ai-edge-litert 2.3.0; verify with lerobot 0.7.0, torch 2.15.0, ai-edge-litert 2.3.0.
 
-The three files the closed loop ran are byte for byte the files converted and verified offline on
-the Mac below (the same sha256 for each).
+The three files the closed loop ran have the same sha256 as the files converted on the Mac
+below. fp32 and int8 were verified offline there; int4 was not run on the Metal GPU, and the
+Mac CPU's int4 run was of an earlier conversion, not of this file.
 
 ### Task success in LIBERO
 
@@ -4786,9 +4788,10 @@ side, from LIBERO's initial states with a hard reset, batch 1, episode *i* of ea
 `0 + i`; the two cameras rendered at 256 × 256, the size the checkpoint's `config.json`
 declares. Episodes are paired by suite, task, episode and seed, and the difference is the
 paired (McNemar) one with its 95 % interval. The reference is the float policy in float32 (AMP
-and TF32 off) on CUDA, one NVIDIA A100 40 GB, four suite processes of three threads; the
-candidate serves `sample_actions` through ai-edge-litert's CompiledModel on the CPU accelerator
-alone, three threads per process, forty processes on one 128-vCPU x86-64 host. Everything else
+and TF32 off) on CUDA, one NVIDIA A100 40 GB, in four processes of three threads with the 40
+tasks spread across them; the candidate serves `sample_actions` through ai-edge-litert's
+CompiledModel on the CPU accelerator alone, in forty processes of three threads on one 128-vCPU
+x86-64 host. Everything else
 in the loop is LeRobot's on both sides (hf-libero 0.1.5, mujoco 3.8.1), and both rendered with
 OSMesa (llvmpipe). The reference side ran once, on the GPU machine, went into litetune's reference
 cache, and was reused by all three candidate runs; each manifest's
@@ -4816,8 +4819,10 @@ candidate completed:
 - **int4 breaks the policy.** It lost in every suite, and 55.5 % of its episodes ran to the
   step limit, against 17.25 % of the reference's (fp32 18.0 %, int8 15.0 %). The file is the
   LLM's int4 rules (blocks of 32, embeddings int8) plus int8 channelwise for the 66 fully
-  connected weights 32 does not divide; on random inputs at conversion it was already 2.02 max,
-  0.148 mean off the float graph in normalised action units.
+  connected weights 32 does not divide. Its parity check at conversion, on four random inputs
+  in normalised action units, was already 2.02 max off the float graph: mean 0.148 where it was
+  converted again on the Linux GPU machine (twelve threads, the same bytes), 0.156 on the Mac
+  (one thread).
 - **verify said `passed` for all three.** No `--max-conversion-cost` was set, so the gate
   could not be checked, and `passed` meant task success was measured on both sides. These
   runs predate the warning this release adds: `verify` now prints a resolved cost such as
@@ -4827,14 +4832,18 @@ candidate completed:
 Offline, in the same runs, on the first 2 held-out episodes (11 action chunks, the same frames
 and noise on both sides, LiteRT on the 128-vCPU host's CPU), mean / max |Δ| of the actions in
 normalised units: fp32 6.9e-7 / 9.1e-6, int8 0.0162 / 2.03, int4 0.124 / 2.04. Offline |Δ| has
-no threshold; the closed loop is the measurement `verify` gates on.
+no threshold; the closed loop is the measurement `verify` gates on. The same int8 file's largest
+difference depends on the CPU that ran it: 0.18 on the Mac's CPU on one thread (below), 2.02 and
+2.03 on the two x86-64 hosts (16 and 128 vCPUs), with means of 0.014, 0.014 and 0.016.
 
 ### The same files on a Mac: CPU and Metal GPU
 
-Offline `verify` on an Apple M5 Pro against the float policy in torch on the CPU, the same 2
+Offline `verify` of `lerobot/smolvla_libero`'s files on an Apple M5 Pro against the float policy
+in torch on the CPU, the same 2
 held-out episodes and 11 chunks; the CPU runs LiteRT on one thread (this CPU has SME2, see
-[Which runtime each version measures on](docs/reference.md#which-runtime-each-version-measures-on)), the GPU in float32 (verify
-asks for it: the GPU's float16 default moved the actions by up to 1.88 on random inputs). Mean /
+[Which runtime each version measures on](docs/reference.md#which-runtime-each-version-measures-on)), the GPU in float32. verify
+asks for float32 because on the fp32 file, with three random inputs, the GPU's float16 default
+differed from LiteRT on one CPU thread by up to 1.88 (mean 0.24) over the action columns. Mean /
 max |Δ|, normalised units:
 
 | recipe | file | CPU | Metal GPU |
@@ -4842,14 +4851,15 @@ max |Δ|, normalised units:
 | fp32 | 1,579 MB | 6.8e-7 / 7.7e-6 | 7.1e-7 / 6.8e-6, fully accelerated |
 | fp16 (`weight_only_wf16_fc_afp32`) | 890 MB | 9.0e-5 / 9.0e-4 | 9.0e-5 / 9.0e-4, fully accelerated |
 | int8 (`dynamic_wi8_flat16_afp32`) | 437 MB | 0.014 / 0.18 | 0.0065 / 0.10, fully accelerated |
-| int4 (`dynamic_wi4b32_fb8_emb8_afp32`) | 282 MB | not run on this file | does not run: the process dies while the delegate builds (exit −11) |
+| int4 (`dynamic_wi4b32_fb8_emb8_afp32`) | 282 MB | not run on this file | not run on the Metal GPU yet |
 
 The fp16 and int8 recipes are the VLA path's own, one file for every backend: the GPU delegate
 refuses the LLM path's fp16 for its float16 embedding table and the LLM path's int8
 (`dynamic_wi8_afp32`) for its dynamic-int8 fully connected ops that take a 3-D input to a 2-D
 output, so the VLA fp16 keeps the embedding float32 and the VLA int8 gives those weights float16.
-`--backend npu` on this Mac is refused with the runtime's own error ("Some ops are not
-accelerated"). No phone, Jetson or NPU has run a VLA file.
+`--backend npu` on this Mac was refused with the runtime's own error ("Some ops are not
+accelerated"), on an int8 file of the LLM path's recipe (`dynamic_wi8_afp32`); the VLA recipes'
+files were not tried there. No phone, Jetson or NPU has run a VLA file.
 
 ### Rendered at 360 × 360 first
 
@@ -4880,6 +4890,9 @@ ones at the declared size.
 - The reused reference was made in another run on another machine: a float policy on CUDA can
   give different episodes from one run to the next, and the candidates' random draws are not the
   reference's.
-- The episodes ran in several processes on each side, each seeding torch itself, so the
-  policies' noise draws are not those of one process running every suite; the start states and
-  seeds are the same.
+- These runs drew the policies' flow-matching noise from each process's own generator, seeded
+  once per process, so an episode's noise depended on which episodes its process ran before it,
+  and the reference and the candidate, packed differently, did not draw the same noise for the
+  same episode. `verify` now draws it per episode, from the episode's suite, task and seed, the
+  same on both sides; these numbers were not taken that way. The start states and seeds were the
+  same on both sides.

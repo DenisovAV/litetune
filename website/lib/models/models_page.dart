@@ -6,8 +6,9 @@ import '../landing/sections/site_footer.dart';
 import '../theme/brand.dart';
 import 'embedding_models.dart';
 import 'llm_models.dart';
+import 'robot_models.dart';
 
-/// The two halves of `/models`, each a route of its own.
+/// The three tabs of `/models`, each a route of its own.
 ///
 /// The site builds in `static` mode with no client components, so the switch
 /// between them cannot be a tab that swaps content in the browser. It is two
@@ -25,6 +26,11 @@ enum ModelsTab {
     path: '/models/embeddings',
     label: 'Embeddings',
     heading: 'Embedding models fine-tuned and checked with litetune',
+  ),
+  robots(
+    path: '/models/robots',
+    label: 'Robots',
+    heading: 'Robot policies converted and checked with litetune',
   );
 
   const ModelsTab({
@@ -59,7 +65,8 @@ class ModelsPage extends StatelessComponent {
 
   static const intro =
       'Each model here was converted with litetune and compared with its '
-      'float reference on held-out data. A card says what the model is, which '
+      'float reference on held-out data or, for a robot policy, in a '
+      'simulator. A card says what the model is, which '
       'checkpoint the run used and where it has run, and links to the section '
       'that measured it.';
 
@@ -79,6 +86,7 @@ class ModelsPage extends StatelessComponent {
           switch (tab) {
             ModelsTab.llm => const LlmModels(),
             ModelsTab.embeddings => const EmbeddingModels(),
+            ModelsTab.robots => const RobotModels(),
           },
         ]),
       ]),

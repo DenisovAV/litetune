@@ -6,7 +6,7 @@
 models such as Gemma and Qwen (full or LoRA) for on-device use, converts them to
 `.litertlm` for LiteRT-LM on native devices — a whole model or a small LoRA file on
 a shared base — or to folders onnxruntime-genai loads, and checks the converted
-model against the float model it came from, on CPU, GPU and NPU.**
+model against the float model it came from, on CPU, GPU and NPU. A SmolVLA robot policy goes the same way, to LiteRT or ONNX, checked on its actions and on the tasks it completes in a simulator.**
 
 ![Terminal recording: litetune prepare, tune, convert and verify on google/gemma-3-270m-it, ending with the converted model checked against the float model](https://raw.githubusercontent.com/DenisovAV/litetune/main/website/web/images/litetune-0.9.1-demo.gif)
 
@@ -38,8 +38,8 @@ Where each stage runs:
 | `verify` of a `.litertlm` | yes | yes | yes | 3.10–3.12 |
 | `convert onnx` | yes | yes | yes | 3.11–3.14 |
 | `verify` of an ONNX folder | yes | yes | yes | 3.11–3.12; 3.13 on Linux x86_64 only |
-| a robot policy (SmolVLA): `prepare`, `tune`, `convert onnx`, `verify` offline | x86_64; ARM not run | yes; `tune` not run there | not run | 3.12–3.13; run on 3.12 |
-| a robot policy: `convert litertlm` | x86_64 only | yes | no | 3.12–3.13; run on 3.12 |
+| a robot policy (SmolVLA): `convert litertlm` | x86_64 only | yes | no | 3.12–3.13; run on 3.12 |
+| a robot policy: `prepare`, `tune`, `convert onnx`, `verify` offline | x86_64; ARM not run | yes; `tune` not run there | not run | 3.12–3.13; run on 3.12 |
 | a robot policy: `verify` in LIBERO's simulator | x86_64 only | no | no | 3.12–3.13; run on 3.12 |
 
 No stage that builds an environment runs on an Intel Mac, a 32-bit Python, an
@@ -66,7 +66,8 @@ model all five. Each is separate because each fails differently, and a single
 - **prepare** — validate the data and make a reproducible train/held-out split
 - **tune** — LoRA or full fine-tuning, with the wiring the export needs
 - **convert** — checkpoint to `.litertlm` (`convert litertlm`) or to an onnxruntime-genai
-  folder (`convert onnx`), across quantization recipes
+  folder (`convert onnx`), across quantization recipes; a robot policy to a LiteRT file or an
+  ONNX graph
 - **verify** — compare the converted model with its float reference before you ship
 - **bundle** — package the artifact with what was measured about it
 
@@ -156,6 +157,9 @@ What each path accepts, as the code stands; the columns and the conditions are e
 | LFM2.5 350M | [yes][measurements/liquidai-lfm25] | yes | yes | attention only | no | no | no |
 | LFM2.5 1.2B Instruct | no | yes | yes | attention only | no | no | no |
 
+A robot policy is not a language model: what each path takes for SmolVLA is under
+[Robot policies: SmolVLA][models/robot-policies-smolvla].
+
 ## Docs
 
 - [Your data][data]: the row format, what `prepare` checks, and the held-out split
@@ -169,7 +173,7 @@ What each path accepts, as the code stands; the columns and the conditions are e
 
 ## Status
 
-> Measured end to end on thirteen language models and on EmbeddingGemma 2, and a robot policy, SmolVLA, converted and measured in LIBERO's simulator, all in [MEASUREMENTS.md][measurements];
+> Measured end to end on thirteen language models and on EmbeddingGemma 2; a robot policy, SmolVLA, converted and measured in LIBERO's simulator; all in [MEASUREMENTS.md][measurements];
 > which ones, and the conditions Qwen 3.5, Gemma 4 and LFM2.5 carry: [Limitations][limitations/limits-on-the-numbers].
 
 ## Contributing
@@ -253,6 +257,7 @@ anchor, so here is where each one is now:
 [models/embeddinggemma-2-on-images]: https://github.com/DenisovAV/litetune/blob/main/docs/models.md#embeddinggemma-2-on-images
 [models/gemma-4-e2b-tuned-on-pictures]: https://github.com/DenisovAV/litetune/blob/main/docs/models.md#gemma-4-e2b-tuned-on-pictures
 [models/language-models]: https://github.com/DenisovAV/litetune/blob/main/docs/models.md#language-models
+[models/robot-policies-smolvla]: https://github.com/DenisovAV/litetune/blob/main/docs/models.md#robot-policies-smolvla
 [reference]: https://github.com/DenisovAV/litetune/blob/main/docs/reference.md
 [reference/exit-codes]: https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#exit-codes
 [reference/install-in-detail]: https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#install-in-detail

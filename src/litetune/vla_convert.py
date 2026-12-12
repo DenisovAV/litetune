@@ -627,12 +627,18 @@ def parity_verdict(recipe: str, parity: Any, interface: Mapping[str, Any]) -> Ch
     )
 
 
+# Weights of the fp32 graph an int8 graph may keep in float: none. A weight quantize_dynamic is
+# shown not to take would be named here, with the reason.
+FLOAT_WEIGHTS_ALLOWED: tuple[str, ...] = ()
+
+
 def audit_verdict(recipe: str, audit: Any) -> Check:
     """The written file's operators and weights against the recipe. int8 must hold INT8
     initializers and MatMulInteger nodes, what `quantize_dynamic` writes for a QInt8 MatMul
-    (measured on smolvla_base, 2026-12-08: 216 INT8 initializers, 108 MatMulInteger); a file
-    without both is the failure arXiv 2609.14146 found in another tool. fp32 with any
-    quantization operator is the converse."""
+    (measured on smolvla_base, 2026-12-08: 216 INT8 initializers, 108 MatMulInteger), and every
+    weight of the fp32 graph a MatMul or Gemm reads must be one of them (`weight_coverage`), but
+    those `FLOAT_WEIGHTS_ALLOWED` names; a file without them is the failure arXiv 2609.14146 found
+    in another tool. fp32 with any quantization operator is the converse."""
     name = AUDIT_CHECK.format(recipe=recipe)
     if not isinstance(audit, dict):
         return Check.unchecked(name, "the script's answer has no dtype audit")
@@ -655,6 +661,21 @@ def audit_verdict(recipe: str, audit: Any) -> Check:
             f"(initializers: {shown}; {quant} quantization operator(s) in all)",
             observed=dict(audit),
         )
+    if recipe == "int8":
+        expected, left = audit.get("quantizable_weights"), audit.get("float_weights")
+        if not (_count(expected) and expected > 0 and isinstance(left, list)):
+            return Check.unchecked(
+                name, "the dtype audit does not say which of the fp32 graph's weights it quantized"
+            )
+        left = [w for w in left if w not in FLOAT_WEIGHTS_ALLOWED]
+        if left:
+            shown_left = ", ".join(map(str, left[:5])) + (" ..." if len(left) > 5 else "")
+            return Check.failed(
+                name,
+                f"requested int8, and {len(left)} of the fp32 graph's {expected} MatMul/Gemm "
+                f"weights are still float: {shown_left}",
+                observed=dict(audit),
+            )
     if recipe == "fp32" and quant > 0:
         return Check.failed(
             name,
@@ -1428,6 +1449,35 @@ def audit(path):
             "nodes": sum(ops.values())}
 
 
+def weight_coverage(src, path):
+    """Each weight of the fp32 graph that quantize_dynamic can quantize -- a MatMul's or Gemm's
+    second input that is an initializer -- and whether the int8 graph holds it as an INT8
+    initializer a MatMulInteger reads: `<weight>_quantized`, or `<weight>_Transposed_quantized`
+    for a Gemm with transB (what onnxruntime 1.32.0 wrote for smolvla_base's state_proj,
+    2026-12-08), with no MatMul or Gemm still reading the float weight."""
+    import onnx
+
+    fp32 = onnx.load(str(src), load_external_data=False)
+    int8 = onnx.load(str(path), load_external_data=False)
+    initializers = {t.name for t in fp32.graph.initializer}
+    weights = sorted({n.input[1] for n in all_nodes(fp32)
+                      if n.op_type in ("MatMul", "Gemm") and len(n.input) > 1
+                      and n.input[1] in initializers})
+    written = {t.name: t.data_type for t in int8.graph.initializer}
+    readers = {}
+    for node in all_nodes(int8):
+        for name in node.input:
+            readers.setdefault(name, set()).add(node.op_type)
+    left = []
+    for weight in weights:
+        quantized = [q for q in (f"{weight}_quantized", f"{weight}_Transposed_quantized")
+                     if written.get(q) == onnx.TensorProto.INT8
+                     and "MatMulInteger" in readers.get(q, ())]
+        if not quantized or readers.get(weight, set()) & {"MatMul", "Gemm"}:
+            left.append(weight)
+    return {"quantizable_weights": len(weights), "float_weights": left}
+
+
 def recipe_answer(spec, recipe, np, names, probes, refs, action_dim):
     from pathlib import Path
 
@@ -1442,7 +1492,9 @@ def recipe_answer(spec, recipe, np, names, probes, refs, action_dim):
         phase("quantize", lambda: quantize(src, path))
     block = phase("parity", lambda: parity(np, path, names, probes, refs, spec["seed"],
                                            action_dim))
-    return {"ok": True, "parity": block, "dtype_audit": phase("audit", lambda: audit(path)),
+    return {"ok": True, "parity": block,
+            "dtype_audit": phase("audit", lambda: {
+                **audit(path), **(weight_coverage(src, path) if recipe == "int8" else {})}),
             "seconds": time.time() - started}
 
 

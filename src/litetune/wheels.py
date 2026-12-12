@@ -1592,53 +1592,6 @@ _RELEASES = (
             "onnxscript-0.7.2.tar.gz",
         ),
     ),
-    # envs.VLA_CUDA's and envs.VLA_SIM_CUDA's nvidia-* pins (torch 2.15.0's CUDA 13.2 libraries;
-    # nvidia-curand and nvidia-nvjitlink are on record above), read 2026-12-09.
-    Release(
-        "nvidia-cuda-runtime==13.2.86",
-        "https://pypi.org/pypi/nvidia-cuda-runtime/13.2.86/json",
-        files=(
-            "nvidia_cuda_runtime-13.2.86-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
-            "nvidia_cuda_runtime-13.2.86-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
-            "nvidia_cuda_runtime-13.2.86-py3-none-win_amd64.whl",
-        ),
-    ),
-    Release(
-        "nvidia-cuda-nvrtc==13.2.86",
-        "https://pypi.org/pypi/nvidia-cuda-nvrtc/13.2.86/json",
-        files=(
-            "nvidia_cuda_nvrtc-13.2.86-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl",
-            "nvidia_cuda_nvrtc-13.2.86-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
-            "nvidia_cuda_nvrtc-13.2.86-py3-none-win_amd64.whl",
-        ),
-    ),
-    Release(
-        "nvidia-cublas==13.4.1.3",
-        "https://pypi.org/pypi/nvidia-cublas/13.4.1.3/json",
-        files=(
-            "nvidia_cublas-13.4.1.3-py3-none-manylinux_2_27_aarch64.whl",
-            "nvidia_cublas-13.4.1.3-py3-none-manylinux_2_27_x86_64.whl",
-            "nvidia_cublas-13.4.1.3-py3-none-win_amd64.whl",
-        ),
-    ),
-    Release(
-        "nvidia-cudnn-cu13==9.26.0.51",
-        "https://pypi.org/pypi/nvidia-cudnn-cu13/9.26.0.51/json",
-        files=(
-            "nvidia_cudnn_cu13-9.26.0.51-py3-none-manylinux_2_27_aarch64.whl",
-            "nvidia_cudnn_cu13-9.26.0.51-py3-none-manylinux_2_27_x86_64.whl",
-            "nvidia_cudnn_cu13-9.26.0.51-py3-none-win_amd64.whl",
-        ),
-    ),
-    Release(
-        "nvidia-cufft==12.2.0.57",
-        "https://pypi.org/pypi/nvidia-cufft/12.2.0.57/json",
-        files=(
-            "nvidia_cufft-12.2.0.57-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
-            "nvidia_cufft-12.2.0.57-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
-            "nvidia_cufft-12.2.0.57-py3-none-win_amd64.whl",
-        ),
-    ),
     # envs.VLA_LITERT_EXPORT's (those not already above), read 2026-12-09.
     Release(
         "torch==2.14.1",

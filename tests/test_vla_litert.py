@@ -140,7 +140,42 @@ QUANTIZED: dict[str, dict[str, int]] = {"int8": {"INT8": 400}, "int4": {"INT4": 
 BLOCKS: dict[str, dict[str, int]] = {"int4": {"INT4": 231}}
 
 
+# What `weight_audit` read off the files lerobot/smolvla_libero converted to on 2026-12-10
+# (Apple M5 Pro, the nine rewrites): [op, dtype, quantized, blockwise, unaligned, flattening, n].
+WEIGHTS: dict[str, list[list[Any]]] = {
+    "fp32": [
+        ["EMBEDDING_LOOKUP", "FLOAT32", False, False, False, False, 1],
+        ["FULLY_CONNECTED", "FLOAT32", False, False, False, False, 211],
+        ["FULLY_CONNECTED", "FLOAT32", False, False, False, True, 20],
+        ["FULLY_CONNECTED", "FLOAT32", False, False, True, False, 64],
+        ["FULLY_CONNECTED", "FLOAT32", False, False, True, True, 2],
+    ],
+    "fp16": [
+        ["EMBEDDING_LOOKUP", "FLOAT32", False, False, False, False, 1],
+        ["FULLY_CONNECTED", "FLOAT16", False, False, False, False, 211],
+        ["FULLY_CONNECTED", "FLOAT16", False, False, False, True, 20],
+        ["FULLY_CONNECTED", "FLOAT16", False, False, True, False, 64],
+        ["FULLY_CONNECTED", "FLOAT16", False, False, True, True, 2],
+    ],
+    "int8": [
+        ["EMBEDDING_LOOKUP", "INT8", True, False, False, False, 1],
+        ["FULLY_CONNECTED", "FLOAT16", False, False, False, True, 20],
+        ["FULLY_CONNECTED", "FLOAT16", False, False, True, True, 2],
+        ["FULLY_CONNECTED", "INT8", True, False, False, False, 211],
+        ["FULLY_CONNECTED", "INT8", True, False, True, False, 64],
+    ],
+    "int4": [
+        ["EMBEDDING_LOOKUP", "INT8", True, False, False, False, 1],
+        ["FULLY_CONNECTED", "INT4", True, True, False, False, 211],
+        ["FULLY_CONNECTED", "INT4", True, True, False, True, 20],
+        ["FULLY_CONNECTED", "INT8", True, False, True, False, 64],
+        ["FULLY_CONNECTED", "INT8", True, False, True, True, 2],
+    ],
+}
+
+
 def _audit(recipe: str) -> dict[str, Any]:
+    weights = [list(row) for row in WEIGHTS.get(recipe, [])]
     if recipe not in AUDITS:
         # A recipe given by its toolchain name: as the precision its weights are written in.
         recipe = "int4" if vla_litert.EXPECTED_WEIGHTS.get(recipe) == "INT4" else "int8"
@@ -156,6 +191,7 @@ def _audit(recipe: str) -> dict[str, Any]:
         "operators": 400,
         "subgraphs": 1,
         "file_bytes": 1000,
+        "weights": weights,
     }
 
 
@@ -558,6 +594,47 @@ def test_a_file_whose_weights_contradict_its_recipe_fails_and_is_not_published(
 @pytest.mark.parametrize("recipe", ["fp32", "fp16", "int8", "int4"])
 def test_each_precisions_honest_file_passes_the_audit(recipe):
     assert audit_verdict(recipe, _audit(recipe)).outcome is Outcome.PASSED
+
+
+@pytest.mark.parametrize(
+    "recipe, row, value, said",
+    [
+        # One aligned weight left float32 among int4 blocks: one quantized constant of the right
+        # type is no longer enough.
+        ("int4", 1, ["FULLY_CONNECTED", "FLOAT32", False, False, False, False, 1], "FLOAT32"),
+        ("int4", 3, ["FULLY_CONNECTED", "INT4", True, True, True, False, 64], "(unaligned)"),
+        ("int8", 1, ["FULLY_CONNECTED", "INT8", True, False, False, True, 20], "(flattening)"),
+        ("int8", 0, ["EMBEDDING_LOOKUP", "FLOAT32", False, False, False, False, 1], "EMBEDDING"),
+        ("fp16", 0, ["EMBEDDING_LOOKUP", "FLOAT16", False, False, False, False, 1], "EMBEDDING"),
+        ("fp16", 3, ["FULLY_CONNECTED", "FLOAT32", False, False, True, False, 64], "64 "),
+        ("fp32", 2, ["FULLY_CONNECTED", "INT8", True, False, False, True, 20], "not FLOAT32"),
+    ],
+)
+def test_each_weight_the_rules_select_is_audited(recipe, row, value, said):
+    audit = _audit(recipe)
+    audit["weights"][row] = value
+    check = audit_verdict(recipe, audit)
+    assert check.outcome is Outcome.FAILED, check.detail
+    assert said in check.detail
+
+
+def test_a_vla_recipe_without_its_weights_is_could_not_check():
+    for recipe in ("fp32", "fp16", "int8", "int4"):
+        assert audit_verdict(recipe, {**_audit(recipe), "weights": None}).outcome is (
+            Outcome.UNCHECKED
+        )
+    # A toolchain recipe by name keeps the file-wide check.
+    assert audit_verdict("dynamic_wi8_afp32", {**_audit("int8"), "weights": None}).outcome is (
+        Outcome.PASSED
+    )
+
+
+def test_the_export_script_audits_every_weight():
+    body = EXPORT_SCRIPT[EXPORT_SCRIPT.index("def weight_audit(path, block):") :]
+    body = body[: body.index("\ndef ")]
+    # Through a DEQUANTIZE to its constant, as a float16 or weight-only file holds it.
+    assert "schema.BuiltinOperator.DEQUANTIZE" in body
+    assert 'weight_audit(out, entry["weight_block"])' in EXPORT_SCRIPT
 
 
 def test_an_unreadable_audit_is_could_not_check():

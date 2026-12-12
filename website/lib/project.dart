@@ -153,6 +153,7 @@ final Map<String, List<String>> pageSources = {
   '/': ['website/lib/landing', 'website/lib/models', 'website/lib/seo.dart'],
   '/models': ['website/lib/models', 'website/lib/seo.dart'],
   '/models/embeddings': ['website/lib/models', 'website/lib/seo.dart'],
+  '/models/robots': ['website/lib/models', 'website/lib/seo.dart'],
   '/changelog': [
     'CHANGELOG.md',
     'website/lib/changelog',

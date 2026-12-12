@@ -37,6 +37,7 @@ class NotFoundPage extends StatelessComponent {
     ('/', 'litetune: what it does and how to run it'),
     (ModelsTab.llm.path, 'Language models'),
     (ModelsTab.embeddings.path, 'Embedding models'),
+    (ModelsTab.robots.path, 'Robot policies'),
     ('/measurements', 'Measurements'),
     ('/changelog', 'Changelog'),
   ];

@@ -712,6 +712,55 @@ def _counts(value: Any) -> dict[str, int] | None:
     return value
 
 
+# What each weight of a VLA recipe's file must be, by what its rules select (`definition_of`):
+# (dtype, quantized, blockwise) for a weight of `op` that is unaligned to INT4_BLOCK or not and
+# flattening or not (`weight_audit`). Read from the rules, and checked against the files
+# lerobot/smolvla_libero converted to on 2026-12-10 (298 weights each).
+def expected_weight(
+    resolved: str, op: str, unaligned: bool, flattening: bool
+) -> tuple[str, bool, bool] | None:
+    """The weight a VLA recipe must have written, or None for a recipe this table does not hold."""
+    if resolved == recipes.NO_QUANTIZATION:
+        return ("FLOAT32", False, False)
+    if resolved == VLA_FP16:
+        return ("FLOAT16", False, False) if op == "FULLY_CONNECTED" else ("FLOAT32", False, False)
+    if resolved == VLA_INT8:
+        if op == "FULLY_CONNECTED" and flattening:
+            return ("FLOAT16", False, False)
+        return ("INT8", True, False)
+    if resolved == VLA_INT4:
+        if op == "FULLY_CONNECTED" and not unaligned:
+            return ("INT4", True, True)
+        return ("INT8", True, False)
+    return None
+
+
+def weight_problems(resolved: str, weights: Any) -> list[str] | None:
+    """Each kind of weight whose dtype is not what the recipe selects, with its count; [] when
+    every weight is; None when the audit has no weights a VLA recipe can be checked against."""
+    if not isinstance(weights, list) or not weights:
+        return None
+    problems = []
+    for row in weights:
+        if not (isinstance(row, list) and len(row) == 7):
+            return None
+        op, dtype, quantized, blockwise, unaligned, flattening, count = row
+        wanted = expected_weight(resolved, op, bool(unaligned), bool(flattening))
+        if wanted is None:
+            return None
+        if (dtype, bool(quantized), bool(blockwise)) != wanted:
+            what = ", ".join(
+                [w for w, on in (("unaligned", unaligned), ("flattening", flattening)) if on]
+            )
+            problems.append(
+                f"{count} {op} weight(s){f' ({what})' if what else ''} are {dtype}"
+                f"{' quantized' if quantized else ''}{' blockwise' if blockwise else ''}, "
+                f"not {wanted[0]}{' quantized' if wanted[1] else ''}"
+                f"{' blockwise' if wanted[2] else ''}"
+            )
+    return problems
+
+
 def audit_verdict(recipe: str, audit: Any) -> Check:
     """The written file's constant tensors against the recipe it resolves to (`EXPECTED_WEIGHTS`).
 
@@ -728,6 +777,19 @@ def audit_verdict(recipe: str, audit: Any) -> Check:
         return Check.unchecked(name, "the dtype audit does not say what the file holds")
     resolved = resolve(recipe)
     shown = ", ".join(f"{k} {v}" for k, v in sorted(constants.items())) or "none"
+    if expected_weight(resolved, "FULLY_CONNECTED", False, False) is not None:
+        # A VLA recipe: every weight its rules select, not only one of each type.
+        problems = weight_problems(resolved, audit.get("weights"))
+        if problems is None:
+            return Check.unchecked(
+                name, "the dtype audit does not list the weights the recipe's rules select"
+            )
+        if problems:
+            return Check.failed(
+                name,
+                f"requested {recipe} ({resolved}): " + "; ".join(problems),
+                observed=dict(audit),
+            )
     narrow = {k: v for k, v in constants.items() if k in NARROW_DTYPES and v > 0}
     n_quantized = sum(quantized.values())
     if resolved in EXPECTED_WEIGHTS and EXPECTED_WEIGHTS[resolved] is None:
@@ -859,6 +921,8 @@ def script_spec(
                     else None
                 ),
                 "out": str(staging.out(recipe) / MODEL_FILE),
+                # The block the audit reads each weight's alignment against (`weight_audit`).
+                "weight_block": INT4_BLOCK,
             }
             for recipe in request.recipes
         ],
@@ -1902,6 +1966,58 @@ def audit(path):
             "subgraphs": subgraphs, "file_bytes": os.path.getsize(path)}
 
 
+def weight_audit(path, block):
+    """Every weight a FULLY_CONNECTED or EMBEDDING_LOOKUP op reads, as the file holds it, counted
+    by kind: [op, dtype, quantized, blockwise, unaligned, flattening, count]. A weight read through
+    a DEQUANTIZE is that DEQUANTIZE's constant input. `unaligned` is a 2-D weight whose shape[1]
+    `block` does not divide; `flattening` is a weight one of whose FULLY_CONNECTED ops takes a 3-D
+    input to a 2-D output: the selections `generated_fully_connected` makes on the float file."""
+    from ai_edge_litert import schema_py_generated as schema
+
+    def dims(tensor):
+        return [int(x) for x in tensor.ShapeAsNumpy()] if tensor.ShapeLength() else []
+
+    names = {v: k for k, v in vars(schema.TensorType).items() if not k.startswith("_")}
+    read_by = {schema.BuiltinOperator.FULLY_CONNECTED: "FULLY_CONNECTED",
+               schema.BuiltinOperator.EMBEDDING_LOOKUP: "EMBEDDING_LOOKUP"}
+    found = {}
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
+        model = schema.Model.GetRootAs(buf, 0)
+        codes = [max(model.OperatorCodes(i).BuiltinCode(),
+                     model.OperatorCodes(i).DeprecatedBuiltinCode())
+                 for i in range(model.OperatorCodesLength())]
+        for g in range(model.SubgraphsLength()):
+            sub = model.Subgraphs(g)
+            dequantized = {}
+            for o in range(sub.OperatorsLength()):
+                op = sub.Operators(o)
+                if codes[op.OpcodeIndex()] == schema.BuiltinOperator.DEQUANTIZE:
+                    dequantized[op.Outputs(0)] = op.Inputs(0)
+            for o in range(sub.OperatorsLength()):
+                op = sub.Operators(o)
+                kind = read_by.get(codes[op.OpcodeIndex()])
+                if kind is None or op.InputsLength() < 2 or op.Inputs(1) < 0:
+                    continue
+                index = dequantized.get(op.Inputs(1), op.Inputs(1))
+                weight = sub.Tensors(index)
+                if weight.Buffer() <= 0:
+                    continue
+                q = weight.Quantization()
+                quantized = q is not None and (q.ScaleLength() > 0 or q.DetailsType() != 0)
+                blockwise = bool(quantized and q.DetailsType()
+                                 == schema.QuantizationDetails.BlockwiseQuantization)
+                shape = dims(weight)
+                flattening = (kind == "FULLY_CONNECTED"
+                              and len(dims(sub.Tensors(op.Inputs(0)))) == 3
+                              and len(dims(sub.Tensors(op.Outputs(0)))) == 2)
+                entry = found.setdefault((g, index), [
+                    kind, names.get(weight.Type(), f"TYPE_{weight.Type()}"), quantized, blockwise,
+                    len(shape) == 2 and shape[1] % block != 0, False])
+                entry[5] = entry[5] or flattening
+    counts = collections.Counter(tuple(v) for v in found.values())
+    return [[*k, n] for k, n in sorted(counts.items(), key=str)]
+
+
 def quantizer_recipe(rules):
     """What `Quantizer.load_quantization_recipe` takes for `rules`, as export_lib.quantize_model
     reads it (litert-torch 0.10.0): a rules file by its path, else the quantizer's own recipe
@@ -2009,7 +2125,9 @@ def recipe_answer(spec, entry, np, probes, refs, action_dim):
         quantize_seconds = time.time() - began
     block = phase("parity", lambda: parity(np, out, probes, refs, spec["seed"], action_dim,
                                            spec["threads"]))
-    return {"ok": True, "parity": block, "dtype_audit": phase("audit", lambda: audit(out)),
+    return {"ok": True, "parity": block,
+            "dtype_audit": phase("audit", lambda: {
+                **audit(out), "weights": weight_audit(out, entry["weight_block"])}),
             "seconds": time.time() - started, "quantize_seconds": quantize_seconds,
             "generated": generated}
 

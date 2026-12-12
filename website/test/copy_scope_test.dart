@@ -111,7 +111,7 @@ void main() {
     );
     expect(
       Hero.compatibility,
-      contains("Windows except an LLM's convert litertlm"),
+      contains('Windows except convert litertlm of an LLM or a robot policy'),
     );
     expect(kOperatingSystems, contains('Windows'));
     expect(WhereToRun.galleryNote, contains('Android, iOS and macOS'));
@@ -121,7 +121,8 @@ void main() {
     'the landing page counts the cards on /models rather than listing them',
     () {
       expect(WhyItExists.teaser, contains('13 language models'));
-      expect(WhyItExists.teaser, contains('1 embedding model,'));
+      expect(WhyItExists.teaser, contains('1 embedding model and'));
+      expect(WhyItExists.teaser, contains('1 robot policy,'));
       for (final model in LlmModels.measured) {
         expect(WhyItExists.teaser, isNot(contains(model.name)));
       }

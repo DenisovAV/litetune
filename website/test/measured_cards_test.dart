@@ -19,11 +19,16 @@ import 'dart:io';
 import 'package:litetune_website/models/embedding_models.dart';
 import 'package:litetune_website/models/measured_cards.dart';
 import 'package:litetune_website/models/llm_models.dart';
+import 'package:litetune_website/models/robot_models.dart';
 import 'package:litetune_website/measurements/measurements_page.dart';
 import 'package:test/test.dart';
 
 /// Every card on `/models`, both tabs.
-const allCards = [...LlmModels.measured, ...EmbeddingModels.measured];
+const allCards = [
+  ...LlmModels.measured,
+  ...EmbeddingModels.measured,
+  ...RobotModels.measured,
+];
 
 /// The page's own spelling, not a second copy of it. There used to be one
 /// here, which meant a test could agree with itself and disagree with the

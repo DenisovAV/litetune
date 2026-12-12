@@ -19,6 +19,11 @@ import '../../theme/brand.dart';
 /// `/docs/limitations` and the first on `/docs/apps`; a compatibility table that quietly
 /// drops any of them would be the exact failure the tool was built to catch.
 ///
+/// The LiteRT row is a robot policy's output (docs/formats.md, *A VLA policy*):
+/// `model.tflite` for LiteRT's CompiledModel, not a .litertlm, and an ONNX
+/// graph that is not an ONNX Runtime GenAI folder, so both are named in that
+/// row rather than in the two rows of the language-model formats.
+///
 /// The models row is cut to what was actually run, where cutting is what it
 /// takes. The
 /// qualifier names the two sizes and not "Gemma 3" because `models.py` scopes
@@ -125,8 +130,8 @@ class Formats extends StatelessComponent {
   static const models =
       'Gemma 3 (text), Gemma 4 E2B/E4B, Qwen3 0.6B/1.7B, '
       'Qwen2.5 0.5B/1.5B Instruct, Qwen3.5, MiniCPM5 1B, Granite 4.1 3B, '
-      'LFM2.5 350M/1.2B Instruct, FunctionGemma, and EmbeddingGemma 2 as a '
-      'decider';
+      'LFM2.5 350M/1.2B Instruct, FunctionGemma, EmbeddingGemma 2 as a '
+      "decider, and SmolVLA as a LiteRT file for LiteRT's CompiledModel";
 
   @override
   Component build(BuildContext context) {
@@ -138,6 +143,13 @@ class Formats extends StatelessComponent {
           Component.text(
             ' — a whole model, or a small LoRA file (.lora.tflite) on one '
             'shared .litertlm base',
+          ),
+        ]),
+        _row('LiteRT', [
+          span(classes: 'mono', [Component.text('model.tflite')]),
+          Component.text(
+            " — a robot policy (SmolVLA), one file per recipe, for LiteRT's "
+            'CompiledModel; or one ONNX graph per recipe for ONNX Runtime',
           ),
         ]),
         _row('ONNX Runtime GenAI', [

@@ -3276,6 +3276,14 @@ def run_verify(
             return run.finish(outcome.status)
         if outcome.record.get("applicable"):
             run.record(Check.passed(CONSTRAINED_CHECK, outcome.record["held"]))
+        if outcome.cost is not None:
+            said = resolved_cost_limitation(
+                outcome.cost,
+                candidate=f"the converted model {request.model.name}, constrained to the schema",
+                metric="exact match, constrained",
+            )
+            if said is not None:
+                run.limitation(said)
 
     if request.dump_rows is not None:
         _dump_rows(run, request.dump_rows, rows_for)
@@ -3340,6 +3348,8 @@ class _ConstrainedOutcome:
     # The verdict a failure gives: the harness's, unless the model ran on past
     # its answer, which is the model's (`failed_smoke`, as unconstrained).
     status: Status = Status.FAILED_HARNESS
+    # The constrained candidate's cost against the reference, when it was measured.
+    cost: Difference | None = None
 
 
 def _not_applicable(why: str) -> _ConstrainedOutcome:
@@ -3497,6 +3507,7 @@ def _constrained_pass(
             "note": CONSTRAINED_NOTE,
         },
         (raw, texts, metrics),
+        cost=cost,
     )
 
 

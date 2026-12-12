@@ -4,7 +4,7 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
-- LiquidAI's LFM2.5-350M and LFM2.5-1.2B-Instruct through `tune`, `convert litertlm`, `convert onnx`, LoRA files (attention only) and decisions (#PR).
+- LiquidAI's LFM2.5-350M and LFM2.5-1.2B-Instruct through `tune`, `convert litertlm`, `convert onnx`, LoRA files (attention only) and decisions (#174).
 - LeRobot's SmolVLA robot policy through `prepare` (a LeRobot dataset split by episode), `tune` (LeRobot's training, full or LoRA), `convert litertlm` (one LiteRT file per recipe, fp32, fp16, int8 and int4), `convert onnx` (fp32 and int8) and `verify --scorer action` (actions offline, task success in LIBERO's simulator on Linux x86-64) (#PR).
 - `verify` keeps the float side of a LIBERO closed loop in `LITETUNE_CACHE_DIR` and reuses it for every recipe, also on another machine (#PR).
 - `verify` prints a resolved conversion cost on the line under the status on every path, without changing the status or the exit code (#PR).
