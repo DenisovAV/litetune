@@ -24,8 +24,8 @@ Or through Homebrew, which brings its own Python 3.12:
 brew install DenisovAV/tap/litetune
 ```
 
-Each of `tune`, `convert`, `verify` and `towers`, and `bundle` for a decision model or a
-LoRA file, installs what it needs into a cached environment of its own the first time it
+Each of `tune`, `convert`, `verify` and `towers`, `bundle` for a decision model or a
+LoRA file, and `prepare` of a robot policy's dataset, installs what it needs into a cached environment of its own the first time it
 runs ([sizes][reference/stage-environments]).
 Where each stage runs:
 
@@ -38,6 +38,9 @@ Where each stage runs:
 | `verify` of a `.litertlm` | yes | yes | yes | 3.10–3.12 |
 | `convert onnx` | yes | yes | yes | 3.11–3.14 |
 | `verify` of an ONNX folder | yes | yes | yes | 3.11–3.12; 3.13 on Linux x86_64 only |
+| a robot policy (SmolVLA): `prepare`, `tune`, `convert onnx`, `verify` offline | x86_64; ARM not run | yes; `tune` not run there | not run | 3.12–3.13; run on 3.12 |
+| a robot policy: `convert litertlm` | x86_64 only | yes | no | 3.12–3.13; run on 3.12 |
+| a robot policy: `verify` in LIBERO's simulator | x86_64 only | no | no | 3.12–3.13; run on 3.12 |
 
 No stage that builds an environment runs on an Intel Mac, a 32-bit Python, an
 ARM64 Python on Windows or musl Linux (Alpine). Why, the glibc and macOS minimums,
@@ -156,17 +159,17 @@ What each path accepts, as the code stands; the columns and the conditions are e
 ## Docs
 
 - [Your data][data]: the row format, what `prepare` checks, and the held-out split
-- [What you start from: models and inputs][models]: language models and what each path accepts, EmbeddingGemma 2, pictures, audio clips
-- [What the model does][tasks]: text, structured output (JSON by a schema), tool calling, decisions
-- [What you ship: formats, delivery, NPU targets][formats]: `.litertlm` and its recipes, the `bundle` step, ONNX folders, LoRA files, NPU files, Gemma 4 towers
+- [What you start from: models and inputs][models]: language models and what each path accepts, EmbeddingGemma 2, SmolVLA, pictures, audio clips
+- [What the model does][tasks]: text, structured output (JSON by a schema), tool calling, decisions, robot actions
+- [What you ship: formats, delivery, NPU targets][formats]: `.litertlm` and its recipes, the `bundle` step, ONNX folders, LoRA files, NPU files, Gemma 4 towers, a robot policy's LiteRT and ONNX files
 - [Load it in your app][apps]: which runtime to choose, a Flutter loading example, Google's LiteRT-LM APIs and the Flutter packages, what the app has to do itself, holding a reply to a schema, serving a tool-calling model
 - [What verify checks, and what litetune checks for you][verify]: the float twin, which rows were wrong, and what litetune knows that a shell script does not
-- [Limitations][limitations]: what is broken, the limits on the numbers, the conditions on Qwen 3.5, Gemma 4 and LFM2.5, what is not built yet
+- [Limitations][limitations]: what is broken, the limits on the numbers, the conditions on Qwen 3.5, Gemma 4, LFM2.5 and SmolVLA, what is not built yet
 - [Reference][reference]: install in detail, runtime versions, device selection, `--resume`, flags, exit codes
 
 ## Status
 
-> Measured end to end on thirteen language models and on EmbeddingGemma 2, all in [MEASUREMENTS.md][measurements];
+> Measured end to end on thirteen language models and on EmbeddingGemma 2, and a robot policy, SmolVLA, converted and measured in LIBERO's simulator, all in [MEASUREMENTS.md][measurements];
 > which ones, and the conditions Qwen 3.5, Gemma 4 and LFM2.5 carry: [Limitations][limitations/limits-on-the-numbers].
 
 ## Contributing

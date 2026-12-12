@@ -15,10 +15,10 @@ import 'runtimes.dart';
 ///
 /// "phones, laptops, boards and robots" says where the converted file can
 /// run, not what it does: LiteRT-LM is native on Android, iOS, macOS, Linux
-/// and Windows, and a robot or an embedded board is a Linux box. It is not a
-/// robot-action task, which is not in a release (docs/limitations.md, *Not
-/// built yet*), and not where anything was measured -- the Platforms row and
-/// the models page carry that, each with its own qualifier. "a whole model or
+/// and Windows, and a robot or an embedded board is a Linux box. It is not
+/// the robot-action task (a SmolVLA policy, docs/tasks.md, *Robot actions*),
+/// and not where anything was measured -- the Platforms row and the models
+/// page carry that, each with its own qualifier. "a whole model or
 /// a small LoRA file on a shared base" is `convert litertlm` and `convert
 /// litertlm --for-base`; "on CPU, GPU and NPU" is what `verify --backend`
 /// takes, the NPU for a file `convert litertlm --npu` compiled.

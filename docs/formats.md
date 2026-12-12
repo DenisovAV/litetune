@@ -12,7 +12,9 @@ In reading order:
   NPU, for four checkpoints, and an EmbeddingGemma 2 file for a Qualcomm or an
   Intel NPU;
 - `towers`, which drops Gemma 4's vision and audio towers from a bundle or adds
-  them.
+  them;
+- a robot policy (SmolVLA) as one LiteRT file per recipe for LiteRT's CompiledModel, or as
+  one ONNX graph per recipe.
 
 ## A `.litertlm` bundle for LiteRT-LM: `convert litertlm`
 
@@ -842,3 +844,61 @@ which was not tried), where what this command wrote answered an image and an
 audio turn and its text answers did not change; a turn carrying both was
 answered for the image alone, as Google's own bundles answer it through the same
 runtime ([MEASUREMENTS.md](../MEASUREMENTS.md#towers-grafted-into-an-sm8850-npu-bundle)).
+
+## A VLA policy: `convert litertlm` and `convert onnx`
+
+A SmolVLA policy ([Robot actions](tasks.md#robot-actions-a-vla-policy)) converts with the same
+two subcommands; `--model` being a policy directory is what selects this path. That is a
+directory `tune` wrote, or a LeRobot policy directory of plain files: litetune refuses a policy
+file that is a symbolic link, as a Hugging Face cache snapshot is, so download a Hub policy into
+a directory of its own first (`huggingface_hub.snapshot_download(repo, local_dir=...)`).
+
+```bash
+litetune convert litertlm --model policy --output-dir conv \
+                 --recipe fp32 --recipe fp16 --recipe int8 --recipe int4
+```
+
+Each recipe becomes `<output-dir>/<recipe>/`: `model.tflite`, SmolVLA's whole action sampler
+(`sample_actions`: the prefix pass, its key/value cache and every flow-matching step) as one
+graph with the signature `serving_default`; the policy's pre- and post-processor files; and
+`convert.json`. That record gives the graph's `interface` — each input with its role, the camera
+order and image size, the language width and tokenizer, the state and action sizes, the noise
+the sampler starts from — and, per recipe, the rules applied, the parity against the torch
+policy on four seeded inputs with the same noise, a dtype audit read from the flatbuffer, and
+the sha256 of every file. The export runs in its own environment, `vla-litert-export`
+(litert-torch 0.10.0 with torch 2.14.1, ai-edge-quantizer 0.10.1, ai-edge-litert 2.3.0), on
+macOS on Apple Silicon or Linux x86-64 with Python 3.12 or newer. Before export it rewrites
+parts of the policy in its own process only — each rewrite is in `convert.json` with its reason
+and its measured effect on the torch policy's actions — so that LiteRT lowers the graph and its
+Metal GPU delegate runs all of it. It reads `--recipe`, `--output-dir`, `--timeout-s` and
+`--no-provision`; every other `convert litertlm` flag is refused by name.
+
+The precision names stand for the VLA path's own recipes, each one file for every backend:
+
+| `--recipe` | recipe | what it does | where it has run |
+|---|---|---|---|
+| `fp32` | `none` | no quantization | CPU; Metal GPU, fully |
+| `fp16` | `weight_only_wf16_fc_afp32` | float16 weights for the fully connected ops; the embedding table stays float32, which the Metal GPU delegate needs | CPU; Metal GPU, fully |
+| `int8` | `dynamic_wi8_flat16_afp32` | dynamic int8, except float16 for the weights of the fully connected ops that take a 3-D input to a 2-D output, which the Metal GPU delegate refuses as dynamic int8 | CPU; Metal GPU, fully |
+| `int4` | `dynamic_wi4b32_fb8_emb8_afp32` | int4 in blocks of 32, embeddings int8, and int8 channelwise for every fully connected weight whose input dimension 32 does not divide (SmolVLA's action expert is 720 wide); the list is read off the float graph and recorded | CPU only; it breaks `lerobot/smolvla_libero` ([SmolVLA](limitations.md#smolvla)) |
+
+A recipe name the LLM path takes (`dynamic_wi8_afp32`, say) is taken here too. `verify --model
+<output-dir>/<recipe>` runs the file on `--backend cpu`, `gpu` or `npu` through CompiledModel, with
+no CPU in the accelerator set: a file the accelerator cannot compile whole is refused with the
+runtime's error, not measured on a mixture. On the GPU it asks for float32 activations.
+
+```bash
+litetune convert onnx --model policy --output-dir onnx --recipe fp32 --recipe int8
+```
+
+`convert onnx` exports the same sampler as one ONNX graph per recipe into `<output-dir>/<recipe>/`
+(`model.onnx` and its `model.onnx.data`, the processor files and `convert.json`): `fp32`, and
+`int8`, ONNX Runtime's dynamic quantization of it, which must contain INT8 weights and
+`MatMulInteger` nodes. It runs in the `vla` environment (Python 3.12 or newer), and `verify`
+runs such a folder on ONNX Runtime's CPU execution provider only.
+
+An app that runs `model.tflite` does what LeRobot's processors do around it, as `convert.json`'s
+`interface` spells out: images as float32 in [-1, 1] resized with padding, the instruction
+tokenized and padded to the language width, the state normalised and zero-padded, standard
+normal noise in, and the actions out normalised and padded, before the post-processor turns
+them into robot units.

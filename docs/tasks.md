@@ -5,8 +5,9 @@ model that picks one of a fixed list of options — as its own `.litertlm`, abst
 included, or on EmbeddingGemma 2, an embedding model, where abstaining is the app's
 calibration and `verify` reports it ungated. Text, structured output and decisions, FunctionGemma's tool
 calls and Gemma 4 E2B's pictures and audio clips can also ship as a [LoRA file on a
-shared base](formats.md#lora-files-on-one-base). Robot actions are not a task litetune
-has yet: [Not built yet](limitations.md#not-built-yet).
+shared base](formats.md#lora-files-on-one-base). The last section is not a language model:
+[robot actions](#robot-actions-a-vla-policy), a SmolVLA policy that turns camera images, the
+robot's state and an instruction into actions.
 
 ## Text in, text out
 
@@ -465,3 +466,49 @@ What has and has not been measured
   35 (int4) on 11,775 rows with `--with-base`, Google's file embedded beside
   the candidate; the previous litetune, embedding one after the other on the
   same machine, took 76 and 62.
+
+## Robot actions: a VLA policy
+
+A vision-language-action policy turns camera images, the robot's state and a language
+instruction into a chunk of actions. litetune takes LeRobot's SmolVLA (`lerobot/smolvla_base`,
+or a policy fine-tuned from it such as `lerobot/smolvla_libero`) through the same four
+commands, with no flag of its own: each stage recognises a VLA input by what it is given.
+
+```bash
+# 1. Split a LeRobot dataset (a directory, or a Hub id) by episode, per task, seeded.
+#    The split pins the dataset's commit and the digests of its metadata.
+litetune prepare --data lerobot/libero --output-dir split
+
+# 2. Fine-tune with LeRobot's own lerobot-train: full (LeRobot's default for the policy:
+#    the action expert and the state projection) or LoRA, merged into a plain policy.
+#    20,000 steps unless --epochs says otherwise. Chooses CUDA, then MPS on a Mac, then CPU.
+litetune tune --model lerobot/smolvla_base --data split/split.json --output-dir tuned \
+              --method lora
+
+# 3. Convert: one LiteRT file per recipe (fp32, fp16, int8, int4), or with
+#    `convert onnx` one ONNX graph per recipe (fp32, int8).
+litetune convert litertlm --model tuned --output-dir conv --recipe fp32 --recipe int8
+
+# 4. Compare with the float policy: actions offline on held-out episodes, then task
+#    success in LIBERO's simulator, paired episode by episode (Linux x86-64 only).
+litetune verify --model conv/int8 --reference tuned --data split/split.json --scorer action
+```
+
+`verify --scorer action` measures two things. Offline, the held-out episodes' frames go through
+the policy's own preprocessor and then through both sides with the same noise, and it reports
+mean and max |Δ| of the actions, per dimension, in normalised and in robot units, with an
+interval over episodes; this has no threshold. In closed loop, on a LIBERO split, it runs
+LeRobot's LIBERO protocol — four suites × 10 tasks × 10 episodes per side, from the same initial
+states and seeds, with the cameras rendered at the size the policy's `config.json` declares —
+and pairs the episodes. The task-success difference is the conversion cost
+`--max-conversion-cost` gates, and a resolved cost is printed under the status
+([What verify checks](verify.md#what-verify-checks-and-what-litetune-checks-for-you)). Where the
+closed loop cannot run (not Linux x86-64, or a dataset that is not LIBERO) the run ends
+`unmeasured`, never `passed`.
+
+The float side of the closed loop is the slow half, and it is the same for every recipe: litetune
+keeps a complete one in its cache and reuses it, also from another machine
+([Where litetune keeps things](reference.md#where-litetune-keeps-things)). What was measured, on
+`lerobot/smolvla_libero`: [A robot policy: SmolVLA in LIBERO](../MEASUREMENTS.md#a-robot-policy-smolvla-in-libero).
+Its conditions — int4 breaks this policy, and what runs where — are under
+[SmolVLA](limitations.md#smolvla).

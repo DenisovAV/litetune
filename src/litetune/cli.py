@@ -374,7 +374,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Fine-tune a small model, convert it for LiteRT-LM on native devices -- a whole "
             "model or a LoRA file on a shared base -- or for onnxruntime-genai, and compare it "
-            "with the model it came from, on CPU, GPU or NPU."
+            "with the model it came from, on CPU, GPU or NPU. A SmolVLA robot policy goes the "
+            "same way, to LiteRT or ONNX, compared on its actions and in a simulator."
         ),
     )
     # A real `--version`, because argparse's prefix matching gave it away.
@@ -429,7 +430,8 @@ def _add_verify(sub) -> None:
         help="measure what conversion cost, on held-out data",
         description=(
             "Evaluate a converted .litertlm model or `convert onnx` folder against a float "
-            f"reference on held-out data. {EXIT_CODE_HELP}"
+            "reference on held-out data, or a robot policy's converted folder against the "
+            f"policy (--scorer action). {EXIT_CODE_HELP}"
         ),
     )
     verify.add_argument(
@@ -440,13 +442,17 @@ def _add_verify(sub) -> None:
             "path to the .litertlm artifact, or to a folder onnxruntime-genai loads (one holding "
             "genai_config.json, as `convert onnx` writes): measured through onnxruntime-genai on "
             "the execution provider its genai_config.json names, with --backend cpu for a cpu-* "
-            "folder and --backend gpu for a cuda-* or webgpu-* one"
+            "folder and --backend gpu for a cuda-* or webgpu-* one; or a folder `convert "
+            "litertlm` or `convert onnx` wrote for a robot policy (SmolVLA), with --scorer action"
         ),
     )
     verify.add_argument(
         "--reference",
         required=True,
-        help="HF id or path of the float model to compare against",
+        help=(
+            "HF id or path of the float model to compare against (a robot policy: the folder "
+            "tune wrote, or the policy directory it was converted from)"
+        ),
     )
     verify.add_argument(
         "--reference-role",
@@ -480,8 +486,8 @@ def _add_verify(sub) -> None:
             "'schema' are scored json-schema without this flag. Everything after "
             "scoring is task-agnostic, so this is the only flag a different text task has to "
             "change. "
-            "action: a VLA policy's ONNX export against the float policy -- action error offline "
-            "and LIBERO task success in closed loop (Linux x86-64)"
+            "action: a robot policy's LiteRT or ONNX export against the float policy -- action "
+            "error offline, and task success in LIBERO's simulator in closed loop (Linux x86-64)"
         ),
     )
     verify.add_argument(
@@ -544,7 +550,9 @@ def _add_verify(sub) -> None:
         choices=(*CANDIDATE_BACKENDS, "npu"),
         default="cpu",
         help=(
-            "backend for the converted model (default cpu). A folder `convert onnx` wrote runs on "
+            "backend for the converted model (default cpu). A robot policy's LiteRT file runs "
+            "through LiteRT's CompiledModel on the accelerator named, with no CPU fallback, gpu "
+            "in float32; its ONNX folder on the CPU. A folder `convert onnx` wrote runs on "
             "the provider it was built for: cpu for a cpu-* folder, gpu for a cuda-* or webgpu-* "
             "one; litetune reads its GPU work from the kernel on macOS and from nvidia-smi on "
             "Linux, and refuses a WebGPU folder on a Linux host whose Vulkan lists no GPU. The "
@@ -698,7 +706,8 @@ def _add_prepare(sub) -> None:
         help="split a dataset and report every reason it might not be measurable",
         description=(
             "Read a raw JSONL dataset, profile it, and write a content-keyed train/held-out "
-            f"split. Runs before anyone books a GPU. {STAGE_EXIT_CODE_HELP}"
+            "split; or split a LeRobot dataset by episode for a robot policy. Runs before anyone "
+            f"books a GPU. {STAGE_EXIT_CODE_HELP}"
         ),
     )
     prep.add_argument(
@@ -805,6 +814,8 @@ def _add_tune(sub) -> None:
             "--decision instead, with none of the LLM flags: on text rows with its measured "
             "recipe, on image rows with a recipe litetune has measured on one dataset; "
             "--tasks trains several image decisions into one fine-tune, one head each. "
+            "--data a split.json prepare wrote from a LeRobot dataset trains a SmolVLA policy "
+            "with LeRobot's lerobot-train, full or LoRA (merged). "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )
@@ -1055,7 +1066,8 @@ def _add_convert_onnx(formats) -> None:
             "provider it works on -- the CPU, CUDA and WebGPU -- into <output-dir>/<provider>-"
             "<recipe>/; its genai_config.json opens the session on that provider. "
             "`litetune verify --model <folder>` measures it, with --backend gpu for a cuda-* or "
-            "webgpu-* folder. "
+            "webgpu-* folder. A robot policy's directory (SmolVLA) is exported instead as one "
+            "ONNX graph per recipe, fp32 or int8, into <output-dir>/<recipe>/. "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )
@@ -1077,7 +1089,7 @@ def _add_convert(sub) -> None:
     formats = sub.add_parser(
         "convert",
         help="checkpoint to .litertlm bundles (convert litertlm) or onnxruntime-genai folders "
-        "(convert onnx)",
+        "(convert onnx); a robot policy to LiteRT or ONNX files",
         description=(
             "Convert a checkpoint into one artifact per recipe. The format is a subcommand: "
             f"{CONVERT_FORMATS}."
@@ -1119,6 +1131,9 @@ def _add_convert(sub) -> None:
             "report, and gets the F16 default on the GPU in an app that passes no activation "
             "type. "
             "--json records what each bundle carries as exports[].gpu_activation. "
+            "A robot policy's directory (SmolVLA) is exported instead as one LiteRT file per "
+            "recipe for LiteRT's CompiledModel, model.tflite in <output-dir>/<recipe>/, where "
+            "fp16, int8 and int4 stand for the policy path's own recipes (docs/formats.md). "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )

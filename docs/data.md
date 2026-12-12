@@ -49,3 +49,10 @@ The held-out rows — a fifth of the file by default, `--heldout-fraction` or
 measures memorisation rather than whether it answers new inputs. The split is
 derived from the file's content hash, so re-running `prepare` puts the same rows
 on the same side.
+
+A robot policy's data is not JSONL: `prepare --data` takes a LeRobot dataset, a directory
+holding `meta/info.json` or a Hub id such as `lerobot/libero`, and writes `split.json`. The
+split is by episode, per task, seeded: the same fifth by default, an episode on one side only,
+the dataset's commit and the digests of its metadata recorded so that `tune` and `verify` can
+refuse a dataset that changed. The JSONL flags (`--tokenizer`, `--context-length` and the rest)
+are refused on that path ([Robot actions](tasks.md#robot-actions-a-vla-policy)).

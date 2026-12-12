@@ -1,7 +1,7 @@
 # VLA support: SmolVLA first
 
 Sections 1-5 are the research (step 1); "What litetune does" and "Runs" below describe the
-implementation on branch feat/vla-smolvla and what has actually run. Every external fact
+implementation and what has actually run. Every external fact
 carries the source it was read from and the date it was read; facts measured here carry the
 script and the machine. "Not read" and "not measured" mean exactly that.
 
@@ -202,7 +202,7 @@ mobile product Melange takes `.pt2` and `.onnx` (https://docs.zetic.ai, read 202
 | 5 verify closed loop | go on Linux with EGL | LIBERO via `eval_policy`; paired McNemar; no Mac |
 | 6 Jetson numbers | blocked | no Jetson available; x86 TensorRT is a proxy for numerics only |
 
-## What litetune does (branch feat/vla-smolvla)
+## What litetune does
 
 No new flags. Each stage recognises the VLA path by what it is given.
 
@@ -244,16 +244,16 @@ No new flags. Each stage recognises the VLA path by what it is given.
   loaded, 0 episodes. The listing fetches the assets and stops the closed loop, before any episode,
   when one of the five folders hf-libero names is missing or empty.
 
-Not done: the `fp16` and `int4` recipes (decided, see "Decisions"), TensorRT (engines are built per
-board), MSE (offline reports L1), a Jetson.
+Not done: `fp16` and `int4` in `convert onnx` (`convert litertlm` builds all four, see "LiteRT"),
+TensorRT (engines are built per board), MSE (offline reports L1), a Jetson.
 
 ## Decisions
 
 - 2026-12-08, owner: the VLA path offers all four precisions as values of `convert onnx --recipe`:
   `fp32`, `fp16`, `int8` and `int4`. fp16 is approved. Implementation waits for two things: the
   closed-loop results of the fp32 and int8 runs, and the ONNX execution-provider plan from the LLM
-  ONNX work, so that each recipe means the same thing on the VLA path as on the LLM path. Today the
-  branch builds `fp32` and `int8` only.
+  ONNX work, so that each recipe means the same thing on the VLA path as on the LLM path.
+  `convert onnx` builds `fp32` and `int8`; `convert litertlm` builds all four (see "LiteRT").
 
 ## Runs (2026-12-08)
 
@@ -280,8 +280,9 @@ lerobot 0.7.0 in the `vla` environment):
   written only when the closed loop ends): 693 chunks over the 187 held-out episodes, same frames and
   same noise on both sides — fp32 mean |Δ| 3.15e-7, max 5.6e-4; int8 mean |Δ| 0.0757, max 2.94
   (normalised action units). No interval is quoted here because it is in the manifest, not the line.
-- verify, closed loop (400 episodes per side), fp32 and int8: not finished when this was written; no
-  task-success number is reported here.
+- verify, closed loop (400 episodes per side), fp32 and int8: neither finished; both ended
+  `failed_harness` when the reference side got no result within the 86,400 s budget. No ONNX
+  task-success number has been measured through litetune.
 
 Outside litetune, as a cross-check of the harness (lerobot git 6a0137d): the published
 `lerobot/smolvla_libero` on LIBERO-Object, 10 tasks × 10 episodes, seed 1000 — float (torch CUDA) 89/100,
@@ -364,7 +365,7 @@ error ("Some ops are not accelerated. Add kLiteRtHwAcceleratorCpu ...").
 
 ### The Metal GPU
 
-Inside the agent sandbox Metal segfaults; outside it, it compiles. The graph above was refused by
+The graph above was refused by
 the GPU delegate with no CPU in the accelerator set: 1,342 of 12,010 ops took the GPU, and the
 rest stopped on 412 5-D RESHAPEs (the 5-D repeat of the key/value heads), 219 BROADCAST_TO (that
 repeat, the image masks, the timestep embedding, the prefix pad mask), one CUMSUM over the
@@ -411,8 +412,7 @@ of the fully accelerated fp32 file of smolvla_libero (2026-12-10, ai-edge-litert
 - int4 (blockwise 32): not on this GPU. A one-Linear model (2048 -> 720 on [1, 50, 2048]) compiled
   in some processes and died with SIGTRAP in others, the same file. On SmolVLA the vision tower's
   weights did not finish compiling in 300 s, the expert's aligned ones crashed, the text model's
-  compiled. Weight-only int8 crashed or failed too. Drafts for upstream reports, not filed:
-  `~/Work/.scratch/vla-smolvla/upstream-drafts/`.
+  compiled. Weight-only int8 crashed or failed too. Not reported upstream.
 
 So `fp16` is now weight_only_wf16_fc_afp32 (the embedding table stays float32) and `int8`
 dynamic_wi8_flat16_afp32 (those 22 weights float16), one file for every backend; the LLM recipes
@@ -440,12 +440,5 @@ Offline verify, the same 2 held-out episodes and 11 chunks, against the torch po
 | fp16 | 9.0e-5 / 9.0e-4 (2.1e-5 / 2.2e-4) | 9.0e-5 / 9.0e-4 (2.1e-5 / 2.3e-4) |
 | int8 | 0.0065 / 0.101 (0.0015 / 0.016) | 0.0138 / 0.178 (0.0031 / 0.037) |
 
-Not done: the closed-loop LIBERO run of a LiteRT folder, which needs a Linux GPU machine; it is
-wired (`--backend` and the runtime record reach the rollout children) and tested against fakes
-only.
-
-## Plan for π0.5 and GR00T
-
-Not started. Both are LeRobot policies in the git tree read for this note (`policies/pi05`,
-`policies/groot`). prepare does not look at the policy; tune, convert and verify recognise only SmolVLA
-today, so each needs its own work, and export is the largest part. To be researched after SmolVLA passes.
+The closed-loop LIBERO runs of these LiteRT files, fp32, int8 and int4 on the CPU, are in
+MEASUREMENTS.md, *A robot policy: SmolVLA in LIBERO*.

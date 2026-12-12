@@ -3,7 +3,8 @@
 The README's classifier ([From your data to a shippable bundle](../README.md#from-your-data-to-a-shippable-bundle))
 starts from text and a language model. Below: which models
 litetune takes, then the two kinds of rows that carry more than text — a picture,
-for Gemma 4 E2B and EmbeddingGemma 2, and an audio clip, for Gemma 4 E2B. The
+for Gemma 4 E2B and EmbeddingGemma 2, and an audio clip, for Gemma 4 E2B. One family is not a
+language model: [SmolVLA](#robot-policies-smolvla), a robot policy. The
 conditions some families carry are under [Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4)
 and [LiquidAI LFM2.5](limitations.md#liquidai-lfm25);
 what was measured is in [MEASUREMENTS.md](../MEASUREMENTS.md) and on
@@ -119,6 +120,29 @@ The rows and `questions.json` are the ones in
   file is not tied to the reference.
 - **bundle** does not apply: the path ends at `verify`, and the app loads
   `model.litertlm`.
+
+### Robot policies: SmolVLA
+
+LeRobot's SmolVLA is the one robot policy litetune takes: `lerobot/smolvla_base`, or a policy
+fine-tuned from it, such as `lerobot/smolvla_libero`, recognised by the `smolvla` type in its
+`config.json`. It reads up to three camera images, the robot's state and an instruction, and
+writes a chunk of actions. Its data is a LeRobot dataset rather than rows
+([Your data](data.md)).
+
+- **prepare** splits a LeRobot dataset by episode.
+- **tune** runs LeRobot's `lerobot-train`, full (LeRobot's default for the policy) or LoRA,
+  merged into a plain policy.
+- **convert litertlm** writes a LiteRT file per recipe, fp32, fp16, int8 and int4;
+  **convert onnx** an ONNX graph, fp32 and int8
+  ([A VLA policy](formats.md#a-vla-policy-convert-litertlm-and-convert-onnx)).
+- **verify --scorer action** compares the actions offline and, on LIBERO, the tasks completed
+  in its simulator ([Robot actions](tasks.md#robot-actions-a-vla-policy)).
+- **bundle** does not apply, and neither do LoRA files on a shared base or the NPU compile.
+
+Measured: `lerobot/smolvla_libero` converted and verified, fp32 and int8 with no resolved cost
+in LIBERO and int4 broken
+([MEASUREMENTS.md](../MEASUREMENTS.md#a-robot-policy-smolvla-in-libero),
+[SmolVLA](limitations.md#smolvla)).
 
 ## Pictures
 
