@@ -197,7 +197,7 @@ def run_gptq(
     if checkpoint.exists():
         shutil.rmtree(checkpoint)
     shutil.copyfile(CORE_FILE, work / CORE_FILE.name)
-    script = work / "gptq.py"
+    script = work / "litetune_gptq.py"
     script.write_text(GPTQ_SCRIPT, encoding="utf-8")
     spec = work / "gptq_spec.json"
     result = work / REPORT_NAME
@@ -292,7 +292,7 @@ def check_bundle(
     assert weights.checkpoint is not None
     work.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(CORE_FILE, work / CORE_FILE.name)
-    script = work / "int4_compare.py"
+    script = work / "litetune_int4_compare.py"
     script.write_text(COMPARE_SCRIPT, encoding="utf-8")
     spec = work / "compare_spec.json"
     result = work / f"compare-{artifact.parent.name}.json"

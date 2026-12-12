@@ -1470,7 +1470,7 @@ def test_a_float_recipe_is_refused_before_anything_runs(monkeypatch, tmp_path, r
 
 def test_calibration_flags_without_npu_are_refused(tmp_path, capsys):
     assert _convert(_checkpoint(tmp_path), tmp_path / "out", "--cache-length", "1024") == 4
-    assert "--calibration-data and --cache-length are for --npu" in capsys.readouterr().err
+    assert "--cache-length is for --npu" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

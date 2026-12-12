@@ -5479,7 +5479,7 @@ def test_the_shadowable_list_names_every_package_the_source_imports():
         text = path.read_text(encoding="utf-8")
         imported.update(re.findall(r"^\s*import ([A-Za-z_][A-Za-z0-9_]*)", text, re.M))
         imported.update(re.findall(r"^\s*from ([A-Za-z_][A-Za-z0-9_]*)[\w.]* import ", text, re.M))
-    # The two helpers a script imports from its own directory on purpose.
-    siblings = {"repack", "towers_script"}
+    # The helpers a script imports from its own directory on purpose.
+    siblings = {"repack", "towers_script", "gptq_core"}
     missing = imported - SHADOWABLE_MODULES - siblings - {"__future__"}
     assert not missing, f"add these to embedding_verify.SHADOWABLE_MODULES: {sorted(missing)}"
