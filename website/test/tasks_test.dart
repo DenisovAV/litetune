@@ -50,7 +50,12 @@ void main() {
     expect(models.first, 'What you start from: models and inputs');
     expect(
       models,
-      containsAll(['Pictures', 'Audio clips', 'Robot policies: SmolVLA']),
+      containsAll([
+        'Pictures',
+        'Audio clips',
+        'Robot policies: SmolVLA',
+        'Robot policies: GR00T N1.7',
+      ]),
     );
   });
 

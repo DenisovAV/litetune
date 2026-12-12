@@ -13,8 +13,8 @@ In reading order:
   Intel NPU;
 - `towers`, which drops Gemma 4's vision and audio towers from a bundle or adds
   them;
-- a robot policy (SmolVLA) as one LiteRT file per recipe for LiteRT's CompiledModel, or as
-  one ONNX graph per recipe.
+- a robot policy: SmolVLA as one LiteRT file per recipe for LiteRT's CompiledModel, or as
+  one ONNX graph per recipe; GR00T N1.7 as four LiteRT graphs per recipe.
 
 ## A `.litertlm` bundle for LiteRT-LM: `convert litertlm`
 
@@ -941,6 +941,26 @@ runtime's error, not measured on a mixture. On the GPU it asks for float32 activ
 on constant tensor sharing for a file whose embedding table is int8 (`int8`, `int4`): the Metal
 delegate builds blockwise int4 weights correctly only with it, and stops on a float32 embedding
 table with it, so `fp32` and `fp16` run without it. The manifest records which.
+
+A GR00T N1.7 policy (`groot` in its `config.json`) takes the same command and the same recipes,
+in its own environment, `vla-groot` (lerobot 0.7.0 with its `groot` extra, torch 2.14.1,
+diffusers 0.39.0, litert-torch 0.10.0, ai-edge-quantizer 0.10.1, ai-edge-litert 2.3.0). Each
+recipe becomes four graphs, each with the signature `serving_default`: `embed.tflite` (the
+language model's token embedding), `vision.tflite` (the vision tower, to the image features and
+the three deepstack features), `llm.tflite` (the language model's layers the action head reads,
+on the prompt right-padded to 256 tokens) and `head.tflite` (the action head: every
+flow-matching step through the DiT and the action decoder, for the one embodiment the policy
+was trained on). `convert.json` gives each graph's inputs and outputs by role and the host's
+part between them — the prompt template, the pad and image token ids, where the image tokens
+sit, the position rows past the prompt and the key mask; per recipe, each graph's dtype audit
+and parity against LeRobot's own module, and the four chained against the policy's
+`predict_action_chunk` on four seeded observations with the same noise. A prompt longer than
+256 tokens is refused, not cut. GR00T's `int4` also writes int8 channelwise every fully
+connected weight with a block of 32 whose int4 scale would be 0 in float16, which XNNPACK
+refuses (one weight of `nvidia/gr00t17-lerobot-libero_spatial-640`'s vision tower), and the
+audit checks each such weight. On the GPU, `verify` applies the sharing rule above to each
+graph: only a graph with an int8 embedding table (`embed`, in `int8` and `int4`) runs with it.
+`convert onnx` refuses a GR00T policy: it has no exporter for the four graphs.
 
 ```bash
 litetune convert onnx --model policy --output-dir onnx --recipe fp32 --recipe int8

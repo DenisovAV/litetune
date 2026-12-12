@@ -52,7 +52,8 @@ String llmsTxt({
         '${Formats.onnx}; `convert litertlm --for-base` writes '
         '${Formats.loraFile}. For a SmolVLA robot policy, `convert litertlm` '
         "writes a LiteRT file for LiteRT's CompiledModel and `convert onnx` "
-        'an ONNX graph, one per recipe.',
+        'an ONNX graph, one per recipe; for a GR00T N1.7 policy, `convert '
+        'litertlm` writes four LiteRT graphs per recipe.',
     '',
     '## Pipeline',
     '',
@@ -67,8 +68,8 @@ String llmsTxt({
     // (`cli._LLM_ONLY_TUNE_FLAGS`).
     '- Fine-tuning: a language model takes `tune --method full` (the default) '
         'or `--method lora`; EmbeddingGemma 2 is a full fine-tune with a '
-        'fixed recipe; a SmolVLA policy trains through LeRobot, `--method '
-        'full` (the default) or `--method lora`, merged.',
+        'fixed recipe; a SmolVLA or GR00T N1.7 policy trains through LeRobot, '
+        '`--method full` (the default) or `--method lora`, merged.',
     '',
     'Converted and compared with their float references end to end:',
     '',

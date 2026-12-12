@@ -99,9 +99,9 @@
   `Qwen/Qwen3-1.7B`, `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen2.5-1.5B-Instruct`,
   `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-2B`, `openbmb/MiniCPM5-1B`,
   `ibm-granite/granite-4.1-3b`, `LiquidAI/LFM2.5-350M` and `google/gemma-4-E2B-it` with `exact-text`, each with a conversion
-  cost against its own float twin. Beside them, one robot policy, `lerobot/smolvla_libero`,
-  converted rather than tuned here and measured by the tasks it completes in LIBERO
-  ([SmolVLA](#smolvla)). `json-schema`, structured output, is measured on
+  cost against its own float twin. Beside them, two robot policies, `lerobot/smolvla_libero` and
+  `nvidia/gr00t17-lerobot-libero_spatial-640`, converted rather than tuned here and measured by
+  the tasks they complete in LIBERO ([SmolVLA](#smolvla), [GR00T N1.7](#gr00t-n17)). `json-schema`, structured output, is measured on
   `google/gemma-3-270m-it` and `Qwen/Qwen2.5-0.5B-Instruct` alone, on one dataset
   ([Structured output](../MEASUREMENTS.md#structured-output-json-by-a-schema)). Only FunctionGemma also has a training gain:
   no banking77 run has an untuned base figure to subtract — Gemma 3 270M's base
@@ -364,6 +364,25 @@ records no call format, so a tool call's completion is trained as written.
   only, and no ONNX folder has finished a closed loop: both runs tried ended when the reference
   side ran out of its 24-hour budget.
 
+## GR00T N1.7
+
+- **One policy, one suite, measured before two of this release's verify rules.**
+  `nvidia/gr00t17-lerobot-libero_spatial-640`'s fp32, int8 and int4 graphs cost nothing that
+  resolves on 100 LIBERO-Spatial episodes per side
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#a-robot-policy-gr00t-n17-in-libero)); fp16 has run
+  offline only. Those runs drew the flow-matching noise once per process, not per episode as
+  `verify` now does, and NVIDIA trained the checkpoint on every episode of the data the split was
+  cut from, so the held-out frames are not unseen.
+- **CPU only so far.** The graphs have run on LiteRT's CPU; `--backend gpu` and `npu` have not
+  run a GR00T folder, and the embedding graph's 1.2 GB table has not been tried on a GPU.
+- **One embodiment per file.** The action head is cut to the embodiment the policy was trained
+  for (`libero_sim` on the LIBERO checkpoint); another robot needs a policy trained for it.
+- **`tune` has not run on GR00T.** It is wired with GR00T's own defaults and LoRA targets, from a
+  local policy directory; no run has been made. A LoRA run leaves the embodiment tables as they
+  are, so it suits an embodiment the policy already has.
+- **`convert onnx` refuses GR00T**, and the policy's tokenizer, `nvidia/Cosmos-Reason2-2B`, is
+  fetched from the Hub by LeRobot rather than shipped in the folder.
+
 ## Not built yet
 
 - **Nothing here configures the app that loads the bundle**: see
@@ -390,9 +409,10 @@ records no call format, so a tool call's completion is trained as written.
   row, single-chunk included. For a tool-calling model, "NPU" here means the
   four NPU bullets under *Known to be broken*, not a flag.
 - **No library API**, and no single `run` command.
-- **Robot policies other than SmolVLA**, and robot hardware. `prepare` splits any LeRobot
-  dataset, but `tune`, `convert` and `verify` take SmolVLA only (a policy whose `config.json`
-  says `smolvla`), not π0, π0.5, GR00T, ACT or Diffusion Policy. No VLA file has run on a phone, a Jetson or another robot
+- **Robot policies other than SmolVLA and GR00T N1.7**, and robot hardware. `prepare` splits any
+  LeRobot dataset, but `tune`, `convert` and `verify` take SmolVLA and GR00T N1.7 only (a policy
+  whose `config.json` says `smolvla` or `groot`), not π0, π0.5, ACT or Diffusion Policy. No VLA
+  file has run on a phone, a Jetson or another robot
   board, through TensorRT, or on an ONNX execution provider other than the CPU.
 - **ONNX on other execution providers, and two provider–recipe pairs.** `convert onnx` builds
   for onnxruntime's CPU, CUDA and WebGPU providers. DirectML, TensorRT-RTX, QNN

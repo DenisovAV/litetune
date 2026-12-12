@@ -4,9 +4,11 @@ The README's classifier ([From your data to a shippable bundle](../README.md#fro
 starts from text and a language model. Below: which models
 litetune takes, then the two kinds of rows that carry more than text — a picture,
 for Gemma 4 E2B and EmbeddingGemma 2, and an audio clip, for Gemma 4 E2B. One family is not a
-language model: [SmolVLA](#robot-policies-smolvla), a robot policy. The
+language model: two robot policies, [SmolVLA](#robot-policies-smolvla) and
+[GR00T N1.7](#robot-policies-gr00t-n17). The
 conditions some families carry are under [Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4)
-and [LiquidAI LFM2.5](limitations.md#liquidai-lfm25), SmolVLA's under [SmolVLA](limitations.md#smolvla);
+and [LiquidAI LFM2.5](limitations.md#liquidai-lfm25), the robot policies' under
+[SmolVLA](limitations.md#smolvla) and [GR00T N1.7](limitations.md#gr00t-n17);
 what was measured is in [MEASUREMENTS.md](../MEASUREMENTS.md) and on
 [litetune.dev/models](https://litetune.dev/models).
 
@@ -123,7 +125,7 @@ The rows and `questions.json` are the ones in
 
 ### Robot policies: SmolVLA
 
-LeRobot's SmolVLA is the one robot policy litetune takes: `lerobot/smolvla_base`, or a policy
+LeRobot's SmolVLA: `lerobot/smolvla_base`, or a policy
 fine-tuned from it, such as `lerobot/smolvla_libero`, recognised by the `smolvla` type in its
 `config.json`. It reads up to three camera images, the robot's state and an instruction, and
 writes a chunk of actions. Its data is a LeRobot dataset rather than rows
@@ -143,6 +145,30 @@ Measured: `lerobot/smolvla_libero` converted and verified, fp32 and int8 with no
 in LIBERO and int4 broken
 ([MEASUREMENTS.md](../MEASUREMENTS.md#a-robot-policy-smolvla-in-libero),
 [SmolVLA](limitations.md#smolvla)).
+
+### Robot policies: GR00T N1.7
+
+LeRobot's GR00T N1.7 policy (`groot` in its `config.json`), such as
+`nvidia/gr00t17-lerobot-libero_spatial-640`, given as a local directory. It reads camera
+images, the robot's state and an instruction, and writes a chunk of actions for the embodiment
+its action head was trained on.
+
+- **prepare** splits a LeRobot dataset by episode, as for SmolVLA.
+- **tune** runs LeRobot's `lerobot-train` with GR00T's own defaults, full or LoRA on the action
+  head's attention; it has not been run yet.
+- **convert litertlm** writes four LiteRT graphs per recipe, fp32, fp16, int8 and int4: the
+  token embedding, the vision tower, the language model and the action head, each compared with
+  LeRobot's own module and the four chained against the policy
+  ([A VLA policy](formats.md#a-vla-policy-convert-litertlm-and-convert-onnx)).
+  **convert onnx** refuses a GR00T policy.
+- **verify --scorer action** runs the four graphs in place of the policy's action call, offline
+  and, on LIBERO, in its simulator ([Robot actions](tasks.md#robot-actions-a-vla-policy)).
+- **bundle** does not apply, and neither do LoRA files on a shared base or the NPU compile.
+
+Measured: `nvidia/gr00t17-lerobot-libero_spatial-640` converted and verified on the CPU, fp32,
+int8 and int4 with no resolved cost on 100 LIBERO-Spatial episodes
+([MEASUREMENTS.md](../MEASUREMENTS.md#a-robot-policy-gr00t-n17-in-libero),
+[GR00T N1.7](limitations.md#gr00t-n17)).
 
 ## Pictures
 

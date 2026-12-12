@@ -9,10 +9,12 @@ import '../../docs/docs_index.dart';
 ///
 /// Each row names only what litetune does and links the docs page that says
 /// how: `/docs/tasks`, *What the model does* (structured output, tool calling, decisions,
-/// EmbeddingGemma 2's decider, robot actions from a SmolVLA policy), and
+/// EmbeddingGemma 2's decider, robot actions from a SmolVLA or GR00T policy),
+/// and
 /// `/docs/models`, *What you start from: models and inputs* (pictures for
 /// Gemma 4 E2B and EmbeddingGemma 2, 16 kHz WAV clips for Gemma 4 E2B, a
-/// LeRobot dataset for SmolVLA). No scores, as on every card: those are on
+/// LeRobot dataset for the robot policies). No scores, as on every card: those
+/// are on
 /// /measurements. `test/tasks_test.dart` checks both pages are docs pages
 /// and what their files say.
 class Tasks extends StatelessComponent {
@@ -26,12 +28,12 @@ class Tasks extends StatelessComponent {
       'FunctionGemma; decisions, '
       'one of a fixed list of options, on a language model (abstention '
       'included) or on EmbeddingGemma 2; robot actions from camera images, '
-      "the robot's state and an instruction, on a SmolVLA policy";
+      "the robot's state and an instruction, on a SmolVLA or GR00T policy";
 
   static const inputs =
       'text; pictures, for Gemma 4 E2B and EmbeddingGemma 2; 16 kHz WAV audio '
       'clips, for Gemma 4 E2B; a LeRobot dataset of robot episodes, for '
-      'SmolVLA';
+      'SmolVLA and GR00T';
 
   static final String tasksPath = docsEntryNamed('tasks')!.path;
   static final String inputsPath = docsEntryNamed('models')!.path;

@@ -389,3 +389,153 @@ Offline verify, the same 2 held-out episodes and 11 chunks, against the torch po
 
 The closed-loop LIBERO runs of these LiteRT files, fp32, int8 and int4 on the CPU, are in
 MEASUREMENTS.md, *A robot policy: SmolVLA in LIBERO*.
+
+## GR00T N1.7
+
+`litetune convert litertlm --model <GR00T N1.7 policy> --recipe ... --output-dir C` takes the GR00T
+path when `--model` is a LeRobot policy directory of type `groot` (or a tune output naming it), with
+no flag of its own (`vla_groot`). It runs in the `vla-groot` environment: lerobot 0.7.0 with its
+`groot` extra, torch 2.14.1, transformers 5.22.2, diffusers 0.39.0, litert-torch 0.10.0,
+ai-edge-quantizer 0.10.1, ai-edge-litert 2.3.0 (huggingface-hub 1.33.0: diffusers 0.39 needs
+`<2.0`, which is why this is not the `vla-litert-export` environment). The policy is three models in
+a row, so the export is four graphs per recipe, each audited, each compared with LeRobot's own
+module, and the four chained against `predict_action_chunk`:
+
+- `embed.tflite`: the token embedding, ids (1, 256) int32 to (1, 256, 2048), one EMBEDDING_LOOKUP.
+- `vision.tflite`: the Qwen3-VL vision tower on one observation's patches (1, 512, 1536 for two
+  256x256 cameras) to the merged image features and the three deepstack features, (1, 128, 2048) each.
+- `llm.tflite`: the language model's 16 layers on the prompt right-padded to 256 tokens, the image
+  features and deepstack put in at the image tokens' positions, to the 16th layer's output before
+  the final norm, which is what the action head reads.
+- `head.tflite`: vlln, VL self-attention, the embodiment's state encoder, the four Euler steps
+  through the 32-layer DiT and the action decoder, to (1, 40, 132).
+
+The host does LeRobot's preprocessing (`policy_preprocessor.json` and its state file sit beside the
+graphs), pads the ids with the pad token (151643), continues the three M-RoPE position rows past the
+prompt and gives the head a key mask; `convert.json`'s `interface` writes each graph's inputs by
+role, the width, the prompt template, the image token positions ([4, 68) and [70, 134)) and the
+embodiment the head was cut to (`libero_sim`, id 2). The width is 256, a choice: LeRobot pads
+nothing for one observation, and the probe's LIBERO-Spatial prompts were 152 to 156 tokens. Padding is exact
+because the causal mask hides the pads from the prompt and the head gets a key mask (the probe:
+padding to 256 moved actions by 1.8e-7 with it, up to 0.073 without). The preprocessor's tokenizer
+is `nvidia/Cosmos-Reason2-2B` on the Hub, fetched by LeRobot, not copied into the folder.
+
+Loading: a fine-tuned GR00T policy's `base_model_path` names its training machine's cache
+(`/cache/huggingface/...` on the LIBERO checkpoint), and GrootPolicy reads that base first. Every
+GR00T script builds the model from LeRobot's own N1.7 defaults instead and loads every weight from
+the policy's `model.safetensors` with `strict=True`; bfloat16 autocast is off for the reference.
+
+Fourteen rewrites (`vla_groot.PATCHES`) are the probe's (2026-12-10), in the form the Metal GPU
+needed, one file for every backend. Run 2026-12-11 on an Apple M5 Pro (one LiteRT CPU thread, litetune's
+choice on a CPU with SME2), `nvidia/gr00t17-lerobot-libero_spatial-640`, through the CLI, 4 seeded observations (random
+images and state, instructions of seeded words through the policy's own preprocessor, prompts 141 to
+150 tokens), the same noise. What the rewrites changed in torch, against LeRobot's modules: embed 0,
+vision max 1.1e-3 (mean 2.2e-6, mean |output| 0.31), llm max 3.1e-4 (mean 7.9e-6, mean |output|
+2.35), head max 7.9e-6 (mean 5.5e-8). Float conversion: embed 3 s, vision 37 s, llm 72 s, head 172 s;
+the whole script with four recipes 569 s at 35 GB peak memory.
+
+Each graph in LiteRT on the CPU against LeRobot's module on the same inputs, max / mean |Δ|:
+
+| recipe | files | embed | vision | llm | head |
+|---|---|---|---|---|---|
+| fp32 | 10.67 GB | 0 / 0 | 3.0e-4 / 2.0e-6 | 7.8e-3 / 8.1e-6 | 5.3e-6 / 7.4e-8 |
+| fp16 (weight_only_wf16_fc_afp32) | 5.97 GB | 0 / 0 | 5.4e-4 / 2.0e-6 | 5.8e-4 / 8.2e-6 | 2.6e-3 / 2.2e-5 |
+| int8 (dynamic_wi8_flat16_afp32) | 3.17 GB | 5.4e-4 / 1.9e-4 | 3.26 / 0.024 | 170 / 0.31 | 0.28 / 1.9e-3 |
+| int4 (dynamic_wi4b32_fb8_emb8_afp32) | 1.66 GB | 5.4e-4 / 1.9e-4 | 8.62 / 0.12 | 821 / 0.83 | 1.41 / 0.014 |
+
+The four chained (host glue as convert.json says) against LeRobot's `predict_action_chunk`, over the
+chunk it returns (16 x 7, normalised; mean |action| 0.208), and in robot units after the
+postprocessor:
+
+| recipe | max \|Δ\| | mean \|Δ\| | robot units max / mean | one call on the CPU, vision + llm + head (embed under 2 ms) |
+|---|---|---|---|---|
+| fp32 | 8.8e-5 | 9.1e-7 | 4.0e-6 / 3.2e-7 | 0.30 + 0.31 + 0.57 s |
+| fp16 | 2.5e-3 | 4.5e-5 | 1.6e-4 / 1.8e-5 | 0.29 + 0.30 + 0.58 s |
+| int8 | 1.36 | 0.019 | 2.0 / 0.016 | 0.25 + 0.19 + 0.30 s |
+| int4 | 1.74 | 0.035 | 2.0 / 0.025 | 1.36 + 1.60 + 1.82 s |
+
+A robot-units max of 2.0 is the LIBERO gripper decode (`-sign(2g - 1)`) flipping on a step. The
+fp16 embed table stays float32 (the VLA fp16 recipe has no rule for the lookup, as on SmolVLA); the
+audit checks each graph against the rule that covers its ops, so int4's table is int8 (emb8).
+
+int4 needed one more generated rule. The VLA int4 stopped in the CPU compile of the vision graph:
+"unsupported scale value (0.000000) in channel 50880 for INT4 tensor" (XNNPACK). One vision MLP
+weight (4096x1024) has 32 blocks whose largest |w| is down to 1.9e-12, and ai-edge-quantizer writes
+block scales in float16, where they become 0. GR00T's int4 therefore also writes int8 channelwise
+every fully connected weight with a block whose scale would round to 0 in float16 (read off the
+float graph's weights): one weight in the vision tower, none elsewhere. SmolVLA's int4 is unchanged.
+
+`convert onnx` refuses a GR00T policy and says what is missing: an ONNX exporter for the four graphs,
+their parity and recipes, and a verify runner that chains them; the head alone is 4.6 GB in float32,
+over protobuf's 2 GB, so it would need external data.
+
+### Verify
+
+`prepare` reads LeRobot dataset v3.0 only, and the dataset the LIBERO checkpoint was trained on,
+`IPEC-COMMUNITY/libero_spatial_no_noops_1.0.0_lerobot` (commit bf14d625), is v2.1 on the Hub. It was
+converted locally with LeRobot's own `python -m lerobot.scripts.convert_dataset_v21_to_v30
+--repo-id=... --root=<copy> --push-to-hub=false` (6 s), then `litetune prepare --data <copy>`: 342
+train and 90 held-out episodes over 10 tasks. The checkpoint was trained on every episode, so the
+held-out frames are not unseen. verify reads this dataset as LIBERO by its features (state 8,
+action 7, cameras `image` and `wrist_image`), checks the split's tasks against LIBERO's, and runs
+the suites they come from (libero_spatial here); a LIBERO Hub dataset still runs all four.
+
+`litetune verify --model C/<recipe> --reference <policy> --data split.json --scorer action
+--limit 2` recognises the folder by its graphs and runs `vla_groot.OFFLINE_SCRIPT` in `vla-groot`:
+LeRobot's `predict_action_chunk` on each held-out frame, once with `GR00TN17.get_action` LeRobot's and
+once answered by the four graphs, same noise. On the Apple M5 Pro, fp32, CPU, 2 episodes, 18
+chunks: mean |Δ| 7.3e-7, max 8.2e-5 normalised (robot units 4.3e-7 / 1.6e-5); per call vision
+0.28 s, llm 0.27 s, head 0.37 s on one thread; 41.6 GB peak (the torch reference and the graphs at
+once). The four recipes offline on a Linux x86-64 machine with an A100 (LiteRT on 12 CPU threads)
+are in MEASUREMENTS.md, *A robot policy: GR00T N1.7 in LIBERO*.
+
+`--backend gpu` has not run a GR00T folder. What the GPU did on the probe's own files (2026-12-10,
+the same rewrites, a width of 192, ten real LIBERO-Spatial frames, `enforce_f32`): all three graphs
+fully accelerated, end to end against LeRobot max |Δ| 8.7e-6 in float32 (vision 0.064 s, llm
+0.054 s, head 0.148 s per call), and float16 weights 1.4e-4; plain dynamic int8 of the vision and
+the head was refused by the delegate ("Failed to modify graph with delegate"), which is what the VLA
+int8's float16 rule is for. Whether the embed graph's 1.2 GB lookup table runs on the GPU is not
+known: verify asks for every graph on the accelerator named, with no CPU fallback. verify applies
+SmolVLA's constant tensor sharing rule to each graph: sharing on the GPU exactly when the graph's
+embedding tables are all int8, so only `embed` in int8 and int4 runs with it.
+
+The closed loop serves GR00TN17.get_action from the graphs on the candidate side, loads both sides
+with the defaults loader, runs the reference without bfloat16 autocast, maps LIBERO's wrist camera
+(`image2`) onto the policy's `wrist_image`, renders at the 256 x 256 the checkpoint's config.json
+declares ([256, 256, 3]; lerobot-eval is shown the cameras channels first), and counts a task's
+prompt by running the preprocessor on a blank observation with its instruction; it runs in
+`vla-groot-sim` (Linux x86-64). Each episode's noise is drawn per episode as SmolVLA's is
+(`seed_groot_noise`: GR00T draws it through `flow_matching.sample_noise` as `groot_n1_7` imports
+it, which the script replaces; the candidate's get_action draws through the same name), and the
+reference key digests `GROOT_CLOSED_LOOP_SCRIPT`, so GR00T's reference never answers for
+SmolVLA's. A GR00T child holds the whole float32 policy, so each side runs at most as many children
+as its memory holds (`memory_children`: 1.3x the weights file on the GPU and in RAM, plus 2.4x the
+graphs for the candidate, from the 41.6 GB peak above), and the task listing plans the reference's
+threads with the same bound.
+
+The closed loop ran on 2026-12-11, libero_spatial, 100 episodes per side, the reference on an A100
+and the candidates on a 32-vCPU host: fp32, int8 and int4 cost nothing that resolves
+(MEASUREMENTS.md). That build drew the noise once per process and keyed the reference cache with
+the first key version; its int4 had no single-block rule, which selects no weight of this policy
+(the per-weight audit of the old int4 graphs counts none), and the per-weight audit, run since on
+those files, passes all sixteen graphs.
+
+### Tune
+
+`litetune tune --model <local GR00T policy dir> --data D/split.json` runs `lerobot-train` in
+`vla-groot` through GR00T's loader, with GrootConfig's defaults: batch 32, learning rate 1e-4,
+cosine to zero after a 5% warmup (`--policy.max_steps` is the run's steps), 10,000 steps
+(`GrootConfig.max_steps`). `full` trains what the policy's config sets (projector, DiT, vlln; language
+model and vision tower frozen). `--method lora` is LeRobot's PEFT with explicit targets, GrootPolicy
+having none: the attention projections (`to_q`, `to_k`, `to_v`, `to_out.0`) of the DiT's 32 blocks
+and the VL self-attention's 4. The embodiment tables (state encoder, action encoder and decoder) are
+`CategorySpecificLinear` parameters, not `nn.Linear`, so LoRA leaves them as they are: it suits an
+embodiment the policy already has, and a new robot needs `full`. A Hub id is refused for GR00T; the
+policy is trained from a local directory. Not run. NVIDIA trained this checkpoint at batch 640 for 20,000 steps
+(its train_config.json); what batch 32 needs in memory on one GPU is not measured.
+
+What the GPU machine needs, in order: the `vla-groot` environment on Linux x86-64 with CUDA (torch
+2.14.1's wheels), Hugging Face access to `nvidia/Cosmos-Reason2-2B` (gated) for the preprocessor's
+tokenizer, the policy as a local directory, the dataset converted to v3.0 as above; then `tune`,
+`convert litertlm` of the tuned policy and `verify` (offline and the LIBERO closed loop, which also
+needs `vla-groot-sim` and EGL or OSMesa as `vla-sim` does).

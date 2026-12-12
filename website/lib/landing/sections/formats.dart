@@ -131,7 +131,8 @@ class Formats extends StatelessComponent {
       'Gemma 3 (text), Gemma 4 E2B/E4B, Qwen3 0.6B/1.7B, '
       'Qwen2.5 0.5B/1.5B Instruct, Qwen3.5, MiniCPM5 1B, Granite 4.1 3B, '
       'LFM2.5 350M/1.2B Instruct, FunctionGemma, EmbeddingGemma 2 as a '
-      "decider, and SmolVLA as a LiteRT file for LiteRT's CompiledModel";
+      "decider, SmolVLA as a LiteRT file for LiteRT's CompiledModel, and "
+      'GR00T N1.7 as four LiteRT graphs';
 
   @override
   Component build(BuildContext context) {
@@ -148,8 +149,9 @@ class Formats extends StatelessComponent {
         _row('LiteRT', [
           span(classes: 'mono', [Component.text('model.tflite')]),
           Component.text(
-            " — a robot policy (SmolVLA), one file per recipe, for LiteRT's "
-            'CompiledModel; or one ONNX graph per recipe for ONNX Runtime',
+            " — a robot policy for LiteRT's CompiledModel: SmolVLA, one file "
+            'per recipe, or one ONNX graph per recipe for ONNX Runtime; '
+            'GR00T N1.7, four graphs per recipe',
           ),
         ]),
         _row('ONNX Runtime GenAI', [

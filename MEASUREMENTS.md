@@ -14,8 +14,8 @@ runtime's tool path the way an application calls it, `gemma-3-270m-it` and
 `gemma-3-270m-it` trained to choose one of an application's options rather
 than to write an answer; the sections after those cover EmbeddingGemma 2, NPUs,
 GPUs, LoRA files, ONNX folders and `.litertlm` files with float32 and float16
-weights. The last is not a language model: SmolVLA, a robot policy, converted to LiteRT and
-measured by the tasks it completes in LIBERO's simulator.
+weights. The last two are not language models: SmolVLA and GR00T N1.7, robot policies,
+converted to LiteRT and measured by the tasks they complete in LIBERO's simulator.
 
 This file exists so the README and docs/ can be a usage guide. It is the longer story:
 what reproduced, what did not, and which published claims were withdrawn.
@@ -5006,3 +5006,91 @@ ones at the declared size.
   same episode. `verify` now draws it per episode, from the episode's suite, task and seed, the
   same on both sides; these numbers were not taken that way. The start states and seeds were the
   same on both sides.
+
+## A robot policy: GR00T N1.7 in LIBERO
+
+`nvidia/gr00t17-lerobot-libero_spatial-640` (`model.safetensors` sha256 `8a6e55ca…`), NVIDIA's
+GR00T N1.7 fine-tuned on LIBERO-Spatial, converted by `convert litertlm` into four LiteRT graphs
+per recipe and measured by `verify --scorer action` against the float policy it came from. The
+data is IPEC-COMMUNITY's `libero_spatial_no_noops_1.0.0_lerobot` (commit `bf14d625`), the set
+the checkpoint was trained on, converted from LeRobot dataset v2.1 to v3.0 with LeRobot's own
+`convert_dataset_v21_to_v30` and split by `prepare --seed 0`: 10 tasks, 342 training episodes,
+90 held out. NVIDIA trained the checkpoint on every episode, so this measures conversion, not a
+fine-tune litetune ran. Runs of 2026-12-11, litetune from an earlier build of this change (the
+manifests say 0.11.1), in the `vla-groot` and `vla-groot-sim` environments: lerobot 0.7.0,
+torch 2.14.1, transformers 5.22.2, diffusers 0.39.0, litert-torch 0.10.0, ai-edge-quantizer
+0.10.1, ai-edge-litert 2.3.0, hf-libero 0.1.5, mujoco 3.8.1.
+
+That build differs from this release's in two rules, and the numbers below were not taken
+under either. It drew the flow-matching noise from each process's own generator, seeded once
+per process, where `verify` now draws it per episode from the episode's suite, task and seed;
+and its reference cache key was the first version. Its `int4` had no rule for a fully connected
+weight one block wide; no weight of this policy is one block wide (the per-weight audit of each
+of the four `int4` graphs counts none), so the files' rules are the current recipe's.
+
+### Task success in LIBERO
+
+LeRobot's LIBERO protocol on the suite the split's tasks come from, `libero_spatial`: 10 tasks ×
+10 episodes, 100 per side, from LIBERO's initial states with a hard reset, batch 1, episode *i*
+of each task seeded `0 + i`, the cameras rendered at 256 × 256 as the checkpoint's `config.json`
+declares them, LIBERO's wrist camera mapped onto the policy's `wrist_image`. Episodes are paired
+by task, episode and seed, and the difference is the paired (McNemar) one with its 95 % interval.
+The reference is the float policy in float32 (bfloat16 autocast, AMP and TF32 off) on CUDA, one
+NVIDIA A100 40 GB, in two processes of six threads; it ran once, went into litetune's reference
+cache and was reused by the three candidate runs. The candidates chain their four graphs through
+ai-edge-litert's CompiledModel on the CPU accelerator alone, on one 32-vCPU x86-64 host (fp32 in
+six processes of five threads, int8 and int4 in ten of three). Both sides rendered with OSMesa
+(llvmpipe).
+
+| candidate | task success | cost against the reference |
+|---|---|---|
+| Float reference | 0.93 ±0.0500 | |
+| fp32 | 0.95 ±0.0427 | −0.0200 ±0.0480 *(unresolved, 6 of 100 episodes discordant)* |
+| int8 (`dynamic_wi8_flat16_afp32`) | 0.97 ±0.0334 | −0.0400 ±0.0480 *(unresolved, 6)* |
+| int4 (`dynamic_wi4b32_fb8_emb8_afp32`) | 0.91 ±0.0561 | +0.0200 ±0.0554 *(unresolved, 8)* |
+
+No recipe has a conversion cost this protocol resolves; with 100 episodes a side, the interval is about
+±0.05. fp16 has not run in closed loop. `verify` said `passed` for all three: no
+`--max-conversion-cost` was set.
+
+### The graphs, offline
+
+Offline `verify` of each recipe on the first 2 held-out episodes (18 action chunks, the same
+frames and noise on both sides), LiteRT on the CPU in one process of 12 threads on the A100
+machine, mean / max |Δ| of the actions:
+
+| recipe | normalised | robot units | one call, vision + llm + head |
+|---|---|---|---|
+| fp32 | 1.6e-6 / 5.5e-4 | 8.1e-7 / 6.2e-5 | 0.82 + 1.01 + 1.29 s |
+| fp16 (`weight_only_wf16_fc_afp32`) | 3.1e-5 / 3.0e-3 | 1.6e-5 / 3.4e-4 | 0.82 + 1.01 + 1.29 s |
+| int8 | 9.1e-3 / 0.374 | 5.1e-3 / 0.129 | 0.43 + 0.35 + 0.71 s |
+| int4 | 0.032 / 2.0 | 0.023 / 2.0 | 0.30 + 0.33 + 0.41 s |
+
+A robot-units max of 2.0 is LIBERO's gripper action flipping sign on a step. Offline |Δ| has
+no threshold.
+
+At conversion, on an Apple M5 Pro (LiteRT on one CPU thread), each graph against LeRobot's own
+module on four seeded observations, and the four chained against `predict_action_chunk` with
+the same noise (mean |action| 0.208, normalised), max / mean |Δ|:
+
+| recipe | files | embed | vision | llm | head | chained |
+|---|---|---|---|---|---|---|
+| fp32 | 10.67 GB | 0 / 0 | 3.0e-4 / 2.0e-6 | 7.8e-3 / 8.1e-6 | 5.3e-6 / 7.4e-8 | 8.8e-5 / 9.1e-7 |
+| fp16 | 5.97 GB | 0 / 0 | 5.4e-4 / 2.0e-6 | 5.8e-4 / 8.2e-6 | 2.6e-3 / 2.2e-5 | 2.5e-3 / 4.5e-5 |
+| int8 | 3.17 GB | 5.4e-4 / 1.9e-4 | 3.26 / 0.024 | 170 / 0.31 | 0.28 / 1.9e-3 | 1.36 / 0.019 |
+| int4 | 1.66 GB | 5.4e-4 / 1.9e-4 | 8.62 / 0.12 | 821 / 0.83 | 1.41 / 0.014 | 1.74 / 0.035 |
+
+The llm graph's large maxima are on a hidden state whose mean magnitude is 2.35, not on
+actions. `int4` writes one vision weight int8 channelwise: it has blocks whose largest |w| is
+down to 1.9e-12, whose int4 scale is 0 in float16, which XNNPACK refuses.
+
+### Limitations carried by these numbers
+
+- One policy, one suite, 100 episodes a side, one seed per episode; LIBERO's own task set, not
+  held-out episodes of the training data.
+- The reference ran on CUDA and the candidates on a CPU, so each cost includes the difference
+  between the two devices' arithmetic as well as the conversion. A paired episode diverges after
+  the first differing action, so the pairing is on the start state, not on the trajectory.
+- The noise was drawn once per process, not per episode: the reference and the candidates,
+  packed into different processes, did not draw the same noise for the same episode.
+- CPU only: no GR00T graph has run on a GPU or an NPU through `verify`.
