@@ -742,8 +742,12 @@ def test_a_containers_memory_limit_bounds_what_the_children_are_sized_by(tmp_pat
     ns = _script_namespace(CLOSED_LOOP_SCRIPT)
     physical = 256 * 2**30
     page = 16384
+    # Windows' os has no sysconf; raising=False adds it there for this test.
     monkeypatch.setattr(
-        ns["os"], "sysconf", lambda name: page if name == "SC_PAGE_SIZE" else physical // page
+        ns["os"],
+        "sysconf",
+        lambda name: page if name == "SC_PAGE_SIZE" else physical // page,
+        raising=False,
     )
     v2, v1 = tmp_path / "memory.max", tmp_path / "memory.limit_in_bytes"
     ns["CGROUP_MEMORY_LIMITS"] = (str(v2), str(v1))
