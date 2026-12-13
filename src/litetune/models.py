@@ -860,12 +860,12 @@ CANONICAL_TEMPLATES = {
     QWEN3_CANONICAL_TEMPLATE: "4315c96833e8b2a21b878d70e8d2f6415416d5e23ed8ee0ae0a111a540d844f7",
     MINICPM5_CANONICAL_TEMPLATE: "4ef4aad4540889fa9904246ac89261940ac3c9d397c85a4aaeec2c6be5f81d8d",
     QWEN35_CANONICAL_TEMPLATE: "a25cb17845462872f17aee8f7debdc26b40ee8d155f2c499f38a3a4721e8f6d7",
-    LFM2_CANONICAL_TEMPLATE: ("32028bdf07548adcce08cc49daae860ae2a600c3df2b14b978bcb4453a131287"),
+    LFM2_CANONICAL_TEMPLATE: ("609461a3c31f3bf76b8dd220783d3639df96e0bc17a9fb02eb905e3465a084bb"),
     LFM2_TOOL_LIST_CANONICAL_TEMPLATE: (
-        "c3a7386e5986310037a8a786966e750ff015e63d85a8a56ee650b51bd2306673"
+        "2110550530e8e54222defe5f503757743984a5005ae71f7866aa148358b66c9e"
     ),
     LFM2_THINK_CANONICAL_TEMPLATE: (
-        "6df5d2e024004810aa7375c7bb1e08a0e1997cf8821b4bfef33d5a8ef7d20e22"
+        "9d092dae60d314328c065432b4ab48aeec154ba1bdce4478d5d12cb91695c05c"
     ),
 }
 
@@ -939,7 +939,25 @@ _LFM2_TOOL_RESPONSE_MARKED = (
         "tent']) + '<|tool_response_end|><|im_end|>\\n' -}}"
     ),
 )
-_LFM2_HISTORY = (_LFM2_FORMAT_ARGS, _LFM2_ARGS_IN_ORDER, _LFM2_TEXT_BEFORE_CALLS)
+# Arguments given as a JSON string are refused, as the checkpoints' own templates
+# refuse them, where LiteRT-LM's writes the call without its arguments.
+_LFM2_STRING_ARGS_REFUSED = (
+    "            {%- endfor -%}\n"
+    "        {%- endif -%}\n"
+    "        {%- set tool_calls_ns.tool_calls",
+    "            {%- endfor -%}\n"
+    "        {%- elif func_args is string and (func_args | trim) not in ['', '{}', 'null'] -%}\n"
+    "            {{- raise_exception('Tool call arguments must be a mapping, got a JSON-encoded "
+    "string: parse arguments with json.loads() before applying the chat template') -}}\n"
+    "        {%- endif -%}\n"
+    "        {%- set tool_calls_ns.tool_calls",
+)
+_LFM2_HISTORY = (
+    _LFM2_FORMAT_ARGS,
+    _LFM2_ARGS_IN_ORDER,
+    _LFM2_STRING_ARGS_REFUSED,
+    _LFM2_TEXT_BEFORE_CALLS,
+)
 
 # The edits a packaged canonical template makes to the upstream file, as
 # (sha256 of the upstream file, ((text, replacement), ...)): each text occurs
@@ -1348,8 +1366,10 @@ _QWEN35_TEMPLATE_REASON = (
 # `lfm2.5-230m-40cb2ad`, `lfm2.5-1.2b-jp-58ef35c` and
 # `litert-lm-v0.20.0-lfm2.chat_template.jinja`, rendered in tests/test_lfm.py.
 _LFM2_HISTORY_SAID = (
-    "a reply's tool calls after its text, their arguments Python-style in the order given, and "
-    "a tool's response as given"
+    "a reply's tool calls after its text, their arguments Python-style in the order given, "
+    "arguments given as a JSON string refused, and a tool's response as given; a float "
+    "argument is printed as LiteRT-LM's MiniJinja prints it, which for one written with an "
+    "exponent in Python, 1e-07 or 1e+20, is other digits"
 )
 
 _LFM2_TEMPLATE_REASON = (
@@ -1359,7 +1379,7 @@ _LFM2_TEMPLATE_REASON = (
     "renders behind it as through transformers. LiteRT-LM v0.20.0 publishes its own LFM2 "
     "template (models/lfm2/chat_template.jinja), which reads a list of parts, renders every "
     "single-turn case checked -- tools included -- as each of these checkpoints' own renders "
-    "it through transformers, and holds a conversation. litetune packages it with four edits "
+    "it through transformers, and holds a conversation. litetune packages it with five edits "
     f"that write a conversation's tool history as LFM2.5-350M's own does ({_LFM2_HISTORY_SAID}) "
     f"as {LFM2_CANONICAL_TEMPLATE}, its sha256 pinned. Like the checkpoint's own it prints the "
     "BOS, so the exporter writes `<|startoftext|>` as the bundle's start token. Past the "
@@ -1388,7 +1408,7 @@ _LFM2_TOOL_LIST_TEMPLATE_REASON = (
     "(models/lfm2/chat_template.jinja) renders every single-turn case "
     "without tools as they do, and with tools prints the list of tools bare where they enclose "
     "it in `<|tool_list_start|>` and `<|tool_list_end|>`. litetune packages that template with "
-    "five edits, the two markers around the list and a conversation's tool history as "
+    "six edits, the two markers around the list and a conversation's tool history as "
     f"LFM2-700M's own writes it ({_LFM2_HISTORY_SAID}, between `<|tool_response_start|>` and "
     f"`<|tool_response_end|>`), as {LFM2_TOOL_LIST_CANONICAL_TEMPLATE}, its "
     "sha256 pinned; it renders every single-turn case checked, tools included, as these "
@@ -1412,7 +1432,7 @@ _LFM2_THINK_TEMPLATE_REASON = (
     "single-turn case checked; and it ends every generation prompt with `<think>`, with no "
     "switch (its model card: 'a pure reasoning model that always thinks before it answers'). "
     "LiteRT-LM v0.20.0's LFM2 template (models/lfm2/chat_template.jinja) ends the generation "
-    "prompt after the role. litetune packages it with five edits, `<think>` after the role and "
+    "prompt after the role. litetune packages it with six edits, `<think>` after the role and "
     f"a conversation's tool history as the checkpoint's own writes it ({_LFM2_HISTORY_SAID}), "
     f"as {LFM2_THINK_CANONICAL_TEMPLATE}, its sha256 pinned; it renders every single-turn case "
     "checked, tools included, as the checkpoint's own does, and holds a conversation. Like the "

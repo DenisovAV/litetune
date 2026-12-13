@@ -990,3 +990,44 @@ def test_each_rules_reason_names_every_checkpoint_whose_template_it_takes_unreco
     assert model in owners
     for owner in owners:
         assert owner in reason, owner
+
+
+@pytest.mark.parametrize("fixture", TOOL_HISTORY_ALIKE)
+def test_arguments_given_as_a_json_string_are_refused_as_the_checkpoints_own_refuse_them(
+    fixture,
+):
+    messages = [
+        {"role": "user", "content": "q"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"function": {"name": "weather", "arguments": '{"city": "Berlin"}'}}],
+        },
+        {"role": "user", "content": "q2"},
+    ]
+    _, canonical, _ = OWN[fixture]
+    with pytest.raises(Exception, match="parse arguments with json.loads"):
+        _own(messages, _fixture(f"{fixture}.chat_template.jinja"))
+    rendered = _render(_body(canonical), _parts(messages), True)
+    assert rendered.get("text") is None
+    assert "parse arguments with json.loads" in str(rendered)
+    # An empty JSON string is no arguments, on both sides.
+    empty = [
+        *messages[:1],
+        {**messages[1], "tool_calls": [{"function": {"name": "f", "arguments": "{}"}}]},
+    ]
+    own = _own(empty, _fixture(f"{fixture}.chat_template.jinja"))
+    assert own == _render(_body(canonical), _parts(empty), True).get("text")
+
+
+def test_a_float_with_an_exponent_is_written_in_minijinjas_digits_as_the_reasons_say():
+    """What LiteRT-LM's MiniJinja 2.14 prints for a float the checkpoint's own Jinja2
+    prints with an exponent (the minijinja wheel, LiteRT-LM's renderer's crate)."""
+    import minijinja
+
+    rendered = minijinja.Environment().render_str(
+        "{{ a | string }} {{ b | string }}", a=1e-7, b=1e20
+    )
+    assert rendered == "0.0000001 100000000000000000000.0"
+    for model in ("LiquidAI/LFM2.5-350M", "LiquidAI/LFM2-700M", "LiquidAI/LFM2.5-2.6B"):
+        assert "1e-07 or 1e+20" in identify(model).required_flags[0].reason

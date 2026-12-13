@@ -1,6 +1,6 @@
-{#- litetune: LiteRT-LM's canonical chat template for LFM2 (Liquid AI), from the line after this comment to the end of the file, with four edits.
+{#- litetune: LiteRT-LM's canonical chat template for LFM2 (Liquid AI), from the line after this comment to the end of the file, with five edits.
   Source: https://github.com/google-ai-edge/LiteRT-LM at tag v0.20.0 (commit 95df4c2a932b4917ace66fcfef6c154e8d2a6699), models/lfm2/chat_template.jinja, git blob 7025b0189d946d693811095167b15bda54e580ba, sha256 9a9e26c49f13fc5fd4db9e0e01f68d728d3a2605cb0335e990eb115eca7c0366.
-  Edits: as LiquidAI/LFM2.5-350M's own template at 9921cd4d82c0e3986887aa4b376f9446729ef8a3 does, a conversation's tool history is written as the checkpoint's own template writes it: a call's arguments Python-style in the order given, the reply's text before its calls, a tool's response as given (four edits). The edits are `models.CANONICAL_EDITS`.
+  Edits: as LiquidAI/LFM2.5-350M's own template at 9921cd4d82c0e3986887aa4b376f9446729ef8a3 does, a conversation's tool history is written as the checkpoint's own template writes it: a call's arguments Python-style in the order given, the reply's text before its calls, arguments given as a JSON string refused, a tool's response as given (five edits). The edits are `models.CANONICAL_EDITS`.
   Licence: Apache-2.0, as LiteRT-LM.
   Why a bundle carries it: the lfm2.5 rule in litetune/models.py. -#}
 {%- macro format_content(content) -%}
@@ -63,6 +63,8 @@
             {%- for arg_name, arg_value in func_args | items -%}
                 {%- set args_ns.arg_strings = args_ns.arg_strings + [arg_name + '=' + format_arg_value(arg_value)] -%}
             {%- endfor -%}
+        {%- elif func_args is string and (func_args | trim) not in ['', '{}', 'null'] -%}
+            {{- raise_exception('Tool call arguments must be a mapping, got a JSON-encoded string: parse arguments with json.loads() before applying the chat template') -}}
         {%- endif -%}
         {%- set tool_calls_ns.tool_calls = tool_calls_ns.tool_calls + [func_name + '(' + (args_ns.arg_strings | join(', ')) + ')'] -%}
     {%- endfor -%}

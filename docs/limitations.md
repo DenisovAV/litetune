@@ -367,7 +367,9 @@ the list of tools in `<|tool_list_start|>` and `<|tool_list_end|>`, as LFM2's ow
 templates do, and the `lfm2.5-2.6b` rule's ends the generation prompt with
 `<think>`, as LFM2.5-2.6B's does, and each writes a conversation's tool history as
 LFM2.5-350M's, LFM2-700M's and LFM2.5-2.6B's own do: a reply's calls after its text,
-their arguments Python-style in the order given, a tool's response as given. Past the
+their arguments Python-style in the order given, arguments given as a JSON string
+refused, a tool's response as given; a float argument is printed in LiteRT-LM's
+MiniJinja's digits, which differ from Python's for one written with an exponent. Past the
 first turn they still part: an earlier reply keeps its reasoning in the bundle's
 template and loses it in every LFM2.5 checkpoint's own, which is what keeps each
 rendering of a conversation a prefix of the next; LFM2.5-230M's own writes a string
