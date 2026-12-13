@@ -4,6 +4,7 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
+- `convert litertlm --lora-slots` computes an int4 base's weights with GPTQ, on `--calibration-data` or rows the model writes itself, and checks the bundle holds them (#PR).
 - NVIDIA's GR00T N1.7 robot policy (LeRobot's `groot`) through `convert litertlm` (four LiteRT graphs per recipe, fp32, fp16, int8 and int4) and `verify --scorer action` (actions offline, task success in LIBERO's simulator on Linux x86-64); `tune` takes it with GR00T's defaults and has not been run on it yet (#177).
 - `verify --scorer action` runs the LIBERO closed loop's float reference on the candidate's device class, the CPU for a CPU candidate and CUDA for a GPU one, and reuses a cached reference only from that class (#177).
 - `verify --scorer action` sizes the closed loop's processes by a container's memory limit where one is set, not the host's memory (#177).

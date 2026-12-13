@@ -1258,7 +1258,9 @@ def _add_convert(sub) -> None:
             "dynamic_wi4b32_afp32): the rows GPTQ calibrates the int4 weights on, 256 of them "
             "drawn at random; by default the training split `tune` recorded beside the "
             "checkpoint, and with neither the weights are rounded to nearest and the report "
-            "says so"
+            "says so. With --lora-slots (recipe dynamic_wi4b32_afp32): the rows the shared "
+            "base is calibrated on, best the union of the training splits of the tasks its "
+            "adapters are for; without it, rows the model writes itself"
         ),
     )
     convert.add_argument(

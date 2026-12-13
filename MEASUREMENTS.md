@@ -4653,6 +4653,67 @@ and GPU were within 3.5e-5 nats of each other. The archive's other libraries wer
 build from the public v0.20.1 source answers a text LoRA as v0.20.0's does, "Lora is not
 supported." (`resource_manager.cc`).
 
+### int4 bases by GPTQ
+
+Measured 2026-12-13. The int4 base (`convert litertlm --lora-slots 16 --recipe
+dynamic_wi4b32_afp32`) and its merged twin (`--lora-slots 0`) were rounded to nearest until the
+release after 0.11.2; they now get GPTQ's integers, as `convert` of a whole checkpoint does
+([int4 by GPTQ](#int4-by-gptq)). A base serves adapters of several tasks, so four sources of
+calibration rows were compared: rows the model writes itself (what a base gets with no
+`--calibration-data`), the union of both tasks' training splits, the task's own split, and the
+other task's split. Four models, rank 16, the family's default slots, one adapter per task
+(`tune --delivery adapter`, one epoch, float32, `runtime_rendered`), 600 held-out rows each,
+`--scorer exact-text`, LiteRT-LM 0.20.0 on a 64-vCPU Intel Xeon's CPU; banking77 is the split
+above, emotion the published one. Each row is `verify --lora-file`'s conversion cost against
+the tuned model (*R*: the paired interval resolves it):
+
+| model, task | reference | int8 base + file | int4 rounded base + file | GPTQ, own rows | GPTQ, union of splits | GPTQ, task's split | GPTQ, other task's split | merged twin rounded | merged twin GPTQ |
+|---|---|---|---|---|---|---|---|---|---|
+| gemma-3-270m-it, banking77 | 0.6433 | −0.0017 ±0.0188 | +0.3333 ±0.0498 *R* | +0.0967 ±0.0339 *R* | +0.0767 ±0.0313 *R* | +0.0633 ±0.0313 *R* | +0.1300 ±0.0352 *R* | +0.4367 ±0.0549 *R* | +0.0433 ±0.0299 *R* |
+| gemma-3-270m-it, emotion | 0.9033 | +0.0033 ±0.0103 | failed_smoke | +0.0367 ±0.0201 *R* | +0.0300 ±0.0179 *R* | +0.0467 ±0.0212 *R* | +0.0233 ±0.0179 *R* | failed_smoke | +0.0300 ±0.0167 *R* |
+| gemma-3-1b-it, banking77 | 0.7567 | +0.0083 ±0.0142 | +0.0917 ±0.0298 *R* | +0.0467 ±0.0257 *R* | +0.0300 ±0.0231 *R* | +0.0500 ±0.0249 *R* | +0.0650 ±0.0275 *R* | +0.0883 ±0.0290 *R* | +0.0333 ±0.0217 *R* |
+| gemma-3-1b-it, emotion | 0.8833 | +0.0000 ±0.0092 | −0.0150 ±0.0182 | +0.0133 ±0.0146 | +0.0050 ±0.0127 | +0.0000 ±0.0131 | +0.0050 ±0.0157 | −0.0100 ±0.0153 | +0.0150 ±0.0127 *R* |
+| Qwen3-0.6B, banking77 | 0.7133 | −0.0050 ±0.0098 | +0.0433 ±0.0265 *R* | +0.0250 ±0.0193 *R* | +0.0033 ±0.0212 | +0.0350 ±0.0209 *R* | +0.0683 ±0.0267 *R* | +0.0350 ±0.0283 *R* | +0.0000 ±0.0113 |
+| Qwen3-0.6B, emotion | 0.8950 | +0.0033 ±0.0113 | +0.0217 ±0.0224 | +0.0217 ±0.0157 *R* | +0.0150 ±0.0163 | +0.0133 ±0.0139 | +0.0250 ±0.0219 *R* | +0.0100 ±0.0196 | +0.0000 ±0.0122 |
+| LFM2.5-350M, banking77 | 0.5833 | −0.0017 ±0.0157 | +0.1667 ±0.0378 *R* | +0.1333 ±0.0336 *R* | +0.0950 ±0.0318 *R* | +0.0883 ±0.0305 *R* | +0.1383 ±0.0356 *R* | +0.1967 ±0.0416 *R* | +0.0467 ±0.0236 *R* |
+| LFM2.5-350M, emotion | 0.8483 | +0.0117 ±0.0118 | +0.0367 ±0.0226 *R* | +0.0083 ±0.0193 | +0.0083 ±0.0199 | +0.0083 ±0.0204 | +0.0467 ±0.0261 *R* | +0.0250 ±0.0233 *R* | +0.0017 ±0.0150 |
+
+*failed_smoke*: `verify` stopped before scoring, because 113 of the 600 answers through the
+rounded gemma-3-270m-it base (436 of the rounded merged twin's) repeated themselves past its
+threshold. Paired on the same rows, the GPTQ base + file against the rounded one, own rows and
+union of splits: gemma-3-270m-it banking77 +0.2367 ±0.0469 and +0.2567 ±0.0457, gemma-3-1b-it
+banking77 +0.0450 ±0.0283 and +0.0617 ±0.0275, Qwen3-0.6B banking77 +0.0183 ±0.0271 and
++0.0400 ±0.0269, LFM2.5-350M banking77 +0.0333 ±0.0361 and +0.0717 ±0.0356, Qwen3-0.6B
+emotion +0.0000 ±0.0249 and +0.0067 ±0.0231, LFM2.5-350M emotion +0.0283 ±0.0247 and
++0.0283 ±0.0263; gemma-3-1b-it emotion −0.0283 ±0.0209 and −0.0200 ±0.0190, where the
+rounded base scored above the reference and every GPTQ base sat within its interval of it.
+
+- **GPTQ beats rounding on the base**, resolved on three of the eight pairs (and on a fourth,
+  gemma-3-270m-it emotion, the rounded base did not pass verify's smoke check), worse on one,
+  gemma-3-1b-it emotion, by the margin above.
+- **Rows from the tasks calibrate best.** The union of the two training splits was the best
+  source or level with it on every pair, the task's own split about the same; the other task's
+  split was the worst. Rows the model writes itself came between the two.
+- **A file on an int4 base still costs more than on int8.** The int8 base + file is within its
+  interval of the reference on all eight pairs. On banking77 the GPTQ base + file keeps a
+  resolved cost on gemma-3-270m-it, gemma-3-1b-it and LFM2.5-350M, larger than the GPTQ merged
+  twin's; why the file costs more than the twin was not measured.
+- **Same files, same sizes.** Every int4 base of a model is one size, rounded or GPTQ:
+  158,958,454 bytes (gemma-3-270m-it), 572,015,477 (gemma-3-1b-it), 429,212,548 (Qwen3-0.6B),
+  239,813,428 (LFM2.5-350M), against 285,361,003, 1,026,425,706, 771,408,766 and 431,735,598
+  for int8. The bundle check passed on all 16 GPTQ bases and 8 GPTQ twins: on Gemma 3 every
+  fully connected weight of the 126 (270M) or 182 (1B) GPTQ wrote, q, k and v fused into one
+  weight per layer by the builder, and the table the embedding lookup and the output
+  projection share, rounded to nearest as the quantizer rounds it.
+- **What the GPTQ step took.** With rows the model writes itself / with a union file:
+  gemma-3-270m-it 659 / 135 s at 5.5 / 4.9 GB peak, gemma-3-1b-it 1,322 / 561 s at 20.0 /
+  13.4 GB, Qwen3-0.6B 999 / 435 s at 16.5 / 10.6 GB, LFM2.5-350M 490 / 225 s at 9.4 / 6.4 GB;
+  writing the rows is most of the difference.
+
+Not measured: more than one seed or one draw of calibration rows, ranks other than 16, the GPU
+or a phone, and bases of FunctionGemma, Qwen 3.5, MiniCPM5 and Gemma 4 E2B at int4 (a Gemma 4
+E2B base, which carries its encoders, is rounded to nearest and says so).
+
 ## The same checkpoints as ONNX folders
 
 `convert onnx` and `verify` of the folders it wrote, on 2026-12-06, at commit 08f9506 of the
