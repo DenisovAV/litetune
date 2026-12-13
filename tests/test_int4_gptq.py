@@ -775,10 +775,16 @@ class LiteRTLMFile:
                               name=w["name"].encode(), quantization=q))
             tensors.append(NS(type=1, shape=[w["shape"][0], w["shape"][1] // 32],
                               buffer=len(buffers) - 1, name=b"s", quantization=None))
+            if w.get("lookup_only"):  # an embedding table no fully connected op reads
+                ops.append(NS(opcodeIndex=1, inputs=[-1, len(tensors) - 2]))
+                continue
             ops.append(NS(opcodeIndex=0, inputs=[-1, len(tensors) - 2]))
             ops.append(NS(opcodeIndex=0, inputs=[-1, len(tensors) - 2]))  # a second signature
+            if w.get("embedding"):  # the table an embedding lookup reads too: a tied head
+                ops.append(NS(opcodeIndex=1, inputs=[-1, len(tensors) - 2]))
         graph = NS(operators=ops, tensors=tensors)
-        return NS(subgraphs=[graph], buffers=buffers, operatorCodes=[NS(builtinCode=9)])
+        codes = [NS(builtinCode=9), NS(builtinCode=7)]
+        return NS(subgraphs=[graph], buffers=buffers, operatorCodes=codes)
 """
 
 
@@ -790,8 +796,16 @@ def pack_int4(q: np.ndarray) -> list[int]:
 
 
 def run_compare(
-    tmp_path: Path, shipped, checkpoint: dict[str, np.ndarray], on_grid: Sequence[str] = ()
+    tmp_path: Path,
+    shipped,
+    checkpoint: dict[str, np.ndarray],
+    on_grid: Sequence[str] = (),
+    tied_table: str | None = None,
+    embedding: Sequence[str] = (),
+    lookup_only: Sequence[str] = (),
 ) -> dict:
+    """`COMPARE_SCRIPT` on a fake bundle of `shipped` (name, ints, scales[, type]); the names in
+    `embedding` are also read by an embedding lookup, those in `lookup_only` by nothing else."""
     fake = tmp_path / "fake"
     (fake / "ai_edge_quantizer" / "utils").mkdir(parents=True)
     (fake / "safetensors").mkdir()
@@ -799,7 +813,7 @@ def run_compare(
     (fake / "ai_edge_quantizer" / "utils" / "__init__.py").write_text("")
     (fake / "ai_edge_quantizer" / "utils" / "litertlm_utils.py").write_text(FAKE_LITERTLM)
     (fake / "ai_edge_quantizer" / "utils" / "tfl_flatbuffer_utils.py").write_text(
-        "TFL_OP_CODE_TO_NAME = {9: 'FULLY_CONNECTED'}\n"
+        "TFL_OP_CODE_TO_NAME = {9: 'FULLY_CONNECTED', 7: 'EMBEDDING_LOOKUP'}\n"
     )
     (fake / "safetensors" / "__init__.py").write_text("")
     (fake / "safetensors" / "numpy.py").write_text(
@@ -817,6 +831,8 @@ def run_compare(
             "ints": pack_int4(q),
             "scales": s.astype(np.float16).tobytes().hex(),
             "type": kind[0] if kind else 17,
+            "embedding": name in embedding,
+            "lookup_only": name in lookup_only,
         }
         for name, q, s, *kind in shipped
     ]
@@ -838,7 +854,14 @@ def run_compare(
     script.write_text(int4_gptq.COMPARE_SCRIPT, encoding="utf-8")
     spec = work / "spec.json"
     spec.write_text(
-        json.dumps({"bundle": str(bundle), "checkpoint": str(ckpt), "on_grid": list(on_grid)})
+        json.dumps(
+            {
+                "bundle": str(bundle),
+                "checkpoint": str(ckpt),
+                "on_grid": list(on_grid),
+                "tied_table": tied_table,
+            }
+        )
     )
     result = work / "result.json"
     import os

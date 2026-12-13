@@ -1,0 +1,812 @@
+"""int4 LoRA bases by GPTQ: weights the exporter fused, the output projection Gemma 3 keeps tied
+to its embedding table, rows the model writes itself, and the comparison that holds the bundle
+to all three.
+
+`gptq_core` runs for real with the host interpreter's numpy; `COMPARE_SCRIPT` runs for real on
+`test_int4_gptq`'s stand-ins for ai-edge-quantizer and safetensors; `generated_rows` runs with a
+word tokenizer and a numpy stand-in for torch.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+from test_int4_gptq import (  # noqa: F401
+    WordTokenizer,
+    gptq_script_module,
+    grid_weight,
+    run_compare,
+    tuned,
+)
+from test_lora_export_hf import MODEL as QWEN
+from test_lora_export_hf import (
+    FakeRunExport,
+    HfEnv,
+    decoder_section,
+    embedder_section,
+    snapshot_dir,
+)
+from test_lora_orchestration import MODEL, BaseEnv, tune_output
+
+from litetune import export, gptq_core, int4_gptq
+from litetune.checks import Outcome
+from litetune.lora_export import EXPORT_CHECK, LoraBaseRequest, export_lora_base
+from litetune.recipes import readback_recipe
+
+# ---------------------------------------------------------------------------
+# Weights the exporter fused: Gemma 3's builder stores q, k and v as one
+# ---------------------------------------------------------------------------
+
+
+def test_a_fused_weight_is_matched_to_its_parts_row_after_row():
+    q = np.arange(64, dtype=np.float32).reshape(2, 32)
+    k, v = q + 100, q + 200
+    fused = np.concatenate([q, k, v])
+    report = gptq_core.match_exact([("qkv", fused)], {"q": q, "k": k, "v": v})
+    assert report["fused"] == [{"tensor": "qkv", "weights": ["q", "k", "v"]}]
+    assert report["shipped"] == 1 and report["equal"] == 1 and report["written_matched"] == 3
+    assert report["unmatched"] == [] and report["absent"] == []
+
+
+def test_a_fused_weight_with_one_row_off_is_unmatched_and_its_parts_absent():
+    q = np.arange(64, dtype=np.float32).reshape(2, 32)
+    k, v = q + 100, q + 200
+    fused = np.concatenate([q, k, v])
+    fused[5, 0] += 1
+    report = gptq_core.match_exact([("qkv", fused)], {"q": q, "k": k, "v": v})
+    assert report["fused"] == [] and [u["tensor"] for u in report["unmatched"]] == ["qkv"]
+    assert report["absent"] == ["k", "q", "v"]
+
+
+def test_a_part_already_matched_on_its_own_is_not_taken_again_by_a_fused_weight():
+    q = np.arange(64, dtype=np.float32).reshape(2, 32)
+    k = q + 100
+    report = gptq_core.match_exact(
+        [("q alone", q.copy()), ("qk", np.concatenate([q, k]))], {"q": q, "k": k}
+    )
+    assert [u["tensor"] for u in report["unmatched"]] == ["qk"]
+
+
+def test_a_weight_that_is_one_part_with_rows_left_over_is_not_fused():
+    q = np.arange(64, dtype=np.float32).reshape(2, 32)
+    extra = np.concatenate([q, np.zeros((1, 32), np.float32)])
+    report = gptq_core.match_exact([("q+", extra)], {"q": q})
+    assert report["fused"] == [] and report["absent"] == ["q"]
+
+
+def test_judge_says_how_many_written_weights_the_fused_ones_hold():
+    verdict = int4_gptq.judge(
+        {
+            "shipped": 2,
+            "equal": 2,
+            "written_matched": 4,
+            "fused": [{"tensor": "qkv", "weights": ["q", "k", "v"]}],
+            "unmatched": [],
+            "absent": [],
+        }
+    )
+    assert verdict.passed
+    assert "2 int4 fully connected weights hold the 4" in verdict.detail
+    assert "1 of them fused" in verdict.detail
+
+
+# ---------------------------------------------------------------------------
+# The output projection kept tied to the embedding table
+# ---------------------------------------------------------------------------
+
+
+def table(rows: int = 8, cols: int = 64, seed: int = 0) -> np.ndarray:
+    return np.random.default_rng(seed).standard_normal((rows, cols)).astype(np.float32)
+
+
+def test_a_tied_table_rounded_to_nearest_min_max_is_equal():
+    t = table()
+    q, s = gptq_core.rtn(t, clip=False)
+    report = gptq_core.tied_table_report([("head", gptq_core.dequantize(q, s))], t, "embed")
+    assert report["equal"] is True and report["max_abs_diff"] == 0.0
+
+
+def test_a_tied_table_rounded_with_clipping_is_not_what_the_quantizer_stores():
+    t = table()
+    q, s = gptq_core.rtn(t, clip=True)
+    report = gptq_core.tied_table_report([("head", gptq_core.dequantize(q, s))], t, "embed")
+    assert report["equal"] is False and "not embed rounded" in report["detail"]
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_anything_but_one_tied_weight_fails(count):
+    t = table()
+    q, s = gptq_core.rtn(t, clip=False)
+    tied = [(f"head{i}", gptq_core.dequantize(q, s)) for i in range(count)]
+    report = gptq_core.tied_table_report(tied, t, "embed")
+    assert report["equal"] is False and f"{count} fully connected" in report["detail"]
+
+
+def test_a_tied_table_missing_from_the_checkpoint_fails():
+    report = gptq_core.tied_table_report([("head", table())], None, "embed")
+    assert report["equal"] is False and "not in the GPTQ checkpoint" in report["detail"]
+
+
+def test_a_tied_table_of_another_shape_fails():
+    t = table()
+    q, s = gptq_core.rtn(t[:4], clip=False)
+    report = gptq_core.tied_table_report([("head", gptq_core.dequantize(q, s))], t, "embed")
+    assert report["equal"] is False and "shape" in report["detail"]
+
+
+def test_judge_fails_a_tied_table_that_is_not_rounded_as_the_quantizer_rounds():
+    verdict = int4_gptq.judge(
+        {
+            "shipped": 1,
+            "equal": 1,
+            "unmatched": [],
+            "absent": [],
+            "tied": {"key": "embed", "equal": False, "detail": "head is not embed rounded"},
+        }
+    )
+    assert not verdict.passed and "tied to the embedding" in verdict.detail
+
+
+def test_judge_names_the_tied_table_when_it_passes():
+    verdict = int4_gptq.judge(
+        {
+            "shipped": 1,
+            "equal": 1,
+            "unmatched": [],
+            "absent": [],
+            "tied": {"key": "model.embed_tokens.weight", "equal": True, "detail": "ok"},
+        }
+    )
+    assert verdict.passed and "model.embed_tokens.weight" in verdict.detail
+
+
+def tied_bundle(tmp_path: Path, head_values=None, tied_table="model.embed_tokens.weight"):
+    q0, s0, w0 = grid_weight(0)
+    t = table(8, 64, seed=3)
+    hq, hs = gptq_core.rtn(t if head_values is None else head_values, clip=False)
+    return run_compare(
+        tmp_path,
+        [("layer0/q_proj;", q0, s0), ("arith.constant27", hq, hs)],
+        {"model.layers.0.q_proj.weight": w0, "model.embed_tokens.weight": t},
+        on_grid=["model.layers.0.q_proj.weight"],
+        tied_table=tied_table,
+        embedding=["arith.constant27"],
+    )
+
+
+def test_the_comparison_passes_a_tied_head_rounded_as_the_quantizer_rounds(tmp_path):
+    report = tied_bundle(tmp_path)
+    verdict = int4_gptq.judge(report)
+    assert verdict.passed, report
+    assert report["tied"]["tensor"] == "arith.constant27" and report["shipped"] == 1
+
+
+def test_the_comparison_fails_a_tied_head_that_is_not_the_checkpoint_s_table(tmp_path):
+    report = tied_bundle(tmp_path, head_values=table(8, 64, seed=4))
+    verdict = int4_gptq.judge(report)
+    assert not verdict.passed and "tied to the embedding" in verdict.detail
+
+
+def test_without_a_tied_table_a_head_read_by_a_lookup_is_compared_as_any_other(tmp_path):
+    # GPTQ untied the head (no `tied_table`): it must then equal a weight GPTQ wrote.
+    report = tied_bundle(tmp_path, tied_table=None)
+    assert "tied" not in report
+    assert not int4_gptq.judge(report).passed
+    assert [u["tensor"] for u in report["unmatched"]] == ["arith.constant27"]
+
+
+def test_a_table_no_fully_connected_op_reads_leaves_no_tied_head(tmp_path):
+    q0, s0, w0 = grid_weight(0)
+    t = table(8, 64, seed=3)
+    hq, hs = gptq_core.rtn(t, clip=False)
+    report = run_compare(
+        tmp_path,
+        [("layer0/q_proj;", q0, s0), ("embedding", hq, hs)],
+        {"model.layers.0.q_proj.weight": w0, "model.embed_tokens.weight": t},
+        on_grid=["model.layers.0.q_proj.weight"],
+        tied_table="model.embed_tokens.weight",
+        lookup_only=["embedding"],
+    )
+    assert not int4_gptq.judge(report).passed
+    assert "0 fully connected weights" in report["tied"]["detail"]
+
+
+def test_the_comparison_is_given_the_tied_table_the_gptq_step_named(tmp_path, monkeypatch):
+    seen = {}
+
+    class Env:
+        name = "export"
+
+        def run(self, args, timeout=0, env=None):
+            seen.update(json.loads(Path(args[2]).read_text(encoding="utf-8")))
+            Path(args[3]).write_text(json.dumps({"shipped": 1, "equal": 1}), encoding="utf-8")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+    weights = int4_gptq.Int4Weights(
+        method=int4_gptq.GPTQ,
+        checkpoint=tmp_path / "ck",
+        report={"on_grid": ["a"], "tied_table": "model.embed_tokens.weight"},
+    )
+    int4_gptq.check_bundle(Env(), tmp_path / "b.litertlm", weights, tmp_path / "w", timeout=5)  # type: ignore[arg-type]
+    assert seen["tied_table"] == "model.embed_tokens.weight" and seen["on_grid"] == ["a"]
+
+
+# ---------------------------------------------------------------------------
+# Where the rows come from when nobody named them
+# ---------------------------------------------------------------------------
+
+
+def test_with_nothing_named_or_recorded_the_rows_are_the_model_s_own(tmp_path):
+    source = int4_gptq.calibration_source(str(tmp_path / "base"), None, self_generated=True)
+    assert source.origin == int4_gptq.SELF_GENERATED and source.path is None
+    assert "rows the model writes itself" in source.detail
+
+
+def test_without_self_generation_nothing_named_means_no_rows(tmp_path):
+    source = int4_gptq.calibration_source(str(tmp_path / "base"), None)
+    assert source.origin is None and source.path is None
+
+
+def test_the_tune_record_wins_over_the_model_s_own_rows(tmp_path):
+    split = tmp_path / "train.jsonl"
+    split.write_text("{}\n", encoding="utf-8")
+    model = tuned(tmp_path, data=str(split))
+    source = int4_gptq.calibration_source(str(model), None, self_generated=True)
+    assert source.origin == int4_gptq.FROM_TUNE and source.path == split
+
+
+def test_the_flag_wins_over_the_model_s_own_rows(tmp_path):
+    given = tmp_path / "union.jsonl"
+    source = int4_gptq.calibration_source(str(tmp_path / "base"), given, self_generated=True)
+    assert source.origin == int4_gptq.FROM_FLAG and source.path == given.absolute()
+
+
+class SpecEnv:
+    """Records the GPTQ step's spec and declines, so nothing else runs."""
+
+    name = "export"
+
+    def __init__(self) -> None:
+        self.spec: dict = {}
+
+    def run(self, args, timeout=0, env=None):
+        import subprocess
+
+        self.spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+        report = {"method": "round_to_nearest", "reason": "declined"}
+        Path(args[3]).write_text(json.dumps(report), encoding="utf-8")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+
+def test_self_generated_rows_reach_the_step_as_a_request_to_write_them(tmp_path):
+    env = SpecEnv()
+    source = int4_gptq.calibration_source(str(tmp_path / "base"), None, self_generated=True)
+    rendering = {"runtime_rendered": None, "tools": None, "call_probe": None, "source": None}
+    int4_gptq.run_gptq(
+        env,  # type: ignore[arg-type]
+        "google/gemma-3-270m-it",
+        source,
+        tmp_path / "work",
+        rendering=rendering,
+        untie_head=False,
+        keep_tied_head=True,
+        timeout=5,
+    )
+    assert env.spec["data"] is None and env.spec["keep_tied_head"] is True
+    generate = env.spec["generate"]
+    assert generate["out"] == str(tmp_path / "work" / int4_gptq.GENERATED_NAME)
+    assert {k: generate[k] for k in int4_gptq.GENERATE} == int4_gptq.GENERATE
+
+
+def test_named_rows_reach_the_step_with_no_request_to_write_any(tmp_path):
+    env = SpecEnv()
+    split = tmp_path / "train.jsonl"
+    split.write_text("{}\n", encoding="utf-8")
+    source = int4_gptq.calibration_source(str(tmp_path / "base"), split, self_generated=True)
+    rendering = {"runtime_rendered": None, "tools": None, "call_probe": None, "source": None}
+    int4_gptq.run_gptq(
+        env,  # type: ignore[arg-type]
+        "m",
+        source,
+        tmp_path / "work",
+        rendering=rendering,
+        untie_head=True,
+        timeout=5,
+    )
+    assert env.spec["data"] == str(split.absolute()) and env.spec["generate"] is None
+    assert env.spec["keep_tied_head"] is False
+
+
+def test_no_rows_at_all_rounds_without_running_the_step(tmp_path):
+    env = SpecEnv()
+    source = int4_gptq.calibration_source(str(tmp_path / "base"), None)
+    weights = int4_gptq.run_gptq(
+        env,  # type: ignore[arg-type]
+        "m",
+        source,
+        tmp_path / "work",
+        rendering={},
+        untie_head=False,
+        timeout=5,
+    )
+    assert not weights.gptq and env.spec == {}
+
+
+# ---------------------------------------------------------------------------
+# `generated_rows`, with a word tokenizer and a numpy stand-in for torch
+# ---------------------------------------------------------------------------
+
+
+class FakeTorch:
+    long = np.int64
+
+    @staticmethod
+    def full(shape, value, dtype=None):
+        return np.full(shape, value, dtype=dtype)
+
+    @staticmethod
+    def zeros(shape, dtype=None):
+        return np.zeros(shape, dtype=dtype)
+
+    @staticmethod
+    def tensor(values):
+        return np.asarray(values)
+
+    class no_grad:  # noqa: N801 -- torch's name
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+
+class TemplateTokenizer(WordTokenizer):
+    pad_token_id = 0
+
+    def decode(self, ids, skip_special_tokens: bool = False) -> str:
+        return super().decode([int(i) for i in ids])
+
+
+class ScriptedModel:
+    """Writes a fixed reply to whatever it is given: the user turn first, then the answer."""
+
+    def __init__(self, tok: WordTokenizer, turns: list[str]) -> None:
+        self.tok, self.turns, self.calls = tok, list(turns), []
+
+    def generate(self, input_ids, attention_mask, **kwargs):
+        self.calls.append({"ids": input_ids.copy(), "mask": attention_mask.copy(), **kwargs})
+        out = []
+        for row in input_ids:
+            text = self.turns.pop(0)
+            made = self.tok(text, add_special_tokens=False)["input_ids"] if text else []
+            out.append(list(row) + made)
+        return out
+
+
+GEN = {"temperature": 1.0, "top_k": 64, "max_new_prompt": 4, "max_new_completion": 6, "batch": 2}
+
+
+def test_the_model_writes_a_user_turn_then_answers_it_in_its_own_template(
+    gptq_script_module,  # noqa: F811
+    tmp_path,
+):
+    tok = TemplateTokenizer()
+    model = ScriptedModel(tok, ["where is my card", "how do I pay", "it is on its way", "by card"])
+    out = tmp_path / "generated.jsonl"
+    rows = gptq_script_module.generated_rows(tok, model, FakeTorch, GEN, 2, str(out))
+    assert rows == [
+        {"prompt": "where is my card", "completion": "it is on its way"},
+        {"prompt": "how do I pay", "completion": "by card"},
+    ]
+    assert [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()] == rows
+    opening = tok("<bos> <user>", False)["input_ids"]
+    first, second = model.calls
+    # The user turn is sampled where the template opens one, and stops at its end of turn.
+    assert [list(r) for r in first["ids"]] == [opening, opening]
+    assert first["eos_token_id"][0] == tok("<end>", False)["input_ids"][0]
+    assert first["max_new_tokens"] == 4 and second["max_new_tokens"] == 6
+    assert first["do_sample"] is True and first["top_k"] == 64
+    # The reply is written to the user turn rendered with the generation prompt.
+    rendered = tok("<bos> <user> where is my card <end> <model>", False)["input_ids"]
+    assert list(second["ids"][0][-len(rendered) :]) == rendered
+
+
+def test_prompts_of_different_lengths_are_padded_on_the_left(gptq_script_module, tmp_path):  # noqa: F811
+    tok = TemplateTokenizer()
+    model = ScriptedModel(tok, ["a", "b c d e", "x", "y"])
+    gptq_script_module.generated_rows(tok, model, FakeTorch, GEN, 2, str(tmp_path / "g.jsonl"))
+    reply = model.calls[1]
+    assert reply["mask"][0][0] == 0 and reply["mask"][1][0] == 1
+    assert reply["ids"][0][0] == TemplateTokenizer.pad_token_id
+
+
+def test_empty_turns_and_empty_replies_are_dropped(gptq_script_module, tmp_path):  # noqa: F811
+    tok = TemplateTokenizer()
+    model = ScriptedModel(tok, ["", "how do I pay", ""])
+    rows = gptq_script_module.generated_rows(tok, model, FakeTorch, GEN, 2, str(tmp_path / "g"))
+    assert rows == []
+
+
+def test_a_template_that_does_not_show_the_user_turn_once_is_refused(gptq_script_module, tmp_path):  # noqa: F811
+    class NoTurn(TemplateTokenizer):
+        def apply_chat_template(self, messages, **_):
+            return "<bos>"
+
+    with pytest.raises(ValueError, match="exactly once"):
+        gptq_script_module.generated_rows(
+            NoTurn(), ScriptedModel(NoTurn(), []), FakeTorch, GEN, 2, str(tmp_path / "g")
+        )
+
+
+# ---------------------------------------------------------------------------
+# Gemma 3's builder path: GPTQ, the readback, the bundle check, and every way back to rounding
+# ---------------------------------------------------------------------------
+
+I4 = "dynamic_wi4b32_afp32"
+GPTQ_REPORT = {
+    "method": "gptq",
+    "rows": 256,
+    "tokens": 9000,
+    "layers_gptq": 126,
+    "layers_rounded": [],
+    "on_grid": ["model.layers.0.self_attn.q_proj.weight"],
+    "tied_table": "model.embed_tokens.weight",
+    "head": {"name": "lm_head", "tied": True, "untied": False},
+}
+
+
+class GptqBaseEnv(BaseEnv):
+    """`BaseEnv` that also fetches a snapshot, runs the GPTQ step and the comparison.
+
+    Every `base.py` spec is kept in order (`base_specs`); `base_fails_with_readback` makes the
+    converter refuse the readback rules; `gptq_report` is what the step reports, and
+    `compare_report` what the comparison does.
+    """
+
+    def __init__(self, tmp_path: Path, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.snapshot = tmp_path / "hub" / "snapshots" / "c0ffee"
+        self.snapshot.mkdir(parents=True)
+        self.base_specs: list[dict] = []
+        self.base_fails_with_readback = False
+        self.fetch_fails = False
+        self.gptq_report: dict = dict(GPTQ_REPORT)
+        self.compare_report: dict = {
+            "shipped": 90,
+            "equal": 90,
+            "written_matched": 126,
+            "fused": [{"tensor": "qkv", "weights": ["q", "k", "v"]}],
+            "unmatched": [],
+            "absent": [],
+            "tied": {"key": "model.embed_tokens.weight", "equal": True, "detail": "ok"},
+        }
+        self.gptq_spec: dict = {}
+        self.checkpoint_seen_by_base: list[bool] = []
+
+    def run(self, argv, timeout=None, env=None):
+        script = Path(argv[1]).name
+        if script == "resolve.py":
+            self.calls.append(script)
+            if self.fetch_fails:
+                return subprocess.CompletedProcess(argv, 1, "", "404 not found")
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"path": str(self.snapshot)}) + "\n", ""
+            )
+        if script == "litetune_gptq.py":
+            self.calls.append(script)
+            self.gptq_spec = json.loads(Path(argv[2]).read_text(encoding="utf-8"))
+            if self.gptq_report.get("method") == "gptq":
+                out = Path(self.gptq_spec["out"])
+                out.mkdir(parents=True)
+                (out / "config.json").write_text("{}", encoding="utf-8")
+            Path(argv[3]).write_text(json.dumps(self.gptq_report), encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if script == "litetune_int4_compare.py":
+            self.calls.append(script)
+            Path(argv[3]).write_text(json.dumps(self.compare_report), encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if script == "base.py":
+            spec = json.loads(Path(argv[2]).read_text(encoding="utf-8"))
+            self.base_specs.append(spec)
+            self.checkpoint_seen_by_base.append(Path(spec["checkpoint"]).is_dir())
+            if spec.get("readback") and self.base_fails_with_readback:
+                self.calls.append(script)
+                return subprocess.CompletedProcess(argv, 1, "", "readback refused a weight")
+        return super().run(argv, timeout, env)
+
+
+def gptq_export(tmp_path, env, *, model=MODEL, rank=4, recipe=I4, calibration_data=None):
+    request = LoraBaseRequest(
+        model=model,
+        output_dir=tmp_path / "bases",
+        recipe=recipe,
+        rank=rank,
+        mlp=False,
+        env=env,  # type: ignore[arg-type]
+        auto_provision=False,
+        calibration_data=calibration_data,
+    )
+    return export_lora_base(request)
+
+
+def record_of(result) -> dict:
+    return json.loads(result.artifact.with_suffix(".json").read_text(encoding="utf-8"))
+
+
+def test_an_int4_base_from_the_hub_is_gptq_on_rows_it_writes_itself(tmp_path):
+    env = GptqBaseEnv(tmp_path)
+
+    result = gptq_export(tmp_path, env)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert env.calls == [
+        "resolve.py",
+        "litetune_gptq.py",
+        "base.py",
+        "litetune_int4_compare.py",
+        "repack.py",
+        "section.py",
+        "read.py",
+    ]
+    # GPTQ ran on the snapshot at the revision fetched, kept the head tied, wrote its own rows.
+    assert env.gptq_spec["model"] == str(env.snapshot)
+    assert env.gptq_spec["keep_tied_head"] is True and env.gptq_spec["untie_head"] is False
+    assert env.gptq_spec["data"] is None and env.gptq_spec["generate"] is not None
+    # The converter exported GPTQ's checkpoint and quantised it by the readback rules.
+    (spec,) = env.base_specs
+    assert spec["checkpoint"] == env.gptq_spec["out"] and env.checkpoint_seen_by_base == [True]
+    assert spec["readback"] == str(readback_recipe(I4))
+    record = record_of(result)
+    assert record["int4"]["method"] == "gptq"
+    assert record["int4"]["calibration"]["origin"] == int4_gptq.SELF_GENERATED
+    assert record["int4"]["bundle_check"]["passed"] is True
+    assert record["base_model_revision"] == "c0ffee"
+    assert result.payload is not None and result.payload["base_model_revision"] == "c0ffee"
+    # The float copy GPTQ wrote is gone once the base is in place.
+    assert not Path(env.gptq_spec["out"]).exists()
+
+
+def test_rows_named_by_the_caller_calibrate_the_base(tmp_path):
+    env = GptqBaseEnv(tmp_path)
+    union = tmp_path / "union.jsonl"
+    union.write_text('{"prompt": "p", "completion": "c"}\n', encoding="utf-8")
+
+    result = gptq_export(tmp_path, env, calibration_data=union)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert env.gptq_spec["data"] == str(union.absolute()) and env.gptq_spec["generate"] is None
+    assert record_of(result)["int4"]["calibration"]["origin"] == int4_gptq.FROM_FLAG
+
+
+def test_a_merged_twin_calibrates_on_the_split_tune_recorded(tmp_path):
+    env = GptqBaseEnv(tmp_path)
+    checkpoint = tune_output(tmp_path)
+    split = tmp_path / "train.jsonl"
+    split.write_text('{"prompt": "p", "completion": "c"}\n', encoding="utf-8")
+    (checkpoint.parent / "tune.json").write_text(
+        json.dumps({"request": {"model_dir": str(checkpoint), "data": str(split)}}),
+        encoding="utf-8",
+    )
+
+    result = gptq_export(tmp_path, env, model=str(checkpoint), rank=0)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert "resolve.py" not in env.calls
+    assert env.gptq_spec["model"] == str(checkpoint) and env.gptq_spec["data"] == str(split)
+    assert record_of(result)["int4"]["calibration"]["origin"] == int4_gptq.FROM_TUNE
+
+
+def test_a_bundle_without_gptq_s_weights_is_failed_and_not_kept(tmp_path):
+    env = GptqBaseEnv(tmp_path)
+    env.compare_report = {
+        "shipped": 90,
+        "equal": 89,
+        "absent": [],
+        "unmatched": [{"tensor": "qkv", "closest": "q", "max_abs_diff": 0.1}],
+    }
+
+    result = gptq_export(tmp_path, env)
+
+    outcome, detail = next(
+        (c.outcome, c.detail) for c in result.checks.checks if c.outcome is Outcome.FAILED
+    )
+    assert outcome is Outcome.FAILED and "does not hold the int4 weights GPTQ wrote" in detail
+    assert result.artifact is None
+    assert not list((tmp_path / "bases" / I4).glob("*.litertlm"))
+    assert not Path(env.gptq_spec["out"]).exists()
+
+
+def test_a_refused_readback_is_exported_again_rounded_and_said(tmp_path):
+    env = GptqBaseEnv(tmp_path)
+    env.base_fails_with_readback = True
+
+    result = gptq_export(tmp_path, env)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    first, again = env.base_specs
+    assert first["readback"] is not None and again["readback"] is None
+    assert again["checkpoint"] == MODEL and "litetune_int4_compare.py" not in env.calls
+    int4 = record_of(result)["int4"]
+    assert int4["method"] == int4_gptq.ROUND_TO_NEAREST
+    assert "exported again rounded to nearest" in int4["reason"]
+    assert int4["gptq_attempt"]["method"] == "gptq"
+
+
+def test_a_gptq_step_that_declines_leaves_the_base_rounded_with_its_reason(tmp_path):
+    env = GptqBaseEnv(tmp_path)
+    env.gptq_report = {"method": "round_to_nearest", "reason": "the rows did not render"}
+
+    result = gptq_export(tmp_path, env)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    (spec,) = env.base_specs
+    assert spec["readback"] is None and spec["checkpoint"] == MODEL
+    int4 = record_of(result)["int4"]
+    assert int4["method"] == int4_gptq.ROUND_TO_NEAREST
+    assert int4["reason"] == "the rows did not render"
+
+
+def test_a_snapshot_that_cannot_be_fetched_for_gptq_rounds_and_says_why(tmp_path):
+    env = GptqBaseEnv(tmp_path)
+    env.fetch_fails = True
+
+    result = gptq_export(tmp_path, env)
+
+    # The converter fetches the model on its own; the base is the round-to-nearest one.
+    assert "litetune_gptq.py" not in env.calls
+    (spec,) = env.base_specs
+    assert spec["checkpoint"] == MODEL and spec["readback"] is None
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert "could not be fetched" in record_of(result)["int4"]["reason"]
+
+
+@pytest.mark.parametrize("recipe", ["none", "dynamic_wi8_afp32"])
+def test_other_recipes_run_no_gptq_and_record_none(tmp_path, recipe):
+    env = GptqBaseEnv(tmp_path)
+
+    result = gptq_export(tmp_path, env, recipe=recipe)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert env.calls[0] == "base.py" and "litetune_gptq.py" not in env.calls
+    assert env.base_specs[0]["readback"] is None
+    assert "int4" not in record_of(result)
+
+
+def test_the_check_names_the_export_once(tmp_path):
+    env = GptqBaseEnv(tmp_path)
+    result = gptq_export(tmp_path, env)
+    assert [c.name for c in result.checks.checks].count(EXPORT_CHECK) == 1
+
+
+# ---------------------------------------------------------------------------
+# Every other family: `convert`'s own GPTQ inside the export_hf plan
+# ---------------------------------------------------------------------------
+
+
+def hf_export(tmp_path, monkeypatch, *, recipe=I4, calibration_data=None, int4=None):
+    fake = FakeRunExport(int4=int4)
+    monkeypatch.setattr(export, "run_export", fake)
+    env = HfEnv(snapshot_dir(tmp_path), [decoder_section(4), embedder_section()])
+    request = LoraBaseRequest(
+        model=QWEN,
+        output_dir=tmp_path / "bases",
+        recipe=recipe,
+        rank=4,
+        mlp=False,
+        env=env,  # type: ignore[arg-type]
+        auto_provision=False,
+        calibration_data=calibration_data,
+    )
+    return export_lora_base(request), fake
+
+
+def test_the_export_hf_plan_asks_for_gptq_with_the_model_s_own_rows_by_default(
+    tmp_path, monkeypatch
+):
+    made = {"method": "gptq", "calibration": {"origin": int4_gptq.SELF_GENERATED}}
+    result, fake = hf_export(tmp_path, monkeypatch, int4=made)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    (plan,) = fake.plans
+    assert plan.gptq is True and plan.self_calibration is True and plan.calibration_data is None
+    assert record_of(result)["int4"] == made
+
+
+def test_the_export_hf_plan_carries_the_rows_named(tmp_path, monkeypatch):
+    union = tmp_path / "union.jsonl"
+    _, fake = hf_export(tmp_path, monkeypatch, calibration_data=union)
+    (plan,) = fake.plans
+    assert plan.calibration_data == union
+
+
+def test_a_plan_with_self_calibration_calibrates_an_untuned_snapshot_on_its_own_rows(tmp_path):
+    plan = export.ExportRequest(
+        model=str(snapshot_dir(tmp_path)),
+        output_dir=tmp_path / "out",
+        recipes=(I4,),
+        gptq=True,
+        self_calibration=True,
+    )
+    source = int4_gptq.calibration_source(
+        plan.model, plan.calibration_data, self_generated=plan.self_calibration
+    )
+    assert source.origin == int4_gptq.SELF_GENERATED
+
+
+def test_convert_s_own_plan_does_not_write_rows_of_its_own():
+    assert export.ExportRequest.__dataclass_fields__["self_calibration"].default is False
+
+
+def test_a_base_of_another_recipe_records_no_int4(tmp_path, monkeypatch):
+    result, _ = hf_export(tmp_path, monkeypatch, recipe="none")
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert "int4" not in record_of(result)
+
+
+# ---------------------------------------------------------------------------
+# The command line: --calibration-data reaches a base, and nothing else on the LoRA path
+# ---------------------------------------------------------------------------
+
+
+def lora_convert(monkeypatch, tmp_path, *extra: str) -> tuple[int, list]:
+    from litetune import cli
+    from litetune.checks import CheckSet
+    from litetune.lora_export import LoraBaseResult
+
+    seen: list = []
+
+    def fake(request, events=None):
+        seen.append(request)
+        return LoraBaseResult(request=request, checks=CheckSet(name="lora-base"))
+
+    monkeypatch.setattr(cli, "export_lora_base", fake)
+    code = cli.main(
+        ["convert", "litertlm", "--model", MODEL, "--output-dir", str(tmp_path / "out"), *extra]
+    )
+    return code, seen
+
+
+def test_calibration_data_reaches_an_int4_base(monkeypatch, tmp_path):
+    rows = tmp_path / "union.jsonl"
+    code, seen = lora_convert(
+        monkeypatch, tmp_path, "--lora-slots", "16", "--recipe", I4, "--calibration-data", str(rows)
+    )
+    # An empty check set is could_not_check (4): what matters is the request.
+    assert code == 4 and [r.calibration_data for r in seen] == [rows]
+
+
+def test_without_calibration_data_a_base_gets_none(monkeypatch, tmp_path):
+    code, seen = lora_convert(monkeypatch, tmp_path, "--lora-slots", "16", "--recipe", I4)
+    assert code == 4 and seen[0].calibration_data is None
+
+
+def test_calibration_data_for_bases_of_no_int4_recipe_is_refused(monkeypatch, tmp_path, capsys):
+    code, seen = lora_convert(
+        monkeypatch,
+        tmp_path,
+        "--lora-slots",
+        "16",
+        "--recipe",
+        "dynamic_wi8_afp32",
+        "--calibration-data",
+        str(tmp_path / "rows.jsonl"),
+    )
+    assert code != 0 and seen == []
+    assert "--calibration-data is read by the int4 block-32 recipe" in capsys.readouterr().err
+
+
+def test_calibration_data_with_for_base_is_refused(monkeypatch, tmp_path, capsys):
+    code, seen = lora_convert(
+        monkeypatch,
+        tmp_path,
+        "--for-base",
+        str(tmp_path / "base.litertlm"),
+        "--calibration-data",
+        str(tmp_path / "rows.jsonl"),
+    )
+    assert code != 0 and seen == []
+    assert "--calibration-data" in capsys.readouterr().err
