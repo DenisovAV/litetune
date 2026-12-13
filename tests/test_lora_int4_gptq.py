@@ -231,7 +231,7 @@ def test_the_comparison_is_given_the_tied_table_the_gptq_step_named(tmp_path, mo
         checkpoint=tmp_path / "ck",
         report={"on_grid": ["a"], "tied_table": "model.embed_tokens.weight"},
     )
-    int4_gptq.check_bundle(Env(), tmp_path / "b.litertlm", weights, tmp_path / "w", timeout=5)  # type: ignore[arg-type]
+    int4_gptq.check_bundle(Env(), tmp_path / "b.litertlm", weights, tmp_path / "w", timeout=5)
     assert seen["tied_table"] == "model.embed_tokens.weight" and seen["on_grid"] == ["a"]
 
 
@@ -287,7 +287,7 @@ def test_self_generated_rows_reach_the_step_as_a_request_to_write_them(tmp_path)
     source = int4_gptq.calibration_source(str(tmp_path / "base"), None, self_generated=True)
     rendering = {"runtime_rendered": None, "tools": None, "call_probe": None, "source": None}
     int4_gptq.run_gptq(
-        env,  # type: ignore[arg-type]
+        env,
         "google/gemma-3-270m-it",
         source,
         tmp_path / "work",
@@ -309,7 +309,7 @@ def test_named_rows_reach_the_step_with_no_request_to_write_any(tmp_path):
     source = int4_gptq.calibration_source(str(tmp_path / "base"), split, self_generated=True)
     rendering = {"runtime_rendered": None, "tools": None, "call_probe": None, "source": None}
     int4_gptq.run_gptq(
-        env,  # type: ignore[arg-type]
+        env,
         "m",
         source,
         tmp_path / "work",
@@ -325,7 +325,7 @@ def test_no_rows_at_all_rounds_without_running_the_step(tmp_path):
     env = SpecEnv()
     source = int4_gptq.calibration_source(str(tmp_path / "base"), None)
     weights = int4_gptq.run_gptq(
-        env,  # type: ignore[arg-type]
+        env,
         "m",
         source,
         tmp_path / "work",
@@ -375,7 +375,8 @@ class ScriptedModel:
     """Writes a fixed reply to whatever it is given: the user turn first, then the answer."""
 
     def __init__(self, tok: WordTokenizer, turns: list[str]) -> None:
-        self.tok, self.turns, self.calls = tok, list(turns), []
+        self.tok, self.turns = tok, list(turns)
+        self.calls: list[dict] = []
 
     def generate(self, input_ids, attention_mask, **kwargs):
         self.calls.append({"ids": input_ids.copy(), "mask": attention_mask.copy(), **kwargs})
@@ -526,7 +527,7 @@ def gptq_export(tmp_path, env, *, model=MODEL, rank=4, recipe=I4, calibration_da
         recipe=recipe,
         rank=rank,
         mlp=False,
-        env=env,  # type: ignore[arg-type]
+        env=env,
         auto_provision=False,
         calibration_data=calibration_data,
     )
@@ -697,7 +698,7 @@ def hf_export(tmp_path, monkeypatch, *, recipe=I4, calibration_data=None, int4=N
         recipe=recipe,
         rank=4,
         mlp=False,
-        env=env,  # type: ignore[arg-type]
+        env=env,
         auto_provision=False,
         calibration_data=calibration_data,
     )
