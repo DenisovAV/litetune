@@ -1269,9 +1269,9 @@ def _through_builder(
     rules_file = readback_recipe(request.recipe)
     if rules_file is None:
         return _run_base_script(request, rules, base_model, revision, local, artifact, checks)
-    # One directory per base: a slotted base and its merged twin exported into one output
-    # directory keep reports of their own.
-    work = request.output_dir / int4_gptq.WORK_DIR_NAME / stem
+    # One directory per recipe and base: a slotted base and its merged twin exported into one
+    # output directory keep reports of their own.
+    work = request.output_dir / int4_gptq.WORK_DIR_NAME / request.recipe / stem
     weights, revision = _builder_gptq(request, base_model, revision, local, work)
 
     def rounded(record: dict[str, Any], exported: _Exported | None, reason: str | None):
@@ -1624,7 +1624,7 @@ def _through_export_hf(
         int4 = _keep_int4_reports(
             one.int4,
             work / "export" / int4_gptq.WORK_DIR_NAME,
-            request.output_dir / int4_gptq.WORK_DIR_NAME / artifact.stem,
+            request.output_dir / int4_gptq.WORK_DIR_NAME / request.recipe / artifact.stem,
         )
         if int4 is None and vision and readback_recipe(request.recipe) is not None:
             reason = (

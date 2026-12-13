@@ -1305,3 +1305,20 @@ def test_a_run_that_ends_without_a_result_leaves_no_bundle_in_place(tmp_path):
         result = gptq_export(tmp_path / flag, env)
         assert result.artifact is None
         assert not list((tmp_path / flag / "bases" / I4).glob("*.litertlm")), flag
+
+
+def test_two_int4_recipes_of_one_base_keep_reports_of_their_own(tmp_path, monkeypatch):
+    calls = []
+
+    def keep(int4, made_in, kept_in):
+        calls.append(kept_in)
+        return int4
+
+    from litetune import lora_export
+
+    monkeypatch.setattr(lora_export, "_keep_int4_reports", keep)
+    for recipe in (I4, "dynamic_wi4b32_emb8_afp32"):
+        hf_export(tmp_path / recipe, monkeypatch, recipe=recipe, int4={"method": "gptq"})
+    first, second = calls
+    assert first.parent.name == I4 and second.parent.name == "dynamic_wi4b32_emb8_afp32"
+    assert first.name == second.name
