@@ -529,6 +529,23 @@ class VlaSplit:
         return value if isinstance(value, str) else None
 
 
+def split_dataset_spec(split: VlaSplit) -> dict[str, Any]:
+    """What a script loads the split's dataset with: LeRobot's repo id, root and revision, and the
+    digests prepare recorded, which the script holds the loaded dataset to (`check_metadata`)."""
+    root = split.local_path
+    repo_id = split.repo_id or f"local/{Path(root).name if root else 'dataset'}"
+    # read_split has refused a split without these, so they are present and well formed.
+    return {
+        "repo_id": repo_id,
+        "root": root,
+        "revision": split.revision,
+        "info_sha256": split.dataset["info_sha256"],
+        "episodes_meta_sha256": split.dataset["episodes_meta_sha256"],
+        "task_source": split.dataset["task_source"],
+        "task_source_sha256": split.dataset.get("task_source_sha256"),
+    }
+
+
 def _check_digests(dataset: Mapping[str, Any], path: Path) -> None:
     """The digests `tune` and `verify` re-check the loaded dataset against (`DIGEST_SOURCE`)."""
     for key in ("info_sha256", "episodes_meta_sha256"):

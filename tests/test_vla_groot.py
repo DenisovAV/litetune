@@ -604,6 +604,29 @@ def test_the_cli_routes_a_groot_policy_to_its_own_export(tmp_path, run, capsys):
     assert printed["schema"] == vla_groot.SCHEMA
 
 
+def test_the_cli_refuses_calibration_data_for_a_groot_policy(tmp_path, run, capsys):
+    """GPTQ, which reads --calibration-data, runs for SmolVLA; GR00T's int4 is rounded."""
+    model = policy_dir(tmp_path / "policy")
+    split = tmp_path / "split.json"
+    split.write_text("{}", encoding="utf-8")
+    code = cli.main(
+        [
+            "convert",
+            "litertlm",
+            "--model",
+            str(model),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--recipe",
+            "int4",
+            "--calibration-data",
+            str(split),
+        ]
+    )
+    assert code != 0 and not run.calls
+    assert "GR00T N1.7 policy" in capsys.readouterr().err
+
+
 def test_interface_block_gives_every_graph_input_its_role():
     block = interface_block(RAW, SIGNATURES)
     assert block["order"] == list(GRAPHS)

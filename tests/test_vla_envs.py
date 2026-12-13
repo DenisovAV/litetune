@@ -258,9 +258,14 @@ def test_the_litert_export_environment_pins_what_the_probe_converted_with():
     assert (lerobot.name, str(lerobot.specifier), lerobot.extras) == (
         "lerobot",
         "==0.7.0",
-        {"smolvla"},
+        # `dataset`: the frames int4's GPTQ step calibrates on.
+        {"smolvla", "dataset"},
     )
     pins = _pins(env)
+    # The dataset reader at VLA's versions, and PyAV, which the GPTQ step decodes with.
+    assert {k: pins[k] for k in ("datasets", "pyarrow", "pandas", "torchcodec", "av")} == {
+        k: _pins(envs.VLA)[k] for k in ("datasets", "pyarrow", "pandas", "torchcodec", "av")
+    }
     assert {
         k: pins[k]
         for k in ("torch", "litert-torch", "ai-edge-litert", "ai-edge-quantizer", "jax", "jaxlib")

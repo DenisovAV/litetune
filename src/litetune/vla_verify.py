@@ -93,6 +93,7 @@ from litetune.vla_dataset import (
     is_vla_policy,
     processor_files,
     read_split,
+    split_dataset_spec,
 )
 from litetune.vla_groot import (
     GROOT_CANDIDATE_SOURCE,
@@ -3571,21 +3572,6 @@ def _ensure(env: StageEnvLike, request: VlaVerifyRequest, events: EventStream) -
     return None
 
 
-def _dataset_spec(split: VlaSplit) -> dict[str, Any]:
-    root = split.local_path
-    repo_id = split.repo_id or f"local/{Path(root).name if root else 'dataset'}"
-    # read_split has refused a split without these, so they are present and well formed.
-    return {
-        "repo_id": repo_id,
-        "root": root,
-        "revision": split.revision,
-        "info_sha256": split.dataset["info_sha256"],
-        "episodes_meta_sha256": split.dataset["episodes_meta_sha256"],
-        "task_source": split.dataset["task_source"],
-        "task_source_sha256": split.dataset.get("task_source_sha256"),
-    }
-
-
 def _mapping(value: object) -> dict[str, Any]:
     """A mapping, whatever arrived: `summarise` reads a document it did not build."""
     return value if isinstance(value, dict) else {}
@@ -3751,7 +3737,7 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
     except VlaError as exc:
         return refuse(SPLIT_CHECK, str(exc))
     split_sha = _sha256_text(Path(request.data))
-    dataset_spec = _dataset_spec(split)
+    dataset_spec = split_dataset_spec(split)
     manifest["data"].update(
         {
             "sha256": split_sha,

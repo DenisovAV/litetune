@@ -4,6 +4,7 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
+- `convert litertlm --recipe int4` of a SmolVLA policy computes the block-32 int4 weights with GPTQ, calibrated on frames of the split's training episodes (the split `tune` recorded, or `--calibration-data`), and checks the file holds them (#180).
 - `int4` now stands for `dynamic_wi4b32_afp32`, the embedding table at int4 too; `dynamic_wi4b32_emb8_afp32` still builds the int8-table layout (#179).
 - `convert litertlm --no-externalize-embedder --recipe int4` stores a tied embedding table once, rounded to nearest, with GPTQ on the other weights (#179).
 - `convert litertlm --lora-slots` computes an int4 base's weights with GPTQ, on `--calibration-data`, the training split `tune` recorded or rows the model writes itself, and checks the bundle holds them (#178).

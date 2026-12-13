@@ -1260,7 +1260,9 @@ def _add_convert(sub) -> None:
             "checkpoint, and with neither the weights are rounded to nearest and the report "
             "says so. With --lora-slots (recipe dynamic_wi4b32_afp32): the rows the shared "
             "base is calibrated on, best the union of the training splits of the tasks its "
-            "adapters are for; without it, rows the model writes itself"
+            "adapters are for; without it, rows the model writes itself. VLA policies, for "
+            "int4: the split.json `prepare` wrote, whose training episodes give the 256 frames "
+            "GPTQ calibrates on; by default the split `tune` recorded"
         ),
     )
     convert.add_argument(
@@ -2621,7 +2623,6 @@ _NOT_FOR_VLA_LITERT = (
     ("flag", "--flag"),
     ("weights", "--weights"),
     ("npu", "--npu"),
-    ("calibration_data", "--calibration-data"),
     ("cache_length", "--cache-length"),
     ("base_litertlm", "--base-litertlm"),
     ("base_litertlm_440m", "--base-litertlm-440m"),
@@ -2646,12 +2647,18 @@ def _convert_vla_litert(args: argparse.Namespace) -> int:
     if given:
         raise vla_litert.VlaLitertConvertError(
             f"{', '.join(given)}: {args.model} is a VLA policy, whose LiteRT export reads only "
-            "--recipe, --output-dir, --timeout-s and --no-provision; these flags apply to LLM "
-            "and embedding checkpoints"
+            "--recipe, --output-dir, --calibration-data, --timeout-s and --no-provision; these "
+            "flags apply to LLM and embedding checkpoints"
         )
     from litetune import vla_groot
 
     groot = vla_groot.is_groot_policy(Path(args.model))
+    if groot and args.calibration_data is not None:
+        # Refused rather than ignored: GR00T's int4 is rounded to nearest, GPTQ runs for SmolVLA.
+        raise vla_litert.VlaLitertConvertError(
+            f"--calibration-data: {args.model} is a GR00T N1.7 policy, whose int4 weights are "
+            "rounded to nearest; GPTQ, which reads it, runs for a SmolVLA policy's int4"
+        )
     default_timeout = vla_groot.DEFAULT_TIMEOUT_S if groot else vla_litert.DEFAULT_TIMEOUT_S
     request = vla_litert.VlaLitertExportRequest(
         model=args.model,
@@ -2659,6 +2666,7 @@ def _convert_vla_litert(args: argparse.Namespace) -> int:
         recipes=tuple(args.recipe or ()),
         timeout_s=args.timeout_s if args.timeout_s is not None else default_timeout,
         auto_provision=not args.no_provision,
+        calibration_data=args.calibration_data,
     )
     if groot:
         # GR00T N1.7: four graphs, its own environment and report (`vla_groot`).

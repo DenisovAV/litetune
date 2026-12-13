@@ -79,6 +79,7 @@ rename that refuses an existing destination.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -91,7 +92,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, NoReturn, TypeGuard
 
-from litetune import devices, envs, recipes
+from litetune import devices, envs, int4_gptq, recipes
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
@@ -105,6 +106,7 @@ from litetune.onnx_convert import (
 from litetune.vla_convert import (
     PARITY_INPUTS,
     PARITY_SEED,
+    POLICY_SUBDIR,
     PolicySource,
     copy_exclusive,
     interface_block,
@@ -112,7 +114,17 @@ from litetune.vla_convert import (
     resolve_policy,
 )
 from litetune.vla_convert import _source_block as source_block
-from litetune.vla_dataset import CONVERT_RECORD_NAME, DIRECTION, VlaError
+from litetune.vla_dataset import (
+    CONVERT_RECORD_NAME,
+    DATASET_CHECK_SOURCE,
+    DIRECTION,
+    RECORD_NAME,
+    VlaError,
+    VlaSplit,
+    _json_object,
+    read_split,
+    split_dataset_spec,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +151,7 @@ PARITY_CHECK: Final = "vla litert parity {recipe}"
 AUDIT_CHECK: Final = "vla litert dtype audit {recipe}"
 FOLDER_CHECK: Final = "vla litert folder {recipe}"
 PUBLISH_CHECK: Final = "vla litert publish {recipe}"
+INT4_CHECK: Final = "vla litert int4 weights {recipe}"
 
 # Phases of the script that are statements about the policy or the graph, not the environment.
 MODEL_PHASES: Final = frozenset({"patch", "export", "quantize", "compile", "parity"})
@@ -228,6 +241,34 @@ GENERATED: Final[Mapping[str, tuple[tuple[str, Mapping[str, Any]], ...]]] = {
 }
 
 
+# int4 by GPTQ (module docstring): GPTQ calibrates on CALIBRATION_FRAMES frames of the split's
+# training episodes, drawn with CALIBRATION_SEED from at most CALIBRATION_EPISODES of them, each
+# through the policy's own preprocessor and `predict_action_chunk`, the path the graph is.
+CALIBRATION_FRAMES: Final = 256
+CALIBRATION_EPISODES: Final = 32
+MIN_CALIBRATION_FRAMES: Final = 16
+CALIBRATION_SEED: Final = 0
+# The int4 rule for the weights of the GPTQ float file that are not on the grid (the
+# converter built them from a layer's weight): the LLM int4's own fully connected rule, appended
+# after the readback rules with a regex the script generates (`off_grid_fully_connected`).
+OFF_GRID_REGEX: Final = (
+    "<generated: the FULLY_CONNECTED ops of the GPTQ float file whose weight the readback cannot "
+    "read: not on the int4 grid>"
+)
+
+
+def off_grid_rule() -> dict[str, Any]:
+    """The LLM int4's fully connected rule (its rules file), with the generated placeholder."""
+    rules = recipes.definition_of(LLM_INT4) or []
+    rule = next(r for r in rules if r.get("operation") == "FULLY_CONNECTED")
+    return {**rule, "regex": OFF_GRID_REGEX}
+
+
+FROM_FLAG: Final = int4_gptq.FROM_FLAG
+FROM_TUNE: Final = int4_gptq.FROM_TUNE
+GPTQ_FLOAT_DIR: Final = "_float_gptq"
+
+
 def resolve(recipe: str) -> str:
     """The recipe a name stands for on the VLA path: `recipes.resolve`, but the precision names
     stand for the VLA recipes (`ALIASES`)."""
@@ -239,17 +280,21 @@ def source_of(recipe: str) -> str:
     return recipes.LITETUNE if resolved in VLA_RECIPES else recipes.source_of(resolved)
 
 
-def definition_of(recipe: str) -> list[dict[str, Any]] | None:
+def definition_of(recipe: str, readback: bool = False) -> list[dict[str, Any]] | None:
     """The rules recorded for a recipe. A VLA recipe's: its base's rules (a toolchain recipe as
     `{"toolchain_recipe": name}`) and, for a generated one, the rule whose regex the script's
-    answer fills in (`recipe_rules`)."""
+    answer fills in (`recipe_rules`). `readback`: int4's with the LLM's readback rules as its
+    base, the rules a file of GPTQ's weights is quantized with (`recipes.readback_recipe`)."""
     resolved = resolve(recipe)
     if resolved == VLA_FP16:
         rules = recipes.definition_of(LLM_FP16) or []
         return [r for r in rules if r.get("operation") != "EMBEDDING_LOOKUP"]
     if resolved == VLA_INT4:
+        base = (
+            recipes.readback_definition(LLM_INT4) if readback else recipes.definition_of(LLM_INT4)
+        )
         return [
-            *(recipes.definition_of(LLM_INT4) or []),
+            *(base or []),
             dict(UNALIGNED_INT8_RULE),
             dict(SINGLE_BLOCK_INT4_RULE),
         ]
@@ -258,13 +303,21 @@ def definition_of(recipe: str) -> list[dict[str, Any]] | None:
     return recipes.definition_of(resolved)
 
 
-def recipe_rules(recipe: str, generated: Any) -> list[dict[str, Any]] | None:
+def recipe_rules(
+    recipe: str, generated: Any, readback: bool = False, off_grid: Any = None
+) -> list[dict[str, Any]] | None:
     """The rules a recipe was quantized with: `definition_of`, with each generated regex the
     script reported in place of its placeholder, a generated rule no weight needed left out (the
     script did not append it), and the placeholder kept where the script reported nothing."""
-    rules = definition_of(recipe)
+    rules = definition_of(recipe, readback)
     if rules is None or resolve(recipe) not in GENERATED:
         return rules
+    regex = off_grid.get("regex") if isinstance(off_grid, dict) else None
+    if readback and regex:
+        return [
+            *(recipe_rules(recipe, generated, readback) or []),
+            {**off_grid_rule(), "regex": regex},
+        ]
     n = len(GENERATED[resolve(recipe)])
     if not (isinstance(generated, list) and len(generated) == n):
         return rules
@@ -474,6 +527,9 @@ class VlaLitertExportRequest:
     threads: int | None = None
     # None is `envs.VLA_LITERT_EXPORT`; tests hand in an environment of their own.
     env: envs.StageEnv | None = None
+    # The split whose training episodes GPTQ calibrates int4 on (`--calibration-data`); None is
+    # the split `tune` recorded (`calibration_for`).
+    calibration_data: Path | None = None
 
     def __post_init__(self) -> None:
         cleaned: list[str] = []
@@ -492,6 +548,8 @@ class VlaLitertExportRequest:
             raise VlaLitertConvertError(f"--timeout-s must be positive, not {self.timeout_s}")
         object.__setattr__(self, "recipes", tuple(cleaned))
         object.__setattr__(self, "output_dir", Path(self.output_dir))
+        if self.calibration_data is not None:
+            object.__setattr__(self, "calibration_data", Path(self.calibration_data))
 
     @property
     def stage_env(self) -> envs.StageEnv:
@@ -508,8 +566,204 @@ class VlaLitertExportRequest:
             "output_dir": str(self.output_dir),
             "recipes": list(self.recipes),
             "timeout_s": self.timeout_s,
+            "calibration_data": (
+                str(self.calibration_data) if self.calibration_data is not None else None
+            ),
             "environment": {"name": env.name, "identity": env.identity},
         }
+
+
+# -- int4 by GPTQ ---------------------------------------------------------------------------------
+
+
+def gptq_applies(recipe: str) -> bool:
+    """Whether `recipe` is the VLA int4, whose block-32 weights GPTQ computes."""
+    return resolve(recipe) == VLA_INT4
+
+
+@dataclass(frozen=True)
+class Calibration:
+    """The split GPTQ calibrates on and how it was found, or why there is none. Recorded by name
+    and digest, never by path: the folder's report names no local path."""
+
+    split: VlaSplit | None
+    origin: str | None
+    detail: str
+    sha256: str | None = None
+    # Where the split file is: never recorded, only left out of the report (`local_paths`).
+    path: Path | None = None
+
+    def local(self) -> list[Path | str]:
+        """The local paths the report must not name: the split file and its dataset root."""
+        found: list[Path | str] = [self.path] if self.path is not None else []
+        if self.split is not None and self.split.local_path:
+            found.append(self.split.local_path)
+        return found
+
+    def as_dict(self) -> dict[str, Any]:
+        split = self.split
+        return {
+            "origin": self.origin,
+            "detail": self.detail,
+            "split": (
+                {
+                    "name": split.path.name,
+                    "sha256": self.sha256,
+                    "repo_id": split.repo_id,
+                    "revision": split.revision,
+                    "train_episodes": len(split.train_episodes),
+                }
+                if split is not None
+                else None
+            ),
+        }
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def calibration_for(request: VlaLitertExportRequest) -> Calibration:
+    """`--calibration-data` when given, else the split `tune` recorded beside the policy (its
+    litetune.json's `split`, held to the digest recorded there), else none, with why.
+
+    A split given by the flag that is not one raises `VlaError`: the caller named it. A recorded
+    one that is gone or changed is no calibration, said plainly."""
+    given = request.calibration_data
+    if given is not None:
+        split = read_split(given)
+        try:
+            digest = _sha256(given)
+        except OSError as exc:
+            raise VlaError(f"{given.name} could not be read: {exc}") from None
+        return Calibration(split, FROM_FLAG, f"{FROM_FLAG} {given.name}", digest, given)
+    # `--model` names the tune output or the policy folder inside it, as `resolve_policy` takes.
+    model = Path(request.model)
+    record = _json_object(model / RECORD_NAME)
+    if record is None and model.name == POLICY_SUBDIR:
+        record = _json_object(model.parent / RECORD_NAME)
+    if record is None or record.get("direction") != DIRECTION:
+        return Calibration(
+            None,
+            None,
+            f"no {FROM_FLAG}, and the policy is not a tune output (no {RECORD_NAME} recording "
+            "the split it was trained on)",
+        )
+    recorded = record.get("split")
+    if not isinstance(recorded, dict):
+        recorded = {}
+    path = recorded.get("path")
+    if not isinstance(path, str) or not path:
+        return Calibration(None, None, f"no {FROM_FLAG}, and its {RECORD_NAME} records no split")
+    split_path = Path(path)
+    if not split_path.is_file():
+        return Calibration(
+            None,
+            None,
+            f"no {FROM_FLAG}, and the split its {RECORD_NAME} records ({split_path.name}) is not "
+            "on this machine",
+        )
+    try:
+        digest = _sha256(split_path)
+    except OSError as exc:
+        return Calibration(
+            None, None, f"no {FROM_FLAG}, and the recorded split could not be read: {exc}"
+        )
+    if digest != recorded.get("sha256"):
+        return Calibration(
+            None,
+            None,
+            f"no {FROM_FLAG}, and the split its {RECORD_NAME} records ({split_path.name}) hashes "
+            f"to {digest}, not to the {recorded.get('sha256')} tune trained on",
+        )
+    try:
+        split = read_split(split_path)
+    except VlaError as exc:
+        return Calibration(
+            None, None, f"no {FROM_FLAG}, and the recorded split is not one: {exc}", path=split_path
+        )
+    return Calibration(split, FROM_TUNE, f"the split {RECORD_NAME} records", digest, split_path)
+
+
+def calibration_spec(calibration: Calibration, policy_dir: Path) -> dict[str, Any] | None:
+    """What the script draws its calibration frames with, or None without a split."""
+    split = calibration.split
+    if split is None:
+        return None
+    return {
+        "policy": str(policy_dir.absolute()),
+        "dataset": split_dataset_spec(split),
+        "episodes": list(split.train_episodes),
+        "frames": CALIBRATION_FRAMES,
+        "max_episodes": CALIBRATION_EPISODES,
+        "min_frames": MIN_CALIBRATION_FRAMES,
+        "seed": CALIBRATION_SEED,
+        "block": INT4_BLOCK,
+    }
+
+
+def int4_record(got: Mapping[str, Any], calibration: Calibration | None) -> dict[str, Any]:
+    """How a VLA int4 recipe's block-32 weights were made, as the folder's report records it:
+    the script's account, or rounded to nearest for want of a split."""
+    said = got.get("int4_weights")
+    if isinstance(said, dict) and said.get("method") in (
+        int4_gptq.GPTQ,
+        int4_gptq.ROUND_TO_NEAREST,
+    ):
+        record = dict(said)
+    elif calibration is None or calibration.split is None:
+        reason = calibration.detail if calibration is not None else "no calibration was attempted"
+        record = {"method": int4_gptq.ROUND_TO_NEAREST, "reason": reason}
+    else:
+        record = {
+            "method": int4_gptq.ROUND_TO_NEAREST,
+            "reason": "the export script gave no account of the int4 weights, so they are taken "
+            "as rounded to nearest",
+        }
+    record["calibration"] = calibration.as_dict() if calibration is not None else None
+    return record
+
+
+def int4_verdict(recipe: str, record: Mapping[str, Any]) -> Check:
+    """GPTQ's weights must be the file's, one to one (`int4_gptq.judge` on the script's
+    comparison); a file that does not hold them fails. Rounded to nearest passes, saying why."""
+    name = INT4_CHECK.format(recipe=recipe)
+    if record.get("method") != int4_gptq.GPTQ:
+        return Check.passed(
+            name, f"int4 weights rounded to nearest, GPTQ skipped: {record.get('reason')}"
+        )
+    held = record.get("bundle_check")
+    if not isinstance(held, dict):
+        return Check.unchecked(name, "the script did not compare the file with GPTQ's weights")
+    verdict = int4_gptq.judge(held)
+    if not verdict.passed:
+        return Check.failed(name, f"{MODEL_FILE} does not hold GPTQ's weights: {verdict.detail}")
+    rounded = record.get("layers_rounded") or []
+    said = record.get("off_grid")
+    off: Mapping[str, Any] = said if isinstance(said, dict) else {}
+    return Check.passed(
+        name,
+        f"int4 weights by GPTQ on {record.get('frames')} frames of "
+        f"{record.get('episodes')} training episodes; {verdict.detail}"
+        + (f"; {len(rounded)} rounded to nearest, never reached" if rounded else "")
+        + (
+            f"; {len(held['absent_scaled'])} a constant multiple of in the graph, rounded by the "
+            "int4 rule"
+            if held.get("absent_scaled")
+            else ""
+        )
+        + (
+            f"; {len(held['absent_not_in_graph'])} not in the graph"
+            if held.get("absent_not_in_graph")
+            else ""
+        )
+        + (
+            f"; {off['weights']} weight(s) of the exported graph not on the grid, rounded by "
+            "the int4 rule"
+            if off.get("weights")
+            else ""
+        ),
+    )
 
 
 # -- the result -----------------------------------------------------------------------------------
@@ -526,6 +780,8 @@ class VlaLitertExport:
     parity: Mapping[str, Any] | None = None
     dtype_audit: Mapping[str, Any] | None = None
     limitations: list[str] = field(default_factory=list)
+    # How a VLA int4 recipe's block-32 weights were made (`int4_record`); None for any other.
+    int4: dict[str, Any] | None = None
 
     @property
     def recipe_name(self) -> str:
@@ -550,6 +806,7 @@ class VlaLitertExport:
             "files": self.files.as_dict() if self.files is not None else None,
             "parity": dict(self.parity) if self.parity is not None else None,
             "dtype_audit": dict(self.dtype_audit) if self.dtype_audit is not None else None,
+            "int4_weights": dict(self.int4) if self.int4 is not None else None,
             "checks": self.checks.as_dict(),
             "limitations": list(self.limitations),
             "verified": False,
@@ -566,6 +823,7 @@ class VlaLitertExportResult:
     source: dict[str, Any] | None = None
     patches: dict[str, Any] | None = None
     threads: devices.CpuThreads | None = None
+    calibration: Calibration | None = None
     exports: list[VlaLitertExport] = field(default_factory=list)
     not_attempted: tuple[str, ...] = ()
     limitations: list[str] = field(default_factory=list)
@@ -592,6 +850,7 @@ class VlaLitertExportResult:
             "versions": self.versions,
             "patches": self.patches,
             "parity_threads": self.threads.as_dict() if self.threads is not None else None,
+            "calibration": self.calibration.as_dict() if self.calibration is not None else None,
             "exports": [e.as_dict() for e in self.exports],
             "not_attempted": list(self.not_attempted),
             "request": self.request.as_dict(),
@@ -919,6 +1178,10 @@ class _Staging:
         return self.root / FLOAT_DIR / MODEL_FILE
 
     @property
+    def gptq_float_file(self) -> Path:
+        return self.root / GPTQ_FLOAT_DIR / MODEL_FILE
+
+    @property
     def script(self) -> Path:
         return self.root / SCRIPT_NAME
 
@@ -936,13 +1199,20 @@ def script_spec(
     source: PolicySource,
     staging: _Staging,
     threads: int,
+    calibration: Calibration | None = None,
 ) -> dict[str, Any]:
     """What the script is told: the policy, each recipe's rules and file, and the parity draw.
     The float file is always written (every recipe is quantized from it) and is discarded with
-    the staging folder."""
+    the staging folder. With a split to calibrate on, the int4 recipe also names the readback
+    rules its GPTQ file is quantized with, and the script writes that file beside the float one;
+    without one int4 is the rules alone, rounded to nearest."""
+    cal = calibration_spec(calibration, source.policy_dir) if calibration is not None else None
+    readback = recipes.readback_recipe(LLM_INT4)
     return {
         "policy": str(source.policy_dir.absolute()),
         "float": str(staging.float_file),
+        "gptq_float": str(staging.gptq_float_file),
+        "calibration": cal,
         "recipes": [
             {
                 "name": recipe,
@@ -961,6 +1231,11 @@ def script_spec(
                 "out": str(staging.out(recipe) / MODEL_FILE),
                 # The block the audit reads each weight's alignment against (`weight_audit`).
                 "weight_block": INT4_BLOCK,
+                "gptq": (
+                    {"readback": str(readback), "off_grid_rule": off_grid_rule()}
+                    if gptq_applies(recipe) and cal is not None and readback is not None
+                    else None
+                ),
             }
             for recipe in request.recipes
         ],
@@ -1016,6 +1291,25 @@ def run_vla_litert_export(
                     "--output-dir",
                 ),
             )
+    if any(gptq_applies(r) for r in request.recipes):
+        try:
+            result.calibration = calibration_for(request)
+        except VlaError as exc:
+            return _stopped(
+                result,
+                events,
+                Check.unchecked(REQUEST_CHECK, f"{FROM_FLAG} is not a VLA split: {exc}"),
+            )
+    elif request.calibration_data is not None:
+        return _stopped(
+            result,
+            events,
+            Check.unchecked(
+                REQUEST_CHECK,
+                f"{FROM_FLAG} is read by the int4 recipe, whose block-32 weights GPTQ computes; "
+                f"none of {', '.join(request.recipes)} is int4",
+            ),
+        )
     _add(
         result.checks,
         events,
@@ -1037,6 +1331,8 @@ def run_vla_litert_export(
     try:
         for recipe in request.recipes:
             definition_of(recipe)
+            if gptq_applies(recipe):
+                definition_of(recipe, readback=True)
     except recipes.RecipeDefinitionError as exc:
         return _stopped(result, events, Check.unchecked(REQUEST_CHECK, str(exc)))
 
@@ -1116,7 +1412,9 @@ def _run_script(
     reason recorded as a check on the result."""
     assert result.threads is not None
     staging.script.write_text(EXPORT_SCRIPT, encoding="utf-8")
-    spec = script_spec(request, source, staging, result.threads.used or 1)
+    # The GPTQ arithmetic, imported by the script from beside it (`int4_gptq.CORE_FILE`).
+    shutil.copyfile(int4_gptq.CORE_FILE, staging.root / int4_gptq.CORE_FILE.name)
+    spec = script_spec(request, source, staging, result.threads.used or 1, result.calibration)
     staging.spec.write_text(json.dumps(spec), encoding="utf-8")
     events.note(
         f"exporting {', '.join(request.recipes)} to LiteRT in {request.stage_env.name}",
@@ -1225,6 +1523,17 @@ def _finish_one(
     try:
         out, got = _built(export, answer, staging, events)
         export.parity, export.dtype_audit = got.get("parity"), got.get("dtype_audit")
+        if gptq_applies(recipe):
+            export.int4 = int4_record(got, result.calibration)
+            held = int4_verdict(recipe, export.int4)
+            if held.outcome is not Outcome.PASSED:
+                _stop(export.checks, events, held)
+            _add(export.checks, events, held)
+            if export.int4.get("method") != int4_gptq.GPTQ:
+                export.limitations.append(
+                    "int4 weights were rounded to nearest, not computed by GPTQ: "
+                    f"{export.int4.get('reason')}"
+                )
         assert result.interface is not None
         for check in (
             parity_verdict(recipe, export.parity, result.interface),
@@ -1235,7 +1544,13 @@ def _finish_one(
             _add(export.checks, events, check)
         for name in source.processor_files:
             copy_exclusive(source.policy_dir / name, out / name)
-        needles = local_paths(request.model, source.policy_dir, staging.root, request.output_dir)
+        needles = local_paths(
+            request.model,
+            source.policy_dir,
+            staging.root,
+            request.output_dir,
+            *(result.calibration.local() if result.calibration is not None else ()),
+        )
         files = _checked_files(export, events, out, needles)
         report = folder_report(request, result, export, got, files, needles)
         _publish(request, export, events, out, files, report, needles)
@@ -1341,7 +1656,7 @@ def folder_report(
         CPU_ONLY,
         RANDOM_INPUTS,
         PATCHED_REFERENCE,
-        *export.limitations,
+        *_no_local(export.limitations, needles),
         *shareable,
     ]
     if len(shareable) < len(result.limitations):
@@ -1350,6 +1665,7 @@ def folder_report(
     so_far = CheckSet(name="so far", checks=list(checks))
     parity = dict(export.parity or {})
     seconds = dict(result.seconds)
+    by_gptq = export.int4 is not None and export.int4.get("method") == int4_gptq.GPTQ
     for key in ("seconds", "quantize_seconds"):
         if _number(got.get(key)):
             seconds[f"recipe_{key}" if key != "seconds" else "recipe"] = float(got[key])
@@ -1363,7 +1679,12 @@ def folder_report(
         "recipe": export.recipe,
         "recipe_name": resolved,
         "recipe_source": source_of(export.recipe),
-        "recipe_rules": recipe_rules(export.recipe, got.get("generated")),
+        "recipe_rules": recipe_rules(
+            export.recipe,
+            got.get("generated"),
+            readback=by_gptq,
+            off_grid=(export.int4 or {}).get("off_grid"),
+        ),
         "generated_rule": got.get("generated"),
         "verified": False,
         "outcome": so_far.outcome.value,
@@ -1398,6 +1719,7 @@ def folder_report(
             "reference": "torch CPU fp32 with the conversion's rewrites applied",
         },
         "dtype_audit": dict(export.dtype_audit or {}),
+        "int4_weights": _no_local(export.int4, needles) if export.int4 is not None else None,
         "files": files.as_dict(),
         "shipped_bytes": files.total_bytes,
         "versions": result.versions,
@@ -1410,6 +1732,23 @@ def folder_report(
         "seconds": seconds,
         "limitations": limitations,
     }
+
+
+def _no_local(value: Any, needles: Sequence[bytes]) -> Any:
+    """`value` with every local path (`needles`) inside its strings replaced by `<local path>`:
+    the rest of a reason stays, so a fallback still says why."""
+    if isinstance(value, str):
+        # The longest first: a folder inside the home folder goes whole, not as its tail.
+        for needle in sorted(needles, key=len, reverse=True):
+            text = needle.decode("utf-8", "replace")
+            if text:
+                value = value.replace(text, "<local path>")
+        return value
+    if isinstance(value, dict):
+        return {k: _no_local(v, needles) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_no_local(v, needles) for v in value]
+    return value
 
 
 def _publish(
@@ -1800,7 +2139,11 @@ def quantize(src, dst, recipe):
 '''
 
 _SMOLVLA_SCRIPT_HEAD: Final = r'''
-"""Export a SmolVLA policy's sample_actions to LiteRT, quantize it per recipe, compare it."""
+"""Export a SmolVLA policy's sample_actions to LiteRT, quantize it per recipe, compare it.
+
+`check_metadata` is vla_dataset.DATASET_CHECK_SOURCE, put ahead of this source; the GPTQ
+arithmetic is gptq_core.py, copied beside this script.
+"""
 import collections
 import importlib.metadata
 import json
@@ -2212,7 +2555,523 @@ def parity(np, path, probes, refs, seed, action_dim, threads):
     return block
 
 
-def recipe_answer(spec, entry, np, probes, refs, action_dim):
+# -- int4 by GPTQ (vla_litert, "int4 by GPTQ") ---------------------------------------------------
+
+
+def calibration_batches(torch, policy, cal):
+    """The policy's own preprocessor on `cal["frames"]` frames of the split's training episodes:
+    at most `max_episodes` of them drawn with the seed, then the frames drawn from their rows.
+    The dataset is held to the split's digests first (`check_metadata`, as tune and verify)."""
+    import random
+    from torch.utils.data import default_collate
+    from lerobot.datasets import LeRobotDataset, LeRobotDatasetMetadata, resolve_delta_timestamps
+    from lerobot.policies import make_pre_post_processors
+
+    ds = cal["dataset"]
+    meta = LeRobotDatasetMetadata(ds["repo_id"], root=ds["root"], revision=ds["revision"])
+    _, problem = check_metadata(meta, ds)
+    if problem is not None:
+        raise ValueError(problem)
+    rng = random.Random(cal["seed"])
+    pool = sorted(int(e) for e in cal["episodes"])
+    episodes = sorted(rng.sample(pool, min(cal["max_episodes"], len(pool))))
+    pre, _ = make_pre_post_processors(
+        policy_cfg=policy.config, pretrained_path=cal["policy"],
+        preprocessor_overrides={"device_processor": {"device": "cpu"}})
+    # PyAV, whose wheel carries FFmpeg: the export environment needs no system FFmpeg
+    # (envs.VLA_LITERT_EXPORT).
+    dataset = LeRobotDataset(ds["repo_id"], root=ds["root"], episodes=episodes,
+                             delta_timestamps=resolve_delta_timestamps(policy.config, meta),
+                             revision=ds["revision"], video_backend="pyav")
+    rows = sorted(rng.sample(range(len(dataset)), min(cal["frames"], len(dataset))))
+    return episodes, rows, (pre(default_collate([dataset[r]])) for r in rows)
+
+
+def gptq_targets(torch, model, block):
+    """The linear layers whose weights the int4 rules write in blocks: an input width `block`
+    divides and that is wider than one block (`generated_fully_connected` gives the others
+    their own rules)."""
+    return {n: m for n, m in model.named_modules()
+            if isinstance(m, torch.nn.Linear) and m.in_features % block == 0
+            and m.in_features > block}
+
+
+def input_hessians(torch, np, policy, targets, batches, seed):
+    """2/N X^T X of each target's input over every row the calibration frames feed it, through
+    `predict_action_chunk` with seeded noise: the prefix once, the action expert at each step.
+    Returns ({name: hessian or None}, frames, {name: rows})."""
+    sums = {n: None for n in targets}
+    counts = {n: 0 for n in targets}
+
+    def hook_for(name):
+        def hook(module, inputs):
+            x = inputs[0].detach().reshape(-1, inputs[0].shape[-1]).to(torch.float32)
+            part = (x.T @ x).to(torch.float64)
+            sums[name] = part if sums[name] is None else sums[name] + part
+            counts[name] += int(x.shape[0])
+        return hook
+
+    hooks = [m.register_forward_pre_hook(hook_for(n)) for n, m in targets.items()]
+    cfg = policy.config
+    frames = 0
+    try:
+        with torch.no_grad():
+            for i, batch in enumerate(batches):
+                generator = torch.Generator().manual_seed(seed + i)
+                noise = torch.randn((1, cfg.chunk_size, cfg.max_action_dim), generator=generator)
+                policy.reset()
+                policy.predict_action_chunk(batch, noise=noise)
+                frames += 1
+    finally:
+        for h in hooks:
+            h.remove()
+    hessians = {n: (None if not counts[n] else (2.0 / counts[n]) * sums[n].numpy())
+                for n in targets}
+    return hessians, frames, counts
+
+
+def put_on_grid(torch, np, core, targets, hessians):
+    """GPTQ of each target onto the int4 block-32 grid, written into the module as float
+    weights exactly on it (`core.make_recoverable`, the quantizer's readback reads them back);
+    a target no frame reached is rounded to nearest on the same grid. Returns ({name: values},
+    report)."""
+    grid = {}
+    report = {"layers_gptq": 0, "layers_rounded": [], "repaired_blocks": 0,
+              "weighted_error": {"gptq": 0.0, "round_to_nearest": 0.0}}
+    for name, module in targets.items():
+        w = module.weight.detach().to(torch.float32).numpy().copy()
+        h = hessians.get(name)
+        if h is None or not np.any(np.diag(h)):
+            q, s = core.rtn(w)
+            report["layers_rounded"].append(name)
+        else:
+            q, s = core.gptq(w, h)
+            rq, rs = core.rtn(w, clip=False)
+            report["layers_gptq"] += 1
+            report["weighted_error"]["gptq"] += core.weighted_error(w, core.dequantize(q, s), h)
+            report["weighted_error"]["round_to_nearest"] += core.weighted_error(
+                w, core.dequantize(rq, rs), h)
+        q, changed = core.make_recoverable(q, s, w)
+        report["repaired_blocks"] += changed
+        values = core.dequantize(q, s)
+        module.weight.data.copy_(torch.from_numpy(values))
+        grid[name] = values
+    return grid, report
+
+
+def gptq_core():
+    from pathlib import Path
+
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import gptq_core as core
+
+    return core
+
+
+# The largest change folding the norms may make to the actions of the trace inputs (normalized
+# units): reassociated float32 arithmetic, no more. Anything larger is a fold that changed what
+# the policy computes, and every fold is undone.
+FOLD_TOLERANCE = 1e-4
+
+
+def norm_consumers(torch, model, run):
+    """Each LayerNorm with an affine whose output tensor is the input of one or more linear
+    layers, found by running `run` once: {norm name: [linear names]}."""
+    norms = {n: m for n, m in model.named_modules()
+             if isinstance(m, torch.nn.LayerNorm) and m.weight is not None}
+    linears = {n: m for n, m in model.named_modules() if isinstance(m, torch.nn.Linear)}
+    # The norms' outputs are kept until the run ends, so an id in `made` is that output; a
+    # linear layer's input is looked up when it is read, and not kept.
+    made, read, alive = {}, {}, []
+
+    def out_hook(name):
+        def hook(module, inputs, output):
+            alive.append(output)
+            made[id(output)] = name
+        return hook
+
+    def in_hook(name):
+        def hook(module, inputs):
+            read.setdefault(name, set()).add(made.get(id(inputs[0])))
+        return hook
+
+    hooks = [m.register_forward_hook(out_hook(n)) for n, m in norms.items()]
+    hooks += [m.register_forward_pre_hook(in_hook(n)) for n, m in linears.items()]
+    try:
+        with torch.no_grad():
+            run()
+    finally:
+        for h in hooks:
+            h.remove()
+    pairs = {}
+    for name, sources in read.items():
+        # A linear layer fed by one norm on every call, and only by it (None: anything else).
+        if len(sources) == 1 and None not in sources:
+            pairs.setdefault(sources.pop(), []).append(name)
+    alive.clear()
+    return {k: sorted(v) for k, v in sorted(pairs.items())}
+
+
+def fold_norms(torch, model, pairs):
+    """Fold each norm's scale and shift into the linear layers it feeds -- W diag(gamma), and
+    W beta added to the bias -- and leave the norm with scale 1 and shift 0. The policy computes
+    the same function; litert-torch, which folds a norm's affine into the next layer's weight
+    (2026-12-13: SmolVLM's vision q, k, v and fc1 came out of it off the grid), has nothing left
+    to fold, so the file's weights are the ones GPTQ computes. Returns the undo."""
+    modules = dict(model.named_modules())
+    saved = []
+    with torch.no_grad():
+        for norm_name, linear_names in pairs.items():
+            norm = modules[norm_name]
+            gamma = norm.weight.detach().clone()
+            beta = norm.bias.detach().clone() if norm.bias is not None else None
+            for name in linear_names:
+                linear = modules[name]
+                saved.append((linear, linear.weight.detach().clone(),
+                              None if linear.bias is None else linear.bias.detach().clone()))
+                shift = linear.weight @ beta if beta is not None else None
+                linear.weight.mul_(gamma[None, :])
+                if shift is not None:
+                    if linear.bias is None:
+                        linear.bias = torch.nn.Parameter(shift)
+                    else:
+                        linear.bias.add_(shift)
+            saved.append((norm, gamma, beta))
+            norm.weight.fill_(1.0)
+            if norm.bias is not None:
+                norm.bias.zero_()
+
+    def undo():
+        with torch.no_grad():
+            for module, weight, bias in reversed(saved):
+                module.weight.copy_(weight)
+                if bias is None:
+                    if isinstance(module, torch.nn.Linear):
+                        module.bias = None
+                else:
+                    module.bias.copy_(bias)
+
+    return undo
+
+
+def folded_norms(torch, np, policy, whole, trace):
+    """`fold_norms` on the pairs `norm_consumers` finds, kept only when the trace inputs' actions
+    move by at most FOLD_TOLERANCE. Returns the record."""
+    def actions():
+        with torch.no_grad():
+            return whole(*trace).numpy()
+
+    pairs = norm_consumers(torch, policy.model, actions)
+    if not pairs:
+        return {"norms": 0, "linears": 0, "max_abs": None, "kept": False}
+    before = actions()
+    undo = fold_norms(torch, policy.model, pairs)
+    moved = float(np.abs(actions().astype(np.float64) - before).max())
+    kept = moved <= FOLD_TOLERANCE
+    if not kept:
+        undo()
+    return {"norms": len(pairs), "linears": sum(len(v) for v in pairs.values()),
+            "max_abs": moved, "tolerance": FOLD_TOLERANCE, "kept": kept}
+
+
+def int4_by_gptq(spec, torch, np, litert_torch, policy, whole, trace):
+    """GPTQ for the int4 recipe, once: calibrate, put the block-32 weights on the grid in the
+    torch policy, and export that policy as a second float file (`spec["gptq_float"]`). Returns
+    {"method": "gptq", "grid", ...} or {"method": "round_to_nearest", "reason"}: a step that
+    fails leaves int4 rounded to nearest, saying why. Runs after the float file and the parity
+    references, so the other recipes never see these weights."""
+    from pathlib import Path
+
+    started = time.time()
+    cal = spec["calibration"]
+    try:
+        core = gptq_core()
+        targets = gptq_targets(torch, policy.model, cal["block"])
+        if not targets:
+            return {"method": "round_to_nearest",
+                    "reason": f"no linear layer wider than one block of {cal['block']}"}
+        episodes, rows, batches = calibration_batches(torch, policy, cal)
+        if len(rows) < cal["min_frames"]:
+            return {"method": "round_to_nearest",
+                    "reason": f"{len(rows)} frames in the {len(episodes)} training episodes drawn, "
+                              f"fewer than {cal['min_frames']}"}
+        # Before the Hessians: GPTQ measures each layer's input as the folded layer reads it.
+        norms = folded_norms(torch, np, policy, whole, trace)
+        hessians, frames, counts = input_hessians(torch, np, policy, targets, batches,
+                                                  cal["seed"])
+        grid, report = put_on_grid(torch, np, core, targets, hessians)
+        if not report["layers_gptq"]:
+            return {"method": "round_to_nearest",
+                    "reason": f"no calibration frame reached any of the {len(targets)} layers GPTQ "
+                              "is for, so every one would be rounded to nearest"}
+        path = Path(spec["gptq_float"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with torch.no_grad():
+            converted = litert_torch.convert(whole, trace, enable_x64=False)
+        converted.export(str(path))
+    except Exception as exc:  # noqa: BLE001 -- any failure means: round to nearest, said
+        return {"method": "round_to_nearest",
+                "reason": f"the GPTQ step failed: {type(exc).__name__}: {exc}"[:900]}
+    return {"method": "gptq", "grid": grid, "episodes": len(episodes), "frames": frames,
+            "rows": {"min": min(counts.values()), "max": max(counts.values())},
+            "norms_folded": norms, "seconds": time.time() - started, **report}
+
+
+def tensor_bytes(np, model, raw, tensor):
+    """A constant tensor's bytes, from its buffer or from the file at the buffer's offset."""
+    buffer = model.Buffers(tensor.Buffer())
+    if buffer.DataLength():
+        return buffer.DataAsNumpy()
+    if buffer.Offset() > 1:
+        return np.frombuffer(raw, dtype=np.uint8, offset=buffer.Offset(), count=buffer.Size())
+    raise ValueError(f"no data for tensor {tensor.Name()!r}")
+
+
+def off_grid_fully_connected(np, core, path, grid, block):
+    """The fully connected weights of the GPTQ float file the readback rule would reach (2-D
+    float32, an input width `block` divides, wider than one block) whose values are not on the
+    int4 grid: a constant the converter built from a layer's weight rather than the weight as
+    GPTQ wrote it. The quantizer's readback refuses such a weight, so the int4 rule rounds it
+    (`entry["gptq"]["off_grid_rule"]`), and each is named with the GPTQ weight of its shape it is
+    closest to as a multiple (scale, relative residual). Same shape as
+    `generated_fully_connected`'s answer, plus `tensors`, and `in_graph`: the GPTQ weights some
+    fully connected op of the file reads exactly as GPTQ wrote them, whatever rule then takes
+    them (`absent_explained`)."""
+    import hashlib
+    import re
+    from ai_edge_litert import schema_py_generated as schema
+
+    with open(path, "rb") as f:
+        raw = f.read()
+    model = schema.Model.GetRootAs(raw, 0)
+    codes = [max(model.OperatorCodes(i).BuiltinCode(),
+                 model.OperatorCodes(i).DeprecatedBuiltinCode())
+             for i in range(model.OperatorCodesLength())]
+    def digest(array):
+        return hashlib.sha256(np.ascontiguousarray(array, np.float32).tobytes()).digest()
+
+    weights, present = {}, set()
+    for g in range(model.SubgraphsLength()):
+        sub = model.Subgraphs(g)
+        for o in range(sub.OperatorsLength()):
+            op = sub.Operators(o)
+            if codes[op.OpcodeIndex()] != schema.BuiltinOperator.FULLY_CONNECTED:
+                continue
+            if op.InputsLength() < 2 or op.Inputs(1) < 0:
+                continue
+            tensor = sub.Tensors(op.Inputs(1))
+            shape = [int(x) for x in tensor.ShapeAsNumpy()] if tensor.ShapeLength() else []
+            if (tensor.Buffer() <= 0 or tensor.Type() != schema.TensorType.FLOAT32
+                    or len(shape) != 2):
+                continue
+            if (g, op.Inputs(1)) not in weights and (shape[1] % block or shape[1] <= block):
+                # Not this rule's to read; only whether it is a GPTQ weight as written.
+                present.add(digest(np.frombuffer(
+                    np.asarray(tensor_bytes(np, model, raw, tensor)).tobytes(), np.float32)))
+                continue
+            entry = weights.setdefault((g, op.Inputs(1)), {
+                "tensor": tensor.Name().decode("utf-8", "replace"), "shape": shape, "ops": [],
+                "values": np.frombuffer(np.asarray(tensor_bytes(np, model, raw, tensor)).tobytes(),
+                                        dtype=np.float32).reshape(shape)})
+            entry["ops"].append(sub.Tensors(op.Outputs(0)).Name().decode())
+    present.update(digest(e["values"]) for e in weights.values())
+    on_grid = {digest(v) for v in grid.values()}
+    off = []
+    for entry in weights.values():
+        values = entry["values"]
+        if digest(values) in on_grid:
+            continue
+        q, s = core.readback(values)
+        if np.array_equal(core.dequantize(q, s), values):
+            continue
+        closest = None
+        for name, g in grid.items():
+            if tuple(g.shape) != tuple(values.shape):
+                continue
+            gg = float(np.vdot(g, g))
+            scale = float(np.vdot(values, g)) / gg if gg else 0.0
+            norm = float(np.linalg.norm(values)) or 1.0
+            residual = float(np.linalg.norm(values - scale * g)) / norm
+            if closest is None or residual < closest["residual"]:
+                closest = {"closest": name, "scale": scale, "residual": residual}
+        off.append({"tensor": entry["tensor"], "shape": entry["shape"], "ops": entry["ops"],
+                    **(closest or {"closest": None})})
+    ops = sorted({s for e in off for s in e["ops"]})
+    shapes = collections.Counter("x".join(map(str, e["shape"])) for e in off)
+    regex = ("^(?:" + "|".join(re.escape(n) for n in ops) + ");$") if ops else None
+    return {"select": "off_grid", "block": block, "ops": ops, "weights": len(off),
+            "weight_shapes": dict(sorted(shapes.items())), "regex": regex,
+            "tensors": [{k: v for k, v in e.items() if k != "ops"} | {"ops": len(e["ops"])}
+                        for e in off],
+            "in_graph": sorted(n for n, v in grid.items() if digest(v) in present)}
+
+
+def absent_explained(absent, off_grid):
+    """Split the GPTQ weights the written file does not hold as GPTQ's int4: `scaled`, those an
+    off-grid weight of the GPTQ float file is a multiple of (relative residual at most 1e-3: the
+    converter folded a constant factor into it, and the int4 rule rounded the result);
+    `not_in_graph`, those no fully connected op of the GPTQ float file reads as written, when
+    every off-grid weight of it is such a multiple (the converter dropped what the actions never
+    read: the head, a last layer's outputs); `unexplained`, the rest -- a GPTQ weight the float
+    file holds as written and the written file does not hold as int4 (another rule took it), or
+    any absent one while an off-grid weight is no multiple of a GPTQ weight."""
+    tensors = off_grid.get("tensors", [])
+
+    def multiple(e):
+        return e.get("closest") is not None and e.get("residual", 1.0) <= 1e-3
+
+    scaled = {e["closest"]: e for e in tensors if multiple(e)}
+    in_graph = set(off_grid.get("in_graph", []))
+    # An off-grid weight that is no multiple of a GPTQ weight (a fused or reshaped constant,
+    # say) may hold any absent one: then nothing is taken as dropped.
+    accounted = all(multiple(e) for e in tensors)
+    out = {"scaled": [], "not_in_graph": [], "unexplained": []}
+    for name in absent:
+        if name in scaled:
+            out["scaled"].append({"weight": name, "scale": scaled[name]["scale"],
+                                  "tensor": scaled[name]["tensor"]})
+        elif accounted and name not in in_graph:
+            out["not_in_graph"].append(name)
+        else:
+            out["unexplained"].append(name)
+    return out
+
+
+def grid_check(np, core, path, grid, block, rounded_ops=()):
+    """Whether the file's int4 block-`block` fully connected weights are GPTQ's, value for value
+    (`core.match_exact`). Weights another rule wrote (int8, or int4 channelwise) are counted, not
+    compared, and so are those of `rounded_ops`, the off-grid ones the int4 rule rounded
+    (`off_grid_fully_connected`); an int4 weight in blocks of another size, or with scales that
+    are not float16 one per row and block, is listed under `not_int4_block32`; an op reading a
+    weight's integers with other scales than the first, to other values, under
+    `readings_differ` (`int4_gptq.judge` fails on each)."""
+    from ai_edge_litert import schema_py_generated as schema
+
+    with open(path, "rb") as f:
+        raw = f.read()
+    model = schema.Model.GetRootAs(raw, 0)
+    codes = [max(model.OperatorCodes(i).BuiltinCode(),
+                 model.OperatorCodes(i).DeprecatedBuiltinCode())
+             for i in range(model.OperatorCodesLength())]
+    shipped, other, seen, readings = [], [], set(), set()
+    first_reading, differ = {}, []
+    by_other_rules = collections.Counter()
+    rounded_ops = set(rounded_ops)
+    rounded = 0
+    for g in range(model.SubgraphsLength()):
+        sub = model.Subgraphs(g)
+        dequantized = {}
+        for o in range(sub.OperatorsLength()):
+            op = sub.Operators(o)
+            if codes[op.OpcodeIndex()] == schema.BuiltinOperator.DEQUANTIZE:
+                dequantized[op.Outputs(0)] = op.Inputs(0)
+        for o in range(sub.OperatorsLength()):
+            op = sub.Operators(o)
+            if codes[op.OpcodeIndex()] != schema.BuiltinOperator.FULLY_CONNECTED:
+                continue
+            if op.InputsLength() < 2 or op.Inputs(1) < 0:
+                continue
+            index = dequantized.get(op.Inputs(1), op.Inputs(1))
+            tensor = sub.Tensors(index)
+            if tensor.Buffer() <= 0:
+                continue
+            # Every op is judged on how it reads its weight, before any once-per-buffer skip:
+            # one op reading a weight right must not hide another reading it otherwise
+            # (as `int4_gptq`'s comparison does).
+            q = tensor.Quantization()
+            blockwise = (q is not None and q.DetailsType()
+                         == schema.QuantizationDetails.BlockwiseQuantization)
+            name = tensor.Name().decode("utf-8", "replace")
+            details = None
+            if tensor.Type() == schema.TensorType.INT4 and blockwise:
+                details = schema.BlockwiseQuantization()
+                details.Init(q.Details().Bytes, q.Details().Pos)
+            first_time = (g, tensor.Buffer()) not in seen
+            seen.add((g, tensor.Buffer()))
+            # The int4 rule's own: int4 in blocks of `block` read like any other, its values the
+            # quantizer's, so not compared with GPTQ's.
+            by_rule = sub.Tensors(op.Outputs(0)).Name().decode() in rounded_ops
+            if by_rule and details is None:
+                bad = {"tensor": name, "rounded_by_rule": True, "block": None,
+                       "type": int(tensor.Type())}
+                if bad not in other:
+                    other.append(bad)
+                continue
+            if details is None:
+                if first_time:
+                    by_other_rules[str(tensor.Type())] += 1
+                continue
+            if details.BlockSize() != block:
+                bad = {"tensor": name, "block": int(details.BlockSize())}
+                if by_rule:
+                    bad = {"tensor": name, "rounded_by_rule": True,
+                           "block": int(details.BlockSize()), "type": int(tensor.Type())}
+                if bad not in other:
+                    other.append(bad)
+                continue
+            scale_tensor = sub.Tensors(details.Scales())
+            if scale_tensor.Type() != schema.TensorType.FLOAT16:
+                bad = {"tensor": name, "scales_type": int(scale_tensor.Type())}
+                if bad not in other:
+                    other.append(bad)
+                continue
+            shape = tuple(int(x) for x in tensor.ShapeAsNumpy())
+            read_as = (g, tensor.Buffer(), scale_tensor.Buffer(), shape)
+            if read_as in readings:
+                continue
+            readings.add(read_as)
+            rows, cols = shape
+            ints = core.unpack_int4(tensor_bytes(np, model, raw, tensor), rows * cols)
+            scale_bytes = tensor_bytes(np, model, raw, scale_tensor)
+            scales = np.frombuffer(np.asarray(scale_bytes).tobytes(), dtype=np.float16)
+            if scales.size != rows * (cols // block):
+                other.append({"tensor": name, "scales": int(scales.size)})
+                continue
+            values = core.dequantize(ints.reshape(rows, cols),
+                                     scales.astype(np.float32).reshape(rows, -1))
+            # Each distinct reading of a weight is decoded: the first is matched against
+            # GPTQ's, every later one (other scales on the same integers) must equal it.
+            first = first_reading.setdefault((g, tensor.Buffer()), values)
+            if first is not values:
+                if not np.array_equal(first, values):
+                    differ.append({"tensor": name})
+                continue
+            if by_rule:
+                rounded += 1
+                continue
+            shipped.append((name, values))
+    report = core.match_exact(shipped, grid)
+    report["not_int4_block32"] = other
+    report["by_other_rules"] = dict(by_other_rules)
+    report["rounded_off_grid"] = rounded
+    report["readings_differ"] = differ
+    report.pop("pairs", None)
+    return report
+
+
+def build_recipe(spec, entry, src, rules, out, appended=None):
+    """`rules` with the generated ones read off `src` (and `appended`, (selection, rule), last),
+    quantized into `out`; returns (seconds, generated)."""
+    recipe = phase("recipe", lambda: quantizer_recipe(rules))
+    generated = None
+    if entry.get("generated"):
+        generated = []
+        for extra in entry["generated"]:
+            one = phase("recipe", lambda: generated_fully_connected(
+                src, extra["select"], extra["block"]))
+            recipe = phase("recipe", lambda: with_generated(recipe, one, extra["rule"]))
+            generated.append(one)
+    if appended is not None:
+        selection, rule = appended
+        recipe = phase("recipe", lambda: with_generated(recipe, selection, rule))
+    began = time.time()
+    phase("quantize", lambda: quantize(src, out, recipe))
+    return time.time() - began, generated
+
+
+def recipe_answer(spec, entry, np, probes, refs, action_dim, gptq=None):
     import shutil
     from pathlib import Path
 
@@ -2221,27 +3080,55 @@ def recipe_answer(spec, entry, np, probes, refs, action_dim):
     out.parent.mkdir(parents=True, exist_ok=True)
     quantize_seconds = None
     generated = None
+    int4 = None
     if entry["quantizer"] is None:
         phase("quantize", lambda: shutil.copyfile(spec["float"], out))
+    elif entry.get("gptq") and gptq is not None and gptq["method"] == "gptq":
+        int4 = {k: v for k, v in gptq.items() if k != "grid"}
+        core = gptq_core()
+        # litetune's own reading of the GPTQ file: a failure here stops the recipe, it is not
+        # the quantizer refusing GPTQ's weights.
+        off = phase("recipe", lambda: off_grid_fully_connected(
+            np, core, spec["gptq_float"], gptq["grid"], entry["weight_block"]))
+        int4["off_grid"] = off
+        try:
+            quantize_seconds, generated = build_recipe(
+                spec, entry, spec["gptq_float"], entry["gptq"]["readback"], out,
+                (off, entry["gptq"]["off_grid_rule"]))
+        except Stopped as exc:
+            if exc.phase != "quantize":
+                # litetune's own reading of the file (the generated rules): not the quantizer
+                # refusing GPTQ's weights, so it stops the recipe.
+                raise
+            # The quantizer refused the readback: int4 as it was before, said plainly.
+            int4 = {"method": "round_to_nearest", "gptq_attempt": int4,
+                    "reason": f"the quantizer did not take GPTQ's weights ({exc.phase}): "
+                              f"{str(exc)[:600]}"}
+            quantize_seconds, generated = build_recipe(
+                spec, entry, spec["float"], entry["quantizer"], out)
+        else:
+            held = phase("audit", lambda: grid_check(
+                np, core, out, gptq["grid"], entry["weight_block"], off["ops"]))
+            split = absent_explained(held["absent"], off)
+            # Only what nothing explains stays absent (`int4_gptq.judge` fails on it).
+            held.update({"absent": split["unexplained"], "absent_scaled": split["scaled"],
+                         "absent_not_in_graph": split["not_in_graph"]})
+            int4["bundle_check"] = held
     else:
-        recipe = phase("recipe", lambda: quantizer_recipe(entry["quantizer"]))
-        if entry.get("generated"):
-            generated = []
-            for extra in entry["generated"]:
-                one = phase("recipe", lambda: generated_fully_connected(
-                    spec["float"], extra["select"], extra["block"]))
-                recipe = phase("recipe", lambda: with_generated(recipe, one, extra["rule"]))
-                generated.append(one)
-        began = time.time()
-        phase("quantize", lambda: quantize(spec["float"], out, recipe))
-        quantize_seconds = time.time() - began
+        quantize_seconds, generated = build_recipe(
+            spec, entry, spec["float"], entry["quantizer"], out)
+        if entry.get("gptq") and gptq is not None:
+            int4 = dict(gptq)
     block = phase("parity", lambda: parity(np, out, probes, refs, spec["seed"], action_dim,
                                            spec["threads"]))
-    return {"ok": True, "parity": block,
-            "dtype_audit": phase("audit", lambda: {
-                **audit(out), "weights": weight_audit(out, entry["weight_block"])}),
-            "seconds": time.time() - started, "quantize_seconds": quantize_seconds,
-            "generated": generated}
+    answer = {"ok": True, "parity": block,
+              "dtype_audit": phase("audit", lambda: {
+                  **audit(out), "weights": weight_audit(out, entry["weight_block"])}),
+              "seconds": time.time() - started, "quantize_seconds": quantize_seconds,
+              "generated": generated}
+    if int4 is not None:
+        answer["int4_weights"] = int4
+    return answer
 
 
 def main(spec, answer):
@@ -2288,10 +3175,13 @@ def main(spec, answer):
     started = time.time()
     phase("export", export)
     answer["export_seconds"] = time.time() - started
+    gptq = None
+    if spec.get("calibration") and any(e.get("gptq") for e in spec["recipes"]):
+        gptq = int4_by_gptq(spec, torch, np, litert_torch, policy, whole, trace)
     for entry in spec["recipes"]:
         try:
             answer["recipes"][entry["name"]] = recipe_answer(spec, entry, np, probes, refs,
-                                                             action_dim)
+                                                             action_dim, gptq)
         except Stopped as exc:
             answer["recipes"][entry["name"]] = {"ok": False, "phase": exc.phase,
                                                 "reason": str(exc)}
@@ -2314,4 +3204,8 @@ if __name__ == "__main__":
 #    "recipes": {name: {"ok": true, "parity", "dtype_audit", "seconds", "quantize_seconds"}
 #                     | {"ok": false, "phase", "reason"}}}
 #   or {"ok": false, "phase", "reason", "versions"}; exits 0 once written.
-EXPORT_SCRIPT: Final = _SMOLVLA_SCRIPT_HEAD + SCRIPT_TOOLS + _SMOLVLA_SCRIPT_TAIL
+# The dataset check tune and verify run (`vla_dataset.DATASET_CHECK_SOURCE`), first, so that
+# `check_metadata` is defined when the GPTQ step loads the calibration frames.
+EXPORT_SCRIPT: Final = (
+    DATASET_CHECK_SOURCE + _SMOLVLA_SCRIPT_HEAD + SCRIPT_TOOLS + _SMOLVLA_SCRIPT_TAIL
+)

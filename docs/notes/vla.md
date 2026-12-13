@@ -390,6 +390,33 @@ Offline verify, the same 2 held-out episodes and 11 chunks, against the torch po
 The closed-loop LIBERO runs of these LiteRT files, fp32, int8 and int4 on the CPU, are in
 MEASUREMENTS.md, *A robot policy: SmolVLA in LIBERO*.
 
+### int4 by GPTQ (2026-12-13)
+
+`convert litertlm --recipe int4` computes the block-32 weights with GPTQ (the LLM path's
+arithmetic, `gptq_core`), calibrated on 256 frames of the split's training episodes, and checks
+the written file holds them. What the converter does to the weights, read off the files of
+`lerobot/smolvla_libero` (records: `measurements/2026-12-13-vla-int4-gptq/`):
+
+- litert-torch folds a LayerNorm's scale and shift into the linear layers that read its output:
+  SmolVLM's vision q, k, v and fc1 came out of the converter as W·diag(γ), off the grid GPTQ put
+  W on. The export now folds those 24 norms into their 48 layers in torch before GPTQ (the actions
+  on the trace inputs moved by 1.4e-6) and the converter has nothing left to fold.
+- It also folds constant factors: the attention scale head_dim^-0.5 of the vision tower's SDPA as
+  1/√8 into both q and k, and SmolVLA's √960 on the image embeddings
+  (`modeling_smolvla.py:637`) into the connector's projection. Those 25 weights are rounded by
+  the int4 rule. Making the vision attention eager in the GPTQ export removes the q/k folding
+  (all of them GPTQ's then), and did not change task success measurably (0.74 against 0.75).
+- The language model's head, and the last text layer's q, o and MLP, are not in the graph: the
+  action expert reads only that layer's keys and values.
+
+In LIBERO, against the float policy on the same CPU: rounded int4 0.4475 (+0.3725, resolved),
+GPTQ 0.7500 (+0.0700 ±0.0433, resolved), the reference 0.8200 (MEASUREMENTS.md, *int4 by GPTQ,
+against the same reference*). Variants over GPTQ, run only as an experiment (not a recipe):
+the vision tower's linear layers int8 0.7675 (+0.0525 ±0.0430, resolved, 320 MB), float16
+0.7850 (+0.0350 ±0.0392, unresolved, 404 MB); the text model's linear layers int8 0.7650
+(+0.0550 ±0.0410, resolved, 353 MB). Their intervals overlap GPTQ's and each other's: no single
+part of the policy carries the remaining cost.
+
 ## GR00T N1.7
 
 `litetune convert litertlm --model <GR00T N1.7 policy> --recipe ... --output-dir C` takes the GR00T

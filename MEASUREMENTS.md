@@ -5053,7 +5053,8 @@ environment: litert-torch 0.10.0, torch 2.14.1, ai-edge-quantizer 0.10.1, ai-edg
 verify with lerobot 0.7.0, torch 2.15.0, ai-edge-litert 2.3.0. The files' `model.tflite`
 sha256: fp32 `820bd29b`, fp16 `38f34e55`, int8 `5fd7c245`, int4 `c9dbde96` (the current int4
 recipe, with the single-block rule); fp32, fp16 and int8 are byte for byte the files verified on
-the Mac below.
+the Mac below. int4 by GPTQ, the default since this release, ran against the same
+reference: [int4 by GPTQ](#int4-by-gptq-against-the-same-reference).
 
 ### Task success in LIBERO
 
@@ -5089,8 +5090,9 @@ candidate completed:
 | `libero_10` | 71 | 70 (10 / 9) | 75 (6 / 10) | 72 (7 / 8) | 48 (30 / 7) |
 
 - **fp32, fp16 and int8: no conversion cost this protocol resolves.**
-- **int4 breaks the policy.** It lost in every suite, and 55.5 % of its episodes ran to the
+- **int4 rounded to nearest breaks the policy.** It lost in every suite, and 55.5 % of its episodes ran to the
   step limit, against 18.0 % of the reference's (fp32 18.25 %, fp16 16.25 %, int8 19.75 %).
+  With GPTQ's integers it costs far less ([below](#int4-by-gptq-against-the-same-reference)).
 - **verify said `passed` for all four.** No `--max-conversion-cost` was set, so the gate could
   not be checked; int4's manifest carries its resolved cost among the warnings, which `verify`
   prints under the status.
@@ -5112,6 +5114,39 @@ normalised units: fp32 6.9e-7 / 9.1e-6, fp16 9.4e-5 / 1.2e-3, int8 0.0162 / 2.03
 int8 file's largest difference depends on the CPU that ran it: 0.18 on the Mac's CPU on one
 thread (below), 2.02 and 2.03 on two x86-64 hosts (16 and 128 vCPUs).
 
+### int4 by GPTQ, against the same reference
+
+`convert litertlm --recipe int4 --calibration-data split.json` of 2026-12-13 (`model.tflite`
+sha256 `9e6aef19`), run on the same host against the same cached reference
+(`closed_loop.reference_run.source` says `reused`), with the rounded int4 of the table above
+beside it:
+
+| candidate | file | task success | cost against the reference |
+|---|---|---|---|
+| Float reference, torch on the CPU | | 0.8200 ±0.0377 | |
+| int4, rounded to nearest (`c9dbde96`) | 282 MB | 0.4475 ±0.0487 | +0.3725 ±0.0648 *(resolved, 175)* |
+| int4, GPTQ (`9e6aef19`) | 282 MB | 0.7500 ±0.0424 | +0.0700 ±0.0433 *(resolved, 78)* |
+
+Per suite, successes out of 100 (reference / rounded / GPTQ): `libero_spatial` 79 / 44 / 69,
+`libero_object` 92 / 52 / 90, `libero_goal` 86 / 35 / 74, `libero_10` 71 / 48 / 67.
+
+- **GPTQ cuts int4's cost from +0.3725 to +0.0700, and that is still resolved.**
+- **How GPTQ's weights were made.** 256 frames from 32 of the split's training episodes,
+  through the policy's own preprocessor and `predict_action_chunk`; GPTQ on the 234 linear
+  layers the int4 rules write in blocks of 32, which lowered the Hessian-weighted error of the
+  rounded weights from 6358 to 1602. The 24 LayerNorms ahead of the vision tower's attention and
+  MLP were folded into their 48 linear layers first (the actions on the trace inputs moved by
+  1.4e-6), because the converter otherwise folds them into those weights and takes them off the
+  grid. The file's 204 int4 block-32 weights are GPTQ's, one to one; 25 weights the converter
+  multiplies by a constant (the connector's projection by √960, the vision tower's query and
+  key projections by 1/√8) are rounded by the int4 rule, and 6 GPTQ weights are not in the graph
+  (the language head, and the last text layer's outputs the action expert never reads). The GPTQ
+  step took 1112 s and the whole convert 1505 s on this host. A development build ran it; the
+  branch's final code converts the same file byte for byte.
+- **Offline**, on the first 2 held-out episodes (11 chunks), mean / max |Δ| in normalised
+  units: int4 rounded 0.126 / 2.04, int4 GPTQ 0.057 / 2.05.
+- GR00T's int4 is still rounded to nearest: GPTQ is not run for its graphs.
+
 ### The same files on a Mac: CPU and Metal GPU
 
 Offline `verify` of `lerobot/smolvla_libero`'s files on an Apple M5 Pro against the float policy
@@ -5129,7 +5164,8 @@ GPU's constant tensor sharing, which the manifest records. Mean / max |Δ|, norm
 | fp32 | 1,579 MB | 6.8e-7 / 7.7e-6 | 7.1e-7 / 6.8e-6, fully accelerated |
 | fp16 (`weight_only_wf16_fc_afp32`) | 890 MB | 9.0e-5 / 9.0e-4 | 9.0e-5 / 9.0e-4, fully accelerated |
 | int8 (`dynamic_wi8_flat16_afp32`) | 437 MB | 0.014 / 0.18 | 0.0065 / 0.10, fully accelerated, sharing on |
-| int4 (`dynamic_wi4b32_fb8_emb8_afp32`) | 282 MB | 0.13 / 2.04 | 0.12 / 2.05, fully accelerated, sharing on |
+| int4 (`dynamic_wi4b32_fb8_emb8_afp32`), rounded | 282 MB | 0.13 / 2.04 | 0.12 / 2.05, fully accelerated, sharing on |
+| int4, GPTQ (`9e6aef19`, converted on the x86-64 host above) | 282 MB | 0.055 / 2.04 | 0.052 / 2.05, fully accelerated, sharing on |
 
 The fp16 and int8 recipes are the VLA path's own, one file for every backend: the GPU delegate
 refuses the LLM path's fp16 for its float16 embedding table and the LLM path's int8

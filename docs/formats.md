@@ -944,8 +944,8 @@ the sha256 of every file. The export runs in its own environment, `vla-litert-ex
 macOS on Apple Silicon or Linux x86-64 with Python 3.12 or newer. Before export it rewrites
 parts of the policy in its own process only — each rewrite is in `convert.json` with its reason
 and its measured effect on the torch policy's actions — so that LiteRT lowers the graph and its
-Metal GPU delegate runs all of it. It reads `--recipe`, `--output-dir`, `--timeout-s` and
-`--no-provision`; every other `convert litertlm` flag is refused by name.
+Metal GPU delegate runs all of it. It reads `--recipe`, `--output-dir`, `--calibration-data`,
+`--timeout-s` and `--no-provision`; every other `convert litertlm` flag is refused by name.
 
 The precision names stand for the VLA path's own recipes, each one file for every backend:
 
@@ -954,7 +954,7 @@ The precision names stand for the VLA path's own recipes, each one file for ever
 | `fp32` | `none` | no quantization | CPU; Metal GPU, fully |
 | `fp16` | `weight_only_wf16_fc_afp32` | float16 weights for the fully connected ops; the embedding table stays float32, which the Metal GPU delegate needs | CPU; Metal GPU, fully |
 | `int8` | `dynamic_wi8_flat16_afp32` | dynamic int8, except float16 for the weights of the fully connected ops that take a 3-D input to a 2-D output, which the Metal GPU delegate refuses as dynamic int8 | CPU; Metal GPU, fully |
-| `int4` | `dynamic_wi4b32_fb8_emb8_afp32` | int4 in blocks of 32, embeddings int8, int8 channelwise for every fully connected weight whose input dimension 32 does not divide (SmolVLA's action expert is 720 wide), and int4 channelwise for one whose input is a single block of 32, which the Metal GPU delegate refuses in blocks; both lists are read off the float graph and recorded | CPU; Metal GPU, fully, with constant tensor sharing. The earlier int4 broke `lerobot/smolvla_libero` in LIBERO ([SmolVLA](limitations.md#smolvla)) |
+| `int4` | `dynamic_wi4b32_fb8_emb8_afp32` | int4 in blocks of 32, embeddings int8, int8 channelwise for every fully connected weight whose input dimension 32 does not divide (SmolVLA's action expert is 720 wide), and int4 channelwise for one whose input is a single block of 32, which the Metal GPU delegate refuses in blocks; both lists are read off the float graph and recorded; the block-32 integers are computed by GPTQ ([below](#int4-by-gptq-for-a-vla-policy)) | CPU; Metal GPU, fully, with constant tensor sharing. In LIBERO it costs `lerobot/smolvla_libero` 0.07 of task success, a cost that resolves ([SmolVLA](limitations.md#smolvla)) |
 
 A recipe name the LLM path takes (`dynamic_wi8_afp32`, say) is taken here too. `verify --model
 <output-dir>/<recipe>` runs the file on `--backend cpu`, `gpu` or `npu` through CompiledModel, with
@@ -980,11 +980,42 @@ and parity against LeRobot's own module, and the four chained against the policy
 256 tokens is refused, not cut. GR00T's `int4` also writes int8 channelwise every fully
 connected weight with a block of 32 whose int4 scale would be 0 in float16, which XNNPACK
 refuses (one weight of `nvidia/gr00t17-lerobot-libero_spatial-640`'s vision tower), and the
-audit checks each such weight. On the GPU, `verify` turns constant tensor sharing on for every
+audit checks each such weight. Its int4 weights are rounded to nearest: GPTQ (below)
+runs for SmolVLA only. On the GPU, `verify` turns constant tensor sharing on for every
 graph that holds no float embedding table: `vision`, `llm` and `head` always (they hold no table,
 and in `int4` they hold the blockwise weights the Metal delegate builds correctly only with it),
 `embed` in `int8` and `int4`.
 `convert onnx` refuses a GR00T policy: it has no exporter for the four graphs.
+
+#### int4 by GPTQ for a VLA policy
+
+A SmolVLA policy's `int4` weights in blocks of 32 are computed by GPTQ, as on the LLM path
+([int4 by GPTQ](#int4-by-gptq)), with the policy's own data:
+
+- **Calibration frames.** 256 frames drawn (seed 0) from at most 32 of the training episodes
+  of a split `prepare` wrote: `--calibration-data split.json`, when given; otherwise the split
+  `tune` recorded in its `litetune.json`, when it is on this machine and hashes as recorded.
+  The dataset is held to the split's digests, as `tune` and `verify` hold it. Each frame goes
+  through the policy's own preprocessor and `predict_action_chunk`, so every linear layer sees
+  its input as the exported graph computes it, the action expert at each flow-matching step.
+- **GPTQ.** Each linear layer the int4 rules write in blocks of 32 is computed by GPTQ from its
+  input's Hessian over those frames. A LayerNorm whose output linear layers read directly is folded
+  into them first, and kept only when the policy's actions on the trace inputs move by at most
+  1e-4: the converter otherwise folds it into those weights itself and takes them off the grid.
+  The policy with those weights is exported again and quantized with rules that read the
+  weights back instead of rounding them, plus the same rules as before for the weights 32 does
+  not divide and the ones a single block wide. A weight the converter still builds off the grid
+  (one it multiplies by a constant) is rounded by the int4 rule, and named in the report.
+- **The check.** Each int4 block-32 weight of the written file must equal a different weight
+  GPTQ wrote, or hold several of them row after row, each whole (an exporter that fuses
+  weights); a GPTQ weight the file does not hold must be one the graph never reads, or one the
+  converter multiplied by a constant. A file that fails this is not published.
+
+Where GPTQ cannot run -- no split, too few frames, no layer reached, a step that fails, or the
+quantizer refusing the weights -- `int4` is rounded to nearest, as before, and `convert.json`'s
+`int4_weights` says why; so does the check's line. `int4_weights` also records the calibration
+split by name and digest, the frames and episodes, the layers GPTQ computed and the ones it
+rounded, the norms folded, the weights off the grid, and how the file compared.
 
 ```bash
 litetune convert onnx --model policy --output-dir onnx --recipe fp32 --recipe int8

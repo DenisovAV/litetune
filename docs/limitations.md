@@ -357,11 +357,15 @@ records no call format, so a tool call's completion is trained as written.
 
 ## SmolVLA
 
-- **int4 breaks `lerobot/smolvla_libero`.** In LIBERO its task success fell from 0.8200 to
-  0.4475 against a float reference on the CPU, a cost of +0.3725 ±0.0648 that resolves, in every
-  suite ([MEASUREMENTS.md](../MEASUREMENTS.md#a-robot-policy-smolvla-in-libero)). fp32, fp16 and
-  int8 cost nothing that resolves there. `verify` prints a resolved cost under the status and,
-  without `--max-conversion-cost`, still says `passed`.
+- **int4 costs `lerobot/smolvla_libero` task success.** With its block-32 weights computed by
+  GPTQ, SmolVLA's default, task success in LIBERO fell from 0.8200 to 0.7500, a cost of +0.0700
+  ±0.0433 that resolves; rounded to nearest, as before, it fell to 0.4475, +0.3725 ±0.0648
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-by-gptq-against-the-same-reference)). fp32,
+  fp16 and int8 cost nothing that resolves there. GPTQ calibrates on frames of the split's
+  training episodes: `--calibration-data`, or the split `tune` recorded; a policy with neither is
+  rounded to nearest and the report says so. GR00T's int4 is rounded to nearest. `verify`
+  prints a resolved cost under the status and, without `--max-conversion-cost`, still says
+  `passed`.
 - **Task success is measured in LIBERO only, on Linux x86-64.** The closed loop runs LeRobot's
   LIBERO environment, which is Linux-only; on another host, or for a dataset that is not
   LIBERO, `verify` reports the offline action difference and ends `unmeasured`. Offline |Δ| has
@@ -376,7 +380,8 @@ records no call format, so a tool call's completion is trained as written.
   0.8500 of its LIBERO episodes on an A100 and 0.8200 on the CPU, against the same CPU candidates.
 - **Where each file runs.** fp32, fp16 and int8 run fully on a Mac's Metal GPU and on the CPU;
   so does int4, on the GPU with constant tensor sharing, which `verify` turns on itself for a file
-  whose embedding table is int8. `--backend npu` on a Mac was
+  whose embedding table is int8; the int4 file by GPTQ has run in LIBERO on the CPU, and on a
+  Mac's GPU offline only. `--backend npu` on a Mac was
   refused by the runtime for an int8 file of the LLM path's recipe; the VLA recipes' files were
   not tried there. An ONNX folder runs on ONNX Runtime's CPU execution provider
   only, and no ONNX folder has finished a closed loop: both runs tried ended when the reference
