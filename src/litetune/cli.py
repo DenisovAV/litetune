@@ -151,7 +151,7 @@ from litetune.prepare import (
 )
 from litetune.prompt_mode import PromptMode, parse_prompt_mode
 from litetune.recipes import ALIASES as RECIPE_ALIASES
-from litetune.recipes import DEFINED_RECIPES
+from litetune.recipes import DEFINED_RECIPES, readback_recipe
 from litetune.spec import DTYPES, SpecError, mutable_ref_refusal, weak_revision_limitations
 from litetune.towers import TOWER_SECTIONS, TowersError, add_towers, drop_towers
 from litetune.towers import summarise as summarise_towers
@@ -1105,7 +1105,8 @@ def _add_convert(sub) -> None:
     )
     timeout = (
         f"seconds the conversion may run (default {ExportRequest.timeout_s}; "
-        f"{GRAFT_TIMEOUT_S} for an embedding checkpoint's graft). With --npu it also bounds "
+        f"{GRAFT_TIMEOUT_S} for an embedding checkpoint's graft). For the int4 block-32 recipes "
+        "it also bounds the GPTQ step and the bundle check, each. With --npu it also bounds "
         f"each SoC's compile (default {NPU_TIMEOUT_S}). Provisioning an environment has its "
         f"own budget, {PROVISION_TIMEOUT_S} s"
     )
@@ -1243,10 +1244,15 @@ def _add_convert(sub) -> None:
         "--calibration-data",
         type=Path,
         help=(
-            "LLM checkpoints with --npu only: the training JSONL `prepare` wrote. Half the "
+            "LLM checkpoints: the training JSONL `prepare` wrote. With --npu: half the "
             "calibration prompts are its prompts, half long prompts packed from its examples up "
             "to the longest prompt the bundle serves (--cache-length minus 128 for the reply); "
-            "the report names the calibrated length range, and longer prompts are outside it"
+            "the report names the calibrated length range, and longer prompts are outside it. "
+            "Without --npu, for the int4 block-32 recipes (int4, dynamic_wi4b32_emb8_afp32, "
+            "dynamic_wi4b32_afp32): the rows GPTQ calibrates the int4 weights on, 256 of them "
+            "drawn at random; by default the training split `tune` recorded beside the "
+            "checkpoint, and with neither the weights are rounded to nearest and the report "
+            "says so"
         ),
     )
     convert.add_argument(
@@ -2654,10 +2660,18 @@ def _convert(args: argparse.Namespace) -> int:
         return _convert_embedding(args, record)
     if args.npu:
         return _convert_llm_npu(args)
-    if args.calibration_data is not None or args.cache_length is not None:
+    if args.cache_length is not None:
         raise EmbeddingExportError(
-            "--calibration-data and --cache-length are for --npu; without it convert litertlm "
-            "writes the CPU/GPU bundles, which take neither"
+            "--cache-length is for --npu; without it convert litertlm writes the CPU/GPU "
+            "bundles, which do not take it"
+        )
+    if args.calibration_data is not None and not any(
+        readback_recipe(r) is not None for r in args.recipe or ()
+    ):
+        raise EmbeddingExportError(
+            "--calibration-data is read with --npu, or by the int4 block-32 recipes (int4, "
+            "dynamic_wi4b32_emb8_afp32, dynamic_wi4b32_afp32) whose weights GPTQ computes; "
+            f"none of {list(args.recipe or ())} is one"
         )
     if (
         args.weights is not None
@@ -2685,6 +2699,10 @@ def _convert(args: argparse.Namespace) -> int:
         extra_flags=tuple(args.flag),
         timeout_s=args.timeout_s if args.timeout_s is not None else ExportRequest.timeout_s,
         auto_provision=not args.no_provision,
+        # The block-32 int4 recipes get GPTQ's weights (`int4_gptq`), calibrated on
+        # --calibration-data or on the training split `tune` recorded.
+        gptq=True,
+        calibration_data=args.calibration_data,
     )
     result = run_export(request, events=events)
     delivered = _report(result.as_dict(), lambda: summarise_convert(result), args.json)

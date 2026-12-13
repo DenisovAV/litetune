@@ -62,7 +62,7 @@
   "nargs": null,
   "required": false,
   "choices": null,
-  "help": "LLM checkpoints with --npu only: the training JSONL `prepare` wrote. Half the calibration prompts are its prompts, half long prompts packed from its examples up to the longest prompt the bundle serves (--cache-length minus 128 for the reply); the report names the calibrated length range, and longer prompts are outside it"
+  "help": "LLM checkpoints: the training JSONL `prepare` wrote. With --npu: half the calibration prompts are its prompts, half long prompts packed from its examples up to the longest prompt the bundle serves (--cache-length minus 128 for the reply); the report names the calibrated length range, and longer prompts are outside it. Without --npu, for the int4 block-32 recipes (int4, dynamic_wi4b32_emb8_afp32, dynamic_wi4b32_afp32): the rows GPTQ calibrates the int4 weights on, 256 of them drawn at random; by default the training split `tune` recorded beside the checkpoint, and with neither the weights are rounded to nearest and the report says so"
  },
  {
   "option_strings": [
@@ -242,7 +242,7 @@
   "nargs": null,
   "required": false,
   "choices": null,
-  "help": "seconds the conversion may run (default 1800; 3600 for an embedding checkpoint's graft). With --npu it also bounds each SoC's compile (default 3600). Provisioning an environment has its own budget, 1800 s"
+  "help": "seconds the conversion may run (default 1800; 3600 for an embedding checkpoint's graft). For the int4 block-32 recipes it also bounds the GPTQ step and the bundle check, each. With --npu it also bounds each SoC's compile (default 3600). Provisioning an environment has its own budget, 1800 s"
  },
  {
   "option_strings": [

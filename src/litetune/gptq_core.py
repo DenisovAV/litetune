@@ -1,0 +1,357 @@
+"""The arithmetic of litetune's int4: GPTQ on the grid ai-edge-quantizer stores, and the readback.
+
+numpy only, and nothing of litetune: `int4_gptq` copies this file beside the scripts it runs
+inside the export environment, and the tests import it with the host interpreter. litetune's
+own modules never import it, so litetune itself does not depend on numpy.
+
+The grid is the one the quantizer's blockwise int4 writes (ai-edge-quantizer-nightly
+0.10.0.dev20260926): signed 4-bit integers in [-8, 7] (`uniform_quantize_tensor.py:37-45`),
+one scale per row and 32 input columns, symmetric, no zero point; the scale rounded to a bf16
+mantissa and stored as fp16 (`transformations/quantize_tensor.py:131-136`,
+`uniform_quantize_tensor.py:584-588`).
+
+A float checkpoint whose weights are exactly `q * s` on that grid is read back by the
+quantizer's `dequantized_weight_recovery` (`algorithms/uniform_quantize/
+dequantized_weight_recovery.py:132-217`): the scale of a block is the least non-zero gap
+between its absolute values with 0 included, and the integers are the values over that scale.
+`readable` re-does that reading, storage rounding included, and `make_recoverable` changes the
+few blocks it would read wrong, so that the bundle holds exactly the integers computed here.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Iterable, Mapping
+
+import numpy as np
+
+QMIN, QMAX = -8, 7
+GROUP = 32
+# Clip ratios tried per group: the scale is (ratio * max |w|) / 7 with the least squared
+# error of the rounded group. 1.0 alone is round-to-nearest min-max.
+CLIP_RATIOS = (1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7)
+DAMP = 0.01
+BLOCKSIZE = 128
+# The quantizer's floor for a scale (`uniform_quantize_tensor.py:532`,
+# `dequantized_weight_recovery.py:135`).
+MIN_SCALE = np.float32(1e-9)
+
+
+def bf16_round(x: np.ndarray) -> np.ndarray:
+    """Round float32 values to the nearest bfloat16 (ties to even), returned as float32."""
+    bits = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32).astype(np.uint64)
+    rounded = (bits + np.uint64(0x7FFF) + ((bits >> np.uint64(16)) & np.uint64(1))) & np.uint64(
+        0xFFFF0000
+    )
+    return rounded.astype(np.uint32).view(np.float32)
+
+
+def stored_scale(s: np.ndarray) -> np.ndarray:
+    """What a blockwise scale becomes in the file: a bf16 mantissa, stored as fp16."""
+    return bf16_round(np.asarray(s, dtype=np.float32)).astype(np.float16).astype(np.float32)
+
+
+def _round(w: np.ndarray, s: np.ndarray) -> np.ndarray:
+    """Integers of `w` (rows, k) at per-row scale `s` (rows,), in [QMIN, QMAX]."""
+    safe = np.where(s > 0, s, np.float32(1.0))
+    q = np.rint(w / safe[:, None])
+    return np.clip(np.where(s[:, None] > 0, q, 0), QMIN, QMAX).astype(np.int8)
+
+
+def group_scale(w: np.ndarray, clip: bool = True) -> np.ndarray:
+    """One stored scale per row of a (rows, GROUP) group: the clip ratio of least error."""
+    w = np.asarray(w, dtype=np.float32)
+    amax = np.maximum(np.abs(w).max(axis=1), MIN_SCALE)
+    ratios = CLIP_RATIOS if clip else (1.0,)
+    best = best_err = None
+    for r in ratios:
+        s = stored_scale(amax * np.float32(r) / np.float32(QMAX))
+        err = ((_round(w, s).astype(np.float32) * s[:, None] - w) ** 2).sum(axis=1)
+        if best is None or best_err is None:
+            best, best_err = s, err
+        else:
+            better = err < best_err
+            best = np.where(better, s, best)
+            best_err = np.where(better, err, best_err)
+    assert best is not None
+    return best.astype(np.float32)
+
+
+def check_shape(w: np.ndarray) -> None:
+    if w.ndim != 2 or w.shape[1] % GROUP:
+        raise ValueError(f"a weight of shape {w.shape} has no whole blocks of {GROUP} columns")
+
+
+def rtn(w: np.ndarray, clip: bool = True) -> tuple[np.ndarray, np.ndarray]:
+    """Round to nearest on the grid: (integers (rows, cols) int8, scales (rows, cols/32))."""
+    w = np.asarray(w, dtype=np.float32)
+    check_shape(w)
+    rows, cols = w.shape
+    q = np.empty((rows, cols), dtype=np.int8)
+    scales = np.empty((rows, cols // GROUP), dtype=np.float32)
+    for g in range(cols // GROUP):
+        block = w[:, g * GROUP : (g + 1) * GROUP]
+        s = group_scale(block, clip)
+        scales[:, g] = s
+        q[:, g * GROUP : (g + 1) * GROUP] = _round(block, s)
+    return q, scales
+
+
+def inverse_factor(h: np.ndarray, damp: float = DAMP) -> np.ndarray:
+    """The upper Cholesky factor of the damped inverse Hessian GPTQ updates with.
+
+    Weights that share an input (q, k and v; gate and up) share it: computed once per input.
+    """
+    return _inverse_cholesky_upper(h, damp)
+
+
+def _inverse_cholesky_upper(h: np.ndarray, damp: float) -> np.ndarray:
+    h = np.array(h, dtype=np.float64)
+    diag = np.diag(h).copy()
+    dead = diag == 0
+    diag[dead] = 1.0
+    diag += damp * float(np.mean(diag))
+    np.fill_diagonal(h, diag)
+    hinv = np.linalg.inv(np.linalg.cholesky(h))
+    hinv = hinv.T @ hinv  # H^-1
+    return np.linalg.cholesky(hinv).T.astype(np.float32)
+
+
+def gptq(
+    w: np.ndarray,
+    h: np.ndarray,
+    damp: float = DAMP,
+    blocksize: int = BLOCKSIZE,
+    clip: bool = True,
+    hinv: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """GPTQ (Frantar et al., 2022) of `w` (rows, cols) given the input Hessian `h` (cols, cols).
+
+    Columns are quantised in order; each one's rounding error is spread over the columns not
+    yet quantised through the inverse Hessian's Cholesky factor. A group's scale is taken from
+    the updated weights when its first column is reached. Columns whose input never varied
+    (zero diagonal) are set to zero. Returns (integers, scales) as `rtn` does.
+    """
+    w = np.array(w, dtype=np.float32)
+    check_shape(w)
+    rows, cols = w.shape
+    if h.shape != (cols, cols):
+        raise ValueError(f"a Hessian of shape {h.shape} for a weight of shape {w.shape}")
+    if blocksize % GROUP:
+        raise ValueError(f"blocksize {blocksize} is not a multiple of {GROUP}")
+    w[:, np.diag(h) == 0] = 0
+    if hinv is None:
+        hinv = _inverse_cholesky_upper(h, damp)
+    q = np.zeros((rows, cols), dtype=np.int8)
+    scales = np.zeros((rows, cols // GROUP), dtype=np.float32)
+    s = np.zeros(rows, dtype=np.float32)
+    for i1 in range(0, cols, blocksize):
+        i2 = min(i1 + blocksize, cols)
+        w1 = w[:, i1:i2].copy()
+        e1 = np.zeros_like(w1)
+        hinv1 = hinv[i1:i2, i1:i2]
+        for i in range(i2 - i1):
+            col = i1 + i
+            if col % GROUP == 0:
+                s = group_scale(w1[:, i : i + GROUP], clip)
+                scales[:, col // GROUP] = s
+            column = w1[:, i]
+            qi = _round(column[:, None], s)[:, 0]
+            q[:, col] = qi
+            err = (column - qi.astype(np.float32) * s) / hinv1[i, i]
+            w1[:, i:] -= np.outer(err, hinv1[i, i:])
+            e1[:, i] = err
+        w[:, i2:] -= e1 @ hinv[i1:i2, i2:]
+    return q, scales
+
+
+def dequantize(q: np.ndarray, scales: np.ndarray) -> np.ndarray:
+    """The float weights the grid stands for: q * s, in float32."""
+    return q.astype(np.float32) * np.repeat(scales.astype(np.float32), GROUP, axis=1)
+
+
+def weighted_error(w: np.ndarray, wq: np.ndarray, h: np.ndarray) -> float:
+    """sum over rows of (w - wq) H (w - wq)^T: the output error the Hessian weighs."""
+    d = np.asarray(w, np.float64) - np.asarray(wq, np.float64)
+    return float(((d @ np.asarray(h, np.float64)) * d).sum())
+
+
+def readback(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """What `dequantized_weight_recovery` stores for float `values` (rows, cols).
+
+    Per block of 32: the scale is the least gap above 1e-9 between the sorted absolute values
+    with 0 appended (at least 1e-9), the integers are the values over it rounded and clipped,
+    and the scale is then stored as `stored_scale` does. Returns (integers, stored scales).
+    """
+    v = np.asarray(values, dtype=np.float32)
+    check_shape(v)
+    rows, cols = v.shape
+    blocks = v.reshape(rows, cols // GROUP, GROUP)
+    a = np.concatenate([np.abs(blocks), np.zeros((rows, cols // GROUP, 1), np.float32)], axis=2)
+    gaps = np.diff(np.sort(a, axis=2), axis=2)
+    gaps = np.where(gaps > 1e-9, gaps, np.inf).min(axis=2)
+    r = np.where(np.isinf(gaps), MIN_SCALE, np.maximum(gaps, MIN_SCALE)).astype(np.float32)
+    q = np.clip(np.rint(blocks / r[..., None]), QMIN, QMAX).astype(np.int8)
+    return q.reshape(rows, cols), stored_scale(r)
+
+
+def readable(q: np.ndarray, scales: np.ndarray) -> np.ndarray:
+    """Per block (rows, cols/32): True where the readback gives back exactly q * s."""
+    values = dequantize(q, scales)
+    q2, s2 = readback(values)
+    back = dequantize(q2, s2)
+    rows, cols = values.shape
+    same = back.reshape(rows, cols // GROUP, GROUP) == values.reshape(rows, cols // GROUP, GROUP)
+    return np.asarray(same.all(axis=2))
+
+
+def make_recoverable(
+    q: np.ndarray, scales: np.ndarray, w: np.ndarray | None = None
+) -> tuple[np.ndarray, int]:
+    """Change the blocks the readback would not give back exactly; return (q, blocks changed).
+
+    Such a block has no one-step gap between its levels (|q| in {2, 5}, say), or a single
+    non-zero value whose own magnitude would become the scale and lose bits in storage. One
+    one-step gap fixes both: a zero element is set to +-1 -- the one whose float value in `w`
+    lies nearest to rounding away from zero, with its sign -- or, in a block with no zeros, the
+    element of least |q| is set to +-1.
+    """
+    q = np.array(q, dtype=np.int8)
+    scales = np.asarray(scales, dtype=np.float32)
+    rows, cols = q.shape
+    changed = 0
+    for _ in range(3):
+        bad = np.argwhere(~readable(q, scales))
+        if not len(bad):
+            return q, changed
+        for r, b in bad:
+            lo, hi = b * GROUP, (b + 1) * GROUP
+            block = q[r, lo:hi]
+            zeros = np.flatnonzero(block == 0)
+            if len(zeros):
+                if w is not None and scales[r, b] > 0:
+                    pull = np.asarray(w[r, lo:hi], np.float32)[zeros] / scales[r, b]
+                    k = int(np.argmax(np.abs(pull)))
+                    block[zeros[k]] = -1 if pull[k] < 0 else 1
+                else:
+                    block[zeros[0]] = 1
+            else:
+                j = int(np.argmin(np.abs(block.astype(np.int16))))
+                block[j] = -1 if block[j] < 0 else 1
+            changed += 1
+    if not readable(q, scales).all():
+        raise ValueError("blocks remain that the quantizer's readback would not give back")
+    return q, changed
+
+
+def unpack_int4(raw: np.ndarray, count: int) -> np.ndarray:
+    """INT4 tensor data as the file packs it: two per byte, the low nibble first."""
+    raw = np.asarray(raw, dtype=np.uint8)
+    lo = (raw & 0x0F).astype(np.int8)
+    hi = (raw >> 4).astype(np.int8)
+    lo = np.where(lo > 7, lo - 16, lo)
+    hi = np.where(hi > 7, hi - 16, hi)
+    return np.stack([lo, hi], axis=1).reshape(-1)[:count].astype(np.int8)
+
+
+def match_exact(
+    shipped: Iterable[tuple[str, np.ndarray]], checkpoint: Mapping[str, np.ndarray]
+) -> dict:
+    """Pair the shipped weights with the checkpoint's one to one, value for value.
+
+    `shipped` are the dequantised int4 weights read out of the bundle; `checkpoint` the float
+    weights the GPTQ step put on the grid. Each shipped weight takes a checkpoint weight it
+    equals that no other has taken. One with none left that is byte-identical to a shipped
+    weight already seen (the exporter storing one weight twice) is counted under
+    `duplicates`; any other is `unmatched`. A checkpoint weight no shipped one took is
+    `absent`: GPTQ wrote it and the bundle does not hold it.
+    """
+    by_shape: dict[tuple[int, ...], list[str]] = {}
+    for name, arr in checkpoint.items():
+        by_shape.setdefault(tuple(arr.shape), []).append(name)
+    used: set[str] = set()
+    seen: dict[tuple[tuple[int, ...], bytes], str] = {}
+    pairs: list[dict] = []
+    unmatched: list[dict] = []
+    duplicates: list[dict] = []
+    for label, arr in shipped:
+        digest = (tuple(arr.shape), hashlib.sha256(np.ascontiguousarray(arr).tobytes()).digest())
+        hit = None
+        for name in by_shape.get(tuple(arr.shape), []):
+            ref = checkpoint[name]
+            if name not in used and np.array_equal(ref, arr):
+                hit = name
+                break
+        if hit is None and digest in seen:
+            # As many equal checkpoint weights as there are are matched first; a copy beyond
+            # them is the exporter storing one weight twice.
+            duplicates.append({"tensor": label, "same_as": seen[digest]})
+            continue
+        seen.setdefault(digest, label)
+        if hit is None:
+            closest = None
+            for name in by_shape.get(tuple(arr.shape), []):
+                diff = float(np.abs(checkpoint[name] - arr).max())
+                if closest is None or diff < closest[1]:
+                    closest = (name, diff)
+            unmatched.append(
+                {
+                    "tensor": label,
+                    "shape": list(arr.shape),
+                    "closest": closest[0] if closest else None,
+                    "max_abs_diff": closest[1] if closest else None,
+                }
+            )
+        else:
+            used.add(hit)
+            pairs.append({"tensor": label, "weight": hit})
+    return {
+        "shipped": len(pairs) + len(unmatched),
+        "equal": len(pairs),
+        "unmatched": unmatched,
+        "duplicates": duplicates,
+        "absent": sorted(set(checkpoint) - used),
+        "pairs": pairs,
+    }
+
+
+def in_groups(order: list[str], inputs: Mapping[str, object]) -> list[list[str]]:
+    """Weights in the order the forward reached them, consecutive ones that read the same
+    input tensor (q, k and v; gate and up) in one group."""
+    groups: list[list[str]] = []
+    for name in order:
+        if groups and inputs[groups[-1][0]] == inputs[name]:
+            groups[-1].append(name)
+        else:
+            groups.append([name])
+    return groups
+
+
+def sequential(groups: list[list[str]], measure, quantise) -> None:
+    """GPTQ within a layer, in order: each group's input is measured only after every group
+    before it is quantised, so o_proj sees the quantised q, k and v, and down_proj the
+    quantised gate and up. `measure(names)` returns the group's Hessian; `quantise(names, h)`
+    puts the group on the grid."""
+    for names in groups:
+        quantise(names, measure(names))
+
+
+def keys_by_value(grid: Mapping[str, str], saved: Iterable[tuple[str, str]]) -> tuple[list, list]:
+    """The keys the on-grid weights were saved under, found by digest.
+
+    `grid` maps each weight GPTQ wrote to the digest of its values; `saved` is (key, digest)
+    of each tensor on file. Returns (keys found, weights not found). transformers saves some
+    weights under other names than the modules hold them (Qwen3.5's under
+    `model.language_model`), so a name says nothing and the values say which is which.
+    """
+    wanted: dict[str, list[str]] = {}
+    for name, value in grid.items():
+        wanted.setdefault(value, []).append(name)
+    keys = []
+    for key, value in saved:
+        names = wanted.get(value)
+        if names:
+            names.pop()
+            keys.append(key)
+    missing = sorted(n for names in wanted.values() for n in names)
+    return keys, missing

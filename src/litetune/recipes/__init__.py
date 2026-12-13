@@ -100,6 +100,44 @@ def resolve(recipe: str) -> str:
     return ALIASES.get(recipe, recipe)
 
 
+# The block-32 int4 recipes `convert litertlm` runs GPTQ for (`int4_gptq`), and the rules
+# the toolchain then receives in their place: fully connected weights read back from a
+# checkpoint whose weights already sit on the int4 grid (ai-edge-quantizer's
+# `dequantized_weight_recovery`), everything else as the recipe asked. Not recipes a caller
+# can name: on a checkpoint off the grid the readback refuses every weight.
+#
+# `readback_dynamic_wi4b32_emb8_afp32.json`: the fully connected rule replaced, embedding
+# lookup int8 channelwise as in `dynamic_wi4b32_emb8_afp32`.
+# `readback_dynamic_wi4b32_afp32.json`: the toolchain preset's own rule (every supported op
+# min-max int4 block 32, ai-edge-quantizer `recipe.py:58-87, 285-287`), then the fully
+# connected rule, which wins for those ops (`recipe_manager.py:166-183`).
+READBACK_RECIPES: dict[str, Path] = {
+    "dynamic_wi4b32_emb8_afp32": _HERE / "readback_dynamic_wi4b32_emb8_afp32.json",
+    "dynamic_wi4b32_afp32": _HERE / "readback_dynamic_wi4b32_afp32.json",
+}
+
+
+def readback_recipe(recipe: str) -> Path | None:
+    """The readback rules file for a block-32 int4 recipe (or its alias); None for any other."""
+    return READBACK_RECIPES.get(resolve(recipe))
+
+
+def readback_definition(recipe: str) -> list[dict[str, Any]] | None:
+    """The rules `readback_recipe` names, read from the installed package; None for no file."""
+    path = readback_recipe(recipe)
+    if path is None:
+        return None
+    try:
+        rules = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RecipeDefinitionError(
+            f"the readback rules for {recipe} at {path} could not be read: {exc}"
+        ) from None
+    if not (isinstance(rules, list) and rules and all(isinstance(r, dict) for r in rules)):
+        raise RecipeDefinitionError(f"the readback rules for {recipe} at {path} are not a list")
+    return rules
+
+
 def source_of(recipe: str) -> str:
     """`litetune` for a recipe defined here, `toolchain` for a name passed through as given."""
     return LITETUNE if resolve(recipe) in DEFINED_RECIPES else TOOLCHAIN

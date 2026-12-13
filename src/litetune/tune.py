@@ -1140,61 +1140,12 @@ def _tail(text: str, limit: int = _DETAIL_TAIL) -> str:
 # silently changing its batch. Every parameter that varies is in the config
 # file beside this script.
 
-_TRAIN_SCRIPT = (
-    r'''
-"""Supervised fine-tuning with the loss masked to the completion.
-
-Reads a config JSON, writes a metrics JSON. Prints nothing: the parent turns the
-metrics file into events, and the progress records appended to the config's
-`progress_out` while the loop runs into progress lines. With the config's
-`checkpoint`, it also keeps a resumable checkpoint of the loop under that
-directory, and with `checkpoint.resume` it starts from that checkpoint
-(`save_checkpoint`, `load_checkpoint`).
-"""
-import json
-import os
-import random
-import re
-import shutil
-import sys
-from pathlib import Path
-
-# torch's own ignore index. Positions set to this contribute no gradient, and
-# they are the whole mechanism by which the prompt is excluded from the loss.
-IGNORE_INDEX = -100
-
-# On mps each batch is padded up to a multiple of this, so a run sees at most
-# one batch width per 32 tokens of length instead of one per distinct longest
-# row. The intent is that torch's MPS allocator and graph cache meet the same
-# shapes again; the effect is not measured here. The padding is masked out of
-# the loss like any other, and the width never passes `max_seq_length`: where
-# rounding up would, the width is `max_seq_length` itself, which no row
-# exceeds (`build_examples` refuses one that does). On cuda and the CPU
-# nothing changes.
-PAD_MULTIPLE_ON_MPS = 32
-
-# Gradient checkpointing for a model of at least this many parameters. A
-# choice, not a measured boundary: the 270M models train without it, Qwen2.5-0.5B,
-# Qwen3-0.6B and everything larger with it.
-CHECKPOINT_FROM_PARAMETERS = 400_000_000
-
-# Where each step reads torch's MPS counters on mps (`sample_mps_memory`).
-MPS_SAMPLE_POINTS = ("after forward", "after backward", "after optimiser step")
-'''
-    # The line and exit code a refused checkpoint ends the script with, which
-    # the parent reads as a refusal (`_script_refusal`).
-    + f"\nREFUSED_MARKER = {REFUSED_MARKER!r}\nREFUSED_EXIT = {REFUSED_EXIT!r}\n"
-    + f"CHECKPOINTS_STOPPED_MARKER = {CHECKPOINTS_STOPPED_MARKER!r}\n"
-    + RENDERING_SOURCE
-    + devices.MPS_SCRIPT_SOURCE
-    + PROGRESS_SCRIPT_SOURCE
-    # `fix_audio_attention` and `check_audio_padding`, which the training load
-    # of Gemma 4 for audio rows runs, and the clip reader `verify`'s reference
-    # shares (`llm_audio`).
-    + AUDIO_ATTENTION_SOURCE
-    + AUDIO_CLIP_SOURCE
-    + r'''
-
+# How a row becomes training ids: its prompt rendered (`RENDERING_SOURCE`) and tokenized,
+# its completion tokenized on its own and closed with the turn's terminator the chat template
+# writes (or the call ending), the prompt masked out. Pasted as source into the training
+# script and into `convert`'s GPTQ step (`int4_gptq`), whose calibration rows must be the
+# sequences training saw. Uses `render_prompt` and `IGNORE_INDEX` from its host script.
+EXAMPLES_SOURCE = r'''
 
 def turn_terminator(tok, runtime_rendered, template=None):
     """The token ids the serving convention puts after the model's answer.
@@ -1243,29 +1194,6 @@ def turn_terminator(tok, runtime_rendered, template=None):
     if tok.eos_token_id is not None:
         return [tok.eos_token_id], "tokenizer_eos"
     return [], "none"
-
-
-def training_device(torch, given=None):
-    """Where the run happens: what the parent already resolved, or CUDA-if-any.
-
-    `given` is `envs.resolve_device`'s answer, asked once by the parent process
-    before this script was even started, and taken here rather than decided
-    again -- so the parent knows the device while it can still act on it,
-    instead of reading it back out of the metrics file this run writes at the
-    end. Falls back to asking `torch` directly only when the parent could not
-    answer or never asked (`given is None`): a probe that could not run must
-    not stop a training run that otherwise would. Recorded in the metrics
-    either way, so a GPU box that trained on the CPU says so rather than
-    looking exactly like a laptop.
-
-    The fallback never chooses mps, even on a Mac where it would answer: the
-    parent sets the MPS memory policy before it starts a child that will use
-    mps (`devices.prepare_mps`), and a child that picked mps for itself would
-    run without one.
-    """
-    if given is not None:
-        return given
-    return "cuda" if torch.cuda.is_available() else "cpu"
 
 
 def is_call_row(row):
@@ -1370,7 +1298,88 @@ def build_examples(tok, rows, max_seq_length, runtime_rendered, tools=None, call
         # How a call row ended, when one was trained and the template was asked.
         "call": call,
     }
+'''
 
+_TRAIN_SCRIPT = (
+    r'''
+"""Supervised fine-tuning with the loss masked to the completion.
+
+Reads a config JSON, writes a metrics JSON. Prints nothing: the parent turns the
+metrics file into events, and the progress records appended to the config's
+`progress_out` while the loop runs into progress lines. With the config's
+`checkpoint`, it also keeps a resumable checkpoint of the loop under that
+directory, and with `checkpoint.resume` it starts from that checkpoint
+(`save_checkpoint`, `load_checkpoint`).
+"""
+import json
+import os
+import random
+import re
+import shutil
+import sys
+from pathlib import Path
+
+# torch's own ignore index. Positions set to this contribute no gradient, and
+# they are the whole mechanism by which the prompt is excluded from the loss.
+IGNORE_INDEX = -100
+
+# On mps each batch is padded up to a multiple of this, so a run sees at most
+# one batch width per 32 tokens of length instead of one per distinct longest
+# row. The intent is that torch's MPS allocator and graph cache meet the same
+# shapes again; the effect is not measured here. The padding is masked out of
+# the loss like any other, and the width never passes `max_seq_length`: where
+# rounding up would, the width is `max_seq_length` itself, which no row
+# exceeds (`build_examples` refuses one that does). On cuda and the CPU
+# nothing changes.
+PAD_MULTIPLE_ON_MPS = 32
+
+# Gradient checkpointing for a model of at least this many parameters. A
+# choice, not a measured boundary: the 270M models train without it, Qwen2.5-0.5B,
+# Qwen3-0.6B and everything larger with it.
+CHECKPOINT_FROM_PARAMETERS = 400_000_000
+
+# Where each step reads torch's MPS counters on mps (`sample_mps_memory`).
+MPS_SAMPLE_POINTS = ("after forward", "after backward", "after optimiser step")
+'''
+    # The line and exit code a refused checkpoint ends the script with, which
+    # the parent reads as a refusal (`_script_refusal`).
+    + f"\nREFUSED_MARKER = {REFUSED_MARKER!r}\nREFUSED_EXIT = {REFUSED_EXIT!r}\n"
+    + f"CHECKPOINTS_STOPPED_MARKER = {CHECKPOINTS_STOPPED_MARKER!r}\n"
+    + RENDERING_SOURCE
+    + devices.MPS_SCRIPT_SOURCE
+    + PROGRESS_SCRIPT_SOURCE
+    # `fix_audio_attention` and `check_audio_padding`, which the training load
+    # of Gemma 4 for audio rows runs, and the clip reader `verify`'s reference
+    # shares (`llm_audio`).
+    + AUDIO_ATTENTION_SOURCE
+    + AUDIO_CLIP_SOURCE
+    + r'''
+
+
+def training_device(torch, given=None):
+    """Where the run happens: what the parent already resolved, or CUDA-if-any.
+
+    `given` is `envs.resolve_device`'s answer, asked once by the parent process
+    before this script was even started, and taken here rather than decided
+    again -- so the parent knows the device while it can still act on it,
+    instead of reading it back out of the metrics file this run writes at the
+    end. Falls back to asking `torch` directly only when the parent could not
+    answer or never asked (`given is None`): a probe that could not run must
+    not stop a training run that otherwise would. Recorded in the metrics
+    either way, so a GPU box that trained on the CPU says so rather than
+    looking exactly like a laptop.
+
+    The fallback never chooses mps, even on a Mac where it would answer: the
+    parent sets the MPS memory policy before it starts a child that will use
+    mps (`devices.prepare_mps`), and a child that picked mps for itself would
+    run without one.
+    """
+    if given is not None:
+        return given
+    return "cuda" if torch.cuda.is_available() else "cpu"
+'''
+    + EXAMPLES_SOURCE
+    + r'''
 
 # The processor's outputs that run along the token sequence, padded with zeros
 # (a text token) over the completion and the batch's padding.
@@ -3325,7 +3334,9 @@ class TuneRequest:
         return {
             "model": self.model,
             "revision": self.revision,
-            "data": str(self.data),
+            # Absolute, so a later reader (`convert`'s GPTQ step, `int4_gptq`) finds the
+            # same file whatever directory it runs from.
+            "data": str(Path(self.data).absolute()),
             "method": self.method,
             "learning_rate": self.rate,
             "epochs": self.epochs,

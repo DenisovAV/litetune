@@ -2665,6 +2665,17 @@ def test_the_real_script_records_the_declarations_in_both_files(request_for, stu
     assert digest.startswith("sha256:")
 
 
+def test_the_spec_records_the_training_split_by_its_absolute_path(
+    request_for, train_data, tmp_path, monkeypatch
+):
+    """`convert`'s GPTQ step reads the split back from this record (`int4_gptq`), from
+    whatever directory it runs in."""
+    monkeypatch.chdir(train_data.parent)
+    request = request_for(data=Path(train_data.name))
+    spec = request.config(tmp_path / "metrics.json")
+    assert Path(spec["data"]).is_absolute() and Path(spec["data"]) == train_data.absolute()
+
+
 def test_the_spec_carries_the_declarations_the_script_renders_with(request_for, tmp_path):
     """The boundary the training script reads. `tools`, not `declarations`: the
     file is the declarations and this is what the template's `tools=` receives,

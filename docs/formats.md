@@ -96,8 +96,8 @@ differ in runtime, transport and possibly CPU; see
 | `weight_only_wi8_afp32` | dequantizes before compute, so slower by an unmeasured amount |
 | `dynamic_wi4_afp32` | 4-bit channelwise. On 0.16.1 refused on three of the four models measured — a leaked `<bos>` on gemma-3-270m, degenerate repetition on Qwen3 and, past the gate, on 65 of 600 rows on gemma-3-1b — and on Qwen2.5-0.5B it ran all 600 and cost +0.2567, a third of the model's accuracy. On 0.17.1 the same three refused, all for repetition, and Qwen2.5-0.5B cost +0.2683 |
 | `weight_only_wi4_afp32` | 4-bit channelwise, dequantised before compute. On 0.16.1 refused on all four, and always the same way: prompts that never finished; on Qwen2.5-0.5B the gate opened and one generation of 600 still hit litetune's 300 s per-prompt limit. On 0.17.1 the other three refused again, and Qwen2.5-0.5B cost +0.2500 against its float 0.7700, the transport no longer cutting a single prompt at 300 s but giving the split 300 s per prompt as one budget |
-| `dynamic_wi4b32_afp32` | 4-bit in blocks of 32. Reached a score on all four; cost +0.0350 on a tuned Qwen3-0.6B, +0.0767 on a tuned Qwen2.5-0.5B, +0.0883 on a tuned gemma-3-1b and +0.3483 on a tuned gemma-3-270m on 0.16.1, and +0.0283, +0.0767, +0.0833 and +0.3650 on 0.17.1 |
-| `dynamic_wi4b32_emb8_afp32` | litetune's own: those weights with int8 embeddings. +0.0550, +0.0917, +0.0883 and +0.3200 on the same four on 0.16.1, and +0.0500, +0.0833, +0.0783 and +0.4067 on 0.17.1 |
+| `dynamic_wi4b32_afp32` | 4-bit in blocks of 32; under `convert litertlm` its integers now come from GPTQ ([below](#int4-by-gptq)), and the costs in this row are round-to-nearest. Reached a score on all four; cost +0.0350 on a tuned Qwen3-0.6B, +0.0767 on a tuned Qwen2.5-0.5B, +0.0883 on a tuned gemma-3-1b and +0.3483 on a tuned gemma-3-270m on 0.16.1, and +0.0283, +0.0767, +0.0833 and +0.3650 on 0.17.1 |
+| `dynamic_wi4b32_emb8_afp32` | litetune's own: those weights with int8 embeddings, `int4`; GPTQ under `convert litertlm`, round-to-nearest in this row. +0.0550, +0.0917, +0.0883 and +0.3200 on the same four on 0.16.1, and +0.0500, +0.0833, +0.0783 and +0.4067 on 0.17.1 |
 
 Four precision names stand for a recipe: `fp32` for `none`, `fp16` for
 `weight_only_wf16_afp32`, `int8` for `dynamic_wi8_afp32` and `int4` for
@@ -107,6 +107,55 @@ the report records it beside the recipe it stood for (`exports[].recipe` and
 and `none` say, export it once, under the name given first, and the report
 says so (`request.merged_recipes`). A base with LoRA slots (`--lora-slots`)
 takes recipe names only, from its own list; the precision names are not among them.
+
+#### int4 by GPTQ
+
+The figures in the table above for `dynamic_wi4b32_afp32` and
+`dynamic_wi4b32_emb8_afp32` are round-to-nearest: every weight rounded to the
+nearest of sixteen levels in its block of 32. Since this release `convert litertlm`
+computes the integers of both recipes, and of `int4`, with GPTQ instead, and
+exports the same layout: int4 fully connected weights in blocks of 32 with fp16
+scales, the embedding table as the recipe asks. The runtime, the ops and the file
+size do not change. How:
+
+- **Calibration rows.** `--calibration-data`, when given; otherwise the training
+  split `tune` recorded beside the checkpoint (`<output>/train_config.json` or
+  `<output>/tune.json`; a relative path is read beside that file only), when it is on
+  this machine. 256 rows are drawn at random (seed 0) and become the sequences
+  training built from them, by training's own code: the prompt rendered with the
+  chat template and the tool declarations `tune` was given, the completion tokenized
+  on its own and closed with the turn's terminator.
+- **GPTQ.** In torch, inside the export environment, layer by layer: each layer's
+  input statistics are taken with the layers before it already quantised, and within a
+  layer each group of weights that read one input (q, k and v; gate and up) with the
+  groups before it already quantised; each weight's rounding error is spread over the columns not yet quantised, and each
+  block's scale is the clip ratio (1.0 to 0.7) of least error, rounded as the
+  quantizer stores it. The output projection is quantised the same way; when it
+  shares its weights with the embedding table, it gets its own copy, which costs no
+  bytes because the embedding is exported as a model of its own.
+- **Export.** The checkpoint GPTQ wrote is exported with rules that read its
+  integers back (ai-edge-quantizer's `dequantized_weight_recovery`) instead of
+  rounding them.
+- **Check.** `convert` reads every fully connected weight out of the `.litertlm` and
+  requires them to be the weights GPTQ wrote, one to one, value for value: each int4
+  in blocks of 32, each equal to a different weight GPTQ wrote, and none GPTQ wrote
+  missing. A bundle that fails, or that cannot be compared within `--timeout-s`, is
+  failed and set aside.
+
+Where GPTQ cannot run, the recipe is exported rounded to nearest, as before, and
+the report says why in `exports[].int4.reason` and in its limitations: no
+calibration rows (a checkpoint `tune` did not write, and no `--calibration-data`);
+fewer than 16 usable rows; a checkpoint trained on pictures or audio; one that does
+not load as a causal language model; a fully connected weight whose input width 32
+does not divide; an output projection tied to the embedding table with
+`--no-externalize-embedder`; a GPTQ step that fails or does not finish within
+`--timeout-s`, which bounds it as it bounds each export; an
+export the readback rules are refused by. Layers the calibration rows never reach
+are rounded to nearest on the same grid and named in `exports[].int4.layers_rounded`.
+`exports[].int4` also records the calibration source (path and sha256), how the rows
+were rendered, the rows and tokens, the GPTQ
+step's seconds and peak memory, and the bundle check. The measurements are in
+[MEASUREMENTS.md](../MEASUREMENTS.md#int4-by-gptq).
 
 With `--npu` (an LLM checkpoint) the default is `dynamic_wi8_afp32`, then
 A16W8 static quantization; `--recipe int8` or `--recipe dynamic_wi8_afp32` says
@@ -126,12 +175,15 @@ refused: the path is litert-torch's Qualcomm A16W8 one, whose vendor config sets
 `allow_float_operations: False`, and a float stage 1 has not been tried through
 it. Any other recipe is refused too.
 
-`--recipe` has no default. A sweep of one is not a comparison. **At four bits,
-on litert-lm 0.16.1, every model measured here lost accuracy the sample
-resolves, and how much does not follow from its family or its parameter count:
+`--recipe` has no default. A sweep of one is not a comparison. **At four bits
+rounded to nearest, on litert-lm 0.16.1, every model measured here lost accuracy the
+sample resolves, and how much does not follow from its family or its parameter count:
 3.50 points on Qwen3-0.6B, 7.67 on Qwen2.5-0.5B, 8.83 on Gemma 3 1B and 34.83 on
 the 270M** — see [MEASUREMENTS.md](../MEASUREMENTS.md) for the intervals, the
-refusals and what those numbers do not establish.
+refusals and what those numbers do not establish. With GPTQ's integers, on
+LiteRT-LM 0.20.0, five tuned models lost from 0.0017 to 0.0217, none resolved, where the
+same checkpoints rounded lost from 0.0283 to 0.4700, every one resolved
+([int4 by GPTQ](../MEASUREMENTS.md#int4-by-gptq)).
 
 ## A tool-calling model, and the bundle step
 
