@@ -811,3 +811,23 @@ def test_calibration_data_with_for_base_is_refused(monkeypatch, tmp_path, capsys
     )
     assert code != 0 and seen == []
     assert "--calibration-data" in capsys.readouterr().err
+
+
+def test_the_turn_ends_at_the_first_token_of_the_closing_that_is_not_whitespace(
+    gptq_script_module,  # noqa: F811
+    tmp_path,
+):
+    class NewlineFirst(TemplateTokenizer):
+        """Closes a user turn with a newline token before its end-of-turn marker."""
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **_):
+            text = "<bos>" + "".join(f" <user> {m['content']} NL <end>" for m in messages)
+            return text + (" <model>" if add_generation_prompt else "")
+
+        def decode(self, ids, skip_special_tokens: bool = False) -> str:
+            return super().decode(ids).replace("NL", "\n")
+
+    tok = NewlineFirst()
+    model = ScriptedModel(tok, ["hi", "hello"])
+    gptq_script_module.generated_rows(tok, model, FakeTorch, GEN, 1, str(tmp_path / "g"))
+    assert model.calls[0]["eos_token_id"][0] == tok("<end>", False)["input_ids"][0]

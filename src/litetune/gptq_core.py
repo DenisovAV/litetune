@@ -347,7 +347,8 @@ def _fused_parts(
             return None
         parts.append(hit)
         offset += checkpoint[hit].shape[0]
-    return parts if len(parts) > 1 else None
+    # One part alone is a weight equal to a checkpoint weight, which the pairing above takes.
+    return parts or None
 
 
 def tied_table_report(
