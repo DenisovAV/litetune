@@ -2943,8 +2943,10 @@ def grid_check(np, core, path, grid, block, rounded_ops=()):
     """Whether the file's int4 block-`block` fully connected weights are GPTQ's, value for value
     (`core.match_exact`). Weights another rule wrote (int8, or int4 channelwise) are counted, not
     compared, and so are those of `rounded_ops`, the off-grid ones the int4 rule rounded
-    (`off_grid_fully_connected`); an int4 weight in blocks of another size is listed under
-    `not_int4_block32`."""
+    (`off_grid_fully_connected`); an int4 weight in blocks of another size, or with scales that
+    are not float16 one per row and block, is listed under `not_int4_block32`; an op reading a
+    weight's integers with other scales than the first, to other values, under
+    `readings_differ` (`int4_gptq.judge` fails on each)."""
     from ai_edge_litert import schema_py_generated as schema
 
     with open(path, "rb") as f:
@@ -2953,7 +2955,8 @@ def grid_check(np, core, path, grid, block, rounded_ops=()):
     codes = [max(model.OperatorCodes(i).BuiltinCode(),
                  model.OperatorCodes(i).DeprecatedBuiltinCode())
              for i in range(model.OperatorCodesLength())]
-    shipped, other, seen = [], [], set()
+    shipped, other, seen, readings = [], [], set(), set()
+    first_reading, differ = {}, []
     by_other_rules = collections.Counter()
     rounded_ops = set(rounded_ops)
     rounded = 0
@@ -2972,45 +2975,74 @@ def grid_check(np, core, path, grid, block, rounded_ops=()):
                 continue
             index = dequantized.get(op.Inputs(1), op.Inputs(1))
             tensor = sub.Tensors(index)
-            if tensor.Buffer() <= 0 or (g, tensor.Buffer()) in seen:
+            if tensor.Buffer() <= 0:
                 continue
-            seen.add((g, tensor.Buffer()))
+            # Every op is judged on how it reads its weight, before any once-per-buffer skip:
+            # one op reading a weight right must not hide another reading it otherwise
+            # (as `int4_gptq`'s comparison does).
             q = tensor.Quantization()
             blockwise = (q is not None and q.DetailsType()
                          == schema.QuantizationDetails.BlockwiseQuantization)
             name = tensor.Name().decode("utf-8", "replace")
+            details = None
+            if tensor.Type() == schema.TensorType.INT4 and blockwise:
+                details = schema.BlockwiseQuantization()
+                details.Init(q.Details().Bytes, q.Details().Pos)
+            first_time = (g, tensor.Buffer()) not in seen
+            seen.add((g, tensor.Buffer()))
             if sub.Tensors(op.Outputs(0)).Name().decode() in rounded_ops:
                 # The int4 rule's: int4 in blocks of `block`, its values the quantizer's own.
-                size = None
-                if tensor.Type() == schema.TensorType.INT4 and blockwise:
-                    details = schema.BlockwiseQuantization()
-                    details.Init(q.Details().Bytes, q.Details().Pos)
-                    size = int(details.BlockSize())
+                size = int(details.BlockSize()) if details is not None else None
                 if size != block:
-                    other.append({"tensor": name, "rounded_by_rule": True, "block": size,
-                                  "type": int(tensor.Type())})
-                else:
+                    bad = {"tensor": name, "rounded_by_rule": True, "block": size,
+                           "type": int(tensor.Type())}
+                    if bad not in other:
+                        other.append(bad)
+                elif first_time:
                     rounded += 1
                 continue
-            if tensor.Type() != schema.TensorType.INT4 or not blockwise:
-                by_other_rules[str(tensor.Type())] += 1
+            if details is None:
+                if first_time:
+                    by_other_rules[str(tensor.Type())] += 1
                 continue
-            details = schema.BlockwiseQuantization()
-            table = q.Details()
-            details.Init(table.Bytes, table.Pos)
             if details.BlockSize() != block:
-                other.append({"tensor": name, "block": int(details.BlockSize())})
+                bad = {"tensor": name, "block": int(details.BlockSize())}
+                if bad not in other:
+                    other.append(bad)
                 continue
-            rows, cols = (int(x) for x in tensor.ShapeAsNumpy())
+            scale_tensor = sub.Tensors(details.Scales())
+            if scale_tensor.Type() != schema.TensorType.FLOAT16:
+                bad = {"tensor": name, "scales_type": int(scale_tensor.Type())}
+                if bad not in other:
+                    other.append(bad)
+                continue
+            shape = tuple(int(x) for x in tensor.ShapeAsNumpy())
+            read_as = (g, tensor.Buffer(), scale_tensor.Buffer(), shape)
+            if read_as in readings:
+                continue
+            readings.add(read_as)
+            rows, cols = shape
             ints = core.unpack_int4(tensor_bytes(np, model, raw, tensor), rows * cols)
-            scale_bytes = tensor_bytes(np, model, raw, sub.Tensors(details.Scales()))
+            scale_bytes = tensor_bytes(np, model, raw, scale_tensor)
             scales = np.frombuffer(np.asarray(scale_bytes).tobytes(), dtype=np.float16)
-            shipped.append((name, core.dequantize(ints.reshape(rows, cols),
-                                                  scales.astype(np.float32).reshape(rows, -1))))
+            if scales.size != rows * (cols // block):
+                other.append({"tensor": name, "scales": int(scales.size)})
+                continue
+            values = core.dequantize(ints.reshape(rows, cols),
+                                     scales.astype(np.float32).reshape(rows, -1))
+            # Each distinct reading of a weight is decoded: the first is matched against
+            # GPTQ's, every later one (other scales on the same integers) must equal it.
+            first = first_reading.setdefault((g, tensor.Buffer()), values)
+            if first is not values:
+                if not np.array_equal(first, values):
+                    differ.append({"tensor": name})
+                continue
+            shipped.append((name, values))
     report = core.match_exact(shipped, grid)
     report["not_int4_block32"] = other
     report["by_other_rules"] = dict(by_other_rules)
     report["rounded_off_grid"] = rounded
+    report["readings_differ"] = differ
     report.pop("pairs", None)
     return report
 

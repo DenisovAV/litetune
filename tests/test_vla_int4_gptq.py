@@ -504,7 +504,9 @@ def _fake_file(monkeypatch, tensors: list[_T], ops: list[_Op], buffers: dict[int
     schema.BuiltinOperator = type(  # type: ignore[attr-defined]
         "BuiltinOperator", (), {"FULLY_CONNECTED": FC, "DEQUANTIZE": DEQ}
     )
-    schema.TensorType = type("TensorType", (), {"INT4": I4, "FLOAT32": F32})  # type: ignore[attr-defined]
+    schema.TensorType = type(  # type: ignore[attr-defined]
+        "TensorType", (), {"INT4": I4, "FLOAT32": F32, "FLOAT16": 1}
+    )
     schema.QuantizationDetails = type(  # type: ignore[attr-defined]
         "QuantizationDetails", (), {"BlockwiseQuantization": BLOCKWISE}
     )
@@ -1337,3 +1339,54 @@ def test_litetunes_own_analysis_failing_stops_the_recipe_instead_of_rounding(mon
     with pytest.raises(ns["Stopped"]) as stopped:
         ns["recipe_answer"](spec, entry, np, [], [], 7, {"method": "gptq", "grid": {}})
     assert stopped.value.phase == "recipe" and "schema bug" in str(stopped.value)
+
+
+def test_every_reading_of_a_weight_is_judged_not_only_the_first(monkeypatch, tmp_path):
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+    a = _on_grid(np, core, 1)
+    tensors, ops, buffers, raw = _layout(np, core, [a[:2]])
+    # A second op reads fc0's integers (tensor 1) through scales of its own (tensor 3, buffer 70).
+    weight = tensors[1]
+    halved = (a[1] / 2).astype(np.float16).view(np.uint8).reshape(-1)
+    buffers[70] = _Buf(halved)
+    tensors.append(_T("fc0/scales2", 1, [4, 2], 70))
+    other_reading = _T(
+        "fc0",
+        I4,
+        list(weight.shape),
+        weight.buffer,
+        _Quant(BLOCKWISE, _Table(32, len(tensors) - 1)),
+    )
+    tensors.append(other_reading)
+    ops.append(_Op(0, [0, len(tensors) - 1]))
+    graph = tmp_path / "m.tflite"
+    graph.write_bytes(raw)
+    _fake_file(monkeypatch, tensors, ops, buffers)
+    got = ns["grid_check"](np, core, str(graph), {"m.a": a[2]}, 32)
+    assert (got["shipped"], got["equal"]) == (1, 1)
+    assert got["readings_differ"] == [{"tensor": "fc0"}]
+    from litetune import int4_gptq
+
+    assert not int4_gptq.judge(got).passed
+    # The same scales read twice is one reading, counted once.
+    buffers[70] = _Buf(a[1].astype(np.float16).view(np.uint8).reshape(-1))
+    _fake_file(monkeypatch, tensors, ops, buffers)
+    again = ns["grid_check"](np, core, str(graph), {"m.a": a[2]}, 32)
+    assert again["readings_differ"] == [] and again["shipped"] == 1
+    assert int4_gptq.judge(again).passed
+
+
+def test_scales_that_are_not_float16_are_not_the_grid(monkeypatch, tmp_path):
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+    a = _on_grid(np, core, 1)
+    tensors, ops, buffers, raw = _layout(np, core, [a[:2]])
+    tensors[2] = _T("fc0/scales", F32, [4, 2], tensors[2].buffer)
+    graph = tmp_path / "m.tflite"
+    graph.write_bytes(raw)
+    _fake_file(monkeypatch, tensors, ops, buffers)
+    got = ns["grid_check"](np, core, str(graph), {"m.a": a[2]}, 32)
+    assert got["not_int4_block32"] == [{"tensor": "fc0", "scales_type": F32}]
