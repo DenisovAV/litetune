@@ -364,13 +364,13 @@ records no call format, so a tool call's completion is trained as written.
 
 ## GR00T N1.7
 
-- **One policy, one suite, measured before three of this release's verify rules.**
-  `nvidia/gr00t17-lerobot-libero_spatial-640`'s fp32, int8 and int4 graphs cost nothing that
-  resolves on 100 LIBERO-Spatial episodes per side
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#a-robot-policy-gr00t-n17-in-libero)); fp16 has run
-  offline only. Those runs drew the flow-matching noise once per process, not per episode as
-  `verify` now does, compared the CPU candidates with a reference on CUDA, and NVIDIA trained the checkpoint on every episode of the data the split was
-  cut from, so the held-out frames are not unseen.
+- **One policy, one suite.** `nvidia/gr00t17-lerobot-libero_spatial-640`'s fp32, fp16, int8 and
+  int4 graphs cost nothing that resolves on 100 LIBERO-Spatial episodes per side against a float
+  reference on the CPU ([MEASUREMENTS.md](../MEASUREMENTS.md#a-robot-policy-gr00t-n17-in-libero));
+  the interval at that size is about ±0.05. On an A100 the same reference succeeded in 0.95 of
+  its episodes, on the CPU in 0.93, against the same CPU candidates. NVIDIA trained the
+  checkpoint on every episode of the data the split was cut from, so the held-out frames are not
+  unseen.
 - **GPU offline only; no NPU.** All four recipes run fully on a Mac's Metal GPU offline, int4
   only with the constant tensor sharing `verify` turns on itself
   ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-graphs-on-a-mac-cpu-and-metal-gpu)); the closed

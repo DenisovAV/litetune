@@ -420,8 +420,8 @@ because the causal mask hides the pads from the prompt and the head gets a key m
 padding to 256 moved actions by 1.8e-7 with it, up to 0.073 without). The preprocessor's tokenizer
 is `nvidia/Cosmos-Reason2-2B` on the Hub, fetched by LeRobot, not copied into the folder.
 
-Loading: a fine-tuned GR00T policy's `base_model_path` names its training machine's cache
-(`/cache/huggingface/...` on the LIBERO checkpoint), and GrootPolicy reads that base first. Every
+Loading: a fine-tuned GR00T policy's `base_model_path` names an absolute cache path on its
+training machine (as the LIBERO checkpoint's does), and GrootPolicy reads that base first. Every
 GR00T script builds the model from LeRobot's own N1.7 defaults instead and loads every weight from
 the policy's `model.safetensors` with `strict=True`; bfloat16 autocast is off for the reference.
 
@@ -486,8 +486,8 @@ LeRobot's `predict_action_chunk` on each held-out frame, once with `GR00TN17.get
 once answered by the four graphs, same noise. On the Apple M5 Pro, fp32, CPU, 2 episodes, 18
 chunks: mean |Δ| 7.3e-7, max 8.2e-5 normalised (robot units 4.3e-7 / 1.6e-5); per call vision
 0.28 s, llm 0.27 s, head 0.37 s on one thread; 41.6 GB peak (the torch reference and the graphs at
-once). The four recipes offline on a Linux x86-64 machine with an A100 (LiteRT on 12 CPU threads)
-are in MEASUREMENTS.md, *A robot policy: GR00T N1.7 in LIBERO*.
+once). The four recipes offline on a 64-vCPU x86-64 host (LiteRT on 64 CPU threads) are in
+MEASUREMENTS.md, *A robot policy: GR00T N1.7 in LIBERO*.
 
 What the GPU did on the probe's own files (2026-12-10,
 the same rewrites, a width of 192, ten real LIBERO-Spatial frames, `enforce_f32`): all three graphs
@@ -535,7 +535,15 @@ reused. On SmolVLA the same CPU candidates met a float reference that succeeded 
 400 episodes on an A100 and 0.8200 on the CPU, which turned fp32's and int8's costs from resolved
 to unresolved; the cause was not isolated (TF32 off, cuDNN benchmark mode on).
 
-The closed loop ran on 2026-12-11, libero_spatial, 100 episodes per side, the reference on an A100
+On 2026-12-13, with the per-episode noise, the pinned processor and the reference on the
+candidates' device class (a development build of this change, one 64-vCPU host with 512 GB, ten processes of six threads a
+side): reference on the CPU 0.93, fp32, fp16, int8 and int4 0.94 each, no cost resolved; the
+reference side took 1,148 s. The same fp32, int8 and int4 candidates (an earlier development build, a 32-vCPU host)
+against an A100 reference: 0.95, every candidate episode the same. fp16 did not run there: one of
+the side's eight child processes was killed (exit -9) while loading the policy, before any
+episode; no kernel log was collected.
+
+The closed loop first ran on 2026-12-11, libero_spatial, 100 episodes per side, the reference on an A100
 and the candidates on a 32-vCPU host: fp32, int8 and int4 cost nothing that resolves
 (MEASUREMENTS.md). That build drew the noise once per process and keyed the reference cache with
 the first key version; its int4 had no single-block rule, which selects no weight of this policy
