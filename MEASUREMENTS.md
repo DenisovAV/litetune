@@ -1983,7 +1983,11 @@ rank 16, lr 2e-4, one epoch, batch 8 as microbatches of 1, `max_seq_length` 256,
 trainings at once), the 2.6B on an NVIDIA T4 under Linux; every conversion and every
 candidate ran on a Linux x86-64 VM's CPU, the references on that CPU too. Export
 environment `litert-torch-nightly` 0.10.0.dev20260926; candidates on litert-lm 0.20.0;
-int4 by GPTQ, calibrated on the training split the tune record names.
+int4 by GPTQ, calibrated on the training split the tune record names. Every int4 file
+in this section was built by `--recipe int4` before [int4 embeddings](#int4-embeddings),
+when it meant `dynamic_wi4b32_emb8_afp32`, the embedding table at int8; `int4` now builds
+`dynamic_wi4b32_afp32`, the table at int4, which was not built or run on these
+checkpoints.
 
 | | float | fp32 (`none`) | fp16 (`weight_only_wf16_afp32`) | int8 (`dynamic_wi8_afp32`) | int4 (GPTQ, `dynamic_wi4b32_emb8_afp32`) |
 |---|---|---|---|---|---|
@@ -2035,7 +2039,8 @@ its reply in that channel and its text empty, after prefilling one token more th
 prompt holds on all 8 prompts sent; with the two pieces it declared no channel and
 prefilled what the reference holds. The 2.6B's bundles declare none.
 
-**LFM2.5-2.6B at four bits does not load.** Its int4 bundle, rounded to nearest
+**LFM2.5-2.6B at four bits with an int8 table does not load.** Its
+`dynamic_wi4b32_emb8_afp32` bundle, rounded to nearest
 (1,788,899,248 bytes) and again with GPTQ (1,788,899,248 bytes, its GPTQ step given 4 h
 on a VM of its own; convert's default 1,800 s ran out beside the other exports), was
 refused by litert-lm 0.20.0's CPU backend at Engine creation, "Failed to allocate

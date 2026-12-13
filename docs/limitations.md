@@ -376,9 +376,13 @@ rendering of a conversation a prefix of the next; LFM2.5-230M's own writes a str
 argument unescaped and a list argument Python-style; LFM2.5-1.2B-JP's and
 -1.2B-JP-202606's write no tool calls at all.
 
-**LFM2.5-2.6B at four bits does not load.** Its int4 bundle, rounded to nearest and
-with GPTQ, was refused by litert-lm 0.20.0's CPU backend at Engine creation ("Failed to
-allocate tensors"); its fp32, fp16 and int8 bundles load and were measured. The int4
+**LFM2.5-2.6B at four bits with an int8 table does not load.** Its
+`dynamic_wi4b32_emb8_afp32` bundle, what `--recipe int4` built before the embedding table
+went to int4, rounded to nearest and with GPTQ, was refused by litert-lm 0.20.0's CPU
+backend at Engine creation ("Failed to allocate tensors"); its fp32, fp16 and int8 bundles
+load and were measured. The int4 LFM rows were all measured with that int8-table recipe;
+`dynamic_wi4b32_afp32`, what `--recipe int4` builds now, has not been built or run on an
+LFM checkpoint but LFM2.5-350M ([int4 embeddings](../MEASUREMENTS.md#int4-embeddings)). The int4
 bundles of the converted-only checkpoints were exported and not loaded.
 
 **Thinking.** Neither LFM2.5-1.2B-Thinking's template nor LFM2.5-2.6B's has a
