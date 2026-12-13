@@ -299,7 +299,8 @@
   NPU exporter, and gets no GPTQ.
 - **`int4` keeps its embedding table at int4.** Against the int8-table int4 it replaced, on the
   CPU no paired difference resolved, but on some pairs the int4 table's cost against the float
-  twin resolved where the int8 table's did not (Qwen2.5-0.5B-Instruct on banking77, +0.0233)
+  twin resolved where the int8 table's did not (Qwen2.5-0.5B-Instruct on banking77, +0.0233;
+  gemma-3-1b-it on emotion, +0.0150)
   ([int4 embeddings](../MEASUREMENTS.md#int4-embeddings)).
   `--recipe dynamic_wi4b32_emb8_afp32` still builds the int8-table layout.
 - **One table for the embedding and the head is opt-in.** `--no-externalize-embedder` stores a

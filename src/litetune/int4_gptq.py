@@ -1186,40 +1186,47 @@ def main(spec_path, result_path):
                     blockwise = tq is not None and tq.detailsType == BLOCKWISE
                     scales_buffer = graph.tensors[tq.details.scales].buffer if blockwise else None
                     shape = tuple(int(x) for x in looked.shape)
-                    lookups[(section, looked.buffer, scales_buffer, shape)] = {
+                    block = int(tq.details.blockSize) if blockwise else None
+                    # Keyed by everything it is read as, so that two signatures reading one
+                    # buffer differently are two entries, each judged.
+                    kind = int(looked.type)
+                    read_as = (section, looked.buffer, scales_buffer, shape, kind, block)
+                    lookups[read_as] = {
                         "tensor": looked.name.decode("utf-8", "replace"),
                         "type": int(looked.type),
-                        "block": int(tq.details.blockSize) if blockwise else None,
+                        "block": block,
                     }
                     continue
                 if op_name != "FULLY_CONNECTED":
                     continue
                 tensor = graph.tensors[op.inputs[1]]
+                name = tensor.name.decode("utf-8", "replace")
                 q = tensor.quantization
-                if tensor.type == INT4 and q is not None and q.detailsType == BLOCKWISE:
-                    # Every op's, before the one-per-buffer skip below: each signature can read
-                    # the shared weight with scales of its own, and its lookup with them.
-                    fc_tables.add(
-                        (
-                            section,
-                            tensor.buffer,
-                            graph.tensors[q.details.scales].buffer,
-                            tuple(int(x) for x in tensor.shape),
-                        )
+                # Every op is judged on how it reads its weight, before the one-per-buffer skip
+                # below: one signature read right must not hide another read otherwise.
+                if tensor.type != INT4 or q is None or q.detailsType != BLOCKWISE:
+                    bad = {"tensor": name, "type": int(tensor.type)}
+                    if bad not in other:
+                        other.append(bad)
+                    continue
+                if q.details.blockSize != core.GROUP:
+                    bad = {"tensor": name, "block": int(q.details.blockSize)}
+                    if bad not in other:
+                        other.append(bad)
+                    continue
+                fc_tables.add(
+                    (
+                        section,
+                        tensor.buffer,
+                        graph.tensors[q.details.scales].buffer,
+                        tuple(int(x) for x in tensor.shape),
                     )
+                )
                 key = (section, tensor.buffer)
                 if key in seen:
                     continue
                 seen.add(key)
-                name = tensor.name.decode("utf-8", "replace")
-                q = tensor.quantization
-                if tensor.type != INT4 or q is None or q.detailsType != BLOCKWISE:
-                    other.append({"tensor": name, "type": int(tensor.type)})
-                    continue
                 rows, cols = (int(x) for x in tensor.shape)
-                if q.details.blockSize != core.GROUP:
-                    other.append({"tensor": name, "block": int(q.details.blockSize)})
-                    continue
                 ints = core.unpack_int4(data_of(model, bundle, section, tensor), rows * cols)
                 raw_scales = data_of(model, bundle, section, graph.tensors[q.details.scales])
                 scales = np.frombuffer(raw_scales.tobytes(), dtype=np.float16).astype(np.float32)
@@ -1236,7 +1243,7 @@ def main(spec_path, result_path):
     report["checkpoint_weights"] = len(checkpoint)
     report["shared_table_expected"] = bool(spec.get("shared_table"))
     report["lookup_tables"] = [
-        dict(found, shares_projection=key in fc_tables and found["block"] == core.GROUP
+        dict(found, shares_projection=key[:4] in fc_tables and found["block"] == core.GROUP
              and found["type"] == INT4)
         for key, found in sorted(lookups.items(), key=lambda item: str(item[0]))
     ]

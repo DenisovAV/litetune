@@ -2331,10 +2331,11 @@ got right / only the int4-table one).
 @@TABLE@@
 
 Costs without *resolved* are within their interval of zero. On the CPU no difference between
-the two resolves. @@RESOLVED_VS_FLOAT@@ One cost against the float twin does: Qwen2.5-0.5B-Instruct on banking77, **+0.0233**
-±0.0160 with the int4 table, where the int8 table's +0.0133 ±0.0153 does not; the two bundles
-differ by +0.0100 ±0.0153 on the same rows (14 rows only the int8 table got right, 8 only the
-int4 one), so the int4 table cannot be said to cost more there, nor ruled out.
+the two resolves. Two costs against the float twin do resolve with the int4 table where the int8
+table's do not: Qwen2.5-0.5B-Instruct on banking77, **+0.0233** ±0.0160 against +0.0133 ±0.0153,
+the two bundles differing by +0.0100 ±0.0153 on the same rows; gemma-3-1b-it on emotion,
+**+0.0150** ±0.0135 against +0.0117 ±0.0127, differing by +0.0033 ±0.0103. Neither difference
+resolves, so the int4 table cannot be said to cost more there, nor ruled out.
 
 On the same banking77 bundles, the gemma-3-270m-it pair elsewhere:
 

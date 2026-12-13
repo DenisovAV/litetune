@@ -950,6 +950,15 @@ class LiteRTLMFile:
                 tensors.append(NS(type=9 if lookup == "type9" else w["type"], shape=shape,
                                   buffer=len(buffers) - 2, name=b"table", quantization=q3))
                 ops.insert(0, NS(opcodeIndex=1, inputs=[-1, len(tensors) - 1]))
+            elif lookup == "badsig_lookup":  # the shared lookup, and a second one read as int8
+                ops.insert(0, NS(opcodeIndex=1, inputs=[-1, len(tensors) - 2]))
+                tensors.append(NS(type=9, shape=w["shape"], buffer=len(buffers) - 2,
+                                  name=b"table8", quantization=None))
+                ops.insert(0, NS(opcodeIndex=1, inputs=[-1, len(tensors) - 1]))
+            elif lookup == "badsig_fc":  # a second signature's FC reads the weight as int8
+                tensors.append(NS(type=9, shape=w["shape"], buffer=len(buffers) - 2,
+                                  name=b"head8", quantization=None))
+                ops.append(NS(opcodeIndex=0, inputs=[-1, len(tensors) - 1]))
             elif lookup == "split":  # a second signature: its own scales, its FC and lookup
                 buffers.append(NS(data=scale_bytes.copy(), offset=0, size=0))
                 tensors.append(NS(type=1, shape=[w["shape"][0], w["shape"][1] // 32],
@@ -1198,6 +1207,34 @@ def test_the_comparison_fails_a_lookup_on_the_projections_buffers_read_otherwise
         shared_table=True,
     )
     assert report["lookup_tables"][0]["shares_projection"] is False
+    assert not int4_gptq.judge(report).passed
+
+
+def test_the_comparison_fails_one_signatures_lookup_read_otherwise(tmp_path):
+    q1, s1, w1 = grid_weight(1)
+    report = run_compare(
+        tmp_path,
+        [("lm_head;", q1, s1)],
+        {"model.embed_tokens.weight": w1},
+        on_grid=["model.embed_tokens.weight"],
+        lookups={"lm_head;": "badsig_lookup"},
+        shared_table=True,
+    )
+    assert [t["shares_projection"] for t in report["lookup_tables"]].count(False) == 1
+    assert not int4_gptq.judge(report).passed
+
+
+def test_the_comparison_fails_one_signatures_projection_read_otherwise(tmp_path):
+    """A weight read right by one signature and as int8 by another is not on the int4 grid."""
+    q1, s1, w1 = grid_weight(1)
+    report = run_compare(
+        tmp_path,
+        [("lm_head;", q1, s1)],
+        {"lm_head.weight": w1},
+        on_grid=["lm_head.weight"],
+        lookups={"lm_head;": "badsig_fc"},
+    )
+    assert report["not_int4_block32"] == [{"tensor": "head8", "type": 9}]
     assert not int4_gptq.judge(report).passed
 
 
