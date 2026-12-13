@@ -966,7 +966,10 @@ class LiteRTLMFile:
                 tensors.append(NS(type=9, shape=w["shape"], buffer=len(buffers) - 2,
                                   name=b"head8", quantization=None))
                 ops.append(NS(opcodeIndex=0, inputs=[-1, len(tensors) - 1]))
-            elif lookup == "split2x":  # a second signature: its own scales, twice as large
+            elif lookup in ("split2x", "shared+split2x"):  # a second signature: its own
+                # scales, twice as large (with "shared+", a lookup reads the first op's tensor)
+                if lookup == "shared+split2x":
+                    ops.insert(0, NS(opcodeIndex=1, inputs=[-1, len(tensors) - 2]))
                 doubled = (np.frombuffer(scale_bytes.tobytes(), np.float16) * 2).astype(np.float16)
                 raw2 = np.frombuffer(doubled.tobytes(), np.uint8)
                 buffers.append(NS(data=raw2, offset=0, size=0))
@@ -997,6 +1000,36 @@ class LiteRTLMFile:
                 tensors.append(NS(type=w["type"], shape=w["shape"], buffer=len(buffers) - 2,
                                   name=b"table", quantization=q32))
                 ops.insert(0, NS(opcodeIndex=1, inputs=[-1, len(tensors) - 1]))
+            elif lookup in ("zeropoints", "blockshape"):  # the projection's buffers, read with
+                # block zero points, or a block shape, of its own
+                ints_buffer, sc = len(buffers) - 2, len(tensors) - 1
+                zp = -1
+                if lookup == "zeropoints":
+                    buffers.append(NS(data=np.zeros(2, np.uint8), offset=0, size=0))
+                    tensors.append(NS(type=9, shape=[1], buffer=len(buffers) - 1, name=b"zp",
+                                      quantization=None))
+                    zp = len(tensors) - 1
+                shape = [1, 32] if lookup == "blockshape" else None
+                qz = NS(detailsType=2,
+                        details=NS(blockSize=32, scales=sc, zeroPoints=zp, blockShape=shape))
+                tensors.append(NS(type=w["type"], shape=w["shape"], buffer=ints_buffer,
+                                  name=b"table", quantization=qz))
+                ops.insert(0, NS(opcodeIndex=1, inputs=[-1, len(tensors) - 1]))
+            elif lookup in ("fc_blockshape", "fc_emptyshape", "fc_qdim"):  # the weight's
+                # layout, and the lookup that reads it alike, are not rows of blocks along the input
+                weight = len(tensors) - 2
+                details = tensors[weight].quantization.details
+                if lookup in ("fc_blockshape", "fc_emptyshape"):
+                    details.blockShape = [32, 1] if lookup == "fc_blockshape" else []
+                else:
+                    tensors[weight].quantization.quantizedDimension = 1
+                ops.insert(0, NS(opcodeIndex=1, inputs=[-1, weight]))
+            elif lookup == "fc_zeropoints":  # the weight itself is read with block zero points
+                weight = len(tensors) - 2
+                buffers.append(NS(data=np.zeros(2, np.uint8), offset=0, size=0))
+                tensors.append(NS(type=9, shape=[1], buffer=len(buffers) - 1, name=b"zp",
+                                  quantization=None))
+                tensors[weight].quantization.details.zeroPoints = len(tensors) - 1
             elif lookup == "split":  # a second signature: its own scales, its FC and lookup
                 buffers.append(NS(data=scale_bytes.copy(), offset=0, size=0))
                 tensors.append(NS(type=1, shape=[w["shape"][0], w["shape"][1] // 32],

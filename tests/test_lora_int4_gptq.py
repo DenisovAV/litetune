@@ -166,12 +166,15 @@ def test_judge_names_the_tied_table_when_it_passes():
             "unmatched": [],
             "absent": [],
             "tied": {"key": "model.embed_tokens.weight", "equal": True, "detail": "ok"},
+            "lookup_tables": [{"tensor": "t", "type": 17, "block": 32, "shares_projection": True}],
         }
     )
     assert verdict.passed and "model.embed_tokens.weight" in verdict.detail
 
 
-def tied_bundle(tmp_path: Path, head_values=None, tied_table="model.embed_tokens.weight"):
+def tied_bundle(
+    tmp_path: Path, head_values=None, tied_table="model.embed_tokens.weight", lookup=None
+):
     q0, s0, w0 = grid_weight(0)
     t = table(8, 64, seed=3)
     hq, hs = gptq_core.rtn(t if head_values is None else head_values, clip=False)
@@ -181,7 +184,8 @@ def tied_bundle(tmp_path: Path, head_values=None, tied_table="model.embed_tokens
         {"model.layers.0.q_proj.weight": w0, "model.embed_tokens.weight": t},
         on_grid=["model.layers.0.q_proj.weight"],
         tied_table=tied_table,
-        embedding=["arith.constant27"],
+        embedding=[] if lookup else ["arith.constant27"],
+        lookups={"arith.constant27": lookup} if lookup else None,
     )
 
 
@@ -493,6 +497,7 @@ class GptqBaseEnv(BaseEnv):
             "unmatched": [],
             "absent": [],
             "tied": {"key": "model.embed_tokens.weight", "equal": True, "detail": "ok"},
+            "lookup_tables": [{"tensor": "t", "type": 17, "block": 32, "shares_projection": True}],
         }
         self.gptq_spec: dict = {}
         self.checkpoint_seen_by_base: list[bool] = []
@@ -1322,3 +1327,70 @@ def test_two_int4_recipes_of_one_base_keep_reports_of_their_own(tmp_path, monkey
     first, second = calls
     assert first.parent.name == I4 and second.parent.name == "dynamic_wi4b32_emb8_afp32"
     assert first.name == second.name
+
+
+# ---------------------------------------------------------------------------
+# The lookup of a LoRA base's tied table is judged as the projection's read (follow-up to #178)
+# ---------------------------------------------------------------------------
+
+
+def test_a_tied_lora_table_s_lookup_sharing_the_projection_s_read_passes(tmp_path):
+    report = tied_bundle(tmp_path, lookup="shared")
+    verdict = int4_gptq.judge(report)
+    assert verdict.passed, report
+    assert [t["shares_projection"] for t in report["lookup_tables"]] == [True]
+
+
+@pytest.mark.parametrize(
+    "lookup", ["type9", "block64", "scales32", "scaleshape", "zeropoints", "blockshape"]
+)
+def test_a_tied_lora_table_read_otherwise_by_its_lookup_fails_the_bundle(tmp_path, lookup):
+    # The projection's values are compared; a lookup reading the same integers through scales,
+    # a type, a block, zero points or a block shape of its own reads values never compared.
+    report = tied_bundle(tmp_path, lookup=lookup)
+    verdict = int4_gptq.judge(report)
+    assert not verdict.passed
+    assert "tied to the output projection" in verdict.detail
+
+
+def test_a_tied_lora_table_with_no_lookup_reading_it_fails():
+    verdict = int4_gptq.judge(
+        {
+            "shipped": 1,
+            "equal": 1,
+            "unmatched": [],
+            "absent": [],
+            "tied": {"key": "model.embed_tokens.weight", "equal": True, "detail": "ok"},
+            "lookup_tables": [],
+        }
+    )
+    assert not verdict.passed and "no embedding lookup" in verdict.detail
+
+
+def test_a_tied_head_with_no_lookup_in_the_bundle_fails_as_a_weight_gptq_did_not_write(tmp_path):
+    report = tied_bundle(tmp_path, lookup="nolookup")
+    assert not int4_gptq.judge(report).passed
+
+
+def test_a_second_reading_of_the_tied_table_with_other_scales_fails(tmp_path):
+    # The lookup shares the first reading; a later signature reads the table's integers with
+    # scales of its own, which make another table.
+    report = tied_bundle(tmp_path, lookup="shared+split2x")
+    verdict = int4_gptq.judge(report)
+    assert not verdict.passed and report["readings_differ"] == [{"tensor": "head2x"}]
+
+
+def test_a_weight_read_with_block_zero_points_fails(tmp_path):
+    report = tied_bundle(tmp_path, lookup="fc_zeropoints")
+    assert not int4_gptq.judge(report).passed
+    assert {"tensor": "arith.constant27", "zero_points": True} in report["not_int4_block32"]
+
+
+@pytest.mark.parametrize("lookup", ["fc_blockshape", "fc_emptyshape", "fc_qdim"])
+def test_a_table_read_alike_by_both_but_laid_out_otherwise_fails(tmp_path, lookup):
+    # The lookup shares the projection's read exactly, but that read is not the layout the
+    # comparison decodes (rows of blocks of 32 along the input).
+    report = tied_bundle(tmp_path, lookup=lookup)
+    assert not int4_gptq.judge(report).passed
+    (bad,) = report["not_int4_block32"]
+    assert bad["tensor"] == "arith.constant27"

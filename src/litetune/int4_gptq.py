@@ -483,18 +483,20 @@ def judge(report: dict[str, Any]) -> BundleCheck:
         else f"the bundle's {equal} int4 fully connected weights hold the {written} the GPTQ "
         f"step wrote ({len(report.get('fused') or [])} of them fused by the exporter)"
     )
-    if not report.get("shared_table_expected"):
+    if not report.get("shared_table_expected") and tied is None:
         return BundleCheck(True, held + said, summary)
-    # The GPTQ step put the tied table on the grid for the lookup and the projection to read as
-    # one: a lookup with a table of its own stores the table a second time, the bytes this
-    # exists to save, and reads values GPTQ did not write.
+    # One table for the lookup and the projection: put on the grid by the GPTQ step (a
+    # checkpoint's, `shared_table_expected`), or rounded to nearest by the quantizer (a LoRA
+    # base's, `tied`). The values compared are the projection's; a lookup reading the table
+    # otherwise -- a table, scales, zero points or blocks of its own -- reads values never
+    # compared, and stores the table a second time.
     tables = report.get("lookup_tables") or []
     apart = [t for t in tables if not t.get("shares_projection")]
     if not tables or apart:
         first = apart[0].get("tensor") if apart else None
         return BundleCheck(
             False,
-            "the GPTQ step put the tied embedding table on the grid to be stored once, and "
+            "the embedding table is tied to the output projection, to be stored once, and "
             + (
                 "the bundle's language model has no embedding lookup"
                 if not tables
@@ -1145,6 +1147,23 @@ def scales_read(graph, quantization):
     return int(t.buffer), int(t.type), tuple(int(x) for x in t.shape)
 
 
+def block_read(graph, quantization):
+    """The rest of how blocks are read: zero points (their buffer, type and shape, or None),
+    the block shape, and the quantized dimension."""
+    details = quantization.details
+    index = getattr(details, "zeroPoints", None)
+    zero_points = None
+    if index is not None and index >= 0:
+        t = graph.tensors[index]
+        zero_points = (int(t.buffer), int(t.type), tuple(int(x) for x in t.shape))
+    shape = getattr(details, "blockShape", None)
+    return (
+        zero_points,
+        tuple(int(x) for x in shape) if shape is not None else None,
+        getattr(quantization, "quantizedDimension", None),
+    )
+
+
 def data_of(model, litertlm, section, tensor):
     buffer = model.buffers[tensor.buffer]
     if buffer.data is not None and len(buffer.data):
@@ -1206,10 +1225,11 @@ def main(spec_path, result_path):
                     scales = scales_read(graph, tq) if blockwise else None
                     shape = tuple(int(x) for x in looked.shape)
                     block = int(tq.details.blockSize) if blockwise else None
+                    blocks = block_read(graph, tq) if blockwise else None
                     # Keyed by everything it is read as, so that two signatures reading one
                     # buffer differently are two entries, each judged.
                     kind = int(looked.type)
-                    read_as = (section, looked.buffer, scales, shape, kind, block)
+                    read_as = (section, looked.buffer, scales, shape, blocks, kind, block)
                     lookups[read_as] = {
                         "tensor": looked.name.decode("utf-8", "replace"),
                         "type": int(looked.type),
@@ -1239,8 +1259,24 @@ def main(spec_path, result_path):
                     if bad not in other:
                         other.append(bad)
                     continue
+                blocks = block_read(graph, q)
+                bad = None
+                if blocks[0] is not None:
+                    # The grid is symmetric: values are the integers times their scales, which
+                    # is what is compared below. A weight with zero points is read otherwise.
+                    bad = {"tensor": name, "zero_points": True}
+                elif blocks[1] is not None or blocks[2] not in (None, 0):
+                    # Decoded below as rows of blocks along the input (no block shape at all,
+                    # not even an empty one, and quantized dimension 0, as the quantizer writes
+                    # them): any other layout is not that.
+                    bad = {"tensor": name, "block_shape": blocks[1],
+                           "quantized_dimension": blocks[2]}
+                if bad is not None:
+                    if bad not in other:
+                        other.append(bad)
+                    continue
                 read_as = (section, tensor.buffer, scales_how, tuple(int(x) for x in tensor.shape))
-                fc_tables.add(read_as)
+                fc_tables.add(read_as + (blocks,))
                 # Each distinct reading of a weight is decoded: the first is matched against
                 # what GPTQ wrote, every later one (a signature reading the buffer with other
                 # scales) must equal the first, or the bundle computes two weights from one.
@@ -1260,9 +1296,12 @@ def main(spec_path, result_path):
                 values = core.dequantize(ints.reshape(rows, cols), scales.reshape(rows, -1))
                 first = first_reading.setdefault((section, tensor.buffer), values)
                 if table_key is not None and tensor.buffer in tables:
-                    # The LoRA bases' tied projection, once per buffer, judged as before.
+                    # The LoRA bases' tied projection, once per buffer, judged as before; a
+                    # later reading of it is held to the first, as any other weight's is.
                     if first is values:
                         tied.append((name, values))
+                    elif not np.array_equal(first, values):
+                        differ.append({"tensor": name})
                     continue
                 if first is not values:
                     if not np.array_equal(first, values):
@@ -1278,7 +1317,7 @@ def main(spec_path, result_path):
     report["checkpoint_weights"] = len(checkpoint)
     report["shared_table_expected"] = bool(spec.get("shared_table"))
     report["lookup_tables"] = [
-        dict(found, shares_projection=key[:4] in fc_tables and found["block"] == core.GROUP
+        dict(found, shares_projection=key[:5] in fc_tables and found["block"] == core.GROUP
              and found["type"] == INT4)
         for key, found in sorted(lookups.items(), key=lambda item: str(item[0]))
     ]
