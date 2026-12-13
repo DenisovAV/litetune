@@ -950,11 +950,12 @@ class LiteRTLMFile:
                 tensors.append(NS(type=9 if lookup == "type9" else w["type"], shape=shape,
                                   buffer=len(buffers) - 2, name=b"table", quantization=q3))
                 ops.insert(0, NS(opcodeIndex=1, inputs=[-1, len(tensors) - 1]))
-            elif lookup == "badsig_lookup":  # the shared lookup, and a second one read as int8
+            elif lookup == "badsig_lookup":  # the shared lookup; another on its buffers as int8
                 ops.insert(0, NS(opcodeIndex=1, inputs=[-1, len(tensors) - 2]))
+                q8 = NS(detailsType=2, details=NS(blockSize=32, scales=len(tensors) - 1))
                 tensors.append(NS(type=9, shape=w["shape"], buffer=len(buffers) - 2,
-                                  name=b"table8", quantization=None))
-                ops.insert(0, NS(opcodeIndex=1, inputs=[-1, len(tensors) - 1]))
+                                  name=b"table8", quantization=q8))
+                ops.insert(0, NS(opcodeIndex=1, inputs=[-1, len(tensors) - 1]))  # read first
             elif lookup == "badsig_fc":  # a second signature's FC reads the weight as int8
                 tensors.append(NS(type=9, shape=w["shape"], buffer=len(buffers) - 2,
                                   name=b"head8", quantization=None))
