@@ -278,8 +278,7 @@
   base calibrates on rows the model writes itself instead). A checkpoint `tune`
   did not write, or whose recorded training split is not on the converting machine, gets
   GPTQ only with `--calibration-data`; otherwise the report says GPTQ was skipped and why.
-  So do checkpoints trained on pictures or audio, an output projection tied to the
-  embedding table under `--no-externalize-embedder`, and models that do not load as a
+  So do checkpoints trained on pictures or audio, and models that do not load as a
   causal language model. Of the families `convert` has rules for, FunctionGemma,
   Qwen3.5 and MiniCPM5 were converted by an earlier build without a measurement, and Gemma 4
   not at all.
@@ -298,6 +297,16 @@
   step takes longer (1,322 s and 20.0 GB on gemma-3-1b-it, against 561 s and 13.4 GB).
 - **The NPU path is unchanged.** `--npu --recipe int4` is channelwise w4a16, built by the
   NPU exporter, and gets no GPTQ.
+- **`int4` keeps its embedding table at int4.** Against the int8-table int4 it replaced, on the
+  CPU no paired difference resolved, but on some pairs the int4 table's cost against the float
+  twin resolved where the int8 table's did not (Qwen2.5-0.5B-Instruct on banking77, +0.0233;
+  gemma-3-1b-it on emotion, +0.0150)
+  ([int4 embeddings](../MEASUREMENTS.md#int4-embeddings)).
+  `--recipe dynamic_wi4b32_emb8_afp32` still builds the int8-table layout.
+- **One table for the embedding and the head is opt-in.** `--no-externalize-embedder` stores a
+  tied table once, which is smaller and measured the same on CPUs and a phone, but slowed prefill
+  on an NVIDIA T4 through Vulkan to about a quarter; at int4 it cost exact match on most
+  models measured, with a rounding that differs from the released one ([One table](../MEASUREMENTS.md#one-table-for-the-embedding-and-the-head)).
 
 ## Qwen 3.5 and Gemma 4
 

@@ -2,8 +2,9 @@
 
 Round-to-nearest block-32 int4 cost a tuned gemma-3-270m-it 0.430 exact match on banking77 and
 a tuned Qwen3-0.6B 0.043 (MEASUREMENTS.md, "int4 by GPTQ"). The same files with GPTQ's
-integers in place of rounded ones measured within noise of the float twin. So for `int4` (and
-`dynamic_wi4b32_afp32`, the toolchain preset it builds on) `convert` now:
+integers in place of rounded ones measured within noise of the float twin. So for the block-32
+int4 recipes (`int4`, which stands for `dynamic_wi4b32_afp32`, and `dynamic_wi4b32_emb8_afp32`)
+`convert` now:
 
 1. picks calibration rows (`calibration_source`): `--calibration-data` when given, else the
    training split `tune` recorded beside the checkpoint (`<output>/tune.json`, `request.data`);
@@ -17,12 +18,21 @@ integers in place of rounded ones measured within noise of the float twin. So fo
    one the GPTQ step wrote, value for value (`COMPARE_SCRIPT`); a bundle that does not is
    failed, not shipped.
 
+An output projection tied to the embedding table gets its own copy, GPTQ'd, when the embedding
+is a section of its own (litetune's default), and also when a recipe of the sweep keeps the lookup
+at int8 (`dynamic_wi4b32_emb8_afp32`): that lookup has a table of its own, so the table is stored
+twice whatever GPTQ does (`export.ExportRequest.unties_head`). Otherwise, with
+`--no-externalize-embedder`, the lookup and the projection read one table: GPTQ leaves it tied
+and rounds it to nearest (min-max); GPTQ'd as the projection, the one table cost a tuned
+gemma-3-270m-it 0.0333 exact match more than an int8 table beside a GPTQ'd projection. The
+lookup is read back by the rule the projection is, so the table is stored once, and the bundle
+check requires that.
+
 Where GPTQ cannot run the recipe is exported as before, by rounding to nearest, and the report
 says why (`Int4Weights.reason`): no calibration rows anywhere; fewer than `MIN_ROWS` usable
 ones; a checkpoint trained on pictures or audio, whose encoders the readback rules would also
 reach; a checkpoint that does not load as a causal language model; a fully connected weight
-whose input width is not a multiple of 32; an output projection tied to the embedding table
-when the embedding is not exported as a model of its own; a GPTQ step that fails; a readback
+whose input width is not a multiple of 32; a GPTQ step that fails; a readback
 export that fails. Single layers GPTQ has no input statistics for (never reached by the
 calibration rows, or outside the decoder stack) are rounded to nearest on the same grid and
 named in the report.
@@ -218,6 +228,12 @@ class Int4Weights:
     @property
     def gptq(self) -> bool:
         return self.method == GPTQ
+
+    @property
+    def shared_table(self) -> bool:
+        """Whether the GPTQ step put a tied table on the grid, for the lookup and the projection."""
+        head = (self.report or {}).get("head")
+        return self.gptq and isinstance(head, dict) and head.get("shared_table") is True
 
     def as_dict(self) -> dict[str, Any]:
         report = dict(self.report or {})
@@ -441,6 +457,14 @@ def judge(report: dict[str, Any]) -> BundleCheck:
             f"{absent[0]})",
             summary,
         )
+    differ = report.get("readings_differ") or []
+    if differ:
+        return BundleCheck(
+            False,
+            f"{len(differ)} fully connected ops read a weight's integers with scales that make "
+            f"another weight than the first op reading them (first: {differ[0].get('tensor')})",
+            summary,
+        )
     tied = report.get("tied")
     if tied is not None and not tied.get("equal"):
         return BundleCheck(
@@ -459,7 +483,32 @@ def judge(report: dict[str, Any]) -> BundleCheck:
         else f"the bundle's {equal} int4 fully connected weights hold the {written} the GPTQ "
         f"step wrote ({len(report.get('fused') or [])} of them fused by the exporter)"
     )
-    return BundleCheck(True, held + said, summary)
+    if not report.get("shared_table_expected"):
+        return BundleCheck(True, held + said, summary)
+    # The GPTQ step put the tied table on the grid for the lookup and the projection to read as
+    # one: a lookup with a table of its own stores the table a second time, the bytes this
+    # exists to save, and reads values GPTQ did not write.
+    tables = report.get("lookup_tables") or []
+    apart = [t for t in tables if not t.get("shares_projection")]
+    if not tables or apart:
+        first = apart[0].get("tensor") if apart else None
+        return BundleCheck(
+            False,
+            "the GPTQ step put the tied embedding table on the grid to be stored once, and "
+            + (
+                "the bundle's language model has no embedding lookup"
+                if not tables
+                else f"{len(apart)} of its {len(tables)} embedding lookups read a table of "
+                f"their own (first: {first})"
+            ),
+            summary,
+        )
+    return BundleCheck(
+        True,
+        f"{held}{said}; the embedding lookup reads the projection's table ({len(tables)} lookup "
+        f"table{'s' if len(tables) != 1 else ''}, stored once)",
+        summary,
+    )
 
 
 def check_bundle(
@@ -470,8 +519,12 @@ def check_bundle(
     *,
     timeout: int,
     environ: dict[str, str] | None = None,
+    shared_table: bool = False,
 ) -> BundleCheck:
     """Run `COMPARE_SCRIPT` on `artifact` against the checkpoint `weights` wrote.
+
+    `shared_table`: the export read the lookup back from the projection's table (the rules the
+    recipe was exported with), so the check requires the bundle to store it once.
 
     Its own time limit; a comparison that does not finish or does not start is a failed
     check, so the bundle is set aside rather than shipped unchecked.
@@ -491,6 +544,7 @@ def check_bundle(
                 "checkpoint": str(weights.checkpoint),
                 "on_grid": list((weights.report or {}).get("on_grid") or []),
                 "tied_table": (weights.report or {}).get("tied_table"),
+                "shared_table": shared_table,
             }
         ),
         encoding="utf-8",
@@ -756,13 +810,13 @@ def main(spec_path, result_path):
         and embed is not None
         and head.weight.data_ptr() == embed.weight.data_ptr()
     )
+    # The LoRA bases' builder path (`keep_tied_head`) leaves the table in float for the quantizer
+    # to round for both readers; `convert`'s own export keeps a tied projection's table when the
+    # embedding is exported inside the language model by putting the one table on the grid here,
+    # for the lookup and the projection both to read back (`recipes.readback_recipe(...,
+    # shared_table=True)`).
     keep_tied = bool(tied and not spec["untie_head"] and spec.get("keep_tied_head"))
-    if tied and not spec["untie_head"] and not keep_tied:
-        rounded(
-            "the output projection shares its weights with the embedding table, and the "
-            "embedding is exported inside the language model, where giving the projection its "
-            "own int4 weights would add a second table"
-        )
+    shared_table = bool(tied and not spec["untie_head"] and not keep_tied)
     layers = decoder_layers(model, torch)
     if layers is None:
         rounded("no stack of decoder layers was found in the checkpoint")
@@ -991,7 +1045,7 @@ def main(spec_path, result_path):
         report["head"] = {"name": head_name, "tied": True, "untied": False,
                           "rows": int(head.weight.shape[0]), "rounded_by": "quantizer min-max"}
     elif head is not None and head_name is not None:
-        if tied:
+        if tied and not shared_table:
             config = model.config
             for c in (config, getattr(config, "text_config", None)):
                 if c is not None and hasattr(c, "tie_word_embeddings"):
@@ -1000,9 +1054,24 @@ def main(spec_path, result_path):
                 keys = model._tied_weights_keys
                 model._tied_weights_keys = {} if isinstance(keys, dict) else None
             head.weight = torch.nn.Parameter(head.weight.detach().clone())
-        h = hessians({head_name: head}, forward_until(None))[head_name]
-        quantise_group([head_name], h)
-        report["head"] = {"name": head_name, "tied": tied, "untied": tied,
+        if shared_table:
+            # The table is also every token's embedding. GPTQ'd as the projection, it cost a
+            # tuned gemma-3-270m-it 0.033 exact match against a GPTQ projection beside an int8
+            # table (MEASUREMENTS.md, "One table for the embedding and the head"). Rounded to
+            # nearest with min-max scales, the rule the quantizer applies to a table it is
+            # given in float; `put` then sets the smallest integer of a block the quantizer's
+            # readback could not read to +-1, as for every GPTQ weight.
+            w = head.weight.detach().float().numpy().copy()
+            q, s = core.rtn(w, clip=False)
+            put(head_name, head, q, s, w)
+            report["layers_rounded"].append(head_name)
+            method = "round_to_nearest"
+        else:
+            h = hessians({head_name: head}, forward_until(None))[head_name]
+            quantise_group([head_name], h)
+            method = "gptq" if head_name not in report["layers_rounded"] else "round_to_nearest"
+        report["head"] = {"name": head_name, "tied": tied, "untied": tied and not shared_table,
+                          "shared_table": shared_table, "method": method,
                           "rows": int(head.weight.shape[0])}
 
     out = Path(spec["out"])
@@ -1066,6 +1135,16 @@ INT4 = 17  # TensorType.INT4
 BLOCKWISE = 2  # QuantizationDetails.BlockwiseQuantization
 
 
+# TensorType numbers of the scale tensors the quantizer can write, and how to read them.
+SCALE_DTYPES = {1: np.float16, 0: np.float32}  # FLOAT16, FLOAT32
+
+
+def scales_read(graph, quantization):
+    """How a weight's scales are read: their buffer, their tensor's type and shape."""
+    t = graph.tensors[quantization.details.scales]
+    return int(t.buffer), int(t.type), tuple(int(x) for x in t.shape)
+
+
 def data_of(model, litertlm, section, tensor):
     buffer = model.buffers[tensor.buffer]
     if buffer.data is not None and len(buffer.data):
@@ -1094,7 +1173,8 @@ def main(spec_path, result_path):
                 table = value.astype(np.float32)
     missing = sorted(wanted - set(checkpoint))
     bundle = litertlm_utils.LiteRTLMFile(spec["bundle"])
-    shipped, other, seen, tied = [], [], set(), []
+    shipped, other, seen, tied, lookups, fc_tables = [], [], set(), [], {}, set()
+    first_reading, differ = {}, []
     for section in range(len(bundle.sections)):
         if "prefill_decode" not in (bundle.get_model_type(section) or "").lower():
             continue
@@ -1114,28 +1194,79 @@ def main(spec_path, result_path):
         for graph in model.subgraphs:
             for op in graph.operators:
                 code = model.operatorCodes[op.opcodeIndex].builtinCode
-                if tfl_flatbuffer_utils.TFL_OP_CODE_TO_NAME.get(code) != "FULLY_CONNECTED":
+                op_name = tfl_flatbuffer_utils.TFL_OP_CODE_TO_NAME.get(code)
+                if op_name == "EMBEDDING_LOOKUP":
+                    # The table each lookup reads: its integers' buffer and how its scales are
+                    # read (buffer, type, shape). It shares the projection's table when an int4
+                    # block-32 fully connected weight of its shape reads both the same way, so
+                    # the two dequantise alike (only the output projection has the table's shape).
+                    looked = graph.tensors[op.inputs[1]]
+                    tq = looked.quantization
+                    blockwise = tq is not None and tq.detailsType == BLOCKWISE
+                    scales = scales_read(graph, tq) if blockwise else None
+                    shape = tuple(int(x) for x in looked.shape)
+                    block = int(tq.details.blockSize) if blockwise else None
+                    # Keyed by everything it is read as, so that two signatures reading one
+                    # buffer differently are two entries, each judged.
+                    kind = int(looked.type)
+                    read_as = (section, looked.buffer, scales, shape, kind, block)
+                    lookups[read_as] = {
+                        "tensor": looked.name.decode("utf-8", "replace"),
+                        "type": int(looked.type),
+                        "block": block,
+                    }
+                    continue
+                if op_name != "FULLY_CONNECTED":
                     continue
                 tensor = graph.tensors[op.inputs[1]]
-                key = (section, tensor.buffer)
-                if key in seen:
-                    continue
-                seen.add(key)
                 name = tensor.name.decode("utf-8", "replace")
                 q = tensor.quantization
+                # Every op is judged on how it reads its weight, before the one-per-buffer skip
+                # below: one signature read right must not hide another read otherwise.
                 if tensor.type != INT4 or q is None or q.detailsType != BLOCKWISE:
-                    other.append({"tensor": name, "type": int(tensor.type)})
+                    bad = {"tensor": name, "type": int(tensor.type)}
+                    if bad not in other:
+                        other.append(bad)
                     continue
-                rows, cols = (int(x) for x in tensor.shape)
                 if q.details.blockSize != core.GROUP:
-                    other.append({"tensor": name, "block": int(q.details.blockSize)})
+                    bad = {"tensor": name, "block": int(q.details.blockSize)}
+                    if bad not in other:
+                        other.append(bad)
                     continue
+                scales_how = scales_read(graph, q)
+                if scales_how[1] not in SCALE_DTYPES:
+                    bad = {"tensor": name, "scales_type": scales_how[1]}
+                    if bad not in other:
+                        other.append(bad)
+                    continue
+                read_as = (section, tensor.buffer, scales_how, tuple(int(x) for x in tensor.shape))
+                fc_tables.add(read_as)
+                # Each distinct reading of a weight is decoded: the first is matched against
+                # what GPTQ wrote, every later one (a signature reading the buffer with other
+                # scales) must equal the first, or the bundle computes two weights from one.
+                if read_as in seen:
+                    continue
+                seen.add(read_as)
+                rows, cols = (int(x) for x in tensor.shape)
                 ints = core.unpack_int4(data_of(model, bundle, section, tensor), rows * cols)
                 raw_scales = data_of(model, bundle, section, graph.tensors[q.details.scales])
-                scales = np.frombuffer(raw_scales.tobytes(), dtype=np.float16).astype(np.float32)
+                scales = np.frombuffer(
+                    raw_scales.tobytes(), dtype=SCALE_DTYPES[scales_how[1]]
+                ).astype(np.float32)
+                if scales.size != rows * (cols // core.GROUP):
+                    # Scales that do not give one per row and block: not the int4 grid GPTQ wrote.
+                    other.append({"tensor": name, "scales": int(scales.size)})
+                    continue
                 values = core.dequantize(ints.reshape(rows, cols), scales.reshape(rows, -1))
+                first = first_reading.setdefault((section, tensor.buffer), values)
                 if table_key is not None and tensor.buffer in tables:
-                    tied.append((name, values))
+                    # The LoRA bases' tied projection, once per buffer, judged as before.
+                    if first is values:
+                        tied.append((name, values))
+                    continue
+                if first is not values:
+                    if not np.array_equal(first, values):
+                        differ.append({"tensor": name})
                     continue
                 shipped.append((name, values))
     report = core.match_exact(shipped, checkpoint)
@@ -1143,7 +1274,14 @@ def main(spec_path, result_path):
         report["tied"] = core.tied_table_report(tied, table, table_key)
     report["absent"] = sorted(set(report["absent"]) | set(missing))
     report["not_int4_block32"] = other
+    report["readings_differ"] = differ
     report["checkpoint_weights"] = len(checkpoint)
+    report["shared_table_expected"] = bool(spec.get("shared_table"))
+    report["lookup_tables"] = [
+        dict(found, shares_projection=key[:4] in fc_tables and found["block"] == core.GROUP
+             and found["type"] == INT4)
+        for key, found in sorted(lookups.items(), key=lambda item: str(item[0]))
+    ]
     Path(result_path).write_text(json.dumps(report, indent=1), encoding="utf-8")
 
 

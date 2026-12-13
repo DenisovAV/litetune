@@ -21,6 +21,8 @@ from litetune.recipes import (
     LITETUNE,
     TOOLCHAIN,
     definition_of,
+    readback_definition,
+    readback_recipe,
     resolve,
     source_of,
     toolchain_argument,
@@ -136,7 +138,7 @@ def test_the_four_precision_names_stand_for_these_recipes():
         "fp32": "none",
         "fp16": FP16,
         "int8": "dynamic_wi8_afp32",
-        "int4": OWNED,
+        "int4": "dynamic_wi4b32_afp32",
     }
 
 
@@ -146,7 +148,7 @@ def test_the_four_precision_names_stand_for_these_recipes():
         ("fp32", "none", TOOLCHAIN),
         ("int8", "dynamic_wi8_afp32", TOOLCHAIN),
         ("fp16", str(DEFINED_RECIPES[FP16].path), LITETUNE),
-        ("int4", str(DEFINED_RECIPES[OWNED].path), LITETUNE),
+        ("int4", "dynamic_wi4b32_afp32", TOOLCHAIN),
     ],
 )
 def test_a_precision_name_hands_the_toolchain_its_recipe(alias, argument, source):
@@ -158,3 +160,40 @@ def test_a_precision_name_hands_the_toolchain_its_recipe(alias, argument, source
 @pytest.mark.parametrize("name", ["none", "dynamic_wi8_afp32", OWNED, "experimental_wi2", "FP16"])
 def test_any_other_name_resolves_to_itself(name):
     assert resolve(name) == name
+
+
+# ---------------------------------------------------------------------------
+# One table for the lookup and the projection
+# ---------------------------------------------------------------------------
+
+
+def test_a_shared_table_reads_the_lookup_back_as_the_projection_is_read():
+    rules = readback_definition("dynamic_wi4b32_afp32", shared_table=True)
+    assert rules is not None
+    assert [r["operation"] for r in rules] == ["*", "FULLY_CONNECTED", "EMBEDDING_LOOKUP"]
+    by_op = {r["operation"]: r for r in rules}
+    # The lookup's rule is the projection's, op for op: the quantizer stores one tensor only
+    # when both read it with the same parameters.
+    assert {**by_op["EMBEDDING_LOOKUP"], "operation": "FULLY_CONNECTED"} == by_op["FULLY_CONNECTED"]
+    assert by_op["FULLY_CONNECTED"]["algorithm_key"] == "dequantized_weight_recovery"
+    assert by_op["EMBEDDING_LOOKUP"]["algorithm_key"] == "dequantized_weight_recovery"
+    for op in ("FULLY_CONNECTED", "EMBEDDING_LOOKUP"):
+        assert by_op[op]["op_config"]["weight_tensor_config"] == {
+            "num_bits": 4,
+            "symmetric": True,
+            "granularity": "BLOCKWISE_32",
+            "dtype": "INT",
+        }
+    # Everything else as the toolchain preset has it.
+    assert (
+        by_op["*"] == {r["operation"]: r for r in readback_definition("dynamic_wi4b32_afp32")}["*"]
+    )
+
+
+def test_the_lookup_is_read_back_only_where_the_table_is_shared():
+    plain = readback_definition("dynamic_wi4b32_afp32")
+    assert plain is not None
+    assert "EMBEDDING_LOOKUP" not in {r["operation"] for r in plain}
+    # An int8 lookup keeps its rules with or without a shared table: it cannot read int4.
+    assert readback_recipe(OWNED, shared_table=True) == readback_recipe(OWNED)
+    assert readback_recipe("dynamic_wi8_afp32", shared_table=True) is None

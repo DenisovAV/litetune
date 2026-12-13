@@ -66,9 +66,12 @@ EXPORT_SCHEMA = "litetune.export/1"
 EXTERNALIZE_FLAG = "--externalize_embedder"
 """The flag litetune passes unless the caller says otherwise.
 
-On by default because every measurement in the README was produced with it,
-and because two exports that differ in it cannot be compared on size at all:
-the same 270M model is 286 MB without and 457 MB with.
+With it the embedding is a section of its own and a tied table is stored twice, once for the
+lookup and once for the output projection: a tuned gemma-3-270m-it at int8 is 284,692,656 bytes
+without it and 455,759,152 with, the same replies on 600 rows. Without it the lookup and the
+projection read one table, and on a Tesla T4 (Vulkan, LiteRT-LM 0.20.0) prefill ran at 1,026
+tokens/s against 3,816 (MEASUREMENTS.md, "One table for the embedding and the head"); so it
+stays on.
 """
 
 TOOLCHAIN_DEFAULT_RECIPE = "dynamic_wi8_afp32"
@@ -777,6 +780,23 @@ class ExportRequest:
         """Whether `recipe` is a block-32 int4 recipe this request runs GPTQ for."""
         return self.gptq and readback_recipe(recipe) is not None
 
+    @property
+    def unties_head(self) -> bool:
+        """Whether GPTQ gives a tied output projection its own copy, for every recipe it serves.
+
+        It keeps one table only where the embedding stays inside the language model and every
+        int4 recipe in the sweep reads the lookup back from that table: an int8 lookup
+        (`dynamic_wi4b32_emb8_afp32`) has a table of its own, and a GPTQ run shared with it
+        would hand the int4 recipe a table its rules then store a second time.
+        """
+        if self._externalized:  # type: ignore[attr-defined]
+            return True
+        return any(
+            readback_recipe(r, shared_table=True) == readback_recipe(r)
+            for r in self.recipes
+            if self.gptq_applies(r)
+        )
+
     def int4_weights(self) -> int4_gptq.Int4Weights:
         """The GPTQ step's outcome for this checkpoint, run once and shared by every recipe."""
         cached = self._int4  # type: ignore[attr-defined]
@@ -802,7 +822,7 @@ class ExportRequest:
                 rendering=int4_gptq.rendering_of(
                     self.model, mode if isinstance(mode, str) else None
                 ),
-                untie_head=bool(self._externalized),  # type: ignore[attr-defined]
+                untie_head=self.unties_head,
                 # --timeout-s bounds the GPTQ step as it bounds each export.
                 timeout=self.timeout_s,
                 environ=_cpu_only_environ(),
@@ -3135,10 +3155,17 @@ def _int4_said(weights: int4_gptq.Int4Weights) -> str:
     if weights.gptq:
         report = weights.report or {}
         source = weights.calibration.origin if weights.calibration else None
-        return (
+        said = (
             f"int4 weights by GPTQ on {report.get('rows')} calibration rows ({source}), "
             f"{len(report.get('layers_rounded') or [])} layers rounded to nearest"
         )
+        if weights.shared_table:
+            head = (report.get("head") or {}).get("name")
+            said += (
+                f"; the output projection {head}, tied to the embedding table, rounded to "
+                "nearest with the table, which both read"
+            )
+        return said
     return f"int4 weights rounded to nearest, GPTQ skipped: {weights.reason}"
 
 
@@ -3166,7 +3193,8 @@ def _export_recipe(
                 observed={"recipe": recipe},
             ),
         )
-    readback = readback_recipe(recipe) if weights is not None else None
+    shared = weights is not None and weights.shared_table
+    readback = readback_recipe(recipe, shared_table=shared) if weights is not None else None
     argv = tuple(
         request.argv(
             recipe,
@@ -3176,7 +3204,11 @@ def _export_recipe(
         )
     )
     try:
-        definition = readback_definition(recipe) if weights is not None else definition_of(recipe)
+        definition = (
+            readback_definition(recipe, shared_table=shared)
+            if weights is not None
+            else definition_of(recipe)
+        )
     except RecipeDefinitionError as exc:
         # A fact about this installation, not about the recipe: nothing ran,
         # and no other recipe is exported in its place.
@@ -3354,6 +3386,10 @@ def _export_recipe(
             request.output_dir / int4_gptq.WORK_DIR_NAME,
             timeout=request.timeout_s,
             environ=_cpu_only_environ(),
+            # What the export used, not what GPTQ wrote: the two agree only where the recipe
+            # has rules that read the lookup back from the projection's table.
+            shared_table=weights.shared_table
+            and readback_recipe(recipe, shared_table=True) != readback_recipe(recipe),
         )
         base["int4"] = (base["int4"] or {}) | {
             "bundle_check": {"passed": held.passed, "detail": held.detail} | held.observed

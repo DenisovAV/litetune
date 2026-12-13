@@ -2268,7 +2268,12 @@ def test_the_four_precision_names_alone_are_not_passed_through(toolchain, reques
 
 @pytest.mark.parametrize(
     ("alias", "handed"),
-    [("fp32", "none"), ("int8", "dynamic_wi8_afp32"), ("fp16", None), ("int4", None)],
+    [
+        ("fp32", "none"),
+        ("int8", "dynamic_wi8_afp32"),
+        ("fp16", None),
+        ("int4", "dynamic_wi4b32_afp32"),
+    ],
 )
 def test_a_precision_name_exports_its_recipe_into_its_own_directory(request_for, alias, handed):
     request = request_for((alias,))
@@ -2276,7 +2281,7 @@ def test_a_precision_name_exports_its_recipe_into_its_own_directory(request_for,
 
     (flag,) = [a for a in argv if a.startswith("--quantization_recipe=")]
     given = flag.split("=", 1)[1]
-    resolved = {"fp16": FP16, "int4": OWNED}.get(alias)
+    resolved = {"fp16": FP16}.get(alias)
     if handed is not None:
         assert given == handed
     else:
