@@ -780,3 +780,20 @@ def test_the_listing_plans_threads_for_every_number_of_tasks_the_loop_can_run():
     for units, threads in planned.items():
         children = ns["side_children"]({**spec, "side": "reference"}, int(units), 128, 2**40)
         assert threads == ns["threads_per_child"](48, children)
+
+
+def test_a_cached_reference_whose_policy_ran_elsewhere_is_not_paired(tmp_path):
+    tree = make_tree(tmp_path)
+    run_vla_verify(request(tree, ok_offline(), _sim()))
+    (path,) = _cache_files()
+    record = json.loads(path.read_text(encoding="utf-8"))
+    # The report says where the policy LeRobot built ran: here, not where the key says.
+    record["report"]["device"] = "cuda"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    sim = _sim()
+    result = run_vla_verify(request(tree, ok_offline(), sim))
+    assert _sides(sim) == []
+    assert result.status is Status.FAILED_HARNESS
+    closed = result.manifest["closed_loop"]
+    assert closed["side"] == "reference"
+    assert "the reference policy ran on 'cuda'" in closed["reason"]

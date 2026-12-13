@@ -2276,7 +2276,10 @@ def test_a_reference_on_cuda_for_a_cpu_candidate_fails_the_side(tmp_path: Path) 
     assert outcomes(result.manifest)[vla_verify.DEVICE_CHECK] == "failed"
     closed = result.manifest["closed_loop"]
     assert closed["side"] == "reference"
-    assert "ran on 'cuda', and it is to run on 'cpu'" in closed["reason"]
+    assert (
+        "ran on 'cuda' (read off its parameters and actions), and it is to run on 'cpu'"
+        in (closed["reason"])
+    )
     assert closed["devices"]["reference"]["device"] == "cuda"
 
 
@@ -2294,12 +2297,79 @@ def test_a_cpu_candidate_and_its_reference_run_on_the_cpu_with_or_without_a_gpu(
     assert closed["stopped_by"] is None
 
 
-def test_sides_on_different_devices_are_refused(tmp_path: Path) -> None:
-    starts = {"reference": start_line("reference", "cuda"), "candidate": start_line("candidate")}
-    result = _measured(tmp_path, tasks=listing(cuda=True), starts=starts)
+def test_a_policy_that_ran_elsewhere_than_asked_fails_its_side(tmp_path: Path) -> None:
+    # Each side's side_start says the CPU, as asked; the policies LeRobot built ran on CUDA.
+    starts = {side: start_line(side, "cpu") for side in ("reference", "candidate")}
+    result = _measured(tmp_path, tasks=listing(cuda=True), starts=starts, device="cuda")
     assert result.status is Status.FAILED_HARNESS
-    assert "it is to run on 'cpu'" in result.manifest["closed_loop"]["reason"]
-    assert result.manifest["closed_loop"]["side"] == "reference"
+    assert outcomes(result.manifest)[vla_verify.DEVICE_CHECK] == "failed"
+    closed = result.manifest["closed_loop"]
+    assert closed["side"] == "reference"
+    assert (
+        "the reference policy ran on 'cuda' (read off its parameters and actions)"
+        in (closed["reason"])
+    )
+    assert not _cache_files_in(tmp_path)
+
+
+def _cache_files_in(tmp_path: Path) -> list[Path]:
+    return sorted(vla_verify.reference_cache_dir().glob("*.json"))
+
+
+class _Device:
+    def __init__(self, kind: str) -> None:
+        self.type = kind
+
+
+class _OnDevice:
+    def __init__(self, kind: str) -> None:
+        self.device = _Device(kind)
+
+
+class _FakePolicy:
+    """A built policy whose parameters and actions sit on `params` and `actions`."""
+
+    def __init__(self, params: str, actions: str) -> None:
+        self.params, self.actions = params, actions
+
+    def parameters(self) -> list[_OnDevice]:
+        return [_OnDevice(self.params), _OnDevice(self.params)]
+
+    def select_action(self, observation: Any) -> _OnDevice:
+        return _OnDevice(self.actions)
+
+
+@pytest.mark.parametrize(
+    ("params", "actions", "reported"),
+    [("cuda", "cuda", "cuda"), ("cpu", "cpu", "cpu"), ("cpu", "cuda", None)],
+)
+def test_a_child_reports_the_device_its_built_policy_ran_on(
+    tmp_path: Path, monkeypatch, params: str, actions: str, reported: str | None
+) -> None:
+    policy = _FakePolicy(params, actions)
+
+    def rollout(**kwargs: Any) -> None:
+        kwargs["policy"].select_action({"observation": 1})
+
+    def main() -> None:
+        eval_mod.rollout(env=None, policy=policy, seeds=[0])
+        out = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--output_dir="))
+        Path(out).mkdir(parents=True, exist_ok=True)
+        (Path(out) / "eval_info.json").write_text("{}", encoding="utf-8")
+
+    eval_mod = types.ModuleType("lerobot.scripts.lerobot_eval")
+    eval_mod.main = main  # type: ignore[attr-defined]
+    eval_mod.rollout = rollout  # type: ignore[attr-defined]
+    report = _run_child(tmp_path, monkeypatch, eval_mod)
+    # Asked for the CPU; the report says where the policy LeRobot built ran.
+    assert report["requested_device"] == "cpu"
+    assert report["device"] == reported
+    assert report["observed_devices"] == {"actions": [actions], "parameters": [params]}
+    # The policy's own select_action is back once the rollout is over.
+    assert "select_action" not in vars(policy)
+    expected = {"reference": "cpu", "candidate": "cpu"}
+    problem = vla_verify.device_problem(expected, report, "reference")
+    assert (problem is None) is (reported == "cpu")
 
 
 def test_a_side_without_a_side_start_line_is_refused(tmp_path: Path) -> None:
@@ -2545,16 +2615,24 @@ def test_merged_children_have_the_list_one_process_gives() -> None:
     assert reference["onnx_calls"] is None
 
 
-def test_merging_children_on_another_device_is_refused() -> None:
+def test_merged_children_say_the_one_device_their_policies_ran_on_or_none() -> None:
     ns = _script_namespace(CLOSED_LOOP_SCRIPT)
-    reports = {"child-0": _suite_report(TASKS[:2], device="cuda")}
-    with pytest.raises(RuntimeError, match="the children ran on"):
-        ns["merge_reports"](
-            {"side": "reference", "suites": ["libero_spatial"], "render": EGL},
-            {"device": "cpu", "threads_per_child": 1},
-            reports,
-            1.0,
-        )
+    spec = {"side": "reference", "suites": ["libero_spatial", "libero_object"], "render": EGL}
+    start = {"device": "cpu", "threads_per_child": 1}
+    # Asked for the CPU, ran on CUDA: the merged report says where it ran, the host compares.
+    on_cuda = {"child-0": _suite_report(TASKS[:2], device="cuda")}
+    merged = ns["merge_reports"](spec, start, on_cuda, 1.0)
+    assert merged["device"] == "cuda" and merged["requested_device"] == "cpu"
+    mixed = {
+        "child-0": _suite_report(TASKS[:2], device="cuda"),
+        "child-1": _suite_report(TASKS[2:], device="cpu"),
+    }
+    merged = ns["merge_reports"](spec, start, mixed, 1.0)
+    assert merged["device"] is None
+    assert {n: c["device"] for n, c in merged["child_devices"].items()} == {
+        "child-0": "cuda",
+        "child-1": "cpu",
+    }
 
 
 @pytest.mark.parametrize(("threads", "children", "each"), [(16, 4, 4), (9, 4, 2), (3, 4, 1)])
@@ -3255,11 +3333,6 @@ def test_the_rendered_size_is_in_the_key_none_when_not_set(tmp_path: Path) -> No
 def _run_child_argv(tmp_path: Path, monkeypatch, **spec: Any) -> list[list[str]]:
     """run_child with the rendering, LIBERO's config, torch and lerobot-eval faked: the argv
     each lerobot-eval run was given."""
-    ns = _script_namespace(CLOSED_LOOP_SCRIPT)
-    ns["choose_render"] = lambda given: {"variables": {}}
-    ns["write_libero_config"] = lambda directory: str(directory)
-    ns["eval_info_episodes"] = lambda info, seed: []
-    ns["versions"] = lambda: {}
     seen: list[list[str]] = []
 
     def main() -> None:
@@ -3268,9 +3341,23 @@ def _run_child_argv(tmp_path: Path, monkeypatch, **spec: Any) -> list[list[str]]
         Path(out).mkdir(parents=True, exist_ok=True)
         (Path(out) / "eval_info.json").write_text("{}", encoding="utf-8")
 
-    torch = types.SimpleNamespace(set_num_threads=lambda n: None)
     eval_mod = types.ModuleType("lerobot.scripts.lerobot_eval")
     eval_mod.main = main  # type: ignore[attr-defined]
+    _run_child(tmp_path, monkeypatch, eval_mod, observe=False, **spec)
+    return seen
+
+
+def _run_child(
+    tmp_path: Path, monkeypatch, eval_mod: Any, observe: bool = True, **spec: Any
+) -> dict[str, Any]:
+    """run_child of a reference side asked for the CPU, against stand-ins for torch and
+    LeRobot: `eval_mod` is lerobot_eval; its main runs each suite."""
+    ns = _script_namespace(CLOSED_LOOP_SCRIPT)
+    ns["choose_render"] = lambda given: {"variables": {}}
+    ns["write_libero_config"] = lambda directory: str(directory)
+    ns["eval_info_episodes"] = lambda info, seed: []
+    ns["versions"] = lambda: {}
+    torch = types.SimpleNamespace(set_num_threads=lambda n: None)
     scripts = types.ModuleType("lerobot.scripts")
     scripts.lerobot_eval = eval_mod  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "torch", torch)
@@ -3286,8 +3373,10 @@ def _run_child_argv(tmp_path: Path, monkeypatch, **spec: Any) -> list[list[str]]
     monkeypatch.setitem(sys.modules, "lerobot.policies.smolvla", smolvla)
     monkeypatch.setitem(sys.modules, "lerobot.policies.smolvla.modeling_smolvla", modeling)
     ns["seed_episode_noise"] = lambda lerobot_eval, modeling: {"draws": 0}
+    if not observe:
+        ns["observe_policy_device"] = lambda lerobot_eval, seen: None
     monkeypatch.setattr(sys, "argv", list(sys.argv))
-    ns["run_child"](
+    return ns["run_child"](
         {
             "render": None,
             "libero_config_dir": str(tmp_path / "cfg"),
@@ -3303,7 +3392,6 @@ def _run_child_argv(tmp_path: Path, monkeypatch, **spec: Any) -> list[list[str]]
             **spec,
         }
     )
-    return seen
 
 
 def test_a_child_tells_lerobot_eval_the_declared_camera_size(tmp_path: Path, monkeypatch) -> None:

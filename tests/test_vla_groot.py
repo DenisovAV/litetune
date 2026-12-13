@@ -1308,14 +1308,18 @@ def test_a_groot_candidate_child_count_is_bounded_by_ram(monkeypatch):
 
 
 def test_a_groot_candidates_torch_half_is_expected_on_the_cpu(tmp_path):
-    starts = {"reference": {"device": "cuda"}, "candidate": {"device": "cpu"}}
+    ran = {"reference": {"device": "cuda"}, "candidate": {"device": "cpu"}}
     gpu = {"reference": "cuda", "candidate": "cpu"}
-    assert vla_verify.device_problem(gpu, starts) is None
+    assert all(vla_verify.device_problem(gpu, ran[s], s) is None for s in ran)
+    both = {"reference": "cuda", "candidate": "cuda"}
     assert "it is to run on 'cuda'" in (
-        vla_verify.device_problem({"reference": "cuda", "candidate": "cuda"}, starts) or ""
+        vla_verify.device_problem(both, ran["candidate"], "candidate") or ""
     )
     cpu = {"reference": "cpu", "candidate": "cpu"}
-    assert "the reference policy ran on 'cuda'" in (vla_verify.device_problem(cpu, starts) or "")
+    said = vla_verify.device_problem(cpu, ran["reference"], "reference") or ""
+    assert "the reference policy ran on 'cuda'" in said
+    unread = vla_verify.device_problem(cpu, {"device": None, "child_devices": {}}, "reference")
+    assert "did not run on one device it could read" in (unread or "")
     folder, tune, _ = groot_tree(tmp_path)
     need = vla_verify.groot_memory(tune / "policy", folder)
     weights = (tune / "policy" / "model.safetensors").stat().st_size

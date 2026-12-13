@@ -1300,6 +1300,50 @@ def seed_groot_noise(lerobot_eval, groot_n1_7):
     return draw.counted
 
 
+def observe_policy_device(lerobot_eval, seen):
+    """Record where each rollout's policy runs once LeRobot has built it: the device types of its
+    parameters and of the actions its select_action returns. lerobot-eval passes the policy to
+    `rollout` by keyword (lerobot 0.7.0 scripts/lerobot_eval.py:586-602), which calls
+    select_action at :326. `seen` collects {"parameters": set, "actions": set}; a rollout
+    without its policy is refused rather than left unread."""
+    rollout = lerobot_eval.rollout
+
+    def observed_rollout(*args, **kwargs):
+        policy = kwargs.get("policy")
+        if policy is None:
+            raise RuntimeError(
+                "rollout was called without its policy keyword: where the policy runs is unread"
+            )
+        seen["parameters"].update(p.device.type for p in policy.parameters())
+        own = "select_action" in vars(policy)
+        select = policy.select_action
+
+        def select_action(*a, **k):
+            out = select(*a, **k)
+            device = getattr(out, "device", None)
+            if device is not None:
+                seen["actions"].add(device.type)
+            return out
+
+        policy.select_action = select_action
+        try:
+            return rollout(*args, **kwargs)
+        finally:
+            if own:
+                policy.select_action = select
+            else:
+                del policy.select_action
+
+    lerobot_eval.rollout = observed_rollout
+
+
+def observed_device(seen):
+    """The one device a child's policy ran on, its parameters and its actions alike, or None
+    when they were on more than one or none was seen."""
+    devices = set(seen["parameters"]) | set(seen["actions"])
+    return devices.pop() if len(devices) == 1 else None
+
+
 def watch_episodes(lerobot_eval, spec, progress, current=None):
     """Time lerobot-eval's make_env and every rollout, appending a line to `progress` for each.
 
@@ -1772,16 +1816,24 @@ def merge_reports(spec, start, reports, seconds):
     episode order, as one process running every suite lists them."""
     suites = list(spec["suites"])
     names = list(reports)
-    devices = {reports[name]["device"] for name in names}
-    if devices != {start["device"]}:
-        raise RuntimeError(f"the children ran on {sorted(devices)}, the side on {start['device']}")
+    # The device the children's policies ran on, as each observed it (`observed_device`); None
+    # when they disagree or one could not say. The host compares it with the expected one.
+    devices = {str(reports[name]["device"]) for name in names}
     candidate = spec["side"] == "candidate"
     episodes = [episode for name in names for episode in reports[name]["episodes"]]
     episodes.sort(key=lambda e: (suites.index(e["suite"]), e["task_id"], e["episode_index"]))
     return {
         "mode": "rollouts",
         "side": spec["side"],
-        "device": start["device"],
+        "device": reports[names[0]]["device"] if len(devices) == 1 else None,
+        "requested_device": start["device"],
+        "child_devices": {
+            name: {
+                "device": reports[name]["device"],
+                "observed": reports[name].get("observed_devices"),
+            }
+            for name in names
+        },
         "amp": False,
         "tf32": False,
         "render": spec["render"],
@@ -2012,6 +2064,10 @@ def run_child(spec):
         from lerobot.policies.smolvla import modeling_smolvla
 
         noise = seed_episode_noise(lerobot_eval, modeling_smolvla)
+    # Where the policy LeRobot built runs, read off it (`observe_policy_device`): what the child
+    # reports as its device, not the device it was asked for.
+    seen = {"parameters": set(), "actions": set()}
+    observe_policy_device(lerobot_eval, seen)
     current = {"suite": None}
     if spec.get("progress_out"):
         watch_episodes(lerobot_eval, spec, spec["progress_out"], current)
@@ -2056,7 +2112,9 @@ def run_child(spec):
         "side": spec["side"],
         "child": spec.get("child"),
         "units": spec["units"],
-        "device": device,
+        "device": observed_device(seen),
+        "requested_device": device,
+        "observed_devices": {k: sorted(v) for k, v in seen.items()},
         "threads": spec["threads"],
         "render": render,
         "onnx_width": width,
@@ -2743,22 +2801,25 @@ def groot_memory(policy: Path, folder: Path) -> dict[str, int]:
     return {"gpu": held, "ram": held + int(graphs * GROOT_GRAPH_FACTOR)}
 
 
-def device_problem(
-    expected: Mapping[str, str], starts: Mapping[str, Mapping[str, Any] | None]
-) -> str | None:
-    """Why the sides' devices cannot be measured as they ran, or None: a side whose policy ran
-    on another device than the one its candidate's device class gives it (`expected`, from
-    `reference_device_for`), a reused reference included. A GR00T candidate's torch half runs no
-    model arithmetic (its four graphs do, in LiteRT), so it is expected on the CPU."""
-    for side, start in starts.items():
-        if start is None:
-            continue
-        if start.get("device") != expected.get(side):
-            return (
-                f"the {side} policy ran on {start.get('device')!r}, and it is to run on "
-                f"{expected.get(side)!r}: the reference runs on the candidate's device class "
-                f"(expected {dict(expected)})"
-            )
+def device_problem(expected: Mapping[str, str], report: Mapping[str, Any], side: str) -> str | None:
+    """Why a side's device cannot be measured as it ran, or None: its policy ran, as the
+    children read it off the policy LeRobot built (`observe_policy_device`), on another device
+    than the one its candidate's device class gives it (`expected`, from `reference_device_for`),
+    or the children could not say one device. A reused reference's report is read the same way.
+    A GR00T candidate's torch half runs no model arithmetic (its four graphs do, in LiteRT), so
+    it is expected on the CPU."""
+    ran = report.get("device")
+    if ran is None:
+        return (
+            f"the {side} side's policy did not run on one device it could read: "
+            f"{report.get('child_devices')!r}"
+        )
+    if ran != expected.get(side):
+        return (
+            f"the {side} policy ran on {ran!r} (read off its parameters and actions), and it is "
+            f"to run on {expected.get(side)!r}: the reference runs on the candidate's device "
+            f"class (expected {dict(expected)})"
+        )
     return None
 
 
@@ -3934,7 +3995,7 @@ def _cache_reference(
         reference_run["cache_note"] = f"not cached: {problem}"
         return
     try:
-        fields = key_fields(str(start.get("device")))
+        fields = key_fields(str(run.report.get("device")))
     except (OSError, VlaError) as exc:
         logger.exception("could not compute the reference's cache key")
         reference_run["cache_note"] = f"not cached: no cache key: {type(exc).__name__}: {exc}"
@@ -4241,6 +4302,16 @@ def _closed_loop(
                 starts[side] = dict(cached["side_start"])
                 devices[side] = _picked(starts[side], DEVICE_FIELDS)
                 renderers[side] = _picked(starts[side], RENDERER_FIELDS)
+                devices[side] = {
+                    **(devices[side] or {}),
+                    "device": sides[side].report.get("device"),
+                    "requested_device": sides[side].report.get("requested_device"),
+                }
+                wrong_device = device_problem(expected_devices, sides[side].report, side)
+                if wrong_device is not None:
+                    manifest["closed_loop"] = closed_failed(side=side, reason=wrong_device)
+                    state.add(Check.failed(DEVICE_CHECK, f"{side}: {wrong_device}"))
+                    return finish(Status.FAILED_HARNESS)
                 events.note(
                     f"reference reused from {reference_run['cache_path']} (made "
                     f"{cached['produced'].get('at')} on {cached['produced'].get('host')})"
@@ -4280,7 +4351,15 @@ def _closed_loop(
             devices[side] = _picked(starts[side], DEVICE_FIELDS)
             renderers[side] = _picked(starts[side], RENDERER_FIELDS)
             run = sides[side]
-            wrong_device = device_problem(expected_devices, starts)
+            wrong_device = None
+            if run.failure is None:
+                # Where the policy LeRobot built ran, as the children read it, not as asked.
+                devices[side] = {
+                    **(devices[side] or {}),
+                    "device": run.report.get("device"),
+                    "requested_device": run.report.get("requested_device"),
+                }
+                wrong_device = device_problem(expected_devices, run.report, side)
             if wrong_device is not None:
                 manifest["closed_loop"] = closed_failed(
                     side=side, reason=wrong_device, run_failure=run.failure
