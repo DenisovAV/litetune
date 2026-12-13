@@ -2327,24 +2327,33 @@ class _OnDevice:
 
 
 class _FakePolicy:
-    """A built policy whose parameters and actions sit on `params` and `actions`."""
+    """A built policy whose parameters and actions sit on `params` and `actions`; None for no
+    parameters, or for actions that carry no device."""
 
-    def __init__(self, params: str, actions: str) -> None:
+    def __init__(self, params: str | None, actions: str | None) -> None:
         self.params, self.actions = params, actions
 
     def parameters(self) -> list[_OnDevice]:
-        return [_OnDevice(self.params), _OnDevice(self.params)]
+        return [] if self.params is None else [_OnDevice(self.params), _OnDevice(self.params)]
 
-    def select_action(self, observation: Any) -> _OnDevice:
-        return _OnDevice(self.actions)
+    def select_action(self, observation: Any) -> Any:
+        return [0.0] if self.actions is None else _OnDevice(self.actions)
 
 
 @pytest.mark.parametrize(
     ("params", "actions", "reported"),
-    [("cuda", "cuda", "cuda"), ("cpu", "cpu", "cpu"), ("cpu", "cuda", None)],
+    [
+        ("cuda", "cuda", "cuda"),
+        ("cpu", "cpu", "cpu"),
+        ("cpu", "cuda", None),
+        # Either source unread: the other alone does not say where the policy ran.
+        (None, "cpu", None),
+        ("cpu", None, None),
+    ],
+    ids=["cuda", "cpu", "disagree", "no-parameters", "action-without-device"],
 )
 def test_a_child_reports_the_device_its_built_policy_ran_on(
-    tmp_path: Path, monkeypatch, params: str, actions: str, reported: str | None
+    tmp_path: Path, monkeypatch, params: str | None, actions: str | None, reported: str | None
 ) -> None:
     policy = _FakePolicy(params, actions)
 
@@ -2364,7 +2373,10 @@ def test_a_child_reports_the_device_its_built_policy_ran_on(
     # Asked for the CPU; the report says where the policy LeRobot built ran.
     assert report["requested_device"] == "cpu"
     assert report["device"] == reported
-    assert report["observed_devices"] == {"actions": [actions], "parameters": [params]}
+    assert report["observed_devices"] == {
+        "actions": [actions] if actions else [],
+        "parameters": [params] if params else [],
+    }
     # The policy's own select_action is back once the rollout is over.
     assert "select_action" not in vars(policy)
     expected = {"reference": "cpu", "candidate": "cpu"}

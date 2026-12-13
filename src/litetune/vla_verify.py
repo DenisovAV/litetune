@@ -1338,10 +1338,13 @@ def observe_policy_device(lerobot_eval, seen):
 
 
 def observed_device(seen):
-    """The one device a child's policy ran on, its parameters and its actions alike, or None
-    when they were on more than one or none was seen."""
-    devices = set(seen["parameters"]) | set(seen["actions"])
-    return devices.pop() if len(devices) == 1 else None
+    """The one device a child's policy ran on: read from both its parameters and its actions,
+    and the same in both. None when either was not read (a policy with no parameters, actions
+    with no device) or they name more than one device."""
+    parameters, actions = set(seen["parameters"]), set(seen["actions"])
+    if len(parameters) != 1 or parameters != actions:
+        return None
+    return parameters.pop()
 
 
 def watch_episodes(lerobot_eval, spec, progress, current=None):
