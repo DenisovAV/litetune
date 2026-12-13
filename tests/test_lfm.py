@@ -116,7 +116,7 @@ def test_the_three_rules_differ_in_names_and_template_alone():
     shared = {
         k: v
         for k, v in rules["lfm2.5"].as_dict().items()
-        if k not in ("family", "required_flags", "canonical_template")
+        if k not in ("family", "required_flags", "canonical_template", "prompt_opens_reasoning")
     }
     for family, rule in rules.items():
         mine = rule.as_dict()
@@ -169,26 +169,13 @@ def test_the_targets_reason_names_what_all_linear_reaches_and_leaves():
 # ---------------------------------------------------------------------------
 
 
-def test_the_packaged_lfm2_template_is_litert_lms_byte_for_byte():
-    raw = Path(models.packaged_template(models.LFM2_CANONICAL_TEMPLATE)).read_bytes()
-    header, found, body = raw.partition(models.CANONICAL_HEADER_END.encode("utf-8"))
-    assert found
-    assert body == LITERT_LFM2.encode("utf-8")
-    sha256 = hashlib.sha256(body).hexdigest()
-    assert models.CANONICAL_TEMPLATES[models.LFM2_CANONICAL_TEMPLATE] == sha256
-    assert _git_blob(body) == "7025b0189d946d693811095167b15bda54e580ba"
-    said = header.decode("utf-8")
-    for fact in (
-        "https://github.com/google-ai-edge/LiteRT-LM",
-        "tag v0.20.0",
-        "95df4c2a932b4917ace66fcfef6c154e8d2a6699",
-        "models/lfm2/chat_template.jinja",
-        "7025b0189d946d693811095167b15bda54e580ba",
-        sha256,
-    ):
-        assert fact in said, fact
-    assert _render(said + "-#}", [], True) == {"text": ""}
-    assert models.canonical_template_text(models.LFM2_CANONICAL_TEMPLATE) == raw.decode("utf-8")
+def test_the_upstream_lfm2_template_is_litert_lms_v0_20_0_file():
+    """What every packed LFM template is edited from (`CANONICAL_EDITS`)."""
+    assert _git_blob(LITERT_LFM2.encode("utf-8")) == "7025b0189d946d693811095167b15bda54e580ba"
+    sha256 = hashlib.sha256(LITERT_LFM2.encode("utf-8")).hexdigest()
+    assert sha256 == "9a9e26c49f13fc5fd4db9e0e01f68d728d3a2605cb0335e990eb115eca7c0366"
+    for name in (models.LFM2_CANONICAL_TEMPLATE, *EDITED_LFM):
+        assert models.CANONICAL_EDITS[name][0] == sha256, name
 
 
 def test_litert_lms_lfm2_template_renders_single_turns_as_lfm25s_own(tmp_path):
@@ -267,7 +254,11 @@ OWN = {
     ),
 }
 SPECIAL = {"bos_token": "<|startoftext|>", "eos_token": "<|im_end|>"}
-EDITED_LFM = (models.LFM2_TOOL_LIST_CANONICAL_TEMPLATE, models.LFM2_THINK_CANONICAL_TEMPLATE)
+EDITED_LFM = (
+    models.LFM2_CANONICAL_TEMPLATE,
+    models.LFM2_TOOL_LIST_CANONICAL_TEMPLATE,
+    models.LFM2_THINK_CANONICAL_TEMPLATE,
+)
 
 
 def _body(name: str) -> str:
@@ -288,7 +279,7 @@ def test_each_checkpoints_own_template_is_pinned_as_the_fixture_holds_it(fixture
 def test_every_pinned_lfm_template_has_its_fixture():
     pinned = {
         digest: canonical
-        for canonical in (models.LFM2_CANONICAL_TEMPLATE, *EDITED_LFM)
+        for canonical in EDITED_LFM
         for digest in models.CANONICAL_UPSTREAM[canonical]
     }
     assert pinned == {digest: canonical for digest, canonical, _ in OWN.values()}
@@ -372,7 +363,6 @@ def test_unedited_litert_lm_template_differs_from_lfm25_2_6bs_own_on_the_think_p
 def test_an_edited_lfm2_template_is_litert_lms_with_exactly_its_listed_edits(name):
     upstream_sha, edits = models.CANONICAL_EDITS[name]
     assert hashlib.sha256(LITERT_LFM2.encode("utf-8")).hexdigest() == upstream_sha
-    assert upstream_sha == models.CANONICAL_TEMPLATES[models.LFM2_CANONICAL_TEMPLATE]
     edited = LITERT_LFM2
     for text, replacement in edits:
         assert edited.count(text) == 1, text
@@ -400,7 +390,7 @@ def test_an_edited_lfm2_template_holds_every_conversation(name):
     assert _breaks(_body(name)) == ([], [])
 
 
-@pytest.mark.parametrize("name", [models.LFM2_CANONICAL_TEMPLATE, *EDITED_LFM])
+@pytest.mark.parametrize("name", EDITED_LFM)
 def test_no_lfm_template_holds_the_text_that_makes_the_exporter_declare_a_thought_channel(name):
     """The exporter declares a `thought` channel for a template whose text holds
     `<think>`; with it litert-lm 0.20.0 put LFM2.5-2.6B's reply after its prompt's
@@ -420,9 +410,38 @@ def test_the_think_template_opens_a_think_block_the_reply_closes():
     )
     assert prompt["text"].endswith("<|im_start|>assistant\n<think>")
     assert metrics.strip_reasoning("steps</think>card_arrival") == "card_arrival"
-    # A tuned run answers inside the opened block, with no closing marker: scored as written.
+    # A tuned run answers inside the opened block, with no closing marker: scored as
+    # written, and counted as reasoning that never closed, because the prompt opened it.
     assert metrics.strip_reasoning("card_arrival") == "card_arrival"
+    assert metrics.reasoning_unclosed("card_arrival", prompt_opened=True)
     assert not metrics.reasoning_unclosed("card_arrival")
+    assert not metrics.reasoning_unclosed("steps</think>card_arrival", prompt_opened=True)
+    assert not metrics.carries_reasoning("card_arrival")
+
+
+def test_only_the_2_6b_rule_says_its_prompt_opens_reasoning():
+    opened = {r.family for r in models.RULES if r.prompt_opens_reasoning}
+    assert opened == {"lfm2.5-2.6b"}
+    assert identify("LiquidAI/LFM2.5-2.6B").as_dict()["prompt_opens_reasoning"] is True
+    assert "prompt_opens_reasoning" not in identify("LiquidAI/LFM2.5-350M").as_dict()
+
+
+def test_verify_counts_a_2_6b_generation_without_a_closing_marker_as_unclosed():
+    from types import SimpleNamespace
+
+    from litetune import verify
+
+    point = SimpleNamespace(
+        generations=[
+            SimpleNamespace(ok=True, text="card_arrival"),
+            SimpleNamespace(ok=True, text="r</think>card_arrival"),
+        ]
+    )
+    opened = verify._reasoning_record(point, prompt_opened=True)
+    assert opened["generations_with_unclosed_reasoning"] == 1
+    assert opened["generations_with_reasoning"] == 1
+    other = verify._reasoning_record(point)
+    assert other["generations_with_unclosed_reasoning"] == 0
 
 
 def test_the_fake_transformers_renders_a_generation_block_as_its_body(tmp_path):
@@ -635,21 +654,21 @@ def test_the_lfm_rule_exports_attention_slots_and_refuses_mlp_slots():
 # ---------------------------------------------------------------------------
 
 
-def _own(messages: list, **context: object) -> str:
-    """LFM2.5's own template as the conftest fake of transformers 5.16.1 renders it,
-    the BOS left to the runtime as on the bundle's side."""
+def _own(messages: list, template: str = LFM25, **context: object) -> str:
+    """A checkpoint's own template as the conftest fake of transformers 5.16.1 renders
+    it, the BOS left to the runtime as on the bundle's side."""
     from conftest import _FAKE_TRANSFORMERS
 
     namespace: dict = {
         "__name__": "fake_transformers",
-        "_TEMPLATE": LFM25,
+        "_TEMPLATE": template,
         "_LOADS": "",
         "_RAISE": "",
         "_SPECIAL": {},
         "_ADD_BOS": False,
     }
     exec(compile(_FAKE_TRANSFORMERS, "fake_transformers.py", "exec"), namespace)
-    return namespace["_compiled"](LFM25).render(
+    return namespace["_compiled"](template).render(
         messages=messages, bos_token="", add_generation_prompt=True, **context
     )
 
@@ -663,11 +682,92 @@ def _parts(messages: list) -> list:
     ]
 
 
-def _both(messages: list) -> tuple[str, str | None]:
-    return _own(messages), _render(LITERT_LFM2, _parts(messages), True).get("text")
+def _both(messages: list, fixture: str = "lfm2.5-350m-9921cd4") -> tuple[str, str | None]:
+    """The checkpoint's own rendering and its rule's packed template's, as the runtime
+    hands the template a conversation (each message's text as parts)."""
+    _, canonical, _ = OWN[fixture]
+    own = _own(messages, _fixture(f"{fixture}.chat_template.jinja"))
+    return own, _render(_body(canonical), _parts(messages), True).get("text")
 
 
-def test_plain_conversations_render_alike_turn_after_turn():
+# A conversation with a call whose arguments take every shape the checkpoints' own
+# templates write differently from LiteRT-LM's, the call's response, and the next turn.
+TOOL_CONVERSATION = [
+    {"role": "user", "content": "q"},
+    {
+        "role": "assistant",
+        "content": "calling",
+        "tool_calls": [
+            {
+                "function": {
+                    "name": "f",
+                    "arguments": {
+                        "b": "it's \\ x\ny",
+                        "a": 1,
+                        "c": True,
+                        "n": None,
+                        "x": 1.5,
+                        "d": [1, "two"],
+                        "e": {"k": "v", "z": 2},
+                    },
+                }
+            },
+            {"function": {"name": "g", "arguments": {}}},
+        ],
+    },
+    {"role": "tool", "content": "ok"},
+    {"role": "user", "content": "q2"},
+]
+# Whose own template writes that history as its rule's packed template does.
+TOOL_HISTORY_ALIKE = ("lfm2.5-350m-9921cd4", "lfm2-700m-86f49fc", "lfm2.5-2.6b-7141b56")
+
+
+@pytest.mark.parametrize("fixture", TOOL_HISTORY_ALIKE)
+def test_a_tool_call_its_response_and_the_next_turn_render_as_the_checkpoints_own(fixture):
+    own, canonical = _both(TOOL_CONVERSATION, fixture)
+    assert own == canonical
+    assert "calling<|tool_call_start|>[f(b='it\\'s \\\\ x\\ny', a=1, c=True, n=None, x=1.5" in own
+    assert "g()]<|tool_call_end|>" in own
+
+
+def test_lfm2s_packed_template_writes_a_tool_response_in_lfm2s_markers():
+    _, canonical = _both(TOOL_CONVERSATION, "lfm2-700m-86f49fc")
+    assert "<|im_start|>tool\n<|tool_response_start|>ok<|tool_response_end|><|im_end|>" in canonical
+    _, canonical = _both(TOOL_CONVERSATION)
+    assert "<|im_start|>tool\nok<|im_end|>" in canonical
+
+
+@pytest.mark.parametrize(
+    "fixture", ["lfm2.5-230m-40cb2ad", "lfm2.5-1.2b-jp-58ef35c", "lfm2.5-1.2b-jp-202606-52b8b44"]
+)
+def test_the_tool_history_that_still_differs_is_what_the_reasons_say(fixture):
+    """LFM2.5-230M's own writes a string argument unescaped and a list Python-style;
+    LFM2.5-1.2B-JP's and -JP-202606's write no calls at all."""
+    own, canonical = _both(TOOL_CONVERSATION, fixture)
+    assert own != canonical
+    if fixture == "lfm2.5-230m-40cb2ad":
+        assert "b='it's \\ x\ny'" in own and "d=[1, 'two']" in own
+        assert (
+            own.replace("b='it's \\ x\ny'", "b='it\\'s \\\\ x\\ny'").replace(
+                "d=[1, 'two']", 'd=[1, "two"]'
+            )
+            == canonical
+        )
+    else:
+        assert "<|tool_call_start|>" not in own
+    reason = identify(f"LiquidAI/{NAMES[fixture]}").required_flags[0].reason
+    assert NAMES[fixture] in reason.split("Past the first turn")[-1]
+
+
+NAMES = {
+    "lfm2.5-230m-40cb2ad": "LFM2.5-230M",
+    "lfm2.5-1.2b-jp-58ef35c": "LFM2.5-1.2B-JP",
+    "lfm2.5-1.2b-jp-202606-52b8b44": "LFM2.5-1.2B-JP-202606",
+}
+
+
+@pytest.mark.parametrize("fixture", list(OWN))
+def test_plain_conversations_render_alike_turn_after_turn(fixture):
     for messages in (
         [
             {"role": "user", "content": "q1"},
@@ -681,45 +781,61 @@ def test_plain_conversations_render_alike_turn_after_turn():
             {"role": "user", "content": "q2"},
         ],
     ):
-        own, canonical = _both(messages)
+        own, canonical = _both(messages, fixture)
         assert own == canonical
 
 
-def test_an_earlier_reply_keeps_its_think_block_where_lfm25s_own_drops_it():
-    """The checkpoint's template drops the think block of every reply but the last;
-    LiteRT-LM's keeps it, which is what keeps each rendering a prefix of the next."""
-    messages = [
-        {"role": "user", "content": "q1"},
-        {"role": "assistant", "content": "<think>r</think>a1"},
-        {"role": "user", "content": "q2"},
-        {"role": "assistant", "content": "a2"},
-        {"role": "user", "content": "q3"},
-    ]
-    own, canonical = _both(messages)
+THINKING_CONVERSATION = [
+    {"role": "user", "content": "q1"},
+    {"role": "assistant", "content": "<think>r</think>a1"},
+    {"role": "user", "content": "q2"},
+    {"role": "assistant", "content": "a2"},
+    {"role": "user", "content": "q3"},
+]
+
+
+@pytest.mark.parametrize(
+    "fixture",
+    ["lfm2.5-350m-9921cd4", "lfm2.5-230m-40cb2ad", "lfm2.5-1.2b-jp-58ef35c", "lfm2.5-2.6b-7141b56"],
+)
+def test_an_earlier_reply_keeps_its_think_block_where_the_checkpoints_own_drops_it(fixture):
+    """Their own templates drop the think block of an earlier reply; the packed one
+    keeps it, which is what keeps each rendering a prefix of the next."""
+    own, canonical = _both(THINKING_CONVERSATION, fixture)
     assert "<think>r</think>a1" not in own and "a1<|im_end|>" in own
     assert canonical is not None and "<think>r</think>a1" in canonical
+    reason = identify(f"LiquidAI/{CHECKPOINT[fixture]}").required_flags[0].reason
+    assert "think block" in reason.split("Past the first turn")[-1]
 
 
-def test_a_reply_with_tool_calls_renders_otherwise():
-    """Content before the calls and Python-style arguments in the checkpoint's own;
-    calls first, JSON arguments sorted by name and a tool response in brackets in
-    LiteRT-LM's."""
+def test_a_2_6b_reply_that_reasoned_after_the_prompts_think_keeps_its_reasoning():
+    """LFM2.5-2.6B's reply begins after the `<think>` its prompt ends with, so its text
+    holds the reasoning and a `</think>`: the packed template keeps both in a later
+    turn; the checkpoint's own keeps them only for a reply after the last user turn."""
     messages = [
-        {"role": "user", "content": "q"},
-        {
-            "role": "assistant",
-            "content": "calling",
-            "tool_calls": [{"function": {"name": "f", "arguments": {"b": "it's", "a": 1}}}],
-        },
-        {"role": "tool", "content": "ok"},
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "content": "r</think>a1"},
         {"role": "user", "content": "q2"},
     ]
-    own, canonical = _both(messages)
-    assert "calling<|tool_call_start|>[f(b='it\\'s', a=1)]<|tool_call_end|>" in own
-    assert "<|im_start|>tool\nok<|im_end|>" in own
+    own, canonical = _both(messages, "lfm2.5-2.6b-7141b56")
+    assert "<|im_start|>assistant\na1<|im_end|>" in own
     assert canonical is not None
-    assert '<|tool_call_start|>[f(a=1, b="it\'s")]<|tool_call_end|>calling' in canonical
-    assert "<|im_start|>tool\n[ok]<|im_end|>" in canonical
+    assert "<|im_start|>assistant\nr</think>a1<|im_end|>" in canonical
+    assert canonical.endswith("<|im_start|>assistant\n<think>")
+
+
+CHECKPOINT = {
+    "lfm2.5-350m-9921cd4": "LFM2.5-350M",
+    "lfm2.5-230m-40cb2ad": "LFM2.5-230M",
+    "lfm2.5-1.2b-jp-58ef35c": "LFM2.5-1.2B-JP",
+    "lfm2.5-2.6b-7141b56": "LFM2.5-2.6B",
+}
+
+
+def test_lfm2s_own_templates_keep_an_earlier_think_block_as_the_packed_one_does():
+    for fixture in ("lfm2-700m-86f49fc", "lfm2.5-1.2b-jp-202606-52b8b44"):
+        own, canonical = _both(THINKING_CONVERSATION, fixture)
+        assert own == canonical, fixture
 
 
 # The keys `ModelRules.as_dict` gave at ccf6edd (main before this branch), for every
@@ -856,3 +972,21 @@ def test_a_composite_flag_turned_off_is_taken(flag):
 def test_other_families_may_still_pass_the_composite_flags():
     plan = plan_export("Qwen/Qwen3-0.6B", ("--apply_gpu_composites=True",), ("dynamic_wi8_afp32",))
     assert plan.usable
+
+
+@pytest.mark.parametrize("model", list(CLAIMED))
+def test_each_rules_reason_names_every_checkpoint_whose_template_it_takes_unrecorded(model):
+    """The reason names every owner `CANONICAL_UPSTREAM` accepts a template from, not
+    one of them."""
+    import re
+
+    rules = identify(model)
+    reason = rules.required_flags[0].reason
+    owners = {
+        owner
+        for said in models.CANONICAL_UPSTREAM[rules.canonical_template].values()
+        for owner in re.findall(r"LiquidAI/[A-Za-z0-9.\-]+(?=')", said)
+    }
+    assert model in owners
+    for owner in owners:
+        assert owner in reason, owner

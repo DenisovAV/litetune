@@ -415,6 +415,11 @@ class ModelRules:
     # scoring then goes an Engine per option (`decision_verify.METHOD_FRESH_ENGINE`),
     # as for a family with an `engine_per_prompt_reason`.
     rewind_refused_reason: str = ""
+    # Whether this family's packed template ends every generation prompt by opening
+    # a think block (LFM2.5-2.6B's): a generation that never writes the closing
+    # marker then never closed it, and verify counts it as unclosed reasoning
+    # (`metrics.reasoning_unclosed`). Scoring is the same either way.
+    prompt_opens_reasoning: bool = False
 
     # The largest per-token difference, in nats, a decision's float twin may
     # have from the reference, for a family whose float32 bundle is measured
@@ -489,6 +494,7 @@ class ModelRules:
                     ("lora_targets_reason", self.lora_targets_reason),
                     ("lora_attention_names", list(self.lora_attention_names)),
                     ("rewind_refused_reason", self.rewind_refused_reason),
+                    ("prompt_opens_reasoning", self.prompt_opens_reasoning),
                 )
                 if value
             },
@@ -826,8 +832,9 @@ MINICPM5_CANONICAL_TEMPLATE = "litert-lm-v0.18.0-minicpm5-litetune.jinja"
 QWEN35_CANONICAL_TEMPLATE = "litert-lm-v0.18.0-qwen3_5-litetune.jinja"
 """LiteRT-LM v0.18.0's `models/qwen3_5/chat_template.jinja` with `CANONICAL_EDITS`' edits."""
 
-LFM2_CANONICAL_TEMPLATE = "litert-lm-v0.20.0-lfm2.jinja"
-"""LiteRT-LM v0.20.0's `models/lfm2/chat_template.jinja`, as packaged here.
+LFM2_CANONICAL_TEMPLATE = "litert-lm-v0.20.0-lfm2-litetune.jinja"
+"""LiteRT-LM v0.20.0's `models/lfm2/chat_template.jinja` with `CANONICAL_EDITS`' edits:
+a conversation's tool history written as LFM2.5's own templates write it.
 
 From v0.20.0 rather than v0.18.0, the tag the other packaged templates come from:
 v0.20.0's reads `messages[0]` only when there is one (LiteRT-LM d3bcc69c, "guard
@@ -853,19 +860,92 @@ CANONICAL_TEMPLATES = {
     QWEN3_CANONICAL_TEMPLATE: "4315c96833e8b2a21b878d70e8d2f6415416d5e23ed8ee0ae0a111a540d844f7",
     MINICPM5_CANONICAL_TEMPLATE: "4ef4aad4540889fa9904246ac89261940ac3c9d397c85a4aaeec2c6be5f81d8d",
     QWEN35_CANONICAL_TEMPLATE: "a25cb17845462872f17aee8f7debdc26b40ee8d155f2c499f38a3a4721e8f6d7",
-    LFM2_CANONICAL_TEMPLATE: "9a9e26c49f13fc5fd4db9e0e01f68d728d3a2605cb0335e990eb115eca7c0366",
+    LFM2_CANONICAL_TEMPLATE: ("32028bdf07548adcce08cc49daae860ae2a600c3df2b14b978bcb4453a131287"),
     LFM2_TOOL_LIST_CANONICAL_TEMPLATE: (
-        "e0771a4427586bf2a6cf8612ea3ca677371cec9bf544d66b4cf52ae7fdcc6648"
+        "c3a7386e5986310037a8a786966e750ff015e63d85a8a56ee650b51bd2306673"
     ),
     LFM2_THINK_CANONICAL_TEMPLATE: (
-        "ba93c3a937e2a855258d62ccca3f481cdfa514e152441720c0cb1d0deabbb7a0"
+        "6df5d2e024004810aa7375c7bb1e08a0e1997cf8821b4bfef33d5a8ef7d20e22"
     ),
 }
 
+# The edits that make a packaged LFM template write a conversation's tool history as
+# the checkpoints' own templates write it (LFM2.5-350M at 9921cd4, LFM2-700M at
+# 86f49fc, LFM2.5-2.6B at 7141b56): a call's arguments Python-style, in the order
+# given, a string quoted and escaped, true, false and none as `True`, `False` and
+# `None`; the reply's text before its calls; a tool's response as it was given, in
+# LFM2's markers for the `lfm2` rule. LiteRT-LM renders a conversation's history again
+# from the bundle's template on every message, so this is what the model is shown.
+# `== none` because LiteRT-LM replaces MiniJinja's `none` test with "is undefined"
+# (`template_checks.runtime_environment`). Rendered against the pinned templates in
+# tests/test_lfm.py.
+_LFM2_FORMAT_ARGS = (
+    ("{%- macro render_tool_calls(tool_calls) -%}"),
+    (
+        "{%- macro format_arg_value(arg_value) -%}\n"
+        "    {%- if arg_value is string -%}\n"
+        '        {{- "\'" + (arg_value | replace("\\\\", "\\\\\\\\") | replace("\'", "'
+        '\\\\\'") | replace("\\n", "\\\\n") | replace("\\r", "\\\\r")) + "\'" -}}\n'
+        "    {%- elif arg_value is true -%}\n"
+        "        {{- 'True' -}}\n"
+        "    {%- elif arg_value is false -%}\n"
+        "        {{- 'False' -}}\n"
+        "    {%- elif arg_value == none -%}\n"
+        "        {{- 'None' -}}\n"
+        "    {%- elif arg_value is mapping or arg_value is iterable -%}\n"
+        "        {{- arg_value | tojson -}}\n"
+        "    {%- else -%}\n"
+        "        {{- arg_value | string -}}\n"
+        "    {%- endif -%}\n"
+        "{%- endmacro -%}\n"
+        "\n"
+        "{%- macro render_tool_calls(tool_calls) -%}"
+    ),
+)
+_LFM2_ARGS_IN_ORDER = (
+    (
+        "            {%- for arg_name, arg_value in func_args | dictsort -%}\n"
+        "                {%- set args_ns.arg_strings = args_ns.arg_strings + [arg_name "
+        "+ '=' + (arg_value | tojson)] -%}"
+    ),
+    (
+        "            {%- for arg_name, arg_value in func_args | items -%}\n"
+        "                {%- set args_ns.arg_strings = args_ns.arg_strings + [arg_name "
+        "+ '=' + format_arg_value(arg_value)] -%}"
+    ),
+)
+_LFM2_TEXT_BEFORE_CALLS = (
+    (
+        "        {%- if message['tool_calls'] -%}\n"
+        "            {{- render_tool_calls(message['tool_calls']) -}}\n"
+        "        {%- endif -%}\n"
+        "        {{- format_content(message['content']) -}}"
+    ),
+    (
+        "        {{- format_content(message['content']) -}}\n"
+        "        {%- if message['tool_calls'] -%}\n"
+        "            {{- render_tool_calls(message['tool_calls']) -}}\n"
+        "        {%- endif -%}"
+    ),
+)
+_LFM2_TOOL_RESPONSE = (
+    ("{{- '<|im_start|>tool\\n' + format_tool_content(message['content']) + '<|im_end|>\\n' -}}"),
+    ("{{- '<|im_start|>tool\\n' + format_content(message['content']) + '<|im_end|>\\n' -}}"),
+)
+_LFM2_TOOL_RESPONSE_MARKED = (
+    ("{{- '<|im_start|>tool\\n' + format_tool_content(message['content']) + '<|im_end|>\\n' -}}"),
+    (
+        "{{- '<|im_start|>tool\\n<|tool_response_start|>' + format_content(message['con"
+        "tent']) + '<|tool_response_end|><|im_end|>\\n' -}}"
+    ),
+)
+_LFM2_HISTORY = (_LFM2_FORMAT_ARGS, _LFM2_ARGS_IN_ORDER, _LFM2_TEXT_BEFORE_CALLS)
+
 # The edits a packaged canonical template makes to the upstream file, as
 # (sha256 of the upstream file, ((text, replacement), ...)): each text occurs
-# once and is replaced in order. Each makes the template render a single turn
-# as the family's own checkpoint template does, which upstream's does not --
+# once and is replaced in order. Each makes the template render a single turn, or
+# for LFM a conversation's tool history, as the family's own checkpoint template
+# does, which upstream's does not --
 # tests/test_template_checks.py renders both before and after, and checks that
 # these edits applied to the upstream fixture give the packaged text.
 CANONICAL_EDITS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
@@ -937,6 +1017,8 @@ CANONICAL_EDITS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
                 "{%- set tools_block = 'List of tools: <|tool_list_start|>[' + "
                 "(tools_ns.tool_strings | join(', ')) + ']<|tool_list_end|>' -%}",
             ),
+            *_LFM2_HISTORY,
+            _LFM2_TOOL_RESPONSE_MARKED,
         ),
     ),
     # LFM2.5-2.6B's own template ends its generation prompt with `<think>`, with
@@ -957,7 +1039,15 @@ CANONICAL_EDITS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
                 "{%- if add_generation_prompt -%}\n"
                 "    {{- '<|im_start|>assistant\\n' + '<' + 'think>' -}}",
             ),
+            *_LFM2_HISTORY,
+            _LFM2_TOOL_RESPONSE,
         ),
+    ),
+    # LFM2.5's own templates write a conversation's tool history otherwise than
+    # LiteRT-LM's (`_LFM2_HISTORY`).
+    LFM2_CANONICAL_TEMPLATE: (
+        "9a9e26c49f13fc5fd4db9e0e01f68d728d3a2605cb0335e990eb115eca7c0366",
+        (*_LFM2_HISTORY, _LFM2_TOOL_RESPONSE),
     ),
 }
 
@@ -1257,6 +1347,11 @@ _QWEN35_TEMPLATE_REASON = (
 # Sourced: the fixtures `lfm2.5-350m-9921cd4.chat_template.jinja`,
 # `lfm2.5-230m-40cb2ad`, `lfm2.5-1.2b-jp-58ef35c` and
 # `litert-lm-v0.20.0-lfm2.chat_template.jinja`, rendered in tests/test_lfm.py.
+_LFM2_HISTORY_SAID = (
+    "a reply's tool calls after its text, their arguments Python-style in the order given, and "
+    "a tool's response as given"
+)
+
 _LFM2_TEMPLATE_REASON = (
     "The chat templates of LFM2.5-230M, -350M, -1.2B-Instruct and -1.2B-Thinking read each "
     "message with `.get()`, which LiteRT-LM's MiniJinja does not take on a message, so behind "
@@ -1264,19 +1359,21 @@ _LFM2_TEMPLATE_REASON = (
     "renders behind it as through transformers. LiteRT-LM v0.20.0 publishes its own LFM2 "
     "template (models/lfm2/chat_template.jinja), which reads a list of parts, renders every "
     "single-turn case checked -- tools included -- as each of these checkpoints' own renders "
-    "it through transformers, and holds a conversation. litetune packages it unchanged as "
-    f"{LFM2_CANONICAL_TEMPLATE}, its sha256 pinned. Like the checkpoint's own it prints the "
+    "it through transformers, and holds a conversation. litetune packages it with four edits "
+    f"that write a conversation's tool history as LFM2.5-350M's own does ({_LFM2_HISTORY_SAID}) "
+    f"as {LFM2_CANONICAL_TEMPLATE}, its sha256 pinned. Like the checkpoint's own it prints the "
     "BOS, so the exporter writes `<|startoftext|>` as the bundle's start token. Past the "
-    "first turn LiteRT-LM's and LFM2.5-350M's part (tests/test_lfm.py; the others were "
-    "compared on single turns alone): an earlier reply keeps its think block in "
-    "LiteRT-LM's and loses it in the checkpoint's, which is what lets each rendering of a "
-    "conversation begin with the one before, and a reply with tool calls puts the calls first, "
-    "writes their arguments as JSON sorted by name and brackets a tool response, where the "
-    "checkpoint's puts its text first and writes Python-style arguments in their order. "
+    "first turn the two part (tests/test_lfm.py): an earlier reply keeps its think block in "
+    "the bundle's template and loses it in every one of these checkpoints' own, which is what "
+    "lets each rendering of a conversation begin with the one before; LFM2.5-230M's own writes "
+    "a string argument unescaped and a list argument Python-style, and LFM2.5-1.2B-JP's writes "
+    "no tool calls at all, where the bundle's writes them as LFM2.5-350M's, -1.2B-Instruct's "
+    "and -1.2B-Thinking's own do. "
 ) + _canonical_said(
     "that template",
     "it",
-    "LiquidAI/LFM2.5-350M",
+    "LiquidAI/LFM2.5-350M, LiquidAI/LFM2.5-1.2B-Instruct, LiquidAI/LFM2.5-1.2B-Thinking, "
+    "LiquidAI/LFM2.5-230M or LiquidAI/LFM2.5-1.2B-JP",
     "LFM2.5's own chat format, which LiteRT-LM publishes its template for",
 )
 
@@ -1291,10 +1388,14 @@ _LFM2_TOOL_LIST_TEMPLATE_REASON = (
     "(models/lfm2/chat_template.jinja) renders every single-turn case "
     "without tools as they do, and with tools prints the list of tools bare where they enclose "
     "it in `<|tool_list_start|>` and `<|tool_list_end|>`. litetune packages that template with "
-    f"one edit, the two markers around the list, as {LFM2_TOOL_LIST_CANONICAL_TEMPLATE}, its "
+    "five edits, the two markers around the list and a conversation's tool history as "
+    f"LFM2-700M's own writes it ({_LFM2_HISTORY_SAID}, between `<|tool_response_start|>` and "
+    f"`<|tool_response_end|>`), as {LFM2_TOOL_LIST_CANONICAL_TEMPLATE}, its "
     "sha256 pinned; it renders every single-turn case checked, tools included, as these "
     "checkpoints' own do, and holds a conversation. Like theirs it prints the BOS, so the "
-    "exporter writes `<|startoftext|>` as the bundle's start token. "
+    "exporter writes `<|startoftext|>` as the bundle's start token. Past the first turn "
+    "(tests/test_lfm.py) the bundle's writes a conversation as LFM2-700M's own does, and "
+    "LFM2.5-1.2B-JP-202606's own writes no tool calls at all. "
 ) + _canonical_said(
     "that template",
     "it",
@@ -1311,12 +1412,17 @@ _LFM2_THINK_TEMPLATE_REASON = (
     "single-turn case checked; and it ends every generation prompt with `<think>`, with no "
     "switch (its model card: 'a pure reasoning model that always thinks before it answers'). "
     "LiteRT-LM v0.20.0's LFM2 template (models/lfm2/chat_template.jinja) ends the generation "
-    "prompt after the role. litetune packages it with one edit, `<think>` after the role, as "
-    f"{LFM2_THINK_CANONICAL_TEMPLATE}, its sha256 pinned; it renders every single-turn case "
+    "prompt after the role. litetune packages it with five edits, `<think>` after the role and "
+    f"a conversation's tool history as the checkpoint's own writes it ({_LFM2_HISTORY_SAID}), "
+    f"as {LFM2_THINK_CANONICAL_TEMPLATE}, its sha256 pinned; it renders every single-turn case "
     "checked, tools included, as the checkpoint's own does, and holds a conversation. Like the "
     "checkpoint's own it prints the BOS, so the exporter writes `<|startoftext|>` as the "
     "bundle's start token. A runtime_rendered run trains its completions after that `<think>`, "
-    "as the reference and the runtime then prompt it. "
+    "as the reference and the runtime then prompt it. Past the first turn the two part "
+    "(tests/test_lfm.py): a reply's reasoning, its think block or the text through its "
+    "`</think>`, stays in the bundle's template in every later turn, which is what lets each "
+    "rendering of a conversation begin with the one before, and the checkpoint's own drops it "
+    "from every reply before the last user turn. "
 ) + _canonical_said(
     "that template",
     "it",
@@ -1396,7 +1502,12 @@ _LFM2_TAIL = r"(?:-snapshots-[0-9a-f]{40})?(?:$|-lfm2(?!-vl)\b)"
 
 
 def _lfm2_rule(
-    *, family: str, patterns: tuple[str, ...], template: str, template_reason: str
+    *,
+    family: str,
+    patterns: tuple[str, ...],
+    template: str,
+    template_reason: str,
+    prompt_opens_reasoning: bool = False,
 ) -> ModelRules:
     """A rule for LFM2-architecture checkpoints whose chat template is `template`'s
     format: everything but the names and the template is the architecture's."""
@@ -1437,6 +1548,7 @@ def _lfm2_rule(
         lora_mlp_refused=_LFM2_MLP_SLOTS_REFUSED,
         lora_attention_names=("q_proj", "k_proj", "v_proj", "out_proj"),
         rewind_refused_reason=_LFM2_REWIND_REASON,
+        prompt_opens_reasoning=prompt_opens_reasoning,
     )
 
 
@@ -1912,6 +2024,7 @@ RULES: tuple[ModelRules, ...] = (
         patterns=(r"lfm-?2-5-2-6b" + _LFM2_TAIL,),
         template=LFM2_THINK_CANONICAL_TEMPLATE,
         template_reason=_LFM2_THINK_TEMPLATE_REASON,
+        prompt_opens_reasoning=True,
     ),
     ModelRules(
         family="gemma3-text-unidentified",

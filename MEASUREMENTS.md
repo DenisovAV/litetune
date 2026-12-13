@@ -1880,8 +1880,11 @@ own prompt ids were the reference's. Past the first turn the two templates part:
 an earlier reply keeps its `<think>` block in LiteRT-LM's and loses it in the
 checkpoint's, and a reply with tool calls puts the calls before its text, writes the
 arguments as JSON sorted by name and brackets a tool response, where the
-checkpoint's puts the text first and writes Python-style arguments in their order
-(`tests/test_lfm.py`, rendered the same two ways). Single-message prompts, which is
+checkpoint's puts the text first and writes Python-style arguments in their order.
+The packed template now writes the tool history as the checkpoint's own does, and the
+think block still parts (`tests/test_lfm.py`;
+[More LiquidAI checkpoints](#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b)).
+Single-message prompts, which is
 what litetune trains and measures, render alike. There is one BOS: training and
 the reference render the turn with `<|startoftext|>` and tokenise it without adding
 another (the first held-out prompt, 45 ids, one of them id 1), the runtime renders
@@ -2004,19 +2007,27 @@ litetune's LoRA geometry.
 
 **Which template each bundle carries.** The 230M's own template differs from the
 350M's in its bytes and renders every single-turn case as LiteRT-LM's does, so its
-bundles carry LiteRT-LM's unchanged. LFM2-700M's and LFM2.5-2.6B's own templates do
+bundles measured here carried LiteRT-LM's unchanged. LFM2-700M's and LFM2.5-2.6B's own templates do
 not render as LiteRT-LM's: LFM2's encloses the list of tools in
 `<|tool_list_start|>` and `<|tool_list_end|>`, which LiteRT-LM's leaves out, on every
 case with a tool, and LFM2.5-2.6B's ends every generation prompt with `<think>`. Each
 rule packs LiteRT-LM's template with the one edit that closes that gap
-(`models.CANONICAL_EDITS`); with it every case renders alike, and every bundle passed
-the conversation check after export. On every verify the runtime and the reference
+(`models.CANONICAL_EDITS`); with it every single-turn case renders alike, and every
+bundle passed the conversation check after export. Past the first turn they part: an
+earlier reply keeps its think block in the bundle's template and loses it in the
+checkpoints' own, and these bundles wrote a reply's tool calls before its text, as JSON
+sorted by name, where the checkpoints' own write them after it, Python-style in the
+order given. The current packed templates write tool history as LFM2.5-350M's, LFM2-700M's
+and LFM2.5-2.6B's own do; their single-turn renderings, the ones measured here, are
+byte for byte those of the bundles measured. On every verify the runtime and the reference
 rendered the same token ids on all 600 prompts.
 
 **LFM2.5-2.6B answers inside an opened think block.** Its prompt ends in `<think>`,
-so the fine-tune learned to write the label after it, and on every verify neither side
-closed a think block: `verify` counted no generation with reasoning to remove and none
-left open, and scored the text as written. The packaged template writes that `<think>`
+so the fine-tune learned to write the label after it, and on every verify no
+generation on either side held a `</think>`: nothing was removed, and each was scored
+as written. The verify that ran counted none of them as unclosed reasoning; it now
+counts every such generation of this rule as unclosed, the block its prompt opened
+never closed, and scores it the same way. The packaged template writes that `<think>`
 in two pieces, `'<' + 'think>'`: the exporter declares a `thought` channel for a template
 whose text holds the marker, and LFM2.5-350M exported with the marker written whole,
 given LFM2.5-2.6B's prompt, answered on litert-lm 0.20.0 (an Apple M5 Pro's CPU) with

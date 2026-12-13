@@ -365,11 +365,14 @@ nothing ([MEASUREMENTS.md](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-23
 single-turn case checked as the checkpoint's own does; the `lfm2` rule's encloses
 the list of tools in `<|tool_list_start|>` and `<|tool_list_end|>`, as LFM2's own
 templates do, and the `lfm2.5-2.6b` rule's ends the generation prompt with
-`<think>`, as LFM2.5-2.6B's does. Past the first turn LiteRT-LM's template and
-LFM2.5-350M's part: an earlier reply keeps its `<think>` block in the bundle's
-template and loses it in the checkpoint's, and a reply with tool calls is written in
-another order and spelling; the other checkpoints' templates were compared on
-single turns only.
+`<think>`, as LFM2.5-2.6B's does, and each writes a conversation's tool history as
+LFM2.5-350M's, LFM2-700M's and LFM2.5-2.6B's own do: a reply's calls after its text,
+their arguments Python-style in the order given, a tool's response as given. Past the
+first turn they still part: an earlier reply keeps its reasoning in the bundle's
+template and loses it in every LFM2.5 checkpoint's own, which is what keeps each
+rendering of a conversation a prefix of the next; LFM2.5-230M's own writes a string
+argument unescaped and a list argument Python-style; LFM2.5-1.2B-JP's and
+-1.2B-JP-202606's write no tool calls at all.
 
 **LFM2.5-2.6B at four bits does not load.** Its int4 bundle, rounded to nearest and
 with GPTQ, was refused by litert-lm 0.20.0's CPU backend at Engine creation ("Failed to
@@ -380,7 +383,10 @@ bundles of the converted-only checkpoints were exported and not loaded.
 switch for thinking, and neither has the bundle's. LFM2.5-2.6B's prompt opens a
 think block, so a fine-tune on it learns its answers after that `<think>`;
 `verify` scores what follows the last `</think>` on both sides and counts the
-generations that carried one. No LFM bundle declares a thought channel, so a reply's
+generations that carried one; an answer that itself contains a literal `</think>` is
+scored from after its last occurrence. For LFM2.5-2.6B a generation with no `</think>`
+is counted as unclosed reasoning, its prompt having opened the block, and scored as
+written. No LFM bundle declares a thought channel, so a reply's
 reasoning arrives in its text: LiteRT-LM's template holds no `<think>`, and the
 `lfm2.5-2.6b` rule's writes the marker in two pieces, because the exporter declares
 the channel for a template whose text holds it, and with the channel litert-lm 0.20.0

@@ -304,8 +304,9 @@ class LlmModels extends StatelessComponent {
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
           '350M parameters, text only, from Liquid AI: 6 attention layers '
-          'between 10 short convolutions. It takes LiteRT-LM\'s own LFM2 '
-          'template, LoRA reaches its eight linear projections, and a LoRA '
+          'between 10 short convolutions. It takes LiteRT-LM\'s LFM2 template, '
+          'edited to write tool history as its own does, LoRA reaches its '
+          'eight linear projections, and a LoRA '
           'file on a shared base its attention only.',
       hubId: 'LiquidAI/LFM2.5-350M',
       revision: '9921cd4d',

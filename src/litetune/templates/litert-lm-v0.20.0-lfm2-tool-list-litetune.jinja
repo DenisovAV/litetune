@@ -1,6 +1,6 @@
-{#- litetune: LiteRT-LM's canonical chat template for LFM2 (Liquid AI), from the line after this comment to the end of the file, with one edit.
+{#- litetune: LiteRT-LM's canonical chat template for LFM2 (Liquid AI), from the line after this comment to the end of the file, with five edits.
   Source: https://github.com/google-ai-edge/LiteRT-LM at tag v0.20.0 (commit 95df4c2a932b4917ace66fcfef6c154e8d2a6699), models/lfm2/chat_template.jinja, git blob 7025b0189d946d693811095167b15bda54e580ba, sha256 9a9e26c49f13fc5fd4db9e0e01f68d728d3a2605cb0335e990eb115eca7c0366.
-  Edits: as LiquidAI/LFM2-700M's own template at 86f49fc9a3800c3a325b7320bde179c318062583 does, the list of tools in the system message is enclosed in <|tool_list_start|> and <|tool_list_end|> (one edit). The edits are `models.CANONICAL_EDITS`.
+  Edits: as LiquidAI/LFM2-700M's own template at 86f49fc9a3800c3a325b7320bde179c318062583 does, the list of tools is enclosed in <|tool_list_start|> and <|tool_list_end|> (one edit), and a conversation's tool history is written as the checkpoint's own template writes it: a call's arguments Python-style in the order given, the reply's text before its calls, a tool's response as given, between <|tool_response_start|> and <|tool_response_end|> (four edits). The edits are `models.CANONICAL_EDITS`.
   Licence: Apache-2.0, as LiteRT-LM.
   Why a bundle carries it: the lfm2 rule in litetune/models.py. -#}
 {%- macro format_content(content) -%}
@@ -36,6 +36,22 @@
 {%- endmacro -%}
 
 
+{%- macro format_arg_value(arg_value) -%}
+    {%- if arg_value is string -%}
+        {{- "'" + (arg_value | replace("\\", "\\\\") | replace("'", "\\'") | replace("\n", "\\n") | replace("\r", "\\r")) + "'" -}}
+    {%- elif arg_value is true -%}
+        {{- 'True' -}}
+    {%- elif arg_value is false -%}
+        {{- 'False' -}}
+    {%- elif arg_value == none -%}
+        {{- 'None' -}}
+    {%- elif arg_value is mapping or arg_value is iterable -%}
+        {{- arg_value | tojson -}}
+    {%- else -%}
+        {{- arg_value | string -}}
+    {%- endif -%}
+{%- endmacro -%}
+
 {%- macro render_tool_calls(tool_calls) -%}
     {%- set tool_calls_ns = namespace(tool_calls=[]) -%}
     {%- for tool_call in tool_calls -%}
@@ -44,8 +60,8 @@
         {%- set func_args = func['arguments'] -%}
         {%- set args_ns = namespace(arg_strings=[]) -%}
         {%- if func_args is mapping -%}
-            {%- for arg_name, arg_value in func_args | dictsort -%}
-                {%- set args_ns.arg_strings = args_ns.arg_strings + [arg_name + '=' + (arg_value | tojson)] -%}
+            {%- for arg_name, arg_value in func_args | items -%}
+                {%- set args_ns.arg_strings = args_ns.arg_strings + [arg_name + '=' + format_arg_value(arg_value)] -%}
             {%- endfor -%}
         {%- endif -%}
         {%- set tool_calls_ns.tool_calls = tool_calls_ns.tool_calls + [func_name + '(' + (args_ns.arg_strings | join(', ')) + ')'] -%}
@@ -76,13 +92,13 @@
 {%- for message in loop_messages -%}
     {%- if message['role'] == 'assistant' -%}
         {{- '<|im_start|>assistant\n' -}}
+        {{- format_content(message['content']) -}}
         {%- if message['tool_calls'] -%}
             {{- render_tool_calls(message['tool_calls']) -}}
         {%- endif -%}
-        {{- format_content(message['content']) -}}
         {{- '<|im_end|>\n' -}}
     {%- elif message['role'] == 'tool' -%}
-        {{- '<|im_start|>tool\n' + format_tool_content(message['content']) + '<|im_end|>\n' -}}
+        {{- '<|im_start|>tool\n<|tool_response_start|>' + format_content(message['content']) + '<|tool_response_end|><|im_end|>\n' -}}
     {%- else -%}
         {{- '<|im_start|>' + message['role'] + '\n' + format_content(message['content']) + '<|im_end|>\n' -}}
     {%- endif -%}
