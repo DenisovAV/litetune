@@ -174,7 +174,10 @@ was within noise of it; the merged twin of a tuned checkpoint calibrates by defa
 `tune` recorded. On Gemma 3 and FunctionGemma, exported through litert-torch's
 builder, the embedding lookup and the output projection share one table, which stays rounded
 to nearest so it is stored once; GPTQ computes every other fully connected weight, and the
-bundle check matches q, k and v, which the builder stores as one weight, row by row. A Gemma 4
+bundle check matches q, k and v, which the builder stores as one weight, row by row, and
+requires every embedding lookup to read the shared table as the output projection does: the
+same int4 integers and scales, blocks of 32, no zero points, which the symmetric grid has none
+of. A Gemma 4
 E2B base, which carries its encoders, is rounded to nearest and says so. `int4` in the base's
 JSON records how its weights were made. The measurements are in
 [MEASUREMENTS.md](../MEASUREMENTS.md#int4-bases-by-gptq).
