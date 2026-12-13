@@ -479,7 +479,7 @@ def read_calibration_rows(path: Path) -> list[dict[str, str]]:
 
 def recipe_problem(recipes: Sequence[str]) -> str | None:
     """Why `--npu` refuses a `--recipe`, or None when they all name one of its two precisions."""
-    # `int4` by its precision name only: elsewhere it stands for dynamic_wi4b32_emb8_afp32, whose
+    # `int4` by its precision name only: elsewhere it stands for dynamic_wi4b32_afp32, whose
     # block-wise int4 is what --npu cannot build, so that name is refused here.
     for given in recipes:
         name = given.strip()

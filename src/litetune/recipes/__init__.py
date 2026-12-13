@@ -87,11 +87,16 @@ NO_QUANTIZATION = "none"
 # and `fp16` were measured 2026-12-08 on a gemma-3-270m-it tuned on banking77,
 # 600 held-out rows, litetune 0.11.0, a Mac M5 Pro: `none` cost 0.0000 ±0.0000
 # on the CPU and the GPU (agreement 1.000); `weight_only_wf16_afp32` above.
+# `int4` is block-32 int4 everywhere, the embedding table too (the toolchain preset; under
+# `convert litertlm` its fully connected weights by GPTQ, `int4_gptq`): measured 2026-12-13
+# against `dynamic_wi4b32_emb8_afp32`, the int4 before it, on five tuned models and two tasks,
+# 600 held-out rows each, no paired difference resolved on the CPU, files 11 to 24% smaller
+# (MEASUREMENTS.md, "int4 embeddings").
 ALIASES: dict[str, str] = {
     "fp32": NO_QUANTIZATION,
     "fp16": "weight_only_wf16_afp32",
     "int8": "dynamic_wi8_afp32",
-    "int4": "dynamic_wi4b32_emb8_afp32",
+    "int4": "dynamic_wi4b32_afp32",
 }
 
 
@@ -116,15 +121,28 @@ READBACK_RECIPES: dict[str, Path] = {
     "dynamic_wi4b32_afp32": _HERE / "readback_dynamic_wi4b32_afp32.json",
 }
 
+# The same, for a checkpoint whose tied embedding table GPTQ put on the grid (the embedding
+# exported inside the language model, `int4_gptq.Int4Weights.shared_table`): the lookup is read
+# back by the rule the projection is, so the quantizer gives both one int4 tensor. A lookup
+# rounded to nearest instead would get its own scales, and the table would be stored twice.
+# Only where the recipe has the lookup at int4 too: `dynamic_wi4b32_emb8_afp32` keeps its int8
+# lookup, which cannot share the projection's int4 table, and keeps its rules above.
+SHARED_READBACK_RECIPES: dict[str, Path] = {
+    "dynamic_wi4b32_afp32": _HERE / "readback_shared_dynamic_wi4b32_afp32.json",
+}
 
-def readback_recipe(recipe: str) -> Path | None:
+
+def readback_recipe(recipe: str, *, shared_table: bool = False) -> Path | None:
     """The readback rules file for a block-32 int4 recipe (or its alias); None for any other."""
-    return READBACK_RECIPES.get(resolve(recipe))
+    resolved = resolve(recipe)
+    if shared_table and resolved in SHARED_READBACK_RECIPES:
+        return SHARED_READBACK_RECIPES[resolved]
+    return READBACK_RECIPES.get(resolved)
 
 
-def readback_definition(recipe: str) -> list[dict[str, Any]] | None:
+def readback_definition(recipe: str, *, shared_table: bool = False) -> list[dict[str, Any]] | None:
     """The rules `readback_recipe` names, read from the installed package; None for no file."""
-    path = readback_recipe(recipe)
+    path = readback_recipe(recipe, shared_table=shared_table)
     if path is None:
         return None
     try:

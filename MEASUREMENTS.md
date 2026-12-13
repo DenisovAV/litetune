@@ -2307,6 +2307,88 @@ and the other three alone; the GPTQ ones on 2026-12-13, each alone.
   MiniCPM5-1B's untied output projection included, and the bundle check of those builds
   passed on each. The final build has not converted them. Gemma 4 E2B was not converted.
 
+## int4 embeddings
+
+`int4` used to keep the embedding table at int8 (`dynamic_wi4b32_emb8_afp32`); from the release
+after 0.11.2 it is int4 in blocks of 32 everywhere, the table too (`dynamic_wi4b32_afp32`), with
+GPTQ's integers for the fully connected weights as in [int4 by GPTQ](#int4-by-gptq). The
+embedding stays a section of its own, so a tied output projection keeps its own GPTQ'd copy and
+the table in the embedder is rounded to nearest. Measured on 2026-12-13, five models, two tasks.
+
+banking77: the five checkpoints of [int4 by GPTQ](#int4-by-gptq), the same split, and that
+section's GPTQ bundles as "int8 table" (built by the build that section names; the weights its
+`int4` computes are this release's). emotion (dair-ai/emotion, 3,000 rows, seed 0, 600 held out):
+each model tuned here by the same command with two epochs, its "int8 table" bundle built by
+`convert litertlm --recipe int4` of main df7a372. The "int4 table" bundles were built by an
+earlier build of this change with `--recipe dynamic_wi4b32_afp32 --externalize-embedder`, which
+is what `--recipe int4` now does. `verify --scorer exact-text`, LiteRT-LM 0.20.0 CPU backend, a
+64-vCPU Intel Xeon @ 2.80GHz (one machine per task), each against its float twin. "Against int8 table" pairs
+the two bundles on the same rows (`metrics.paired_difference`; rows only the int8-table bundle
+got right / only the int4-table one).
+
+| model | task | float twin | int8 table: cost | int4 table: cost | int4 table against int8 table | bytes, int8 table | bytes, int4 table |
+|---|---|---|---|---|---|---|---|
+@@TABLE@@
+
+Costs without *resolved* are within their interval of zero. On the CPU no difference between
+the two resolves. @@RESOLVED_VS_FLOAT@@ One cost against the float twin does: Qwen2.5-0.5B-Instruct on banking77, **+0.0233**
+±0.0160 with the int4 table, where the int8 table's +0.0133 ±0.0153 does not; the two bundles
+differ by +0.0100 ±0.0153 on the same rows (14 rows only the int8 table got right, 8 only the
+int4 one), so the int4 table cannot be said to cost more there, nor ruled out.
+
+On the same banking77 bundles, the gemma-3-270m-it pair elsewhere:
+
+- **On a GPU.** NVIDIA Tesla T4, Vulkan, `verify --backend gpu`, the adapter and the process on
+  the GPU observed: int8 table 0.6233, +0.0200 ±0.0240; int4 table 0.6517, −0.0083 ±0.0238; the
+  int4 table ahead on the same rows by **0.0283** ±0.0204 *(resolved; 11 and 28)*;
+  prefill 3,093 and 3,088 tokens/s, decode 146.4 and 145.1 (128 tokens each, median of three
+  fresh processes).
+- **On a phone.** Galaxy S25 Ultra (SM8750), through flutter_edge_ai (flutter_edge_ai_litertlm
+  1.24.0), one chat per row, top-k 1: CPU 375 and 378 of 600 right, −0.0050 ±0.0219 (unresolved);
+  GPU 374 and 391, **−0.0283** ±0.0204 (resolved, the int4 table ahead; 11 rows only the int8
+  table got right, 28 only the int4 one); median per row 414 and 436 ms on the CPU, 689 and 672 on
+  the GPU; peak RSS 1,067 and 1,056 MiB on the CPU.
+- **Speed and memory on the CPU.** On the Xeon, 4 threads, 128 tokens of prefill and of decode,
+  median of three fresh processes, every model: load, prefill and decode within 4% of each other
+  for the two, peak RSS 4 to 12 MiB lower with the int4 table.
+
+## One table for the embedding and the head
+
+All five models tie their output projection to the embedding table. With
+`--externalize_embedder`, litetune's default, the table is stored twice: once in the embedder
+section, once as the projection. Without it the language model holds one table that the lookup and
+the projection both read, which is how Google's own gemma3-270m-it int8 and FunctionGemma 270M
+bundles are built. Measured on the banking77 bundles above, 2026-12-13:
+
+| model | int8, section | int8, one table | one table against section, same rows | fp32, section | fp32, one table |
+|---|---|---|---|---|---|
+@@TABLE2@@
+
+At int8 the two layouts gave the same reply on every row of every model checked here, and fp32
+with one table cost 0.0000 on all of them. They differ in where they run fast: on the Xeon's CPU
+(4 threads) prefill was within 2% for every model, load within 6% and decode within 7% (the widest,
+gemma-3-1b-it at int8: 30.8 tokens/s with the section, 28.7 with one table); on the Galaxy S25 Ultra
+(gemma-3-270m-it, int8) the same replies on 600 of 600 rows on the CPU and 571 of 600 on the GPU
+(one table ahead by 0.0067 ±0.0139, unresolved), median per row 448 and 448 ms on the CPU, 652 and
+643 on the GPU, peak RSS 1,301 and 1,279 MiB on the CPU; but on the NVIDIA Tesla T4 through Vulkan
+prefill ran at 3,816 tokens/s with the section and 1,026 with one table, time to the first token
+0.04 and 0.13 s, decode 139.8 and 148.1. So litetune keeps the embedder a section of its own by
+default, and `--no-externalize-embedder` gives one table.
+
+At int4 one table also costs exact match. GPTQ'd as the projection, the one table cost
+gemma-3-270m-it banking77 **+0.0550** ±0.0279 against its float twin, 0.0333 more than the int8
+table on the same rows (resolved); on the other four models that difference did not resolve.
+Rounded to nearest, with GPTQ on the other weights:
+
+| model | task | int4, one table rounded: cost | bytes |
+|---|---|---|---|
+@@TABLE3@@
+
+So under `--no-externalize-embedder` an int4 recipe GPTQs the rest and rounds the one table to
+nearest, and `convert`'s bundle check requires that the lookup read the projection's integers and
+scales. The rows above rounded with the clip of least squared error per block; the released code
+uses min-max scales, the quantizer's own rule, which these rows do not measure.
+
 ## The same model through the runtime's tool path
 
 `functiongemma-270m-it` LoRA-tuned on the 6434 single-call rows of

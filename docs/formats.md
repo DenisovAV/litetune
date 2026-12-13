@@ -96,12 +96,13 @@ differ in runtime, transport and possibly CPU; see
 | `weight_only_wi8_afp32` | dequantizes before compute, so slower by an unmeasured amount |
 | `dynamic_wi4_afp32` | 4-bit channelwise. On 0.16.1 refused on three of the four models measured — a leaked `<bos>` on gemma-3-270m, degenerate repetition on Qwen3 and, past the gate, on 65 of 600 rows on gemma-3-1b — and on Qwen2.5-0.5B it ran all 600 and cost +0.2567, a third of the model's accuracy. On 0.17.1 the same three refused, all for repetition, and Qwen2.5-0.5B cost +0.2683 |
 | `weight_only_wi4_afp32` | 4-bit channelwise, dequantised before compute. On 0.16.1 refused on all four, and always the same way: prompts that never finished; on Qwen2.5-0.5B the gate opened and one generation of 600 still hit litetune's 300 s per-prompt limit. On 0.17.1 the other three refused again, and Qwen2.5-0.5B cost +0.2500 against its float 0.7700, the transport no longer cutting a single prompt at 300 s but giving the split 300 s per prompt as one budget |
-| `dynamic_wi4b32_afp32` | 4-bit in blocks of 32; under `convert litertlm` its integers now come from GPTQ ([below](#int4-by-gptq)), and the costs in this row are round-to-nearest. Reached a score on all four; cost +0.0350 on a tuned Qwen3-0.6B, +0.0767 on a tuned Qwen2.5-0.5B, +0.0883 on a tuned gemma-3-1b and +0.3483 on a tuned gemma-3-270m on 0.16.1, and +0.0283, +0.0767, +0.0833 and +0.3650 on 0.17.1 |
-| `dynamic_wi4b32_emb8_afp32` | litetune's own: those weights with int8 embeddings, `int4`; GPTQ under `convert litertlm`, round-to-nearest in this row. +0.0550, +0.0917, +0.0883 and +0.3200 on the same four on 0.16.1, and +0.0500, +0.0833, +0.0783 and +0.4067 on 0.17.1 |
+| `dynamic_wi4b32_afp32` | 4-bit in blocks of 32, the embedding table too; `int4`. Under `convert litertlm` its integers now come from GPTQ ([below](#int4-by-gptq)), and the costs in this row are round-to-nearest. Reached a score on all four; cost +0.0350 on a tuned Qwen3-0.6B, +0.0767 on a tuned Qwen2.5-0.5B, +0.0883 on a tuned gemma-3-1b and +0.3483 on a tuned gemma-3-270m on 0.16.1, and +0.0283, +0.0767, +0.0833 and +0.3650 on 0.17.1 |
+| `dynamic_wi4b32_emb8_afp32` | litetune's own: those weights with int8 embeddings, `int4` up to 0.11.2; GPTQ under `convert litertlm`, round-to-nearest in this row. +0.0550, +0.0917, +0.0883 and +0.3200 on the same four on 0.16.1, and +0.0500, +0.0833, +0.0783 and +0.4067 on 0.17.1 |
 
 Four precision names stand for a recipe: `fp32` for `none`, `fp16` for
 `weight_only_wf16_afp32`, `int8` for `dynamic_wi8_afp32` and `int4` for
-`dynamic_wi4b32_emb8_afp32`. The output directory carries the name given, and
+`dynamic_wi4b32_afp32` (up to 0.11.2 for `dynamic_wi4b32_emb8_afp32`, the same weights with an
+int8 embedding table; [int4 embeddings](../MEASUREMENTS.md#int4-embeddings) measures the two). The output directory carries the name given, and
 the report records it beside the recipe it stood for (`exports[].recipe` and
 `exports[].toolchain_recipe`). Two names for one recipe in one sweep, `fp32`
 and `none` say, export it once, under the name given first, and the report
@@ -131,8 +132,15 @@ size do not change. How:
   groups before it already quantised; each weight's rounding error is spread over the columns not yet quantised, and each
   block's scale is the clip ratio (1.0 to 0.7) of least error, rounded as the
   quantizer stores it. The output projection is quantised the same way; when it
-  shares its weights with the embedding table, it gets its own copy, which costs no
-  bytes because the embedding is exported as a model of its own.
+  shares its weights with the embedding table, it gets its own copy, because the
+  embedding is exported as a section of its own and holds the table already. With
+  `--no-externalize-embedder` the embedding stays inside the language model and the
+  lookup and the projection read one table: GPTQ leaves it tied, rounds it to nearest
+  (min-max scales; in a block the readback below could not otherwise read, the
+  smallest integer is set to ±1, as for every GPTQ weight) and quantises the rest, and the check below also requires the lookup to read the
+  projection's integers and scales. GPTQ'd as the projection, that one table cost a tuned
+  gemma-3-270m-it 0.0333 exact match more than the int8 table
+  ([One table](../MEASUREMENTS.md#one-table-for-the-embedding-and-the-head)).
 - **Export.** The checkpoint GPTQ wrote is exported with rules that read its
   integers back (ai-edge-quantizer's `dequantized_weight_recovery`) instead of
   rounding them.
@@ -147,8 +155,7 @@ the report says why in `exports[].int4.reason` and in its limitations: no
 calibration rows (a checkpoint `tune` did not write, and no `--calibration-data`);
 fewer than 16 usable rows; a checkpoint trained on pictures or audio; one that does
 not load as a causal language model; a fully connected weight whose input width 32
-does not divide; an output projection tied to the embedding table with
-`--no-externalize-embedder`; a GPTQ step that fails or does not finish within
+does not divide; a GPTQ step that fails or does not finish within
 `--timeout-s`, which bounds it as it bounds each export; an
 export the readback rules are refused by. Layers the calibration rows never reach
 are rounded to nearest on the same grid and named in `exports[].int4.layers_rounded`.

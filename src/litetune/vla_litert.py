@@ -51,8 +51,9 @@ delegate cannot build such an op as dynamic int8 ("Unable to parse bc coord for 
 one-op model reproduces it, and quantizing every other fully connected op does not); with those
 weights in float16 the file ran on the GPU fully accelerated.
 
-`int4` differs, and only by being made total. The LLM's int4, dynamic_wi4b32_emb8_afp32 (fully
-connected weights int4 in blocks of 32, embeddings int8), stops on SmolVLA: "Quantized dimension
+`int4` differs, and only by being made total. litetune's dynamic_wi4b32_emb8_afp32, the LLM's
+int4 up to 0.11.2 (fully connected weights int4 in blocks of 32, embeddings int8), stops on
+SmolVLA: "Quantized dimension
 720 in tensor shape (720, 720) is not divisible by block size 32" (lerobot/smolvla_base,
 2026-12-10). ai-edge-quantizer 0.10.1 offers no block below 32, XNNPACK takes blocks that are
 multiples of 32, and 720 is a multiple of none of 32, 64, 128 or 256. So on the VLA path `int4` is

@@ -407,6 +407,45 @@ def test_judge_fails_a_fully_connected_weight_left_off_the_int4_grid():
     assert not verdict.passed and "not int4" in verdict.detail
 
 
+MATCHED = {"shipped": 2, "equal": 2, "unmatched": [], "absent": []}
+
+
+def test_judge_fails_a_shared_table_expected_and_no_lookup_in_the_model():
+    verdict = int4_gptq.judge(MATCHED | {"shared_table_expected": True, "lookup_tables": []})
+    assert not verdict.passed and "has no embedding lookup" in verdict.detail
+
+
+def test_judge_fails_one_lookup_of_two_with_a_table_of_its_own():
+    tables = [
+        {"tensor": "a", "type": 17, "shares_projection": True},
+        {"tensor": "b", "type": 9, "shares_projection": False},
+    ]
+    verdict = int4_gptq.judge(MATCHED | {"shared_table_expected": True, "lookup_tables": tables})
+    assert not verdict.passed and "1 of its 2 embedding lookups" in verdict.detail
+    assert "(first: b)" in verdict.detail
+
+
+def test_judge_passes_lookups_that_all_read_the_projections_table():
+    tables = [{"tensor": "a", "type": 17, "shares_projection": True}] * 2
+    verdict = int4_gptq.judge(MATCHED | {"shared_table_expected": True, "lookup_tables": tables})
+    assert verdict.passed and "(2 lookup tables, stored once)" in verdict.detail
+
+
+@pytest.mark.parametrize(
+    ("method", "head", "shared"),
+    [
+        ("gptq", {"tied": True, "untied": False, "shared_table": True}, True),
+        ("gptq", {"tied": True, "untied": True, "shared_table": False}, False),
+        ("gptq", {"tied": False}, False),
+        ("gptq", None, False),
+        ("round_to_nearest", {"shared_table": True}, False),
+    ],
+)
+def test_the_table_is_shared_only_where_gptq_put_a_tied_one_on_the_grid(method, head, shared):
+    weights = int4_gptq.Int4Weights(method=method, report={"head": head} if head else {})
+    assert weights.shared_table is shared
+
+
 # ---------------------------------------------------------------------------
 # The convert path, with the GPTQ and comparison scripts faked
 # ---------------------------------------------------------------------------
@@ -494,7 +533,7 @@ def test_int4_exports_gptq_weights_with_the_readback_rules(gptq_fake, request_fo
     flags = dict(a.removeprefix("--").split("=", 1) for a in call.argv[2:] if "=" in a)
     assert flags["model"] == gptq_fake.gptq_runs[0]["out"]
     assert flags["quantization_recipe"] == str(readback_recipe("int4"))
-    assert export.toolchain_recipe == "readback_dynamic_wi4b32_emb8_afp32.json"
+    assert export.toolchain_recipe == "readback_dynamic_wi4b32_afp32.json"
     assert export.int4 is not None and export.int4["method"] == "gptq"
     assert export.int4["bundle_check"]["passed"] is True
     assert "by GPTQ on 256 calibration rows" in export.check.detail
@@ -508,7 +547,7 @@ def test_gptq_runs_once_for_two_int4_recipes_and_its_checkpoint_is_removed(
     split,
 ):
     result = run_export(
-        gptq_request(request_for, split, ("int4", "dynamic_wi4b32_afp32", "dynamic_wi8_afp32"))
+        gptq_request(request_for, split, ("int4", "dynamic_wi4b32_emb8_afp32", "dynamic_wi8_afp32"))
     )
     assert all(e.ok for e in result.exports)
     assert len(gptq_fake.gptq_runs) == 1
@@ -700,6 +739,112 @@ def test_the_untie_follows_the_externalized_embedder(gptq_fake, request_for, spl
     assert [r["untie_head"] for r in gptq_fake.gptq_runs] == [True, False]
 
 
+@pytest.mark.parametrize(
+    ("recipes", "externalize", "untie"),
+    [
+        (("dynamic_wi4b32_afp32",), False, False),
+        (("int4",), False, False),
+        (("dynamic_wi4b32_emb8_afp32",), False, True),
+        (("int4", "dynamic_wi4b32_emb8_afp32"), False, True),
+        (("int4",), None, True),
+        (("int4",), True, True),
+    ],
+)
+def test_the_head_stays_tied_only_where_every_int4_recipe_reads_one_table(
+    gptq_fake,
+    request_for,  # noqa: F811
+    split,
+    recipes,
+    externalize,
+    untie,
+):
+    """GPTQ keeps a tied projection tied only with the embedding inside the language model and
+    every int4 recipe of the sweep reading its lookup from that table: an int8 lookup has a
+    table of its own, and the GPTQ run is shared by the sweep."""
+    run_export(
+        request_for(recipes, gptq=True, calibration_data=split, externalize_embedder=externalize)
+    )
+    assert [r["untie_head"] for r in gptq_fake.gptq_runs] == [untie]
+
+
+SHARED_HEAD = {"name": "lm_head", "tied": True, "untied": False, "shared_table": True}
+
+
+def test_a_shared_table_is_read_back_for_the_lookup_and_the_projection_alike(
+    gptq_fake,
+    request_for,  # noqa: F811
+    split,
+):
+    gptq_fake.gptq_report["head"] = SHARED_HEAD
+    request = request_for(
+        ("dynamic_wi4b32_afp32",), gptq=True, calibration_data=split, externalize_embedder=False
+    )
+    (export,) = run_export(request).exports
+    assert export.ok, export.check.detail
+    shared = readback_recipe("dynamic_wi4b32_afp32", shared_table=True)
+    assert shared is not None and shared != readback_recipe("dynamic_wi4b32_afp32")
+    (call,) = gptq_fake.toolchain.exports
+    assert f"--quantization_recipe={shared}" in call.argv
+    assert export.toolchain_recipe == shared.name
+    assert {r["operation"]: r["algorithm_key"] for r in export.recipe_definition or []}[
+        "EMBEDDING_LOOKUP"
+    ] == "dequantized_weight_recovery"
+    assert gptq_fake.compares[0]["shared_table"] is True
+    assert (
+        "the output projection lm_head, tied to the embedding table, rounded to nearest with the "
+        "table, which both read" in export.check.detail
+    )
+
+
+def test_an_int8_lookup_is_not_read_back_from_a_shared_table(gptq_fake, request_for, split):  # noqa: F811
+    """A caller who keeps the embedder inside with `dynamic_wi4b32_emb8_afp32` gets its rules:
+    an int8 lookup cannot read the projection's int4 table."""
+    gptq_fake.gptq_report["head"] = SHARED_HEAD
+    request = request_for(
+        ("dynamic_wi4b32_emb8_afp32",),
+        gptq=True,
+        calibration_data=split,
+        externalize_embedder=False,
+    )
+    run_export(request)
+    (call,) = gptq_fake.toolchain.exports
+    assert f"--quantization_recipe={readback_recipe('dynamic_wi4b32_emb8_afp32')}" in call.argv
+
+
+def test_the_check_expects_one_table_only_where_the_recipe_read_the_lookup_back(
+    gptq_fake,
+    request_for,  # noqa: F811
+    split,
+):
+    """A GPTQ report of a shared table beside an int8-lookup recipe (whose rules give the lookup
+    a table of its own) does not hold that bundle to one table."""
+    gptq_fake.gptq_report["head"] = SHARED_HEAD
+    request = request_for(
+        ("dynamic_wi4b32_emb8_afp32",),
+        gptq=True,
+        calibration_data=split,
+        externalize_embedder=False,
+    )
+    (export,) = run_export(request).exports
+    assert export.ok, export.check.detail
+    assert gptq_fake.compares[0]["shared_table"] is False
+
+
+def test_rounded_weights_export_the_recipe_itself_whatever_the_head(gptq_fake, request_for, split):  # noqa: F811
+    gptq_fake.gptq_report = {
+        "method": "round_to_nearest",
+        "reason": "few rows",
+        "head": SHARED_HEAD,
+    }
+    request = request_for(
+        ("dynamic_wi4b32_afp32",), gptq=True, calibration_data=split, externalize_embedder=False
+    )
+    run_export(request)
+    (call,) = gptq_fake.toolchain.exports
+    assert "--quantization_recipe=dynamic_wi4b32_afp32" in call.argv
+    assert not gptq_fake.compares
+
+
 # ---------------------------------------------------------------------------
 # The command line
 # ---------------------------------------------------------------------------
@@ -732,6 +877,18 @@ def test_convert_runs_gptq_for_int4_by_default(gptq_fake, tmp_path, capsys):
     assert convert(tmp_path, "--recipe", "int4") == 0
     assert not gptq_fake.gptq_runs
     assert "GPTQ skipped: no calibration rows" in capsys.readouterr().err
+
+
+def test_convert_int4_is_int4_everywhere_with_the_embedder_as_its_own_section(
+    gptq_fake, tmp_path, split
+):
+    """`int4` names the block-32 preset, the embedding table at int4 too, and keeps the
+    embedder a section of its own: GPTQ unties the head and the readback rounds the table."""
+    convert(tmp_path, "--recipe", "int4", "--calibration-data", str(split))
+    (call,) = gptq_fake.toolchain.exports
+    assert "--externalize_embedder" in call.argv
+    assert f"--quantization_recipe={readback_recipe('dynamic_wi4b32_afp32')}" in call.argv
+    assert gptq_fake.gptq_runs[0]["untie_head"] is True
 
 
 def test_calibration_data_without_an_int4_recipe_is_refused(gptq_fake, tmp_path, split, capsys):
@@ -782,6 +939,39 @@ class LiteRTLMFile:
             ops.append(NS(opcodeIndex=0, inputs=[-1, len(tensors) - 2]))  # a second signature
             if w.get("embedding"):  # the table an embedding lookup reads too: a tied head
                 ops.append(NS(opcodeIndex=1, inputs=[-1, len(tensors) - 2]))
+            lookup = w.get("lookup")
+            if lookup == "shared":  # the lookup reads the projection's own tensor
+                ops.insert(0, NS(opcodeIndex=1, inputs=[-1, len(tensors) - 2]))
+            elif lookup in ("type9", "block64", "shape"):  # one property off, buffers shared
+                sc = len(tensors) - 1
+                q3 = NS(detailsType=2,
+                        details=NS(blockSize=64 if lookup == "block64" else 32, scales=sc))
+                shape = list(reversed(w["shape"])) if lookup == "shape" else w["shape"]
+                tensors.append(NS(type=9 if lookup == "type9" else w["type"], shape=shape,
+                                  buffer=len(buffers) - 2, name=b"table", quantization=q3))
+                ops.insert(0, NS(opcodeIndex=1, inputs=[-1, len(tensors) - 1]))
+            elif lookup == "split":  # a second signature: its own scales, its FC and lookup
+                buffers.append(NS(data=scale_bytes.copy(), offset=0, size=0))
+                tensors.append(NS(type=1, shape=[w["shape"][0], w["shape"][1] // 32],
+                                  buffer=len(buffers) - 1, name=b"s2", quantization=None))
+                q2 = NS(detailsType=2, details=NS(blockSize=32, scales=len(tensors) - 1))
+                tensors.append(NS(type=w["type"], shape=w["shape"], buffer=len(buffers) - 3,
+                                  name=w["name"].encode(), quantization=q2))
+                ops.append(NS(opcodeIndex=0, inputs=[-1, len(tensors) - 1]))
+                ops.insert(0, NS(opcodeIndex=1, inputs=[-1, len(tensors) - 1]))
+            elif lookup == "scales":  # the projection's integers, scales of its own
+                buffers.append(NS(data=scale_bytes.copy(), offset=0, size=0))
+                tensors.append(NS(type=1, shape=[w["shape"][0], w["shape"][1] // 32],
+                                  buffer=len(buffers) - 1, name=b"s2", quantization=None))
+                q2 = NS(detailsType=2, details=NS(blockSize=32, scales=len(tensors) - 1))
+                tensors.append(NS(type=w["type"], shape=w["shape"], buffer=len(buffers) - 3,
+                                  name=b"table", quantization=q2))
+                ops.insert(0, NS(opcodeIndex=1, inputs=[-1, len(tensors) - 1]))
+            elif lookup == "own":  # a table of its own: another buffer with the same shape
+                buffers.append(NS(data=np.array(w["ints"], np.uint8), offset=0, size=0))
+                tensors.append(NS(type=9, shape=w["shape"], buffer=len(buffers) - 1,
+                                  name=b"table", quantization=None))
+                ops.insert(0, NS(opcodeIndex=1, inputs=[-1, len(tensors) - 1]))
         graph = NS(operators=ops, tensors=tensors)
         codes = [NS(builtinCode=9), NS(builtinCode=7)]
         return NS(subgraphs=[graph], buffers=buffers, operatorCodes=codes)
@@ -803,6 +993,9 @@ def run_compare(
     tied_table: str | None = None,
     embedding: Sequence[str] = (),
     lookup_only: Sequence[str] = (),
+    *,
+    lookups: dict[str, str] | None = None,
+    shared_table: bool = False,
 ) -> dict:
     """`COMPARE_SCRIPT` on a fake bundle of `shipped` (name, ints, scales[, type]); the names in
     `embedding` are also read by an embedding lookup, those in `lookup_only` by nothing else."""
@@ -833,6 +1026,7 @@ def run_compare(
             "type": kind[0] if kind else 17,
             "embedding": name in embedding,
             "lookup_only": name in lookup_only,
+            "lookup": (lookups or {}).get(name),
         }
         for name, q, s, *kind in shipped
     ]
@@ -860,6 +1054,7 @@ def run_compare(
                 "checkpoint": str(ckpt),
                 "on_grid": list(on_grid),
                 "tied_table": tied_table,
+                "shared_table": shared_table,
             }
         )
     )
@@ -935,6 +1130,106 @@ def test_the_comparison_fails_a_fully_connected_weight_not_int4(tmp_path):
     )
     verdict = int4_gptq.judge(report)
     assert not verdict.passed and "not int4" in verdict.detail
+
+
+def test_the_comparison_passes_a_lookup_reading_the_projections_table(tmp_path):
+    q0, s0, w0 = grid_weight(0)
+    q1, s1, w1 = grid_weight(1)
+    report = run_compare(
+        tmp_path,
+        [("layer0;", q0, s0), ("lm_head;", q1, s1)],
+        {"q.weight": w0, "model.embed_tokens.weight": w1},
+        on_grid=["q.weight", "model.embed_tokens.weight"],
+        lookups={"lm_head;": "shared"},
+        shared_table=True,
+    )
+    verdict = int4_gptq.judge(report)
+    assert verdict.passed, verdict.detail
+    assert report["lookup_tables"] == [
+        {"tensor": "lm_head;", "type": 17, "block": 32, "shares_projection": True}
+    ]
+    assert "stored once" in verdict.detail
+
+
+def test_the_comparison_fails_a_lookup_with_a_table_of_its_own(tmp_path):
+    q1, s1, w1 = grid_weight(1)
+    report = run_compare(
+        tmp_path,
+        [("lm_head;", q1, s1)],
+        {"model.embed_tokens.weight": w1},
+        on_grid=["model.embed_tokens.weight"],
+        lookups={"lm_head;": "own"},
+        shared_table=True,
+    )
+    verdict = int4_gptq.judge(report)
+    assert not verdict.passed
+    assert "1 of its 1 embedding lookups read a table of their own (first: table)" in (
+        verdict.detail
+    )
+
+
+def test_the_comparison_fails_a_lookup_with_the_projections_integers_and_scales_of_its_own(
+    tmp_path,
+):
+    q1, s1, w1 = grid_weight(1)
+    report = run_compare(
+        tmp_path,
+        [("lm_head;", q1, s1)],
+        {"model.embed_tokens.weight": w1},
+        on_grid=["model.embed_tokens.weight"],
+        lookups={"lm_head;": "scales"},
+        shared_table=True,
+    )
+    assert not int4_gptq.judge(report).passed
+    assert report["lookup_tables"][0]["shares_projection"] is False
+
+
+@pytest.mark.parametrize("variant", ["type9", "block64", "shape"])
+def test_the_comparison_fails_a_lookup_on_the_projections_buffers_read_otherwise(tmp_path, variant):
+    """The same integers and scales buffers read as another type, block or shape are not the
+    projection's table."""
+    q1, s1, w1 = grid_weight(1)
+    report = run_compare(
+        tmp_path,
+        [("lm_head;", q1, s1)],
+        {"model.embed_tokens.weight": w1},
+        on_grid=["model.embed_tokens.weight"],
+        lookups={"lm_head;": variant},
+        shared_table=True,
+    )
+    assert report["lookup_tables"][0]["shares_projection"] is False
+    assert not int4_gptq.judge(report).passed
+
+
+def test_the_comparison_pairs_each_signatures_lookup_with_its_own_scales(tmp_path):
+    """A second signature reading the shared weight with scales of its own, and its lookup with
+    them, still reads the one table: the pairing counts every fully connected op."""
+    q1, s1, w1 = grid_weight(1)
+    report = run_compare(
+        tmp_path,
+        [("lm_head;", q1, s1)],
+        {"model.embed_tokens.weight": w1},
+        on_grid=["model.embed_tokens.weight"],
+        lookups={"lm_head;": "split"},
+        shared_table=True,
+    )
+    assert report["lookup_tables"][0]["shares_projection"] is True
+    assert int4_gptq.judge(report).passed
+
+
+def test_the_comparison_reads_a_lookup_apart_as_fine_when_no_table_was_shared(tmp_path):
+    """The embedder externalized, or a model without a tie: a lookup of its own is the layout."""
+    q1, s1, w1 = grid_weight(1)
+    report = run_compare(
+        tmp_path,
+        [("lm_head;", q1, s1)],
+        {"lm_head.weight": w1},
+        on_grid=["lm_head.weight"],
+        lookups={"lm_head;": "own"},
+    )
+    verdict = int4_gptq.judge(report)
+    assert verdict.passed, verdict.detail
+    assert report["shared_table_expected"] is False and "stored once" not in verdict.detail
 
 
 # ---------------------------------------------------------------------------
