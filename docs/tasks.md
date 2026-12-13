@@ -515,7 +515,7 @@ The float side of the closed loop is the slow half, and it is the same for every
 keeps a complete one in its cache and reuses it, also from another machine
 ([Where litetune keeps things](reference.md#where-litetune-keeps-things)). What was measured, on
 `lerobot/smolvla_libero`: [A robot policy: SmolVLA in LIBERO](../MEASUREMENTS.md#a-robot-policy-smolvla-in-libero).
-Its conditions — int4 breaks this policy, and what runs where — are under
+Its conditions — what int4 costs this policy, and what runs where — are under
 [SmolVLA](limitations.md#smolvla).
 
 A GR00T N1.7 policy goes the same way with three differences. `convert litertlm` writes four

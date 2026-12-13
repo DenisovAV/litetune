@@ -4307,10 +4307,18 @@ VLA = StageEnv(
 # its range. Pinned here: what the export script imports or hands data through, at those
 # versions. litert-converter 0.5.0 publishes wheels for macOS arm64 and Linux x86-64 only, and
 # jaxlib 0.11.2 for CPython 3.12 and later; `wheels` refuses other hosts by that.
+#
+# LeRobot's `dataset` extra, for the frames int4's GPTQ step calibrates on (`vla_litert`, "int4
+# by GPTQ"): the same inputs compiled again with the extra and with every pin above held (uv
+# 0.13.1, 2026-12-13, Python 3.12, macOS 14 arm64 and manylinux_2_28 x86-64) moved none of them
+# and chose datasets 5.2.0, pyarrow 26.0.1, pandas 2.3.3, torchcodec 0.17.0 and av 15.1.0 on both,
+# the versions VLA pins. torchcodec 0.17 supports torch >= 2.11 (its README's compatibility
+# table). The step decodes with PyAV, whose wheel carries its own FFmpeg with AV1 decoders
+# (dav1d, libaom), so this environment needs no system FFmpeg.
 VLA_LITERT_EXPORT = StageEnv(
     name="vla-litert-export",
     requirements=(
-        "lerobot[smolvla]==0.7.0",
+        "lerobot[smolvla,dataset]==0.7.0",
         "torch==2.14.1",
         "torchvision==0.29.2",
         "transformers==5.22.2",
@@ -4322,6 +4330,11 @@ VLA_LITERT_EXPORT = StageEnv(
         "numpy==2.2.6",
         "draccus==0.11.6",
         "pillow==13.0.0",
+        "datasets==5.2.0",
+        "pyarrow==26.0.1",
+        "pandas==2.3.3",
+        "torchcodec==0.17.0",
+        "av==15.1.0",
         "litert-torch==0.10.0",
         "litert-converter==0.5.0",
         "ai-edge-litert==2.3.0",
