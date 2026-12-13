@@ -836,6 +836,15 @@ part as `<image>`, which litetune's text path never sends. Nothing else differs
 (`git diff v0.18.0 v0.20.0 -- models/lfm2/chat_template.jinja`).
 """
 
+LFM2_TOOL_LIST_CANONICAL_TEMPLATE = "litert-lm-v0.20.0-lfm2-tool-list-litetune.jinja"
+"""`LFM2_CANONICAL_TEMPLATE`'s upstream file with `CANONICAL_EDITS`' edit: the list
+of tools between `<|tool_list_start|>` and `<|tool_list_end|>`, as LFM2's own
+templates write it."""
+
+LFM2_THINK_CANONICAL_TEMPLATE = "litert-lm-v0.20.0-lfm2-think-litetune.jinja"
+"""`LFM2_CANONICAL_TEMPLATE`'s upstream file with `CANONICAL_EDITS`' edit: the
+generation prompt opens a think block, as LFM2.5-2.6B's own template does."""
+
 # sha256 of each packaged canonical template's text after its provenance
 # comment: the upstream file the comment names by path and git blob, byte for
 # byte or with the edits `CANONICAL_EDITS` lists for it.
@@ -845,6 +854,12 @@ CANONICAL_TEMPLATES = {
     MINICPM5_CANONICAL_TEMPLATE: "4ef4aad4540889fa9904246ac89261940ac3c9d397c85a4aaeec2c6be5f81d8d",
     QWEN35_CANONICAL_TEMPLATE: "a25cb17845462872f17aee8f7debdc26b40ee8d155f2c499f38a3a4721e8f6d7",
     LFM2_CANONICAL_TEMPLATE: "9a9e26c49f13fc5fd4db9e0e01f68d728d3a2605cb0335e990eb115eca7c0366",
+    LFM2_TOOL_LIST_CANONICAL_TEMPLATE: (
+        "e0771a4427586bf2a6cf8612ea3ca677371cec9bf544d66b4cf52ae7fdcc6648"
+    ),
+    LFM2_THINK_CANONICAL_TEMPLATE: (
+        "476e74981844a2b00c6fa64f76814fc14bffca6ab41076e19571b3a20ac2311a"
+    ),
 }
 
 # The edits a packaged canonical template makes to the upstream file, as
@@ -910,6 +925,32 @@ CANONICAL_EDITS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
             ),
         ),
     ),
+    # LFM2's own templates enclose the list of tools in `<|tool_list_start|>` and
+    # `<|tool_list_end|>` (LFM2-700M at 86f49fc, LFM2.5-1.2B-JP-202606 at 52b8b44,
+    # and the card's tool-use steps), and LiteRT-LM's prints the list bare.
+    LFM2_TOOL_LIST_CANONICAL_TEMPLATE: (
+        "9a9e26c49f13fc5fd4db9e0e01f68d728d3a2605cb0335e990eb115eca7c0366",
+        (
+            (
+                "{%- set tools_block = 'List of tools: [' + (tools_ns.tool_strings | join(', '))"
+                " + ']' -%}",
+                "{%- set tools_block = 'List of tools: <|tool_list_start|>[' + "
+                "(tools_ns.tool_strings | join(', ')) + ']<|tool_list_end|>' -%}",
+            ),
+        ),
+    ),
+    # LFM2.5-2.6B's own template ends its generation prompt with `<think>`, with
+    # no switch (its card: "a pure reasoning model that always thinks before it
+    # answers"); LiteRT-LM's ends it after the role.
+    LFM2_THINK_CANONICAL_TEMPLATE: (
+        "9a9e26c49f13fc5fd4db9e0e01f68d728d3a2605cb0335e990eb115eca7c0366",
+        (
+            (
+                "{%- if add_generation_prompt -%}\n    {{- '<|im_start|>assistant\\n' -}}",
+                "{%- if add_generation_prompt -%}\n    {{- '<|im_start|>assistant\\n<think>' -}}",
+            ),
+        ),
+    ),
 }
 
 # Where a packaged canonical template's provenance comment ends; the upstream
@@ -967,12 +1008,44 @@ CANONICAL_UPSTREAM: dict[str, dict[str, str]] = {
     },
     # Read from the Hub on 2026-12-10: LiquidAI/LFM2.5-350M at 9921cd4d and
     # LiquidAI/LFM2.5-1.2B-Instruct at b9d816ab ship the same chat_template.jinja,
-    # and no `chat_template` in tokenizer_config.json.
+    # and no `chat_template` in tokenizer_config.json. Read on 2026-12-13:
+    # LiquidAI/LFM2.5-1.2B-Thinking at fa4681e3 ships those bytes too; -230M and
+    # -1.2B-JP ship templates of their own, and so do LFM2-700M, -2.6B and
+    # -2.6B-Exp (one template, the same bytes), LFM2.5-1.2B-JP-202606 and
+    # LFM2.5-2.6B. None of them has a `chat_template` in tokenizer_config.json.
     LFM2_CANONICAL_TEMPLATE: {
         "ba551d58630afa3190b1be3602e28301f3d2e9bbac978dfc49d6d825171648b6": (
-            "LiquidAI/LFM2.5-350M's own at 9921cd4d82c0e3986887aa4b376f9446729ef8a3 and "
-            "LiquidAI/LFM2.5-1.2B-Instruct's at b9d816ab510f9a28dca37cb182e9da8b0226e13c "
+            "LiquidAI/LFM2.5-350M's own at 9921cd4d82c0e3986887aa4b376f9446729ef8a3, "
+            "LiquidAI/LFM2.5-1.2B-Instruct's at b9d816ab510f9a28dca37cb182e9da8b0226e13c and "
+            "LiquidAI/LFM2.5-1.2B-Thinking's at fa4681e33c27d2861d1eacc9d29ccb68840344a0 "
             "(chat_template.jinja; tests/fixtures/lfm2.5-350m-9921cd4.chat_template.jinja)"
+        ),
+        "c5b67247c9f736f6c40eaa91ae1ef27dc67f5b041eedaadb97a1bea5030fb0ff": (
+            "LiquidAI/LFM2.5-230M's own at 40cb2ad3b3044d5a41eee083a6103c8b523afa45 "
+            "(chat_template.jinja; tests/fixtures/lfm2.5-230m-40cb2ad.chat_template.jinja)"
+        ),
+        "f05bf4b967dc993bdc7a2fe6e43759ee218eb0eb340d68b063e1c4f8ad148176": (
+            "LiquidAI/LFM2.5-1.2B-JP's own at 58ef35ca21bb2d3ef6e320a938765a9727aefc5d "
+            "(chat_template.jinja; tests/fixtures/lfm2.5-1.2b-jp-58ef35c.chat_template.jinja)"
+        ),
+    },
+    LFM2_TOOL_LIST_CANONICAL_TEMPLATE: {
+        "5504d163d879bfb6fd4135b7fa3d56768b2e69dd718338f7b146750289f46ab0": (
+            "LiquidAI/LFM2-700M's own at 86f49fc9a3800c3a325b7320bde179c318062583, "
+            "LiquidAI/LFM2-2.6B's at 36ed799f7024ef169ba92ffe184821835e15cc66 and "
+            "LiquidAI/LFM2-2.6B-Exp's at 2251c865342649ffb4a9f57d07ab2428bb552cf5 "
+            "(chat_template.jinja; tests/fixtures/lfm2-700m-86f49fc.chat_template.jinja)"
+        ),
+        "89e790f027916b5a2bca145a6a8454e06ffc7a5043bf3b6d97829aff86bb543f": (
+            "LiquidAI/LFM2.5-1.2B-JP-202606's own at 52b8b4475311a63bf839c6494f78f8ad59d13515 "
+            "(chat_template.jinja; "
+            "tests/fixtures/lfm2.5-1.2b-jp-202606-52b8b44.chat_template.jinja)"
+        ),
+    },
+    LFM2_THINK_CANONICAL_TEMPLATE: {
+        "ea663864491de7ade391839479860ca95541f892f72665c73251fbd4643b1bef": (
+            "LiquidAI/LFM2.5-2.6B's own at 7141b56cd4650af95c7c7b86983443aed050c96a "
+            "(chat_template.jinja; tests/fixtures/lfm2.5-2.6b-7141b56.chat_template.jinja)"
         ),
     },
 }
@@ -1173,19 +1246,21 @@ _QWEN35_TEMPLATE_REASON = (
 )
 
 
-# Sourced: the fixtures `lfm2.5-350m-9921cd4.chat_template.jinja` and
-# `litert-lm-v0.20.0-lfm2.chat_template.jinja`, rendered in
-# tests/test_template_checks.py.
+# Sourced: the fixtures `lfm2.5-350m-9921cd4.chat_template.jinja`,
+# `lfm2.5-230m-40cb2ad`, `lfm2.5-1.2b-jp-58ef35c` and
+# `litert-lm-v0.20.0-lfm2.chat_template.jinja`, rendered in tests/test_lfm.py.
 _LFM2_TEMPLATE_REASON = (
-    "LFM2.5's own chat template reads each message with `.get()`, which LiteRT-LM's MiniJinja "
-    "does not take on a message, so behind litetune's text-parts block it fails every "
-    "single-turn case checked. LiteRT-LM v0.20.0 publishes its own LFM2 template "
-    "(models/lfm2/chat_template.jinja), which reads a list of parts, renders every single-turn "
-    "case checked -- tools included -- as the checkpoint's own renders it through "
-    "transformers, and holds a conversation. litetune packages it unchanged as "
+    "The chat templates of LFM2.5-230M, -350M, -1.2B-Instruct and -1.2B-Thinking read each "
+    "message with `.get()`, which LiteRT-LM's MiniJinja does not take on a message, so behind "
+    "litetune's text-parts block they fail every single-turn case checked; LFM2.5-1.2B-JP's "
+    "renders behind it as through transformers. LiteRT-LM v0.20.0 publishes its own LFM2 "
+    "template (models/lfm2/chat_template.jinja), which reads a list of parts, renders every "
+    "single-turn case checked -- tools included -- as each of these checkpoints' own renders "
+    "it through transformers, and holds a conversation. litetune packages it unchanged as "
     f"{LFM2_CANONICAL_TEMPLATE}, its sha256 pinned. Like the checkpoint's own it prints the "
     "BOS, so the exporter writes `<|startoftext|>` as the bundle's start token. Past the "
-    "first turn the two part (tests/test_lfm.py): an earlier reply keeps its think block in "
+    "first turn LiteRT-LM's and LFM2.5-350M's part (tests/test_lfm.py; the others were "
+    "compared on single turns alone): an earlier reply keeps its think block in "
     "LiteRT-LM's and loses it in the checkpoint's, which is what lets each rendering of a "
     "conversation begin with the one before, and a reply with tool calls puts the calls first, "
     "writes their arguments as JSON sorted by name and brackets a tool response, where the "
@@ -1195,6 +1270,50 @@ _LFM2_TEMPLATE_REASON = (
     "it",
     "LiquidAI/LFM2.5-350M",
     "LFM2.5's own chat format, which LiteRT-LM publishes its template for",
+)
+
+# Sourced: the fixtures `lfm2-700m-86f49fc.chat_template.jinja` (LFM2-700M's, -2.6B's
+# and -2.6B-Exp's bytes) and `lfm2.5-1.2b-jp-202606-52b8b44.chat_template.jinja`,
+# rendered in tests/test_lfm.py.
+_LFM2_TOOL_LIST_TEMPLATE_REASON = (
+    "The chat template LFM2-700M, LFM2-2.6B and LFM2-2.6B-Exp ship reads each message with "
+    "`.get()`, which LiteRT-LM's MiniJinja does not take on a message, so behind litetune's "
+    "text-parts block it fails every single-turn case checked; LFM2.5-1.2B-JP-202606's renders "
+    "behind it as through transformers. LiteRT-LM v0.20.0's LFM2 template "
+    "(models/lfm2/chat_template.jinja) renders every single-turn case "
+    "without tools as they do, and with tools prints the list of tools bare where they enclose "
+    "it in `<|tool_list_start|>` and `<|tool_list_end|>`. litetune packages that template with "
+    f"one edit, the two markers around the list, as {LFM2_TOOL_LIST_CANONICAL_TEMPLATE}, its "
+    "sha256 pinned; it renders every single-turn case checked, tools included, as these "
+    "checkpoints' own do, and holds a conversation. Like theirs it prints the BOS, so the "
+    "exporter writes `<|startoftext|>` as the bundle's start token. "
+) + _canonical_said(
+    "that template",
+    "it",
+    "LiquidAI/LFM2-700M, LiquidAI/LFM2-2.6B, LiquidAI/LFM2-2.6B-Exp or "
+    "LiquidAI/LFM2.5-1.2B-JP-202606",
+    "LFM2's own chat format, which LiteRT-LM publishes its template for",
+)
+
+# Sourced: the fixture `lfm2.5-2.6b-7141b56.chat_template.jinja`, rendered in
+# tests/test_lfm.py, and LiquidAI/LFM2.5-2.6B's model card at 7141b56c.
+_LFM2_THINK_TEMPLATE_REASON = (
+    "LFM2.5-2.6B's own chat template reads each message with `.get()`, which LiteRT-LM's "
+    "MiniJinja does not take on a message, so behind litetune's text-parts block it fails every "
+    "single-turn case checked; and it ends every generation prompt with `<think>`, with no "
+    "switch (its model card: 'a pure reasoning model that always thinks before it answers'). "
+    "LiteRT-LM v0.20.0's LFM2 template (models/lfm2/chat_template.jinja) ends the generation "
+    "prompt after the role. litetune packages it with one edit, `<think>` after the role, as "
+    f"{LFM2_THINK_CANONICAL_TEMPLATE}, its sha256 pinned; it renders every single-turn case "
+    "checked, tools included, as the checkpoint's own does, and holds a conversation. Like the "
+    "checkpoint's own it prints the BOS, so the exporter writes `<|startoftext|>` as the "
+    "bundle's start token. A runtime_rendered run trains its completions after that `<think>`, "
+    "as the reference and the runtime then prompt it. "
+) + _canonical_said(
+    "that template",
+    "it",
+    "LiquidAI/LFM2.5-2.6B",
+    "LFM2.5-2.6B's own chat format",
 )
 
 # Sourced: transformers 5.16.1's `models/lfm2/modeling_lfm2.py` (`Lfm2Attention`,
@@ -1219,10 +1338,10 @@ _LFM2_LORA_TARGETS_REASON = (
 _LFM2_MLP_SLOTS_REFUSED = (
     "LFM2's base gets attention slots only: its MLP sits under `feed_forward` and projects "
     "through w1, w3 and w2, not the gate_proj, up_proj and down_proj under `mlp` that "
-    "litetune's MLP slots hook, and it is not config.json's intermediate_size wide -- with "
-    "block_auto_adjust_ff_dim transformers 5.16.1 sizes it to two thirds of it, rounded up to "
-    "a multiple of block_multiple_of, 4,608 on LFM2.5-350M where config.json says 6,656. MLP "
-    "slots have not been exported for this family"
+    "litetune's MLP slots hook, and where config.json sets block_auto_adjust_ff_dim it is not "
+    "its intermediate_size wide -- transformers 5.16.1 sizes it to two thirds of it, rounded "
+    "up to a multiple of block_multiple_of, 4,608 on LFM2.5-350M where config.json says 6,656. "
+    "MLP slots have not been exported for this family"
 )
 
 # Sourced: LiteRT-LM e1f86b05 (in v0.20.0), whose message says its zeroing of the
@@ -1242,6 +1361,80 @@ _LFM2_NO_CONTAINER = (
     "the projection names alone decide what is adapted. Read off transformers 5.16.1's "
     "modeling_lfm2.py; peft 0.20.0 has no entry for this architecture to compare against"
 )
+
+# Measured 2026-12-13 on an Apple M5 Pro's GPU (Metal) through litert-lm 0.20.0's
+# Python API: LFM2.5-350M exported at int8 by this rule's flags ran on the GPU, and
+# with either flag below it did not
+# (lora_project/measurements/2026-12-13-lfm-text/, "gpu").
+_LFM2_SHORT_CONV_COMPOSITE_REFUSED = (
+    "litert-torch-nightly 0.10.0.dev20260926's odml.short_conv_step composite carries the "
+    "short-convolution state channels-first, and LiteRT-LM 0.20.0's GPU delegate takes it "
+    "channels-last only: a bundle exported with it was refused on the GPU at Engine creation "
+    "('ShortConvStep supports only a channels-last conv_state [1, 2, H], but got [1, 1024, 2]'; "
+    "LFM2.5-350M, Apple M5 Pro). Without it the same export ran on that GPU"
+)
+_LFM2_GPU_COMPOSITES_REFUSED = (
+    "with litert-torch-nightly 0.10.0.dev20260926's GPU composites the bundle's Engine was "
+    "created on LiteRT-LM 0.20.0's GPU and its first message failed: the executor did not bind "
+    "the device buffers the in-place composites' state inputs need ('kGpuOptimizedInplace "
+    "skipped binding input state tensor'; LFM2.5-350M, Apple M5 Pro). Without them the same "
+    "export ran on that GPU"
+)
+
+# After a name, what may follow it: a Hub snapshot's folder, and a local
+# checkpoint's `-lfm2-lfm2forcausallm` (not `-lfm2-vl`); anything else, a -Base,
+# -GGUF or -VL build among them, is not the checkpoint read.
+_LFM2_TAIL = r"(?:-snapshots-[0-9a-f]{40})?(?:$|-lfm2(?!-vl)\b)"
+
+
+def _lfm2_rule(
+    *, family: str, patterns: tuple[str, ...], template: str, template_reason: str
+) -> ModelRules:
+    """A rule for LFM2-architecture checkpoints whose chat template is `template`'s
+    format: everything but the names and the template is the architecture's."""
+    return ModelRules(
+        family=family,
+        lora_container_reason=_LFM2_NO_CONTAINER,
+        patterns=patterns,
+        repack_guard=True,
+        required_flags=(
+            RequiredFlag(
+                name=TEMPLATE_FLAG,
+                value=CANONICAL_OR_COMPOSED_TEMPLATE,
+                reason=template_reason,
+            ),
+        ),
+        # The exporter's GPU composites, which LiteRT-LM 0.20.0's GPU does not run on
+        # this exporter's LFM2 export; its default export runs there unchanged.
+        forbidden_flags=(
+            ForbiddenFlag(
+                name="--use_short_conv_composite",
+                value=None,
+                reason=_LFM2_SHORT_CONV_COMPOSITE_REFUSED,
+            ),
+            ForbiddenFlag(
+                name="--apply_gpu_composites",
+                value=None,
+                reason=_LFM2_GPU_COMPOSITES_REFUSED,
+            ),
+        ),
+        canonical_template=template,
+        lora_targets=LFM2_LORA_TARGETS,
+        lora_targets_reason=_LFM2_LORA_TARGETS_REASON,
+        # LoRA slots on the attention layers' q, k, v and out_proj, which the
+        # runtime's `o` slot carries; the short-convolution layers' in_proj and
+        # out_proj and every MLP get none (`kLoRAInputNamePattern`, LiteRT-LM
+        # v0.20.0 runtime/util/lora_util.cc, names q, k, v and o only).
+        lora_slots_exporter="export_hf",
+        lora_mlp_refused=_LFM2_MLP_SLOTS_REFUSED,
+        lora_attention_names=("q_proj", "k_proj", "v_proj", "out_proj"),
+        rewind_refused_reason=_LFM2_REWIND_REASON,
+    )
+
+
+# What a merged LoRA run adapts on an LFM2 checkpoint (`_LFM2_LORA_TARGETS_REASON`).
+LFM2_LORA_TARGETS = ("q_proj", "k_proj", "v_proj", "out_proj", "in_proj", "w1", "w2", "w3")
+
 
 _FUNCTION_TEMPLATE_REASON = (
     "FunctionGemma's own chat template uses `macro` and `dictsort`, and LiteRT-LM renders "
@@ -1661,9 +1854,12 @@ RULES: tuple[ModelRules, ...] = (
         ),
         canonical_template=MINICPM5_CANONICAL_TEMPLATE,
     ),
-    ModelRules(
+    # Three rules for LiquidAI's LFM2 architecture (`Lfm2ForCausalLM`), one per chat
+    # template a checkpoint ships, each claiming its checkpoints by name; what they
+    # share beside the template is `_lfm2_rule`'s, and the comments on this first
+    # one are theirs too.
+    _lfm2_rule(
         family="lfm2.5",
-        lora_container_reason=_LFM2_NO_CONTAINER,
         # No type override. `config.json` at 9921cd4d declares `model_type: "lfm2"`
         # and `Lfm2ForCausalLM`, which the pinned exporter has no case for
         # (`litert_lm_builder.py:345-376`, litert-torch-nightly 0.10.0.dev20260926),
@@ -1683,33 +1879,31 @@ RULES: tuple[ModelRules, ...] = (
         # LFM2.5").
         #
         # By size and variant, with the qwen-2.5 rule's tail, for its reasons: the
-        # 350M and the 1.2B Instruct are the two this project has read. LiquidAI
-        # publishes -Base, -Thinking, -JP, -DSpark, -ONNX, -GGUF and -MLX builds
-        # beside them (the Hub's listing, 2026-12-10), whose templates and weights
-        # nothing here has read. A local checkpoint's hint ends in
-        # `-lfm2-lfm2forcausallm`.
+        # checkpoints this project has read, each at the revision
+        # `CANONICAL_UPSTREAM` names. LiquidAI publishes -Base, -DSpark, -ONNX, -GGUF
+        # and -MLX builds beside them, and -VL and -Audio models (the Hub's
+        # listing, 2026-12-13), which no rule claims. A local checkpoint's hint ends
+        # in `-lfm2-lfm2forcausallm`.
+        patterns=(r"lfm-?2-5-(?:230m|350m|1-2b-(?:instruct|thinking|jp))" + _LFM2_TAIL,),
+        template=LFM2_CANONICAL_TEMPLATE,
+        template_reason=_LFM2_TEMPLATE_REASON,
+    ),
+    _lfm2_rule(
+        family="lfm2",
+        # LFM2's own checkpoints, and LFM2.5-1.2B-JP-202606, whose template writes
+        # the list of tools as theirs do (`CANONICAL_EDITS`).
         patterns=(
-            r"lfm-?2-5-(?:350m|1-2b-instruct)(?:-snapshots-[0-9a-f]{40})?(?:$|-lfm2(?!-vl)\b)",
+            r"lfm-?2-(?:700m|2-6b(?:-exp)?)" + _LFM2_TAIL,
+            r"lfm-?2-5-1-2b-jp-202606" + _LFM2_TAIL,
         ),
-        repack_guard=True,
-        required_flags=(
-            RequiredFlag(
-                name=TEMPLATE_FLAG,
-                value=CANONICAL_OR_COMPOSED_TEMPLATE,
-                reason=_LFM2_TEMPLATE_REASON,
-            ),
-        ),
-        canonical_template=LFM2_CANONICAL_TEMPLATE,
-        lora_targets=("q_proj", "k_proj", "v_proj", "out_proj", "in_proj", "w1", "w2", "w3"),
-        lora_targets_reason=_LFM2_LORA_TARGETS_REASON,
-        # LoRA slots on the attention layers' q, k, v and out_proj, which the
-        # runtime's `o` slot carries; the short-convolution layers' in_proj and
-        # out_proj and every MLP get none (`kLoRAInputNamePattern`, LiteRT-LM
-        # v0.20.0 runtime/util/lora_util.cc, names q, k, v and o only).
-        lora_slots_exporter="export_hf",
-        lora_mlp_refused=_LFM2_MLP_SLOTS_REFUSED,
-        lora_attention_names=("q_proj", "k_proj", "v_proj", "out_proj"),
-        rewind_refused_reason=_LFM2_REWIND_REASON,
+        template=LFM2_TOOL_LIST_CANONICAL_TEMPLATE,
+        template_reason=_LFM2_TOOL_LIST_TEMPLATE_REASON,
+    ),
+    _lfm2_rule(
+        family="lfm2.5-2.6b",
+        patterns=(r"lfm-?2-5-2-6b" + _LFM2_TAIL,),
+        template=LFM2_THINK_CANONICAL_TEMPLATE,
+        template_reason=_LFM2_THINK_TEMPLATE_REASON,
     ),
     ModelRules(
         family="gemma3-text-unidentified",

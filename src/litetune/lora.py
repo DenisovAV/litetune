@@ -282,7 +282,7 @@ class AttentionGeometry:
             kv,
             head_dim,
             int(inter) if inter else None,
-            _attention_layers(text.get("layer_types"), layers),
+            _attention_layers(_layer_types(text, layers), layers),
             text.get("model_type") in QUERY_GATE_MODEL_TYPES,
             full_layers=full,
             global_head_dim=global_head_dim,
@@ -401,6 +401,20 @@ def _layer_list(name: str, found: Any, layers: int) -> tuple[int, ...]:
             f"below {layers}"
         )
     return out
+
+
+def _layer_types(text: Mapping[str, Any], layers: int) -> Any:
+    """The config's `layer_types`, or, for an LFM2 config written without them, the list
+    transformers 5.16.1 builds from `full_attn_idxs` (`Lfm2Config.__post_init__`:
+    `full_attention` at those indices, `conv` elsewhere). LiquidAI/LFM2-700M's config.json at
+    86f49fc has `full_attn_idxs` and no `layer_types`."""
+    types = text.get("layer_types")
+    indices = text.get("full_attn_idxs")
+    if types is not None or indices is None or text.get("model_type") != "lfm2":
+        return types
+    if not isinstance(indices, Sequence) or isinstance(indices, str):
+        raise LoraError(f"config.json's full_attn_idxs is {indices!r}, not a list")
+    return [FULL_ATTENTION if i in indices else "conv" for i in range(layers)]
 
 
 def _attention_layers(layer_types: Any, layers: int) -> tuple[int, ...] | None:

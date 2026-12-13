@@ -156,7 +156,12 @@ class Size:
 # google/gemma-3-270m-it (ac82b4e), a gemma-3-1b-it tuned by litetune (the run MEASUREMENTS.md
 # reports for Gemma 3 1B), Qwen/Qwen3-0.6B (c1899de), Qwen/Qwen3-1.7B (70d244c),
 # Qwen/Qwen2.5-0.5B-Instruct (7ae5576) and Qwen/Qwen2.5-1.5B-Instruct (main, read 2026-12-06),
-# LiquidAI/LFM2.5-350M (9921cd4) and LiquidAI/LFM2.5-1.2B-Instruct (b9d816a, read 2026-12-10).
+# LiquidAI/LFM2.5-350M (9921cd4) and LiquidAI/LFM2.5-1.2B-Instruct (b9d816a, read 2026-12-10),
+# and LiquidAI's LFM2.5-230M (40cb2ad), -1.2B-Thinking (fa4681e), -1.2B-JP (58ef35c),
+# -1.2B-JP-202606 (52b8b44), -2.6B (7141b56), LFM2-700M (86f49fc), LFM2-2.6B (36ed799) and
+# LFM2-2.6B-Exp (2251c86, read 2026-12-13); LFM2-700M's has no layer_types and no
+# intermediate_size, which transformers derives from full_attn_idxs and block_ff_dim. A longer
+# name comes before the shorter one it begins with: the first pattern found wins.
 SIZES: Final[tuple[Size, ...]] = (
     Size("gemma-3-text", "gemma-3-270m", r"gemma-?3-270m", "gemma3_text", 640, 18),
     Size("gemma-3-text", "gemma-3-1b", r"gemma-?3-1b", "gemma3_text", 1152, 26),
@@ -164,12 +169,22 @@ SIZES: Final[tuple[Size, ...]] = (
     Size("qwen-3", "Qwen3-1.7B", r"qwen-?3-1-7b", "qwen3", 2048, 28),
     Size("qwen-2.5", "Qwen2.5-0.5B-Instruct", r"qwen-?2-5-0-5b-instruct", "qwen2", 896, 24),
     Size("qwen-2.5", "Qwen2.5-1.5B-Instruct", r"qwen-?2-5-1-5b-instruct", "qwen2", 1536, 28),
+    Size("lfm2.5", "LFM2.5-230M", r"lfm-?2-5-230m", "lfm2", 1024, 14),
     Size("lfm2.5", "LFM2.5-350M", r"lfm-?2-5-350m", "lfm2", 1024, 16),
     Size("lfm2.5", "LFM2.5-1.2B-Instruct", r"lfm-?2-5-1-2b-instruct", "lfm2", 2048, 16),
+    Size("lfm2.5", "LFM2.5-1.2B-Thinking", r"lfm-?2-5-1-2b-thinking", "lfm2", 2048, 16),
+    Size("lfm2", "LFM2.5-1.2B-JP-202606", r"lfm-?2-5-1-2b-jp-202606", "lfm2", 2048, 16),
+    Size("lfm2.5", "LFM2.5-1.2B-JP", r"lfm-?2-5-1-2b-jp", "lfm2", 2048, 16),
+    Size("lfm2.5-2.6b", "LFM2.5-2.6B", r"lfm-?2-5-2-6b", "lfm2", 2048, 30),
+    Size("lfm2", "LFM2-700M", r"lfm-?2-700m", "lfm2", 1536, 16),
+    Size("lfm2", "LFM2-2.6B-Exp", r"lfm-?2-2-6b-exp", "lfm2", 2048, 30),
+    Size("lfm2", "LFM2-2.6B", r"lfm-?2-2-6b", "lfm2", 2048, 30),
 )
 ACCEPTED: Final = (
     "gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B, "
-    "Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, LFM2.5-350M and LFM2.5-1.2B-Instruct"
+    "Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, LFM2.5-230M, LFM2.5-350M, "
+    "LFM2.5-1.2B-Instruct, LFM2.5-1.2B-Thinking, LFM2.5-1.2B-JP, LFM2.5-1.2B-JP-202606 and "
+    "LFM2.5-2.6B, LFM2-700M, LFM2-2.6B and LFM2-2.6B-Exp"
 )
 # A family named, at a size `SIZES` does not hold.
 FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
@@ -178,6 +193,7 @@ FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
         "qwen-3": r"qwen-?3(?!-?5(?![\d]))(?![\d])",
         "qwen-2.5": r"qwen-?2-5",
         "lfm2.5": r"lfm-?2-5",
+        "lfm2": r"lfm-?2(?!-?5(?![\d]))(?![\d])",
     }
 )
 
@@ -202,6 +218,8 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "float reference on every row, int8 cost -0.0033 ±0.0065 and int4 -0.0150 ±0.0188, "
             "both unresolved; the 1.2B Instruct was not measured on this path"
         ),
+        "lfm2": "PENDING",
+        "lfm2.5-2.6b": "PENDING",
         "qwen-3": (
             "measured with onnxruntime-genai 0.20.0's builder and runtime (2026-12-06): "
             "Qwen3-0.6B built at fp32 and int4, and its template and ids matched transformers on "
