@@ -2653,6 +2653,12 @@ def _convert_vla_litert(args: argparse.Namespace) -> int:
     from litetune import vla_groot
 
     groot = vla_groot.is_groot_policy(Path(args.model))
+    if groot and args.calibration_data is not None:
+        # Refused rather than ignored: GR00T's int4 is rounded to nearest, GPTQ runs for SmolVLA.
+        raise vla_litert.VlaLitertConvertError(
+            f"--calibration-data: {args.model} is a GR00T N1.7 policy, whose int4 weights are "
+            "rounded to nearest; GPTQ, which reads it, runs for a SmolVLA policy's int4"
+        )
     default_timeout = vla_groot.DEFAULT_TIMEOUT_S if groot else vla_litert.DEFAULT_TIMEOUT_S
     request = vla_litert.VlaLitertExportRequest(
         model=args.model,

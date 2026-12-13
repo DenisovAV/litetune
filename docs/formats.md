@@ -1006,9 +1006,10 @@ A SmolVLA policy's `int4` weights in blocks of 32 are computed by GPTQ, as on th
   weights back instead of rounding them, plus the same rules as before for the weights 32 does
   not divide and the ones a single block wide. A weight the converter still builds off the grid
   (one it multiplies by a constant) is rounded by the int4 rule, and named in the report.
-- **The check.** The written file's int4 block-32 weights must equal GPTQ's, one to one; a GPTQ
-  weight the file does not hold must be one the graph never reads, or one the converter
-  multiplied by a constant. A file that fails this is not published.
+- **The check.** Each int4 block-32 weight of the written file must equal a different weight
+  GPTQ wrote, or hold several of them row after row, each whole (an exporter that fuses
+  weights); a GPTQ weight the file does not hold must be one the graph never reads, or one the
+  converter multiplied by a constant. A file that fails this is not published.
 
 Where GPTQ cannot run -- no split, too few frames, no layer reached, a step that fails, or the
 quantizer refusing the weights -- `int4` is rounded to nearest, as before, and `convert.json`'s
