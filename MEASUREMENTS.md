@@ -2328,7 +2328,16 @@ got right / only the int4-table one).
 
 | model | task | float twin | int8 table: cost | int4 table: cost | int4 table against int8 table | bytes, int8 table | bytes, int4 table |
 |---|---|---|---|---|---|---|---|
-@@TABLE@@
+| gemma-3-270m-it | banking77 | 0.6433 | +0.0217 ±0.0259 | +0.0183 ±0.0259 | -0.0033 ±0.0240 *(26 and 28)* | 332,617,008 | 252,925,440 |
+| gemma-3-270m-it | emotion | 0.9150 | +0.0050 ±0.0098 | +0.0117 ±0.0142 | +0.0067 ±0.0122 *(9 and 5)* | 332,617,008 | 252,925,440 |
+| gemma-3-1b-it | banking77 | 0.7567 | +0.0083 ±0.0157 | +0.0033 ±0.0160 | -0.0050 ±0.0150 *(9 and 12)* | 879,990,064 | 741,578,240 |
+| gemma-3-1b-it | emotion | 0.8717 | +0.0117 ±0.0127 | **+0.0150 ±0.0135** *(resolved)* | +0.0033 ±0.0103 *(6 and 4)* | 879,990,064 | 741,578,240 |
+| Qwen3-0.6B | banking77 | 0.7133 | +0.0017 ±0.0135 | +0.0000 ±0.0113 | -0.0017 ±0.0086 *(3 and 4)* | 500,691,888 | 428,978,304 |
+| Qwen3-0.6B | emotion | 0.9083 | -0.0017 ±0.0098 | -0.0050 ±0.0108 | -0.0033 ±0.0092 *(3 and 5)* | 500,691,888 | 428,978,304 |
+| Qwen2.5-0.5B-Instruct | banking77 | 0.7750 | +0.0133 ±0.0153 | **+0.0233 ±0.0160** *(resolved)* | +0.0100 ±0.0153 *(14 and 8)* | 422,491,056 | 359,285,888 |
+| Qwen2.5-0.5B-Instruct | emotion | 0.8800 | +0.0033 ±0.0092 | -0.0017 ±0.0108 | -0.0050 ±0.0098 *(3 and 6)* | 422,491,056 | 359,285,888 |
+| LFM2.5-350M | banking77 | 0.7467 | +0.0033 ±0.0146 | +0.0033 ±0.0139 | +0.0000 ±0.0092 *(4 and 4)* | 270,831,536 | 239,898,752 |
+| LFM2.5-350M | emotion | 0.9100 | +0.0017 ±0.0086 | +0.0000 ±0.0103 | -0.0017 ±0.0073 *(2 and 3)* | 270,831,536 | 239,898,752 |
 
 Costs without *resolved* are within their interval of zero. On the CPU no difference between
 the two resolves. Two costs against the float twin do resolve with the int4 table where the int8
@@ -2363,7 +2372,11 @@ bundles are built. Measured on the banking77 bundles above, 2026-12-13:
 
 | model | int8, section | int8, one table | one table against section, same rows | fp32, section | fp32, one table |
 |---|---|---|---|---|---|
-@@TABLE2@@
+| gemma-3-270m-it | +0.0050 ±0.0170, 455,759,152 B | +0.0050 ±0.0170, 284,692,656 B | +0.0000 ±0.0000 *(0 and 0)* | 1,750,881,556 B | +0.0000 ±0.0000, 1,079,640,568 B |
+| gemma-3-1b-it | +0.0050 ±0.0170, 1,331,074,352 B | +0.0050 ±0.0170, 1,025,723,184 B | +0.0000 ±0.0000 *(0 and 0)* | 5,216,081,172 B | +0.0000 ±0.0000, 4,007,905,808 B |
+| Qwen3-0.6B | -0.0050 ±0.0098, 771,093,424 B | -0.0050 ±0.0098, 613,477,520 B | +0.0000 ±0.0000 *(0 and 0)* | 3,012,218,756 B | +0.0000 ±0.0000, 2,389,680,208 B |
+| Qwen2.5-0.5B-Instruct | +0.0017 ±0.0127, 647,394,224 B | +0.0017 ±0.0127, 509,294,608 B | +0.0000 ±0.0000 *(0 and 0)* | 2,525,089,668 B | +0.0000 ±0.0000, 1,980,401,008 B |
+| LFM2.5-350M | +0.0000 ±0.0113, 431,804,336 B | +0.0000 ±0.0113, 363,825,584 B | +0.0000 ±0.0000 *(0 and 0)* | 1,688,784,772 B | +0.0000 ±0.0000, 1,420,268,232 B |
 
 At int8 the two layouts gave the same reply on every row of every model checked here, and fp32
 with one table cost 0.0000 on all of them. They differ in where they run fast: on the Xeon's CPU
@@ -2383,7 +2396,16 @@ Rounded to nearest, with GPTQ on the other weights:
 
 | model | task | int4, one table rounded: cost | bytes |
 |---|---|---|---|
-@@TABLE3@@
+| gemma-3-270m-it | banking77 | **+0.0400 ±0.0285** *(resolved)* | 158,388,992 |
+| gemma-3-270m-it | emotion | **+0.0150 ±0.0142** *(resolved)* | 158,388,992 |
+| gemma-3-1b-it | banking77 | **+0.0333 ±0.0190** *(resolved)* | 571,464,176 |
+| gemma-3-1b-it | emotion | **+0.0317 ±0.0188** *(resolved)* | 571,464,176 |
+| Qwen3-0.6B | banking77 | **+0.0150 ±0.0150** *(resolved)* | 341,233,184 |
+| Qwen3-0.6B | emotion | -0.0033 ±0.0113 | 341,233,184 |
+| Qwen2.5-0.5B-Instruct | banking77 | **+0.0183 ±0.0170** *(resolved)* | 282,559,552 |
+| Qwen2.5-0.5B-Instruct | emotion | -0.0067 ±0.0092 | 282,559,552 |
+| LFM2.5-350M | banking77 | **+0.0250 ±0.0188** *(resolved)* | 202,059,776 |
+| LFM2.5-350M | emotion | +0.0033 ±0.0092 | 202,059,776 |
 
 So under `--no-externalize-embedder` an int4 recipe GPTQs the rest and rounds the one table to
 nearest, and `convert`'s bundle check requires that the lookup read the projection's integers and
