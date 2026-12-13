@@ -1166,6 +1166,7 @@ def main(spec_path, result_path):
     missing = sorted(wanted - set(checkpoint))
     bundle = litertlm_utils.LiteRTLMFile(spec["bundle"])
     shipped, other, seen, tied, lookups, fc_tables = [], [], set(), [], {}, set()
+    tied_seen = set()
     for section in range(len(bundle.sections)):
         if "prefill_decode" not in (bundle.get_model_type(section) or "").lower():
             continue
@@ -1230,22 +1231,30 @@ def main(spec_path, result_path):
                     if bad not in other:
                         other.append(bad)
                     continue
-                fc_tables.add(
-                    (section, tensor.buffer, scales_how, tuple(int(x) for x in tensor.shape))
-                )
-                key = (section, tensor.buffer)
-                if key in seen:
+                read_as = (section, tensor.buffer, scales_how, tuple(int(x) for x in tensor.shape))
+                fc_tables.add(read_as)
+                # Each distinct reading of a weight is decoded and compared: a second signature
+                # reading one buffer with other scales must equal what GPTQ wrote too (an equal
+                # one is counted as the exporter storing a weight twice, `duplicates`).
+                if read_as in seen:
                     continue
-                seen.add(key)
+                seen.add(read_as)
                 rows, cols = (int(x) for x in tensor.shape)
                 ints = core.unpack_int4(data_of(model, bundle, section, tensor), rows * cols)
                 raw_scales = data_of(model, bundle, section, graph.tensors[q.details.scales])
                 scales = np.frombuffer(
                     raw_scales.tobytes(), dtype=SCALE_DTYPES[scales_how[1]]
                 ).astype(np.float32)
+                if scales.size != rows * (cols // core.GROUP):
+                    # Scales that do not give one per row and block: not the int4 grid GPTQ wrote.
+                    other.append({"tensor": name, "scales": int(scales.size)})
+                    continue
                 values = core.dequantize(ints.reshape(rows, cols), scales.reshape(rows, -1))
                 if table_key is not None and tensor.buffer in tables:
-                    tied.append((name, values))
+                    # The LoRA bases' tied projection, once per buffer as before.
+                    if (section, tensor.buffer) not in tied_seen:
+                        tied_seen.add((section, tensor.buffer))
+                        tied.append((name, values))
                     continue
                 shipped.append((name, values))
     report = core.match_exact(shipped, checkpoint)

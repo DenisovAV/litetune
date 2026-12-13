@@ -961,6 +961,20 @@ class LiteRTLMFile:
                 tensors.append(NS(type=9, shape=w["shape"], buffer=len(buffers) - 2,
                                   name=b"head8", quantization=None))
                 ops.append(NS(opcodeIndex=0, inputs=[-1, len(tensors) - 1]))
+            elif lookup == "fc32":  # a second signature's FC reads the scale bytes as FLOAT32
+                tensors.append(NS(type=0, shape=[w["shape"][0], w["shape"][1] // 64],
+                                  buffer=len(buffers) - 1, name=b"s32", quantization=None))
+                q32 = NS(detailsType=2, details=NS(blockSize=32, scales=len(tensors) - 1))
+                tensors.append(NS(type=w["type"], shape=w["shape"], buffer=len(buffers) - 2,
+                                  name=b"head32", quantization=q32))
+                ops.append(NS(opcodeIndex=0, inputs=[-1, len(tensors) - 1]))
+            elif lookup == "scaleshape":  # the projection's buffers, its scales shaped otherwise
+                tensors.append(NS(type=1, shape=[w["shape"][1] // 32, w["shape"][0]],
+                                  buffer=len(buffers) - 1, name=b"sT", quantization=None))
+                qT = NS(detailsType=2, details=NS(blockSize=32, scales=len(tensors) - 1))
+                tensors.append(NS(type=w["type"], shape=w["shape"], buffer=len(buffers) - 2,
+                                  name=b"table", quantization=qT))
+                ops.insert(0, NS(opcodeIndex=1, inputs=[-1, len(tensors) - 1]))
             elif lookup == "scales32":  # the projection's buffers, its scales typed FLOAT32
                 tensors.append(NS(type=0, shape=[w["shape"][0], w["shape"][1] // 32],
                                   buffer=len(buffers) - 1, name=b"s32", quantization=None))
@@ -1207,6 +1221,21 @@ def test_the_comparison_fails_a_lookup_with_the_projections_integers_and_scales_
     assert report["lookup_tables"][0]["shares_projection"] is False
 
 
+def test_the_comparison_compares_every_reading_of_a_weight(tmp_path):
+    """A second signature reading the projection's integers with its scale bytes typed FLOAT32
+    reads another weight: half as many scales as the grid has blocks."""
+    q1, s1, w1 = grid_weight(1, rows=8, cols=128)
+    report = run_compare(
+        tmp_path,
+        [("lm_head;", q1, s1)],
+        {"lm_head.weight": w1},
+        on_grid=["lm_head.weight"],
+        lookups={"lm_head;": "fc32"},
+    )
+    assert report["not_int4_block32"] == [{"tensor": "head32", "scales": 16}]
+    assert not int4_gptq.judge(report).passed
+
+
 def test_the_comparison_reads_scales_by_their_tensors_type(tmp_path):
     """FLOAT32 scales are read as float32: read as float16 the weight would not match."""
     q1, s1, w1 = grid_weight(1)
@@ -1233,7 +1262,7 @@ def test_the_comparison_fails_scales_of_a_type_the_quantizer_does_not_write(tmp_
     assert not int4_gptq.judge(report).passed
 
 
-@pytest.mark.parametrize("variant", ["type9", "block64", "shape", "scales32"])
+@pytest.mark.parametrize("variant", ["type9", "block64", "shape", "scales32", "scaleshape"])
 def test_the_comparison_fails_a_lookup_on_the_projections_buffers_read_otherwise(tmp_path, variant):
     """The same integers and scales buffers read as another type, block or shape, or the scales
     read as another type (FLOAT32 over the projection's FLOAT16 bytes), are not the projection's
