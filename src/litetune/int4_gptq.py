@@ -1127,6 +1127,16 @@ INT4 = 17  # TensorType.INT4
 BLOCKWISE = 2  # QuantizationDetails.BlockwiseQuantization
 
 
+# TensorType numbers of the scale tensors the quantizer can write, and how to read them.
+SCALE_DTYPES = {1: np.float16, 0: np.float32}  # FLOAT16, FLOAT32
+
+
+def scales_read(graph, quantization):
+    """How a weight's scales are read: their buffer, their tensor's type and shape."""
+    t = graph.tensors[quantization.details.scales]
+    return int(t.buffer), int(t.type), tuple(int(x) for x in t.shape)
+
+
 def data_of(model, litertlm, section, tensor):
     buffer = model.buffers[tensor.buffer]
     if buffer.data is not None and len(buffer.data):
@@ -1177,20 +1187,20 @@ def main(spec_path, result_path):
                 code = model.operatorCodes[op.opcodeIndex].builtinCode
                 op_name = tfl_flatbuffer_utils.TFL_OP_CODE_TO_NAME.get(code)
                 if op_name == "EMBEDDING_LOOKUP":
-                    # The table each lookup reads: its integers' buffer and its scales' buffer.
-                    # It shares the projection's table when an int4 block-32 fully connected
-                    # weight of its shape reads both the same buffers, so the two dequantise
-                    # alike (only the output projection has the table's shape).
+                    # The table each lookup reads: its integers' buffer and how its scales are
+                    # read (buffer, type, shape). It shares the projection's table when an int4
+                    # block-32 fully connected weight of its shape reads both the same way, so
+                    # the two dequantise alike (only the output projection has the table's shape).
                     looked = graph.tensors[op.inputs[1]]
                     tq = looked.quantization
                     blockwise = tq is not None and tq.detailsType == BLOCKWISE
-                    scales_buffer = graph.tensors[tq.details.scales].buffer if blockwise else None
+                    scales = scales_read(graph, tq) if blockwise else None
                     shape = tuple(int(x) for x in looked.shape)
                     block = int(tq.details.blockSize) if blockwise else None
                     # Keyed by everything it is read as, so that two signatures reading one
                     # buffer differently are two entries, each judged.
                     kind = int(looked.type)
-                    read_as = (section, looked.buffer, scales_buffer, shape, kind, block)
+                    read_as = (section, looked.buffer, scales, shape, kind, block)
                     lookups[read_as] = {
                         "tensor": looked.name.decode("utf-8", "replace"),
                         "type": int(looked.type),
@@ -1214,13 +1224,14 @@ def main(spec_path, result_path):
                     if bad not in other:
                         other.append(bad)
                     continue
+                scales_how = scales_read(graph, q)
+                if scales_how[1] not in SCALE_DTYPES:
+                    bad = {"tensor": name, "scales_type": scales_how[1]}
+                    if bad not in other:
+                        other.append(bad)
+                    continue
                 fc_tables.add(
-                    (
-                        section,
-                        tensor.buffer,
-                        graph.tensors[q.details.scales].buffer,
-                        tuple(int(x) for x in tensor.shape),
-                    )
+                    (section, tensor.buffer, scales_how, tuple(int(x) for x in tensor.shape))
                 )
                 key = (section, tensor.buffer)
                 if key in seen:
@@ -1229,7 +1240,9 @@ def main(spec_path, result_path):
                 rows, cols = (int(x) for x in tensor.shape)
                 ints = core.unpack_int4(data_of(model, bundle, section, tensor), rows * cols)
                 raw_scales = data_of(model, bundle, section, graph.tensors[q.details.scales])
-                scales = np.frombuffer(raw_scales.tobytes(), dtype=np.float16).astype(np.float32)
+                scales = np.frombuffer(
+                    raw_scales.tobytes(), dtype=SCALE_DTYPES[scales_how[1]]
+                ).astype(np.float32)
                 values = core.dequantize(ints.reshape(rows, cols), scales.reshape(rows, -1))
                 if table_key is not None and tensor.buffer in tables:
                     tied.append((name, values))

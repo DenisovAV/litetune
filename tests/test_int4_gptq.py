@@ -930,7 +930,8 @@ class LiteRTLMFile:
             q = NS(detailsType=2, details=NS(blockSize=32, scales=scales))
             tensors.append(NS(type=w["type"], shape=w["shape"], buffer=len(buffers) - 2,
                               name=w["name"].encode(), quantization=q))
-            tensors.append(NS(type=1, shape=[w["shape"][0], w["shape"][1] // 32],
+            tensors.append(NS(type=w.get("scales_type", 1),
+                              shape=[w["shape"][0], w["shape"][1] // 32],
                               buffer=len(buffers) - 1, name=b"s", quantization=None))
             if w.get("lookup_only"):  # an embedding table no fully connected op reads
                 ops.append(NS(opcodeIndex=1, inputs=[-1, len(tensors) - 2]))
@@ -960,6 +961,13 @@ class LiteRTLMFile:
                 tensors.append(NS(type=9, shape=w["shape"], buffer=len(buffers) - 2,
                                   name=b"head8", quantization=None))
                 ops.append(NS(opcodeIndex=0, inputs=[-1, len(tensors) - 1]))
+            elif lookup == "scales32":  # the projection's buffers, its scales typed FLOAT32
+                tensors.append(NS(type=0, shape=[w["shape"][0], w["shape"][1] // 32],
+                                  buffer=len(buffers) - 1, name=b"s32", quantization=None))
+                q32 = NS(detailsType=2, details=NS(blockSize=32, scales=len(tensors) - 1))
+                tensors.append(NS(type=w["type"], shape=w["shape"], buffer=len(buffers) - 2,
+                                  name=b"table", quantization=q32))
+                ops.insert(0, NS(opcodeIndex=1, inputs=[-1, len(tensors) - 1]))
             elif lookup == "split":  # a second signature: its own scales, its FC and lookup
                 buffers.append(NS(data=scale_bytes.copy(), offset=0, size=0))
                 tensors.append(NS(type=1, shape=[w["shape"][0], w["shape"][1] // 32],
@@ -1006,6 +1014,7 @@ def run_compare(
     *,
     lookups: dict[str, str] | None = None,
     shared_table: bool = False,
+    scales_types: dict[str, int] | None = None,
 ) -> dict:
     """`COMPARE_SCRIPT` on a fake bundle of `shipped` (name, ints, scales[, type]); the names in
     `embedding` are also read by an embedding lookup, those in `lookup_only` by nothing else."""
@@ -1032,7 +1041,11 @@ def run_compare(
             "name": name,
             "shape": list(q.shape),
             "ints": pack_int4(q),
-            "scales": s.astype(np.float16).tobytes().hex(),
+            # TensorType 0 is FLOAT32: those scales are written as float32 bytes.
+            "scales": s.astype(np.float32 if (scales_types or {}).get(name) == 0 else np.float16)
+            .tobytes()
+            .hex(),
+            "scales_type": (scales_types or {}).get(name, 1),
             "type": kind[0] if kind else 17,
             "embedding": name in embedding,
             "lookup_only": name in lookup_only,
@@ -1194,10 +1207,37 @@ def test_the_comparison_fails_a_lookup_with_the_projections_integers_and_scales_
     assert report["lookup_tables"][0]["shares_projection"] is False
 
 
-@pytest.mark.parametrize("variant", ["type9", "block64", "shape"])
+def test_the_comparison_reads_scales_by_their_tensors_type(tmp_path):
+    """FLOAT32 scales are read as float32: read as float16 the weight would not match."""
+    q1, s1, w1 = grid_weight(1)
+    report = run_compare(
+        tmp_path,
+        [("lm_head;", q1, s1)],
+        {"lm_head.weight": w1},
+        on_grid=["lm_head.weight"],
+        scales_types={"lm_head;": 0},
+    )
+    assert int4_gptq.judge(report).passed, report
+
+
+def test_the_comparison_fails_scales_of_a_type_the_quantizer_does_not_write(tmp_path):
+    q1, s1, w1 = grid_weight(1)
+    report = run_compare(
+        tmp_path,
+        [("lm_head;", q1, s1)],
+        {"lm_head.weight": w1},
+        on_grid=["lm_head.weight"],
+        scales_types={"lm_head;": 9},
+    )
+    assert report["not_int4_block32"] == [{"tensor": "lm_head;", "scales_type": 9}]
+    assert not int4_gptq.judge(report).passed
+
+
+@pytest.mark.parametrize("variant", ["type9", "block64", "shape", "scales32"])
 def test_the_comparison_fails_a_lookup_on_the_projections_buffers_read_otherwise(tmp_path, variant):
-    """The same integers and scales buffers read as another type, block or shape are not the
-    projection's table."""
+    """The same integers and scales buffers read as another type, block or shape, or the scales
+    read as another type (FLOAT32 over the projection's FLOAT16 bytes), are not the projection's
+    table."""
     q1, s1, w1 = grid_weight(1)
     report = run_compare(
         tmp_path,

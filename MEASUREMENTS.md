@@ -2380,7 +2380,7 @@ bundles are built. Measured on the banking77 bundles above, 2026-12-13:
 
 At int8 the two layouts gave the same reply on every row of every model checked here, and fp32
 with one table cost 0.0000 on all of them. They differ in where they run fast: on the Xeon's CPU
-(4 threads) prefill was within 2% for every model, load within 6% and decode within 7% (the widest,
+(4 threads) prefill was within 2% for every model, load within 6% and decode within 8% (the widest,
 gemma-3-1b-it at int8: 30.8 tokens/s with the section, 28.7 with one table); on the Galaxy S25 Ultra
 (gemma-3-270m-it, int8) the same replies on 600 of 600 rows on the CPU and 571 of 600 on the GPU
 (one table ahead by 0.0067 ±0.0139, unresolved), median per row 448 and 448 ms on the CPU, 652 and
