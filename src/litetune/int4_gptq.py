@@ -457,6 +457,14 @@ def judge(report: dict[str, Any]) -> BundleCheck:
             f"{absent[0]})",
             summary,
         )
+    differ = report.get("readings_differ") or []
+    if differ:
+        return BundleCheck(
+            False,
+            f"{len(differ)} fully connected ops read a weight's integers with scales that make "
+            f"another weight than the first op reading them (first: {differ[0].get('tensor')})",
+            summary,
+        )
     tied = report.get("tied")
     if tied is not None and not tied.get("equal"):
         return BundleCheck(
@@ -1166,7 +1174,7 @@ def main(spec_path, result_path):
     missing = sorted(wanted - set(checkpoint))
     bundle = litertlm_utils.LiteRTLMFile(spec["bundle"])
     shipped, other, seen, tied, lookups, fc_tables = [], [], set(), [], {}, set()
-    tied_seen = set()
+    first_reading, differ = {}, []
     for section in range(len(bundle.sections)):
         if "prefill_decode" not in (bundle.get_model_type(section) or "").lower():
             continue
@@ -1233,9 +1241,9 @@ def main(spec_path, result_path):
                     continue
                 read_as = (section, tensor.buffer, scales_how, tuple(int(x) for x in tensor.shape))
                 fc_tables.add(read_as)
-                # Each distinct reading of a weight is decoded and compared: a second signature
-                # reading one buffer with other scales must equal what GPTQ wrote too (an equal
-                # one is counted as the exporter storing a weight twice, `duplicates`).
+                # Each distinct reading of a weight is decoded: the first is matched against
+                # what GPTQ wrote, every later one (a signature reading the buffer with other
+                # scales) must equal the first, or the bundle computes two weights from one.
                 if read_as in seen:
                     continue
                 seen.add(read_as)
@@ -1250,11 +1258,15 @@ def main(spec_path, result_path):
                     other.append({"tensor": name, "scales": int(scales.size)})
                     continue
                 values = core.dequantize(ints.reshape(rows, cols), scales.reshape(rows, -1))
+                first = first_reading.setdefault((section, tensor.buffer), values)
                 if table_key is not None and tensor.buffer in tables:
-                    # The LoRA bases' tied projection, once per buffer as before.
-                    if (section, tensor.buffer) not in tied_seen:
-                        tied_seen.add((section, tensor.buffer))
+                    # The LoRA bases' tied projection, once per buffer, judged as before.
+                    if first is values:
                         tied.append((name, values))
+                    continue
+                if first is not values:
+                    if not np.array_equal(first, values):
+                        differ.append({"tensor": name})
                     continue
                 shipped.append((name, values))
     report = core.match_exact(shipped, checkpoint)
@@ -1262,6 +1274,7 @@ def main(spec_path, result_path):
         report["tied"] = core.tied_table_report(tied, table, table_key)
     report["absent"] = sorted(set(report["absent"]) | set(missing))
     report["not_int4_block32"] = other
+    report["readings_differ"] = differ
     report["checkpoint_weights"] = len(checkpoint)
     report["shared_table_expected"] = bool(spec.get("shared_table"))
     report["lookup_tables"] = [

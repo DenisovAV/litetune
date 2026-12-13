@@ -410,6 +410,11 @@ def test_judge_fails_a_fully_connected_weight_left_off_the_int4_grid():
 MATCHED = {"shipped": 2, "equal": 2, "unmatched": [], "absent": []}
 
 
+def test_judge_fails_a_weight_two_signatures_read_differently():
+    verdict = int4_gptq.judge(MATCHED | {"readings_differ": [{"tensor": "head2x"}]})
+    assert not verdict.passed and "(first: head2x)" in verdict.detail
+
+
 def test_judge_fails_a_shared_table_expected_and_no_lookup_in_the_model():
     verdict = int4_gptq.judge(MATCHED | {"shared_table_expected": True, "lookup_tables": []})
     assert not verdict.passed and "has no embedding lookup" in verdict.detail
@@ -961,6 +966,16 @@ class LiteRTLMFile:
                 tensors.append(NS(type=9, shape=w["shape"], buffer=len(buffers) - 2,
                                   name=b"head8", quantization=None))
                 ops.append(NS(opcodeIndex=0, inputs=[-1, len(tensors) - 1]))
+            elif lookup == "split2x":  # a second signature: its own scales, twice as large
+                doubled = (np.frombuffer(scale_bytes.tobytes(), np.float16) * 2).astype(np.float16)
+                raw2 = np.frombuffer(doubled.tobytes(), np.uint8)
+                buffers.append(NS(data=raw2, offset=0, size=0))
+                tensors.append(NS(type=1, shape=[w["shape"][0], w["shape"][1] // 32],
+                                  buffer=len(buffers) - 1, name=b"s2", quantization=None))
+                q2 = NS(detailsType=2, details=NS(blockSize=32, scales=len(tensors) - 1))
+                tensors.append(NS(type=w["type"], shape=w["shape"], buffer=len(buffers) - 3,
+                                  name=b"head2x", quantization=q2))
+                ops.append(NS(opcodeIndex=0, inputs=[-1, len(tensors) - 1]))
             elif lookup == "fc32":  # a second signature's FC reads the scale bytes as FLOAT32
                 tensors.append(NS(type=0, shape=[w["shape"][0], w["shape"][1] // 64],
                                   buffer=len(buffers) - 1, name=b"s32", quantization=None))
@@ -1233,6 +1248,35 @@ def test_the_comparison_compares_every_reading_of_a_weight(tmp_path):
         lookups={"lm_head;": "fc32"},
     )
     assert report["not_int4_block32"] == [{"tensor": "head32", "scales": 16}]
+    assert not int4_gptq.judge(report).passed
+
+
+def test_a_second_reading_with_other_scales_fails_and_takes_no_checkpoint_weight(tmp_path):
+    """Two equal weights GPTQ wrote, one stored: a second reading of that one buffer neither
+    stands in for the missing weight nor passes when its scales make another weight."""
+    q1, s1, w1 = grid_weight(1)
+    report = run_compare(
+        tmp_path,
+        [("lm_head;", q1, s1)],
+        {"a.weight": w1, "b.weight": w1.copy()},
+        on_grid=["a.weight", "b.weight"],
+        lookups={"lm_head;": "split2x"},
+    )
+    assert report["readings_differ"] == [{"tensor": "head2x"}]
+    assert len(report["absent"]) == 1
+    assert not int4_gptq.judge(report).passed
+
+
+def test_an_equal_second_reading_takes_no_checkpoint_weight(tmp_path):
+    q1, s1, w1 = grid_weight(1)
+    report = run_compare(
+        tmp_path,
+        [("lm_head;", q1, s1)],
+        {"a.weight": w1, "b.weight": w1.copy()},
+        on_grid=["a.weight", "b.weight"],
+        lookups={"lm_head;": "split"},
+    )
+    assert report["readings_differ"] == [] and len(report["absent"]) == 1
     assert not int4_gptq.judge(report).passed
 
 
