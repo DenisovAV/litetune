@@ -2214,66 +2214,82 @@ Every four-bit row above is round-to-nearest: each weight rounded to the nearest
 sixteen levels in its block of 32, which is what the toolchain's recipes do and what
 `convert litertlm` did up to 0.11.2. From the release after 0.11.2 `convert litertlm`
 computes `int4`'s integers with GPTQ instead ([Recipes](docs/formats.md#int4-by-gptq)).
-This section measures the two side by side on five models, on 2026-12-12.
+This section measures the two side by side on five models, on 2026-12-12 and 2026-12-13.
 
 Each model was tuned here with litetune, LoRA r16/α32, lr 2e-4, one epoch, float32,
 256-token limit, on 2,400 banking77 rows, and scored on the same 600 held-out rows
 (split `fb6afdbca3767b64`), `--scorer exact-text`, on LiteRT-LM 0.20.0's CPU backend,
-against its float twin. The Qwen and LFM2.5 checkpoints are the Hub's revisions of that
-day (`tune` recorded none); the Gemma ones come from a local Hub cache. Round-to-nearest
-is `convert litertlm --recipe int4` of litetune main 054ed74; GPTQ is the same command of
-the branch at 3927f5a, with no other flag: it calibrated on the training split `tune`
-recorded. Both ran on one 64-vCPU Intel Xeon @ 2.80GHz machine.
+against its float twin. The Qwen and LFM2.5 checkpoints are the Hub's revisions of
+2026-12-12 (`tune` recorded none); the Gemma ones come from a local Hub cache.
+Round-to-nearest is `convert litertlm --recipe int4` of litetune main 054ed74. GPTQ is the
+same command of the branch at 37d4d52, with no other flag: it calibrated on the training
+split `tune` recorded, rendered as `tune` rendered it. Both ran on one 64-vCPU Intel Xeon
+@ 2.80GHz machine, one model at a time.
 
 | model | float twin | int4 rounded: exact match | cost of conversion | int4 GPTQ: exact match | cost of conversion | GPTQ against rounded, same rows | bytes, both |
 |---|---|---|---|---|---|---|---|
-| gemma-3-270m-it | 0.6433 ±0.0383 | 0.1733 ±0.0303 | **+0.4700** ±0.0554 *(resolved, 288 discordant)* | 0.6217 ±0.0388 | +0.0217 ±0.0242 *(55 discordant)* | **+0.4483** ±0.0548 *(resolved; 275 rows only GPTQ right, 6 only rounded)* | 332,617,008 |
-| Qwen3-0.6B | 0.7133 ±0.0362 | 0.6817 ±0.0373 | **+0.0317** ±0.0242 *(resolved, 55)* | 0.7083 ±0.0364 | +0.0050 ±0.0163 *(25)* | **+0.0267** ±0.0240 *(resolved; 35 and 19)* | 500,691,888 |
-| Qwen2.5-0.5B-Instruct | 0.7750 ±0.0334 | 0.6967 ±0.0368 | **+0.0783** ±0.0267 *(resolved, 67)* | 0.7583 ±0.0343 | **+0.0167** ±0.0139 *(resolved, 18)* | **+0.0617** ±0.0271 *(resolved; 53 and 16)* | 422,491,056 |
-| LFM2.5-350M | 0.7467 ±0.0348 | 0.7183 ±0.0360 | **+0.0283** ±0.0219 *(resolved, 45)* | 0.7367 ±0.0352 | +0.0100 ±0.0167 *(26)* | +0.0183 ±0.0229 *(30 and 19)* | 270,831,536 |
-| gemma-3-1b-it | 0.7567 ±0.0343 | 0.6900 ±0.0370 | **+0.0667** ±0.0265 *(resolved, 66)* | 0.7283 ±0.0356 | **+0.0283** ±0.0170 *(resolved, 27)* | **+0.0383** ±0.0251 *(resolved; 41 and 18)* | 879,990,064 |
+| gemma-3-270m-it | 0.6433 ±0.0383 | 0.1733 ±0.0303 | **+0.4700** ±0.0554 *(resolved, 288 discordant)* | 0.6217 ±0.0388 | +0.0217 ±0.0259 *(63 discordant)* | **+0.4483** ±0.0555 *(resolved; 279 rows only GPTQ right, 10 only rounded)* | 332,617,008 |
+| gemma-3-1b-it | 0.7567 ±0.0343 | 0.6900 ±0.0370 | **+0.0667** ±0.0265 *(resolved, 66)* | 0.7483 ±0.0347 | +0.0083 ±0.0157 *(23)* | **+0.0583** ±0.0279 *(resolved; 54 and 19)* | 879,990,064 |
+| Qwen3-0.6B | 0.7133 ±0.0362 | 0.6817 ±0.0373 | **+0.0317** ±0.0242 *(resolved, 55)* | 0.7117 ±0.0362 | +0.0017 ±0.0135 *(17)* | **+0.0300** ±0.0249 *(resolved; 38 and 20)* | 500,691,888 |
+| Qwen2.5-0.5B-Instruct | 0.7750 ±0.0334 | 0.6967 ±0.0368 | **+0.0783** ±0.0267 *(resolved, 67)* | 0.7617 ±0.0341 | +0.0133 ±0.0153 *(22)* | **+0.0650** ±0.0255 *(resolved; 50 and 11)* | 422,491,056 |
+| LFM2.5-350M | 0.7467 ±0.0348 | 0.7183 ±0.0360 | **+0.0283** ±0.0219 *(resolved, 45)* | 0.7433 ±0.0350 | +0.0033 ±0.0146 *(20)* | **+0.0250** ±0.0229 *(resolved; 32 and 17)* | 270,831,536 |
 
 Costs without *resolved* are within their interval of zero. Each cost is litetune's
 paired one against the float twin; the column "GPTQ against rounded" pairs the two
 bundles on the same rows with the same arithmetic (`metrics.paired_difference`), from
 the rows `verify --dump-rows` wrote. On every model the two files are the same size:
-GPTQ changes the integers, not the layout.
+GPTQ changes the integers, not the layout. No GPTQ cost resolves; every rounded one does.
+
+An earlier build of the same branch (3927f5a) measured the same five checkpoints before
+two changes to how GPTQ is fed: its calibration rows were rendered by a copy of the chat
+template call rather than by training's own code (no terminator, prompt and answer
+tokenized together), and within a layer every weight's input was measured before any was
+quantised. Its GPTQ costs, against the final build's on the same rows:
+
+| model | GPTQ cost, 3927f5a | GPTQ cost, 37d4d52 | 37d4d52 against 3927f5a, same rows |
+|---|---|---|---|
+| gemma-3-270m-it | +0.0217 ±0.0242 | +0.0217 ±0.0259 | +0.0000 ±0.0253 *(30 rows each way)* |
+| gemma-3-1b-it | **+0.0283** ±0.0170 *(resolved)* | +0.0083 ±0.0157 | **+0.0200** ±0.0179 *(resolved; 21 and 9)* |
+| Qwen3-0.6B | +0.0050 ±0.0163 | +0.0017 ±0.0135 | +0.0033 ±0.0146 *(11 and 9)* |
+| Qwen2.5-0.5B-Instruct | **+0.0167** ±0.0139 *(resolved)* | +0.0133 ±0.0153 | +0.0033 ±0.0160 *(13 and 11)* |
+| LFM2.5-350M | +0.0100 ±0.0167 | +0.0033 ±0.0146 | +0.0067 ±0.0160 *(14 and 10)* |
+
+Only gemma-3-1b-it's difference between the two builds resolves; which of the two changes
+it comes from is not separated.
 
 What the records also show:
 
-- **The shipped integers are GPTQ's.** On every model `convert` read each int4 fully
-  connected weight back out of the `.litertlm` and found it equal, value for value, to
-  one the GPTQ step wrote: 127 of 127 on gemma-3-270m-it, 183 on gemma-3-1b-it, 197 on Qwen3-0.6B, 169 on
-  Qwen2.5-0.5B-Instruct, 93 on LFM2.5-350M (`exports[].int4.bundle_check`).
-  To make that hold, the GPTQ step moves one level in blocks the quantizer's readback
-  would otherwise read with a different scale: 7,437 blocks on gemma-3-270m-it, almost
-  all of them in the 262,144-row output projection, 28 on gemma-3-1b-it, 14 on Qwen3-0.6B, 153 on
-  Qwen2.5-0.5B-Instruct, 158 on LFM2.5-350M (`exports[].int4.repaired_blocks`).
+- **The shipped integers are GPTQ's.** On every model `convert` read every fully
+  connected weight back out of the `.litertlm` and found them to be the GPTQ step's, one
+  to one and value for value, none missing: 127 on gemma-3-270m-it, 183 on gemma-3-1b-it,
+  197 on Qwen3-0.6B, 169 on Qwen2.5-0.5B-Instruct, 93 on LFM2.5-350M
+  (`exports[].int4.bundle_check`). To make that hold, the GPTQ step moves one level in
+  blocks the quantizer's readback would otherwise read with a different scale: 7,461
+  blocks on gemma-3-270m-it, almost all of them in the 262,144-row output projection, 26
+  on gemma-3-1b-it, 13 on Qwen3-0.6B, 165 on Qwen2.5-0.5B-Instruct, 158 on LFM2.5-350M
+  (`exports[].int4.repaired_blocks`).
 - **No layer fell back.** Every fully connected weight of the five was computed by GPTQ
   (`layers_rounded` empty), the output projection included, untied from the embedding
   table on all five, which tie them.
-- **On the GPU.** The gemma-3-270m-it GPTQ bundle (sha256 `c3cf06f9…`) on an NVIDIA
-  Tesla T4 through Vulkan (`verify --backend gpu`, LiteRT-LM 0.20.0, the adapter and the
-  process on the GPU observed): 0.6267 ±0.0387 against 0.6433, +0.0167 ±0.0231, not
-  resolved, 50 discordant, agreement 0.8683. The rounded bundle was not run on the GPU.
+- **On the GPU.** The gemma-3-270m-it GPTQ bundle of 37d4d52 (sha256 `f03a2adf…`) on an
+  NVIDIA Tesla T4 through Vulkan (`verify --backend gpu`, LiteRT-LM 0.20.0, the adapter and
+  the process on the GPU observed): 0.6233 ±0.0388 against 0.6433, +0.0200 ±0.0240, not
+  resolved, 54 discordant, agreement 0.8517. The rounded bundle was not run on the GPU.
 
 What the GPTQ step cost, from its own record (`exports[].int4.seconds`,
-`peak_rss_bytes`) and from GNU time around the whole `convert`:
+`peak_rss_bytes`) and from GNU time around the whole `convert`, each model alone on the
+machine:
 
 | model | GPTQ step | its peak memory | the whole convert, rounded | the whole convert, GPTQ |
 |---|---|---|---|---|
-| gemma-3-270m-it | 1,753 s | 8.8 GB | 308 s, 6.8 GB | 1,884 s, 9.1 GB |
-| gemma-3-1b-it | 634 s | 16.8 GB | 343 s, 15.4 GB | 893 s, 20.8 GB |
-| Qwen3-0.6B | 856 s | 9.5 GB | 351 s, 11.4 GB | 1,049 s, 12.6 GB |
-| Qwen2.5-0.5B-Instruct | 1,146 s | 8.9 GB | 186 s, 8.1 GB | 1,303 s, 9.4 GB |
-| LFM2.5-350M | 206 s | 5.7 GB | 143 s, 8.3 GB | 323 s, 8.8 GB |
+| gemma-3-270m-it | 236 s | 8.5 GB | 308 s, 6.8 GB | 366 s, 9.0 GB |
+| gemma-3-1b-it | 749 s | 17.7 GB | 343 s, 15.4 GB | 1,020 s, 20.8 GB |
+| Qwen3-0.6B | 418 s | 10.6 GB | 351 s, 11.4 GB | 610 s, 12.5 GB |
+| Qwen2.5-0.5B-Instruct | 348 s | 9.1 GB | 186 s, 8.1 GB | 493 s, 9.3 GB |
+| LFM2.5-350M | 247 s | 6.3 GB | 143 s, 8.3 GB | 366 s, 8.7 GB |
 
-Only two of these are clean timings: LFM2.5-350M's and gemma-3-1b-it's steps ran with
-nothing else on the machine. gemma-3-270m-it's ran for 27 of its 29 minutes beside two
-other GPTQ steps and a verify (load 141 on 64 vCPUs), and each Qwen step beside one
-verify. A profile of
-the step on Qwen3-0.6B with 32 rows on one Mac put 63 of its 99 s in GPTQ's own
-arithmetic, 27 s of those in inverting each weight's Hessian.
+The rounded converts ran on 2026-12-12, the two Qwen ones at the same time as each other
+and the other three alone; the GPTQ ones on 2026-12-13, each alone.
 
 ### Limitations carried by these numbers
 
@@ -2284,14 +2300,12 @@ arithmetic, 27 s of those in inverting each weight's Hessian.
   difference is the comparison; the earlier rounded rows of this file used other
   checkpoints and other runtimes, and are not this run's baseline.
 - CPU numbers on one machine type, the GPU number on one GPU for one model.
-- Three more families were converted, not verified: the base checkpoints of
-  FunctionGemma 270M, Qwen3.5-0.8B and MiniCPM5-1B from the Hub, with
-  `--calibration-data` the gemma-3-270m-it run's training split. GPTQ computed every fully
-  connected weight of each (127, 187 and 169), MiniCPM5-1B's untied output projection
-  included, and the bundle check passed on each. Its first Qwen3.5 run failed it: the
-  comparison looked weights up under the names GPTQ had seen, and transformers had written
-  Qwen3.5's under `model.language_model`; it now finds them by value, and the run again
-  passed. Gemma 4 E2B was not converted.
+- Three more families were converted, not verified, by the earlier builds (3927f5a, and
+  df9246a for Qwen3.5): the base checkpoints of FunctionGemma 270M, Qwen3.5-0.8B and
+  MiniCPM5-1B from the Hub, with `--calibration-data` the gemma-3-270m-it run's training
+  split. GPTQ computed every fully connected weight of each (127, 187 and 169),
+  MiniCPM5-1B's untied output projection included, and the bundle check of those builds
+  passed on each. The final build has not converted them. Gemma 4 E2B was not converted.
 
 ## The same model through the runtime's tool path
 

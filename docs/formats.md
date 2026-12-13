@@ -181,9 +181,8 @@ sample resolves, and how much does not follow from its family or its parameter c
 3.50 points on Qwen3-0.6B, 7.67 on Qwen2.5-0.5B, 8.83 on Gemma 3 1B and 34.83 on
 the 270M** — see [MEASUREMENTS.md](../MEASUREMENTS.md) for the intervals, the
 refusals and what those numbers do not establish. With GPTQ's integers, on
-LiteRT-LM 0.20.0, five tuned models lost from 0.0050 to 0.0283, resolved on two
-(Qwen2.5-0.5B-Instruct and gemma-3-1b-it), where the same checkpoints rounded lost from
-0.0283 to 0.4700, every one resolved
+LiteRT-LM 0.20.0, five tuned models lost from 0.0017 to 0.0217, none resolved, where the
+same checkpoints rounded lost from 0.0283 to 0.4700, every one resolved
 ([int4 by GPTQ](../MEASUREMENTS.md#int4-by-gptq)).
 
 ## A tool-calling model, and the bundle step

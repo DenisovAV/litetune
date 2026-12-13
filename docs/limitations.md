@@ -279,11 +279,11 @@
   So do checkpoints trained on pictures or audio, an output projection tied to the
   embedding table under `--no-externalize-embedder`, and models that do not load as a
   causal language model. Of the families `convert` has rules for, FunctionGemma,
-  Qwen3.5 and MiniCPM5 were converted this way without a measurement, and Gemma 4 not at all.
+  Qwen3.5 and MiniCPM5 were converted by an earlier build without a measurement, and Gemma 4
+  not at all.
 - **The GPTQ step takes time and memory the rounded export does not.** On a 64-vCPU
-  machine with nothing else running it took 206 s for LFM2.5-350M and 634 s for
-  gemma-3-1b-it, at up to 16.8 GB of peak memory (20.8 GB for the whole convert); beside
-  other work it took up to 1,753 s. `--timeout-s` bounds it as it bounds each export
+  machine with nothing else running it took from 236 s (gemma-3-270m-it) to 749 s
+  (gemma-3-1b-it), at up to 17.7 GB of peak memory (20.8 GB for the whole convert). `--timeout-s` bounds it as it bounds each export
   (default 1,800 s); one that runs out rounds to nearest and says so.
 - **The NPU path is unchanged.** `--npu --recipe int4` is channelwise w4a16, built by the
   NPU exporter, and gets no GPTQ.
