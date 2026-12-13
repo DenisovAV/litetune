@@ -348,7 +348,12 @@ attention layers alone (6 of the 230M's 14 layers, 6 of 16 on the 350M, the 1.2B
 models and LFM2-700M, 8 of 30 on the 2.6B models), with `out_proj` in the `o` slot,
 and an adapter trains those. On banking77 such an adapter scored 0.5867 on the 350M
 where the merged eight-projection run scored 0.7383, and on LFM2-700M 0.5983 where the
-merged run scored 0.7767; each conversion of the file cost nothing that resolves.
+merged run scored 0.7767. On an int8 base the file cost nothing that resolves on the
+350M or LFM2-700M, and on LFM2.5-230M's it scored 0.0183 above its float reference,
+resolved. On an int4 base by GPTQ it cost 0.0467 on LFM2-700M and 0.0567 on
+LFM2.5-230M, both resolved, where those two models' merged eight-projection int4
+bundles cost nothing that resolves
+([MEASUREMENTS.md](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b)).
 
 A decision scores its options on an Engine of its own each, because a rewound
 LiteRT-LM session keeps LFM2's short-convolution state: 9.3 s a decision on one
@@ -376,14 +381,14 @@ rendering of a conversation a prefix of the next; LFM2.5-230M's own writes a str
 argument unescaped and a list argument Python-style; LFM2.5-1.2B-JP's and
 -1.2B-JP-202606's write no tool calls at all.
 
-**LFM2.5-2.6B at four bits with an int8 table does not load.** Its
-`dynamic_wi4b32_emb8_afp32` bundle, what `--recipe int4` built before the embedding table
-went to int4, rounded to nearest and with GPTQ, was refused by litert-lm 0.20.0's CPU
-backend at Engine creation ("Failed to allocate tensors"); its fp32, fp16 and int8 bundles
-load and were measured. The int4 LFM rows were all measured with that int8-table recipe;
-`dynamic_wi4b32_afp32`, what `--recipe int4` builds now, has not been built or run on an
-LFM checkpoint but LFM2.5-350M ([int4 embeddings](../MEASUREMENTS.md#int4-embeddings)). The int4
-bundles of the converted-only checkpoints were exported and not loaded.
+**LFM2.5-2.6B at four bits does not load.** Its `dynamic_wi4b32_afp32` bundle, what
+`--recipe int4` builds now, and its `dynamic_wi4b32_emb8_afp32` bundle, what it built
+before the embedding table went to int4, rounded to nearest and with GPTQ, were each
+refused by litert-lm 0.20.0's CPU backend at Engine creation ("Failed to allocate
+tensors"); its fp32, fp16 and int8 bundles load and were measured. The current int4 of
+the fine-tuned LFM2.5-230M and LFM2-700M loaded and cost nothing that resolves on
+banking77 ([MEASUREMENTS.md](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b)).
+The int4 bundles of the converted-only checkpoints were exported and not loaded.
 
 **Thinking.** Neither LFM2.5-1.2B-Thinking's template nor LFM2.5-2.6B's has a
 switch for thinking, and neither has the bundle's. LFM2.5-2.6B's prompt opens a
@@ -402,10 +407,14 @@ prefilled one token more than the prompt holds (LFM2.5-350M with that template, 
 **Tool calls.** The exporter types these bundles `generic_model`. Given a tool,
 litert-lm 0.20.0 returned LFM2.5-350M's call as reply text,
 `<|tool_call_start|>[get_weather(city="Paris")]<|tool_call_end|>`, and no parsed
-call (int8, a Mac's CPU). LiteRT-LM's `lfm2` type, which parses such calls, is
+call (int8, a Mac's CPU), with the runtime's constrained decoding off and on alike.
+LiteRT-LM's `lfm2` type, which parses such calls, is
 reachable only by a metadata override, which litetune refuses. As on every family
-but FunctionGemma, the rules record no call format, so a tool call's completion is
-trained as written; rows with a JSON Schema take the generation path and are
+but FunctionGemma, the rules record no call format, so litetune's tool path does not
+take these models: `prepare --base-model` refuses rows whose targets are calls
+(FunctionGemma's mobile-actions rows for LFM2.5-230M: "records no wire format for its
+calls"), `tune` refuses `--declarations` on a runtime_rendered split, and `verify`
+measures through the text path. A tool call's completion is trained as written; rows with a JSON Schema take the generation path and are
 accepted, and neither their plain nor their constrained run has been measured on
 these families.
 

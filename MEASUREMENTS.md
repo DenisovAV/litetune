@@ -1983,13 +1983,12 @@ rank 16, lr 2e-4, one epoch, batch 8 as microbatches of 1, `max_seq_length` 256,
 trainings at once), the 2.6B on an NVIDIA T4 under Linux; every conversion and every
 candidate ran on a Linux x86-64 VM's CPU, the references on that CPU too. Export
 environment `litert-torch-nightly` 0.10.0.dev20260926; candidates on litert-lm 0.20.0;
-int4 by GPTQ, calibrated on the training split the tune record names. Every int4 file
-in this section was built by `--recipe int4` before [int4 embeddings](#int4-embeddings),
-when it meant `dynamic_wi4b32_emb8_afp32`, the embedding table at int8; `int4` now builds
-`dynamic_wi4b32_afp32`, the table at int4, which was not built or run on these
-checkpoints.
+int4 by GPTQ, calibrated on the training split the tune record names. The int4 column
+below was built by `--recipe int4` before [int4 embeddings](#int4-embeddings), when it
+meant `dynamic_wi4b32_emb8_afp32`, the embedding table at int8; what `int4` builds now
+is in the next table.
 
-| | float | fp32 (`none`) | fp16 (`weight_only_wf16_afp32`) | int8 (`dynamic_wi8_afp32`) | int4 (GPTQ, `dynamic_wi4b32_emb8_afp32`) |
+| | float | fp32 (`none`) | fp16 (`weight_only_wf16_afp32`) | int8 (`dynamic_wi8_afp32`) | int4 before #179 (GPTQ, `dynamic_wi4b32_emb8_afp32`) |
 |---|---|---|---|---|---|
 | LFM2.5-230M, fine-tuned | **0.7250** ±0.0357 | 0.7250 | 0.7250 | 0.7250 | 0.7100 |
 | Cost of conversion | — | 0.0000 *(0 discordant)* | 0.0000 *(0 discordant)* | 0.0000 ±0.0139 *(unresolved, 18 discordant)* | +0.0150 ±0.0193 *(unresolved, 35 discordant)* |
@@ -2008,6 +2007,26 @@ layers. int4 is GPTQ, calibrated on the 256 rows the tune
 record names, on every layer of the 230M and the 700M. The 700M's `config.json` names its attention layers in
 `full_attn_idxs` and has no `layer_types`; transformers builds them from it, and so does
 litetune's LoRA geometry.
+
+**The current int4.** `convert litertlm --recipe int4` at commit 2e623b2, which builds
+`dynamic_wi4b32_afp32` (GPTQ, the embedding table at int4), on the same fine-tuned
+checkpoints, then `verify` against the same float references and rows on the same kind
+of VM, one verify at a time, on 2026-12-13:
+
+| | float | int4 (GPTQ, `dynamic_wi4b32_afp32`) | Cost of conversion | Bundle |
+|---|---|---|---|---|
+| LFM2.5-230M, fine-tuned | 0.7250 | 0.7250 | 0.0000 ±0.0185 *(unresolved, 32 discordant)* | 169,529,472 bytes |
+| LFM2-700M, fine-tuned | 0.7767 | 0.7700 | +0.0067 ±0.0139 *(unresolved, 18 discordant)* | 477,204,608 bytes |
+| LFM2.5-2.6B, fine-tuned | 0.7950 | *refused at Engine creation* | — | 1,671,139,456 bytes |
+
+GPTQ computed every fully connected weight (83, 93 and 167 layers, none rounded to
+nearest) on the 256 rows the tune record names, and each bundle check found the weights
+GPTQ wrote. The GPTQ steps took 152 s, 460 s and 2,294 s. On both verifies that ran,
+the runtime and the reference rendered the same token ids on all 600 prompts. The 2.6B's
+bundle was refused as its int8-table one was: litert-lm 0.20.0's CPU backend stopped at
+Engine creation with "Failed to allocate tensors"
+(`llm_litert_compiled_model_executor.cc:2834`, `litert_compiled_model.h:578`), and
+`verify` ended `failed_harness`.
 
 **Which template each bundle carries.** The 230M's own template differs from the
 350M's in its bytes and renders every single-turn case as LiteRT-LM's does, so its
@@ -2039,12 +2058,12 @@ its reply in that channel and its text empty, after prefilling one token more th
 prompt holds on all 8 prompts sent; with the two pieces it declared no channel and
 prefilled what the reference holds. The 2.6B's bundles declare none.
 
-**LFM2.5-2.6B at four bits with an int8 table does not load.** Its
-`dynamic_wi4b32_emb8_afp32` bundle, rounded to nearest
-(1,788,899,248 bytes) and again with GPTQ (1,788,899,248 bytes, its GPTQ step given 4 h
-on a VM of its own; convert's default 1,800 s ran out beside the other exports), was
-refused by litert-lm 0.20.0's CPU backend at Engine creation, "Failed to allocate
-tensors", so neither was scored. Its fp32, fp16 and int8 bundles loaded and were.
+**LFM2.5-2.6B at four bits does not load.** Its `dynamic_wi4b32_emb8_afp32` bundle,
+built before #179, rounded to nearest (1,788,899,248 bytes) and again with GPTQ
+(1,788,899,248 bytes, its GPTQ step given 4 h on a VM of its own; convert's default
+1,800 s ran out beside the other exports), and its current `dynamic_wi4b32_afp32` bundle
+(above) were each refused by litert-lm 0.20.0's CPU backend at Engine creation, "Failed
+to allocate tensors", so none was scored. Its fp32, fp16 and int8 bundles loaded and were.
 
 **The same checkpoints as ONNX folders.** `convert onnx` (onnxruntime-genai 0.20.0's
 builder) built all ten folders for each, and `verify` ran the CPU folders on
@@ -2077,6 +2096,31 @@ its own completions, on 4 held-out rows.
 |---|---|---|
 | LFM2-700M, attention-only adapter | **0.5983** ±0.0392 | 0.6050 |
 | Cost of conversion | — | −0.0067 ±0.0167 *(unresolved, 26 discordant)* |
+
+**LoRA files on int8 and int4 bases, the current code.** At commit 2e623b2, on
+LFM2-700M and LFM2.5-230M: `prepare` and `tune --delivery adapter` again on the same rows
+and flags (296 s and 94 s on the CPU), one `convert litertlm --lora-slots 16` with
+`dynamic_wi8_afp32`, `dynamic_wi4b32_afp32` and `none`, the int4 base by GPTQ on
+`--calibration-data` the adapter's training split (93 and 83 layers, none rounded to
+nearest, 449 s and 144 s; the bundle check passed), the file written for each base,
+`verify --lora-file` against the merged float32 adapter with the `none` base as the float
+twin, 600 held-out rows, one at a time, and `bundle --lora-file` on each manifest, which
+passed on all four. On every verify the runtime and the reference rendered the same
+token ids on all 600 prompts, and the float32 base with the file was within 4.21e-04
+(700M) and 6.10e-05 (230M) nats of the merged reference on 4 rows.
+
+| | float (merged in float32) | int8 base + file | int4 base (GPTQ) + file |
+|---|---|---|---|
+| LFM2-700M, attention-only adapter | 0.5983 | 0.5900 | 0.5517 |
+| Cost of conversion | — | +0.0083 ±0.0142 *(unresolved, 19 discordant)* | **+0.0467** ±0.0273 *(resolved, 70 discordant)* |
+| LFM2.5-230M, attention-only adapter | 0.5033 | 0.5217 | 0.4467 |
+| Cost of conversion | — | **−0.0183** ±0.0150 *(resolved, 21 discordant)* | **+0.0567** ±0.0296 *(resolved, 82 discordant)* |
+
+Bases of 855,999,249 and 477,102,871 bytes (700M) and 304,775,981 and 169,444,147
+(230M); files of 3,997,696 and 2,818,048 bytes. The 700M's adapter scored what the
+earlier one did as a float model (0.5983); its file is not byte-identical to the earlier
+file (sha256 `53a00ef6…` against `3bbe785d…`), and on the int8 base it scored 0.5900
+where the earlier one scored 0.6050.
 
 **A full fine-tune.** `tune --method full` on LFM2.5-230M, the same rows and flags
 (229,693,184 parameters, final loss 0.3556, 186 s on the CPU), scored 0.7533 as a float
