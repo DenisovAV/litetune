@@ -1390,3 +1390,37 @@ def test_scales_that_are_not_float16_are_not_the_grid(monkeypatch, tmp_path):
     _fake_file(monkeypatch, tensors, ops, buffers)
     got = ns["grid_check"](np, core, str(graph), {"m.a": a[2]}, 32)
     assert got["not_int4_block32"] == [{"tensor": "fc0", "scales_type": F32}]
+
+
+def test_a_weight_the_int4_rule_rounded_is_read_as_strictly_as_gptqs(monkeypatch, tmp_path):
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+    a = _on_grid(np, core, 1)
+
+    # fc0 rounded by the int4 rule, its op named in rounded_ops; GPTQ wrote nothing for it.
+    def layout(scales_type: int) -> Any:
+        tensors, ops, buffers, raw = _layout(np, core, [a[:2]])
+        tensors[2] = _T("fc0/scales", scales_type, [4, 2], tensors[2].buffer)
+        tensors.append(_T("rounded;out", F32, [1, 4], 0))
+        ops[0] = _Op(0, list(ops[0].inputs), output=len(tensors) - 1)
+        return tensors, ops, buffers, raw
+
+    tensors, ops, buffers, raw = layout(F32)
+    graph = tmp_path / "m.tflite"
+    graph.write_bytes(raw)
+    _fake_file(monkeypatch, tensors, ops, buffers)
+    got = ns["grid_check"](np, core, str(graph), {}, 32, ["rounded;out"])
+    assert got["not_int4_block32"] == [{"tensor": "fc0", "scales_type": F32}]
+    assert got["rounded_off_grid"] == 0
+    # float16 scales, read a second time with other values by another op: readings differ.
+    tensors, ops, buffers, raw = layout(1)
+    buffers[70] = _Buf((a[1] / 2).astype(np.float16).view(np.uint8).reshape(-1))
+    tensors.append(_T("fc0/scales2", 1, [4, 2], 70))
+    tensors.append(
+        _T("fc0", I4, [4, 64], tensors[1].buffer, _Quant(BLOCKWISE, _Table(32, len(tensors) - 1)))
+    )
+    ops.append(_Op(0, [0, len(tensors) - 1], output=len(tensors) - 4))
+    _fake_file(monkeypatch, tensors, ops, buffers)
+    got = ns["grid_check"](np, core, str(graph), {"m.x": a[2]}, 32, ["rounded;out"])
+    assert got["readings_differ"] == [{"tensor": "fc0"}] and got["rounded_off_grid"] == 1

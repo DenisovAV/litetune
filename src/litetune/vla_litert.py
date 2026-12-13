@@ -2990,16 +2990,14 @@ def grid_check(np, core, path, grid, block, rounded_ops=()):
                 details.Init(q.Details().Bytes, q.Details().Pos)
             first_time = (g, tensor.Buffer()) not in seen
             seen.add((g, tensor.Buffer()))
-            if sub.Tensors(op.Outputs(0)).Name().decode() in rounded_ops:
-                # The int4 rule's: int4 in blocks of `block`, its values the quantizer's own.
-                size = int(details.BlockSize()) if details is not None else None
-                if size != block:
-                    bad = {"tensor": name, "rounded_by_rule": True, "block": size,
-                           "type": int(tensor.Type())}
-                    if bad not in other:
-                        other.append(bad)
-                elif first_time:
-                    rounded += 1
+            # The int4 rule's own: int4 in blocks of `block` read like any other, its values the
+            # quantizer's, so not compared with GPTQ's.
+            by_rule = sub.Tensors(op.Outputs(0)).Name().decode() in rounded_ops
+            if by_rule and details is None:
+                bad = {"tensor": name, "rounded_by_rule": True, "block": None,
+                       "type": int(tensor.Type())}
+                if bad not in other:
+                    other.append(bad)
                 continue
             if details is None:
                 if first_time:
@@ -3007,6 +3005,9 @@ def grid_check(np, core, path, grid, block, rounded_ops=()):
                 continue
             if details.BlockSize() != block:
                 bad = {"tensor": name, "block": int(details.BlockSize())}
+                if by_rule:
+                    bad = {"tensor": name, "rounded_by_rule": True,
+                           "block": int(details.BlockSize()), "type": int(tensor.Type())}
                 if bad not in other:
                     other.append(bad)
                 continue
@@ -3036,6 +3037,9 @@ def grid_check(np, core, path, grid, block, rounded_ops=()):
             if first is not values:
                 if not np.array_equal(first, values):
                     differ.append({"tensor": name})
+                continue
+            if by_rule:
+                rounded += 1
                 continue
             shipped.append((name, values))
     report = core.match_exact(shipped, grid)
