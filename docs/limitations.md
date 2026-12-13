@@ -292,8 +292,10 @@
   gemma-3-270m-it, gemma-3-1b-it and LFM2.5-350M (0.03 to 0.14 exact match), where on the int8
   base no cost resolved; on gemma-3-1b-it emotion the rounded base scored above GPTQ's
   ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-bases-by-gptq)). A base calibrated on rows the
-  model writes itself, the default, measured below one calibrated on the tasks' training
-  splits; the GPTQ step that writes them takes longer (1,322 s and 20.0 GB on gemma-3-1b-it).
+  model writes itself, the default, cost more than one calibrated on the union of the tasks'
+  training splits on seven of eight pairs (resolved on one, LFM2.5-350M banking77, by 0.038)
+  and the same on one; its GPTQ
+  step takes longer (1,322 s and 20.0 GB on gemma-3-1b-it, against 561 s and 13.4 GB).
 - **The NPU path is unchanged.** `--npu --recipe int4` is channelwise w4a16, built by the
   NPU exporter, and gets no GPTQ.
 

@@ -72,8 +72,8 @@ SELF_GENERATED = "self-generated"
 GENERATED_NAME = "generated.jsonl"
 GENERATE = {
     "temperature": 1.0,
-    # top-k, not top-p: nucleus sampling sorts the whole vocabulary at every step, which on
-    # Gemma 3's 262,144 tokens made writing the rows the slowest part of the step.
+    # top-k, not top-p: nucleus sampling sorts the whole vocabulary at every step (262,144
+    # tokens on Gemma 3); top-k selects the k largest without sorting the rest.
     "top_k": 64,
     "max_new_prompt": 64,
     "max_new_completion": 128,
@@ -235,10 +235,21 @@ class Int4Weights:
             "layers_rounded": report.get("layers_rounded"),
             "head": report.get("head"),
             "repaired_blocks": report.get("repaired_blocks"),
+            # Rows the model wrote itself: how many were asked and kept, and where they are.
+            "generated": report.get("generated"),
             "weighted_error": report.get("weighted_error"),
             "returncode": self.returncode,
             "stderr_tail": self.stderr_tail or None,
         }
+
+
+def rounded_limitation(reason: str) -> str:
+    """What a report says when a block-32 int4 recipe's weights were rounded to nearest."""
+    return (
+        f"int4 weights were rounded to nearest, not computed by GPTQ: {reason}. Rounded "
+        "block-32 int4 cost a tuned gemma-3-270m-it 0.430 exact match on banking77 "
+        "(MEASUREMENTS.md, int4 by GPTQ)"
+    )
 
 
 def rounded(reason: str, calibration: CalibrationSource | None = None) -> Int4Weights:
@@ -498,8 +509,12 @@ def check_bundle(
             f"the bundle could not be read back for comparison (exit {proc.returncode}): "
             f"{_last_line(proc.stderr or '')}",
         )
-    report = json.loads(result.read_text(encoding="utf-8"))
-    verdict = judge(report)
+    try:
+        report = json.loads(result.read_text(encoding="utf-8"))
+        # A report that is not the comparison's object fails in `judge` (AttributeError).
+        verdict = judge(report)
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        return BundleCheck(False, f"the comparison's report {result} could not be read: {exc}")
     return BundleCheck(verdict.passed, verdict.detail, verdict.observed | {"report": str(result)})
 
 

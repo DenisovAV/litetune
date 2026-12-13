@@ -159,11 +159,12 @@ step's seconds and peak memory, and the bundle check. The measurements are in
 
 A base with LoRA slots (`--lora-slots`, recipe `dynamic_wi4b32_afp32`) and its merged twin
 (`--lora-slots 0`) get GPTQ's integers the same way. A base is shared by adapters of tasks it
-may not know, so without `--calibration-data` it calibrates on 256 rows the model writes
-itself: a user turn sampled where its chat template opens one, then its reply. Given
-`--calibration-data`, the union of the training splits of the tasks its adapters are for
-calibrated best of the sources measured; the merged twin of a tuned checkpoint calibrates on
-the split `tune` recorded. On Gemma 3 and FunctionGemma, exported through litert-torch's
+may not know, so without `--calibration-data` it calibrates on up to 256 rows the model writes
+itself (a user turn sampled where its chat template opens one, then its reply; empty ones are
+dropped, and fewer than 16 round to nearest). Given `--calibration-data`, the union of the
+training splits of the tasks its adapters are for had the lowest cost of the sources measured or
+was within noise of it; the merged twin of a tuned checkpoint calibrates by default on the split
+`tune` recorded. On Gemma 3 and FunctionGemma, exported through litert-torch's
 builder, the embedding lookup and the output projection share one table, which stays rounded
 to nearest so it is stored once; GPTQ computes every other fully connected weight, and the
 bundle check matches q, k and v, which the builder stores as one weight, row by row. A Gemma 4

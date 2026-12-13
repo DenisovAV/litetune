@@ -488,8 +488,8 @@ class ExportRequest:
     auto_provision: bool = True
     hash_artifacts: bool = True
     # GPTQ for the block-32 int4 recipes (`int4_gptq`): what `convert litertlm` does for
-    # them, for a checkpoint of its own and for a LoRA base. Off for the NPU stage, which
-    # exports the recipe as the toolchain rounds it.
+    # them, for a checkpoint of its own and for a LoRA base that carries no encoders. Off for
+    # the NPU stage, which exports the recipe as the toolchain rounds it.
     gptq: bool = False
     # The rows GPTQ calibrates on, when the caller names them; otherwise the training split
     # `tune` recorded beside the checkpoint (`int4_gptq.calibration_source`).
@@ -3933,11 +3933,7 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
         }
     )
     for reason in rounded:
-        result.limitations.append(
-            f"int4 weights were rounded to nearest, not computed by GPTQ: {reason}. Rounded "
-            "block-32 int4 cost a tuned gemma-3-270m-it 0.430 exact match on banking77 "
-            "(MEASUREMENTS.md, int4 by GPTQ)"
-        )
+        result.limitations.append(int4_gptq.rounded_limitation(reason))
 
     _check_conversations(result, request, events)
 

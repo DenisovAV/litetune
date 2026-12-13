@@ -481,6 +481,8 @@ class GptqBaseEnv(BaseEnv):
         self.snapshot.mkdir(parents=True)
         self.base_specs: list[dict] = []
         self.base_fails_with_readback = False
+        self.base_times_out_with_readback = False
+        self.base_always_fails = False
         self.fetch_fails = False
         self.gptq_report: dict = dict(GPTQ_REPORT)
         self.compare_report: dict = {
@@ -521,18 +523,25 @@ class GptqBaseEnv(BaseEnv):
             spec = json.loads(Path(argv[2]).read_text(encoding="utf-8"))
             self.base_specs.append(spec)
             self.checkpoint_seen_by_base.append(Path(spec["checkpoint"]).is_dir())
-            if spec.get("readback") and self.base_fails_with_readback:
+            if spec.get("readback") and self.base_times_out_with_readback:
                 self.calls.append(script)
-                return subprocess.CompletedProcess(argv, 1, "", "readback refused a weight")
+                raise subprocess.TimeoutExpired(argv, timeout or 0)
+            if self.base_always_fails or (spec.get("readback") and self.base_fails_with_readback):
+                self.calls.append(script)
+                stderr = "Traceback\nValueError: readback refused a weight"
+                return subprocess.CompletedProcess(argv, 1, "", stderr)
         return super().run(argv, timeout, env)
 
 
-def gptq_export(tmp_path, env, *, model=MODEL, rank=4, recipe=I4, calibration_data=None):
+def gptq_export(
+    tmp_path, env, *, model=MODEL, rank=4, recipe=I4, calibration_data=None, revision=None
+):
     request = LoraBaseRequest(
         model=model,
         output_dir=tmp_path / "bases",
         recipe=recipe,
         rank=rank,
+        revision=revision,
         mlp=False,
         env=env,
         auto_provision=False,
@@ -870,3 +879,417 @@ def test_a_base_that_carries_its_encoders_gets_no_gptq_and_says_why(tmp_path, mo
     assert plan.gptq is False
     int4 = record_of(result)["int4"]
     assert int4["method"] == int4_gptq.ROUND_TO_NEAREST and "encoder" in int4["reason"]
+
+
+# ---------------------------------------------------------------------------
+# Review round 1: what the builder path says when it rounds, and every way it can
+# ---------------------------------------------------------------------------
+
+
+def gptq_out(env: GptqBaseEnv) -> Path:
+    return Path(env.gptq_spec["out"])
+
+
+def test_a_refused_readback_says_the_converter_s_words_and_cleans_up(tmp_path):
+    env = GptqBaseEnv(tmp_path)
+    env.base_fails_with_readback = True
+
+    result = gptq_export(tmp_path, env)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    _, again = env.base_specs
+    assert again["revision"] == "c0ffee"
+    reason = record_of(result)["int4"]["reason"]
+    assert "ValueError: readback refused a weight" in reason
+    assert any("rounded to nearest, not computed by GPTQ" in t for t in result.limitations)
+    assert not gptq_out(env).exists()
+
+
+def test_a_readback_that_runs_out_of_time_is_not_exported_again(tmp_path):
+    env = GptqBaseEnv(tmp_path)
+    env.base_times_out_with_readback = True
+
+    result = gptq_export(tmp_path, env)
+
+    assert result.checks.outcome is Outcome.UNCHECKED
+    assert len(env.base_specs) == 1
+    (check,) = [c for c in result.checks.checks if c.name == EXPORT_CHECK]
+    assert check.observed["int4"]["method"] == "gptq"
+    assert result.artifact is None and not gptq_out(env).exists()
+
+
+def test_when_the_rounded_export_fails_too_the_failure_carries_the_gptq_attempt(tmp_path):
+    env = GptqBaseEnv(tmp_path)
+    env.base_always_fails = True
+
+    result = gptq_export(tmp_path, env)
+
+    assert result.checks.outcome is Outcome.FAILED and result.artifact is None
+    (check,) = [c for c in result.checks.checks if c.name == EXPORT_CHECK]
+    int4 = check.observed["int4"]
+    assert int4["method"] == int4_gptq.ROUND_TO_NEAREST
+    assert int4["gptq_attempt"]["method"] == "gptq"
+    assert not gptq_out(env).exists()
+
+
+def test_a_merged_twin_whose_readback_is_refused_is_exported_again_from_its_checkpoint(
+    tmp_path,
+):
+    env = GptqBaseEnv(tmp_path)
+    env.base_fails_with_readback = True
+    checkpoint = tune_output(tmp_path)
+
+    result = gptq_export(tmp_path, env, model=str(checkpoint), rank=0)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    _, again = env.base_specs
+    assert again["checkpoint"] == str(checkpoint) and again["readback"] is None
+
+
+def test_a_revision_asked_for_wins_over_the_snapshot_s_name(tmp_path):
+    env = GptqBaseEnv(tmp_path)
+
+    result = gptq_export(tmp_path, env, revision="abc123")
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert record_of(result)["base_model_revision"] == "abc123"
+
+
+def test_a_declined_gptq_step_is_said_in_the_limitations(tmp_path):
+    env = GptqBaseEnv(tmp_path)
+    env.gptq_report = {"method": "round_to_nearest", "reason": "the rows did not render"}
+
+    result = gptq_export(tmp_path, env)
+
+    assert any("the rows did not render" in t for t in result.limitations)
+
+
+def test_a_gptq_base_says_nothing_about_rounding(tmp_path):
+    env = GptqBaseEnv(tmp_path)
+    result = gptq_export(tmp_path, env)
+    assert not any("rounded to nearest" in t for t in result.limitations)
+
+
+def test_a_base_and_its_twin_keep_reports_of_their_own(tmp_path):
+    env = GptqBaseEnv(tmp_path)
+    gptq_export(tmp_path, env)
+    base_work = Path(env.gptq_spec["out"]).parent
+    env2 = GptqBaseEnv(tmp_path / "second")
+    gptq_export(tmp_path, env2, model=str(tune_output(tmp_path)), rank=0)
+    twin_work = Path(env2.gptq_spec["out"]).parent
+    assert base_work != twin_work and base_work.parent == twin_work.parent
+
+
+def test_the_recorded_prompt_mode_renders_a_twin_s_calibration_rows(tmp_path):
+    env = GptqBaseEnv(tmp_path)
+    checkpoint = tune_output(tmp_path)
+    record = json.loads((checkpoint / "litetune.json").read_text(encoding="utf-8"))
+    record["prompt_mode"] = "prerendered"
+    (checkpoint / "litetune.json").write_text(json.dumps(record), encoding="utf-8")
+
+    gptq_export(tmp_path, env, model=str(checkpoint), rank=0)
+
+    assert env.gptq_spec["rendering"] == int4_gptq.rendering_of(str(checkpoint), "prerendered")
+
+
+def test_a_comparison_report_that_cannot_be_read_fails_the_bundle(tmp_path):
+    class Env:
+        name = "export"
+
+        def run(self, args, timeout=0, env=None):
+            Path(args[3]).write_text("[1, 2]", encoding="utf-8")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+    weights = int4_gptq.Int4Weights(
+        method=int4_gptq.GPTQ, checkpoint=tmp_path / "ck", report={"on_grid": []}
+    )
+    held = int4_gptq.check_bundle(Env(), tmp_path / "b", weights, tmp_path / "w", timeout=5)
+    assert not held.passed and "could not be read" in held.detail
+
+
+def test_the_record_carries_how_many_rows_the_model_wrote():
+    weights = int4_gptq.Int4Weights(
+        method=int4_gptq.GPTQ, report={"generated": {"asked": 256, "kept": 253}}
+    )
+    assert weights.as_dict()["generated"] == {"asked": 256, "kept": 253}
+
+
+# ---------------------------------------------------------------------------
+# The export_hf plan's own GPTQ step reads the self-calibration it is given
+# ---------------------------------------------------------------------------
+
+
+def test_the_plan_s_gptq_step_writes_its_own_rows_for_an_untuned_snapshot(tmp_path):
+    env = SpecEnv()
+    plan = export.ExportRequest(
+        model=str(snapshot_dir(tmp_path)),
+        output_dir=tmp_path / "out",
+        recipes=(I4,),
+        gptq=True,
+        self_calibration=True,
+        env=env,
+    )
+    plan.int4_weights()
+    assert env.spec["data"] is None and env.spec["generate"] is not None
+
+
+def test_convert_s_plan_rounds_an_untuned_snapshot_without_writing_rows(tmp_path):
+    env = SpecEnv()
+    plan = export.ExportRequest(
+        model=str(snapshot_dir(tmp_path)),
+        output_dir=tmp_path / "out",
+        recipes=(I4,),
+        gptq=True,
+        env=env,
+    )
+    assert not plan.int4_weights().gptq and env.spec == {}
+
+
+def test_the_gptq_reports_outlive_the_export_s_working_directory(tmp_path):
+    from litetune.lora_export import _keep_int4_reports
+
+    made = tmp_path / "work" / "export" / int4_gptq.WORK_DIR_NAME
+    made.mkdir(parents=True)
+    (made / "gptq.json").write_text("{}", encoding="utf-8")
+    (made / "generated.jsonl").write_text("{}\n", encoding="utf-8")
+    (made / "litetune_gptq.py").write_text("", encoding="utf-8")
+    int4 = {
+        "report": str(made / "gptq.json"),
+        "generated": {"file": str(made / "generated.jsonl")},
+        "method": "gptq",
+    }
+    kept = tmp_path / "bases" / int4_gptq.WORK_DIR_NAME / "Qwen3-0.6B.lora4"
+    out = _keep_int4_reports(int4, made, kept)
+    assert out["report"] == str(kept / "gptq.json")
+    assert out["generated"]["file"] == str(kept / "generated.jsonl")
+    assert sorted(p.name for p in kept.iterdir()) == ["generated.jsonl", "gptq.json"]
+
+
+def test_a_base_with_encoders_says_the_rows_it_was_given_were_not_read(tmp_path, monkeypatch):
+    import hashlib
+
+    from litetune import llm_images
+
+    fake = FakeRunExport(vision=carried_vision(), audio=carried_audio())
+    monkeypatch.setattr(export, "run_export", fake)
+    monkeypatch.setattr(
+        llm_images, "TEMPLATE_SHA256", hashlib.sha256(b"{{ messages }}").hexdigest()
+    )
+    snap = snapshot_dir(tmp_path, "google--gemma-4-E2B-it", GEMMA4_REVISION, GEMMA4_CONFIG)
+    sections = [decoder_section(4, geometry=GEMMA4_GEOMETRY), embedder_section()]
+    rows = tmp_path / "rows.jsonl"
+    request = LoraBaseRequest(
+        model=GEMMA4,
+        output_dir=tmp_path / "bases",
+        recipe=I4,
+        rank=4,
+        mlp=False,
+        env=HfEnv(snap, sections),
+        vision_env=VisionEnv(snap, sections),
+        auto_provision=False,
+        calibration_data=rows,
+    )
+    result = export_lora_base(request)
+    assert f"--calibration-data {rows} was not read" in record_of(result)["int4"]["reason"]
+    assert any("not computed by GPTQ" in t for t in result.limitations)
+
+
+# ---------------------------------------------------------------------------
+# BASE_SCRIPT's readback rules, with stand-ins for ai-edge-quantizer
+# ---------------------------------------------------------------------------
+
+
+def readback_function(monkeypatch, ops):
+    """`BASE_SCRIPT.readback` alone, with ai-edge-quantizer stood in for by `ops`: a list of
+    (op name, weight buffer, scope) in one subgraph. Returns (readback, recorded rules)."""
+    import ast
+    import sys
+    import types
+    from types import SimpleNamespace as NS
+
+    from litetune.lora_export import BASE_SCRIPT
+
+    tree = ast.parse(BASE_SCRIPT)
+    node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "readback")
+    scope: dict = {"json": json, "Path": Path}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), "BASE_SCRIPT", "exec"), scope)
+
+    names = sorted({name for name, _, _ in ops})
+    codes = {i: n for i, n in enumerate(names)}
+    tensors, operators = [], []
+    for name, buffer, op_scope in ops:
+        tensors.append(NS(buffer=buffer))
+        operators.append(
+            NS(opcodeIndex=names.index(name), inputs=[-1, len(tensors) - 1], scope=op_scope)
+        )
+    model = NS(
+        subgraphs=[NS(operators=operators, tensors=tensors)],
+        operatorCodes=[NS(builtinCode=i) for i in range(len(names))],
+    )
+    seen: dict = {}
+
+    class Quantizer:
+        def __init__(self, path):
+            seen["path"] = path
+
+        def load_quantization_recipe(self, rules):
+            seen["rules"] = rules
+
+        def quantize(self):
+            return self
+
+        def export_model(self, out, overwrite=False):
+            seen["out"] = out
+
+    tfu = types.ModuleType("tfl_flatbuffer_utils")
+    tfu.TFL_OP_CODE_TO_NAME = codes
+    tfu.read_model = lambda path: model
+    tfu.get_op_scope = lambda op, tensors: op.scope
+    quantizer = types.ModuleType("quantizer")
+    quantizer.Quantizer = Quantizer
+    utils = types.ModuleType("utils")
+    utils.tfl_flatbuffer_utils = tfu
+    pkg = types.ModuleType("ai_edge_quantizer")
+    pkg.quantizer = quantizer
+    pkg.utils = utils
+    for name, module in {
+        "ai_edge_quantizer": pkg,
+        "ai_edge_quantizer.quantizer": quantizer,
+        "ai_edge_quantizer.utils": utils,
+        "ai_edge_quantizer.utils.tfl_flatbuffer_utils": tfu,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    return scope["readback"], seen
+
+
+def test_readback_rounds_only_the_projection_that_shares_the_embedding_table(tmp_path, monkeypatch):
+    readback, seen = readback_function(
+        monkeypatch,
+        [
+            ("FULLY_CONNECTED", 1, "layer0/q;"),
+            ("EMBEDDING_LOOKUP", 7, "embed;"),
+            ("FULLY_CONNECTED", 7, "decode_logits.output"),
+        ],
+    )
+    out, scopes = readback("model.tflite", readback_recipe(I4), tmp_path)
+
+    assert scopes == ["decode_logits.output"] and out == str(tmp_path / "model_readback.tflite")
+    rules = seen["rules"]
+    base = json.loads(readback_recipe(I4).read_text(encoding="utf-8"))
+    assert rules[: len(base)] == base
+    (extra,) = rules[len(base) :]
+    star = next(r for r in base if r["operation"] == "*")
+    assert extra["operation"] == "FULLY_CONNECTED"
+    assert extra["algorithm_key"] == star["algorithm_key"]
+    assert extra["op_config"] == star["op_config"]
+    import re
+
+    assert re.search(extra["regex"], "decode_logits.output")
+    assert not re.search(extra["regex"], "decode_logitsXoutput")
+    assert not re.search(extra["regex"], "x decode_logits.output")
+
+
+def test_readback_without_a_shared_table_adds_no_rule(tmp_path, monkeypatch):
+    readback, seen = readback_function(
+        monkeypatch,
+        [("FULLY_CONNECTED", 1, "a;"), ("EMBEDDING_LOOKUP", 7, "embed;")],
+    )
+    _, scopes = readback("model.tflite", readback_recipe(I4), tmp_path)
+    assert scopes == []
+    assert seen["rules"] == json.loads(readback_recipe(I4).read_text(encoding="utf-8"))
+
+
+def test_the_readback_rules_have_exactly_one_rule_for_every_op():
+    rules = json.loads(readback_recipe(I4).read_text(encoding="utf-8"))
+    assert [r["operation"] for r in rules].count("*") == 1
+
+
+# ---------------------------------------------------------------------------
+# generated_rows: more rows than a batch, and the tokenizer's corners
+# ---------------------------------------------------------------------------
+
+
+def test_rows_beyond_one_batch_are_written_in_chunks(gptq_script_module, tmp_path):  # noqa: F811
+    tok = TemplateTokenizer()
+    model = ScriptedModel(tok, ["a", "b c", "d", "x", "y", "z"])
+    rows = gptq_script_module.generated_rows(tok, model, FakeTorch, GEN, 3, str(tmp_path / "g"))
+    assert rows == [
+        {"prompt": "a", "completion": "x"},
+        {"prompt": "b c", "completion": "y"},
+        {"prompt": "d", "completion": "z"},
+    ]
+    assert [len(c["ids"]) for c in model.calls] == [2, 1, 2, 1]
+
+
+def test_without_a_pad_token_the_end_of_text_pads(gptq_script_module, tmp_path):  # noqa: F811
+    class NoPad(TemplateTokenizer):
+        pad_token_id = None
+
+    tok = NoPad()
+    model = ScriptedModel(tok, ["a", "b c d", "x", "y"])
+    gptq_script_module.generated_rows(tok, model, FakeTorch, GEN, 2, str(tmp_path / "g"))
+    reply = model.calls[1]
+    assert reply["pad_token_id"] == tok.eos_token_id
+    assert reply["ids"][0][0] == tok.eos_token_id
+
+
+def test_an_end_of_text_given_as_a_list_is_a_stop_too(gptq_script_module, tmp_path):  # noqa: F811
+    class TwoEnds(TemplateTokenizer):
+        eos_token_id = [2, 9]
+
+    tok = TwoEnds()
+    model = ScriptedModel(tok, ["a", "x"])
+    gptq_script_module.generated_rows(tok, model, FakeTorch, GEN, 1, str(tmp_path / "g"))
+    assert model.calls[0]["eos_token_id"][1:] == [2, 9]
+
+
+def test_no_end_of_turn_and_no_end_of_text_is_refused(gptq_script_module, tmp_path):  # noqa: F811
+    class NoEnds(TemplateTokenizer):
+        eos_token_id = None
+
+        def apply_chat_template(self, messages, **_):
+            return "<bos> <user> " + messages[0]["content"]
+
+    tok = NoEnds()
+    with pytest.raises(ValueError, match="neither"):
+        gptq_script_module.generated_rows(
+            tok, ScriptedModel(tok, []), FakeTorch, GEN, 1, str(tmp_path / "g")
+        )
+
+
+# ---------------------------------------------------------------------------
+# The command line, review round 1
+# ---------------------------------------------------------------------------
+
+
+def test_calibration_data_with_one_int4_recipe_among_several_reaches_every_base(
+    monkeypatch, tmp_path
+):
+    rows = tmp_path / "rows.jsonl"
+    code, seen = lora_convert(
+        monkeypatch,
+        tmp_path,
+        "--lora-slots",
+        "16",
+        "--recipe",
+        "dynamic_wi8_afp32",
+        "--recipe",
+        I4,
+        "--calibration-data",
+        str(rows),
+    )
+    assert [r.calibration_data for r in seen] == [rows, rows]
+
+
+def test_calibration_data_with_for_base_is_refused_as_read_with_slots_only(
+    monkeypatch, tmp_path, capsys
+):
+    lora_convert(
+        monkeypatch,
+        tmp_path,
+        "--for-base",
+        str(tmp_path / "base.litertlm"),
+        "--calibration-data",
+        str(tmp_path / "rows.jsonl"),
+    )
+    assert "read with --lora-slots only" in capsys.readouterr().err

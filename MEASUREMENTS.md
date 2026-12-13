@@ -4688,16 +4688,26 @@ emotion +0.0000 ±0.0249 and +0.0067 ±0.0231, LFM2.5-350M emotion +0.0283 ±0.0
 +0.0283 ±0.0263; gemma-3-1b-it emotion −0.0283 ±0.0209 and −0.0200 ±0.0190, where the
 rounded base scored above the reference and every GPTQ base sat within its interval of it.
 
-- **GPTQ beats rounding on the base**, resolved on three of the eight pairs (and on a fourth,
-  gemma-3-270m-it emotion, the rounded base did not pass verify's smoke check), worse on one,
-  gemma-3-1b-it emotion, by the margin above.
-- **Rows from the tasks calibrate best.** The union of the two training splits was the best
-  source or level with it on every pair, the task's own split about the same; the other task's
-  split was the worst. Rows the model writes itself came between the two.
+- **GPTQ beats rounding on the base.** Against the rounded base on the same rows, the base
+  calibrated on the union of the splits is better with the interval resolving it on five of the
+  eight pairs, and the one calibrated on rows the model writes itself on three (gemma-3-270m-it
+  and gemma-3-1b-it banking77, LFM2.5-350M emotion); on gemma-3-270m-it emotion the rounded base
+  did not pass verify's smoke check. Both are worse on one pair, gemma-3-1b-it emotion, by the
+  margin above.
+- **Which rows.** Paired on the same rows, no source scored below the union of the two training
+  splits with the interval resolving it on any pair, and the union's cost was the lowest of the
+  four or within 0.02 of it everywhere. The other task's split scored below the union on five
+  pairs (gemma-3-270m-it, gemma-3-1b-it, Qwen3-0.6B and LFM2.5-350M banking77, LFM2.5-350M
+  emotion; −0.0350 to −0.0650), resolved, and above the task's own split on one
+  (gemma-3-270m-it emotion, +0.0233 ±0.0212). Rows the model writes itself scored below the
+  union on LFM2.5-350M banking77 (−0.0383 ±0.0344), resolved, and below or level with it,
+  unresolved, on the other seven. The task's own split scored below the union on Qwen3-0.6B
+  banking77 (−0.0317 ±0.0219).
 - **A file on an int4 base still costs more than on int8.** The int8 base + file is within its
   interval of the reference on all eight pairs. On banking77 the GPTQ base + file keeps a
-  resolved cost on gemma-3-270m-it, gemma-3-1b-it and LFM2.5-350M, larger than the GPTQ merged
-  twin's; why the file costs more than the twin was not measured.
+  resolved cost on gemma-3-270m-it, gemma-3-1b-it and LFM2.5-350M, on gemma-3-270m-it and
+  LFM2.5-350M larger than the GPTQ merged twin's whatever the rows (on gemma-3-1b-it the union's,
+  +0.0300, is level with the twin's +0.0333); why was not measured.
 - **Same files, same sizes.** Every int4 base of a model is one size, rounded or GPTQ:
   158,958,454 bytes (gemma-3-270m-it), 572,015,477 (gemma-3-1b-it), 429,212,548 (Qwen3-0.6B),
   239,813,428 (LFM2.5-350M), against 285,361,003, 1,026,425,706, 771,408,766 and 431,735,598
@@ -4707,8 +4717,9 @@ rounded base scored above the reference and every GPTQ base sat within its inter
   projection share, rounded to nearest as the quantizer rounds it.
 - **What the GPTQ step took.** With rows the model writes itself / with a union file:
   gemma-3-270m-it 659 / 135 s at 5.5 / 4.9 GB peak, gemma-3-1b-it 1,322 / 561 s at 20.0 /
-  13.4 GB, Qwen3-0.6B 999 / 435 s at 16.5 / 10.6 GB, LFM2.5-350M 490 / 225 s at 9.4 / 6.4 GB;
-  writing the rows is most of the difference.
+  13.4 GB, Qwen3-0.6B 999 / 435 s at 16.5 / 10.6 GB, LFM2.5-350M 490 / 225 s at 9.4 / 6.4 GB.
+  The step's record keeps only its total time: writing the rows and calibrating on 2.3 to 3.5
+  times as many tokens (36,203 against 15,858 on gemma-3-270m-it) are not separated.
 
 Not measured: more than one seed or one draw of calibration rows, ranks other than 16, the GPU
 or a phone, and bases of FunctionGemma, Qwen 3.5, MiniCPM5 and Gemma 4 E2B at int4 (a Gemma 4
