@@ -263,7 +263,10 @@ def match_exact(
     weights the GPTQ step put on the grid. Each shipped weight takes a checkpoint weight it
     equals that no other has taken. One with none left that is byte-identical to a shipped
     weight already seen (the exporter storing one weight twice) is counted under
-    `duplicates`; any other is `unmatched`. A checkpoint weight no shipped one took is
+    `duplicates`. One that equals none is tried as weights the exporter fused, row after row
+    (Gemma 3's authored-model builder stores q, k and v as one weight): it matches when its rows
+    are, in order, whole checkpoint weights of its width no other has taken, each equal value
+    for value (`fused`). Any other is `unmatched`. A checkpoint weight no shipped one took is
     `absent`: GPTQ wrote it and the bundle does not hold it.
     """
     by_shape: dict[tuple[int, ...], list[str]] = {}
@@ -274,6 +277,7 @@ def match_exact(
     pairs: list[dict] = []
     unmatched: list[dict] = []
     duplicates: list[dict] = []
+    fused: list[dict] = []
     for label, arr in shipped:
         digest = (tuple(arr.shape), hashlib.sha256(np.ascontiguousarray(arr).tobytes()).digest())
         hit = None
@@ -288,6 +292,11 @@ def match_exact(
             duplicates.append({"tensor": label, "same_as": seen[digest]})
             continue
         seen.setdefault(digest, label)
+        parts = _fused_parts(arr, checkpoint, used) if hit is None else None
+        if parts:
+            used.update(parts)
+            fused.append({"tensor": label, "weights": parts})
+            continue
         if hit is None:
             closest = None
             for name in by_shape.get(tuple(arr.shape), []):
@@ -306,12 +315,79 @@ def match_exact(
             used.add(hit)
             pairs.append({"tensor": label, "weight": hit})
     return {
-        "shipped": len(pairs) + len(unmatched),
-        "equal": len(pairs),
+        "shipped": len(pairs) + len(fused) + len(unmatched),
+        "equal": len(pairs) + len(fused),
+        "written_matched": len(pairs) + sum(len(f["weights"]) for f in fused),
         "unmatched": unmatched,
         "duplicates": duplicates,
+        "fused": fused,
         "absent": sorted(set(checkpoint) - used),
         "pairs": pairs,
+    }
+
+
+def _fused_parts(
+    arr: np.ndarray, checkpoint: Mapping[str, np.ndarray], used: set[str]
+) -> list[str] | None:
+    """The checkpoint weights `arr` holds row after row, each whole and untaken; None if not."""
+    if arr.ndim != 2:
+        return None
+    parts: list[str] = []
+    offset = 0
+    while offset < arr.shape[0]:
+        hit = None
+        for name, ref in checkpoint.items():
+            if name in used or name in parts or ref.ndim != 2 or ref.shape[1] != arr.shape[1]:
+                continue
+            end = offset + ref.shape[0]
+            if end <= arr.shape[0] and np.array_equal(arr[offset:end], ref):
+                hit = name
+                break
+        if hit is None:
+            return None
+        parts.append(hit)
+        offset += checkpoint[hit].shape[0]
+    # One part alone is a weight equal to a checkpoint weight, which the pairing above takes.
+    return parts or None
+
+
+def tied_table_report(
+    tied: list[tuple[str, np.ndarray]], table: np.ndarray | None, key: str
+) -> dict:
+    """Whether the output projection the exporter kept tied to the embedding table is that table
+    rounded to nearest on the grid (min-max, the quantizer's own rounding): exactly one such
+    weight, equal value for value."""
+    if table is None:
+        return {"key": key, "equal": False, "detail": f"{key} is not in the GPTQ checkpoint"}
+    if len(tied) != 1:
+        return {
+            "key": key,
+            "equal": False,
+            "detail": f"{len(tied)} fully connected weights in the bundle read an embedding table, "
+            "where the GPTQ step left exactly one output projection tied to it",
+        }
+    name, values = tied[0]
+    q, s = rtn(table, clip=False)
+    expected = dequantize(q, s)
+    if expected.shape != values.shape:
+        return {
+            "key": key,
+            "tensor": name,
+            "equal": False,
+            "detail": f"{name} has shape {list(values.shape)}, "
+            f"the table {list(expected.shape)}",
+        }
+    diff = float(np.abs(expected - values).max())
+    return {
+        "key": key,
+        "tensor": name,
+        "equal": diff == 0.0,
+        "max_abs_diff": diff,
+        "detail": (
+            f"{name} is {key} rounded to nearest on the grid"
+            if diff == 0.0
+            else f"{name} is not {key} rounded to nearest on the grid (max |diff| {diff})"
+        ),
     }
 
 

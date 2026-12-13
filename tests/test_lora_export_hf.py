@@ -157,7 +157,9 @@ class FakeRunExport:
         vision: dict[str, Any] | None = None,
         template: str | None = "{{ messages }}",
         audio: dict[str, Any] | None = None,
+        int4: dict[str, Any] | None = None,
     ):
+        self.int4 = int4
         self.vision = vision
         self.audio = audio
         self.template = template
@@ -193,6 +195,7 @@ class FakeRunExport:
             artifact=produced,
             gpu_activation="fp32",
             gpu_activation_note=None,
+            int4=self.int4,
             bundle_template=(
                 None
                 if self.template is None

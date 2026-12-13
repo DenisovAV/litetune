@@ -271,9 +271,11 @@
 
 - **Measured on five tuned models, one task, one draw of calibration rows** each
   ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-by-gptq)). The rows GPTQ calibrates on are
-  the task's own training rows; a checkpoint calibrated on rows from elsewhere is not
-  measured, and neither is a model litetune did not tune.
-- **Without calibration rows int4 is rounded to nearest, as before.** A checkpoint `tune`
+  the task's own training rows; a whole checkpoint calibrated on rows from elsewhere is not
+  measured. LoRA bases, which are models litetune did not tune, were measured with four sources
+  of rows (below).
+- **Without calibration rows a checkpoint's int4 is rounded to nearest, as before** (a LoRA
+  base calibrates on rows the model writes itself instead). A checkpoint `tune`
   did not write, or whose recorded training split is not on the converting machine, gets
   GPTQ only with `--calibration-data`; otherwise the report says GPTQ was skipped and why.
   So do checkpoints trained on pictures or audio, an output projection tied to the
@@ -284,7 +286,16 @@
 - **The GPTQ step takes time and memory the rounded export does not.** On a 64-vCPU
   machine with nothing else running it took from 236 s (gemma-3-270m-it) to 749 s
   (gemma-3-1b-it), at up to 17.7 GB of peak memory (20.8 GB for the whole convert). `--timeout-s` bounds it as it bounds each export
-  (default 1,800 s); one that runs out rounds to nearest and says so.
+  (default 1,800 s, 3,600 s for a LoRA base); one that runs out rounds to nearest and says so.
+- **A LoRA file on an int4 base still costs more than on int8.** GPTQ lowered the cost of the
+  int4 base on most pairs measured, but on banking77 a file on it kept a resolved cost on
+  gemma-3-270m-it, gemma-3-1b-it and LFM2.5-350M (0.03 to 0.14 exact match), where on the int8
+  base no cost resolved; on gemma-3-1b-it emotion the rounded base scored above GPTQ's
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-bases-by-gptq)). A base calibrated on rows the
+  model writes itself, the default, cost more than one calibrated on the union of the tasks'
+  training splits on seven of eight pairs (resolved on one, LFM2.5-350M banking77, by 0.038)
+  and the same on one; its GPTQ
+  step takes longer (1,322 s and 20.0 GB on gemma-3-1b-it, against 561 s and 13.4 GB).
 - **The NPU path is unchanged.** `--npu --recipe int4` is channelwise w4a16, built by the
   NPU exporter, and gets no GPTQ.
 

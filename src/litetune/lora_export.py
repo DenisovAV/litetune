@@ -70,9 +70,10 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, Literal
 
-from litetune import decision_section, envs, export, llm_images, lora, models, structured
+from litetune import decision_section, envs, export, int4_gptq, llm_images, lora, models, structured
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
+from litetune.recipes import readback_recipe
 from litetune.storage import hash_file
 
 logger = logging.getLogger(__name__)
@@ -430,6 +431,40 @@ def signatures(tflite):
     return out
 
 
+def readback(tflite, rules_path, work):
+    """The float model quantised by litetune's readback rules (`int4_gptq`): the integers GPTQ
+    put on the grid read back from every fully connected weight, every other weight as the
+    recipe rounds it. A fully connected weight that is also an embedding table (the output
+    projection Gemma 3 keeps tied) is rounded to nearest with the table, min-max, so the one
+    table stays one, as the recipe alone would store it. Returns the path and those ops' scopes.
+    """
+    import re
+    from ai_edge_quantizer import quantizer as quantizer_lib
+    from ai_edge_quantizer.utils import tfl_flatbuffer_utils as tfu
+
+    rules = json.loads(Path(rules_path).read_text(encoding="utf-8"))
+    rounded = next(r for r in rules if r["operation"] == "*")
+    model = tfu.read_model(tflite)
+
+    def op_name(op):
+        return tfu.TFL_OP_CODE_TO_NAME.get(model.operatorCodes[op.opcodeIndex].builtinCode)
+
+    tables = {g.tensors[op.inputs[1]].buffer for g in model.subgraphs for op in g.operators
+              if op_name(op) == "EMBEDDING_LOOKUP"}
+    scopes = sorted({tfu.get_op_scope(op, g.tensors) for g in model.subgraphs
+                     for op in g.operators
+                     if op_name(op) == "FULLY_CONNECTED"
+                     and g.tensors[op.inputs[1]].buffer in tables})
+    rules += [{"regex": "^" + re.escape(scope) + "$", "operation": "FULLY_CONNECTED",
+               "algorithm_key": rounded["algorithm_key"], "op_config": rounded["op_config"]}
+              for scope in scopes]
+    out = str(work / "model_readback.tflite")
+    qt = quantizer_lib.Quantizer(tflite)
+    qt.load_quantization_recipe(rules)
+    qt.quantize().export_model(out, overwrite=True)
+    return out, scopes
+
+
 def main(spec):
     work = Path(spec["work"])
     checkpoint = spec["checkpoint"]
@@ -445,11 +480,16 @@ def main(spec):
     ec = ExportConfig()
     ec.kvcache_layout = kv_lib.KV_LAYOUT_TRANSPOSED
     ec.mask_as_input = True
+    # With readback rules the converter writes the float model and `readback` quantises it.
     tflite = converter.convert_to_tflite(
         model, str(work), "model", list(spec["prefill_lengths"]), spec["kv_cache_length"],
-        None, 0, spec["quantize"], None, [spec["rank"]] if spec["rank"] else None, ec,
+        None, 0, "none" if spec.get("readback") else spec["quantize"], None,
+        [spec["rank"]] if spec["rank"] else None, ec,
     )
     tflite = tflite if os.path.isfile(tflite) else glob.glob(str(work / "*.tflite"))[0]
+    tied_scopes = None
+    if spec.get("readback"):
+        tflite, tied_scopes = readback(tflite, spec["readback"], work)
     sigs = signatures(tflite)
     weights = hashlib.sha256()
     with open(tflite, "rb") as fh:
@@ -510,6 +550,7 @@ def main(spec):
         "signatures": sigs,
         "weights_digest": "sha256:" + weights.hexdigest(),
         "tflite_bytes": os.path.getsize(tflite),
+        "readback_tied_scopes": tied_scopes,
     }
 
 
@@ -893,6 +934,10 @@ class LoraBaseRequest:
     vision_env: envs.StageEnv = envs.EXPORT_VISION
     auto_provision: bool = True
     timeout_s: int = BASE_TIMEOUT_S
+    # The rows GPTQ calibrates a block-32 int4 base on (`int4_gptq`); without them, the
+    # training split `tune` recorded beside a tuned checkpoint, else rows the model writes
+    # itself (`int4_gptq.SELF_GENERATED`).
+    calibration_data: Path | None = None
 
     def __post_init__(self) -> None:
         if self.rank:
@@ -1043,7 +1088,9 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
             request, rules, base_model, revision, local, events, checks, result.limitations
         )
     else:
-        exported = _through_builder(request, rules, base_model, revision, local, events, checks)
+        exported = _through_builder(
+            request, rules, base_model, revision, local, events, checks, result.limitations
+        )
     if exported is None:
         return result
     artifact, report = exported.artifact, exported.report
@@ -1163,6 +1210,8 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
     )
     if exported.export_record is not None:
         result.record["export"] = exported.export_record
+    if exported.int4 is not None:
+        result.record["int4"] = exported.int4
     result.record["limitations"] = list(result.limitations)
     artifact.with_suffix(".json").write_text(json.dumps(result.record, indent=2), encoding="utf-8")
     events.artifact(str(artifact), name=artifact.name, verified=False)
@@ -1184,6 +1233,9 @@ class _Exported:
     gpu_activation: dict[str, Any] | None = None
     # `export.run_export`'s own report, for a base exported through it.
     export_record: dict[str, Any] | None = None
+    # How a block-32 int4 base's weights were made (`int4_gptq.Int4Weights.as_dict`, with the
+    # bundle check); None for every other recipe.
+    int4: dict[str, Any] | None = None
 
 
 def _stem(base_model: str, request: LoraBaseRequest, merged: str) -> str:
@@ -1199,28 +1251,183 @@ def _through_builder(
     local: Path | None,
     events: EventStream,
     checks: CheckSet,
+    limitations: list[str],
 ) -> _Exported | None:
-    """Gemma 3: `BASE_SCRIPT`, through litert-torch's authored-model builder and converter."""
-    template = Path(models.functiongemma_template()) if rules.family == "functiongemma" else None
+    """Gemma 3: `BASE_SCRIPT`, through litert-torch's authored-model builder and converter.
 
+    For a block-32 int4 recipe the weights are GPTQ's (`_builder_gptq`), read back by the
+    readback rules and checked in the bundle, as `convert` does for a checkpoint of its own.
+    Weights rounded to nearest instead are said in `limitations`, as `convert` says them.
+    """
     out_dir = request.output_dir / request.recipe
     out_dir.mkdir(parents=True, exist_ok=True)
-    artifact = out_dir / f"{_stem(base_model, request, '.merged-legacy')}.litertlm"
+    stem = _stem(base_model, request, ".merged-legacy")
+    artifact = out_dir / f"{stem}.litertlm"
     _clear_previous(artifact)
     if request.auto_provision:
         request.env.provision(events=events)
-    with tempfile.TemporaryDirectory(prefix=".lora-base-", dir=out_dir) as tmp:
+    rules_file = readback_recipe(request.recipe)
+    if rules_file is None:
+        return _run_base_script(request, rules, base_model, revision, local, artifact, checks)
+    # One directory per recipe and base: a slotted base and its merged twin exported into one
+    # output directory keep reports of their own.
+    work = request.output_dir / int4_gptq.WORK_DIR_NAME / request.recipe / stem
+    weights, revision = _builder_gptq(request, base_model, revision, local, work)
+
+    def rounded(record: dict[str, Any], exported: _Exported | None, reason: str | None):
+        limitations.append(int4_gptq.rounded_limitation(reason or "no reason given"))
+        if exported is None:
+            # Nothing was exported: how its weights were to be made goes with the check
+            # that says why, the last one `_run_base_script` added.
+            if checks.checks:
+                last = checks.checks[-1]
+                observed = dict(last.observed or {}) | {"int4": record}
+                checks.checks[-1] = replace(last, observed=observed)
+            return None
+        return replace(exported, int4=record)
+
+    try:
+        if not weights.gptq:
+            exported = _run_base_script(
+                request, rules, base_model, revision, local, artifact, checks
+            )
+            return rounded(weights.as_dict(), exported, weights.reason)
+        assert weights.checkpoint is not None
+        attempt = CheckSet(name=checks.name)
+        exported = _run_base_script(
+            request,
+            rules,
+            base_model,
+            revision,
+            weights.checkpoint,
+            artifact,
+            attempt,
+            readback=rules_file,
+        )
+        if exported is None:
+            failed = next(iter(attempt.checks), None)
+            if failed is None or failed.outcome is not Outcome.FAILED:
+                # Out of time, or not started: a fact about this machine, not a refusal of
+                # GPTQ's weights, so it is not exported a second time.
+                for check in attempt.checks:
+                    observed = dict(check.observed or {}) | {"int4": weights.as_dict()}
+                    checks.add(replace(check, observed=observed))
+                return None
+            # The readback refused (a weight off the grid, an op GPTQ did not reach): the
+            # recipe rounded to nearest, with the converter's own words for why.
+            said = str((failed.observed or {}).get("stderr") or "").strip().splitlines()
+            fallback = int4_gptq.rounded(
+                f"the export of GPTQ's weights failed ({failed.detail}: "
+                f"{said[-1] if said else 'no stderr'}), so the base was exported again rounded "
+                "to nearest",
+                weights.calibration,
+            )
+            exported = _run_base_script(
+                request, rules, base_model, revision, local, artifact, checks
+            )
+            record = fallback.as_dict() | {"gptq_attempt": weights.as_dict()}
+            return rounded(record, exported, fallback.reason)
+        held = int4_gptq.check_bundle(
+            request.env,
+            artifact,
+            weights,
+            work,
+            timeout=request.timeout_s,
+            environ=export._cpu_only_environ(),
+        )
+        record = weights.as_dict() | {
+            "bundle_check": {"passed": held.passed, "detail": held.detail} | held.observed
+        }
+        if not held.passed:
+            artifact.unlink(missing_ok=True)
+            checks.add(
+                Check.failed(
+                    EXPORT_CHECK,
+                    f"{artifact.name} does not hold the int4 weights GPTQ wrote: {held.detail}",
+                    observed={"int4": record},
+                )
+            )
+            return None
+        for check in attempt.checks:
+            checks.add(check)
+        return replace(exported, int4=record)
+    finally:
+        int4_gptq.discard_checkpoint(weights)
+
+
+def _builder_gptq(
+    request: LoraBaseRequest,
+    base_model: str,
+    revision: str | None,
+    local: Path | None,
+    work: Path,
+) -> tuple[int4_gptq.Int4Weights, str | None]:
+    """GPTQ's weights for a base the builder exports, and the revision they were computed at.
+
+    A tuned checkpoint (the merged twin) calibrates on what `convert` calibrates it on; a
+    base from the Hub is fetched at its revision first, and calibrates on --calibration-data
+    or on rows it writes itself. The output projection stays tied to the embedding table,
+    which the quantizer rounds to nearest for both (`keep_tied_head`).
+    """
+    work.mkdir(parents=True, exist_ok=True)
+    model_dir = local
+    if model_dir is None:
+        try:
+            model_dir = _snapshot(base_model, revision, request.env, work, request.timeout_s)
+        except lora.LoraError as exc:
+            reason = f"the checkpoint for GPTQ could not be fetched: {exc}"
+            return int4_gptq.rounded(reason), revision
+        if model_dir.parent.name == "snapshots":
+            revision = revision or model_dir.name
+    source = int4_gptq.calibration_source(
+        str(model_dir), request.calibration_data, self_generated=True
+    )
+    try:
+        record = models.read_training_record(str(model_dir))
+    except (OSError, ValueError):
+        record = None
+    mode = record[0].get("prompt_mode") if record is not None else None
+    weights = int4_gptq.run_gptq(
+        request.env,
+        str(model_dir),
+        source,
+        work,
+        rendering=int4_gptq.rendering_of(str(model_dir), mode if isinstance(mode, str) else None),
+        untie_head=False,
+        keep_tied_head=True,
+        timeout=request.timeout_s,
+        environ=export._cpu_only_environ(),
+    )
+    return weights, revision
+
+
+def _run_base_script(
+    request: LoraBaseRequest,
+    rules: models.ModelRules,
+    base_model: str,
+    revision: str | None,
+    checkpoint: Path | None,
+    artifact: Path,
+    checks: CheckSet,
+    *,
+    readback: Path | None = None,
+) -> _Exported | None:
+    """One run of `BASE_SCRIPT` on `checkpoint` (a directory), or on `base_model` from the Hub;
+    with `readback`, the float model quantised by those rules (`BASE_SCRIPT`'s `readback`)."""
+    template = Path(models.functiongemma_template()) if rules.family == "functiongemma" else None
+    with tempfile.TemporaryDirectory(prefix=".lora-base-", dir=artifact.parent) as tmp:
         work = Path(tmp)
         script, spec_path, result_path = work / "base.py", work / "spec.json", work / "result.json"
         script.write_text(BASE_SCRIPT, encoding="utf-8")
         spec = {
             "work": str(work),
-            "checkpoint": str(local) if local is not None else base_model,
+            "checkpoint": str(checkpoint) if checkpoint is not None else base_model,
             "revision": revision,
             "builder": rules.lora_slots_exporter,
             "rank": request.rank,
             "mlp": request.mlp,
             "quantize": LEGACY_RECIPES[request.recipe],
+            "readback": str(readback) if readback is not None else None,
             "prefill_lengths": list(request.prefill_lengths),
             "kv_cache_length": request.kv_cache_length,
             "model_type": "function_gemma" if rules.family == "functiongemma" else "gemma3",
@@ -1234,9 +1441,13 @@ def _through_builder(
                 ["python", str(script), str(spec_path), str(result_path)], timeout=request.timeout_s
             )
         except subprocess.TimeoutExpired:
+            # The script moves the bundle into place before it writes its result: a run that
+            # ended without one leaves no unchecked bundle behind.
+            artifact.unlink(missing_ok=True)
             checks.add(Check.unchecked(EXPORT_CHECK, f"no result after {request.timeout_s} s"))
             return None
         if proc.returncode != 0 or not result_path.is_file():
+            artifact.unlink(missing_ok=True)
             tail = (proc.stderr or "").strip()[-STDERR_TAIL_CHARS:]
             checks.add(
                 Check.failed(
@@ -1247,13 +1458,22 @@ def _through_builder(
             )
             return None
         report = json.loads(result_path.read_text("utf-8"))
+    if readback is not None:
+        # The GPTQ checkpoint is a directory of its own; the weights it came from are these.
+        report["resolved_revision"] = revision
     checks.add(Check.passed(EXPORT_CHECK, f"{artifact.name} ({artifact.stat().st_size} bytes)"))
     return _Exported(
         artifact=artifact,
         report=report,
         exporter={
             "converter": "litert_torch.generative.utilities.converter",
-            "quantize": LEGACY_RECIPES[request.recipe],
+            # With readback rules the converter wrote float weights and those rules
+            # quantised them; the recipe's own name otherwise.
+            "quantize": (
+                f"none, then {readback.name}"
+                if readback is not None
+                else LEGACY_RECIPES[request.recipe]
+            ),
         },
     )
 
@@ -1346,6 +1566,12 @@ def _through_export_hf(
             "env": env,
             "auto_provision": False,
             "timeout_s": request.timeout_s,
+            # A block-32 int4 base gets GPTQ's weights as `convert` gives a checkpoint of its
+            # own, but not one that carries its encoders: the readback rules would reach
+            # their weights too, which GPTQ does not put on the grid.
+            "gptq": not vision,
+            "calibration_data": request.calibration_data,
+            "self_calibration": True,
         }
         if local is None:
             common["base_model"] = base_model
@@ -1395,6 +1621,19 @@ def _through_export_hf(
             checks.add(make(EXPORT_CHECK, detail, observed=observed))
             return None
         template = one.bundle_template.text if one.bundle_template is not None else None
+        int4 = _keep_int4_reports(
+            one.int4,
+            work / "export" / int4_gptq.WORK_DIR_NAME,
+            request.output_dir / int4_gptq.WORK_DIR_NAME / request.recipe / artifact.stem,
+        )
+        if int4 is None and vision and readback_recipe(request.recipe) is not None:
+            reason = (
+                int4_gptq.skip_reason(images=True, audio=audio) or "the base carries its encoders"
+            )
+            if request.calibration_data is not None:
+                reason += f"; --calibration-data {request.calibration_data} was not read"
+            int4 = int4_gptq.rounded(reason).as_dict()
+            limitations.append(int4_gptq.rounded_limitation(reason))
         if vision:
             # What a checkpoint trained on pictures is held to (`export._vision_carried`):
             # the vision sections, Gemma 4's image markers and patch budget, and the
@@ -1497,7 +1736,41 @@ def _through_export_hf(
         },
         gpu_activation={"declared": one.gpu_activation, "note": one.gpu_activation_note},
         export_record=record,
+        int4=int4,
     )
+
+
+def _keep_int4_reports(
+    int4: dict[str, Any] | None, made_in: Path, kept_in: Path
+) -> dict[str, Any] | None:
+    """`int4` with the GPTQ step's reports moved out of the export's working directory.
+
+    `run_export` ran in a temporary directory, removed once the base is in place: its GPTQ
+    report, comparison report and rows the model wrote are kept beside the base, and the
+    record names them there. The float checkpoint is not kept; `run_export` removed it.
+    """
+    if int4 is None or not made_in.is_dir():
+        return int4
+    if kept_in.exists():
+        shutil.rmtree(kept_in)
+    kept_in.mkdir(parents=True)
+    moved: dict[str, str] = {}
+    for item in made_in.iterdir():
+        if item.is_file() and item.suffix in (".json", ".jsonl"):
+            target = kept_in / item.name
+            shutil.copy2(item, target)
+            moved[str(item)] = str(target)
+
+    def renamed(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {k: renamed(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [renamed(v) for v in value]
+        if isinstance(value, str) and value in moved:
+            return moved[value]
+        return value
+
+    return renamed(int4)
 
 
 def _clear_previous(artifact: Path) -> None:

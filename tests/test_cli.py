@@ -907,7 +907,8 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     and --lora-slots' saying Gemma 4 E2B's base carries the audio encoder too, and both
     naming LFM2.5 beside Gemma 4 E2B, and --calibration-data's saying the int4 block-32
     recipes read it without --npu, for GPTQ, and --timeout-s's that it bounds their GPTQ
-    step and bundle check."""
+    step and bundle check, and --calibration-data's that --lora-slots reads it too, and what
+    a base calibrates on without it."""
     expected = json.loads(
         (Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json").read_text()
     )

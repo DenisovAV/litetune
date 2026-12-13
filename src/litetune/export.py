@@ -488,12 +488,15 @@ class ExportRequest:
     auto_provision: bool = True
     hash_artifacts: bool = True
     # GPTQ for the block-32 int4 recipes (`int4_gptq`): what `convert litertlm` does for
-    # them. Off for every other caller of this class -- the NPU stage, the LoRA bases --
-    # which export the recipe as the toolchain rounds it.
+    # them, for a checkpoint of its own and for a LoRA base that carries no encoders. Off for
+    # the NPU stage, which exports the recipe as the toolchain rounds it.
     gptq: bool = False
     # The rows GPTQ calibrates on, when the caller names them; otherwise the training split
     # `tune` recorded beside the checkpoint (`int4_gptq.calibration_source`).
     calibration_data: Path | None = None
+    # Without either: rows the model writes itself (`int4_gptq.SELF_GENERATED`), for a LoRA
+    # base, shared by adapters whose tasks it does not know; False rounds to nearest instead.
+    self_calibration: bool = field(default=False, kw_only=True)
     # Where a checkpoint `tune` trained on pictures or on audio exports, with its
     # vision or audio encoder: EXPORT plus torchvision (`envs.EXPORT_VISION`).
     # `__post_init__` puts it in `env` for such a checkpoint; for any other it is
@@ -779,7 +782,9 @@ class ExportRequest:
         cached = self._int4  # type: ignore[attr-defined]
         if cached is not None:
             return cached
-        source = int4_gptq.calibration_source(self.model, self.calibration_data)
+        source = int4_gptq.calibration_source(
+            self.model, self.calibration_data, self_generated=self.self_calibration
+        )
         reason = int4_gptq.skip_reason(images=self.images is not None, audio=self.audio is not None)
         if reason is not None:
             weights = int4_gptq.rounded(reason, source)
@@ -3928,11 +3933,7 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
         }
     )
     for reason in rounded:
-        result.limitations.append(
-            f"int4 weights were rounded to nearest, not computed by GPTQ: {reason}. Rounded "
-            "block-32 int4 cost a tuned gemma-3-270m-it 0.430 exact match on banking77 "
-            "(MEASUREMENTS.md, int4 by GPTQ)"
-        )
+        result.limitations.append(int4_gptq.rounded_limitation(reason))
 
     _check_conversations(result, request, events)
 

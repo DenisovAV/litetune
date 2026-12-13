@@ -66,6 +66,19 @@ TUNE_REPORT = "tune.json"
 TRAIN_CONFIG = "train_config.json"
 FROM_FLAG = "--calibration-data"
 FROM_TUNE = "tune record"
+# Rows the model writes itself (`GPTQ_SCRIPT`'s `generated_rows`): for a checkpoint no rows were
+# named for and `tune` recorded none -- a LoRA base, shared by adapters of tasks it has not seen.
+SELF_GENERATED = "self-generated"
+GENERATED_NAME = "generated.jsonl"
+GENERATE = {
+    "temperature": 1.0,
+    # top-k, not top-p: nucleus sampling sorts the whole vocabulary at every step (262,144
+    # tokens on Gemma 3); top-k selects the k largest without sorting the rest.
+    "top_k": 64,
+    "max_new_prompt": 64,
+    "max_new_completion": 128,
+    "batch": 16,
+}
 
 
 @dataclass(frozen=True)
@@ -138,8 +151,11 @@ def _recorded_split(model: Path) -> tuple[Path | None, str]:
     return None, f"{records[0][0]} records no training data"
 
 
-def calibration_source(model: str, given: Path | None) -> CalibrationSource:
-    """`--calibration-data` when given, else the split `tune` recorded, else none.
+def calibration_source(
+    model: str, given: Path | None, *, self_generated: bool = False
+) -> CalibrationSource:
+    """`--calibration-data` when given, else the split `tune` recorded, else -- with
+    `self_generated` -- rows the model writes itself, else none.
 
     The flag wins because a caller who names a file has a reason; the record is the default
     for the common case, a checkpoint `tune` wrote on the machine that converts it.
@@ -149,6 +165,13 @@ def calibration_source(model: str, given: Path | None) -> CalibrationSource:
     path, detail = _recorded_split(Path(model))
     if path is not None:
         return CalibrationSource(path, FROM_TUNE, detail)
+    if self_generated:
+        return CalibrationSource(
+            None,
+            SELF_GENERATED,
+            f"no {FROM_FLAG}, and {detail}: {CALIBRATION_ROWS} rows the model writes itself, "
+            "a user turn sampled where its chat template opens one and its reply",
+        )
     return CalibrationSource(None, None, f"no {FROM_FLAG}, and {detail}")
 
 
@@ -212,10 +235,21 @@ class Int4Weights:
             "layers_rounded": report.get("layers_rounded"),
             "head": report.get("head"),
             "repaired_blocks": report.get("repaired_blocks"),
+            # Rows the model wrote itself: how many were asked and kept, and where they are.
+            "generated": report.get("generated"),
             "weighted_error": report.get("weighted_error"),
             "returncode": self.returncode,
             "stderr_tail": self.stderr_tail or None,
         }
+
+
+def rounded_limitation(reason: str) -> str:
+    """What a report says when a block-32 int4 recipe's weights were rounded to nearest."""
+    return (
+        f"int4 weights were rounded to nearest, not computed by GPTQ: {reason}. Rounded "
+        "block-32 int4 cost a tuned gemma-3-270m-it 0.430 exact match on banking77 "
+        "(MEASUREMENTS.md, int4 by GPTQ)"
+    )
 
 
 def rounded(reason: str, calibration: CalibrationSource | None = None) -> Int4Weights:
@@ -257,13 +291,14 @@ def run_gptq(
     untie_head: bool,
     timeout: int,
     environ: dict[str, str] | None = None,
+    keep_tied_head: bool = False,
 ) -> Int4Weights:
     """Run the GPTQ script in `env` on `model`; the checkpoint lands in `work/checkpoint`.
 
     Whatever it leaves when it does not succeed -- a checkpoint half written, one written
     before the step failed -- is removed: only a GPTQ result carries a checkpoint.
     """
-    if source.path is None:
+    if source.path is None and source.origin != SELF_GENERATED:
         return rounded(f"no calibration rows: {source.detail}", source)
     work.mkdir(parents=True, exist_ok=True)
     checkpoint = work / CHECKPOINT_DIR_NAME
@@ -279,7 +314,12 @@ def run_gptq(
         json.dumps(
             {
                 "model": str(model),
-                "data": str(source.path),
+                "data": str(source.path) if source.path is not None else None,
+                "generate": (
+                    GENERATE | {"out": str(work / GENERATED_NAME)}
+                    if source.origin == SELF_GENERATED
+                    else None
+                ),
                 "out": str(checkpoint),
                 "rows": CALIBRATION_ROWS,
                 "min_rows": MIN_ROWS,
@@ -288,6 +328,7 @@ def run_gptq(
                 "batch": BATCH,
                 "rendering": rendering,
                 "untie_head": untie_head,
+                "keep_tied_head": keep_tied_head,
             }
         ),
         encoding="utf-8",
@@ -400,11 +441,25 @@ def judge(report: dict[str, Any]) -> BundleCheck:
             f"{absent[0]})",
             summary,
         )
-    return BundleCheck(
-        True,
-        f"the bundle's {equal} int4 fully connected weights are the {equal} the GPTQ step wrote",
-        summary,
+    tied = report.get("tied")
+    if tied is not None and not tied.get("equal"):
+        return BundleCheck(
+            False, f"the output projection tied to the embedding: {tied.get('detail')}", summary
+        )
+    said = (
+        f"; the output projection is the embedding table {tied.get('key')}, rounded to nearest "
+        "(min-max) for both, as the quantizer rounds it"
+        if tied is not None
+        else ""
     )
+    written = int(report.get("written_matched") or equal)
+    held = (
+        f"the bundle's {equal} int4 fully connected weights are the {equal} the GPTQ step wrote"
+        if written == equal
+        else f"the bundle's {equal} int4 fully connected weights hold the {written} the GPTQ "
+        f"step wrote ({len(report.get('fused') or [])} of them fused by the exporter)"
+    )
+    return BundleCheck(True, held + said, summary)
 
 
 def check_bundle(
@@ -435,6 +490,7 @@ def check_bundle(
                 "bundle": str(artifact),
                 "checkpoint": str(weights.checkpoint),
                 "on_grid": list((weights.report or {}).get("on_grid") or []),
+                "tied_table": (weights.report or {}).get("tied_table"),
             }
         ),
         encoding="utf-8",
@@ -453,8 +509,12 @@ def check_bundle(
             f"the bundle could not be read back for comparison (exit {proc.returncode}): "
             f"{_last_line(proc.stderr or '')}",
         )
-    report = json.loads(result.read_text(encoding="utf-8"))
-    verdict = judge(report)
+    try:
+        report = json.loads(result.read_text(encoding="utf-8"))
+        # A report that is not the comparison's object fails in `judge` (AttributeError).
+        verdict = judge(report)
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        return BundleCheck(False, f"the comparison's report {result} could not be read: {exc}")
     return BundleCheck(verdict.passed, verdict.detail, verdict.observed | {"report": str(result)})
 
 
@@ -530,6 +590,59 @@ def rows_of(path):
     return rows
 
 
+def generated_rows(tok, model, torch, gen, rows, out):
+    "Rows the model writes itself: a user turn sampled where its chat template opens one, then "
+    "its reply to that turn. Written to `out` as JSONL, prompt and completion, as training reads."
+    marker = "⁣LITETUNE-CALIBRATION⁣"
+    text = tok.apply_chat_template([{"role": "user", "content": marker}], tokenize=False)
+    if not isinstance(text, str) or text.count(marker) != 1:
+        raise ValueError("the chat template does not render a user turn's text exactly once")
+    opening, closing = text.split(marker)
+    stops = []
+    for token in tok(closing, add_special_tokens=False)["input_ids"]:
+        if tok.decode([token]).strip():
+            stops.append(int(token))
+            break
+    if tok.eos_token_id is not None:
+        stops += [tok.eos_token_id] if isinstance(tok.eos_token_id, int) else list(tok.eos_token_id)
+    if not stops:
+        raise ValueError("neither the template's end of turn nor the tokenizer's end is a token")
+    pad = tok.pad_token_id if tok.pad_token_id is not None else stops[-1]
+
+    def sample(prompts, max_new):
+        texts = []
+        for i in range(0, len(prompts), gen["batch"]):
+            chunk = [tok(p, add_special_tokens=False)["input_ids"]
+                     for p in prompts[i : i + gen["batch"]]]
+            width = max(len(c) for c in chunk)
+            ids = torch.full((len(chunk), width), pad, dtype=torch.long)
+            mask = torch.zeros((len(chunk), width), dtype=torch.long)
+            for j, c in enumerate(chunk):
+                ids[j, width - len(c) :] = torch.tensor(c)
+                mask[j, width - len(c) :] = 1
+            with torch.no_grad():
+                made = model.generate(
+                    input_ids=ids, attention_mask=mask, do_sample=True,
+                    temperature=gen["temperature"], top_k=gen["top_k"], top_p=1.0,
+                    max_new_tokens=max_new, eos_token_id=stops, pad_token_id=pad,
+                )
+            texts += [tok.decode(m[width:], skip_special_tokens=True).strip() for m in made]
+        return texts
+
+    asked = sample([opening] * rows, gen["max_new_prompt"])
+    asked = [a for a in asked if a]
+    replies = sample(
+        [tok.apply_chat_template([{"role": "user", "content": a}], tokenize=False,
+                                 add_generation_prompt=True) for a in asked],
+        gen["max_new_completion"],
+    )
+    made = [{"prompt": a, "completion": r} for a, r in zip(asked, replies) if r]
+    Path(out).write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in made), encoding="utf-8"
+    )
+    return made
+
+
 def calibration_ids(tok, rows, rendering, max_tokens):
     "Each row as training tokenized it (`build_examples`), cut to `max_tokens`."
     examples, _, _, terminator = build_examples(
@@ -560,14 +673,16 @@ def main(spec_path, result_path):
     def rounded(reason):
         finish(result_path, method="round_to_nearest", reason=reason)
 
-    rows = rows_of(spec["data"])
-    if len(rows) < spec["min_rows"]:
-        rounded(
-            f"{len(rows)} usable rows (a prompt and a completion) in {spec['data']}, fewer than "
-            f"{spec['min_rows']}"
-        )
-    random.Random(spec["seed"]).shuffle(rows)
-    rows = rows[: spec["rows"]]
+    rows = None
+    if spec.get("data") is not None:
+        rows = rows_of(spec["data"])
+        if len(rows) < spec["min_rows"]:
+            rounded(
+                f"{len(rows)} usable rows (a prompt and a completion) in {spec['data']}, fewer "
+                f"than {spec['min_rows']}"
+            )
+        random.Random(spec["seed"]).shuffle(rows)
+        rows = rows[: spec["rows"]]
 
     import torch
     import transformers
@@ -581,9 +696,30 @@ def main(spec_path, result_path):
         rounded(f"the checkpoint did not load as a causal LM: {type(exc).__name__}: {exc}")
     model.eval()
 
+    generated = None
+    if rows is None:
+        gen = spec["generate"]
+        try:
+            rows = generated_rows(tok, model, torch, gen, spec["rows"], gen["out"])
+        except Exception as exc:  # noqa: BLE001 -- no rows of its own means: round to nearest
+            rounded(f"the model could not write its own calibration rows: "
+                    f"{type(exc).__name__}: {exc}")
+        generated = {"asked": spec["rows"], "kept": len(rows), "file": gen["out"],
+                     "temperature": gen["temperature"], "top_k": gen["top_k"],
+                     "max_new_tokens": [gen["max_new_prompt"], gen["max_new_completion"]],
+                     "seed": spec["seed"]}
+        if len(rows) < spec["min_rows"]:
+            rounded(f"the model wrote {len(rows)} usable rows of its own, "
+                    f"fewer than {spec['min_rows']}")
+
     rendering = dict(spec["rendering"])
     if rendering.get("runtime_rendered") is None:
         rendering["runtime_rendered"] = bool(getattr(tok, "chat_template", None))
+    if generated is not None:
+        # The rows the model wrote are bare turns, written through its chat template: they are
+        # calibrated as the template renders them, whatever prompt mode the checkpoint records.
+        rendering["runtime_rendered"] = True
+        rendering["source"] = "chat template (rows the model wrote)"
     try:
         # Training's own: prompt rendered and tokenized, completion tokenized on its own and
         # closed by the template's terminator; no length limit there, rows cut here instead.
@@ -620,7 +756,8 @@ def main(spec_path, result_path):
         and embed is not None
         and head.weight.data_ptr() == embed.weight.data_ptr()
     )
-    if tied and not spec["untie_head"]:
+    keep_tied = bool(tied and not spec["untie_head"] and spec.get("keep_tied_head"))
+    if tied and not spec["untie_head"] and not keep_tied:
         rounded(
             "the output projection shares its weights with the embedding table, and the "
             "embedding is exported inside the language model, where giving the projection its "
@@ -638,6 +775,8 @@ def main(spec_path, result_path):
               "torch": torch.__version__, "transformers": transformers.__version__,
               "layers_gptq": 0, "layers_rounded": [], "repaired_blocks": 0,
               "weighted_error": {"gptq": 0.0, "round_to_nearest": 0.0}, "on_grid": []}
+    if generated is not None:
+        report["generated"] = generated
     grid = {}  # module name -> digest of the on-grid weight
 
     def put(name, module, q, scales, w):
@@ -843,7 +982,15 @@ def main(spec_path, result_path):
     for name in [n for n in linears if n not in in_layers and n != head_name]:
         quantise_group([name], None)
 
-    if head is not None and head_name is not None:
+    table = None
+    if keep_tied:
+        # The output projection stays the embedding table, in float: the exporter keeps one
+        # table for both, and the quantizer rounds it to nearest for both (min-max), which
+        # the bundle check holds it to.
+        table = digest(embed.weight.detach().float().numpy())
+        report["head"] = {"name": head_name, "tied": True, "untied": False,
+                          "rows": int(head.weight.shape[0]), "rounded_by": "quantizer min-max"}
+    elif head is not None and head_name is not None:
         if tied:
             config = model.config
             for c in (config, getattr(config, "text_config", None)):
@@ -878,6 +1025,13 @@ def main(spec_path, result_path):
             f"{len(missing)} weights GPTQ wrote are not in the saved checkpoint (first: "
             f"{missing[0]})"
         )
+    if table is not None:
+        keys = [key for key, value in saved if value == table]
+        if not keys:
+            shutil.rmtree(out, ignore_errors=True)
+            rounded("the embedding table the output projection shares is not in the saved "
+                    "checkpoint")
+        report["tied_table"] = keys[0]
     source = Path(spec["model"])
     if not source.is_dir():  # a Hub id: its snapshot in the local cache, as loaded above
         from huggingface_hub import snapshot_download
@@ -930,20 +1084,33 @@ def main(spec_path, result_path):
     # The weights GPTQ put on the grid, by the keys they were saved under (the GPTQ step found
     # each by its value in what it wrote: transformers renames some on save).
     wanted = set(spec["on_grid"])
-    checkpoint = {}
+    table_key = spec.get("tied_table")
+    checkpoint, table = {}, None
     for path in sorted(Path(spec["checkpoint"]).glob("*.safetensors")):
         for name, value in load_file(str(path)).items():
             if name in wanted:
                 checkpoint[name] = value.astype(np.float32)
+            if name == table_key:
+                table = value.astype(np.float32)
     missing = sorted(wanted - set(checkpoint))
     bundle = litertlm_utils.LiteRTLMFile(spec["bundle"])
-    shipped, other, seen = [], [], set()
+    shipped, other, seen, tied = [], [], set(), []
     for section in range(len(bundle.sections)):
         if "prefill_decode" not in (bundle.get_model_type(section) or "").lower():
             continue
         model = bundle.read_model(section)
         if model is None:
             continue
+        # The tables an embedding lookup reads: a fully connected weight among them is an output
+        # projection the exporter kept tied to the embedding.
+        tables = {
+            graph.tensors[op.inputs[1]].buffer
+            for graph in model.subgraphs
+            for op in graph.operators
+            if tfl_flatbuffer_utils.TFL_OP_CODE_TO_NAME.get(
+                model.operatorCodes[op.opcodeIndex].builtinCode
+            ) == "EMBEDDING_LOOKUP"
+        }
         for graph in model.subgraphs:
             for op in graph.operators:
                 code = model.operatorCodes[op.opcodeIndex].builtinCode
@@ -966,10 +1133,14 @@ def main(spec_path, result_path):
                 ints = core.unpack_int4(data_of(model, bundle, section, tensor), rows * cols)
                 raw_scales = data_of(model, bundle, section, graph.tensors[q.details.scales])
                 scales = np.frombuffer(raw_scales.tobytes(), dtype=np.float16).astype(np.float32)
-                shipped.append(
-                    (name, core.dequantize(ints.reshape(rows, cols), scales.reshape(rows, -1)))
-                )
+                values = core.dequantize(ints.reshape(rows, cols), scales.reshape(rows, -1))
+                if table_key is not None and tensor.buffer in tables:
+                    tied.append((name, values))
+                    continue
+                shipped.append((name, values))
     report = core.match_exact(shipped, checkpoint)
+    if table_key is not None:
+        report["tied"] = core.tied_table_report(tied, table, table_key)
     report["absent"] = sorted(set(report["absent"]) | set(missing))
     report["not_int4_block32"] = other
     report["checkpoint_weights"] = len(checkpoint)
