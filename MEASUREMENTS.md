@@ -2224,7 +2224,7 @@ against its float twin. The Qwen and LFM2.5 checkpoints are the Hub's revisions 
 Round-to-nearest is `convert litertlm --recipe int4` of litetune main 054ed74. GPTQ is the
 same command of the branch at 37d4d52, with no other flag: it calibrated on the training
 split `tune` recorded, rendered as `tune` rendered it. Both ran on one 64-vCPU Intel Xeon
-@ 2.80GHz machine, one model at a time.
+@ 2.80GHz machine; which conversions shared it is said with their timings below.
 
 | model | float twin | int4 rounded: exact match | cost of conversion | int4 GPTQ: exact match | cost of conversion | GPTQ against rounded, same rows | bytes, both |
 |---|---|---|---|---|---|---|---|

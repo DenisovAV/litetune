@@ -185,6 +185,16 @@ def test_a_checkpoint_weight_is_taken_once_even_by_values_equal_but_not_identica
     assert report["equal"] == 1 and report["unmatched"][0]["tensor"] == "t1"
 
 
+def test_two_equal_checkpoint_weights_shipped_twice_are_both_matched():
+    # Two distinct weights GPTQ wrote with equal values, and a bundle holding both: correct.
+    a = np.arange(64, dtype=np.float32).reshape(2, 32)
+    report = gptq_core.match_exact(
+        [("t0", a.copy()), ("t1", a.copy())], {"x.weight": a, "y.weight": a.copy()}
+    )
+    assert report["equal"] == 2 and report["duplicates"] == [] and report["absent"] == []
+    assert int4_gptq.judge(report | {"not_int4_block32": []}).passed
+
+
 def test_two_checkpoint_weights_with_equal_values_are_each_matched_once():
     a = np.arange(64, dtype=np.float32).reshape(2, 32)
     report = gptq_core.match_exact([("t0", a.copy())], {"x.weight": a, "y.weight": a.copy()})
@@ -564,6 +574,41 @@ def test_a_gptq_step_out_of_time_rounds_and_says_so(gptq_fake, request_for, spli
     assert export.int4["reason"] == ("the GPTQ step did not finish within --timeout-s (1800 s)")
     # --timeout-s bounds the step, as it bounds each export.
     assert gptq_fake.gptq_runs[0]["timeout"] == 1800
+
+
+@pytest.mark.parametrize("written", ["{not json", "[1, 2]"])
+def test_an_unreadable_gptq_report_rounds_and_leaves_no_checkpoint(
+    gptq_fake,
+    request_for,  # noqa: F811
+    split,
+    written,
+):
+    gptq_fake.gptq_report = {"method": "gptq"}  # the fake writes a checkpoint ...
+    original = GptqFake.__call__
+
+    def call(self, args, timeout=3600, **kwargs):
+        done = original(self, args, timeout, **kwargs)
+        if Path(args[1]).name == "litetune_gptq.py":
+            Path(args[3]).write_text(written, encoding="utf-8")  # ... and a broken report
+        return done
+
+    gptq_fake.__class__ = type("Broken", (GptqFake,), {"__call__": call})
+    result = run_export(gptq_request(request_for, split))
+    (export,) = result.exports
+    assert export.ok and export.int4 is not None
+    assert export.int4["method"] == int4_gptq.ROUND_TO_NEAREST
+    assert (
+        "could not be read" in export.int4["reason"] or "not a JSON object" in export.int4["reason"]
+    )
+    assert not Path(gptq_fake.gptq_runs[0]["out"]).exists()
+
+
+def test_a_gptq_step_that_raises_still_leaves_no_checkpoint(gptq_fake, request_for, split):  # noqa: F811
+    gptq_fake.partial_checkpoint = True
+    gptq_fake.gptq_raises = RuntimeError("the environment broke")
+    result = run_export(gptq_request(request_for, split))
+    assert result.exports[0].check.outcome is not Outcome.PASSED
+    assert not Path(gptq_fake.gptq_runs[0]["out"]).exists()
 
 
 def test_a_gptq_step_that_declines_gives_its_reason(gptq_fake, request_for, split):  # noqa: F811

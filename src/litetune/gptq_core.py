@@ -260,11 +260,11 @@ def match_exact(
     """Pair the shipped weights with the checkpoint's one to one, value for value.
 
     `shipped` are the dequantised int4 weights read out of the bundle; `checkpoint` the float
-    weights the GPTQ step put on the grid. A shipped weight byte-identical to one already seen
-    (the exporter storing one weight twice) is counted once, under `duplicates`. Every other
-    shipped weight takes a checkpoint weight it equals that no other has taken; one with none
-    left is `unmatched`. A checkpoint weight no shipped one took is `absent`: GPTQ wrote it and
-    the bundle does not hold it.
+    weights the GPTQ step put on the grid. Each shipped weight takes a checkpoint weight it
+    equals that no other has taken. One with none left that is byte-identical to a shipped
+    weight already seen (the exporter storing one weight twice) is counted under
+    `duplicates`; any other is `unmatched`. A checkpoint weight no shipped one took is
+    `absent`: GPTQ wrote it and the bundle does not hold it.
     """
     by_shape: dict[tuple[int, ...], list[str]] = {}
     for name, arr in checkpoint.items():
@@ -276,16 +276,18 @@ def match_exact(
     duplicates: list[dict] = []
     for label, arr in shipped:
         digest = (tuple(arr.shape), hashlib.sha256(np.ascontiguousarray(arr).tobytes()).digest())
-        if digest in seen:
-            duplicates.append({"tensor": label, "same_as": seen[digest]})
-            continue
-        seen[digest] = label
         hit = None
         for name in by_shape.get(tuple(arr.shape), []):
             ref = checkpoint[name]
             if name not in used and np.array_equal(ref, arr):
                 hit = name
                 break
+        if hit is None and digest in seen:
+            # As many equal checkpoint weights as there are are matched first; a copy beyond
+            # them is the exporter storing one weight twice.
+            duplicates.append({"tensor": label, "same_as": seen[digest]})
+            continue
+        seen.setdefault(digest, label)
         if hit is None:
             closest = None
             for name in by_shape.get(tuple(arr.shape), []):

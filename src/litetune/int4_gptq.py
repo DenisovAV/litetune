@@ -292,9 +292,12 @@ def run_gptq(
         ),
         encoding="utf-8",
     )
-    weights = _run(env, script, spec, result, checkpoint, source, timeout, environ)
-    if not weights.gptq and checkpoint.exists():
-        shutil.rmtree(checkpoint, ignore_errors=True)
+    weights: Int4Weights | None = None
+    try:
+        weights = _run(env, script, spec, result, checkpoint, source, timeout, environ)
+    finally:
+        if (weights is None or not weights.gptq) and checkpoint.exists():
+            shutil.rmtree(checkpoint, ignore_errors=True)
     return weights
 
 
@@ -323,7 +326,12 @@ def _run(
         weights.returncode = proc.returncode
         weights.stderr_tail = stderr[-2000:]
         return weights
-    report = json.loads(result.read_text(encoding="utf-8"))
+    try:
+        report = json.loads(result.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return rounded(f"the GPTQ step's report {result} could not be read: {exc}", source)
+    if not isinstance(report, dict):
+        return rounded(f"the GPTQ step's report {result} is not a JSON object", source)
     if report.get("method") != GPTQ:
         weights = rounded(str(report.get("reason") or "the GPTQ step gave no reason"), source)
         weights.report, weights.report_path, weights.returncode = report, result, 0
