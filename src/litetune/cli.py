@@ -2462,7 +2462,6 @@ _NOT_FOR_LORA = (
     ("flag", "--flag"),
     ("weights", "--weights"),
     ("npu", "--npu"),
-    ("calibration_data", "--calibration-data"),
     ("cache_length", "--cache-length"),
     ("base_litertlm", "--base-litertlm"),
     ("base_litertlm_440m", "--base-litertlm-440m"),
@@ -2484,7 +2483,8 @@ def _convert_lora(args: argparse.Namespace) -> int:
     if given:
         raise LoraError(
             f"{', '.join(given)}: not read with --lora-slots or --for-base, which export with the "
-            "family's own plan and read only --recipe, --kv-cache-length and --timeout-s, for "
+            "family's own plan and read only --recipe, --kv-cache-length, --calibration-data and "
+            "--timeout-s, for "
             "LiteRT-LM's CPU (verify refuses a LoRA file on the GPU, where session-level LoRA "
             "is unmeasured)"
         )
@@ -2495,10 +2495,14 @@ def _convert_lora(args: argparse.Namespace) -> int:
                 "--for-base writes an adapter for a base already exported; --lora-slots and "
                 "--recipe are the base's, and were given"
             )
-        if args.kv_cache_length is not None or args.timeout_s is not None:
+        if (
+            args.kv_cache_length is not None
+            or args.timeout_s is not None
+            or args.calibration_data is not None
+        ):
             raise LoraError(
-                "--kv-cache-length and --timeout-s are read with --lora-slots only; --for-base "
-                "writes an adapter, which has neither"
+                "--kv-cache-length, --calibration-data and --timeout-s are read with --lora-slots "
+                "only; --for-base writes an adapter, which has none of them"
             )
         written = convert_adapter(
             Path(args.model),
@@ -2513,6 +2517,13 @@ def _convert_lora(args: argparse.Namespace) -> int:
         return OUTCOME_EXIT_CODES[written.checks.outcome]
     if not args.recipe:
         raise NoRecipesRequested("--lora-slots needs --recipe; there is no default recipe")
+    if args.calibration_data is not None and not any(
+        readback_recipe(r) is not None for r in args.recipe
+    ):
+        raise LoraError(
+            "--calibration-data is read by the int4 block-32 recipe (dynamic_wi4b32_afp32), "
+            f"whose weights GPTQ computes; none of {list(args.recipe)} is one"
+        )
     outcomes, records = [], []
     for recipe in args.recipe:
         request = LoraBaseRequest(
@@ -2526,6 +2537,7 @@ def _convert_lora(args: argparse.Namespace) -> int:
             mlp=None if args.lora_slot_targets is None else args.lora_slot_targets == "all",
             auto_provision=not args.no_provision,
             timeout_s=args.timeout_s if args.timeout_s is not None else BASE_TIMEOUT_S,
+            calibration_data=args.calibration_data,
         )
         result = export_lora_base(request, events=events)
         outcomes.append(result.checks.outcome)
