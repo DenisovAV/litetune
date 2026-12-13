@@ -7,6 +7,7 @@ stand-in graphs; `verify` and `tune` routing a GR00T folder and policy to their 
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -762,14 +763,21 @@ def test_the_export_script_answers_when_it_cannot_import_the_toolchain(tmp_path)
         "answer": str(tmp_path / "answer.json"),
     }
     (tmp_path / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
-    code = subprocess.run(
+    # Python on Windows needs SYSTEMROOT (random seeding, sockets) to start; keep the
+    # variables Windows needs and nothing that could reach a toolchain.
+    keep = ("SYSTEMROOT", "SystemRoot", "WINDIR", "TEMP", "TMP")
+    env = {k: v for k, v in os.environ.items() if k in keep}
+    env.update(PATH="", PYTHONPATH="")
+    run = subprocess.run(
         [sys.executable, str(script), str(tmp_path / "spec.json")],
         capture_output=True,
         text=True,
         timeout=120,
         check=False,
-        env={"PATH": "", "PYTHONPATH": ""},
-    ).returncode
+        env=env,
+    )
+    code = run.returncode
+    assert (tmp_path / "answer.json").is_file(), (code, run.stderr[-2000:])
     answer = json.loads((tmp_path / "answer.json").read_text(encoding="utf-8"))
     assert code == 0
     assert answer["ok"] is False and answer["phase"] == "import"
