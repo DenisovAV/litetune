@@ -22,14 +22,21 @@ from test_int4_gptq import (  # noqa: F401
     run_compare,
     tuned,
 )
-from test_lora_export_hf import MODEL as QWEN
 from test_lora_export_hf import (
+    GEMMA4,
+    GEMMA4_CONFIG,
+    GEMMA4_GEOMETRY,
+    GEMMA4_REVISION,
     FakeRunExport,
     HfEnv,
+    VisionEnv,
+    carried_audio,
+    carried_vision,
     decoder_section,
     embedder_section,
     snapshot_dir,
 )
+from test_lora_export_hf import MODEL as QWEN
 from test_lora_orchestration import MODEL, BaseEnv, tune_output
 
 from litetune import export, gptq_core, int4_gptq
@@ -831,3 +838,35 @@ def test_the_turn_ends_at_the_first_token_of_the_closing_that_is_not_whitespace(
     model = ScriptedModel(tok, ["hi", "hello"])
     gptq_script_module.generated_rows(tok, model, FakeTorch, GEN, 1, str(tmp_path / "g"))
     assert model.calls[0]["eos_token_id"][0] == tok("<end>", False)["input_ids"][0]
+
+
+def test_a_base_that_carries_its_encoders_gets_no_gptq_and_says_why(tmp_path, monkeypatch):
+    import hashlib
+
+    from litetune import llm_images
+
+    fake = FakeRunExport(vision=carried_vision(), audio=carried_audio())
+    monkeypatch.setattr(export, "run_export", fake)
+    monkeypatch.setattr(
+        llm_images, "TEMPLATE_SHA256", hashlib.sha256(b"{{ messages }}").hexdigest()
+    )
+    snap = snapshot_dir(tmp_path, "google--gemma-4-E2B-it", GEMMA4_REVISION, GEMMA4_CONFIG)
+    sections = [decoder_section(4, geometry=GEMMA4_GEOMETRY), embedder_section()]
+    request = LoraBaseRequest(
+        model=GEMMA4,
+        output_dir=tmp_path / "bases",
+        recipe=I4,
+        rank=4,
+        mlp=False,
+        env=HfEnv(snap, sections),
+        vision_env=VisionEnv(snap, sections),
+        auto_provision=False,
+    )
+
+    result = export_lora_base(request)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    (plan,) = fake.plans
+    assert plan.gptq is False
+    int4 = record_of(result)["int4"]
+    assert int4["method"] == int4_gptq.ROUND_TO_NEAREST and "encoder" in int4["reason"]
