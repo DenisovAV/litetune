@@ -400,6 +400,14 @@ def test_an_edited_lfm2_template_holds_every_conversation(name):
     assert _breaks(_body(name)) == ([], [])
 
 
+@pytest.mark.parametrize("name", [models.LFM2_CANONICAL_TEMPLATE, *EDITED_LFM])
+def test_no_lfm_template_holds_the_text_that_makes_the_exporter_declare_a_thought_channel(name):
+    """The exporter declares a `thought` channel for a template whose text holds
+    `<think>`; with it litert-lm 0.20.0 put LFM2.5-2.6B's reply after its prompt's
+    `<think>` in the channel and prefilled a token more than the prompt holds."""
+    assert "<think>" not in models.canonical_template_text(name)
+
+
 def test_the_think_template_opens_a_think_block_the_reply_closes():
     """LFM2.5-2.6B's prompt ends in `<think>`; a reply that reasons first carries
     only the closing marker, and verify scores what follows it."""

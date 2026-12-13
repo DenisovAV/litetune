@@ -1,6 +1,6 @@
 {#- litetune: LiteRT-LM's canonical chat template for LFM2 (Liquid AI), from the line after this comment to the end of the file, with one edit.
   Source: https://github.com/google-ai-edge/LiteRT-LM at tag v0.20.0 (commit 95df4c2a932b4917ace66fcfef6c154e8d2a6699), models/lfm2/chat_template.jinja, git blob 7025b0189d946d693811095167b15bda54e580ba, sha256 9a9e26c49f13fc5fd4db9e0e01f68d728d3a2605cb0335e990eb115eca7c0366.
-  Edits: as LiquidAI/LFM2.5-2.6B's own template at 7141b56cd4650af95c7c7b86983443aed050c96a does, the generation prompt opens a think block (one edit). The edits are `models.CANONICAL_EDITS`.
+  Edits: as LiquidAI/LFM2.5-2.6B's own template at 7141b56cd4650af95c7c7b86983443aed050c96a does, the generation prompt opens a think block, the marker written in two pieces (one edit). The edits are `models.CANONICAL_EDITS`.
   Licence: Apache-2.0, as LiteRT-LM.
   Why a bundle carries it: the lfm2.5-2.6b rule in litetune/models.py. -#}
 {%- macro format_content(content) -%}
@@ -89,5 +89,5 @@
 {%- endfor -%}
 
 {%- if add_generation_prompt -%}
-    {{- '<|im_start|>assistant\n<think>' -}}
+    {{- '<|im_start|>assistant\n' + '<' + 'think>' -}}
 {%- endif -%}

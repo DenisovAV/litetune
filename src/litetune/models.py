@@ -858,7 +858,7 @@ CANONICAL_TEMPLATES = {
         "e0771a4427586bf2a6cf8612ea3ca677371cec9bf544d66b4cf52ae7fdcc6648"
     ),
     LFM2_THINK_CANONICAL_TEMPLATE: (
-        "476e74981844a2b00c6fa64f76814fc14bffca6ab41076e19571b3a20ac2311a"
+        "ba93c3a937e2a855258d62ccca3f481cdfa514e152441720c0cb1d0deabbb7a0"
     ),
 }
 
@@ -941,13 +941,21 @@ CANONICAL_EDITS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
     ),
     # LFM2.5-2.6B's own template ends its generation prompt with `<think>`, with
     # no switch (its card: "a pure reasoning model that always thinks before it
-    # answers"); LiteRT-LM's ends it after the role.
+    # answers"); LiteRT-LM's ends it after the role. The edit writes the marker
+    # in two pieces so that the template's text holds no `<think>`: the exporter
+    # declares a `thought` channel for a template whose text does
+    # (`litert_lm_builder.py:388-394`, litert-torch-nightly 0.10.0.dev20260926),
+    # and with that channel and a prompt that opens it, litert-lm 0.20.0 put the
+    # reply in the channel and left its text empty, and prefilled one token more
+    # than the prompt holds (measured 2026-12-13 on LFM2.5-350M exported with this
+    # edit written whole, CPU; lora_project/measurements/2026-12-13-lfm-text/).
     LFM2_THINK_CANONICAL_TEMPLATE: (
         "9a9e26c49f13fc5fd4db9e0e01f68d728d3a2605cb0335e990eb115eca7c0366",
         (
             (
                 "{%- if add_generation_prompt -%}\n    {{- '<|im_start|>assistant\\n' -}}",
-                "{%- if add_generation_prompt -%}\n    {{- '<|im_start|>assistant\\n<think>' -}}",
+                "{%- if add_generation_prompt -%}\n"
+                "    {{- '<|im_start|>assistant\\n' + '<' + 'think>' -}}",
             ),
         ),
     ),

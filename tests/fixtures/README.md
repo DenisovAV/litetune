@@ -28,6 +28,22 @@ LiteRT-LM's `models/lfm2/chat_template.jinja` at tag `v0.20.0` (commit
 `95df4c2a932b4917ace66fcfef6c154e8d2a6699`, git blob
 `7025b0189d946d693811095167b15bda54e580ba`); `test_lfm.py` checks both.
 
+Read from the Hub on 2026-12-13, each `chat_template.jinja` or `config.json`
+byte for byte at the revision its name abbreviates:
+
+| file | checkpoint | revision |
+|---|---|---|
+| `lfm2.5-230m-40cb2ad.chat_template.jinja` | `LiquidAI/LFM2.5-230M` | `40cb2ad3b3044d5a41eee083a6103c8b523afa45` |
+| `lfm2.5-1.2b-jp-58ef35c.chat_template.jinja` | `LiquidAI/LFM2.5-1.2B-JP` | `58ef35ca21bb2d3ef6e320a938765a9727aefc5d` |
+| `lfm2.5-1.2b-jp-202606-52b8b44.chat_template.jinja` | `LiquidAI/LFM2.5-1.2B-JP-202606` | `52b8b4475311a63bf839c6494f78f8ad59d13515` |
+| `lfm2.5-2.6b-7141b56.chat_template.jinja`, `lfm2.5-2.6b-7141b56.config.json` | `LiquidAI/LFM2.5-2.6B` | `7141b56cd4650af95c7c7b86983443aed050c96a` |
+| `lfm2-700m-86f49fc.chat_template.jinja`, `lfm2-700m-86f49fc.config.json` | `LiquidAI/LFM2-700M` | `86f49fc9a3800c3a325b7320bde179c318062583` |
+
+`LiquidAI/LFM2.5-1.2B-Thinking` at `fa4681e33c27d2861d1eacc9d29ccb68840344a0` ships
+the 350M's template bytes, and `LiquidAI/LFM2-2.6B` at
+`36ed799f7024ef169ba92ffe184821835e15cc66` and `LiquidAI/LFM2-2.6B-Exp` at
+`2251c865342649ffb4a9f57d07ab2428bb552cf5` ship LFM2-700M's.
+
 The goldens are what LiteRT-LM's own `chat_template_test_runner.cc` compares
 `PromptTemplate::Apply` -- MiniJinja, after `EditTemplateForMinijinja` -- with,
 for `models/qwen3/chat_template.jinja`: `<name>.txt` with `enable_thinking`
