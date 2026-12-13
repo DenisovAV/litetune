@@ -1441,9 +1441,13 @@ def _run_base_script(
                 ["python", str(script), str(spec_path), str(result_path)], timeout=request.timeout_s
             )
         except subprocess.TimeoutExpired:
+            # The script moves the bundle into place before it writes its result: a run that
+            # ended without one leaves no unchecked bundle behind.
+            artifact.unlink(missing_ok=True)
             checks.add(Check.unchecked(EXPORT_CHECK, f"no result after {request.timeout_s} s"))
             return None
         if proc.returncode != 0 or not result_path.is_file():
+            artifact.unlink(missing_ok=True)
             tail = (proc.stderr or "").strip()[-STDERR_TAIL_CHARS:]
             checks.add(
                 Check.failed(

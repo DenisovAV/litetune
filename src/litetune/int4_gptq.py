@@ -715,6 +715,11 @@ def main(spec_path, result_path):
     rendering = dict(spec["rendering"])
     if rendering.get("runtime_rendered") is None:
         rendering["runtime_rendered"] = bool(getattr(tok, "chat_template", None))
+    if generated is not None:
+        # The rows the model wrote are bare turns, written through its chat template: they are
+        # calibrated as the template renders them, whatever prompt mode the checkpoint records.
+        rendering["runtime_rendered"] = True
+        rendering["source"] = "chat template (rows the model wrote)"
     try:
         # Training's own: prompt rendered and tokenized, completion tokenized on its own and
         # closed by the template's terminator; no length limit there, rows cut here instead.

@@ -525,9 +525,12 @@ class GptqBaseEnv(BaseEnv):
             self.checkpoint_seen_by_base.append(Path(spec["checkpoint"]).is_dir())
             if spec.get("readback") and self.base_times_out_with_readback:
                 self.calls.append(script)
+                # The script moves the bundle into place before it writes its result.
+                Path(spec["output"]).write_bytes(b"a bundle with no result")
                 raise subprocess.TimeoutExpired(argv, timeout or 0)
             if self.base_always_fails or (spec.get("readback") and self.base_fails_with_readback):
                 self.calls.append(script)
+                Path(spec["output"]).write_bytes(b"a bundle with no result")
                 stderr = "Traceback\nValueError: readback refused a weight"
                 return subprocess.CompletedProcess(argv, 1, "", stderr)
         return super().run(argv, timeout, env)
@@ -1293,3 +1296,12 @@ def test_calibration_data_with_for_base_is_refused_as_read_with_slots_only(
         str(tmp_path / "rows.jsonl"),
     )
     assert "read with --lora-slots only" in capsys.readouterr().err
+
+
+def test_a_run_that_ends_without_a_result_leaves_no_bundle_in_place(tmp_path):
+    for flag in ("base_times_out_with_readback", "base_always_fails"):
+        env = GptqBaseEnv(tmp_path / flag)
+        setattr(env, flag, True)
+        result = gptq_export(tmp_path / flag, env)
+        assert result.artifact is None
+        assert not list((tmp_path / flag / "bases" / I4).glob("*.litertlm")), flag
