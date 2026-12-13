@@ -90,6 +90,12 @@ class LlmModels extends StatelessComponent {
   /// `functiongemma-270m-it` with its base weights, SM8750, a Galaxy S25.
   static const _npuFunctionGemma = 'the-same-model-on-an-npu';
 
+  /// *More LiquidAI checkpoints*, which ran LFM2.5-230M, LFM2-700M and
+  /// LFM2.5-2.6B on banking77 as `.litertlm` files and ONNX folders on a
+  /// Linux CPU, and LFM2.5-230M also on an NVIDIA T4 under Linux.
+  static const _lfm =
+      'more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b';
+
   /// *The same checkpoints as ONNX folders*: fine-tunes of
   /// `google/gemma-3-270m-it` and `Qwen/Qwen2.5-0.5B-Instruct`, each converted
   /// by `convert onnx` and verified on onnxruntime-genai on a Mac's CPU.
@@ -307,6 +313,53 @@ class LlmModels extends StatelessComponent {
       runtimes: [
         (target: RunTarget.cpu, anchor: 'liquidai-lfm25'),
         (target: RunTarget.onnxCpu, anchor: 'liquidai-lfm25'),
+      ],
+    ),
+    (
+      name: 'LFM2.5 230M',
+      how: 'exact-text scoring, the same 600 held-out rows',
+      what:
+          '230M parameters, text only, from Liquid AI: 6 attention layers '
+          'between 8 short convolutions. It takes the template and the LoRA '
+          'names the 350M takes.',
+      hubId: 'LiquidAI/LFM2.5-230M',
+      revision: '40cb2ad3',
+      anchor: _lfm,
+      runtimes: [
+        (target: RunTarget.cpu, anchor: _lfm),
+        (target: RunTarget.onnxCpu, anchor: _lfm),
+        (target: RunTarget.linuxGpu, anchor: _lfm),
+      ],
+    ),
+    (
+      name: 'LFM2 700M',
+      how: 'exact-text scoring, the same 600 held-out rows',
+      what:
+          '742M parameters, text only, from Liquid AI\'s LFM2 line: 6 '
+          'attention layers between 10 short convolutions. Its bundle carries '
+          'LiteRT-LM\'s LFM2 template with the list of tools between LFM2\'s '
+          'own markers.',
+      hubId: 'LiquidAI/LFM2-700M',
+      revision: '86f49fc9',
+      anchor: _lfm,
+      runtimes: [
+        (target: RunTarget.cpu, anchor: _lfm),
+        (target: RunTarget.onnxCpu, anchor: _lfm),
+      ],
+    ),
+    (
+      name: 'LFM2.5 2.6B',
+      how: 'exact-text scoring, the same 600 held-out rows',
+      what:
+          '2.6B parameters, text only, 8 attention layers between 22 short '
+          'convolutions. Its own template opens a think block in every '
+          'prompt, and so does the template its bundle carries.',
+      hubId: 'LiquidAI/LFM2.5-2.6B',
+      revision: '7141b56c',
+      anchor: _lfm,
+      runtimes: [
+        (target: RunTarget.cpu, anchor: _lfm),
+        (target: RunTarget.onnxCpu, anchor: _lfm),
       ],
     ),
     (

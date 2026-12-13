@@ -4,6 +4,8 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
+- LiquidAI's LFM2.5-230M, -1.2B-Thinking, -1.2B-JP, -1.2B-JP-202606 and -2.6B and LFM2-700M, -2.6B and -2.6B-Exp through `tune`, `convert litertlm`, `convert onnx`, LoRA files (attention only) and decisions (#???).
+- `convert litertlm` refuses the exporter's `--use_short_conv_composite` and `--apply_gpu_composites` for LFM2 and LFM2.5 checkpoints, whose bundles LiteRT-LM 0.20.0's GPU does not run with them (#???).
 - The bundle check of an int4 LoRA base whose output projection shares the embedding table requires every embedding lookup to read that table as the projection does, and refuses block zero points on any int4 weight (#182).
 - `convert litertlm --recipe int4` of a SmolVLA policy computes the block-32 int4 weights with GPTQ, calibrated on frames of the split's training episodes (the split `tune` recorded, or `--calibration-data`), and checks the file holds them (#180).
 - `int4` now stands for `dynamic_wi4b32_afp32`, the embedding table at int4 too; `dynamic_wi4b32_emb8_afp32` still builds the int8-table layout (#179).

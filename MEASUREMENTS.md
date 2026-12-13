@@ -1965,6 +1965,145 @@ LiteRT-LM's template was offered on the checkpoint's template digest (the 350M's
 and chosen, the conversation check held, and the bundle is 1,319,423,920 bytes (162 s).
 It was not tuned or verified.
 
+## More LiquidAI checkpoints: LFM2.5-230M, LFM2-700M and LFM2.5-2.6B
+
+Three more LFM checkpoints through the banking77 run of the section above, one from
+each rule: `LiquidAI/LFM2.5-230M` @ `40cb2ad3` (`lfm2.5`), `LiquidAI/LFM2-700M` @
+`86f49fc9` (`lfm2`) and `LiquidAI/LFM2.5-2.6B` @ `7141b56c` (`lfm2.5-2.6b`), each
+pinned with `--revision` and `--tokenizer-revision`, run on 2026-12-13: the 230M and
+the 700M with the tree that became commit b7f0da1, the 2.6B with db54819, which writes
+its template's think marker in two pieces (below). The same 2,400 training and 600 held-out rows (content
+`c556354c…` and `11d96ea6…`, as `prepare` wrote them with each tokenizer), LoRA α32,
+rank 16, lr 2e-4, one epoch, batch 8 as microbatches of 1, `max_seq_length` 256,
+`--dtype float32`, `--scorer exact-text`, prompt mode `runtime_rendered`, merged. The
+230M and the 700M trained on the CPU of a Linux x86-64 cloud VM (64 vCPUs, three
+trainings at once), the 2.6B on an NVIDIA T4 under Linux; every conversion and every
+candidate ran on a Linux x86-64 VM's CPU, the references on that CPU too. Export
+environment `litert-torch-nightly` 0.10.0.dev20260926; candidates on litert-lm 0.20.0;
+int4 by GPTQ, calibrated on the training split the tune record names.
+
+| | float | fp32 (`none`) | fp16 (`weight_only_wf16_afp32`) | int8 (`dynamic_wi8_afp32`) | int4 (GPTQ, `dynamic_wi4b32_emb8_afp32`) |
+|---|---|---|---|---|---|
+| LFM2.5-230M, fine-tuned | **0.7250** ±0.0357 | 0.7250 | 0.7250 | 0.7250 | 0.7100 |
+| Cost of conversion | — | 0.0000 *(0 discordant)* | 0.0000 *(0 discordant)* | 0.0000 ±0.0139 *(unresolved, 18 discordant)* | +0.0150 ±0.0193 *(unresolved, 35 discordant)* |
+| LFM2-700M, fine-tuned | **0.7767** ±0.0333 | 0.7767 | 0.7767 | 0.7783 | 0.7633 |
+| Cost of conversion | — | 0.0000 *(0 discordant)* | 0.0000 *(0 discordant)* | −0.0017 ±0.0086 *(unresolved, 7 discordant)* | +0.0133 ±0.0153 *(unresolved, 22 discordant)* |
+| LFM2.5-2.6B, fine-tuned | **0.7950** ±0.0323 | 0.7950 | 0.7950 | 0.7900 | *refused at Engine creation* |
+| Cost of conversion | — | 0.0000 *(0 discordant)* | 0.0000 *(0 discordant)* | +0.0050 ±0.0098 *(unresolved, 9 discordant)* | — |
+
+Bundles of 1,189,482,372, 596,103,264, 304,828,336 and 200,462,256 bytes for the 230M;
+3,375,091,588, 1,689,079,904, 856,068,016 and 522,817,456 for the 700M;
+11,842,785,156, 5,924,819,040, 2,992,222,128 and 1,788,899,248 for the 2.6B. LoRA
+adapted 82 modules on the 230M (3,883,008 parameters, final loss 0.4432), 92 on the 700M
+(8,945,664, 0.3473), 166 on the 2.6B (24,461,312, 0.3487, 827 s on the T4): the eight
+projections, on the 6, 6 and 8 attention layers and the 8, 10 and 22 short-convolution
+layers. int4 is GPTQ, calibrated on the 256 rows the tune
+record names, on every layer of the 230M and the 700M. The 700M's `config.json` names its attention layers in
+`full_attn_idxs` and has no `layer_types`; transformers builds them from it, and so does
+litetune's LoRA geometry.
+
+**Which template each bundle carries.** The 230M's own template differs from the
+350M's in its bytes and renders every single-turn case as LiteRT-LM's does, so its
+bundles carry LiteRT-LM's unchanged. LFM2-700M's and LFM2.5-2.6B's own templates do
+not render as LiteRT-LM's: LFM2's encloses the list of tools in
+`<|tool_list_start|>` and `<|tool_list_end|>`, which LiteRT-LM's leaves out, on every
+case with a tool, and LFM2.5-2.6B's ends every generation prompt with `<think>`. Each
+rule packs LiteRT-LM's template with the one edit that closes that gap
+(`models.CANONICAL_EDITS`); with it every case renders alike, and every bundle passed
+the conversation check after export. On every verify the runtime and the reference
+rendered the same token ids on all 600 prompts.
+
+**LFM2.5-2.6B answers inside an opened think block.** Its prompt ends in `<think>`,
+so the fine-tune learned to write the label after it, and on every verify neither side
+closed a think block: `verify` counted no generation with reasoning to remove and none
+left open, and scored the text as written. The packaged template writes that `<think>`
+in two pieces, `'<' + 'think>'`: the exporter declares a `thought` channel for a template
+whose text holds the marker, and LFM2.5-350M exported with the marker written whole,
+given LFM2.5-2.6B's prompt, answered on litert-lm 0.20.0 (an Apple M5 Pro's CPU) with
+its reply in that channel and its text empty, after prefilling one token more than the
+prompt holds on all 8 prompts sent; with the two pieces it declared no channel and
+prefilled what the reference holds. The 2.6B's bundles declare none.
+
+**LFM2.5-2.6B at four bits does not load.** Its int4 bundle, rounded to nearest
+(1,788,899,248 bytes) and again with GPTQ (1,788,899,248 bytes, its GPTQ step given 4 h
+on a VM of its own; convert's default 1,800 s ran out beside the other exports), was
+refused by litert-lm 0.20.0's CPU backend at Engine creation, "Failed to allocate
+tensors", so neither was scored. Its fp32, fp16 and int8 bundles loaded and were.
+
+**The same checkpoints as ONNX folders.** `convert onnx` (onnxruntime-genai 0.20.0's
+builder) built all ten folders for each, and `verify` ran the CPU folders on
+onnxruntime-genai 0.20.0 against the same float references and rows:
+
+| | `cpu-fp32` | `cpu-int8` | `cpu-int4` |
+|---|---|---|---|
+| LFM2.5-230M | 0.7250 | 0.7200 | 0.6883 |
+| Cost of conversion | 0.0000 *(0 discordant)* | +0.0050 ±0.0098 *(unresolved, 9)* | **+0.0367** ±0.0207 *(resolved, 40)* |
+| LFM2-700M | 0.7767 | 0.7717 | 0.7633 |
+| Cost of conversion | 0.0000 *(0 discordant)* | +0.0050 ±0.0057 *(unresolved, 3)* | +0.0133 ±0.0167 *(unresolved, 26)* |
+| LFM2.5-2.6B | 0.7950 | 0.7933 | 0.7767 |
+| Cost of conversion | 0.0000 *(0 discordant)* | +0.0017 ±0.0033 *(unresolved, 1)* | **+0.0183** ±0.0150 *(resolved, 21)* |
+
+Folders of 956,407,382, 371,716,408 and 219,605,076 bytes (230M) and 3,007,602,989,
+986,496,987 and 565,575,470 (700M) and 10,840,506,669, 3,381,768,658 and
+1,915,725,824 (2.6B). The CUDA and WebGPU folders were
+built, not run. On every verify the runtime and the reference rendered the same token
+ids on all 600 prompts.
+
+**A LoRA file on LFM2-700M.** `convert litertlm --lora-slots 16` gave LFM2-700M's
+base slots on its 6 attention layers, read from `full_attn_idxs`, and `tune --delivery
+adapter` trained those 24 modules alone (983,040 parameters, 291 s on the CPU), on the
+same rows. The int8 base is 855,999,249 bytes, the file 3,997,696. The slot check
+passed; the file moved the runtime's probe by 5.84 nats against 0.0 without it, and the
+float32 base with the file was within 4.20e-04 nats of the float32 merged reference on
+its own completions, on 4 held-out rows.
+
+| | float (merged in float32) | int8 base + LoRA file |
+|---|---|---|
+| LFM2-700M, attention-only adapter | **0.5983** ±0.0392 | 0.6050 |
+| Cost of conversion | — | −0.0067 ±0.0167 *(unresolved, 26 discordant)* |
+
+**A full fine-tune.** `tune --method full` on LFM2.5-230M, the same rows and flags
+(229,693,184 parameters, final loss 0.3556, 186 s on the CPU), scored 0.7533 as a float
+model and 0.7533 as an int8 bundle (304,828,336 bytes): 0.0000 ±0.0103 *(unresolved, 10
+discordant)*.
+
+**A decision on LFM2.5-1.2B-Thinking.** E5's emotion question with six options, on the
+first 3,000 of the "Every family on emotion" rows: 2,000 training, 500 calibration and
+500 held-out (`tune --decision`, LoRA, two epochs, runtime_rendered, `--dtype float32`;
+11,108,352 parameters, 1,257 s on the CPU), an int8 candidate scored on 100 held-out rows
+on four threads, the fp32 bundle as the float twin. Scored, as the rule says, on an
+Engine per option: the runtime's top option was the reference's on 100 of 100 rows, mean
+KL 9.47e-04, the float twin within 3.66e-04 nats on its four rows, 18,975 ms a decision,
+median. The reference scored 0.9060 on the 500 held-out rows; on the 100 rows the
+runtime scored 0.9300, as the reference did. No abstain threshold was certified on the
+500 calibration rows, so `verify` ended `failed_gate` and `bundle` wrote nothing; the
+350M's run, on 2,000 calibration rows, certified one.
+
+**On a GPU.** A second LFM2.5-230M fine-tune, on the same rows with the same flags,
+trained on a T4 (59 s), converted on that VM's CPU and verified with `--backend gpu`
+(LiteRT-LM's GPU through Vulkan on the T4, observed on the GPU in every run) against
+its own float reference on the T4 (CUDA):
+
+| | fp32 | fp16 | int8 | int4 |
+|---|---|---|---|---|
+| LFM2.5-230M on a T4 | 0.7300 | 0.7317 | 0.7317 | 0.7117 |
+| Cost of conversion | 0.0000 *(0 discordant)* | −0.0017 ±0.0033 *(unresolved, 1)* | −0.0017 ±0.0073 *(unresolved, 5)* | **+0.0183** ±0.0150 *(resolved, 21)* |
+
+The float reference scored 0.7300. The same int8 file on that VM's CPU scored 0.7283,
++0.0017 ±0.0135 *(unresolved, 17 discordant)*. Each run used the exporter's default
+LFM2 export: with its short-convolution composite (`--use_short_conv_composite`)
+LiteRT-LM 0.20.0's GPU refused LFM2.5-350M at Engine creation, the composite's state
+being channels-first, and with its GPU composites (`--apply_gpu_composites`) the Engine
+was created and the first message failed, both on an Apple M5 Pro's GPU; `convert
+litertlm` refuses both flags for these families. LFM2.5-350M as published, exported
+without them at fp32, fp16, int8 and int4 (GPTQ), answered one prompt on that GPU at
+every precision; litert-lm 0.20.0 sets its hint that the graph be fully delegated to
+the GPU and refuses an Engine whose graph is not, so each of those ran whole on the
+GPU. The int8 bundles of the fine-tuned 230M, 700M and 2.6B and of
+LFM2.5-1.2B-Thinking, -1.2B-JP, -1.2B-JP-202606, LFM2-2.6B and -2.6B-Exp as published
+each answered one prompt through litert-lm 0.20.0 on an NVIDIA T4 under Linux (Vulkan),
+an Engine created under the same hint; LFM2.5-1.2B-Instruct was not run on a GPU.
+
 ## What four bits cost
 
 Everything above is 8-bit, except the Gemma 4 table, whose `dynamic_wi4b32_afp32`

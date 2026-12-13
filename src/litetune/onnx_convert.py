@@ -31,11 +31,11 @@ resolved, and Qwen2.5-0.5B no differently that the sample resolves (a research r
 litetune), which is why `int4` here means k_quant (`RECIPE_OPTIONS`). What a recipe costs is
 verify's to say: no recipe is refused for its cost.
 
-**Scope** (`SIZES`): the sizes litetune's family rules claim for Gemma 3 text, Qwen 3 and
-Qwen 2.5, each checked against the checkpoint's own config.json. Other families are refused
-with the reason that applies (`REFUSED_FAMILIES`), as are decision, embedding and
-tool-calling checkpoints, LoRA adapters, and a checkpoint trained on prompts other than
-runtime-rendered ones: none of them is served by this folder the way it was trained.
+**Scope** (`SIZES`): the sizes litetune's family rules claim for Gemma 3 text, Qwen 3,
+Qwen 2.5, LFM2 and LFM2.5, each checked against the checkpoint's own config.json. Other
+families are refused with the reason that applies (`REFUSED_FAMILIES`), as are decision,
+embedding and tool-calling checkpoints, LoRA adapters, and a checkpoint trained on prompts
+other than runtime-rendered ones: none of them is served by this folder the way it was trained.
 
 **What reaches the folder.** The builder re-saves the tokenizer with `AutoTokenizer.
 save_pretrained`, and the `vocab_file` a tuned checkpoint's tokenizer_config.json can carry (a
@@ -213,13 +213,25 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "1.5B was not measured on this path"
         ),
         "lfm2.5": (
-            "measured through convert onnx and verify (2026-12-10, MEASUREMENTS.md): "
-            "a LFM2.5-350M tuned on banking77, 600 held-out rows, fp32 the same answer as the "
-            "float reference on every row, int8 cost -0.0033 ±0.0065 and int4 -0.0150 ±0.0188, "
-            "both unresolved; the 1.2B Instruct was not measured on this path"
+            "measured through convert onnx and verify (MEASUREMENTS.md): banking77 fine-tunes, "
+            "600 held-out rows, fp32 the same answer as the float reference on every row; "
+            "LFM2.5-350M (2026-12-10) int8 cost -0.0033 ±0.0065 and int4 -0.0150 ±0.0188, both "
+            "unresolved; LFM2.5-230M (2026-12-13) int8 +0.0050 ±0.0098, unresolved, and int4 "
+            "+0.0367 ±0.0207, resolved; the 1.2B models were built, not measured, on this path"
         ),
-        "lfm2": "PENDING",
-        "lfm2.5-2.6b": "PENDING",
+        "lfm2": (
+            "measured through convert onnx and verify (2026-12-13, MEASUREMENTS.md): a "
+            "LFM2-700M tuned on banking77, 600 held-out rows, fp32 the same answer as the float "
+            "reference on every row, int8 cost +0.0050 ±0.0057 and int4 +0.0133 ±0.0167, both "
+            "unresolved; LFM2-2.6B, LFM2-2.6B-Exp and LFM2.5-1.2B-JP-202606 were built, not "
+            "measured, on this path"
+        ),
+        "lfm2.5-2.6b": (
+            "measured through convert onnx and verify (2026-12-13, MEASUREMENTS.md): a "
+            "LFM2.5-2.6B tuned on banking77, 600 held-out rows, fp32 the same answer as the "
+            "float reference on every row, int8 cost +0.0017 ±0.0033, unresolved, and int4 "
+            "+0.0183 ±0.0150, resolved"
+        ),
         "qwen-3": (
             "measured with onnxruntime-genai 0.20.0's builder and runtime (2026-12-06): "
             "Qwen3-0.6B built at fp32 and int4, and its template and ids matched transformers on "
