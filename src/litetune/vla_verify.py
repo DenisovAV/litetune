@@ -1448,18 +1448,22 @@ def gl_strings():
     return {"gl_vendor": _short(vendor), "gl_renderer": _short(name), "gl_unread": None}
 
 
+def side_device(spec):
+    """Where this side's torch policy runs, "cpu" or "cuda", as the host chose it from the
+    candidate's device class (`vla_verify.reference_device_for`): spec["reference_device"] for
+    the reference, spec["candidate_device"] for the candidate."""
+    return spec["reference_device"] if spec["side"] == "reference" else spec["candidate_device"]
+
+
 def side_start(spec, render, threads_per_child, children):
     """The side's first progress line: where its policy runs and what it renders with."""
     import torch
 
     cuda = bool(torch.cuda.is_available())
-    # A GR00T candidate's torch half only preprocesses; its model is the LiteRT graphs on the
-    # CPU, so its policy stays in RAM and the GPU is left to the reference.
-    on_cpu = bool(spec.get("groot")) and spec["side"] == "candidate"
     return {
         "side": spec["side"],
         "event": "side_start",
-        "device": "cuda" if cuda and not on_cpu else "cpu",
+        "device": side_device(spec),
         "cuda_available": cuda,
         "torch_cuda_build": torch.version.cuda,
         "gpu_name": _short(torch.cuda.get_device_name(0)) if cuda else None,
@@ -1808,9 +1812,9 @@ def memory_children(spec, memory):
     """At most how many children fit in memory, for a GR00T folder; None for any other.
 
     A GR00T child holds the whole policy in float32 (about 1.3x its weights file): on the GPU for
-    the reference, so one per GPU's memory, and in RAM for the candidate, whose torch half only
-    preprocesses (its model is the LiteRT graphs, in RAM too). spec["groot_memory"] says how many
-    bytes each side's child needs: {"gpu": bytes, "ram": bytes}; `memory` is this machine's
+    a reference on CUDA, so one per GPU's memory, and in RAM for the candidate, whose torch half
+    only preprocesses (its model is the LiteRT graphs, in RAM too). spec["groot_memory"] says how
+    many bytes each side's child needs: {"gpu": bytes, "ram": bytes}; `memory` is this machine's
     (`memory_bytes`), None where the platform does not say."""
     need = spec.get("groot_memory")
     if not spec.get("groot") or not isinstance(need, dict):
@@ -1818,7 +1822,7 @@ def memory_children(spec, memory):
     # The reference holds no graphs: its RAM need is the policy's, as on the GPU.
     held = need["gpu"] if spec["side"] == "reference" else need["ram"]
     fits = max(1, int(memory // max(1, held))) if memory else None
-    if spec["side"] == "reference":
+    if spec["side"] == "reference" and side_device(spec) == "cuda":
         import torch
 
         if torch.cuda.is_available():
@@ -1892,12 +1896,12 @@ def rollouts(spec):
     progress = spec.get("progress_out")
     if progress:
         append_progress(progress, start)
-    if spec.get("cuda_expected") and not start["cuda_available"]:
+    if start["device"] == "cuda" and not start["cuda_available"]:
         raise Stopped(
             {
                 "error": (
-                    f"the {spec['side']} policy would run on the CPU although the task listing's "
-                    "torch saw a GPU in this environment"
+                    f"the {spec['side']} policy is to run on CUDA, the candidate's device class, "
+                    "and this environment's torch sees no GPU"
                 ),
                 "side_start": start,
             }
@@ -2708,10 +2712,17 @@ def software_renderer(name: str | None) -> bool:
     return name is not None and any(s in name.lower() for s in SOFTWARE_RENDERERS)
 
 
-REFERENCE_ON_CPU = (
-    "the reference policy ran on the CPU although this environment's torch sees a GPU (the "
-    "task listing reported cuda_available)"
-)
+def reference_device_for(backend: str) -> str:
+    """Where the closed loop's float reference runs its torch policy: on the candidate's device
+    class. A candidate on the GPU (`--backend gpu`) is compared with a reference on CUDA; one on
+    the CPU or an NPU with a reference on the CPU. On SmolVLA the same LiteRT CPU candidates
+    were 0.0325 and 0.0475 below a reference on CUDA, a cost that resolved, and 0.0025 and 0.0175
+    below one on the CPU, which did not (MEASUREMENTS.md, *A robot policy: SmolVLA in LIBERO*)."""
+    return "cuda" if backend == "gpu" else "cpu"
+
+
+def other_device(device: str) -> str:
+    return "cpu" if device == "cuda" else "cuda"
 
 
 # One GR00T candidate process's peak, measured: offline verify of the fp32 folder (the policy in
@@ -2733,27 +2744,21 @@ def groot_memory(policy: Path, folder: Path) -> dict[str, int]:
 
 
 def device_problem(
-    cuda_seen: bool,
-    starts: Mapping[str, Mapping[str, Any] | None],
-    reused: bool = False,
-    groot: bool = False,
+    expected: Mapping[str, str], starts: Mapping[str, Mapping[str, Any] | None]
 ) -> str | None:
-    """Why the sides' devices cannot be measured as they ran, or None.
-
-    The reference on the CPU where the listing's torch saw a GPU; or the two sides on different
-    devices, which would put device arithmetic into the success drop. A reference reused from
-    the cache ran where it ran: a candidate on a CPU-only host is paired with it, and the
-    manifest's limitations say the devices differ. A GR00T candidate's torch half runs no model
-    arithmetic (its four graphs do, in LiteRT on the CPU), so it is on the CPU by design
-    (`side_start`) and only the reference's device is checked."""
-    reference = starts.get("reference")
-    if cuda_seen and reference is not None and reference.get("device") == "cpu":
-        return REFERENCE_ON_CPU
-    if reused or groot:
-        return None
-    devices = {side: s.get("device") for side, s in starts.items() if s is not None}
-    if len(set(devices.values())) > 1:
-        return f"the two sides ran their policies on different devices: {devices}"
+    """Why the sides' devices cannot be measured as they ran, or None: a side whose policy ran
+    on another device than the one its candidate's device class gives it (`expected`, from
+    `reference_device_for`), a reused reference included. A GR00T candidate's torch half runs no
+    model arithmetic (its four graphs do, in LiteRT), so it is expected on the CPU."""
+    for side, start in starts.items():
+        if start is None:
+            continue
+        if start.get("device") != expected.get(side):
+            return (
+                f"the {side} policy ran on {start.get('device')!r}, and it is to run on "
+                f"{expected.get(side)!r}: the reference runs on the candidate's device class "
+                f"(expected {dict(expected)})"
+            )
     return None
 
 
@@ -3961,6 +3966,12 @@ def _closed_loop(
             state, manifest, finish, "not_applicable", NOT_LIBERO.format(why=libero_why)
         )
     groot = "groot" in candidate
+    reference_device = reference_device_for(request.backend)
+    # A GR00T candidate's torch half only preprocesses; its model is the four graphs in LiteRT.
+    expected_devices = {
+        "reference": reference_device,
+        "candidate": "cpu" if groot else reference_device,
+    }
     try:
         if groot:
             rename_map = libero_rename_map(interface.get("camera_keys"))
@@ -4006,6 +4017,9 @@ def _closed_loop(
         **({"groot_memory": groot_memory(policy, model)} if groot else {}),
         # The processor model GR00T's preprocessor names; the listing resolves its commit.
         **({"groot_processor_model": groot_processor_model(policy)} if groot else {}),
+        # Where each side's torch policy runs: the reference on the candidate's device class.
+        "reference_device": reference_device,
+        "candidate_device": expected_devices["candidate"],
     }
     if groot and common["groot_processor_model"] is None:
         return _not_closed(
@@ -4097,6 +4111,16 @@ def _closed_loop(
             protocol["groot_processor"] = dict(processor)
         render = _mapping(listing.report.get("render"))
         cuda_seen = listing.report.get("cuda_available") is True
+        if reference_device == "cuda" and not cuda_seen:
+            return _not_closed(
+                state,
+                manifest,
+                finish,
+                "not_run",
+                f"--backend {request.backend}: the float reference runs on the candidate's "
+                "device class, a CUDA GPU here, and this environment's torch sees none; run the "
+                "closed loop on a machine with one",
+            )
         protocol["listing_cuda_available"] = listing.report.get("cuda_available")
         protocol["render_backend"] = render.get("variables")
         protocol["listing_gl_renderer"] = _mapping(listing.report.get("gl")).get("gl_renderer")
@@ -4175,18 +4199,23 @@ def _closed_loop(
                 script=script,
             )
 
-        # The reference this host would run is on CUDA when the listing's torch saw a GPU, else
-        # on the CPU; a CPU-only host also takes a reference a GPU host left in the cache.
+        # Only a reference made on the candidate's device class answers for it: the key holds
+        # the device, and a reference cached on the other one is said and never taken.
         cached: dict[str, Any] | None = None
         try:
-            for device in ("cuda",) if cuda_seen else ("cuda", "cpu"):
-                fields = key_fields(device)
-                record, unusable = load_reference(fields)
-                if unusable is not None:
-                    state.limitations.append(f"a cached reference was not used: {unusable}")
-                if record is not None:
-                    cached = record
-                    break
+            record, unusable = load_reference(key_fields(reference_device))
+            if unusable is not None:
+                state.limitations.append(f"a cached reference was not used: {unusable}")
+            cached = record
+            other = other_device(reference_device)
+            if cached is None and reference_cache_path(reference_key(key_fields(other))).is_file():
+                not_taken = (
+                    f"a reference cached on {other} for this policy and protocol was not used: "
+                    f"the reference runs on the candidate's device class, {reference_device} "
+                    f"for --backend {request.backend}, so it runs on this host"
+                )
+                state.limitations.append(not_taken)
+                events.note(not_taken)
         except (OSError, VlaError) as exc:
             logger.exception("could not compute the reference's cache key")
             reference_run["cache_note"] = f"no cache key: {type(exc).__name__}: {exc}"
@@ -4234,7 +4263,6 @@ def _closed_loop(
                         "output_dir": str(work / f"eval-{side}"),
                         "libero_config_dir": str(work / f"libero-config-{side}"),
                         "progress_out": str(progress_out),
-                        "cuda_expected": cuda_seen,
                         "tasks_per_suite": {
                             suite: len(rows) for suite, rows in listed.tasks.items()
                         },
@@ -4252,7 +4280,7 @@ def _closed_loop(
             devices[side] = _picked(starts[side], DEVICE_FIELDS)
             renderers[side] = _picked(starts[side], RENDERER_FIELDS)
             run = sides[side]
-            wrong_device = device_problem(cuda_seen, starts, reused=cached is not None, groot=groot)
+            wrong_device = device_problem(expected_devices, starts)
             if wrong_device is not None:
                 manifest["closed_loop"] = closed_failed(
                     side=side, reason=wrong_device, run_failure=run.failure
@@ -4383,7 +4411,6 @@ def _closed_loop(
             "reference": Proportion.of(sum(ref_success[i] for i in idx), len(idx)).as_dict(),
             "candidate": Proportion.of(sum(cand_success[i] for i in idx), len(idx)).as_dict(),
         }
-    reference_device = sides["reference"].report.get("device")
     manifest["closed_loop"] = {
         "status": "measured",
         "protocol": protocol,

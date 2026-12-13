@@ -1287,24 +1287,35 @@ def test_a_groot_candidate_child_count_is_bounded_by_ram(monkeypatch):
     )
     assert len(ns["assignment"](spec, 64, ram)) == 2
     assert len(ns["assignment"]({**spec, "groot": None}, 64, ram)) == 10
-    # The reference holds no graphs: in RAM it needs the policy's share, as on the GPU.
+    # The reference holds no graphs: in RAM it needs the policy's share, as on the GPU. On the
+    # CPU (a CPU candidate's reference) the GPU's memory bounds nothing, though torch sees one.
+    gpu = SimpleNamespace(total_memory=ram // 4 + 1)
     monkeypatch.setitem(
         sys.modules,
         "torch",
-        SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)),
+        SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: True, get_device_properties=lambda i: gpu)
+        ),
     )
-    reference = {**spec, "side": "reference", "groot_memory": {"gpu": ram // 4 + 1, "ram": ram}}
+    need = {"gpu": ram // 4 + 1, "ram": ram}
+    reference = {**spec, "side": "reference", "groot_memory": need, "reference_device": "cpu"}
     assert ns["memory_children"](reference, ram) == 3
+    # On CUDA (a GPU candidate's reference), one per GPU's memory.
+    assert ns["memory_children"]({**reference, "reference_device": "cuda"}, ram) == 1
     # The listing plans the reference's threads with the same bound (`side_children`).
     assert ns["side_children"](spec, 10, 64, ram) == 2
     assert ns["side_children"]({**spec, "groot": None}, 10, 64, ram) == 10
 
 
-def test_a_groot_candidate_on_the_cpu_is_not_a_device_mismatch(tmp_path):
+def test_a_groot_candidates_torch_half_is_expected_on_the_cpu(tmp_path):
     starts = {"reference": {"device": "cuda"}, "candidate": {"device": "cpu"}}
-    assert vla_verify.device_problem(True, starts, groot=True) is None
-    assert vla_verify.device_problem(True, starts) is not None
-    assert vla_verify.device_problem(True, {"reference": {"device": "cpu"}}, groot=True)
+    gpu = {"reference": "cuda", "candidate": "cpu"}
+    assert vla_verify.device_problem(gpu, starts) is None
+    assert "it is to run on 'cuda'" in (
+        vla_verify.device_problem({"reference": "cuda", "candidate": "cuda"}, starts) or ""
+    )
+    cpu = {"reference": "cpu", "candidate": "cpu"}
+    assert "the reference policy ran on 'cuda'" in (vla_verify.device_problem(cpu, starts) or "")
     folder, tune, _ = groot_tree(tmp_path)
     need = vla_verify.groot_memory(tune / "policy", folder)
     weights = (tune / "policy" / "model.safetensors").stat().st_size
@@ -1855,3 +1866,26 @@ def test_a_side_that_drew_no_noise_per_episode_fails_the_closed_loop(tmp_path, s
     assert result.manifest["closed_loop"]["status"] == "failed"
     (check,) = [c for c in result.manifest["checks"] if c["name"] == vla_verify.NOISE_CHECK]
     assert check["outcome"] != "passed" and f"the {side} side reports 0" in check["detail"]
+
+
+def test_a_groot_gpu_candidate_has_a_cuda_reference_and_its_torch_half_on_the_cpu(tmp_path):
+    tree = groot_tree(tmp_path)
+    offline = FakeEnv(
+        "vla-groot", lambda spec: (0, offline_report(runtime=groot_runtime("gpu", fully=True)))
+    )
+    inner = sim_handler(*_closed_loop(0), tasks=listing(cuda=True))
+
+    def handler(spec):
+        code, report = inner(spec)
+        if report is not None and spec.get("side") == "candidate":
+            report["runtime"] = groot_runtime("gpu", fully=True)
+        return code, report
+
+    sim = FakeEnv("vla-groot-sim", handler)
+    result = vla_verify.run_vla_verify(request(tree, offline, sim, backend="gpu"))
+    closed = result.manifest["closed_loop"]
+    assert closed["status"] == "measured", closed
+    rollouts = [s for s in sim.specs if s["mode"] == "rollouts"]
+    assert {(s["reference_device"], s["candidate_device"]) for s in rollouts} == {("cuda", "cpu")}
+    assert closed["devices"]["reference"]["device"] == "cuda"
+    assert closed["devices"]["candidate"]["device"] == "cpu"

@@ -29,7 +29,6 @@ from litetune.verify import Status
 from litetune.vla_dataset import processor_files
 from litetune.vla_verify import (
     CLOSED_LOOP_SCRIPT,
-    DEVICE_CHECK,
     PROTOCOL_CHECK,
     REFERENCE_CACHE_SCHEMA,
     LiberoTasks,
@@ -132,31 +131,6 @@ def test_a_second_verify_runs_the_candidate_only_and_says_so(tmp_path):
     said = vla_verify.summarise(second.manifest)
     assert any(line.startswith("  reference reused, not run: " + str(path)) for line in said)
     assert not any("reference reused" in line for line in vla_verify.summarise(first.manifest))
-
-
-def test_a_candidate_only_host_without_cuda_reuses_a_cuda_reference(tmp_path):
-    tree = make_tree(tmp_path)
-    gpu = _sim(device="cuda", tasks=listing(cuda=True))
-    run_vla_verify(request(tree, ok_offline(), gpu))
-    assert _sides(gpu) == ["reference", "candidate"]
-    cpu = _sim(device="cpu", tasks=listing(cuda=False))
-    result = run_vla_verify(request(tree, ok_offline(), cpu))
-    assert _sides(cpu) == ["candidate"]
-    assert result.status is Status.PASSED
-    assert outcomes(result.manifest)[DEVICE_CHECK] == "passed"
-    assert result.manifest["closed_loop"]["reference_run"]["source"] == "reused"
-    assert result.manifest["closed_loop"]["devices"]["reference"]["device"] == "cuda"
-    assert result.manifest["closed_loop"]["devices"]["candidate"]["device"] == "cpu"
-    assert any("ran on CUDA" in t for t in result.manifest["limitations"])
-
-
-def test_a_host_with_cuda_does_not_take_a_cpu_reference(tmp_path):
-    tree = make_tree(tmp_path)
-    run_vla_verify(request(tree, ok_offline(), _sim(device="cpu")))
-    gpu = _sim(device="cuda", tasks=listing(cuda=True))
-    run_vla_verify(request(tree, ok_offline(), gpu))
-    assert _sides(gpu) == ["reference", "candidate"]
-    assert len(_cache_files()) == 2  # one per device
 
 
 def test_the_key_follows_content_not_paths_and_another_rename_map_misses(tmp_path):

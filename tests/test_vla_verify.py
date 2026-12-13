@@ -251,11 +251,12 @@ def sim_handler(
     tasks: dict[str, Any] | None = None,
     calls: int = 120,
     render: dict[str, Any] | None = None,
-    device: str = "cpu",
+    device: str | None = None,
     starts: Mapping[str, dict[str, Any] | None] | None = None,
 ) -> Handler:
     """The listing and both rollouts sides. Each side writes its side_start line first
-    (`starts[side]`, or `start_line(side, device)`; None writes none)."""
+    (`starts[side]`, or `start_line(side, device)`; None writes none). A side runs where the
+    host told it to (`reference_device`, `candidate_device`) unless `device` says otherwise."""
 
     def handler(spec: dict[str, Any]) -> tuple[int, dict[str, Any] | None]:
         if spec["mode"] == "tasks":
@@ -265,7 +266,9 @@ def sim_handler(
                 pinned = {"model": spec["groot_processor_model"], "revision": PROCESSOR_COMMIT}
                 report = {**report, "groot_processor": pinned}
             return 0, report
-        start = (starts or {}).get(spec["side"], start_line(spec["side"], device))
+        told = spec.get("reference_device" if spec["side"] == "reference" else "candidate_device")
+        ran = device or told or "cpu"
+        start = (starts or {}).get(spec["side"], start_line(spec["side"], ran))
         if start is not None and spec.get("progress_out"):
             with open(spec["progress_out"], "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(start) + "\n")
@@ -276,7 +279,7 @@ def sim_handler(
         return 0, {
             "mode": "rollouts",
             "side": spec["side"],
-            "device": device,
+            "device": ran,
             "render": render or spec["render"],
             "onnx_calls": calls if candidate_side else None,
             "noise_draws": 3 * len(eps),
@@ -1076,14 +1079,17 @@ def test_both_sides_at_the_ceiling_are_gated_with_a_note(tmp_path: Path) -> None
     assert "The drop is still gated: only a reference at the floor" in text
 
 
-def test_a_reference_on_cuda_is_named_in_the_limitations(tmp_path: Path, monkeypatch) -> None:
-    sim = FakeEnv("vla-sim", sim_handler(*_closed_loop(0), device="cuda"))
+def test_a_cpu_candidate_on_a_cuda_host_is_compared_with_a_cpu_reference(tmp_path: Path) -> None:
+    sim = FakeEnv("vla-sim", sim_handler(*_closed_loop(0), tasks=listing(cuda=True)))
     result = run_vla_verify(request(make_tree(tmp_path), ok_offline(), sim))
-    assert any("ran on CUDA" in t for t in result.manifest["limitations"])
-    # A cache of its own: the CUDA reference above would be reused on this CPU-only listing.
-    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "other-cache"))
-    cpu = run_vla_verify(request(make_tree(tmp_path / "cpu"), ok_offline()))
-    assert not any("ran on CUDA" in t for t in cpu.manifest["limitations"])
+    assert result.status is Status.PASSED
+    rollouts = [s for s in sim.specs if s["mode"] == "rollouts"]
+    assert {(s["reference_device"], s["candidate_device"]) for s in rollouts} == {("cpu", "cpu")}
+    closed = result.manifest["closed_loop"]
+    assert {s["device"] for s in closed["devices"].values()} == {"cpu"}
+    cached = json.loads(Path(closed["reference_run"]["cache_path"]).read_text("utf-8"))
+    assert cached["fields"]["device"]["device"] == "cpu"
+    assert not any("ran on CUDA" in t for t in result.manifest["limitations"])
 
 
 def test_a_failed_script_is_could_not_check(tmp_path: Path) -> None:
@@ -2264,24 +2270,25 @@ def _measured(tmp_path: Path, **handler: Any) -> Any:
     return run_vla_verify(request(make_tree(tmp_path), ok_offline(), sim))
 
 
-def test_the_reference_on_the_cpu_where_torch_sees_a_gpu_fails_the_side(tmp_path: Path) -> None:
-    result = _measured(tmp_path, tasks=listing(cuda=True), device="cpu")
+def test_a_reference_on_cuda_for_a_cpu_candidate_fails_the_side(tmp_path: Path) -> None:
+    result = _measured(tmp_path, tasks=listing(cuda=True), device="cuda")
     assert result.status is Status.FAILED_HARNESS
     assert outcomes(result.manifest)[vla_verify.DEVICE_CHECK] == "failed"
     closed = result.manifest["closed_loop"]
-    assert closed["reason"] == vla_verify.REFERENCE_ON_CPU and closed["side"] == "reference"
-    assert closed["devices"]["reference"]["device"] == "cpu"
+    assert closed["side"] == "reference"
+    assert "ran on 'cuda', and it is to run on 'cpu'" in closed["reason"]
+    assert closed["devices"]["reference"]["device"] == "cuda"
 
 
-@pytest.mark.parametrize(("cuda", "device"), [(True, "cuda"), (False, "cpu")])
-def test_sides_on_the_device_torch_offers_are_measured(
-    tmp_path: Path, cuda: bool, device: str
+@pytest.mark.parametrize("cuda", [True, False])
+def test_a_cpu_candidate_and_its_reference_run_on_the_cpu_with_or_without_a_gpu(
+    tmp_path: Path, cuda: bool
 ) -> None:
-    result = _measured(tmp_path, tasks=listing(cuda=cuda), device=device)
+    result = _measured(tmp_path, tasks=listing(cuda=cuda))
     assert result.status is Status.PASSED
     assert outcomes(result.manifest)[vla_verify.DEVICE_CHECK] == "passed"
     closed = result.manifest["closed_loop"]
-    assert {s["device"] for s in closed["devices"].values()} == {device}
+    assert {s["device"] for s in closed["devices"].values()} == {"cpu"}
     assert closed["renderer"]["candidate"]["gl_renderer"] == "NVIDIA Tesla T4/PCIe/SSE2"
     assert closed["protocol"]["listing_cuda_available"] is cuda
     assert closed["stopped_by"] is None
@@ -2291,8 +2298,8 @@ def test_sides_on_different_devices_are_refused(tmp_path: Path) -> None:
     starts = {"reference": start_line("reference", "cuda"), "candidate": start_line("candidate")}
     result = _measured(tmp_path, tasks=listing(cuda=True), starts=starts)
     assert result.status is Status.FAILED_HARNESS
-    assert "different devices" in result.manifest["closed_loop"]["reason"]
-    assert result.manifest["closed_loop"]["side"] == "candidate"
+    assert "it is to run on 'cpu'" in result.manifest["closed_loop"]["reason"]
+    assert result.manifest["closed_loop"]["side"] == "reference"
 
 
 def test_a_side_without_a_side_start_line_is_refused(tmp_path: Path) -> None:
@@ -2347,11 +2354,11 @@ def test_software_renderers_by_name(name: str | None, software: bool) -> None:
 
 
 def test_a_timed_out_side_still_records_its_device(tmp_path: Path) -> None:
-    lines = {"reference": [start_line("reference", "cuda"), episode_line("libero_10", 0, 0)]}
+    lines = {"reference": [start_line("reference"), episode_line("libero_10", 0, 0)]}
     sim = FakeEnv("vla-sim", _progress_handler(*_closed_loop(0), lines, stop="reference"))
     result = run_vla_verify(request(make_tree(tmp_path), ok_offline(), sim))
     closed = result.manifest["closed_loop"]
-    assert closed["devices"]["reference"]["gpu_name"] == "Tesla T4"
+    assert closed["devices"]["reference"]["device"] == "cpu"
     assert closed["renderer"]["reference"]["gl_renderer"] == "NVIDIA Tesla T4/PCIe/SSE2"
     assert closed["stopped_by"] == "outer_timeout"
     assert closed["reason"].startswith("the outer cap of 86400 s fired, not the script's deadline")
@@ -2385,7 +2392,8 @@ def test_side_start_records_device_gpu_and_renderer(monkeypatch: pytest.MonkeyPa
     ns = _script_namespace(CLOSED_LOOP_SCRIPT)
     ns["gl_strings"] = lambda: {"gl_vendor": "Mesa", "gl_renderer": "llvmpipe", "gl_unread": None}
     _fake_torch(monkeypatch, cuda=True)
-    start = ns["side_start"]({"side": "reference"}, EGL, 2, 4)
+    told = {"reference_device": "cuda", "candidate_device": "cpu"}
+    start = ns["side_start"]({"side": "reference", **told}, EGL, 2, 4)
     assert start == {
         "side": "reference",
         "event": "side_start",
@@ -2401,8 +2409,11 @@ def test_side_start_records_device_gpu_and_renderer(monkeypatch: pytest.MonkeyPa
         "gl_unread": None,
     }
     assert vla_verify.progress_line(json.dumps(start)) == start
+    # Where the host told it, not where torch could run it: a CPU candidate on a GPU host.
+    cpu = ns["side_start"]({"side": "candidate", **told}, EGL, 1, 1)
+    assert cpu["device"] == "cpu" and cpu["cuda_available"] is True
     _fake_torch(monkeypatch, cuda=False)
-    cpu = ns["side_start"]({"side": "candidate"}, EGL, 1, 1)
+    cpu = ns["side_start"]({"side": "candidate", **told}, EGL, 1, 1)
     assert cpu["device"] == "cpu" and cpu["gpu_name"] is None
 
 
@@ -2443,6 +2454,8 @@ def _rollouts_spec(tmp_path: Path, **extra: Any) -> dict[str, Any]:
         "output_dir": str(tmp_path / "eval"),
         "libero_config_dir": str(tmp_path / "libero"),
         "progress_out": str(tmp_path / "progress.jsonl"),
+        "reference_device": "cpu",
+        "candidate_device": "cpu",
         **extra,
     }
 
@@ -2456,10 +2469,11 @@ def test_a_side_whose_torch_lost_the_gpu_stops_before_any_suite(
     ns["gl_strings"] = lambda: {"gl_vendor": None, "gl_renderer": "x", "gl_unread": None}
     ns["subprocess"] = None  # nothing may be started
     with pytest.raises(ns["Stopped"]) as stopped:
-        ns["rollouts"](_rollouts_spec(tmp_path, cuda_expected=True))
-    assert "would run on the CPU although the task listing's torch saw a GPU" in str(stopped.value)
+        ns["rollouts"](_rollouts_spec(tmp_path, reference_device="cuda"))
+    assert "is to run on CUDA, the candidate's device class" in str(stopped.value)
     (line,) = vla_verify.read_progress(tmp_path / "progress.jsonl").records
-    assert line["event"] == "side_start" and line["device"] == "cpu"
+    assert line["event"] == "side_start" and line["device"] == "cuda"
+    assert line["cuda_available"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -3121,12 +3135,13 @@ def test_a_side_stopped_at_its_deadline_says_so(tmp_path: Path) -> None:
     assert closed["reason"].startswith("stopped at 7.5 h: every episode run to its step limit")
 
 
-def test_the_rollouts_spec_carries_the_listing_s_gpu_and_task_counts(tmp_path: Path) -> None:
+def test_the_rollouts_spec_carries_the_devices_and_task_counts(tmp_path: Path) -> None:
     ref, cand = _closed_loop(0)
-    sim = FakeEnv("vla-sim", sim_handler(ref, cand, tasks=listing(cuda=True), device="cuda"))
+    sim = FakeEnv("vla-sim", sim_handler(ref, cand, tasks=listing(cuda=True)))
     run_vla_verify(request(make_tree(tmp_path), ok_offline(), sim))
     for spec in sim.specs[1:]:
-        assert spec["cuda_expected"] is True
+        assert spec["reference_device"] == spec["candidate_device"] == "cpu"
+        assert "cuda_expected" not in spec
         assert spec["tasks_per_suite"] == {suite: TASKS_PER_SUITE for suite in LIBERO_SUITES}
         assert spec["step_limits"] == STEP_LIMITS
 

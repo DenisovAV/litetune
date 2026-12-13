@@ -17,6 +17,7 @@ from test_vla_verify import (
     _closed_loop,
     _sha,
     _write_json,
+    listing,
     make_tree,
     offline_report,
     ok_offline,
@@ -37,6 +38,7 @@ from litetune.vla_verify import (
     OFFLINE_SCRIPT,
     REQUEST_CHECK,
     SERVED_CHECK,
+    reference_cache_dir,
     run_vla_verify,
 )
 
@@ -90,8 +92,8 @@ def litert_offline(**overrides: Any) -> FakeEnv:
     return ok_offline(offline_report(runtime=runtime(), **overrides))
 
 
-def litert_sim(accelerator: str = "cpu", fully: bool = False) -> FakeEnv:
-    inner = sim_handler(*_closed_loop(0))
+def litert_sim(accelerator: str = "cpu", fully: bool = False, **given: Any) -> FakeEnv:
+    inner = sim_handler(*_closed_loop(0), **given)
 
     def handler(spec: dict[str, Any]) -> tuple[int, dict[str, Any] | None]:
         code, report = inner(spec)
@@ -299,12 +301,68 @@ def test_the_closed_loop_serves_the_litert_graph_and_records_what_ran(tmp_path):
 
 
 def test_a_closed_loop_candidate_on_another_accelerator_fails(tmp_path):
-    sim = litert_sim(accelerator="cpu")
+    sim = litert_sim(accelerator="cpu", tasks=listing(cuda=True))
     offline = ok_offline(offline_report(runtime=runtime("gpu", fully=True)))
     result = run_vla_verify(request(litert_tree(tmp_path), offline, sim, backend="gpu"))
     assert result.status is Status.FAILED_HARNESS
     detail = [c["detail"] for c in result.manifest["checks"] if c["name"] == ACCELERATOR_CHECK][-1]
     assert detail.startswith("closed loop: ") and "'cpu' accelerator" in detail
+
+
+def _gpu_run(tmp_path, tree, cuda: bool = True):
+    offline = ok_offline(offline_report(runtime=runtime("gpu", fully=True)))
+    sim = litert_sim("gpu", fully=True, tasks=listing(cuda=cuda))
+    return sim, run_vla_verify(request(tree, offline, sim, backend="gpu"))
+
+
+def test_a_gpu_candidate_is_compared_with_a_reference_on_cuda(tmp_path):
+    sim, result = _gpu_run(tmp_path, litert_tree(tmp_path))
+    assert result.status is Status.PASSED, result.manifest["checks"]
+    rollouts = [s for s in sim.specs if s["mode"] == "rollouts"]
+    assert {(s["reference_device"], s["candidate_device"]) for s in rollouts} == {("cuda", "cuda")}
+    closed = result.manifest["closed_loop"]
+    assert {s["device"] for s in closed["devices"].values()} == {"cuda"}
+    cached = json.loads(Path(closed["reference_run"]["cache_path"]).read_text("utf-8"))
+    assert cached["fields"]["device"] == {
+        "device": "cuda",
+        "threads_per_child": None,
+    }
+    assert any("ran on CUDA" in t for t in result.manifest["limitations"])
+
+
+def test_a_gpu_candidate_without_cuda_is_not_compared_with_a_cpu_reference(tmp_path):
+    sim, result = _gpu_run(tmp_path, litert_tree(tmp_path), cuda=False)
+    closed = result.manifest["closed_loop"]
+    assert closed["status"] == "not_run" and result.status is Status.UNMEASURED
+    assert "a CUDA GPU here, and this environment's torch sees none" in closed["reason"]
+    assert not [s for s in sim.specs if s["mode"] == "rollouts"]
+
+
+def test_a_reference_cached_on_one_device_class_never_answers_for_the_other(tmp_path):
+    tree = litert_tree(tmp_path)
+    _gpu_run(tmp_path, tree)
+    (cuda_file,) = reference_cache_dir().glob("*.json")
+    # A CPU candidate on the same host: the CUDA reference is said and not taken; it runs here.
+    cpu = litert_sim(tasks=listing(cuda=True))
+    result = run_vla_verify(request(tree, litert_offline(), cpu))
+    assert [s.get("side") for s in cpu.specs if s["mode"] == "rollouts"] == [
+        "reference",
+        "candidate",
+    ]
+    closed = result.manifest["closed_loop"]
+    assert closed["reference_run"]["source"] == "run"
+    assert {s["device"] for s in closed["devices"].values()} == {"cpu"}
+    said = [t for t in result.manifest["limitations"] if "a reference cached on cuda" in t]
+    assert said and "the reference runs on the candidate's device class, cpu" in said[0]
+    assert len(list(reference_cache_dir().glob("*.json"))) == 2
+    # And the other way round: a GPU candidate does not take the CPU reference now cached.
+    cuda_file.unlink()
+    sim, again = _gpu_run(tmp_path, tree)
+    assert [s.get("side") for s in sim.specs if s["mode"] == "rollouts"] == [
+        "reference",
+        "candidate",
+    ]
+    assert any("a reference cached on cpu" in t for t in again.manifest["limitations"])
 
 
 # ---------------------------------------------------------------------------
