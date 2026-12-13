@@ -4,8 +4,8 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
-- `int4` now stands for `dynamic_wi4b32_afp32`, the embedding table at int4 too; `dynamic_wi4b32_emb8_afp32` still builds the int8-table layout (#???).
-- `convert litertlm --no-externalize-embedder --recipe int4` stores a tied embedding table once, rounded to nearest, with GPTQ on the other weights (#???).
+- `int4` now stands for `dynamic_wi4b32_afp32`, the embedding table at int4 too; `dynamic_wi4b32_emb8_afp32` still builds the int8-table layout (#179).
+- `convert litertlm --no-externalize-embedder --recipe int4` stores a tied embedding table once, rounded to nearest, with GPTQ on the other weights (#179).
 - `convert litertlm --lora-slots` computes an int4 base's weights with GPTQ, on `--calibration-data`, the training split `tune` recorded or rows the model writes itself, and checks the bundle holds them (#178).
 - NVIDIA's GR00T N1.7 robot policy (LeRobot's `groot`) through `convert litertlm` (four LiteRT graphs per recipe, fp32, fp16, int8 and int4) and `verify --scorer action` (actions offline, task success in LIBERO's simulator on Linux x86-64); `tune` takes it with GR00T's defaults and has not been run on it yet (#177).
 - `verify --scorer action` runs the LIBERO closed loop's float reference on the candidate's device class, the CPU for a CPU candidate and CUDA for a GPU one, and reuses a cached reference only from that class (#177).
