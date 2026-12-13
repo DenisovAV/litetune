@@ -1260,10 +1260,17 @@ def main(spec_path, result_path):
                         other.append(bad)
                     continue
                 blocks = block_read(graph, q)
+                bad = None
                 if blocks[0] is not None:
                     # The grid is symmetric: values are the integers times their scales, which
                     # is what is compared below. A weight with zero points is read otherwise.
                     bad = {"tensor": name, "zero_points": True}
+                elif blocks[1] not in (None, ()) or blocks[2] not in (None, 0):
+                    # Decoded below as rows of blocks along the input (no block shape, quantized
+                    # dimension 0, as the quantizer writes them): any other layout is not that.
+                    bad = {"tensor": name, "block_shape": blocks[1],
+                           "quantized_dimension": blocks[2]}
+                if bad is not None:
                     if bad not in other:
                         other.append(bad)
                     continue

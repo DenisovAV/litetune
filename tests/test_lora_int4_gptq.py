@@ -1384,3 +1384,13 @@ def test_a_weight_read_with_block_zero_points_fails(tmp_path):
     report = tied_bundle(tmp_path, lookup="fc_zeropoints")
     assert not int4_gptq.judge(report).passed
     assert {"tensor": "arith.constant27", "zero_points": True} in report["not_int4_block32"]
+
+
+@pytest.mark.parametrize("lookup", ["fc_blockshape", "fc_qdim"])
+def test_a_table_read_alike_by_both_but_laid_out_otherwise_fails(tmp_path, lookup):
+    # The lookup shares the projection's read exactly, but that read is not the layout the
+    # comparison decodes (rows of blocks of 32 along the input).
+    report = tied_bundle(tmp_path, lookup=lookup)
+    assert not int4_gptq.judge(report).passed
+    (bad,) = report["not_int4_block32"]
+    assert bad["tensor"] == "arith.constant27"
