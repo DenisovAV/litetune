@@ -45,6 +45,7 @@ const List<String> kKeywords = [
   'robotics',
   'VLA',
   'SmolVLA',
+  'GR00T',
   'LeRobot',
 ];
 
@@ -58,9 +59,9 @@ const String kSummary =
     'language models for on-device use, converts them for LiteRT-LM — a whole '
     'model or a small LoRA file on a shared base — or for ONNX Runtime GenAI, '
     'and checks the converted model against the float model it came from, on '
-    'CPU, GPU and NPU. A SmolVLA robot policy goes the same way, to LiteRT or '
-    'ONNX, checked on its actions and on the tasks it completes in a '
-    'simulator.';
+    'CPU, GPU and NPU. A SmolVLA or GR00T N1.7 robot policy goes the same '
+    'way, to LiteRT (SmolVLA also to ONNX), checked on its actions and on the '
+    'tasks it completes in a simulator.';
 
 /// Each page's `<title>` and meta description. Public because `/llms.txt`
 /// describes the pages with the same words.
@@ -96,13 +97,13 @@ const String kMeasurementsTitle =
 
 /// Names no recipe and no backend: int4 is measured on CPUs and a GPU
 /// ("What four bits cost") but the NPU files are int8, so a recipe beside a
-/// backend would claim a run that was not made. SmolVLA is named by what was
-/// measured on it, task success in LIBERO. Granite 4.1 and LFM2.5 are measured
+/// backend would claim a run that was not made. The robot policies are named
+/// by what was measured on them, task success in LIBERO. Granite 4.1 and LFM2.5 are measured
 /// too and left out: naming them as well takes the description past 155
 /// characters.
 const String kMeasurementsDescription =
     'Accuracy of fine-tuned Gemma, Qwen, MiniCPM5 and EmbeddingGemma 2 after '
-    "conversion for LiteRT-LM and ONNX, and SmolVLA's task success, with "
+    'conversion for LiteRT-LM and ONNX, and VLA task success, with '
     'intervals.';
 
 const String kModelsTitle =
@@ -141,12 +142,13 @@ final String kEmbeddingsDescription =
     'decider on text or pictures, written into a .litertlm and checked '
     'against float on CPU, GPU and NPU.';
 
-/// What the one card says: SmolVLA converted to LiteRT and checked against the
-/// float policy offline and by task success in LIBERO (`RobotModels.summary`).
+/// What the two cards say: SmolVLA and GR00T N1.7 converted to LiteRT and
+/// checked against the float policy offline and by task success in LIBERO
+/// (`RobotModels.summary`).
 const String kRobotsDescription =
-    'SmolVLA, a robot policy, converted to LiteRT and checked against the '
-    'float policy on recorded frames and by the tasks it completes in '
-    "LIBERO's simulator.";
+    'SmolVLA and GR00T N1.7, robot policies, converted to LiteRT and checked '
+    "against the float policy offline and by task success in LIBERO's "
+    'simulator.';
 
 /// `/docs`, the overview: the eight pages in reading order, named by what
 /// README.md's *Docs* list names them for.
@@ -164,7 +166,7 @@ const String kDocsOverviewDescription =
 /// own and `/measurements` is where a score is read.
 const Map<String, String> kDocsTitles = {
   'data': 'Training data for litetune: JSONL rows, LeRobot episodes',
-  'models': 'Models litetune takes: LLMs, SmolVLA, pictures, audio clips',
+  'models': 'Models litetune takes: LLMs, robot policies, pictures, audio',
   'tasks': 'Text, JSON, tool calls, decisions, robot actions: litetune',
   'formats': 'What litetune ships: .litertlm, ONNX, LoRA, NPU, LiteRT',
   'apps': 'Load a litetune model in your app: runtimes and setup',
@@ -180,16 +182,16 @@ const Map<String, String> kDocsDescriptions = {
       'episode.',
   'models':
       'Which language models each litetune path accepts, EmbeddingGemma 2, '
-      'SmolVLA as a robot policy, and rows that carry a picture or an audio '
-      'clip.',
+      'SmolVLA and GR00T N1.7 robot policies, and rows with a picture or an '
+      'audio clip.',
   'tasks':
       'What a model tuned with litetune does: prompt to completion, JSON by '
-      'a schema, tool calls, decisions among options, and a SmolVLA '
+      'a schema, tool calls, decisions among options, and a robot '
       "policy's actions.",
   'formats':
       'The .litertlm bundle and its recipes, ONNX folders for ONNX Runtime '
       'GenAI, LoRA files, NPU targets, Gemma 4 towers, and a robot '
-      "policy's LiteRT file.",
+      "policy's LiteRT files.",
   'apps':
       'Which runtimes and apps load what litetune converts, what the app sets '
       'up (OpenCL, output cap, cache directory), and holding a reply to a '
@@ -199,8 +201,8 @@ const Map<String, String> kDocsDescriptions = {
       'which held-out rows were wrong, and what litetune checks for you.',
   'limitations':
       'What is known to be broken in litetune, the limits on the numbers it '
-      'reports, the conditions on Qwen 3.5, Gemma 4, LFM2.5 and SmolVLA, what '
-      'is not built.',
+      'reports, the conditions on Qwen 3.5, Gemma 4, LFM2.5 and VLAs, what is '
+      'not built.',
   'reference':
       'Install in detail, which runtime each litetune version measures on, '
       'which device each stage uses, --resume, other flags and exit codes.',

@@ -700,7 +700,7 @@ def test_a_vla_recipe_without_its_weights_is_could_not_check():
 
 
 def test_the_export_script_audits_every_weight():
-    body = EXPORT_SCRIPT[EXPORT_SCRIPT.index("def weight_audit(path, block):") :]
+    body = EXPORT_SCRIPT[EXPORT_SCRIPT.index("def weight_audit(path, block, marked=None):") :]
     body = body[: body.index("\ndef ")]
     # Through a DEQUANTIZE to its constant, as a float16 or weight-only file holds it.
     assert "schema.BuiltinOperator.DEQUANTIZE" in body
@@ -1422,6 +1422,11 @@ class _WTensor:
     def Quantization(self) -> Any:  # noqa: N802
         return self.q
 
+    def Name(self) -> bytes:  # noqa: N802
+        return self.name.encode()
+
+    name = "t"
+
 
 class _WQuant:
     def __init__(self, details: int = 0) -> None:
@@ -1436,7 +1441,7 @@ class _WQuant:
 
 def test_the_script_audits_each_weight_with_its_flags(monkeypatch, tmp_path):
     ns = _script()
-    fc, emb, deq = 9, 7, 6
+    fc, emb, deq, gather = 9, 7, 6, 36
     f32, f16, i8, i4 = 0, 1, 9, 17
     block = 3  # BlockwiseQuantization's DetailsType
     tensors = [
@@ -1450,7 +1455,11 @@ def test_the_script_audits_each_weight_with_its_flags(monkeypatch, tmp_path):
         _WTensor(f32, [1, 720], 0),  # 7 an output
         _WTensor(i8, [1000, 64], 9, _WQuant()),  # 8 an int8 embedding table
         _WTensor(f32, [1, 50, 720], 0),  # 9 a 3-D output
+        _WTensor(f32, [500, 64], 10),  # 10 a float32 table read by GATHER
+        _WTensor(f32, [1, 8], 0),  # 11 an activation GATHER reads: no weight
     ]
+    tensors[1].name = "first/fc"
+    tensors[9].name = "second/fc"
     ops = [
         _FbOp(0, [0, 2], 1),  # 3-D in, 2-D out: weight 2 is single-block and flattening
         _FbOp(0, [7, 3], 7),
@@ -1458,8 +1467,10 @@ def test_the_script_audits_each_weight_with_its_flags(monkeypatch, tmp_path):
         _FbOp(2, [5], 6),  # DEQUANTIZE 5 -> 6
         _FbOp(0, [7, 6], 7),  # reads weight 5 through it
         _FbOp(1, [7, 8], 9),  # EMBEDDING_LOOKUP of table 8
+        _FbOp(3, [10, 7], 9),  # GATHER of table 10 (its first input)
+        _FbOp(3, [11, 7], 9),  # GATHER of an activation
     ]
-    codes = [fc, emb, deq]
+    codes = [fc, emb, deq, gather]
 
     class Code:
         def __init__(self, builtin: int) -> None:
@@ -1503,7 +1514,7 @@ def test_the_script_audits_each_weight_with_its_flags(monkeypatch, tmp_path):
     schema.BuiltinOperator = type(
         "BuiltinOperator",
         (),
-        {"FULLY_CONNECTED": fc, "EMBEDDING_LOOKUP": emb, "DEQUANTIZE": deq},
+        {"FULLY_CONNECTED": fc, "EMBEDDING_LOOKUP": emb, "DEQUANTIZE": deq, "GATHER": gather},
     )
     schema.TensorType = type(
         "TensorType", (), {"FLOAT32": f32, "FLOAT16": f16, "INT8": i8, "INT4": i4}
@@ -1523,9 +1534,17 @@ def test_the_script_audits_each_weight_with_its_flags(monkeypatch, tmp_path):
             ["FULLY_CONNECTED", "INT8", True, False, True, False, False, 1],
             ["FULLY_CONNECTED", "FLOAT16", False, False, False, False, False, 1],
             ["EMBEDDING_LOOKUP", "INT8", True, False, False, False, False, 1],
+            ["GATHER", "FLOAT32", False, False, False, False, False, 1],
         ],
         key=str,
     )
+    # Marked by op scope (each op's output tensor name): a ninth field before the count, set for
+    # every weight one of whose ops is marked.
+    marked = ns["weight_audit"](str(graph), 32, {"first/fc"})
+    assert all(len(row) == 9 for row in marked)
+    assert [row for row in marked if row[7]] == [
+        ["FULLY_CONNECTED", "INT4", True, False, False, True, True, True, 1]
+    ]
 
 
 def test_the_unaligned_rule_is_appended_last_and_only_when_some_weight_needs_it(tmp_path):

@@ -337,6 +337,13 @@ def config_refusal(config: Mapping[str, Any], command: str = "convert onnx") -> 
     has checked (lerobot 0.7.0, `policies/smolvla/modeling_smolvla.py`). `command` is the
     command a refusal names: `convert onnx`, or `convert litertlm` (`vla_litert`)."""
     kind = config.get("type")
+    if kind == "groot":
+        # GR00T N1.7 is exported by `convert litertlm` only, by its own rules (`vla_groot`).
+        from litetune import vla_groot
+
+        if command == "convert litertlm":
+            return vla_groot.config_refusal(config)
+        return vla_groot.ONNX_REFUSAL
     if kind not in POLICY_TYPES:
         return f"the policy's config.json says type {kind!r}; {command} exports {POLICY_TYPES}"
     width = config.get("tokenizer_max_length")
@@ -410,7 +417,10 @@ def resolve_policy(
             )
         kind = record.get("policy")
         if kind is not None and kind not in POLICY_TYPES:
-            return None, f"its {RECORD_NAME} names policy {kind!r}; {command} exports smolvla"
+            return None, (
+                f"its {RECORD_NAME} names policy {kind!r}; {command} exports "
+                f"{', '.join(POLICY_TYPES)}"
+            )
     else:
         record, policy_dir = None, model
     config = _json_object(policy_dir / "config.json")

@@ -177,6 +177,9 @@ def suite_rows(suite: str, tasks: int, tokens: int = 12, first: str | None = Non
 STEP_LIMITS = {"libero_spatial": 280, "libero_object": 280, "libero_goal": 300, "libero_10": 520}
 
 
+PROCESSOR_COMMIT = "5f2b0c1d" * 5
+
+
 def listing(
     tokens: int = 12,
     languages: Mapping[str, str] | None = None,
@@ -248,16 +251,24 @@ def sim_handler(
     tasks: dict[str, Any] | None = None,
     calls: int = 120,
     render: dict[str, Any] | None = None,
-    device: str = "cpu",
+    device: str | None = None,
     starts: Mapping[str, dict[str, Any] | None] | None = None,
 ) -> Handler:
     """The listing and both rollouts sides. Each side writes its side_start line first
-    (`starts[side]`, or `start_line(side, device)`; None writes none)."""
+    (`starts[side]`, or `start_line(side, device)`; None writes none). A side runs where the
+    host told it to (`reference_device`, `candidate_device`) unless `device` says otherwise."""
 
     def handler(spec: dict[str, Any]) -> tuple[int, dict[str, Any] | None]:
         if spec["mode"] == "tasks":
-            return 0, tasks if tasks is not None else listing()
-        start = (starts or {}).get(spec["side"], start_line(spec["side"], device))
+            report = tasks if tasks is not None else listing()
+            if spec.get("groot_processor_model") and "groot_processor" not in report:
+                # A GR00T listing resolves its processor model's commit (`list_tasks`).
+                pinned = {"model": spec["groot_processor_model"], "revision": PROCESSOR_COMMIT}
+                report = {**report, "groot_processor": pinned}
+            return 0, report
+        told = spec.get("reference_device" if spec["side"] == "reference" else "candidate_device")
+        ran = device or told or "cpu"
+        start = (starts or {}).get(spec["side"], start_line(spec["side"], ran))
         if start is not None and spec.get("progress_out"):
             with open(spec["progress_out"], "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(start) + "\n")
@@ -268,9 +279,10 @@ def sim_handler(
         return 0, {
             "mode": "rollouts",
             "side": spec["side"],
-            "device": device,
+            "device": ran,
             "render": render or spec["render"],
             "onnx_calls": calls if candidate_side else None,
+            "noise_draws": 3 * len(eps),
             "episodes": eps,
             "versions": {},
             "assignment": {"child-0": [[suite, None] for suite in spec["suites"]]},
@@ -906,11 +918,16 @@ def test_libero_shapes_with_foreign_tasks_are_not_applicable(tmp_path: Path) -> 
 
 def test_libero_shapes_with_libero_s_tasks_are_measured(tmp_path: Path) -> None:
     names = {"libero_spatial": "pick the bowl", "libero_object": "open the drawer"}
-    sim = FakeEnv("vla-sim", sim_handler(*_closed_loop(0), tasks=listing(languages=names)))
+    # A local dataset is measured on the suites its tasks come from, not all four.
+    ref, cand = ([e for e in side if e["suite"] in names] for side in _closed_loop(0))
+    sim = FakeEnv("vla-sim", sim_handler(ref, cand, tasks=listing(languages=names)))
     tree = make_tree(tmp_path, repo_id=None, features=LIBERO_FEATURES)
     result = run_vla_verify(request(tree, ok_offline(), sim))
     assert result.status is Status.PASSED
     assert result.manifest["closed_loop"]["status"] == "measured"
+    assert result.manifest["closed_loop"]["protocol"]["suites"] == list(names)
+    rollouts = [spec for spec in sim.specs if spec["mode"] == "rollouts"]
+    assert rollouts and all(spec["suites"] == list(names) for spec in rollouts)
 
 
 def test_a_policy_with_more_cameras_than_libero_is_not_applicable(tmp_path: Path) -> None:
@@ -1062,14 +1079,17 @@ def test_both_sides_at_the_ceiling_are_gated_with_a_note(tmp_path: Path) -> None
     assert "The drop is still gated: only a reference at the floor" in text
 
 
-def test_a_reference_on_cuda_is_named_in_the_limitations(tmp_path: Path, monkeypatch) -> None:
-    sim = FakeEnv("vla-sim", sim_handler(*_closed_loop(0), device="cuda"))
+def test_a_cpu_candidate_on_a_cuda_host_is_compared_with_a_cpu_reference(tmp_path: Path) -> None:
+    sim = FakeEnv("vla-sim", sim_handler(*_closed_loop(0), tasks=listing(cuda=True)))
     result = run_vla_verify(request(make_tree(tmp_path), ok_offline(), sim))
-    assert any("ran on CUDA" in t for t in result.manifest["limitations"])
-    # A cache of its own: the CUDA reference above would be reused on this CPU-only listing.
-    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "other-cache"))
-    cpu = run_vla_verify(request(make_tree(tmp_path / "cpu"), ok_offline()))
-    assert not any("ran on CUDA" in t for t in cpu.manifest["limitations"])
+    assert result.status is Status.PASSED
+    rollouts = [s for s in sim.specs if s["mode"] == "rollouts"]
+    assert {(s["reference_device"], s["candidate_device"]) for s in rollouts} == {("cpu", "cpu")}
+    closed = result.manifest["closed_loop"]
+    assert {s["device"] for s in closed["devices"].values()} == {"cpu"}
+    cached = json.loads(Path(closed["reference_run"]["cache_path"]).read_text("utf-8"))
+    assert cached["fields"]["device"]["device"] == "cpu"
+    assert not any("ran on CUDA" in t for t in result.manifest["limitations"])
 
 
 def test_a_failed_script_is_could_not_check(tmp_path: Path) -> None:
@@ -2250,35 +2270,118 @@ def _measured(tmp_path: Path, **handler: Any) -> Any:
     return run_vla_verify(request(make_tree(tmp_path), ok_offline(), sim))
 
 
-def test_the_reference_on_the_cpu_where_torch_sees_a_gpu_fails_the_side(tmp_path: Path) -> None:
-    result = _measured(tmp_path, tasks=listing(cuda=True), device="cpu")
+def test_a_reference_on_cuda_for_a_cpu_candidate_fails_the_side(tmp_path: Path) -> None:
+    result = _measured(tmp_path, tasks=listing(cuda=True), device="cuda")
     assert result.status is Status.FAILED_HARNESS
     assert outcomes(result.manifest)[vla_verify.DEVICE_CHECK] == "failed"
     closed = result.manifest["closed_loop"]
-    assert closed["reason"] == vla_verify.REFERENCE_ON_CPU and closed["side"] == "reference"
-    assert closed["devices"]["reference"]["device"] == "cpu"
+    assert closed["side"] == "reference"
+    assert (
+        "ran on 'cuda' (read off its parameters and actions), and it is to run on 'cpu'"
+        in (closed["reason"])
+    )
+    assert closed["devices"]["reference"]["device"] == "cuda"
 
 
-@pytest.mark.parametrize(("cuda", "device"), [(True, "cuda"), (False, "cpu")])
-def test_sides_on_the_device_torch_offers_are_measured(
-    tmp_path: Path, cuda: bool, device: str
+@pytest.mark.parametrize("cuda", [True, False])
+def test_a_cpu_candidate_and_its_reference_run_on_the_cpu_with_or_without_a_gpu(
+    tmp_path: Path, cuda: bool
 ) -> None:
-    result = _measured(tmp_path, tasks=listing(cuda=cuda), device=device)
+    result = _measured(tmp_path, tasks=listing(cuda=cuda))
     assert result.status is Status.PASSED
     assert outcomes(result.manifest)[vla_verify.DEVICE_CHECK] == "passed"
     closed = result.manifest["closed_loop"]
-    assert {s["device"] for s in closed["devices"].values()} == {device}
+    assert {s["device"] for s in closed["devices"].values()} == {"cpu"}
     assert closed["renderer"]["candidate"]["gl_renderer"] == "NVIDIA Tesla T4/PCIe/SSE2"
     assert closed["protocol"]["listing_cuda_available"] is cuda
     assert closed["stopped_by"] is None
 
 
-def test_sides_on_different_devices_are_refused(tmp_path: Path) -> None:
-    starts = {"reference": start_line("reference", "cuda"), "candidate": start_line("candidate")}
-    result = _measured(tmp_path, tasks=listing(cuda=True), starts=starts)
+def test_a_policy_that_ran_elsewhere_than_asked_fails_its_side(tmp_path: Path) -> None:
+    # Each side's side_start says the CPU, as asked; the policies LeRobot built ran on CUDA.
+    starts = {side: start_line(side, "cpu") for side in ("reference", "candidate")}
+    result = _measured(tmp_path, tasks=listing(cuda=True), starts=starts, device="cuda")
     assert result.status is Status.FAILED_HARNESS
-    assert "different devices" in result.manifest["closed_loop"]["reason"]
-    assert result.manifest["closed_loop"]["side"] == "candidate"
+    assert outcomes(result.manifest)[vla_verify.DEVICE_CHECK] == "failed"
+    closed = result.manifest["closed_loop"]
+    assert closed["side"] == "reference"
+    assert (
+        "the reference policy ran on 'cuda' (read off its parameters and actions)"
+        in (closed["reason"])
+    )
+    assert not _cache_files_in(tmp_path)
+
+
+def _cache_files_in(tmp_path: Path) -> list[Path]:
+    return sorted(vla_verify.reference_cache_dir().glob("*.json"))
+
+
+class _Device:
+    def __init__(self, kind: str) -> None:
+        self.type = kind
+
+
+class _OnDevice:
+    def __init__(self, kind: str) -> None:
+        self.device = _Device(kind)
+
+
+class _FakePolicy:
+    """A built policy whose parameters and actions sit on `params` and `actions`; None for no
+    parameters, or for actions that carry no device."""
+
+    def __init__(self, params: str | None, actions: str | None) -> None:
+        self.params, self.actions = params, actions
+
+    def parameters(self) -> list[_OnDevice]:
+        return [] if self.params is None else [_OnDevice(self.params), _OnDevice(self.params)]
+
+    def select_action(self, observation: Any) -> Any:
+        return [0.0] if self.actions is None else _OnDevice(self.actions)
+
+
+@pytest.mark.parametrize(
+    ("params", "actions", "reported"),
+    [
+        ("cuda", "cuda", "cuda"),
+        ("cpu", "cpu", "cpu"),
+        ("cpu", "cuda", None),
+        # Either source unread: the other alone does not say where the policy ran.
+        (None, "cpu", None),
+        ("cpu", None, None),
+    ],
+    ids=["cuda", "cpu", "disagree", "no-parameters", "action-without-device"],
+)
+def test_a_child_reports_the_device_its_built_policy_ran_on(
+    tmp_path: Path, monkeypatch, params: str | None, actions: str | None, reported: str | None
+) -> None:
+    policy = _FakePolicy(params, actions)
+
+    def rollout(**kwargs: Any) -> None:
+        kwargs["policy"].select_action({"observation": 1})
+
+    def main() -> None:
+        eval_mod.rollout(env=None, policy=policy, seeds=[0])
+        out = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--output_dir="))
+        Path(out).mkdir(parents=True, exist_ok=True)
+        (Path(out) / "eval_info.json").write_text("{}", encoding="utf-8")
+
+    eval_mod = types.ModuleType("lerobot.scripts.lerobot_eval")
+    eval_mod.main = main  # type: ignore[attr-defined]
+    eval_mod.rollout = rollout  # type: ignore[attr-defined]
+    report = _run_child(tmp_path, monkeypatch, eval_mod)
+    # Asked for the CPU; the report says where the policy LeRobot built ran.
+    assert report["requested_device"] == "cpu"
+    assert report["device"] == reported
+    assert report["observed_devices"] == {
+        "actions": [actions] if actions else [],
+        "parameters": [params] if params else [],
+    }
+    # The policy's own select_action is back once the rollout is over.
+    assert "select_action" not in vars(policy)
+    expected = {"reference": "cpu", "candidate": "cpu"}
+    problem = vla_verify.device_problem(expected, report, "reference")
+    assert (problem is None) is (reported == "cpu")
 
 
 def test_a_side_without_a_side_start_line_is_refused(tmp_path: Path) -> None:
@@ -2333,11 +2436,11 @@ def test_software_renderers_by_name(name: str | None, software: bool) -> None:
 
 
 def test_a_timed_out_side_still_records_its_device(tmp_path: Path) -> None:
-    lines = {"reference": [start_line("reference", "cuda"), episode_line("libero_10", 0, 0)]}
+    lines = {"reference": [start_line("reference"), episode_line("libero_10", 0, 0)]}
     sim = FakeEnv("vla-sim", _progress_handler(*_closed_loop(0), lines, stop="reference"))
     result = run_vla_verify(request(make_tree(tmp_path), ok_offline(), sim))
     closed = result.manifest["closed_loop"]
-    assert closed["devices"]["reference"]["gpu_name"] == "Tesla T4"
+    assert closed["devices"]["reference"]["device"] == "cpu"
     assert closed["renderer"]["reference"]["gl_renderer"] == "NVIDIA Tesla T4/PCIe/SSE2"
     assert closed["stopped_by"] == "outer_timeout"
     assert closed["reason"].startswith("the outer cap of 86400 s fired, not the script's deadline")
@@ -2371,7 +2474,8 @@ def test_side_start_records_device_gpu_and_renderer(monkeypatch: pytest.MonkeyPa
     ns = _script_namespace(CLOSED_LOOP_SCRIPT)
     ns["gl_strings"] = lambda: {"gl_vendor": "Mesa", "gl_renderer": "llvmpipe", "gl_unread": None}
     _fake_torch(monkeypatch, cuda=True)
-    start = ns["side_start"]({"side": "reference"}, EGL, 2, 4)
+    told = {"reference_device": "cuda", "candidate_device": "cpu"}
+    start = ns["side_start"]({"side": "reference", **told}, EGL, 2, 4)
     assert start == {
         "side": "reference",
         "event": "side_start",
@@ -2387,8 +2491,11 @@ def test_side_start_records_device_gpu_and_renderer(monkeypatch: pytest.MonkeyPa
         "gl_unread": None,
     }
     assert vla_verify.progress_line(json.dumps(start)) == start
+    # Where the host told it, not where torch could run it: a CPU candidate on a GPU host.
+    cpu = ns["side_start"]({"side": "candidate", **told}, EGL, 1, 1)
+    assert cpu["device"] == "cpu" and cpu["cuda_available"] is True
     _fake_torch(monkeypatch, cuda=False)
-    cpu = ns["side_start"]({"side": "candidate"}, EGL, 1, 1)
+    cpu = ns["side_start"]({"side": "candidate", **told}, EGL, 1, 1)
     assert cpu["device"] == "cpu" and cpu["gpu_name"] is None
 
 
@@ -2429,6 +2536,8 @@ def _rollouts_spec(tmp_path: Path, **extra: Any) -> dict[str, Any]:
         "output_dir": str(tmp_path / "eval"),
         "libero_config_dir": str(tmp_path / "libero"),
         "progress_out": str(tmp_path / "progress.jsonl"),
+        "reference_device": "cpu",
+        "candidate_device": "cpu",
         **extra,
     }
 
@@ -2442,10 +2551,11 @@ def test_a_side_whose_torch_lost_the_gpu_stops_before_any_suite(
     ns["gl_strings"] = lambda: {"gl_vendor": None, "gl_renderer": "x", "gl_unread": None}
     ns["subprocess"] = None  # nothing may be started
     with pytest.raises(ns["Stopped"]) as stopped:
-        ns["rollouts"](_rollouts_spec(tmp_path, cuda_expected=True))
-    assert "would run on the CPU although the task listing's torch saw a GPU" in str(stopped.value)
+        ns["rollouts"](_rollouts_spec(tmp_path, reference_device="cuda"))
+    assert "is to run on CUDA, the candidate's device class" in str(stopped.value)
     (line,) = vla_verify.read_progress(tmp_path / "progress.jsonl").records
-    assert line["event"] == "side_start" and line["device"] == "cpu"
+    assert line["event"] == "side_start" and line["device"] == "cuda"
+    assert line["cuda_available"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -2471,6 +2581,7 @@ def _suite_report(suite_tasks: list[tuple[str, int, list[bool]]], **extra: Any) 
         "threads": 4,
         "onnx_width": 48,
         "onnx_calls": 10,
+        "noise_draws": 30,
         "libero_config": "/c.yaml",
         "argv": {},
         "versions": {"lerobot": "0.7.0"},
@@ -2505,6 +2616,7 @@ def test_merged_children_have_the_list_one_process_gives() -> None:
     keys = {(e["suite"], e["task_id"], e["episode_index"], e["seed"]) for e in merged["episodes"]}
     assert ("libero_object", 1, 1, SEED + 1) in keys and len(keys) == 8
     assert merged["onnx_calls"] == 20 and merged["device"] == "cpu"
+    assert merged["noise_draws"] == 60
     assert merged["assignment"] == {
         "child-0": [["libero_object", [1]], ["libero_spatial", [0]]],
         "child-1": [["libero_object", [0]], ["libero_spatial", [1]]],
@@ -2515,16 +2627,24 @@ def test_merged_children_have_the_list_one_process_gives() -> None:
     assert reference["onnx_calls"] is None
 
 
-def test_merging_children_on_another_device_is_refused() -> None:
+def test_merged_children_say_the_one_device_their_policies_ran_on_or_none() -> None:
     ns = _script_namespace(CLOSED_LOOP_SCRIPT)
-    reports = {"child-0": _suite_report(TASKS[:2], device="cuda")}
-    with pytest.raises(RuntimeError, match="the children ran on"):
-        ns["merge_reports"](
-            {"side": "reference", "suites": ["libero_spatial"], "render": EGL},
-            {"device": "cpu", "threads_per_child": 1},
-            reports,
-            1.0,
-        )
+    spec = {"side": "reference", "suites": ["libero_spatial", "libero_object"], "render": EGL}
+    start = {"device": "cpu", "threads_per_child": 1}
+    # Asked for the CPU, ran on CUDA: the merged report says where it ran, the host compares.
+    on_cuda = {"child-0": _suite_report(TASKS[:2], device="cuda")}
+    merged = ns["merge_reports"](spec, start, on_cuda, 1.0)
+    assert merged["device"] == "cuda" and merged["requested_device"] == "cpu"
+    mixed = {
+        "child-0": _suite_report(TASKS[:2], device="cuda"),
+        "child-1": _suite_report(TASKS[2:], device="cpu"),
+    }
+    merged = ns["merge_reports"](spec, start, mixed, 1.0)
+    assert merged["device"] is None
+    assert {n: c["device"] for n, c in merged["child_devices"].items()} == {
+        "child-0": "cuda",
+        "child-1": "cpu",
+    }
 
 
 @pytest.mark.parametrize(("threads", "children", "each"), [(16, 4, 4), (9, 4, 2), (3, 4, 1)])
@@ -3105,12 +3225,13 @@ def test_a_side_stopped_at_its_deadline_says_so(tmp_path: Path) -> None:
     assert closed["reason"].startswith("stopped at 7.5 h: every episode run to its step limit")
 
 
-def test_the_rollouts_spec_carries_the_listing_s_gpu_and_task_counts(tmp_path: Path) -> None:
+def test_the_rollouts_spec_carries_the_devices_and_task_counts(tmp_path: Path) -> None:
     ref, cand = _closed_loop(0)
-    sim = FakeEnv("vla-sim", sim_handler(ref, cand, tasks=listing(cuda=True), device="cuda"))
+    sim = FakeEnv("vla-sim", sim_handler(ref, cand, tasks=listing(cuda=True)))
     run_vla_verify(request(make_tree(tmp_path), ok_offline(), sim))
     for spec in sim.specs[1:]:
-        assert spec["cuda_expected"] is True
+        assert spec["reference_device"] == spec["candidate_device"] == "cpu"
+        assert "cuda_expected" not in spec
         assert spec["tasks_per_suite"] == {suite: TASKS_PER_SUITE for suite in LIBERO_SUITES}
         assert spec["step_limits"] == STEP_LIMITS
 
@@ -3224,11 +3345,6 @@ def test_the_rendered_size_is_in_the_key_none_when_not_set(tmp_path: Path) -> No
 def _run_child_argv(tmp_path: Path, monkeypatch, **spec: Any) -> list[list[str]]:
     """run_child with the rendering, LIBERO's config, torch and lerobot-eval faked: the argv
     each lerobot-eval run was given."""
-    ns = _script_namespace(CLOSED_LOOP_SCRIPT)
-    ns["choose_render"] = lambda given: {"variables": {}}
-    ns["write_libero_config"] = lambda directory: str(directory)
-    ns["eval_info_episodes"] = lambda info, seed: []
-    ns["versions"] = lambda: {}
     seen: list[list[str]] = []
 
     def main() -> None:
@@ -3237,9 +3353,23 @@ def _run_child_argv(tmp_path: Path, monkeypatch, **spec: Any) -> list[list[str]]
         Path(out).mkdir(parents=True, exist_ok=True)
         (Path(out) / "eval_info.json").write_text("{}", encoding="utf-8")
 
-    torch = types.SimpleNamespace(set_num_threads=lambda n: None)
     eval_mod = types.ModuleType("lerobot.scripts.lerobot_eval")
     eval_mod.main = main  # type: ignore[attr-defined]
+    _run_child(tmp_path, monkeypatch, eval_mod, observe=False, **spec)
+    return seen
+
+
+def _run_child(
+    tmp_path: Path, monkeypatch, eval_mod: Any, observe: bool = True, **spec: Any
+) -> dict[str, Any]:
+    """run_child of a reference side asked for the CPU, against stand-ins for torch and
+    LeRobot: `eval_mod` is lerobot_eval; its main runs each suite."""
+    ns = _script_namespace(CLOSED_LOOP_SCRIPT)
+    ns["choose_render"] = lambda given: {"variables": {}}
+    ns["write_libero_config"] = lambda directory: str(directory)
+    ns["eval_info_episodes"] = lambda info, seed: []
+    ns["versions"] = lambda: {}
+    torch = types.SimpleNamespace(set_num_threads=lambda n: None)
     scripts = types.ModuleType("lerobot.scripts")
     scripts.lerobot_eval = eval_mod  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "torch", torch)
@@ -3254,9 +3384,11 @@ def _run_child_argv(tmp_path: Path, monkeypatch, **spec: Any) -> list[list[str]]
     monkeypatch.setitem(sys.modules, "lerobot.policies", policies)
     monkeypatch.setitem(sys.modules, "lerobot.policies.smolvla", smolvla)
     monkeypatch.setitem(sys.modules, "lerobot.policies.smolvla.modeling_smolvla", modeling)
-    ns["seed_episode_noise"] = lambda lerobot_eval, modeling: None
+    ns["seed_episode_noise"] = lambda lerobot_eval, modeling: {"draws": 0}
+    if not observe:
+        ns["observe_policy_device"] = lambda lerobot_eval, seen: None
     monkeypatch.setattr(sys, "argv", list(sys.argv))
-    ns["run_child"](
+    return ns["run_child"](
         {
             "render": None,
             "libero_config_dir": str(tmp_path / "cfg"),
@@ -3272,7 +3404,6 @@ def _run_child_argv(tmp_path: Path, monkeypatch, **spec: Any) -> list[list[str]]
             **spec,
         }
     )
-    return seen
 
 
 def test_a_child_tells_lerobot_eval_the_declared_camera_size(tmp_path: Path, monkeypatch) -> None:

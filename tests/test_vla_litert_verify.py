@@ -17,6 +17,7 @@ from test_vla_verify import (
     _closed_loop,
     _sha,
     _write_json,
+    listing,
     make_tree,
     offline_report,
     ok_offline,
@@ -37,6 +38,7 @@ from litetune.vla_verify import (
     OFFLINE_SCRIPT,
     REQUEST_CHECK,
     SERVED_CHECK,
+    reference_cache_dir,
     run_vla_verify,
 )
 
@@ -90,8 +92,8 @@ def litert_offline(**overrides: Any) -> FakeEnv:
     return ok_offline(offline_report(runtime=runtime(), **overrides))
 
 
-def litert_sim(accelerator: str = "cpu", fully: bool = False) -> FakeEnv:
-    inner = sim_handler(*_closed_loop(0))
+def litert_sim(accelerator: str = "cpu", fully: bool = False, **given: Any) -> FakeEnv:
+    inner = sim_handler(*_closed_loop(0), **given)
 
     def handler(spec: dict[str, Any]) -> tuple[int, dict[str, Any] | None]:
         code, report = inner(spec)
@@ -299,12 +301,68 @@ def test_the_closed_loop_serves_the_litert_graph_and_records_what_ran(tmp_path):
 
 
 def test_a_closed_loop_candidate_on_another_accelerator_fails(tmp_path):
-    sim = litert_sim(accelerator="cpu")
+    sim = litert_sim(accelerator="cpu", tasks=listing(cuda=True))
     offline = ok_offline(offline_report(runtime=runtime("gpu", fully=True)))
     result = run_vla_verify(request(litert_tree(tmp_path), offline, sim, backend="gpu"))
     assert result.status is Status.FAILED_HARNESS
     detail = [c["detail"] for c in result.manifest["checks"] if c["name"] == ACCELERATOR_CHECK][-1]
     assert detail.startswith("closed loop: ") and "'cpu' accelerator" in detail
+
+
+def _gpu_run(tmp_path, tree, cuda: bool = True):
+    offline = ok_offline(offline_report(runtime=runtime("gpu", fully=True)))
+    sim = litert_sim("gpu", fully=True, tasks=listing(cuda=cuda))
+    return sim, run_vla_verify(request(tree, offline, sim, backend="gpu"))
+
+
+def test_a_gpu_candidate_is_compared_with_a_reference_on_cuda(tmp_path):
+    sim, result = _gpu_run(tmp_path, litert_tree(tmp_path))
+    assert result.status is Status.PASSED, result.manifest["checks"]
+    rollouts = [s for s in sim.specs if s["mode"] == "rollouts"]
+    assert {(s["reference_device"], s["candidate_device"]) for s in rollouts} == {("cuda", "cuda")}
+    closed = result.manifest["closed_loop"]
+    assert {s["device"] for s in closed["devices"].values()} == {"cuda"}
+    cached = json.loads(Path(closed["reference_run"]["cache_path"]).read_text("utf-8"))
+    assert cached["fields"]["device"] == {
+        "device": "cuda",
+        "threads_per_child": None,
+    }
+    assert any("ran on CUDA" in t for t in result.manifest["limitations"])
+
+
+def test_a_gpu_candidate_without_cuda_is_not_compared_with_a_cpu_reference(tmp_path):
+    sim, result = _gpu_run(tmp_path, litert_tree(tmp_path), cuda=False)
+    closed = result.manifest["closed_loop"]
+    assert closed["status"] == "not_run" and result.status is Status.UNMEASURED
+    assert "a CUDA GPU here, and this environment's torch sees none" in closed["reason"]
+    assert not [s for s in sim.specs if s["mode"] == "rollouts"]
+
+
+def test_a_reference_cached_on_one_device_class_never_answers_for_the_other(tmp_path):
+    tree = litert_tree(tmp_path)
+    _gpu_run(tmp_path, tree)
+    (cuda_file,) = reference_cache_dir().glob("*.json")
+    # A CPU candidate on the same host: the CUDA reference is said and not taken; it runs here.
+    cpu = litert_sim(tasks=listing(cuda=True))
+    result = run_vla_verify(request(tree, litert_offline(), cpu))
+    assert [s.get("side") for s in cpu.specs if s["mode"] == "rollouts"] == [
+        "reference",
+        "candidate",
+    ]
+    closed = result.manifest["closed_loop"]
+    assert closed["reference_run"]["source"] == "run"
+    assert {s["device"] for s in closed["devices"].values()} == {"cpu"}
+    said = [t for t in result.manifest["limitations"] if "a reference cached on cuda" in t]
+    assert said and "the reference runs on the candidate's device class, cpu" in said[0]
+    assert len(list(reference_cache_dir().glob("*.json"))) == 2
+    # And the other way round: a GPU candidate does not take the CPU reference now cached.
+    cuda_file.unlink()
+    sim, again = _gpu_run(tmp_path, tree)
+    assert [s.get("side") for s in sim.specs if s["mode"] == "rollouts"] == [
+        "reference",
+        "candidate",
+    ]
+    assert any("a reference cached on cpu" in t for t in again.manifest["limitations"])
 
 
 # ---------------------------------------------------------------------------
@@ -426,7 +484,7 @@ def test_the_script_compiles_for_that_accelerator_alone(monkeypatch, accelerator
     seen = _litert_modules(monkeypatch, np)
     ns = _candidate_namespace()
     asked: list[str] = []
-    ns["embedding_tables_int8"] = lambda path: asked.append(path) or True
+    ns["no_float_embedding_table"] = lambda path: asked.append(path) or True
     candidate = ns["open_candidate"](_litert_spec(accelerator, threads=None), 6)
     assert seen["options"].accelerators == code  # no CPU added to the set
     assert seen["options"].cpu.num_threads == 6  # None: the process's own count
@@ -452,7 +510,7 @@ def test_a_float_embedding_table_keeps_the_gpu_from_sharing_constants(monkeypatc
     np = pytest.importorskip("numpy")
     seen = _litert_modules(monkeypatch, np)
     ns = _candidate_namespace()
-    ns["embedding_tables_int8"] = lambda path: False
+    ns["no_float_embedding_table"] = lambda path: False
     candidate = ns["open_candidate"](_litert_spec("gpu", threads=None), 6)
     assert seen["options"].gpu.constant_tensor_sharing is False
     assert candidate.runtime["constant_tensor_sharing"] is False
@@ -470,8 +528,12 @@ class _Quant:
 
 
 class _Tensor:
-    def __init__(self, kind: int, scales: int = 0) -> None:
+    def __init__(self, kind: int, scales: int = 0, buffer: int = 1) -> None:
         self.kind, self.quant = kind, (_Quant(scales) if scales else None)
+        self.buffer = buffer
+
+    def Buffer(self) -> int:  # noqa: N802
+        return self.buffer
 
     def Type(self) -> int:  # noqa: N802
         return self.kind
@@ -495,11 +557,11 @@ class _Op:
 
 
 FLOAT32, INT8 = 0, 9
-EMBEDDING_LOOKUP, DEQUANTIZE, FULLY_CONNECTED = 7, 6, 9
+EMBEDDING_LOOKUP, DEQUANTIZE, FULLY_CONNECTED, GATHER = 7, 6, 9, 36
 
 
 def _embedding_file(monkeypatch, tmp_path, tensors: list[_Tensor], ops: list[_Op]) -> str:
-    codes = [EMBEDDING_LOOKUP, DEQUANTIZE, FULLY_CONNECTED]
+    codes = [EMBEDDING_LOOKUP, DEQUANTIZE, FULLY_CONNECTED, GATHER]
 
     class Code:
         def __init__(self, builtin: int) -> None:
@@ -543,7 +605,7 @@ def _embedding_file(monkeypatch, tmp_path, tensors: list[_Tensor], ops: list[_Op
     schema.BuiltinOperator = type(  # type: ignore[attr-defined]
         "BuiltinOperator",
         (),
-        {"EMBEDDING_LOOKUP": EMBEDDING_LOOKUP, "DEQUANTIZE": DEQUANTIZE},
+        {"EMBEDDING_LOOKUP": EMBEDDING_LOOKUP, "DEQUANTIZE": DEQUANTIZE, "GATHER": GATHER},
     )
     schema.TensorType = type("TensorType", (), {"INT8": INT8, "FLOAT32": FLOAT32})  # type: ignore[attr-defined]
     package = type(sys)("ai_edge_litert")
@@ -570,8 +632,15 @@ def _embedding_file(monkeypatch, tmp_path, tensors: list[_Tensor], ops: list[_Op
         ),
         # INT8 without quantization parameters is not a quantized table.
         ([_Tensor(FLOAT32), _Tensor(INT8), _Tensor(FLOAT32)], [_Op(0, [0, 1], 2)], False),
-        # No embedding at all: nothing says sharing is safe there.
-        ([_Tensor(FLOAT32), _Tensor(INT8, 1), _Tensor(FLOAT32)], [_Op(2, [0, 1], 2)], False),
+        # No embedding at all: no float table to stop the delegate, so sharing (the graphs of
+        # GR00T's vision, llm and head, which hold the blockwise int4 weights).
+        ([_Tensor(FLOAT32), _Tensor(INT8, 1), _Tensor(FLOAT32)], [_Op(2, [0, 1], 2)], True),
+        # A table read by GATHER (its first input) counts as one: float32, no sharing.
+        ([_Tensor(FLOAT32), _Tensor(FLOAT32), _Tensor(FLOAT32)], [_Op(3, [1, 0], 2)], False),
+        # An int8 GATHER table: sharing.
+        ([_Tensor(FLOAT32), _Tensor(INT8, 1), _Tensor(FLOAT32)], [_Op(3, [1, 0], 2)], True),
+        # A GATHER on an activation (no constant) is not a table.
+        ([_Tensor(FLOAT32, buffer=0), _Tensor(INT8), _Tensor(FLOAT32)], [_Op(3, [0, 1], 2)], True),
         # Two tables, one float32: not every table is int8.
         (
             [_Tensor(FLOAT32), _Tensor(INT8, 1), _Tensor(FLOAT32), _Tensor(FLOAT32)],
@@ -580,11 +649,11 @@ def _embedding_file(monkeypatch, tmp_path, tensors: list[_Tensor], ops: list[_Op
         ),
     ],
 )
-def test_the_candidate_reads_whether_every_embedding_table_is_int8(
+def test_the_candidate_reads_whether_any_embedding_table_is_not_int8(
     monkeypatch, tmp_path, tensors, ops, shares
 ):
     path = _embedding_file(monkeypatch, tmp_path, tensors, ops)
-    assert _candidate_namespace()["embedding_tables_int8"](path) is shares
+    assert _candidate_namespace()["no_float_embedding_table"](path) is shares
 
 
 def test_the_script_feeds_each_input_by_its_role_with_int32_tokens(monkeypatch):

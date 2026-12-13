@@ -87,9 +87,10 @@ refuses 3.10, by the wheels `onnxruntime==1.32.0`, `onnxruntime-genai==0.20.0` a
 for the float reference, so it runs on 3.11 and 3.12, on 3.13 on Linux x86_64 only, and on
 3.14 nowhere.
 
-A robot policy's environments (`vla`, `vla-litert-export`, `vla-sim`) need Python 3.12 or
-newer: LeRobot 0.7.0 requires it. They have been built and run on Python 3.12, on macOS on Apple
-Silicon and on Linux x86-64; `vla-sim`, LIBERO's simulator, is built on Linux x86-64 only.
+A robot policy's environments (`vla`, `vla-litert-export`, `vla-sim`, and GR00T N1.7's
+`vla-groot` and `vla-groot-sim`) need Python 3.12 or newer: LeRobot 0.7.0 requires it. They have
+been built and run on Python 3.12, on macOS on Apple Silicon and on Linux x86-64; `vla-sim` and
+`vla-groot-sim`, LIBERO's simulator, are built on Linux x86-64 only.
 
 ### Stage environments
 
@@ -119,7 +120,9 @@ The table lists the main ones. The others, none of them measured for size: `trai
 robot policy's: `vla` (LeRobot with SmolVLA, ONNX Runtime and ai-edge-litert; `prepare` of a
 LeRobot dataset, `tune`, `convert onnx` and the offline half of `verify`), `vla-litert-export`
 (`convert litertlm` of a policy) and `vla-sim` (`vla`'s pins with LIBERO and MuJoCo, the closed
-loop of `verify`).
+loop of `verify`); for GR00T N1.7, `vla-groot` (LeRobot with its `groot` extra, diffusers and
+ai-edge-litert: `tune`, `convert litertlm` and the offline half of `verify`) and `vla-groot-sim`
+(`vla-groot`'s pins with LIBERO and MuJoCo).
 
 `litetune env` shows what is on disk and `litetune env --clean` removes it; the
 next stage that needs one rebuilds it. Worth knowing because a provision that
@@ -143,10 +146,12 @@ share one.
   ran or was reused, from which file, made when and where. litetune never deletes an entry;
   remove the folder to measure the reference again.
 
-The reference cache is how a closed loop is split across machines: run `verify` on a machine
-with a GPU until `reference cached at ...` is printed, copy `vla-reference/` to the machine
-that runs the candidate, and point `LITETUNE_CACHE_DIR` at its parent there. A machine without
-a GPU takes a reference made on CUDA. Both machines must choose the same rendering backend, or
+The reference cache is how a closed loop is split across machines: run `verify` on one machine
+until `reference cached at ...` is printed, copy `vla-reference/` to the machine that runs the
+candidate, and point `LITETUNE_CACHE_DIR` at its parent there. The reference runs on the
+candidate's device class, the CPU for `--backend cpu` and CUDA for `--backend gpu`, and a
+reference made on the other class is never reused: a CPU candidate's reference is made on a
+CPU, whether or not that machine has a GPU. Both machines must choose the same rendering backend, or
 the key differs and the reference runs again: set `MUJOCO_GL=osmesa` on both, and each renders
 with OSMesa, the software renderer, without trying EGL. A key that matches no file says so
 before the reference side starts ("no cached reference for this key"), so a machine meant to
@@ -217,7 +222,8 @@ Qualcomm NPU, on the same kind of phone
 ([Measuring it on the phone](formats.md#measuring-it-on-the-phone-verify---backend-npu)); an ONNX folder: `cpu` for a `cpu-*` folder, `gpu` for a `cuda-*` or `webgpu-*` one), and
 `LITETUNE_DEVICE` does not reach it. A robot policy's `tune` resolves its device in the order
 above; `verify`'s offline half runs the float policy on the CPU in float32, and its closed loop
-runs it on CUDA when the machine has it, else on the CPU, in float32 with AMP and TF32 off; the
+runs it on the candidate's device class, CUDA for `--backend gpu` and the CPU otherwise, in
+float32 with AMP and TF32 off; the
 converted policy runs where `--backend` says, a LiteRT file through CompiledModel on `cpu`,
 `gpu` or `npu`, an ONNX folder on the CPU. CPU alone is workable at 270M and the first thing you will want to change
 above about 1B.

@@ -1510,12 +1510,295 @@ __all__ = [
 ]
 
 
-# Runs inside envs.VLA_LITERT_EXPORT. Spec: `script_spec`. Writes the answer:
-#   {"ok": true, "versions", "interface", "patches": {"effect"}, "export_seconds",
-#    "recipes": {name: {"ok": true, "parity", "dtype_audit", "seconds", "quantize_seconds"}
-#                     | {"ok": false, "phase", "reason"}}}
-#   or {"ok": false, "phase", "reason", "versions"}; exits 0 once written.
-EXPORT_SCRIPT: Final = r'''
+# Whether a LiteRT file holds no embedding table other than an int8 one: the verify scripts' rule
+# for constant_tensor_sharing on the GPU (`vla_verify.CANDIDATE_SOURCE` and GR00T's candidate,
+# which applies it to each of its graphs). Script source; it imports what it uses.
+EMBEDDING_TABLES_SOURCE: Final = r'''
+def no_float_embedding_table(path):
+    """Whether every embedding table of the file is INT8 quantized (read through a DEQUANTIZE, as a
+    weight-only file holds it): the table of each EMBEDDING_LOOKUP (its second input) and of each
+    GATHER on a constant (its first), read from the flatbuffer; True for a file with no table.
+    ai-edge-litert 2.3.0's Metal delegate stops the process on a float table with
+    constant_tensor_sharing ("EMBEDDING_LOOKUP: Unsupported external weights type"), and builds
+    blockwise int4 weights correctly only with it, so sharing is on exactly when this holds: a
+    SmolVLA file always has its table; of GR00T's graphs only `embed` has one."""
+    import mmap
+
+    from ai_edge_litert import schema_py_generated as schema
+
+    tables = []
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
+        model = schema.Model.GetRootAs(buf, 0)
+        codes = [max(model.OperatorCodes(i).BuiltinCode(),
+                     model.OperatorCodes(i).DeprecatedBuiltinCode())
+                 for i in range(model.OperatorCodesLength())]
+        for g in range(model.SubgraphsLength()):
+            sub = model.Subgraphs(g)
+            dequantized = {}
+            for o in range(sub.OperatorsLength()):
+                op = sub.Operators(o)
+                if codes[op.OpcodeIndex()] == schema.BuiltinOperator.DEQUANTIZE:
+                    dequantized[op.Outputs(0)] = op.Inputs(0)
+            for o in range(sub.OperatorsLength()):
+                op = sub.Operators(o)
+                code = codes[op.OpcodeIndex()]
+                if code == schema.BuiltinOperator.EMBEDDING_LOOKUP:
+                    slot = 1
+                elif code == schema.BuiltinOperator.GATHER:
+                    slot = 0
+                else:
+                    continue
+                table = sub.Tensors(dequantized.get(op.Inputs(slot), op.Inputs(slot)))
+                if code == schema.BuiltinOperator.GATHER and table.Buffer() <= 0:
+                    continue
+                q = table.Quantization()
+                tables.append(table.Type() == schema.TensorType.INT8 and q is not None
+                              and (q.ScaleLength() > 0 or q.DetailsType() != 0))
+    return all(tables)
+'''
+
+# The measuring and quantizing half of the VLA export scripts, shared by SmolVLA's (`EXPORT_SCRIPT`)
+# and GR00T's (`vla_groot`): run statistics, CompiledModel on the CPU, the flatbuffer audits and
+# ai-edge-quantizer with the generated rules. Plain functions; each script defines `versions()`
+# and imports collections, json, mmap and os.
+SCRIPT_TOOLS: Final = r'''
+# -- measuring -----------------------------------------------------------------------------------
+
+
+def stats(np, pairs):
+    """max and mean |Δ| over every element of `pairs` (got, reference), and the reference's
+    mean magnitude."""
+    diffs = [np.abs(g.astype(np.float64) - r.astype(np.float64)) for g, r in pairs]
+    count = sum(d.size for d in diffs)
+    return {
+        "max_abs": max(float(d.max()) for d in diffs) if diffs else 0.0,
+        "mean_abs": sum(float(d.sum()) for d in diffs) / count if count else None,
+        "reference_mean_abs": (float(np.mean([np.abs(r).mean() for _, r in pairs]))
+                               if pairs else None),
+    }
+
+
+def open_cpu(path, threads):
+    from ai_edge_litert.compiled_model import CompiledModel
+    from ai_edge_litert.hardware_accelerator import HardwareAccelerator
+    from ai_edge_litert.options import CpuOptions, Options
+
+    options = Options(hardware_accelerators=HardwareAccelerator.CPU,
+                      cpu_options=CpuOptions(num_threads=threads))
+    return CompiledModel.from_file(str(path), options=options)
+
+
+def details(entries):
+    return [{"name": n, "dtype": str(d["dtype"]), "shape": [int(x) for x in d["shape"]]}
+            for n, d in entries]
+
+
+def audit(path):
+    """Every tensor's type, the constant tensors' types and bytes, the quantized constants and the
+    operators, read from the flatbuffer itself (ai_edge_litert's generated schema)."""
+    from ai_edge_litert import schema_py_generated as schema
+
+    dtype_names = {v: k for k, v in vars(schema.TensorType).items() if not k.startswith("_")}
+    op_names = {v: k for k, v in vars(schema.BuiltinOperator).items() if not k.startswith("_")}
+    tensors, constants, nbytes = (collections.Counter() for _ in range(3))
+    quantized, blockwise, ops = (collections.Counter() for _ in range(3))
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
+        model = schema.Model.GetRootAs(buf, 0)
+        codes = []
+        for i in range(model.OperatorCodesLength()):
+            code = model.OperatorCodes(i)
+            builtin = max(code.BuiltinCode(), code.DeprecatedBuiltinCode())
+            if builtin == schema.BuiltinOperator.CUSTOM:
+                custom = code.CustomCode()
+                codes.append("CUSTOM:" + (custom.decode() if custom else "?"))
+            else:
+                codes.append(op_names.get(builtin, f"BUILTIN_{builtin}"))
+        subgraphs = model.SubgraphsLength()
+        for g in range(subgraphs):
+            sub = model.Subgraphs(g)
+            for t in range(sub.TensorsLength()):
+                tensor = sub.Tensors(t)
+                kind = dtype_names.get(tensor.Type(), f"TYPE_{tensor.Type()}")
+                tensors[kind] += 1
+                index = tensor.Buffer()
+                if index <= 0:
+                    continue
+                buffer = model.Buffers(index)
+                size = buffer.DataLength() or (buffer.Size() if buffer.Offset() > 1 else 0)
+                if not size:
+                    continue
+                constants[kind] += 1
+                nbytes[kind] += int(size)
+                q = tensor.Quantization()
+                if q is not None and (q.ScaleLength() > 0 or q.DetailsType() != 0):
+                    quantized[kind] += 1
+                    if q.DetailsType() == schema.QuantizationDetails.BlockwiseQuantization:
+                        blockwise[kind] += 1
+            for o in range(sub.OperatorsLength()):
+                ops[codes[sub.Operators(o).OpcodeIndex()]] += 1
+    return {"tensors_by_dtype": dict(sorted(tensors.items())),
+            "constants_by_dtype": dict(sorted(constants.items())),
+            "constant_bytes_by_dtype": dict(sorted(nbytes.items())),
+            "quantized_constants_by_dtype": dict(sorted(quantized.items())),
+            "blockwise_constants_by_dtype": dict(sorted(blockwise.items())),
+            "ops": dict(sorted(ops.items())), "operators": sum(ops.values()),
+            "subgraphs": subgraphs, "file_bytes": os.path.getsize(path)}
+
+
+def weight_audit(path, block, marked=None):
+    """Every weight a FULLY_CONNECTED, EMBEDDING_LOOKUP or GATHER op reads (a GATHER's table is
+    its first input, the others' weight their second), as the file holds it, counted
+    by kind: [op, dtype, quantized, blockwise, unaligned, single_block, flattening, count]. A weight
+    read through a DEQUANTIZE is that DEQUANTIZE's constant input. `unaligned` is a 2-D weight
+    whose shape[1] `block` does not divide; `single_block` one whose shape[1] is `block`;
+    `flattening` a weight one of whose FULLY_CONNECTED ops takes a 3-D input to a 2-D output: the
+    selections `generated_fully_connected` makes on the float file. With `marked`, a set of op
+    scopes (each op's output tensor name), every row also says, before its count, whether one of
+    the weight's ops is among them: a selection read off the float file's values, not its
+    shapes (GR00T's `vanishing_weights`)."""
+    from ai_edge_litert import schema_py_generated as schema
+
+    def dims(tensor):
+        return [int(x) for x in tensor.ShapeAsNumpy()] if tensor.ShapeLength() else []
+
+    names = {v: k for k, v in vars(schema.TensorType).items() if not k.startswith("_")}
+    read_by = {schema.BuiltinOperator.FULLY_CONNECTED: ("FULLY_CONNECTED", 1),
+               schema.BuiltinOperator.EMBEDDING_LOOKUP: ("EMBEDDING_LOOKUP", 1),
+               schema.BuiltinOperator.GATHER: ("GATHER", 0)}
+    found = {}
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
+        model = schema.Model.GetRootAs(buf, 0)
+        codes = [max(model.OperatorCodes(i).BuiltinCode(),
+                     model.OperatorCodes(i).DeprecatedBuiltinCode())
+                 for i in range(model.OperatorCodesLength())]
+        for g in range(model.SubgraphsLength()):
+            sub = model.Subgraphs(g)
+            dequantized = {}
+            for o in range(sub.OperatorsLength()):
+                op = sub.Operators(o)
+                if codes[op.OpcodeIndex()] == schema.BuiltinOperator.DEQUANTIZE:
+                    dequantized[op.Outputs(0)] = op.Inputs(0)
+            for o in range(sub.OperatorsLength()):
+                op = sub.Operators(o)
+                kind, slot = read_by.get(codes[op.OpcodeIndex()], (None, None))
+                if kind is None or op.InputsLength() < 2 or op.Inputs(slot) < 0:
+                    continue
+                index = dequantized.get(op.Inputs(slot), op.Inputs(slot))
+                weight = sub.Tensors(index)
+                if weight.Buffer() <= 0:
+                    continue
+                q = weight.Quantization()
+                quantized = q is not None and (q.ScaleLength() > 0 or q.DetailsType() != 0)
+                blockwise = bool(quantized and q.DetailsType()
+                                 == schema.QuantizationDetails.BlockwiseQuantization)
+                shape = dims(weight)
+                flattening = (kind == "FULLY_CONNECTED"
+                              and len(dims(sub.Tensors(op.Inputs(0)))) == 3
+                              and len(dims(sub.Tensors(op.Outputs(0)))) == 2)
+                entry = found.setdefault((g, index), [
+                    kind, names.get(weight.Type(), f"TYPE_{weight.Type()}"), quantized, blockwise,
+                    len(shape) == 2 and shape[1] % block != 0,
+                    len(shape) == 2 and shape[1] == block, False,
+                    *(() if marked is None else (False,))])
+                entry[6] = entry[6] or flattening
+                if marked is not None:
+                    entry[7] = entry[7] or sub.Tensors(op.Outputs(0)).Name().decode() in marked
+    counts = collections.Counter(tuple(v) for v in found.values())
+    return [[*k, n] for k, n in sorted(counts.items(), key=str)]
+
+
+def quantizer_recipe(rules):
+    """What `Quantizer.load_quantization_recipe` takes for `rules`, as export_lib.quantize_model
+    reads it (litert-torch 0.10.0): a rules file by its path, else the quantizer's own recipe
+    function of that name, called. A list is the rules themselves (a VLA recipe defined inline)."""
+    from ai_edge_quantizer import recipe as recipe_lib
+
+    if isinstance(rules, list):
+        return rules
+    if rules.endswith(".json"):
+        return rules
+    if callable(getattr(recipe_lib, rules, None)):
+        return getattr(recipe_lib, rules)()
+    raise ValueError(f"ai-edge-quantizer {versions().get('ai-edge-quantizer')} has no recipe "
+                     f"named {rules!r} (ai_edge_quantizer.recipe)")
+
+
+def generated_fully_connected(path, select, block, include=(), exclude=()):
+    """The FULLY_CONNECTED ops of the float file that a generated rule covers, chosen by weight:
+    "unaligned", a constant 2-D weight whose input dimension (shape[1]) `block` does not divide;
+    "flattening", a constant weight one of whose ops takes a 3-D input to a 2-D output. Every op
+    of a chosen weight is covered (the quantizer stops on one weight given two configurations).
+    Their scopes (the op's output tensor name, which ai-edge-quantizer matches a rule's regex
+    against, followed by ';'), the distinct weights and their shapes, and one regex matching
+    exactly those scopes. `include` and `exclude` are op scopes whose weights are added to the
+    selection or left out of it (GR00T's int4, `vla_groot`)."""
+    import re
+    from ai_edge_litert import schema_py_generated as schema
+
+    def dims(tensor):
+        return [int(x) for x in tensor.ShapeAsNumpy()] if tensor.ShapeLength() else []
+
+    uses = []
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
+        model = schema.Model.GetRootAs(buf, 0)
+        codes = [max(model.OperatorCodes(i).BuiltinCode(),
+                     model.OperatorCodes(i).DeprecatedBuiltinCode())
+                 for i in range(model.OperatorCodesLength())]
+        for g in range(model.SubgraphsLength()):
+            sub = model.Subgraphs(g)
+            for o in range(sub.OperatorsLength()):
+                op = sub.Operators(o)
+                if codes[op.OpcodeIndex()] != schema.BuiltinOperator.FULLY_CONNECTED:
+                    continue
+                if op.InputsLength() < 2 or op.Inputs(1) < 0:
+                    continue
+                weight = sub.Tensors(op.Inputs(1))
+                if weight.Buffer() <= 0 or len(dims(weight)) != 2:
+                    continue
+                uses.append({"weight": (g, op.Inputs(1)), "shape": dims(weight),
+                             "rank_in": len(dims(sub.Tensors(op.Inputs(0)))),
+                             "rank_out": len(dims(sub.Tensors(op.Outputs(0)))),
+                             "scope": sub.Tensors(op.Outputs(0)).Name().decode()})
+    if select == "unaligned":
+        chosen = {u["weight"] for u in uses if u["shape"][1] % block}
+    elif select == "single_block":
+        chosen = {u["weight"] for u in uses if u["shape"][1] == block}
+    elif select == "flattening":
+        chosen = {u["weight"] for u in uses if u["rank_in"] == 3 and u["rank_out"] == 2}
+    else:
+        raise ValueError(f"no selection named {select!r}")
+    chosen |= {u["weight"] for u in uses if u["scope"] in include}
+    chosen -= {u["weight"] for u in uses if u["scope"] in exclude}
+    ops = sorted({u["scope"] for u in uses if u["weight"] in chosen})
+    shapes = collections.Counter()
+    for key in chosen:
+        shape = next(u["shape"] for u in uses if u["weight"] == key)
+        shapes["x".join(map(str, shape))] += 1
+    regex = ("^(?:" + "|".join(re.escape(n) for n in ops) + ");$") if ops else None
+    return {"select": select, "block": block, "ops": ops, "weights": len(chosen),
+            "weight_shapes": dict(sorted(shapes.items())), "regex": regex}
+
+
+def with_generated(recipe, generated, rule):
+    """`recipe` (a rules file or a list of rules) with `rule` for the generated ops appended last:
+    ai-edge-quantizer lets a later rule override an earlier one for the ops both match."""
+    rules = json.load(open(recipe, encoding="utf-8")) if isinstance(recipe, str) else list(recipe)
+    if generated["regex"] is None:
+        return rules
+    return [*rules, {**rule, "regex": generated["regex"]}]
+
+
+def quantize(src, dst, recipe):
+    from ai_edge_quantizer import quantizer
+
+    qt = quantizer.Quantizer(str(src))
+    qt.load_quantization_recipe(recipe)
+    qt.quantize().export_model(str(dst), overwrite=True)
+
+
+'''
+
+_SMOLVLA_SCRIPT_HEAD: Final = r'''
 """Export a SmolVLA policy's sample_actions to LiteRT, quantize it per recipe, compare it."""
 import collections
 import importlib.metadata
@@ -1874,37 +2157,9 @@ def apply_patches(model):
     return {"conv2d_valid_padding": changed, "full_grid_embeddings": grids}
 
 
-# -- measuring -----------------------------------------------------------------------------------
+'''
 
-
-def stats(np, pairs):
-    """max and mean |Δ| over every element of `pairs` (got, reference), and the reference's
-    mean magnitude."""
-    diffs = [np.abs(g.astype(np.float64) - r.astype(np.float64)) for g, r in pairs]
-    count = sum(d.size for d in diffs)
-    return {
-        "max_abs": max(float(d.max()) for d in diffs) if diffs else 0.0,
-        "mean_abs": sum(float(d.sum()) for d in diffs) / count if count else None,
-        "reference_mean_abs": (float(np.mean([np.abs(r).mean() for _, r in pairs]))
-                               if pairs else None),
-    }
-
-
-def open_cpu(path, threads):
-    from ai_edge_litert.compiled_model import CompiledModel
-    from ai_edge_litert.hardware_accelerator import HardwareAccelerator
-    from ai_edge_litert.options import CpuOptions, Options
-
-    options = Options(hardware_accelerators=HardwareAccelerator.CPU,
-                      cpu_options=CpuOptions(num_threads=threads))
-    return CompiledModel.from_file(str(path), options=options)
-
-
-def details(entries):
-    return [{"name": n, "dtype": str(d["dtype"]), "shape": [int(x) for x in d["shape"]]}
-            for n, d in entries]
-
-
+_SMOLVLA_SCRIPT_TAIL: Final = r'''
 def parity(np, path, probes, refs, seed, action_dim, threads):
     """LiteRT on the CPU against the patched torch model on the probe inputs. The headline numbers
     are over the first `action_dim` columns, the action the policy emits; `padded` keeps them over
@@ -1954,198 +2209,6 @@ def parity(np, path, probes, refs, seed, action_dim, threads):
         "per_input": per_input,
     })
     return block
-
-
-def audit(path):
-    """Every tensor's type, the constant tensors' types and bytes, the quantized constants and the
-    operators, read from the flatbuffer itself (ai_edge_litert's generated schema)."""
-    from ai_edge_litert import schema_py_generated as schema
-
-    dtype_names = {v: k for k, v in vars(schema.TensorType).items() if not k.startswith("_")}
-    op_names = {v: k for k, v in vars(schema.BuiltinOperator).items() if not k.startswith("_")}
-    tensors, constants, nbytes = (collections.Counter() for _ in range(3))
-    quantized, blockwise, ops = (collections.Counter() for _ in range(3))
-    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
-        model = schema.Model.GetRootAs(buf, 0)
-        codes = []
-        for i in range(model.OperatorCodesLength()):
-            code = model.OperatorCodes(i)
-            builtin = max(code.BuiltinCode(), code.DeprecatedBuiltinCode())
-            if builtin == schema.BuiltinOperator.CUSTOM:
-                custom = code.CustomCode()
-                codes.append("CUSTOM:" + (custom.decode() if custom else "?"))
-            else:
-                codes.append(op_names.get(builtin, f"BUILTIN_{builtin}"))
-        subgraphs = model.SubgraphsLength()
-        for g in range(subgraphs):
-            sub = model.Subgraphs(g)
-            for t in range(sub.TensorsLength()):
-                tensor = sub.Tensors(t)
-                kind = dtype_names.get(tensor.Type(), f"TYPE_{tensor.Type()}")
-                tensors[kind] += 1
-                index = tensor.Buffer()
-                if index <= 0:
-                    continue
-                buffer = model.Buffers(index)
-                size = buffer.DataLength() or (buffer.Size() if buffer.Offset() > 1 else 0)
-                if not size:
-                    continue
-                constants[kind] += 1
-                nbytes[kind] += int(size)
-                q = tensor.Quantization()
-                if q is not None and (q.ScaleLength() > 0 or q.DetailsType() != 0):
-                    quantized[kind] += 1
-                    if q.DetailsType() == schema.QuantizationDetails.BlockwiseQuantization:
-                        blockwise[kind] += 1
-            for o in range(sub.OperatorsLength()):
-                ops[codes[sub.Operators(o).OpcodeIndex()]] += 1
-    return {"tensors_by_dtype": dict(sorted(tensors.items())),
-            "constants_by_dtype": dict(sorted(constants.items())),
-            "constant_bytes_by_dtype": dict(sorted(nbytes.items())),
-            "quantized_constants_by_dtype": dict(sorted(quantized.items())),
-            "blockwise_constants_by_dtype": dict(sorted(blockwise.items())),
-            "ops": dict(sorted(ops.items())), "operators": sum(ops.values()),
-            "subgraphs": subgraphs, "file_bytes": os.path.getsize(path)}
-
-
-def weight_audit(path, block):
-    """Every weight a FULLY_CONNECTED or EMBEDDING_LOOKUP op reads, as the file holds it, counted
-    by kind: [op, dtype, quantized, blockwise, unaligned, single_block, flattening, count]. A weight
-    read through a DEQUANTIZE is that DEQUANTIZE's constant input. `unaligned` is a 2-D weight
-    whose shape[1] `block` does not divide; `single_block` one whose shape[1] is `block`;
-    `flattening` a weight one of whose FULLY_CONNECTED ops takes a 3-D input to a 2-D output: the
-    selections `generated_fully_connected` makes on the float file."""
-    from ai_edge_litert import schema_py_generated as schema
-
-    def dims(tensor):
-        return [int(x) for x in tensor.ShapeAsNumpy()] if tensor.ShapeLength() else []
-
-    names = {v: k for k, v in vars(schema.TensorType).items() if not k.startswith("_")}
-    read_by = {schema.BuiltinOperator.FULLY_CONNECTED: "FULLY_CONNECTED",
-               schema.BuiltinOperator.EMBEDDING_LOOKUP: "EMBEDDING_LOOKUP"}
-    found = {}
-    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
-        model = schema.Model.GetRootAs(buf, 0)
-        codes = [max(model.OperatorCodes(i).BuiltinCode(),
-                     model.OperatorCodes(i).DeprecatedBuiltinCode())
-                 for i in range(model.OperatorCodesLength())]
-        for g in range(model.SubgraphsLength()):
-            sub = model.Subgraphs(g)
-            dequantized = {}
-            for o in range(sub.OperatorsLength()):
-                op = sub.Operators(o)
-                if codes[op.OpcodeIndex()] == schema.BuiltinOperator.DEQUANTIZE:
-                    dequantized[op.Outputs(0)] = op.Inputs(0)
-            for o in range(sub.OperatorsLength()):
-                op = sub.Operators(o)
-                kind = read_by.get(codes[op.OpcodeIndex()])
-                if kind is None or op.InputsLength() < 2 or op.Inputs(1) < 0:
-                    continue
-                index = dequantized.get(op.Inputs(1), op.Inputs(1))
-                weight = sub.Tensors(index)
-                if weight.Buffer() <= 0:
-                    continue
-                q = weight.Quantization()
-                quantized = q is not None and (q.ScaleLength() > 0 or q.DetailsType() != 0)
-                blockwise = bool(quantized and q.DetailsType()
-                                 == schema.QuantizationDetails.BlockwiseQuantization)
-                shape = dims(weight)
-                flattening = (kind == "FULLY_CONNECTED"
-                              and len(dims(sub.Tensors(op.Inputs(0)))) == 3
-                              and len(dims(sub.Tensors(op.Outputs(0)))) == 2)
-                entry = found.setdefault((g, index), [
-                    kind, names.get(weight.Type(), f"TYPE_{weight.Type()}"), quantized, blockwise,
-                    len(shape) == 2 and shape[1] % block != 0,
-                    len(shape) == 2 and shape[1] == block, False])
-                entry[6] = entry[6] or flattening
-    counts = collections.Counter(tuple(v) for v in found.values())
-    return [[*k, n] for k, n in sorted(counts.items(), key=str)]
-
-
-def quantizer_recipe(rules):
-    """What `Quantizer.load_quantization_recipe` takes for `rules`, as export_lib.quantize_model
-    reads it (litert-torch 0.10.0): a rules file by its path, else the quantizer's own recipe
-    function of that name, called. A list is the rules themselves (a VLA recipe defined inline)."""
-    from ai_edge_quantizer import recipe as recipe_lib
-
-    if isinstance(rules, list):
-        return rules
-    if rules.endswith(".json"):
-        return rules
-    if callable(getattr(recipe_lib, rules, None)):
-        return getattr(recipe_lib, rules)()
-    raise ValueError(f"ai-edge-quantizer {versions().get('ai-edge-quantizer')} has no recipe "
-                     f"named {rules!r} (ai_edge_quantizer.recipe)")
-
-
-def generated_fully_connected(path, select, block):
-    """The FULLY_CONNECTED ops of the float file that a generated rule covers, chosen by weight:
-    "unaligned", a constant 2-D weight whose input dimension (shape[1]) `block` does not divide;
-    "flattening", a constant weight one of whose ops takes a 3-D input to a 2-D output. Every op
-    of a chosen weight is covered (the quantizer stops on one weight given two configurations).
-    Their scopes (the op's output tensor name, which ai-edge-quantizer matches a rule's regex
-    against, followed by ';'), the distinct weights and their shapes, and one regex matching
-    exactly those scopes."""
-    import re
-    from ai_edge_litert import schema_py_generated as schema
-
-    def dims(tensor):
-        return [int(x) for x in tensor.ShapeAsNumpy()] if tensor.ShapeLength() else []
-
-    uses = []
-    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
-        model = schema.Model.GetRootAs(buf, 0)
-        codes = [max(model.OperatorCodes(i).BuiltinCode(),
-                     model.OperatorCodes(i).DeprecatedBuiltinCode())
-                 for i in range(model.OperatorCodesLength())]
-        for g in range(model.SubgraphsLength()):
-            sub = model.Subgraphs(g)
-            for o in range(sub.OperatorsLength()):
-                op = sub.Operators(o)
-                if codes[op.OpcodeIndex()] != schema.BuiltinOperator.FULLY_CONNECTED:
-                    continue
-                if op.InputsLength() < 2 or op.Inputs(1) < 0:
-                    continue
-                weight = sub.Tensors(op.Inputs(1))
-                if weight.Buffer() <= 0 or len(dims(weight)) != 2:
-                    continue
-                uses.append({"weight": (g, op.Inputs(1)), "shape": dims(weight),
-                             "rank_in": len(dims(sub.Tensors(op.Inputs(0)))),
-                             "rank_out": len(dims(sub.Tensors(op.Outputs(0)))),
-                             "scope": sub.Tensors(op.Outputs(0)).Name().decode()})
-    if select == "unaligned":
-        chosen = {u["weight"] for u in uses if u["shape"][1] % block}
-    elif select == "single_block":
-        chosen = {u["weight"] for u in uses if u["shape"][1] == block}
-    elif select == "flattening":
-        chosen = {u["weight"] for u in uses if u["rank_in"] == 3 and u["rank_out"] == 2}
-    else:
-        raise ValueError(f"no selection named {select!r}")
-    ops = sorted({u["scope"] for u in uses if u["weight"] in chosen})
-    shapes = collections.Counter()
-    for key in chosen:
-        shape = next(u["shape"] for u in uses if u["weight"] == key)
-        shapes["x".join(map(str, shape))] += 1
-    regex = ("^(?:" + "|".join(re.escape(n) for n in ops) + ");$") if ops else None
-    return {"select": select, "block": block, "ops": ops, "weights": len(chosen),
-            "weight_shapes": dict(sorted(shapes.items())), "regex": regex}
-
-
-def with_generated(recipe, generated, rule):
-    """`recipe` (a rules file or a list of rules) with `rule` for the generated ops appended last:
-    ai-edge-quantizer lets a later rule override an earlier one for the ops both match."""
-    rules = json.load(open(recipe, encoding="utf-8")) if isinstance(recipe, str) else list(recipe)
-    if generated["regex"] is None:
-        return rules
-    return [*rules, {**rule, "regex": generated["regex"]}]
-
-
-def quantize(src, dst, recipe):
-    from ai_edge_quantizer import quantizer
-
-    qt = quantizer.Quantizer(str(src))
-    qt.load_quantization_recipe(recipe)
-    qt.quantize().export_model(str(dst), overwrite=True)
 
 
 def recipe_answer(spec, entry, np, probes, refs, action_dim):
@@ -2244,3 +2307,10 @@ if __name__ == "__main__":
     with open(spec["answer"], "w", encoding="utf-8") as f:
         json.dump(answer, f)
 '''
+
+# Runs inside envs.VLA_LITERT_EXPORT. Spec: `script_spec`. Writes the answer:
+#   {"ok": true, "versions", "interface", "patches": {"effect"}, "export_seconds",
+#    "recipes": {name: {"ok": true, "parity", "dtype_audit", "seconds", "quantize_seconds"}
+#                     | {"ok": false, "phase", "reason"}}}
+#   or {"ok": false, "phase", "reason", "versions"}; exits 0 once written.
+EXPORT_SCRIPT: Final = _SMOLVLA_SCRIPT_HEAD + SCRIPT_TOOLS + _SMOLVLA_SCRIPT_TAIL

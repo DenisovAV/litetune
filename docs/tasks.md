@@ -471,8 +471,10 @@ What has and has not been measured
 
 A vision-language-action policy turns camera images, the robot's state and a language
 instruction into a chunk of actions. litetune takes LeRobot's SmolVLA (`lerobot/smolvla_base`,
-or a policy fine-tuned from it such as `lerobot/smolvla_libero`) through the same four
-commands, with no flag of its own: each stage recognises a VLA input by what it is given.
+or a policy fine-tuned from it such as `lerobot/smolvla_libero`) and LeRobot's GR00T N1.7
+(a local policy directory such as `nvidia/gr00t17-lerobot-libero_spatial-640`) through the same
+four commands, with no flag of its own: each stage recognises a VLA input, and which policy it
+is, by what it is given.
 
 ```bash
 # 1. Split a LeRobot dataset (a directory, or a Hub id) by episode, per task, seeded.
@@ -498,7 +500,9 @@ litetune verify --model conv/int8 --reference tuned --data split/split.json --sc
 the policy's own preprocessor and then through both sides with the same noise, and it reports
 mean and max |Δ| of the actions, per dimension, in normalised and in robot units, with an
 interval over episodes; this has no threshold. In closed loop, on a LIBERO split, it runs
-LeRobot's LIBERO protocol — four suites × 10 tasks × 10 episodes per side, from the same initial
+LeRobot's LIBERO protocol — four suites × 10 tasks × 10 episodes per side (for a LIBERO dataset
+that is not LeRobot's own, such as a local conversion of IPEC-COMMUNITY's, the suites its tasks
+come from), from the same initial
 states and seeds, with the cameras rendered at the size the policy's `config.json` declares and
 each episode's noise drawn from a generator seeded by its suite, task and seed, the same on both
 sides — and pairs the episodes. The task-success difference is the conversion cost
@@ -513,3 +517,15 @@ keeps a complete one in its cache and reuses it, also from another machine
 `lerobot/smolvla_libero`: [A robot policy: SmolVLA in LIBERO](../MEASUREMENTS.md#a-robot-policy-smolvla-in-libero).
 Its conditions — int4 breaks this policy, and what runs where — are under
 [SmolVLA](limitations.md#smolvla).
+
+A GR00T N1.7 policy goes the same way with three differences. `convert litertlm` writes four
+graphs per recipe (`embed`, `vision`, `llm`, `head`) and `verify` chains them in place of
+GR00T's action call, both sides loading the policy from its own weights in float32; `convert
+onnx` refuses it; and `tune` uses GR00T's own defaults (batch 32, 10,000 steps unless
+`--epochs` says otherwise), with LoRA on the action head's attention. Its runs need Linux
+x86-64 for the closed loop as SmolVLA's do, and the policy's tokenizer,
+`nvidia/Cosmos-Reason2-2B`, is fetched from the Hub, in the closed loop at one commit both sides
+use and the reference key records. What was measured, on
+`nvidia/gr00t17-lerobot-libero_spatial-640`:
+[A robot policy: GR00T N1.7 in LIBERO](../MEASUREMENTS.md#a-robot-policy-gr00t-n17-in-libero);
+its conditions are under [GR00T N1.7](limitations.md#gr00t-n17).
