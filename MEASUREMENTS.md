@@ -4871,71 +4871,69 @@ converted by `convert litertlm` into one LiteRT file per recipe and measured by 
 action` against the float policy it came from. The split is `prepare --data lerobot/libero
 --seed 0` at the dataset's commit `a1aaacb7`: 40 tasks, 1,340 training episodes, 353 held out.
 The policy was trained by LeRobot on all of `lerobot/libero`, held-out episodes included, so this
-measures conversion, not a fine-tune litetune ran. Runs of 2026-12-10 to 2026-12-12, litetune
-from a development build of this change (the manifests say 0.11.1). Conversion in the
-`vla-litert-export` environment: litert-torch 0.10.0, torch 2.14.1, ai-edge-quantizer 0.10.1,
-ai-edge-litert 2.3.0; verify with lerobot 0.7.0, torch 2.15.0, ai-edge-litert 2.3.0.
-
-The fp32 and int8 files the closed loop ran have the same sha256 as the files converted and
-verified on the Mac below. Its int4 file is an earlier recipe's, before int4 gave a weight one
-block wide int4 channelwise (`2d18a697`); the Mac's int4 below is the current recipe
-(`c9dbde96`), which has not run in LIBERO yet.
+measures conversion, not a fine-tune litetune ran. Conversion in the `vla-litert-export`
+environment: litert-torch 0.10.0, torch 2.14.1, ai-edge-quantizer 0.10.1, ai-edge-litert 2.3.0;
+verify with lerobot 0.7.0, torch 2.15.0, ai-edge-litert 2.3.0. The files' `model.tflite`
+sha256: fp32 `820bd29b`, fp16 `38f34e55`, int8 `5fd7c245`, int4 `c9dbde96` (the current int4
+recipe, with the single-block rule); fp32, fp16 and int8 are byte for byte the files verified on
+the Mac below.
 
 ### Task success in LIBERO
 
 LeRobot's LIBERO protocol, as `verify` runs it: four suites × 10 tasks × 10 episodes, 400 per
 side, from LIBERO's initial states with a hard reset, batch 1, episode *i* of each task seeded
-`0 + i`; the two cameras rendered at 256 × 256, the size the checkpoint's `config.json`
-declares. Episodes are paired by suite, task, episode and seed, and the difference is the
-paired (McNemar) one with its 95 % interval. The reference is the float policy in float32 (AMP
-and TF32 off) on CUDA, one NVIDIA A100 40 GB, in four processes of three threads with the 40
-tasks spread across them; the candidate serves `sample_actions` through ai-edge-litert's
-CompiledModel on the CPU accelerator alone, in forty processes of three threads on one 128-vCPU
-x86-64 host. Everything else
-in the loop is LeRobot's on both sides (hf-libero 0.1.5, mujoco 3.8.1), and both rendered with
-OSMesa (llvmpipe). The reference side ran once, on the GPU machine, went into litetune's reference
-cache, and was reused by all three candidate runs; each manifest's
-`closed_loop.reference_run.source` says `reused`.
+`0 + i`, each episode's flow-matching noise drawn from a generator seeded by its suite, task and
+seed, the same on both sides; the two cameras rendered at 256 × 256, the size the checkpoint's
+`config.json` declares. Episodes are paired by suite, task, episode and seed, and the difference
+is the paired (McNemar) one with its 95 % interval. Both sides ran on one 128-vCPU x86-64 host
+(2026-12-12, litetune at `054ed74`, the manifests say 0.11.2): the reference is the float policy
+in torch on the CPU in float32, in forty processes of three threads, run once and reused from
+litetune's reference cache by the other three recipes; the candidate serves `sample_actions`
+through ai-edge-litert's CompiledModel on the CPU accelerator alone, also in forty processes of
+three threads. Everything else in the loop is LeRobot's on both sides (hf-libero 0.1.5, mujoco
+3.8.1), and both rendered with OSMesa (llvmpipe).
 
 | candidate | file | task success | cost against the reference |
 |---|---|---|---|
-| Float reference | | 0.8275 ±0.0370 | |
-| fp32 | 1,579 MB | 0.8200 ±0.0377 | +0.0075 ±0.0298 *(unresolved, 37 of 400 episodes discordant)* |
-| int8 (`dynamic_wi8_flat16_afp32`) | 437 MB | 0.8500 ±0.0350 | −0.0225 ±0.0273 *(unresolved, 31)* |
-| int4 (`dynamic_wi4b32_fb8_emb8_afp32`) | 282 MB | 0.4450 ±0.0487 | +0.3825 ±0.0652 *(resolved, 177)* |
+| Float reference, torch on the CPU | | 0.8200 ±0.0377 | |
+| fp32 | 1,579 MB | 0.8175 ±0.0379 | +0.0025 ±0.0273 *(unresolved, 31 of 400 episodes discordant)* |
+| fp16 (`weight_only_wf16_fc_afp32`) | 890 MB | 0.8375 ±0.0362 | −0.0175 ±0.0273 *(unresolved, 31)* |
+| int8 (`dynamic_wi8_flat16_afp32`) | 437 MB | 0.8025 ±0.0390 | +0.0175 ±0.0298 *(unresolved, 37)* |
+| int4 (`dynamic_wi4b32_fb8_emb8_afp32`) | 282 MB | 0.4475 ±0.0487 | +0.3725 ±0.0648 *(resolved, 175)* |
 
 Per suite, successes out of 100, and in brackets the episodes only the reference / only the
 candidate completed:
 
-| suite | reference | fp32 | int8 | int4 |
-|---|---|---|---|---|
-| `libero_spatial` | 77 | 82 (2 / 7) | 81 (2 / 6) | 45 (36 / 4) |
-| `libero_object` | 93 | 89 (5 / 1) | 92 (3 / 2) | 54 (40 / 1) |
-| `libero_goal` | 88 | 85 (5 / 2) | 90 (2 / 4) | 35 (55 / 2) |
-| `libero_10` | 73 | 72 (8 / 7) | 77 (4 / 8) | 44 (34 / 5) |
+| suite | reference | fp32 | fp16 | int8 | int4 |
+|---|---|---|---|---|---|
+| `libero_spatial` | 79 | 78 (3 / 2) | 81 (2 / 4) | 78 (5 / 4) | 44 (38 / 3) |
+| `libero_object` | 92 | 92 (2 / 2) | 91 (3 / 2) | 89 (6 / 3) | 52 (42 / 2) |
+| `libero_goal` | 86 | 87 (1 / 2) | 88 (1 / 3) | 82 (4 / 0) | 35 (52 / 1) |
+| `libero_10` | 71 | 70 (10 / 9) | 75 (6 / 10) | 72 (7 / 8) | 48 (30 / 7) |
 
-- **fp32 and int8: no cost this protocol resolves.** Neither difference excludes zero; int8
-  completed more episodes than the reference, and that does not resolve either.
+- **fp32, fp16 and int8: no conversion cost this protocol resolves.**
 - **int4 breaks the policy.** It lost in every suite, and 55.5 % of its episodes ran to the
-  step limit, against 17.25 % of the reference's (fp32 18.0 %, int8 15.0 %). The file is the
-  earlier int4 recipe: the LLM's int4 rules (blocks of 32, embeddings int8) plus int8
-  channelwise for the 66 fully connected weights 32 does not divide. The current recipe also
-  writes the two weights one block wide int4 channelwise; it has not run in LIBERO yet. Its parity check at conversion, on four random inputs
-  in normalised action units, was already 2.02 max off the float graph: mean 0.148 where it was
-  converted again on the Linux GPU machine (twelve threads, the same bytes), 0.156 on the Mac
-  (one thread).
-- **verify said `passed` for all three.** No `--max-conversion-cost` was set, so the gate
-  could not be checked, and `passed` meant task success was measured on both sides. These
-  runs predate the warning this release adds: `verify` now prints a resolved cost such as
-  int4's under the status, marked `⚠ conversion cost resolved`, still without changing the
-  status ([What verify checks](docs/verify.md#what-verify-checks-and-what-litetune-checks-for-you)).
+  step limit, against 18.0 % of the reference's (fp32 18.25 %, fp16 16.25 %, int8 19.75 %).
+- **verify said `passed` for all four.** No `--max-conversion-cost` was set, so the gate could
+  not be checked; int4's manifest carries its resolved cost among the warnings, which `verify`
+  prints under the status.
+
+The same candidates against a float reference on CUDA, one NVIDIA A100 40 GB in four processes of
+three threads (2026-12-12, litetune at `6b58874`, a development build of 0.11.2 with the same
+closed-loop rules, the candidates on another 128-vCPU host): every candidate episode came out the
+same as above, and the reference succeeded in 0.8500 ±0.0350 of its episodes (per suite 82, 94,
+88, 76). Against it fp32 cost +0.0325 ±0.0225 and int8 +0.0475 ±0.0306, both resolved, fp16
++0.0125 ±0.0235, unresolved, and int4 +0.4025 ±0.0641. The 0.03 the float policy gained on CUDA
+is the device's, not the conversion's; its cause was not isolated (TF32 was off; `lerobot-eval`
+turns cuDNN's benchmark mode on, lerobot 0.7.0 scripts/lerobot_eval.py:829). `verify` now runs the reference on the candidate's device class: a candidate
+on the CPU is compared with a reference on the CPU.
 
 Offline, in the same runs, on the first 2 held-out episodes (11 action chunks, the same frames
 and noise on both sides, LiteRT on the 128-vCPU host's CPU), mean / max |Δ| of the actions in
-normalised units: fp32 6.9e-7 / 9.1e-6, int8 0.0162 / 2.03, int4 0.124 / 2.04. Offline |Δ| has
-no threshold; the closed loop is the measurement `verify` gates on. The same int8 file's largest
-difference depends on the CPU that ran it: 0.18 on the Mac's CPU on one thread (below), 2.02 and
-2.03 on the two x86-64 hosts (16 and 128 vCPUs), with means of 0.014, 0.014 and 0.016.
+normalised units: fp32 6.9e-7 / 9.1e-6, fp16 9.4e-5 / 1.2e-3, int8 0.0162 / 2.03, int4 0.126 /
+2.04. Offline |Δ| has no threshold; the closed loop is the measurement `verify` gates on. The same
+int8 file's largest difference depends on the CPU that ran it: 0.18 on the Mac's CPU on one
+thread (below), 2.02 and 2.03 on two x86-64 hosts (16 and 128 vCPUs).
 
 ### The same files on a Mac: CPU and Metal GPU
 
@@ -4971,12 +4969,14 @@ the Metal GPU").
 accelerated"), on an int8 file of the LLM path's recipe (`dynamic_wi8_afp32`); the VLA recipes'
 files were not tried there. No phone, Jetson or NPU has run a VLA file.
 
-### Rendered at 360 × 360 first
+### Earlier runs
 
 Until 2026-12-11 the closed loop rendered LIBERO at LeRobot's default, 360 × 360, not the
 256 × 256 the checkpoint declares; `lerobot-eval` compares a channels-first camera by its channels
-only, so nothing refused it. The same three files, the reference on one NVIDIA T4, the candidate
-on 16 vCPUs, both rendered by llvmpipe:
+only, so nothing refused it. Those runs, and one at 256 × 256 the day after with the reference on
+an A100 (0.8275; fp32 0.8200, int8 0.8500, the earlier int4 0.4450), also drew the noise once per
+process rather than per episode, and the int4 file was the earlier recipe (`2d18a697`). At
+360 × 360, the reference on one NVIDIA T4, the candidate on 16 vCPUs, both rendered by llvmpipe:
 
 | candidate | task success | cost against the reference |
 |---|---|---|
@@ -4985,27 +4985,19 @@ on 16 vCPUs, both rendered by llvmpipe:
 | int8 | 0.8225 | +0.0150 ±0.0339 *(unresolved, 48)* |
 | int4 | 0.4425 | +0.3950 ±0.0668 *(resolved, 186)* |
 
-The float reference ran once per recipe there, three times, and gave the same 400 outcomes each
-time. The verdicts did not change with the camera size; the numbers above that table are the
-ones at the declared size.
+The float reference on CUDA ran once per recipe there, three times, and gave the same 400
+outcomes each time.
 
 ### Limitations carried by these numbers
 
 - One policy, one benchmark, one seed per episode; LIBERO's own task set, not held-out
   episodes of the training data.
-- The reference ran on CUDA and the candidate on a CPU, so each cost includes the difference
-  between the two devices' arithmetic as well as the conversion; no float-against-float control
-  was run. A paired episode diverges after the first differing action, so the pairing is on the
-  start state, not on the trajectory.
-- The reused reference was made in another run on another machine: a float policy on CUDA can
-  give different episodes from one run to the next, and the candidates' random draws are not the
-  reference's.
-- These runs drew the policies' flow-matching noise from each process's own generator, seeded
-  once per process, so an episode's noise depended on which episodes its process ran before it,
-  and the reference and the candidate, packed differently, did not draw the same noise for the
-  same episode. `verify` now draws it per episode, from the episode's suite, task and seed, the
-  same on both sides; these numbers were not taken that way. The start states and seeds were the
-  same on both sides.
+- Both sides ran on the CPU, the reference in torch and the candidate in LiteRT, so each cost
+  holds the two runtimes' arithmetic as well as the conversion; on CUDA the same reference
+  succeeded in 0.03 more of its episodes. A paired episode diverges after the first differing
+  action, so the pairing is on the start state, not on the trajectory.
+- The reference ran once and was reused for the other recipes: a float policy can give
+  different episodes from one run to the next.
 
 ## A robot policy: GR00T N1.7 in LIBERO
 
@@ -5051,7 +5043,10 @@ six processes of five threads, int8 and int4 in ten of three). Both sides render
 
 No recipe has a conversion cost this protocol resolves; with 100 episodes a side, the interval is about
 ±0.05. fp16 has not run in closed loop. `verify` said `passed` for all three: no
-`--max-conversion-cost` was set.
+`--max-conversion-cost` was set. These runs compare CPU candidates with a reference on CUDA,
+which `verify` no longer does: it runs the reference on the candidate's device class, and on
+SmolVLA the same CPU candidates' reference succeeded in 0.8500 of its episodes on CUDA and
+0.8200 on the CPU.
 
 ### The graphs, offline
 

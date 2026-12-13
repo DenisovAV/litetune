@@ -529,7 +529,11 @@ cgroup limit, whichever is lower. GR00T's processor model (`nvidia/Cosmos-Reason
 LeRobot fetches from the Hub by name) is resolved to one commit by the listing, built from that
 commit on both sides (`groot_pin_processor`) and recorded in the reference key. Each side reports
 how many noise draws went through the per-episode sampler, and a side that reports none fails the
-closed loop.
+closed loop. The reference runs on the candidate's device class (`reference_device_for`): the
+CPU for a CPU candidate, CUDA for a GPU one, and a cached reference from the other class is not
+reused. On SmolVLA the same CPU candidates met a float reference that succeeded in 0.8500 of
+400 episodes on an A100 and 0.8200 on the CPU, which turned fp32's and int8's costs from resolved
+to unresolved; the cause was not isolated (TF32 off, cuDNN benchmark mode on).
 
 The closed loop ran on 2026-12-11, libero_spatial, 100 episodes per side, the reference on an A100
 and the candidates on a 32-vCPU host: fp32, int8 and int4 cost nothing that resolves

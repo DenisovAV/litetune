@@ -72,12 +72,12 @@ class RobotModels extends StatelessComponent {
   /// What the runs behind the card covered: the sides and the runtimes, no
   /// score.
   static const summary =
-      "SmolVLA's fp32, int8 and int4 LiteRT files were compared with the "
-      'float policy in LIBERO, the float policy on a CUDA GPU and the files on '
-      "an x86 host's CPU, and offline on recorded frames on a Mac's CPU and "
-      "GPU, with an fp16 file there too. GR00T N1.7's fp32, int8 and int4 "
-      'graphs were compared the same way in LIBERO on one suite with the graphs '
-      "on a CPU, and all four recipes offline on a Mac's CPU and GPU. ";
+      "SmolVLA's fp32, fp16, int8 and int4 LiteRT files were compared with "
+      "the float policy in LIBERO, both on an x86 host's CPU, and offline on "
+      "recorded frames on a Mac's CPU and GPU. GR00T N1.7's fp32, int8 and "
+      'int4 graphs were compared in LIBERO on one suite, the float policy on a '
+      "CUDA GPU and the graphs on a CPU, and all four recipes offline on a "
+      "Mac's CPU and GPU. ";
 
   @override
   Component build(BuildContext context) {

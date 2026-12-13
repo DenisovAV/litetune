@@ -337,13 +337,11 @@ records no call format, so a tool call's completion is trained as written.
 
 ## SmolVLA
 
-- **int4 breaks `lerobot/smolvla_libero`.** In LIBERO its task success fell from 0.8275 to
-  0.4450, a cost of +0.3825 ±0.0652 that resolves, in every suite
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#a-robot-policy-smolvla-in-libero)). That was the earlier
-  int4 file; the current recipe writes two weights one block wide int4 channelwise instead of in
-  blocks, and has not run in LIBERO yet. fp32 and int8 cost
-  nothing that resolves there; fp16 has not run in closed loop. `verify` prints a resolved cost
-  under the status and, without `--max-conversion-cost`, still says `passed`.
+- **int4 breaks `lerobot/smolvla_libero`.** In LIBERO its task success fell from 0.8200 to
+  0.4475 against a float reference on the CPU, a cost of +0.3725 ±0.0648 that resolves, in every
+  suite ([MEASUREMENTS.md](../MEASUREMENTS.md#a-robot-policy-smolvla-in-libero)). fp32, fp16 and
+  int8 cost nothing that resolves there. `verify` prints a resolved cost under the status and,
+  without `--max-conversion-cost`, still says `passed`.
 - **Task success is measured in LIBERO only, on Linux x86-64.** The closed loop runs LeRobot's
   LIBERO environment, which is Linux-only; on another host, or for a dataset that is not
   LIBERO, `verify` reports the offline action difference and ends `unmeasured`. Offline |Δ| has
@@ -352,13 +350,13 @@ records no call format, so a tool call's completion is trained as written.
   `lerobot/smolvla_libero`'s, which LeRobot trained on all of `lerobot/libero`, the held-out
   episodes included. `tune` has run, LoRA and merged, as a check of the pipeline, and no policy
   `tune` wrote has been measured in closed loop.
-- **The reference and the candidate run on different devices** when the machine has a GPU: the
-  float policy on CUDA, the converted one on the CPU or the GPU `--backend` names. Each cost
-  includes that difference; the manifest says so.
+- **The reference runs on the candidate's device class.** A candidate on the CPU (or an NPU) is
+  compared with the float policy on the CPU, one on the GPU with the float policy on CUDA, and a
+  cached reference from the other class is not reused. On SmolVLA the float policy succeeded in
+  0.8500 of its LIBERO episodes on an A100 and 0.8200 on the CPU, against the same CPU candidates.
 - **Where each file runs.** fp32, fp16 and int8 run fully on a Mac's Metal GPU and on the CPU;
   so does int4, on the GPU with constant tensor sharing, which `verify` turns on itself for a file
-  whose embedding table is int8; the current int4 file has not run in LIBERO yet, only the
-  earlier one. `--backend npu` on a Mac was
+  whose embedding table is int8. `--backend npu` on a Mac was
   refused by the runtime for an int8 file of the LLM path's recipe; the VLA recipes' files were
   not tried there. An ONNX folder runs on ONNX Runtime's CPU execution provider
   only, and no ONNX folder has finished a closed loop: both runs tried ended when the reference
@@ -366,12 +364,12 @@ records no call format, so a tool call's completion is trained as written.
 
 ## GR00T N1.7
 
-- **One policy, one suite, measured before two of this release's verify rules.**
+- **One policy, one suite, measured before three of this release's verify rules.**
   `nvidia/gr00t17-lerobot-libero_spatial-640`'s fp32, int8 and int4 graphs cost nothing that
   resolves on 100 LIBERO-Spatial episodes per side
   ([MEASUREMENTS.md](../MEASUREMENTS.md#a-robot-policy-gr00t-n17-in-libero)); fp16 has run
   offline only. Those runs drew the flow-matching noise once per process, not per episode as
-  `verify` now does, and NVIDIA trained the checkpoint on every episode of the data the split was
+  `verify` now does, compared the CPU candidates with a reference on CUDA, and NVIDIA trained the checkpoint on every episode of the data the split was
   cut from, so the held-out frames are not unseen.
 - **GPU offline only; no NPU.** All four recipes run fully on a Mac's Metal GPU offline, int4
   only with the constant tensor sharing `verify` turns on itself

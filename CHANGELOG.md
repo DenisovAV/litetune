@@ -5,6 +5,7 @@ Newest first. Full notes for each release are on
 
 ## Unreleased
 - NVIDIA's GR00T N1.7 robot policy (LeRobot's `groot`) through `convert litertlm` (four LiteRT graphs per recipe, fp32, fp16, int8 and int4) and `verify --scorer action` (actions offline, task success in LIBERO's simulator on Linux x86-64); `tune` takes it with GR00T's defaults and has not been run on it yet (#PR).
+- `verify --scorer action` runs the LIBERO closed loop's float reference on the candidate's device class, the CPU for a CPU candidate and CUDA for a GPU one, and reuses a cached reference only from that class (#PR).
 - `verify --scorer action` sizes the closed loop's processes by a container's memory limit where one is set, not the host's memory (#PR).
 - `verify --scorer action` reads a LIBERO dataset whose cameras are `image` and `wrist_image` as LIBERO and runs the LIBERO suites its tasks come from (#PR).
 - `convert litertlm --recipe int4` (and `dynamic_wi4b32_afp32`) now computes the int4 weights with GPTQ, calibrated on the training split `tune` recorded or on `--calibration-data`, and checks the bundle holds them; without calibration rows it rounds to nearest as before and says why (#176).
