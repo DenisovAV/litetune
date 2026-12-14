@@ -305,7 +305,8 @@ class LlmModels extends StatelessComponent {
       what:
           '350M parameters, text only, from Liquid AI: 6 attention layers '
           'between 10 short convolutions. It takes LiteRT-LM\'s LFM2 template, '
-          'LoRA reaches its eight linear projections, and a LoRA '
+          'edited to write a conversation as the checkpoint\'s own does, LoRA '
+          'reaches its eight linear projections, and a LoRA '
           'file on a shared base its attention only.',
       hubId: 'LiquidAI/LFM2.5-350M',
       revision: '9921cd4d',
@@ -337,7 +338,8 @@ class LlmModels extends StatelessComponent {
       what:
           '742M parameters, text only, from Liquid AI\'s LFM2 line: 6 '
           'attention layers between 10 short convolutions. Its bundle carries '
-          'LiteRT-LM\'s LFM2 template.',
+          'LiteRT-LM\'s LFM2 template, edited to write a conversation as the '
+          'checkpoint\'s own does.',
       hubId: 'LiquidAI/LFM2-700M',
       revision: '86f49fc9',
       anchor: _lfm,
