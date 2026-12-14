@@ -100,10 +100,11 @@ class CallFormat:
     the block between them, as LiteRT-LM's `SyntaxType` does: `fc` is
     `ParseFcExpression`'s, the one both formats here use, read by
     `_whole_call` and written by `prepare.render_call`; a family whose runtime
-    reads another syntax (`json`, `python`) needs a reader and a writer of its
-    own registered for it (`BLOCK_READERS`, and `prepare`'s writers) before a
-    format naming it can be read. `escape` is the spelling an `fc` string is
-    trained in, one of `ESCAPE_SPELLINGS`, which its lexer reads alike.
+    reads another syntax (`json`, `python`, `regex`) needs a reader of its own in
+    `BLOCK_READERS`, and `prepare.render_call` a writer for it, before a format
+    naming it can be read or trained: `render_call` refuses one it has none for.
+    `escape` is the spelling an `fc` string is trained in, one of
+    `ESCAPE_SPELLINGS`, which its lexer reads alike.
     """
 
     name: str

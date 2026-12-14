@@ -5487,21 +5487,27 @@ def test_the_shadowable_list_names_every_package_the_source_imports():
 
 def test_the_references_budget_grows_with_its_prompts(monkeypatch):
     """A fixed hour ended a measured reference unfinished: tuned Gemma 4 E2B on a
-    CPU, 368 of 640 prompts in 3600 s."""
+    CPU, 368 of 640 prompts in 3600 s. On cuda the fixed budget stands."""
+    from conftest import probe_answer
+
     from litetune.evaluate import REFERENCE_PROMPT_TIMEOUT_S
 
-    budgets = []
+    _ready_env()
+    for device, expected in (("cpu", 5 + 3 * REFERENCE_PROMPT_TIMEOUT_S), ("cuda", 5)):
+        budgets = []
 
-    def times_out(self, args, timeout=3600, **kwargs):
-        if args[:2] == ["python", "-c"]:
-            return subprocess.CompletedProcess(args, 1, stdout="", stderr="no probe here")
-        budgets.append(timeout)
-        raise subprocess.TimeoutExpired(cmd=args, timeout=timeout)
+        def times_out(self, args, timeout=3600, device=device, budgets=budgets, **kwargs):
+            if args[:2] == ["python", "-c"]:
+                return subprocess.CompletedProcess(
+                    args, 0, probe_answer(device, device_count=int(device == "cuda")), ""
+                )
+            budgets.append(timeout)
+            raise subprocess.TimeoutExpired(cmd=args, timeout=timeout)
 
-    monkeypatch.setattr(envs.StageEnv, "run", times_out)
-    gens = HuggingFaceBackend(model="org/model", auto_provision=False, timeout_s=5).generate(
-        ["a", "b", "c"]
-    )
+        monkeypatch.setattr(envs.StageEnv, "run", times_out)
+        gens = HuggingFaceBackend(model="org/model", auto_provision=False, timeout_s=5).generate(
+            ["a", "b", "c"]
+        )
 
-    assert budgets == [5 + 3 * REFERENCE_PROMPT_TIMEOUT_S]
-    assert f"no result after {5 + 3 * REFERENCE_PROMPT_TIMEOUT_S}s" in gens[0].harness_error
+        assert budgets[-1] == expected, device
+        assert f"no result after {expected}s" in gens[0].harness_error

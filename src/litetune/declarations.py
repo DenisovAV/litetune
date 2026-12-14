@@ -74,7 +74,8 @@ def read_declarations(path: Path, wire: str | None = None) -> tuple[list[Any], s
     is the call format of the family the declarations are rendered for
     (`metrics.CALL_FORMATS`); Gemma 4's template writes them in markers of its
     own, which a string in them then cannot carry (`GEMMA4_DECLARATION_TEXT`), in
-    place of FunctionGemma's (`DECLARATION_TEXT`), which Gemma 4's renders as text.
+    place of FunctionGemma's (`DECLARATION_TEXT`), whose markers Gemma 4's
+    template does not write.
     """
     try:
         raw = Path(path).read_bytes()
@@ -345,8 +346,9 @@ DECLARATION_TEXT = {
 }
 
 # The same for Gemma 4, whose chat template -- the checkpoint's own and the one
-# its tool-path bundle carries (`models.GEMMA4_TOOL_TEMPLATE`) -- writes every
-# string of a declaration between `<|"|>` markers, each declaration between
+# its tool-path bundle carries (`models.GEMMA4_TOOL_TEMPLATE`) -- writes a
+# declaration's string values between `<|"|>` markers (its keys bare), each
+# declaration between
 # `<|tool>` and `<tool|>`, and the system turn they are in between `<|turn>` and
 # `<turn|>`.
 GEMMA4_DECLARATION_TEXT = {

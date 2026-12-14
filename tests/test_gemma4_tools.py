@@ -793,3 +793,13 @@ def test_a_call_format_of_another_syntax_is_not_read_or_written_as_fc(monkeypatc
         runtime_calls('<tool_call>{"name": "f"}</tool_call>', "jsonish")
     with pytest.raises(ValueError, match="writes no 'json' call"):
         render_call(ToolCall("f", {}), "jsonish")
+
+
+def test_an_unreadable_record_of_a_gemma4_checkpoint_is_refused_not_given_a_template(tmp_path):
+    """The record says whether the checkpoint was trained with declarations, which
+    decides its template; read as absent, a tool-trained one would get the usual."""
+    ckpt = _checkpoint(tmp_path, None)
+    (ckpt / models.PROVENANCE_NAME).write_text("{not json", encoding="utf-8")
+
+    with pytest.raises(models.FlagRefused, match="cannot be read"):
+        ExportRequest(model=str(ckpt), output_dir=tmp_path / "out", recipes=["none"])

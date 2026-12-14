@@ -621,7 +621,7 @@ def _refuse_adapter_delivery(
         reason = f"{rules.lora_mlp_refused}; train with --adapter-targets attention"
     elif request.declarations is not None and rules.tool_path_template is not None:
         # The base with slots is one bundle for every adapter, exported without a
-        # training record (`convert litertlm --for-base`), so it carries the
+        # training record (`convert litertlm --lora-slots`), so it carries the
         # family's usual template, not the one a merged checkpoint trained with
         # declarations gets (`export._recorded_tool_template`).
         reason = (

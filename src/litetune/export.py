@@ -1034,8 +1034,15 @@ def _recorded_tool_template(model: str) -> str | None:
         return None
     try:
         read = models.read_training_record(model)
-    except (OSError, ValueError):
-        return None
+    except (OSError, ValueError) as exc:
+        # Whether it was trained with declarations decides the template, and the
+        # usual one would serve such a checkpoint a prompt it was not trained on.
+        raise models.FlagRefused(
+            f"{model}: its {models.PROVENANCE_NAME} cannot be read ({exc}), and for "
+            f"{rules.family} it says whether the checkpoint was trained with tool declarations, "
+            f"which decides the chat template its bundle carries ({rules.tool_path_template} "
+            "or the family's usual one). Rewrite the file as `tune` wrote it"
+        ) from exc
     if read is None:
         return None
     record = read[0]

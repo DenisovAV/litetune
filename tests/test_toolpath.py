@@ -2579,3 +2579,8 @@ def test_a_tool_path_runs_budget_grows_with_its_prompts():
         _probe(env, "cpu").observe(["x"] * 640, constrained=False)
 
     assert budgets == [5 + toolpath.TOOL_PATH_PROMPT_TIMEOUT_S * 640]
+    # Not on a GPU, where an engine with no usable GPU answers nothing.
+    budgets.clear()
+    with pytest.raises(toolpath.ToolPathError):
+        _probe(env, "gpu").observe(["x"] * 640, constrained=False)
+    assert budgets == [5]

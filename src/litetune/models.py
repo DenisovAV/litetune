@@ -865,7 +865,9 @@ writes none; so a model trained on the one would be served the other. This
 one renders a prompt with declarations, and a call turn, as the checkpoint's
 own does (tests/test_gemma4_tools.py, on google/gemma-4-E2B-it's template). The
 edit makes it print `bos_token` first, as the checkpoint's own does: without it
-the exporter writes no start token, and the runtime then sent every prompt
+the exporter writes no start token (it writes one where plain tokenization or the
+template puts the BOS first: `_tokenizer_prepends_bos`, litert-torch-nightly
+0.10.0.dev20260926), and the runtime then sent every prompt
 without the BOS the model was trained after (measured 2026-12-14: 587 tokens
 where the reference rendered 588, differing at position 0, on 640 of 640).
 """
@@ -1649,8 +1651,9 @@ _TOOL_PATH_REASON = (
     "its calls spell a string between `<escape>` markers and a number, a boolean or a null bare: "
     "`call:name{who:<escape>ann<escape>,n:3}`. Both were read from the runtime -- the declaration "
     "turn measured against a bundle through the Python API, the call spelling from LiteRT-LM's "
-    "own goldens -- not from the model card. Only the families whose tool path has been measured "
-    "record one; every other entry records none rather than a guess"
+    "own goldens -- not from the model card. A family records a call format where its tool path "
+    "was measured, or where its chat template is a measured one's byte for byte; every other "
+    "entry records none rather than a guess"
 )
 
 # Sourced from LiteRT-LM v0.20.0. `Gemma4DataProcessor` does not override
@@ -1699,9 +1702,9 @@ _GEMMA4_STOP_REASON = (
     "reference generations stopped on their own and ended there. Neither marker was in "
     "`metrics.TERMINATORS`, so every Gemma 4 generation ended in one scoring did not recognise "
     "and a 600-row `verify` refused the comparison outright: 600 of 600 reference generations "
-    "did not end in a terminator it knew. 50 is `<|tool_response>`, which the chat template uses "
-    "to open a tool-response turn; it is declared because the model's own eos set names it, not "
-    "because a generation stopping there has been observed here"
+    "did not end in a terminator it knew. 50 is `<|tool_response>`, which the chat template "
+    "writes after a tool call; on the tool path all 640 reference generations of a tuned E2B "
+    "ended there (2026-12-14, MEASUREMENTS.md)"
 )
 
 _GEMMA3_TEXT_AMBIGUOUS = (

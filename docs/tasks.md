@@ -121,9 +121,11 @@ Gemma 4, because the shared base a LoRA file runs on carries the usual template.
 E4B's chat template is E2B's byte for byte; only E2B has been measured
 ([MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-e2b-through-the-runtimes-tool-path)).
 Gemma 4's repository ships no `tokenizer.model`, so its bundle carries a Hugging Face
-tokenizer, and LiteRT-LM 0.20.0 builds its tool-call grammar from a SentencePiece one
-only: `verify` reports the grammar-on mode as not measured, and an app that turns
-constrained decoding on gets the grammar-off decoding `verify` measured.
+tokenizer, and LiteRT-LM 0.20.0 as its default build compiles it (the PyPI wheel `verify`
+runs) builds its tool-call grammar from a SentencePiece one only: `verify` reports the
+grammar-on mode as not measured, and on that build an app that turns constrained decoding
+on gets the grammar-off decoding `verify` measured. A build with LiteRT-LM's LLGuidance
+constraints instead builds the grammar from any tokenizer; none was measured here.
 
 **The order of its keys is settled for you.** FunctionGemma's runtime prints a
 declaration's keys in the order it is given; FunctionGemma's own chat template
@@ -151,6 +153,10 @@ carry back:
 - a description, an enum value or a property name holding `<escape>`, a
   declaration marker or a turn marker, which would end the declaration it is
   written in — for Gemma 4, `<|"|>`, `<|tool>`, `<tool|>`, `<|turn>` or `<turn|>`.
+
+These rules were measured on FunctionGemma's two renderers and are applied to
+Gemma 4's unchanged, though both of its renderers are templates and print some of what
+FunctionGemma's do not, `nullable` among them.
 
 Some are capability you give up — `nullable`, the reserved names, `enum` on a
 number, and OpenAI's strict mode; the rest you fix by writing the file
@@ -200,7 +206,7 @@ with no `schema`) in `runtime_rendered` without
 `--declarations`: their descriptions and types are your application's contract
 and cannot be read off the targets. `--declarations` for a `runtime_rendered`
 split of a family whose runtime litetune does not record as rendering them. A
-call target for a family whose call format litetune has not measured:
+call target for a family whose call format litetune does not record:
 supply each row's `completion` instead. In `tune`, a row with a target and no
 completion — run `prepare`, which writes it — and a call row whose completion
 the runtime would not read as exactly its target's call, with the target's

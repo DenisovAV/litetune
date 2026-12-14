@@ -421,8 +421,10 @@ def render_call(call: ToolCall, wire: str | None = None) -> str:
     what a format changes is the markers around the call and the escape around a
     string -- FunctionGemma's `<start_function_call>` and `<escape>`, Gemma 4's
     `<|tool_call>` and `<|"|>`, which its chat template writes a call in. The
-    rules below were measured on FunctionGemma and hold for both, because they
-    are the runtime's parser's and grammar's, not the model's.
+    rules below were measured on FunctionGemma; what the runtime's parser reads
+    back holds for both, since Gemma 4's replies go through the same `fc` parser
+    (`gemma4_data_processor.cc`), while the grammar's hold on argument order has
+    been measured on FunctionGemma alone.
 
     The inverse of `metrics.parse_call`, and it has to stay one: the completion
     a model is trained to emit must be byte-identical to the string the scorer
@@ -529,7 +531,7 @@ def _render_argument(key: str, value: Any, fmt: CallFormat) -> str:
         return f"{key}:{_render_number(key, value)}"
     raise ValueError(
         f"the argument {key!r} is a {type(value).__name__}: the runtime's parser reads a list or "
-        "an object (AntlrFcParser.g4), and how FunctionGemma writes one, and what its constrained "
+        "an object (AntlrFcParser.g4), and how the model writes one, and what its constrained "
         "decoding allows, has not been measured here. Supply the row's 'completion' text instead, "
         "which is taken as written"
     )

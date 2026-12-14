@@ -245,7 +245,8 @@
   a GPU split on the text path first runs one prompt within one prompt's
   budget and stops there if it gets no answer or names a software adapter.
   The tool path has no such
-  check yet: there each decoding mode waits out its own budget, an hour.
+  check yet: there each decoding mode waits out its own budget, an hour on a GPU
+  (on the CPU an hour and 30 seconds a prompt).
 - **The tool-calling NPU number is 20 rows on one SoC, on a bundle built by hand.**
   `verify --backend npu` has since measured generation bundles of four families on
   600 rows each ([the NPU section](formats.md#measuring-it-on-the-phone-verify---backend-npu)).
