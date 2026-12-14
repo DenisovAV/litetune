@@ -2,11 +2,12 @@
 
 The reference side of an LLM `verify` does not depend on the candidate: every bundle made from
 one checkpoint is compared against the same greedy generations of that checkpoint over the same
-rows. A complete reference run is written to `reference_cache_dir()` under a key of everything
-the generation script is given or reads (`reference_key_fields`), and a later run with the same
-key takes its generations instead of starting the script again. An entry that cannot be read, or
-that was written for other key fields, is not used and is replaced by the next complete run.
-Nothing in the cache is deleted here.
+rows. A complete reference run is written to `reference_cache_dir()` under a key of what the
+generation script is given, the files it reads, the environment it runs in and the host it runs
+on (`reference_key_fields`), and a later run with the same key takes its generations instead of
+starting the script again. An entry that cannot be read, or that was written for other key
+fields, is not used and is replaced by the next complete run. Nothing in the cache is deleted
+here: delete an entry, or point LITETUNE_CACHE_DIR elsewhere, to run the reference again.
 """
 
 from __future__ import annotations
@@ -36,8 +37,11 @@ CACHE_FOLDER = "llm-reference"
 KEY_VERSION = 1
 
 # Variables a stage process inherits that can change torch's arithmetic or where it runs: the
-# thread counts of its CPU math libraries, which GPUs CUDA sees, cuBLAS's workspace, the TF32
-# overrides, and the MPS fallback to the CPU. Read in the parent, which passes its environment on
+# thread counts of its CPU math libraries, the instruction sets oneDNN and MKL may use and MKL's
+# reproducibility mode, which GPUs CUDA sees, cuBLAS's workspace, the TF32 overrides, and the MPS
+# fallback to the CPU; and the MPS watermark ratios, which `devices.prepare_mps` validates and
+# budgets only when the reference runs, so a different setting is a different key and runs it.
+# Read in the parent, which passes its environment on
 # (`envs.StageEnv.run`).
 KEYED_VARIABLES = (
     "OMP_NUM_THREADS",
@@ -46,11 +50,16 @@ KEYED_VARIABLES = (
     "VECLIB_MAXIMUM_THREADS",
     "ATEN_CPU_CAPABILITY",
     "ONEDNN_DEFAULT_FPMATH_MODE",
+    "ONEDNN_MAX_CPU_ISA",
+    "DNNL_MAX_CPU_ISA",
+    "MKL_CBWR",
     "CUDA_VISIBLE_DEVICES",
     "CUBLAS_WORKSPACE_CONFIG",
     "NVIDIA_TF32_OVERRIDE",
     "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE",
     "PYTORCH_ENABLE_MPS_FALLBACK",
+    "PYTORCH_MPS_HIGH_WATERMARK_RATIO",
+    "PYTORCH_MPS_LOW_WATERMARK_RATIO",
 )
 
 # A folder `from_pretrained` reads an adapter from loads its base weights from wherever
@@ -70,11 +79,19 @@ def reference_cache_dir() -> Path:
 
 
 def checkpoint_digests(model: str) -> dict[str, str]:
-    """The digest of every file at the top of the checkpoint folder, by name: the folder
-    `from_pretrained` reads weights, config, generation config, tokenizer, chat template and
-    processor files from. Names starting with a dot are left out. Raises `NotCacheable` for a
-    reference that is not a local folder (a hub name resolves to whatever the hub serves that
-    day) and for an adapter folder."""
+    """The digest of every file in the checkpoint folder and its subfolders, by its path
+    relative to the folder in posix form: what `from_pretrained` reads weights, config,
+    generation config, tokenizer, chat templates and processor files from, including a
+    subfolder such as `additional_chat_templates/` (transformers 5.16.1 `utils/hub.py`
+    `CHAT_TEMPLATE_DIR`). Files and folders whose names start with a dot are left out.
+
+    Symbolic links are followed, to files and to folders, and the digest is of what they point
+    at: that is what `from_pretrained` reads (a hub snapshot folder is links into its blobs). A
+    folder reached twice through links is walked once; a link that points nowhere raises
+    `OSError`, which leaves the run uncached.
+
+    Raises `NotCacheable` for a reference that is not a local folder (a hub name resolves to
+    whatever the hub serves that day) and for an adapter folder."""
     folder = Path(model)
     if not folder.is_dir():
         raise NotCacheable(
@@ -84,14 +101,78 @@ def checkpoint_digests(model: str) -> dict[str, str]:
         raise NotCacheable(
             f"the reference folder holds {ADAPTER_CONFIG}, whose base weights are not in the folder"
         )
-    digests = {
-        entry.name: hash_file(entry)
-        for entry in sorted(folder.iterdir(), key=lambda p: p.name)
-        if entry.is_file() and not entry.name.startswith(".")
-    }
+    digests: dict[str, str] = {}
+    walked: set[str] = set()
+
+    def walk(directory: Path, prefix: str) -> None:
+        real = os.path.realpath(directory)
+        if real in walked:
+            return
+        walked.add(real)
+        for entry in sorted(directory.iterdir(), key=lambda p: p.name):
+            if entry.name.startswith("."):
+                continue
+            name = f"{prefix}{entry.name}"
+            if entry.is_dir():
+                walk(entry, f"{name}/")
+            else:
+                digests[name] = hash_file(entry)
+
+    walk(folder, "")
     if not digests:
         raise NotCacheable(f"the reference folder {model!r} holds no files")
-    return digests
+    return dict(sorted(digests.items()))
+
+
+def installed_distributions(env_path: Path) -> list[str]:
+    """The distributions installed in a stage environment, as their `.dist-info` folder names
+    (name and version, `torch-2.5.1.dist-info`), sorted: what the environment's pins resolved
+    to, including what they did not pin (tokenizers, jinja2, safetensors, numpy). Read from its
+    `site-packages` (`lib/python*/` on Linux and macOS, `Lib/` on Windows). Raises
+    `NotCacheable` when none can be found."""
+    found = sorted(
+        {
+            entry.name
+            for site in [
+                *env_path.glob("lib/python*/site-packages"),
+                env_path / "Lib" / "site-packages",
+            ]
+            if site.is_dir()
+            for entry in site.iterdir()
+            if entry.name.endswith(".dist-info")
+        }
+    )
+    if not found:
+        raise NotCacheable(
+            f"the installed distributions of the environment at {env_path} could not be read"
+        )
+    return found
+
+
+def require_host_facts(
+    device: str,
+    host: Mapping[str, Any] | None,
+    cpu: Mapping[str, Any],
+    gpus: Sequence[str] | None,
+) -> None:
+    """Raise `NotCacheable` when a host fact the key needs could not be read: keying on a
+    missing fact would let two hosts that differ in it share an entry. The probe's record of
+    the operating system and machine; the CPU's model and count; on macOS (as the probe names
+    it) the chip; on CUDA, the GPUs."""
+    missing = []
+    if host is None or not host.get("os") or not host.get("machine"):
+        missing.append("the operating system and machine")
+    elif host.get("os") == "Darwin" and not host.get("chip"):
+        missing.append("this Mac's chip")
+    models = cpu.get("models")
+    if not cpu.get("count") or not models or any(not m for m in models):
+        missing.append("the CPU's model and count")
+    if device == "cuda" and not gpus:
+        missing.append("the GPUs (nvidia-smi gave no answer)")
+    if missing:
+        raise NotCacheable(
+            f"{' and '.join(missing)} could not be read, so the host is not identified"
+        )
 
 
 def _sha256_json(value: Any) -> str:
@@ -158,6 +239,7 @@ def reference_key_fields(
     inputs: Mapping[str, Any],
     env_name: str,
     env_identity: str,
+    distributions: Sequence[str],
     device: str,
     host: Mapping[str, Any] | None,
     cpu: Mapping[str, Any] | None,
@@ -165,19 +247,22 @@ def reference_key_fields(
     hostname: str,
     variables: Mapping[str, str | None],
 ) -> dict[str, Any]:
-    """Everything that decides the reference's generations, as a JSON object.
+    """The reference's key fields, as a JSON object.
 
     The generation script's text (its dtype, greedy decoding and the generation-config handling
-    are in it); every file of the checkpoint by digest (weights, `generation_config.json` with
-    its repetition penalty, tokenizer and chat template); what the script is given (`inputs`:
-    the prompts, max tokens, whether the chat template is applied, the declarations, the
-    attention implementation, and for pictures or audio their digests, the template and the
-    budgets), by digest; the stage environment's name and identity (`envs.StageEnv.identity`:
-    its Python version and pinned requirements, torch and transformers among them); the device
-    the probe chose; the host
-    (operating system, its version, machine, chip, the CPU model and count, the GPUs and their
-    driver, the host name); the variables in `KEYED_VARIABLES`; litetune's version and
-    `KEY_VERSION`."""
+    are in it); every file of the checkpoint folder by digest (`checkpoint_digests`: weights,
+    `generation_config.json` with its repetition penalty, tokenizer, chat templates); what the
+    script is given (`inputs`: the prompts, max tokens, whether the chat template is applied,
+    the declarations, the attention implementation, and for pictures or audio their digests,
+    the template and the budgets), by digest; the stage environment's name, identity
+    (`envs.StageEnv.identity`: its Python version and pinned requirements) and installed
+    distributions (`installed_distributions`); the device the probe chose; the host (operating
+    system, its version, machine, chip, the CPU model and count, the GPUs and their driver, the
+    host name); the variables in `KEYED_VARIABLES`; litetune's version and `KEY_VERSION`.
+
+    These are what litetune hands the script and what the parent can read about where it runs.
+    What it cannot read -- a driver's or a math library's own choices on the same hardware and
+    versions -- is assumed to give the same generations run to run."""
     return {
         "code": {
             "litetune": __version__,
@@ -186,7 +271,11 @@ def reference_key_fields(
         },
         "checkpoint": dict(sorted(model_files.items())),
         "inputs_sha256": _sha256_json(inputs),
-        "environment": {"name": env_name, "identity": env_identity},
+        "environment": {
+            "name": env_name,
+            "identity": env_identity,
+            "distributions": list(distributions),
+        },
         "device": device,
         "host": {
             "record": {k: v for k, v in (host or {}).items() if k != "chip_error"},
@@ -215,8 +304,10 @@ def reference_cache_path(key: str, root: Path | None = None) -> Path:
     return (root if root is not None else reference_cache_dir()) / f"{key}.json"
 
 
-def texts_sha256(texts: Sequence[str]) -> str:
-    return _sha256_json(list(texts))
+def record_sha256(record: Mapping[str, Any]) -> str:
+    """The digest of a cache entry: every field but this digest itself, so an edit to the
+    generations, the engine description, the limitations or where it was made is found."""
+    return _sha256_json({k: v for k, v in record.items() if k != "record_sha256"})
 
 
 def load_reference(
@@ -226,8 +317,14 @@ def load_reference(
     and a reason for an entry that is there and cannot be used."""
     key = reference_key(fields)
     path = reference_cache_path(key, root)
-    if not path.is_file():
+    # `stat`, not `is_file`: `is_file` answers False for a path the system refuses (a name too
+    # long for it, a folder it may not read), which would pass for a plain miss.
+    try:
+        path.stat()
+    except FileNotFoundError:
         return None, None
+    except OSError as exc:
+        return None, f"{path} could not be looked up ({type(exc).__name__}: {exc})"
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
@@ -236,6 +333,8 @@ def load_reference(
         return None, f"{path} is not a {CACHE_SCHEMA} record"
     if record.get("key") != key or record.get("fields") != json.loads(json.dumps(fields)):
         return None, f"{path} was written for other key fields"
+    if record.get("record_sha256") != record_sha256(record):
+        return None, f"{path} does not match its digest"
     texts = record.get("texts")
     if (
         not isinstance(texts, list)
@@ -243,8 +342,6 @@ def load_reference(
         or not all(isinstance(t, str) for t in texts)
     ):
         return None, f"{path} does not hold one generation for each of the {prompts} prompts"
-    if record.get("texts_sha256") != texts_sha256(texts):
-        return None, f"{path} holds generations that do not match their digest"
     if not isinstance(record.get("engine"), dict) or not isinstance(record.get("produced"), dict):
         return None, f"{path} does not say how the reference ran"
     limitations = record.get("limitations")
@@ -260,15 +357,17 @@ def store_reference(
     limitations: Sequence[str],
     root: Path | None = None,
 ) -> tuple[Path | None, str | None]:
-    """Write a complete reference run under its key. An entry already there that `load_reference`
-    accepts is left as it is; one it refuses is replaced. Returns (the path, None) or (None, why
-    it was not written)."""
+    """Write a complete reference run under its key; the first writer of a key wins.
+
+    The entry is written to a partial file and then given its name with `os.link` (POSIX) or
+    `os.rename` (Windows), both of which refuse a name that exists, so a run that finds the key
+    taken leaves the entry as it is and its own generations stay in its own report. An entry
+    `load_reference` refuses is replaced with `os.replace`; two runs replacing the same refused
+    entry at once can each think they wrote it, the later one's content standing. Returns
+    (the path, None) or (None, why it was not written)."""
     key = reference_key(fields)
     path = reference_cache_path(key, root)
-    existing, _ = load_reference(fields, len(texts), root)
-    if existing is not None:
-        return None, f"{path} already holds this key; left as it is"
-    record = {
+    record: dict[str, Any] = {
         "schema": CACHE_SCHEMA,
         "key": key,
         "fields": fields,
@@ -279,21 +378,35 @@ def store_reference(
         },
         "engine": dict(engine),
         "limitations": list(limitations),
-        "texts_sha256": texts_sha256(texts),
         "texts": list(texts),
     }
-    # Unique per writer, so two runs writing one key at once never share a partial file; the
-    # rename is atomic, and both write the same generations.
+    record["record_sha256"] = record_sha256(record)
+    # Unique per writer, so two runs writing one key at once never share a partial file.
     partial = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.partial")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         partial.write_text(json.dumps(record), encoding="utf-8")
-        os.replace(partial, path)
+        try:
+            _publish(partial, path)
+        except FileExistsError:
+            existing, _ = load_reference(fields, len(texts), root)
+            if existing is not None:
+                return None, f"{path} already holds this key; left as it is"
+            os.replace(partial, path)
     except OSError as exc:
         logger.exception("could not write the reference cache entry %s", path)
+        return None, f"{path} could not be written: {type(exc).__name__}: {exc}"
+    finally:
         try:
             partial.unlink(missing_ok=True)
         except OSError:
             logger.exception("could not remove %s", partial)
-        return None, f"{path} could not be written: {type(exc).__name__}: {exc}"
     return path, None
+
+
+def _publish(partial: Path, path: Path) -> None:
+    """Give `partial` the name `path` unless `path` exists (`FileExistsError`)."""
+    if os.name == "nt":
+        os.rename(partial, path)
+    else:
+        os.link(partial, path)

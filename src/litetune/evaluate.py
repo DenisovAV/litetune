@@ -121,17 +121,13 @@ GENERATION_SETTINGS_NOT_APPLIED = "generation_settings_not_applied"
 # The key `HuggingFaceBackend.describe()` says under whether the reference was
 # run or reused from the reference cache (`llm_reference_cache`).
 REFERENCE_CACHE = "reference_cache"
-# What `HuggingFaceBackend.describe()` reports from a run rather than from its
-# configuration: the device, the probe and host it ran under, its MPS memory
-# policy and readings, and what its run report said. A reference reused from
-# the cache reports these from the run that produced it.
+# What `HuggingFaceBackend.describe()` reports from the generation run rather
+# than from its configuration or this invocation's probe: the device it read
+# back, its MPS memory policy and readings, and what its run report said. A
+# reference reused from the cache reports these from the run that produced it.
 RUN_OBSERVED = (
     "backend",
     BACKEND_OBSERVED,
-    "backend_probed",
-    "device_source",
-    "device_probe",
-    "host",
     "mps_memory",
     "mps_refusal",
     "mps_memory_sampled_max",
@@ -141,6 +137,10 @@ RUN_OBSERVED = (
     "audio_attention",
     "audio_soft_tokens",
 )
+# What this invocation's device probe answered. Always this invocation's: a
+# reused reference keeps them, and reports the producing run's under
+# `reference_cache["producing_probe"]`.
+PROBE_FIELDS = ("backend_probed", "device_source", "device_probe", "host")
 
 
 @dataclass(frozen=True)
@@ -4019,9 +4019,19 @@ class HuggingFaceBackend:
 
         # The reference cache: a complete earlier run with the same key is
         # taken instead of starting the script (`llm_reference_cache`).
-        cache_fields = self._cache_fields(prompts, device_for_run)
+        # What the script is given beside the checkpoint, its device and its
+        # output paths: computed once, for the key and for every spec written.
+        inputs = self._spec_inputs(prompts)
+        cache_fields = self._cache_fields(inputs, device_for_run)
         if cache_fields is not None and device_for_run is not None:
-            reused = self._reuse(cache_fields, prompts, device_for_run, events)
+            try:
+                reused = self._reuse(cache_fields, prompts, device_for_run, events)
+            except Exception as exc:  # noqa: BLE001 -- a cache must not end a run
+                logger.exception("could not look up the reference cache")
+                self._cache_failed("a cached entry was not used", exc)
+                self.cached_engine = None
+                self.cached_limitations = []
+                reused = None
             if reused is not None:
                 return reused
 
@@ -4043,7 +4053,7 @@ class HuggingFaceBackend:
                 ]
             child_env = self.mps_memory.child_env
 
-        generations, proc = self._generate_on(prompts, device_for_run, child_env, events)
+        generations, proc = self._generate_on(prompts, inputs, device_for_run, child_env, events)
         if (
             proc is not None
             and device_for_run == "mps"
@@ -4088,10 +4098,19 @@ class HuggingFaceBackend:
             self.mps_environment_mismatch = None
             self.device = "cpu"
             self.device_observed = False
-            generations, _ = self._generate_on(prompts, "cpu", None, events)
+            generations, _ = self._generate_on(prompts, inputs, "cpu", None, events)
         if cache_fields is not None:
-            self._store(cache_fields, generations, device_for_run, events)
+            try:
+                self._store(cache_fields, generations, device_for_run, events)
+            except Exception as exc:  # noqa: BLE001 -- a cache must not end a run
+                logger.exception("could not write the reference cache")
+                self._cache_failed("not cached", exc)
         return generations
+
+    def _cache_failed(self, what: str, exc: Exception) -> None:
+        if self.reference_cache is None:
+            self.reference_cache = {"source": "run"}
+        self.reference_cache["note"] = f"{what}: {type(exc).__name__}: {exc}"
 
     def _spec_inputs(self, prompts: Sequence[str]) -> dict[str, Any]:
         """What the generation script is given beside the checkpoint, the
@@ -4128,35 +4147,37 @@ class HuggingFaceBackend:
         }
 
     def _cache_fields(
-        self, prompts: Sequence[str], device_for_run: str | None
+        self, spec_inputs: Mapping[str, Any], device_for_run: str | None
     ) -> dict[str, Any] | None:
         """This run's reference cache key fields, or None with the reason in
         `reference_cache` when it cannot be keyed."""
-        self.reference_cache = {
-            "source": "run",
-            "cache_dir": str(llm_reference_cache.reference_cache_dir()),
-        }
+        self.reference_cache = {"source": "run"}
         try:
+            self.reference_cache["cache_dir"] = str(llm_reference_cache.reference_cache_dir())
             if device_for_run is None:
                 raise llm_reference_cache.NotCacheable(
                     "no device was established before the run, so the run cannot be keyed"
                 )
-            inputs = self._spec_inputs(prompts)
+            inputs = json.loads(json.dumps(spec_inputs))
             # A picture or a clip is read by its path and checked against its
             # digest in the script, so the digest is what decides the input.
             for kind in ("images", "audio"):
                 if kind in inputs:
                     inputs[kind] = [item["sha256"] for item in inputs[kind]]
+            cpu = llm_reference_cache.cpu_identity()
+            gpus = llm_reference_cache.gpu_names() if device_for_run == "cuda" else None
+            llm_reference_cache.require_host_facts(device_for_run, self.host, cpu, gpus)
             return llm_reference_cache.reference_key_fields(
                 script=_HF_GENERATE_SCRIPT,
                 model_files=llm_reference_cache.checkpoint_digests(self.model),
                 inputs=inputs,
                 env_name=self.env.name,
                 env_identity=self.env.identity,
+                distributions=llm_reference_cache.installed_distributions(self.env.path),
                 device=device_for_run,
                 host=self.host,
-                cpu=llm_reference_cache.cpu_identity(),
-                gpus=llm_reference_cache.gpu_names() if device_for_run == "cuda" else None,
+                cpu=cpu,
+                gpus=gpus,
                 hostname=llm_reference_cache.this_hostname(),
                 variables=llm_reference_cache.keyed_variables(),
             )
@@ -4175,8 +4196,8 @@ class HuggingFaceBackend:
         events: EventStream | None,
     ) -> list[Generation] | None:
         """The cached run's generations for these key fields, or None to run."""
-        key = llm_reference_cache.reference_key(fields)
         assert self.reference_cache is not None
+        key = llm_reference_cache.reference_key(fields)
         self.reference_cache["key"] = key
         record, unusable = llm_reference_cache.load_reference(fields, len(prompts))
         if record is None:
@@ -4202,6 +4223,9 @@ class HuggingFaceBackend:
             "key": key,
             "path": str(path),
             "produced": record["produced"],
+            # The device probe of the run that made the entry; this
+            # invocation's own is in the description beside this.
+            "producing_probe": {k: engine.get(k) for k in PROBE_FIELDS},
         }
         logger.info("reference reused from %s", path)
         if events:
@@ -4237,6 +4261,10 @@ class HuggingFaceBackend:
             )
         elif self.mps_out_of_memory is not None:
             problem = "the run was retried on another device"
+        elif llm_reference_cache.checkpoint_digests(self.model) != fields["checkpoint"]:
+            # The script read the folder by its path while it ran: generations
+            # from files other than the ones keyed must not be stored under them.
+            problem = "the reference folder's files changed while the reference ran"
         if problem is not None:
             self.reference_cache["note"] = f"not cached: {problem}"
             return
@@ -4256,6 +4284,7 @@ class HuggingFaceBackend:
     def _generate_on(
         self,
         prompts: Sequence[str],
+        inputs: Mapping[str, Any],
         device_for_run: str | None,
         child_env: dict[str, str] | None,
         events: EventStream | None,
@@ -4272,7 +4301,7 @@ class HuggingFaceBackend:
                 json.dumps(
                     {
                         "model": self.model,
-                        **self._spec_inputs(prompts),
+                        **inputs,
                         "device": device_for_run,
                         "out": str(results),
                         "run_report": str(report),

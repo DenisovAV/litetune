@@ -8,9 +8,11 @@ file's own fake (`FakeReferenceRun`), answering the device probe and the generat
 from __future__ import annotations
 
 import dataclasses
+import errno
 import json
 import os
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -18,8 +20,9 @@ import pytest
 from conftest import mark_provisioned, probe_answer
 from test_verify import CpuCandidateBackend, text_rows
 
-from litetune import envs, evaluate, llm_reference_cache
+from litetune import devices, envs, evaluate, llm_audio, llm_reference_cache
 from litetune.evaluate import (
+    PROBE_FIELDS,
     REFERENCE_CACHE,
     RUN_OBSERVED,
     DecodeConfig,
@@ -36,6 +39,11 @@ from litetune.llm_reference_cache import (
 )
 from litetune.prompt_mode import PromptMode
 from litetune.verify import BackendPair, VerifyRequest, run_verify
+
+# The real host readers, taken at import: conftest replaces them for every test
+# (`_hermetic_reference_cache_host`).
+REAL_CPU_IDENTITY = llm_reference_cache.cpu_identity
+REAL_GPU_NAMES = llm_reference_cache.gpu_names
 
 PROMPTS = ["classify 0", "classify 1", "classify 2"]
 TEXTS = [f"label_{i}<end_of_turn>" for i in range(3)]
@@ -86,20 +94,32 @@ def checkpoint(tmp_path: Path) -> Path:
     (folder / "model.safetensors").write_bytes(b"weights-1")
     (folder / "generation_config.json").write_text('{"repetition_penalty": 1.0}', encoding="utf-8")
     (folder / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (folder / "additional_chat_templates").mkdir()
+    (folder / "additional_chat_templates" / "tool_use.jinja").write_text("{{ x }}", "utf-8")
     return folder
+
+
+def ready(env: envs.StageEnv, *distributions: str) -> None:
+    """Provisioned, with installed distributions to read (`installed_distributions`)."""
+    mark_provisioned(env)
+    site = env.path / "lib" / "python3.12" / "site-packages"
+    for name in distributions or ("torch-2.5.1.dist-info", "transformers-5.16.1.dist-info"):
+        (site / name).mkdir(parents=True, exist_ok=True)
+
+
+CPU = {"machine": "x86_64", "count": 8, "models": ["AMD EPYC 7B12"]}
 
 
 @pytest.fixture
 def fake(monkeypatch: pytest.MonkeyPatch) -> FakeReferenceRun:
-    mark_provisioned(envs.TRAIN)
+    ready(envs.TRAIN)
     run = FakeReferenceRun()
     monkeypatch.setattr(envs.StageEnv, "run", run)
     # Not this machine's GPUs, CPU or name: the key is under test, not the host.
     monkeypatch.setattr(llm_reference_cache, "gpu_names", lambda: ["NVIDIA A100, 550.0"])
-    monkeypatch.setattr(
-        llm_reference_cache, "cpu_identity", lambda: {"machine": "x86_64", "count": 8}
-    )
+    monkeypatch.setattr(llm_reference_cache, "cpu_identity", lambda: dict(CPU))
     monkeypatch.setattr(llm_reference_cache, "this_hostname", lambda: "box-1")
+    monkeypatch.delenv("LITETUNE_DEVICE", raising=False)
     for name in llm_reference_cache.KEYED_VARIABLES:
         monkeypatch.delenv(name, raising=False)
     return run
@@ -181,7 +201,7 @@ def test_the_stored_record_holds_its_fields_texts_and_digest(fake, checkpoint):
     assert record["schema"] == CACHE_SCHEMA
     assert record["key"] == reference_key(record["fields"])
     assert record["texts"] == TEXTS
-    assert record["texts_sha256"] == llm_reference_cache.texts_sha256(record["texts"])
+    assert record["record_sha256"] == llm_reference_cache.record_sha256(record)
     assert REFERENCE_CACHE not in record["engine"]
     assert record["fields"]["checkpoint"]["model.safetensors"].startswith("sha256:")
 
@@ -237,13 +257,13 @@ def _change_host_record(checkpoint, monkeypatch, fake):
 def _change_environment_identity(checkpoint, monkeypatch, fake):
     monkeypatch.setattr(envs.StageEnv, "identity", property(lambda self: "0123456789ab"))
     # Ready under the new identity too, so the run is keyed rather than unprobed.
-    mark_provisioned(envs.TRAIN)
+    ready(envs.TRAIN)
     return {}
 
 
 def _change_environment_name(checkpoint, monkeypatch, fake):
     other = dataclasses.replace(envs.TRAIN, name="train-other")
-    mark_provisioned(other)
+    ready(other)
     return {"env": other}
 
 
@@ -263,9 +283,24 @@ def _change_key_version(checkpoint, monkeypatch, fake):
 
 
 def _change_cpu(checkpoint, monkeypatch, fake):
+    monkeypatch.setattr(llm_reference_cache, "cpu_identity", lambda: {**CPU, "count": 16})
+    return {}
+
+
+def _change_cpu_model(checkpoint, monkeypatch, fake):
     monkeypatch.setattr(
-        llm_reference_cache, "cpu_identity", lambda: {"machine": "x86_64", "count": 16}
+        llm_reference_cache, "cpu_identity", lambda: {**CPU, "models": ["Intel Xeon"]}
     )
+    return {}
+
+
+def _change_a_nested_file(checkpoint, monkeypatch, fake):
+    (checkpoint / "additional_chat_templates" / "tool_use.jinja").write_text("{{ tools }}", "utf-8")
+    return {}
+
+
+def _change_distributions(checkpoint, monkeypatch, fake):
+    ready(envs.TRAIN, "tokenizers-0.22.1.dist-info")
     return {}
 
 
@@ -295,6 +330,9 @@ CHANGES = {
     "litetune version": _change_litetune_version,
     "key version": _change_key_version,
     "cpu": _change_cpu,
+    "cpu model": _change_cpu_model,
+    "nested file": _change_a_nested_file,
+    "installed distributions": _change_distributions,
     "hostname": _change_hostname,
     "variable": _set_a_variable,
 }
@@ -368,6 +406,7 @@ def test_the_key_fields_name_every_part():
         inputs={"prompts": ["p"]},
         env_name="train",
         env_identity="abc",
+        distributions=["torch-2.5.1.dist-info"],
         device="cpu",
         host={"os": "Linux", "chip_error": "no sysctl"},
         cpu={"count": 2},
@@ -467,9 +506,13 @@ def _stored_path(fake, checkpoint) -> Path:
     return Path(backend.describe()[REFERENCE_CACHE]["path"])
 
 
-def _edit(path: Path, change) -> None:
+def _edit(path: Path, change, resign: bool = True) -> None:
+    """Change a stored entry; with `resign` its digest is recomputed, so the checks after the
+    digest are what is tested."""
     record = json.loads(path.read_text(encoding="utf-8"))
     change(record)
+    if resign:
+        record["record_sha256"] = llm_reference_cache.record_sha256(record)
     path.write_text(json.dumps(record), encoding="utf-8")
 
 
@@ -481,11 +524,26 @@ def _edit(path: Path, change) -> None:
         (lambda p: _edit(p, lambda r: r.update(schema="other/1")), "is not a"),
         (lambda p: _edit(p, lambda r: r["fields"].update(device="mps")), "other key fields"),
         (lambda p: _edit(p, lambda r: r.update(texts=r["texts"][:2])), "one generation for each"),
-        (lambda p: _edit(p, lambda r: r["texts"].__setitem__(0, "label_9")), "digest"),
+        (lambda p: _edit(p, lambda r: r["texts"].__setitem__(0, "x"), resign=False), "digest"),
+        (lambda p: _edit(p, lambda r: r["engine"].update(backend="cuda"), resign=False), "digest"),
+        (lambda p: _edit(p, lambda r: r.update(limitations=["x"]), resign=False), "digest"),
+        (lambda p: _edit(p, lambda r: r["produced"].update(host="h"), resign=False), "digest"),
         (lambda p: _edit(p, lambda r: r.pop("engine")), "how the reference ran"),
         (lambda p: _edit(p, lambda r: r.update(limitations=[1])), "limitations"),
     ],
-    ids=["truncated", "not utf-8", "schema", "fields", "count", "edited text", "engine", "limits"],
+    ids=[
+        "truncated",
+        "not utf-8",
+        "schema",
+        "fields",
+        "count",
+        "edited text",
+        "edited engine",
+        "edited limitations",
+        "edited produced",
+        "engine",
+        "limits",
+    ],
 )
 def test_an_entry_that_cannot_be_used_is_said_run_again_and_replaced(
     fake, checkpoint, damage, said
@@ -514,7 +572,7 @@ def test_a_usable_entry_is_never_overwritten(fake, checkpoint):
     assert json.loads(path.read_text(encoding="utf-8")) == record
 
 
-def test_two_writers_of_one_key_leave_one_complete_entry_and_no_partial_file(tmp_path):
+def test_a_second_writer_after_the_first_leaves_the_entry_as_it_is(tmp_path):
     fields = {"key": "same"}
     root = tmp_path / "cache"
     first, _ = store_reference(fields, ["a"], {"engine": "transformers"}, [], root)
@@ -530,7 +588,7 @@ def test_a_write_that_fails_leaves_no_partial_file(tmp_path, monkeypatch):
     def refuse(src: Any, dst: Any) -> None:
         raise PermissionError("the target is open in another process")
 
-    monkeypatch.setattr(llm_reference_cache.os, "replace", refuse)
+    monkeypatch.setattr(llm_reference_cache, "_publish", refuse)
     root = tmp_path / "cache"
     path, why = store_reference({"k": 1}, ["a"], {}, [], root)
     assert path is None and "PermissionError" in (why or "")
@@ -555,7 +613,7 @@ def test_cpu_identity_reads_cpuinfo_and_works_without_sched_getaffinity(tmp_path
     )
     # Windows and macOS have no sched_getaffinity.
     monkeypatch.delattr(os, "sched_getaffinity", raising=False)
-    found = llm_reference_cache.cpu_identity(info)
+    found = REAL_CPU_IDENTITY(info)
     assert found["models"] == ["AMD EPYC 7B12"]
     assert found["count"] == os.cpu_count()
 
@@ -563,20 +621,20 @@ def test_cpu_identity_reads_cpuinfo_and_works_without_sched_getaffinity(tmp_path
 def test_cpu_identity_names_an_arm_core_and_survives_no_cpuinfo(tmp_path):
     info = tmp_path / "cpuinfo"
     info.write_text("processor\t: 0\nCPU implementer\t: 0x41\nCPU part\t: 0xd0c\n", "utf-8")
-    assert llm_reference_cache.cpu_identity(info)["models"] == ["implementer 0x41 part 0xd0c"]
-    assert len(llm_reference_cache.cpu_identity(tmp_path / "absent")["models"]) == 1
+    assert REAL_CPU_IDENTITY(info)["models"] == ["implementer 0x41 part 0xd0c"]
+    assert len(REAL_CPU_IDENTITY(tmp_path / "absent")["models"]) == 1
 
 
 def test_gpu_names_is_none_without_nvidia_smi():
     def missing(*args: Any, **kwargs: Any) -> Any:
         raise FileNotFoundError("nvidia-smi")
 
-    assert llm_reference_cache.gpu_names(missing) is None
+    assert REAL_GPU_NAMES(missing) is None
 
     def answered(args: list[str], **kwargs: Any) -> Any:
         return subprocess.CompletedProcess(args, 0, "NVIDIA A100-SXM4-40GB, 550.54\n\n", "")
 
-    assert llm_reference_cache.gpu_names(answered) == ["NVIDIA A100-SXM4-40GB, 550.54"]
+    assert REAL_GPU_NAMES(answered) == ["NVIDIA A100-SXM4-40GB, 550.54"]
 
 
 # ---------------------------------------------------------------------------
@@ -618,3 +676,405 @@ def test_a_second_verify_reuses_the_reference_and_reports_the_same(write_split, 
     assert reused["source"] == "cache"
     assert reused["key"] == first["measurements"]["reference"]["engine"][REFERENCE_CACHE]["key"]
     assert _strip(first) == _strip(second)
+
+
+# ---------------------------------------------------------------------------
+# Rows with pictures or audio: each input the script reads for them is keyed
+# ---------------------------------------------------------------------------
+
+
+def _pictured(checkpoint: Path, template: str = "{{ m }}", vision_tokens: int = 280):
+    return _backend(
+        checkpoint,
+        images=tuple({"path": f"p{i}.png", "sha256": f"d{i}"} for i in range(3)),
+        template=template,
+        vision_tokens=vision_tokens,
+    )
+
+
+def _heard(checkpoint: Path, digest: str = "c", template: str = "{{ m }}"):
+    return _backend(
+        checkpoint,
+        audio=tuple({"path": f"c{i}.wav", "sha256": f"{digest}{i}"} for i in range(3)),
+        template=template,
+    )
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        lambda c, mp: _pictured(c, template="{{ other }}"),
+        lambda c, mp: _pictured(c, vision_tokens=560),
+    ],
+    ids=["template", "vision tokens"],
+)
+def test_a_changed_picture_input_runs_the_reference_again(fake, checkpoint, monkeypatch, second):
+    _pictured(checkpoint).generate(PROMPTS)
+    _pictured(checkpoint).generate(PROMPTS)
+    assert fake.scripts == 1
+    second(checkpoint, monkeypatch).generate(PROMPTS)
+    assert fake.scripts == 2
+
+
+def _other_max_audio_tokens(c: Path, mp: pytest.MonkeyPatch) -> HuggingFaceBackend:
+    mp.setattr(llm_audio, "MAX_AUDIO_TOKENS", llm_audio.MAX_AUDIO_TOKENS + 1)
+    return _heard(c)
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        lambda c, mp: _heard(c, digest="other"),
+        lambda c, mp: _heard(c, template="{{ other }}"),
+        _other_max_audio_tokens,
+    ],
+    ids=["clip", "template", "max audio tokens"],
+)
+def test_a_changed_audio_input_runs_the_reference_again(fake, checkpoint, monkeypatch, second):
+    _heard(checkpoint).generate(PROMPTS)
+    _heard(checkpoint).generate(PROMPTS)
+    assert fake.scripts == 1
+    second(checkpoint, monkeypatch).generate(PROMPTS)
+    assert fake.scripts == 2
+
+
+def test_audio_rows_and_text_rows_are_different_keys(fake, checkpoint):
+    _backend(checkpoint).generate(PROMPTS)
+    _heard(checkpoint).generate(PROMPTS)
+    assert fake.scripts == 2
+
+
+# ---------------------------------------------------------------------------
+# The checkpoint folder: subfolders, dot entries, links
+# ---------------------------------------------------------------------------
+
+
+def test_subfolders_are_hashed_by_relative_posix_path(checkpoint):
+    (checkpoint / "a" / "b").mkdir(parents=True)
+    (checkpoint / "a" / "b" / "c.json").write_text("{}", encoding="utf-8")
+    digests = llm_reference_cache.checkpoint_digests(str(checkpoint))
+    assert "a/b/c.json" in digests
+    assert "additional_chat_templates/tool_use.jinja" in digests
+    assert list(digests) == sorted(digests)
+
+
+def test_dot_files_and_dot_folders_are_not_hashed(fake, checkpoint):
+    _backend(checkpoint).generate(PROMPTS)
+    (checkpoint / ".DS_Store").write_bytes(b"finder")
+    (checkpoint / ".cache" / "huggingface").mkdir(parents=True)
+    (checkpoint / ".cache" / "huggingface" / "x.lock").write_text("1", encoding="utf-8")
+    _backend(checkpoint).generate(PROMPTS)
+    assert fake.scripts == 1
+    assert not any(
+        part.startswith(".")
+        for name in llm_reference_cache.checkpoint_digests(str(checkpoint))
+        for part in name.split("/")
+    )
+
+
+def _symlink(target: Path, link: Path) -> None:
+    try:
+        os.symlink(target, link, target_is_directory=target.is_dir())
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"no symbolic links here: {exc}")
+
+
+def test_a_linked_file_is_hashed_by_what_it_points_at(fake, checkpoint, tmp_path):
+    blob = tmp_path / "blobs" / "weights"
+    blob.parent.mkdir()
+    blob.write_bytes(b"blob-1")
+    (checkpoint / "model.safetensors").unlink()
+    _symlink(blob, checkpoint / "model.safetensors")
+    _backend(checkpoint).generate(PROMPTS)
+    blob.write_bytes(b"blob-2")
+    _backend(checkpoint).generate(PROMPTS)
+    assert fake.scripts == 2
+
+
+def test_a_linked_folder_is_walked_once_even_in_a_cycle(checkpoint):
+    _symlink(checkpoint, checkpoint / "loop")
+    digests = llm_reference_cache.checkpoint_digests(str(checkpoint))
+    assert not any(name.startswith("loop/") for name in digests)
+
+
+def test_a_link_that_points_nowhere_leaves_the_run_uncached(fake, checkpoint, tmp_path):
+    _symlink(tmp_path / "absent", checkpoint / "dangling.json")
+    backend = _backend(checkpoint)
+    assert all(g.ok for g in backend.generate(PROMPTS))
+    assert "not cached" in backend.describe()[REFERENCE_CACHE]["note"]
+    assert _cache_files() == []
+
+
+# ---------------------------------------------------------------------------
+# This invocation's probe, and the producing run's
+# ---------------------------------------------------------------------------
+
+
+def test_a_reused_reference_reports_this_invocations_probe(fake, checkpoint, monkeypatch):
+    _backend(checkpoint).generate(PROMPTS)
+    monkeypatch.setenv("LITETUNE_DEVICE", "cpu")
+    reused = _backend(checkpoint)
+    reused.generate(PROMPTS)
+    described = reused.describe()
+    assert described[REFERENCE_CACHE]["source"] == "cache"
+    assert described["device_source"] == devices.DEVICE_VARIABLE
+    assert described["device_probe"]["source"] == devices.DEVICE_VARIABLE
+    producing = described[REFERENCE_CACHE]["producing_probe"]
+    assert set(producing) == set(PROBE_FIELDS)
+    assert producing["device_source"] == "probe"
+
+
+def test_a_reused_reference_reports_the_producing_runs_readings(fake, checkpoint):
+    path = _stored_path(fake, checkpoint)
+    _edit(path, lambda r: r["engine"].update(mps_memory_sampled_max={"bytes": 7}, backend="cpu"))
+    reused = _backend(checkpoint)
+    reused.generate(PROMPTS)
+    described = reused.describe()
+    assert described[REFERENCE_CACHE]["source"] == "cache"
+    assert described["mps_memory_sampled_max"] == {"bytes": 7}
+    assert not set(PROBE_FIELDS) & set(RUN_OBSERVED)
+
+
+def test_a_reused_reference_replays_the_cached_runs_limitations(write_split, fake, checkpoint):
+    rows = text_rows(6)
+    data = write_split(rows)
+
+    def once() -> dict[str, Any]:
+        request = VerifyRequest(
+            model=data.parent / "model.litertlm",
+            reference=str(checkpoint),
+            data=data,
+            scorer="exact-text",
+        )
+        pair = BackendPair(
+            candidate=CpuCandidateBackend(texts=[r["target"] for r in rows]),
+            reference=_backend(checkpoint),
+        )
+        return run_verify(request, backends=pair).manifest
+
+    first = once()
+    entry = Path(first["measurements"]["reference"]["engine"][REFERENCE_CACHE]["path"])
+    _edit(entry, lambda r: r.update(limitations=["the MPS budget was 9 GiB of 16"]))
+    second = once()
+    assert "the MPS budget was 9 GiB of 16" not in first["limitations"]
+    assert "the MPS budget was 9 GiB of 16" in second["limitations"]
+
+
+# ---------------------------------------------------------------------------
+# Host facts that cannot be read
+# ---------------------------------------------------------------------------
+
+
+def test_cuda_without_a_gpu_identity_is_not_cached(fake, checkpoint, monkeypatch):
+    fake.probe = probe_answer("cuda", cuda_build="12.4", device_count=1)
+    monkeypatch.setattr(llm_reference_cache, "gpu_names", lambda: None)
+    backend = _backend(checkpoint)
+    backend.generate(PROMPTS)
+    assert "the GPUs" in backend.describe()[REFERENCE_CACHE]["note"]
+    assert _cache_files() == []
+
+
+@pytest.mark.parametrize(
+    "cpu",
+    [{**CPU, "models": [None]}, {**CPU, "models": []}, {**CPU, "count": None}],
+    ids=["model unread", "no model", "no count"],
+)
+def test_an_unread_cpu_is_not_cached(fake, checkpoint, monkeypatch, cpu):
+    monkeypatch.setattr(llm_reference_cache, "cpu_identity", lambda: cpu)
+    backend = _backend(checkpoint)
+    backend.generate(PROMPTS)
+    assert "the CPU's model and count" in backend.describe()[REFERENCE_CACHE]["note"]
+    assert _cache_files() == []
+
+
+def test_a_mac_whose_chip_cannot_be_read_is_not_cached(fake, checkpoint, monkeypatch):
+    def refused(_key: str) -> str:
+        raise devices.HostReadError("sysctl refused")
+
+    monkeypatch.setattr(devices, "read_sysctl", refused)
+    monkeypatch.setattr(devices.sys, "platform", "darwin")
+    fake.probe = probe_answer("cpu", os="Darwin", machine="arm64")
+    backend = _backend(checkpoint)
+    backend.generate(PROMPTS)
+    assert "chip" in backend.describe()[REFERENCE_CACHE]["note"]
+    assert _cache_files() == []
+
+
+def test_an_environment_with_no_readable_distributions_is_not_cached(fake, checkpoint):
+    other = dataclasses.replace(envs.TRAIN, name="train-bare")
+    mark_provisioned(other)
+    backend = _backend(checkpoint, env=other)
+    backend.generate(PROMPTS)
+    assert "installed distributions" in backend.describe()[REFERENCE_CACHE]["note"]
+
+
+def test_installed_distributions_reads_a_windows_layout(tmp_path):
+    (tmp_path / "Lib" / "site-packages" / "torch-2.5.1.dist-info").mkdir(parents=True)
+    (tmp_path / "Lib" / "site-packages" / "torch").mkdir()
+    assert llm_reference_cache.installed_distributions(tmp_path) == ["torch-2.5.1.dist-info"]
+
+
+@pytest.mark.parametrize("name", llm_reference_cache.KEYED_VARIABLES)
+def test_each_keyed_variable_runs_the_reference_again(fake, checkpoint, monkeypatch, name):
+    _backend(checkpoint).generate(PROMPTS)
+    monkeypatch.setenv(name, "1")
+    _backend(checkpoint).generate(PROMPTS)
+    assert fake.scripts == 2
+
+
+def test_the_new_isa_and_reproducibility_variables_are_keyed():
+    assert {"MKL_CBWR", "ONEDNN_MAX_CPU_ISA", "DNNL_MAX_CPU_ISA"} <= set(
+        llm_reference_cache.KEYED_VARIABLES
+    )
+
+
+# ---------------------------------------------------------------------------
+# Failures inside the cache become notes
+# ---------------------------------------------------------------------------
+
+
+def test_a_cache_dir_that_cannot_be_named_is_a_note(fake, checkpoint, monkeypatch):
+    def broken() -> Path:
+        raise RuntimeError("no home")
+
+    monkeypatch.setattr(llm_reference_cache, "reference_cache_dir", broken)
+    backend = _backend(checkpoint)
+    assert all(g.ok for g in backend.generate(PROMPTS))
+    assert "RuntimeError: no home" in backend.describe()[REFERENCE_CACHE]["note"]
+
+
+def test_a_lookup_that_raises_is_a_note_and_the_reference_runs(fake, checkpoint, monkeypatch):
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("lookup broke")
+
+    monkeypatch.setattr(llm_reference_cache, "load_reference", broken)
+    backend = _backend(checkpoint)
+    assert all(g.ok for g in backend.generate(PROMPTS))
+    assert fake.scripts == 1
+    assert "lookup broke" in backend.describe()[REFERENCE_CACHE]["note"]
+    assert backend.cached_engine is None
+
+
+def test_a_store_that_raises_is_a_note(fake, checkpoint, monkeypatch):
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("store broke")
+
+    monkeypatch.setattr(llm_reference_cache, "store_reference", broken)
+    backend = _backend(checkpoint)
+    assert all(g.ok for g in backend.generate(PROMPTS))
+    assert "store broke" in backend.describe()[REFERENCE_CACHE]["note"]
+
+
+class _RefusedPath:
+    """A cache path the system refuses to look up, as a name too long for it."""
+
+    def stat(self) -> Any:
+        raise OSError(errno.ENAMETOOLONG, "File name too long")
+
+    def __str__(self) -> str:
+        return "/too/long"
+
+
+def test_a_path_the_system_refuses_is_said_not_taken_for_a_miss(monkeypatch, tmp_path):
+    monkeypatch.setattr(llm_reference_cache, "reference_cache_path", lambda *a: _RefusedPath())
+    record, why = load_reference({"k": 1}, 1, tmp_path)
+    assert record is None
+    assert why is not None and "could not be looked up" in why
+
+
+def test_writers_racing_on_one_key_leave_one_complete_entry_and_no_partial_file(tmp_path):
+    fields = {"key": "raced"}
+    root = tmp_path / "cache"
+    start = threading.Barrier(8)
+    results: list[tuple[Any, Any]] = []
+
+    def write() -> None:
+        start.wait()
+        results.append(store_reference(fields, ["a", "b"], {"engine": "transformers"}, [], root))
+
+    threads = [threading.Thread(target=write) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(results) == 8
+    assert any(path is not None for path, _ in results)
+    assert sorted(p.name for p in root.iterdir()) == [f"{reference_key(fields)}.json"]
+    record, problem = load_reference(fields, 2, root)
+    assert problem is None and record is not None and record["texts"] == ["a", "b"]
+
+
+# ---------------------------------------------------------------------------
+# The real host readers
+# ---------------------------------------------------------------------------
+
+
+def test_the_real_readers_are_what_conftest_replaced():
+    assert REAL_CPU_IDENTITY.__module__ == "litetune.llm_reference_cache"
+    assert REAL_GPU_NAMES.__module__ == "litetune.llm_reference_cache"
+
+
+# ---------------------------------------------------------------------------
+# The folder changing under a run; the first writer of a key
+# ---------------------------------------------------------------------------
+
+
+def test_a_folder_that_changes_while_the_reference_runs_is_not_stored(
+    fake, checkpoint, monkeypatch
+):
+    real_call = fake.__call__
+
+    def changing(stage: Any, args: list[str], timeout: int = 3600, **kwargs: Any) -> Any:
+        done = real_call(args, timeout, **kwargs)
+        if args[1] != "-c":
+            (checkpoint / "model.safetensors").write_bytes(b"weights-during-the-run")
+        return done
+
+    monkeypatch.setattr(envs.StageEnv, "run", changing)
+    backend = _backend(checkpoint)
+    assert all(g.ok for g in backend.generate(PROMPTS))
+    assert "changed while the reference ran" in backend.describe()[REFERENCE_CACHE]["note"]
+    assert _cache_files() == []
+
+
+def test_the_key_and_the_spec_are_built_from_one_set_of_inputs(fake, checkpoint, monkeypatch):
+    calls: list[int] = []
+    real = HuggingFaceBackend._spec_inputs
+
+    def counted(self: HuggingFaceBackend, prompts: Any) -> dict[str, Any]:
+        calls.append(1)
+        return real(self, prompts)
+
+    monkeypatch.setattr(HuggingFaceBackend, "_spec_inputs", counted)
+    _backend(checkpoint).generate(PROMPTS)
+    assert len(calls) == 1
+
+
+def test_the_first_writer_of_a_key_wins_and_a_later_one_keeps_its_own(tmp_path):
+    fields = {"key": "first"}
+    root = tmp_path / "cache"
+    first, _ = store_reference(fields, ["first run"], {"engine": "transformers"}, [], root)
+    later, why = store_reference(fields, ["later run"], {"engine": "transformers"}, [], root)
+    assert first is not None and later is None and "already holds" in (why or "")
+    record, _ = load_reference(fields, 1, root)
+    assert record is not None and record["texts"] == ["first run"]
+    assert sorted(p.name for p in root.iterdir()) == [first.name]
+
+
+def test_a_refused_entry_is_replaced_by_the_next_writer(tmp_path):
+    fields = {"key": "refused"}
+    root = tmp_path / "cache"
+    path, _ = store_reference(fields, ["old"], {}, [], root)
+    assert path is not None
+    path.write_text("not json", encoding="utf-8")
+    again, why = store_reference(fields, ["new"], {}, [], root)
+    assert again == path and why is None
+    record, _ = load_reference(fields, 1, root)
+    assert record is not None and record["texts"] == ["new"]
+
+
+@pytest.mark.parametrize(
+    "name", ["PYTORCH_MPS_HIGH_WATERMARK_RATIO", "PYTORCH_MPS_LOW_WATERMARK_RATIO"]
+)
+def test_the_mps_watermarks_are_keyed(name):
+    assert name in llm_reference_cache.KEYED_VARIABLES

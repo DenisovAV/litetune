@@ -139,12 +139,16 @@ share one.
   `XDG_CACHE_HOME` when set). It holds two things. `llm-reference/` holds the float reference's
   generations of an LLM `verify`, one JSON file per key: a complete reference run is written
   there, and a later `verify` with the same key (the digest of every file of the reference
-  folder, the prompts and everything else the generation script is given, the script itself,
-  the stage environment's pins, the device, the host's operating system, CPU, GPUs and name,
-  the variables that set torch's threads or CUDA's devices, litetune's version) takes the
-  generations instead of running the reference again. Only a local reference folder is cached.
-  The reference's `engine.reference_cache` in the manifest says whether it ran or was reused,
-  under which key and from which file. `vla-reference/` holds the float policy's
+  folder and its subfolders, linked files by what they point at and names starting with a dot
+  left out; the prompts and everything else the generation script is given; the script itself;
+  the stage environment's pins and the distributions installed in it; the device; the host's
+  operating system, CPU, GPUs and name; the variables that set torch's threads, instruction
+  sets, CUDA's devices or the MPS watermarks; litetune's version) takes the generations instead
+  of running the reference again. Only a local reference folder is cached, and only on a host
+  whose CPU, Mac chip or CUDA GPUs could be read. The reference's `engine.reference_cache` in
+  the manifest says whether it ran or was reused, under which key and from which file. To run
+  a cached reference again, delete its file or point `LITETUNE_CACHE_DIR` elsewhere.
+  `vla-reference/` holds the float policy's
   side of a VLA closed-loop `verify` in LIBERO, one JSON file per key. A complete reference side
   is written there before the candidate side starts, and a later `verify` with the same key
   (the policy's and processors' digests, the LIBERO protocol and tasks, the rule the policy's

@@ -147,6 +147,26 @@ def _isolated_env_cache(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _hermetic_reference_cache_host(monkeypatch):
+    """The LLM reference cache's host facts (`llm_reference_cache`), fixed for every test.
+
+    A `HuggingFaceBackend` given a real checkpoint folder keys its run on the host: it would
+    otherwise start the real `nvidia-smi` on a cuda probe and read this machine's
+    /proc/cpuinfo and name. `test_llm_reference_cache` tests the real functions through
+    references it takes at import, before any test patches them.
+    """
+    from litetune import llm_reference_cache
+
+    monkeypatch.setattr(llm_reference_cache, "gpu_names", lambda: ["Test GPU, 1.0"])
+    monkeypatch.setattr(
+        llm_reference_cache,
+        "cpu_identity",
+        lambda: {"machine": "x86_64", "count": 8, "models": ["Test CPU"]},
+    )
+    monkeypatch.setattr(llm_reference_cache, "this_hostname", lambda: "test-host")
+
+
+@pytest.fixture(autouse=True)
 def _no_host_device_settings(monkeypatch):
     """Keep the operator's device settings out of every test, and sysctl too.
 
