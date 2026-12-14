@@ -102,12 +102,21 @@ def test_bolt_is_its_gemma_4_variant_but_for_its_name_and_one_limitation(bolt, g
     mine, base = _rule(bolt), _rule(gemma)
     assert mine.limitations == (*base.limitations, models._BOLT_TEMPLATE_LIMITATION)
     assert mine.repack_guard and not base.repack_guard
+    # Bolt's own template writes tool calls differently from Gemma 4's
+    # (_BOLT_TEMPLATE_LIMITATION), and Bolt has not been measured through the
+    # runtime's tool path, so it does not take Gemma 4's.
+    assert mine.wire_format is None and not mine.renders_declarations
+    assert mine.tool_path_template is None and mine.tool_path_reason == ""
     renamed = dataclasses.replace(
         mine,
         family=base.family,
         patterns=base.patterns,
         limitations=base.limitations,
         repack_guard=base.repack_guard,
+        renders_declarations=base.renders_declarations,
+        wire_format=base.wire_format,
+        tool_path_reason=base.tool_path_reason,
+        tool_path_template=base.tool_path_template,
     )
     assert renamed == base
 
