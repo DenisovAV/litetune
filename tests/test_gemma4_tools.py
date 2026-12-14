@@ -755,3 +755,20 @@ def test_bundle_takes_functiongemmas_markers_in_gemma4s_declarations(trained, tm
         c.outcome is Outcome.FAILED and "<end_of_turn>" in c.detail for c in result.checks.checks
     )
     assert (tmp_path / "bundle" / "declarations.json").is_file()
+
+
+def test_a_call_format_of_another_syntax_is_not_read_or_written_as_fc(monkeypatch):
+    """The block's language is the format's, not assumed: a family whose runtime
+    reads JSON or Python calls between its markers needs its own reader and writer."""
+    from litetune import metrics
+    from litetune.metrics import CallFormat
+
+    json_calls = CallFormat(
+        name="jsonish", start="<tool_call>", end="</tool_call>", escape="", syntax="json"
+    )
+    monkeypatch.setitem(metrics.CALL_FORMATS, "jsonish", json_calls)
+
+    with pytest.raises(KeyError):
+        runtime_calls('<tool_call>{"name": "f"}</tool_call>', "jsonish")
+    with pytest.raises(ValueError, match="writes no 'json' call"):
+        render_call(ToolCall("f", {}), "jsonish")

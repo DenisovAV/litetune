@@ -472,6 +472,12 @@ def render_call(call: ToolCall, wire: str | None = None) -> str:
     on 20 of 20; declared alphabetically, on 0 of 20.
     """
     fmt = call_format(wire)
+    if fmt.syntax != "fc":
+        # A format whose block is another language needs a writer of its own here.
+        raise ValueError(
+            f"litetune writes no {fmt.syntax!r} call for {fmt.name}; supply each row's "
+            "completion text instead, which is trained exactly as written"
+        )
     if not readable_name(call.name):
         raise ValueError(
             f"the tool name {call.name!r} is not one the runtime's call parser reads as a name "

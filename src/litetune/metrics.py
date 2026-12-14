@@ -92,20 +92,25 @@ ESCAPE_SPELLINGS = ("<escape>", "<ctrl46>", '<|"|>')
 
 @dataclass(frozen=True)
 class CallFormat:
-    """How one family's runtime spells a call: its markers and the escape a string is written in.
+    """How one family's runtime spells a call: its markers, the syntax inside them, and the
+    escape a string is written in.
 
-    The body between the markers is one language for every format here:
-    LiteRT-LM reads it with one parser (`ParseFcExpression`, the `fc` syntax), and
-    a family's data processor differs in the fences it cuts a reply at and the
-    quote it writes a string in. `start` and `end` are those fences; `escape` is
-    the spelling a string is trained in, one of `ESCAPE_SPELLINGS`, which the
-    lexer reads alike.
+    `start` and `end` are the fences a family's data processor cuts a reply at
+    (`parser_utils.cc`, `ParseTextAndToolCalls`). `syntax` names the language of
+    the block between them, as LiteRT-LM's `SyntaxType` does: `fc` is
+    `ParseFcExpression`'s, the one both formats here use, read by
+    `_whole_call` and written by `prepare.render_call`; a family whose runtime
+    reads another syntax (`json`, `python`) needs a reader and a writer of its
+    own registered for it (`BLOCK_READERS`, and `prepare`'s writers) before a
+    format naming it can be read. `escape` is the spelling an `fc` string is
+    trained in, one of `ESCAPE_SPELLINGS`, which its lexer reads alike.
     """
 
     name: str
     start: str
     end: str
     escape: str
+    syntax: str = "fc"
 
 
 # FunctionGemma: `FunctionGemmaDataProcessorConfig` and the goldens in
@@ -591,6 +596,11 @@ def _whole_call(block: str) -> ToolCall | None:
         return None
 
 
+# How the runtime reads one block between a format's markers, by `CallFormat.syntax`: the
+# block as exactly one call, or `None` where the runtime refuses the reply.
+BLOCK_READERS: dict[str, Callable[[str], ToolCall | None]] = {"fc": _whole_call}
+
+
 def runtime_calls(text: str, wire: str | None = None) -> list[ToolCall] | None:
     """The calls LiteRT-LM returns for a reply, or `None` where it returns no reply.
 
@@ -607,10 +617,11 @@ def runtime_calls(text: str, wire: str | None = None) -> list[ToolCall] | None:
     is read the same way for every format.
     """
     calls: list[ToolCall] = []
-    for block in _marked_blocks(text, call_format(wire))[0]:
+    fmt = call_format(wire)
+    for block in _marked_blocks(text, fmt)[0]:
         if not block:
             continue
-        call = _whole_call(block)
+        call = BLOCK_READERS[fmt.syntax](block)
         if call is None:
             return None
         calls.append(call)
