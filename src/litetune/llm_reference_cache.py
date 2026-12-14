@@ -21,7 +21,9 @@ import logging
 import os
 import platform
 import socket
+import stat
 import subprocess
+import time
 import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -64,10 +66,11 @@ KEYED_VARIABLES = (
     "PYTORCH_MPS_LOW_WATERMARK_RATIO",
 )
 
-# Bounds on walking a checkpoint folder (`checkpoint_digests`): past them, through links that
-# multiply paths, the folder is not keyed and the run is not cached.
+# Bounds on walking a checkpoint folder (`checkpoint_digests`): its depth, and the files and
+# folders met along every path. Past them, through links that multiply paths, the folder is not
+# keyed and the run is not cached.
 MAX_DEPTH = 32
-MAX_FILES = 100_000
+MAX_ENTRIES = 10_000
 
 # A folder `from_pretrained` reads an adapter from loads its base weights from wherever
 # `adapter_config.json` names, which this folder's files do not identify.
@@ -97,8 +100,8 @@ def checkpoint_digests(model: str) -> dict[str, str]:
     folder reached through two paths is hashed under both, since what transformers finds
     depends on the path. A link back to a folder on the way down from the root (a cycle) is
     recorded by its name and not followed. A link that points nowhere raises `OSError`, which
-    leaves the run uncached; a folder deeper than `MAX_DEPTH` or with more than `MAX_FILES`
-    files raises `NotCacheable`.
+    leaves the run uncached; a folder deeper than `MAX_DEPTH`, or whose paths meet more than
+    `MAX_ENTRIES` files and folders, raises `NotCacheable`.
 
     Raises `NotCacheable` for a reference that is not a local folder (a hub name resolves to
     whatever the hub serves that day) and for an adapter folder."""
@@ -112,6 +115,7 @@ def checkpoint_digests(model: str) -> dict[str, str]:
             f"the reference folder holds {ADAPTER_CONFIG}, whose base weights are not in the folder"
         )
     digests: dict[str, str] = {}
+    visited = [0]
 
     def walk(directory: Path, prefix: str, ancestors: tuple[str, ...]) -> None:
         if len(ancestors) > MAX_DEPTH:
@@ -120,6 +124,13 @@ def checkpoint_digests(model: str) -> dict[str, str]:
             if entry.name.startswith("."):
                 continue
             name = f"{prefix}{entry.name}"
+            # Every entry counts, folders too: links to folders can multiply the paths of a
+            # folder without a cycle and without a file past the bound.
+            visited[0] += 1
+            if visited[0] > MAX_ENTRIES:
+                raise NotCacheable(
+                    f"the reference folder has more than {MAX_ENTRIES} entries along its paths"
+                )
             if entry.is_dir():
                 real = os.path.realpath(entry)
                 if real in ancestors:
@@ -127,8 +138,6 @@ def checkpoint_digests(model: str) -> dict[str, str]:
                     continue
                 walk(entry, f"{name}/", (*ancestors, real))
             else:
-                if len(digests) >= MAX_FILES:
-                    raise NotCacheable(f"the reference folder holds more than {MAX_FILES} files")
                 digests[name] = hash_file(entry)
 
     walk(folder, "", (os.path.realpath(folder),))
@@ -413,11 +422,26 @@ def store_reference(
             try:
                 _publish(partial, path, data)
                 break
+            except LostToAnotherWriter:
+                return None, f"{path} already holds this key; left as it is"
             except FileExistsError:
                 pass
             existing, _ = load_reference(fields, len(texts), root)
             if existing is not None:
                 return None, f"{path} already holds this key; left as it is"
+            try:
+                found = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(found.st_mode):
+                return None, f"{path} is not a file; left as it is"
+            # Where hard links are missing, an entry appears before it is written (`_publish`):
+            # a recent one that cannot be read may be another writer's, still being written.
+            if time.time() - found.st_mtime < REPAIR_AFTER_S:
+                return None, (
+                    f"{path} holds an entry that cannot be used and was written less than "
+                    f"{REPAIR_AFTER_S // 60} minutes ago, maybe still being written; left as it is"
+                )
             aside = path.with_name(f".{path.name}.{uuid.uuid4().hex}.refused")
             try:
                 os.rename(path, aside)
@@ -459,15 +483,32 @@ NO_HARD_LINKS = frozenset(
 )
 
 
+# How old an entry that cannot be used must be before a writer replaces it (`store_reference`).
+REPAIR_AFTER_S = 600
+
+
+class LostToAnotherWriter(FileExistsError):
+    """The name this writer created exclusively was taken over by another writer's entry."""
+
+
+def _same_file(path: Path, mine: os.stat_result) -> bool:
+    try:
+        now = os.stat(path)
+    except OSError:
+        return False
+    return (now.st_dev, now.st_ino) == (mine.st_dev, mine.st_ino)
+
+
 def _publish(partial: Path, path: Path, data: bytes) -> None:
     """Give the entry the name `path` unless `path` exists (`FileExistsError`).
 
     `os.rename` on Windows and `os.link` elsewhere, both of which refuse an existing name and
     make the whole entry appear at once. Where hard links are not supported the name is
     created with O_CREAT | O_EXCL and the entry written into it; a reader that meets it half
-    written refuses it by its digest (`load_reference`), so it is never reused, and a write that
-    fails removes it. A writer that meets it half written treats it as a refused entry and may
-    replace it, so on such a file system two concurrent writers can both report the path."""
+    written refuses it by its digest (`load_reference`), so it is never reused, and another
+    writer leaves it alone while it is recent (`REPAIR_AFTER_S`). The file is this writer's
+    only while the name still points at what it opened (device and inode): a write that fails
+    removes only that, and a name that points elsewhere once written is `LostToAnotherWriter`."""
     if os.name == "nt":
         os.rename(partial, path)
         return
@@ -480,11 +521,15 @@ def _publish(partial: Path, path: Path, data: bytes) -> None:
         if exc.errno not in NO_HARD_LINKS:
             raise
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    mine = os.fstat(fd)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
     except BaseException:
-        path.unlink(missing_ok=True)
+        if _same_file(path, mine):
+            path.unlink(missing_ok=True)
         raise
+    if not _same_file(path, mine):
+        raise LostToAnotherWriter(f"{path} was taken by another writer while this one wrote it")
