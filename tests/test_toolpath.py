@@ -2584,3 +2584,43 @@ def test_a_tool_path_runs_budget_grows_with_its_prompts():
     with pytest.raises(toolpath.ToolPathError):
         _probe(env, "gpu").observe(["x"] * 640, constrained=False)
     assert budgets == [5]
+
+
+def test_a_gemma4_reference_is_read_at_gemma4s_markers_through_verify(tmp_path):
+    """The reference's text is read at its own family's markers: read at
+    FunctionGemma's, every right Gemma 4 call would be a miss, and the gap would
+    be reported as conversion cost."""
+    from litetune.prepare import render_call
+
+    rows_ = labelled_rows(8)
+    split = tmp_path / "heldout.jsonl"
+    split.write_text("\n".join(json.dumps(r) for r in rows_) + "\n", encoding="utf-8")
+    both = _rows(rows_, hits=8)
+    candidate = ToolPathBackend(
+        model=tmp_path / "m.litertlm",
+        declarations=DECLS,
+        env=CannedEnv(by_mode={"constrained": both, "unconstrained": both}),
+    )
+    texts = [
+        render_call(ToolCall(r["target"]["name"], r["target"]["args"]), "gemma4")
+        + "<|tool_response>"
+        for r in rows_
+    ]
+    gemma4 = "google/gemma-4-E2B-it"
+    result = run_verify(
+        VerifyRequest(
+            model=tmp_path / "m.litertlm",
+            reference=gemma4,
+            data=split,
+            prompt_mode=PromptMode.RUNTIME_RENDERED,
+        ),
+        backends=BackendPair(
+            candidate=candidate,
+            reference=FakeBackend(
+                model=gemma4, texts=texts, prompt_mode=PromptMode.RUNTIME_RENDERED
+            ),
+        ),
+    )
+
+    assert result.manifest["quality"]["reference"]["exact_match"]["value"] == pytest.approx(1.0)
+    assert result.manifest["tool_path"]["reference"]["no_reply"] == 0

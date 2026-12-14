@@ -862,8 +862,10 @@ for every other Gemma 4 bundle, `chat_template.jinja` of
 writes `\n\n` between `<|turn>system\n` and the first declaration, where the
 checkpoint's own template -- the one training renders the prompt with --
 writes none; so a model trained on the one would be served the other. This
-one renders a prompt with declarations, and a call turn, as the checkpoint's
-own does (tests/test_gemma4_tools.py, on google/gemma-4-E2B-it's template). The
+one renders a prompt with declarations, and a call turn with string arguments, as
+the checkpoint's own does (tests/test_gemma4_tools.py, on google/gemma-4-E2B-it's
+template); a null argument in a conversation's history it writes `none`, where the
+checkpoint's writes `null`. The
 edit makes it print `bos_token` first, as the checkpoint's own does: without it
 the exporter writes no start token (it writes one where plain tokenization or the
 template puts the BOS first: `_tokenizer_prepends_bos`, litert-torch-nightly

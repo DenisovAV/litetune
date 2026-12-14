@@ -338,7 +338,10 @@ def test_prepare_writes_gemma4s_calls_for_gemma4(tmp_path):
     assert runtime_calls(row.completion, "gemma4") == [row.target]
 
 
-@pytest.mark.parametrize("text", ["<tool_call|>", "<turn|>", "<|tool_response>", '<|"|>', "<eos>"])
+@pytest.mark.parametrize(
+    "text",
+    ["<tool_call|>", "<turn|>", "<|tool_response>", '<|"|>', "<escape>", "<ctrl46>", "<eos>"],
+)
 def test_a_string_argument_gemma4_cannot_carry_is_refused(text):
     with pytest.raises(ValueError, match="does not survive inside a string"):
         render_call(ToolCall("set", {"a": f"x{text}y"}), "gemma4")
@@ -802,4 +805,61 @@ def test_an_unreadable_record_of_a_gemma4_checkpoint_is_refused_not_given_a_temp
     (ckpt / models.PROVENANCE_NAME).write_text("{not json", encoding="utf-8")
 
     with pytest.raises(models.FlagRefused, match="cannot be read"):
+        ExportRequest(model=str(ckpt), output_dir=tmp_path / "out", recipes=["none"])
+
+
+@pytest.mark.parametrize("text", ["<turn|>", "<|tool_response>", "<eos>"])
+def test_tune_refuses_a_gemma4_call_whose_string_holds_a_stop_token(text, tmp_path, trainer):  # noqa: F811
+    """The runtime's lexer reads it back as the target, the stop token inside the
+    string; trained, the model would learn to stop in the middle of a call."""
+    data, declarations = _gemma4_split(
+        tmp_path,
+        lambda i: f'<|tool_call>call:show_map{{query:<|"|>a{text}b<|"|>}}<tool_call|>',
+    )
+    rows = [json.loads(line) for line in data.read_text(encoding="utf-8").splitlines()]
+    data.write_text(
+        "".join(
+            json.dumps(r | {"target": {"name": "show_map", "args": {"query": f"a{text}b"}}}) + "\n"
+            for r in rows
+        ),
+        encoding="utf-8",
+    )
+
+    result = run_tune(_gemma4_request(tmp_path, data, declarations))
+
+    failed = [c for c in result.checks.checks if c.outcome is Outcome.FAILED]
+    assert any(c.name == CALLS_CHECK and "generation stops at it" in c.detail for c in failed)
+    assert trainer.configs == []
+
+
+def test_a_gemma4_marker_in_a_nested_property_name_is_refused(tmp_path):
+    """The template writes a property's name bare, at any depth."""
+    path = tmp_path / "tools.json"
+    path.write_text(
+        json.dumps(
+            _tool(
+                {
+                    "a": {
+                        "type": "object",
+                        "description": "x",
+                        "properties": {'k<|"|>x': {"type": "string", "description": "z"}},
+                    }
+                }
+            )
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(DeclarationsError, match="Gemma 4's chat template"):
+        read_declarations(path, "gemma4")
+    read_declarations(path)
+
+
+def test_a_packaged_tool_template_that_is_not_its_pinned_text_is_refused(tmp_path, monkeypatch):
+    ckpt = _checkpoint(
+        tmp_path, {"prompt_mode": "runtime_rendered", "declarations_sha256": "sha256:ab"}
+    )
+    monkeypatch.setitem(models.CANONICAL_TEMPLATES, models.GEMMA4_TOOL_TEMPLATE, "0" * 64)
+
+    with pytest.raises(models.FlagRefused, match="pinned"):
         ExportRequest(model=str(ckpt), output_dir=tmp_path / "out", recipes=["none"])
