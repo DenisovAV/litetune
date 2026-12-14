@@ -2934,6 +2934,10 @@ def run_verify(
                 run.limitation(text)
         if pair.reference.mps_environment_mismatch is not None:
             run.limitation(pair.reference.mps_environment_mismatch)
+        # A reference reused from the cache ran under the memory policy of the
+        # run that produced it, whose limitations the cache kept.
+        for text in pair.reference.cached_limitations:
+            run.limitation(text)
         if pair.reference.mps_out_of_memory is not None:
             # The record itself is in the reference's engine description. A
             # mismatch goes with the advice: the budget it names may not be
