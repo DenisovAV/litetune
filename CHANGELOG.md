@@ -4,6 +4,7 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
+- Gemma 4 E2B and E4B take the runtime's tool path: `prepare`, `tune`, `verify` and `bundle` with `--declarations` train and measure calls in Gemma 4's format, and `convert litertlm` packs LiteRT-LM's Gemma 4 template, which renders the declarations as training did (#186).
 - LLM `verify` keeps a complete float reference run under `LITETUNE_CACHE_DIR` and reuses it when the reference folder, prompts, settings, environment, device and host are the same (#185).
 - LiquidAI's LFM2.5-230M, -1.2B-Thinking, -1.2B-JP, -1.2B-JP-202606 and -2.6B and LFM2-700M, -2.6B and -2.6B-Exp through `tune`, `convert litertlm`, `convert onnx`, LoRA files (attention only) and decisions (#181).
 - `convert litertlm` refuses the exporter's `--use_short_conv_composite` and `--apply_gpu_composites` for LFM2 and LFM2.5 checkpoints, whose bundles LiteRT-LM 0.20.0's GPU does not run with them (#181).

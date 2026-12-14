@@ -708,3 +708,50 @@ def test_functiongemmas_declaration_markers_are_text_to_gemma4(text, tmp_path):
     read_declarations(path, "gemma4")
     with pytest.raises(DeclarationsError):
         read_declarations(path)
+
+
+def _with_functiongemma_marker(tmp_path: Path) -> Path:
+    """`show_map` declared with FunctionGemma's turn marker in its description: text to Gemma 4."""
+    path = _unrenderable(tmp_path)
+    path.write_text(path.read_text(encoding="utf-8").replace("<turn|>", "<end_of_turn>"))
+    return path
+
+
+def test_tune_takes_functiongemmas_markers_in_gemma4s_declarations(tmp_path, trainer):  # noqa: F811
+    data, _ = _gemma4_split(
+        tmp_path, lambda i: render_call(ToolCall("show_map", {"query": f"s{i}"}), "gemma4")
+    )
+
+    run_tune(_gemma4_request(tmp_path, data, _with_functiongemma_marker(tmp_path)))
+
+    assert len(trainer.configs) == 1
+
+
+@pytest.mark.parametrize("trained", [False, True])
+def test_bundle_takes_functiongemmas_markers_in_gemma4s_declarations(trained, tmp_path):
+    """With and without the digest of a training record to compare the file with."""
+    from test_bundle import a_contract
+
+    from litetune.bundle import BundleRequest, build_bundle
+
+    model = tmp_path / "model.litertlm"
+    model.write_bytes(b"\0" * 4096)
+    declarations = _with_functiongemma_marker(tmp_path)
+    digest = read_declarations(declarations, "gemma4")[1] if trained else None
+    result = build_bundle(
+        BundleRequest(
+            output_dir=tmp_path / "bundle",
+            model=model,
+            declarations=declarations,
+            contract=a_contract(
+                prompt_mode=PromptMode.RUNTIME_RENDERED,
+                base_model=GEMMA4,
+                declarations_sha256=digest,
+            ),
+        )
+    )
+
+    assert not any(
+        c.outcome is Outcome.FAILED and "<end_of_turn>" in c.detail for c in result.checks.checks
+    )
+    assert (tmp_path / "bundle" / "declarations.json").is_file()
