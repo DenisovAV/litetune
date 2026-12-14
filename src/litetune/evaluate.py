@@ -4199,6 +4199,10 @@ class HuggingFaceBackend:
         assert self.reference_cache is not None
         key = llm_reference_cache.reference_key(fields)
         self.reference_cache["key"] = key
+        # Not hashed again before returning, unlike a run (`_store`): a hit
+        # starts nothing that reads the folder, so these generations belong to
+        # the files as they were hashed moments ago. A folder that changes after
+        # that is the same as one that changes after a run has finished.
         record, unusable = llm_reference_cache.load_reference(fields, len(prompts))
         if record is None:
             if unusable is not None:

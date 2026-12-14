@@ -585,7 +585,7 @@ def test_a_second_writer_after_the_first_leaves_the_entry_as_it_is(tmp_path):
 
 
 def test_a_write_that_fails_leaves_no_partial_file(tmp_path, monkeypatch):
-    def refuse(src: Any, dst: Any) -> None:
+    def refuse(src: Any, dst: Any, data: bytes) -> None:
         raise PermissionError("the target is open in another process")
 
     monkeypatch.setattr(llm_reference_cache, "_publish", refuse)
@@ -794,7 +794,8 @@ def test_a_linked_file_is_hashed_by_what_it_points_at(fake, checkpoint, tmp_path
 def test_a_linked_folder_is_walked_once_even_in_a_cycle(checkpoint):
     _symlink(checkpoint, checkpoint / "loop")
     digests = llm_reference_cache.checkpoint_digests(str(checkpoint))
-    assert not any(name.startswith("loop/") for name in digests)
+    assert digests["loop/"] == "link to an enclosing folder"
+    assert not any(name.startswith("loop/") and name != "loop/" for name in digests)
 
 
 def test_a_link_that_points_nowhere_leaves_the_run_uncached(fake, checkpoint, tmp_path):
@@ -1078,3 +1079,149 @@ def test_a_refused_entry_is_replaced_by_the_next_writer(tmp_path):
 )
 def test_the_mps_watermarks_are_keyed(name):
     assert name in llm_reference_cache.KEYED_VARIABLES
+
+
+# ---------------------------------------------------------------------------
+# Folders reached through more than one path
+# ---------------------------------------------------------------------------
+
+
+def _plain_folder(tmp_path: Path) -> Path:
+    folder = tmp_path / "plain"
+    (folder / "a").mkdir(parents=True)
+    (folder / "config.json").write_text("{}", encoding="utf-8")
+    (folder / "a" / "tool_use.jinja").write_text("{{ tools }}", encoding="utf-8")
+    return folder
+
+
+def test_a_folder_aliased_by_a_link_is_hashed_under_both_paths(tmp_path):
+    folder = _plain_folder(tmp_path)
+    _symlink(folder / "a", folder / "additional_chat_templates")
+    linked = llm_reference_cache.checkpoint_digests(str(folder))
+    assert "a/tool_use.jinja" in linked
+    assert "additional_chat_templates/tool_use.jinja" in linked
+    (folder / "additional_chat_templates").unlink()
+    assert llm_reference_cache.checkpoint_digests(str(folder)) != linked
+
+
+def test_an_indirect_cycle_is_recorded_and_not_followed(tmp_path):
+    folder = _plain_folder(tmp_path)
+    _symlink(folder, folder / "a" / "b")
+    digests = llm_reference_cache.checkpoint_digests(str(folder))
+    assert digests["a/b/"] == "link to an enclosing folder"
+    assert not any(name.startswith("a/b/a") for name in digests)
+
+
+def test_a_folder_past_the_bounds_is_not_cacheable(tmp_path, monkeypatch):
+    folder = _plain_folder(tmp_path)
+    monkeypatch.setattr(llm_reference_cache, "MAX_FILES", 1)
+    with pytest.raises(llm_reference_cache.NotCacheable, match="more than 1 files"):
+        llm_reference_cache.checkpoint_digests(str(folder))
+    monkeypatch.setattr(llm_reference_cache, "MAX_FILES", 100)
+    monkeypatch.setattr(llm_reference_cache, "MAX_DEPTH", 0)
+    with pytest.raises(llm_reference_cache.NotCacheable, match="deeper than 0"):
+        llm_reference_cache.checkpoint_digests(str(folder))
+
+
+# ---------------------------------------------------------------------------
+# Repairing a refused entry, and file systems without hard links
+# ---------------------------------------------------------------------------
+
+
+def _corrupt_entry(fields: dict[str, Any], root: Path) -> Path:
+    path = reference_cache_path(reference_key(fields), root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("not json", encoding="utf-8")
+    return path
+
+
+def test_of_two_writers_repairing_one_entry_the_first_stands(tmp_path):
+    fields = {"key": "repaired"}
+    root = tmp_path / "cache"
+    _corrupt_entry(fields, root)
+    first, _ = store_reference(fields, ["A"], {}, [], root)
+    second, why = store_reference(fields, ["B"], {}, [], root)
+    assert first is not None and second is None and "already holds" in (why or "")
+    record, _ = load_reference(fields, 1, root)
+    assert record is not None and record["texts"] == ["A"]
+    assert sorted(p.name for p in root.iterdir()) == [first.name]
+
+
+def test_two_writers_racing_to_repair_one_entry_leave_the_winners(tmp_path):
+    fields = {"key": "raced repair"}
+    root = tmp_path / "cache"
+    for _ in range(20):
+        _corrupt_entry(fields, root)
+        start = threading.Barrier(2)
+        results: dict[str, Any] = {}
+
+        def write(text: str, start: threading.Barrier, results: dict[str, Any]) -> None:
+            start.wait()
+            results[text] = store_reference(fields, [text], {}, [], root)
+
+        threads = [threading.Thread(target=write, args=(t, start, results)) for t in ("A", "B")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        winners = [t for t, (path, _) in results.items() if path is not None]
+        assert len(winners) == 1, results
+        record, _ = load_reference(fields, 1, root)
+        assert record is not None and record["texts"] == winners
+        assert [p.name for p in root.iterdir()] == [f"{reference_key(fields)}.json"]
+
+
+def test_an_entry_published_while_this_writer_repairs_goes_back(tmp_path, monkeypatch):
+    """The rename aside can take another writer's entry, published after this one read the
+    refused one: it is put back, and this writer loses to it."""
+    fields = {"key": "put back"}
+    root = tmp_path / "cache"
+    path = _corrupt_entry(fields, root)
+    real_rename = os.rename
+    published = {"done": False}
+
+    def rename(src: Any, dst: Any) -> None:
+        if Path(src) == path and not published["done"]:
+            published["done"] = True
+            path.unlink()
+            assert store_reference(fields, ["other"], {}, [], root)[0] == path
+        real_rename(src, dst)
+
+    monkeypatch.setattr(llm_reference_cache.os, "rename", rename)
+    mine, why = store_reference(fields, ["mine"], {}, [], root)
+    assert mine is None and "already holds" in (why or "")
+    record, _ = load_reference(fields, 1, root)
+    assert record is not None and record["texts"] == ["other"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows publishes with os.rename, not os.link")
+@pytest.mark.parametrize(
+    "code",
+    sorted(llm_reference_cache.NO_HARD_LINKS),
+    ids=lambda c: errno.errorcode.get(c, str(c)),
+)
+def test_without_hard_links_the_entry_is_created_exclusively(tmp_path, monkeypatch, code):
+    def no_links(src: Any, dst: Any) -> None:
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(llm_reference_cache.os, "link", no_links)
+    fields = {"key": "no links"}
+    root = tmp_path / "cache"
+    first, why = store_reference(fields, ["first"], {}, [], root)
+    assert first is not None, why
+    second, why = store_reference(fields, ["second"], {}, [], root)
+    assert second is None and "already holds" in (why or "")
+    record, _ = load_reference(fields, 1, root)
+    assert record is not None and record["texts"] == ["first"]
+    assert sorted(p.name for p in root.iterdir()) == [first.name]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows publishes with os.rename, not os.link")
+def test_another_link_error_is_not_taken_for_missing_hard_links(tmp_path, monkeypatch):
+    def broken(src: Any, dst: Any) -> None:
+        raise OSError(errno.EIO, "I/O error")
+
+    monkeypatch.setattr(llm_reference_cache.os, "link", broken)
+    path, why = store_reference({"key": "eio"}, ["a"], {}, [], tmp_path / "cache")
+    assert path is None and "could not be written" in (why or "")
+    assert list((tmp_path / "cache").iterdir()) == []

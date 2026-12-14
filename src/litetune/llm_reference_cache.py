@@ -6,13 +6,15 @@ rows. A complete reference run is written to `reference_cache_dir()` under a key
 generation script is given, the files it reads, the environment it runs in and the host it runs
 on (`reference_key_fields`), and a later run with the same key takes its generations instead of
 starting the script again. An entry that cannot be read, or that was written for other key
-fields, is not used and is replaced by the next complete run. Nothing in the cache is deleted
-here: delete an entry, or point LITETUNE_CACHE_DIR elsewhere, to run the reference again.
+fields, is not used and is replaced by the next complete run; a usable entry is never
+overwritten or deleted here: delete it, or point LITETUNE_CACHE_DIR elsewhere, to run the
+reference again.
 """
 
 from __future__ import annotations
 
 import datetime
+import errno
 import hashlib
 import json
 import logging
@@ -62,6 +64,11 @@ KEYED_VARIABLES = (
     "PYTORCH_MPS_LOW_WATERMARK_RATIO",
 )
 
+# Bounds on walking a checkpoint folder (`checkpoint_digests`): past them, through links that
+# multiply paths, the folder is not keyed and the run is not cached.
+MAX_DEPTH = 32
+MAX_FILES = 100_000
+
 # A folder `from_pretrained` reads an adapter from loads its base weights from wherever
 # `adapter_config.json` names, which this folder's files do not identify.
 ADAPTER_CONFIG = "adapter_config.json"
@@ -87,8 +94,11 @@ def checkpoint_digests(model: str) -> dict[str, str]:
 
     Symbolic links are followed, to files and to folders, and the digest is of what they point
     at: that is what `from_pretrained` reads (a hub snapshot folder is links into its blobs). A
-    folder reached twice through links is walked once; a link that points nowhere raises
-    `OSError`, which leaves the run uncached.
+    folder reached through two paths is hashed under both, since what transformers finds
+    depends on the path. A link back to a folder on the way down from the root (a cycle) is
+    recorded by its name and not followed. A link that points nowhere raises `OSError`, which
+    leaves the run uncached; a folder deeper than `MAX_DEPTH` or with more than `MAX_FILES`
+    files raises `NotCacheable`.
 
     Raises `NotCacheable` for a reference that is not a local folder (a hub name resolves to
     whatever the hub serves that day) and for an adapter folder."""
@@ -102,23 +112,26 @@ def checkpoint_digests(model: str) -> dict[str, str]:
             f"the reference folder holds {ADAPTER_CONFIG}, whose base weights are not in the folder"
         )
     digests: dict[str, str] = {}
-    walked: set[str] = set()
 
-    def walk(directory: Path, prefix: str) -> None:
-        real = os.path.realpath(directory)
-        if real in walked:
-            return
-        walked.add(real)
+    def walk(directory: Path, prefix: str, ancestors: tuple[str, ...]) -> None:
+        if len(ancestors) > MAX_DEPTH:
+            raise NotCacheable(f"the reference folder is deeper than {MAX_DEPTH} folders")
         for entry in sorted(directory.iterdir(), key=lambda p: p.name):
             if entry.name.startswith("."):
                 continue
             name = f"{prefix}{entry.name}"
             if entry.is_dir():
-                walk(entry, f"{name}/")
+                real = os.path.realpath(entry)
+                if real in ancestors:
+                    digests[f"{name}/"] = "link to an enclosing folder"
+                    continue
+                walk(entry, f"{name}/", (*ancestors, real))
             else:
+                if len(digests) >= MAX_FILES:
+                    raise NotCacheable(f"the reference folder holds more than {MAX_FILES} files")
                 digests[name] = hash_file(entry)
 
-    walk(folder, "")
+    walk(folder, "", (os.path.realpath(folder),))
     if not digests:
         raise NotCacheable(f"the reference folder {model!r} holds no files")
     return dict(sorted(digests.items()))
@@ -315,8 +328,14 @@ def load_reference(
 ) -> tuple[dict[str, Any] | None, str | None]:
     """The cached run for these key fields, or (None, why not): `why` is None for a plain miss
     and a reason for an entry that is there and cannot be used."""
+    return _read_entry(reference_cache_path(reference_key(fields), root), fields, prompts)
+
+
+def _read_entry(
+    path: Path, fields: Mapping[str, Any], prompts: int
+) -> tuple[dict[str, Any] | None, str | None]:
+    """`load_reference` of the entry at `path`, wherever it is."""
     key = reference_key(fields)
-    path = reference_cache_path(key, root)
     # `stat`, not `is_file`: `is_file` answers False for a path the system refuses (a name too
     # long for it, a folder it may not read), which would pass for a plain miss.
     try:
@@ -359,12 +378,13 @@ def store_reference(
 ) -> tuple[Path | None, str | None]:
     """Write a complete reference run under its key; the first writer of a key wins.
 
-    The entry is written to a partial file and then given its name with `os.link` (POSIX) or
-    `os.rename` (Windows), both of which refuse a name that exists, so a run that finds the key
-    taken leaves the entry as it is and its own generations stay in its own report. An entry
-    `load_reference` refuses is replaced with `os.replace`; two runs replacing the same refused
-    entry at once can each think they wrote it, the later one's content standing. Returns
-    (the path, None) or (None, why it was not written)."""
+    The entry is written to a partial file and then given its name without overwriting
+    (`_publish`), so a run that finds the key taken leaves the entry as it is and its own
+    generations stay in its own report. An entry `load_reference` refuses is first renamed
+    aside under a name of this writer's own; only the writer whose rename succeeds removes it,
+    and every writer then publishes without overwriting, so of several writers repairing one
+    entry the first to publish wins. Returns (the path, None) or (None, why it was not
+    written)."""
     key = reference_key(fields)
     path = reference_cache_path(key, root)
     record: dict[str, Any] = {
@@ -383,16 +403,39 @@ def store_reference(
     record["record_sha256"] = record_sha256(record)
     # Unique per writer, so two runs writing one key at once never share a partial file.
     partial = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.partial")
+    data = json.dumps(record).encode("utf-8")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        partial.write_text(json.dumps(record), encoding="utf-8")
-        try:
-            _publish(partial, path)
-        except FileExistsError:
+        partial.write_bytes(data)
+        # A refused entry is moved aside and publishing tried again; bounded, so writers that
+        # keep finding refused entries give up rather than loop.
+        for _ in range(3):
+            try:
+                _publish(partial, path, data)
+                break
+            except FileExistsError:
+                pass
             existing, _ = load_reference(fields, len(texts), root)
             if existing is not None:
                 return None, f"{path} already holds this key; left as it is"
-            os.replace(partial, path)
+            aside = path.with_name(f".{path.name}.{uuid.uuid4().hex}.refused")
+            try:
+                os.rename(path, aside)
+            except FileNotFoundError:
+                continue  # another writer moved it first
+            # What was renamed may be another writer's entry published since the read above:
+            # a usable one goes back under its name, and this writer loses to it.
+            moved, _ = _read_entry(aside, fields, len(texts))
+            if moved is not None:
+                try:
+                    _publish(aside, path, aside.read_bytes())
+                except FileExistsError:
+                    pass
+                aside.unlink(missing_ok=True)
+                return None, f"{path} already holds this key; left as it is"
+            aside.unlink(missing_ok=True)
+        else:
+            return None, f"{path} kept holding an entry that cannot be used; left as it is"
     except OSError as exc:
         logger.exception("could not write the reference cache entry %s", path)
         return None, f"{path} could not be written: {type(exc).__name__}: {exc}"
@@ -404,9 +447,44 @@ def store_reference(
     return path, None
 
 
-def _publish(partial: Path, path: Path) -> None:
-    """Give `partial` the name `path` unless `path` exists (`FileExistsError`)."""
+# What `os.link` raises on a file system without hard links (FAT and exFAT, some network and
+# FUSE mounts), where `_publish` creates the name exclusively instead.
+NO_HARD_LINKS = frozenset(
+    code
+    for code in (
+        getattr(errno, name, None)
+        for name in ("EPERM", "EOPNOTSUPP", "ENOTSUP", "EXDEV", "ENOSYS", "EMLINK")
+    )
+    if code is not None
+)
+
+
+def _publish(partial: Path, path: Path, data: bytes) -> None:
+    """Give the entry the name `path` unless `path` exists (`FileExistsError`).
+
+    `os.rename` on Windows and `os.link` elsewhere, both of which refuse an existing name and
+    make the whole entry appear at once. Where hard links are not supported the name is
+    created with O_CREAT | O_EXCL and the entry written into it; a reader that meets it half
+    written refuses it by its digest (`load_reference`), so it is never reused, and a write that
+    fails removes it. A writer that meets it half written treats it as a refused entry and may
+    replace it, so on such a file system two concurrent writers can both report the path."""
     if os.name == "nt":
         os.rename(partial, path)
-    else:
+        return
+    try:
         os.link(partial, path)
+        return
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        if exc.errno not in NO_HARD_LINKS:
+            raise
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
