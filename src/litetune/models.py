@@ -1763,7 +1763,6 @@ RULES: tuple[ModelRules, ...] = (
         "nemotron-3.5-bolt-e2b",
         (r"nemotron-?3-5-bolt-e2b-bf16(?!-dflash)",),
         "litert-community/gemma-4-E2B-it-litert-lm",
-        lora_slots=True,
         limitations=(_BOLT_TEMPLATE_LIMITATION,),
     ),
     _gemma4(
