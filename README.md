@@ -147,7 +147,7 @@ What each path accepts, as the code stands; the columns and the conditions are e
 | Gemma 3 270M | [yes][measurements/a-second-family-and-the-second-scorer] | yes | yes | attention, MLP | yes | no | no |
 | Gemma 3 1B | [yes][measurements/the-same-family-four-times-the-size] | yes | yes | attention, MLP | no | no | no |
 | Gemma 4 E2B | [yes][measurements/a-third-family-and-the-marker-the-vocabulary-did-not-know] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention only | no ([why][limitations/known-to-be-broken]) | `google/gemma-4-E2B-it` only | `google/gemma-4-E2B-it` only |
-| Gemma 4 E4B | no | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no ([why][limitations/known-to-be-broken]) | no | no |
+| Gemma 4 E4B | [yes][measurements/nvidia-nemotron-35-bolt-e2b-and-e4b] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no ([why][limitations/known-to-be-broken]) | no | no |
 | Nemotron 3.5 Bolt E2B | [yes][measurements/nvidia-nemotron-35-bolt-e2b-and-e4b] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention only | no | no | no |
 | Nemotron 3.5 Bolt E4B | [yes][measurements/nvidia-nemotron-35-bolt-e2b-and-e4b] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no | no | no |
 | Qwen3 0.6B | [yes][measurements/a-fourth-family-and-the-first-that-is-not-gemma] | yes | yes | attention, MLP | yes | no | no |
@@ -185,13 +185,13 @@ A robot policy is not a language model: what each path takes is under
 
 ## Status
 
-> Measured end to end on sixteen language models and on EmbeddingGemma 2; two robot policies, SmolVLA and GR00T N1.7, converted and measured in LIBERO's simulator; all in [MEASUREMENTS.md][measurements];
+> Measured end to end on nineteen language models and on EmbeddingGemma 2; two robot policies, SmolVLA and GR00T N1.7, converted and measured in LIBERO's simulator; all in [MEASUREMENTS.md][measurements];
 > which ones, and the conditions Qwen 3.5, Gemma 4, LFM2 and LFM2.5 carry: [Limitations][limitations/limits-on-the-numbers].
 
 ## Contributing
 
 Issues and pull requests welcome, particularly measurements on models other
-than the sixteen language models measured so far — that is the gap most worth closing.
+than the nineteen language models measured so far — that is the gap most worth closing.
 How to run the checks, and what CI runs: [CONTRIBUTING.md][contributing].
 
 ## License

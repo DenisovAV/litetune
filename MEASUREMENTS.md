@@ -2174,10 +2174,11 @@ checkpoint it was post-trained from, `google/gemma-4-E2B-it` @ `4adf1574` and `-
 `--revision` and `--tokenizer-revision`; the same 2,400 training and 600 held-out rows (content
 `c556354c…` and `11d96ea6…`), LoRA α32, rank 16, lr 2e-4, one epoch, batch 8, `max_seq_length`
 256, `--dtype float32`, `--scorer exact-text`, prompt mode `runtime_rendered`, merged. Training
-on an NVIDIA A100 40GB under Linux; conversions on a 24-vCPU Intel Xeon @ 2.20GHz; candidates on
-litert-lm 0.20.0's CPU backend. The fp32 and the first int4 rows of E2B ran their candidates on
-that Xeon and their references on the A100; every other row ran candidate and reference on a
-64-vCPU Intel Xeon @ 2.80GHz. On the 600 Bolt E2B rows the two references wrote the same text.
+on an NVIDIA A100 40GB under Linux; candidates on litert-lm 0.20.0's CPU backend. The E2B and
+Bolt E4B conversions ran on a 24-vCPU Intel Xeon @ 2.20GHz, and the fp32 and rounded int4 rows of
+E2B ran their candidates on that Xeon and their references on the A100; every other conversion
+and row ran on a 64-vCPU Intel Xeon @ 2.80GHz, candidate and reference both. On the 600 rows of each E2B checkpoint, the reference on the A100 and the one on the 64-vCPU Xeon
+wrote the same text.
 
 Each Bolt checkpoint has its Gemma 4 variant's `config.json` (E4B's differs in
 `max_position_embeddings`, 65,536 against 131,072), and LoRA reached the same modules: 205 on E2B
@@ -2192,15 +2193,18 @@ in `verify`'s rendering check.
 | Cost of conversion | — | 0.0000 *(0 discordant)* | **+0.0583** ±0.0255 *(resolved, 61 discordant)* | **+0.0200** ±0.0160 *(resolved, 24 discordant)* |
 | Nemotron 3.5 Bolt E2B, fine-tuned | **0.7900** ±0.0326 | 0.7900 | 0.7417 | 0.7733 |
 | Cost of conversion | — | 0.0000 *(0 discordant)* | **+0.0483** ±0.0229 *(resolved, 49 discordant)* | **+0.0167** ±0.0153 *(resolved, 22 discordant)* |
+| Gemma 4 E4B, fine-tuned | **0.8050** ±0.0317 | 0.8050 | 0.7683 | not converted |
+| Cost of conversion | — | 0.0000 *(0 discordant)* | **+0.0367** ±0.0196 *(resolved, 36 discordant)* | — |
 | Nemotron 3.5 Bolt E4B, fine-tuned | **0.8233** ±0.0305 | 0.8233 | 0.7967 | not converted |
 | Cost of conversion | — | 0.0000 *(0 discordant)* | **+0.0267** ±0.0185 *(resolved, 32 discordant)* | — |
 
 Bundles of 20,134,074,464 (fp32) and 2,840,467,600 bytes (int4) for both E2B checkpoints, and
-32,547,133,536 and 4,588,411,024 for Bolt E4B.
+32,547,133,536 and 4,588,411,024 for both E4B checkpoints.
 
 **int4 was rounded to nearest by default.** `convert litertlm --recipe int4`, with no other
 flag, wrote every int4 bundle in the table's rounded column: the GPTQ step did not finish inside
-`convert`'s default `--timeout-s` of 1,800 s on the 24-vCPU machine, and `convert` exported the
+`convert`'s default `--timeout-s` of 1,800 s, on the 24-vCPU machine and, for Gemma 4 E4B, on the
+64-vCPU one, and `convert` exported the
 rounded weights, its check passing, with the note "int4 weights rounded to nearest, GPTQ skipped:
 the GPTQ step did not finish within --timeout-s (1800 s)". On the 64-vCPU machine, with
 `--timeout-s 14400`, the GPTQ step took 2,176 s on Bolt E2B and 2,118 s on Gemma 4 E2B, at a peak

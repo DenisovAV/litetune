@@ -93,13 +93,14 @@
   [The headline numbers](../MEASUREMENTS.md#the-headline-numbers),
   [A second family](../MEASUREMENTS.md#a-second-family-and-the-second-scorer) and
   [A fourth family](../MEASUREMENTS.md#a-fourth-family-and-the-first-that-is-not-gemma).
-- **Measured on sixteen language models, all sixteen fine-tuned here.**
+- **Measured on nineteen language models, all nineteen fine-tuned here.**
   `google/functiongemma-270m-it` with the tool-call scorer, and
   `google/gemma-3-270m-it`, `google/gemma-3-1b-it`, `Qwen/Qwen3-0.6B`,
   `Qwen/Qwen3-1.7B`, `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen2.5-1.5B-Instruct`,
   `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-2B`, `openbmb/MiniCPM5-1B`,
   `ibm-granite/granite-4.1-3b`, `LiquidAI/LFM2.5-230M`, `LiquidAI/LFM2.5-350M`,
-  `LiquidAI/LFM2-700M`, `LiquidAI/LFM2.5-2.6B` and `google/gemma-4-E2B-it` with `exact-text`, each with a conversion
+  `LiquidAI/LFM2-700M`, `LiquidAI/LFM2.5-2.6B`, `google/gemma-4-E2B-it`, `google/gemma-4-E4B-it`,
+  `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` and `-E4B-BF16` with `exact-text`, each with a conversion
   cost against its own float twin. Beside them, two robot policies, `lerobot/smolvla_libero` and
   `nvidia/gr00t17-lerobot-libero_spatial-640`, converted rather than tuned here and measured by
   the tasks they complete in LIBERO ([SmolVLA](#smolvla), [GR00T N1.7](#gr00t-n17)). `json-schema`, structured output, is measured on
@@ -109,12 +110,12 @@
   was run and refused to score, the 1B's and Qwen2.5 0.5B's scored 0.0000 on
   both sides, Qwen3 0.6B's never reached the base step at all, the Qwen3 1.7B
   and Qwen2.5 1.5B runs did not score one, nor did the Qwen3.5, MiniCPM5,
-  granite, LFM2 and LFM2.5 runs, and Gemma 4's tuned run records no
-  base figure either — and every one of those manifests
+  granite, LFM2 and LFM2.5 runs, and the tuned Gemma 4 and Nemotron 3.5 Bolt runs
+  record no base figure either — and every one of those manifests
   records the gain as unavailable. `gemma-4-E2B-it` carries a second,
   earlier run as well: two conversions of its untouched base weights against
   the float reference, on prompts that list all 77 labels rather than the
-  prompts the tuned runs use, so that figure is not comparable with the fifteen
+  prompts the tuned runs use, so that figure is not comparable with the eighteen
   above it. Every headline candidate was evaluated on LiteRT-LM's CPU backend,
   and two Qwen3 artifacts also on a phone's CPU and GPU. EmbeddingGemma 2, an
   embedding model, is measured in sections of its own.
@@ -321,7 +322,7 @@ own (google-ai-edge/LiteRT-LM#3165). Gemma 4 exports once you name the variant
 to pass if you want to choose the template yourself. It carries two numbers
 the others do not: an earlier conversion cost measured on its untouched base
 weights, which used prompts listing all 77 labels and so does not sit beside
-the other fifteen models' runs, and a comparison of two LoRA runs that differ only in
+the other eighteen models' runs, and a comparison of two LoRA runs that differ only in
 which projections they adapt — the seven litetune names against the two peft
 would have chosen, which is 24 points apart. On a multimodal checkpoint
 litetune keeps a LoRA run inside the text tower; `tune` says so in its own

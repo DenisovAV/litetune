@@ -98,7 +98,7 @@ class LlmModels extends StatelessComponent {
 
   /// *NVIDIA Nemotron 3.5 Bolt E2B and E4B*, which ran both on banking77 as
   /// `.litertlm` files on a Linux CPU, beside the Gemma 4 checkpoints they were
-  /// post-trained from.
+  /// post-trained from; Gemma 4 E4B's card links it for that reason.
   static const _bolt = 'nvidia-nemotron-35-bolt-e2b-and-e4b';
 
   /// *The same checkpoints as ONNX folders*: fine-tunes of
@@ -392,6 +392,18 @@ class LlmModels extends StatelessComponent {
           anchor: 'end-to-end-on-the-seven-projection-checkpoint',
         ),
       ],
+    ),
+    (
+      name: 'Gemma 4 E4B',
+      how: 'exact-text scoring, the same 600 held-out rows',
+      what:
+          'About 8B parameters, with the structure of Gemma 4 E2B: a text '
+          'tower with vision and audio towers beside it, and LoRA scoped to '
+          'the text tower.',
+      hubId: 'google/gemma-4-E4B-it',
+      revision: '4ecc2ba6',
+      anchor: _bolt,
+      runtimes: [(target: RunTarget.cpu, anchor: _bolt)],
     ),
     (
       name: 'Nemotron 3.5 Bolt E2B',
