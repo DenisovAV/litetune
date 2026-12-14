@@ -1027,7 +1027,7 @@ def _recorded_tool_template(model: str) -> str | None:
     with tool declarations, of a family whose rule names a `tool_path_template`:
     that family's usual bundle template renders the declarations otherwise than
     the checkpoint's own template, which training rendered them with. An
-    unreadable `litetune.json` is left to the identity, as for every record.
+    unreadable `litetune.json` is refused: it is what says which template applies.
     """
     rules = models.identify(model)
     if rules is None or rules.tool_path_template is None:

@@ -5493,11 +5493,15 @@ def test_the_references_budget_grows_with_its_prompts(monkeypatch):
     from litetune.evaluate import REFERENCE_PROMPT_TIMEOUT_S
 
     _ready_env()
-    for device, expected in (("cpu", 5 + 3 * REFERENCE_PROMPT_TIMEOUT_S), ("cuda", 5)):
+    grown = 5 + 3 * REFERENCE_PROMPT_TIMEOUT_S
+    # `None`: the probe gave no answer, and the script falls back to the CPU.
+    for device, expected in (("cpu", grown), ("cuda", 5), (None, grown)):
         budgets = []
 
         def times_out(self, args, timeout=3600, device=device, budgets=budgets, **kwargs):
             if args[:2] == ["python", "-c"]:
+                if device is None:
+                    return subprocess.CompletedProcess(args, 1, "", "no torch")
                 return subprocess.CompletedProcess(
                     args, 0, probe_answer(device, device_count=int(device == "cuda")), ""
                 )

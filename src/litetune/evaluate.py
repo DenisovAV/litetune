@@ -4327,7 +4327,10 @@ class HuggingFaceBackend:
                     total=len(prompts),
                 )
             budget = self.timeout_s + (
-                REFERENCE_PROMPT_TIMEOUT_S * len(prompts) if device_for_run == "cpu" else 0
+                # The CPU, or no answer from the probe, where the script falls back to it.
+                REFERENCE_PROMPT_TIMEOUT_S * len(prompts)
+                if device_for_run not in ("cuda", "mps")
+                else 0
             )
             try:
                 proc = self.env.run(
