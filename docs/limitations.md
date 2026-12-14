@@ -404,15 +404,6 @@ the channel for a template whose text holds it, and with the channel litert-lm 0
 put the reply after the prompt's `<think>` in the channel, its text empty, and
 prefilled one token more than the prompt holds (LFM2.5-350M with that template, CPU).
 
-**Tool calls.** Tool calls through the runtime are not supported yet on any family
-but FunctionGemma. The exporter types these bundles `generic_model`, so given a tool,
-litert-lm 0.20.0 returned LFM2.5-350M's call as reply text,
-`<|tool_call_start|>[get_weather(city="Paris")]<|tool_call_end|>`, and no parsed
-call (int8, a Mac's CPU), with the runtime's constrained decoding off and on alike.
-A call written as the row's own `completion` (`prerendered`) is trained and scored as
-text. Rows with a JSON Schema take the generation path and are accepted; neither their
-plain nor their constrained run has been measured on these families.
-
 **The GPU.** The bundles run on LiteRT-LM 0.20.0's GPU as exported: a tuned
 LFM2.5-230M at fp32, fp16, int8 and int4 through `verify --backend gpu` on an NVIDIA
 T4 (Vulkan), 600 held-out rows each, observed on the GPU, and LFM2.5-350M as
