@@ -2893,8 +2893,8 @@ neither did its float reference: 0.0000 on both sides.
 
 **No grammar.** LiteRT-LM 0.20.0 refuses a conversation on a bundle typed `lfm2` with
 constrained decoding on (`FAILED_PRECONDITION: Constrained decoding is not supported for
-Lfm2DataProcessor.`, asked directly of the int8 bundles), so `verify` reports the
-grammar-on mode as not measured; with it off the same bundles answered.
+Lfm2DataProcessor.`, asked directly of LFM2.5-350M's int8 bundle), so `verify` reports the
+grammar-on mode as not measured; with it off the same bundle answered.
 
 **The type changes nothing on the text path.** The same weights typed `lfm2` and
 `generic_model`, one bundle each, the second made from the first by setting the type
