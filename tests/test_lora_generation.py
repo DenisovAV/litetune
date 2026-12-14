@@ -980,7 +980,10 @@ def test_the_tool_path_budget_covers_the_probe(tmp_path, monkeypatch):
         )
         with pytest.raises(toolpath.ToolPathError):
             probe.observe(["p"], constrained=False)
-        assert seen["timeout"] == toolpath.TOOL_PATH_TIMEOUT_S + extra
+        # One prompt: the split's budget, one prompt's, and the probe's.
+        assert seen["timeout"] == (
+            toolpath.TOOL_PATH_TIMEOUT_S + toolpath.TOOL_PATH_PROMPT_TIMEOUT_S + extra
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1116,6 +1119,10 @@ def test_a_tool_path_timeout_names_the_budget_it_had(tmp_path):
         lora_file=tmp_path / "f.lora.tflite",
         lora_rank=4,
     )
-    budget = toolpath.TOOL_PATH_TIMEOUT_S + toolpath.LORA_PROBE_TIMEOUT_S
+    budget = (
+        toolpath.TOOL_PATH_TIMEOUT_S
+        + toolpath.TOOL_PATH_PROMPT_TIMEOUT_S
+        + toolpath.LORA_PROBE_TIMEOUT_S
+    )
     with pytest.raises(toolpath.ToolPathError, match=f"no result after {budget}s"):
         probe.observe(["p"], constrained=False)
