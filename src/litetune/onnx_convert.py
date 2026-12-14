@@ -965,7 +965,9 @@ def family_refusal(family: str | None, identity: str) -> str | None:
         return f"{shown}: {UNKNOWN_FAMILY_REFUSAL}"
     if family in REFUSED_FAMILIES:
         return f"{family}: {REFUSED_FAMILIES[family]}"
-    if family.startswith("gemma-4"):
+    # Nemotron 3.5 Bolt's config.json declares Gemma 4's model_type, gemma4, which is
+    # what the builder routes on.
+    if family.startswith(("gemma-4", "nemotron-3.5-bolt")):
         return f"{family}: {GEMMA4_REFUSAL}"
     return f"{family}: {NO_ONNX_RULE_REFUSAL}"
 

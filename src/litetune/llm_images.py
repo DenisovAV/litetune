@@ -52,6 +52,13 @@ from litetune import models
 IMAGE_FAMILY = "gemma-4-e2b"
 IMAGE_MODEL = "google/gemma-4-E2B-it"
 
+# The families whose rows with a picture are refused by name, as of
+# `IMAGE_MODEL`'s family, rather than trained as their text: `IMAGE_FAMILY` and
+# NVIDIA's Nemotron 3.5 Bolt E2B, post-trained from `IMAGE_MODEL`, whose
+# config.json is its config.json (MEASUREMENTS.md, *NVIDIA Nemotron 3.5 Bolt E2B
+# and E4B*). Neither is trained on pictures but `IMAGE_MODEL` itself.
+IMAGE_FAMILIES = (IMAGE_FAMILY, "nemotron-3.5-bolt-e2b")
+
 # Soft tokens per picture, at most. `processor_config.json` at
 # google/gemma-4-E2B-it 3e22461f gives `max_soft_tokens` 280; Google's bundle
 # reports `Max Vision Token Budget: 280` (`litert-lm describe`, MEASUREMENTS.md
@@ -300,11 +307,11 @@ def is_image_model(model: str | None) -> bool:
 
 
 def in_image_family(model: str | None) -> bool:
-    """Whether `model` is of `IMAGE_FAMILY`, the family `is_image_model` takes one id of."""
+    """Whether `model` is of `IMAGE_FAMILIES`, the families `is_image_model` takes one id of."""
     if not model:
         return False
     rules = models.identify(model)
-    return rules is not None and rules.family == IMAGE_FAMILY
+    return rules is not None and rules.family in IMAGE_FAMILIES
 
 
 def has_image(obj: Mapping[str, Any]) -> bool:

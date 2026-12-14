@@ -83,6 +83,8 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 # The one model this path trains, as for pictures: the checkpoint whose template,
 # processor and towers the spike measured.
 AUDIO_FAMILY = IMAGE_FAMILY
+# As for pictures (`llm_images.IMAGE_FAMILIES`).
+AUDIO_FAMILIES = llm_images.IMAGE_FAMILIES
 AUDIO_MODEL = IMAGE_MODEL
 
 # What refusals call the rows' media (`llm_images.checked_template`).
@@ -154,11 +156,11 @@ def is_audio_model(model: str | None) -> bool:
 
 
 def in_audio_family(model: str | None) -> bool:
-    """Whether `model` is of `AUDIO_FAMILY`, the family `is_audio_model` takes one id of."""
+    """Whether `model` is of `AUDIO_FAMILIES`, the families `is_audio_model` takes one id of."""
     if not model:
         return False
     rules = models.identify(model)
-    return rules is not None and rules.family == AUDIO_FAMILY
+    return rules is not None and rules.family in AUDIO_FAMILIES
 
 
 def has_audio(obj: Mapping[str, Any]) -> bool:

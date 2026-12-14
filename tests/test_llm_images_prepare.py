@@ -187,7 +187,15 @@ def test_no_model_with_pictures_is_refused(tmp_path):
         prepare(_request(tmp_path, rows, base_model=None, images=None))
 
 
-@pytest.mark.parametrize("model", ["google/gemma-4-E2B", "someone/gemma-4-e2b-it-mirror"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "google/gemma-4-E2B",
+        "someone/gemma-4-e2b-it-mirror",
+        # Post-trained from it: refused by name, not trained as its text.
+        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16",
+    ],
+)
 def test_another_id_of_the_image_family_is_refused_naming_the_one(tmp_path, model):
     rows = _rows(tmp_path)
     with pytest.raises(PrepareError, match=r"pass --base-model google/gemma-4-E2B-it"):

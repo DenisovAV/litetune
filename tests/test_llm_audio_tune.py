@@ -298,7 +298,7 @@ def test_clips_with_an_adapter_are_refused_where_the_base_has_no_audio_encoder(t
     refused = tune_module._refuse_adapter_delivery(request, rules, pictures=False, audio=True)
 
     assert refused is not None
-    assert "an audio encoder only for nemotron-3.5-bolt-e2b, gemma-4-e2b" in refused.detail
+    assert "an audio encoder only for gemma-4-e2b;" in refused.detail
 
 
 def test_a_clip_changed_since_prepare_is_refused_before_the_environment(trainer, tmp_path):

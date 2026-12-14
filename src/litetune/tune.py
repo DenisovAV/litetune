@@ -63,6 +63,7 @@ from litetune.exits import read_returncode
 from litetune.llm_audio import (
     AUDIO_ATTENTION_SOURCE,
     AUDIO_CLIP_SOURCE,
+    AUDIO_FAMILY,
     AUDIO_MODEL,
     AUDIO_ORDER,
     AUDIO_TOKEN,
@@ -75,6 +76,7 @@ from litetune.llm_audio import (
 from litetune.llm_audio import record_problem as audio_record_problem
 from litetune.llm_images import (
     FROZEN_PREFIXES,
+    IMAGE_FAMILY,
     IMAGE_MODEL,
     PROCESSOR_FILES,
     TEMPLATE_FILE,
@@ -582,6 +584,13 @@ def _refuse_audio_here(request: TuneRequest, mode: PromptMode) -> Check | None:
     return Check.failed(AUDIO_CHECK, reason, observed=observed)
 
 
+def _trained_on(families: tuple[str, ...], media_family: str) -> tuple[str, ...]:
+    """Of `families`, whose base with LoRA slots keeps the encoder, the one this path
+    trains on that medium: Nemotron 3.5 Bolt E2B's base keeps both towers, but its
+    rows with a picture or a clip are refused (`llm_images.IMAGE_FAMILIES`)."""
+    return tuple(f for f in families if f == media_family) or ("no family",)
+
+
 def _refuse_adapter_delivery(
     request: TuneRequest, rules: models.ModelRules | None, pictures: bool, audio: bool = False
 ) -> Check | None:
@@ -600,16 +609,16 @@ def _refuse_adapter_delivery(
         # has nothing to encode it with.
         reason = (
             "the split's rows carry a picture, and --delivery adapter was asked. litetune "
-            "exports a base with LoRA slots and a vision encoder only for "
-            f"{', '.join(models.lora_vision_base_families()) or 'no family'}; train pictures "
-            "with --delivery merged"
+            "trains pictures for a base with LoRA slots and a vision encoder only for "
+            f"{', '.join(_trained_on(models.lora_vision_base_families(), IMAGE_FAMILY))}; "
+            "train pictures with --delivery merged"
         )
     elif audio and not (rules is not None and rules.lora_base_audio):
         reason = (
             "the split's rows carry an audio clip, and --delivery adapter was asked. litetune "
-            "exports a base with LoRA slots and an audio encoder only for "
-            f"{', '.join(models.lora_audio_base_families()) or 'no family'}; train audio clips "
-            "with --delivery merged"
+            "trains audio clips for a base with LoRA slots and an audio encoder only for "
+            f"{', '.join(_trained_on(models.lora_audio_base_families(), AUDIO_FAMILY))}; "
+            "train audio clips with --delivery merged"
         )
     elif rules is None or rules.lora_slots_exporter is None:
         family = rules.family if rules is not None else "no family litetune has a rule for"

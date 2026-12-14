@@ -105,7 +105,8 @@ class Formats extends StatelessComponent {
       'session to one shared .litertlm base: text, JSON by a schema and '
       'decisions for '
       'FunctionGemma 270M, Gemma 3 270M/1B, Qwen3, Qwen2.5, MiniCPM5, Qwen3.5, '
-      'LFM2 and LFM2.5 (attention only) and Gemma 4 E2B (attention only), '
+      'LFM2 and LFM2.5 (attention only), Gemma 4 E2B and Nemotron 3.5 Bolt E2B '
+      '(attention only), '
       'tool calls through the runtime '
       'for FunctionGemma, '
       'pictures and audio clips for Gemma 4 E2B';
@@ -129,7 +130,8 @@ class Formats extends StatelessComponent {
 
   /// The families `convert litertlm` exports. `/llms.txt` lists the same line.
   static const models =
-      'Gemma 3 (text), Gemma 4 E2B/E4B, Qwen3 0.6B/1.7B, '
+      'Gemma 3 (text), Gemma 4 E2B/E4B, Nemotron 3.5 Bolt E2B/E4B, '
+      'Qwen3 0.6B/1.7B, '
       'Qwen2.5 0.5B/1.5B Instruct, Qwen3.5, MiniCPM5 1B, Granite 4.1 3B, '
       'LFM2.5 230M/350M/1.2B Instruct/1.2B Thinking/1.2B JP/1.2B '
       'JP-202606/2.6B, LFM2 700M/2.6B/2.6B Exp, FunctionGemma, '

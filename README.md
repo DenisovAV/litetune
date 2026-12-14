@@ -186,7 +186,7 @@ A robot policy is not a language model: what each path takes is under
 ## Status
 
 > Measured end to end on nineteen language models and on EmbeddingGemma 2; two robot policies, SmolVLA and GR00T N1.7, converted and measured in LIBERO's simulator; all in [MEASUREMENTS.md][measurements];
-> which ones, and the conditions Qwen 3.5, Gemma 4, LFM2 and LFM2.5 carry: [Limitations][limitations/limits-on-the-numbers].
+> which ones, and the conditions Qwen 3.5, Gemma 4, Nemotron 3.5 Bolt, LFM2 and LFM2.5 carry: [Limitations][limitations/limits-on-the-numbers].
 
 ## Contributing
 

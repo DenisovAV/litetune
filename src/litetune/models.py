@@ -704,8 +704,11 @@ def _gemma4(
     lora_slots: bool = False,
     tool_path: bool = False,
     limitations: tuple[str, ...] = (),
+    repack_guard: bool = False,
 ) -> ModelRules:
-    """One Gemma 4 variant. The variants differ only in the template repository.
+    """One Gemma 4 variant: its template repository, whether a base with LoRA slots
+    is exported for it, and for another publisher's post-train its own limitations
+    and repack guard.
 
     `tool_path` for a variant whose chat template is the one the runtime's tool
     path was measured with (`_GEMMA4_TOOL_PATH_REASON`).
@@ -757,6 +760,7 @@ def _gemma4(
         wire_format="gemma4" if tool_path else None,
         tool_path_reason=_GEMMA4_TOOL_PATH_REASON if tool_path else "",
         tool_path_template=GEMMA4_TOOL_TEMPLATE if tool_path else None,
+        repack_guard=repack_guard,
     )
 
 
@@ -1732,10 +1736,10 @@ _MODEL_TYPE_REASON = (
 
 
 # Formats a Hub repack names after the model it repacks, as a whole token of
-# the normalised name: FP8, MLX, GGUF, ONNX, AWQ, GPTQ, bitsandbytes (`bnb`)
-# and an n-bit build (`4bit`). `_NOT_A_REPACK` refuses a match that continues,
+# the normalised name: FP8, NVFP4, MLX, GGUF, ONNX, AWQ, GPTQ, bitsandbytes
+# (`bnb`) and an n-bit build (`4bit`). `_NOT_A_REPACK` refuses a match that continues,
 # past any number of other tokens, into one of them.
-_REPACK_MARKERS = r"(?:fp8|mlx|gguf|onnx|awq|gptq|bnb|\d+bit)"
+_REPACK_MARKERS = r"(?:fp8|nvfp4|mlx|gguf|onnx|awq|gptq|bnb|\d+bit)"
 _NOT_A_REPACK = rf"(?!(?:-[a-z0-9]+)*?-{_REPACK_MARKERS}(?:-|$))"
 
 
@@ -1748,30 +1752,34 @@ _NOT_A_REPACK = rf"(?!(?:-[a-z0-9]+)*?-{_REPACK_MARKERS}(?:-|$))"
 # `conversational_mode` block and moves an assistant's text before its tool calls;
 # the generation prompt and a turn without tool calls render as Google's do.
 # NVIDIA's other Bolt repositories are GGUF files (`-2GB`, `-4GB`, `-4GB-DFlash`)
-# and a Qwen3-typed DFlash draft model (`-BF16-DFlash-NVFP4`), so the patterns
-# below claim the two BF16 checkpoints and not the draft model.
+# and a Qwen3-typed DFlash draft model (`-E4B-BF16-DFlash-NVFP4`), so the patterns
+# below claim the two BF16 checkpoints and not the draft model; and, as for the
+# Qwen rules, not a repack of either whose name goes on into one of
+# `_REPACK_MARKERS` (`repack_guard`).
 _BOLT_TEMPLATE_LIMITATION = (
     "the bundle carries the LiteRT-LM template of the Gemma 4 variant this checkpoint was "
-    "post-trained from, not the checkpoint's own chat template. The two render the same prompt "
-    "for a conversation without tool calls; the checkpoint's own also has a conversational_mode "
-    "switch that adds a system instruction, and writes an assistant's text before its tool calls "
-    "rather than after, and the bundle's has neither. verify's rendering check compares the two "
-    "on your rows"
+    "post-trained from, not the checkpoint's own chat template. Against Google's chat template "
+    "for that variant, the checkpoint's own adds a conversational_mode switch that adds a system "
+    "instruction, and writes an assistant's text before its tool calls rather than after. "
+    "verify's rendering check compares the bundle's template with the checkpoint's own on your "
+    "rows"
 )
 
 RULES: tuple[ModelRules, ...] = (
     _gemma4(
         "nemotron-3.5-bolt-e2b",
-        (r"nemotron-?3-5-bolt-e2b-bf16(?!-dflash)",),
+        (r"nemotron-?3-5-bolt-e2b-bf16",),
         "litert-community/gemma-4-E2B-it-litert-lm",
         lora_slots=True,
         limitations=(_BOLT_TEMPLATE_LIMITATION,),
+        repack_guard=True,
     ),
     _gemma4(
         "nemotron-3.5-bolt-e4b",
         (r"nemotron-?3-5-bolt-e4b-bf16(?!-dflash)",),
         "litert-community/gemma-4-E4B-it-litert-lm",
         limitations=(_BOLT_TEMPLATE_LIMITATION,),
+        repack_guard=True,
     ),
     _gemma4(
         "gemma-4-e2b",

@@ -4,7 +4,7 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
-- NVIDIA's Nemotron 3.5 Bolt E2B and E4B (`-BF16`) through `tune` and `convert litertlm`, and E2B's LoRA files (attention only), with the rules of the Gemma 4 variant they were post-trained from; the bundle carries that variant's LiteRT-LM template, which their own chat template differs from on tool calls (#TBD).
+- NVIDIA's Nemotron 3.5 Bolt E2B and E4B (`-BF16`) through `tune` and `convert litertlm`, and E2B's LoRA files (attention only), with the rules of the Gemma 4 variant they were post-trained from; the bundle carries that variant's LiteRT-LM template rather than their own chat template (#TBD).
 - Gemma 4 E2B and E4B take the runtime's tool path: with `--declarations`, `prepare` and `tune` train calls in Gemma 4's format, `convert litertlm` packs LiteRT-LM's Gemma 4 template, which renders the declarations as training did, and `verify` measures the calls the runtime returns (#187).
 - `verify` on the CPU gives the tool path and the float reference 30 seconds a prompt beyond their hour, so a large model's split is not cut off (#187).
 - LLM `verify` keeps a complete float reference run under `LITETUNE_CACHE_DIR` and reuses it when the reference folder, prompts, settings, environment, device and host are the same (#185).

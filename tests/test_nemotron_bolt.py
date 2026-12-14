@@ -48,6 +48,13 @@ def test_the_bf16_checkpoints_are_recognised(model, family):
         "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-DFlash",
         # A Qwen3-typed draft model whose name begins with the E4B checkpoint's.
         "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16-DFlash-NVFP4",
+        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16-DFlash",
+        # Repacks that keep the checkpoint's name (`repack_guard`).
+        "someone/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16-GGUF",
+        "someone/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16-FP8",
+        "someone/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16-NVFP4",
+        "someone/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16-AWQ",
+        "someone/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16-4bit",
     ],
 )
 def test_the_other_bolt_repositories_are_not_claimed(model):
@@ -94,8 +101,13 @@ def test_bolt_is_its_gemma_4_variant_but_for_its_name_and_one_limitation(bolt, g
     """
     mine, base = _rule(bolt), _rule(gemma)
     assert mine.limitations == (*base.limitations, models._BOLT_TEMPLATE_LIMITATION)
+    assert mine.repack_guard and not base.repack_guard
     renamed = dataclasses.replace(
-        mine, family=base.family, patterns=base.patterns, limitations=base.limitations
+        mine,
+        family=base.family,
+        patterns=base.patterns,
+        limitations=base.limitations,
+        repack_guard=base.repack_guard,
     )
     assert renamed == base
 
@@ -116,3 +128,68 @@ def test_a_base_with_lora_slots_is_exported_for_e2b_only():
     assert e2b.lora_mlp_refused
     assert e4b.lora_slots_exporter is None
     assert not e4b.lora_base_vision and not e4b.lora_base_audio
+
+
+@pytest.mark.parametrize(
+    "folder, family",
+    [
+        ("NVIDIA-Nemotron-3.5-Bolt-E2B-BF16", "nemotron-3.5-bolt-e2b"),
+        (
+            "models--nvidia--NVIDIA-Nemotron-3.5-Bolt-E4B-BF16/snapshots/45cdd367",
+            "nemotron-3.5-bolt-e4b",
+        ),
+    ],
+)
+def test_a_download_with_no_record_is_bolt_by_its_folder(tmp_path, folder, family):
+    """A plain download carries Gemma 4's config.json and no litetune.json: its path names it."""
+    checkpoint = tmp_path / folder
+    checkpoint.mkdir(parents=True)
+    config = {"model_type": "gemma4", "architectures": ["Gemma4ForConditionalGeneration"]}
+    (checkpoint / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    rules = identify(str(checkpoint))
+    assert rules is not None
+    assert rules.family == family
+    assert models._BOLT_TEMPLATE_LIMITATION in rules.limitations
+
+
+def test_pictures_and_clips_are_refused_by_name_for_e2b_only():
+    """Bolt E2B has Gemma 4 E2B's towers, so its media rows are refused by name, as for
+    another id of that family; Bolt E4B's are left out with a note, as Gemma 4 E4B's are."""
+    from litetune.llm_audio import in_audio_family, split_media_for
+    from litetune.llm_images import in_image_family
+
+    assert in_image_family(BOLT_E2B) and in_audio_family(BOLT_E2B)
+    assert split_media_for(BOLT_E2B) == ("image", "audio")
+    assert not in_image_family(BOLT_E4B) and not in_audio_family(BOLT_E4B)
+    assert not in_image_family("google/gemma-4-E4B-it")
+
+
+@pytest.mark.parametrize("pictures, audio", [(True, False), (False, True)])
+def test_the_adapter_refusal_names_only_the_family_trained_on_that_medium(
+    tmp_path, pictures, audio
+):
+    """Bolt E2B's base keeps both towers, but no picture or clip is trained for it."""
+    from litetune import tune
+
+    request = tune.TuneRequest(
+        model="google/gemma-4-E4B-it",
+        data=tmp_path / "train.jsonl",
+        output_dir=tmp_path / "tuned",
+        method="lora",
+        delivery="adapter",
+    )
+    refused = tune._refuse_adapter_delivery(
+        request, identify("google/gemma-4-E4B-it"), pictures=pictures, audio=audio
+    )
+    assert refused is not None
+    assert "only for gemma-4-e2b;" in refused.detail
+    assert "nemotron" not in refused.detail
+
+
+@pytest.mark.parametrize("model", [BOLT_E2B, BOLT_E4B])
+def test_onnx_refuses_bolt_for_gemma_4s_reason(model):
+    from litetune import onnx_convert
+
+    refused = onnx_convert.family_refusal(identify(model).family, model)
+    assert refused is not None
+    assert onnx_convert.GEMMA4_REFUSAL in refused

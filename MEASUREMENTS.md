@@ -7,8 +7,9 @@ section after them is another family: `gemma-3-270m-it` with the second scorer,
 `gemma-4-E2B-it`, converted from its base weights and then fine-tuned,
 `Qwen3-0.6B`, the first that is not a Gemma, `gemma-3-1b-it`, the other size one export rule claims, and
 `Qwen2.5-0.5B-Instruct`, the one checkpoint here on which channelwise four bits
-produced a score, then the larger Qwen sizes, Granite 4.1, MiniCPM5, Qwen 3.5 and
-LiquidAI's `LFM2.5-350M`. Then `functiongemma-270m-it` again, measured through the
+produced a score, then the larger Qwen sizes, Granite 4.1, MiniCPM5, Qwen 3.5,
+LiquidAI's LFM2 and LFM2.5 checkpoints, and NVIDIA's Nemotron 3.5 Bolt E2B and E4B beside
+Gemma 4 E2B and E4B. Then `functiongemma-270m-it` again, measured through the
 runtime's tool path the way an application calls it, and `gemma-4-E2B-it` the same
 way, `gemma-3-270m-it` and
 `Qwen2.5-0.5B-Instruct` trained to answer with JSON a schema describes, and
@@ -2168,17 +2169,20 @@ an Engine created under the same hint; LFM2.5-1.2B-Instruct was not run on a GPU
 ## NVIDIA Nemotron 3.5 Bolt E2B and E4B
 
 NVIDIA's post-trains of Gemma 4, `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` @ `a72c56a6` and
-`-E4B-BF16` @ `45cdd367`, through the banking77 run of the sections above, each beside the Gemma 4
-checkpoint it was post-trained from, `google/gemma-4-E2B-it` @ `4adf1574` and `-E4B-it` @
-`4ecc2ba6`, tuned and converted by the same code on 2026-12-14. Every checkpoint pinned with
-`--revision` and `--tokenizer-revision`; the same 2,400 training and 600 held-out rows (content
+`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16` @ `45cdd367`, through the banking77 run of the sections
+above, each beside the Gemma 4 checkpoint it was post-trained from, `google/gemma-4-E2B-it` @
+`4adf1574` and `google/gemma-4-E4B-it` @ `4ecc2ba6`, tuned and converted on 2026-12-14 by two builds of litetune with the same rules
+for these checkpoints, one on the GPU machine and one on the CPU machines. Every tune
+pinned with `--revision` and `--tokenizer-revision`; the same 2,400
+training and 600 held-out rows (content
 `c556354c…` and `11d96ea6…`), LoRA α32, rank 16, lr 2e-4, one epoch, batch 8, `max_seq_length`
 256, `--dtype float32`, `--scorer exact-text`, prompt mode `runtime_rendered`, merged. Training
-on an NVIDIA A100 40GB under Linux; candidates on litert-lm 0.20.0's CPU backend. The E2B and
-Bolt E4B conversions ran on a 24-vCPU Intel Xeon @ 2.20GHz, and the fp32 and rounded int4 rows of
-E2B ran their candidates on that Xeon and their references on the A100; every other conversion
-and row ran on a 64-vCPU Intel Xeon @ 2.80GHz, candidate and reference both. On the 600 rows of each E2B checkpoint, the reference on the A100 and the one on the 64-vCPU Xeon
-wrote the same text.
+on an NVIDIA A100 40GB under Linux; candidates on litert-lm 0.20.0's CPU backend. The fp32 and
+rounded int4 conversions of both E2B checkpoints and of Bolt E4B ran on a 24-vCPU Intel Xeon @
+2.20GHz, and the fp32 and rounded int4 rows of E2B ran their candidates on that Xeon and their
+references on the A100; every other conversion and row ran on a 64-vCPU Intel Xeon @ 2.80GHz,
+candidate and reference both. On the 600 rows compared for the two E2B checkpoints, the
+reference on the A100 and the one on the 64-vCPU Xeon wrote the same text.
 
 Each Bolt checkpoint has its Gemma 4 variant's `config.json` (E4B's differs in
 `max_position_embeddings`, 65,536 against 131,072), and LoRA reached the same modules: 205 on E2B
@@ -2217,21 +2221,24 @@ Gemma 4 E2B *(resolved; 36 rows only GPTQ right, 13 only rounded)* and **+0.0317
 Bolt E2B *(resolved; 32 and 13)*.
 
 **A LoRA file on Bolt E2B.** An attention-only adapter (q, k, v and o; `tune --delivery
-adapter`), a base with rank-16 slots exported from the Hub's checkpoint at `dynamic_wi8_afp32`
+adapter`), a base with rank-16 slots exported from the Hub's checkpoint, named without a
+revision (its main was `a72c56a6`), at `dynamic_wi8_afp32`
 (5,538,120,593 bytes) and in float32 as its twin, and the file `convert litertlm --for-base`
 wrote for the int8 base (200 tensors, 21,495,808 bytes). `verify --lora-file` against the
 adapter run's merged checkpoint: 0.6550 against 0.6717, a cost of +0.0167 ±0.0179 *(unresolved,
 30 discordant)*; the float twin matched to at most 3.97e-06 nats per token on its four rows, and
 the file moved the probe by 21.6 nats.
 
-Not measured: int4 by GPTQ on E4B, fp16 and int8 `.litertlm` files, the GPU and a phone, a LoRA file on E4B (no base with slots
-is exported for it), tool calls, and more than one seed.
+Not measured: int4 by GPTQ on E4B, merged fp16 and int8 `.litertlm` files, a GPU candidate and a
+phone, a LoRA file on E4B (no base with slots is exported for it), tool calls, and more than one
+seed.
 
 ## What four bits cost
 
-Everything above is 8-bit, except the Gemma 4 table, whose `dynamic_wi4b32_afp32`
-row is a block-wise four-bit export of base weights rather than a tuned
-checkpoint. This section converts four tuned checkpoints four more
+Everything in the sections before the LiquidAI ones is 8-bit, except the Gemma 4
+table, whose `dynamic_wi4b32_afp32` row is a block-wise four-bit export of base
+weights rather than a tuned checkpoint; the LiquidAI and Nemotron 3.5 Bolt sections
+have four-bit columns of their own. This section converts four tuned checkpoints four more
 ways: the `gemma-3-270m-it` run of the second family, `Qwen/Qwen3-0.6B` @
 `c1899de2`, the `gemma-3-1b-it` run, and the `Qwen2.5-0.5B-Instruct` run above,
 each trained the same way — LoRA α32, lr 2e-4, one epoch, bfloat16, over the
@@ -2472,7 +2479,8 @@ so that is not a paired test, and it is not attributed.
 
 ## int4 by GPTQ
 
-Every four-bit row above is round-to-nearest: each weight rounded to the nearest of
+Every four-bit row above, but the LiquidAI and Nemotron 3.5 Bolt sections', is
+round-to-nearest: each weight rounded to the nearest of
 sixteen levels in its block of 32, which is what the toolchain's recipes do and what
 `convert litertlm` did up to 0.11.2. From the release after 0.11.2 `convert litertlm`
 computes `int4`'s integers with GPTQ instead ([Recipes](docs/formats.md#int4-by-gptq)).

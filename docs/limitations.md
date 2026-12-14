@@ -339,14 +339,17 @@ Two rules claim `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` and `-E4B-BF16`, NVID
 post-trains of Gemma 4 E2B and E4B, and give each the rules of its Gemma 4 variant: the same
 export flags, the template override of that variant, the LoRA run kept inside the text tower,
 and for E2B a base with attention slots. NVIDIA's other Bolt repositories (GGUF files, and a
-DFlash draft model) match neither rule. The bundle carries the LiteRT-LM template of the Gemma 4
-variant, not the checkpoint's own chat template: the two render the same prompt for a
-conversation without tool calls, but the checkpoint's own also has a `conversational_mode`
-switch that adds a system instruction, and writes an assistant's text before its tool calls
-rather than after. `verify`'s rendering check compares the two on your rows; on the banking77
-rows measured they gave the same token ids for every prompt
+DFlash draft model) match neither rule, nor does a repack named after either (GGUF, FP8, NVFP4,
+AWQ and the like). The bundle carries the LiteRT-LM template of the Gemma 4 variant, not the
+checkpoint's own chat template. Against Google's chat template for that variant, the
+checkpoint's own adds a `conversational_mode` switch that adds a system instruction, and writes
+an assistant's text before its tool calls rather than after. `verify`'s rendering check compares
+the bundle's template with the checkpoint's own on your rows; on the banking77 rows measured they
+gave the same token ids for every prompt
 ([MEASUREMENTS.md](../MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b)). Pictures and audio
-clips are trained for `google/gemma-4-E2B-it` only, so a Bolt split with them is refused.
+clips are trained for `google/gemma-4-E2B-it` only: `prepare` refuses a Bolt E2B split with them
+and names that checkpoint, and leaves them out of a Bolt E4B split with a note, as for every
+model outside Gemma 4 E2B's family.
 
 ## LiquidAI LFM2 and LFM2.5
 

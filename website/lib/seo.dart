@@ -129,10 +129,12 @@ String _list(List<String> items) => items.length < 2
     ? items.join()
     : '${items.sublist(0, items.length - 1).join(', ')} and ${items.last}';
 
-/// Read from the cards, so a card added to `/models` is named here too.
+/// Read from the cards, so a card added to `/models` is named here too. The
+/// formats are left to the title: with Nemotron 3.5 Bolt's card, naming them
+/// here as well takes the description past 155 characters.
 final String kModelsDescription =
-    '${_list(_families(LlmModels.measured))}, tuned for .litertlm or ONNX, '
-    'checked against float.';
+    '${_list(_families(LlmModels.measured))}, tuned and checked against '
+    'float.';
 
 /// What the one card says: a decider fine-tuned on text or on pictures,
 /// written into Google's .litertlm, and run on a CPU, a GPU and a Qualcomm

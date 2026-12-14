@@ -217,7 +217,7 @@ def test_pictures_with_an_adapter_are_refused_where_the_base_has_no_vision_encod
     refused = tune._refuse_adapter_delivery(request, rules, pictures=True)
 
     assert refused is not None
-    assert "a vision encoder only for nemotron-3.5-bolt-e2b, gemma-4-e2b" in refused.detail
+    assert "a vision encoder only for gemma-4-e2b;" in refused.detail
 
 
 def test_a_family_with_no_template_repository_is_refused(monkeypatch, tmp_path):
