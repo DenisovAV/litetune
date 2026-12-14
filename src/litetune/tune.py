@@ -360,8 +360,9 @@ def _refuse_calls_the_runtime_would_not_read(
 
     The training script ends a call row with what the chat template puts after
     a call, and that ending is only right after a call. The runtime reads a
-    reply's calls only between `<start_function_call>` and
-    `<end_function_call>`, each block one whole call (`parser_utils.cc`); a
+    reply's calls only between the family's call markers -- FunctionGemma's
+    `<start_function_call>` and `<end_function_call>` -- each block one whole
+    call (`parser_utils.cc`); a
     model trained on calls without the markers, closed by `<end_of_turn>`,
     returned no call on 5 of 5 prompts, and splits prepared by litetune 0.1.6
     or earlier carry none. So a completion has to read, the way
@@ -626,9 +627,10 @@ def _refuse_adapter_delivery(
         reason = (
             f"{request.model} ({rules.family}) was given --declarations and --delivery adapter. "
             "The base a LoRA file runs on carries the family's usual chat template, which "
-            "renders tool declarations otherwise than this run trains them; a checkpoint "
-            f"trained with them gets {rules.tool_path_template} only when it is converted whole. "
-            "Train with --delivery merged"
+            "renders tool declarations otherwise than its tool path is trained; a checkpoint "
+            f"trained with them gets {rules.tool_path_template} only when it is converted whole, "
+            "and no LoRA file of this family carrying tool calls has been measured. Train with "
+            "--delivery merged"
         )
     else:
         return None

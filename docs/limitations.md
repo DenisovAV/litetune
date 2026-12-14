@@ -324,7 +324,12 @@ the other fifteen models' runs, and a comparison of two LoRA runs that differ on
 which projections they adapt — the seven litetune names against the two peft
 would have chosen, which is 24 points apart. On a multimodal checkpoint
 litetune keeps a LoRA run inside the text tower; `tune` says so in its own
-output.
+output. A Gemma 4 checkpoint trained with tool declarations is converted with
+LiteRT-LM's own Gemma 4 template rather than litert-community's, ships merged
+rather than as a LoRA file, and its bundle carries a Hugging Face tokenizer
+(Gemma 4's repository has no `tokenizer.model`), so LiteRT-LM 0.20.0 decodes
+it without its tool-call grammar even where an app turns constrained decoding
+on ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 
 ## LiquidAI LFM2 and LFM2.5
 

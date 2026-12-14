@@ -630,7 +630,7 @@ class ExportRequest:
         object.__setattr__(self, "_audio_problem", audio_problem)
         # A checkpoint trained with tool declarations, of a family whose usual
         # bundle template renders them otherwise than training did: the
-        # template that renders them as training did (`models.tool_path_template`).
+        # template that renders them as training did (`ModelRules.tool_path_template`).
         # Not beside pictures or audio, whose own template is set above.
         tool_template = (
             _recorded_tool_template(self.model) if images is None and audio is None else None
@@ -652,9 +652,8 @@ class ExportRequest:
             requested.append(ours)
             media_flags[ours] = (
                 "the template that renders tool declarations as this checkpoint was trained on "
-                "them, packaged with litetune (models.GEMMA4_TOOL_TEMPLATE)"
+                f"them, packaged with litetune ({Path(tool_template).name})"
             )
-        object.__setattr__(self, "_tool_template", tool_template)
         # `convert`'s own option is the caller's setting, so it enters the table
         # the plan reads like any `--flag=`: an opt-out a family cannot export
         # without is then refused by the plan, not overridden by its rule.
@@ -1046,7 +1045,10 @@ def _recorded_tool_template(model: str) -> str | None:
         return None
     # The packaged file whose text after its comment is pinned: refused here, not
     # handed to the exporter, when it is not that text.
-    models.canonical_template_text(rules.tool_path_template)
+    try:
+        models.canonical_template_text(rules.tool_path_template)
+    except ValueError as exc:
+        raise models.FlagRefused(f"{model}: {exc}") from exc
     return str(Path(models.packaged_template(rules.tool_path_template)).absolute())
 
 

@@ -105,9 +105,25 @@ litetune verify --model artifacts/<recipe>/<name>.litertlm \
 
 `tools.json` is a list of OpenAI function objects, the shape `bundle` takes.
 
-**The order of its keys is settled for you.** The runtime prints a declaration's
-keys in the order it is given; FunctionGemma's own chat template sorts them with
-`dictsort`, which ignores case. So litetune sorts every mapping in the file the
+Two families have this path: FunctionGemma, and Gemma 4 E2B and E4B
+(`google/gemma-4-E2B-it` in the commands above, the rest unchanged). Every
+other family records no call format and refuses call targets on it. Gemma 4's
+runtime renders the declarations through the bundle's chat template and reads a
+call between `<|tool_call>` and `<tool_call|>`, with the parser FunctionGemma's
+calls go through. Its usual bundle template, litert-community's, puts two more
+newlines ahead of the declarations than the checkpoint's own template, the one
+`tune` renders the training prompt with; so a Gemma 4 checkpoint trained with
+`--declarations` is converted with LiteRT-LM's own Gemma 4 E2B/E4B template
+instead, which renders the declarations and a call as the checkpoint's does, and
+`convert` refuses a `--jinja_chat_template_override` of yours for it. Such a
+model ships merged: `--delivery adapter` with `--declarations` is refused on
+Gemma 4, because the shared base a LoRA file runs on carries the usual template.
+E4B's chat template is E2B's byte for byte; only E2B has been measured
+([MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-e2b-through-the-runtimes-tool-path)).
+
+**The order of its keys is settled for you.** FunctionGemma's runtime prints a
+declaration's keys in the order it is given; FunctionGemma's own chat template
+sorts them with `dictsort`, which ignores case, and so do both Gemma 4 templates. So litetune sorts every mapping in the file the
 same way when it reads it, and the training prompt and the runtime then render
 the same tokens — the rendering check compares them on every `verify`.
 
@@ -130,7 +146,7 @@ carry back:
   valid Unicode;
 - a description, an enum value or a property name holding `<escape>`, a
   declaration marker or a turn marker, which would end the declaration it is
-  written in.
+  written in — for Gemma 4, `<|"|>`, `<|tool>`, `<tool|>`, `<|turn>` or `<turn|>`.
 
 Some are capability you give up — `nullable`, the reserved names, `enum` on a
 number, and OpenAI's strict mode; the rest you fix by writing the file
@@ -143,10 +159,13 @@ is Google's:
 **A call is trained the way the runtime reads one**: inside
 `<start_function_call>` and `<end_function_call>`, strings between `<escape>`
 markers, numbers, booleans and null bare, and the arguments in the same order as
-the declarations — `call:set_alarm{hour:7,label:<escape>wake<escape>}`. Only what
+the declarations — `call:set_alarm{hour:7,label:<escape>wake<escape>}`; for
+Gemma 4 `<|tool_call>call:set_alarm{hour:7,label:<|"|>wake<|"|>}<tool_call|>`,
+ended by `<|tool_response>`, where its own template ends a call turn. Only what
 the runtime reads back is trained: a string holding an escape, the end-of-call
-marker or one of FunctionGemma's stop tokens (`<end_of_turn>`,
-`<start_function_response>`, `<eos>`), NaN or infinity, an integer a double
+marker or one of the family's stop tokens (FunctionGemma's `<end_of_turn>`,
+`<start_function_response>`, `<eos>`; Gemma 4's `<turn|>`, `<|tool_response>`,
+`<eos>`), NaN or infinity, an integer a double
 cannot hold exactly and a name outside its grammar are refused with the row
 named, and so is a target whose arguments contradict its declaration.
 The order is not cosmetic: with constrained decoding on, the runtime enforces

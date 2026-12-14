@@ -1644,8 +1644,8 @@ _TOOL_PATH_REASON = (
 # `gemma4_data_processor.cc`). The exporter types a Gemma 4 bundle `gemma4` with
 # those tokens (litert-torch-nightly 0.10.0.dev20260926,
 # `model_ext/gemma4/metadata_builder.py`). The templates' bytes: E2B's and
-# E4B's `chat_template.jinja` on the Hub and in their litert-community
-# repositories read 2026-12-14, the same file for both variants in each place.
+# E4B's `chat_template.jinja` on the Hub (tests/fixtures/README.md), the same
+# file for both variants.
 _GEMMA4_TOOL_PATH_REASON = (
     "Gemma 4's runtime renders tool declarations into the system turn of the prompt through the "
     "bundle's chat template, which LiteRT-LM hands the tools as given, and reads a call between "
@@ -1656,8 +1656,8 @@ _GEMMA4_TOOL_PATH_REASON = (
     f"LiteRT-LM v0.20.0's own Gemma 4 template ({GEMMA4_TOOL_TEMPLATE}), which renders the "
     "declarations and a call as the checkpoint's own template does; the litert-community "
     "template other Gemma 4 bundles carry puts two more newlines ahead of the declarations. "
-    "Measured on E2B (MEASUREMENTS.md). E4B's chat template is E2B's byte for byte, on the Hub "
-    "and in litert-community, and no E4B run has been made"
+    "Measured on E2B (MEASUREMENTS.md). E4B's chat template on the Hub is E2B's byte for byte, "
+    "and no E4B run has been made"
 )
 
 _FUNCTION_RESPONSE_REASON = (

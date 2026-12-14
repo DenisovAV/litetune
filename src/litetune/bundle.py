@@ -62,6 +62,7 @@ from litetune.declarations import (
 from litetune.events import EventStream
 from litetune.manifest import RunManifest, RunStatus
 from litetune.metrics import Unavailable
+from litetune.models import wire_format_for
 from litetune.prompt_mode import PromptMode, parse_prompt_mode
 from litetune.storage import hash_bytes, hash_file
 
@@ -1363,7 +1364,11 @@ def _write_declarations_as_trained(
 ) -> Check:
     """`runtime_rendered`: the declarations in the key order the model learned."""
     try:
-        parsed, digest = read_declarations(source)
+        # Read for the family the bundle's contract names, so a Gemma 4 bundle
+        # refuses what Gemma 4's template cannot render, with no training record too.
+        parsed, digest = read_declarations(
+            source, wire_format_for(request.contract.base_model).name
+        )
     except DeclarationsError as exc:
         # Copied as given so it can be looked at; the check says it is not usable.
         try:

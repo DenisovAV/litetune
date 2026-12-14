@@ -659,6 +659,39 @@ def test_verify_reads_gemma4s_declarations_as_gemma4s(tmp_path):
     )
 
     assert any(
-        "Gemma 4's chat template" in str(check.get("detail"))
-        for check in result.manifest["checks"]
+        "Gemma 4's chat template" in str(check.get("detail")) for check in result.manifest["checks"]
     )
+
+
+def test_bundle_reads_gemma4s_declarations_as_gemma4s(tmp_path):
+    """With no training record to compare against, the bundle still refuses
+    declarations its family's template cannot render."""
+    from test_bundle import a_contract
+
+    from litetune.bundle import BundleRequest, build_bundle
+
+    model = tmp_path / "model.litertlm"
+    model.write_bytes(b"\0" * 4096)
+    result = build_bundle(
+        BundleRequest(
+            output_dir=tmp_path / "bundle",
+            model=model,
+            declarations=_unrenderable(tmp_path),
+            contract=a_contract(prompt_mode=PromptMode.RUNTIME_RENDERED, base_model=GEMMA4),
+        )
+    )
+
+    assert any(
+        c.outcome is Outcome.FAILED and "Gemma 4's chat template" in c.detail
+        for c in result.checks.checks
+    )
+
+
+def test_every_recorded_call_format_is_one_litetune_writes():
+    """A rule naming a format `metrics.CALL_FORMATS` lacks would raise in
+    `prepare` instead of being refused."""
+    from litetune.metrics import CALL_FORMATS
+
+    recorded = {rules.wire_format for rules in models.RULES if rules.wire_format is not None}
+
+    assert recorded == set(CALL_FORMATS)
