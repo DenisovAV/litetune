@@ -492,7 +492,6 @@ class ModelRules:
             "renders_declarations": self.renders_declarations,
             "wire_format": self.wire_format,
             "tool_path_reason": self.tool_path_reason,
-            "tool_path_template": self.tool_path_template,
             "canonical_template": self.canonical_template,
             # Only where set: a family without them reads as it did before they existed.
             **{
@@ -503,6 +502,7 @@ class ModelRules:
                     ("lora_attention_names", list(self.lora_attention_names)),
                     ("rewind_refused_reason", self.rewind_refused_reason),
                     ("prompt_opens_reasoning", self.prompt_opens_reasoning),
+                    ("tool_path_template", self.tool_path_template),
                 )
                 if value
             },
