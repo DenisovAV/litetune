@@ -703,11 +703,15 @@ def _gemma4(
     override_repo: str | None,
     lora_slots: bool = False,
     tool_path: bool = False,
+    limitations: tuple[str, ...] = (),
 ) -> ModelRules:
     """One Gemma 4 variant. The variants differ only in the template repository.
 
     `tool_path` for a variant whose chat template is the one the runtime's tool
     path was measured with (`_GEMMA4_TOOL_PATH_REASON`).
+
+    `limitations` are said after Gemma 4's own, for a checkpoint that has Gemma
+    4's architecture and another publisher's weights and chat template.
     """
     template = (
         RequiredFlag(name=TEMPLATE_FLAG, value=override_repo, reason=_TEMPLATE_REASON)
@@ -736,7 +740,7 @@ def _gemma4(
         min_transformers_reason=_GEMMA4_TRANSFORMERS_REASON,
         recommended_recipes=("dynamic_wi4c_hr_afp32", "dynamic_wi4b32_afp32"),
         recipe_reason=_GEMMA4_RECIPE_REASON,
-        limitations=(_GEMMA4_NOT_GOOGLES_ARTIFACT,),
+        limitations=(_GEMMA4_NOT_GOOGLES_ARTIFACT, *limitations),
         extra_stop_tokens=("<turn|>", "<|tool_response>"),
         stop_token_reason=_GEMMA4_STOP_REASON,
         lora_container="language_model",
@@ -1734,7 +1738,40 @@ _REPACK_MARKERS = r"(?:fp8|mlx|gguf|onnx|awq|gptq|bnb|\d+bit)"
 _NOT_A_REPACK = rf"(?!(?:-[a-z0-9]+)*?-{_REPACK_MARKERS}(?:-|$))"
 
 
+# Sourced: NVIDIA's Nemotron 3.5 Bolt E2B and E4B (`nvidia/NVIDIA-Nemotron-3.5-
+# Bolt-E2B-BF16` at a72c56a6, `-E4B-BF16` at 45cdd367) name google/gemma-4-E2B-it
+# and -E4B-it as their base model, and their config.json and
+# generation_config.json are those checkpoints' (at 4adf1574 and 4ecc2ba6) but for
+# E4B's max_position_embeddings, 65,536 against 131,072. Their
+# chat_template.jinja is one file for both, and against Google's it adds the
+# `conversational_mode` block and moves an assistant's text before its tool calls;
+# the generation prompt and a turn without tool calls render as Google's do.
+# NVIDIA's other Bolt repositories are GGUF files (`-2GB`, `-4GB`, `-4GB-DFlash`)
+# and a Qwen3-typed DFlash draft model (`-BF16-DFlash-NVFP4`), so the patterns
+# below claim the two BF16 checkpoints and not the draft model.
+_BOLT_TEMPLATE_LIMITATION = (
+    "the bundle carries the LiteRT-LM template of the Gemma 4 variant this checkpoint was "
+    "post-trained from, not the checkpoint's own chat template. The two render the same prompt "
+    "for a conversation without tool calls; the checkpoint's own also has a conversational_mode "
+    "switch that adds a system instruction, and writes an assistant's text before its tool calls "
+    "rather than after, and the bundle's has neither. verify's rendering check compares the two "
+    "on your rows"
+)
+
 RULES: tuple[ModelRules, ...] = (
+    _gemma4(
+        "nemotron-3.5-bolt-e2b",
+        (r"nemotron-?3-5-bolt-e2b-bf16(?!-dflash)",),
+        "litert-community/gemma-4-E2B-it-litert-lm",
+        lora_slots=True,
+        limitations=(_BOLT_TEMPLATE_LIMITATION,),
+    ),
+    _gemma4(
+        "nemotron-3.5-bolt-e4b",
+        (r"nemotron-?3-5-bolt-e4b-bf16(?!-dflash)",),
+        "litert-community/gemma-4-E4B-it-litert-lm",
+        limitations=(_BOLT_TEMPLATE_LIMITATION,),
+    ),
     _gemma4(
         "gemma-4-e2b",
         (r"gemma-?4-e2b",),
