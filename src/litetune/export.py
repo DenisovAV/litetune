@@ -2171,6 +2171,12 @@ written there as JSON as soon as the first unpack has it --
    "start_token": <str|[int]|null>}
 -- and a rebuild that would change it is refused, so it describes the file
 that is left at `artifact` whatever happens after.
+
+With `model_type` set (`ModelRules.bundle_model_type`), a bundle whose
+LlmMetadata says `llm_model_type { generic_model {} }` with no field set is
+typed that case instead, an empty message, and a rebuild whose LlmMetadata is
+anything but the original with that one field changed is refused. The report's
+`model_type` is the case the file left at `artifact` carries.
 """
 import copy
 import io
@@ -2399,10 +2405,38 @@ def sampler_in(meta):
     return sampler
 
 
-def report(declared=None, written=False, reason=None, broken=None):
+def report(declared=None, written=False, reason=None, broken=None, model_type=None):
     """This script's whole result. The exit status says only whether the script
     itself ran; every outcome the parent tells apart is in here."""
-    return {"declared": declared, "written": written, "reason": reason, "broken": broken}
+    return {
+        "declared": declared,
+        "written": written,
+        "reason": reason,
+        "broken": broken,
+        "model_type": model_type,
+    }
+def llm_metadata_in(directory, doc):
+    """The LlmMetadata section's file and its message, as `unpack` wrote them, or None."""
+    from google.protobuf import text_format
+    from litert_lm_builder.runtime.proto import llm_metadata_pb2
+    sections = [s for s in doc.get("section", []) if s.get("section_type") == "LlmMetadata"]
+    if len(sections) != 1:
+        return None
+    path = Path(directory) / os.path.basename(sections[0]["data_path"])
+    return path, text_format.Parse(path.read_text(encoding="utf-8"), llm_metadata_pb2.LlmMetadata())
+def type_case(meta):
+    """The `llm_model_type` case `meta` sets, or None."""
+    if not meta.HasField("llm_model_type"):
+        return None
+    return meta.llm_model_type.WhichOneof("model_type")
+def retyped(meta, wanted):
+    """`meta` typed `wanted` where it is `generic_model` with no field set; else None."""
+    if type_case(meta) != "generic_model" or meta.llm_model_type.generic_model.ByteSize():
+        return None
+    out = copy.deepcopy(meta)
+    out.llm_model_type.Clear()
+    getattr(out.llm_model_type, wanted).SetInParent()
+    return out
 
 
 def past_the_end(path):
@@ -2458,10 +2492,19 @@ def main(spec):
     if template_out:
         template = chat_template_in(before_dir, before)
         Path(template_out).write_text(json.dumps(template), encoding="utf-8")
+    # The model type, where one is asked for, read before anything can fail:
+    # every report then says what the file left at `artifact` is typed.
+    wanted_type = spec.get("model_type")
+    found = llm_metadata_in(before_dir, before) if wanted_type else None
+    case = type_case(found[1]) if found is not None else None
+    typed = None
+    if found is not None and case != wanted_type:
+        typed = retyped(found[1], wanted_type)
     targets = prefill_sections(before)
     if len(targets) != 1:
         return report(
-            reason=f"found {len(targets)} prefill_decode sections where exactly one was expected"
+            reason=f"found {len(targets)} prefill_decode sections where exactly one was expected",
+            model_type=case,
         )
     existing = declared_in(targets[0], key)
     # `backend_constraint` by section type, for a bundle that takes pictures:
@@ -2473,10 +2516,10 @@ def main(spec):
         if section_type_of(s) in wanted
         and s.get("backend_constraint") != wanted[section_type_of(s)]
     ]
-    if existing is not None and not constrain:
+    if existing is not None and not constrain and typed is None:
         shown = existing or "(empty)"
         reason = f"the bundle already declares {key} = {shown}; left as written"
-        return report(declared=existing, reason=reason)
+        return report(declared=existing, reason=reason, model_type=case)
 
     # Patch the structure, not the text.
     patched = copy.deepcopy(before)
@@ -2488,6 +2531,9 @@ def main(spec):
             s["backend_constraint"] = wanted[section_type_of(s)]
     for s in patched["section"]:
         s["data_path"] = str(before_dir / os.path.basename(s["data_path"]))
+    if typed is not None:
+        from google.protobuf import text_format
+        found[0].write_text(text_format.MessageToString(typed), encoding="utf-8")
     patched_toml = work / "patched.toml"
     write_toml(patched, patched_toml)
     rebuilt = work / Path(artifact).name
@@ -2500,19 +2546,36 @@ def main(spec):
     lb.unpack(str(rebuilt), str(after_dir))
     after = load(after_dir / "model.toml")
     if comparable(after) != comparable(patched):
-        return report(reason="the rebuild changed the bundle beyond the one key")
+        return report(reason="the rebuild changed the bundle beyond the one key", model_type=case)
     read_back = declared_in(prefill_sections(after)[0], key)
     expected = existing if existing is not None else value
     if read_back != expected:
-        return report(reason=f"the rebuild wrote {key} = {read_back!r}; {expected!r} was asked")
+        return report(
+            reason=f"the rebuild wrote {key} = {read_back!r}; {expected!r} was asked",
+            model_type=case,
+        )
+    # Where a type was asked for, the LlmMetadata field for field: the original,
+    # or the original typed `wanted_type` and nothing else changed.
+    rebuilt_meta = llm_metadata_in(after_dir, after) if wanted_type else None
+    if wanted_type:
+        expected_meta = typed if typed is not None else (found[1] if found is not None else None)
+        if (rebuilt_meta[1] if rebuilt_meta is not None else None) != expected_meta:
+            return report(
+                reason="the rebuild changed the bundle's LlmMetadata beyond its model type",
+                model_type=case,
+            )
     rebuilt_reading = chat_template_in(after_dir, after) if template_out else None
     if template_out and {**rebuilt_reading, "vision": None} != {**template, "vision": None}:
-        return report(reason="the rebuild changed the bundle's chat template")
+        return report(reason="the rebuild changed the bundle's chat template", model_type=case)
     os.replace(rebuilt, artifact)
     if template_out:
         # What the file left at `artifact` carries now, its constraints included.
         Path(template_out).write_text(json.dumps(rebuilt_reading), encoding="utf-8")
-    return report(declared=read_back, written=True)
+    return report(
+        declared=read_back,
+        written=True,
+        model_type=type_case(rebuilt_meta[1]) if rebuilt_meta is not None else None,
+    )
 
 
 if __name__ == "__main__":
@@ -2587,6 +2650,9 @@ class Repack:
     # Why the bundle is unsound, found before anything was unpacked: it is not
     # handed on, whatever its family.
     broken: str | None = None
+    # The `llm_model_type` case the file left at `artifact` carries, as the
+    # repack's unpack read it; `None` where no reading was made.
+    model_type: str | None = None
 
 
 def repack_bundle(
@@ -2596,6 +2662,7 @@ def repack_bundle(
     timeout: int = REPACK_TIMEOUT_S,
     read_template: bool = False,
     constraints: Mapping[str, str] | None = None,
+    model_type: str | None = None,
 ) -> Repack:
     """`set_gpu_activation`, and with `read_template` the bundle's chat template too.
 
@@ -2605,7 +2672,9 @@ def repack_bundle(
     `artifact` whether or not the key was written, and survives a repack that
     failed. `template` is None when it was not asked for. A bundle whose
     header places a section past the end of the file is `broken`, and is
-    neither unpacked nor read.
+    neither unpacked nor read. With `model_type` (`ModelRules.bundle_model_type`)
+    a bundle the exporter typed `generic_model` is typed that case in the same
+    rebuild; `Repack.model_type` is what the file carries afterwards.
     """
     # Absolute before anything is derived from it. Below Python 3.12
     # `tempfile.mkdtemp(dir=...)` returns a relative path for a relative `dir`,
@@ -2630,13 +2699,14 @@ def repack_bundle(
             # the script's final `os.replace` is one rename.
             work = Path(tempfile.mkdtemp(prefix=f".{artifact.stem}-repack-", dir=artifact.parent))
             template_out = work / "template.json" if read_template else None
-            declared, note, broken = _run_repack(
-                artifact, env, work, timeout, template_out, constraints
+            declared, note, broken, typed = _run_repack(
+                artifact, env, work, timeout, template_out, constraints, model_type
             )
         except subprocess.TimeoutExpired:
-            declared, note, broken = (
+            declared, note, broken, typed = (
                 None,
                 f"the repack did not finish within {timeout}s; the original was kept",
+                None,
                 None,
             )
         except Exception as exc:  # noqa: BLE001 - a broken repack must not unmake a good export
@@ -2646,13 +2716,14 @@ def repack_bundle(
             # available: exported, without the GPU key, and here is why. The frame is kept in
             # the log; the note is what the user reads.
             logger.exception("GPU activation repack of %s failed", artifact)
-            declared, note, broken = (
+            declared, note, broken, typed = (
                 None,
                 f"{type(exc).__name__}: {exc}; the original was kept",
                 None,
+                None,
             )
         template = _bundle_template(template_out, note) if read_template else None
-        return Repack(declared, note, template, broken)
+        return Repack(declared, note, template, broken, typed)
     finally:
         if work is not None:
             # A scratch dir the size of two bundles; a leak has to be said,
@@ -2674,8 +2745,9 @@ def _run_repack(
     timeout: int,
     template_out: Path | None,
     constraints: Mapping[str, str] | None = None,
-) -> tuple[str | None, str | None, str | None]:
-    """Run `_REPACK_SCRIPT` on `artifact` in `work`. Returns (declared, note, broken)."""
+    model_type: str | None = None,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Run `_REPACK_SCRIPT` on `artifact` in `work`: (declared, note, broken, model type)."""
     script = work / "repack.py"
     script.write_text(_REPACK_SCRIPT, encoding="utf-8")
     spec = work / "spec.json"
@@ -2689,6 +2761,7 @@ def _run_repack(
                 "value": GPU_ACTIVATION,
                 "template_out": str(template_out) if template_out is not None else None,
                 "constraints": dict(constraints or {}),
+                "model_type": model_type,
             }
         ),
         encoding="utf-8",
@@ -2702,17 +2775,23 @@ def _run_repack(
         last = next((ln for ln in reversed(stderr.splitlines()) if ln.strip()), "no stderr")
         logger.warning("GPU activation repack of %s failed:\n%s", artifact, _tail(stderr, 2000))
         note = f"the repack script exited {proc.returncode}: {last}; the original was kept"
-        return None, note, None
+        return None, note, None, None
     report = json.loads(result.read_text(encoding="utf-8"))
     declared = report.get("declared")
     reason = report.get("reason")
     broken = str(report["broken"]) if report.get("broken") else None
+    typed = str(report["model_type"]) if report.get("model_type") else None
     if declared is None:
-        return None, f"{reason}; the original was kept", broken
+        return None, f"{reason}; the original was kept", broken, typed
     if report.get("written") and reason is not None:
         # The script's contract: a replaced file has no reason to give.
-        return None, f"the repack reported both a rebuild and a reason ({reason}); refused", broken
-    return str(declared), reason, broken
+        return (
+            None,
+            f"the repack reported both a rebuild and a reason ({reason}); refused",
+            broken,
+            None,
+        )
+    return str(declared), reason, broken, typed
 
 
 def _bundle_template(path: Path | None, note: str | None) -> BundleTemplate:
@@ -3411,6 +3490,10 @@ def _export_recipe(
     remaining = max(1, int(request.timeout_s - seconds))
     # The template is read back for every family: whether a bundle holds a
     # conversation is a question about the template it carries, whoever chose it.
+    # A family whose bundle needs a model type the exporter does not write has it
+    # written in the same rebuild (`ModelRules.bundle_model_type`).
+    rules = request.plan.rules
+    wanted_type = rules.bundle_model_type if rules is not None else None
     repack = repack_bundle(
         artifact,
         request.env,
@@ -3420,6 +3503,7 @@ def _export_recipe(
         # In particular, litetune does not copy the CPU adapter constraint from
         # Google's E2B bundle at llm_images.TEMPLATE_REVISION.
         constraints=llm_images.VISION_CONSTRAINTS if request.images is not None else None,
+        model_type=wanted_type,
     )
     gpu_activation, gpu_note = repack.declared, repack.note
     if gpu_activation is None:
@@ -3433,7 +3517,19 @@ def _export_recipe(
             f"litert-torch exited zero but {artifact.name} is not whole: {repack.broken}",
             observed=observed | {"artifact": str(artifact)},
         )
-    elif composed is not None:
+    elif wanted_type is not None and repack.model_type != wanted_type:
+        # Not a limitation, as a missing GPU key is: the bundle would load and
+        # answer text, and hand back every call as text.
+        refused = Check.failed(
+            name,
+            f"{artifact.name} is typed {repack.model_type or 'unknown'} where "
+            f"{rules.family if rules is not None else 'this family'} needs {wanted_type}: "
+            "LiteRT-LM picks the reader of a reply's calls by the bundle's type "
+            "(model_data_processor_factory.cc), and litetune writes this one after the export "
+            f"({repack.note or 'the repack gave no reason'})",
+            observed=observed | {"artifact": str(artifact), "model_type": repack.model_type},
+        )
+    if refused is None and composed is not None:
         refused = _template_carried(name, artifact, composed, repack.template)
     vision = None
     if refused is None and request.images is not None:

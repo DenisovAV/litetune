@@ -539,6 +539,8 @@ def read_litertlm_header(path, output_stream):
 # repack script uses them, reading the one-field-per-line text the fake
 # builder's `unpack` writes.
 FAKE_LLM_METADATA_PB2 = """
+import json
+
 # Scalars a real message reads as their zero value when unset.
 _ZERO = {
     "jinja_prompt_template": "",
@@ -588,11 +590,15 @@ class _Descriptor:
 
 class _Message:
     # A message over a dict: a field is set when its name is a key, a nested
-    # dict is a message, and an unset scalar reads as its zero.
+    # dict is a message, and an unset scalar reads as its zero. An unset
+    # message read is empty and unset until `SetInParent`, as protobuf's is; a
+    # oneof's case is the one key its dict holds (`llm_model_type`).
     DESCRIPTOR = _Descriptor()
 
-    def __init__(self, fields=None):
+    def __init__(self, fields=None, parent=None, name=None):
         self.__dict__["fields"] = {} if fields is None else fields
+        self.__dict__["parent"] = parent
+        self.__dict__["name"] = name
 
     def HasField(self, name):
         if name in _NO_PRESENCE:
@@ -600,10 +606,35 @@ class _Message:
         return name in self.fields
 
     def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
         value = self.fields.get(name)
-        if isinstance(value, dict) or (value is None and name not in _ZERO):
-            return _Message(value or {})
+        if isinstance(value, dict):
+            return _Message(value, self, name)
+        if value is None and name not in _ZERO:
+            return _Message({}, self, name)
         return _ZERO.get(name) if value is None else value
+
+    def __eq__(self, other):
+        return isinstance(other, _Message) and self.fields == other.fields
+
+    def __deepcopy__(self, memo):
+        return type(self)(json.loads(json.dumps(self.fields)))
+
+    def WhichOneof(self, group):
+        return next(iter(self.fields), None)
+
+    def ByteSize(self):
+        return len(json.dumps(self.fields)) if self.fields else 0
+
+    def Clear(self):
+        self.fields.clear()
+
+    def SetInParent(self):
+        parent = self.parent
+        if parent is not None and self.name not in parent.fields:
+            parent.fields[self.name] = self.fields
+            parent.SetInParent()
 
 
 class LlmMetadata(_Message):
@@ -620,6 +651,10 @@ def Parse(text, message):
             name, _, value = line.partition(": ")
             message.fields[name] = json.loads(value)
     return message
+
+
+def MessageToString(message):
+    return "".join(f"{name}: {json.dumps(value)}\\n" for name, value in message.fields.items())
 """
 
 
@@ -4169,6 +4204,8 @@ def test_an_lfm_export_packs_litert_lms_template(toolchain, qwen_request, tmp_pa
     ).read_text(encoding="utf-8")
     toolchain.special_tokens = {"bos_token": "<|startoftext|>", "eos_token": "<|im_end|>"}
     toolchain.start_token_embedded = "<|startoftext|>"
+    # What the pinned exporter writes for LFM2: generic_model, no field set.
+    toolchain.metadata_extra = GENERIC_MODEL
     result = run_export(qwen_request(model="LiquidAI/LFM2.5-350M"))
 
     assert result.outcome is Outcome.PASSED, result.checks.as_dict()
@@ -4176,3 +4213,74 @@ def test_an_lfm_export_packs_litert_lms_template(toolchain, qwen_request, tmp_pa
     assert result.chat_template.source == "canonical"
     assert result.chat_template.canonical == models.LFM2_CANONICAL_TEMPLATE
     assert result.chat_template.start_token == "<|startoftext|>"
+    plan = qwen_request(model="LiquidAI/LFM2.5-350M").plan
+    assert any("typed lfm2 after the export" in note for note in plan.notes), plan.notes
+
+
+GENERIC_MODEL = 'llm_model_type: {"generic_model": {}}\n'
+
+
+@pytest.mark.parametrize(
+    ("written", "left"),
+    [
+        (GENERIC_MODEL, "lfm2"),
+        # Already the wanted type: left alone, and read back as it.
+        ('llm_model_type: {"lfm2": {}}\n', "lfm2"),
+        # Another case, or generic_model carrying a field: not litetune's to
+        # replace, and reported as it is.
+        ('llm_model_type: {"qwen3": {}}\n', "qwen3"),
+        ('llm_model_type: {"generic_model": {"image_enabled": true}}\n', "generic_model"),
+        ("", None),
+    ],
+)
+def test_the_repack_types_a_generic_bundle_and_nothing_else(written, left, toolchain, tmp_path):
+    from litetune.export import repack_bundle
+
+    toolchain.metadata_extra = written
+    artifact = _artifact(tmp_path)
+
+    repack = repack_bundle(artifact, _fake_env(toolchain, tmp_path), model_type="lfm2")
+
+    assert repack.model_type == left, repack.note
+    assert repack.declared is not None, repack.note
+
+
+def test_the_repack_leaves_the_type_unread_where_none_is_asked(toolchain, tmp_path):
+    from litetune.export import repack_bundle
+
+    toolchain.metadata_extra = GENERIC_MODEL
+    repack = repack_bundle(_artifact(tmp_path), _fake_env(toolchain, tmp_path))
+
+    assert repack.model_type is None
+    assert repack.declared is not None
+
+
+@pytest.mark.parametrize("written", ['llm_model_type: {"qwen3": {}}\n', ""])
+def test_an_lfm_bundle_left_untyped_is_refused(written, toolchain, qwen_request, tmp_path):
+    """Not a limitation, as a missing GPU key is: the bundle would answer text and hand
+    back every call as text (LiteRT-LM's generic reader)."""
+    toolchain.chat_template = (
+        Path(__file__).parent / "fixtures" / "lfm2.5-350m-9921cd4.chat_template.jinja"
+    ).read_text(encoding="utf-8")
+    toolchain.special_tokens = {"bos_token": "<|startoftext|>", "eos_token": "<|im_end|>"}
+    toolchain.start_token_embedded = "<|startoftext|>"
+    toolchain.metadata_extra = written
+    result = run_export(qwen_request(model="LiquidAI/LFM2.5-350M", recipes=("dynamic_wi8_afp32",)))
+
+    (export,) = result.exports
+    assert export.check.outcome is Outcome.FAILED
+    assert "needs lfm2" in export.check.detail
+
+
+def test_a_rebuild_that_changes_more_than_the_type_is_refused(toolchain, tmp_path):
+    """The repack's own comparison: the template rewritten in the same rebuild."""
+    from litetune.export import repack_bundle
+
+    toolchain.metadata_extra = GENERIC_MODEL
+    toolchain.embedded = {}
+    toolchain.repack_pack_rewrites_template = True
+    repack = repack_bundle(_artifact(tmp_path), _fake_env(toolchain, tmp_path), model_type="lfm2")
+
+    assert repack.declared is None
+    assert "LlmMetadata beyond its model type" in (repack.note or "")
+    assert repack.model_type == "generic_model"

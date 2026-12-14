@@ -111,12 +111,15 @@ from litetune.metrics import (
     ESCAPE_SPELLINGS,
     FUNCTIONGEMMA_CALLS,
     GEMMA4_CALLS,
+    LFM2_CALLS,
     NAME_RULE,
+    PYTHON_NAME_RULE,
     CallFormat,
     Proportion,
     ToolCall,
     Unavailable,
     call_format,
+    python_name,
     read_row_target,
     readable_name,
 )
@@ -424,7 +427,8 @@ def render_call(call: ToolCall, wire: str | None = None) -> str:
     rules below were measured on FunctionGemma; what the runtime's parser reads
     back holds for both, since Gemma 4's replies go through the same `fc` parser
     (`gemma4_data_processor.cc`), while the grammar's hold on argument order has
-    been measured on FunctionGemma alone.
+    been measured on FunctionGemma alone. LFM2's runtime reads another syntax,
+    `python`, which `_render_python_call` writes.
 
     The inverse of `metrics.parse_call`, and it has to stay one: the completion
     a model is trained to emit must be byte-identical to the string the scorer
@@ -474,6 +478,8 @@ def render_call(call: ToolCall, wire: str | None = None) -> str:
     on 20 of 20; declared alphabetically, on 0 of 20.
     """
     fmt = call_format(wire)
+    if fmt.syntax == "python":
+        return _render_python_call(call, fmt)
     if fmt.syntax != "fc":
         # A format whose block is another language needs a writer of its own here.
         raise ValueError(
@@ -578,9 +584,31 @@ GEMMA4_CONTROL_TEXT = {
     "<eos>": _STOPS_GEMMA4,
 }
 
+# The same for LFM2's calls (`_render_python_call`). The `python` lexer reads a
+# backslash with the character after it, and `python_parser.rs` hands the string
+# over with only its quotes stripped: an escape comes back as written, backslash
+# and all, not as the character it stands for. A quote is not here: the writer
+# picks the one a string does not hold. `parser_utils.cc` ends the block at the
+# end-of-call marker. And `<|im_end|>` is the token generation_config.json's
+# eos_token_id names (7 in LFM2.5-350M's tokenizer, 124900 in LFM2.5-2.6B's), at
+# which generation stops.
+_LFM2_ESCAPE_KEPT = (
+    "LFM2's call parser hands a string over with its escapes as written "
+    "(python_parser.rs, strip_quotes), so the call would not come back as trained"
+)
+LFM2_CONTROL_TEXT = {
+    "\\": _LFM2_ESCAPE_KEPT,
+    LFM2_CALLS.end: _ENDS_THE_BLOCK,
+    "<|im_end|>": (
+        "generation stops at it: it is the token an LFM checkpoint's generation_config.json "
+        "names as eos_token_id"
+    ),
+}
+
 _CONTROL_TEXT_BY_FORMAT = {
     FUNCTIONGEMMA_CALLS.name: CONTROL_TEXT,
     GEMMA4_CALLS.name: GEMMA4_CONTROL_TEXT,
+    LFM2_CALLS.name: LFM2_CONTROL_TEXT,
 }
 
 
@@ -622,6 +650,94 @@ def _render_number(key: str, value: float) -> str:
     if "." in spelled and ("e" in spelled or "E" in spelled):
         spelled = format(Decimal(spelled), "f")
     return spelled
+
+
+def _render_python_call(call: ToolCall, fmt: CallFormat) -> str:
+    """A call in the `python` syntax LFM2's runtime reads: `[name(k="v", n=3)]` in its markers.
+
+    The runtime parses the block with `AntlrPythonParser.g4` and hands each value
+    over as `python_parser.rs` reads it (LiteRT-LM v0.20.0). Written as the
+    checkpoints' own templates write a call -- one list, `name(` the arguments
+    joined by `", "` `)` -- with a string between double quotes, as the model
+    cards show the models writing one (`metrics.LFM2_CALLS`), or between single
+    quotes where it holds a double quote and no single one, and the arguments in
+    declared order, as `render_call` writes them for every format. Only what the
+    runtime hands back as written is trained (`_render_python_argument`).
+    """
+    if not python_name(call.name):
+        raise ValueError(
+            f"the tool name {call.name!r} is not one LFM2's call parser reads as a name "
+            f"({PYTHON_NAME_RULE}, AntlrPythonLexer.g4), so no call to it can come back under "
+            "that name"
+        )
+    body = ", ".join(
+        _render_python_argument(key, call.raw[key], fmt) for key in declared_order(call.args)
+    )
+    return f"{fmt.start}[{call.name}({body})]{fmt.end}"
+
+
+def _render_python_argument(key: str, value: Any, fmt: CallFormat) -> str:
+    """One `key=value`. Raises `ValueError` for anything the runtime cannot hand back as written."""
+    if not python_name(key):
+        raise ValueError(
+            f"the argument {key!r} is not a name LFM2's call parser reads as a name "
+            f"({PYTHON_NAME_RULE}, AntlrPythonLexer.g4), so no call carrying it can come back "
+            "with it"
+        )
+    if isinstance(value, str):
+        control = control_text(fmt.name)
+        held = [text for text in control if text in value]
+        if held:
+            raise ValueError(
+                f"the argument {key!r} contains {held[0]!r}, which does not survive inside a "
+                f"string: {control[held[0]]}"
+            )
+        # The `python` lexer ends a string at its own quote and takes the other
+        # inside it (`AntlrPythonLexer.g4`), and an escaped quote would come back
+        # with its backslash: so the quote the string does not hold.
+        quote = next((q for q in (fmt.escape, "'") if q not in value), None)
+        if quote is None:
+            raise ValueError(
+                f"the argument {key!r} contains both a double and a single quote, which does "
+                "not survive inside a string: LFM2's call parser ends a string at its own "
+                "quote, and hands an escaped one back with its backslash (python_parser.rs, "
+                "strip_quotes), so the call would not come back as trained"
+            )
+        return f"{key}={quote}{value}{quote}"
+    if value is None:
+        return f"{key}=None"
+    if isinstance(value, bool):
+        return f"{key}={value}"
+    if isinstance(value, int):
+        # `python_parser.rs` reads an INT with `parse::<i64>()` and fails the
+        # reply past it; the double bound is `_render_argument`'s, for the web
+        # binding, which reads every number as a double.
+        try:
+            exact = float(value) == value
+        except OverflowError:
+            exact = False
+        if not exact or not -(2**63) <= value < 2**63:
+            raise ValueError(
+                f"the argument {key!r} is {value}, which a double cannot hold exactly or an i64 "
+                "cannot hold, so a call carrying it would not come back as trained. Send it as a "
+                "string"
+            )
+        return f"{key}={value}"
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(
+                f"the argument {key!r} is {value!r}, and LFM2's call parser has no spelling for it"
+            )
+        # A FLOAT has a point and no exponent (`AntlrPythonLexer.g4`), so the
+        # shortest digits that are this double, in plain decimal.
+        spelled = format(Decimal(repr(value)), "f")
+        return f"{key}={spelled if '.' in spelled else spelled + '.0'}"
+    raise ValueError(
+        f"the argument {key!r} is a {type(value).__name__}: LFM2's call parser reads a list or a "
+        "dict, but the checkpoints' own templates write one as JSON, whose `true`, `false` and "
+        "`null` that parser does not read, and how an LFM model writes one has not been measured "
+        "here. Supply the row's 'completion' text instead, which is taken as written"
+    )
 
 
 @dataclass(frozen=True)
