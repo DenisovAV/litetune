@@ -411,8 +411,9 @@ call (int8, a Mac's CPU), with the runtime's constrained decoding off and on ali
 LiteRT-LM's `lfm2` type, which parses such calls, is
 reachable only by a metadata override, which litetune refuses. As on every family
 but FunctionGemma, the rules record no call format, so litetune's tool path does not
-take these models: `prepare --base-model` refuses rows whose targets are calls
-(FunctionGemma's mobile-actions rows for LFM2.5-230M: "records no wire format for its
+take these models: `prepare --base-model` refuses a row whose target is a call and
+that has no `completion` of its own, since it would have to write the call in a
+format it does not know (FunctionGemma's mobile-actions rows for LFM2.5-230M: "records no wire format for its
 calls"), `tune` refuses `--declarations` on a runtime_rendered split, and `verify`
 measures through the text path. A tool call's completion is trained as written; rows with a JSON Schema take the generation path and are
 accepted, and neither their plain nor their constrained run has been measured on
