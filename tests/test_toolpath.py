@@ -2932,3 +2932,17 @@ def test_a_gemma4_reference_is_read_at_gemma4s_markers_through_verify(tmp_path):
 
     assert result.manifest["quality"]["reference"]["exact_match"]["value"] == pytest.approx(1.0)
     assert result.manifest["tool_path"]["reference"]["no_reply"] == 0
+
+
+@pytest.mark.parametrize("model_type", ["lfm2", None])
+def test_the_bundle_type_the_family_needs_reaches_every_run(model_type, tmp_path):
+    """The script refuses a bundle typed otherwise only if it is told the type."""
+    rows_ = labelled_rows(4)
+    env = CannedEnv(by_mode={"constrained": _rows(rows_, 4), "unconstrained": _rows(rows_, 4)})
+    backend = ToolPathBackend(
+        model=tmp_path / "m.litertlm", declarations=DECLS, env=env, model_type=model_type
+    )
+
+    backend.generate([r["prompt"] for r in rows_])
+
+    assert [spec["model_type"] for spec in env.specs] == [model_type, model_type]
