@@ -1,6 +1,9 @@
-{#- litetune: LiteRT-LM's canonical chat template for Gemma 4 E2B and E4B, unchanged from the line after this comment to the end of the file.
+{#- litetune: LiteRT-LM's canonical chat template for Gemma 4 E2B and E4B, from the line after this comment to the end of the file, with one edit.
   Source: https://github.com/google-ai-edge/LiteRT-LM at tag v0.20.0 (commit 95df4c2a932b4917ace66fcfef6c154e8d2a6699), models/gemma4/chat_template_e2b_e4b.jinja, git blob 7813ad1009df1a779622b215568a2fbef641b2d1, sha256 5cdb725e75377d5781c44649fcf72da05c3b13eaeb1e559f66b4366042487b5d.
+  Edit: it begins by printing bos_token, as google/gemma-4-E2B-it's own template at 3e22461f65e89153144f8adb70e3b8c2cc9845a7 does, so that the exporter writes the start token LiteRT-LM's own Gemma 4 metadata carries (models/gemma4/LlmMetadataProto.pbtext, start_token id 2). The edit is `models.CANONICAL_EDITS`.
+  Licence: Apache-2.0, as LiteRT-LM.
   Why a bundle carries it: GEMMA4_TOOL_TEMPLATE in litetune/models.py. -#}
+{{- bos_token -}}
 {%- macro format_parameters(properties) -%}
     {%- for key, value in properties | dictsort -%}
         {%- set add_comma = false -%}

@@ -274,14 +274,35 @@ def test_the_probe_call_tune_asks_the_template_for_is_gemma4s(tmp_path):
     assert rendered.split(probe)[-1] == "<|tool_response>"
 
 
-def test_the_packaged_template_is_litert_lms_file():
+def test_the_packaged_template_is_litert_lms_file_with_its_one_edit():
     text = _bundle_template()
-    body = text.partition(models.CANONICAL_HEADER_END)[2]
+    header, _, body = text.partition(models.CANONICAL_HEADER_END)
+    upstream_sha, ((before, after),) = models.CANONICAL_EDITS[models.GEMMA4_TOOL_TEMPLATE]
+    upstream = body.replace(after, before, 1)
 
-    assert hashlib.sha256(body.encode("utf-8")).hexdigest() == (
-        "5cdb725e75377d5781c44649fcf72da05c3b13eaeb1e559f66b4366042487b5d"
-    )
-    assert "models/gemma4/chat_template_e2b_e4b.jinja" in text.partition("\n")[0] + text
+    assert hashlib.sha256(upstream.encode("utf-8")).hexdigest() == upstream_sha
+    assert body.startswith("{{- bos_token -}}\n")
+    assert "models/gemma4/chat_template_e2b_e4b.jinja" in header
+    assert upstream_sha in header
+
+
+def test_the_bundle_template_prints_the_bos_the_exporter_takes_for_a_start_token():
+    """The exporter writes a start token only where its probe -- the template
+    rendered through transformers for one user message -- begins with the BOS
+    (litert-torch-nightly 0.10.0.dev20260926, `_tokenizer_prepends_bos`). Without
+    one the runtime sent every prompt one BOS short of training's."""
+    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+
+    def first(template: str) -> str:
+        return env.from_string(template).render(
+            messages=[{"role": "user", "content": "x"}],
+            bos_token="<bos>",
+            add_generation_prompt=False,
+        )
+
+    upstream_sha, ((before, after),) = models.CANONICAL_EDITS[models.GEMMA4_TOOL_TEMPLATE]
+    assert first(_bundle_template()).startswith("<bos>")
+    assert not first(_bundle_template().replace(after, before, 1)).startswith("<bos>")
 
 
 # -- the call format -----------------------------------------------------------

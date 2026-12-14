@@ -852,8 +852,8 @@ MINICPM5_CANONICAL_TEMPLATE = "litert-lm-v0.18.0-minicpm5-litetune.jinja"
 QWEN35_CANONICAL_TEMPLATE = "litert-lm-v0.18.0-qwen3_5-litetune.jinja"
 """LiteRT-LM v0.18.0's `models/qwen3_5/chat_template.jinja` with `CANONICAL_EDITS`' edits."""
 
-GEMMA4_TOOL_TEMPLATE = "litert-lm-v0.20.0-gemma4-e2b-e4b.jinja"
-"""LiteRT-LM v0.20.0's `models/gemma4/chat_template_e2b_e4b.jinja`, as packaged here.
+GEMMA4_TOOL_TEMPLATE = "litert-lm-v0.20.0-gemma4-e2b-e4b-litetune.jinja"
+"""LiteRT-LM v0.20.0's `models/gemma4/chat_template_e2b_e4b.jinja` with `CANONICAL_EDITS`' edit.
 
 What a bundle of a Gemma 4 E2B or E4B checkpoint trained with tool declarations
 carries (`ModelRules.tool_path_template`). The template the family's rule names
@@ -863,7 +863,11 @@ writes `\n\n` between `<|turn>system\n` and the first declaration, where the
 checkpoint's own template -- the one training renders the prompt with --
 writes none; so a model trained on the one would be served the other. This
 one renders a prompt with declarations, and a call turn, as the checkpoint's
-own does (tests/test_gemma4_tools.py, on google/gemma-4-E2B-it's template).
+own does (tests/test_gemma4_tools.py, on google/gemma-4-E2B-it's template). The
+edit makes it print `bos_token` first, as the checkpoint's own does: without it
+the exporter writes no start token, and the runtime then sent every prompt
+without the BOS the model was trained after (measured 2026-12-14: 587 tokens
+where the reference rendered 588, differing at position 0, on 640 of 640).
 """
 
 LFM2_CANONICAL_TEMPLATE = "litert-lm-v0.20.0-lfm2-litetune.jinja"
@@ -901,7 +905,7 @@ CANONICAL_TEMPLATES = {
     LFM2_THINK_CANONICAL_TEMPLATE: (
         "9d092dae60d314328c065432b4ab48aeec154ba1bdce4478d5d12cb91695c05c"
     ),
-    GEMMA4_TOOL_TEMPLATE: "5cdb725e75377d5781c44649fcf72da05c3b13eaeb1e559f66b4366042487b5d",
+    GEMMA4_TOOL_TEMPLATE: "86010c51e376cf57c5c4d4f7383b048821ff119e086477f7bca0379eeb0590a2",
 }
 
 # The edits that make a packaged LFM template write a conversation's tool history as
@@ -1002,6 +1006,19 @@ _LFM2_HISTORY = (
 # tests/test_template_checks.py renders both before and after, and checks that
 # these edits applied to the upstream fixture give the packaged text.
 CANONICAL_EDITS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
+    # Gemma 4's own template begins `{{- bos_token -}}`, LiteRT-LM's does not;
+    # the exporter writes the BOS as the bundle's start token only for a template
+    # that prints one, and LiteRT-LM's own Gemma 4 metadata carries it
+    # (`models/gemma4/LlmMetadataProto.pbtext` at v0.20.0, start_token id 2).
+    GEMMA4_TOOL_TEMPLATE: (
+        "5cdb725e75377d5781c44649fcf72da05c3b13eaeb1e559f66b4366042487b5d",
+        (
+            (
+                "{%- macro format_parameters(properties) -%}",
+                "{{- bos_token -}}\n{%- macro format_parameters(properties) -%}",
+            ),
+        ),
+    ),
     # LiteRT-LM's adds an empty think block when enable_thinking is undefined;
     # MiniCPM5-1B's own adds nothing then. And MiniCPM5-1B's own begins with
     # `{{- bos_token }}`, which LiteRT-LM's does not: the runtime renders it empty
