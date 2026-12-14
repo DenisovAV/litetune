@@ -1218,7 +1218,7 @@ REASONING_BLOCKS = (
 )
 
 
-def _split_reasoning(text: str) -> tuple[str, str]:
+def _split_reasoning(text: str, prompt_opened: bool = False) -> tuple[str, str]:
     """The answer, and whether the generation's reasoning was `closed`, `unclosed` or `none`.
 
     Everything through the *last* closing marker is reasoning, whether or not the
@@ -1231,7 +1231,9 @@ def _split_reasoning(text: str) -> tuple[str, str]:
     does not reason scores exactly as it did before this existed. A generation
     that opened reasoning and never closed it -- greedy decoding in thinking mode
     is what Qwen3's card warns ends in repetition -- is scored unchanged too, and
-    reported as `unclosed`.
+    reported as `unclosed`. `prompt_opened`: the prompt itself ended by opening the
+    block (`models.ModelRules.prompt_opens_reasoning`), so a generation with no closing
+    marker never closed it, wherever it starts; still scored unchanged.
     """
     end, width = -1, 0
     for _, closing in REASONING_BLOCKS:
@@ -1241,7 +1243,7 @@ def _split_reasoning(text: str) -> tuple[str, str]:
     if end >= 0:
         return text[end + width :].lstrip(), "closed"
     body = text.lstrip()
-    if any(body.startswith(opening) for opening, _ in REASONING_BLOCKS):
+    if prompt_opened or any(body.startswith(opening) for opening, _ in REASONING_BLOCKS):
         return text, "unclosed"
     return text, "none"
 
@@ -1256,9 +1258,10 @@ def carries_reasoning(text: str) -> bool:
     return _split_reasoning(text)[1] == "closed"
 
 
-def reasoning_unclosed(text: str) -> bool:
-    """Whether this generation opened reasoning and ended before closing it."""
-    return _split_reasoning(text)[1] == "unclosed"
+def reasoning_unclosed(text: str, prompt_opened: bool = False) -> bool:
+    """Whether this generation opened reasoning, or followed a prompt that did
+    (`prompt_opened`), and ended before closing it."""
+    return _split_reasoning(text, prompt_opened)[1] == "unclosed"
 
 
 def _strip_terminators(text: str) -> tuple[str, tuple[str, ...]]:

@@ -303,7 +303,8 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   outputs nothing produces), and `cpu-fp16`, because onnxruntime's CPU provider fails while it
   decodes. What a recipe costs is verify's to say; none is refused for it.
 - **Families:** gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B,
-  Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, LFM2.5-350M and LFM2.5-1.2B-Instruct,
+  Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, LFM2.5-230M, -350M, -1.2B-Instruct,
+  -1.2B-Thinking, -1.2B-JP, -1.2B-JP-202606 and -2.6B, and LFM2-700M, -2.6B and -2.6B-Exp,
   from a local directory, each checked
   against its own `config.json`. Refused with the reason: MiniCPM5 (onnxruntime-genai's
   tokenizer rejects its tokenizer), FunctionGemma and any checkpoint trained with tool
@@ -348,10 +349,13 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
 - **Measured:** banking77 fine-tunes of gemma-3-270m-it and Qwen2.5-0.5B-Instruct, 600
   held-out rows: fp32 gave the reference's text on every row, int8's cost did not resolve
   on either ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).
-  A banking77 fine-tune of LFM2.5-350M on the CPU: fp32 gave the reference's answer on
-  every row, the int8 and int4 costs did not resolve
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#liquidai-lfm25)).
-  gemma-3-1b, Qwen 3, Qwen2.5-1.5B and LFM2.5-1.2B-Instruct were not measured on this path. Per provider, two other
+  Banking77 fine-tunes of LFM2.5-350M, LFM2.5-230M, LFM2-700M and LFM2.5-2.6B on the CPU:
+  fp32 gave the reference's answer on every row; int4 cost LFM2.5-230M +0.0367 and
+  LFM2.5-2.6B +0.0183, both resolved, and every other int8 and int4 cost did not resolve
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#liquidai-lfm25),
+  [More LiquidAI checkpoints](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b)).
+  gemma-3-1b, Qwen 3, Qwen2.5-1.5B and the other LFM checkpoints were not measured on this
+  path. Per provider, two other
   fine-tunes of those models, on WebGPU on a Mac and on CUDA and WebGPU on an NVIDIA T4 under
   Linux: fp32 on WebGPU gave the reference's text on every row, fp16 and int8 cost nothing
   resolved, and int4 cost gemma-3-270m-it 0.35 to 0.36 everywhere and Qwen2.5-0.5B-Instruct
@@ -381,16 +385,18 @@ merged through the slotted base's converter (`--lora-slots 0`) are 284.3 MB, so
 the smaller size of one task is the exporter's doing. What LoRA delivery saves
 is every further task's copy of about 285 MB. Accepted for FunctionGemma 270M
 and Gemma 3 270M and 1B, exported through litert-torch's Gemma 3 builder, and
-for Qwen 3, Qwen 2.5, MiniCPM5, Qwen 3.5 and LFM2.5, exported through `export_hf` as
+for Qwen 3, Qwen 2.5, MiniCPM5, Qwen 3.5, LFM2 and LFM2.5, exported through `export_hf` as
 `convert litertlm` exports them (measured on Qwen3-0.6B, Qwen2.5-0.5B-Instruct and
 MiniCPM5-1B on Linux: float32 parity within 2.7e-4 nats, where Gemma 3 1B's was
 2.8e-4; Qwen3.5-0.8B's, within 5.7e-5 nats, was measured with the spike's own slots
 script and file writer). Qwen 3.5's attention slots sit on its full-attention layers only, six of
 Qwen3.5-0.8B's 24: the other 18 are linear-attention layers without q, k, v and o.
-LFM2.5 is exported through `export_hf` with attention slots only, on the 6
-attention layers of LFM2.5-350M's 16 (its `out_proj` in the `o` slot); its 10
-short-convolution layers and its MLP get none, and `--adapter-targets all` is
-refused for it.
+LFM2 and LFM2.5 are exported through `export_hf` with attention slots only, on
+their attention layers (6 of LFM2.5-350M's 16, 8 of the 2.6B models' 30), the
+`out_proj` of each in the `o` slot; the short-convolution layers and the MLP get
+none, and `--adapter-targets all` is refused for them. LFM2-700M's `config.json`
+names its attention layers in `full_attn_idxs` rather than `layer_types`, and the
+slots are placed as transformers builds the layers from it.
 `export_hf` has no LoRA inputs in the litert-torch litetune pins,
 so litetune adds them in the exporter's process, as
 google-ai-edge/litert-torch#1321 (not yet merged) does, but on the prefill and
@@ -472,11 +478,10 @@ the same form.
   KV-shared layers have an MLP twice as wide as the others, and no base with MLP
   slots has been exported for it, so its default is attention, and
   `--adapter-targets all` and `--lora-slot-targets all` are refused for it.
-  LFM2.5 takes attention adapters only too: q, k, v and `out_proj` on 6 of
-  LFM2.5-350M's 16 layers, the adapter scoped to `self_attn` because its short
-  convolutions have an `out_proj` as well; its MLP sits under other names and at
-  another width than its config says, so its default is attention and `all` is
-  refused.
+  LFM2 and LFM2.5 take attention adapters only too: q, k, v and `out_proj` on
+  their attention layers (6 of LFM2.5-350M's 16), the adapter scoped to `self_attn`
+  because their short convolutions have an `out_proj` as well; their MLP sits under
+  other names, so their default is attention and `all` is refused.
 - **Pictures and audio.** `tune --delivery adapter` takes rows with a picture or
   an audio clip for Gemma 4 E2B, whose base `convert litertlm --lora-slots`
   exports with its vision and audio encoders (`--task=multimodal_lm`), and
@@ -524,8 +529,9 @@ the same form.
   same models; Gemma 4 E2B's pictures on beans and audio clips on Speech Commands;
   structured output on MASSIVE for Gemma 3 270M and Qwen2.5-0.5B-Instruct
   ([MEASUREMENTS.md](../MEASUREMENTS.md#structured-output-json-by-a-schema)); text on
-  banking77 for LFM2.5-350M, attention only
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#liquidai-lfm25)).
+  banking77 for LFM2.5-350M and LFM2-700M, attention only
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#liquidai-lfm25),
+  [More LiquidAI checkpoints](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b)).
   Not measured: the larger sizes the rules accept (Qwen3 1.7B, Qwen2.5 1.5B) as
   files; files on the seven projections on a GPU, an NPU or in an app; tool
   calls, pictures and audio clips through a file anywhere but the wheel on a CPU;

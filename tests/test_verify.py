@@ -1998,6 +1998,46 @@ def test_attribute_resolves_a_float_twin_reference_one_cent_above_near_zero():
 # -- reasoning ----------------------------------------------------------------
 
 
+def test_a_family_whose_prompt_opens_reasoning_counts_answers_without_its_close_as_unclosed(
+    write_split,
+):
+    """LFM2.5-2.6B's prompt ends in `<think>` (`ModelRules.prompt_opens_reasoning`): an
+    answer that never writes `</think>` left that block open, on both sides, and is
+    scored as written; a family whose prompt opens nothing counts it as plain text."""
+    rows = text_rows(20)
+    counts = {}
+    for reference in ("LiquidAI/LFM2.5-2.6B", "org/reference"):
+        request = VerifyRequest(
+            model=write_split(rows).parent / "model.litertlm",
+            reference=reference,
+            data=write_split(rows),
+            scorer="exact-text",
+        )
+        result = run_verify(
+            request,
+            backends=BackendPair(
+                candidate=FakeBackend(
+                    texts=[r["target"] for r in rows[:15]]
+                    + [f"steps</think>{r['target']}" for r in rows[15:]]
+                ),
+                reference=FakeBackend(model=reference, texts=[r["target"] for r in rows]),
+            ),
+        )
+        measured = result.manifest["measurements"]
+        counts[reference] = (
+            measured["candidate"]["reasoning_removed"],
+            measured["reference"]["reasoning_removed"],
+        )
+        assert result.manifest["quality"]["candidate"]["exact_match"]["value"] == 1.0
+    candidate, reference = counts["LiquidAI/LFM2.5-2.6B"]
+    assert candidate["generations_with_unclosed_reasoning"] == 15
+    assert candidate["generations_with_reasoning"] == 5
+    assert reference["generations_with_unclosed_reasoning"] == 20
+    candidate, reference = counts["org/reference"]
+    assert candidate["generations_with_unclosed_reasoning"] == 0
+    assert reference["generations_with_unclosed_reasoning"] == 0
+
+
 def test_reasoning_is_removed_from_both_sides_before_scoring_and_counted(write_split):
     rows = text_rows(40)
     result = verify(

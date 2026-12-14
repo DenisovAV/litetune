@@ -2635,7 +2635,10 @@ def run_verify(
     # closes its turn".
     candidate_trimmed = _trimmed_record(candidate)
     run.manifest["measurements"]["candidate"]["terminators_trimmed"] = candidate_trimmed
-    run.manifest["measurements"]["candidate"]["reasoning_removed"] = _reasoning_record(candidate)
+    prompt_opened = bool(rules and rules.prompt_opens_reasoning)
+    run.manifest["measurements"]["candidate"]["reasoning_removed"] = _reasoning_record(
+        candidate, prompt_opened
+    )
     # Not on an ONNX candidate: its text is its generated ids decoded with special tokens kept,
     # as the reference's is (`onnx_verify`), so a terminator at its end is the stop token it
     # generated, not one a runtime failed to consume.
@@ -2958,7 +2961,9 @@ def run_verify(
     # markers on a healthy run, so this count has no single fixed value to
     # compare against either way.
     run.manifest["measurements"]["reference"]["terminators_trimmed"] = _trimmed_record(reference)
-    run.manifest["measurements"]["reference"]["reasoning_removed"] = _reasoning_record(reference)
+    run.manifest["measurements"]["reference"]["reasoning_removed"] = _reasoning_record(
+        reference, bool(rules and rules.prompt_opens_reasoning)
+    )
 
     # The reference is one side of the comparison; if it did not generate, the
     # comparison is unavailable rather than the candidate being at fault.
@@ -3566,8 +3571,12 @@ def _trimmed_record(point: MeasurementPoint) -> dict[str, int]:
     }
 
 
-def _reasoning_record(point: MeasurementPoint) -> dict[str, int]:
+def _reasoning_record(point: MeasurementPoint, prompt_opened: bool = False) -> dict[str, int]:
     """How many of this point's generations carried reasoning, and how many never closed it.
+
+    `prompt_opened`: the family's prompt opens the block itself
+    (`models.ModelRules.prompt_opens_reasoning`), so a generation with no closing
+    marker counts as unclosed.
 
     Over the generations that ran, the population `_trimmed_record` counts, so
     the two records beside each other describe the same generations. Reported
@@ -3580,7 +3589,9 @@ def _reasoning_record(point: MeasurementPoint) -> dict[str, int]:
         # Scored unchanged, and wrong unless the answer happens to be in the
         # reasoning: a count near the total means the token limit, not the
         # model's answer, decided these rows.
-        "generations_with_unclosed_reasoning": sum(1 for g in ran if reasoning_unclosed(g.text)),
+        "generations_with_unclosed_reasoning": sum(
+            1 for g in ran if reasoning_unclosed(g.text, prompt_opened)
+        ),
         "over_generations_that_ran": len(ran),
     }
 

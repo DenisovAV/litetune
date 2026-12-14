@@ -262,12 +262,22 @@ void main() {
   });
 
   test(
-    'Windows and Linux GPU runs stay scoped to the embedding picture run',
+    'Windows and Linux GPU runs stay scoped to the embedding picture run and '
+    'LFM2.5 230M',
     () {
+      // *More LiquidAI checkpoints* ran LFM2.5-230M through `verify --backend
+      // gpu` on an NVIDIA T4 under Linux; no other language model card has a
+      // checkpoint-named Windows or Linux GPU run.
       for (final model in LlmModels.measured) {
         expect(
           model.runtimes.map((run) => run.target),
-          isNot(contains(anyOf(RunTarget.windowsGpu, RunTarget.linuxGpu))),
+          isNot(
+            contains(
+              model.hubId == 'LiquidAI/LFM2.5-230M'
+                  ? RunTarget.windowsGpu
+                  : anyOf(RunTarget.windowsGpu, RunTarget.linuxGpu),
+            ),
+          ),
           reason:
               '${model.name} has no checkpoint-named Windows or Linux GPU run',
         );
@@ -277,9 +287,9 @@ void main() {
 
   test('ONNX runs stay scoped to the three checkpoints run as folders', () {
     // *The same checkpoints as ONNX folders* trained and converted two
-    // checkpoints, and *LiquidAI LFM2.5* a third; docs/formats.md says the other
-    // sizes `convert onnx` takes were not measured on that path, so no other
-    // card may claim it.
+    // checkpoints, *LiquidAI LFM2.5* a third and *More LiquidAI checkpoints*
+    // three more; docs/formats.md says the other sizes `convert onnx` takes
+    // were not measured on that path, so no other card may claim it.
     final withOnnx = [
       for (final model in allCards)
         if (model.runtimes.any((run) => run.target == RunTarget.onnxCpu))
@@ -289,6 +299,9 @@ void main() {
       'google/gemma-3-270m-it',
       'Qwen/Qwen2.5-0.5B-Instruct',
       'LiquidAI/LFM2.5-350M',
+      'LiquidAI/LFM2.5-230M',
+      'LiquidAI/LFM2-700M',
+      'LiquidAI/LFM2.5-2.6B',
     ]);
     expect(
       LlmModels.onnxFolders,
@@ -297,12 +310,16 @@ void main() {
     for (final model in allCards) {
       for (final run in model.runtimes) {
         if (run.target == RunTarget.onnxCpu) {
-          expect(
-            run.anchor,
-            model.hubId == 'LiquidAI/LFM2.5-350M'
-                ? anchorFor('LiquidAI LFM2.5')
-                : LlmModels.onnxFolders,
-          );
+          expect(run.anchor, switch (model.hubId) {
+            'LiquidAI/LFM2.5-350M' => anchorFor('LiquidAI LFM2.5'),
+            'LiquidAI/LFM2.5-230M' ||
+            'LiquidAI/LFM2-700M' ||
+            'LiquidAI/LFM2.5-2.6B' => anchorFor(
+              'More LiquidAI checkpoints: LFM2.5-230M, LFM2-700M and '
+              'LFM2.5-2.6B',
+            ),
+            _ => LlmModels.onnxFolders,
+          });
         }
       }
     }

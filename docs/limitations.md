@@ -93,12 +93,13 @@
   [The headline numbers](../MEASUREMENTS.md#the-headline-numbers),
   [A second family](../MEASUREMENTS.md#a-second-family-and-the-second-scorer) and
   [A fourth family](../MEASUREMENTS.md#a-fourth-family-and-the-first-that-is-not-gemma).
-- **Measured on thirteen language models, all thirteen fine-tuned here.**
+- **Measured on sixteen language models, all sixteen fine-tuned here.**
   `google/functiongemma-270m-it` with the tool-call scorer, and
   `google/gemma-3-270m-it`, `google/gemma-3-1b-it`, `Qwen/Qwen3-0.6B`,
   `Qwen/Qwen3-1.7B`, `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen2.5-1.5B-Instruct`,
   `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-2B`, `openbmb/MiniCPM5-1B`,
-  `ibm-granite/granite-4.1-3b`, `LiquidAI/LFM2.5-350M` and `google/gemma-4-E2B-it` with `exact-text`, each with a conversion
+  `ibm-granite/granite-4.1-3b`, `LiquidAI/LFM2.5-230M`, `LiquidAI/LFM2.5-350M`,
+  `LiquidAI/LFM2-700M`, `LiquidAI/LFM2.5-2.6B` and `google/gemma-4-E2B-it` with `exact-text`, each with a conversion
   cost against its own float twin. Beside them, two robot policies, `lerobot/smolvla_libero` and
   `nvidia/gr00t17-lerobot-libero_spatial-640`, converted rather than tuned here and measured by
   the tasks they complete in LIBERO ([SmolVLA](#smolvla), [GR00T N1.7](#gr00t-n17)). `json-schema`, structured output, is measured on
@@ -108,12 +109,12 @@
   was run and refused to score, the 1B's and Qwen2.5 0.5B's scored 0.0000 on
   both sides, Qwen3 0.6B's never reached the base step at all, the Qwen3 1.7B
   and Qwen2.5 1.5B runs did not score one, nor did the Qwen3.5, MiniCPM5,
-  granite and LFM2.5 runs, and Gemma 4's tuned run records no
+  granite, LFM2 and LFM2.5 runs, and Gemma 4's tuned run records no
   base figure either — and every one of those manifests
   records the gain as unavailable. `gemma-4-E2B-it` carries a second,
   earlier run as well: two conversions of its untouched base weights against
   the float reference, on prompts that list all 77 labels rather than the
-  prompts the tuned runs use, so that figure is not comparable with the twelve
+  prompts the tuned runs use, so that figure is not comparable with the fifteen
   above it. Every headline candidate was evaluated on LiteRT-LM's CPU backend,
   and two Qwen3 artifacts also on a phone's CPU and GPU. EmbeddingGemma 2, an
   embedding model, is measured in sections of its own.
@@ -319,41 +320,112 @@ own (google-ai-edge/LiteRT-LM#3165). Gemma 4 exports once you name the variant
 to pass if you want to choose the template yourself. It carries two numbers
 the others do not: an earlier conversion cost measured on its untouched base
 weights, which used prompts listing all 77 labels and so does not sit beside
-the other twelve models' runs, and a comparison of two LoRA runs that differ only in
+the other fifteen models' runs, and a comparison of two LoRA runs that differ only in
 which projections they adapt — the seven litetune names against the two peft
 would have chosen, which is 24 points apart. On a multimodal checkpoint
 litetune keeps a LoRA run inside the text tower; `tune` says so in its own
 output.
 
-## LiquidAI LFM2.5
+## LiquidAI LFM2 and LFM2.5
 
-The rule claims `LiquidAI/LFM2.5-350M` and `LiquidAI/LFM2.5-1.2B-Instruct` by
-name; only the 350M is measured. Another LFM2 checkpoint (the -Base, -Thinking
-or -JP builds, LFM2, a VL model) matches no rule. Its LoRA runs adapt the eight
-linear projections Liquid AI's own recipe reaches (`q_proj`, `k_proj`, `v_proj`,
-`out_proj`, `in_proj`, `w1`, `w2`, `w3`), not the seven names the other families
-are adapted under, which LFM2 mostly does not have; the short convolutions
-themselves are not adapted. LoRA files on one base reach less of it: LiteRT-LM
-names LoRA inputs for attention only, so a base gets slots on the 6 attention
-layers of the 350M's 16 (q, k, v and `out_proj`) and none on the 10
-short-convolution layers or any MLP, and an adapter trains those 24 modules
-alone. On banking77 that adapter scored 0.5867 where the merged eight-projection
-run scored 0.7383 ([MEASUREMENTS.md](../MEASUREMENTS.md#liquidai-lfm25)).
+Three rules claim ten checkpoints by name, one rule per chat template they ship:
+`lfm2.5` takes `LiquidAI/LFM2.5-230M`, `-350M`, `-1.2B-Instruct`, `-1.2B-Thinking`
+and `-1.2B-JP`; `lfm2` takes `LiquidAI/LFM2-700M`, `LFM2-2.6B`, `LFM2-2.6B-Exp` and
+`LFM2.5-1.2B-JP-202606`; `lfm2.5-2.6b` takes `LiquidAI/LFM2.5-2.6B`. LFM2.5-230M,
+-350M, LFM2-700M and LFM2.5-2.6B are measured on banking77
+([MEASUREMENTS.md](../MEASUREMENTS.md#liquidai-lfm25),
+[More LiquidAI checkpoints](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b));
+the other six were converted as published and not scored. Another LFM checkpoint (a
+-Base build, LFM2-350M or -1.2B, a VL, Audio or embedding model, LFM3) matches no
+rule.
+
+LoRA runs adapt the eight linear projections Liquid AI's own recipe reaches
+(`q_proj`, `k_proj`, `v_proj`, `out_proj`, `in_proj`, `w1`, `w2`, `w3`), not the
+seven names the other families are adapted under, which LFM2 mostly does not have;
+the short convolutions themselves are not adapted. LoRA files on one base reach
+less: LiteRT-LM names LoRA inputs for attention only, so a base gets slots on its
+attention layers alone (6 of the 230M's 14 layers, 6 of 16 on the 350M, the 1.2B
+models and LFM2-700M, 8 of 30 on the 2.6B models), with `out_proj` in the `o` slot,
+and an adapter trains those. On banking77 such an adapter scored 0.5867 on the 350M
+where the merged eight-projection run scored 0.7383, and on LFM2-700M 0.5983 where the
+merged run scored 0.7767. On an int8 base the file cost nothing that resolves on the
+350M or LFM2-700M, and on LFM2.5-230M's it scored 0.0183 above its float reference,
+resolved. On an int4 base by GPTQ it cost 0.0467 on LFM2-700M and 0.0567 on
+LFM2.5-230M, both resolved, where those two models' merged eight-projection int4
+bundles cost nothing that resolves
+([MEASUREMENTS.md](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b)).
 
 A decision scores its options on an Engine of its own each, because a rewound
 LiteRT-LM session keeps LFM2's short-convolution state: 9.3 s a decision on one
-thread of an Apple M5 Pro's CPU, where rewinding took 0.25 s and missed its float
-twin by 6.67 nats. An app has to score them the same way: the decision section
-`bundle` writes says so (`method` `fresh_engine`).
+thread of an Apple M5 Pro's CPU for the 350M, where rewinding took 0.25 s and missed
+its float twin by 6.67 nats. An app has to score them the same way: the decision
+section `bundle` writes says so (`method` `fresh_engine`). A decision fine-tune of
+LFM2.5-1.2B-Thinking, a checkpoint that thinks before it answers, scored its options
+this way too: the runtime's top option was the reference's on all 100 rows scored, at
+19 s a decision on four threads of a cloud VM's CPU; with 500 calibration rows no
+abstain threshold was certified, so `verify` stopped at that gate and `bundle` wrote
+nothing ([MEASUREMENTS.md](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b)).
 
-The bundle's chat template is LiteRT-LM's, which renders a single message as the
-checkpoint's own does. Past the first turn they part: an earlier reply keeps its
-`<think>` block in the bundle's template and loses it in the checkpoint's, and a
-reply with tool calls is written in another order and spelling. Text and
-decisions are measured on it; rows with a JSON Schema take the same generation
-path and are accepted, but neither their plain nor their constrained run has been
-measured on this family, and, as on every family but FunctionGemma, its rule
-records no call format, so a tool call's completion is trained as written.
+**Templates.** Each bundle carries LiteRT-LM's LFM2 template, which renders every
+single-turn case checked as the checkpoint's own does; the `lfm2` rule's encloses
+the list of tools in `<|tool_list_start|>` and `<|tool_list_end|>`, as LFM2's own
+templates do, and the `lfm2.5-2.6b` rule's ends the generation prompt with
+`<think>`, as LFM2.5-2.6B's does, and each writes a conversation's tool history as
+LFM2.5-350M's, LFM2-700M's and LFM2.5-2.6B's own do: a reply's calls after its text,
+their arguments Python-style in the order given, arguments given as a JSON string
+refused, a tool's response as given; a float argument is printed in LiteRT-LM's
+MiniJinja's digits, which differ from Python's for one written with an exponent. Past the
+first turn they still part: an earlier reply keeps its reasoning in the bundle's
+template and loses it in every LFM2.5 checkpoint's own, which is what keeps each
+rendering of a conversation a prefix of the next; LFM2.5-230M's own writes a string
+argument unescaped and a list argument Python-style; LFM2.5-1.2B-JP's and
+-1.2B-JP-202606's write no tool calls at all.
+
+**LFM2.5-2.6B at four bits does not load.** Its `dynamic_wi4b32_afp32` bundle, what
+`--recipe int4` builds now, and its `dynamic_wi4b32_emb8_afp32` bundle, what it built
+before the embedding table went to int4, rounded to nearest and with GPTQ, were each
+refused by litert-lm 0.20.0's CPU backend at Engine creation ("Failed to allocate
+tensors"); its fp32, fp16 and int8 bundles load and were measured. The current int4 of
+the fine-tuned LFM2.5-230M and LFM2-700M loaded and cost nothing that resolves on
+banking77 ([MEASUREMENTS.md](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b)).
+The int4 bundles of the converted-only checkpoints were exported and not loaded.
+
+**Thinking.** Neither LFM2.5-1.2B-Thinking's template nor LFM2.5-2.6B's has a
+switch for thinking, and neither has the bundle's. LFM2.5-2.6B's prompt opens a
+think block, so a fine-tune on it learns its answers after that `<think>`;
+`verify` scores what follows the last `</think>` on both sides and counts the
+generations that carried one; an answer that itself contains a literal `</think>` is
+scored from after its last occurrence. For LFM2.5-2.6B a generation with no `</think>`
+is counted as unclosed reasoning, its prompt having opened the block, and scored as
+written. No LFM bundle declares a thought channel, so a reply's
+reasoning arrives in its text: LiteRT-LM's template holds no `<think>`, and the
+`lfm2.5-2.6b` rule's writes the marker in two pieces, because the exporter declares
+the channel for a template whose text holds it, and with the channel litert-lm 0.20.0
+put the reply after the prompt's `<think>` in the channel, its text empty, and
+prefilled one token more than the prompt holds (LFM2.5-350M with that template, CPU).
+
+**Tool calls.** Tool calls through the runtime are not supported yet on any family
+but FunctionGemma. The exporter types these bundles `generic_model`, so given a tool,
+litert-lm 0.20.0 returned LFM2.5-350M's call as reply text,
+`<|tool_call_start|>[get_weather(city="Paris")]<|tool_call_end|>`, and no parsed
+call (int8, a Mac's CPU), with the runtime's constrained decoding off and on alike.
+A call written as the row's own `completion` (`prerendered`) is trained and scored as
+text. Rows with a JSON Schema take the generation path and are accepted; neither their
+plain nor their constrained run has been measured on these families.
+
+**The GPU.** The bundles run on LiteRT-LM 0.20.0's GPU as exported: a tuned
+LFM2.5-230M at fp32, fp16, int8 and int4 through `verify --backend gpu` on an NVIDIA
+T4 (Vulkan), 600 held-out rows each, observed on the GPU, and LFM2.5-350M as
+published at all four precisions on an Apple M5 Pro's GPU, one prompt each. The int8
+bundles of the fine-tuned 230M, 700M and 2.6B and of
+LFM2.5-1.2B-Thinking, -1.2B-JP, -1.2B-JP-202606, LFM2-2.6B and -2.6B-Exp as published
+each answered one prompt through litert-lm 0.20.0 on an NVIDIA T4 under Linux (Vulkan),
+on the GPU; LFM2.5-1.2B-Instruct was not run on a GPU.
+`convert litertlm` refuses two of the exporter's flags for these families,
+`--use_short_conv_composite` and `--apply_gpu_composites`: with the first the
+pinned exporter writes the short-convolution state channels-first, which LiteRT-LM
+0.20.0's GPU refuses at Engine creation, and with the second the Engine was created
+on the GPU and its first message failed.
 
 ## SmolVLA
 

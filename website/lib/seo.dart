@@ -98,8 +98,8 @@ const String kMeasurementsTitle =
 /// Names no recipe and no backend: int4 is measured on CPUs and a GPU
 /// ("What four bits cost") but the NPU files are int8, so a recipe beside a
 /// backend would claim a run that was not made. The robot policies are named
-/// by what was measured on them, task success in LIBERO. Granite 4.1 and LFM2.5 are measured
-/// too and left out: naming them as well takes the description past 155
+/// by what was measured on them, task success in LIBERO. Granite 4.1, LFM2 and
+/// LFM2.5 are measured too and left out: naming them as well takes the description past 155
 /// characters.
 const String kMeasurementsDescription =
     'Accuracy of fine-tuned Gemma, Qwen, MiniCPM5 and EmbeddingGemma 2 after '
@@ -132,7 +132,7 @@ String _list(List<String> items) => items.length < 2
 /// Read from the cards, so a card added to `/models` is named here too.
 final String kModelsDescription =
     '${_list(_families(LlmModels.measured))}, tuned for .litertlm or ONNX, '
-    'checked against the float model.';
+    'checked against float.';
 
 /// What the one card says: a decider fine-tuned on text or on pictures,
 /// written into Google's .litertlm, and run on a CPU, a GPU and a Qualcomm
@@ -201,7 +201,7 @@ const Map<String, String> kDocsDescriptions = {
       'which held-out rows were wrong, and what litetune checks for you.',
   'limitations':
       'What is known to be broken in litetune, the limits on the numbers it '
-      'reports, the conditions on Qwen 3.5, Gemma 4, LFM2.5 and VLAs, what is '
+      'reports, the conditions on Qwen 3.5, Gemma 4, LFM and VLAs, what is '
       'not built.',
   'reference':
       'Install in detail, which runtime each litetune version measures on, '

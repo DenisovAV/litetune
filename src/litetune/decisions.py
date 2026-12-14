@@ -114,6 +114,10 @@ GENERIC_QUESTION = "Which option applies?"
 # BOS, which its template prints first, and `<|tool_call_start|>` and
 # `<|tool_call_end|>`, around a call (tests/fixtures/lfm2.5-350m-9921cd4.chat_template.jinja;
 # LiquidAI/LFM2.5-350M's tokenizer_config.json at 9921cd4d names the BOS).
+# LFM2 and LFM2.5-1.2B-JP-202606: `<|tool_list_start|>` and `<|tool_list_end|>`
+# around the list of tools, and `<|tool_response_start|>` and `<|tool_response_end|>`
+# around a tool's reply (tests/fixtures/lfm2-700m-86f49fc.chat_template.jinja,
+# lfm2.5-1.2b-jp-202606-52b8b44).
 CONTROL_TEXT = tuple(
     dict.fromkeys(
         (
@@ -135,6 +139,10 @@ CONTROL_TEXT = tuple(
             "<|startoftext|>",
             "<|tool_call_start|>",
             "<|tool_call_end|>",
+            "<|tool_list_start|>",
+            "<|tool_list_end|>",
+            "<|tool_response_start|>",
+            "<|tool_response_end|>",
         )
     )
 )
