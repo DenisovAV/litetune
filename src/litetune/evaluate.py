@@ -46,7 +46,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
-from litetune import devices, envs, llm_audio, structured
+from litetune import devices, envs, llm_audio, llm_reference_cache, structured
 from litetune.events import EventStream
 from litetune.exits import read_returncode
 from litetune.export import GPU_ACTIVATION
@@ -118,6 +118,29 @@ BACKEND_OBSERVED = "backend_observed"
 # `_HF_GENERATE_SCRIPT`. `{}` when it left none out; `None` when no run report
 # said. `verify` names any it finds in a limitation.
 GENERATION_SETTINGS_NOT_APPLIED = "generation_settings_not_applied"
+# The key `HuggingFaceBackend.describe()` says under whether the reference was
+# run or reused from the reference cache (`llm_reference_cache`).
+REFERENCE_CACHE = "reference_cache"
+# What `HuggingFaceBackend.describe()` reports from a run rather than from its
+# configuration: the device, the probe and host it ran under, its MPS memory
+# policy and readings, and what its run report said. A reference reused from
+# the cache reports these from the run that produced it.
+RUN_OBSERVED = (
+    "backend",
+    BACKEND_OBSERVED,
+    "backend_probed",
+    "device_source",
+    "device_probe",
+    "host",
+    "mps_memory",
+    "mps_refusal",
+    "mps_memory_sampled_max",
+    "mps_environment_seen",
+    "mps_out_of_memory",
+    GENERATION_SETTINGS_NOT_APPLIED,
+    "audio_attention",
+    "audio_soft_tokens",
+)
 
 
 @dataclass(frozen=True)
@@ -3822,6 +3845,15 @@ class HuggingFaceBackend:
     # From this call's run report: the checkpoint's generation settings the
     # script left out of `generate` (`GENERATION_SETTINGS_NOT_APPLIED`).
     generation_settings_not_applied: dict[str, Any] | None = None
+    # Whether this call's generations were run or taken from the reference
+    # cache (`llm_reference_cache`), its key and entry, and why a run was not
+    # looked up or not stored. `None` until `generate()` has run.
+    reference_cache: dict[str, Any] | None = None
+    # On a reuse: the engine description the cached run recorded, which
+    # `describe()` returns, and the limitations `verify` recorded from its MPS
+    # memory policy. Cleared at the start of every `generate()`.
+    cached_engine: dict[str, Any] | None = None
+    cached_limitations: list[str] = field(default_factory=list)
 
     name = "transformers"
     # `generate()` receives max_new_tokens and the stop condition, so here the
@@ -3858,6 +3890,14 @@ class HuggingFaceBackend:
         return self.prompt_mode is PromptMode.RUNTIME_RENDERED
 
     def describe(self) -> dict[str, Any]:
+        described = self._describe_run()
+        if self.cached_engine is not None:
+            # A reused reference: what its run read back is the cached run's,
+            # how this backend was configured is this one's.
+            described.update({k: self.cached_engine.get(k) for k in RUN_OBSERVED if k in described})
+        return {**described, REFERENCE_CACHE: self.reference_cache}
+
+    def _describe_run(self) -> dict[str, Any]:
         return {
             "engine": "transformers",
             # Resolved by `generate()`, not hardcoded: this used to say "cpu"
@@ -3943,6 +3983,9 @@ class HuggingFaceBackend:
         # Likewise what the script said about the audio tower: this run's, or none.
         self.audio_attention = None
         self.audio_soft_tokens = None
+        self.reference_cache = None
+        self.cached_engine = None
+        self.cached_limitations = []
         if self.images is not None and (
             len(self.images) != len(prompts) or self.template is None or not self.vision_tokens
         ):
@@ -3973,6 +4016,14 @@ class HuggingFaceBackend:
         # is exactly what `generation_device`'s own fallback inside the script
         # is for.
         device_for_run = self.last_probe.device if self.last_probe is not None else None
+
+        # The reference cache: a complete earlier run with the same key is
+        # taken instead of starting the script (`llm_reference_cache`).
+        cache_fields = self._cache_fields(prompts, device_for_run)
+        if cache_fields is not None and device_for_run is not None:
+            reused = self._reuse(cache_fields, prompts, device_for_run, events)
+            if reused is not None:
+                return reused
 
         # The MPS memory policy, in the parent, before the child exists: the
         # watermarks reach torch's allocator through the child's environment
@@ -4038,7 +4089,169 @@ class HuggingFaceBackend:
             self.device = "cpu"
             self.device_observed = False
             generations, _ = self._generate_on(prompts, "cpu", None, events)
+        if cache_fields is not None:
+            self._store(cache_fields, generations, device_for_run, events)
         return generations
+
+    def _spec_inputs(self, prompts: Sequence[str]) -> dict[str, Any]:
+        """What the generation script is given beside the checkpoint, the
+        device and its two output paths."""
+        return {
+            "prompts": list(prompts),
+            "max_tokens": self.decode.max_tokens,
+            "runtime_rendered": self.uses_template,
+            "tools": self.declarations,
+            "attn_implementation": self.attn_implementation,
+            **(
+                {
+                    "images": [
+                        {"path": str(i["path"]), "sha256": str(i["sha256"])} for i in self.images
+                    ],
+                    "template": self.template,
+                    "vision_tokens": self.vision_tokens,
+                }
+                if self.images is not None
+                else {}
+            ),
+            **(
+                {
+                    "audio": [
+                        {"path": str(c["path"]), "sha256": str(c["sha256"])} for c in self.audio
+                    ],
+                    "template": self.template,
+                    "audio_token": llm_audio.AUDIO_TOKEN,
+                    "max_audio_tokens": llm_audio.MAX_AUDIO_TOKENS,
+                }
+                if self.audio is not None
+                else {}
+            ),
+        }
+
+    def _cache_fields(
+        self, prompts: Sequence[str], device_for_run: str | None
+    ) -> dict[str, Any] | None:
+        """This run's reference cache key fields, or None with the reason in
+        `reference_cache` when it cannot be keyed."""
+        self.reference_cache = {
+            "source": "run",
+            "cache_dir": str(llm_reference_cache.reference_cache_dir()),
+        }
+        try:
+            if device_for_run is None:
+                raise llm_reference_cache.NotCacheable(
+                    "no device was established before the run, so the run cannot be keyed"
+                )
+            inputs = self._spec_inputs(prompts)
+            # A picture or a clip is read by its path and checked against its
+            # digest in the script, so the digest is what decides the input.
+            for kind in ("images", "audio"):
+                if kind in inputs:
+                    inputs[kind] = [item["sha256"] for item in inputs[kind]]
+            return llm_reference_cache.reference_key_fields(
+                script=_HF_GENERATE_SCRIPT,
+                model_files=llm_reference_cache.checkpoint_digests(self.model),
+                inputs=inputs,
+                env_name=self.env.name,
+                env_identity=self.env.identity,
+                device=device_for_run,
+                host=self.host,
+                cpu=llm_reference_cache.cpu_identity(),
+                gpus=llm_reference_cache.gpu_names() if device_for_run == "cuda" else None,
+                hostname=llm_reference_cache.this_hostname(),
+                variables=llm_reference_cache.keyed_variables(),
+            )
+        except llm_reference_cache.NotCacheable as exc:
+            self.reference_cache["note"] = f"not cached: {exc}"
+        except Exception as exc:  # noqa: BLE001 -- a cache must not end a run
+            logger.exception("could not compute the reference's cache key")
+            self.reference_cache["note"] = f"not cached: no key: {type(exc).__name__}: {exc}"
+        return None
+
+    def _reuse(
+        self,
+        fields: dict[str, Any],
+        prompts: Sequence[str],
+        device_for_run: str,
+        events: EventStream | None,
+    ) -> list[Generation] | None:
+        """The cached run's generations for these key fields, or None to run."""
+        key = llm_reference_cache.reference_key(fields)
+        assert self.reference_cache is not None
+        self.reference_cache["key"] = key
+        record, unusable = llm_reference_cache.load_reference(fields, len(prompts))
+        if record is None:
+            if unusable is not None:
+                logger.warning("a cached reference was not used: %s", unusable)
+                self.reference_cache["note"] = f"a cached entry was not used: {unusable}"
+            return None
+        engine = record["engine"]
+        self.cached_engine = dict(engine)
+        self.cached_limitations = list(record["limitations"])
+        self.device = device_for_run
+        self.device_observed = True
+        left_out = engine.get(GENERATION_SETTINGS_NOT_APPLIED)
+        self.generation_settings_not_applied = left_out if isinstance(left_out, dict) else None
+        attention = engine.get("audio_attention")
+        self.audio_attention = attention if isinstance(attention, dict) else None
+        counts = engine.get("audio_soft_tokens")
+        self.audio_soft_tokens = list(counts) if isinstance(counts, list) else None
+        path = llm_reference_cache.reference_cache_path(key)
+        self.reference_cache = {
+            "source": "cache",
+            "cache_dir": self.reference_cache["cache_dir"],
+            "key": key,
+            "path": str(path),
+            "produced": record["produced"],
+        }
+        logger.info("reference reused from %s", path)
+        if events:
+            events.note(
+                f"{self.name}: {len(prompts)} completions reused from the reference cache "
+                f"({path}, made {record['produced'].get('at')})",
+                backend=self.name,
+                total=len(prompts),
+            )
+        return [
+            Generation(i, prompt, text=text, returncode=0)
+            for i, (prompt, text) in enumerate(zip(prompts, record["texts"], strict=True))
+        ]
+
+    def _store(
+        self,
+        fields: dict[str, Any],
+        generations: Sequence[Generation],
+        device_for_run: str | None,
+        events: EventStream | None,
+    ) -> None:
+        """Write this run to the reference cache when it is complete: every
+        prompt answered by a script that exited cleanly, on the device it was
+        keyed for, with no retry on another device."""
+        assert self.reference_cache is not None
+        problem = None
+        if not all(g.ok and g.batch_returncode is None for g in generations):
+            problem = "not every prompt was answered by a run that ended cleanly"
+        elif not self.device_observed or self.device != device_for_run:
+            problem = (
+                f"the run reported device {self.device!r}, not the {device_for_run!r} it was "
+                "keyed for"
+            )
+        elif self.mps_out_of_memory is not None:
+            problem = "the run was retried on another device"
+        if problem is not None:
+            self.reference_cache["note"] = f"not cached: {problem}"
+            return
+        limitations = list(self.mps_memory.limitations) if self.mps_memory is not None else []
+        if self.mps_environment_mismatch is not None:
+            limitations.append(self.mps_environment_mismatch)
+        path, why = llm_reference_cache.store_reference(
+            fields, [g.text for g in generations], self._describe_run(), limitations
+        )
+        if path is None:
+            self.reference_cache["note"] = f"not cached: {why}"
+            return
+        self.reference_cache["path"] = str(path)
+        if events:
+            events.note(f"{self.name}: reference cached at {path}", backend=self.name)
 
     def _generate_on(
         self,
@@ -4059,37 +4272,8 @@ class HuggingFaceBackend:
                 json.dumps(
                     {
                         "model": self.model,
-                        "prompts": list(prompts),
-                        "max_tokens": self.decode.max_tokens,
-                        "runtime_rendered": self.uses_template,
-                        "tools": self.declarations,
-                        "attn_implementation": self.attn_implementation,
+                        **self._spec_inputs(prompts),
                         "device": device_for_run,
-                        **(
-                            {
-                                "images": [
-                                    {"path": str(i["path"]), "sha256": str(i["sha256"])}
-                                    for i in self.images
-                                ],
-                                "template": self.template,
-                                "vision_tokens": self.vision_tokens,
-                            }
-                            if self.images is not None
-                            else {}
-                        ),
-                        **(
-                            {
-                                "audio": [
-                                    {"path": str(c["path"]), "sha256": str(c["sha256"])}
-                                    for c in self.audio
-                                ],
-                                "template": self.template,
-                                "audio_token": llm_audio.AUDIO_TOKEN,
-                                "max_audio_tokens": llm_audio.MAX_AUDIO_TOKENS,
-                            }
-                            if self.audio is not None
-                            else {}
-                        ),
                         "out": str(results),
                         "run_report": str(report),
                     }

@@ -136,7 +136,15 @@ share one.
 - `LITETUNE_ENV_DIR`: the stage environments. Default `~/.cache/litetune/envs` (under
   `XDG_CACHE_HOME` when set).
 - `LITETUNE_CACHE_DIR`: what litetune measured and may reuse. Default `~/.cache/litetune` (under
-  `XDG_CACHE_HOME` when set). Today it holds one thing: `vla-reference/`, the float policy's
+  `XDG_CACHE_HOME` when set). It holds two things. `llm-reference/` holds the float reference's
+  generations of an LLM `verify`, one JSON file per key: a complete reference run is written
+  there, and a later `verify` with the same key (the digest of every file of the reference
+  folder, the prompts and everything else the generation script is given, the script itself,
+  the stage environment's pins, the device, the host's operating system, CPU, GPUs and name,
+  the variables that set torch's threads or CUDA's devices, litetune's version) takes the
+  generations instead of running the reference again. Only a local reference folder is cached.
+  The reference's `engine.reference_cache` in the manifest says whether it ran or was reused,
+  under which key and from which file. `vla-reference/` holds the float policy's
   side of a VLA closed-loop `verify` in LIBERO, one JSON file per key. A complete reference side
   is written there before the candidate side starts, and a later `verify` with the same key
   (the policy's and processors' digests, the LIBERO protocol and tasks, the rule the policy's

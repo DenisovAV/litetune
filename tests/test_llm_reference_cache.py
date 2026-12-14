@@ -1,0 +1,620 @@
+"""The float reference's generations kept for reuse (`llm_reference_cache`, wired into
+`evaluate.HuggingFaceBackend`): a complete run is stored under a key of everything the
+generation script is given or reads; a later run with the same key takes it instead of starting
+the script; a change to any part of the key runs it again; an entry that cannot be used is not
+used and is replaced; the engine description says which happened. The environment is this
+file's own fake (`FakeReferenceRun`), answering the device probe and the generation script."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+from conftest import mark_provisioned, probe_answer
+from test_verify import CpuCandidateBackend, text_rows
+
+from litetune import envs, evaluate, llm_reference_cache
+from litetune.evaluate import (
+    REFERENCE_CACHE,
+    RUN_OBSERVED,
+    DecodeConfig,
+    HuggingFaceBackend,
+)
+from litetune.llm_reference_cache import (
+    CACHE_SCHEMA,
+    load_reference,
+    reference_cache_dir,
+    reference_cache_path,
+    reference_key,
+    reference_key_fields,
+    store_reference,
+)
+from litetune.prompt_mode import PromptMode
+from litetune.verify import BackendPair, VerifyRequest, run_verify
+
+PROMPTS = ["classify 0", "classify 1", "classify 2"]
+TEXTS = [f"label_{i}<end_of_turn>" for i in range(3)]
+
+
+class FakeReferenceRun:
+    """`StageEnv.run` for a real `HuggingFaceBackend`: the device probe (`-c`) answers
+    `probe`, and the generation script writes one completion per prompt and a run report
+    naming `reports_device` (the spec's device unless set). Counts the script's runs."""
+
+    def __init__(self, probe: str | None = None) -> None:
+        self.probe = probe if probe is not None else probe_answer("cpu")
+        self.specs: list[dict[str, Any]] = []
+        self.returncode = 0
+        self.skip_index: int | None = None
+        self.reports_device: str | None = None
+
+    @property
+    def scripts(self) -> int:
+        return len(self.specs)
+
+    def __call__(self, args: list[str], timeout: int = 3600, **kwargs: Any) -> Any:
+        if args[1] == "-c":
+            return subprocess.CompletedProcess(args, 0, self.probe, "")
+        spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+        self.specs.append(spec)
+        device = self.reports_device or spec["device"]
+        Path(spec["run_report"]).write_text(
+            json.dumps({"device": device, "generation_settings_not_applied": {}}),
+            encoding="utf-8",
+        )
+        Path(spec["out"]).write_text(
+            "\n".join(
+                json.dumps({"index": i, "text": f"label_{i}<end_of_turn>"})
+                for i in range(len(spec["prompts"]))
+                if i != self.skip_index
+            ),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(args, self.returncode, "", "")
+
+
+@pytest.fixture
+def checkpoint(tmp_path: Path) -> Path:
+    folder = tmp_path / "run" / "model"
+    folder.mkdir(parents=True)
+    (folder / "config.json").write_text('{"model_type": "gemma3_text"}', encoding="utf-8")
+    (folder / "model.safetensors").write_bytes(b"weights-1")
+    (folder / "generation_config.json").write_text('{"repetition_penalty": 1.0}', encoding="utf-8")
+    (folder / "tokenizer.json").write_text("{}", encoding="utf-8")
+    return folder
+
+
+@pytest.fixture
+def fake(monkeypatch: pytest.MonkeyPatch) -> FakeReferenceRun:
+    mark_provisioned(envs.TRAIN)
+    run = FakeReferenceRun()
+    monkeypatch.setattr(envs.StageEnv, "run", run)
+    # Not this machine's GPUs, CPU or name: the key is under test, not the host.
+    monkeypatch.setattr(llm_reference_cache, "gpu_names", lambda: ["NVIDIA A100, 550.0"])
+    monkeypatch.setattr(
+        llm_reference_cache, "cpu_identity", lambda: {"machine": "x86_64", "count": 8}
+    )
+    monkeypatch.setattr(llm_reference_cache, "this_hostname", lambda: "box-1")
+    for name in llm_reference_cache.KEYED_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    return run
+
+
+def _backend(checkpoint: Path, **kw: Any) -> HuggingFaceBackend:
+    return HuggingFaceBackend(model=str(checkpoint), auto_provision=False, **kw)
+
+
+def _cache_files() -> list[Path]:
+    root = reference_cache_dir()
+    return sorted(root.glob("*.json")) if root.is_dir() else []
+
+
+# ---------------------------------------------------------------------------
+# Where the cache is
+# ---------------------------------------------------------------------------
+
+
+def test_the_cache_lives_under_litetunes_cache_root(monkeypatch, tmp_path):
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "synced"))
+    assert reference_cache_dir() == tmp_path / "synced" / "llm-reference"
+    assert reference_cache_path("ab12") == tmp_path / "synced" / "llm-reference" / "ab12.json"
+    # Beside the closed loop's cache, not in it.
+    from litetune import vla_verify
+
+    assert reference_cache_dir().parent == vla_verify.reference_cache_dir().parent
+    assert reference_cache_dir() != vla_verify.reference_cache_dir()
+
+
+# ---------------------------------------------------------------------------
+# A run that writes the cache, and one that reuses it
+# ---------------------------------------------------------------------------
+
+
+def test_a_complete_run_is_stored_and_the_next_one_reuses_it(fake, checkpoint):
+    first = _backend(checkpoint)
+    ran = first.generate(PROMPTS)
+    assert fake.scripts == 1
+    stored = first.describe()[REFERENCE_CACHE]
+    assert stored["source"] == "run"
+    assert "note" not in stored
+    assert [Path(stored["path"])] == _cache_files()
+
+    second = _backend(checkpoint)
+    reused = second.generate(PROMPTS)
+    assert fake.scripts == 1, "the script did not start again"
+    assert [(g.index, g.prompt, g.text, g.ok) for g in reused] == [
+        (g.index, g.prompt, g.text, g.ok) for g in ran
+    ]
+    cache = second.describe()[REFERENCE_CACHE]
+    assert cache["source"] == "cache"
+    assert cache["key"] == stored["key"]
+    assert Path(cache["path"]) == Path(stored["path"])
+    assert cache["produced"]["host"]
+    # The rest of the description is the producing run's.
+    left = {k: v for k, v in first.describe().items() if k != REFERENCE_CACHE}
+    right = {k: v for k, v in second.describe().items() if k != REFERENCE_CACHE}
+    assert left == right
+    assert second.device == "cpu" and second.device_observed
+
+
+def test_a_reused_run_reports_its_run_fields_and_this_backends_configuration(fake, checkpoint):
+    _backend(checkpoint).generate(PROMPTS)
+    # Declared now, inferred then: both render the same way, so the same key.
+    declared = _backend(checkpoint, declared_prompt_mode=PromptMode.PRERENDERED)
+    declared.generate(PROMPTS)
+    described = declared.describe()
+    assert described[REFERENCE_CACHE]["source"] == "cache"
+    assert described["prompt_mode_declared"] is True
+    # Audio fields are described only for rows with an audio clip.
+    assert set(RUN_OBSERVED) - {"audio_attention", "audio_soft_tokens"} <= set(described)
+
+
+def test_the_stored_record_holds_its_fields_texts_and_digest(fake, checkpoint):
+    backend = _backend(checkpoint)
+    backend.generate(PROMPTS)
+    record = json.loads(Path(backend.describe()[REFERENCE_CACHE]["path"]).read_text("utf-8"))
+    assert record["schema"] == CACHE_SCHEMA
+    assert record["key"] == reference_key(record["fields"])
+    assert record["texts"] == TEXTS
+    assert record["texts_sha256"] == llm_reference_cache.texts_sha256(record["texts"])
+    assert REFERENCE_CACHE not in record["engine"]
+    assert record["fields"]["checkpoint"]["model.safetensors"].startswith("sha256:")
+
+
+# ---------------------------------------------------------------------------
+# Each part of the key: a change runs the reference again
+# ---------------------------------------------------------------------------
+
+
+def _change_weights(checkpoint, monkeypatch, fake):
+    (checkpoint / "model.safetensors").write_bytes(b"weights-2")
+    return {}
+
+
+def _change_generation_config(checkpoint, monkeypatch, fake):
+    (checkpoint / "generation_config.json").write_text(
+        '{"repetition_penalty": 1.1}', encoding="utf-8"
+    )
+    return {}
+
+
+def _add_a_file(checkpoint, monkeypatch, fake):
+    (checkpoint / "chat_template.jinja").write_text("{{ messages }}", encoding="utf-8")
+    return {}
+
+
+def _change_max_tokens(checkpoint, monkeypatch, fake):
+    return {"decode": DecodeConfig(max_tokens=64)}
+
+
+def _apply_the_template(checkpoint, monkeypatch, fake):
+    return {"runtime_rendered": True}
+
+
+def _add_declarations(checkpoint, monkeypatch, fake):
+    return {"declarations": [{"name": "set_alarm", "parameters": {}}]}
+
+
+def _change_attention(checkpoint, monkeypatch, fake):
+    return {"attn_implementation": "sdpa"}
+
+
+def _change_device(checkpoint, monkeypatch, fake):
+    fake.probe = probe_answer("cuda", cuda_build="12.4", device_count=1)
+    return {}
+
+
+def _change_host_record(checkpoint, monkeypatch, fake):
+    fake.probe = probe_answer("cpu", os_version="6.9.0-other")
+    return {}
+
+
+def _change_environment_identity(checkpoint, monkeypatch, fake):
+    monkeypatch.setattr(envs.StageEnv, "identity", property(lambda self: "0123456789ab"))
+    # Ready under the new identity too, so the run is keyed rather than unprobed.
+    mark_provisioned(envs.TRAIN)
+    return {}
+
+
+def _change_environment_name(checkpoint, monkeypatch, fake):
+    other = dataclasses.replace(envs.TRAIN, name="train-other")
+    mark_provisioned(other)
+    return {"env": other}
+
+
+def _change_script(checkpoint, monkeypatch, fake):
+    monkeypatch.setattr(evaluate, "_HF_GENERATE_SCRIPT", evaluate._HF_GENERATE_SCRIPT + "\n#\n")
+    return {}
+
+
+def _change_litetune_version(checkpoint, monkeypatch, fake):
+    monkeypatch.setattr(llm_reference_cache, "__version__", "0.0.0+other")
+    return {}
+
+
+def _change_key_version(checkpoint, monkeypatch, fake):
+    monkeypatch.setattr(llm_reference_cache, "KEY_VERSION", llm_reference_cache.KEY_VERSION + 1)
+    return {}
+
+
+def _change_cpu(checkpoint, monkeypatch, fake):
+    monkeypatch.setattr(
+        llm_reference_cache, "cpu_identity", lambda: {"machine": "x86_64", "count": 16}
+    )
+    return {}
+
+
+def _change_hostname(checkpoint, monkeypatch, fake):
+    monkeypatch.setattr(llm_reference_cache, "this_hostname", lambda: "box-2")
+    return {}
+
+
+def _set_a_variable(checkpoint, monkeypatch, fake):
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    return {}
+
+
+CHANGES = {
+    "weights": _change_weights,
+    "generation config": _change_generation_config,
+    "a file added": _add_a_file,
+    "max tokens": _change_max_tokens,
+    "chat template applied": _apply_the_template,
+    "declarations": _add_declarations,
+    "attention": _change_attention,
+    "device": _change_device,
+    "host record": _change_host_record,
+    "environment identity": _change_environment_identity,
+    "environment name": _change_environment_name,
+    "script": _change_script,
+    "litetune version": _change_litetune_version,
+    "key version": _change_key_version,
+    "cpu": _change_cpu,
+    "hostname": _change_hostname,
+    "variable": _set_a_variable,
+}
+
+
+@pytest.mark.parametrize("change", list(CHANGES), ids=list(CHANGES))
+def test_a_change_to_any_part_of_the_key_runs_the_reference_again(
+    fake, checkpoint, monkeypatch, change
+):
+    _backend(checkpoint).generate(PROMPTS)
+    assert fake.scripts == 1
+    kwargs = CHANGES[change](checkpoint, monkeypatch, fake)
+    again = _backend(checkpoint, **kwargs)
+    again.generate(PROMPTS)
+    assert fake.scripts == 2, f"a changed {change} reused the cached reference"
+    cache = again.describe()[REFERENCE_CACHE]
+    assert cache["source"] == "run"
+    # Run because the key differs, not because the run could not be keyed.
+    assert "note" not in cache
+    assert len(_cache_files()) == 2
+
+
+def test_other_prompts_run_the_reference_again(fake, checkpoint):
+    _backend(checkpoint).generate(PROMPTS)
+    _backend(checkpoint).generate([*PROMPTS[:2], "classify 9"])
+    assert fake.scripts == 2
+
+
+def test_another_gpu_runs_the_reference_again(fake, checkpoint, monkeypatch):
+    fake.probe = probe_answer("cuda", cuda_build="12.4", device_count=1)
+    _backend(checkpoint).generate(PROMPTS)
+    monkeypatch.setattr(llm_reference_cache, "gpu_names", lambda: ["NVIDIA L4, 550.0"])
+    _backend(checkpoint).generate(PROMPTS)
+    assert fake.scripts == 2
+
+
+def test_another_picture_runs_the_reference_again(fake, checkpoint):
+    def pictured(digest: str) -> HuggingFaceBackend:
+        return _backend(
+            checkpoint,
+            images=tuple({"path": f"p{i}.png", "sha256": f"{digest}{i}"} for i in range(3)),
+            template="{{ messages }}",
+            vision_tokens=280,
+        )
+
+    pictured("a").generate(PROMPTS)
+    pictured("a").generate(PROMPTS)
+    assert fake.scripts == 1
+    pictured("b").generate(PROMPTS)
+    assert fake.scripts == 2
+
+
+def test_a_picture_moved_to_another_path_with_the_same_bytes_is_the_same_key(fake, checkpoint):
+    def pictured(folder: str) -> HuggingFaceBackend:
+        return _backend(
+            checkpoint,
+            images=tuple({"path": f"{folder}/p{i}.png", "sha256": f"d{i}"} for i in range(3)),
+            template="{{ messages }}",
+            vision_tokens=280,
+        )
+
+    pictured("one").generate(PROMPTS)
+    pictured("two").generate(PROMPTS)
+    assert fake.scripts == 1
+
+
+def test_the_key_fields_name_every_part():
+    fields = reference_key_fields(
+        script="s",
+        model_files={"b": "sha256:2", "a": "sha256:1"},
+        inputs={"prompts": ["p"]},
+        env_name="train",
+        env_identity="abc",
+        device="cpu",
+        host={"os": "Linux", "chip_error": "no sysctl"},
+        cpu={"count": 2},
+        gpus=None,
+        hostname="h",
+        variables={"OMP_NUM_THREADS": None},
+    )
+    assert set(fields) == {
+        "code",
+        "checkpoint",
+        "inputs_sha256",
+        "environment",
+        "device",
+        "host",
+        "variables",
+    }
+    assert list(fields["checkpoint"]) == ["a", "b"]
+    # Why a chip could not be read is not a fact about the arithmetic.
+    assert fields["host"]["record"] == {"os": "Linux"}
+
+
+# ---------------------------------------------------------------------------
+# What is not cached
+# ---------------------------------------------------------------------------
+
+
+def test_a_hub_name_is_not_cached(fake):
+    backend = HuggingFaceBackend(model="org/reference", auto_provision=False)
+    backend.generate(PROMPTS)
+    backend.generate(PROMPTS)
+    assert fake.scripts == 2
+    note = backend.describe()[REFERENCE_CACHE]["note"]
+    assert "not a local folder" in note
+    assert _cache_files() == []
+
+
+def test_an_adapter_folder_is_not_cached(fake, checkpoint):
+    (checkpoint / "adapter_config.json").write_text("{}", encoding="utf-8")
+    backend = _backend(checkpoint)
+    backend.generate(PROMPTS)
+    assert "adapter_config.json" in backend.describe()[REFERENCE_CACHE]["note"]
+    assert _cache_files() == []
+
+
+def test_an_unanswered_probe_is_not_cached(fake, checkpoint):
+    fake.probe = ""
+    backend = _backend(checkpoint)
+    backend.generate(PROMPTS)
+    assert "no device was established" in backend.describe()[REFERENCE_CACHE]["note"]
+    assert _cache_files() == []
+
+
+def test_a_run_missing_a_row_is_not_cached(fake, checkpoint):
+    fake.skip_index = 1
+    backend = _backend(checkpoint)
+    backend.generate(PROMPTS)
+    assert "not every prompt" in backend.describe()[REFERENCE_CACHE]["note"]
+    assert _cache_files() == []
+
+
+def test_a_run_that_exited_non_zero_is_not_cached(fake, checkpoint):
+    fake.returncode = 1
+    backend = _backend(checkpoint)
+    backend.generate(PROMPTS)
+    assert "not every prompt" in backend.describe()[REFERENCE_CACHE]["note"]
+    assert _cache_files() == []
+
+
+def test_a_run_on_another_device_than_keyed_is_not_cached(fake, checkpoint):
+    fake.probe = probe_answer("cuda", cuda_build="12.4", device_count=1)
+    fake.reports_device = "cpu"
+    backend = _backend(checkpoint)
+    backend.generate(PROMPTS)
+    assert "keyed for" in backend.describe()[REFERENCE_CACHE]["note"]
+    assert _cache_files() == []
+
+
+def test_a_key_that_cannot_be_computed_runs_without_the_cache(fake, checkpoint, monkeypatch):
+    def broken(_model: str) -> dict[str, str]:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(llm_reference_cache, "checkpoint_digests", broken)
+    backend = _backend(checkpoint)
+    generations = backend.generate(PROMPTS)
+    assert all(g.ok for g in generations)
+    assert "PermissionError" in backend.describe()[REFERENCE_CACHE]["note"]
+
+
+# ---------------------------------------------------------------------------
+# Entries that cannot be used
+# ---------------------------------------------------------------------------
+
+
+def _stored_path(fake, checkpoint) -> Path:
+    backend = _backend(checkpoint)
+    backend.generate(PROMPTS)
+    return Path(backend.describe()[REFERENCE_CACHE]["path"])
+
+
+def _edit(path: Path, change) -> None:
+    record = json.loads(path.read_text(encoding="utf-8"))
+    change(record)
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("damage", "said"),
+    [
+        (lambda p: p.write_text('{"schema": "lite', encoding="utf-8"), "could not be read"),
+        (lambda p: p.write_bytes(b"\xff\xfe\x00"), "could not be read"),
+        (lambda p: _edit(p, lambda r: r.update(schema="other/1")), "is not a"),
+        (lambda p: _edit(p, lambda r: r["fields"].update(device="mps")), "other key fields"),
+        (lambda p: _edit(p, lambda r: r.update(texts=r["texts"][:2])), "one generation for each"),
+        (lambda p: _edit(p, lambda r: r["texts"].__setitem__(0, "label_9")), "digest"),
+        (lambda p: _edit(p, lambda r: r.pop("engine")), "how the reference ran"),
+        (lambda p: _edit(p, lambda r: r.update(limitations=[1])), "limitations"),
+    ],
+    ids=["truncated", "not utf-8", "schema", "fields", "count", "edited text", "engine", "limits"],
+)
+def test_an_entry_that_cannot_be_used_is_said_run_again_and_replaced(
+    fake, checkpoint, damage, said
+):
+    path = _stored_path(fake, checkpoint)
+    damage(path)
+    again = _backend(checkpoint)
+    generations = again.generate(PROMPTS)
+    assert fake.scripts == 2
+    assert [g.text for g in generations] == TEXTS
+    cache = again.describe()[REFERENCE_CACHE]
+    assert cache["source"] == "run"
+    assert said in cache["note"]
+    # Replaced by the complete run, so the next one reuses it.
+    third = _backend(checkpoint)
+    third.generate(PROMPTS)
+    assert fake.scripts == 2
+    assert third.describe()[REFERENCE_CACHE]["source"] == "cache"
+
+
+def test_a_usable_entry_is_never_overwritten(fake, checkpoint):
+    path = _stored_path(fake, checkpoint)
+    record = json.loads(path.read_text(encoding="utf-8"))
+    written, why = store_reference(record["fields"], record["texts"], record["engine"], [])
+    assert written is None and "already holds" in (why or "")
+    assert json.loads(path.read_text(encoding="utf-8")) == record
+
+
+def test_two_writers_of_one_key_leave_one_complete_entry_and_no_partial_file(tmp_path):
+    fields = {"key": "same"}
+    root = tmp_path / "cache"
+    first, _ = store_reference(fields, ["a"], {"engine": "transformers"}, [], root)
+    second, why = store_reference(fields, ["a"], {"engine": "transformers"}, [], root)
+    assert first == root / f"{reference_key(fields)}.json"
+    assert second is None and "already holds" in (why or "")
+    assert sorted(p.name for p in root.iterdir()) == [first.name]
+    record, problem = load_reference(fields, 1, root)
+    assert problem is None and record is not None and record["texts"] == ["a"]
+
+
+def test_a_write_that_fails_leaves_no_partial_file(tmp_path, monkeypatch):
+    def refuse(src: Any, dst: Any) -> None:
+        raise PermissionError("the target is open in another process")
+
+    monkeypatch.setattr(llm_reference_cache.os, "replace", refuse)
+    root = tmp_path / "cache"
+    path, why = store_reference({"k": 1}, ["a"], {}, [], root)
+    assert path is None and "PermissionError" in (why or "")
+    assert list(root.iterdir()) == []
+
+
+def test_a_missing_entry_is_a_plain_miss(tmp_path):
+    assert load_reference({"k": 1}, 1, tmp_path) == (None, None)
+
+
+# ---------------------------------------------------------------------------
+# The host, read in the parent
+# ---------------------------------------------------------------------------
+
+
+def test_cpu_identity_reads_cpuinfo_and_works_without_sched_getaffinity(tmp_path, monkeypatch):
+    info = tmp_path / "cpuinfo"
+    info.write_text(
+        "processor\t: 0\nmodel name\t: AMD EPYC 7B12\n\n"
+        "processor\t: 1\nmodel name\t: AMD EPYC 7B12\n",
+        encoding="utf-8",
+    )
+    # Windows and macOS have no sched_getaffinity.
+    monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+    found = llm_reference_cache.cpu_identity(info)
+    assert found["models"] == ["AMD EPYC 7B12"]
+    assert found["count"] == os.cpu_count()
+
+
+def test_cpu_identity_names_an_arm_core_and_survives_no_cpuinfo(tmp_path):
+    info = tmp_path / "cpuinfo"
+    info.write_text("processor\t: 0\nCPU implementer\t: 0x41\nCPU part\t: 0xd0c\n", "utf-8")
+    assert llm_reference_cache.cpu_identity(info)["models"] == ["implementer 0x41 part 0xd0c"]
+    assert len(llm_reference_cache.cpu_identity(tmp_path / "absent")["models"]) == 1
+
+
+def test_gpu_names_is_none_without_nvidia_smi():
+    def missing(*args: Any, **kwargs: Any) -> Any:
+        raise FileNotFoundError("nvidia-smi")
+
+    assert llm_reference_cache.gpu_names(missing) is None
+
+    def answered(args: list[str], **kwargs: Any) -> Any:
+        return subprocess.CompletedProcess(args, 0, "NVIDIA A100-SXM4-40GB, 550.54\n\n", "")
+
+    assert llm_reference_cache.gpu_names(answered) == ["NVIDIA A100-SXM4-40GB, 550.54"]
+
+
+# ---------------------------------------------------------------------------
+# Through verify: the second report is the first apart from the cache fields
+# ---------------------------------------------------------------------------
+
+
+def _strip(manifest: dict[str, Any]) -> dict[str, Any]:
+    text = json.dumps(manifest, sort_keys=True)
+    copy = json.loads(text)
+    copy["measurements"]["reference"]["engine"].pop(REFERENCE_CACHE)
+    for volatile in ("timings", "started_at", "finished_at", "duration_s"):
+        copy.pop(volatile, None)
+    return copy
+
+
+def test_a_second_verify_reuses_the_reference_and_reports_the_same(write_split, fake, checkpoint):
+    rows = text_rows(6)
+    data = write_split(rows)
+
+    def once() -> dict[str, Any]:
+        request = VerifyRequest(
+            model=data.parent / "model.litertlm",
+            reference=str(checkpoint),
+            data=data,
+            scorer="exact-text",
+        )
+        pair = BackendPair(
+            candidate=CpuCandidateBackend(texts=[r["target"] for r in rows]),
+            reference=_backend(checkpoint),
+        )
+        return run_verify(request, backends=pair).manifest
+
+    first = once()
+    second = once()
+    assert fake.scripts == 1
+    assert first["measurements"]["reference"]["engine"][REFERENCE_CACHE]["source"] == "run"
+    reused = second["measurements"]["reference"]["engine"][REFERENCE_CACHE]
+    assert reused["source"] == "cache"
+    assert reused["key"] == first["measurements"]["reference"]["engine"][REFERENCE_CACHE]["key"]
+    assert _strip(first) == _strip(second)
