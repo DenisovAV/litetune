@@ -340,7 +340,7 @@ def logged(action, log_path, row, mark):
     return result, error, log
 
 
-def reason_of(log, quote=True):
+def reason_of(log, quote=True, raised=""):
     """(kind, reason) for a reply the runtime did not give, without the model's text.
 
     A parse failure's message carries the model's code block and full response
@@ -353,10 +353,17 @@ def reason_of(log, quote=True):
     error line, or its last line -- only where `quote` says the runtime is
     the version those sentences were read from: on another, a parse failure
     worded differently would land here, model text and all.
+
+    `raised` is the binding's exception text, read for the kind and never kept:
+    a reply LFM2's call parser rejects leaves no such sentence on the log of
+    LiteRT-LM 0.20.0, only the ANTLR parser's own lines, which quote the model
+    (measured 2026-12-14 on LFM2.5-350M's int8 bundle), while the exception
+    carries the status `ParseTextAndToolCalls` returned (`parser_utils.cc`,
+    `_ffi.py` `check_status`).
     """
-    if "Failed to parse tool calls" in log:
+    if "Failed to parse tool calls" in log or "Failed to parse tool calls" in raised:
         return "parse", "its call parser rejected the generation"
-    if "Input token ids are too long" in log:
+    if "Input token ids are too long" in log or "Input token ids are too long" in raised:
         return (
             "too_long",
             "the prompt, with the declarations the runtime renders into it, reached the "
@@ -484,7 +491,9 @@ def main():
             if exc is not None:
                 # A result about this row: the runtime gave no reply an
                 # application could act on. Its reason is in its log.
-                kind, reason = reason_of(log, quote=version == spec["log_read_from"])
+                kind, reason = reason_of(
+                    log, quote=version == spec["log_read_from"], raised=str(exc)
+                )
                 rows.append(
                     {"index": index, "calls": [], "text": "", "error": reason, "kind": kind}
                 )

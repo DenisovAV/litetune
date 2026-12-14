@@ -59,7 +59,8 @@ with that checkpoint's conversion cost; the nineteen are listed under
   ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
 - **Tool calls through the runtime** (`--declarations` in `runtime_rendered`):
   FunctionGemma, Gemma 4 E2B and Gemma 4 E4B, whose chat template is E2B's byte
-  for byte; FunctionGemma and E2B are measured. Every other family records no call
+  for byte, and the LFM2.5 and LFM2 checkpoints but LFM2.5-2.6B; FunctionGemma, E2B,
+  LFM2.5-350M and LFM2-700M are measured. Every other family records no call
   format ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 - **LoRA files** carry a task on one shared base: text, structured output and
   decisions for the families marked, tool calls through the runtime for

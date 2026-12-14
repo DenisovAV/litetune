@@ -514,6 +514,27 @@ def test_a_reply_the_runtime_refused_carries_the_kind_of_reason_from_its_log(tmp
     assert all(row["calls"] == [] for row in rows[1:])
 
 
+def test_a_parse_failure_said_only_in_the_exception_is_a_parse_failure():
+    """LiteRT-LM 0.20.0's LFM2 reader: the log holds only the ANTLR parser's line,
+    which quotes the model; the binding's exception carries the status. Read for
+    the kind, and neither is kept."""
+    reason_of = _exec(_TOOL_PATH_SCRIPT, "toolpath_script_under_test")["reason_of"]
+    raised = (
+        "litert_lm_conversation_send_message failed with status INVALID_ARGUMENT (3): Failed "
+        "to parse tool calls from code block: [show_map(query=Ristorante Bella)]"
+    )
+
+    kind, reason = reason_of(
+        "line 1:12 no viable alternative at input 'RistoranteBella'\n", True, raised
+    )
+
+    assert kind == "parse"
+    assert "Ristorante" not in reason
+    too_long = "failed with status INVALID_ARGUMENT (3): Input token ids are too long. 4101 >= 4096"
+    assert reason_of("", True, too_long)[0] == "too_long"
+    assert reason_of("", True, "failed with status INTERNAL (13): arena")[0] == "other"
+
+
 @pytest.mark.parametrize(
     "raised",
     [

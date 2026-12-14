@@ -3202,8 +3202,9 @@ def run_verify(
                 "of": len(read),
                 "no_reply": sum(1 for calls in read if calls is None),
                 "several_calls": sum(1 for calls in read if calls is not None and len(calls) > 1),
-                "read_as": "the runtime reads a reply: between the call markers, one whole "
-                "call to a block, a block that is not one refusing the reply",
+                "read_as": "the runtime reads a reply: between the call markers, by the "
+                "family's call syntax (one whole call to a block for fc, a list of calls for "
+                "python), a block it cannot read refusing the reply",
             }
         else:
             tool_path = None

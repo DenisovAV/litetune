@@ -105,9 +105,10 @@ litetune verify --model artifacts/<recipe>/<name>.litertlm \
 
 `tools.json` is a list of OpenAI function objects, the shape `bundle` takes.
 
-Two families have this path: FunctionGemma, and Gemma 4 E2B and E4B
-(`google/gemma-4-E2B-it` in the commands above, the rest unchanged). Every
-other family records no call format and refuses call targets on it. Gemma 4's
+Three families have this path: FunctionGemma, Gemma 4 E2B and E4B, and the
+`lfm2.5` and `lfm2` rules' LFM checkpoints (`google/gemma-4-E2B-it` or
+`LiquidAI/LFM2.5-350M` in the commands above, the rest unchanged). Every other
+family records no call format and refuses call targets on it. Gemma 4's
 runtime renders the declarations through the bundle's chat template and reads a
 call between `<|tool_call>` and `<tool_call|>`, with the parser FunctionGemma's
 calls go through. Its usual bundle template, litert-community's, puts two more
@@ -126,6 +127,21 @@ runs) builds its tool-call grammar from a SentencePiece one only: `verify` repor
 grammar-on mode as not measured, and on that build an app that turns constrained decoding
 on gets the grammar-off decoding `verify` measured. A build with LiteRT-LM's LLGuidance
 constraints instead builds the grammar from any tokenizer; none was measured here.
+
+LFM2 and LFM2.5's runtime renders the declarations through the bundle's chat
+template too, and reads the calls of a reply as a Python list between
+`<|tool_call_start|>` and `<|tool_call_end|>` — but only in a bundle typed `lfm2`,
+which the exporter litetune pins does not write: it types every LFM bundle
+`generic_model`, whose reader hands a call back as text. So `convert litertlm`
+writes `lfm2` into every LFM bundle's metadata after the export, changing nothing
+else, and refuses a bundle it could not type. A checkpoint trained with
+`--declarations` is converted with the template its family's other bundles carry,
+which renders the declarations as the checkpoint's own does, and ships merged, as
+Gemma 4's does. LiteRT-LM's LFM2 reader has no grammar: 0.20 refuses a conversation
+with constrained decoding on, so `verify` reports the grammar-on mode as not
+measured, and an app on 0.20 that turns it on gets no conversation. LFM2.5-2.6B, whose prompt opens a think block, is typed `lfm2`
+but records no call format. LFM2.5-350M and LFM2-700M are measured
+([MEASUREMENTS.md](../MEASUREMENTS.md#lfm2-and-lfm25-through-the-runtimes-tool-path)).
 
 **The order of its keys is settled for you.** FunctionGemma's runtime prints a
 declaration's keys in the order it is given; FunctionGemma's own chat template
@@ -147,12 +163,14 @@ carry back:
   or in capitals;
 - a tool or argument name the runtime's call parser cannot read
   (`[a-zA-Z_][a-zA-Z0-9_.-]*`, and not `call`, `true`, `false`, `null` or an
-  exponent like `e5` or `e-3`, which its lexer reads as other tokens);
+  exponent like `e5` or `e-3`, which its lexer reads as other tokens; for LFM,
+  `[a-zA-Z_][a-zA-Z0-9_]*` and not `True`, `False` or `None`);
 - a key given twice in one object, a tool declared twice, and text that is not
   valid Unicode;
 - a description, an enum value or a property name holding `<escape>`, a
   declaration marker or a turn marker, which would end the declaration it is
-  written in — for Gemma 4, `<|"|>`, `<|tool>`, `<tool|>`, `<|turn>` or `<turn|>`.
+  written in — for Gemma 4, `<|"|>`, `<|tool>`, `<tool|>`, `<|turn>` or `<turn|>`;
+  for LFM, `<|im_start|>`, `<|im_end|>`, `<|tool_list_start|>` or `<|tool_list_end|>`.
 
 These rules were measured on FunctionGemma's two renderers and are applied to
 Gemma 4's unchanged, though both of its renderers are templates and print some of what
@@ -171,11 +189,15 @@ is Google's:
 markers, numbers, booleans and null bare, and the arguments in the same order as
 the declarations — `call:set_alarm{hour:7,label:<escape>wake<escape>}`; for
 Gemma 4 `<|tool_call>call:set_alarm{hour:7,label:<|"|>wake<|"|>}<tool_call|>`,
-ended by `<|tool_response>`, where its own template ends a call turn. Only what
+ended by `<|tool_response>`, where its own template ends a call turn; for LFM
+`<|tool_call_start|>[set_alarm(hour=7, label="wake")]<|tool_call_end|>`, `True`,
+`False` and `None` as Python writes them, a string holding a double quote between
+single quotes, ended by `<|im_end|>`. Only what
 the runtime reads back is trained: a string holding an escape, the end-of-call
 marker or one of the family's stop tokens (FunctionGemma's `<end_of_turn>`,
 `<start_function_response>`, `<eos>`; Gemma 4's `<turn|>`, `<|tool_response>`,
-`<eos>`), NaN or infinity, an integer a double
+`<eos>`; LFM's `<|im_end|>`), for LFM a backslash (its parser hands an escape back
+as written) or both kinds of quote, NaN or infinity, an integer a double
 cannot hold exactly and a name outside its grammar are refused with the row
 named, and so is a target whose arguments contradict its declaration.
 The order is not cosmetic: with constrained decoding on, the runtime enforces
