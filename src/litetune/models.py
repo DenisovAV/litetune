@@ -746,8 +746,9 @@ def _gemma4(
         lora_container="language_model",
         lora_container_reason=_GEMMA4_LORA_CONTAINER_REASON,
         # Measured on E2B only (MEASUREMENTS.md, "LoRA files on one base",
-        # the paragraph "Gemma 4 E2B, through `export_hf`"): the
-        # other variants' export with slots has not been run.
+        # the paragraph "Gemma 4 E2B, through `export_hf`", and for Nemotron 3.5
+        # Bolt E2B its own section): the other variants' export with slots has
+        # not been run.
         lora_slots_exporter="export_hf" if lora_slots else None,
         lora_mlp_refused=_GEMMA4_LORA_MLP_REASON if lora_slots else "",
         lora_base_vision=lora_slots,
@@ -1763,6 +1764,7 @@ RULES: tuple[ModelRules, ...] = (
         "nemotron-3.5-bolt-e2b",
         (r"nemotron-?3-5-bolt-e2b-bf16(?!-dflash)",),
         "litert-community/gemma-4-E2B-it-litert-lm",
+        lora_slots=True,
         limitations=(_BOLT_TEMPLATE_LIMITATION,),
     ),
     _gemma4(

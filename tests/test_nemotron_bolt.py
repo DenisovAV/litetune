@@ -87,24 +87,15 @@ def test_the_export_gets_gemma_4s_flags_for_its_own_variant(model, variant):
     "bolt, gemma",
     [("nemotron-3.5-bolt-e2b", "gemma-4-e2b"), ("nemotron-3.5-bolt-e4b", "gemma-4-e4b")],
 )
-def test_bolt_is_its_gemma_4_variant_but_for_its_name_slots_and_one_limitation(bolt, gemma):
-    """Every other field -- flags, stop tokens, the text-tower scope -- is the base's.
+def test_bolt_is_its_gemma_4_variant_but_for_its_name_and_one_limitation(bolt, gemma):
+    """Every other field -- flags, stop tokens, the text-tower scope, LoRA slots -- is the base's.
 
-    Compared whole, so a field added to `_gemma4` later reaches Bolt or fails here. The
-    LoRA-slot fields are left out of the comparison: no Bolt base with slots has been
-    exported, so Bolt carries none (`test_no_bolt_base_with_lora_slots_is_claimed`).
+    Compared whole, so a field added to `_gemma4` later reaches Bolt or fails here.
     """
     mine, base = _rule(bolt), _rule(gemma)
     assert mine.limitations == (*base.limitations, models._BOLT_TEMPLATE_LIMITATION)
     renamed = dataclasses.replace(
-        mine,
-        family=base.family,
-        patterns=base.patterns,
-        limitations=base.limitations,
-        lora_slots_exporter=base.lora_slots_exporter,
-        lora_mlp_refused=base.lora_mlp_refused,
-        lora_base_vision=base.lora_base_vision,
-        lora_base_audio=base.lora_base_audio,
+        mine, family=base.family, patterns=base.patterns, limitations=base.limitations
     )
     assert renamed == base
 
@@ -118,9 +109,10 @@ def test_the_template_limitation_reaches_the_report():
     assert models._BOLT_TEMPLATE_LIMITATION not in models.limitations_for("google/gemma-4-E2B-it")
 
 
-def test_no_bolt_base_with_lora_slots_is_claimed():
-    """A LoRA file needs a base with slots, and none has been exported for either size."""
-    for model in (BOLT_E2B, BOLT_E4B):
-        rules = identify(model)
-        assert rules.lora_slots_exporter is None
-        assert not rules.lora_base_vision and not rules.lora_base_audio
+def test_a_base_with_lora_slots_is_exported_for_e2b_only():
+    """As for the Gemma 4 variants: the export with slots was run for E2B, attention only."""
+    e2b, e4b = identify(BOLT_E2B), identify(BOLT_E4B)
+    assert e2b.lora_slots_exporter == "export_hf"
+    assert e2b.lora_mlp_refused
+    assert e4b.lora_slots_exporter is None
+    assert not e4b.lora_base_vision and not e4b.lora_base_audio
