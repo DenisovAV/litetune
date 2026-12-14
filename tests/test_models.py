@@ -410,11 +410,13 @@ def test_no_checkpoints_template_ships_in_the_package():
     carries litetune's block, FunctionGemma's template and LiteRT-LM's Qwen 3,
     MiniCPM5, Qwen 3.5 and LFM2 templates, MiniCPM5's, Qwen 3.5's and two of LFM2's
     edited (`CANONICAL_EDITS`), which their rules hand over only when they render
-    single turns as the checkpoint's own does."""
+    single turns as the checkpoint's own does, and LiteRT-LM's Gemma 4 E2B/E4B template,
+    which a checkpoint trained with tool declarations is converted with."""
     templates = Path(models.packaged_template(models.TEXT_PARTS_BLOCK)).parent
     assert sorted(p.name for p in templates.iterdir()) == sorted(
         [
             "functiongemma.jinja",
+            models.GEMMA4_TOOL_TEMPLATE,
             models.LFM2_CANONICAL_TEMPLATE,
             models.LFM2_THINK_CANONICAL_TEMPLATE,
             models.LFM2_TOOL_LIST_CANONICAL_TEMPLATE,

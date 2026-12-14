@@ -245,7 +245,8 @@
   a GPU split on the text path first runs one prompt within one prompt's
   budget and stops there if it gets no answer or names a software adapter.
   The tool path has no such
-  check yet: there each decoding mode waits out its own budget, an hour.
+  check yet: there each decoding mode waits out its own budget, an hour on a GPU
+  (on the CPU an hour and 30 seconds a prompt).
 - **The tool-calling NPU number is 20 rows on one SoC, on a bundle built by hand.**
   `verify --backend npu` has since measured generation bundles of four families on
   600 rows each ([the NPU section](formats.md#measuring-it-on-the-phone-verify---backend-npu)).
@@ -324,7 +325,12 @@ the other fifteen models' runs, and a comparison of two LoRA runs that differ on
 which projections they adapt — the seven litetune names against the two peft
 would have chosen, which is 24 points apart. On a multimodal checkpoint
 litetune keeps a LoRA run inside the text tower; `tune` says so in its own
-output.
+output. A Gemma 4 checkpoint trained with tool declarations is converted with
+LiteRT-LM's own Gemma 4 template rather than litert-community's, ships merged
+rather than as a LoRA file, and its bundle carries a Hugging Face tokenizer
+(Gemma 4's repository has no `tokenizer.model`), so LiteRT-LM 0.20.0 decodes
+it without its tool-call grammar even where an app turns constrained decoding
+on ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 
 ## LiquidAI LFM2 and LFM2.5
 

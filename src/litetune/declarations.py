@@ -66,11 +66,16 @@ class DeclarationsError(Exception):
     """A declarations file that cannot be used. Names the file and what was wrong."""
 
 
-def read_declarations(path: Path) -> tuple[list[Any], str]:
+def read_declarations(path: Path, wire: str | None = None) -> tuple[list[Any], str]:
     """The parsed declarations and their digest, in the shape `bundle` accepts.
 
     Raises `DeclarationsError` when the file cannot be read, is not JSON, or
-    does not carry what the runtime requires: see the module docstring.
+    does not carry what the runtime requires: see the module docstring. `wire`
+    is the call format of the family the declarations are rendered for
+    (`metrics.CALL_FORMATS`); Gemma 4's template writes them in markers of its
+    own, which a string in them then cannot carry (`GEMMA4_DECLARATION_TEXT`), in
+    place of FunctionGemma's (`DECLARATION_TEXT`), whose markers Gemma 4's
+    template does not write.
     """
     try:
         raw = Path(path).read_bytes()
@@ -104,7 +109,9 @@ def read_declarations(path: Path) -> tuple[list[Any], str]:
         ) from exc
     _check(parsed, Path(path))
     ordered = _ordered(parsed)
-    _check_renderable(ordered, Path(path))
+    _check_renderable(
+        ordered, Path(path), GEMMA4_DECLARATION_TEXT if wire == "gemma4" else DECLARATION_TEXT
+    )
     try:
         return ordered, content_digest(ordered)
     except UnicodeEncodeError as exc:
@@ -289,7 +296,7 @@ _WHY_ORDER = (
 )
 
 
-def _check_renderable(parsed: Any, path: Path) -> None:
+def _check_renderable(parsed: Any, path: Path, control: dict[str, str]) -> None:
     """Refuse what the runtime and the reference template render differently.
 
     Every rule is one measured difference, not a preference: see the module
@@ -299,7 +306,7 @@ def _check_renderable(parsed: Any, path: Path) -> None:
     for entry in parsed:
         function = entry["function"]
         where = f"{path}: tool {function['name']!r}"
-        _refuse_control_text(function, where)
+        _refuse_control_text(function, where, control)
         _refuse_extra_keys(set(function), {"name", "description", "parameters"}, where)
         if not isinstance(function.get("description"), str):
             raise DeclarationsError(
@@ -338,27 +345,58 @@ DECLARATION_TEXT = {
     "<end_of_turn>": _AROUND_THE_TURN,
 }
 
+# The same for Gemma 4, whose chat template -- the checkpoint's own and the one
+# its tool-path bundle carries (`models.GEMMA4_TOOL_TEMPLATE`) -- writes a
+# declaration's string values between `<|"|>` markers (its keys bare), each
+# declaration between
+# `<|tool>` and `<tool|>`, and the system turn they are in between `<|turn>` and
+# `<turn|>`.
+GEMMA4_DECLARATION_TEXT = {
+    '<|"|>': (
+        "Gemma 4's chat template writes a declaration's strings between `<|\"|>` markers, so the "
+        "string would end there"
+    ),
+    "<|tool>": (
+        "Gemma 4's chat template writes each declaration between `<|tool>` and `<tool|>`, so the "
+        "declaration would end there"
+    ),
+    "<tool|>": (
+        "Gemma 4's chat template writes each declaration between `<|tool>` and `<tool|>`, so the "
+        "declaration would end there"
+    ),
+    "<|turn>": (
+        "Gemma 4's chat template writes the declarations' turn between `<|turn>` and `<turn|>`, "
+        "so the model would read a turn boundary there"
+    ),
+    "<turn|>": (
+        "Gemma 4's chat template writes the declarations' turn between `<|turn>` and `<turn|>`, "
+        "so the model would read a turn boundary there"
+    ),
+}
 
-def _refuse_control_text(value: Any, where: str) -> None:
+
+def _refuse_control_text(
+    value: Any, where: str, control: dict[str, str] = DECLARATION_TEXT
+) -> None:
     """Every string in a declaration and every key, at any depth.
 
     Keys too: the formatter writes a property's name as it is, unescaped, and
     only the top-level properties are held to the call parser's name rule.
     """
     if isinstance(value, str):
-        held = [text for text in DECLARATION_TEXT if text in value]
+        held = [text for text in control if text in value]
         if held:
             raise DeclarationsError(
-                f"{where} contains {held[0]!r}: {DECLARATION_TEXT[held[0]]}, and the model would "
+                f"{where} contains {held[0]!r}: {control[held[0]]}, and the model would "
                 "be shown the rest as something other than this declaration's text"
             )
     elif isinstance(value, dict):
         for key, item in value.items():
-            _refuse_control_text(key, f"{where} (a key)")
-            _refuse_control_text(item, f"{where}.{key}")
+            _refuse_control_text(key, f"{where} (a key)", control)
+            _refuse_control_text(item, f"{where}.{key}", control)
     elif isinstance(value, list):
         for index, item in enumerate(value):
-            _refuse_control_text(item, f"{where}[{index}]")
+            _refuse_control_text(item, f"{where}[{index}]", control)
 
 
 def _check_parameters(parameters: Any, where: str) -> None:

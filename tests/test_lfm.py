@@ -870,6 +870,9 @@ def test_every_other_familys_rule_reads_as_on_main():
         if rules.family in LFM_FAMILIES:
             assert keys > MAIN_RULE_KEYS
             assert {"lora_targets", "rewind_refused_reason"} <= keys
+        elif rules.tool_path_template is not None:
+            # Gemma 4 E2B and E4B, whose tool path carries a template of its own.
+            assert keys == MAIN_RULE_KEYS | {"tool_path_template"}, rules.family
         else:
             assert keys == MAIN_RULE_KEYS, rules.family
 

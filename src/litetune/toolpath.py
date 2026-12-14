@@ -84,6 +84,13 @@ from litetune.prompt_mode import PromptMode
 logger = logging.getLogger(__name__)
 
 TOOL_PATH_TIMEOUT_S = 3600
+# Added to a CPU run's budget per prompt, so its budget grows with the split: a choice.
+# The fixed hour alone ended a measured run unfinished -- Gemma 4 E2B's float32 bundle on
+# LiteRT-LM 0.20.0's CPU backend, 640 prompts, gave no result after 3600 s, where its int8
+# bundle took about 58 minutes (2026-12-14). Not on a GPU, where an engine on a host with
+# no usable one has been measured to answer nothing (docs/limitations.md), and the fixed
+# hour is how long that is waited out.
+TOOL_PATH_PROMPT_TIMEOUT_S = 30
 # Added to a run's budget for the LoRA file's binding probe (`evaluate.lora_probe`): a
 # choice, the budget one prompt of the text path gets (`LiteRtLmBackend.timeout_s`).
 LORA_PROBE_TIMEOUT_S = 300
@@ -652,16 +659,14 @@ class ToolPathProbe:
                     total=len(prompts),
                     constrained=constrained,
                 )
+            budget = (
+                self.timeout_s
+                + (TOOL_PATH_PROMPT_TIMEOUT_S * len(prompts) if self.backend_flag == "cpu" else 0)
+                + (LORA_PROBE_TIMEOUT_S if self.lora_file is not None else 0)
+            )
             try:
-                proc = self.env.run(
-                    ["python", str(script), str(spec)],
-                    timeout=self.timeout_s
-                    + (LORA_PROBE_TIMEOUT_S if self.lora_file is not None else 0),
-                )
+                proc = self.env.run(["python", str(script), str(spec)], timeout=budget)
             except subprocess.TimeoutExpired as expired:
-                budget = self.timeout_s + (
-                    LORA_PROBE_TIMEOUT_S if self.lora_file is not None else 0
-                )
                 said = (
                     f"the tool-path script gave no result after {budget}s on the "
                     f"{self.backend_flag} backend"

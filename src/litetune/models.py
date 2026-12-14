@@ -379,6 +379,13 @@ class ModelRules:
     renders_declarations: bool = False
     wire_format: str | None = None
     tool_path_reason: str = ""
+    # The packaged chat template a bundle of a checkpoint trained with tool
+    # declarations carries, in place of the one the family's export rule names,
+    # for a family whose usual bundle template renders the declarations otherwise
+    # than the checkpoint's own template, which training renders them with
+    # (`export._recorded_tool_template`). `None` where the rule's template is
+    # used as it is.
+    tool_path_template: str | None = None
 
     # Whether this rule's patterns may be satisfied by the *path*. `hint_for`
     # merges the model string and the config values into one text, so by default
@@ -495,6 +502,7 @@ class ModelRules:
                     ("lora_attention_names", list(self.lora_attention_names)),
                     ("rewind_refused_reason", self.rewind_refused_reason),
                     ("prompt_opens_reasoning", self.prompt_opens_reasoning),
+                    ("tool_path_template", self.tool_path_template),
                 )
                 if value
             },
@@ -690,9 +698,17 @@ _GEMMA4_NOT_GOOGLES_ARTIFACT = (
 
 
 def _gemma4(
-    family: str, patterns: tuple[str, ...], override_repo: str | None, lora_slots: bool = False
+    family: str,
+    patterns: tuple[str, ...],
+    override_repo: str | None,
+    lora_slots: bool = False,
+    tool_path: bool = False,
 ) -> ModelRules:
-    """One Gemma 4 variant. The variants differ only in the template repository."""
+    """One Gemma 4 variant. The variants differ only in the template repository.
+
+    `tool_path` for a variant whose chat template is the one the runtime's tool
+    path was measured with (`_GEMMA4_TOOL_PATH_REASON`).
+    """
     template = (
         RequiredFlag(name=TEMPLATE_FLAG, value=override_repo, reason=_TEMPLATE_REASON)
         if override_repo is not None
@@ -732,6 +748,10 @@ def _gemma4(
         lora_mlp_refused=_GEMMA4_LORA_MLP_REASON if lora_slots else "",
         lora_base_vision=lora_slots,
         lora_base_audio=lora_slots,
+        renders_declarations=tool_path,
+        wire_format="gemma4" if tool_path else None,
+        tool_path_reason=_GEMMA4_TOOL_PATH_REASON if tool_path else "",
+        tool_path_template=GEMMA4_TOOL_TEMPLATE if tool_path else None,
     )
 
 
@@ -832,6 +852,28 @@ MINICPM5_CANONICAL_TEMPLATE = "litert-lm-v0.18.0-minicpm5-litetune.jinja"
 QWEN35_CANONICAL_TEMPLATE = "litert-lm-v0.18.0-qwen3_5-litetune.jinja"
 """LiteRT-LM v0.18.0's `models/qwen3_5/chat_template.jinja` with `CANONICAL_EDITS`' edits."""
 
+GEMMA4_TOOL_TEMPLATE = "litert-lm-v0.20.0-gemma4-e2b-e4b-litetune.jinja"
+"""LiteRT-LM v0.20.0's `models/gemma4/chat_template_e2b_e4b.jinja` with `CANONICAL_EDITS`' edit.
+
+What a bundle of a Gemma 4 E2B or E4B checkpoint trained with tool declarations
+carries (`ModelRules.tool_path_template`). The template the family's rule names
+for every other Gemma 4 bundle, `chat_template.jinja` of
+`litert-community/gemma-4-E2B-it-litert-lm` (`llm_images.TEMPLATE_SHA256`),
+writes `\n\n` between `<|turn>system\n` and the first declaration, where the
+checkpoint's own template -- the one training renders the prompt with --
+writes none; so a model trained on the one would be served the other. This
+one renders a prompt with declarations, and a call turn with string arguments, as
+the checkpoint's own does (tests/test_gemma4_tools.py, on google/gemma-4-E2B-it's
+template); a null argument in a conversation's history it writes `none`, where the
+checkpoint's writes `null`. The
+edit makes it print `bos_token` first, as the checkpoint's own does: without it
+the exporter writes no start token (it writes one where plain tokenization or the
+template puts the BOS first: `_tokenizer_prepends_bos`, litert-torch-nightly
+0.10.0.dev20260926), and the runtime then sent every prompt
+without the BOS the model was trained after (measured 2026-12-14: 587 tokens
+where the reference rendered 588, differing at position 0, on 640 of 640).
+"""
+
 LFM2_CANONICAL_TEMPLATE = "litert-lm-v0.20.0-lfm2-litetune.jinja"
 """LiteRT-LM v0.20.0's `models/lfm2/chat_template.jinja` with `CANONICAL_EDITS`' edits:
 a conversation's tool history written as LFM2.5's own templates write it.
@@ -867,6 +909,7 @@ CANONICAL_TEMPLATES = {
     LFM2_THINK_CANONICAL_TEMPLATE: (
         "9d092dae60d314328c065432b4ab48aeec154ba1bdce4478d5d12cb91695c05c"
     ),
+    GEMMA4_TOOL_TEMPLATE: "86010c51e376cf57c5c4d4f7383b048821ff119e086477f7bca0379eeb0590a2",
 }
 
 # The edits that make a packaged LFM template write a conversation's tool history as
@@ -967,6 +1010,19 @@ _LFM2_HISTORY = (
 # tests/test_template_checks.py renders both before and after, and checks that
 # these edits applied to the upstream fixture give the packaged text.
 CANONICAL_EDITS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
+    # Gemma 4's own template begins `{{- bos_token -}}`, LiteRT-LM's does not;
+    # the exporter writes the BOS as the bundle's start token only for a template
+    # that prints one, and LiteRT-LM's own Gemma 4 metadata carries it
+    # (`models/gemma4/LlmMetadataProto.pbtext` at v0.20.0, start_token id 2).
+    GEMMA4_TOOL_TEMPLATE: (
+        "5cdb725e75377d5781c44649fcf72da05c3b13eaeb1e559f66b4366042487b5d",
+        (
+            (
+                "{%- macro format_parameters(properties) -%}",
+                "{{- bos_token -}}\n{%- macro format_parameters(properties) -%}",
+            ),
+        ),
+    ),
     # LiteRT-LM's adds an empty think block when enable_thinking is undefined;
     # MiniCPM5-1B's own adds nothing then. And MiniCPM5-1B's own begins with
     # `{{- bos_token }}`, which LiteRT-LM's does not: the runtime renders it empty
@@ -1597,8 +1653,33 @@ _TOOL_PATH_REASON = (
     "its calls spell a string between `<escape>` markers and a number, a boolean or a null bare: "
     "`call:name{who:<escape>ann<escape>,n:3}`. Both were read from the runtime -- the declaration "
     "turn measured against a bundle through the Python API, the call spelling from LiteRT-LM's "
-    "own goldens -- not from the model card. This is the only family here whose tool path has "
-    "been measured, which is why every other entry records none rather than a guess"
+    "own goldens -- not from the model card. A family records a call format where its tool path "
+    "was measured, or where its chat template is a measured one's byte for byte; every other "
+    "entry records none rather than a guess"
+)
+
+# Sourced from LiteRT-LM v0.20.0. `Gemma4DataProcessor` does not override
+# `ModelDataProcessor::FormatTools`, which hands the tools to the chat template
+# as given (`model_data_processor.h`), so the bundle's template renders the
+# declarations; it reads a reply with the `fc` syntax between `<|tool_call>` and
+# `<tool_call|>`, a string between `<|"|>` (`gemma4_data_processor_config.h`,
+# `gemma4_data_processor.cc`). The exporter types a Gemma 4 bundle `gemma4` with
+# those tokens (litert-torch-nightly 0.10.0.dev20260926,
+# `model_ext/gemma4/metadata_builder.py`). The templates' bytes: E2B's and
+# E4B's `chat_template.jinja` on the Hub (tests/fixtures/README.md), the same
+# file for both variants.
+_GEMMA4_TOOL_PATH_REASON = (
+    "Gemma 4's runtime renders tool declarations into the system turn of the prompt through the "
+    "bundle's chat template, which LiteRT-LM hands the tools as given, and reads a call between "
+    '`<|tool_call>` and `<tool_call|>`, a string between `<|"|>` markers and a number, a '
+    'boolean or a null bare: `<|tool_call>call:name{who:<|"|>ann<|"|>,n:3}<tool_call|>`, with '
+    "the parser FunctionGemma's calls are read with (LiteRT-LM v0.20.0, "
+    "gemma4_data_processor.cc). A bundle of a checkpoint trained with declarations carries "
+    f"LiteRT-LM v0.20.0's own Gemma 4 template ({GEMMA4_TOOL_TEMPLATE}), which renders the "
+    "declarations and a call as the checkpoint's own template does; the litert-community "
+    "template other Gemma 4 bundles carry puts two more newlines ahead of the declarations. "
+    "Measured on E2B (MEASUREMENTS.md). E4B's chat template on the Hub is E2B's byte for byte, "
+    "and no E4B run has been made"
 )
 
 _FUNCTION_RESPONSE_REASON = (
@@ -1623,9 +1704,9 @@ _GEMMA4_STOP_REASON = (
     "reference generations stopped on their own and ended there. Neither marker was in "
     "`metrics.TERMINATORS`, so every Gemma 4 generation ended in one scoring did not recognise "
     "and a 600-row `verify` refused the comparison outright: 600 of 600 reference generations "
-    "did not end in a terminator it knew. 50 is `<|tool_response>`, which the chat template uses "
-    "to open a tool-response turn; it is declared because the model's own eos set names it, not "
-    "because a generation stopping there has been observed here"
+    "did not end in a terminator it knew. 50 is `<|tool_response>`, which the chat template "
+    "writes after a tool call; on the tool path all 640 reference generations of a tuned E2B "
+    "ended there (2026-12-14, MEASUREMENTS.md)"
 )
 
 _GEMMA3_TEXT_AMBIGUOUS = (
@@ -1659,11 +1740,13 @@ RULES: tuple[ModelRules, ...] = (
         (r"gemma-?4-e2b",),
         "litert-community/gemma-4-E2B-it-litert-lm",
         lora_slots=True,
+        tool_path=True,
     ),
     _gemma4(
         "gemma-4-e4b",
         (r"gemma-?4-e4b",),
         "litert-community/gemma-4-E4B-it-litert-lm",
+        tool_path=True,
     ),
     # `(?![\db])` so that a size suffix is not read as the generation number:
     # `gemma-40m` and a `gemma-4b` are not Gemma 4, and matching them would

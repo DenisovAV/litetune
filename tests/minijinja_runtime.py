@@ -52,7 +52,8 @@ def minijinja_render(
     so the difference cannot be reproduced here. Nor its build: the binding is
     compiled with `loop_controls`, which LiteRT-LM's is not. The templates
     rendered with this use neither, which `test_models.py` holds for the ones
-    it renders."""
+    it renders -- but Gemma 4's (`test_gemma4_tools.py`) do use `none`, on values
+    no declaration the reader accepts sets to null."""
     return _environment(source).render_template(
         "template",
         messages=messages,

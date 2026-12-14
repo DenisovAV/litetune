@@ -3741,6 +3741,13 @@ if __name__ == "__main__":
 )
 
 
+# Added to a reference's budget per prompt on the CPU, so it grows with the split: a choice.
+# The fixed hour alone ended a measured reference unfinished -- tuned Gemma 4 E2B in float32
+# on a 64-vCPU x86 CPU, 368 of 640 tool-call prompts done in 3600 s (2026-12-14). On cuda
+# and MPS the fixed hour stands, and with it how soon a stalled device is given up on.
+REFERENCE_PROMPT_TIMEOUT_S = 30
+
+
 @dataclass
 class HuggingFaceBackend:
     """Float reference generation through `transformers`, inside `envs.TRAIN` unless the caller
@@ -4319,13 +4326,19 @@ class HuggingFaceBackend:
                     backend=self.name,
                     total=len(prompts),
                 )
+            budget = self.timeout_s + (
+                # The CPU, or no answer from the probe, where the script falls back to it.
+                REFERENCE_PROMPT_TIMEOUT_S * len(prompts)
+                if device_for_run not in ("cuda", "mps")
+                else 0
+            )
             try:
                 proc = self.env.run(
-                    ["python", str(script), str(spec)], timeout=self.timeout_s, env=child_env
+                    ["python", str(script), str(spec)], timeout=budget, env=child_env
                 )
             except subprocess.TimeoutExpired as expired:
-                logger.warning("transformers generation timed out after %ss", self.timeout_s)
-                reason = f"no result after {self.timeout_s}s (timeout)"
+                logger.warning("transformers generation timed out after %ss", budget)
+                reason = f"no result after {budget}s (timeout)"
                 # The child writes its first run report immediately after
                 # placing the model, before generation. Keep that observation
                 # and its MPS environment when the timeout happened later; if
