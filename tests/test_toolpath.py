@@ -514,6 +514,26 @@ def test_a_reply_the_runtime_refused_carries_the_kind_of_reason_from_its_log(tmp
     assert all(row["calls"] == [] for row in rows[1:])
 
 
+def test_a_reply_refused_with_its_reason_in_the_exception_alone_is_scored_as_parse(
+    tmp_path, monkeypatch
+):
+    """The script hands `reason_of` the exception, and keeps none of it."""
+    raised = RuntimeError(
+        "litert_lm_conversation_send_message failed with status INVALID_ARGUMENT (3): Failed "
+        "to parse tool calls from code block: [secret_tool(x=Bella Ristorante)]"
+    )
+    runtime = FakeRuntime(
+        replies=[raised], logs={0: "line 1:12 no viable alternative at input 'x'\n"}
+    )
+
+    code, out = _run(runtime, tmp_path, monkeypatch)
+
+    assert code == 0
+    (row,) = _rows_written(out)
+    assert row["kind"] == "parse"
+    assert "secret_tool" not in json.dumps(row)
+
+
 def test_a_parse_failure_said_only_in_the_exception_is_a_parse_failure():
     """LiteRT-LM 0.20.0's LFM2 reader: the log holds only the ANTLR parser's line,
     which quotes the model; the binding's exception carries the status. Read for
