@@ -4273,8 +4273,17 @@ def test_the_repack_leaves_the_type_unread_where_none_is_asked(toolchain, tmp_pa
     assert repack.declared is not None
 
 
-@pytest.mark.parametrize("written", ['llm_model_type: {"qwen3": {}}\n', ""])
-def test_an_lfm_bundle_left_untyped_is_refused(written, toolchain, qwen_request, tmp_path):
+@pytest.mark.parametrize(
+    ("written", "why"),
+    [
+        (
+            'llm_model_type: {"qwen3": {}}\n',
+            "it is typed qwen3, which is not litetune's to replace",
+        ),
+        ("", "its LlmMetadata sets no llm_model_type"),
+    ],
+)
+def test_an_lfm_bundle_left_untyped_is_refused(written, why, toolchain, qwen_request, tmp_path):
     """Not a limitation, as a missing GPU key is: the bundle would answer text and hand
     back every call as text (LiteRT-LM's generic reader)."""
     toolchain.chat_template = (
@@ -4287,7 +4296,75 @@ def test_an_lfm_bundle_left_untyped_is_refused(written, toolchain, qwen_request,
 
     (export,) = result.exports
     assert export.check.outcome is Outcome.FAILED
-    assert "needs lfm2" in export.check.detail
+    assert "where lfm2.5 needs lfm2" in export.check.detail
+    assert why in export.check.detail
+
+
+def _lfm_export(toolchain, qwen_request):
+    toolchain.chat_template = (
+        Path(__file__).parent / "fixtures" / "lfm2.5-350m-9921cd4.chat_template.jinja"
+    ).read_text(encoding="utf-8")
+    toolchain.special_tokens = {"bos_token": "<|startoftext|>", "eos_token": "<|im_end|>"}
+    toolchain.start_token_embedded = "<|startoftext|>"
+    toolchain.metadata_extra = GENERIC_MODEL
+    (export,) = run_export(
+        qwen_request(model="LiquidAI/LFM2.5-350M", recipes=("dynamic_wi8_afp32",))
+    ).exports
+    return export
+
+
+@pytest.mark.parametrize(
+    ("knob", "said"),
+    [
+        ("repack_pack_fails", "pack: boom"),
+        ("repack_unpack_fails", "unpack: boom"),
+        ("repack_script_returncode", "exited 1"),
+    ],
+)
+def test_an_lfm_export_whose_repack_fails_is_refused_and_says_why(
+    knob, said, toolchain, qwen_request, tmp_path
+):
+    """A repack that could not be made is a limitation for other families; for LFM it
+    leaves the bundle generic_model, which hands every call back as text."""
+    setattr(toolchain, knob, 1 if knob == "repack_script_returncode" else True)
+
+    export = _lfm_export(toolchain, qwen_request)
+
+    assert export.check.outcome is Outcome.FAILED
+    assert "where lfm2.5 needs lfm2" in export.check.detail
+    assert said in export.check.detail
+    assert export.check.observed["model_type"] in (None, "generic_model")
+
+
+def test_a_bundle_already_typed_and_keyed_is_left_as_written(toolchain, tmp_path):
+    from litetune.export import repack_bundle
+
+    toolchain.repack_toml = FAKE_TOML.replace(
+        'model_type = "prefill_decode"\n',
+        'model_type = "prefill_decode"\nprefer_activation_type = "fp32_fp16"\n',
+    )
+    toolchain.metadata_extra = 'llm_model_type: {"lfm2": {}}\n'
+    artifact = _artifact(tmp_path)
+    before = artifact.read_bytes()
+
+    repack = repack_bundle(artifact, _fake_env(toolchain, tmp_path), model_type="lfm2")
+
+    assert repack.model_type == "lfm2"
+    assert "left as written" in (repack.note or "")
+    assert repack.type_note is None
+    assert artifact.read_bytes() == before
+
+
+def test_a_bundle_whose_prefill_cannot_be_found_says_its_type(toolchain, tmp_path):
+    from litetune.export import repack_bundle
+
+    toolchain.repack_toml = FAKE_TOML.replace('model_type = "prefill_decode"', 'model_type = "aux"')
+    toolchain.metadata_extra = 'llm_model_type: {"lfm2": {}}\n'
+
+    repack = repack_bundle(_artifact(tmp_path), _fake_env(toolchain, tmp_path), model_type="lfm2")
+
+    assert repack.model_type == "lfm2"
+    assert repack.declared is None
 
 
 def test_a_rebuild_that_changes_more_than_the_type_is_refused(toolchain, tmp_path):

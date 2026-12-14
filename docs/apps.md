@@ -213,4 +213,6 @@ flutter_gemma core 1.8.4 with `flutter_gemma_litertlm` 1.7.1; releases before co
 1.8.4 rendered FunctionGemma's declarations in Dart and are not served the way it is
 measured. `flutter_gemma_litertlm` 1.8.0 shipped LiteRT-LM 0.17.1;
 `flutter_edge_ai_litertlm` 1.22.0 runs LiteRT-LM 0.20.0 (its CHANGELOG; the native tag is `native-v0.20.0`), the
-runtime this litetune verifies on.
+runtime this litetune verifies on. On a bundle typed `lfm2` LiteRT-LM 0.20 refuses a
+conversation with constrained decoding on, so on those litertlm_dart releases an LFM
+bundle with tools gets no conversation.

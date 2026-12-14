@@ -115,6 +115,13 @@ def read_declarations(path: Path, wire: str | None = None) -> tuple[list[Any], s
     )
     if wire == "lfm2":
         _refuse_python_names(ordered, Path(path))
+        # LFM2's templates write each whole entry through `tojson`, not only its
+        # `function`, so the rest of it is held to the same text.
+        for entry in ordered:
+            rest = {key: value for key, value in entry.items() if key != "function"}
+            _refuse_control_text(
+                rest, f"{path}: tool {entry['function']['name']!r}", LFM2_DECLARATION_TEXT
+            )
     try:
         return ordered, content_digest(ordered)
     except UnicodeEncodeError as exc:

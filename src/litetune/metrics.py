@@ -666,12 +666,33 @@ def _python_tokens(block: str) -> list[tuple[str, str]]:
                 if best is None or len(match.group()) > len(best[1]):
                     best = (rule, match.group())
         if best is None:
-            pos += 1
+            pos += _unlexed(block, pos)
             continue
         pos += len(best[1])
         if best[0] != "WS":
             tokens.append(best)
     return tokens
+
+
+def _unlexed(block: str, pos: int) -> int:
+    """How much of `block` the `python` lexer drops where no rule matches at `pos`.
+
+    ANTLR4's lexer reports a token recognition error over what it scanned toward
+    a token that then failed -- a `-` or `.` with no digit after it, a string
+    never closed -- and its `recover` consumes one character more (ANTLR4
+    `Lexer.nextToken`, `Lexer.recover`, `LexerATNSimulator.failOrAccept`;
+    antlr4rust follows them). So `-)` goes whole, a quote with no closing one takes
+    the rest of the block, and any other character goes alone.
+    """
+    char = block[pos]
+    if char in "\"'":
+        return len(block) - pos
+    scanned = 0
+    if char == "-":
+        scanned = 2 if block[pos + 1 : pos + 2] == "." else 1
+    elif char == ".":
+        scanned = 1
+    return min(len(block) - pos, scanned + 1)
 
 
 class _PythonReader:
@@ -781,7 +802,9 @@ class _PythonReader:
             # `object : NAME '(' argValExpr? ')'`; `parse_object` fails on a name
             # given twice, as a call does.
             name = self.take("NAME")
-            return {"__type__": name, **self.arguments(read, duplicate_fails=True)}
+            # `parse_dict` skips a repeated key's value unparsed, so a duplicate
+            # inside it fails nothing.
+            return {"__type__": name, **self.arguments(read, duplicate_fails=read)}
         if rule == "STRING":
             return _strip_quotes(self.take("STRING"))
         if rule == "BOOL":
@@ -790,12 +813,21 @@ class _PythonReader:
             self.take("NONE")
             return None
         if rule == "INT":
-            whole = int(self.take("INT"))
-            if read and not -(2**63) <= whole < 2**63:
+            text = self.take("INT")
+            if not read:
+                return None
+            # What `parse::<i64>` takes: at most 19 digits and a sign, in range.
+            if len(text.lstrip("-")) > 19:
+                raise _NotACall
+            whole = int(text)
+            if not -(2**63) <= whole < 2**63:
                 raise _NotACall
             return whole
         if rule == "FLOAT":
-            number = float(self.take("FLOAT"))
+            text = self.take("FLOAT")
+            if not read:
+                return None
+            number = float(text)
             return number if math.isfinite(number) else None
         raise _NotACall
 

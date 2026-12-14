@@ -2887,9 +2887,7 @@ token ids on all 640 prompts in every run.
 
 The tool name was right on 0.9906 to 0.9938 of the 350M's rows and on every row of
 LFM2-700M's. The runtime gave no reply to 2 to 4 of the 350M's 640 prompts in each
-run, each refused by its call parser, and to none of LFM2-700M's. The untuned
-LFM2.5-350M, converted as published, made no call on any of the 640 prompts, and
-neither did its float reference: 0.0000 on both sides.
+run, each refused by its call parser, and to none of LFM2-700M's.
 
 **No grammar.** LiteRT-LM 0.20.0 refuses a conversation on a bundle typed `lfm2` with
 constrained decoding on (`FAILED_PRECONDITION: Constrained decoding is not supported for

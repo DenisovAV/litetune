@@ -311,6 +311,89 @@ def test_the_grammar_mode_is_refused_on_a_bundle_typed_lfm2(
     assert "SentencePiece" not in err
 
 
+@pytest.mark.parametrize("carried", ["generic_model", None, OSError("truncated")])
+def test_a_bundle_not_typed_as_its_family_needs_is_not_measured(
+    carried, tmp_path, monkeypatch, capsys
+):
+    """Typed otherwise, LFM's runtime reader hands every call back as text, and the
+    rows would read as a model that never called a tool. Refused before any
+    conversation; a spec that names no type checks none (every other test here)."""
+    runtime = FakeRuntime(replies=[_reply("set_colour", {})])
+
+    code, out = _run_needing(runtime, tmp_path, monkeypatch, carried)
+
+    assert code == SCRIPT["WRONG_TYPE"]
+    assert not out.exists()
+    assert runtime.conversations == []
+    assert "where this family needs lfm2" in capsys.readouterr().err
+
+
+def _run_needing(runtime, tmp_path, monkeypatch, carried):
+    """`_run` with the spec naming lfm2 as the type the family needs."""
+    fake = _fake_litert_lm(runtime)
+    monkeypatch.setitem(sys.modules, "litert_lm", fake)
+    monkeypatch.setitem(sys.modules, "litert_lm.interfaces", fake.interfaces)
+    out = tmp_path / "rows-needing.json"
+    spec_path = tmp_path / "spec-needing.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "model": "bundle.litertlm",
+                "prompts": ["make it red"],
+                "tools": TOOLS,
+                "max_tokens": 64,
+                "constrained": False,
+                "cache_dir": None,
+                "out": str(out),
+                "log": str(tmp_path / "runtime.log"),
+                "mark": "litetune-test",
+                "log_read_from": None,
+                "model_type": "lfm2",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["toolpath.py", str(spec_path)])
+    script = _exec(_TOOL_PATH_SCRIPT, "toolpath_script_under_test")
+
+    def read_type(path):
+        if isinstance(carried, Exception):
+            raise carried
+        return carried
+
+    script["tokenizer_sections"] = lambda path: {"SP_Tokenizer"}
+    script["bundle_model_type"] = read_type
+    return script["main"](), out
+
+
+def test_a_bundle_typed_as_its_family_needs_is_measured(tmp_path, monkeypatch):
+    runtime = FakeRuntime(replies=[_reply("set_colour", {})])
+
+    code, out = _run_needing(runtime, tmp_path, monkeypatch, "lfm2")
+
+    assert code == 0 and out.exists()
+
+
+def test_the_builders_api_missing_ends_the_run_rather_than_declining_the_grammar(
+    tmp_path, monkeypatch
+):
+    """Every family's grammar-on mode would otherwise read as the runtime's refusal."""
+    runtime = FakeRuntime(replies=[_reply("set_colour", {})])
+
+    with pytest.raises(ImportError):
+        _run(runtime, tmp_path, monkeypatch, model_type=ImportError("no proto"), constrained=True)
+
+
+def test_a_reason_keeps_no_antlr_line_that_quotes_the_model():
+    reason_of = _exec(_TOOL_PATH_SCRIPT, "toolpath_script_under_test")["reason_of"]
+    log = (
+        "E0918 12:00:00.000000 4242 conversation.cc:552] INTERNAL: y\n"
+        "line 1:12 no viable alternative at input 'privateText'\n"
+    )
+
+    assert reason_of(log, True, "failed with status INTERNAL (13): y") == ("other", "INTERNAL: y")
+
+
 def test_the_grammar_off_mode_runs_on_a_bundle_typed_lfm2(tmp_path, monkeypatch):
     runtime = FakeRuntime(replies=[_reply("set_colour", {})])
 
@@ -2352,6 +2435,17 @@ def test_the_real_header_read_finds_the_model_type(monkeypatch, tmp_path, metada
     assert script["bundle_model_type"](str(path)) == case
     refused = script["grammar_refusal"]({"constrained": True, "model": str(path)})
     assert (refused is not None and "typed lfm2" in refused) is (case == "lfm2")
+
+
+def test_a_metadata_section_past_the_end_of_the_file_is_not_read(monkeypatch, tmp_path):
+    path = _fake_builder_with_metadata(
+        monkeypatch, tmp_path, [("LlmMetadataProto", b'{"llm_model_type": {"lfm2": {}}}')]
+    )
+    path.write_bytes(path.read_bytes()[:5])
+    script = _exec(_TOOL_PATH_SCRIPT, "toolpath_type_read")
+
+    with pytest.raises(ValueError, match="of a 5-byte file"):
+        script["bundle_model_type"](str(path))
 
 
 def test_a_bundle_with_no_metadata_section_has_no_model_type(monkeypatch, tmp_path):

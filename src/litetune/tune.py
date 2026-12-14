@@ -632,13 +632,21 @@ def _refuse_adapter_delivery(
         # The base with slots is one bundle for every adapter, exported without a
         # training record (`convert litertlm --lora-slots`), so it carries the
         # family's usual template, not the one a merged checkpoint trained with
-        # declarations gets (`export._recorded_tool_template`).
+        # declarations gets (`export._recorded_tool_template`) -- where the two
+        # differ, as Gemma 4's do; LFM's are one file, and its LoRA file carrying
+        # tool calls is unmeasured all the same.
+        differs = rules.tool_path_template != rules.canonical_template
         reason = (
             f"{request.model} ({rules.family}) was given --declarations and --delivery adapter. "
-            "The base a LoRA file runs on carries the family's usual chat template, which "
-            "renders tool declarations otherwise than its tool path is trained; a checkpoint "
-            f"trained with them gets {rules.tool_path_template} only when it is converted whole, "
-            "and no LoRA file of this family carrying tool calls has been measured. Train with "
+            + (
+                "The base a LoRA file runs on carries the family's usual chat template, which "
+                "renders tool declarations otherwise than its tool path is trained; a checkpoint "
+                f"trained with them gets {rules.tool_path_template} only when it is converted "
+                "whole, and no"
+                if differs
+                else "No"
+            )
+            + " LoRA file of this family carrying tool calls has been measured. Train with "
             "--delivery merged"
         )
     else:

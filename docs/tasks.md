@@ -105,10 +105,13 @@ litetune verify --model artifacts/<recipe>/<name>.litertlm \
 
 `tools.json` is a list of OpenAI function objects, the shape `bundle` takes.
 
-Three families have this path: FunctionGemma, Gemma 4 E2B and E4B, and the
-`lfm2.5` and `lfm2` rules' LFM checkpoints (`google/gemma-4-E2B-it` or
-`LiquidAI/LFM2.5-350M` in the commands above, the rest unchanged). Every other
-family records no call format and refuses call targets on it. Gemma 4's
+These models have this path: FunctionGemma; Gemma 4 E2B and E4B; and LFM2.5-350M,
+-1.2B-Instruct and -1.2B-Thinking and LFM2-700M, -2.6B and -2.6B-Exp
+(`google/gemma-4-E2B-it` or `LiquidAI/LFM2.5-350M` in the commands above, the rest
+unchanged). Every other model records no call format and refuses call targets on
+it, the other LFM checkpoints among them: LFM2.5-230M's own chat template writes a
+call otherwise than LFM2.5-350M's, and LFM2.5-1.2B-JP's and -1.2B-JP-202606's write
+none. Gemma 4's
 runtime renders the declarations through the bundle's chat template and reads a
 call between `<|tool_call>` and `<tool_call|>`, with the parser FunctionGemma's
 calls go through. Its usual bundle template, litert-community's, puts two more
@@ -137,7 +140,9 @@ writes `lfm2` into every LFM bundle's metadata after the export, changing nothin
 else, and refuses a bundle it could not type. A checkpoint trained with
 `--declarations` is converted with the template its family's other bundles carry,
 which renders the declarations as the checkpoint's own does, and ships merged, as
-Gemma 4's does. LiteRT-LM's LFM2 reader has no grammar: 0.20 refuses a conversation
+Gemma 4's does. LFM2.5-1.2B-Instruct and -1.2B-Thinking, and LFM2-2.6B and -2.6B-Exp,
+ship LFM2.5-350M's and LFM2-700M's chat template byte for byte and have not been run on
+this path themselves. LiteRT-LM's LFM2 reader has no grammar: 0.20 refuses a conversation
 with constrained decoding on, so `verify` reports the grammar-on mode as not
 measured, and an app on 0.20 that turns it on gets no conversation. LFM2.5-2.6B, whose prompt opens a think block, is typed `lfm2`
 but records no call format. LFM2.5-350M and LFM2-700M are measured
@@ -197,10 +202,11 @@ the runtime reads back is trained: a string holding an escape, the end-of-call
 marker or one of the family's stop tokens (FunctionGemma's `<end_of_turn>`,
 `<start_function_response>`, `<eos>`; Gemma 4's `<turn|>`, `<|tool_response>`,
 `<eos>`; LFM's `<|im_end|>`), for LFM a backslash (its parser hands an escape back
-as written) or both kinds of quote, NaN or infinity, an integer a double
+as written), both kinds of quote, a list or dict argument (supply the row's
+`completion`) and an integer outside 64 bits, NaN or infinity, an integer a double
 cannot hold exactly and a name outside its grammar are refused with the row
 named, and so is a target whose arguments contradict its declaration.
-The order is not cosmetic: with constrained decoding on, the runtime enforces
+The order is not cosmetic for FunctionGemma: with constrained decoding on, the runtime enforces
 the declared property order, and an argument out of it is dropped from the
 call. So a `runtime_rendered` bundle ships its declarations in the order the
 model learned, and its contract's `declarations_sha256` names that list.

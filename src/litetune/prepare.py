@@ -590,8 +590,8 @@ GEMMA4_CONTROL_TEXT = {
 # and all, not as the character it stands for. A quote is not here: the writer
 # picks the one a string does not hold. `parser_utils.cc` ends the block at the
 # end-of-call marker. And `<|im_end|>` is the token generation_config.json's
-# eos_token_id names (7 in LFM2.5-350M's tokenizer, 124900 in LFM2.5-2.6B's), at
-# which generation stops.
+# eos_token_id names (7 in LFM2.5-350M's at 9921cd4, `<|im_end|>` in its
+# tokenizer.json), at which generation stops.
 _LFM2_ESCAPE_KEPT = (
     "LFM2's call parser hands a string over with its escapes as written "
     "(python_parser.rs, strip_quotes), so the call would not come back as trained"

@@ -110,7 +110,7 @@ def test_each_rule_offers_its_template_and_no_type_override(model):
     assert "<|startoftext|>" in reason
 
 
-def test_the_three_rules_differ_in_names_and_template_alone():
+def test_the_three_rules_differ_in_names_templates_and_tool_path_alone():
     rules = {r.family: r for r in models.RULES if r.family in LFM_FAMILIES}
     assert set(rules) == LFM_FAMILIES
     shared = {
@@ -138,7 +138,13 @@ def test_the_three_rules_differ_in_names_and_template_alone():
     assert {f for f, r in rules.items() if r.wire_format} == {"lfm2.5", "lfm2"}
 
 
-TOOL_PATH_KEYS = ("renders_declarations", "wire_format", "tool_path_reason", "tool_path_template")
+TOOL_PATH_KEYS = (
+    "renders_declarations",
+    "wire_format",
+    "tool_path_reason",
+    "tool_path_template",
+    "tool_path_patterns",
+)
 
 
 # ---------------------------------------------------------------------------

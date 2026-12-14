@@ -34,6 +34,8 @@ explained under [What it knows](verify.md#what-it-knows-that-a-shell-script-does
   execute; every bundle's template is checked after export to hold a LiteRT-LM
   conversation past its first message, and a bundle that does not, or could not
   be checked, says so in `convert litertlm`'s report;
+- for an LFM2 or LFM2.5 checkpoint, the model type `lfm2`, written into the bundle's
+  metadata after the export, without which LiteRT-LM hands its calls back as text;
 - for a checkpoint with a SentencePiece `tokenizer.model`, a SentencePiece
   tokenizer section rather than an HF one, which would lose FST-constrained
   decoding: `tune` copies the file back beside the checkpoint and records in

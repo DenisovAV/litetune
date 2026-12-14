@@ -628,9 +628,8 @@ class ExportRequest:
             object.__setattr__(self, "env", self.vision_env)
         object.__setattr__(self, "_audio", audio)
         object.__setattr__(self, "_audio_problem", audio_problem)
-        # A checkpoint trained with tool declarations, of a family whose usual
-        # bundle template renders them otherwise than training did: the
-        # template that renders them as training did (`ModelRules.tool_path_template`).
+        # A checkpoint trained with tool declarations, of a family whose rule names
+        # the template that renders them as training did (`ModelRules.tool_path_template`).
         # Not beside pictures or audio, whose own template is set above.
         tool_template = (
             _recorded_tool_template(self.model) if images is None and audio is None else None
@@ -1025,8 +1024,8 @@ def _recorded_tool_template(model: str) -> str | None:
 
     For a checkpoint whose training record says it was trained `runtime_rendered`
     with tool declarations, of a family whose rule names a `tool_path_template`:
-    that family's usual bundle template renders the declarations otherwise than
-    the checkpoint's own template, which training rendered them with. An
+    the template that renders the declarations as the checkpoint's own did in
+    training (`ModelRules.tool_path_template` says why each family has one). An
     unreadable `litetune.json` is refused: it is what says which template applies.
     """
     rules = models.identify(model)
@@ -2405,15 +2404,18 @@ def sampler_in(meta):
     return sampler
 
 
+TYPE_NOTE = {}
 def report(declared=None, written=False, reason=None, broken=None, model_type=None):
     """This script's whole result. The exit status says only whether the script
-    itself ran; every outcome the parent tells apart is in here."""
+    itself ran; every outcome the parent tells apart is in here. `type_note` says
+    why a model type asked for was not written, where it was not."""
     return {
         "declared": declared,
         "written": written,
         "reason": reason,
         "broken": broken,
         "model_type": model_type,
+        "type_note": TYPE_NOTE.get("note"),
     }
 def llm_metadata_in(directory, doc):
     """The LlmMetadata section's file and its message, as `unpack` wrote them, or None."""
@@ -2500,6 +2502,16 @@ def main(spec):
     typed = None
     if found is not None and case != wanted_type:
         typed = retyped(found[1], wanted_type)
+    if wanted_type and case != wanted_type and typed is None:
+        TYPE_NOTE["note"] = (
+            "the bundle has no single LlmMetadata section" if found is None
+            else "its LlmMetadata sets no llm_model_type" if case is None
+            else "its generic_model carries fields, which are not litetune's to drop"
+            if case == "generic_model"
+            else f"it is typed {case}, which is not litetune's to replace"
+        )
+    elif typed is not None:
+        TYPE_NOTE["note"] = "not written: the rebuild did not finish"
     targets = prefill_sections(before)
     if len(targets) != 1:
         return report(
@@ -2568,6 +2580,8 @@ def main(spec):
     if template_out and {**rebuilt_reading, "vision": None} != {**template, "vision": None}:
         return report(reason="the rebuild changed the bundle's chat template", model_type=case)
     os.replace(rebuilt, artifact)
+    if typed is not None:
+        TYPE_NOTE.pop("note", None)
     if template_out:
         # What the file left at `artifact` carries now, its constraints included.
         Path(template_out).write_text(json.dumps(rebuilt_reading), encoding="utf-8")
@@ -2653,6 +2667,8 @@ class Repack:
     # The `llm_model_type` case the file left at `artifact` carries, as the
     # repack's unpack read it; `None` where no reading was made.
     model_type: str | None = None
+    # Why a model type asked for was not written, as the script said it.
+    type_note: str | None = None
 
 
 def repack_bundle(
@@ -2699,13 +2715,14 @@ def repack_bundle(
             # the script's final `os.replace` is one rename.
             work = Path(tempfile.mkdtemp(prefix=f".{artifact.stem}-repack-", dir=artifact.parent))
             template_out = work / "template.json" if read_template else None
-            declared, note, broken, typed = _run_repack(
+            declared, note, broken, typed, type_note = _run_repack(
                 artifact, env, work, timeout, template_out, constraints, model_type
             )
         except subprocess.TimeoutExpired:
-            declared, note, broken, typed = (
+            declared, note, broken, typed, type_note = (
                 None,
                 f"the repack did not finish within {timeout}s; the original was kept",
+                None,
                 None,
                 None,
             )
@@ -2716,14 +2733,15 @@ def repack_bundle(
             # available: exported, without the GPU key, and here is why. The frame is kept in
             # the log; the note is what the user reads.
             logger.exception("GPU activation repack of %s failed", artifact)
-            declared, note, broken, typed = (
+            declared, note, broken, typed, type_note = (
                 None,
                 f"{type(exc).__name__}: {exc}; the original was kept",
                 None,
                 None,
+                None,
             )
         template = _bundle_template(template_out, note) if read_template else None
-        return Repack(declared, note, template, broken, typed)
+        return Repack(declared, note, template, broken, typed, type_note)
     finally:
         if work is not None:
             # A scratch dir the size of two bundles; a leak has to be said,
@@ -2746,8 +2764,9 @@ def _run_repack(
     template_out: Path | None,
     constraints: Mapping[str, str] | None = None,
     model_type: str | None = None,
-) -> tuple[str | None, str | None, str | None, str | None]:
-    """Run `_REPACK_SCRIPT` on `artifact` in `work`: (declared, note, broken, model type)."""
+) -> tuple[str | None, str | None, str | None, str | None, str | None]:
+    """Run `_REPACK_SCRIPT` on `artifact` in `work`: (declared, note, broken, model type,
+    why a model type asked for was not written)."""
     script = work / "repack.py"
     script.write_text(_REPACK_SCRIPT, encoding="utf-8")
     spec = work / "spec.json"
@@ -2775,14 +2794,15 @@ def _run_repack(
         last = next((ln for ln in reversed(stderr.splitlines()) if ln.strip()), "no stderr")
         logger.warning("GPU activation repack of %s failed:\n%s", artifact, _tail(stderr, 2000))
         note = f"the repack script exited {proc.returncode}: {last}; the original was kept"
-        return None, note, None, None
+        return None, note, None, None, None
     report = json.loads(result.read_text(encoding="utf-8"))
     declared = report.get("declared")
     reason = report.get("reason")
     broken = str(report["broken"]) if report.get("broken") else None
     typed = str(report["model_type"]) if report.get("model_type") else None
+    type_note = str(report["type_note"]) if report.get("type_note") else None
     if declared is None:
-        return None, f"{reason}; the original was kept", broken, typed
+        return None, f"{reason}; the original was kept", broken, typed, type_note
     if report.get("written") and reason is not None:
         # The script's contract: a replaced file has no reason to give.
         return (
@@ -2790,8 +2810,9 @@ def _run_repack(
             f"the repack reported both a rebuild and a reason ({reason}); refused",
             broken,
             None,
+            type_note,
         )
-    return str(declared), reason, broken, typed
+    return str(declared), reason, broken, typed, type_note
 
 
 def _bundle_template(path: Path | None, note: str | None) -> BundleTemplate:
@@ -3486,7 +3507,8 @@ def _export_recipe(
     artifact = artifacts[0]
     # Repacked before it is hashed or sized: the file that ships is the one
     # that is recorded. A repack that cannot be made is a limitation on a
-    # passed check, not a failed one -- the CPU artifact is intact.
+    # passed check, not a failed one -- the CPU artifact is intact -- except for a
+    # family whose bundle needs the type the repack writes (below).
     remaining = max(1, int(request.timeout_s - seconds))
     # The template is read back for every family: whether a bundle holds a
     # conversation is a question about the template it carries, whoever chose it.
@@ -3497,7 +3519,8 @@ def _export_recipe(
     repack = repack_bundle(
         artifact,
         request.env,
-        timeout=min(REPACK_TIMEOUT_S, remaining),
+        # A type the family needs is not cut short by what the export used.
+        timeout=REPACK_TIMEOUT_S if wanted_type else min(REPACK_TIMEOUT_S, remaining),
         read_template=True,
         # A picture bundle keeps the vision constraints the exporter wrote.
         # In particular, litetune does not copy the CPU adapter constraint from
@@ -3525,8 +3548,8 @@ def _export_recipe(
             f"{artifact.name} is typed {repack.model_type or 'unknown'} where "
             f"{rules.family if rules is not None else 'this family'} needs {wanted_type}: "
             "LiteRT-LM picks the reader of a reply's calls by the bundle's type "
-            "(model_data_processor_factory.cc), and litetune writes this one after the export "
-            f"({repack.note or 'the repack gave no reason'})",
+            "(model_data_processor_factory.cc), and litetune writes this one after the export; "
+            f"it was not written: {repack.type_note or repack.note or 'the repack gave no reason'}",
             observed=observed | {"artifact": str(artifact), "model_type": repack.model_type},
         )
     if refused is None and composed is not None:

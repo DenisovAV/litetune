@@ -240,6 +240,13 @@ def test_lfm2_calls_are_read_at_lfm2s_markers_only():
         ("f(o=g(x=1))", [ToolCall("f", {"o": {"__type__": "g", "x": 1}})]),
         # A character no lexer rule matches is skipped.
         ("f(a=1)?", [ToolCall("f", {"a": 1})]),
+        # A token begun and not finished goes whole, with one character more (ANTLR4's
+        # recover): `-)`, `.b`, and a quote never closed takes the rest.
+        ("f(a=1,-)", None),
+        ("[a(), .b()]", None),
+        ("f(a=1,')", None),
+        # An INT `parse::<i64>` cannot take, however long, is a failed reply.
+        ("f(a=" + "9" * 5000 + ")", None),
         # Refused: an argument named twice, an exponent, an i64 overflow, a
         # name the lexer reads as a keyword, an unclosed list, nothing at all.
         ("f(a=1, a=2)", None),
@@ -262,10 +269,13 @@ def test_a_block_is_read_as_lfm2s_runtime_reads_it(block, calls):
     assert runtime_calls(f"<|tool_call_start|>{block}<|tool_call_end|>", "lfm2") == calls
 
 
-def test_an_unread_value_in_a_dict_is_not_judged():
+@pytest.mark.parametrize(
+    "unread", ["9223372036854775808", "9" * 5000, "g(x=1, x=2)", "1.5", "[g(y=1, y=2)]"]
+)
+def test_an_unread_value_in_a_dict_is_not_judged(unread):
     """`parse_dict` skips a repeated key before reading its value, so a value it
-    would refuse there does not fail the reply."""
-    text = '<|tool_call_start|>[f(d={"k": 1, "k": 9223372036854775808})]<|tool_call_end|>'
+    would refuse there does not fail the reply; its syntax still has to hold."""
+    text = f'<|tool_call_start|>[f(d={{"k": 1, "k": {unread}}})]<|tool_call_end|>'
 
     assert runtime_calls(text, "lfm2") == [ToolCall("f", {"d": {"k": 1}})]
 
@@ -383,6 +393,107 @@ def test_lfm25_and_lfm2_record_the_tool_path(model, template):
     assert rules.bundle_model_type == "lfm2"
     assert models.wire_format_for(model).known
     assert "LFM2.5-350M and LFM2-700M" in rules.tool_path_reason
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "LiquidAI/LFM2.5-1.2B-Instruct",
+        "LiquidAI/LFM2.5-1.2B-Thinking",
+        "LiquidAI/LFM2-2.6B",
+        "LiquidAI/LFM2-2.6B-Exp",
+    ],
+)
+def test_a_checkpoint_whose_template_is_a_measured_ones_records_the_tool_path(model):
+    """Their chat_template.jinja is LFM2.5-350M's or LFM2-700M's, byte for byte."""
+    assert models.wire_format_for(model).name == "lfm2"
+    assert models.renders_declarations_for(model)[0]
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["LiquidAI/LFM2.5-230M", "LiquidAI/LFM2.5-1.2B-JP", "LiquidAI/LFM2.5-1.2B-JP-202606"],
+)
+def test_a_checkpoint_with_a_template_of_its_own_records_no_tool_path(model):
+    """Typed lfm2 like every LFM bundle; its call format and prompt are unmeasured."""
+    rules = models.identify(model)
+    wire = models.wire_format_for(model)
+    renders, why = models.renders_declarations_for(model)
+
+    assert rules.bundle_model_type == "lfm2"
+    assert wire.family == rules.family and wire.name is None
+    assert "byte for byte" in wire.reason
+    assert not renders and "byte for byte" in why
+
+
+@pytest.mark.parametrize("fixture", ["lfm2.5-1.2b-jp-58ef35c", "lfm2.5-1.2b-jp-202606-52b8b44"])
+def test_the_jp_templates_write_no_tool_call(fixture):
+    """Why neither JP checkpoint records the tool path: its own template has no
+    tool-call branch, so `tune` would find no call ending to train."""
+    source = (FIXTURES / f"{fixture}.chat_template.jinja").read_text(encoding="utf-8")
+    probe = render_call(ToolCall(CALL_PROBE_NAME, {}), "lfm2")
+    turn = {"type": "function", "function": {"name": CALL_PROBE_NAME, "arguments": {}}}
+    try:
+        rendered = _transformers(
+            source,
+            [
+                {"role": "user", "content": "x"},
+                {"role": "assistant", "content": "", "tool_calls": [turn]},
+            ],
+            add_generation_prompt=False,
+        )
+    except Exception:  # noqa: BLE001 - a template that cannot render a call writes none
+        rendered = ""
+    assert probe not in rendered
+
+
+def test_prepare_reads_lfms_declarations_as_lfm2s(tmp_path):
+    """A name FunctionGemma's `fc` parser takes and LFM2's does not."""
+    from test_prepare import FakeTokenCounter
+
+    from litetune.prepare import PrepareRequest, prepare
+
+    data = tmp_path / "rows.jsonl"
+    data.write_text(
+        "".join(
+            json.dumps({"prompt": f"p{i}", "target": {"name": "show_map", "args": {"q": "x"}}})
+            + "\n"
+            for i in range(8)
+        ),
+        encoding="utf-8",
+    )
+    declarations = tmp_path / "tools.json"
+    declarations.write_text(
+        json.dumps(
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "show_map",
+                        "description": "d",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"q": {"type": "string", "description": "q"}},
+                        },
+                    },
+                },
+                {"type": "function", "function": {"name": "show-map", "description": "d"}},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    request = PrepareRequest(
+        data=data,
+        output_dir=tmp_path / "split",
+        context_length=128,
+        tokens=FakeTokenCounter(),
+        base_model=LFM25,
+        declarations=declarations,
+    )
+
+    with pytest.raises(DeclarationsError, match="LFM2's call parser"):
+        prepare(request)
+    read_declarations(declarations)
 
 
 def test_lfm25_26b_is_typed_but_records_no_tool_path():
@@ -639,4 +750,33 @@ def test_verify_takes_the_tool_path_for_lfm_with_declarations(tmp_path):
     chosen, why = _tool_path_reason(request, MOBILE_ACTIONS)
 
     assert chosen
-    assert "lfm2" in why
+    assert "LiquidAI/LFM2-700M is lfm2, whose runtime renders tool declarations" in why
+
+
+def test_verify_asks_the_tool_path_for_a_bundle_typed_lfm2(tmp_path):
+    """So an LFM bundle typed otherwise is not measured as a model that never calls."""
+    from litetune.toolpath import ToolPathBackend
+    from litetune.verify import VerifyRequest, _candidate_backend
+
+    request = VerifyRequest(
+        model=tmp_path / "model.litertlm",
+        reference=LFM25,
+        data=tmp_path / "heldout.jsonl",
+        prompt_mode=PromptMode.RUNTIME_RENDERED,
+    )
+
+    backend = _candidate_backend(request, MOBILE_ACTIONS)
+
+    assert isinstance(backend, ToolPathBackend)
+    assert backend.model_type == "lfm2"
+
+
+def test_text_lfm2s_templates_cannot_render_is_refused_outside_the_function_too(tmp_path):
+    """LFM2's templates write each entry whole through `tojson`."""
+    path = tmp_path / "tools.json"
+    tools = _tool({"a": {"type": "string", "description": "x"}})
+    tools[0]["note"] = "ends<|im_end|>"
+    path.write_text(json.dumps(tools), encoding="utf-8")
+
+    with pytest.raises(DeclarationsError, match="LFM2's chat templates"):
+        read_declarations(path, "lfm2")
