@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -506,6 +507,12 @@ def _stored_path(fake, checkpoint) -> Path:
     return Path(backend.describe()[REFERENCE_CACHE]["path"])
 
 
+def _age(path: Path) -> None:
+    """Older than `REPAIR_AFTER_S`, so a writer may replace it."""
+    old = time.time() - llm_reference_cache.REPAIR_AFTER_S - 60
+    os.utime(path, (old, old))
+
+
 def _edit(path: Path, change, resign: bool = True) -> None:
     """Change a stored entry; with `resign` its digest is recomputed, so the checks after the
     digest are what is tested."""
@@ -550,6 +557,7 @@ def test_an_entry_that_cannot_be_used_is_said_run_again_and_replaced(
 ):
     path = _stored_path(fake, checkpoint)
     damage(path)
+    _age(path)
     again = _backend(checkpoint)
     generations = again.generate(PROMPTS)
     assert fake.scripts == 2
@@ -1068,6 +1076,7 @@ def test_a_refused_entry_is_replaced_by_the_next_writer(tmp_path):
     path, _ = store_reference(fields, ["old"], {}, [], root)
     assert path is not None
     path.write_text("not json", encoding="utf-8")
+    _age(path)
     again, why = store_reference(fields, ["new"], {}, [], root)
     assert again == path and why is None
     record, _ = load_reference(fields, 1, root)
@@ -1114,10 +1123,10 @@ def test_an_indirect_cycle_is_recorded_and_not_followed(tmp_path):
 
 def test_a_folder_past_the_bounds_is_not_cacheable(tmp_path, monkeypatch):
     folder = _plain_folder(tmp_path)
-    monkeypatch.setattr(llm_reference_cache, "MAX_FILES", 1)
-    with pytest.raises(llm_reference_cache.NotCacheable, match="more than 1 files"):
+    monkeypatch.setattr(llm_reference_cache, "MAX_ENTRIES", 2)
+    with pytest.raises(llm_reference_cache.NotCacheable, match="more than 2 entries"):
         llm_reference_cache.checkpoint_digests(str(folder))
-    monkeypatch.setattr(llm_reference_cache, "MAX_FILES", 100)
+    monkeypatch.setattr(llm_reference_cache, "MAX_ENTRIES", 100)
     monkeypatch.setattr(llm_reference_cache, "MAX_DEPTH", 0)
     with pytest.raises(llm_reference_cache.NotCacheable, match="deeper than 0"):
         llm_reference_cache.checkpoint_digests(str(folder))
@@ -1132,6 +1141,7 @@ def _corrupt_entry(fields: dict[str, Any], root: Path) -> Path:
     path = reference_cache_path(reference_key(fields), root)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("not json", encoding="utf-8")
+    _age(path)
     return path
 
 
@@ -1225,3 +1235,117 @@ def test_another_link_error_is_not_taken_for_missing_hard_links(tmp_path, monkey
     path, why = store_reference({"key": "eio"}, ["a"], {}, [], tmp_path / "cache")
     assert path is None and "could not be written" in (why or "")
     assert list((tmp_path / "cache").iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# Third review: entries being written, paths multiplied by links, a folder at the key
+# ---------------------------------------------------------------------------
+
+
+def test_a_recent_entry_that_cannot_be_used_is_left_as_it_may_be_being_written(tmp_path):
+    fields = {"key": "in progress"}
+    root = tmp_path / "cache"
+    path = reference_cache_path(reference_key(fields), root)
+    path.parent.mkdir(parents=True)
+    path.write_text('{"schema": "lite', encoding="utf-8")
+    written, why = store_reference(fields, ["mine"], {}, [], root)
+    assert written is None and "maybe still being written" in (why or "")
+    assert path.read_text(encoding="utf-8") == '{"schema": "lite'
+    _age(path)
+    written, why = store_reference(fields, ["mine"], {}, [], root)
+    assert written == path, why
+
+
+def test_a_folder_at_the_key_is_left_alone(tmp_path):
+    fields = {"key": "folder"}
+    root = tmp_path / "cache"
+    path = reference_cache_path(reference_key(fields), root)
+    (path / "inside").mkdir(parents=True)
+    _age(path)
+    written, why = store_reference(fields, ["mine"], {}, [], root)
+    assert written is None and "is not a file" in (why or "")
+    assert (path / "inside").is_dir()
+    assert sorted(p.name for p in root.iterdir()) == [path.name]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows publishes with os.rename, not os.link")
+def test_a_writer_whose_name_is_taken_while_it_writes_loses(tmp_path, monkeypatch):
+    """Without hard links, another writer moves this one's half-written entry aside and
+    publishes its own: this writer reports the key taken and leaves the other's entry."""
+    fields = {"key": "taken"}
+    root = tmp_path / "cache"
+    path = reference_cache_path(reference_key(fields), root)
+    other = tmp_path / "other.json"
+    other.write_text("the other writer's entry", encoding="utf-8")
+
+    def no_links(src: Any, dst: Any) -> None:
+        raise OSError(errno.EXDEV, "cross-device link")
+
+    real_fsync = os.fsync
+
+    def taken(fd: int) -> None:
+        real_fsync(fd)
+        os.rename(path, tmp_path / "moved-aside")
+        os.rename(other, path)
+
+    monkeypatch.setattr(llm_reference_cache.os, "link", no_links)
+    monkeypatch.setattr(llm_reference_cache.os, "fsync", taken)
+    written, why = store_reference(fields, ["mine"], {}, [], root)
+    assert written is None and "already holds" in (why or "")
+    assert path.read_text(encoding="utf-8") == "the other writer's entry"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows publishes with os.rename, not os.link")
+def test_a_failed_write_removes_only_this_writers_file(tmp_path, monkeypatch):
+    fields = {"key": "failed write"}
+    root = tmp_path / "cache"
+    path = reference_cache_path(reference_key(fields), root)
+    other = tmp_path / "other.json"
+    other.write_text("the other writer's entry", encoding="utf-8")
+
+    def no_links(src: Any, dst: Any) -> None:
+        raise OSError(errno.EXDEV, "cross-device link")
+
+    def fails(fd: int) -> None:
+        os.rename(path, tmp_path / "moved-aside")
+        os.rename(other, path)
+        raise OSError(errno.EIO, "I/O error")
+
+    monkeypatch.setattr(llm_reference_cache.os, "link", no_links)
+    monkeypatch.setattr(llm_reference_cache.os, "fsync", fails)
+    written, why = store_reference(fields, ["mine"], {}, [], root)
+    assert written is None and "could not be written" in (why or "")
+    assert path.read_text(encoding="utf-8") == "the other writer's entry"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows publishes with os.rename, not os.link")
+def test_a_failed_write_of_its_own_file_removes_it(tmp_path, monkeypatch):
+    def no_links(src: Any, dst: Any) -> None:
+        raise OSError(errno.EXDEV, "cross-device link")
+
+    def fails(fd: int) -> None:
+        raise OSError(errno.EIO, "I/O error")
+
+    monkeypatch.setattr(llm_reference_cache.os, "link", no_links)
+    monkeypatch.setattr(llm_reference_cache.os, "fsync", fails)
+    root = tmp_path / "cache"
+    written, why = store_reference({"key": "eio"}, ["mine"], {}, [], root)
+    assert written is None and "could not be written" in (why or "")
+    assert list(root.iterdir()) == []
+
+
+def test_links_that_multiply_paths_without_a_cycle_are_bounded_quickly(tmp_path):
+    """Thirty folders, each with two links to the next: about 2**30 paths and no cycle."""
+    folder = tmp_path / "chain"
+    levels = [folder / f"d{i}" for i in range(31)]
+    for level in levels:
+        level.mkdir(parents=True)
+    (folder / "config.json").write_text("{}", encoding="utf-8")
+    (levels[-1] / "leaf.json").write_text("{}", encoding="utf-8")
+    for here, below in zip(levels, levels[1:], strict=False):
+        _symlink(below, here / "left")
+        _symlink(below, here / "right")
+    started = time.monotonic()
+    with pytest.raises(llm_reference_cache.NotCacheable, match="entries"):
+        llm_reference_cache.checkpoint_digests(str(folder))
+    assert time.monotonic() - started < 30
