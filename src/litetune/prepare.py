@@ -109,11 +109,14 @@ from litetune.llm_images import (
 from litetune.metrics import (
     END_CALL,
     ESCAPE_SPELLINGS,
+    FUNCTIONGEMMA_CALLS,
+    GEMMA4_CALLS,
     NAME_RULE,
-    START_CALL,
+    CallFormat,
     Proportion,
     ToolCall,
     Unavailable,
+    call_format,
     read_row_target,
     readable_name,
 )
@@ -410,8 +413,16 @@ class TokenCountUnavailable(RuntimeError):
 # ---------------------------------------------------------------------------
 
 
-def render_call(call: ToolCall) -> str:
-    """Render a target back into FunctionGemma's wire format.
+def render_call(call: ToolCall, wire: str | None = None) -> str:
+    """Render a target back into a family's wire format, FunctionGemma's where none is named.
+
+    `wire` is the family's recorded call format (`metrics.CALL_FORMATS`). The body
+    is one language for every format the runtime parses with its `fc` syntax;
+    what a format changes is the markers around the call and the escape around a
+    string -- FunctionGemma's `<start_function_call>` and `<escape>`, Gemma 4's
+    `<|tool_call>` and `<|"|>`, which its chat template writes a call in. The
+    rules below were measured on FunctionGemma and hold for both, because they
+    are the runtime's parser's and grammar's, not the model's.
 
     The inverse of `metrics.parse_call`, and it has to stay one: the completion
     a model is trained to emit must be byte-identical to the string the scorer
@@ -460,16 +471,19 @@ def render_call(call: ToolCall) -> str:
     probe over 20 of them: declared `to, subject, body`, the grammar kept `body`
     on 20 of 20; declared alphabetically, on 0 of 20.
     """
+    fmt = call_format(wire)
     if not readable_name(call.name):
         raise ValueError(
             f"the tool name {call.name!r} is not one the runtime's call parser reads as a name "
             f"({NAME_RULE}), so no call to it can come back under that name"
         )
-    body = ",".join(_render_argument(key, call.raw[key]) for key in declared_order(call.args))
-    return f"{START_CALL}call:{call.name}{{{body}}}{END_CALL}"
+    body = ",".join(
+        _render_argument(key, call.raw[key], fmt) for key in declared_order(call.args)
+    )
+    return f"{fmt.start}call:{call.name}{{{body}}}{fmt.end}"
 
 
-def _render_argument(key: str, value: Any) -> str:
+def _render_argument(key: str, value: Any, fmt: CallFormat) -> str:
     """One `key:value` pair. Raises `ValueError` for anything the runtime cannot read back."""
     if not readable_name(key):
         raise ValueError(
@@ -477,14 +491,15 @@ def _render_argument(key: str, value: Any) -> str:
             f"({NAME_RULE}), so no call carrying it can come back with it"
         )
     if isinstance(value, str):
-        held = [text for text in CONTROL_TEXT if text in value]
+        control = control_text(fmt.name)
+        held = [text for text in control if text in value]
         if held:
             raise ValueError(
                 f"the argument {key!r} contains {held[0]!r}, which does not survive inside a "
-                f"string: {CONTROL_TEXT[held[0]]}, so the call would be cut there and the rest "
+                f"string: {control[held[0]]}, so the call would be cut there and the rest "
                 "read as something else"
             )
-        return f"{key}:<escape>{value}<escape>"
+        return f"{key}:{fmt.escape}{value}{fmt.escape}"
     if value is None or isinstance(value, bool):
         return f"{key}:{json.dumps(value)}"
     if isinstance(value, int):
@@ -525,6 +540,10 @@ _STOPS_GENERATION = (
     "generation stops at it: a FunctionGemma bundle names it a stop token "
     "(models.stop_tokens_for)"
 )
+_STOPS_GEMMA4 = (
+    "generation stops at it: a Gemma 4 bundle names it a stop token (generation_config.json's "
+    "eos_token_id, models.stop_tokens_for)"
+)
 
 # Text a string argument cannot carry, and what happens to a call that does.
 # Only what has a cause that can be pointed at: other control tokens are not
@@ -540,15 +559,39 @@ CONTROL_TEXT = {
     "<eos>": _STOPS_GENERATION,
 }
 
+# The same for Gemma 4's calls: the three escapes, which its runtime's lexer
+# reads as FunctionGemma's does; its end-of-call marker, at which
+# `parser_utils.cc` ends the block; and the three tokens its
+# generation_config.json declares as eos_token_id [1, 106, 50] -- `<eos>`,
+# `<turn|>` and `<|tool_response>` (`models._GEMMA4_STOP_REASON`).
+GEMMA4_CONTROL_TEXT = {
+    **dict.fromkeys(ESCAPE_SPELLINGS, _ENDS_A_STRING),
+    GEMMA4_CALLS.end: _ENDS_THE_BLOCK,
+    "<turn|>": _STOPS_GEMMA4,
+    "<|tool_response>": _STOPS_GEMMA4,
+    "<eos>": _STOPS_GEMMA4,
+}
 
-def control_text_held(value: Any) -> str | None:
-    """The first `CONTROL_TEXT` a string anywhere in `value` holds, or `None`."""
+_CONTROL_TEXT_BY_FORMAT = {
+    FUNCTIONGEMMA_CALLS.name: CONTROL_TEXT,
+    GEMMA4_CALLS.name: GEMMA4_CONTROL_TEXT,
+}
+
+
+def control_text(wire: str | None = None) -> dict[str, str]:
+    """The text a string argument of this call format cannot carry, and why."""
+    return _CONTROL_TEXT_BY_FORMAT[call_format(wire).name]
+
+
+def control_text_held(value: Any, wire: str | None = None) -> str | None:
+    """The first of the format's `control_text` a string anywhere in `value` holds, or `None`."""
+    control = control_text(wire)
     if isinstance(value, str):
-        return next((text for text in CONTROL_TEXT if text in value), None)
+        return next((text for text in control if text in value), None)
     if isinstance(value, dict):
         value = list(value.values())
     if isinstance(value, list):
-        return next((held for item in value if (held := control_text_held(item))), None)
+        return next((held for item in value if (held := control_text_held(item, wire))), None)
     return None
 
 
@@ -745,7 +788,9 @@ def refuse_calls_without_declarations(rows: Sequence[Row], base_model: str) -> N
             )
 
 
-def refuse_undeclared_tools(rows: Sequence[Row], data: Path, declarations: Path) -> str:
+def refuse_undeclared_tools(
+    rows: Sequence[Row], data: Path, declarations: Path, wire: str | None = None
+) -> str:
     """Refuse a row whose target calls a tool the declarations do not offer.
 
     Raised rather than recorded, which is this stage's exception to its own rule
@@ -765,7 +810,7 @@ def refuse_undeclared_tools(rows: Sequence[Row], data: Path, declarations: Path)
     text is the caller saying what to train, and litetune does not parse it back
     to second-guess which tool it names.
     """
-    parsed, digest = read_declarations(declarations)
+    parsed, digest = read_declarations(declarations, wire)
     offered = tool_names(parsed)
     for row in rows:
         if not isinstance(row.target, ToolCall):
@@ -803,7 +848,7 @@ def _completion_for(
         return target
     if wire_format is not None and not wire_format.known:
         raise ValueError(wire_format.reason)
-    return render_call(target)
+    return render_call(target, wire_format.name if wire_format is not None else None)
 
 
 def read_rows(path: Path, wire_format: WireFormat | None = None) -> list[Row]:
@@ -3294,7 +3339,12 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
     evidence = prompt_evidence([row.prompt for row in rows]).mode
     if request.declarations is not None:
         declarations_sha256 = recorded_digest(
-            refuse_undeclared_tools(rows, request.data, request.declarations),
+            refuse_undeclared_tools(
+                rows,
+                request.data,
+                request.declarations,
+                wire_format_for(request.base_model).name if request.base_model else None,
+            ),
             request.declarations,
             evidence is PromptMode.PRERENDERED,
         )

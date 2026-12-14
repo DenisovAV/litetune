@@ -88,6 +88,51 @@ NAME_RULE = (
 START_CALL = "<start_function_call>"
 END_CALL = "<end_function_call>"
 ESCAPE_SPELLINGS = ("<escape>", "<ctrl46>", '<|"|>')
+
+
+@dataclass(frozen=True)
+class CallFormat:
+    """How one family's runtime spells a call: its markers and the escape a string is written in.
+
+    The body between the markers is one language for every format here:
+    LiteRT-LM reads it with one parser (`ParseFcExpression`, the `fc` syntax), and
+    a family's data processor differs in the fences it cuts a reply at and the
+    quote it writes a string in. `start` and `end` are those fences; `escape` is
+    the spelling a string is trained in, one of `ESCAPE_SPELLINGS`, which the
+    lexer reads alike.
+    """
+
+    name: str
+    start: str
+    end: str
+    escape: str
+
+
+# FunctionGemma: `FunctionGemmaDataProcessorConfig` and the goldens in
+# `function_gemma_data_processor_test.cc` (LiteRT-LM v0.20.0).
+FUNCTIONGEMMA_CALLS = CallFormat(
+    name="functiongemma", start=START_CALL, end=END_CALL, escape="<escape>"
+)
+# Gemma 4: `Gemma4DataProcessorConfig` (LiteRT-LM v0.20.0,
+# `gemma4_data_processor_config.h`) cuts a reply at `<|tool_call>` and
+# `<tool_call|>`, quotes a string with `<|"|>` on both sides, and parses the
+# block with the `fc` syntax (`gemma4_data_processor.cc`, `ToMessageImpl`). The
+# exporter writes the same tokens into a bundle's Gemma 4 metadata, from the
+# tokenizer's `stc_token`, `etc_token` and `escape_token`
+# (litert-torch-nightly 0.10.0.dev20260926, `model_ext/gemma4/metadata_builder.py`),
+# and the checkpoint's own chat template writes a call in them.
+GEMMA4_CALLS = CallFormat(name="gemma4", start="<|tool_call>", end="<tool_call|>", escape='<|"|>')
+
+CALL_FORMATS = {fmt.name: fmt for fmt in (FUNCTIONGEMMA_CALLS, GEMMA4_CALLS)}
+
+
+def call_format(name: str | None) -> CallFormat:
+    """The call format a family records, by name; FunctionGemma's where none is named.
+
+    `None` is a caller that names no model, as every caller before Gemma 4's
+    tool path did: those read and wrote FunctionGemma's markers, and still do.
+    """
+    return CALL_FORMATS[name or FUNCTIONGEMMA_CALLS.name]
 _ESCAPE = "(?:" + "|".join(re.escape(s) for s in ESCAPE_SPELLINGS) + ")"
 _INTEGER = r"-?(?:0|[1-9][0-9]*)"
 _NUMBER = rf"(?:{_INTEGER}(?:\.[0-9]+|[eE][+-]?[0-9]+)?|-?\.[0-9]+)"
@@ -544,7 +589,7 @@ def _whole_call(block: str) -> ToolCall | None:
         return None
 
 
-def runtime_calls(text: str) -> list[ToolCall] | None:
+def runtime_calls(text: str, wire: str | None = None) -> list[ToolCall] | None:
     """The calls LiteRT-LM returns for a reply, or `None` where it returns no reply.
 
     `parser_utils.cc` (v0.18.0, unchanged since v0.16.1) consumes `(.*?)<start_function_call>(.*?)
@@ -555,9 +600,12 @@ def runtime_calls(text: str) -> list[ToolCall] | None:
     because `return_error_on_parse_failure` is on unless the caller turns it
     off. So a call outside the markers is text, two calls in one pair are no
     reply, and two pairs are two calls.
+
+    `wire` names the family's `CallFormat`, whose markers are the pair; a block
+    is read the same way for every format.
     """
     calls: list[ToolCall] = []
-    for block in _marked_blocks(text)[0]:
+    for block in _marked_blocks(text, call_format(wire))[0]:
         if not block:
             continue
         call = _whole_call(block)
@@ -567,27 +615,27 @@ def runtime_calls(text: str) -> list[ToolCall] | None:
     return calls
 
 
-def _marked_blocks(text: str) -> tuple[list[str], int]:
-    """Every block the runtime cuts out of `text`, and where the last one ended."""
+def _marked_blocks(text: str, fmt: CallFormat) -> tuple[list[str], int]:
+    """Every block the runtime cuts out of `text` at `fmt`'s markers, and where the last ended."""
     blocks: list[str] = []
     pos = ended = 0
-    while (start := text.find(START_CALL, pos)) >= 0:
-        end = text.find(END_CALL, start + len(START_CALL))
+    while (start := text.find(fmt.start, pos)) >= 0:
+        end = text.find(fmt.end, start + len(fmt.start))
         if end < 0:
             break
-        blocks.append(text[start + len(START_CALL) : end])
-        pos = ended = end + len(END_CALL)
+        blocks.append(text[start + len(fmt.start) : end])
+        pos = ended = end + len(fmt.end)
     return blocks, ended
 
 
-def text_after_the_calls(text: str) -> str:
+def text_after_the_calls(text: str, wire: str | None = None) -> str:
     """What the runtime keeps as the reply's text after the last call it read.
 
     Not what follows the last end marker in the text: one with no start marker
     before it is text like any other, and `RE2::Consume` stops at the last pair
     it matched.
     """
-    return text[_marked_blocks(text)[1] :]
+    return text[_marked_blocks(text, call_format(wire))[1] :]
 
 
 # ---------------------------------------------------------------------------

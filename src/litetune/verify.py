@@ -113,7 +113,12 @@ from litetune.metrics import (
     strip_reasoning,
     terminators_trimmed,
 )
-from litetune.models import identify, read_training_record, renders_declarations_for
+from litetune.models import (
+    identify,
+    read_training_record,
+    renders_declarations_for,
+    wire_format_for,
+)
 from litetune.prompt_mode import (
     PromptMode,
     PromptModeConflict,
@@ -555,16 +560,19 @@ def _one_call(calls: Sequence[ToolCall] | None) -> ToolCall | None:
     return calls[0] if calls is not None and len(calls) == 1 else None
 
 
-def _reference_on_the_tool_path(texts: Sequence[str]) -> list[list[ToolCall] | None]:
+def _reference_on_the_tool_path(
+    texts: Sequence[str], reference: str
+) -> list[list[ToolCall] | None]:
     """The reference's texts read as the runtime reads a reply (`runtime_calls`).
 
     The reference is `transformers`, which has no tool path and produces text,
     so its text is read by the rule the runtime reads the candidate's with:
-    only between the call markers, each block one whole call. Read any other
-    way, the difference between the two readings would be reported as
-    conversion cost.
+    only between the call markers of the reference's family, each block one
+    whole call. Read any other way, the difference between the two readings
+    would be reported as conversion cost.
     """
-    return [runtime_calls(strip_reasoning(text)) for text in texts]
+    wire = wire_format_for(reference).name
+    return [runtime_calls(strip_reasoning(text), wire) for text in texts]
 
 
 def _unanswered(rows: list[ToolPathRow], indices: list[int]) -> dict[str, Any]:
@@ -2376,7 +2384,9 @@ def run_verify(
                     )
                 )
         else:
-            declarations, listed = read_declarations(request.declarations)
+            declarations, listed = read_declarations(
+                request.declarations, wire_format_for(request.reference).name
+            )
             prerendered = request.prompt_mode is PromptMode.PRERENDERED
             # What `tune` records for this mode, so the manifest and the
             # checkpoint name the file the same way.
@@ -3117,7 +3127,7 @@ def run_verify(
         if isinstance(pair.candidate, ToolPathBackend):
             check = divergence_check(
                 candidate,
-                _reference_on_the_tool_path(reference.texts),
+                _reference_on_the_tool_path(reference.texts, request.reference),
                 "the untuned base",
                 request.thresholds,
                 calls=[row.handed for row in pair.candidate.rows["unconstrained"]],
@@ -3166,7 +3176,7 @@ def run_verify(
                 "there is no text-to-text agreement to report. The scored comparison is between "
                 "the call the runtime returned and the call the reference's text parses to"
             )
-            read = _reference_on_the_tool_path(reference_texts)
+            read = _reference_on_the_tool_path(reference_texts, request.reference)
             # Every target is a call here: a scorer that reads text is refused
             # on the tool path, and a string among them would fail alignment.
             reference_metrics = score_parsed(

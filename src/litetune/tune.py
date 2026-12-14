@@ -95,9 +95,9 @@ from litetune.models import (
     wire_format_for,
 )
 from litetune.prepare import (
-    CONTROL_TEXT,
     PrepareError,
     Row,
+    control_text,
     control_text_held,
     decision_model_limitation,
     decision_model_refusal,
@@ -371,9 +371,10 @@ def _refuse_calls_the_runtime_would_not_read(
     leaves them free; only with constrained decoding on is the order held,
     which `prepare` settles for rows it renders.
 
-    Only where the call format is FunctionGemma's, in `runtime_rendered`. Every
-    call row, including one whose target litetune could not render: its own
-    completion is still what the runtime would read.
+    Only where the family records a call format (FunctionGemma's or Gemma 4's),
+    in `runtime_rendered`, each read at its own markers. Every call row,
+    including one whose target litetune could not render: its own completion is
+    still what the runtime would read.
 
     Text *before* the call trains: the runtime hands it over as the reply's
     text beside the call, an application still gets the call, and the ending
@@ -381,10 +382,11 @@ def _refuse_calls_the_runtime_would_not_read(
     proposed refusing it; refusing would refuse a dataset whose answers say
     something before calling, which is a choice its author is entitled to.
     """
-    if mode is not PromptMode.RUNTIME_RENDERED or not wire_format_for(request.model).known:
+    wire = wire_format_for(request.model)
+    if mode is not PromptMode.RUNTIME_RENDERED or not wire.known:
         return None
     for row in rows:
-        calls = runtime_calls(row.completion)
+        calls = runtime_calls(row.completion, wire.name)
         if not isinstance(row.target, ToolCall):
             if calls == []:
                 continue
@@ -396,12 +398,12 @@ def _refuse_calls_the_runtime_would_not_read(
                 + ". A call trained on a row nothing checks is a call to anything",
                 observed={"data": str(request.data), "line": row.lineno},
             )
-        after = text_after_the_calls(row.completion)
-        held = control_text_held(row.target.raw)
+        after = text_after_the_calls(row.completion, wire.name)
+        held = control_text_held(row.target.raw, wire.name)
         if calls == [row.target] and not after and held is None:
             continue
         if calls == [row.target] and held is not None:
-            why = f"a string in it holds {held!r}: {CONTROL_TEXT[held]}"
+            why = f"a string in it holds {held!r}: {control_text(wire.name)[held]}"
         elif calls == [row.target]:
             why = (
                 f"text follows the call ({after[:80]!r}), which the runtime hands over as the "
@@ -418,7 +420,7 @@ def _refuse_calls_the_runtime_would_not_read(
         else:
             why = f"the runtime reads it as {calls!r}"
         try:
-            advice = f"or write it as prepare does: {render_call(row.target)[:160]!r}"
+            advice = f"or write it as prepare does: {render_call(row.target, wire.name)[:160]!r}"
         except ValueError as exc:
             advice = f"though prepare cannot write this target either: {exc}"
         return Check.failed(
@@ -616,6 +618,18 @@ def _refuse_adapter_delivery(
         )
     elif request.adapter_targets == "all" and rules.lora_mlp_refused:
         reason = f"{rules.lora_mlp_refused}; train with --adapter-targets attention"
+    elif request.declarations is not None and rules.tool_path_template is not None:
+        # The base with slots is one bundle for every adapter, exported without a
+        # training record (`convert litertlm --for-base`), so it carries the
+        # family's usual template, not the one a merged checkpoint trained with
+        # declarations gets (`export._recorded_tool_template`).
+        reason = (
+            f"{request.model} ({rules.family}) was given --declarations and --delivery adapter. "
+            "The base a LoRA file runs on carries the family's usual chat template, which "
+            "renders tool declarations otherwise than this run trains them; a checkpoint "
+            f"trained with them gets {rules.tool_path_template} only when it is converted whole. "
+            "Train with --delivery merged"
+        )
     else:
         return None
     return Check.failed(DELIVERY_CHECK, reason, observed=observed)
@@ -3390,7 +3404,12 @@ class TuneRequest:
             # and in `prerendered` every row ends the way the application reads
             # a reply, so the script would not ask.
             "call_probe": (
-                {"name": CALL_PROBE_NAME, "text": render_call(ToolCall(CALL_PROBE_NAME, {}))}
+                {
+                    "name": CALL_PROBE_NAME,
+                    "text": render_call(
+                        ToolCall(CALL_PROBE_NAME, {}), wire_format_for(self.model).name
+                    ),
+                }
                 if wire_format_for(self.model).known
                 and decision is not None
                 and decision.mode is PromptMode.RUNTIME_RENDERED
@@ -4686,7 +4705,9 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
     declarations: list | None = None
     if request.declarations is not None:
         try:
-            declarations, digest = read_declarations(request.declarations)
+            declarations, digest = read_declarations(
+                request.declarations, wire_format_for(request.model).name
+            )
         except DeclarationsError as exc:
             return _refused(
                 result,
@@ -4700,7 +4721,9 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
         # `prepare` refuses these too; a split written by hand reaches this
         # stage without it, and would train calls the prompt never offers.
         try:
-            refuse_undeclared_tools(rows, request.data, request.declarations)
+            refuse_undeclared_tools(
+                rows, request.data, request.declarations, wire_format_for(request.model).name
+            )
         except PrepareError as exc:
             return _refused(
                 result,

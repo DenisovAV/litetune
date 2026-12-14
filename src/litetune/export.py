@@ -628,6 +628,33 @@ class ExportRequest:
             object.__setattr__(self, "env", self.vision_env)
         object.__setattr__(self, "_audio", audio)
         object.__setattr__(self, "_audio_problem", audio_problem)
+        # A checkpoint trained with tool declarations, of a family whose usual
+        # bundle template renders them otherwise than training did: the
+        # template that renders them as training did (`models.tool_path_template`).
+        # Not beside pictures or audio, whose own template is set above.
+        tool_template = (
+            _recorded_tool_template(self.model) if images is None and audio is None else None
+        )
+        if tool_template is not None:
+            try:
+                caller_set = models.parse_exporter_flags(self.model, requested)
+            except models.FlagRefused:
+                caller_set = {}
+            setting = caller_set.get(models.flag_key(models.TEMPLATE_FLAG))
+            if setting is not None:
+                raise models.FlagRefused(
+                    f"{self.model}: litetune refuses {setting.token}: this checkpoint was trained "
+                    "with tool declarations, and `convert litertlm` sets "
+                    f"{models.TEMPLATE_FLAG} for it itself, so that the bundle renders the "
+                    "declarations as training rendered them"
+                )
+            ours = f"{models.TEMPLATE_FLAG}={tool_template}"
+            requested.append(ours)
+            media_flags[ours] = (
+                "the template that renders tool declarations as this checkpoint was trained on "
+                "them, packaged with litetune (models.GEMMA4_TOOL_TEMPLATE)"
+            )
+        object.__setattr__(self, "_tool_template", tool_template)
         # `convert`'s own option is the caller's setting, so it enters the table
         # the plan reads like any `--flag=`: an opt-out a family cannot export
         # without is then refused by the plan, not overridden by its rule.
@@ -992,6 +1019,35 @@ def _recorded_audio(model: str) -> tuple[dict[str, Any] | None, str | None]:
     if mismatch is not None:
         return record, mismatch
     return record, None
+
+
+def _recorded_tool_template(model: str) -> str | None:
+    """The packaged template a bundle of this checkpoint carries for its tool path, or `None`.
+
+    For a checkpoint whose training record says it was trained `runtime_rendered`
+    with tool declarations, of a family whose rule names a `tool_path_template`:
+    that family's usual bundle template renders the declarations otherwise than
+    the checkpoint's own template, which training rendered them with. An
+    unreadable `litetune.json` is left to the identity, as for every record.
+    """
+    rules = models.identify(model)
+    if rules is None or rules.tool_path_template is None:
+        return None
+    try:
+        read = models.read_training_record(model)
+    except (OSError, ValueError):
+        return None
+    if read is None:
+        return None
+    record = read[0]
+    if record.get("prompt_mode") != PromptMode.RUNTIME_RENDERED.value:
+        return None
+    if not record.get("declarations_sha256"):
+        return None
+    # The packaged file whose text after its comment is pinned: refused here, not
+    # handed to the exporter, when it is not that text.
+    models.canonical_template_text(rules.tool_path_template)
+    return str(Path(models.packaged_template(rules.tool_path_template)).absolute())
 
 
 def _recorded_decision(model: str) -> dict[str, Any] | None:
