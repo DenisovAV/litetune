@@ -120,6 +120,10 @@ model ships merged: `--delivery adapter` with `--declarations` is refused on
 Gemma 4, because the shared base a LoRA file runs on carries the usual template.
 E4B's chat template is E2B's byte for byte; only E2B has been measured
 ([MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-e2b-through-the-runtimes-tool-path)).
+Gemma 4's repository ships no `tokenizer.model`, so its bundle carries a Hugging Face
+tokenizer, and LiteRT-LM 0.20.0 builds its tool-call grammar from a SentencePiece one
+only: `verify` reports the grammar-on mode as not measured, and an app that turns
+constrained decoding on gets the grammar-off decoding `verify` measured.
 
 **The order of its keys is settled for you.** FunctionGemma's runtime prints a
 declaration's keys in the order it is given; FunctionGemma's own chat template

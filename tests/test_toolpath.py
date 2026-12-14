@@ -2561,3 +2561,21 @@ def test_two_sides_with_no_single_call_are_not_the_same_answer(tmp_path):
     assert line["candidate"]["call"] is None and line["reference"]["call"] is None
     assert line["same_answer"] is False
     assert line["same_verdict"] is True
+
+
+def test_a_tool_path_runs_budget_grows_with_its_prompts():
+    """A fixed hour ended a measured run that had nothing wrong but its size: Gemma 4
+    E2B's float32 bundle, 640 prompts on the CPU, past 3600 s."""
+    env = _ExitEnv(timeout=True)
+    budgets = []
+    run = env.run
+
+    def recording(argv, timeout=None):
+        budgets.append(timeout)
+        return run(argv, timeout)
+
+    env.run = recording
+    with pytest.raises(toolpath.ToolPathError, match="no result after"):
+        _probe(env, "cpu").observe(["x"] * 640, constrained=False)
+
+    assert budgets == [5 + toolpath.TOOL_PATH_PROMPT_TIMEOUT_S * 640]
