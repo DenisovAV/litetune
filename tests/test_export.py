@@ -4245,6 +4245,24 @@ def test_the_repack_types_a_generic_bundle_and_nothing_else(written, left, toolc
     assert repack.declared is not None, repack.note
 
 
+def test_a_bundle_that_declares_its_activation_type_is_still_typed(toolchain, tmp_path):
+    """The GPU key already there is no reason to leave the type: the rebuild is for both."""
+    from litetune.export import repack_bundle
+
+    toolchain.repack_toml = FAKE_TOML.replace(
+        'model_type = "prefill_decode"\n',
+        'model_type = "prefill_decode"\nprefer_activation_type = "fp32_fp16"\n',
+    )
+    toolchain.metadata_extra = GENERIC_MODEL
+    artifact = _artifact(tmp_path)
+
+    repack = repack_bundle(artifact, _fake_env(toolchain, tmp_path), model_type="lfm2")
+
+    assert repack.model_type == "lfm2", repack.note
+    assert repack.declared == "fp32_fp16"
+    assert 'prefer_activation_type = "fp32_fp16"' in _toml_in(artifact)
+
+
 def test_the_repack_leaves_the_type_unread_where_none_is_asked(toolchain, tmp_path):
     from litetune.export import repack_bundle
 

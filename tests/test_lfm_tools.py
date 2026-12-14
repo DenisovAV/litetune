@@ -243,6 +243,13 @@ def test_lfm2_calls_are_read_at_lfm2s_markers_only():
         # Refused: an argument named twice, an exponent, an i64 overflow, a
         # name the lexer reads as a keyword, an unclosed list, nothing at all.
         ("f(a=1, a=2)", None),
+        # `true` is a NAME, not a BOOL; an exponent after a FLOAT is a NAME too; a
+        # name stops at `.`, which no rule matches.
+        ("f(a=true)", None),
+        ("f(a=1.5e3)", None),
+        ("maps.show()", None),
+        # A FLOAT past a double's range is null, as `json!` of an infinite `f64`.
+        ("f(a=" + "9" * 400 + ".0)", [ToolCall("f", {"a": None})]),
         ("f(a=1e5)", None),
         ("f(a=9223372036854775808)", None),
         ("True()", None),
