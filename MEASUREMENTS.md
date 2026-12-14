@@ -9,7 +9,8 @@ section after them is another family: `gemma-3-270m-it` with the second scorer,
 `Qwen2.5-0.5B-Instruct`, the one checkpoint here on which channelwise four bits
 produced a score, then the larger Qwen sizes, Granite 4.1, MiniCPM5, Qwen 3.5 and
 LiquidAI's `LFM2.5-350M`. Then `functiongemma-270m-it` again, measured through the
-runtime's tool path the way an application calls it, `gemma-3-270m-it` and
+runtime's tool path the way an application calls it, and `gemma-4-E2B-it` the same
+way, `gemma-3-270m-it` and
 `Qwen2.5-0.5B-Instruct` trained to answer with JSON a schema describes, and
 `gemma-3-270m-it` trained to choose one of an application's options rather
 than to write an answer; the sections after those cover EmbeddingGemma 2, NPUs,
@@ -2718,6 +2719,80 @@ measurement could see, because the text scorer finds `call:` anywhere:
   refuses constrained decoding without one. So there is no training gain here.
 - Without declarations in the prompt the text path measures nothing useful for
   this model: the reference itself degenerated on 50 of 640 generations.
+
+## Gemma 4 E2B through the runtime's tool path
+
+`google/gemma-4-E2B-it` at `3e22461f`, LoRA-tuned on the same task and split as
+[FunctionGemma above](#the-same-model-through-the-runtimes-tool-path): the 6434
+single-call rows of `google/mobile-actions`, 5794 trained and 640 held out (split
+`26e32222f3acc2f4`, the same rows), the dataset's seven declarations,
+`runtime_rendered`, `tune --method lora --max-seq-length 1024 --dtype bfloat16` with
+everything else default (the seven projections inside the text tower, one epoch,
+725 steps, final loss 0.0065, on one A100). The call ending `tune` read off the
+checkpoint's own template is `<|tool_response>`. Each bundle carries LiteRT-LM's
+Gemma 4 E2B/E4B template with its one edit (`models.GEMMA4_TOOL_TEMPLATE`), a
+Hugging Face tokenizer and the `gemma4` model type with the tool-call fences
+`<|tool_call>`, `<tool_call|>` and the quote `<|"|>`, as `litert-lm-peek` reads
+them. Every verify asked the runtime as an application does,
+`create_conversation(tools=...)`, and scored the calls it returned; the
+reference is the float checkpoint in transformers. One run per row, 2026-12-14,
+LiteRT-LM 0.20.0.
+
+| candidate | runtime | exact match | tool name | cost against its reference |
+|---|---|---|---|---|
+| Float reference, tuned | transformers, cuda | 0.9359 ±0.0190 | 1.0000 | |
+| `dynamic_wi8_afp32` | CPU, 12 vCPU | 0.9375 ±0.0188 | 1.0000 | −0.0016 ±0.0031 *(unresolved, 1 discordant)* |
+| `dynamic_wi8_afp32` | GPU (A100, Vulkan) | 0.9344 ±0.0192 | 1.0000 | +0.0016 ±0.0031 *(unresolved, 1 discordant)* |
+| float32 `.litertlm` (`none`) | CPU, 64 vCPU | 0.9359 ±0.0190 | 1.0000 | 0.0000 *(no discordant row)* |
+| `dynamic_wi4b32_afp32`, rounded to nearest | CPU, 64 vCPU | 0.9250 ±0.0204 | 1.0000 | **+0.0109** ±0.0102 *(resolved, 11 discordant)* |
+| Float reference, untuned base | transformers, CPU | 0.9344 ±0.0192 | | |
+| base `dynamic_wi8_afp32` | CPU, 64 vCPU | 0.9297 ±0.0198 | 1.0000 | +0.0047 ±0.0102 *(unresolved, 11 discordant)* |
+
+The rendering check found identical token ids on all 640 prompts in every
+run, declarations included, and the runtime's prefill count equal to the
+reference's. The runtime refused no reply and read exactly one call from every
+reply; every tool name was right, and every loss is in the arguments, `show_map`'s
+`query` most often (27 of the tuned int8 bundle's 40 misses).
+
+### What the run established
+
+- **The untuned model already calls these tools.** The base scored 0.9344 in
+  float and its int8 bundle 0.9297; tuning moved neither resolvably: tuned −
+  base +0.0016 ±0.0201 in float (43 rows discordant), +0.0078 ±0.0210 for the
+  int8 bundles. On this dataset the tune made the format the runtime parses
+  explicit and gained nothing measurable.
+- **Without the start token every prompt was one token short.** LiteRT-LM's own
+  Gemma 4 template prints no `bos_token`, the exporter then writes no start
+  token, and the runtime rendered 587 tokens where the reference rendered 588,
+  differing at position 0, on 640 of 640 prompts; the rendering check refused
+  all four comparisons. The packaged template prints it first, as the
+  checkpoint's own does.
+- **The grammar-on mode was not measured.** The bundle carries a Hugging Face
+  tokenizer (Gemma 4's repository has no `tokenizer.model`), and the LiteRT-LM
+  0.20.0 wheel builds its tool-call grammar from a SentencePiece one only, so
+  `verify` reported the mode as not measured on every run.
+- **The CPU and the GPU agree.** The int8 bundle on the A100 and on the CPU
+  differ on 2 of 640 rows (+0.0031 ±0.0043, unresolved). The tuned float
+  reference gave the same text on all 640 rows in all four runs, twice on cuda
+  and twice on a CPU.
+- **The float32 bundle is the model; four bits cost a resolved point.** The
+  float32 twin gave the reference's verdict on all 640 rows. Against it, the
+  int8 bundle differs by −0.0016 ±0.0031 (1 row discordant) and the int4 one,
+  rounded to nearest, by +0.0109 ±0.0102, resolved (11 rows), every loss again in
+  the arguments. The float32 twin's verify took 4 h 23 min on a 64-vCPU CPU,
+  reference included.
+
+### Limitations carried by these numbers
+
+- One run, one dataset, one seed; E2B only. E4B's chat template is E2B's byte
+  for byte, and no E4B run was made.
+- The int4 bundle is rounded to nearest: the GPTQ step `convert` runs for
+  `dynamic_wi4b32_afp32` ran on the CPU and did not finish in 1800 s, nor in 85
+  minutes when given four hours.
+- The reference ran on cuda for the tuned int8 rows and on the CPU for the
+  others; each manifest records its device.
+- Every argument in the dataset is a string, so no number went through the
+  runtime here, as in FunctionGemma's run.
 
 ## Structured output: JSON by a schema
 
