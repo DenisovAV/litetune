@@ -44,6 +44,14 @@ the 350M's template bytes, and `LiquidAI/LFM2-2.6B` at
 `36ed799f7024ef169ba92ffe184821835e15cc66` and `LiquidAI/LFM2-2.6B-Exp` at
 `2251c865342649ffb4a9f57d07ab2428bb552cf5` ship LFM2-700M's.
 
+`gemma-4-e2b-it-3e22461.chat_template.jinja` is `google/gemma-4-E2B-it`'s
+`chat_template.jinja` at `3e22461f65e89153144f8adb70e3b8c2cc9845a7` (Apache-2.0),
+byte for byte; `google/gemma-4-E4B-it` at `4ecc2ba63bcac23ba4a767fc87025b1450f84c9c`
+ships the same bytes. `litert-community-gemma-4-e2b-it-b3ca0d2.chat_template.jinja`
+is `litert-community/gemma-4-E2B-it-litert-lm`'s `chat_template.jinja` at
+`b3ca0d2f076785a8f4b2219ddbd2bdb99954eae1` (Apache-2.0), the template every Gemma 4
+bundle but a tool-path one carries; `test_gemma4_tools.py` checks both.
+
 The goldens are what LiteRT-LM's own `chat_template_test_runner.cc` compares
 `PromptTemplate::Apply` -- MiniJinja, after `EditTemplateForMinijinja` -- with,
 for `models/qwen3/chat_template.jinja`: `<name>.txt` with `enable_thinking`

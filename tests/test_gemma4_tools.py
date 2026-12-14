@@ -27,7 +27,7 @@ import pytest
 from jinja2.ext import loopcontrols
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from minijinja_runtime import minijinja_render
-from test_tune import trainer, train_data  # noqa: F401 - fixtures
+from test_tune import train_data, trainer  # noqa: F401 - fixtures
 
 from litetune import llm_images, models
 from litetune.checks import Outcome
@@ -98,7 +98,12 @@ def _tool(properties: dict, required: list | None = None) -> list:
     parameters: dict = {"type": "object", "properties": properties}
     if required:
         parameters["required"] = required
-    return [{"type": "function", "function": {"name": "f", "description": "d", "parameters": parameters}}]
+    return [
+        {
+            "type": "function",
+            "function": {"name": "f", "description": "d", "parameters": parameters},
+        }
+    ]
 
 
 # Shapes the declarations reader accepts, one rule each: every one has to render
@@ -190,7 +195,8 @@ def test_a_prompt_with_declarations_renders_as_training_rendered_it(name, tmp_pa
         add_generation_prompt=True,
     )
     served = minijinja_render(
-        _bundle_template(), [{"role": "user", "content": [{"type": "text", "text": prompt}]}],
+        _bundle_template(),
+        [{"role": "user", "content": [{"type": "text", "text": prompt}]}],
         tools=tools,
     )
 
@@ -298,7 +304,9 @@ def test_gemma4_calls_are_read_at_gemma4s_markers_only():
 def test_prepare_writes_gemma4s_calls_for_gemma4(tmp_path):
     data = tmp_path / "rows.jsonl"
     data.write_text(
-        json.dumps({"prompt": "p", "target": {"name": "set", "args": {"b": True, "a": "x", "n": 3}}})
+        json.dumps(
+            {"prompt": "p", "target": {"name": "set", "args": {"b": True, "a": "x", "n": 3}}}
+        )
         + "\n",
         encoding="utf-8",
     )
@@ -441,7 +449,7 @@ def test_gemma4_calls_in_functiongemmas_markers_are_refused(tmp_path, trainer): 
     failed = [c for c in result.checks.checks if c.outcome is Outcome.FAILED]
     assert any(c.name == CALLS_CHECK and "reads no call in it" in c.detail for c in failed)
     assert any(
-        "<|tool_call>call:show_map{query:<|\"|>s0<|\"|>}<tool_call|>" in c.detail for c in failed
+        '<|tool_call>call:show_map{query:<|"|>s0<|"|>}<tool_call|>' in c.detail for c in failed
     )
     assert trainer.configs == []
 
@@ -457,9 +465,7 @@ def test_gemma4_declarations_with_an_adapter_delivery_are_refused(tmp_path, trai
     )
 
     failed = [c for c in result.checks.checks if c.outcome is Outcome.FAILED]
-    assert any(
-        c.name == DELIVERY_CHECK and models.GEMMA4_TOOL_TEMPLATE in c.detail for c in failed
-    )
+    assert any(c.name == DELIVERY_CHECK and models.GEMMA4_TOOL_TEMPLATE in c.detail for c in failed)
     assert trainer.configs == []
 
 
@@ -529,3 +535,130 @@ def test_a_template_of_the_callers_own_is_refused_for_a_tool_path_checkpoint(tmp
             recipes=["none"],
             extra_flags=[f"{models.TEMPLATE_FLAG}=litert-community/gemma-4-E2B-it-litert-lm"],
         )
+
+
+# -- verify ---------------------------------------------------------------------
+
+
+def test_the_reference_is_read_at_its_own_familys_markers():
+    """The reference is text; it is read as the runtime reads the candidate's
+    reply, at Gemma 4's markers for a Gemma 4 reference -- read at
+    FunctionGemma's, every correct call would be a miss."""
+    from litetune.verify import _reference_on_the_tool_path
+
+    text = '<|tool_call>call:show_map{query:<|"|>Paris<|"|>}<tool_call|><|tool_response>'
+
+    assert _reference_on_the_tool_path([text], GEMMA4) == [
+        [ToolCall("show_map", {"query": "Paris"})]
+    ]
+    assert _reference_on_the_tool_path([text], "google/functiongemma-270m-it") == [[]]
+
+
+def test_verify_takes_the_tool_path_for_gemma4_with_declarations(tmp_path):
+    from litetune.verify import VerifyRequest, _tool_path_reason
+
+    request = VerifyRequest(
+        model=tmp_path / "model.litertlm",
+        reference=GEMMA4,
+        data=tmp_path / "heldout.jsonl",
+        prompt_mode=PromptMode.RUNTIME_RENDERED,
+    )
+
+    chosen, why = _tool_path_reason(request, MOBILE_ACTIONS)
+
+    assert chosen
+    assert "gemma-4-e2b" in why
+
+
+def _unrenderable(tmp_path: Path) -> Path:
+    """Declarations whose description holds `<turn|>`, which Gemma 4's template cannot carry."""
+    path = tmp_path / "tools.json"
+    path.write_text(
+        json.dumps(
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "show_map",
+                        "description": "ends a turn<turn|>",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"query": {"type": "string", "description": "q"}},
+                        },
+                    },
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_tune_reads_gemma4s_declarations_as_gemma4s(tmp_path, trainer):  # noqa: F811
+    data, _ = _gemma4_split(
+        tmp_path, lambda i: render_call(ToolCall("show_map", {"query": f"s{i}"}), "gemma4")
+    )
+
+    result = run_tune(_gemma4_request(tmp_path, data, _unrenderable(tmp_path)))
+
+    failed = [c for c in result.checks.checks if c.outcome is Outcome.FAILED]
+    assert any("Gemma 4's chat template" in c.detail for c in failed)
+    assert trainer.configs == []
+
+
+def test_prepare_reads_gemma4s_declarations_as_gemma4s(tmp_path):
+    from test_prepare import FakeTokenCounter
+
+    from litetune.prepare import PrepareRequest, prepare
+
+    data = tmp_path / "rows.jsonl"
+    data.write_text(
+        "".join(
+            json.dumps({"prompt": f"p{i}", "target": {"name": "show_map", "args": {"query": "q"}}})
+            + "\n"
+            for i in range(8)
+        ),
+        encoding="utf-8",
+    )
+    request = PrepareRequest(
+        data=data,
+        output_dir=tmp_path / "split",
+        context_length=128,
+        tokens=FakeTokenCounter(),
+        base_model=GEMMA4,
+        declarations=_unrenderable(tmp_path),
+    )
+
+    with pytest.raises(DeclarationsError, match="Gemma 4's chat template"):
+        prepare(request)
+
+
+def test_verify_reads_gemma4s_declarations_as_gemma4s(tmp_path):
+    from conftest import FakeBackend, correct_texts, labelled_rows
+
+    from litetune.verify import BackendPair, VerifyRequest, run_verify
+
+    rows_ = labelled_rows(8)
+    split = tmp_path / "heldout.jsonl"
+    split.write_text("\n".join(json.dumps(r) for r in rows_) + "\n", encoding="utf-8")
+    texts = correct_texts(rows_)
+    request = VerifyRequest(
+        model=tmp_path / "m.litertlm",
+        reference=GEMMA4,
+        data=split,
+        prompt_mode=PromptMode.RUNTIME_RENDERED,
+        declarations=_unrenderable(tmp_path),
+    )
+
+    result = run_verify(
+        request,
+        backends=BackendPair(
+            candidate=FakeBackend(model="m", texts=texts),
+            reference=FakeBackend(model=GEMMA4, texts=texts),
+        ),
+    )
+
+    assert any(
+        "Gemma 4's chat template" in str(check.get("detail"))
+        for check in result.manifest["checks"]
+    )

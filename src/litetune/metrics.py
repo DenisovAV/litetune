@@ -133,6 +133,8 @@ def call_format(name: str | None) -> CallFormat:
     tool path did: those read and wrote FunctionGemma's markers, and still do.
     """
     return CALL_FORMATS[name or FUNCTIONGEMMA_CALLS.name]
+
+
 _ESCAPE = "(?:" + "|".join(re.escape(s) for s in ESCAPE_SPELLINGS) + ")"
 _INTEGER = r"-?(?:0|[1-9][0-9]*)"
 _NUMBER = rf"(?:{_INTEGER}(?:\.[0-9]+|[eE][+-]?[0-9]+)?|-?\.[0-9]+)"

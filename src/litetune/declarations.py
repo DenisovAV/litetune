@@ -111,7 +111,8 @@ def read_declarations(path: Path, wire: str | None = None) -> tuple[list[Any], s
     if wire == "gemma4":
         for entry in ordered:
             _refuse_control_text(
-                entry["function"], f"{path}: tool {entry['function']['name']!r}",
+                entry["function"],
+                f"{path}: tool {entry['function']['name']!r}",
                 GEMMA4_DECLARATION_TEXT,
             )
     try:

@@ -190,10 +190,10 @@ NO_HEADROOM_MEASUREMENT = (
 
 ASSUMED_WIRE_FORMAT = (
     "structured targets were rendered in FunctionGemma's call format because no model was "
-    "named. That format is the only one this project has measured, and it is what this stage "
-    "has always assumed -- but a model of another family is trained to emit a spelling its own "
-    "runtime does not read, and nothing downstream can see it. Pass --base-model to have the "
-    "format read from the model instead of assumed."
+    "named. It is what this stage has always assumed -- but a model of another family is "
+    "trained to emit a spelling its own runtime does not read (Gemma 4's calls are spelled "
+    "otherwise), and nothing downstream can see it. Pass --base-model to have the format read "
+    "from the model instead of assumed."
 )
 
 
@@ -477,9 +477,7 @@ def render_call(call: ToolCall, wire: str | None = None) -> str:
             f"the tool name {call.name!r} is not one the runtime's call parser reads as a name "
             f"({NAME_RULE}), so no call to it can come back under that name"
         )
-    body = ",".join(
-        _render_argument(key, call.raw[key], fmt) for key in declared_order(call.args)
-    )
+    body = ",".join(_render_argument(key, call.raw[key], fmt) for key in declared_order(call.args))
     return f"{fmt.start}call:{call.name}{{{body}}}{fmt.end}"
 
 
@@ -861,9 +859,9 @@ def read_rows(path: Path, wire_format: WireFormat | None = None) -> list[Row]:
 
     `wire_format` is what the model's family records for its calls. `None` means
     the caller named no model, which is every call that predates `--base-model`;
-    those are rendered in FunctionGemma's format, the only one this project has
-    measured, and `prepare` records a limitation saying so, because refusing
-    them would refuse splits that work.
+    those are rendered in FunctionGemma's format, as they always were, and
+    `prepare` records a limitation saying so, because refusing them would refuse
+    splits that work.
     """
     return _rows_from(path, read_objects(path), wire_format)
 

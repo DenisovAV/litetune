@@ -1649,8 +1649,8 @@ _TOOL_PATH_REASON = (
 _GEMMA4_TOOL_PATH_REASON = (
     "Gemma 4's runtime renders tool declarations into the system turn of the prompt through the "
     "bundle's chat template, which LiteRT-LM hands the tools as given, and reads a call between "
-    "`<|tool_call>` and `<tool_call|>`, a string between `<|\"|>` markers and a number, a "
-    "boolean or a null bare: `<|tool_call>call:name{who:<|\"|>ann<|\"|>,n:3}<tool_call|>`, with "
+    '`<|tool_call>` and `<tool_call|>`, a string between `<|"|>` markers and a number, a '
+    'boolean or a null bare: `<|tool_call>call:name{who:<|"|>ann<|"|>,n:3}<tool_call|>`, with '
     "the parser FunctionGemma's calls are read with (LiteRT-LM v0.20.0, "
     "gemma4_data_processor.cc). A bundle of a checkpoint trained with declarations carries "
     f"LiteRT-LM v0.20.0's own Gemma 4 template ({GEMMA4_TOOL_TEMPLATE}), which renders the "
