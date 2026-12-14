@@ -695,3 +695,16 @@ def test_every_recorded_call_format_is_one_litetune_writes():
     recorded = {rules.wire_format for rules in models.RULES if rules.wire_format is not None}
 
     assert recorded == set(CALL_FORMATS)
+
+
+@pytest.mark.parametrize("text", ["<escape>", "<start_function_declaration>", "<end_of_turn>"])
+def test_functiongemmas_declaration_markers_are_text_to_gemma4(text, tmp_path):
+    """Each family refuses what its own template cannot carry, not the other's."""
+    path = tmp_path / "tools.json"
+    path.write_text(
+        json.dumps(_tool({"a": {"type": "string", "description": f"x{text}y"}})), encoding="utf-8"
+    )
+
+    read_declarations(path, "gemma4")
+    with pytest.raises(DeclarationsError):
+        read_declarations(path)

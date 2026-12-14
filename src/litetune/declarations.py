@@ -73,7 +73,8 @@ def read_declarations(path: Path, wire: str | None = None) -> tuple[list[Any], s
     does not carry what the runtime requires: see the module docstring. `wire`
     is the call format of the family the declarations are rendered for
     (`metrics.CALL_FORMATS`); Gemma 4's template writes them in markers of its
-    own, which a string in them then cannot carry (`GEMMA4_DECLARATION_TEXT`).
+    own, which a string in them then cannot carry (`GEMMA4_DECLARATION_TEXT`), in
+    place of FunctionGemma's (`DECLARATION_TEXT`), which Gemma 4's renders as text.
     """
     try:
         raw = Path(path).read_bytes()
@@ -107,14 +108,9 @@ def read_declarations(path: Path, wire: str | None = None) -> tuple[list[Any], s
         ) from exc
     _check(parsed, Path(path))
     ordered = _ordered(parsed)
-    _check_renderable(ordered, Path(path))
-    if wire == "gemma4":
-        for entry in ordered:
-            _refuse_control_text(
-                entry["function"],
-                f"{path}: tool {entry['function']['name']!r}",
-                GEMMA4_DECLARATION_TEXT,
-            )
+    _check_renderable(
+        ordered, Path(path), GEMMA4_DECLARATION_TEXT if wire == "gemma4" else DECLARATION_TEXT
+    )
     try:
         return ordered, content_digest(ordered)
     except UnicodeEncodeError as exc:
@@ -299,7 +295,7 @@ _WHY_ORDER = (
 )
 
 
-def _check_renderable(parsed: Any, path: Path) -> None:
+def _check_renderable(parsed: Any, path: Path, control: dict[str, str]) -> None:
     """Refuse what the runtime and the reference template render differently.
 
     Every rule is one measured difference, not a preference: see the module
@@ -309,7 +305,7 @@ def _check_renderable(parsed: Any, path: Path) -> None:
     for entry in parsed:
         function = entry["function"]
         where = f"{path}: tool {function['name']!r}"
-        _refuse_control_text(function, where)
+        _refuse_control_text(function, where, control)
         _refuse_extra_keys(set(function), {"name", "description", "parameters"}, where)
         if not isinstance(function.get("description"), str):
             raise DeclarationsError(

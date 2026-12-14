@@ -4723,7 +4723,9 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
         # `prepare` refuses these too; a split written by hand reaches this
         # stage without it, and would train calls the prompt never offers.
         try:
-            refuse_undeclared_tools(rows, request.data, request.declarations)
+            refuse_undeclared_tools(
+                rows, request.data, request.declarations, wire_format_for(request.model).name
+            )
         except PrepareError as exc:
             return _refused(
                 result,

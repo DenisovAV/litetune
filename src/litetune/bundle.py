@@ -1029,7 +1029,9 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
         and declarations_check.outcome is Outcome.PASSED
         and request.declarations is not None
     ):
-        shipped = _shipped_digest(request.declarations, not contract.runtime_renders_declarations)
+        shipped = _shipped_digest(
+            request.declarations, not contract.runtime_renders_declarations, contract.base_model
+        )
         if recorded is None:
             contract = replace(contract, declarations_sha256=shipped)
             result.limitation(NO_TRAINED_DECLARATIONS)
@@ -1306,7 +1308,7 @@ NO_TRAINED_DECLARATIONS = (
 )
 
 
-def _shipped_digest(source: Path, prerendered: bool) -> str:
+def _shipped_digest(source: Path, prerendered: bool, base_model: str) -> str:
     """The digest a contract records for `source`, as `tune` would record it.
 
     The file's bytes in `prerendered`, where the file ships as given and its
@@ -1317,7 +1319,7 @@ def _shipped_digest(source: Path, prerendered: bool) -> str:
         return hash_file(source)
     # Reached only once the declarations check passed, which in
     # `runtime_rendered` means `read_declarations` accepted this file.
-    return read_declarations(source)[1]
+    return read_declarations(source, wire_format_for(base_model).name)[1]
 
 
 def _digest_disagreement(request: BundleRequest, source: Path, name: str) -> Check | None:
@@ -1335,7 +1337,9 @@ def _digest_disagreement(request: BundleRequest, source: Path, name: str) -> Che
         return None
     prerendered = not request.contract.runtime_renders_declarations
     try:
-        digest: str | None = read_declarations(source)[1]
+        digest: str | None = read_declarations(
+            source, wire_format_for(request.contract.base_model).name
+        )[1]
     except DeclarationsError:
         digest = None
     if digest_matches(recorded, digest, source, prerendered):
