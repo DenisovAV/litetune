@@ -3292,7 +3292,9 @@ def _refused_for_an_unreadable_record(qwen_request, model: str) -> str:
     [
         # Refused before it is opened, on every platform.
         (_a_directory, ("is not a regular file: it is a directory",)),
-        (_a_link_going_nowhere, ("No such file or directory",)),
+        # The OS words a missing target its own way (POSIX "No such file or
+        # directory", Windows "cannot find the file specified"): only the refusal is pinned.
+        (_a_link_going_nowhere, ("litetune.json cannot be read",)),
         (_not_json, ("Expecting property name enclosed in double quotes",)),
         (_not_an_object, ("does not contain a JSON object",)),
     ],
