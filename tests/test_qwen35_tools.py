@@ -1463,3 +1463,149 @@ def test_a_long_field_gets_a_two_byte_length(monkeypatch):
     assert helpers["length_delimited"](15, long)[:3] == b"\x7a\xac\x02"
     assert _length_delimited(15, long) == helpers["length_delimited"](15, long)
     assert helpers["field_payloads"](helpers["length_delimited"](15, long), 15) == [long]
+
+
+# -- the float reference stops where the bundle does -------------------------------
+
+
+class _GenerationConfig:
+    """As much of `transformers.GenerationConfig` as `greedy_generation_config` reads."""
+
+    def __init__(self, **settings: Any) -> None:
+        self.__dict__.update(settings)
+
+    def to_json_string(self, use_diff: bool = True, ignore_metadata: bool = False) -> str:
+        return json.dumps(self.__dict__)
+
+    @classmethod
+    def _get_default_generation_params(cls) -> dict:
+        return {}
+
+
+def _run_reference_script(tmp_path, monkeypatch, stop_tokens, vocabulary) -> list:
+    """The reference's generation script on fakes of torch and transformers; returns the
+    end-of-sequence ids `generate` was called under."""
+    from litetune.evaluate import _HF_GENERATE_SCRIPT
+
+    seen: list = []
+
+    class Ids(list):
+        shape = (1, 1)
+
+    class Encoded(dict):
+        def to(self, device):
+            return self
+
+    class Tokenizer:
+        pad_token_id = 0
+        eos_token_id = 248044
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **k):
+            return messages[-1]["content"]
+
+        def __call__(self, text, return_tensors=None, add_special_tokens=True):
+            return Encoded({"input_ids": Ids([[5]])})
+
+        def encode(self, text, add_special_tokens=True):
+            return vocabulary[text]
+
+        def decode(self, ids, skip_special_tokens=False):
+            return "answer"
+
+    class Model:
+        def __init__(self):
+            self.generation_config = _GenerationConfig(eos_token_id=248044)
+
+        def eval(self):
+            return self
+
+        def to(self, device):
+            return self
+
+        def generate(self, **kwargs):
+            seen.append(self.generation_config.eos_token_id)
+            return [[5, 6]]
+
+    class NoGrad:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        types.SimpleNamespace(
+            float32="float32",
+            cuda=types.SimpleNamespace(is_available=lambda: False),
+            no_grad=NoGrad,
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        types.SimpleNamespace(
+            AutoTokenizer=types.SimpleNamespace(from_pretrained=lambda model: Tokenizer()),
+            AutoModelForCausalLM=types.SimpleNamespace(from_pretrained=lambda *a, **k: Model()),
+        ),
+    )
+    spec = tmp_path / "spec.json"
+    spec.write_text(
+        json.dumps(
+            {
+                "model": "org/m",
+                "prompts": ["hi"],
+                "runtime_rendered": True,
+                "tools": None,
+                "attn_implementation": "eager",
+                "max_tokens": 4,
+                **({"stop_tokens": stop_tokens} if stop_tokens is not None else {}),
+                "out": str(tmp_path / "out.jsonl"),
+                "run_report": str(tmp_path / "report.json"),
+            }
+        )
+    )
+    monkeypatch.setattr(sys, "argv", ["generate.py", str(spec)])
+    namespace: dict = {"__name__": "hf_script_under_test"}
+    exec(compile(_HF_GENERATE_SCRIPT, "hf_script_under_test", "exec"), namespace)  # noqa: S102
+    assert namespace["main"]() == 0
+    return seen
+
+
+def test_the_reference_also_stops_at_the_bundles_stop_token(tmp_path, monkeypatch):
+    # Qwen3.5-0.8B ends at <|endoftext|> (248044); every turn its template writes ends at
+    # <|im_end|> (248046), where the bundle stops.
+    seen = _run_reference_script(tmp_path, monkeypatch, ["<|im_end|>"], {"<|im_end|>": [248046]})
+
+    assert seen == [[248044, 248046]]
+
+
+def test_a_reference_with_no_stop_tokens_keeps_the_checkpoints_end(tmp_path, monkeypatch):
+    assert _run_reference_script(tmp_path, monkeypatch, None, {}) == [248044]
+
+
+def test_a_stop_token_the_tokenizer_splits_is_refused(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="2 tokens"):
+        _run_reference_script(tmp_path, monkeypatch, ["<|im_end|>"], {"<|im_end|>": [1, 2]})
+
+
+def test_verify_hands_the_reference_qwen35s_stop_token(tmp_path):
+    from litetune.evaluate import HuggingFaceBackend
+    from litetune.verify import VerifyRequest, build_backends
+
+    def pair(reference: str):
+        request = VerifyRequest(
+            model=tmp_path / "model.litertlm",
+            reference=reference,
+            data=tmp_path / "heldout.jsonl",
+            prompt_mode=PromptMode.RUNTIME_RENDERED,
+        )
+        return build_backends(request, TOOLS)
+
+    qwen35 = pair("Qwen/Qwen3.5-0.8B").reference
+    assert isinstance(qwen35, HuggingFaceBackend)
+    assert qwen35._spec_inputs(["p"])["stop_tokens"] == ["<|im_end|>"]
+    # A family whose checkpoint already ends its turns where its bundle stops sends none,
+    # and its spec, the reference cache's key, is what it was.
+    assert "stop_tokens" not in pair("ibm-granite/granite-4.2-3b").reference._spec_inputs(["p"])

@@ -3689,6 +3689,23 @@ def main() -> int:
             % (spec["model"], type(model).__name__)
         )
     model.generation_config, not_applied = greedy_generation_config(model.generation_config)
+    # Where the family's bundle stops beside the checkpoint's own end of sequence
+    # (`ModelRules.bundle_stop_tokens`): Qwen3.5-0.8B's ends at `<|endoftext|>` while its
+    # template ends every turn at `<|im_end|>`, and a reference that ran past it wrote further
+    # turns the runtime never does.
+    stops = spec.get("stop_tokens") or []
+    if stops:
+        eos = model.generation_config.eos_token_id
+        eos = [] if eos is None else [eos] if isinstance(eos, int) else list(eos)
+        for text in stops:
+            ids = tok.encode(text, add_special_tokens=False)
+            if len(ids) != 1:
+                raise ValueError(
+                    "the stop token %r is %d tokens in this tokenizer, not one" % (text, len(ids))
+                )
+            if ids[0] not in eos:
+                eos.append(ids[0])
+        model.generation_config.eos_token_id = eos
     device = generation_device(torch, spec.get("device"))
     model.to(device)
     # Structured, not only printed. The stderr line below is for a human
@@ -3802,6 +3819,10 @@ class HuggingFaceBackend:
     # What the chat template is handed as `enable_thinking`, where the family's
     # rule sets one (`models.ModelRules.enable_thinking`); `None` hands nothing.
     enable_thinking: bool | None = None
+    # Tokens the reference also stops at, beside the checkpoint's end of sequence: the ones
+    # the family's bundle stops at (`models.ModelRules.bundle_stop_tokens`). Empty for every
+    # family that sets none, whose spec and cache key stay what they were.
+    stop_tokens: tuple[str, ...] = ()
     # The float reference's attention. `verify` leaves it at eager whatever
     # training used: the choice is not saved with the checkpoint, and the
     # model under test runs the attention the export built.
@@ -4165,6 +4186,7 @@ class HuggingFaceBackend:
                 if self.enable_thinking is not None
                 else {}
             ),
+            **({"stop_tokens": list(self.stop_tokens)} if self.stop_tokens else {}),
             "attn_implementation": self.attn_implementation,
             **(
                 {

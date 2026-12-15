@@ -1215,6 +1215,7 @@ def build_backends(
             declared_prompt_mode=request.prompt_mode,
             declarations=rendered,
             enable_thinking=thinking,
+            stop_tokens=rules.bundle_stop_tokens if rules is not None else (),
             images=pictures.images if pictures is not None else None,
             template=template,
             vision_tokens=pictures.vision_tokens if pictures is not None else None,
