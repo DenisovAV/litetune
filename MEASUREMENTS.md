@@ -2915,15 +2915,17 @@ before its tool calls and nothing between a system message and the declarations,
 LiteRT-LM's Gemma 4 template does otherwise, so each bundle carries that template with those two
 turns edited to render as Bolt's (`models.BOLT_TOOL_TEMPLATE`; `convert` chose it from the
 training record). Every candidate ran on LiteRT-LM 0.20.0's CPU backend on a 64-vCPU Intel Xeon @
-2.80GHz, and every reference, the float checkpoint in transformers, on that machine's CPU. One run
-per row, 2026-12-15.
+2.80GHz, and its reference, the float checkpoint in transformers, on the same machine's CPU; the
+tuned rows ran on three such machines, whose references wrote the same text on all 640 rows. One
+run per row, 2026-12-15.
 
 | candidate | bytes | exact match | tool name | cost against its reference |
 |---|---|---|---|---|
 | Float reference, tuned | | 0.9391 ±0.0185 | | |
 | `dynamic_wi8_afp32` | 5,071,853,520 | 0.9375 ±0.0188 | 1.0000 | +0.0016 ±0.0031 *(unresolved, 1 discordant)* |
 | `weight_only_wf16_afp32` | 10,072,430,720 | PENDING | | |
-| float32 `.litertlm` (`none`) | 20,134,074,464 | PENDING | | |
+| float32 `.litertlm` (`none`) | 20,134,074,464 | 0.9391 ±0.0185 | 1.0000 | 0.0000 *(no discordant row)* |
+| `dynamic_wi4b32_afp32`, GPTQ | 2,840,467,600 | 0.9297 ±0.0198 | 1.0000 | **+0.0094** ±0.0075 *(resolved, 6 discordant)* |
 | Float reference, untuned base | | 0.9266 ±0.0202 | | |
 | base `dynamic_wi8_afp32` | 5,071,853,520 | 0.9187 ±0.0212 | 1.0000 | +0.0078 ±0.0081 *(unresolved, 7 discordant)* |
 
@@ -2932,9 +2934,12 @@ included. Every reply held exactly one call and every tool name was right; every
 arguments, `show_map`'s `query` most often (27 of the tuned int8 bundle's 40 misses). The base
 bundle was converted with the same packaged template, so it is asked the same prompt. As on Gemma
 4, the bundle carries a Hugging Face tokenizer, and `verify` reported the grammar-on mode as not
-measured on every run. int4 was not converted: GPTQ int4 of a Gemma 4 E2B text checkpoint is
-refused by `convert`'s bundle check on this version
-([NVIDIA Nemotron 3.5 Bolt E2B and E4B](#nvidia-nemotron-35-bolt-e2b-and-e4b)).
+measured on every run. The int4 bundle is `convert --recipe int4` on litetune with #190: 276
+of its 277 weights computed by GPTQ on 256 rows of the training split, Gemma 4's
+`per_layer_model_projection` rounded to nearest; it was verified on a second 64-vCPU machine of
+the same type, whose float reference wrote the same text as the first's on all 640 rows. Against
+the float32 bundle it differs by the same +0.0094 ±0.0075 *(resolved, 6 discordant)*, and against
+the int8 one by +0.0078 ±0.0068 *(resolved, 5 discordant)*.
 
 ## LFM2 and LFM2.5 through the runtime's tool path
 
