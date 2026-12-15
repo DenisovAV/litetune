@@ -133,8 +133,8 @@ LiteRT-LM's writes a newline. So a Bolt checkpoint trained with `--declarations`
 converted with LiteRT-LM's Gemma 4 template edited for those two turns, which renders
 the declarations, a call, a tool's response and the turns after it as Bolt's own does,
 but for a null value in a conversation's history, which it writes `none` where Bolt's
-writes `null`; the rest is as for Gemma 4. Bolt E4B's chat template is E2B's byte for byte; only E2B
-has been measured
+writes `null`; the rest is as for Gemma 4. Bolt E4B's chat template is E2B's byte for byte; E2B was measured at
+fp32, int8 and int4, and E4B at int8
 ([MEASUREMENTS.md](../MEASUREMENTS.md#nemotron-35-bolt-e2b-through-the-runtimes-tool-path)).
 Gemma 4's repository ships no `tokenizer.model`, so its bundle carries a Hugging Face
 tokenizer, and LiteRT-LM 0.20.0 as its default build compiles it (the PyPI wheel `verify`
