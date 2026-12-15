@@ -341,6 +341,30 @@ rather than as a LoRA file, and its bundle carries a Hugging Face tokenizer
 it without its tool-call grammar even where an app turns constrained decoding
 on ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 
+**Qwen 3.5's tool calls through the runtime** need LiteRT-LM 0.19.0 or later: its
+bundle is typed `generic_model`, whose reader returns calls only from the
+`tool_call_config` `convert litertlm` writes into the bundle's metadata, and an older
+runtime does not read that field and hands every call back as text. The reader has no
+grammar, so an app that turns constrained decoding on gets unconstrained decoding. A
+value comes back as the text the model wrote, trimmed of whitespace at both ends,
+where its property is declared `string`, and read as JSON otherwise. A checkpoint trained with tool declarations ships merged. The tool path is
+recorded for Qwen3.5-0.8B, which was measured, and -2B, whose chat template is the
+0.8B's byte for byte; the other sizes record no call format.
+
+## Granite 4.2
+
+One rule claims `ibm-granite/granite-4.2-3b` and checkpoints tuned from it; Granite
+4.1's rule is its own. The 8B ships the 3B's chat template byte for byte but has not
+been run, so it is not claimed, and neither are the GGUF, FP8, MXFP4, NVFP4 and MLX
+builds or litert-community's bundle. The bundle carries LiteRT-LM's Granite 4.2 chat
+template, which renders single turns as the checkpoint's own does. **Granite 4.2 is
+trained and measured with thinking off**: its template opens a think block unless
+`enable_thinking` is false, and litetune hands it false in training and asks the
+runtime for the same in `verify`, so an application has to ask for it too (LiteRT-LM's
+`ThinkingConfig`); with thinking on, the model is served a prompt it was not trained on.
+Its tool calls need LiteRT-LM 0.19.0 or later and have no grammar, as Qwen 3.5's. LoRA
+files and `convert onnx` are refused for it, as for Granite 4.1.
+
 ## NVIDIA Nemotron 3.5 Bolt
 
 Two rules claim `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` and `-E4B-BF16`, NVIDIA's

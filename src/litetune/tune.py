@@ -89,7 +89,13 @@ from litetune.llm_images import (
     is_image_model,
     split_media,
 )
-from litetune.metrics import START_CALL, ToolCall, runtime_calls, text_after_the_calls
+from litetune.metrics import (
+    START_CALL,
+    ToolCall,
+    call_format,
+    runtime_calls,
+    text_after_the_calls,
+)
 from litetune.models import (
     PROVENANCE_NAME,
     identify,
@@ -388,8 +394,19 @@ def _refuse_calls_the_runtime_would_not_read(
     wire = wire_format_for(request.model)
     if mode is not PromptMode.RUNTIME_RENDERED or not wire.known:
         return None
+    # A format whose runtime types a value by the declarations (`regex`) is read
+    # with them. Without readable ones this check waits for the refusal that says
+    # so (`_refuse_calls_without_declarations`, the declarations check below).
+    tools: list | None = None
+    if call_format(wire.name).syntax == "regex":
+        if request.declarations is None:
+            return None
+        try:
+            tools = read_declarations(request.declarations, wire.name)[0]
+        except DeclarationsError:
+            return None
     for row in rows:
-        calls = runtime_calls(row.completion, wire.name)
+        calls = runtime_calls(row.completion, wire.name, tools)
         if not isinstance(row.target, ToolCall):
             if calls == []:
                 continue
@@ -434,6 +451,12 @@ def _refuse_calls_the_runtime_would_not_read(
             observed={"data": str(request.data), "line": row.lineno},
         )
     return None
+
+
+def _rule_thinking(model: str) -> bool | None:
+    """The `enable_thinking` the family's rule renders and serves with, or `None`."""
+    rules = models.identify(model)
+    return rules.enable_thinking if rules is not None else None
 
 
 def bundle_template_repo(model: str) -> str | None:
@@ -1291,7 +1314,9 @@ def call_terminator(tok, runtime_rendered, probe):
     return {"ids": list(ids), "source": "chat_template_call", "text": tok.decode(ids)}
 
 
-def build_examples(tok, rows, max_seq_length, runtime_rendered, tools=None, call_probe=None):
+def build_examples(
+    tok, rows, max_seq_length, runtime_rendered, tools=None, call_probe=None, enable_thinking=None
+):
     """One (input_ids, labels) pair per row, with the prompt masked out."""
     examples = []
     supervised = 0
@@ -1305,7 +1330,9 @@ def build_examples(tok, rows, max_seq_length, runtime_rendered, tools=None, call
         else None
     )
     for row in rows:
-        prompt_text, add_special = render_prompt(tok, row["prompt"], runtime_rendered, tools)
+        prompt_text, add_special = render_prompt(
+            tok, row["prompt"], runtime_rendered, tools, enable_thinking
+        )
         prompt_ids = tok(prompt_text, add_special_tokens=add_special)["input_ids"]
         completion_ids = tok(row["completion"], add_special_tokens=False)["input_ids"]
         ending = call["ids"] if call is not None and is_call_row(row) else terminator
@@ -2323,7 +2350,7 @@ def main() -> int:
     else:
         examples, supervised, total, terminator = build_examples(
             tok, rows, spec["max_seq_length"], runtime_rendered, spec.get("tools"),
-            spec.get("call_probe"),
+            spec.get("call_probe"), spec.get("enable_thinking"),
         )
 
     model = AutoModelForCausalLM.from_pretrained(
@@ -3432,6 +3459,15 @@ class TuneRequest:
                 if wire_format_for(self.model).known
                 and decision is not None
                 and decision.mode is PromptMode.RUNTIME_RENDERED
+                else None
+            ),
+            # What the chat template is handed as `enable_thinking` when it renders
+            # a prompt, where the family's rule sets one (`ModelRules.enable_thinking`):
+            # the serving runtime is asked for the same. Only in `runtime_rendered`,
+            # where the template renders the prompt at all.
+            "enable_thinking": (
+                _rule_thinking(self.model)
+                if decision is not None and decision.mode is PromptMode.RUNTIME_RENDERED
                 else None
             ),
             "model_dir": str(self.model_dir),

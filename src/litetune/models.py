@@ -407,6 +407,25 @@ class ModelRules:
     # tool path was measured with -- and every other checkpoint of the rule records
     # no call format (`wire_format_for`, `_UNMEASURED_TEMPLATE`).
     tool_path_patterns: tuple[str, ...] = ()
+    # The call format (`metrics.CALL_FORMATS`) whose fences and regexes a bundle of
+    # this family has to carry as its LlmMetadata's `tool_call_config`, which
+    # `convert litertlm` writes after the export (`export.repack_bundle`) and
+    # refuses a bundle without: a bundle typed `generic_model` reads a reply's calls
+    # only with one. `None` where the family's bundle needs none.
+    bundle_call_config: str | None = None
+    bundle_call_config_reason: str = ""
+    # What the chat template is handed as `enable_thinking` wherever it renders a
+    # prompt -- training, the float reference, the rendering check -- and what
+    # `verify` asks the runtime's conversation for (its `ThinkingConfig`), so what is
+    # trained and measured is the prompt an application gets by asking for the same.
+    # `None` hands the template nothing and leaves its own default.
+    enable_thinking: bool | None = None
+    enable_thinking_reason: str = ""
+    # Stop tokens, by their text, a bundle of this family has to name: `convert litertlm`
+    # adds each the exporter left out to its LlmMetadata after the export
+    # (`export.repack_bundle`) and refuses a bundle without them.
+    bundle_stop_tokens: tuple[str, ...] = ()
+    bundle_stop_tokens_reason: str = ""
 
     # Whether this rule's patterns may be satisfied by the *path*. `hint_for`
     # merges the model string and the config values into one text, so by default
@@ -535,9 +554,17 @@ class ModelRules:
                     ("tool_path_template", self.tool_path_template),
                     ("bundle_model_type", self.bundle_model_type),
                     ("tool_path_model_type", self.tool_path_model_type),
+                    ("bundle_call_config", self.bundle_call_config),
+                    ("bundle_stop_tokens", list(self.bundle_stop_tokens)),
                 )
                 if value
             },
+            # False is a setting, not an absence: said wherever a rule sets it.
+            **(
+                {"enable_thinking": self.enable_thinking}
+                if self.enable_thinking is not None
+                else {}
+            ),
         }
 
 
@@ -981,6 +1008,17 @@ LFM2_THINK_CANONICAL_TEMPLATE = "litert-lm-v0.20.0-lfm2-think-litetune.jinja"
 """`LFM2_CANONICAL_TEMPLATE`'s upstream file with `CANONICAL_EDITS`' edit: the
 generation prompt opens a think block, as LFM2.5-2.6B's own template does."""
 
+GRANITE42_CANONICAL_TEMPLATE = "litert-lm-03c9acd-granite4_2.jinja"
+"""LiteRT-LM's `models/granite4_2/chat_template.jinja` at commit 03c9acd6, unchanged.
+
+From LiteRT-LM's main branch: no release (v0.20.2 the latest) carries a Granite
+template; it first appears in 0.21.0-nightly.20261207. It
+renders every single-turn case `template_checks` holds as ibm-granite/granite-4.2-3b's
+own does (tests/test_granite42_tools.py), declarations included, and reads a
+conversation's messages as lists of parts, where the checkpoint's own prints a list
+of parts as a string.
+"""
+
 # sha256 of each packaged canonical template's text after its provenance
 # comment: the upstream file the comment names by path and git blob, byte for
 # byte or with the edits `CANONICAL_EDITS` lists for it.
@@ -999,6 +1037,9 @@ CANONICAL_TEMPLATES = {
     GEMMA4_TOOL_TEMPLATE: "c159efc75dd6a36b0298db251b8b76ad79a9ae7dad4c589847d44e991079afb6",
     QWEN25_TOOL_TEMPLATE: "b4a05ffe75395b05cd2c3e240507c1ac5ab7caf560daea4ab0ef7bc3fa9d1d28",
     BOLT_TOOL_TEMPLATE: "17774f52800fb3935ecbbb507d60089ac8fd4dbd42ccee655368b9d702b88f47",
+    GRANITE42_CANONICAL_TEMPLATE: (
+        "42152d605b51c87eff92a29aaa574392ccba418d7573abe4e6c24e39cb3c6def"
+    ),
 }
 
 # The edits that make a packaged LFM template write a conversation's tool history as
@@ -1353,6 +1394,15 @@ CANONICAL_UPSTREAM: dict[str, dict[str, str]] = {
             "(chat_template.jinja; tests/fixtures/qwen3.5-0.8b-2fc0636.chat_template.jinja)"
         ),
     },
+    # Read from the Hub on 2026-12-15: ibm-granite/granite-4.2-3b at 4e9c275 and
+    # -8b at a704214 ship these bytes as chat_template.jinja, and no `chat_template`
+    # in tokenizer_config.json.
+    GRANITE42_CANONICAL_TEMPLATE: {
+        "f0ba43f79b3cabca5e5a7584c77aec92f49feae45cdf7779c87d9fc54cd90258": (
+            "ibm-granite/granite-4.2-3b's own at 4e9c275e (chat_template.jinja; "
+            "tests/fixtures/granite-4.2-3b-4e9c275.chat_template.jinja)"
+        ),
+    },
     # Read from the Hub on 2026-12-10: LiquidAI/LFM2.5-350M at 9921cd4d and
     # LiquidAI/LFM2.5-1.2B-Instruct at b9d816ab ship the same chat_template.jinja,
     # and no `chat_template` in tokenizer_config.json. Read on 2026-12-13:
@@ -1485,6 +1535,57 @@ _GRANITE_TEMPLATE_REASON = (
     "parts. granite-4.1-3b's chat template reads such a list itself, but joins its text "
     "parts with a newline, so a message the runtime hands over in more than one part renders "
     "otherwise than the one string training rendered. " + _COMPOSED_SAID
+)
+
+
+# Sourced: the fixtures `granite-4.2-3b-4e9c275.chat_template.jinja` and
+# `litert-lm-03c9acd-granite4_2.chat_template.jinja`, rendered in
+# tests/test_granite42_tools.py.
+_GRANITE42_TEMPLATE_REASON = (
+    "LiteRT-LM from 0.18.0 hands a bundle's template each message's content as a list of "
+    "parts, and granite-4.2-3b's own chat template prints such a list as a string. LiteRT-LM "
+    f"publishes its own Granite 4.2 template ({GRANITE42_CANONICAL_TEMPLATE}), which reads the "
+    "parts and renders single turns as the checkpoint's own renders the string, declarations "
+    "included. "
+) + _COMPOSED_SAID
+
+# Sourced: the checkpoint's own template opens a think block in the generation prompt
+# unless `enable_thinking` is false, when it writes the closed pair `<think></think>`,
+# and LiteRT-LM's does the same (`enable_thinking | default(true)`).
+_GRANITE42_THINKING_REASON = (
+    "Granite 4.2 thinks by default: its chat template, the checkpoint's own and LiteRT-LM's, "
+    "opens a think block in the generation prompt unless enable_thinking is false, when it "
+    "writes the closed pair <think></think>. litetune trains and measures it with thinking "
+    "off, the prompt ending <think></think>, and an application has to ask for the same "
+    "(enable_thinking false, LiteRT-LM's ThinkingConfig): with thinking on the model is "
+    "served a prompt it was not trained on"
+)
+
+# Sourced from LiteRT-LM: its Granite 4.2 metadata (`models/granite4_2/LlmMetadataProto.pbtext`
+# at 03c9acd6) carries the Qwen 3.5 tool_call_config field for field, which the generic
+# reader reads (`_QWEN35_TOOL_PATH_REASON`). The checkpoint's own template writes a call
+# in that format, a newline after `</tool_call>`, and invites reasoning before a call
+# ("optional reasoning ... BEFORE the function call"); one probe of litert-community's
+# int4 bundle wrote a sentence before the call (lora_project/measurements/
+# 2026-12-15-tool-formats-4families/logs/v020_g42-tcc_tool_probe_own_off.log), which the
+# runtime hands over as the reply's text.
+_GRANITE42_TOOL_PATH_REASON = (
+    "Granite 4.2's runtime renders tool declarations into the system turn of the prompt "
+    "through the bundle's chat template, which LiteRT-LM hands the tools as given, and reads a "
+    "call between `<tool_call>` and `</tool_call>` with the regexes Qwen 3.5's are read with: "
+    "a value handed over as written where its property is declared string and read as JSON "
+    "otherwise, and text before the call handed over as the reply's text (LiteRT-LM, "
+    "generic_data_processor.cc, parser_utils.cc). It does so only in a bundle whose metadata "
+    "carries that tool_call_config, which litetune writes into the bundle, and only on "
+    "LiteRT-LM 0.19.0 or later. The runtime has no grammar for it: with constrained decoding "
+    "on, it decodes unconstrained. Trained and measured with thinking off. Measured on "
+    "granite-4.2-3b (MEASUREMENTS.md)"
+)
+
+_GRANITE42_CALL_CONFIG_REASON = (
+    "the exporter litetune pins writes a Granite bundle with no tool_call_config, and "
+    "LiteRT-LM then returns a call as text; litetune writes LiteRT-LM's own Granite 4.2 config, "
+    "Qwen 3.5's field for field, into the bundle's metadata after the export"
 )
 
 
@@ -1744,6 +1845,65 @@ _LFM2_GPU_COMPOSITES_REFUSED = (
     "the device buffers the in-place composites' state inputs need ('kGpuOptimizedInplace "
     "skipped binding input state tensor'; LFM2.5-350M, Apple M5 Pro). Without them the same "
     "export ran on that GPU"
+)
+
+# After a Qwen 3.5 name, what may follow it: a Hub snapshot's folder, and a local
+# checkpoint's config values (`-qwen3-5-...`); anything else, a -Base build among them,
+# is not the checkpoint whose template was read.
+_QWEN35_TAIL = r"(?:-snapshots-[0-9a-f]{40})?(?:$|-qwen3-5\b)"
+
+# Sourced from LiteRT-LM v0.20.2: a bundle typed `generic_model` gets
+# `GenericDataProcessor`, which returns a reply as text unless the bundle's
+# LlmMetadata carries a `tool_call_config` (`generic_data_processor.cc`,
+# `ToMessageImpl`), and then cuts it at the config's fences and reads each block with
+# its regexes (`parser_utils.cc`, `ParseRegexExpression`); a value whose property is
+# declared `string` is handed over as read, any other read as JSON where it parses
+# (`IsStringParameter`). It does not override `FormatTools`, so the bundle's chat
+# template renders the declarations as given, and it has no `CreateConstraint`, so a
+# conversation opened with constrained decoding decodes unconstrained. The field is
+# new in 0.19.0 (`models/qwen3_5/LlmMetadataProto.pbtext`: "Function calling support
+# is added in 0.19.0"), and an older runtime does not read it.
+_QWEN35_TOOL_PATH_REASON = (
+    "Qwen 3.5's runtime renders tool declarations into the system turn of the prompt through "
+    "the bundle's chat template, which LiteRT-LM hands the tools as given, and reads a call "
+    "between `<tool_call>` and `</tool_call>` with two regexes: "
+    "`<tool_call>` `<function=name>` `<parameter=who>` `ann` `</parameter>` `</function>` "
+    "`</tool_call>`, one to a line, a value handed over as written where its property is "
+    "declared string and read as JSON otherwise (LiteRT-LM v0.20.2, generic_data_processor.cc, "
+    "parser_utils.cc). "
+    "It does so only in a bundle whose metadata carries that tool_call_config, which litetune "
+    "writes into the bundle, and only on LiteRT-LM 0.19.0 or later. The runtime has no grammar "
+    "for it: with constrained decoding on, it decodes unconstrained. Measured on Qwen3.5-0.8B "
+    "(MEASUREMENTS.md); recorded too for Qwen3.5-2B, whose chat template is the 0.8B's byte "
+    "for byte; no other Qwen 3.5 checkpoint records one"
+)
+
+# Sourced: litert-torch-nightly 0.10.0.dev20260926's `build_llm_metadata` writes a
+# Qwen 3.5 bundle `generic_model` with no `tool_call_config` -- the builder it pins,
+# litert-lm-builder 0.18.0, has no such field (`llm_metadata.proto`) -- and LiteRT-LM
+# 0.20.1 then handed back `<tool_call>\n<function=get_weather>...` as text with no
+# `tool_calls`; with LiteRT-LM v0.20.2's own Qwen 3.5 config added to the same bundle
+# it parsed the call (lora_project/measurements/2026-12-15-qwen35-tools/).
+# A newer litert-torch's `qwen3_5` metadata override types the bundle `qwen3`, whose
+# reader parses JSON calls, not these.
+# Sourced: Qwen/Qwen3.5-0.8B at 2fc0636 ships no generation_config.json, its config.json
+# names eos_token_id 248044 (`<|endoftext|>`) and its tokenizer_config.json eos_token
+# `<|im_end|>`, which ends every turn its chat template writes. The pinned exporter wrote
+# a stop token of 248044 alone (the untuned base's int8 bundle, 2026-12-15), and on
+# LiteRT-LM 0.20.0 that bundle went on past `<|im_end|>` into further turns, which the
+# runtime then read calls from (lora_project/measurements/2026-12-15-qwen35-tools/).
+# LiteRT-LM's own `models/qwen3_5/LlmMetadataProto.pbtext` names `<|im_end|>`.
+_QWEN35_STOP_REASON = (
+    "the checkpoint ships no generation_config.json and its config.json names <|endoftext|> as "
+    "its end, so the exporter litetune pins writes that stop token alone, while every turn its "
+    "chat template writes ends at <|im_end|>; without it the runtime runs on past the end of a "
+    "turn"
+)
+
+_QWEN35_CALL_CONFIG_REASON = (
+    "the exporter litetune pins writes a Qwen 3.5 bundle with no tool_call_config, and "
+    "LiteRT-LM then returns a call as text; litetune writes LiteRT-LM's own Qwen 3.5 config "
+    "into the bundle's metadata after the export"
 )
 
 # After a name, what may follow it: a Hub snapshot's folder, and a local
@@ -2186,6 +2346,22 @@ RULES: tuple[ModelRules, ...] = (
         engine_per_prompt_reason=_ENGINE_PER_PROMPT_REASON,
         decision_twin_tolerance=5e-2,
         decision_twin_tolerance_reason=_QWEN35_TWIN_REASON,
+        # The tool path: the 0.8B, measured, and the 2B, whose chat_template.jinja is
+        # the 0.8B's bytes (read from the Hub 2026-12-15: Qwen/Qwen3.5-2B at 15852e8,
+        # sha256 273d8e0e...). The 4B's and 9B's are other bytes, so neither is claimed.
+        # Its bundle carries the rule's own canonical template, which renders the
+        # declarations as the checkpoint's own does (tests/test_qwen35_tools.py).
+        renders_declarations=True,
+        wire_format="qwen35",
+        tool_path_reason=_QWEN35_TOOL_PATH_REASON,
+        tool_path_template=QWEN35_CANONICAL_TEMPLATE,
+        tool_path_patterns=(r"qwen-?3-5-(?:0-8b|2b)" + _QWEN35_TAIL,),
+        bundle_call_config="qwen35",
+        bundle_call_config_reason=_QWEN35_CALL_CONFIG_REASON,
+        # The exporter's own case, which LiteRT-LM reads the config in.
+        tool_path_model_type="generic_model",
+        bundle_stop_tokens=("<|im_end|>",),
+        bundle_stop_tokens_reason=_QWEN35_STOP_REASON,
     ),
     ModelRules(
         family="qwen-3",
@@ -2403,6 +2579,46 @@ RULES: tuple[ModelRules, ...] = (
                 reason=_GRANITE_TEMPLATE_REASON,
             ),
         ),
+    ),
+    ModelRules(
+        family="granite-4.2",
+        lora_container_reason=_NO_CONTAINER_GRANITE,
+        # A rule of its own, not granite-4.1's widened: config.json at 4e9c275
+        # declares the same `model_type: "granite"` and `GraniteForCausalLM`, but
+        # untied embeddings, every multiplier but attention's 1, a BOS of its own
+        # (`<s>`, 100283, which its GPT2 tokenizer does not prepend and its template
+        # does not print), and a chat template of another format, which thinks by
+        # default and has a tool channel. The pinned exporter packs it
+        # `generic_model`, as 4.1. The template is LiteRT-LM's own
+        # (`GRANITE42_CANONICAL_TEMPLATE`), chosen only where it renders single
+        # turns as the checkpoint's own: see `_GRANITE42_TEMPLATE_REASON`.
+        #
+        # By size and with granite-4.1's tail: the 3B is the one size run here, and
+        # a bare `granite-?4-2-3b` would also claim -GGUF, -fp8, -mxfp4, -nvfp4 and
+        # -mlx builds and litert-community/granite-4.2-3b, none of them this
+        # checkpoint. The 8B ships the 3B's chat template byte for byte, but has
+        # not been run, so it is not claimed.
+        patterns=(
+            r"(?<!litert-community-)granite-?4-2-3b(?:-snapshots-[0-9a-f]{40})?(?:$|-granite\b)",
+        ),
+        repack_guard=True,
+        required_flags=(
+            RequiredFlag(
+                name=TEMPLATE_FLAG,
+                value=CANONICAL_OR_COMPOSED_TEMPLATE,
+                reason=_GRANITE42_TEMPLATE_REASON,
+            ),
+        ),
+        canonical_template=GRANITE42_CANONICAL_TEMPLATE,
+        enable_thinking=False,
+        enable_thinking_reason=_GRANITE42_THINKING_REASON,
+        renders_declarations=True,
+        wire_format="granite42",
+        tool_path_reason=_GRANITE42_TOOL_PATH_REASON,
+        tool_path_template=GRANITE42_CANONICAL_TEMPLATE,
+        bundle_call_config="granite42",
+        bundle_call_config_reason=_GRANITE42_CALL_CONFIG_REASON,
+        tool_path_model_type="generic_model",
     ),
     ModelRules(
         family="minicpm5",
@@ -3293,6 +3509,16 @@ def plan_export(
         notes.append(
             f"the bundle is typed {rules.bundle_model_type} after the export: "
             f"{rules.bundle_model_type_reason}"
+        )
+    if rules.bundle_stop_tokens:
+        notes.append(
+            f"the bundle names {', '.join(rules.bundle_stop_tokens)} as a stop token after the "
+            f"export: {rules.bundle_stop_tokens_reason}"
+        )
+    if rules.bundle_call_config:
+        notes.append(
+            "the bundle's tool_call_config is written after the export: "
+            f"{rules.bundle_call_config_reason}"
         )
 
     recommendations: list[str] = []

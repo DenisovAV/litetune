@@ -225,6 +225,7 @@ def test_only_a_multimodal_family_scopes_lora_at_all():
         "gemma-4-e2b",
         "gemma-4-e4b",
         "granite-4.1",
+        "granite-4.2",
         "lfm2",
         "lfm2.5",
         "lfm2.5-2.6b",
@@ -418,9 +419,10 @@ def test_no_checkpoints_template_ships_in_the_package():
     carries litetune's block, FunctionGemma's template and LiteRT-LM's Qwen 3,
     MiniCPM5, Qwen 3.5 and LFM2 templates, MiniCPM5's, Qwen 3.5's and two of LFM2's
     edited (`CANONICAL_EDITS`), which their rules hand over only when they render
-    single turns as the checkpoint's own does, and LiteRT-LM's Gemma 4 E2B/E4B template,
+    single turns as the checkpoint's own does, LiteRT-LM's Gemma 4 E2B/E4B template,
     as it is and edited for Nemotron 3.5 Bolt, and its Qwen 2.5 template edited, which a
-    checkpoint trained with tool declarations is converted with."""
+    checkpoint trained with tool declarations is converted with, and LiteRT-LM's Granite 4.2
+    template, unchanged."""
     templates = Path(models.packaged_template(models.TEXT_PARTS_BLOCK)).parent
     assert sorted(p.name for p in templates.iterdir()) == sorted(
         [
@@ -428,6 +430,7 @@ def test_no_checkpoints_template_ships_in_the_package():
             models.BOLT_TOOL_TEMPLATE,
             models.GEMMA4_TOOL_TEMPLATE,
             models.QWEN25_TOOL_TEMPLATE,
+            models.GRANITE42_CANONICAL_TEMPLATE,
             models.LFM2_CANONICAL_TEMPLATE,
             models.LFM2_THINK_CANONICAL_TEMPLATE,
             models.LFM2_TOOL_LIST_CANONICAL_TEMPLATE,

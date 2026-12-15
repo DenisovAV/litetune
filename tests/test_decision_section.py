@@ -111,6 +111,15 @@ def pack(toml_path, output_path, jinja_prompt_template_path=None):
     return str(output_path)
 """
 
+# The builder's names for its section types, as far as the scripts ask: the toy's are
+# its own strings, none of them a type the real builder names, so no section reads as an
+# LlmMetadataProto and no tool_call_config is looked for in the toy's text metadata.
+TOY_CORE = """
+
+def any_section_data_type_to_string(kind):
+    raise ValueError(kind)
+"""
+
 TOY_PEEK = r"""
 import json
 import struct
@@ -128,6 +137,9 @@ class _Object:
 
     def BeginOffset(self):
         return self.s["begin"]
+
+    def DataType(self):
+        return self.s.get("type")
 
     def EndOffset(self):
         return self.s["end"]
@@ -195,7 +207,7 @@ def toy(tmp_path):
     (package / "__init__.py").write_text("")
     (package / "litertlm_builder.py").write_text(TOY_BUILDER, encoding="utf-8")
     (package / "litertlm_peek.py").write_text(TOY_PEEK, encoding="utf-8")
-    (package / "litertlm_core.py").write_text("HEADER_END_LOCATION_BYTE_OFFSET = 24\n")
+    (package / "litertlm_core.py").write_text("HEADER_END_LOCATION_BYTE_OFFSET = 24\n" + TOY_CORE)
     source = tmp_path / "source"
     source.mkdir()
     (source / "meta.pbtext").write_bytes(b'jinja_prompt_template: "t"\n')
@@ -1452,7 +1464,7 @@ def test_the_script_reads_the_header_end_where_the_builders_constant_says(toy):
     # The toy's bytes 16..24 are zero, so a script that reads where the builder
     # says reads a header end of 0; one that reads a literal 24 reads `real`.
     (shim / "litert_lm_builder" / "litertlm_core.py").write_text(
-        "HEADER_END_LOCATION_BYTE_OFFSET = 16\n"
+        "HEADER_END_LOCATION_BYTE_OFFSET = 16\n" + TOY_CORE
     )
 
     written = write_section(bundle, PAYLOAD, env=ShimEnv(shim))

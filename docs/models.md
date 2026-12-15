@@ -37,6 +37,7 @@ with that checkpoint's conversion cost; the nineteen are listed under
 | Qwen 3.5 | [0.8B and 2B][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | no | no | no |
 | MiniCPM5 1B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | yes | no | no |
 | Granite 4.1 3B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no | no | no |
+| Granite 4.2 3B | [yes][measurements/qwen35-and-granite-42-through-the-runtimes-tool-path] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no | no | no |
 | LFM2.5 230M | [yes][measurements/more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b] | yes | yes | attention only | no | no | no |
 | LFM2.5 350M | [yes][measurements/liquidai-lfm25] | yes | yes | attention only | no | no | no |
 | LFM2.5 1.2B Instruct | no | yes | yes | attention only | no | no | no |
@@ -61,14 +62,16 @@ with that checkpoint's conversion cost; the nineteen are listed under
   FunctionGemma, Gemma 4 E2B and Gemma 4 E4B, whose chat template is E2B's byte
   for byte, Nemotron 3.5 Bolt E2B and E4B, whose E4B template is Bolt E2B's byte for
   byte, LFM2.5-350M, -1.2B-Instruct and -1.2B-Thinking, and LFM2-700M, -2.6B and
-  -2.6B-Exp, whose chat templates are LFM2.5-350M's and LFM2-700M's byte for byte, and
+  -2.6B-Exp, whose chat templates are LFM2.5-350M's and LFM2-700M's byte for byte,
   Qwen3 0.6B and 1.7B and Qwen2.5 0.5B and 1.5B Instruct, whose larger sizes ship the
-  smaller ones' chat templates byte for byte; FunctionGemma, E2B, Bolt E2B and E4B, LFM2.5-350M, LFM2-700M,
-  Qwen3 0.6B and Qwen2.5 0.5B are measured. Every other model records
-  no call format ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
+  smaller ones' chat templates byte for byte, Qwen3.5-0.8B and -2B, whose chat template
+  is the 0.8B's byte for byte, and Granite 4.2 3B, with thinking off; FunctionGemma, E2B,
+  Bolt E2B and E4B, LFM2.5-350M, LFM2-700M, Qwen3 0.6B, Qwen2.5 0.5B, Qwen3.5-0.8B and
+  Granite 4.2 3B are measured. Every other model records no call format
+  ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 - **LoRA files** carry a task on one shared base: text, structured output and
   decisions for the families marked, tool calls through the runtime for
-  FunctionGemma (Gemma 4's, Bolt's, LFM's and Qwen's ship merged), and rows with a picture or an audio clip for Gemma 4 E2B. Slots
+  FunctionGemma (Gemma 4's, Bolt's, LFM's, Qwen's and Qwen 3.5's ship merged), and rows with a picture or an audio clip for Gemma 4 E2B. Slots
   for the seven projections by default, the MLP's under attention names, which rests
   on undocumented runtime behaviour; `--lora-slot-targets attention` gives q, k, v
   and o only, and Gemma 4 E2B, Nemotron 3.5 Bolt E2B, LFM2 and LFM2.5 take those only ([the LoRA section](formats.md#lora-files-on-one-base)).
@@ -546,6 +549,7 @@ float32 bundle 0.0183 below it.
 [measurements/the-headline-numbers]: ../MEASUREMENTS.md#the-headline-numbers
 [measurements/the-same-family-four-times-the-size]: ../MEASUREMENTS.md#the-same-family-four-times-the-size
 [measurements/the-two-qwen-families-one-size-up]: ../MEASUREMENTS.md#the-two-qwen-families-one-size-up
+[measurements/qwen35-and-granite-42-through-the-runtimes-tool-path]: ../MEASUREMENTS.md#qwen35-and-granite-42-through-the-runtimes-tool-path
 [measurements/three-more-families-granite-41-minicpm5-and-qwen-35]: ../MEASUREMENTS.md#three-more-families-granite-41-minicpm5-and-qwen-35
 [measurements/liquidai-lfm25]: ../MEASUREMENTS.md#liquidai-lfm25
 [measurements/nvidia-nemotron-35-bolt-e2b-and-e4b]: ../MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b

@@ -402,7 +402,7 @@ def test_the_grammar_off_mode_runs_on_a_bundle_typed_lfm2(tmp_path, monkeypatch)
     assert code == 0 and out.exists()
 
 
-@pytest.mark.parametrize("model_type", ["generic_model", "function_gemma", None])
+@pytest.mark.parametrize("model_type", ["function_gemma", "gemma4", None])
 def test_another_model_type_leaves_the_grammar_to_the_tokenizer(model_type, tmp_path, monkeypatch):
     runtime = FakeRuntime(replies=[_reply("set_colour", {})])
 

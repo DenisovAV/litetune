@@ -78,7 +78,7 @@ from litetune.evaluate import (
 )
 from litetune.events import EventStream
 from litetune.exits import read_returncode
-from litetune.metrics import ToolCall
+from litetune.metrics import ToolCall, call_format, tool_call_config_fields
 from litetune.prompt_mode import PromptMode
 
 logger = logging.getLogger(__name__)
@@ -155,6 +155,9 @@ SOFTWARE_ADAPTER = 5
 # reader would hand every call back as text, and the rows would read as a model
 # that never called a tool.
 WRONG_TYPE = 6
+# The script's exit when the bundle does not carry the tool_call_config the family
+# needs: its runtime reader would hand every call back as text, the same way.
+WRONG_CALL_CONFIG = 7
 
 
 def tokenizer_sections(path):
@@ -190,7 +193,39 @@ def tokenizer_sections(path):
 
 
 def bundle_model_type(path):
-    """The `llm_model_type` case the bundle's LlmMetadata sets, or None. Raises when unread.
+    """The `llm_model_type` case the bundle's LlmMetadata sets, or None. Raises when unread."""
+    meta = llm_metadata_of(path)
+    if meta is None or not meta.HasField("llm_model_type"):
+        return None
+    return meta.llm_model_type.WhichOneof("model_type")
+
+
+def bundle_call_config(path):
+    """The bundle's LlmMetadata `tool_call_config`, as a dict, or None. Raises when unread.
+
+    Read through this runtime's own builder, whose proto has the field from
+    LiteRT-LM 0.19.0: an older one would read the bytes as an unknown field and
+    report none, so it is refused instead.
+    """
+    meta = llm_metadata_of(path)
+    if meta is None:
+        return None
+    if "tool_call_config" not in meta.DESCRIPTOR.fields_by_name:
+        raise ValueError(
+            "this runtime's litert_lm_builder has no tool_call_config field to read it with"
+        )
+    if not meta.HasField("tool_call_config"):
+        return None
+    config = meta.tool_call_config
+    read = {"fence_start": config.fence_start, "fence_end": config.fence_end}
+    if config.HasField("regex_syntax"):
+        read["tool_call_regex"] = config.regex_syntax.tool_call_regex
+        read["argument_regex"] = config.regex_syntax.argument_regex
+    return read
+
+
+def llm_metadata_of(path):
+    """The bundle's LlmMetadata, parsed from its section's bytes, or None. Raises when unread.
 
     The header is read as `tokenizer_sections` reads it, section types by name.
     """
@@ -222,9 +257,7 @@ def bundle_model_type(path):
             data = handle.read(end - begin)
         meta = llm_metadata_pb2.LlmMetadata()
         meta.ParseFromString(data)
-        if not meta.HasField("llm_model_type"):
-            return None
-        return meta.llm_model_type.WhichOneof("model_type")
+        return meta
     return None
 
 
@@ -254,16 +287,37 @@ QWEN_NO_GRAMMAR = (
 )
 
 
+# Why a bundle typed generic_model has no grammar-on mode: LiteRT-LM's
+# `GenericDataProcessor` does not override `CreateConstraint`, whose base answers
+# UNIMPLEMENTED (`model_data_processor.h`), and a conversation opened with constrained
+# decoding on takes that as no constraint and decodes without one (`conversation.cc`,
+# v0.20.2). On a Qwen 3.5 bundle carrying its tool_call_config, 0.20.1 and a
+# 0.21.0 nightly handed back the same call with it on as off, a one-prompt probe
+# (lora_project/measurements/2026-12-15-qwen35-tools/).
+GENERIC_NO_GRAMMAR = (
+    "the bundle is typed generic_model, and LiteRT-LM's generic reader has no grammar: with "
+    "constrained decoding on it decodes without one, while this mode would be reported as "
+    "grammar on"
+)
+
+
+# The bundle types whose LiteRT-LM reader has no grammar, and why, by type.
+NO_GRAMMAR = {
+    "lfm2": LFM2_NO_GRAMMAR,
+    "qwen3": QWEN_NO_GRAMMAR % "qwen3",
+    "qwen2p5": QWEN_NO_GRAMMAR % "qwen2p5",
+    "generic_model": GENERIC_NO_GRAMMAR,
+}
+
+
 def grammar_refusal(spec):
     """Why the grammar-on mode cannot be what it says, or None when it can."""
     if not spec["constrained"]:
         return None
     try:
         typed = bundle_model_type(spec["model"])
-        if typed == "lfm2":
-            return LFM2_NO_GRAMMAR
-        if typed in ("qwen3", "qwen2p5"):
-            return QWEN_NO_GRAMMAR % typed
+        if typed in NO_GRAMMAR:
+            return NO_GRAMMAR[typed]
     except (ImportError, AttributeError):
         # The builder's API, not the bundle: every family's grammar-on mode would
         # read as declined, so the run ends instead.
@@ -468,6 +522,8 @@ def main():
         ),
         # The LoRA file, on every conversation, when one is measured.
         **lora_kwargs(spec),
+        # And `enable_thinking`, where the family's rule sets it.
+        **thinking_kwargs(spec),
     }
 
     needed = spec.get("model_type")
@@ -484,6 +540,22 @@ def main():
                 % (carried or "nothing", needed)
             )
             return WRONG_TYPE
+
+    wanted = spec.get("call_config")
+    if wanted:
+        try:
+            carried = bundle_call_config(spec["model"])
+        except Exception as exc:  # noqa: BLE001
+            carried = "unread (%s: %s)" % (type(exc).__name__, exc)
+        if carried != wanted:
+            # The type it is read in, generic_model, is the family's `model_type` above.
+            sys.stderr.write(
+                "the bundle does not carry the tool_call_config this family's calls are read "
+                "with; without it the runtime hands back every call as text. convert litertlm "
+                "writes it. The bundle carries %s; this family needs %s\n"
+                % (json.dumps(carried) if carried else "none", json.dumps(wanted))
+            )
+            return WRONG_CALL_CONFIG
 
     refused = grammar_refusal(spec)
     if refused is not None:
@@ -502,7 +574,10 @@ def main():
     # On the GPU the adapter the runtime names while the engine is built is
     # read here too, so a software one ends the run before its first reply.
     built, software = build_watching_adapter(make) if on_gpu else (make(), None)
-    with built as engine:
+    import contextlib
+
+    with contextlib.ExitStack() as engines:
+        engine = engines.enter_context(built)
         if software is not None:
             sys.stderr.write(
                 "stopped once the engine was built: LiteRT-LM selected a software adapter, "
@@ -514,10 +589,16 @@ def main():
         # Once the engine exists, which is when a GPU engine opens the GPU.
         at_engine = device_report()
         # The LoRA file's binding on this engine, before the first prompt.
-        import contextlib
-
         probed = lora_probe(spec, lambda: contextlib.nullcontext(engine))
         for index, prompt in enumerate(spec["prompts"]):
+            if index and spec.get("engine_per_prompt"):
+                # An Engine per prompt, the previous one closed first: for a model
+                # whose state a session on a shared Engine does not reset
+                # (`ModelRules.engine_per_prompt_reason`, google-ai-edge/LiteRT-LM#3165),
+                # a prompt sharing the declarations with the one before would be
+                # answered from that one's state.
+                engines.close()
+                engine = engines.enter_context(make())
             # One conversation per prompt: each row is a first turn, the way
             # every other measurement in this project asks it.
             try:
@@ -723,6 +804,15 @@ class ToolPathProbe:
     # The `llm_model_type` case the family's runtime reads its calls by
     # (`ModelRules.bundle_model_type`); a bundle typed otherwise is not measured.
     model_type: str | None = None
+    # The call format whose `tool_call_config` the bundle has to carry
+    # (`ModelRules.bundle_call_config`); a bundle without it is not measured.
+    call_config: str | None = None
+    # Why each prompt gets an Engine of its own (`ModelRules.engine_per_prompt_reason`);
+    # empty for one Engine per mode.
+    engine_per_prompt_reason: str = ""
+    # What every conversation asks the template for as `enable_thinking`
+    # (`ModelRules.enable_thinking`); `None` asks nothing.
+    enable_thinking: bool | None = None
     # What the script saw of its process after building the engine.
     device_report: dict[str, Any] | None = field(default=None, init=False)
     # Filled by `observe`, from the runtime's own metadata: which runtime
@@ -761,6 +851,13 @@ class ToolPathProbe:
                         "max_tokens": self.max_tokens,
                         "constrained": constrained,
                         "model_type": self.model_type,
+                        "call_config": (
+                            tool_call_config_fields(call_format(self.call_config))
+                            if self.call_config
+                            else None
+                        ),
+                        "engine_per_prompt": bool(self.engine_per_prompt_reason),
+                        "enable_thinking": self.enable_thinking,
                         "cache_dir": cache_dir,
                         **runtime_engine_spec(self.backend_flag, self.thread_count),
                         **lora_spec(self.lora_file, self.lora_rank),
@@ -954,6 +1051,12 @@ class ToolPathBackend:
     lora_rank: int | None = None
     # The bundle type the family needs (`ToolPathProbe.model_type`).
     model_type: str | None = None
+    # The bundle call config the family needs (`ToolPathProbe.call_config`).
+    call_config: str | None = None
+    # Why each prompt gets an Engine of its own (`ToolPathProbe.engine_per_prompt_reason`).
+    engine_per_prompt_reason: str = ""
+    # The template's `enable_thinking` (`ToolPathProbe.enable_thinking`).
+    enable_thinking: bool | None = None
     # What both modes' CPU engines used; `None` before a run and on the GPU.
     cpu_threads: devices.CpuThreads | None = field(default=None, init=False)
     # One `ToolPathProbe.device_report` per decoding mode that ran.
@@ -1029,6 +1132,9 @@ class ToolPathBackend:
             "engine": "litert-lm",
             "backend": self.backend_flag,
             BACKEND_OBSERVED: self.backend_observed,
+            "engine_per_prompt": bool(self.engine_per_prompt_reason),
+            "engine_per_prompt_reason": self.engine_per_prompt_reason or None,
+            "enable_thinking": self.enable_thinking,
             **(
                 {"lora_file": str(self.lora_file), "lora_rank": self.lora_rank}
                 if self.lora_file is not None
@@ -1127,6 +1233,9 @@ class ToolPathBackend:
             lora_file=self.lora_file,
             lora_rank=self.lora_rank,
             model_type=self.model_type,
+            call_config=self.call_config,
+            engine_per_prompt_reason=self.engine_per_prompt_reason,
+            enable_thinking=self.enable_thinking,
         )
         self.rows, self.unavailable, self.runtime_version = {}, {}, None
         self.runtime_versions = []

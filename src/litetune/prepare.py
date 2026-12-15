@@ -111,11 +111,14 @@ from litetune.metrics import (
     ESCAPE_SPELLINGS,
     FUNCTIONGEMMA_CALLS,
     GEMMA4_CALLS,
+    GRANITE42_CALLS,
     JSON_DEPTH,
     LFM2_CALLS,
     NAME_RULE,
     PYTHON_NAME_RULE,
     QWEN3_CALLS,
+    QWEN35_CALLS,
+    RE2_SPACE,
     CallFormat,
     Proportion,
     ToolCall,
@@ -310,6 +313,8 @@ def decision_model_refusal(model: str) -> str | None:
         return DECISION_NO_RULE.format(model=model)
     if rules.config_only:
         return DECISION_CONFIG_ONLY.format(model=model, family=rules.family)
+    if rules.enable_thinking is not None:
+        return DECISION_THINKING.format(model=model, family=rules.family)
     return None
 
 
@@ -328,6 +333,13 @@ def decision_model_limitation(model: str) -> str | None:
         return DECISION_MODEL_UNMEASURED.format(model=model)
     return None
 
+
+DECISION_THINKING = (
+    "{model} ({family}) is trained and measured with the chat template's enable_thinking set "
+    "(models.ModelRules.enable_thinking), and the decision paths -- the batched reference, the "
+    "runtime's option scoring and createDecider -- render their prompts without it, so a "
+    "decision would be scored on a prompt the model was not trained on"
+)
 
 EMBEDDING_NOT_A_DECISION = (
     f"{EMBEDDING_MODEL} is trained by litetune on a decision only (`tune --decision`): its rows "
@@ -487,6 +499,8 @@ def render_call(call: ToolCall, wire: str | None = None) -> str:
         return _render_python_call(call, fmt)
     if fmt.syntax == "json":
         return _render_json_call(call, fmt)
+    if fmt.syntax == "regex":
+        return _render_regex_call(call, fmt)
     if fmt.syntax != "fc":
         # A format whose block is another language needs a writer of its own here.
         raise ValueError(
@@ -719,12 +733,41 @@ QWEN3_CONTROL_TEXT = {
     "<|im_end|>": _STOPS_QWEN,
     "<|endoftext|>": _STOPS_QWEN,
 }
+# The same for Qwen 3.5's calls (`_render_regex_call`). Its runtime reads a call with
+# two lazy regexes (`metrics.QWEN35_CALLS`): a value ends at the first `</parameter>`
+# after it, a call at the first `</function>`, and the block, before either is read,
+# at the first `</tool_call>` (`parser_utils.cc`). `<|im_end|>` is the stop token a
+# Qwen 3.5 bundle names (its LlmMetadata's `stop_tokens`, which the exporter takes from
+# the tokenizer's eos_token, `<|im_end|>` in Qwen/Qwen3.5-0.8B's tokenizer_config.json
+# at 2fc0636), at which generation stops.
+_ENDS_THE_VALUE = (
+    "the runtime's argument regex ends a value at the first `</parameter>` after it "
+    "(tool_call_config, parser_utils.cc)"
+)
+_ENDS_THE_CALL = (
+    "the runtime's call regex ends a call at the first `</function>` after it "
+    "(tool_call_config, parser_utils.cc)"
+)
+QWEN35_CONTROL_TEXT = {
+    "</parameter>": _ENDS_THE_VALUE,
+    "</function>": _ENDS_THE_CALL,
+    QWEN35_CALLS.end: _ENDS_THE_BLOCK,
+    "<|im_end|>": (
+        "generation stops at it: it is the stop token the bundle names, the tokenizer's "
+        "eos_token"
+    ),
+}
+# Granite 4.2's are the same: the same regexes, and `<|im_end|>` its tokenizer's
+# eos_token (ibm-granite/granite-4.2-3b's tokenizer_config.json at 4e9c275, id 100257,
+# generation_config.json's eos_token_id).
 
 _CONTROL_TEXT_BY_FORMAT = {
     FUNCTIONGEMMA_CALLS.name: CONTROL_TEXT,
     GEMMA4_CALLS.name: GEMMA4_CONTROL_TEXT,
     LFM2_CALLS.name: LFM2_CONTROL_TEXT,
     QWEN3_CALLS.name: QWEN3_CONTROL_TEXT,
+    QWEN35_CALLS.name: QWEN35_CONTROL_TEXT,
+    GRANITE42_CALLS.name: QWEN35_CONTROL_TEXT,
 }
 
 
@@ -854,6 +897,167 @@ def _render_python_argument(key: str, value: Any, fmt: CallFormat) -> str:
         "dict, but the checkpoints' own templates write one as JSON, whose `true`, `false` and "
         "`null` that parser does not read, and how an LFM model writes one has not been measured "
         "here. Supply the row's 'completion' text instead, which is taken as written"
+    )
+
+
+def _inexact_integer(value: Any) -> int | None:
+    """The first integer in a list or object that a top-level one would be refused for."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        try:
+            exact = float(value) == value
+        except OverflowError:
+            exact = False
+        return None if exact and -(2**63) <= value < 2**63 else value
+    items = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+    return next((found for item in items if (found := _inexact_integer(item)) is not None), None)
+
+
+def _regex_name(name: str) -> bool:
+    """Whether the runtime's regexes hand `name` back as it is: not empty, no `>`, no space.
+
+    `[^>]+` ends a name at `>`, and the reader strips ASCII whitespace off it
+    (`metrics._regex_calls`); a space inside one is refused too, as no
+    declaration the reader accepts names one (`metrics.NAME_RULE`).
+    """
+    return bool(name) and ">" not in name and not any(char.isspace() for char in name)
+
+
+def _render_regex_call(call: ToolCall, fmt: CallFormat) -> str:
+    """A call as Qwen 3.5's and Granite 4.2's chat templates write one, which their runtime
+    reads back.
+
+    `<tool_call>\\n<function=NAME>\\n`, then each argument
+    `<parameter=KEY>\\nVALUE\\n</parameter>\\n` in declared order, then
+    `</function>\\n</tool_call>`: the spelling the checkpoints' own templates
+    (Qwen/Qwen3.5-0.8B at 2fc0636, ibm-granite/granite-4.2-3b at 4e9c275) and the
+    bundles' write a call of the history in, a string as it is and a list or an
+    object through `tojson`
+    (`_render_regex_value`). The runtime reads it with the bundle's
+    `tool_call_config` (`metrics.QWEN35_CALLS`).
+
+    Whether a value comes back as its type depends on the declarations: the
+    runtime hands a value over as the text it read where its property is
+    declared `string`, and reads every other one as JSON. The declarations
+    reader gives every property one type (`declarations._check_properties`) and
+    `refuse_undeclared_tools` holds each value to it, so a string is written
+    only where the runtime hands it back as text; `tune` reads every call row
+    back with the declarations (`tune._refuse_calls_the_runtime_would_not_read`).
+    """
+    if not _regex_name(call.name):
+        raise ValueError(
+            f"the tool name {call.name!r} does not come back from the runtime's call regex as "
+            "written: it ends a name at `>` and strips the whitespace around it "
+            "(tool_call_config)"
+        )
+    body = "".join(
+        _render_regex_argument(key, call.raw[key], fmt) for key in declared_order(call.args)
+    )
+    return f"{fmt.start}\n<function={call.name}>\n{body}</function>\n{fmt.end}"
+
+
+def _render_regex_argument(key: str, value: Any, fmt: CallFormat) -> str:
+    """One `<parameter=KEY>`. Raises `ValueError` for what the runtime would not hand back."""
+    if not _regex_name(key):
+        raise ValueError(
+            f"the argument {key!r} does not come back from the runtime's argument regex as "
+            "written: it ends a key at `>` and strips the whitespace around it "
+            "(tool_call_config)"
+        )
+    return f"<parameter={key}>\n{_render_regex_value(key, value, fmt)}\n</parameter>\n"
+
+
+def _render_regex_value(key: str, value: Any, fmt: CallFormat) -> str:
+    """A value in the spelling the runtime reads back as that value.
+
+    A string bare, as the templates' `| string` writes it: the runtime trims
+    `\\s*` off both ends (`argument_regex`), so one that begins or ends in that
+    whitespace is refused. An integer in decimal, and a float in plain decimal
+    with a point, both JSON numbers. A list or an object as `tojson` writes it
+    (`json.dumps`, `ensure_ascii=False`, the separators both renderers use).
+
+    A boolean as JSON's `true` or `false`, not the `True` the checkpoint's
+    template writes through Jinja2's `| string`: nlohmann reads the JSON
+    spelling back as the boolean and `True` as the text "True"
+    (`parser_utils.cc`), and MiniJinja's `| string`, which the bundle's template
+    renders a call of the history with, writes `true` too. A null is refused:
+    the JSON `null` reads back as null, but MiniJinja writes it `none` in a call
+    of the history, and Jinja2 `None`, which both read back as text, so no
+    spelling is the one all three agree on.
+    """
+    if isinstance(value, str):
+        control = control_text(fmt.name)
+        held = [text for text in control if text in value]
+        if held:
+            raise ValueError(
+                f"the argument {key!r} contains {held[0]!r}, which does not survive inside a "
+                f"value: {control[held[0]]}"
+            )
+        if value != value.strip(RE2_SPACE):
+            raise ValueError(
+                f"the argument {key!r} begins or ends in whitespace, which the runtime "
+                "trims off a value (`\\s*` around it in its argument regex, tool_call_config), so "
+                "the call would not come back as trained"
+            )
+        return value
+    if value is None:
+        raise ValueError(
+            f"the argument {key!r} is null, which has no spelling the runtime reads back "
+            "as one in every place it is written: the JSON null does, but the bundle's template "
+            "writes a null of the history as `none` and the checkpoint's as `None`, both read "
+            "back as text. Leave the argument out, or send it as a string"
+        )
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        try:
+            exact = float(value) == value
+        except OverflowError:
+            exact = False
+        if not exact or not -(2**63) <= value < 2**63:
+            raise ValueError(
+                f"the argument {key!r} is {value}, which a double cannot hold exactly or an i64 "
+                "cannot hold, so a call carrying it would not come back as trained. Send it as a "
+                "string"
+            )
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(
+                f"the argument {key!r} is {value!r}, which JSON has no spelling for, so the "
+                "runtime would hand it back as text"
+            )
+        # The shortest digits that are this double, in plain decimal: a JSON number,
+        # and what MiniJinja's `| string` writes for it in a call of the history.
+        spelled = format(Decimal(repr(value)), "f")
+        return spelled if "." in spelled else spelled + ".0"
+    if isinstance(value, list | dict):
+        try:
+            spelled = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        except ValueError as exc:
+            raise ValueError(
+                f"the argument {key!r} holds a number JSON has no spelling for ({exc}), so the "
+                "runtime would hand it back as text"
+            ) from exc
+        inexact = _inexact_integer(value)
+        if inexact is not None:
+            raise ValueError(
+                f"the argument {key!r} holds {inexact}, which a double cannot hold exactly or "
+                "an i64 cannot hold, so a call carrying it would not come back as trained. Send "
+                "it as a string"
+            )
+        # The text as written, keys included: JSON escapes none of these characters.
+        control = control_text(fmt.name)
+        held = [text for text in control if text in spelled]
+        if held:
+            raise ValueError(
+                f"the argument {key!r} holds {held[0]!r}, which does not survive inside a "
+                f"value: {control[held[0]]}"
+            )
+        return spelled
+    raise ValueError(
+        f"the argument {key!r} is a {type(value).__name__}, which has no JSON spelling"
     )
 
 

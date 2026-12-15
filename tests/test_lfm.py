@@ -892,6 +892,14 @@ def test_every_other_familys_rule_reads_as_on_main():
         if rules.family in LFM_FAMILIES:
             assert keys > MAIN_RULE_KEYS
             assert {"lora_targets", "rewind_refused_reason"} <= keys
+        elif rules.bundle_call_config is not None:
+            # Qwen 3.5 and Granite 4.2, whose tool path carries the rule's template and a
+            # call config; Granite 4.2 also hands its template enable_thinking.
+            thinking = {"enable_thinking"} if rules.enable_thinking is not None else set()
+            tool_keys = {"tool_path_template", "bundle_call_config"}
+            if rules.bundle_stop_tokens:
+                tool_keys.add("bundle_stop_tokens")
+            assert keys == MAIN_RULE_KEYS | tool_keys | thinking, rules.family
         elif rules.tool_path_model_type is not None:
             # Qwen 3 and Qwen 2.5: a template of their own, and the type verify holds to.
             assert keys == MAIN_RULE_KEYS | {

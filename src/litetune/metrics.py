@@ -21,7 +21,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 from litetune import structured
@@ -100,13 +100,22 @@ class CallFormat:
     the block between them, as LiteRT-LM's `SyntaxType` does: `fc` is
     `ParseFcExpression`'s, read by `_whole_call`; `python` is
     `ParsePythonExpression`'s, read by `_python_calls`; `json` is
-    `ParseJsonExpression`'s, read by `_json_calls`; `prepare.render_call` writes
-    all three. A family whose runtime reads another syntax (`regex`) needs a
-    reader of its own in `BLOCK_READERS`, and `prepare.render_call` a writer for
-    it, before a format naming it can be read or trained: `render_call` refuses
-    one it has none for. `escape` is what a string is trained between: for `fc`
-    one of `ESCAPE_SPELLINGS`, which its lexer reads alike; for `python` the
-    quote; a `json` string is quoted and escaped as JSON, so it has none.
+    `ParseJsonExpression`'s, read by `_json_calls`; `regex` is
+    `ParseRegexExpression`'s, read by `_regex_calls`; `prepare.render_call` writes
+    all four. A family whose runtime reads another syntax needs a reader of its own
+    in `BLOCK_READERS`, and `prepare.render_call` a writer for it, before a format
+    naming it can be read or trained: `render_call` refuses one it has none for.
+    `escape` is what a string is trained between: for `fc` one of
+    `ESCAPE_SPELLINGS`, which its lexer reads alike; for `python` the quote; a
+    `json` string is quoted and escaped as JSON, so it has none; for `regex`
+    nothing, a string is written bare.
+
+    `regex` is the syntax of a bundle's own `tool_call_config`
+    (`llm_metadata.proto`, `ToolCallConfig.RegexSyntax`) rather than of a data
+    processor: `call_regex` finds each call in a block and captures its name and
+    its arguments, and `argument_regex` each argument in those, its key and its
+    value. Both are RE2 patterns, as the runtime compiles them, and are what
+    `convert litertlm` writes into the bundle.
     """
 
     name: str
@@ -114,6 +123,8 @@ class CallFormat:
     end: str
     escape: str
     syntax: str = "fc"
+    call_regex: str = ""
+    argument_regex: str = ""
 
 
 # FunctionGemma: `FunctionGemmaDataProcessorConfig` and the goldens in
@@ -152,8 +163,37 @@ LFM2_CALLS = CallFormat(
     name="lfm2", start="<|tool_call_start|>", end="<|tool_call_end|>", escape='"', syntax="python"
 )
 
+# Qwen 3.5: no data processor of its own. Its bundle is typed `generic_model`, whose
+# `GenericDataProcessor` reads calls only where the bundle's LlmMetadata carries a
+# `tool_call_config` (`generic_data_processor.cc`, LiteRT-LM v0.19.0 on): these fences
+# and regexes are LiteRT-LM v0.20.2's own `models/qwen3_5/LlmMetadataProto.pbtext`'s,
+# and the checkpoint's own chat template writes a call in them
+# (`<tool_call>\n<function=name>\n<parameter=key>\nvalue\n</parameter>\n</function>\n</tool_call>`).
+QWEN35_CALLS = CallFormat(
+    name="qwen35",
+    start="<tool_call>",
+    end="</tool_call>",
+    escape="",
+    syntax="regex",
+    call_regex=r"(?s)<function=([^>]+)>(.*?)</function>",
+    argument_regex=r"(?s)<parameter=([^>]+)>\s*(.*?)\s*</parameter>",
+)
+
+# Granite 4.2: LiteRT-LM's `models/granite4_2/LlmMetadataProto.pbtext` (main, 03c9acd6)
+# carries Qwen 3.5's tool_call_config field for field, and the checkpoint's own chat
+# template writes a call in it. A format of its own name for the family's own text.
+GRANITE42_CALLS = replace(QWEN35_CALLS, name="granite42")
+
 CALL_FORMATS = {
-    fmt.name: fmt for fmt in (FUNCTIONGEMMA_CALLS, GEMMA4_CALLS, LFM2_CALLS, QWEN3_CALLS)
+    fmt.name: fmt
+    for fmt in (
+        FUNCTIONGEMMA_CALLS,
+        GEMMA4_CALLS,
+        LFM2_CALLS,
+        QWEN3_CALLS,
+        QWEN35_CALLS,
+        GRANITE42_CALLS,
+    )
 }
 
 
@@ -164,6 +204,57 @@ def call_format(name: str | None) -> CallFormat:
     tool path did: those read and wrote FunctionGemma's markers, and still do.
     """
     return CALL_FORMATS[name or FUNCTIONGEMMA_CALLS.name]
+
+
+def tool_call_config_fields(fmt: CallFormat) -> dict[str, str]:
+    """The `ToolCallConfig` a bundle carries for `fmt`, field by field (`llm_metadata.proto`).
+
+    Only a `regex` format has one: the other syntaxes are their data processor's.
+    """
+    if fmt.syntax != "regex":
+        raise ValueError(f"the {fmt.name} call format is read by its data processor, not a config")
+    return {
+        "fence_start": fmt.start,
+        "fence_end": fmt.end,
+        "tool_call_regex": fmt.call_regex,
+        "argument_regex": fmt.argument_regex,
+    }
+
+
+def tool_call_config_bytes(fmt: CallFormat) -> bytes:
+    """`tool_call_config_fields` serialized as the `ToolCallConfig` message, in field order.
+
+    `fence_start` = 1 and `fence_end` = 2, strings, and `regex_syntax` = 3, a
+    message whose `tool_call_regex` = 1 and `argument_regex` = 2 are strings
+    (`llm_metadata.proto`, LiteRT-LM v0.20.2): each a tag, a varint length and the
+    UTF-8 bytes, as protobuf's own serializer writes set fields in number order.
+    Written here because the builder litetune exports with (litert-lm-builder
+    0.18.0) has no `ToolCallConfig` to serialize it with.
+    """
+    fields = tool_call_config_fields(fmt)
+    regex = _length_delimited(1, fields["tool_call_regex"].encode("utf-8")) + _length_delimited(
+        2, fields["argument_regex"].encode("utf-8")
+    )
+    return (
+        _length_delimited(1, fields["fence_start"].encode("utf-8"))
+        + _length_delimited(2, fields["fence_end"].encode("utf-8"))
+        + _length_delimited(3, regex)
+    )
+
+
+def _length_delimited(number: int, payload: bytes) -> bytes:
+    """One protobuf field of wire type 2: its tag, the payload's length, the payload."""
+    return _varint((number << 3) | 2) + _varint(len(payload)) + payload
+
+
+def _varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        low = value & 0x7F
+        value >>= 7
+        out.append(low | (0x80 if value else 0))
+        if not value:
+            return bytes(out)
 
 
 _ESCAPE = "(?:" + "|".join(re.escape(s) for s in ESCAPE_SPELLINGS) + ")"
@@ -980,17 +1071,166 @@ def _json_calls(block: str) -> list[ToolCall] | None:
     return calls
 
 
+# What RE2 and absl call whitespace, which Python's `re` and `str.strip` do not: RE2's
+# `\s` is `[\t\n\f\r ]` (RE2 syntax), where Python's takes `\v` and every Unicode space
+# too; `absl::StripAsciiWhitespace` strips `absl::ascii_isspace`, which is ` \t\n\v\f\r`.
+RE2_SPACE = "\t\n\f\r "
+ASCII_SPACE = " \t\n\v\f\r"
+
+
+def python_regex(pattern: str) -> re.Pattern[str]:
+    """An RE2 pattern of a `CallFormat` as Python's `re` reads it alike.
+
+    Only what the patterns here use differs between the two: `\\s`. RE2 finds a
+    match leftmost-first, as `re` does, and `FindAndConsume` resumes where the
+    last match ended, as `re.finditer` does; neither pattern can match empty.
+    """
+    return re.compile(pattern.replace(r"\s", f"[{RE2_SPACE}]"))
+
+
+def string_parameter(tools: Sequence[Any], function: str, key: str) -> bool:
+    """`IsStringParameter` (`parser_utils.cc`, LiteRT-LM v0.20.2): whether the regex
+    reader hands `key`'s value over as the text it read.
+
+    The first declaration named `function` whose `parameters.properties` holds
+    `key` as an object, with a `type` that is a string, decides: that type,
+    compared without case, is `"string"`. A type that is a list
+    (`["string", "null"]`) or no type is not one, and neither is a key no
+    declaration names.
+    """
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        declared = tool["function"] if isinstance(tool.get("function"), dict) else tool
+        if not isinstance(declared.get("name"), str) or declared["name"] != function:
+            continue
+        parameters = declared.get("parameters")
+        if not isinstance(parameters, dict) or not isinstance(parameters.get("properties"), dict):
+            continue
+        prop = parameters["properties"].get(key)
+        if not isinstance(prop, dict):
+            continue
+        if isinstance(prop.get("type"), str):
+            return prop["type"].lower() == "string"
+    return False
+
+
+# The integers nlohmann's parser keeps as integers: an i64, or an unsigned one up to 2**64.
+_NLOHMANN_INT = (-(2**63), 2**64)
+
+
+def json_value(text: str) -> tuple[bool, Any]:
+    """(read, value): `text` as nlohmann's `json::parse` reads it, without exceptions.
+
+    `parse_constant` refuses `NaN` and `Infinity`, which nlohmann does not read.
+    An integer past an i64 is an unsigned one up to 2**64 and a double past that
+    (`number_unsigned`, `number_float`), and a number past a double's range is a
+    parse error ("number overflow parsing", nlohmann/json's `parser.hpp`, which
+    refuses a non-finite double), so not read either. A lone surrogate escape,
+    which nlohmann refuses, is not read.
+    """
+    try:
+        value = json.loads(text, parse_constant=_refuse_constant)
+    except ValueError:
+        return False, None
+    if _lone_surrogate(value):
+        return False, None
+    try:
+        return True, _as_nlohmann(value)
+    except _Overflow:
+        return False, None
+
+
+class _Overflow(Exception):
+    """A number past a double's range, which nlohmann's parser refuses."""
+
+
+def _lone_surrogate(value: Any) -> bool:
+    if isinstance(value, str):
+        return any(0xD800 <= ord(char) <= 0xDFFF for char in value)
+    if isinstance(value, dict):
+        return any(_lone_surrogate(k) or _lone_surrogate(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_lone_surrogate(item) for item in value)
+    return False
+
+
+def _as_nlohmann(value: Any) -> Any:
+    if isinstance(value, bool) or value is None or isinstance(value, str):
+        return value
+    if isinstance(value, int):
+        if _NLOHMANN_INT[0] <= value < _NLOHMANN_INT[1]:
+            return value
+        try:
+            return _finite(float(value))
+        except OverflowError:
+            raise _Overflow from None
+    if isinstance(value, float):
+        return _finite(value)
+    if isinstance(value, list):
+        return [_as_nlohmann(item) for item in value]
+    return {key: _as_nlohmann(item) for key, item in value.items()}
+
+
+def _finite(number: float) -> float:
+    if not math.isfinite(number):
+        raise _Overflow
+    return number
+
+
+def _regex_calls(block: str, fmt: CallFormat, tools: Sequence[Any] | None) -> list[ToolCall] | None:
+    """A `regex` block as `ParseRegexExpression` reads it (`parser_utils.cc`, LiteRT-LM v0.20.2).
+
+    A block of whitespace alone is no call. Otherwise every match of
+    `fmt.call_regex`, one after another, is a call: its name with ASCII
+    whitespace stripped, and in its arguments every match of
+    `fmt.argument_regex`, the key stripped the same way. A value is the text the
+    pattern captured where `string_parameter` says so, else what nlohmann reads
+    of it as JSON (`json_value`), else that text again. A key given twice keeps
+    its last value. A block with no match at all fails the reply. Text around
+    and between the matches is not read.
+    """
+    if tools is None:
+        raise ValueError(
+            f"the {fmt.name} reader types a value by the declarations the conversation was "
+            "opened with, and none were given"
+        )
+    if not block.strip(ASCII_SPACE):
+        return []
+    arguments_re = python_regex(fmt.argument_regex)
+    calls: list[ToolCall] = []
+    for match in python_regex(fmt.call_regex).finditer(block):
+        name = match.group(1).strip(ASCII_SPACE)
+        values: dict[str, Any] = {}
+        for argument in arguments_re.finditer(match.group(2)):
+            key = argument.group(1).strip(ASCII_SPACE)
+            text = argument.group(2)
+            if string_parameter(tools, name, key):
+                values[key] = text
+                continue
+            read, value = json_value(text)
+            values[key] = value if read else text
+        calls.append(ToolCall(name=name, args=values))
+    return calls or None
+
+
 # How the runtime reads one block between a format's markers, by `CallFormat.syntax`: the
-# calls in it -- one for `fc`, any number for `python` and `json` -- or `None` where the
-# runtime refuses the reply.
-BLOCK_READERS: dict[str, Callable[[str], list[ToolCall] | None]] = {
-    "fc": _fc_calls,
-    "python": _python_calls,
-    "json": _json_calls,
+# calls in it -- one for `fc`, any number for `python`, `json` and `regex` -- or `None`
+# where the runtime refuses the reply. Each is handed the format and the declarations the
+# conversation was opened with, which only the `regex` reader reads.
+BLOCK_READERS: dict[
+    str, Callable[[str, CallFormat, Sequence[Any] | None], list[ToolCall] | None]
+] = {
+    "fc": lambda block, fmt, tools: _fc_calls(block),
+    "python": lambda block, fmt, tools: _python_calls(block),
+    "json": lambda block, fmt, tools: _json_calls(block),
+    "regex": _regex_calls,
 }
 
 
-def runtime_calls(text: str, wire: str | None = None) -> list[ToolCall] | None:
+def runtime_calls(
+    text: str, wire: str | None = None, tools: Sequence[Any] | None = None
+) -> list[ToolCall] | None:
     """The calls LiteRT-LM returns for a reply, or `None` where it returns no reply.
 
     `parser_utils.cc` (v0.18.0, unchanged since v0.16.1) consumes `(.*?)<start_function_call>(.*?)
@@ -1005,14 +1245,17 @@ def runtime_calls(text: str, wire: str | None = None) -> list[ToolCall] | None:
     `wire` names the family's `CallFormat`, whose markers are the pair; a block
     is read by its syntax's reader (`BLOCK_READERS`). In the `python` syntax one
     pair may hold several calls, `[a(), b()]`, and in the `json` syntax an array
-    of them; each is a call.
+    of them; each is a call. In the `regex` syntax one pair may hold several too,
+    and `tools`, the declarations the conversation was opened with, say which
+    values it hands over as text (`_regex_calls`, which refuses to read without
+    them).
     """
     calls: list[ToolCall] = []
     fmt = call_format(wire)
     for block in _marked_blocks(text, fmt)[0]:
         if not block:
             continue
-        read = BLOCK_READERS[fmt.syntax](block)
+        read = BLOCK_READERS[fmt.syntax](block, fmt, tools)
         if read is None:
             return None
         calls.extend(read)
