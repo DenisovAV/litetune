@@ -5,7 +5,6 @@ Newest first. Full notes for each release are on
 
 ## Unreleased
 - LFM2.5-350M, -1.2B-Instruct and -1.2B-Thinking and LFM2-700M, -2.6B and -2.6B-Exp take the runtime's tool path: with `--declarations`, `prepare` and `tune` train calls in LFM2's Python-list format and `verify` measures the calls the runtime returns; `convert litertlm` types every LFM bundle `lfm2`, the only type LiteRT-LM reads LFM calls from (#TBD).
-- LFM2 and LFM2.5 take the runtime's tool path: `prepare`, `tune`, `verify` and `bundle` with `--declarations` train and measure calls in LFM2's Python-list format, and `convert litertlm` types every LFM bundle `lfm2`, which LiteRT-LM reads calls from only (#TBD).
 - NVIDIA's Nemotron 3.5 Bolt E2B and E4B (`-BF16`) through `tune` and `convert litertlm`, and E2B's LoRA files (attention only), with the rules of the Gemma 4 variant they were post-trained from; the bundle carries that variant's LiteRT-LM template rather than their own chat template (#188).
 - Gemma 4 E2B and E4B take the runtime's tool path: with `--declarations`, `prepare` and `tune` train calls in Gemma 4's format, `convert litertlm` packs LiteRT-LM's Gemma 4 template, which renders the declarations as training did, and `verify` measures the calls the runtime returns (#187).
 - `verify` on the CPU gives the tool path and the float reference 30 seconds a prompt beyond their hour, so a large model's split is not cut off (#187).
