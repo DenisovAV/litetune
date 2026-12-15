@@ -209,7 +209,9 @@ prompt ending `<think></think>`, and **an application has to ask for the same**:
 `enable_thinking` false (LiteRT-LM's `ThinkingConfig`). With thinking on the model is
 served a prompt it was not trained on. In one untuned probe it wrote a sentence
 before a call; the runtime hands that over as the reply's text beside the call.
-Qwen3.5-0.8B and Granite 4.2 3B are measured
+Qwen3.5-0.8B is measured, and Granite 4.2 3B untuned; a Granite 4.2 3B tuned here on
+tool calls returned a call on fewer than half of the held-out prompts, so its conversion
+cost was not measured
 ([MEASUREMENTS.md](../MEASUREMENTS.md#qwen35-and-granite-42-through-the-runtimes-tool-path)).
 
 **The order of its keys is settled for you.** FunctionGemma's runtime prints a

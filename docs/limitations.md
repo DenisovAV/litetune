@@ -349,7 +349,11 @@ grammar, so an app that turns constrained decoding on gets unconstrained decodin
 value comes back as the text the model wrote, trimmed of whitespace at both ends,
 where its property is declared `string`, and read as JSON otherwise. A checkpoint trained with tool declarations ships merged. The tool path is
 recorded for Qwen3.5-0.8B, which was measured, and -2B, whose chat template is the
-0.8B's byte for byte; the other sizes record no call format.
+0.8B's byte for byte; the other sizes record no call format. The tuned 0.8B's
+`int4` bundle (`dynamic_wi4b32_afp32`) does not open on LiteRT-LM 0.20.0's CPU: XNNPACK
+refuses a quantization scale of 0 in two of its int4 weights, by GPTQ or rounded to
+nearest, with the embedding table at int4 or int8; the channelwise `dynamic_wi4_afp32`
+opens ([measured](../MEASUREMENTS.md#qwen35-and-granite-42-through-the-runtimes-tool-path)).
 
 ## Granite 4.2
 
@@ -363,7 +367,11 @@ trained and measured with thinking off**: its template opens a think block unles
 runtime for the same in `verify`, so an application has to ask for it too (LiteRT-LM's
 `ThinkingConfig`); with thinking on, the model is served a prompt it was not trained on.
 Its tool calls need LiteRT-LM 0.19.0 or later and have no grammar, as Qwen 3.5's. LoRA
-files and `convert onnx` are refused for it, as for Granite 4.1.
+files and `convert onnx` are refused for it, as for Granite 4.1. **A Granite 4.2 3B tuned
+here on tool calls did not end its turns**: its float model wrote on past its call, and
+its int8 bundle returned a call on 309 of 640 held-out prompts, where the untuned model's
+returned one on 626; its conversion cost is not measured
+([measured](../MEASUREMENTS.md#qwen35-and-granite-42-through-the-runtimes-tool-path)).
 
 ## NVIDIA Nemotron 3.5 Bolt
 
