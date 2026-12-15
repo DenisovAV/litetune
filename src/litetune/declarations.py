@@ -85,8 +85,8 @@ def read_declarations(path: Path, wire: str | None = None) -> tuple[list[Any], s
     template does not write; LFM2's the same (`LFM2_DECLARATION_TEXT`), and its
     call parser reads a narrower name than FunctionGemma's (`_refuse_python_names`);
     Qwen 3.5's and Granite 4.2's the same (`QWEN35_DECLARATION_TEXT`,
-    `GRANITE42_DECLARATION_TEXT`). Qwen's (`qwen3`) are read as `_read_as_json`
-    says: as given, not sorted.
+    `GRANITE42_DECLARATION_TEXT`), kept as given rather than sorted. Qwen's
+    (`qwen3`) are read as `_read_as_json` says: as given, not sorted.
     """
     try:
         raw = Path(path).read_bytes()
@@ -121,7 +121,11 @@ def read_declarations(path: Path, wire: str | None = None) -> tuple[list[Any], s
     if wire == QWEN3_CALLS.name:
         return _read_as_json(parsed, Path(path))
     _check(parsed, Path(path))
-    ordered = _ordered(parsed)
+    # Qwen 3.5's and Granite 4.2's are kept as given, as Qwen's are (`_read_as_json` says
+    # why): their templates write a mapping in the order they are handed it, the
+    # checkpoints' own through transformers' `tojson` or `items()`, the bundles' through
+    # MiniJinja's order-preserving `tojson`.
+    ordered = parsed if wire in _AS_GIVEN else _ordered(parsed)
     _check_renderable(
         ordered, Path(path), _DECLARATION_TEXT_BY_FORMAT.get(wire or "", DECLARATION_TEXT)
     )
@@ -129,10 +133,7 @@ def read_declarations(path: Path, wire: str | None = None) -> tuple[list[Any], s
         _refuse_python_names(ordered, Path(path))
     if wire in ("lfm2", "qwen35"):
         # These templates write each whole entry through `tojson`, not only its
-        # `function`, so the rest of it is held to the same text. Qwen 3.5's and
-        # Granite 4.2's are read as FunctionGemma's are, every mapping sorted
-        # (`_ordered`), not as given as Qwen's: the order its runs were trained and
-        # measured in, which the bundle's declarations carry (`bundle`).
+        # `function`, so the rest of it is held to the same text.
         for entry in ordered:
             rest = {key: value for key, value in entry.items() if key != "function"}
             _refuse_control_text(
@@ -416,8 +417,8 @@ def _check_renderable(parsed: Any, path: Path, control: dict[str, str]) -> None:
     """Refuse what the runtime and the reference template render differently.
 
     Every rule is one measured difference, not a preference: see the module
-    docstring. Runs after `_ordered`, so a mapping here is already in the order
-    both renderers will be given.
+    docstring. Runs after `_ordered` where the family sorts, so a mapping here is
+    already in the order both renderers will be given.
     """
     for entry in parsed:
         function = entry["function"]
@@ -549,6 +550,10 @@ GRANITE42_DECLARATION_TEXT = {
         "so the list would end there"
     ),
 }
+
+# The call formats whose declarations reach both renderers in the order the file gives
+# them, not in `declared_order` (`read_declarations`).
+_AS_GIVEN = ("qwen35", "granite42")
 
 _DECLARATION_TEXT_BY_FORMAT = {
     "gemma4": GEMMA4_DECLARATION_TEXT,

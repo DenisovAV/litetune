@@ -929,7 +929,7 @@ def _render_regex_call(call: ToolCall, fmt: CallFormat) -> str:
     reads back.
 
     `<tool_call>\\n<function=NAME>\\n`, then each argument
-    `<parameter=KEY>\\nVALUE\\n</parameter>\\n` in declared order, then
+    `<parameter=KEY>\\nVALUE\\n</parameter>\\n` in `declared_order`, then
     `</function>\\n</tool_call>`: the spelling the checkpoints' own templates
     (Qwen/Qwen3.5-0.8B at 2fc0636, ibm-granite/granite-4.2-3b at 4e9c275) and the
     bundles' write a call of the history in, a string as it is and a list or an
@@ -944,6 +944,10 @@ def _render_regex_call(call: ToolCall, fmt: CallFormat) -> str:
     `refuse_undeclared_tools` holds each value to it, so a string is written
     only where the runtime hands it back as text; `tune` reads every call row
     back with the declarations (`tune._refuse_calls_the_runtime_would_not_read`).
+
+    The arguments are sorted (`declared_order`) whatever order the declarations give,
+    which are kept as given (`declarations.read_declarations`): the runtime's regex
+    reads them in any order, and a generic_model bundle has no grammar to hold one.
     """
     if not _regex_name(call.name):
         raise ValueError(

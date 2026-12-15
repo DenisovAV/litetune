@@ -759,6 +759,30 @@ def test_text_qwen35s_templates_cannot_render_is_refused_outside_the_function_to
         read_declarations(path, "qwen35")
 
 
+@pytest.mark.parametrize("wire", ["qwen35", "granite42"])
+def test_declarations_are_kept_in_the_order_written(wire, tmp_path):
+    # Both families' templates write a mapping in the order they are handed it, so the
+    # order the file gives is the prompt; sorting it would train another one.
+    forward = tmp_path / "forward.json"
+    backward = tmp_path / "backward.json"
+    a = {"type": "string", "description": "a"}
+    b = {"type": "string", "description": "b"}
+    forward.write_text(json.dumps(_tool({"a": a, "b": b})), encoding="utf-8")
+    written = _tool({"b": b, "a": a})
+    written[0]["function"] = {
+        "parameters": written[0]["function"]["parameters"],
+        "name": "f",
+        "description": "d",
+    }
+    backward.write_text(json.dumps(written), encoding="utf-8")
+
+    tools, digest = read_declarations(backward, wire)
+
+    assert json.dumps(tools) == json.dumps(written)
+    assert digest != read_declarations(forward, wire)[1]
+    assert read_declarations(forward)[1] == read_declarations(backward)[1]
+
+
 @pytest.mark.parametrize("text", ["<escape>", "<|tool_call>", "<|tool_list_start|>", "<tools>"])
 def test_other_markers_are_text_to_qwen35(text, tmp_path):
     path = tmp_path / "tools.json"

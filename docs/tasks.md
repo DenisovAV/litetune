@@ -216,9 +216,9 @@ Qwen3.5-0.8B and Granite 4.2 3B are measured
 declaration's keys in the order it is given; FunctionGemma's own chat template
 sorts them with `dictsort`, which ignores case, and so do both Gemma 4 templates. So litetune sorts every mapping in the file the
 same way when it reads it, and the training prompt and the runtime then render
-the same tokens — the rendering check compares them on every `verify`. Qwen's
-templates and its runtime both print each declaration as JSON in the order it is
-given, so for Qwen litetune keeps the file as written: the training prompt is the
+the same tokens — the rendering check compares them on every `verify`. The
+templates of Qwen, Qwen 3.5 and Granite 4.2 and their runtime print each declaration
+in the order it is given, so for these litetune keeps the file as written: the training prompt is the
 file, and the declarations your application sends have to be that file, in that
 order.
 
@@ -278,7 +278,7 @@ single quotes, ended by `<|im_end|>`; for Qwen
 the arguments in the order the row gives them, ended by `<|im_end|>`; for Qwen 3.5 and
 Granite 4.2 `<tool_call>`, `<function=set_alarm>`, `<parameter=hour>`, `7`,
 `</parameter>`, `<parameter=label>`, `wake`, `</parameter>`, `</function>`,
-`</tool_call>`, one to a line, a string as written, a list or an object as JSON, a
+`</tool_call>`, one to a line, the arguments sorted by name ignoring case, a string as written, a list or an object as JSON, a
 boolean as `true` or `false`, ended by `<|im_end|>` (Granite's by a newline and
 `<|im_end|>`). Only what
 the runtime reads back is trained: a string holding an escape, the end-of-call
