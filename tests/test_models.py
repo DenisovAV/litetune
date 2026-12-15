@@ -229,12 +229,20 @@ def test_only_a_multimodal_family_scopes_lora_at_all():
         "lfm2.5",
         "lfm2.5-2.6b",
         "minicpm5",
+        "nemotron-3.5-bolt-e2b",
+        "nemotron-3.5-bolt-e4b",
         "qwen-2.5",
         "qwen-3",
         "qwen-3.5",
     }, sorted(families)
     scoped = {r.family for r in models.RULES if r.lora_container}
-    assert scoped == {"gemma-4-e2b", "gemma-4-e4b", "gemma-4"}, sorted(scoped)
+    assert scoped == {
+        "gemma-4-e2b",
+        "gemma-4-e4b",
+        "gemma-4",
+        "nemotron-3.5-bolt-e2b",
+        "nemotron-3.5-bolt-e4b",
+    }, sorted(scoped)
     # And every family says why, including the ones with no container. The
     # reason used to be asserted *empty* there, which made "examined, and it
     # has one tower" and "nobody decided" arrive as the same empty string --

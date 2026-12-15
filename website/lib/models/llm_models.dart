@@ -46,7 +46,7 @@ import 'measured_cards.dart';
 ///
 /// The note under the cards says what the cards are and where the numbers
 /// are, and nothing about how the runs came out: a sentence there that sums
-/// up twelve runs is a verdict, and verdicts live on `/measurements`.
+/// up the runs is a verdict, and verdicts live on `/measurements`.
 ///
 /// The size is in the card name because `models.py` scopes the `gemma-3-text`
 /// family to the 270M and the 1B, and both are now measured -- two cards that
@@ -95,6 +95,11 @@ class LlmModels extends StatelessComponent {
   /// Linux CPU, and LFM2.5-230M also on an NVIDIA T4 under Linux.
   static const _lfm =
       'more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b';
+
+  /// *NVIDIA Nemotron 3.5 Bolt E2B and E4B*, which ran both on banking77 as
+  /// `.litertlm` files on a Linux CPU, beside the Gemma 4 checkpoints they were
+  /// post-trained from; Gemma 4 E4B's card links it for that reason.
+  static const _bolt = 'nvidia-nemotron-35-bolt-e2b-and-e4b';
 
   /// *The same checkpoints as ONNX folders*: fine-tunes of
   /// `google/gemma-3-270m-it` and `Qwen/Qwen2.5-0.5B-Instruct`, each converted
@@ -377,7 +382,7 @@ class LlmModels extends StatelessComponent {
       hubId: 'google/gemma-4-E2B-it',
       // Null although MEASUREMENTS.md names a commit: that run passed no
       // `--revision` and the hash was read back from the cache afterwards.
-      // Showing it here in the same slot as ten pinned ones would give it a
+      // Showing it here in the same slot as the pinned ones would give it a
       // parity the section it links to explicitly denies.
       revision: null,
       anchor: 'end-to-end-on-the-seven-projection-checkpoint',
@@ -387,6 +392,44 @@ class LlmModels extends StatelessComponent {
           anchor: 'end-to-end-on-the-seven-projection-checkpoint',
         ),
       ],
+    ),
+    (
+      name: 'Gemma 4 E4B',
+      how: 'exact-text scoring, the same 600 held-out rows',
+      what:
+          "About 8B parameters, the larger size of Gemma 4 E2B's family. It "
+          'takes the same export flags with its own LiteRT-LM template, and '
+          'its LoRA run is scoped to the text tower as on E2B; no base with '
+          'LoRA slots is exported for it.',
+      hubId: 'google/gemma-4-E4B-it',
+      revision: '4ecc2ba6',
+      anchor: _bolt,
+      runtimes: [(target: RunTarget.cpu, anchor: _bolt)],
+    ),
+    (
+      name: 'Nemotron 3.5 Bolt E2B',
+      how: 'exact-text scoring, the same 600 held-out rows',
+      what:
+          "About 5B parameters: NVIDIA's post-train of Gemma 4 E2B, with the "
+          'same architecture, a text tower with vision and audio towers beside '
+          "it. It takes Gemma 4 E2B's export flags and template, LoRA on the "
+          'text tower, and a LoRA file on a shared base, attention only.',
+      hubId: 'nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16',
+      revision: 'a72c56a6',
+      anchor: _bolt,
+      runtimes: [(target: RunTarget.cpu, anchor: _bolt)],
+    ),
+    (
+      name: 'Nemotron 3.5 Bolt E4B',
+      how: 'exact-text scoring, the same 600 held-out rows',
+      what:
+          "About 8B parameters: NVIDIA's post-train of Gemma 4 E4B, with the "
+          "same architecture. It takes Gemma 4 E4B's export flags and template, "
+          'and LoRA on the text tower.',
+      hubId: 'nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16',
+      revision: '45cdd367',
+      anchor: _bolt,
+      runtimes: [(target: RunTarget.cpu, anchor: _bolt)],
     ),
   ];
 }

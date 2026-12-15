@@ -133,9 +133,9 @@ class MeasuredCards extends StatelessComponent {
   static const closeTarget = 'measured';
 
   /// The panel's id, and what the card links to. Taken from the Hub id rather
-  /// than the display name: the twelve last segments are already unique and are
+  /// than the display name: the last segments are already unique and are
   /// the thing that identifies the run, while two cards could one day differ
-  /// in name alone. The `.` five ids carry is legal in an id and in a
+  /// in name alone. The `.` some ids carry is legal in an id and in a
   /// fragment, and is inert only because nothing selects these by id -- the
   /// stylesheet matches on class.
   static String slugFor(MeasuredRun model) =>

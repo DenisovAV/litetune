@@ -308,8 +308,8 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   from a local directory, each checked
   against its own `config.json`. Refused with the reason: MiniCPM5 (onnxruntime-genai's
   tokenizer rejects its tokenizer), FunctionGemma and any checkpoint trained with tool
-  declarations (onnxruntime-genai's template engine fails on tools), Qwen 3.5, Gemma 4,
-  EmbeddingGemma 2, decision checkpoints, LoRA adapters, a checkpoint trained on
+  declarations (onnxruntime-genai's template engine fails on tools), Qwen 3.5, Gemma 4
+  and Nemotron 3.5 Bolt (whose `config.json` declares Gemma 4's `model_type`), EmbeddingGemma 2, decision checkpoints, LoRA adapters, a checkpoint trained on
   pre-rendered prompts, and Granite 4.1, which has no rule on this path and has not
   been tried on it. The reasons for MiniCPM5, FunctionGemma, Qwen 3.5 and Gemma 4 were
   observed on 2026-12-06 ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).
@@ -411,8 +411,10 @@ values and have no k or v projection, so they get q and o slots only (200 slots
 at any rank). And its base carries the vision and audio encoders
 (`--task=multimodal_lm`, both checked after the export); pictures and audio clips
 through such a base are measured by `verify --lora-file` on the CPU, and in no
-app ([Pictures](models.md#pictures)).
-Other families are refused by name: Gemma 4 E4B and the
+app ([Pictures](models.md#pictures)). NVIDIA's Nemotron 3.5 Bolt E2B
+(`nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`), post-trained from it, exports the same way and
+was measured with a text adapter ([MEASUREMENTS.md](../MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b)).
+Other families are refused by name: Gemma 4 E4B, Nemotron 3.5 Bolt E4B and the
 larger variants, and Granite 4.1, have not been exported with slots.
 
 ```bash
@@ -474,10 +476,10 @@ the same form.
   An attention adapter binds on either base; a seven-projection adapter on a
   base with attention slots only is refused by `convert litertlm --for-base`.
   On Qwen 3.5 an attention adapter reaches q, k, v and o of the six
-  full-attention layers alone. Gemma 4 E2B takes attention adapters only: its
+  full-attention layers alone. Gemma 4 E2B and Nemotron 3.5 Bolt E2B take attention adapters only: their
   KV-shared layers have an MLP twice as wide as the others, and no base with MLP
-  slots has been exported for it, so its default is attention, and
-  `--adapter-targets all` and `--lora-slot-targets all` are refused for it.
+  slots has been exported for either, so their default is attention, and
+  `--adapter-targets all` and `--lora-slot-targets all` are refused for them.
   LFM2 and LFM2.5 take attention adapters only too: q, k, v and `out_proj` on
   their attention layers (6 of LFM2.5-350M's 16), the adapter scoped to `self_attn`
   because their short convolutions have an `out_proj` as well; their MLP sits under
@@ -531,7 +533,9 @@ the same form.
   ([MEASUREMENTS.md](../MEASUREMENTS.md#structured-output-json-by-a-schema)); text on
   banking77 for LFM2.5-350M and LFM2-700M, attention only
   ([MEASUREMENTS.md](../MEASUREMENTS.md#liquidai-lfm25),
-  [More LiquidAI checkpoints](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b)).
+  [More LiquidAI checkpoints](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b)),
+  and for Nemotron 3.5 Bolt E2B, attention only
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b)).
   Not measured: the larger sizes the rules accept (Qwen3 1.7B, Qwen2.5 1.5B) as
   files; files on the seven projections on a GPU, an NPU or in an app; tool
   calls, pictures and audio clips through a file anywhere but the wheel on a CPU;
