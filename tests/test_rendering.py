@@ -317,9 +317,11 @@ def test_a_script_that_did_not_cover_every_prompt_is_not_a_comparison(side):
 class FakeEngine:
     """One id per character, `<bos>` read as literal text the way the tokenizer reads it."""
 
-    def __init__(self, bos: int | None, prefill_extra: int = 0):
+    def __init__(self, bos: int | None, prefill_extra: int = 0, opens_a_channel: bool = False):
         self.bos_token_id = bos
         self.prefill_extra = prefill_extra
+        # A reply whose first token opens a channel (a thinking model's `<think>`).
+        self.opens_a_channel = opens_a_channel
         self.sent: list[str] = []
         self.rendered: list[str] = []
         # Every `create_conversation` call, by the arguments it was given. What
@@ -399,6 +401,11 @@ def _fake_litert_lm(engine: FakeEngine) -> Any:
         def send_message(self, prompt: str) -> dict:
             engine.sent.append(prompt)
             self.prefill = len(prompt) + 2 + engine.prefill_extra
+            if engine.opens_a_channel and self.kwargs.get(
+                "filter_channel_content_from_kv_cache", True
+            ):
+                # What LiteRT-LM 0.20.0 reports after taking the channel text out of its cache.
+                self.prefill = 2
             return {"content": []}
 
         def get_benchmark_info(self) -> Any:
@@ -463,6 +470,55 @@ def test_the_runtime_script_renders_every_prompt_and_sends_only_the_sample(tmp_p
     assert [row["prefill_tokens"] for row in written] == [3, 4, None]
     assert written[1]["rendered"] == "[bb]"
     assert written[1]["ids"] == [2, ord("["), ord("b"), ord("b"), ord("]")]
+
+
+def test_the_prefill_sample_keeps_channel_text_in_the_cache(tmp_path, monkeypatch):
+    """Measured on LiteRT-LM 0.20.0: a model whose reply opens a channel reported the
+    re-prefill that takes the channel text out of the cache (2 tokens), not the prompt's."""
+    engine = FakeEngine(bos=None, opens_a_channel=True)
+
+    written = _run_script(
+        _RUNTIME_SCRIPT,
+        tmp_path,
+        monkeypatch,
+        {"litert_lm": _fake_litert_lm(engine)},
+        {"model": "m.litertlm", "prompts": ["abc"], "prefill_sample": 1},
+    )
+
+    assert written[0]["prefill_tokens"] == len("abc") + 2
+    sent = [c for c in engine.conversations if "filter_channel_content_from_kv_cache" in c]
+    assert [c["filter_channel_content_from_kv_cache"] for c in sent] == [False]
+
+
+def test_a_binding_without_the_channel_argument_is_asked_as_before(tmp_path, monkeypatch):
+    engine = FakeEngine(bos=2)
+    module = _fake_litert_lm(engine)
+    original = module.Engine.__enter__
+
+    def refusing_enter(self):
+        made = original(self)
+        plain = made.create_conversation
+
+        def create_conversation(**kwargs):
+            if "filter_channel_content_from_kv_cache" in kwargs:
+                raise TypeError("unexpected keyword argument")
+            return plain(**kwargs)
+
+        made.create_conversation = create_conversation
+        return made
+
+    module.Engine.__enter__ = refusing_enter
+
+    written = _run_script(
+        _RUNTIME_SCRIPT,
+        tmp_path,
+        monkeypatch,
+        {"litert_lm": module},
+        {"model": "m.litertlm", "prompts": ["a"], "prefill_sample": 1},
+    )
+
+    assert written[0]["prefill_tokens"] == 3
+    assert engine.sent == ["a"]
 
 
 def test_a_prompt_the_template_could_not_render_is_not_sent(tmp_path, monkeypatch):
