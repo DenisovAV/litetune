@@ -1,0 +1,2294 @@
+{
+ "template": {
+  "repository": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16",
+  "revision": "a72c56a64fbff24246ca8ffb44e7e445c1d08631",
+  "file": "chat_template.jinja",
+  "sha256": "eb6e372b1e1dbdb3782d3c264a292afb446df162d3afaed6a8d7052c570fb571"
+ },
+ "renderer": "jinja2 3.1.6 ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=[loopcontrols]), as transformers 5 renders a chat template",
+ "cases": [
+  {
+   "name": "training prompt, declarations: array of objects",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Current date\n\nTurn the flashlight on."
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Current date\n\nTurn the flashlight on."
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "d",
+      "name": "f",
+      "parameters": {
+       "properties": {
+        "a": {
+         "description": "x",
+         "items": {
+          "properties": {
+           "k": {
+            "description": "z",
+            "type": "string"
+           }
+          },
+          "required": [
+           "k"
+          ],
+          "type": "object"
+         },
+         "type": "array"
+        }
+       },
+       "type": "object"
+      }
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "",
+   "rendered": "<|turn>system\n<|tool>declaration:f{description:<|\"|>d<|\"|>,parameters:{properties:{a:{description:<|\"|>x<|\"|>,items:{properties:{k:{description:<|\"|>z<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>k<|\"|>],type:<|\"|>OBJECT<|\"|>},type:<|\"|>ARRAY<|\"|>}},type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nCurrent date\n\nTurn the flashlight on.<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "training prompt, declarations: array of strings",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Current date\n\nTurn the flashlight on."
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Current date\n\nTurn the flashlight on."
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "d",
+      "name": "f",
+      "parameters": {
+       "properties": {
+        "a": {
+         "description": "x",
+         "items": {
+          "type": "string"
+         },
+         "type": "array"
+        }
+       },
+       "type": "object"
+      }
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "",
+   "rendered": "<|turn>system\n<|tool>declaration:f{description:<|\"|>d<|\"|>,parameters:{properties:{a:{description:<|\"|>x<|\"|>,items:{type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>}},type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nCurrent date\n\nTurn the flashlight on.<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "training prompt, declarations: enum",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Current date\n\nTurn the flashlight on."
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Current date\n\nTurn the flashlight on."
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "d",
+      "name": "f",
+      "parameters": {
+       "properties": {
+        "a": {
+         "description": "x",
+         "enum": [
+          "p",
+          "q"
+         ],
+         "type": "string"
+        }
+       },
+       "type": "object"
+      }
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "",
+   "rendered": "<|turn>system\n<|tool>declaration:f{description:<|\"|>d<|\"|>,parameters:{properties:{a:{description:<|\"|>x<|\"|>,enum:[<|\"|>p<|\"|>,<|\"|>q<|\"|>],type:<|\"|>STRING<|\"|>}},type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nCurrent date\n\nTurn the flashlight on.<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "training prompt, declarations: integer, number, boolean",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Current date\n\nTurn the flashlight on."
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Current date\n\nTurn the flashlight on."
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "d",
+      "name": "f",
+      "parameters": {
+       "properties": {
+        "b": {
+         "description": "b",
+         "type": "boolean"
+        },
+        "n": {
+         "description": "n",
+         "type": "integer"
+        },
+        "x": {
+         "description": "x",
+         "type": "number"
+        }
+       },
+       "type": "object"
+      }
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "",
+   "rendered": "<|turn>system\n<|tool>declaration:f{description:<|\"|>d<|\"|>,parameters:{properties:{b:{description:<|\"|>b<|\"|>,type:<|\"|>BOOLEAN<|\"|>},n:{description:<|\"|>n<|\"|>,type:<|\"|>INTEGER<|\"|>},x:{description:<|\"|>x<|\"|>,type:<|\"|>NUMBER<|\"|>}},type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nCurrent date\n\nTurn the flashlight on.<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "training prompt, declarations: lowercase types",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Current date\n\nTurn the flashlight on."
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Current date\n\nTurn the flashlight on."
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "d",
+      "name": "f",
+      "parameters": {
+       "properties": {
+        "a": {
+         "description": "x",
+         "type": "string"
+        }
+       },
+       "type": "object"
+      }
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "",
+   "rendered": "<|turn>system\n<|tool>declaration:f{description:<|\"|>d<|\"|>,parameters:{properties:{a:{description:<|\"|>x<|\"|>,type:<|\"|>STRING<|\"|>}},type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nCurrent date\n\nTurn the flashlight on.<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "training prompt, declarations: mobile-actions",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Current date\n\nTurn the flashlight on."
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Current date\n\nTurn the flashlight on."
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "Creates a new calendar event.",
+      "name": "create_calendar_event",
+      "parameters": {
+       "properties": {
+        "datetime": {
+         "description": "The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.",
+         "type": "STRING"
+        },
+        "title": {
+         "description": "The title of the event.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "title",
+        "datetime"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Sends an email.",
+      "name": "send_email",
+      "parameters": {
+       "properties": {
+        "body": {
+         "description": "The body of the email.",
+         "type": "STRING"
+        },
+        "subject": {
+         "description": "The subject of the email.",
+         "type": "STRING"
+        },
+        "to": {
+         "description": "The email address of the recipient.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "to",
+        "subject"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Turns the flashlight on.",
+      "name": "turn_on_flashlight",
+      "parameters": {
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "",
+   "rendered": "<|turn>system\n<|tool>declaration:create_calendar_event{description:<|\"|>Creates a new calendar event.<|\"|>,parameters:{properties:{datetime:{description:<|\"|>The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.<|\"|>,type:<|\"|>STRING<|\"|>},title:{description:<|\"|>The title of the event.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>title<|\"|>,<|\"|>datetime<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:send_email{description:<|\"|>Sends an email.<|\"|>,parameters:{properties:{body:{description:<|\"|>The body of the email.<|\"|>,type:<|\"|>STRING<|\"|>},subject:{description:<|\"|>The subject of the email.<|\"|>,type:<|\"|>STRING<|\"|>},to:{description:<|\"|>The email address of the recipient.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>to<|\"|>,<|\"|>subject<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:turn_on_flashlight{description:<|\"|>Turns the flashlight on.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nCurrent date\n\nTurn the flashlight on.<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "training prompt, declarations: no parameters",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Current date\n\nTurn the flashlight on."
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Current date\n\nTurn the flashlight on."
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "d",
+      "name": "f"
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "",
+   "rendered": "<|turn>system\n<|tool>declaration:f{description:<|\"|>d<|\"|>}<tool|><turn|>\n<|turn>user\nCurrent date\n\nTurn the flashlight on.<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "training prompt, declarations: object",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Current date\n\nTurn the flashlight on."
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Current date\n\nTurn the flashlight on."
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "d",
+      "name": "f",
+      "parameters": {
+       "properties": {
+        "a": {
+         "description": "x",
+         "properties": {
+          "k": {
+           "description": "z",
+           "type": "string"
+          }
+         },
+         "required": [
+          "k"
+         ],
+         "type": "object"
+        }
+       },
+       "type": "object"
+      }
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "",
+   "rendered": "<|turn>system\n<|tool>declaration:f{description:<|\"|>d<|\"|>,parameters:{properties:{a:{description:<|\"|>x<|\"|>,properties:{k:{description:<|\"|>z<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>k<|\"|>],type:<|\"|>OBJECT<|\"|>}},type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nCurrent date\n\nTurn the flashlight on.<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "training prompt, declarations: required out of order",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Current date\n\nTurn the flashlight on."
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Current date\n\nTurn the flashlight on."
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "d",
+      "name": "f",
+      "parameters": {
+       "properties": {
+        "a": {
+         "description": "x",
+         "type": "string"
+        },
+        "b": {
+         "description": "y",
+         "type": "integer"
+        }
+       },
+       "required": [
+        "b",
+        "a"
+       ],
+       "type": "object"
+      }
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "",
+   "rendered": "<|turn>system\n<|tool>declaration:f{description:<|\"|>d<|\"|>,parameters:{properties:{a:{description:<|\"|>x<|\"|>,type:<|\"|>STRING<|\"|>},b:{description:<|\"|>y<|\"|>,type:<|\"|>INTEGER<|\"|>}},required:[<|\"|>b<|\"|>,<|\"|>a<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nCurrent date\n\nTurn the flashlight on.<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "training prompt, declarations: text a template could misread",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Current date\n\nTurn the flashlight on."
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Current date\n\nTurn the flashlight on."
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "d",
+      "name": "f",
+      "parameters": {
+       "properties": {
+        "a": {
+         "description": "say \"hi\" & <b>, привет\nline two  ",
+         "type": "string"
+        }
+       },
+       "type": "object"
+      }
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "",
+   "rendered": "<|turn>system\n<|tool>declaration:f{description:<|\"|>d<|\"|>,parameters:{properties:{a:{description:<|\"|>say \"hi\" & <b>, привет\nline two  <|\"|>,type:<|\"|>STRING<|\"|>}},type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nCurrent date\n\nTurn the flashlight on.<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "training call turn: strings",
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "send_email",
+        "arguments": {
+         "to": "a@b.c",
+         "subject": "Hi",
+         "body": "Text, {with} braces"
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [],
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "send_email",
+        "arguments": {
+         "to": "a@b.c",
+         "subject": "Hi",
+         "body": "Text, {with} braces"
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "Creates a new calendar event.",
+      "name": "create_calendar_event",
+      "parameters": {
+       "properties": {
+        "datetime": {
+         "description": "The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.",
+         "type": "STRING"
+        },
+        "title": {
+         "description": "The title of the event.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "title",
+        "datetime"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Sends an email.",
+      "name": "send_email",
+      "parameters": {
+       "properties": {
+        "body": {
+         "description": "The body of the email.",
+         "type": "STRING"
+        },
+        "subject": {
+         "description": "The subject of the email.",
+         "type": "STRING"
+        },
+        "to": {
+         "description": "The email address of the recipient.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "to",
+        "subject"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Turns the flashlight on.",
+      "name": "turn_on_flashlight",
+      "parameters": {
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": false,
+   "bos_token": "",
+   "rendered": "<|turn>system\n<|tool>declaration:create_calendar_event{description:<|\"|>Creates a new calendar event.<|\"|>,parameters:{properties:{datetime:{description:<|\"|>The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.<|\"|>,type:<|\"|>STRING<|\"|>},title:{description:<|\"|>The title of the event.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>title<|\"|>,<|\"|>datetime<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:send_email{description:<|\"|>Sends an email.<|\"|>,parameters:{properties:{body:{description:<|\"|>The body of the email.<|\"|>,type:<|\"|>STRING<|\"|>},subject:{description:<|\"|>The subject of the email.<|\"|>,type:<|\"|>STRING<|\"|>},to:{description:<|\"|>The email address of the recipient.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>to<|\"|>,<|\"|>subject<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:turn_on_flashlight{description:<|\"|>Turns the flashlight on.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nx<turn|>\n<|turn>model\n<|tool_call>call:send_email{body:<|\"|>Text, {with} braces<|\"|>,subject:<|\"|>Hi<|\"|>,to:<|\"|>a@b.c<|\"|>}<tool_call|><|tool_response>",
+   "call_written": "<|tool_call>call:send_email{body:<|\"|>Text, {with} braces<|\"|>,subject:<|\"|>Hi<|\"|>,to:<|\"|>a@b.c<|\"|>}<tool_call|>"
+  },
+  {
+   "name": "training call turn: number, boolean",
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "f",
+        "arguments": {
+         "n": 3,
+         "x": 2.5,
+         "b": true,
+         "s": "a b"
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [],
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "f",
+        "arguments": {
+         "n": 3,
+         "x": 2.5,
+         "b": true,
+         "s": "a b"
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "Creates a new calendar event.",
+      "name": "create_calendar_event",
+      "parameters": {
+       "properties": {
+        "datetime": {
+         "description": "The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.",
+         "type": "STRING"
+        },
+        "title": {
+         "description": "The title of the event.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "title",
+        "datetime"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Sends an email.",
+      "name": "send_email",
+      "parameters": {
+       "properties": {
+        "body": {
+         "description": "The body of the email.",
+         "type": "STRING"
+        },
+        "subject": {
+         "description": "The subject of the email.",
+         "type": "STRING"
+        },
+        "to": {
+         "description": "The email address of the recipient.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "to",
+        "subject"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Turns the flashlight on.",
+      "name": "turn_on_flashlight",
+      "parameters": {
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": false,
+   "bos_token": "",
+   "rendered": "<|turn>system\n<|tool>declaration:create_calendar_event{description:<|\"|>Creates a new calendar event.<|\"|>,parameters:{properties:{datetime:{description:<|\"|>The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.<|\"|>,type:<|\"|>STRING<|\"|>},title:{description:<|\"|>The title of the event.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>title<|\"|>,<|\"|>datetime<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:send_email{description:<|\"|>Sends an email.<|\"|>,parameters:{properties:{body:{description:<|\"|>The body of the email.<|\"|>,type:<|\"|>STRING<|\"|>},subject:{description:<|\"|>The subject of the email.<|\"|>,type:<|\"|>STRING<|\"|>},to:{description:<|\"|>The email address of the recipient.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>to<|\"|>,<|\"|>subject<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:turn_on_flashlight{description:<|\"|>Turns the flashlight on.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nx<turn|>\n<|turn>model\n<|tool_call>call:f{b:true,n:3,s:<|\"|>a b<|\"|>,x:2.5}<tool_call|><|tool_response>",
+   "call_written": "<|tool_call>call:f{b:true,n:3,s:<|\"|>a b<|\"|>,x:2.5}<tool_call|>"
+  },
+  {
+   "name": "training call turn: probe",
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "litetune_probe",
+        "arguments": {}
+       }
+      }
+     ]
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [],
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "litetune_probe",
+        "arguments": {}
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "Creates a new calendar event.",
+      "name": "create_calendar_event",
+      "parameters": {
+       "properties": {
+        "datetime": {
+         "description": "The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.",
+         "type": "STRING"
+        },
+        "title": {
+         "description": "The title of the event.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "title",
+        "datetime"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Sends an email.",
+      "name": "send_email",
+      "parameters": {
+       "properties": {
+        "body": {
+         "description": "The body of the email.",
+         "type": "STRING"
+        },
+        "subject": {
+         "description": "The subject of the email.",
+         "type": "STRING"
+        },
+        "to": {
+         "description": "The email address of the recipient.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "to",
+        "subject"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Turns the flashlight on.",
+      "name": "turn_on_flashlight",
+      "parameters": {
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": false,
+   "bos_token": "",
+   "rendered": "<|turn>system\n<|tool>declaration:create_calendar_event{description:<|\"|>Creates a new calendar event.<|\"|>,parameters:{properties:{datetime:{description:<|\"|>The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.<|\"|>,type:<|\"|>STRING<|\"|>},title:{description:<|\"|>The title of the event.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>title<|\"|>,<|\"|>datetime<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:send_email{description:<|\"|>Sends an email.<|\"|>,parameters:{properties:{body:{description:<|\"|>The body of the email.<|\"|>,type:<|\"|>STRING<|\"|>},subject:{description:<|\"|>The subject of the email.<|\"|>,type:<|\"|>STRING<|\"|>},to:{description:<|\"|>The email address of the recipient.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>to<|\"|>,<|\"|>subject<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:turn_on_flashlight{description:<|\"|>Turns the flashlight on.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nx<turn|>\n<|turn>model\n<|tool_call>call:litetune_probe{}<tool_call|><|tool_response>",
+   "call_written": "<|tool_call>call:litetune_probe{}<tool_call|>"
+  },
+  {
+   "name": "training text turn",
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    },
+    {
+     "role": "assistant",
+     "content": "LITETUNE_ANSWER"
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "LITETUNE_ANSWER"
+      }
+     ]
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": false,
+   "bos_token": "",
+   "rendered": "<|turn>user\nx<turn|>\n<|turn>model\nLITETUNE_ANSWER<turn|>\n"
+  },
+  {
+   "name": "start token",
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "x"
+      }
+     ]
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": false,
+   "bos_token": "<bos>",
+   "rendered": "<bos><|turn>user\nx<turn|>\n"
+  },
+  {
+   "name": "runtime prompt, no declarations",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Send it and light up"
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Send it and light up"
+      }
+     ]
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "bos_token": "",
+   "rendered": "<|turn>user\nSend it and light up<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "runtime system message, no declarations",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "Send it and light up"
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "system",
+     "content": [
+      {
+       "type": "text",
+       "text": "Be brief."
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Send it and light up"
+      }
+     ]
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "bos_token": "",
+   "rendered": "<|turn>system\nBe brief.<turn|>\n<|turn>user\nSend it and light up<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "runtime system message and declarations",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "Send it and light up"
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "system",
+     "content": [
+      {
+       "type": "text",
+       "text": "Be brief."
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Send it and light up"
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "Creates a new calendar event.",
+      "name": "create_calendar_event",
+      "parameters": {
+       "properties": {
+        "datetime": {
+         "description": "The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.",
+         "type": "STRING"
+        },
+        "title": {
+         "description": "The title of the event.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "title",
+        "datetime"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Sends an email.",
+      "name": "send_email",
+      "parameters": {
+       "properties": {
+        "body": {
+         "description": "The body of the email.",
+         "type": "STRING"
+        },
+        "subject": {
+         "description": "The subject of the email.",
+         "type": "STRING"
+        },
+        "to": {
+         "description": "The email address of the recipient.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "to",
+        "subject"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Turns the flashlight on.",
+      "name": "turn_on_flashlight",
+      "parameters": {
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "",
+   "rendered": "<|turn>system\nBe brief.<|tool>declaration:create_calendar_event{description:<|\"|>Creates a new calendar event.<|\"|>,parameters:{properties:{datetime:{description:<|\"|>The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.<|\"|>,type:<|\"|>STRING<|\"|>},title:{description:<|\"|>The title of the event.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>title<|\"|>,<|\"|>datetime<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:send_email{description:<|\"|>Sends an email.<|\"|>,parameters:{properties:{body:{description:<|\"|>The body of the email.<|\"|>,type:<|\"|>STRING<|\"|>},subject:{description:<|\"|>The subject of the email.<|\"|>,type:<|\"|>STRING<|\"|>},to:{description:<|\"|>The email address of the recipient.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>to<|\"|>,<|\"|>subject<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:turn_on_flashlight{description:<|\"|>Turns the flashlight on.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nSend it and light up<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "runtime call, response as a mapping",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Send it and light up"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "send_email",
+        "arguments": {
+         "to": "a@b.c",
+         "subject": "Hi"
+        }
+       }
+      }
+     ],
+     "tool_responses": [
+      {
+       "name": "send_email",
+       "response": {
+        "ok": true,
+        "id": 7,
+        "note": "queued"
+       }
+      }
+     ]
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Send it and light up"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [],
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "send_email",
+        "arguments": {
+         "to": "a@b.c",
+         "subject": "Hi"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": [
+      {
+       "name": "send_email",
+       "response": {
+        "ok": true,
+        "id": 7,
+        "note": "queued"
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "Creates a new calendar event.",
+      "name": "create_calendar_event",
+      "parameters": {
+       "properties": {
+        "datetime": {
+         "description": "The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.",
+         "type": "STRING"
+        },
+        "title": {
+         "description": "The title of the event.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "title",
+        "datetime"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Sends an email.",
+      "name": "send_email",
+      "parameters": {
+       "properties": {
+        "body": {
+         "description": "The body of the email.",
+         "type": "STRING"
+        },
+        "subject": {
+         "description": "The subject of the email.",
+         "type": "STRING"
+        },
+        "to": {
+         "description": "The email address of the recipient.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "to",
+        "subject"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Turns the flashlight on.",
+      "name": "turn_on_flashlight",
+      "parameters": {
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "",
+   "rendered": "<|turn>system\n<|tool>declaration:create_calendar_event{description:<|\"|>Creates a new calendar event.<|\"|>,parameters:{properties:{datetime:{description:<|\"|>The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.<|\"|>,type:<|\"|>STRING<|\"|>},title:{description:<|\"|>The title of the event.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>title<|\"|>,<|\"|>datetime<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:send_email{description:<|\"|>Sends an email.<|\"|>,parameters:{properties:{body:{description:<|\"|>The body of the email.<|\"|>,type:<|\"|>STRING<|\"|>},subject:{description:<|\"|>The subject of the email.<|\"|>,type:<|\"|>STRING<|\"|>},to:{description:<|\"|>The email address of the recipient.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>to<|\"|>,<|\"|>subject<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:turn_on_flashlight{description:<|\"|>Turns the flashlight on.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nSend it and light up<turn|>\n<|turn>model\n<|tool_call>call:send_email{subject:<|\"|>Hi<|\"|>,to:<|\"|>a@b.c<|\"|>}<tool_call|><|tool_response>response:send_email{id:7,note:<|\"|>queued<|\"|>,ok:true}<tool_response|>"
+  },
+  {
+   "name": "runtime call, response as a string",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Send it and light up"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "send_email",
+        "arguments": {
+         "to": "a@b.c",
+         "subject": "Hi"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "name": "send_email",
+     "content": "done"
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Send it and light up"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [],
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "send_email",
+        "arguments": {
+         "to": "a@b.c",
+         "subject": "Hi"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": [
+      {
+       "name": "send_email",
+       "response": "done"
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "Creates a new calendar event.",
+      "name": "create_calendar_event",
+      "parameters": {
+       "properties": {
+        "datetime": {
+         "description": "The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.",
+         "type": "STRING"
+        },
+        "title": {
+         "description": "The title of the event.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "title",
+        "datetime"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Sends an email.",
+      "name": "send_email",
+      "parameters": {
+       "properties": {
+        "body": {
+         "description": "The body of the email.",
+         "type": "STRING"
+        },
+        "subject": {
+         "description": "The subject of the email.",
+         "type": "STRING"
+        },
+        "to": {
+         "description": "The email address of the recipient.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "to",
+        "subject"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Turns the flashlight on.",
+      "name": "turn_on_flashlight",
+      "parameters": {
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "",
+   "rendered": "<|turn>system\n<|tool>declaration:create_calendar_event{description:<|\"|>Creates a new calendar event.<|\"|>,parameters:{properties:{datetime:{description:<|\"|>The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.<|\"|>,type:<|\"|>STRING<|\"|>},title:{description:<|\"|>The title of the event.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>title<|\"|>,<|\"|>datetime<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:send_email{description:<|\"|>Sends an email.<|\"|>,parameters:{properties:{body:{description:<|\"|>The body of the email.<|\"|>,type:<|\"|>STRING<|\"|>},subject:{description:<|\"|>The subject of the email.<|\"|>,type:<|\"|>STRING<|\"|>},to:{description:<|\"|>The email address of the recipient.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>to<|\"|>,<|\"|>subject<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:turn_on_flashlight{description:<|\"|>Turns the flashlight on.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nSend it and light up<turn|>\n<|turn>model\n<|tool_call>call:send_email{subject:<|\"|>Hi<|\"|>,to:<|\"|>a@b.c<|\"|>}<tool_call|><|tool_response>response:send_email{value:<|\"|>done<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "runtime two calls, two responses in one message",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Send it and light up"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "send_email",
+        "arguments": {
+         "to": "a@b.c",
+         "subject": "Hi"
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "turn_on_flashlight",
+        "arguments": {}
+       }
+      }
+     ],
+     "tool_responses": [
+      {
+       "name": "send_email",
+       "response": {
+        "ok": true,
+        "id": 7,
+        "note": "queued"
+       }
+      },
+      {
+       "name": "turn_on_flashlight",
+       "response": {
+        "state": "on"
+       }
+      }
+     ]
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Send it and light up"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [],
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "send_email",
+        "arguments": {
+         "to": "a@b.c",
+         "subject": "Hi"
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "turn_on_flashlight",
+        "arguments": {}
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": [
+      {
+       "name": "send_email",
+       "response": {
+        "ok": true,
+        "id": 7,
+        "note": "queued"
+       }
+      },
+      {
+       "name": "turn_on_flashlight",
+       "response": {
+        "state": "on"
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "Creates a new calendar event.",
+      "name": "create_calendar_event",
+      "parameters": {
+       "properties": {
+        "datetime": {
+         "description": "The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.",
+         "type": "STRING"
+        },
+        "title": {
+         "description": "The title of the event.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "title",
+        "datetime"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Sends an email.",
+      "name": "send_email",
+      "parameters": {
+       "properties": {
+        "body": {
+         "description": "The body of the email.",
+         "type": "STRING"
+        },
+        "subject": {
+         "description": "The subject of the email.",
+         "type": "STRING"
+        },
+        "to": {
+         "description": "The email address of the recipient.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "to",
+        "subject"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Turns the flashlight on.",
+      "name": "turn_on_flashlight",
+      "parameters": {
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "",
+   "rendered": "<|turn>system\n<|tool>declaration:create_calendar_event{description:<|\"|>Creates a new calendar event.<|\"|>,parameters:{properties:{datetime:{description:<|\"|>The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.<|\"|>,type:<|\"|>STRING<|\"|>},title:{description:<|\"|>The title of the event.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>title<|\"|>,<|\"|>datetime<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:send_email{description:<|\"|>Sends an email.<|\"|>,parameters:{properties:{body:{description:<|\"|>The body of the email.<|\"|>,type:<|\"|>STRING<|\"|>},subject:{description:<|\"|>The subject of the email.<|\"|>,type:<|\"|>STRING<|\"|>},to:{description:<|\"|>The email address of the recipient.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>to<|\"|>,<|\"|>subject<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:turn_on_flashlight{description:<|\"|>Turns the flashlight on.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nSend it and light up<turn|>\n<|turn>model\n<|tool_call>call:send_email{subject:<|\"|>Hi<|\"|>,to:<|\"|>a@b.c<|\"|>}<tool_call|><|tool_call>call:turn_on_flashlight{}<tool_call|><|tool_response>response:send_email{id:7,note:<|\"|>queued<|\"|>,ok:true}<tool_response|><|tool_response>response:turn_on_flashlight{state:<|\"|>on<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "runtime two calls, two tool messages",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Send it and light up"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "send_email",
+        "arguments": {
+         "to": "a@b.c",
+         "subject": "Hi"
+        }
+       },
+       "id": "c1"
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "turn_on_flashlight",
+        "arguments": {}
+       },
+       "id": "c2"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "done"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c2",
+     "content": "on"
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Send it and light up"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [],
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "send_email",
+        "arguments": {
+         "to": "a@b.c",
+         "subject": "Hi"
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "turn_on_flashlight",
+        "arguments": {}
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": [
+      {
+       "name": "send_email",
+       "response": "done"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": [
+      {
+       "name": "turn_on_flashlight",
+       "response": "on"
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "Creates a new calendar event.",
+      "name": "create_calendar_event",
+      "parameters": {
+       "properties": {
+        "datetime": {
+         "description": "The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.",
+         "type": "STRING"
+        },
+        "title": {
+         "description": "The title of the event.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "title",
+        "datetime"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Sends an email.",
+      "name": "send_email",
+      "parameters": {
+       "properties": {
+        "body": {
+         "description": "The body of the email.",
+         "type": "STRING"
+        },
+        "subject": {
+         "description": "The subject of the email.",
+         "type": "STRING"
+        },
+        "to": {
+         "description": "The email address of the recipient.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "to",
+        "subject"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Turns the flashlight on.",
+      "name": "turn_on_flashlight",
+      "parameters": {
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "",
+   "rendered": "<|turn>system\n<|tool>declaration:create_calendar_event{description:<|\"|>Creates a new calendar event.<|\"|>,parameters:{properties:{datetime:{description:<|\"|>The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.<|\"|>,type:<|\"|>STRING<|\"|>},title:{description:<|\"|>The title of the event.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>title<|\"|>,<|\"|>datetime<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:send_email{description:<|\"|>Sends an email.<|\"|>,parameters:{properties:{body:{description:<|\"|>The body of the email.<|\"|>,type:<|\"|>STRING<|\"|>},subject:{description:<|\"|>The subject of the email.<|\"|>,type:<|\"|>STRING<|\"|>},to:{description:<|\"|>The email address of the recipient.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>to<|\"|>,<|\"|>subject<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:turn_on_flashlight{description:<|\"|>Turns the flashlight on.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nSend it and light up<turn|>\n<|turn>model\n<|tool_call>call:send_email{subject:<|\"|>Hi<|\"|>,to:<|\"|>a@b.c<|\"|>}<tool_call|><|tool_call>call:turn_on_flashlight{}<tool_call|><|tool_response>response:send_email{value:<|\"|>done<|\"|>}<tool_response|><|tool_response>response:turn_on_flashlight{value:<|\"|>on<|\"|>}<tool_response|>"
+  },
+  {
+   "name": "runtime call, response, answer, next question",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Send it and light up"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "send_email",
+        "arguments": {
+         "to": "a@b.c",
+         "subject": "Hi"
+        }
+       }
+      }
+     ],
+     "tool_responses": [
+      {
+       "name": "send_email",
+       "response": {
+        "ok": true,
+        "id": 7,
+        "note": "queued"
+       }
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": "Sent."
+    },
+    {
+     "role": "user",
+     "content": "Thanks"
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Send it and light up"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [],
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "send_email",
+        "arguments": {
+         "to": "a@b.c",
+         "subject": "Hi"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": [
+      {
+       "name": "send_email",
+       "response": {
+        "ok": true,
+        "id": 7,
+        "note": "queued"
+       }
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "Sent."
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Thanks"
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "Creates a new calendar event.",
+      "name": "create_calendar_event",
+      "parameters": {
+       "properties": {
+        "datetime": {
+         "description": "The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.",
+         "type": "STRING"
+        },
+        "title": {
+         "description": "The title of the event.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "title",
+        "datetime"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Sends an email.",
+      "name": "send_email",
+      "parameters": {
+       "properties": {
+        "body": {
+         "description": "The body of the email.",
+         "type": "STRING"
+        },
+        "subject": {
+         "description": "The subject of the email.",
+         "type": "STRING"
+        },
+        "to": {
+         "description": "The email address of the recipient.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "to",
+        "subject"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Turns the flashlight on.",
+      "name": "turn_on_flashlight",
+      "parameters": {
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "",
+   "rendered": "<|turn>system\n<|tool>declaration:create_calendar_event{description:<|\"|>Creates a new calendar event.<|\"|>,parameters:{properties:{datetime:{description:<|\"|>The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.<|\"|>,type:<|\"|>STRING<|\"|>},title:{description:<|\"|>The title of the event.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>title<|\"|>,<|\"|>datetime<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:send_email{description:<|\"|>Sends an email.<|\"|>,parameters:{properties:{body:{description:<|\"|>The body of the email.<|\"|>,type:<|\"|>STRING<|\"|>},subject:{description:<|\"|>The subject of the email.<|\"|>,type:<|\"|>STRING<|\"|>},to:{description:<|\"|>The email address of the recipient.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>to<|\"|>,<|\"|>subject<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:turn_on_flashlight{description:<|\"|>Turns the flashlight on.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nSend it and light up<turn|>\n<|turn>model\n<|tool_call>call:send_email{subject:<|\"|>Hi<|\"|>,to:<|\"|>a@b.c<|\"|>}<tool_call|><|tool_response>response:send_email{id:7,note:<|\"|>queued<|\"|>,ok:true}<tool_response|>Sent.<turn|>\n<|turn>user\nThanks<turn|>\n<|turn>model\n"
+  },
+  {
+   "name": "runtime text before a call",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Send it and light up"
+    },
+    {
+     "role": "assistant",
+     "content": "Sending it.",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "send_email",
+        "arguments": {
+         "to": "a@b.c",
+         "subject": "Hi"
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Send it and light up"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "Sending it."
+      }
+     ],
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "send_email",
+        "arguments": {
+         "to": "a@b.c",
+         "subject": "Hi"
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "Creates a new calendar event.",
+      "name": "create_calendar_event",
+      "parameters": {
+       "properties": {
+        "datetime": {
+         "description": "The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.",
+         "type": "STRING"
+        },
+        "title": {
+         "description": "The title of the event.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "title",
+        "datetime"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Sends an email.",
+      "name": "send_email",
+      "parameters": {
+       "properties": {
+        "body": {
+         "description": "The body of the email.",
+         "type": "STRING"
+        },
+        "subject": {
+         "description": "The subject of the email.",
+         "type": "STRING"
+        },
+        "to": {
+         "description": "The email address of the recipient.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "to",
+        "subject"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Turns the flashlight on.",
+      "name": "turn_on_flashlight",
+      "parameters": {
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": false,
+   "bos_token": "",
+   "rendered": "<|turn>system\n<|tool>declaration:create_calendar_event{description:<|\"|>Creates a new calendar event.<|\"|>,parameters:{properties:{datetime:{description:<|\"|>The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.<|\"|>,type:<|\"|>STRING<|\"|>},title:{description:<|\"|>The title of the event.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>title<|\"|>,<|\"|>datetime<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:send_email{description:<|\"|>Sends an email.<|\"|>,parameters:{properties:{body:{description:<|\"|>The body of the email.<|\"|>,type:<|\"|>STRING<|\"|>},subject:{description:<|\"|>The subject of the email.<|\"|>,type:<|\"|>STRING<|\"|>},to:{description:<|\"|>The email address of the recipient.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>to<|\"|>,<|\"|>subject<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:turn_on_flashlight{description:<|\"|>Turns the flashlight on.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nSend it and light up<turn|>\n<|turn>model\nSending it.<|tool_call>call:send_email{subject:<|\"|>Hi<|\"|>,to:<|\"|>a@b.c<|\"|>}<tool_call|><|tool_response>"
+  },
+  {
+   "name": "runtime text before a call, response",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Send it and light up"
+    },
+    {
+     "role": "assistant",
+     "content": "Sending it.",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "send_email",
+        "arguments": {
+         "to": "a@b.c",
+         "subject": "Hi"
+        }
+       }
+      }
+     ],
+     "tool_responses": [
+      {
+       "name": "send_email",
+       "response": {
+        "ok": true,
+        "id": 7,
+        "note": "queued"
+       }
+      }
+     ]
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Send it and light up"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "Sending it."
+      }
+     ],
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "send_email",
+        "arguments": {
+         "to": "a@b.c",
+         "subject": "Hi"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": [
+      {
+       "name": "send_email",
+       "response": {
+        "ok": true,
+        "id": 7,
+        "note": "queued"
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "Creates a new calendar event.",
+      "name": "create_calendar_event",
+      "parameters": {
+       "properties": {
+        "datetime": {
+         "description": "The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.",
+         "type": "STRING"
+        },
+        "title": {
+         "description": "The title of the event.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "title",
+        "datetime"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Sends an email.",
+      "name": "send_email",
+      "parameters": {
+       "properties": {
+        "body": {
+         "description": "The body of the email.",
+         "type": "STRING"
+        },
+        "subject": {
+         "description": "The subject of the email.",
+         "type": "STRING"
+        },
+        "to": {
+         "description": "The email address of the recipient.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "to",
+        "subject"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Turns the flashlight on.",
+      "name": "turn_on_flashlight",
+      "parameters": {
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "",
+   "rendered": "<|turn>system\n<|tool>declaration:create_calendar_event{description:<|\"|>Creates a new calendar event.<|\"|>,parameters:{properties:{datetime:{description:<|\"|>The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.<|\"|>,type:<|\"|>STRING<|\"|>},title:{description:<|\"|>The title of the event.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>title<|\"|>,<|\"|>datetime<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:send_email{description:<|\"|>Sends an email.<|\"|>,parameters:{properties:{body:{description:<|\"|>The body of the email.<|\"|>,type:<|\"|>STRING<|\"|>},subject:{description:<|\"|>The subject of the email.<|\"|>,type:<|\"|>STRING<|\"|>},to:{description:<|\"|>The email address of the recipient.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>to<|\"|>,<|\"|>subject<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:turn_on_flashlight{description:<|\"|>Turns the flashlight on.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nSend it and light up<turn|>\n<|turn>model\nSending it.<|tool_call>call:send_email{subject:<|\"|>Hi<|\"|>,to:<|\"|>a@b.c<|\"|>}<tool_call|><|tool_response>response:send_email{id:7,note:<|\"|>queued<|\"|>,ok:true}<tool_response|>"
+  },
+  {
+   "name": "runtime text before a call, response, answer, next question",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Send it and light up"
+    },
+    {
+     "role": "assistant",
+     "content": "Sending it.",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "send_email",
+        "arguments": {
+         "to": "a@b.c",
+         "subject": "Hi"
+        }
+       }
+      }
+     ],
+     "tool_responses": [
+      {
+       "name": "send_email",
+       "response": {
+        "ok": true,
+        "id": 7,
+        "note": "queued"
+       }
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": "Sent."
+    },
+    {
+     "role": "user",
+     "content": "Thanks"
+    }
+   ],
+   "runtime_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Send it and light up"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "Sending it."
+      }
+     ],
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "send_email",
+        "arguments": {
+         "to": "a@b.c",
+         "subject": "Hi"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": [
+      {
+       "name": "send_email",
+       "response": {
+        "ok": true,
+        "id": 7,
+        "note": "queued"
+       }
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "Sent."
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Thanks"
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "description": "Creates a new calendar event.",
+      "name": "create_calendar_event",
+      "parameters": {
+       "properties": {
+        "datetime": {
+         "description": "The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.",
+         "type": "STRING"
+        },
+        "title": {
+         "description": "The title of the event.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "title",
+        "datetime"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Sends an email.",
+      "name": "send_email",
+      "parameters": {
+       "properties": {
+        "body": {
+         "description": "The body of the email.",
+         "type": "STRING"
+        },
+        "subject": {
+         "description": "The subject of the email.",
+         "type": "STRING"
+        },
+        "to": {
+         "description": "The email address of the recipient.",
+         "type": "STRING"
+        }
+       },
+       "required": [
+        "to",
+        "subject"
+       ],
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    },
+    {
+     "function": {
+      "description": "Turns the flashlight on.",
+      "name": "turn_on_flashlight",
+      "parameters": {
+       "type": "OBJECT"
+      }
+     },
+     "type": "function"
+    }
+   ],
+   "add_generation_prompt": true,
+   "bos_token": "",
+   "rendered": "<|turn>system\n<|tool>declaration:create_calendar_event{description:<|\"|>Creates a new calendar event.<|\"|>,parameters:{properties:{datetime:{description:<|\"|>The date and time of the event in the format YYYY-MM-DDTHH:MM:SS.<|\"|>,type:<|\"|>STRING<|\"|>},title:{description:<|\"|>The title of the event.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>title<|\"|>,<|\"|>datetime<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:send_email{description:<|\"|>Sends an email.<|\"|>,parameters:{properties:{body:{description:<|\"|>The body of the email.<|\"|>,type:<|\"|>STRING<|\"|>},subject:{description:<|\"|>The subject of the email.<|\"|>,type:<|\"|>STRING<|\"|>},to:{description:<|\"|>The email address of the recipient.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>to<|\"|>,<|\"|>subject<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:turn_on_flashlight{description:<|\"|>Turns the flashlight on.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nSend it and light up<turn|>\n<|turn>model\nSending it.<|tool_call>call:send_email{subject:<|\"|>Hi<|\"|>,to:<|\"|>a@b.c<|\"|>}<tool_call|><|tool_response>response:send_email{id:7,note:<|\"|>queued<|\"|>,ok:true}<tool_response|>Sent.<turn|>\n<|turn>user\nThanks<turn|>\n<|turn>model\n"
+  }
+ ]
+}

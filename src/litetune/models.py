@@ -737,13 +737,18 @@ def _gemma4(
     tool_path: bool = False,
     limitations: tuple[str, ...] = (),
     repack_guard: bool = False,
+    tool_template: str | None = None,
+    tool_reason: str = "",
 ) -> ModelRules:
     """One Gemma 4 variant: its template repository, whether a base with LoRA slots
     is exported for it, and for another publisher's post-train its own limitations
     and repack guard.
 
     `tool_path` for a variant whose chat template is the one the runtime's tool
-    path was measured with (`_GEMMA4_TOOL_PATH_REASON`).
+    path was measured with (`_GEMMA4_TOOL_PATH_REASON`). `tool_template` and
+    `tool_reason`, for another publisher's post-train on that path, name the
+    packaged template its tool-path bundle carries and why, in place of
+    `GEMMA4_TOOL_TEMPLATE` and `_GEMMA4_TOOL_PATH_REASON`.
 
     `limitations` are said after Gemma 4's own, for a checkpoint that has Gemma
     4's architecture and another publisher's weights and chat template.
@@ -790,8 +795,8 @@ def _gemma4(
         lora_base_audio=lora_slots,
         renders_declarations=tool_path,
         wire_format="gemma4" if tool_path else None,
-        tool_path_reason=_GEMMA4_TOOL_PATH_REASON if tool_path else "",
-        tool_path_template=GEMMA4_TOOL_TEMPLATE if tool_path else None,
+        tool_path_reason=(tool_reason or _GEMMA4_TOOL_PATH_REASON) if tool_path else "",
+        tool_path_template=(tool_template or GEMMA4_TOOL_TEMPLATE) if tool_path else None,
         repack_guard=repack_guard,
     )
 
@@ -931,6 +936,27 @@ without the BOS the model was trained after (measured 2026-12-14: 587 tokens
 where the reference rendered 588, differing at position 0, on 640 of 640).
 """
 
+BOLT_TOOL_TEMPLATE = "litert-lm-v0.20.0-gemma4-e2b-e4b-bolt-litetune.jinja"
+"""`GEMMA4_TOOL_TEMPLATE`'s upstream file with `CANONICAL_EDITS`' three edits, for Bolt.
+
+What a bundle of an NVIDIA Nemotron 3.5 Bolt E2B or E4B checkpoint trained with
+tool declarations carries (`ModelRules.tool_path_template`). Bolt's own chat
+template (`BOLT_TEMPLATE_SHA256`) renders a prompt with declarations, a call
+turn, a tool's response and the turns after it as Google's does, which
+`GEMMA4_TOOL_TEMPLATE` renders alike, but for two turns LiteRT-LM's file writes
+otherwise: a model message with text and tool calls, whose text Bolt's writes
+before the calls and LiteRT-LM's after them; and a system message followed by
+declarations, where LiteRT-LM's writes `\n` between them and Bolt's -- and
+Google's -- nothing. The first edit is Gemma 4's, the bos_token; the other two
+make those turns Bolt's (tests/test_nemotron_bolt.py, on renderings of Bolt's
+template, `fixtures/nemotron-3.5-bolt-a72c56a.renderings.json`).
+"""
+
+# sha256 of the chat template both Bolt checkpoints ship, `chat_template.jinja` and
+# `tokenizer_config.json`'s `chat_template` alike, at
+# nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 a72c56a6 and -E4B-BF16 45cdd367.
+BOLT_TEMPLATE_SHA256 = "eb6e372b1e1dbdb3782d3c264a292afb446df162d3afaed6a8d7052c570fb571"
+
 LFM2_CANONICAL_TEMPLATE = "litert-lm-v0.20.0-lfm2-litetune.jinja"
 """LiteRT-LM v0.20.0's `models/lfm2/chat_template.jinja` with `CANONICAL_EDITS`' edits:
 a conversation's tool history written as LFM2.5's own templates write it.
@@ -968,6 +994,7 @@ CANONICAL_TEMPLATES = {
     ),
     GEMMA4_TOOL_TEMPLATE: "86010c51e376cf57c5c4d4f7383b048821ff119e086477f7bca0379eeb0590a2",
     QWEN25_TOOL_TEMPLATE: "b4a05ffe75395b05cd2c3e240507c1ac5ab7caf560daea4ab0ef7bc3fa9d1d28",
+    BOLT_TOOL_TEMPLATE: "17774f52800fb3935ecbbb507d60089ac8fd4dbd42ccee655368b9d702b88f47",
 }
 
 # The edits that make a packaged LFM template write a conversation's tool history as
@@ -1115,6 +1142,45 @@ CANONICAL_EDITS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
             (
                 "{%- macro format_parameters(properties) -%}",
                 "{{- bos_token -}}\n{%- macro format_parameters(properties) -%}",
+            ),
+        ),
+    ),
+    # Gemma 4's edit, then two that render as Bolt's own template does: nothing
+    # between a system message and the first declaration, and a model message's
+    # text before its tool calls (`BOLT_TOOL_TEMPLATE`).
+    BOLT_TOOL_TEMPLATE: (
+        "5cdb725e75377d5781c44649fcf72da05c3b13eaeb1e559f66b4366042487b5d",
+        (
+            (
+                "{%- macro format_parameters(properties) -%}",
+                "{{- bos_token -}}\n{%- macro format_parameters(properties) -%}",
+            ),
+            (
+                "    {%- if tools -%}\n        {{- '\\n' -}}\n",
+                "    {%- if tools -%}\n"
+                "        {%- if not is_first_system -%}\n"
+                "            {{- '\\n' -}}\n"
+                "        {%- endif -%}\n",
+            ),
+            (
+                "    {%- if message['tool_calls'] -%}\n"
+                "        {%- for tool_call in message['tool_calls'] -%}",
+                "    {%- if role != 'tool' and message['tool_calls'] -%}\n"
+                "        {{- format_content(message['content']) -}}\n"
+                "    {%- endif -%}\n"
+                "\n"
+                "    {%- if message['tool_calls'] -%}\n"
+                "        {%- for tool_call in message['tool_calls'] -%}",
+            ),
+            (
+                "    {%- else -%}\n"
+                "        {{- format_content(message['content']) -}}\n"
+                "        {%- if not message['tool_calls'] -%}\n"
+                "            {%- set ns.prev_message_type = None -%}\n"
+                "        {%- endif -%}",
+                "    {%- elif not message['tool_calls'] -%}\n"
+                "        {{- format_content(message['content']) -}}\n"
+                "        {%- set ns.prev_message_type = None -%}",
             ),
         ),
     ),
@@ -1950,12 +2016,29 @@ _NOT_A_REPACK = rf"(?!(?:-[a-z0-9]+)*?-{_REPACK_MARKERS}(?:-|$))"
 # Qwen rules, not a repack of either whose name goes on into one of
 # `_REPACK_MARKERS` (`repack_guard`).
 _BOLT_TEMPLATE_LIMITATION = (
-    "the bundle carries the LiteRT-LM template of the Gemma 4 variant this checkpoint was "
-    "post-trained from, not the checkpoint's own chat template. Against Google's chat template "
-    "for that variant, the checkpoint's own adds a conversational_mode switch that adds a system "
-    "instruction, and writes an assistant's text before its tool calls rather than after. "
-    "verify's rendering check compares the bundle's template with the checkpoint's own on your "
-    "rows"
+    "the bundle carries a LiteRT-LM template of the Gemma 4 variant this checkpoint was "
+    "post-trained from, not the checkpoint's own chat template, which adds a conversational_mode "
+    "switch that adds a system instruction; no bundle template has it. Against Google's chat "
+    "template for that variant, the checkpoint's own also writes an assistant's text before its "
+    "tool calls rather than after: a bundle of a checkpoint trained with tool declarations "
+    f"carries {BOLT_TOOL_TEMPLATE}, which writes it before as well, and every other bundle the "
+    "litert-community template, which writes it after. verify's rendering check compares the "
+    "bundle's template with the checkpoint's own on your rows"
+)
+
+# The same runtime facts as `_GEMMA4_TOOL_PATH_REASON`: Bolt's bundle is typed
+# `gemma4` by the exporter, and Bolt's calls are Gemma 4's syntax
+# (`<|tool_call>call:name{...}<tool_call|>` in Bolt's own template).
+_BOLT_TOOL_PATH_REASON = (
+    "Nemotron 3.5 Bolt's runtime is Gemma 4's: it renders tool declarations into the system turn "
+    "of the prompt through the bundle's chat template, which LiteRT-LM hands the tools as given, "
+    'and reads a call between `<|tool_call>` and `<tool_call|>`, a string between `<|"|>` '
+    "markers and a number, a boolean or a null bare (LiteRT-LM v0.20.0, "
+    "gemma4_data_processor.cc); Bolt's own chat template writes its calls the same way. A bundle "
+    "of a checkpoint trained with declarations carries LiteRT-LM v0.20.0's own Gemma 4 template "
+    f"edited to render as Bolt's own does ({BOLT_TOOL_TEMPLATE}): the declarations, a call, a "
+    "tool's response, an assistant's text before its calls and a system message ahead of the "
+    "declarations. E4B's chat template on the Hub is E2B's byte for byte"
 )
 
 RULES: tuple[ModelRules, ...] = (
@@ -1964,15 +2047,21 @@ RULES: tuple[ModelRules, ...] = (
         (r"nemotron-?3-5-bolt-e2b-bf16",),
         "litert-community/gemma-4-E2B-it-litert-lm",
         lora_slots=True,
+        tool_path=True,
         limitations=(_BOLT_TEMPLATE_LIMITATION,),
         repack_guard=True,
+        tool_template=BOLT_TOOL_TEMPLATE,
+        tool_reason=_BOLT_TOOL_PATH_REASON,
     ),
     _gemma4(
         "nemotron-3.5-bolt-e4b",
         (r"nemotron-?3-5-bolt-e4b-bf16(?!-dflash)",),
         "litert-community/gemma-4-E4B-it-litert-lm",
+        tool_path=True,
         limitations=(_BOLT_TEMPLATE_LIMITATION,),
         repack_guard=True,
+        tool_template=BOLT_TOOL_TEMPLATE,
+        tool_reason=_BOLT_TOOL_PATH_REASON,
     ),
     _gemma4(
         "gemma-4-e2b",
