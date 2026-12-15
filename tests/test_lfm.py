@@ -892,6 +892,12 @@ def test_every_other_familys_rule_reads_as_on_main():
         if rules.family in LFM_FAMILIES:
             assert keys > MAIN_RULE_KEYS
             assert {"lora_targets", "rewind_refused_reason"} <= keys
+        elif rules.tool_path_model_type is not None:
+            # Qwen 3 and Qwen 2.5: a template of their own, and the type verify holds to.
+            assert keys == MAIN_RULE_KEYS | {
+                "tool_path_template",
+                "tool_path_model_type",
+            }, rules.family
         elif rules.tool_path_template is not None:
             # Gemma 4 E2B and E4B, whose tool path carries a template of its own.
             assert keys == MAIN_RULE_KEYS | {"tool_path_template"}, rules.family
