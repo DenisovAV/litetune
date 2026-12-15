@@ -21,7 +21,7 @@ few blocks it would read wrong, so that the bundle holds exactly the integers co
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 
 import numpy as np
 
@@ -255,7 +255,9 @@ def unpack_int4(raw: np.ndarray, count: int) -> np.ndarray:
 
 
 def match_exact(
-    shipped: Iterable[tuple[str, np.ndarray]], checkpoint: Mapping[str, np.ndarray]
+    shipped: Iterable[tuple[str, np.ndarray]],
+    checkpoint: Mapping[str, np.ndarray],
+    folds: Sequence[Mapping] = (),
 ) -> dict:
     """Pair the shipped weights with the checkpoint's one to one, value for value.
 
@@ -266,8 +268,11 @@ def match_exact(
     `duplicates`. One that equals none is tried as weights the exporter fused, row after row
     (Gemma 3's authored-model builder stores q, k and v as one weight): it matches when its rows
     are, in order, whole checkpoint weights of its width no other has taken, each equal value
-    for value (`fused`). Any other is `unmatched`. A checkpoint weight no shipped one took is
-    `absent`: GPTQ wrote it and the bundle does not hold it.
+    for value (`fused`). One that is none of those is tried, where the checkpoint's config
+    declares a constant a converter folds into some weights (`folds`, `declared_folds`), as one
+    of those weights multiplied by that constant (`scaled`, `scaled_match`); no other weight and
+    no other constant. Any other is `unmatched`. A checkpoint
+    weight no shipped one took is `absent`: GPTQ wrote it and the bundle does not hold it.
     """
     by_shape: dict[tuple[int, ...], list[str]] = {}
     for name, arr in checkpoint.items():
@@ -278,6 +283,8 @@ def match_exact(
     unmatched: list[dict] = []
     duplicates: list[dict] = []
     fused: list[dict] = []
+    scaled: list[dict] = []
+    read_back: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for label, arr in shipped:
         digest = (tuple(arr.shape), hashlib.sha256(np.ascontiguousarray(arr).tobytes()).digest())
         hit = None
@@ -297,6 +304,14 @@ def match_exact(
             used.update(parts)
             fused.append({"tensor": label, "weights": parts})
             continue
+        if hit is None and folds and arr.ndim == 2 and arr.shape[1] % GROUP == 0:
+            found = _scaled_of(
+                arr, by_shape.get(tuple(arr.shape), []), checkpoint, used, read_back, folds
+            )
+            if found is not None:
+                used.add(found[0])
+                scaled.append({"tensor": label, "weight": found[0], "factor": found[1]})
+                continue
         if hit is None:
             closest = None
             for name in by_shape.get(tuple(arr.shape), []):
@@ -315,15 +330,128 @@ def match_exact(
             used.add(hit)
             pairs.append({"tensor": label, "weight": hit})
     return {
-        "shipped": len(pairs) + len(fused) + len(unmatched),
-        "equal": len(pairs) + len(fused),
-        "written_matched": len(pairs) + sum(len(f["weights"]) for f in fused),
+        "shipped": len(pairs) + len(fused) + len(scaled) + len(unmatched),
+        "equal": len(pairs) + len(fused) + len(scaled),
+        "written_matched": len(pairs) + sum(len(f["weights"]) for f in fused) + len(scaled),
         "unmatched": unmatched,
         "duplicates": duplicates,
         "fused": fused,
+        "scaled": scaled,
         "absent": sorted(set(checkpoint) - used),
         "pairs": pairs,
     }
+
+
+def _scaled_of(
+    arr: np.ndarray,
+    names: list[str],
+    checkpoint: Mapping[str, np.ndarray],
+    used: set[str],
+    read_back: dict[str, tuple[np.ndarray, np.ndarray]],
+    folds: Sequence[Mapping],
+) -> tuple[str, float] | None:
+    """The untaken checkpoint weight `arr` is a declared fold of, and the constant measured."""
+    mine = readback(arr)
+    for name in names:
+        if name in used:
+            continue
+        expected = [f["factor"] for f in folds if _module_of(name) in f["modules"]]
+        if not expected:
+            continue
+        if name not in read_back:
+            read_back[name] = readback(checkpoint[name])
+        for factor in expected:
+            measured = scaled_match(mine, read_back[name], factor)
+            if measured is not None:
+                return name, measured
+    return None
+
+
+def _module_of(name: str) -> str:
+    """`model.layers.3.self_attn.o_proj.weight` -> `o_proj`: the module a weight belongs to."""
+    parts = name.split(".")
+    return parts[-2] if len(parts) > 1 and parts[-1] == "weight" else parts[-1]
+
+
+# The constants a config declares that a converter folds into the weights of named modules,
+# and which: measured on Granite 4.1, whose `residual_multiplier` (0.22) the exporter folded
+# into o_proj and down_proj, where the readback read GPTQ's integers at scales 0.22 times GPTQ's.
+KNOWN_FOLDS: Mapping[str, tuple[str, ...]] = {"residual_multiplier": ("o_proj", "down_proj")}
+
+
+def declared_folds(config: Mapping) -> list[dict]:
+    """The folds a checkpoint's `config.json` declares (`KNOWN_FOLDS`), in it or its
+    `text_config`: each constant, with the modules it goes into. A constant of 1 (or within
+    `SCALE_FACTOR_TOLERANCE` of it) folds nothing; a missing or non-numeric one is none."""
+    found: list[dict] = []
+    for block in (config, config.get("text_config")):
+        if not isinstance(block, Mapping):
+            continue
+        for key, modules in KNOWN_FOLDS.items():
+            value = block.get(key)
+            if not isinstance(value, int | float):  # True is 1 and False 0: neither folds
+                continue
+            if value > 0 and abs(float(value) - 1.0) > SCALE_FACTOR_TOLERANCE:
+                fold = {"key": key, "factor": float(value), "modules": list(modules)}
+                if fold not in found:
+                    found.append(fold)
+    return found
+
+
+# A constant within this of 1 is no constant folded in: scales that differ from GPTQ's by
+# their storage rounding alone are a readback gone wrong, never accepted as scaled.
+SCALE_FACTOR_TOLERANCE = 2.0**-7
+# Room for the float32 arithmetic between the converter's product and the readback's scale.
+_SCALE_SLACK = 1e-6
+
+
+def _bf16_interval(s: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The values bf16 rounding (to nearest) takes to each of `s`, positive bf16 values."""
+    s = np.asarray(s, np.float64)
+    e = np.floor(np.log2(s))
+    above = np.exp2(e - 7)  # spacing of bf16's 8-bit significand in [2^e, 2^(e+1))
+    below = np.where(s == np.exp2(e), above / 2, above)  # the binade below is twice as fine
+    return s - below / 2, s + above / 2
+
+
+def scaled_match(
+    shipped: tuple[np.ndarray, np.ndarray],
+    written: tuple[np.ndarray, np.ndarray],
+    expected: float,
+) -> float | None:
+    """Whether a shipped weight is a GPTQ weight multiplied by the `expected` constant.
+
+    Both are given as `readback` reads them: (integers, stored scales). A converter that folds a
+    constant into a weight hands the readback rules `c * q * s`, which they read back as GPTQ's
+    integers `q` at scales `stored_scale(c * s)` (measured: Granite 4.1, its o_proj and
+    down_proj at 0.22 times GPTQ's). So: the integers equal, value for value, and `expected`
+    is among the constants that take every block's GPTQ scale, times the constant and rounded
+    to bf16 as a stored scale is, to the shipped scale -- of the blocks whose integers are not
+    all zero, which say nothing of their scale. Returns the middle of those constants, the one
+    measured; None where `expected` is not among them, where the integers differ, or where the
+    constant is within `SCALE_FACTOR_TOLERANCE` of 1.
+    """
+    q, s = shipped
+    rq, rs = written
+    if q.shape != rq.shape or s.shape != rs.shape or not np.array_equal(q, rq):
+        return None
+    rows, cols = q.shape
+    live = np.any(q.reshape(rows, cols // GROUP, GROUP) != 0, axis=2)
+    if not live.any():
+        return None
+    mine = s[live].astype(np.float64)
+    theirs = rs[live].astype(np.float64)
+    if np.any(mine <= 0) or np.any(theirs <= 0) or not np.all(np.isfinite(mine / theirs)):
+        return None
+    lo, hi = _bf16_interval(mine)
+    low = float(np.max(lo * (1 - _SCALE_SLACK) / theirs))
+    high = float(np.min(hi * (1 + _SCALE_SLACK) / theirs))
+    if low > high or not low <= expected <= high:
+        return None
+    factor = (low + high) / 2
+    if abs(factor - 1.0) <= SCALE_FACTOR_TOLERANCE:
+        return None
+    return factor
 
 
 def _fused_parts(
@@ -389,6 +517,25 @@ def tied_table_report(
             else f"{name} is not {key} rounded to nearest on the grid (max |diff| {diff})"
         ),
     }
+
+
+def within(name: str, owner: str) -> bool:
+    """Whether module `name` is `owner` or inside it; every module is inside the root ("")."""
+    return not owner or name == owner or name.startswith(owner + ".")
+
+
+def language_model_weights(
+    names: Iterable[str], owner: str, head: str | None
+) -> tuple[set[str], int]:
+    """The fully connected weights GPTQ takes, and how many it leaves out.
+
+    `names` are every fully connected module's; `owner` the module holding the decoder stack;
+    `head` the output projection's name, kept wherever it sits (`lm_head` is beside the decoder,
+    not inside it, on most families).
+    """
+    every = list(names)
+    kept = {n for n in every if within(n, owner) or n == head}
+    return kept, len(every) - len(kept)
 
 
 def in_groups(order: list[str], inputs: Mapping[str, object]) -> list[list[str]]:

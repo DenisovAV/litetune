@@ -715,6 +715,16 @@ class FakeToolchain:
         assert not (len(args) > 1 and Path(args[1]).name in ONNX_SCRIPTS), args
         if args[0] == "pip":
             return subprocess.CompletedProcess(args, 0, self.pip_stdout, "")
+        if args[0] == "python" and str(args[1]).endswith("litetune_gptq.py"):
+            # The GPTQ step `convert` runs for an int4 recipe (on rows the model writes itself
+            # when none are named): this fake has no torch, so the step reports, as the script
+            # does for a model it cannot take, that GPTQ does not apply. tests/test_int4_gptq.py
+            # drives the step itself.
+            Path(args[3]).write_text(
+                json.dumps({"method": "round_to_nearest", "reason": "the test fake runs no GPTQ"}),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(args, 0, "", "")
         if args[0] == "python" and str(args[1]).endswith(
             ("compose_template.py", "conversation_template.py")
         ):
@@ -906,11 +916,11 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     --recipe's help naming the precision names, the fp16 recipe and what --npu takes,
     and --lora-slots' saying Gemma 4 E2B's base carries the audio encoder too, and both
     naming LFM2.5 and Nemotron 3.5 Bolt E2B beside Gemma 4 E2B, and --calibration-data's
-    saying the int4 block-32
-    recipes read it without --npu, for GPTQ, and --timeout-s's that it bounds their GPTQ
-    step and bundle check, and --calibration-data's that --lora-slots reads it too, and what
-    a base calibrates on without it, and int4 standing for dynamic_wi4b32_afp32, and that a VLA
-    policy's int4 reads it."""
+    saying the int4 block-32 recipes read it without --npu, for GPTQ, and --timeout-s's that,
+    when given, it bounds their GPTQ step and bundle check, which otherwise have no limit, and
+    that a GPTQ step it ends exports nothing for the recipe, and --calibration-data's that
+    --lora-slots reads it too, and what a base calibrates on without it, and int4 standing for
+    dynamic_wi4b32_afp32, and that a VLA policy's int4 reads it."""
     expected = json.loads(
         (Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json").read_text()
     )

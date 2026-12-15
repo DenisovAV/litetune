@@ -73,6 +73,7 @@ from typing import Any, Final, Literal
 from litetune import decision_section, envs, export, int4_gptq, llm_images, lora, models, structured
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
+from litetune.exits import read_returncode
 from litetune.recipes import readback_recipe
 from litetune.storage import hash_file
 
@@ -938,6 +939,9 @@ class LoraBaseRequest:
     # training split `tune` recorded beside a tuned checkpoint, else rows the model writes
     # itself (`int4_gptq.SELF_GENERATED`).
     calibration_data: Path | None = None
+    # The GPTQ step's time limit and the bundle check's; None, the default, is none, as for
+    # `convert` (`export.ExportRequest.gptq_timeout_s`).
+    gptq_timeout_s: int | None = None
 
     def __post_init__(self) -> None:
         if self.rank:
@@ -1272,7 +1276,17 @@ def _through_builder(
     # One directory per recipe and base: a slotted base and its merged twin exported into one
     # output directory keep reports of their own.
     work = request.output_dir / int4_gptq.WORK_DIR_NAME / request.recipe / stem
-    weights, revision = _builder_gptq(request, base_model, revision, local, work)
+    weights, revision = _builder_gptq(request, base_model, revision, local, work, events)
+    if weights.unfinished:
+        # No base rounded to nearest in place of the GPTQ one that did not finish.
+        checks.add(
+            Check.unchecked(
+                EXPORT_CHECK,
+                int4_gptq.unfinished_detail(weights.reason or "no reason given"),
+                observed={"int4": weights.as_dict()},
+            )
+        )
+        return None
 
     def rounded(record: dict[str, Any], exported: _Exported | None, reason: str | None):
         limitations.append(int4_gptq.rounded_limitation(reason or "no reason given"))
@@ -1284,6 +1298,12 @@ def _through_builder(
                 observed = dict(last.observed or {}) | {"int4": record}
                 checks.checks[-1] = replace(last, observed=observed)
             return None
+        # The export check that passed carries the caveat: a rounded base is no plain ✓.
+        for i in range(len(checks.checks) - 1, -1, -1):
+            check = checks.checks[i]
+            if check.name == EXPORT_CHECK and check.outcome is Outcome.PASSED:
+                checks.checks[i] = replace(check, caveat=int4_gptq.rounded_caveat(reason))
+                break
         return replace(exported, int4=record)
 
     try:
@@ -1306,9 +1326,18 @@ def _through_builder(
         )
         if exported is None:
             failed = next(iter(attempt.checks), None)
+            if failed is not None and failed.outcome is Outcome.FAILED:
+                seen = failed.observed or {}
+                code = seen.get("returncode")
+                killed = isinstance(code, int) and not read_returncode(code).conclusive
+                if killed or int4_gptq.exhausted(str(seen.get("stderr") or "")):
+                    # Killed, or out of memory or disk: the machine's, not a refusal of GPTQ's
+                    # weights (`litetune.exits`, `int4_gptq.RESOURCE_MARKERS`).
+                    failed = replace(failed, outcome=Outcome.UNCHECKED)
+                    attempt.checks[0] = failed
             if failed is None or failed.outcome is not Outcome.FAILED:
-                # Out of time, or not started: a fact about this machine, not a refusal of
-                # GPTQ's weights, so it is not exported a second time.
+                # Out of time, not started, killed, or out of memory or disk: a fact about this
+                # machine, not a refusal of GPTQ's weights, so it is not exported a second time.
                 for check in attempt.checks:
                     observed = dict(check.observed or {}) | {"int4": weights.as_dict()}
                     checks.add(replace(check, observed=observed))
@@ -1332,7 +1361,7 @@ def _through_builder(
             artifact,
             weights,
             work,
-            timeout=request.timeout_s,
+            timeout=request.gptq_timeout_s,
             environ=export._cpu_only_environ(),
         )
         record = weights.as_dict() | {
@@ -1361,13 +1390,16 @@ def _builder_gptq(
     revision: str | None,
     local: Path | None,
     work: Path,
+    events: EventStream | None = None,
 ) -> tuple[int4_gptq.Int4Weights, str | None]:
     """GPTQ's weights for a base the builder exports, and the revision they were computed at.
 
     A tuned checkpoint (the merged twin) calibrates on what `convert` calibrates it on; a
     base from the Hub is fetched at its revision first, and calibrates on --calibration-data
     or on rows it writes itself. The output projection stays tied to the embedding table,
-    which the quantizer rounds to nearest for both (`keep_tied_head`).
+    which the quantizer rounds to nearest for both (`keep_tied_head`). A base that could not be
+    fetched for the step is a step that did not run (`int4_gptq.GPTQ_UNFINISHED`), not one
+    GPTQ does not apply to.
     """
     work.mkdir(parents=True, exist_ok=True)
     model_dir = local
@@ -1376,7 +1408,7 @@ def _builder_gptq(
             model_dir = _snapshot(base_model, revision, request.env, work, request.timeout_s)
         except lora.LoraError as exc:
             reason = f"the checkpoint for GPTQ could not be fetched: {exc}"
-            return int4_gptq.rounded(reason), revision
+            return int4_gptq.unfinished(reason), revision
         if model_dir.parent.name == "snapshots":
             revision = revision or model_dir.name
     source = int4_gptq.calibration_source(
@@ -1395,8 +1427,9 @@ def _builder_gptq(
         rendering=int4_gptq.rendering_of(str(model_dir), mode if isinstance(mode, str) else None),
         untie_head=False,
         keep_tied_head=True,
-        timeout=request.timeout_s,
+        timeout=request.gptq_timeout_s,
         environ=export._cpu_only_environ(),
+        events=events,
     )
     return weights, revision
 
@@ -1453,7 +1486,7 @@ def _run_base_script(
                 Check.failed(
                     EXPORT_CHECK,
                     f"the converter exited {proc.returncode}",
-                    observed={"stderr": tail},
+                    observed={"stderr": tail, "returncode": proc.returncode},
                 )
             )
             return None
@@ -1567,11 +1600,13 @@ def _through_export_hf(
             "auto_provision": False,
             "timeout_s": request.timeout_s,
             # A block-32 int4 base gets GPTQ's weights as `convert` gives a checkpoint of its
-            # own, but not one that carries its encoders: the readback rules would reach
-            # their weights too, which GPTQ does not put on the grid.
-            "gptq": not vision,
+            # own; one that carries its encoders gets GPTQ on its language model, the exporter
+            # quantizes the encoders, and the check reads their sections too
+            # (`export.ExportRequest.exports_encoders`).
+            "gptq": True,
             "calibration_data": request.calibration_data,
             "self_calibration": True,
+            "gptq_timeout_s": request.gptq_timeout_s,
         }
         if local is None:
             common["base_model"] = base_model
@@ -1626,14 +1661,6 @@ def _through_export_hf(
             work / "export" / int4_gptq.WORK_DIR_NAME,
             request.output_dir / int4_gptq.WORK_DIR_NAME / request.recipe / artifact.stem,
         )
-        if int4 is None and vision and readback_recipe(request.recipe) is not None:
-            reason = (
-                int4_gptq.skip_reason(images=True, audio=audio) or "the base carries its encoders"
-            )
-            if request.calibration_data is not None:
-                reason += f"; --calibration-data {request.calibration_data} was not read"
-            int4 = int4_gptq.rounded(reason).as_dict()
-            limitations.append(int4_gptq.rounded_limitation(reason))
         if vision:
             # What a checkpoint trained on pictures is held to (`export._vision_carried`):
             # the vision sections, Gemma 4's image markers and patch budget, and the
@@ -1710,7 +1737,14 @@ def _through_export_hf(
         for s in sections
         if s is not decoders[0]
     ]
-    checks.add(Check.passed(EXPORT_CHECK, f"{artifact.name} ({artifact.stat().st_size} bytes)"))
+    rounded = isinstance(int4, dict) and int4.get("method") == int4_gptq.ROUND_TO_NEAREST
+    checks.add(
+        replace(
+            Check.passed(EXPORT_CHECK, f"{artifact.name} ({artifact.stat().st_size} bytes)"),
+            # The base's int4 rounded to nearest: no plain pass here either.
+            caveat=int4_gptq.rounded_caveat(int4.get("reason")) if rounded and int4 else None,
+        )
+    )
     resolved = None
     if local is None:
         name = Path(checkpoint).name

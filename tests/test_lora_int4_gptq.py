@@ -501,6 +501,11 @@ class GptqBaseEnv(BaseEnv):
         }
         self.gptq_spec: dict = {}
         self.checkpoint_seen_by_base: list[bool] = []
+        self.gptq_raises: BaseException | None = None
+        self.readback_stderr = "Traceback\nValueError: readback refused a weight"
+        self.readback_returncode = 1
+        # The time limit each GPTQ step and each comparison was given, in order.
+        self.limits: dict[str, list] = {"litetune_gptq.py": [], "litetune_int4_compare.py": []}
 
     def run(self, argv, timeout=None, env=None):
         script = Path(argv[1]).name
@@ -511,9 +516,13 @@ class GptqBaseEnv(BaseEnv):
             return subprocess.CompletedProcess(
                 argv, 0, json.dumps({"path": str(self.snapshot)}) + "\n", ""
             )
+        if script in self.limits:
+            self.limits[script].append(timeout)
         if script == "litetune_gptq.py":
             self.calls.append(script)
             self.gptq_spec = json.loads(Path(argv[2]).read_text(encoding="utf-8"))
+            if self.gptq_raises is not None:
+                raise self.gptq_raises
             if self.gptq_report.get("method") == "gptq":
                 out = Path(self.gptq_spec["out"])
                 out.mkdir(parents=True)
@@ -536,13 +545,21 @@ class GptqBaseEnv(BaseEnv):
             if self.base_always_fails or (spec.get("readback") and self.base_fails_with_readback):
                 self.calls.append(script)
                 Path(spec["output"]).write_bytes(b"a bundle with no result")
-                stderr = "Traceback\nValueError: readback refused a weight"
-                return subprocess.CompletedProcess(argv, 1, "", stderr)
+                code = self.readback_returncode
+                return subprocess.CompletedProcess(argv, code, "", self.readback_stderr)
         return super().run(argv, timeout, env)
 
 
 def gptq_export(
-    tmp_path, env, *, model=MODEL, rank=4, recipe=I4, calibration_data=None, revision=None
+    tmp_path,
+    env,
+    *,
+    model=MODEL,
+    rank=4,
+    recipe=I4,
+    calibration_data=None,
+    revision=None,
+    gptq_timeout_s=None,
 ):
     request = LoraBaseRequest(
         model=model,
@@ -554,6 +571,7 @@ def gptq_export(
         env=env,
         auto_provision=False,
         calibration_data=calibration_data,
+        gptq_timeout_s=gptq_timeout_s,
     )
     return export_lora_base(request)
 
@@ -661,6 +679,29 @@ def test_a_refused_readback_is_exported_again_rounded_and_said(tmp_path):
     assert int4["gptq_attempt"]["method"] == "gptq"
 
 
+@pytest.mark.parametrize(
+    "code, stderr",
+    [
+        (1, "Traceback\nRuntimeError: DefaultCPUAllocator: can't allocate memory"),
+        (-9, ""),  # the out-of-memory killer: no words at all
+    ],
+)
+def test_an_export_of_gptq_weights_killed_or_out_of_memory_is_not_repeated_rounded(
+    tmp_path, code, stderr
+):
+    env = GptqBaseEnv(tmp_path)
+    env.base_fails_with_readback = True
+    env.readback_returncode, env.readback_stderr = code, stderr
+
+    result = gptq_export(tmp_path, env)
+
+    (only,) = env.base_specs
+    assert only["readback"] is not None
+    assert result.checks.outcome is Outcome.UNCHECKED, result.checks.as_dict()
+    assert result.artifact is None
+    assert not any("rounded to nearest, not computed" in t for t in result.limitations)
+
+
 def test_a_gptq_step_that_declines_leaves_the_base_rounded_with_its_reason(tmp_path):
     env = GptqBaseEnv(tmp_path)
     env.gptq_report = {"method": "round_to_nearest", "reason": "the rows did not render"}
@@ -673,20 +714,113 @@ def test_a_gptq_step_that_declines_leaves_the_base_rounded_with_its_reason(tmp_p
     int4 = record_of(result)["int4"]
     assert int4["method"] == int4_gptq.ROUND_TO_NEAREST
     assert int4["reason"] == "the rows did not render"
+    (exported,) = [c for c in result.checks.checks if c.name == EXPORT_CHECK]
+    assert exported.caveat == int4_gptq.rounded_caveat("the rows did not render")
 
 
-def test_a_snapshot_that_cannot_be_fetched_for_gptq_rounds_and_says_why(tmp_path):
+def test_the_lora_summary_says_a_rounded_base_with_a_caveat(monkeypatch, tmp_path, capsys):
+    from litetune import cli
+    from litetune.checks import Check, CheckSet
+    from litetune.lora_export import LoraBaseResult
+
+    def fake(request, events=None):
+        checks = CheckSet(name="lora-base")
+        checks.add(Check(EXPORT_CHECK, Outcome.PASSED, "b.litertlm", caveat="int4 rounded"))
+        return LoraBaseResult(request=request, checks=checks)
+
+    monkeypatch.setattr(cli, "export_lora_base", fake)
+    cli.main(
+        [
+            "convert",
+            "litertlm",
+            "--model",
+            MODEL,
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--lora-slots",
+            "16",
+            "--recipe",
+            I4,
+        ]
+    )
+    out = capsys.readouterr().out
+    assert f"    ! {EXPORT_CHECK} — int4 rounded" in out
+
+
+def unfinished_base(result, env) -> dict:
+    """No base was exported, neither GPTQ's nor one rounded to nearest in its place, and the
+    run could not check rather than passed."""
+    assert not env.base_specs and "base.py" not in env.calls
+    assert result.artifact is None
+    assert result.checks.outcome is Outcome.UNCHECKED, result.checks.as_dict()
+    check = result.checks.checks[-1]
+    assert check.name == EXPORT_CHECK and check.detail.startswith("GPTQ did not finish: ")
+    assert not any("rounded to nearest, not computed" in t for t in result.limitations)
+    int4 = check.observed["int4"]
+    assert int4["method"] == int4_gptq.GPTQ_UNFINISHED
+    return int4
+
+
+def test_a_snapshot_that_cannot_be_fetched_for_gptq_exports_no_base(tmp_path):
     env = GptqBaseEnv(tmp_path)
     env.fetch_fails = True
 
     result = gptq_export(tmp_path, env)
 
-    # The converter fetches the model on its own; the base is the round-to-nearest one.
     assert "litetune_gptq.py" not in env.calls
-    (spec,) = env.base_specs
-    assert spec["checkpoint"] == MODEL and spec["readback"] is None
+    assert "could not be fetched" in unfinished_base(result, env)["reason"]
+
+
+@pytest.mark.parametrize("given", [None, 900])
+def test_an_int4_base_gptq_step_and_check_have_the_limit_given_and_none_without(tmp_path, given):
+    env = GptqBaseEnv(tmp_path)
+
+    result = gptq_export(tmp_path, env, gptq_timeout_s=given)
+
     assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
-    assert "could not be fetched" in record_of(result)["int4"]["reason"]
+    assert env.limits == {"litetune_gptq.py": [given], "litetune_int4_compare.py": [given]}
+
+
+def test_an_int4_base_shows_the_gptq_steps_progress(tmp_path):
+    import io
+
+    from litetune.events import EventStream
+
+    env = GptqBaseEnv(tmp_path)
+    seen: list = []
+    stream = EventStream(io.StringIO(), echo_json=False)
+    stream.subscribe(seen.append)
+    request = LoraBaseRequest(
+        model=MODEL,
+        output_dir=tmp_path / "bases",
+        recipe=I4,
+        rank=4,
+        mlp=False,
+        env=env,
+        auto_provision=False,
+    )
+
+    export_lora_base(request, events=stream)
+
+    assert Path(env.gptq_spec["progress_out"]).name == "progress.jsonl"
+    assert any(
+        e.data.get("message")
+        == "int4: GPTQ computes the weights on the CPU, layer by layer (no time limit)"
+        for e in seen
+    )
+
+
+def test_an_int4_base_gptq_step_out_of_the_time_given_exports_no_base(tmp_path):
+    env = GptqBaseEnv(tmp_path)
+    env.gptq_raises = subprocess.TimeoutExpired(["python"], 900)
+
+    result = gptq_export(tmp_path, env, gptq_timeout_s=900)
+
+    assert env.limits["litetune_gptq.py"] == [900]
+    assert unfinished_base(result, env)["reason"] == (
+        "the GPTQ step did not finish within --timeout-s (900 s); without --timeout-s it runs "
+        "to completion"
+    )
 
 
 @pytest.mark.parametrize("recipe", ["none", "dynamic_wi8_afp32"])
@@ -712,7 +846,9 @@ def test_the_check_names_the_export_once(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def hf_export(tmp_path, monkeypatch, *, recipe=I4, calibration_data=None, int4=None):
+def hf_export(
+    tmp_path, monkeypatch, *, recipe=I4, calibration_data=None, int4=None, gptq_timeout_s=None
+):
     fake = FakeRunExport(int4=int4)
     monkeypatch.setattr(export, "run_export", fake)
     env = HfEnv(snapshot_dir(tmp_path), [decoder_section(4), embedder_section()])
@@ -725,8 +861,26 @@ def hf_export(tmp_path, monkeypatch, *, recipe=I4, calibration_data=None, int4=N
         env=env,
         auto_provision=False,
         calibration_data=calibration_data,
+        gptq_timeout_s=gptq_timeout_s,
     )
     return export_lora_base(request), fake
+
+
+def test_an_export_hf_base_rounded_to_nearest_passes_with_a_caveat(tmp_path, monkeypatch):
+    rounded = {"method": int4_gptq.ROUND_TO_NEAREST, "reason": "no stack of decoder layers"}
+    result, _ = hf_export(tmp_path, monkeypatch, int4=rounded)
+    (exported,) = [
+        c for c in result.checks.checks if c.name == EXPORT_CHECK and c.outcome is Outcome.PASSED
+    ]
+    assert exported.caveat == int4_gptq.rounded_caveat("no stack of decoder layers")
+    assert exported.as_dict()["caveat"] == exported.caveat
+
+
+@pytest.mark.parametrize("given", [None, 900])
+def test_the_export_hf_plan_carries_the_gptq_time_limit(tmp_path, monkeypatch, given):
+    _, fake = hf_export(tmp_path, monkeypatch, gptq_timeout_s=given)
+    (plan,) = fake.plans
+    assert plan.gptq_timeout_s == given
 
 
 def test_the_export_hf_plan_asks_for_gptq_with_the_model_s_own_rows_by_default(
@@ -809,6 +963,15 @@ def test_without_calibration_data_a_base_gets_none(monkeypatch, tmp_path):
     assert code == 4 and seen[0].calibration_data is None
 
 
+def test_a_base_s_gptq_step_has_the_time_limit_given_and_none_without(monkeypatch, tmp_path):
+    _, seen = lora_convert(monkeypatch, tmp_path, "--lora-slots", "16", "--recipe", I4)
+    assert seen[0].gptq_timeout_s is None and seen[0].timeout_s == 3600
+    _, seen = lora_convert(
+        monkeypatch, tmp_path, "--lora-slots", "16", "--recipe", I4, "--timeout-s", "900"
+    )
+    assert seen[0].gptq_timeout_s == 900 and seen[0].timeout_s == 900
+
+
 def test_calibration_data_for_bases_of_no_int4_recipe_is_refused(monkeypatch, tmp_path, capsys):
     code, seen = lora_convert(
         monkeypatch,
@@ -857,7 +1020,9 @@ def test_the_turn_ends_at_the_first_token_of_the_closing_that_is_not_whitespace(
     assert model.calls[0]["eos_token_id"][0] == tok("<end>", False)["input_ids"][0]
 
 
-def test_a_base_that_carries_its_encoders_gets_no_gptq_and_says_why(tmp_path, monkeypatch):
+def test_a_base_that_carries_its_encoders_gets_gptq_and_its_encoder_sections_read(
+    tmp_path, monkeypatch
+):
     import hashlib
 
     from litetune import llm_images
@@ -884,9 +1049,10 @@ def test_a_base_that_carries_its_encoders_gets_no_gptq_and_says_why(tmp_path, mo
 
     assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
     (plan,) = fake.plans
-    assert plan.gptq is False
-    int4 = record_of(result)["int4"]
-    assert int4["method"] == int4_gptq.ROUND_TO_NEAREST and "encoder" in int4["reason"]
+    # GPTQ for the language model; the encoders, which the exporter quantizes itself, have their
+    # sections read by the check, decided in one place for convert and LoRA bases alike
+    # (`ExportRequest.exports_encoders`).
+    assert plan.gptq is True and plan.exports_encoders is True
 
 
 # ---------------------------------------------------------------------------
@@ -1073,7 +1239,7 @@ def test_the_gptq_reports_outlive_the_export_s_working_directory(tmp_path):
     assert sorted(p.name for p in kept.iterdir()) == ["generated.jsonl", "gptq.json"]
 
 
-def test_a_base_with_encoders_says_the_rows_it_was_given_were_not_read(tmp_path, monkeypatch):
+def test_a_base_with_encoders_calibrates_on_the_rows_it_was_given(tmp_path, monkeypatch):
     import hashlib
 
     from litetune import llm_images
@@ -1097,9 +1263,9 @@ def test_a_base_with_encoders_says_the_rows_it_was_given_were_not_read(tmp_path,
         auto_provision=False,
         calibration_data=rows,
     )
-    result = export_lora_base(request)
-    assert f"--calibration-data {rows} was not read" in record_of(result)["int4"]["reason"]
-    assert any("not computed by GPTQ" in t for t in result.limitations)
+    export_lora_base(request)
+    (plan,) = fake.plans
+    assert plan.gptq is True and plan.calibration_data == rows
 
 
 # ---------------------------------------------------------------------------

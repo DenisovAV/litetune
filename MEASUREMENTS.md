@@ -2561,6 +2561,44 @@ machine:
 The rounded converts ran on 2026-12-12, the two Qwen ones at the same time as each other
 and the other three alone; the GPTQ ones on 2026-12-13, each alone.
 
+#### Gemma 4 E2B
+
+`google/gemma-4-E2B-it` fine-tuned on the same 3,000 banking77 rows (2,400 train / 600
+held out), converted with `convert litertlm --recipe int4` and nothing else, on 2026-12-14.
+The GPTQ step ran on a 64-vCPU machine (n2-standard-64, nothing else running) in 2,310 s at
+68.6 GB peak memory; the whole convert took 49 min. It put 276 decoder weights and the
+untied output projection on the grid by GPTQ and left out the 249 fully connected weights
+of the audio and vision towers, which the text bundle does not hold; the bundle check found
+the bundle's 277 int4 weights to be the 277 GPTQ wrote. The rounded bundle is the same
+command run by an earlier build, whose GPTQ step ran out of its 1,800 s on a 24-vCPU
+machine and which rounded in its place.
+
+| | float reference | int4 | cost of conversion (paired) | agreement with the reference |
+|---|---|---|---|---|
+| rounded to nearest | 0.7700 | 0.7117 | +0.0583 ±0.0255, resolved, 61 of 600 discordant | 0.8600 |
+| GPTQ | 0.7700 | 0.7500 | +0.0200 ±0.0160, resolved, 24 of 600 discordant | 0.9417 |
+
+The two verifies ran the reference on different machines (the rounded one on an A100, the
+GPTQ one on the 64-vCPU CPU); both references scored 0.7700. Both bundles are
+2,840,467,600 bytes.
+
+The same model fine-tuned on pictures (the second beans split of "Two more seeds, int4, and
+the GPU": 865 rows to tune on, 300 held out; `tune --seed 1`, two epochs, on an A100), converted with
+`convert litertlm --recipe int4` and nothing else, on 2026-12-15, and verified against the
+tuned float checkpoint on the 300 held-out pictures, exact text, the bundle on the CPU. The
+rounded bundle is an earlier build's, which rounded a checkpoint trained on pictures; the
+GPTQ one calibrated the language model on the text of the 256 rows it drew (the prompt and
+the label, without the picture), took 1,928 s at 68.4 GB on the 64-vCPU machine, left out the
+249 tower weights, and its check found the bundle's 277 int4 weights to be the 277 GPTQ wrote
+and no int4 weight in the vision encoder's section, whose fully connected weights are int8.
+
+| | float reference | int4 | cost of conversion (paired) | agreement with the reference |
+|---|---|---|---|---|
+| rounded to nearest | 0.9600 | 0.9033 | +0.0567 ±0.0313, resolved, 23 of 300 discordant | 0.9200 |
+| GPTQ | 0.9600 | 0.9467 | +0.0133 ±0.0185, unresolved, 8 of 300 discordant | 0.9733 |
+
+Both bundles are 3,013,053,776 bytes.
+
 ### Limitations carried by these numbers
 
 - One tuning run per model, one draw of calibration rows, one task. The calibration rows
@@ -2858,7 +2896,8 @@ reply; every tool name was right, and every loss is in the arguments, `show_map`
   for byte, and no E4B run was made.
 - The int4 bundle is rounded to nearest: the GPTQ step `convert` runs for
   `dynamic_wi4b32_afp32` ran on the CPU and did not finish in 1800 s, nor in 85
-  minutes when given four hours.
+  minutes when given four hours (an earlier build, which also put the towers on the grid;
+  [Gemma 4 E2B](#gemma-4-e2b) has the step's time on a 64-vCPU machine).
 - The reference ran on cuda for the tuned int8 rows and on the CPU for the
   others; each manifest records its device.
 - Every argument in the dataset is a string, so no number went through the
@@ -5209,8 +5248,7 @@ rounded base scored above the reference and every GPTQ base sat within its inter
   times as many tokens (36,203 against 15,858 on gemma-3-270m-it) are not separated.
 
 Not measured: more than one seed or one draw of calibration rows, ranks other than 16, the GPU
-or a phone, and bases of FunctionGemma, Qwen 3.5, MiniCPM5 and Gemma 4 E2B at int4 (a Gemma 4
-E2B base, which carries its encoders, is rounded to nearest and says so).
+or a phone, and bases of FunctionGemma, Qwen 3.5, MiniCPM5 and Gemma 4 E2B at int4.
 
 ## The same checkpoints as ONNX folders
 

@@ -127,7 +127,10 @@ size do not change. How:
   this machine. 256 rows are drawn at random (seed 0) and become the sequences
   training built from them, by training's own code: the prompt rendered with the
   chat template and the tool declarations `tune` was given, the completion tokenized
-  on its own and closed with the turn's terminator.
+  on its own and closed with the turn's terminator. Without either -- a checkpoint
+  `tune` did not write, a split not on this machine -- or with fewer than 16 usable
+  rows, the model writes up to 256 rows itself, as a LoRA base does (below), and
+  `exports[].int4.generated` says so (`instead_of` names a file it had too few rows in).
 - **GPTQ.** In torch, inside the export environment, layer by layer: each layer's
   input statistics are taken with the layers before it already quantised, and within a
   layer each group of weights that read one input (q, k and v; gate and up) with the
@@ -149,21 +152,48 @@ size do not change. How:
 - **Check.** `convert` reads every fully connected weight out of the `.litertlm` and
   requires them to be the weights GPTQ wrote, one to one, value for value: each int4
   in blocks of 32, each equal to a different weight GPTQ wrote, and none GPTQ wrote
-  missing. A bundle that fails, or that cannot be compared within `--timeout-s`, is
-  failed and set aside.
+  missing. A bundle that fails, or that cannot be compared within `--timeout-s` when one
+  is given, is failed and set aside.
 
-Where GPTQ cannot run, the recipe is exported rounded to nearest, as before, and
-the report says why in `exports[].int4.reason` and in its limitations: no
-calibration rows (a checkpoint `tune` did not write, and no `--calibration-data`);
-fewer than 16 usable rows; a checkpoint trained on pictures or audio; one that does
-not load as a causal language model; a fully connected weight whose input width 32
-does not divide; a GPTQ step that fails or does not finish within
-`--timeout-s`, which bounds it as it bounds each export; an
-export the readback rules are refused by. Layers the calibration rows never reach
-are rounded to nearest on the same grid and named in `exports[].int4.layers_rounded`.
+The GPTQ step and the check have no time limit unless `--timeout-s` is given; the
+exports keep theirs. While the step runs, `convert` reports each decoder layer it
+finishes and the time the remaining layers would take at that pace.
+
+GPTQ takes the fully connected weights of the module that holds the decoder layers, and
+the output projection. Encoders beside it (Gemma 4's audio and vision towers) are left as
+they are and counted in `exports[].int4.linears_outside_it`: a text bundle does not hold
+them, and a bundle that does -- a checkpoint trained on pictures or audio, a LoRA base that
+keeps its encoders -- holds them as the exporter quantizes them itself (int8 fully
+connected weights in Gemma 4 E2B's vision encoder). The check then reads the encoders'
+sections too, and fails an int4 weight in blocks of 32 there, which GPTQ did not write.
+Layers the calibration rows never reach are rounded to
+nearest on the same grid and named in `exports[].int4.layers_rounded`. Where the checkpoint's
+config declares a constant the converter folds into some weights -- Granite's
+`residual_multiplier`, into o_proj and down_proj -- those weights pass holding GPTQ's
+integers at scales that constant times GPTQ's, and are counted in the check's `scaled`; every
+other weight, and every other constant, is held to GPTQ's values exactly.
+
+Where GPTQ cannot apply, the recipe is exported rounded to nearest: a checkpoint that does
+not load as a causal language model; a fully connected weight whose input width 32 does not divide;
+an export the readback rules are refused by; no stack of decoder layers found; rows the
+model could not write, or fewer than 16 usable ones it wrote. The bundle is usable and worse than asked for, so its check
+is not a plain ✓: the line reads `!`, the check's JSON carries a `caveat`, the artifact's
+summary line repeats it, `exports[].int4.method` is `round_to_nearest` with the
+`reason`, and the limitations say it. The run's outcome and exit code are those of a pass,
+as for any usable artifact with a known cost (the GPU activation note, "produced, not
+verified").
+
+A GPTQ step that does not finish -- it runs out of the `--timeout-s` given, is killed,
+crashes, runs out of memory or disk, cannot reach the network or a package it needs, or
+leaves no readable report -- exports nothing for the recipe, rather than a rounded bundle in
+its place; so does an export of GPTQ's weights that is killed or runs out of memory or disk,
+which is not a refusal. The recipe's check is `could_not_check`, so is the run (exit code
+4), and `exports[].int4.method` is `gptq_unfinished`, with the reason. The other recipes are
+exported as usual.
+
 `exports[].int4` also records the calibration source (path and sha256), how the rows
-were rendered, the rows and tokens, the GPTQ
-step's seconds and peak memory, and the bundle check. The measurements are in
+were rendered, the rows and tokens, the GPTQ step's seconds, where they went
+(`phase_seconds`), its peak memory, and the bundle check. The measurements are in
 [MEASUREMENTS.md](../MEASUREMENTS.md#int4-by-gptq).
 
 A base with LoRA slots (`--lora-slots`, recipe `dynamic_wi4b32_afp32`) and its merged twin
@@ -180,7 +210,8 @@ bundle check matches q, k and v, which the builder stores as one weight, row by 
 requires every embedding lookup to read the shared table as the output projection does: the
 same int4 integers and scales, blocks of 32, no zero points, which the symmetric grid has none
 of. A Gemma 4
-E2B base, which carries its encoders, is rounded to nearest and says so. `int4` in the base's
+E2B base, which carries its encoders, gets GPTQ on its language model, as a checkpoint
+trained on pictures does. `int4` in the base's
 JSON records how its weights were made. The measurements are in
 [MEASUREMENTS.md](../MEASUREMENTS.md#int4-bases-by-gptq).
 
@@ -1028,7 +1059,9 @@ A SmolVLA policy's `int4` weights in blocks of 32 are computed by GPTQ, as on th
 
 Where GPTQ cannot run -- no split, too few frames, no layer reached, a step that fails, or the
 quantizer refusing the weights -- `int4` is rounded to nearest, as before, and `convert.json`'s
-`int4_weights` says why; so does the check's line. `int4_weights` also records the calibration
+`int4_weights` says why; so does the check's line, which reads `!` instead of ✓ and carries
+the reason as its `caveat`. GR00T's int4 is the quantizer's rounding (GPTQ is not wired for
+its graphs), and its export line says so the same way. `int4_weights` also records the calibration
 split by name and digest, the frames and episodes, the layers GPTQ computed and the ones it
 rounded, the norms folded, the weights off the grid, and how the file compared.
 

@@ -480,6 +480,13 @@ def test_four_recipes_publish_four_graphs_each_with_the_interface(tmp_path, run)
     ]
     assert [g["select"] for g in spec["recipes"][2]["generated"]] == ["flattening"]
     assert spec["recipes"][1]["generated"] is None
+    # int4 is the quantizer's rounding here: a pass that says so, never a plain one.
+    caveats = {e.recipe: [c.caveat for c in e.checks.checks if c.caveat] for e in result.exports}
+    assert caveats["int4"] == [
+        "int4 weights rounded to nearest, not computed by GPTQ: GPTQ is not implemented for "
+        "GR00T's graphs"
+    ]
+    assert caveats["fp32"] == caveats["fp16"] == caveats["int8"] == []
     assert all(e["weight_block"] == 32 for e in spec["recipes"])
     for recipe in ("fp32", "fp16", "int8", "int4"):
         folder = tmp_path / "out" / recipe

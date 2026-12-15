@@ -54,11 +54,11 @@ import shutil
 import subprocess
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, NoReturn, TypeGuard
 
-from litetune import devices, envs, recipes
+from litetune import devices, envs, int4_gptq, recipes
 from litetune import vla_litert as vl
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
@@ -1233,7 +1233,15 @@ def _built(
     ]
     if chosen:
         how += f"; weights chosen by the generated rules: {', '.join(chosen)}"
-    _add(export.checks, events, Check.passed(name, how))
+    # GR00T's int4 (its own, or a block-32 int4 named) is the quantizer's rounding: GPTQ is not
+    # wired for its four graphs. A pass
+    # with that said, never a plain one (`Check.caveat`).
+    caveat = (
+        int4_gptq.rounded_caveat("GPTQ is not implemented for GR00T's graphs")
+        if resolved == vl.VLA_INT4 or recipes.readback_recipe(resolved) is not None
+        else None
+    )
+    _add(export.checks, events, replace(Check.passed(name, how), caveat=caveat))
     return out, got
 
 
@@ -1384,6 +1392,8 @@ def summarise(result: GrootLitertExportResult) -> list[str]:
         for check in export.checks.checks:
             if check.outcome is not Outcome.PASSED:
                 lines.append(f"  {check.outcome.value}: {check.name} — {check.detail}")
+            elif check.caveat:
+                lines.append(f"  ! {label}: {check.caveat}")
     for text in result.limitations:
         lines.append(f"  note: {text}")
     if any(e.published for e in result.exports):

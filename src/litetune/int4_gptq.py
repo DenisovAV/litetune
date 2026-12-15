@@ -28,21 +28,35 @@ gemma-3-270m-it 0.0333 exact match more than an int8 table beside a GPTQ'd proje
 lookup is read back by the rule the projection is, so the table is stored once, and the bundle
 check requires that.
 
-Where GPTQ cannot run the recipe is exported as before, by rounding to nearest, and the report
-says why (`Int4Weights.reason`): no calibration rows anywhere; fewer than `MIN_ROWS` usable
-ones; a checkpoint trained on pictures or audio, whose encoders the readback rules would also
-reach; a checkpoint that does not load as a causal language model; a fully connected weight
-whose input width is not a multiple of 32; a GPTQ step that fails; a readback
-export that fails. Single layers GPTQ has no input statistics for (never reached by the
-calibration rows, or outside the decoder stack) are rounded to nearest on the same grid and
-named in the report.
+Without calibration rows, or with fewer than `MIN_ROWS` usable ones, the model writes its own
+where the caller allows it (`SELF_GENERATED`; `convert` and LoRA bases do). Where GPTQ cannot
+apply to the checkpoint the recipe is exported by rounding to nearest, and the report says why
+(`Int4Weights.reason`), with a caveat on the export's check (`checks.Check.caveat`): a
+checkpoint that does not load as a causal language model; a fully connected weight whose input
+width is not a multiple of 32; a readback export the exporter refuses; rows the model could
+not write. Single layers GPTQ has no input statistics for (never reached by the calibration
+rows, or outside the decoder layers but inside the module that holds them) are rounded to
+nearest on the same grid and named in the report. Fully connected weights outside that module
+(encoders beside the language model) are left out of GPTQ and counted in the report: a text
+bundle does not hold them, and one that does -- a checkpoint trained on pictures or audio --
+holds them as the exporter quantizes them itself.
+
+A GPTQ step that does not run to its answer -- out of time, killed, crashed, not started, out
+of memory or disk, its report unreadable, a saved checkpoint missing the weights it wrote -- is
+not one of those: rounding to nearest in its place would ship a worse
+file than the same command makes on a machine that finishes. Such a step is `GPTQ_UNFINISHED`,
+and the recipe is not exported at all (`export.export_recipe`). By default the step has no time
+limit (`export.ExportRequest.gptq_timeout_s`); it reports each decoder layer as it finishes
+(`GptqProgressWatcher`), so a long one is seen to move.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -50,12 +64,18 @@ from pathlib import Path
 from typing import Any
 
 from litetune import envs, models
+from litetune.events import EventStream
+from litetune.progress import POLL_S, PROGRESS_FILE_NAME, ProgressWatcher, fresh_progress_file
 from litetune.prompt_mode import RENDERING_SOURCE, PromptMode
 
 logger = logging.getLogger(__name__)
 
 GPTQ = "gptq"
 ROUND_TO_NEAREST = "round_to_nearest"
+# The GPTQ step was to run and did not give its answer (out of time, killed, crashed, not
+# started, out of memory or disk, its report unreadable, a saved checkpoint missing the weights
+# it wrote): no weights, GPTQ's or rounded, come of it.
+GPTQ_UNFINISHED = "gptq_unfinished"
 
 # Beside the recipes' directories in the output directory; the leading underscore is one a
 # recipe's directory name cannot start with (`export._RECIPE_NAME_RE`).
@@ -230,6 +250,11 @@ class Int4Weights:
         return self.method == GPTQ
 
     @property
+    def unfinished(self) -> bool:
+        """The GPTQ step did not give its answer: nothing is to be exported in its place."""
+        return self.method == GPTQ_UNFINISHED
+
+    @property
     def shared_table(self) -> bool:
         """Whether the GPTQ step put a tied table on the grid, for the lookup and the projection."""
         head = (self.report or {}).get("head")
@@ -246,9 +271,18 @@ class Int4Weights:
             "rows": report.get("rows"),
             "tokens": report.get("tokens"),
             "seconds": report.get("seconds"),
+            # Where those seconds went: load, generate (rows the model wrote), capture, layers,
+            # head, save, and inside layers and head their `_hessians`, `_solve` and, inside
+            # `_solve`, `_error_report` (the report's GPTQ-against-rounded comparison). The
+            # nested keys overlap the outer ones: they do not add up to `seconds`.
+            "phase_seconds": report.get("phase_seconds"),
             "peak_rss_bytes": report.get("peak_rss_bytes"),
             "layers_gptq": report.get("layers_gptq"),
             "layers_rounded": report.get("layers_rounded"),
+            # The module holding the decoder stack, and the fully connected weights outside it
+            # (encoders beside the language model) left out of GPTQ.
+            "language_model": report.get("language_model"),
+            "linears_outside_it": report.get("linears_outside_it"),
             "head": report.get("head"),
             "repaired_blocks": report.get("repaired_blocks"),
             # Rows the model wrote itself: how many were asked and kept, and where they are.
@@ -268,24 +302,89 @@ def rounded_limitation(reason: str) -> str:
     )
 
 
+def rounded_caveat(reason: str | None) -> str:
+    """The caveat a passed check carries for int4 weights rounded to nearest (`Check.caveat`)."""
+    return f"int4 weights rounded to nearest, not computed by GPTQ: {reason or 'no reason given'}"
+
+
 def rounded(reason: str, calibration: CalibrationSource | None = None) -> Int4Weights:
     return Int4Weights(method=ROUND_TO_NEAREST, reason=reason, calibration=calibration)
 
 
-def skip_reason(*, images: bool, audio: bool) -> str | None:
-    """A checkpoint the GPTQ step is not for, before anything runs."""
-    if images or audio:
-        media = "pictures" if images else "audio"
-        return (
-            f"the checkpoint was trained on {media}; its encoder is exported beside the language "
-            "model and the readback rules would reach its weights too, which GPTQ did not put "
-            "on the grid"
-        )
-    return None
+def unfinished(reason: str, calibration: CalibrationSource | None = None) -> Int4Weights:
+    return Int4Weights(method=GPTQ_UNFINISHED, reason=reason, calibration=calibration)
+
+
+def unfinished_detail(reason: str) -> str:
+    """What a report says for a block-32 int4 recipe whose GPTQ step gave no answer."""
+    return (
+        f"GPTQ did not finish: {reason}. Nothing was exported for this recipe: a bundle rounded "
+        "to nearest in its place would be a worse file than the same command makes where GPTQ "
+        "finishes (MEASUREMENTS.md, int4 by GPTQ)"
+    )
+
+
+def timed_out(timeout: int) -> str:
+    return (
+        f"the GPTQ step did not finish within --timeout-s ({timeout} s); without --timeout-s "
+        "it runs to completion"
+    )
 
 
 def _last_line(text: str) -> str:
     return next((ln for ln in reversed(text.splitlines()) if ln.strip()), "no stderr")
+
+
+# What a process out of memory or disk says (lower case): Python's `MemoryError`, torch's CPU
+# allocator ("can't allocate memory"), a CUDA allocator ("out of memory"), C++'s
+# `std::bad_alloc`, ENOMEM / ENOSPC / EDQUOT as `OSError` words them on POSIX, and Windows'
+# wording of ERROR_NOT_ENOUGH_MEMORY / ERROR_OUTOFMEMORY and ERROR_DISK_FULL. A failure saying
+# one of these is the machine's, not the checkpoint's, so it is never a reason to round.
+RESOURCE_MARKERS = (
+    "memoryerror",
+    "out of memory",
+    "cannot allocate memory",
+    "can't allocate memory",
+    "bad_alloc",
+    "not enough memory",
+    "no space left on device",
+    "disk quota exceeded",
+    "not enough space on the disk",
+)
+
+
+# ENOMEM, ENOSPC, EDQUOT as an OSError's line names them by number, whatever its words (a
+# localised message); and Windows' ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY, ERROR_DISK_FULL.
+_RESOURCE_CODES = re.compile(r"\[(?:errno (?:12|28|122)|winerror (?:8|14|112))\]")
+
+
+def exhausted(stderr: str) -> bool:
+    """Whether a process's stderr says it ran out of memory or disk.
+
+    Read where failures are named: from the first traceback on, the unindented lines -- the
+    exception of every traceback in a chain ("The above exception was the direct cause...",
+    "During handling of the above exception..."), so that a MemoryError or an ENOSPC wrapped in
+    another exception is still seen, and whatever was printed after the last, such as a
+    shutdown warning; without a traceback, the last line (C++'s `what(): std::bad_alloc`). A
+    path or a log line before the first traceback that happens to hold one of the words is not
+    a failure, and neither is a frame's source line, which is indented.
+    """
+    lines = [ln for ln in stderr.splitlines() if ln.strip()]
+    starts = [i for i, ln in enumerate(lines) if ln.startswith("Traceback (most recent call")]
+    if starts:
+        named = [
+            ln
+            for ln in lines[starts[0] + 1 :]
+            # The sentences Python prints between the tracebacks of a chain are unindented
+            # too, and name no failure, so they are read harmlessly.
+            if not ln[:1].isspace() and not ln.startswith("Traceback (most recent call")
+        ]
+    else:
+        named = lines[-1:]
+    lowered = "\n".join(named).lower()
+    return any(marker in lowered for marker in RESOURCE_MARKERS) or bool(
+        _RESOURCE_CODES.search(lowered)
+    )
 
 
 def gptq_script() -> str:
@@ -293,7 +392,12 @@ def gptq_script() -> str:
     from litetune.tune import EXAMPLES_SOURCE
 
     return (
-        GPTQ_HEADER + "\nIGNORE_INDEX = -100\n" + RENDERING_SOURCE + EXAMPLES_SOURCE + GPTQ_SCRIPT
+        GPTQ_HEADER
+        + f"\nRESOURCE_MARKERS = {RESOURCE_MARKERS!r}\n"
+        + "\nIGNORE_INDEX = -100\n"
+        + RENDERING_SOURCE
+        + EXAMPLES_SOURCE
+        + GPTQ_SCRIPT
     )
 
 
@@ -305,27 +409,99 @@ def run_gptq(
     *,
     rendering: dict[str, Any],
     untie_head: bool,
-    timeout: int,
+    timeout: int | None,
     environ: dict[str, str] | None = None,
     keep_tied_head: bool = False,
+    events: EventStream | None = None,
+    may_generate: bool = False,
 ) -> Int4Weights:
     """Run the GPTQ script in `env` on `model`; the checkpoint lands in `work/checkpoint`.
+
+    `timeout` None: no time limit, the step runs to its answer. A step that gives none is
+    `GPTQ_UNFINISHED`, never rounded to nearest in its place. With `events`, each decoder layer
+    it finishes is a `progress` event.
+
+    `may_generate`: a file of fewer than `MIN_ROWS` usable rows is replaced by rows the model
+    writes itself (`SELF_GENERATED`), rather than rounding to nearest. Encoders beside the
+    language model are left out of GPTQ whatever the bundle carries
+    (`gptq_core.language_model_weights`): the exporter quantizes an encoder it keeps itself.
 
     Whatever it leaves when it does not succeed -- a checkpoint half written, one written
     before the step failed -- is removed: only a GPTQ result carries a checkpoint.
     """
     if source.path is None and source.origin != SELF_GENERATED:
         return rounded(f"no calibration rows: {source.detail}", source)
-    work.mkdir(parents=True, exist_ok=True)
     checkpoint = work / CHECKPOINT_DIR_NAME
+    script = work / "litetune_gptq.py"
+    spec = work / "gptq_spec.json"
+    result = work / REPORT_NAME
+    progress_out = work / PROGRESS_FILE_NAME if events is not None else None
+    try:
+        # Written in the output directory, where the disk may be full: a setup that fails is a
+        # step that did not run, recorded as such.
+        progress_out = _set_up(work, checkpoint, script, result, progress_out)
+        _write_spec(
+            spec,
+            model=model,
+            source=source,
+            work=work,
+            checkpoint=checkpoint,
+            rendering=rendering,
+            untie_head=untie_head,
+            keep_tied_head=keep_tied_head,
+            progress_out=progress_out,
+            may_generate=may_generate,
+        )
+    except OSError as exc:
+        return unfinished(f"the GPTQ step could not be set up: {exc}", source)
+    weights: Int4Weights | None = None
+    try:
+        if events is not None:
+            limit = "no time limit" if timeout is None else f"at most {timeout} s"
+            events.note(
+                f"int4: GPTQ computes the weights on the CPU, layer by layer ({limit})",
+                model=str(model),
+            )
+        watcher = (
+            GptqProgressWatcher(progress_out, events)
+            if events is not None
+            else contextlib.nullcontext()
+        )
+        with watcher:
+            weights = _run(env, script, spec, result, checkpoint, source, timeout, environ)
+    finally:
+        if (weights is None or not weights.gptq) and checkpoint.exists():
+            shutil.rmtree(checkpoint, ignore_errors=True)
+    return weights
+
+
+def _set_up(
+    work: Path, checkpoint: Path, script: Path, result: Path, progress_out: Path | None
+) -> Path | None:
+    """The step's work directory, its script and core, no previous checkpoint or report; the
+    progress file to watch, or None."""
+    work.mkdir(parents=True, exist_ok=True)
     if checkpoint.exists():
         shutil.rmtree(checkpoint)
     shutil.copyfile(CORE_FILE, work / CORE_FILE.name)
-    script = work / "litetune_gptq.py"
     script.write_text(gptq_script(), encoding="utf-8")
-    spec = work / "gptq_spec.json"
-    result = work / REPORT_NAME
     result.unlink(missing_ok=True)
+    return fresh_progress_file(progress_out) if progress_out is not None else None
+
+
+def _write_spec(
+    spec: Path,
+    *,
+    model: str,
+    source: CalibrationSource,
+    work: Path,
+    checkpoint: Path,
+    rendering: dict[str, Any],
+    untie_head: bool,
+    keep_tied_head: bool,
+    progress_out: Path | None,
+    may_generate: bool = False,
+) -> None:
     spec.write_text(
         json.dumps(
             {
@@ -333,7 +509,7 @@ def run_gptq(
                 "data": str(source.path) if source.path is not None else None,
                 "generate": (
                     GENERATE | {"out": str(work / GENERATED_NAME)}
-                    if source.origin == SELF_GENERATED
+                    if source.origin == SELF_GENERATED or may_generate
                     else None
                 ),
                 "out": str(checkpoint),
@@ -345,17 +521,11 @@ def run_gptq(
                 "rendering": rendering,
                 "untie_head": untie_head,
                 "keep_tied_head": keep_tied_head,
+                "progress_out": str(progress_out) if progress_out is not None else None,
             }
         ),
         encoding="utf-8",
     )
-    weights: Int4Weights | None = None
-    try:
-        weights = _run(env, script, spec, result, checkpoint, source, timeout, environ)
-    finally:
-        if (weights is None or not weights.gptq) and checkpoint.exists():
-            shutil.rmtree(checkpoint, ignore_errors=True)
-    return weights
 
 
 def _run(
@@ -365,36 +535,55 @@ def _run(
     result: Path,
     checkpoint: Path,
     source: CalibrationSource,
-    timeout: int,
+    timeout: int | None,
     environ: dict[str, str] | None,
 ) -> Int4Weights:
+    """The step's answer. Rounded to nearest only where the step itself found GPTQ does not
+    apply and said why; every way of not answering is `GPTQ_UNFINISHED`."""
     try:
         proc = env.run(
             ["python", str(script), str(spec), str(result)], timeout=timeout, env=environ
         )
     except subprocess.TimeoutExpired:
-        return rounded(f"the GPTQ step did not finish within --timeout-s ({timeout} s)", source)
+        return unfinished(timed_out(timeout or 0), source)
     except OSError as exc:
-        return rounded(f"the GPTQ step could not be started: {exc}", source)
+        return unfinished(f"the GPTQ step could not be started: {exc}", source)
     stderr = proc.stderr or ""
     if proc.returncode != 0 or not result.is_file():
         logger.warning("the GPTQ step failed:\n%s", stderr[-2000:])
-        weights = rounded(f"the GPTQ step exited {proc.returncode}: {_last_line(stderr)}", source)
+        how = (
+            f"was killed by signal {-proc.returncode}"
+            if proc.returncode < 0
+            else f"exited {proc.returncode}"
+        )
+        weights = unfinished(f"the GPTQ step {how}: {_last_line(stderr)}", source)
         weights.returncode = proc.returncode
         weights.stderr_tail = stderr[-2000:]
         return weights
     try:
         report = json.loads(result.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        return rounded(f"the GPTQ step's report {result} could not be read: {exc}", source)
+        return unfinished(f"the GPTQ step's report {result} could not be read: {exc}", source)
     if not isinstance(report, dict):
-        return rounded(f"the GPTQ step's report {result} is not a JSON object", source)
-    if report.get("method") != GPTQ:
+        return unfinished(f"the GPTQ step's report {result} is not a JSON object", source)
+    if report.get("method") == GPTQ_UNFINISHED:
+        # The step's own account of failing on the way (out of memory, a checkpoint it saved
+        # without its weights).
+        weights = unfinished(str(report.get("reason") or "the GPTQ step gave no reason"), source)
+        weights.report, weights.report_path, weights.returncode = report, result, 0
+        return weights
+    if report.get("method") == ROUND_TO_NEAREST:
+        # The step's own finding that GPTQ does not apply to this checkpoint, with its reason.
         weights = rounded(str(report.get("reason") or "the GPTQ step gave no reason"), source)
         weights.report, weights.report_path, weights.returncode = report, result, 0
         return weights
+    if report.get("method") != GPTQ:
+        return unfinished(
+            f"the GPTQ step's report {result} names no method it knows: {report.get('method')!r}",
+            source,
+        )
     if not (checkpoint / "config.json").is_file():
-        return rounded(
+        return unfinished(
             f"the GPTQ step reported success and wrote no checkpoint in {checkpoint}", source
         )
     return Int4Weights(
@@ -405,6 +594,73 @@ def _run(
         report_path=result,
         returncode=0,
     )
+
+
+# The stages the GPTQ script reports by name, besides each decoder layer it finishes.
+GPTQ_STAGES = ("decoder layers", "output projection", "saving")
+
+
+def _minutes(seconds: float) -> str:
+    return f"{seconds / 60:.0f} min" if seconds >= 60 else f"{seconds:.0f} s"
+
+
+class GptqProgressWatcher(ProgressWatcher):
+    """The GPTQ script's records as `progress` events: each decoder layer it finishes, with the
+    time the remaining layers would take at the pace so far, and each named stage: the start of
+    the decoder layers, the output projection, the save.
+
+    A record is `{"layer": k, "layers": n, "seconds": s}` or `{"stage": name, "seconds": s}`,
+    `seconds` since the script started. The pace is measured from the `decoder layers` stage
+    record, so the load and the first pass over the rows are not counted as layer time.
+    """
+
+    def __init__(self, path: Path | None, events: EventStream, poll_s: float = POLL_S) -> None:
+        super().__init__(path, events, poll_s)
+        self._layers_from: float | None = None
+
+    def _parse(self, line: str) -> dict[str, Any]:
+        data = json.loads(line)  # a JSONDecodeError is a ValueError: counted as malformed
+        if not isinstance(data, dict):
+            raise ValueError(f"not a JSON object: {type(data).__name__}")
+        seconds = data.get("seconds")
+        if isinstance(seconds, bool) or not isinstance(seconds, int | float) or seconds < 0:
+            raise ValueError(f"seconds is not a non-negative number: {seconds!r}")
+        stage = data.get("stage")
+        if stage is not None:
+            if stage not in GPTQ_STAGES:
+                raise ValueError(f"not a stage of the GPTQ step: {stage!r}")
+            return {"stage": stage, "seconds": float(seconds)}
+        layer, layers = data.get("layer"), data.get("layers")
+        if not all(isinstance(v, int) and not isinstance(v, bool) for v in (layer, layers)):
+            raise ValueError(f"not a layer record: {data!r}")
+        assert isinstance(layer, int) and isinstance(layers, int)
+        if not 0 < layer <= layers:
+            raise ValueError(f"layer {layer} of {layers}")
+        return {"layer": layer, "layers": layers, "seconds": float(seconds)}
+
+    def _emit(self, record: dict[str, Any]) -> None:
+        seconds = record["seconds"]
+        stage = record.get("stage")
+        if stage is not None:
+            if stage == "decoder layers":
+                self._layers_from = seconds
+            self._events.progress(
+                f"GPTQ: {stage}, {_minutes(seconds)} in", stage=stage, seconds=seconds
+            )
+            return
+        layer, layers = record["layer"], record["layers"]
+        line = f"GPTQ: decoder layer {layer}/{layers} done, {_minutes(seconds)} in"
+        eta = None
+        if self._layers_from is not None and layer < layers and seconds > self._layers_from:
+            eta = (seconds - self._layers_from) / layer * (layers - layer)
+            line += f"; about {_minutes(eta)} more for the layers at this pace"
+        self._events.progress(
+            line,
+            layer=layer,
+            layers=layers,
+            seconds=seconds,
+            eta_seconds=None if eta is None else round(eta, 1),
+        )
 
 
 @dataclass(frozen=True)
@@ -465,6 +721,15 @@ def judge(report: dict[str, Any]) -> BundleCheck:
             f"another weight than the first op reading them (first: {differ[0].get('tensor')})",
             summary,
         )
+    stray = report.get("encoder_int4") or []
+    if stray:
+        return BundleCheck(
+            False,
+            f"{len(stray)} fully connected weights in the encoders' sections are int4 in blocks "
+            f"of 32, which GPTQ did not write: the readback rules reached them (first: "
+            f"{stray[0].get('tensor')})",
+            summary,
+        )
     tied = report.get("tied")
     if tied is not None and not tied.get("equal"):
         return BundleCheck(
@@ -483,6 +748,14 @@ def judge(report: dict[str, Any]) -> BundleCheck:
         else f"the bundle's {equal} int4 fully connected weights hold the {written} the GPTQ "
         f"step wrote ({len(report.get('fused') or [])} of them fused by the exporter)"
     )
+    scaled = report.get("scaled") or []
+    if scaled:
+        factors = sorted({round(float(s.get("factor") or 0), 6) for s in scaled})
+        shown = ", ".join(str(f) for f in factors[:3]) + (", ..." if len(factors) > 3 else "")
+        held += (
+            f"; {len(scaled)} of them with GPTQ's integers at scales the converter multiplied by "
+            f"a constant ({shown})"
+        )
     if not report.get("shared_table_expected") and tied is None:
         return BundleCheck(True, held + said, summary)
     # One table for the lookup and the projection: put on the grid by the GPTQ step (a
@@ -519,38 +792,49 @@ def check_bundle(
     weights: Int4Weights,
     work: Path,
     *,
-    timeout: int,
+    timeout: int | None,
     environ: dict[str, str] | None = None,
     shared_table: bool = False,
+    encoders: bool = False,
 ) -> BundleCheck:
     """Run `COMPARE_SCRIPT` on `artifact` against the checkpoint `weights` wrote.
 
     `shared_table`: the export read the lookup back from the projection's table (the rules the
-    recipe was exported with), so the check requires the bundle to store it once.
+    recipe was exported with), so the check requires the bundle to store it once. `encoders`:
+    the bundle carries vision or audio encoders, whose sections are read too: an int4 block-32
+    weight there must be GPTQ's (it is none, so any is a readback the rules should not have
+    reached); the encoders' own quantization, int8 or other, is not this check's.
 
-    Its own time limit; a comparison that does not finish or does not start is a failed
-    check, so the bundle is set aside rather than shipped unchecked.
+    Its own time limit, None for none (as the GPTQ step's); a comparison that does not finish
+    or does not start is a failed check, so the bundle is set aside rather than shipped
+    unchecked.
     """
     assert weights.checkpoint is not None
-    work.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(CORE_FILE, work / CORE_FILE.name)
     script = work / "litetune_int4_compare.py"
-    script.write_text(COMPARE_SCRIPT, encoding="utf-8")
     spec = work / "compare_spec.json"
     result = work / f"compare-{artifact.parent.name}.json"
-    result.unlink(missing_ok=True)
-    spec.write_text(
-        json.dumps(
-            {
-                "bundle": str(artifact),
-                "checkpoint": str(weights.checkpoint),
-                "on_grid": list((weights.report or {}).get("on_grid") or []),
-                "tied_table": (weights.report or {}).get("tied_table"),
-                "shared_table": shared_table,
-            }
-        ),
-        encoding="utf-8",
-    )
+    try:
+        # Written beside a bundle just made, where the disk may be full: a setup that fails is
+        # a check that did not pass, so the bundle is set aside like any other.
+        work.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(CORE_FILE, work / CORE_FILE.name)
+        script.write_text(COMPARE_SCRIPT, encoding="utf-8")
+        result.unlink(missing_ok=True)
+        spec.write_text(
+            json.dumps(
+                {
+                    "bundle": str(artifact),
+                    "checkpoint": str(weights.checkpoint),
+                    "on_grid": list((weights.report or {}).get("on_grid") or []),
+                    "tied_table": (weights.report or {}).get("tied_table"),
+                    "shared_table": shared_table,
+                    "encoders": encoders,
+                }
+            ),
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        return BundleCheck(False, f"the comparison could not be set up: {exc}")
     try:
         proc = env.run(
             ["python", str(script), str(spec), str(result)], timeout=timeout, env=environ
@@ -623,6 +907,49 @@ def finish(path, **fields):
     fields.setdefault("peak_rss_bytes", peak_rss_bytes())
     Path(path).write_text(json.dumps(fields, indent=1), encoding="utf-8")
     sys.exit(0)
+
+
+def resource_failure(exc):
+    "Out of memory or disk (`int4_gptq.RESOURCE_MARKERS`), here or in what caused it."
+    seen = 0
+    while exc is not None and seen < 8:
+        if isinstance(exc, OSError):
+            # By its code alone: the message carries the file name, which may hold any words.
+            # ENOMEM, ENOSPC, EDQUOT (Linux); on Windows ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY,
+            # ERROR_DISK_FULL.
+            if exc.errno in (12, 28, 122) or getattr(exc, "winerror", None) in (8, 14, 112):
+                return True
+        elif any(m in f"{type(exc).__name__}: {exc}".lower() for m in RESOURCE_MARKERS):
+            return True
+        exc, seen = exc.__cause__ or exc.__context__, seen + 1
+    return False
+
+
+PROGRESS = {"path": None, "broken": False}
+
+
+def progress(**record):
+    "One progress record for the parent (`int4_gptq.GptqProgressWatcher`); never fails the step."
+    if PROGRESS["path"] is None or PROGRESS["broken"]:
+        return
+    try:
+        record["seconds"] = round(time.time() - STARTED, 3)
+        with open(PROGRESS["path"], "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
+    except Exception as exc:  # noqa: BLE001 -- progress is commentary
+        PROGRESS["broken"] = True
+        print(f"progress records stopped: {type(exc).__name__}: {exc}", file=sys.stderr,
+              flush=True)
+
+
+PHASES = {}
+
+
+def timed(name, since):
+    "Add the seconds since `since` to phase `name`; return now."
+    now = time.time()
+    PHASES[name] = round(PHASES.get(name, 0.0) + now - since, 3)
+    return now
 
 
 class Stop(Exception):
@@ -725,20 +1052,45 @@ def digest(array):
 
 def main(spec_path, result_path):
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+    PROGRESS["path"] = spec.get("progress_out")
 
     def rounded(reason):
         finish(result_path, method="round_to_nearest", reason=reason)
 
+    def unfinished(reason):
+        # The step failed on the way, not GPTQ found not to apply: the parent exports nothing.
+        finish(result_path, method="gptq_unfinished", reason=reason)
+
+    def failed(what, exc):
+        "The checkpoint's refusal rounds: a ValueError or KeyError (transformers not taking it) "
+        "or a Jinja template error (its chat template refusing a row), unless it says out of "
+        "memory or disk. Anything else -- out of memory or disk, the network, a missing package, "
+        "a file cut short (a JSONDecodeError is a ValueError) -- is this run's, exports nothing."
+        said = f"{what}: {type(exc).__name__}: {exc}"
+        template = type(exc).__module__.split(".")[0] == "jinja2"
+        refused = isinstance(exc, (ValueError, KeyError)) and not isinstance(
+            exc, (json.JSONDecodeError, UnicodeDecodeError)
+        )
+        if (refused or template) and not resource_failure(exc):
+            rounded(said)
+        unfinished(said)
+
     rows = None
+    instead_of = None
     if spec.get("data") is not None:
         rows = rows_of(spec["data"])
         if len(rows) < spec["min_rows"]:
-            rounded(
+            said = (
                 f"{len(rows)} usable rows (a prompt and a completion) in {spec['data']}, fewer "
                 f"than {spec['min_rows']}"
             )
-        random.Random(spec["seed"]).shuffle(rows)
-        rows = rows[: spec["rows"]]
+            if not spec.get("generate"):
+                rounded(said)
+            # Too few to calibrate on: the model writes its own instead, as for no file at all.
+            rows, instead_of = None, said
+        else:
+            random.Random(spec["seed"]).shuffle(rows)
+            rows = rows[: spec["rows"]]
 
     import torch
     import transformers
@@ -748,25 +1100,26 @@ def main(spec_path, result_path):
     try:
         tok = AutoTokenizer.from_pretrained(spec["model"])
         model = AutoModelForCausalLM.from_pretrained(spec["model"], dtype=torch.float32)
-    except Exception as exc:  # noqa: BLE001 -- any load failure means: round to nearest
-        rounded(f"the checkpoint did not load as a causal LM: {type(exc).__name__}: {exc}")
+    except Exception as exc:  # noqa: BLE001 -- sorted by `failed`
+        failed("the checkpoint did not load as a causal LM", exc)
     model.eval()
+    mark = timed("load", STARTED)
 
     generated = None
     if rows is None:
         gen = spec["generate"]
         try:
             rows = generated_rows(tok, model, torch, gen, spec["rows"], gen["out"])
-        except Exception as exc:  # noqa: BLE001 -- no rows of its own means: round to nearest
-            rounded(f"the model could not write its own calibration rows: "
-                    f"{type(exc).__name__}: {exc}")
+        except Exception as exc:  # noqa: BLE001 -- sorted by `failed`
+            failed("the model could not write its own calibration rows", exc)
         generated = {"asked": spec["rows"], "kept": len(rows), "file": gen["out"],
                      "temperature": gen["temperature"], "top_k": gen["top_k"],
                      "max_new_tokens": [gen["max_new_prompt"], gen["max_new_completion"]],
-                     "seed": spec["seed"]}
+                     "seed": spec["seed"], "instead_of": instead_of}
         if len(rows) < spec["min_rows"]:
             rounded(f"the model wrote {len(rows)} usable rows of its own, "
                     f"fewer than {spec['min_rows']}")
+        mark = timed("generate", mark)
 
     rendering = dict(spec["rendering"])
     if rendering.get("runtime_rendered") is None:
@@ -780,8 +1133,8 @@ def main(spec_path, result_path):
         # Training's own: prompt rendered and tokenized, completion tokenized on its own and
         # closed by the template's terminator; no length limit there, rows cut here instead.
         calib, terminator = calibration_ids(tok, rows, rendering, spec["max_tokens"])
-    except Exception as exc:  # noqa: BLE001 -- rows training could not render either
-        rounded(f"the calibration rows could not be rendered as training renders them: {exc}")
+    except Exception as exc:  # noqa: BLE001 -- sorted by `failed`
+        failed("the calibration rows could not be rendered as training renders them", exc)
     calib = sorted(calib, key=len)
     tokens = sum(len(c) for c in calib)
     pad = tok.pad_token_id if tok.pad_token_id is not None else 0
@@ -797,14 +1150,27 @@ def main(spec_path, result_path):
                 mask[j, : len(c)] = 1
             yield ids, mask
 
-    linears = {n: m for n, m in model.named_modules() if isinstance(m, torch.nn.Linear)}
+    layers = decoder_layers(model, torch)
+    if layers is None:
+        rounded("no stack of decoder layers was found in the checkpoint")
+    head = model.get_output_embeddings()
+    # The language model: the module that holds the decoder stack, and the output projection.
+    # A checkpoint with encoders beside it (Gemma 4's audio and vision towers): a text bundle
+    # does not hold them, and one that does holds them as the exporter quantizes them itself
+    # (int8 in Gemma 4 E2B's vision encoder), so their weights are not GPTQ's to put on the grid:
+    # put there, the bundle check found every one of them missing (Gemma 4 E2B: 249 of 526).
+    owner = next((n for n, m in model.named_modules() if any(c is layers for c in m.children())))
+    every = [(n, m) for n, m in model.named_modules() if isinstance(m, torch.nn.Linear)]
+    kept, report_outside = core.language_model_weights(
+        [n for n, _ in every], owner, next((n for n, m in every if m is head), None)
+    )
+    linears = {n: m for n, m in every if n in kept}
     narrow = [n for n, m in linears.items() if m.in_features % core.GROUP]
     if narrow:
         rounded(
             f"{len(narrow)} fully connected weights have an input width that is not a multiple "
             f"of {core.GROUP} (first: {narrow[0]})"
         )
-    head = model.get_output_embeddings()
     embed = model.get_input_embeddings()
     head_name = next((n for n, m in linears.items() if m is head), None)
     tied = (
@@ -819,9 +1185,6 @@ def main(spec_path, result_path):
     # shared_table=True)`).
     keep_tied = bool(tied and not spec["untie_head"] and spec.get("keep_tied_head"))
     shared_table = bool(tied and not spec["untie_head"] and not keep_tied)
-    layers = decoder_layers(model, torch)
-    if layers is None:
-        rounded("no stack of decoder layers was found in the checkpoint")
 
     state = {}
     report = {"method": "gptq", "rows": len(calib), "tokens": tokens,
@@ -830,6 +1193,7 @@ def main(spec_path, result_path):
                             "source": rendering.get("source"), "terminator": terminator},
               "torch": torch.__version__, "transformers": transformers.__version__,
               "layers_gptq": 0, "layers_rounded": [], "repaired_blocks": 0,
+              "language_model": owner, "linears_outside_it": report_outside,
               "weighted_error": {"gptq": 0.0, "round_to_nearest": 0.0}, "on_grid": []}
     if generated is not None:
         report["generated"] = generated
@@ -844,6 +1208,13 @@ def main(spec_path, result_path):
 
     def hessians(targets, run):
         "2/N X^T X of each target's input over the calibration tokens `run` feeds it."
+        started = time.time()
+        try:
+            return hessians_of(targets, run)
+        finally:
+            timed(state["section"] + "_hessians", started)
+
+    def hessians_of(targets, run):
         sums = {n: None for n in targets}
         counts = {n: 0 for n in targets}
 
@@ -945,6 +1316,13 @@ def main(spec_path, result_path):
 
     def quantise_group(names, h):
         "GPTQ for weights that read one input: one Hessian, one inverse factor, shared."
+        started = time.time()
+        try:
+            solve(names, h)
+        finally:
+            timed(state["section"] + "_solve", started)
+
+    def solve(names, h):
         hinv = None
         if h is not None and np.any(np.diag(h)):
             hinv = core.inverse_factor(h)
@@ -956,12 +1334,15 @@ def main(spec_path, result_path):
                 q, s = core.rtn(w)
             else:
                 q, s = core.gptq(w, h, hinv=hinv)
+                started = time.time()
                 rq, rs = core.rtn(w, clip=False)
                 report["layers_gptq"] += 1
                 report["weighted_error"]["gptq"] += core.weighted_error(
                     w, core.dequantize(q, s), h)
                 report["weighted_error"]["round_to_nearest"] += core.weighted_error(
                     w, core.dequantize(rq, rs), h)
+                # Part of the solve's time, and said apart: the report's comparison, not GPTQ.
+                timed(state["section"] + "_error_report", started)
             put(name, module, q, s, w)
 
     def groups_in(targets, run_first):
@@ -990,6 +1371,8 @@ def main(spec_path, result_path):
         return groups, [n for n in targets if n not in inputs]
 
     in_layers = set()
+    state["section"] = "layers"
+    mark = time.time()
     try:
         calls, masks = capture()
         report["hessians"] = (
@@ -1004,6 +1387,8 @@ def main(spec_path, result_path):
             f"{type(exc).__name__}: {exc})"
         )
     hidden = [hidden_of(*c) for c in calls[0]] if calls else None
+    mark = timed("capture", mark)
+    progress(stage="decoder layers")
     for index, layer in enumerate(layers):
         targets = {n: m for n, m in linears.items() if any(m is x for x in layer.modules())}
         in_layers.update(targets)
@@ -1032,12 +1417,14 @@ def main(spec_path, result_path):
                 for b, (args, kwargs) in enumerate(calls[index]):
                     a, k = with_hidden(args, kwargs, hidden[b])
                     hidden[b] = first(layer(*a, **k))
-        print(f"layer {index} done {time.time() - STARTED:.0f}s", flush=True)
+        progress(layer=index + 1, layers=len(layers))
     calls = hidden = None
 
     for name in [n for n in linears if n not in in_layers and n != head_name]:
         quantise_group([name], None)
+    mark = timed("layers", mark)
 
+    state["section"] = "head"
     table = None
     if keep_tied:
         # The output projection stays the embedding table, in float: the exporter keeps one
@@ -1047,6 +1434,7 @@ def main(spec_path, result_path):
         report["head"] = {"name": head_name, "tied": True, "untied": False,
                           "rows": int(head.weight.shape[0]), "rounded_by": "quantizer min-max"}
     elif head is not None and head_name is not None:
+        progress(stage="output projection")
         if tied and not shared_table:
             config = model.config
             for c in (config, getattr(config, "text_config", None)):
@@ -1075,7 +1463,9 @@ def main(spec_path, result_path):
         report["head"] = {"name": head_name, "tied": tied, "untied": tied and not shared_table,
                           "shared_table": shared_table, "method": method,
                           "rows": int(head.weight.shape[0])}
+    mark = timed("head", mark)
 
+    progress(stage="saving")
     out = Path(spec["out"])
     model.save_pretrained(out)
     tok.save_pretrained(out)
@@ -1092,7 +1482,7 @@ def main(spec_path, result_path):
     report["on_grid"], missing = core.keys_by_value(grid, saved)
     if missing:
         shutil.rmtree(out, ignore_errors=True)
-        rounded(
+        unfinished(
             f"{len(missing)} weights GPTQ wrote are not in the saved checkpoint (first: "
             f"{missing[0]})"
         )
@@ -1100,8 +1490,8 @@ def main(spec_path, result_path):
         keys = [key for key, value in saved if value == table]
         if not keys:
             shutil.rmtree(out, ignore_errors=True)
-            rounded("the embedding table the output projection shares is not in the saved "
-                    "checkpoint")
+            unfinished("the embedding table the output projection shares is not in the saved "
+                       "checkpoint")
         report["tied_table"] = keys[0]
     source = Path(spec["model"])
     if not source.is_dir():  # a Hub id: its snapshot in the local cache, as loaded above
@@ -1115,6 +1505,8 @@ def main(spec_path, result_path):
             own = item.name in ("litetune.json", "chat_template.jinja")
             if own or not (out / item.name).exists():
                 shutil.copy2(item, out / item.name)
+    timed("save", mark)
+    report["phase_seconds"] = dict(PHASES)
     finish(result_path, **report)
 
 
@@ -1193,10 +1585,18 @@ def main(spec_path, result_path):
     missing = sorted(wanted - set(checkpoint))
     bundle = litertlm_utils.LiteRTLMFile(spec["bundle"])
     shipped, other, seen, tied, lookups, fc_tables = [], [], set(), [], {}, set()
-    first_reading, differ = {}, []
+    first_reading, differ, encoder_int4 = {}, [], []
+    # The decoder's sections; with `encoders`, the vision and audio encoders' and adapters' too.
+    # The exporter quantizes those itself (int8, measured on a Gemma 4 E2B picture bundle) and
+    # GPTQ leaves their weights alone: there, a weight that is not int4 in blocks of 32 is none of
+    # this check's, but one that is must be GPTQ's like any other -- else the readback rules
+    # reached it and read back a grid GPTQ never wrote.
+    kinds = ("prefill_decode", "vision", "audio") if spec.get("encoders") else ("prefill_decode",)
     for section in range(len(bundle.sections)):
-        if "prefill_decode" not in (bundle.get_model_type(section) or "").lower():
+        kind = (bundle.get_model_type(section) or "").lower()
+        if not any(k in kind for k in kinds):
             continue
+        encoder = "prefill_decode" not in kind
         model = bundle.read_model(section)
         if model is None:
             continue
@@ -1214,6 +1614,8 @@ def main(spec_path, result_path):
             for op in graph.operators:
                 code = model.operatorCodes[op.opcodeIndex].builtinCode
                 op_name = tfl_flatbuffer_utils.TFL_OP_CODE_TO_NAME.get(code)
+                if op_name == "EMBEDDING_LOOKUP" and encoder:
+                    continue  # an encoder's own table: not the language model's lookups
                 if op_name == "EMBEDDING_LOOKUP":
                     # The table each lookup reads: its integers' buffer and how its scales are
                     # read (buffer, type, shape). It shares the projection's table when an int4
@@ -1243,6 +1645,18 @@ def main(spec_path, result_path):
                 q = tensor.quantization
                 # Every op is judged on how it reads its weight, before the one-per-buffer skip
                 # below: one signature read right must not hide another read otherwise.
+                if encoder:
+                    # GPTQ writes no encoder weight: an int4 one in blocks of 32 there is one the
+                    # readback rules reached, whatever it equals; any other is the exporter's own.
+                    if (
+                        tensor.type == INT4
+                        and q is not None
+                        and q.detailsType == BLOCKWISE
+                        and q.details.blockSize == core.GROUP
+                        and {"tensor": name} not in encoder_int4
+                    ):
+                        encoder_int4.append({"tensor": name})
+                    continue
                 if tensor.type != INT4 or q is None or q.detailsType != BLOCKWISE:
                     bad = {"tensor": name, "type": int(tensor.type)}
                     if bad not in other:
@@ -1308,12 +1722,23 @@ def main(spec_path, result_path):
                         differ.append({"tensor": name})
                     continue
                 shipped.append((name, values))
-    report = core.match_exact(shipped, checkpoint)
+    # The constants the checkpoint's config declares a converter folds into some weights
+    # (`core.declared_folds`): the only weights, and the only constants, held to GPTQ's
+    # integers at scaled scales; every other weight is held to GPTQ's values exactly.
+    config_path = Path(spec["checkpoint"]) / "config.json"
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        config = {}
+    folds = core.declared_folds(config if isinstance(config, dict) else {})
+    report = core.match_exact(shipped, checkpoint, folds)
+    report["folds"] = folds
     if table_key is not None:
         report["tied"] = core.tied_table_report(tied, table, table_key)
     report["absent"] = sorted(set(report["absent"]) | set(missing))
     report["not_int4_block32"] = other
     report["readings_differ"] = differ
+    report["encoder_int4"] = encoder_int4
     report["checkpoint_weights"] = len(checkpoint)
     report["shared_table_expected"] = bool(spec.get("shared_table"))
     report["lookup_tables"] = [

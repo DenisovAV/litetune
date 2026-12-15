@@ -8,8 +8,10 @@ need torch and ai-edge-quantizer, which the test environment does not have, so t
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import subprocess
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,7 @@ from test_export import FakeToolchain, RecipeRun, request_for, toolchain  # noqa
 
 from litetune import envs, gptq_core, int4_gptq
 from litetune.checks import Outcome
+from litetune.events import Event, EventStream
 from litetune.export import ExportRequest, run_export
 from litetune.recipes import readback_recipe
 
@@ -227,6 +230,194 @@ def test_weights_with_equal_values_take_one_saved_key_each():
 # ---------------------------------------------------------------------------
 
 
+def test_only_the_language_model_s_weights_are_gptq_s():
+    """Gemma 4 E2B: the decoder stack sits in `model.language_model`; the towers beside it
+    are exported into no text bundle."""
+    owner = "model.language_model"
+    assert gptq_core.within("model.language_model.layers.0.mlp.down_proj", owner)
+    assert gptq_core.within("model.language_model", owner)
+    assert not gptq_core.within(
+        "model.audio_tower.layers.0.feed_forward1.ffw_layer_1.linear", owner
+    )
+    assert not gptq_core.within(
+        "model.vision_tower.encoder.layers.0.self_attn.q_proj.linear", owner
+    )
+    assert not gptq_core.within("model.language_model_extra.proj", owner)
+    # A text-only model whose stack hangs off the root keeps every weight.
+    assert gptq_core.within("model.layers.0.self_attn.q_proj", "")
+
+
+def _on_grid(seed: int = 0, rows: int = 16, cols: int = 64):
+    """A weight GPTQ could have written: integers the readback reads back, and their scales."""
+    rng = np.random.default_rng(seed)
+    w = rng.normal(0, 0.05, (rows, cols)).astype(np.float32)
+    q, s = gptq_core.rtn(w)
+    q, _ = gptq_core.make_recoverable(q, s, w)
+    return q, s
+
+
+GRANITE_FOLDS = [{"key": "residual_multiplier", "factor": 0.22, "modules": ["o_proj", "down_proj"]}]
+
+
+def _folded(scale: float, seed: int = 0):
+    q, s = _on_grid(seed)
+    written = gptq_core.dequantize(q, s)
+    return written, gptq_core.dequantize(q, gptq_core.stored_scale(np.float32(scale) * s))
+
+
+def test_a_declared_fold_is_gptq_s_integers_at_the_declared_constant():
+    """Granite: the exporter folds the residual multiplier into o_proj and down_proj, so the
+    bundle holds GPTQ's integers at scales that constant times GPTQ's."""
+    written, folded = _folded(0.22)
+    report = gptq_core.match_exact(
+        [("o_proj", folded)], {"model.layers.0.self_attn.o_proj.weight": written}, GRANITE_FOLDS
+    )
+    assert report["equal"] == report["shipped"] == report["written_matched"] == 1
+    assert report["unmatched"] == [] and report["absent"] == []
+    ((scaled),) = report["scaled"]
+    assert scaled["weight"] == "model.layers.0.self_attn.o_proj.weight"
+    assert abs(scaled["factor"] - 0.22) < 0.22 * gptq_core.SCALE_FACTOR_TOLERANCE
+    verdict = int4_gptq.judge(report)
+    assert verdict.passed and "multiplied by a constant (0.2" in verdict.detail
+
+
+def test_a_weight_with_its_scales_halved_and_no_fold_declared_fails():
+    """Qwen: nothing folded in, so a q_proj with GPTQ's integers and halved scales is a broken
+    export, not a fold."""
+    written, folded = _folded(0.5)
+    report = gptq_core.match_exact(
+        [("q_proj", folded)], {"model.layers.0.self_attn.q_proj.weight": written}
+    )
+    assert report["scaled"] == [] and len(report["unmatched"]) == 1
+    assert not int4_gptq.judge(report).passed
+
+
+def test_a_fold_into_a_module_it_does_not_name_fails():
+    written, folded = _folded(0.22)
+    report = gptq_core.match_exact(
+        [("q_proj", folded)], {"model.layers.0.self_attn.q_proj.weight": written}, GRANITE_FOLDS
+    )
+    assert report["scaled"] == [] and len(report["unmatched"]) == 1
+
+
+def test_a_constant_other_than_the_declared_one_fails():
+    """Granite with its o_proj at 0.25 times GPTQ's where its config says 0.22."""
+    written, folded = _folded(0.25)
+    report = gptq_core.match_exact(
+        [("o_proj", folded)], {"model.layers.0.self_attn.o_proj.weight": written}, GRANITE_FOLDS
+    )
+    assert report["scaled"] == [] and len(report["unmatched"]) == 1
+
+
+@pytest.mark.parametrize(
+    "config, folds",
+    [
+        ({"residual_multiplier": 0.22}, GRANITE_FOLDS),
+        ({"text_config": {"residual_multiplier": 0.22}}, GRANITE_FOLDS),
+        ({"residual_multiplier": 1.0}, []),
+        ({"residual_multiplier": True}, []),
+        ({"model_type": "qwen3"}, []),
+    ],
+)
+def test_the_folds_a_config_declares(config, folds):
+    assert gptq_core.declared_folds(config) == folds
+
+
+def test_other_integers_at_a_constant_multiple_are_no_match():
+    q, s = _on_grid()
+    other = q.copy()
+    other[0, 0] = 7 if other[0, 0] != 7 else 6
+    folded = gptq_core.dequantize(other, gptq_core.stored_scale(np.float32(0.22) * s))
+    report = gptq_core.match_exact(
+        [("o", folded)], {"x.o_proj.weight": gptq_core.dequantize(q, s)}, GRANITE_FOLDS
+    )
+    assert report["scaled"] == [] and len(report["unmatched"]) == 1
+    assert not int4_gptq.judge(report).passed
+
+
+def test_scales_that_are_no_single_constant_multiple_are_no_match():
+    q, s = _on_grid()
+    factors = np.where(np.arange(s.shape[1]) % 2 == 0, 0.22, 0.25).astype(np.float32)
+    folded = gptq_core.dequantize(q, gptq_core.stored_scale(s * factors[None, :]))
+    report = gptq_core.match_exact(
+        [("o", folded)], {"x.o_proj.weight": gptq_core.dequantize(q, s)}, GRANITE_FOLDS
+    )
+    assert report["scaled"] == [] and len(report["unmatched"]) == 1
+
+
+def test_scales_that_no_one_constant_rounds_to_are_no_match():
+    """Codex's counterexample: equal GPTQ scales cannot become two different stored scales
+    under one constant, however close both are to half of them."""
+    q = np.ones((1, 64), np.int8)
+    written = (q, np.array([[1.0, 1.0]], np.float32))
+    shipped = (q, np.array([[0.498046875, 0.501953125]], np.float32))
+    assert gptq_core.scaled_match(shipped, written, 0.5) is None
+    assert gptq_core.scaled_match((q, np.array([[0.5, 0.5]], np.float32)), written, 0.5) == (
+        pytest.approx(0.5, rel=2**-8)
+    )
+
+
+def test_a_stored_scale_at_a_power_of_two_rounds_from_the_finer_binade_below():
+    """bf16's spacing halves below a power of two: 0.4985 rounds to 0.498046875, not to 0.5,
+    so no one constant takes GPTQ scales 1.0 and 1.0005 to 0.5 and 0.498046875."""
+    q = np.ones((1, 64), np.int8)
+    written = (q, np.array([[1.0, 1.0005]], np.float32))
+    shipped = (q, np.array([[0.5, 0.498046875]], np.float32))
+    assert gptq_core.scaled_match(shipped, written, 0.4987) is None
+
+
+def test_a_block_of_zeros_says_nothing_of_the_constant():
+    q, s = _on_grid()
+    q = q.copy()
+    q[:, :32] = 0  # the first block of every row: no integer to read its scale by
+    s = s.copy()
+    folded_scales = gptq_core.stored_scale(np.float32(0.25) * s)
+    folded_scales[:, 0] = 123.0  # whatever the converter left there
+    factor = gptq_core.scaled_match((q, folded_scales), (q, s), 0.25)
+    assert factor == pytest.approx(0.25, rel=2**-8)
+
+
+def test_a_weight_32_does_not_divide_stays_unmatched():
+    odd = np.ones((4, 48), np.float32)
+    report = gptq_core.match_exact(
+        [("odd", odd)], {"x.o_proj.weight": np.zeros((4, 48), np.float32)}, GRANITE_FOLDS
+    )
+    assert len(report["unmatched"]) == 1 and report["scaled"] == []
+
+
+def test_scales_off_by_their_rounding_alone_are_no_constant_folded_in():
+    """A factor within the tolerance of 1 is a readback gone wrong, never accepted."""
+    q, s = _on_grid()
+    nudged = gptq_core.dequantize(q, gptq_core.stored_scale(np.float32(1.004) * s))
+    assert (
+        gptq_core.scaled_match(
+            gptq_core.readback(nudged), gptq_core.readback(gptq_core.dequantize(q, s)), 1.004
+        )
+        is None
+    )
+    zeros = np.zeros_like(q)
+    assert gptq_core.scaled_match((zeros, s), (zeros, s), 0.5) is None
+
+
+def test_the_output_projection_is_kept_beside_the_decoder_and_the_towers_left_out():
+    names = [
+        "model.language_model.layers.0.self_attn.q_proj",
+        "model.language_model.per_layer_model_projection",
+        "model.audio_tower.layers.0.feed_forward1.ffw_layer_1.linear",
+        "model.embed_vision.embedding_projection",
+        "lm_head",
+    ]
+    kept, outside = gptq_core.language_model_weights(names, "model.language_model", "lm_head")
+    assert kept == {names[0], names[1], "lm_head"} and outside == 2
+    # Gemma 3 or Qwen: the stack under `model`, the head at the root.
+    kept, outside = gptq_core.language_model_weights(
+        ["model.layers.0.mlp.down_proj", "lm_head"], "model", "lm_head"
+    )
+    assert kept == {"model.layers.0.mlp.down_proj", "lm_head"} and outside == 0
+    kept, _ = gptq_core.language_model_weights(["lm_head"], "model", None)
+    assert kept == set()
+
+
 def test_weights_reading_one_input_are_grouped_in_forward_order():
     groups = gptq_core.in_groups(
         ["q", "k", "v", "o", "gate", "up", "down"],
@@ -354,10 +545,22 @@ def test_no_calibration_for_a_checkpoint_tune_did_not_write(tmp_path):
     assert source.path is None and "litetune.json" in source.detail
 
 
-def test_pictures_and_audio_are_not_for_gptq():
-    assert int4_gptq.skip_reason(images=False, audio=False) is None
-    assert "pictures" in (int4_gptq.skip_reason(images=True, audio=False) or "")
-    assert "audio" in (int4_gptq.skip_reason(images=False, audio=True) or "")
+@pytest.mark.parametrize(
+    "flags, carried",
+    [
+        (("--task=image_text_to_text", "--export_vision_encoder=True"), True),
+        (("--task=multimodal_lm", "--export_audio_encoder=True"), True),
+        (("--export_audio_encoder=True", "--export_vision_encoder=False"), True),
+        (("--export_vision_encoder=False",), False),
+        (("--export-vision-encoder=1",), True),
+        (("--export_audio_encoder",), True),
+        (("--export_vision_encoder=True", "--export_vision_encoder=False"), False),
+        ((), False),
+    ],
+)
+def test_the_bundle_carries_encoders_by_its_flags(request_for, flags, carried):  # noqa: F811
+    plan = request_for(("int4",), extra_flags=flags)
+    assert plan.exports_encoders is carried
 
 
 # ---------------------------------------------------------------------------
@@ -484,12 +687,19 @@ class GptqFake:
             "pairs": [],
         }
         self.compare_raises: BaseException | None = None
+        self.compare_timeouts: list[int | None] = []
         self.partial_checkpoint = False
+        # What the step writes to the progress file its spec names, a line each.
+        self.progress_lines: list[str] = []
 
     def __call__(self, args, timeout: int = 3600, **kwargs) -> subprocess.CompletedProcess:
         if args[0] == "python" and Path(args[1]).name == "litetune_gptq.py":
             spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
             self.gptq_runs.append(spec | {"timeout": timeout})
+            if spec.get("progress_out") and self.progress_lines:
+                Path(spec["progress_out"]).write_text(
+                    "".join(line + "\n" for line in self.progress_lines), encoding="utf-8"
+                )
             if self.partial_checkpoint:
                 Path(spec["out"]).mkdir(parents=True)
                 (Path(spec["out"]) / "model.safetensors").write_bytes(b"half")
@@ -505,6 +715,7 @@ class GptqFake:
             return subprocess.CompletedProcess(args, 0, "", "")
         if args[0] == "python" and Path(args[1]).name == "litetune_int4_compare.py":
             self.compares.append(json.loads(Path(args[2]).read_text(encoding="utf-8")))
+            self.compare_timeouts.append(timeout)
             if self.compare_raises is not None:
                 raise self.compare_raises
             Path(args[3]).write_text(json.dumps(self.compare_report), encoding="utf-8")
@@ -588,6 +799,488 @@ def test_a_refused_readback_is_exported_again_rounded_and_said(gptq_fake, reques
     assert export.int4["gptq_attempt"]["method"] == "gptq"
     assert "rounded to nearest" in export.check.detail
     assert any("rounded to nearest" in line for line in result.limitations)
+    assert export.check.caveat is not None
+    assert export.check.caveat.startswith(int4_gptq.rounded_caveat("the export of GPTQ's"))
+
+
+def test_an_export_of_gptq_weights_out_of_memory_is_not_repeated_rounded(
+    gptq_fake,
+    request_for,  # noqa: F811
+    split,
+):
+    gptq_fake.toolchain.runs = {
+        str(readback_recipe("int4")): RecipeRun(
+            returncode=1, writes=(), stderr="Traceback\nMemoryError: Unable to allocate 2.0 GiB"
+        )
+    }
+    result = run_export(gptq_request(request_for, split))
+    (export,) = result.exports
+    assert export.check.outcome is Outcome.UNCHECKED
+    assert "ran out of memory or disk (exit 1)" in export.check.detail
+    assert len(gptq_fake.toolchain.exports) == 1 and export.artifact is None
+    assert not any("rounded to nearest" in line for line in result.limitations)
+
+
+def test_a_gptq_step_that_reports_failing_on_the_way_exports_nothing(gptq_fake, request_for, split):  # noqa: F811
+    gptq_fake.gptq_report = {
+        "method": "gptq_unfinished",
+        "reason": "the checkpoint did not load as a causal LM: MemoryError: ",
+    }
+    result = run_export(gptq_request(request_for, split))
+    int4 = refused_for_want_of_gptq(result, gptq_fake)
+    assert int4["reason"].startswith("the checkpoint did not load as a causal LM: MemoryError")
+    assert int4["report"] is not None and not gptq_fake.toolchain.exports
+
+
+@pytest.mark.parametrize(
+    "text, said",
+    [
+        ("Traceback\nMemoryError", True),
+        ("RuntimeError: DefaultCPUAllocator: can't allocate memory: you tried 9 GB", True),
+        ("torch.OutOfMemoryError: CUDA out of memory.", True),
+        ("OSError: [Errno 28] No space left on device", True),
+        (
+            "terminate called after throwing an instance of 'std::bad_alloc'\n"
+            "  what():  std::bad_alloc",
+            True,
+        ),
+        ("OSError: [WinError 8] Not enough memory resources are available", True),
+        ("OSError: [WinError 112] There is not enough space on the disk", True),
+        ("OSError: [Errno 122] Disk quota exceeded", True),
+        # Wrapped: the resource failure is an earlier exception of the chain, both forms.
+        (
+            'Traceback (most recent call last):\n  File "x.py", line 3, in save\nMemoryError\n'
+            "\nThe above exception was the direct cause of the following exception:\n\n"
+            'Traceback (most recent call last):\n  File "x.py", line 9, in main\n'
+            "RuntimeError: conversion failed",
+            True,
+        ),
+        (
+            'Traceback (most recent call last):\n  File "x.py", line 3, in save\n'
+            "OSError: [Errno 28] Sin espacio en el dispositivo\n"
+            "\nDuring handling of the above exception, another exception occurred:\n\n"
+            'Traceback (most recent call last):\n  File "x.py", line 9, in main\n'
+            "RuntimeError: conversion failed",
+            True,
+        ),
+        # A chain of refusals, nothing about memory or disk.
+        (
+            'Traceback (most recent call last):\n  File "x.py", line 3, in r\n'
+            "KeyError: 'q_proj'\n"
+            "\nThe above exception was the direct cause of the following exception:\n\n"
+            'Traceback (most recent call last):\n  File "x.py", line 9, in main\n'
+            "ValueError: readback refused a weight",
+            False,
+        ),
+        # A frame's source line holds the words; it is indented, not an exception.
+        (
+            'Traceback (most recent call last):\n  File "x.py", line 3, in r\n'
+            '    raise ValueError("out of memory is not this")\n'
+            "ValueError: readback refused a weight",
+            False,
+        ),
+        ("ValueError: readback refused a weight", False),
+        # A path holding the words, before the line that names the failure.
+        ("loading /models/out of memory/model.bin\nValueError: readback refused a weight", False),
+        (
+            "loading /models/out of memory/model.bin\nTraceback (most recent call last):\n"
+            '  File "x.py", line 1, in <module>\nValueError: readback refused a weight',
+            False,
+        ),
+        # A warning printed after the traceback does not hide the failure it names.
+        (
+            'Traceback (most recent call last):\n  File "x.py", line 1, in <module>\nMemoryError\n'
+            "/usr/lib/python3.12/multiprocessing/resource_tracker.py:254: UserWarning: "
+            "resource_tracker: There appear to be 1 leaked semaphore objects",
+            True,
+        ),
+        ("", False),
+    ],
+)
+def test_out_of_memory_or_disk_is_told_from_a_refusal(text, said):
+    assert int4_gptq.exhausted(text) is said
+
+
+def test_the_gptq_script_tells_the_machine_s_failures_from_the_checkpoint_s(gptq_script_module):
+    failure = gptq_script_module.resource_failure
+    assert failure(MemoryError())
+    assert failure(OSError(28, "No space left on device"))
+    assert failure(OSError(12, "Cannot allocate memory"))
+    assert failure(RuntimeError("DefaultCPUAllocator: can't allocate memory: you tried 9 GB"))
+    assert not failure(ValueError("Unrecognized configuration class for AutoModelForCausalLM"))
+    assert not failure(OSError(2, "No such file or directory"))
+    assert failure(OSError(28, "localised wording"))  # by errno, whatever the words
+    assert failure(OSError(122, "localised wording"))  # EDQUOT
+    # An OSError is judged by its code: its file name may hold any words.
+    assert not failure(FileNotFoundError(2, "No such file", "/models/out of memory/config.json"))
+    winerror = OSError(22, "localised wording")
+    winerror.winerror = 8  # ERROR_NOT_ENOUGH_MEMORY, as Windows sets it
+    assert failure(winerror)
+    # Raised from one: a loader that wraps the allocator's failure in its own exception.
+    try:
+        try:
+            raise MemoryError()
+        except MemoryError as inner:
+            raise ValueError("could not load the weights") from inner
+    except ValueError as outer:
+        assert failure(outer)
+
+
+@pytest.mark.parametrize(
+    "raised, method",
+    [
+        (MemoryError(), "gptq_unfinished"),
+        (
+            RuntimeError("DefaultCPUAllocator: can't allocate memory: you tried 9 GB"),
+            "gptq_unfinished",
+        ),
+        (ValueError("Unrecognized configuration class"), "round_to_nearest"),
+        # A file cut short: its JSON does not parse, which is this run's, not the checkpoint's.
+        (json.JSONDecodeError("Expecting value", "{", 1), "gptq_unfinished"),
+        (OSError(122, "Disk quota exceeded"), "gptq_unfinished"),
+        # This run's, not the checkpoint's: the Hub out of reach, a package missing.
+        (OSError("We couldn't connect to 'https://huggingface.co'"), "gptq_unfinished"),
+        (ImportError("requires the protobuf library"), "gptq_unfinished"),
+    ],
+)
+def test_a_load_that_fails_for_want_of_memory_is_unfinished_not_rounded(
+    gptq_script_module, tmp_path, monkeypatch, raised, method
+):
+    """The script's own sorting: the machine's failure is `gptq_unfinished`, which `convert`
+    exports nothing for; a checkpoint that is no causal LM is GPTQ not applying."""
+    import types
+
+    class Loader:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            raise raised
+
+    torch = types.ModuleType("torch")
+    torch.manual_seed = lambda seed: None
+    torch.float32 = "float32"
+    transformers = types.ModuleType("transformers")
+    transformers.AutoTokenizer = Loader
+    transformers.AutoModelForCausalLM = Loader
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    data = tmp_path / "rows.jsonl"
+    data.write_text('{"prompt": "p", "completion": "c"}\n' * 20, encoding="utf-8")
+    spec = tmp_path / "spec.json"
+    spec.write_text(
+        json.dumps({"model": "m", "data": str(data), "min_rows": 16, "rows": 256, "seed": 0}),
+        encoding="utf-8",
+    )
+    result = tmp_path / "gptq.json"
+    with pytest.raises(SystemExit):
+        gptq_script_module.main(str(spec), str(result))
+    report = json.loads(result.read_text(encoding="utf-8"))
+    assert report["method"] == method
+    assert report["reason"].startswith("the checkpoint did not load as a causal LM: ")
+
+
+@pytest.mark.parametrize("may_generate", [True, False])
+def test_too_few_rows_are_replaced_by_the_model_s_own_where_it_may_write_them(
+    gptq_script_module, tmp_path, monkeypatch, may_generate
+):
+    """Three rows are too few to calibrate on: the model writes its own instead (stopped here
+    at the writing, which this stand-in refuses), or, where it may not, the step rounds."""
+    import types
+
+    class Loaded:
+        def eval(self):
+            return self
+
+    class Loader:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            return Loaded()
+
+    def generated_rows(*args, **kwargs):
+        raise ValueError("the stand-in writes no rows")
+
+    torch = types.ModuleType("torch")
+    torch.manual_seed = lambda seed: None
+    torch.float32 = "float32"
+    transformers = types.ModuleType("transformers")
+    transformers.AutoTokenizer = Loader
+    transformers.AutoModelForCausalLM = Loader
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    monkeypatch.setattr(gptq_script_module, "generated_rows", generated_rows)
+    data = tmp_path / "rows.jsonl"
+    data.write_text('{"prompt": "p", "completion": "c"}\n' * 3, encoding="utf-8")
+    spec = tmp_path / "spec.json"
+    generate = {"out": str(tmp_path / "generated.jsonl")} if may_generate else None
+    spec.write_text(
+        json.dumps(
+            {
+                "model": "m",
+                "data": str(data),
+                "min_rows": 16,
+                "rows": 256,
+                "seed": 0,
+                "generate": generate,
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = tmp_path / "gptq.json"
+    with pytest.raises(SystemExit):
+        gptq_script_module.main(str(spec), str(result))
+    reason = json.loads(result.read_text(encoding="utf-8"))["reason"]
+    if may_generate:
+        assert reason.startswith("the model could not write its own calibration rows")
+    else:
+        assert reason.startswith("3 usable rows (a prompt and a completion)")
+
+
+def test_a_bundle_that_carries_encoders_gets_gptq_and_its_encoder_sections_read(
+    gptq_fake,
+    request_for,  # noqa: F811
+    split,
+):
+    result = run_export(
+        request_for(
+            ("int4",),
+            gptq=True,
+            calibration_data=split,
+            extra_flags=("--export_vision_encoder=True",),
+        )
+    )
+    (export,) = result.exports
+    assert export.ok and export.check.caveat is None and len(gptq_fake.gptq_runs) == 1
+    assert gptq_fake.compares[0]["encoders"] is True
+    run_export(gptq_request(request_for, split))
+    assert gptq_fake.compares[1]["encoders"] is False
+
+
+@pytest.mark.parametrize(
+    "raised, method",
+    [
+        (MemoryError(), "gptq_unfinished"),
+        (ValueError("the chat template does not render a user turn"), "round_to_nearest"),
+    ],
+)
+def test_rows_the_model_cannot_write_for_want_of_memory_are_unfinished(
+    gptq_script_module, tmp_path, monkeypatch, raised, method
+):
+    import types
+
+    class Model:
+        def eval(self):
+            return self
+
+    class Loader:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            return Model()
+
+    def generated_rows(*args, **kwargs):
+        raise raised
+
+    torch = types.ModuleType("torch")
+    torch.manual_seed = lambda seed: None
+    torch.float32 = "float32"
+    transformers = types.ModuleType("transformers")
+    transformers.AutoTokenizer = Loader
+    transformers.AutoModelForCausalLM = Loader
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    monkeypatch.setattr(gptq_script_module, "generated_rows", generated_rows)
+    spec = tmp_path / "spec.json"
+    spec.write_text(
+        json.dumps(
+            {
+                "model": "m",
+                "data": None,
+                "min_rows": 16,
+                "rows": 256,
+                "seed": 0,
+                "generate": {"out": str(tmp_path / "generated.jsonl")},
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = tmp_path / "gptq.json"
+    with pytest.raises(SystemExit):
+        gptq_script_module.main(str(spec), str(result))
+    report = json.loads(result.read_text(encoding="utf-8"))
+    assert report["method"] == method
+    assert report["reason"].startswith("the model could not write its own calibration rows: ")
+
+
+def _template_error():
+    from jinja2.exceptions import TemplateError
+
+    return TemplateError("the template refuses a system turn")
+
+
+@pytest.mark.parametrize(
+    "raised, method",
+    [
+        (MemoryError(), "gptq_unfinished"),
+        (ValueError("no template"), "round_to_nearest"),
+        # The chat template's own refusal (`raise_exception`) is the checkpoint's.
+        (_template_error(), "round_to_nearest"),
+    ],
+)
+def test_rows_that_cannot_be_rendered_for_want_of_memory_are_unfinished(
+    gptq_script_module, tmp_path, monkeypatch, raised, method
+):
+    import types
+
+    class Loaded:
+        chat_template = "t"
+
+        def eval(self):
+            return self
+
+    class Loader:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            return Loaded()
+
+    def calibration_ids(*args, **kwargs):
+        raise raised
+
+    torch = types.ModuleType("torch")
+    torch.manual_seed = lambda seed: None
+    torch.float32 = "float32"
+    transformers = types.ModuleType("transformers")
+    transformers.AutoTokenizer = Loader
+    transformers.AutoModelForCausalLM = Loader
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    monkeypatch.setattr(gptq_script_module, "calibration_ids", calibration_ids)
+    data = tmp_path / "rows.jsonl"
+    data.write_text('{"prompt": "p", "completion": "c"}\n' * 20, encoding="utf-8")
+    spec = tmp_path / "spec.json"
+    spec.write_text(
+        json.dumps(
+            {
+                "model": "m",
+                "data": str(data),
+                "min_rows": 16,
+                "rows": 256,
+                "seed": 0,
+                "max_tokens": 512,
+                "rendering": {"runtime_rendered": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = tmp_path / "gptq.json"
+    with pytest.raises(SystemExit):
+        gptq_script_module.main(str(spec), str(result))
+    report = json.loads(result.read_text(encoding="utf-8"))
+    assert report["method"] == method
+    assert report["reason"].startswith("the calibration rows could not be rendered as training")
+
+
+def test_a_model_that_writes_too_few_rows_of_its_own_rounds(
+    gptq_script_module, tmp_path, monkeypatch
+):
+    import types
+
+    class Loaded:
+        def eval(self):
+            return self
+
+    class Loader:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            return Loaded()
+
+    torch = types.ModuleType("torch")
+    torch.manual_seed = lambda seed: None
+    torch.float32 = "float32"
+    transformers = types.ModuleType("transformers")
+    transformers.AutoTokenizer = Loader
+    transformers.AutoModelForCausalLM = Loader
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    monkeypatch.setattr(
+        gptq_script_module,
+        "generated_rows",
+        lambda *a, **k: [{"prompt": "p", "completion": "c"}] * 3,
+    )
+    spec = tmp_path / "spec.json"
+    spec.write_text(
+        json.dumps(
+            {
+                "model": "m",
+                "data": None,
+                "min_rows": 16,
+                "rows": 256,
+                "seed": 0,
+                "generate": {
+                    "out": str(tmp_path / "generated.jsonl"),
+                    "temperature": 1.0,
+                    "top_k": 64,
+                    "max_new_prompt": 64,
+                    "max_new_completion": 128,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = tmp_path / "gptq.json"
+    with pytest.raises(SystemExit):
+        gptq_script_module.main(str(spec), str(result))
+    report = json.loads(result.read_text(encoding="utf-8"))
+    assert report["method"] == "round_to_nearest"
+    assert report["reason"] == "the model wrote 3 usable rows of its own, fewer than 16"
+
+
+def test_rows_the_model_wrote_in_place_of_a_file_are_said_on_the_pass(
+    gptq_fake,
+    request_for,  # noqa: F811
+    split,
+):
+    gptq_fake.gptq_report = dict(
+        gptq_fake.gptq_report,
+        generated={"asked": 256, "kept": 256, "instead_of": "3 usable rows in rows.jsonl"},
+    )
+    result = run_export(gptq_request(request_for, split))
+    (export,) = result.exports
+    assert (
+        "calibration rows (self-generated, in place of 3 usable rows in rows.jsonl)"
+        in export.check.detail
+    )
+
+
+def test_a_gptq_step_that_cannot_be_set_up_is_unfinished(tmp_path, split):
+    work = tmp_path / "w"
+    work.write_text("a file where the work directory goes", encoding="utf-8")
+    source = int4_gptq.calibration_source("m", split)
+    weights = int4_gptq.run_gptq(
+        envs.EXPORT, "m", source, work, rendering={}, untie_head=False, timeout=None
+    )
+    assert weights.unfinished
+    assert weights.reason is not None and weights.reason.startswith(
+        "the GPTQ step could not be set up: "
+    )
+
+
+def test_a_comparison_that_cannot_be_set_up_fails_the_check(tmp_path):
+    work = tmp_path / "w"
+    work.write_text("a file where the work directory goes", encoding="utf-8")
+    weights = int4_gptq.Int4Weights(method=int4_gptq.GPTQ, checkpoint=tmp_path / "ck")
+    held = int4_gptq.check_bundle(envs.EXPORT, tmp_path / "b.litertlm", weights, work, timeout=5)
+    assert not held.passed and held.detail.startswith("the comparison could not be set up: ")
+
+
+def test_a_killed_export_of_gptq_weights_is_not_repeated_rounded(gptq_fake, request_for, split):  # noqa: F811
+    """A kill says something about the machine, not that the exporter refuses the readback."""
+    gptq_fake.toolchain.runs = {
+        str(readback_recipe("int4")): RecipeRun(returncode=-9, writes=(), stderr="")
+    }
+    result = run_export(gptq_request(request_for, split))
+    (export,) = result.exports
+    assert export.check.outcome is Outcome.UNCHECKED
+    assert len(gptq_fake.toolchain.exports) == 1
+    assert export.int4 is not None and export.int4["method"] == "gptq"
+    assert not any("rounded to nearest" in line for line in result.limitations)
 
 
 def test_without_calibration_rows_int4_is_rounded_and_says_why(gptq_fake, request_for):  # noqa: F811
@@ -601,27 +1294,74 @@ def test_without_calibration_rows_int4_is_rounded_and_says_why(gptq_fake, reques
     assert "--quantization_recipe=" + str(readback_recipe("int4")) not in call.argv
 
 
-def test_a_failed_gptq_step_rounds_and_records_its_exit(gptq_fake, request_for, split):  # noqa: F811
+def refused_for_want_of_gptq(result, gptq_fake) -> dict:
+    """The int4 recipe was not exported at all, and the record says the GPTQ step did not
+    finish: no bundle, no rounded one in its place, and the run is not a success."""
+    export = next(e for e in result.exports if e.recipe == "int4")
+    assert export.check.outcome is Outcome.UNCHECKED, export.check
+    assert export.check.detail.startswith("GPTQ did not finish: ")
+    assert "Nothing was exported for this recipe" in export.check.detail
+    assert export.artifact is None and not export.attempted
+    assert "int4" in result.not_attempted
+    assert export.int4 is not None and export.int4["method"] == int4_gptq.GPTQ_UNFINISHED
+    # Neither GPTQ's weights nor rounded ones went to the exporter for it.
+    assert not any("readback" in a for c in gptq_fake.toolchain.exports for a in c.argv)
+    assert not any("rounded to nearest, not computed by GPTQ" in t for t in result.limitations)
+    assert result.outcome is Outcome.UNCHECKED
+    return export.int4
+
+
+def test_a_failed_gptq_step_exports_nothing_and_records_its_exit(gptq_fake, request_for, split):  # noqa: F811
     gptq_fake.gptq_returncode = 3
     result = run_export(gptq_request(request_for, split))
-    (export,) = result.exports
-    assert export.ok
-    assert export.int4 is not None and "exited 3: Boom" in export.int4["reason"]
+    int4 = refused_for_want_of_gptq(result, gptq_fake)
+    assert "exited 3: Boom" in int4["reason"] and int4["returncode"] == 3
+    assert not gptq_fake.toolchain.exports
 
 
-def test_a_gptq_step_out_of_time_rounds_and_says_so(gptq_fake, request_for, split):  # noqa: F811
-    gptq_fake.gptq_raises = subprocess.TimeoutExpired(["python"], 5)
+def test_a_gptq_step_that_cannot_start_exports_nothing(gptq_fake, request_for, split):  # noqa: F811
+    gptq_fake.gptq_raises = OSError("no interpreter")
     result = run_export(gptq_request(request_for, split))
-    (export,) = result.exports
-    assert export.ok
-    assert export.int4 is not None
-    assert export.int4["reason"] == ("the GPTQ step did not finish within --timeout-s (1800 s)")
-    # --timeout-s bounds the step, as it bounds each export.
-    assert gptq_fake.gptq_runs[0]["timeout"] == 1800
+    int4 = refused_for_want_of_gptq(result, gptq_fake)
+    assert int4["reason"] == "the GPTQ step could not be started: no interpreter"
+
+
+def test_a_killed_gptq_step_exports_nothing_and_says_it_was_killed(gptq_fake, request_for, split):  # noqa: F811
+    gptq_fake.gptq_returncode = -9
+    result = run_export(gptq_request(request_for, split))
+    int4 = refused_for_want_of_gptq(result, gptq_fake)
+    assert "was killed by signal 9" in int4["reason"]
+
+
+def test_a_gptq_step_has_no_time_limit_by_default(gptq_fake, request_for, split):  # noqa: F811
+    """--timeout-s's 1800 s default is not GPTQ's: a limit that ends GPTQ ends the recipe."""
+    result = run_export(gptq_request(request_for, split))
+    assert result.exports[0].ok
+    assert gptq_fake.gptq_runs[0]["timeout"] is None
+    assert gptq_fake.compare_timeouts == [None]
+
+
+def test_a_gptq_step_out_of_the_time_given_exports_nothing(gptq_fake, request_for, split):  # noqa: F811
+    gptq_fake.gptq_raises = subprocess.TimeoutExpired(["python"], 5)
+    result = run_export(
+        request_for(
+            ("int4", "dynamic_wi8_afp32"), gptq=True, calibration_data=split, gptq_timeout_s=900
+        )
+    )
+    assert gptq_fake.gptq_runs[0]["timeout"] == 900
+    int4 = refused_for_want_of_gptq(result, gptq_fake)
+    assert int4["reason"] == (
+        "the GPTQ step did not finish within --timeout-s (900 s); without --timeout-s it runs "
+        "to completion"
+    )
+    # The other recipe is exported as ever.
+    (other,) = [e for e in result.exports if e.recipe == "dynamic_wi8_afp32"]
+    assert other.ok and other.int4 is None
+    assert len(gptq_fake.toolchain.exports) == 1
 
 
 @pytest.mark.parametrize("written", ["{not json", "[1, 2]"])
-def test_an_unreadable_gptq_report_rounds_and_leaves_no_checkpoint(
+def test_an_unreadable_gptq_report_exports_nothing_and_leaves_no_checkpoint(
     gptq_fake,
     request_for,  # noqa: F811
     split,
@@ -638,13 +1378,17 @@ def test_an_unreadable_gptq_report_rounds_and_leaves_no_checkpoint(
 
     gptq_fake.__class__ = type("Broken", (GptqFake,), {"__call__": call})
     result = run_export(gptq_request(request_for, split))
-    (export,) = result.exports
-    assert export.ok and export.int4 is not None
-    assert export.int4["method"] == int4_gptq.ROUND_TO_NEAREST
-    assert (
-        "could not be read" in export.int4["reason"] or "not a JSON object" in export.int4["reason"]
-    )
+    int4 = refused_for_want_of_gptq(result, gptq_fake)
+    assert "could not be read" in int4["reason"] or "not a JSON object" in int4["reason"]
     assert not Path(gptq_fake.gptq_runs[0]["out"]).exists()
+    assert not gptq_fake.toolchain.exports
+
+
+def test_a_gptq_report_naming_no_method_it_knows_exports_nothing(gptq_fake, request_for, split):  # noqa: F811
+    gptq_fake.gptq_report = {"method": "awq", "reason": "made up"}
+    result = run_export(gptq_request(request_for, split))
+    int4 = refused_for_want_of_gptq(result, gptq_fake)
+    assert "names no method it knows: 'awq'" in int4["reason"]
 
 
 def test_a_gptq_step_that_raises_still_leaves_no_checkpoint(gptq_fake, request_for, split):  # noqa: F811
@@ -665,8 +1409,8 @@ def test_a_gptq_step_that_declines_gives_its_reason(gptq_fake, request_for, spli
 def test_a_gptq_step_that_writes_no_checkpoint_is_not_believed(gptq_fake, request_for, split):  # noqa: F811
     gptq_fake.write_checkpoint = False
     result = run_export(gptq_request(request_for, split))
-    (export,) = result.exports
-    assert export.int4 is not None and "wrote no checkpoint" in export.int4["reason"]
+    int4 = refused_for_want_of_gptq(result, gptq_fake)
+    assert "wrote no checkpoint" in int4["reason"]
 
 
 def test_the_comparison_is_given_the_keys_gptq_saved(gptq_fake, request_for, split):  # noqa: F811
@@ -676,10 +1420,13 @@ def test_the_comparison_is_given_the_keys_gptq_saved(gptq_fake, request_for, spl
 
 def test_a_comparison_out_of_time_fails_the_bundle_and_cleans_up(gptq_fake, request_for, split):  # noqa: F811
     gptq_fake.compare_raises = subprocess.TimeoutExpired(["python"], 5)
-    result = run_export(gptq_request(request_for, split))
+    result = run_export(
+        request_for(("int4",), gptq=True, calibration_data=split, gptq_timeout_s=600)
+    )
     (export,) = result.exports
+    assert gptq_fake.compare_timeouts == [600]
     assert export.check.outcome is Outcome.FAILED
-    assert "could not be compared within 1800 s" in export.check.detail
+    assert "could not be compared within 600 s" in export.check.detail
     out = Path(gptq_fake.gptq_runs[0]["out"])
     # nothing unchecked where a bundle would be, and no float copy of the model left behind
     assert not list(request_for(("int4",)).dir_for("int4").glob("*.litertlm"))
@@ -711,8 +1458,7 @@ def test_a_failed_gptq_step_leaves_no_partial_checkpoint(gptq_fake, request_for,
     else:
         gptq_fake.gptq_raises = subprocess.TimeoutExpired(["python"], 5)
     result = run_export(gptq_request(request_for, split))
-    assert result.exports[0].int4 is not None
-    assert result.exports[0].int4["method"] == int4_gptq.ROUND_TO_NEAREST
+    refused_for_want_of_gptq(result, gptq_fake)
     assert not Path(gptq_fake.gptq_runs[0]["out"]).exists()
 
 
@@ -879,9 +1625,52 @@ def test_convert_runs_gptq_for_int4_on_the_rows_it_is_given(gptq_fake, tmp_path,
 
 
 def test_convert_runs_gptq_for_int4_by_default(gptq_fake, tmp_path, capsys):
+    """No rows named and none recorded: the model writes its own, as a LoRA base's do."""
     assert convert(tmp_path, "--recipe", "int4") == 0
-    assert not gptq_fake.gptq_runs
-    assert "GPTQ skipped: no calibration rows" in capsys.readouterr().err
+    (run,) = gptq_fake.gptq_runs
+    assert run["data"] is None and run["generate"]["out"].endswith("generated.jsonl")
+    assert "(self-generated)" in capsys.readouterr().err
+
+
+def test_convert_with_a_rows_file_lets_the_model_write_rows_where_it_has_too_few(
+    gptq_fake, tmp_path, split
+):
+    assert convert(tmp_path, "--recipe", "int4", "--calibration-data", str(split)) == 0
+    (run,) = gptq_fake.gptq_runs
+    assert run["data"] == str(split.absolute()) and run["generate"] is not None
+
+
+def test_a_rounded_int4_recipe_passes_with_a_caveat_not_a_plain_tick(
+    gptq_fake,
+    request_for,  # noqa: F811
+    split,
+):
+    from litetune.events import TerminalRenderer
+
+    gptq_fake.gptq_report = {"method": "round_to_nearest", "reason": "no stack of decoder layers"}
+    stream = EventStream(io.StringIO(), echo_json=False)
+    shown = io.StringIO()
+    stream.subscribe(TerminalRenderer(out=shown, tty=False))
+    result = run_export(gptq_request(request_for, split), events=stream)
+    (export,) = result.exports
+    assert export.check.outcome is Outcome.PASSED and result.outcome is Outcome.PASSED
+    assert export.check.caveat == (
+        "int4 weights rounded to nearest, not computed by GPTQ: no stack of decoder layers"
+    )
+    assert export.check.as_dict()["caveat"] == export.check.caveat
+    line = next(ln for ln in shown.getvalue().splitlines() if "export int4" in ln)
+    assert line.startswith("  ! export int4") and "✓" not in line
+    assert line.endswith(f"[! {export.check.caveat}]")
+    from litetune.cli import summarise_convert
+
+    summary = "\n".join(summarise_convert(result))
+    assert "  ! int4:" in summary and "    ! int4 weights rounded to nearest" in summary
+
+
+def test_a_gptq_int4_recipe_passes_with_a_plain_tick(gptq_fake, request_for, split):  # noqa: F811
+    result = run_export(gptq_request(request_for, split))
+    (export,) = result.exports
+    assert export.check.caveat is None and "caveat" not in export.check.as_dict()
 
 
 def test_convert_int4_is_int4_everywhere_with_the_embedder_as_its_own_section(
@@ -900,6 +1689,213 @@ def test_calibration_data_without_an_int4_recipe_is_refused(gptq_fake, tmp_path,
     assert convert(tmp_path, "--recipe", "int8", "--calibration-data", str(split)) == 4
     assert "--calibration-data is read with --npu, or by the int4" in capsys.readouterr().err
     assert gptq_fake.toolchain.calls == [] and not gptq_fake.gptq_runs
+
+
+def test_convert_gives_gptq_no_time_limit_without_timeout_s(gptq_fake, tmp_path, split, capsys):
+    assert convert(tmp_path, "--recipe", "int4", "--calibration-data", str(split)) == 0
+    assert gptq_fake.gptq_runs[0]["timeout"] is None
+    assert gptq_fake.compare_timeouts == [None]
+    # The exporter keeps its own default.
+    assert {c.timeout for c in gptq_fake.toolchain.exports} == {ExportRequest.timeout_s}
+    err = capsys.readouterr().err
+    assert "int4: GPTQ computes the weights on the CPU, layer by layer (no time limit)" in err
+
+
+def test_convert_json_records_a_recipe_gptq_did_not_finish(gptq_fake, tmp_path, split, capsys):
+    gptq_fake.gptq_raises = subprocess.TimeoutExpired(["python"], 900)
+    code = convert(
+        tmp_path,
+        "--recipe",
+        "int4",
+        "--calibration-data",
+        str(split),
+        "--timeout-s",
+        "900",
+        "--json",
+    )
+    record = json.loads(capsys.readouterr().out)
+    assert code == 4 and record["outcome"] == "could_not_check"
+    assert record["not_attempted"] == ["int4"]
+    (export,) = record["exports"]
+    assert export["int4"]["method"] == "gptq_unfinished"
+    assert export["check"]["outcome"] == "could_not_check"
+
+
+def test_convert_whose_gptq_runs_out_of_timeout_s_exits_could_not_check(
+    gptq_fake, tmp_path, split, capsys
+):
+    gptq_fake.gptq_raises = subprocess.TimeoutExpired(["python"], 900)
+    code = convert(
+        tmp_path, "--recipe", "int4", "--calibration-data", str(split), "--timeout-s", "900"
+    )
+    assert code == 4
+    assert gptq_fake.gptq_runs[0]["timeout"] == 900
+    assert not gptq_fake.toolchain.exports
+    shown = capsys.readouterr()
+    text = shown.out + shown.err
+    assert "export: could_not_check" in text
+    assert "GPTQ did not finish: the GPTQ step did not finish within --timeout-s (900 s)" in text
+    assert "int4: GPTQ computes the weights on the CPU, layer by layer (at most 900 s)" in text
+    assert "rounded to nearest, GPTQ skipped" not in text
+
+
+# ---------------------------------------------------------------------------
+# Progress: each decoder layer the GPTQ step finishes is an event
+# ---------------------------------------------------------------------------
+
+
+def progress_events() -> tuple[EventStream, list[Event]]:
+    seen: list[Event] = []
+    stream = EventStream(io.StringIO(), echo_json=False)
+    stream.subscribe(seen.append)
+    return stream, seen
+
+
+GPTQ_PROGRESS = [
+    '{"stage": "decoder layers", "seconds": 100}',
+    '{"layer": 1, "layers": 4, "seconds": 160}',
+    '{"layer": 2, "layers": 4, "seconds": 220}',
+    '{"layer": 4, "layers": 4, "seconds": 340}',
+    '{"stage": "output projection", "seconds": 341.5}',
+]
+
+
+def test_each_layer_the_gptq_step_finishes_is_a_progress_event_with_the_time_left(tmp_path):
+    path = tmp_path / "progress.jsonl"
+    path.write_text("\n".join(GPTQ_PROGRESS) + "\n", encoding="utf-8")
+    stream, seen = progress_events()
+
+    with int4_gptq.GptqProgressWatcher(path, stream, poll_s=60) as watcher:
+        pass
+
+    assert watcher.records == 5 and watcher.malformed == 0
+    progress = [e for e in seen if e.kind == "progress"]
+    assert [e.data["message"] for e in progress] == [
+        "GPTQ: decoder layers, 2 min in",
+        # Paced from the stage record: (160 - 100) s for one layer, three to go.
+        "GPTQ: decoder layer 1/4 done, 3 min in; about 3 min more for the layers at this pace",
+        "GPTQ: decoder layer 2/4 done, 4 min in; about 2 min more for the layers at this pace",
+        "GPTQ: decoder layer 4/4 done, 6 min in",
+        "GPTQ: output projection, 6 min in",
+    ]
+    assert progress[1].data["eta_seconds"] == 180.0 and progress[3].data["eta_seconds"] is None
+    assert seen[-1].kind == "progress_end"
+
+
+def test_a_layer_before_the_stage_record_has_no_time_left(tmp_path):
+    path = tmp_path / "progress.jsonl"
+    path.write_text('{"layer": 1, "layers": 4, "seconds": 45}\n', encoding="utf-8")
+    stream, seen = progress_events()
+
+    with int4_gptq.GptqProgressWatcher(path, stream, poll_s=60):
+        pass
+
+    assert seen[0].data["message"] == "GPTQ: decoder layer 1/4 done, 45 s in"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "not json",
+        "[1, 2]",
+        '{"stage": "warming up", "seconds": 1}',
+        '{"layer": 5, "layers": 4, "seconds": 1}',
+        '{"layer": 0, "layers": 4, "seconds": 1}',
+        '{"layer": true, "layers": 4, "seconds": 1}',
+        '{"layer": 1, "layers": 4}',
+        '{"layer": 1, "layers": 4, "seconds": -1}',
+        '{"layer": 1, "layers": 4, "seconds": true}',
+        '{"seconds": 3}',
+    ],
+)
+def test_a_line_that_is_no_gptq_record_is_skipped_and_counted(tmp_path, line):
+    path = tmp_path / "progress.jsonl"
+    path.write_text(line + "\n" + GPTQ_PROGRESS[1] + "\n", encoding="utf-8")
+    stream, seen = progress_events()
+
+    with int4_gptq.GptqProgressWatcher(path, stream, poll_s=60) as watcher:
+        pass
+
+    assert (watcher.malformed, watcher.records) == (1, 1)
+    assert [e.data["message"] for e in seen if e.kind == "progress"] == [
+        "GPTQ: decoder layer 1/4 done, 3 min in"
+    ]
+
+
+def test_convert_shows_the_gptq_steps_progress(gptq_fake, request_for, split):  # noqa: F811
+    gptq_fake.progress_lines = GPTQ_PROGRESS
+    stream, seen = progress_events()
+
+    run_export(gptq_request(request_for, split), events=stream)
+
+    spec = gptq_fake.gptq_runs[0]
+    assert Path(spec["progress_out"]).name == "progress.jsonl"
+    messages = [e.data["message"] for e in seen if e.kind in ("progress", "note")]
+    start = messages.index(
+        "int4: GPTQ computes the weights on the CPU, layer by layer (no time limit)"
+    )
+    assert messages[start + 1 : start + 3] == [
+        "GPTQ: decoder layers, 2 min in",
+        "GPTQ: decoder layer 1/4 done, 3 min in; about 3 min more for the layers at this pace",
+    ]
+
+
+def test_a_gptq_step_run_without_events_is_given_no_progress_file(tmp_path, monkeypatch, split):
+    calls: list[dict] = []
+
+    def run(self, args, timeout=3600, env=None):
+        calls.append(json.loads(Path(args[2]).read_text(encoding="utf-8")) | {"timeout": timeout})
+        return subprocess.CompletedProcess(args, 7, "", "no")
+
+    monkeypatch.setattr(envs.StageEnv, "run", run)
+    source = int4_gptq.calibration_source("m", split)
+    weights = int4_gptq.run_gptq(
+        envs.EXPORT, "m", source, tmp_path, rendering={}, untie_head=False, timeout=None
+    )
+    assert calls[0]["progress_out"] is None and calls[0]["timeout"] is None
+    assert weights.unfinished and weights.reason == "the GPTQ step exited 7: no"
+
+
+def test_the_gptq_script_writes_progress_records_and_never_fails_on_them(
+    gptq_script_module, tmp_path, capsys
+):
+    path = tmp_path / "progress.jsonl"
+    gptq_script_module.PROGRESS["path"] = str(path)
+    gptq_script_module.progress(layer=1, layers=3)
+    gptq_script_module.progress(stage="saving")
+    first, second = (json.loads(x) for x in path.read_text(encoding="utf-8").splitlines())
+    assert first["layer"] == 1 and first["layers"] == 3 and first["seconds"] >= 0
+    assert second["stage"] == "saving"
+
+    gptq_script_module.PROGRESS["path"] = str(tmp_path)  # a directory: cannot be appended to
+    gptq_script_module.progress(layer=2, layers=3)
+    gptq_script_module.progress(layer=3, layers=3)
+    assert gptq_script_module.PROGRESS["broken"] is True
+    assert capsys.readouterr().err.count("progress records stopped") == 1
+
+
+def test_the_gptq_script_adds_up_each_phases_seconds(gptq_script_module):
+    import time
+
+    started = time.time() - 2.0
+    now = gptq_script_module.timed("layers_solve", started)
+    gptq_script_module.timed("layers_solve", now - 1.0)
+    assert 2.9 < gptq_script_module.PHASES["layers_solve"] < 3.5
+
+
+def test_the_record_carries_where_the_gptq_steps_seconds_went():
+    weights = int4_gptq.Int4Weights(
+        method=int4_gptq.GPTQ,
+        report={
+            "phase_seconds": {"load": 1.0, "layers": 9.0},
+            "language_model": "model.language_model",
+            "linears_outside_it": 249,
+        },
+    )
+    record = weights.as_dict()
+    assert record["phase_seconds"] == {"load": 1.0, "layers": 9.0}
+    assert record["language_model"] == "model.language_model"
+    assert record["linears_outside_it"] == 249
 
 
 # ---------------------------------------------------------------------------
@@ -1077,6 +2073,10 @@ def run_compare(
     lookups: dict[str, str] | None = None,
     shared_table: bool = False,
     scales_types: dict[str, int] | None = None,
+    vision: Sequence = (),
+    encoders: bool = False,
+    encoder_type: str = "tf_lite_vision_encoder",
+    config: dict | None = None,
 ) -> dict:
     """`COMPARE_SCRIPT` on a fake bundle of `shipped` (name, ints, scales[, type]); the names in
     `embedding` are also read by an embedding lookup, those in `lookup_only` by nothing else."""
@@ -1095,11 +2095,14 @@ def run_compare(
     )
     ckpt = tmp_path / "checkpoint"
     ckpt.mkdir()
+    if config is not None:
+        (ckpt / "config.json").write_text(json.dumps(config), encoding="utf-8")
     with open(ckpt / "model.safetensors", "wb") as handle:
         savez: Any = np.savez  # numpy's stubs type **kwds as its keyword options
         savez(handle, **checkpoint)
-    weights = [
-        {
+
+    def described(name, q, s, *kind):
+        return {
             "name": name,
             "shape": list(q.shape),
             "ints": pack_int4(q),
@@ -1113,8 +2116,8 @@ def run_compare(
             "lookup_only": name in lookup_only,
             "lookup": (lookups or {}).get(name),
         }
-        for name, q, s, *kind in shipped
-    ]
+
+    weights = [described(*w) for w in shipped]
     bundle = tmp_path / "model.litertlm"
     bundle.write_text(
         json.dumps(
@@ -1122,6 +2125,7 @@ def run_compare(
                 "sections": [
                     {"type": "tf_lite_embedder", "weights": []},
                     {"type": "tf_lite_prefill_decode", "weights": weights},
+                    {"type": encoder_type, "weights": [described(*w) for w in vision]},
                 ]
             }
         )
@@ -1140,6 +2144,7 @@ def run_compare(
                 "on_grid": list(on_grid),
                 "tied_table": tied_table,
                 "shared_table": shared_table,
+                "encoders": encoders,
             }
         )
     )
@@ -1181,6 +2186,68 @@ def test_the_comparison_passes_a_bundle_holding_exactly_the_saved_grid_weights(t
     assert report["shipped"] == 2 and report["equal"] == 2 and report["absent"] == []
 
 
+def test_an_encoder_section_s_own_quantization_is_not_the_checks(tmp_path):
+    """The exporter quantizes an encoder it keeps itself (int8 on Gemma 4 E2B's vision
+    encoder); GPTQ leaves the towers alone, so their weights are none of the check's."""
+    q0, s0, w0 = grid_weight(0)
+    q1, s1, _ = grid_weight(1)
+    report = run_compare(
+        tmp_path,
+        [("decoder/q_proj;", q0, s0)],
+        {"model.language_model.layers.0.q_proj.weight": w0},
+        on_grid=["model.language_model.layers.0.q_proj.weight"],
+        vision=[("vision/q;", q1, s1, 9)],  # TensorType 9: INT8
+        encoders=True,
+    )
+    assert int4_gptq.judge(report).passed, report
+    assert report["equal"] == 1 and report["not_int4_block32"] == []
+
+
+@pytest.mark.parametrize("section", ["tf_lite_vision_encoder", "tf_lite_audio_encoder_hw"])
+@pytest.mark.parametrize("encoders", [True, False])
+@pytest.mark.parametrize("same_as_decoder", [True, False])
+def test_an_int4_weight_in_an_encoder_section_fails_the_check(
+    tmp_path, encoders, section, same_as_decoder
+):
+    """GPTQ writes no encoder weight, so an int4 block-32 one there is one the readback rules
+    reached -- even one equal to a decoder weight GPTQ wrote: failed where the bundle carries
+    encoders (whose sections are read), unread where it does not."""
+    q0, s0, w0 = grid_weight(0)
+    q1, s1, _ = (q0, s0, w0) if same_as_decoder else grid_weight(1)
+    report = run_compare(
+        tmp_path,
+        [("decoder/q_proj;", q0, s0)],
+        {"model.language_model.layers.0.q_proj.weight": w0},
+        on_grid=["model.language_model.layers.0.q_proj.weight"],
+        vision=[("encoder/q;", q1, s1)],
+        encoders=encoders,
+        encoder_type=section,
+    )
+    verdict = int4_gptq.judge(report)
+    if encoders:
+        assert report["encoder_int4"] == [{"tensor": "encoder/q;"}]
+        assert not verdict.passed and "in the encoders' sections" in verdict.detail
+    else:
+        assert verdict.passed, report
+
+
+@pytest.mark.parametrize("multiplier, passed", [(0.22, True), (None, False), (0.3, False)])
+def test_the_comparison_reads_the_fold_from_the_checkpoint_s_config(tmp_path, multiplier, passed):
+    """Granite's o_proj at 0.22 times GPTQ's scales passes only where the GPTQ checkpoint's
+    config.json declares residual_multiplier 0.22."""
+    q0, s0, w0 = grid_weight(0)
+    folded = gptq_core.stored_scale(np.float32(0.22) * s0)
+    config = {"model_type": "granite"}
+    if multiplier is not None:
+        config["residual_multiplier"] = multiplier
+    name = "model.layers.0.self_attn.o_proj.weight"
+    report = run_compare(
+        tmp_path, [("o_proj;", q0, folded)], {name: w0}, on_grid=[name], config=config
+    )
+    assert int4_gptq.judge(report).passed is passed, report
+    assert len(report["scaled"]) == (1 if passed else 0)
+
+
 def test_the_comparison_fails_one_integer_off(tmp_path):
     q0, s0, w0 = grid_weight(0)
     shipped = q0.copy()
@@ -1215,6 +2282,28 @@ def test_the_comparison_fails_a_fully_connected_weight_not_int4(tmp_path):
     )
     verdict = int4_gptq.judge(report)
     assert not verdict.passed and "not int4" in verdict.detail
+
+
+def test_an_encoder_s_own_table_is_not_one_of_the_language_model_s_lookups(tmp_path):
+    """The shared table is the language model's: a lookup inside an encoder's section reads a
+    table of the encoder's, which the one-table rule is not about."""
+    q0, s0, w0 = grid_weight(0)
+    q1, s1, w1 = grid_weight(1)
+    q2, s2, _ = grid_weight(2)
+    report = run_compare(
+        tmp_path,
+        [("layer0;", q0, s0), ("lm_head;", q1, s1)],
+        {"q.weight": w0, "model.embed_tokens.weight": w1},
+        on_grid=["q.weight", "model.embed_tokens.weight"],
+        lookups={"lm_head;": "shared"},
+        lookup_only=["vision/patch_table;"],
+        shared_table=True,
+        vision=[("vision/patch_table;", q2, s2)],
+        encoders=True,
+    )
+    verdict = int4_gptq.judge(report)
+    assert verdict.passed, verdict.detail
+    assert [t["tensor"] for t in report["lookup_tables"]] == ["lm_head;"]
 
 
 def test_the_comparison_passes_a_lookup_reading_the_projections_table(tmp_path):

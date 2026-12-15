@@ -48,6 +48,11 @@ class Check:
     outcome: Outcome
     detail: str
     observed: Any = None
+    # A pass that holds with a known cost: the artifact is made and usable, and something about
+    # it is worse than the run was asked for (int4 weights rounded to nearest where GPTQ could
+    # not apply). Not a failure, so it leaves the set's outcome and the exit code as they are,
+    # as a limitation does; but shown with "!", not "✓", and recorded beside the outcome.
+    caveat: str | None = None
 
     @classmethod
     def passed(cls, name: str, detail: str, observed: Any = None) -> Check:
@@ -67,12 +72,15 @@ class Check:
         return self.outcome is not Outcome.UNCHECKED
 
     def as_dict(self) -> dict:
-        return {
+        shown = {
             "name": self.name,
             "outcome": self.outcome.value,
             "detail": self.detail,
             "observed": self.observed,
         }
+        if self.caveat is not None:
+            shown["caveat"] = self.caveat
+        return shown
 
 
 @dataclass

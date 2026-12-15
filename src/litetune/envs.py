@@ -1336,7 +1336,7 @@ def _handle_pending_signals() -> None:
 
 def _communicate_in_slices(
     proc: subprocess.Popen,
-    timeout: float,
+    timeout: float | None,
     *,
     after_first_wait: Callable[[], None] | None = None,
     clock: Callable[[], float] = time.monotonic,
@@ -1368,8 +1368,11 @@ def _communicate_in_slices(
 
     POSIX keeps the single call: its `communicate` waits in `select`, which a
     signal interrupts, running the handler then (PEP 475).
+
+    `timeout` None is no deadline, as it is to `communicate`: the slices go on
+    until the stage ends.
     """
-    deadline = clock() + timeout
+    deadline = clock() + timeout if timeout is not None else float("inf")
     while True:
         wait = min(_INTERRUPT_POLL_S, max(0.0, deadline - clock()))
         try:
@@ -1388,7 +1391,7 @@ def _communicate_in_slices(
 
 
 def _run_guarded_in_a_job(
-    argv: Sequence[str], timeout: float, env: Mapping[str, str] | None, jobs: _JobApi
+    argv: Sequence[str], timeout: float | None, env: Mapping[str, str] | None, jobs: _JobApi
 ) -> subprocess.CompletedProcess[str]:
     """`_run_guarded` on Windows: the same guard, wait and kill, around a job.
 
@@ -1406,7 +1409,10 @@ def _run_guarded_in_a_job(
                 out, err = _communicate_in_slices(proc, timeout, after_first_wait=held.deliver)
             except subprocess.TimeoutExpired as expired:
                 out, err = _kill_and_drain(proc, tree, (expired.output, expired.stderr))
-                raise subprocess.TimeoutExpired(argv, timeout, output=out, stderr=err) from None
+                # With no deadline (None) the slices never give up, so `timeout` is not None
+                # here; the fallback only keeps the type whole.
+                waited = timeout if timeout is not None else expired.timeout
+                raise subprocess.TimeoutExpired(argv, waited, output=out, stderr=err) from None
             except BaseException:
                 # As in `_run_guarded`: the discarded drain is not seeded.
                 _kill_and_drain(proc, tree, seed=False)
@@ -2322,7 +2328,7 @@ def _spawn(
 
 def _run_guarded(
     argv: Sequence[str],
-    timeout: float,
+    timeout: float | None,
     env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a subprocess so that whatever ends litetune ends it too.
@@ -2410,7 +2416,10 @@ def _run_guarded(
             # handed over rather than re-read -- those bytes are off the
             # descriptors now, and `_PipeDrain` says where they are found.
             out, err = _kill_and_drain(proc, pgid, (expired.output, expired.stderr))
-            raise subprocess.TimeoutExpired(argv, timeout, output=out, stderr=err) from None
+            # `communicate(timeout=None)` does not raise this, so `timeout` is not None here;
+            # the fallback only keeps the type whole.
+            waited = timeout if timeout is not None else expired.timeout
+            raise subprocess.TimeoutExpired(argv, waited, output=out, stderr=err) from None
         except BaseException:
             # Ctrl-C reaches the group through the terminal only while the
             # child shares it, and `start_new_session=True` is what stopped it
@@ -3414,10 +3423,12 @@ class StageEnv:
     def run(
         self,
         args: list[str],
-        timeout: int = 3600,
+        timeout: int | None = 3600,
         env: Mapping[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         """Run a console script or module inside this environment.
+
+        `timeout` None is no time limit: the stage runs until it ends.
 
         A console script is preferred over `python -m` wherever the file is
         present, because that is what `convert` and `verify` invoke
