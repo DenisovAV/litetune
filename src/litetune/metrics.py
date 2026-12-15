@@ -21,7 +21,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from litetune import structured
@@ -179,11 +179,6 @@ QWEN35_CALLS = CallFormat(
     argument_regex=r"(?s)<parameter=([^>]+)>\s*(.*?)\s*</parameter>",
 )
 
-# Granite 4.2: LiteRT-LM's `models/granite4_2/LlmMetadataProto.pbtext` (main, 03c9acd6)
-# carries Qwen 3.5's tool_call_config field for field, and the checkpoint's own chat
-# template writes a call in it. A format of its own name for the family's own text.
-GRANITE42_CALLS = replace(QWEN35_CALLS, name="granite42")
-
 CALL_FORMATS = {
     fmt.name: fmt
     for fmt in (
@@ -192,7 +187,6 @@ CALL_FORMATS = {
         LFM2_CALLS,
         QWEN3_CALLS,
         QWEN35_CALLS,
-        GRANITE42_CALLS,
     )
 }
 

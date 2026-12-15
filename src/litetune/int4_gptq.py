@@ -220,20 +220,13 @@ def rendering_of(model: str, prompt_mode: str | None) -> dict[str, Any]:
             "runtime_rendered": config["prompt_mode"] == PromptMode.RUNTIME_RENDERED.value,
             "tools": config.get("tools"),
             "call_probe": config.get("call_probe"),
-            "enable_thinking": config.get("enable_thinking"),
             "source": TRAIN_CONFIG,
         }
     if prompt_mode in [m.value for m in PromptMode]:
-        runtime_rendered = prompt_mode == PromptMode.RUNTIME_RENDERED.value
-        rules = models.identify(model)
         return {
-            "runtime_rendered": runtime_rendered,
+            "runtime_rendered": prompt_mode == PromptMode.RUNTIME_RENDERED.value,
             "tools": None,
             "call_probe": None,
-            # The rule's, as `tune` would have rendered it (`ModelRules.enable_thinking`).
-            "enable_thinking": (
-                rules.enable_thinking if rules is not None and runtime_rendered else None
-            ),
             "source": models.PROVENANCE_NAME,
         }
     return {"runtime_rendered": None, "tools": None, "call_probe": None, "source": None}
@@ -1037,7 +1030,7 @@ def calibration_ids(tok, rows, rendering, max_tokens):
     "Each row as training tokenized it (`build_examples`), cut to `max_tokens`."
     examples, _, _, terminator = build_examples(
         tok, rows, 1 << 30, rendering["runtime_rendered"], rendering.get("tools"),
-        rendering.get("call_probe"), rendering.get("enable_thinking"),
+        rendering.get("call_probe"),
     )
     return [list(ids)[:max_tokens] for ids, _ in examples], terminator
 

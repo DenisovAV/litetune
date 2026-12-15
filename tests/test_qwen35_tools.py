@@ -759,9 +759,9 @@ def test_text_qwen35s_templates_cannot_render_is_refused_outside_the_function_to
         read_declarations(path, "qwen35")
 
 
-@pytest.mark.parametrize("wire", ["qwen35", "granite42"])
-def test_declarations_are_kept_in_the_order_written(wire, tmp_path):
-    # Both families' templates write a mapping in the order they are handed it, so the
+def test_declarations_are_kept_in_the_order_written(tmp_path):
+    wire = "qwen35"
+    # Qwen 3.5's templates write a mapping in the order they are handed it, so the
     # order the file gives is the prompt; sorting it would train another one.
     forward = tmp_path / "forward.json"
     backward = tmp_path / "backward.json"
@@ -1236,7 +1236,6 @@ def test_the_probe_hands_the_script_the_familys_config(tmp_path, monkeypatch):
         auto_provision=False,
         call_config="qwen35",
         engine_per_prompt_reason="why",
-        enable_thinking=False,
     )
 
     with pytest.raises(toolpath.ToolPathError, match="stop here"):
@@ -1244,7 +1243,6 @@ def test_the_probe_hands_the_script_the_familys_config(tmp_path, monkeypatch):
 
     assert seen["call_config"] == LITERT_LM_CONFIG
     assert seen["engine_per_prompt"] is True
-    assert seen["enable_thinking"] is False
 
 
 # -- verify ----------------------------------------------------------------------------------
@@ -1606,6 +1604,6 @@ def test_verify_hands_the_reference_qwen35s_stop_token(tmp_path):
     qwen35 = pair("Qwen/Qwen3.5-0.8B").reference
     assert isinstance(qwen35, HuggingFaceBackend)
     assert qwen35._spec_inputs(["p"])["stop_tokens"] == ["<|im_end|>"]
-    # A family whose checkpoint already ends its turns where its bundle stops sends none,
-    # and its spec, the reference cache's key, is what it was.
-    assert "stop_tokens" not in pair("ibm-granite/granite-4.2-3b").reference._spec_inputs(["p"])
+    # A family whose rule names no stop token sends none, and its spec, the reference
+    # cache's key, is what it was.
+    assert "stop_tokens" not in pair("Qwen/Qwen3-0.6B").reference._spec_inputs(["p"])

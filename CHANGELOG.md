@@ -4,7 +4,6 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
-- IBM's Granite 4.2 3B through `tune`, `convert litertlm` and `verify`, trained and verified with thinking off, which an app has to ask for too, and on the runtime's tool path as Qwen 3.5 (#TBD).
 - Qwen3.5-0.8B and -2B take the runtime's tool path: with `--declarations`, `prepare` and `tune` train calls in Qwen 3.5's format, `convert litertlm` writes LiteRT-LM's own `tool_call_config` into the bundle, which LiteRT-LM reads from 0.19.0 on, and `<|im_end|>` into its stop tokens, and `verify` measures the calls the runtime returns against a float reference that also stops at `<|im_end|>` (#TBD).
 - Qwen3.5-0.8B and -2B take the runtime's tool path: with `--declarations`, `prepare` and `tune` train calls in Qwen 3.5's format, `convert litertlm` writes LiteRT-LM's own `tool_call_config` into the bundle, which LiteRT-LM reads from 0.19.0 on, and `<|im_end|>` into its stop tokens, and `verify` measures the calls the runtime returns (#TBD).
 - `convert litertlm` of a Gemma 4 E2B or E4B checkpoint trained with `--declarations` packs a template that writes nothing between a system message and the declarations, as the checkpoint's own chat template does, so an app that sends a system message with its tools is served the prompt the model was trained on (#TBD).

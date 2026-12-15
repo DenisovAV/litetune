@@ -111,7 +111,6 @@ from litetune.metrics import (
     ESCAPE_SPELLINGS,
     FUNCTIONGEMMA_CALLS,
     GEMMA4_CALLS,
-    GRANITE42_CALLS,
     JSON_DEPTH,
     LFM2_CALLS,
     NAME_RULE,
@@ -313,8 +312,6 @@ def decision_model_refusal(model: str) -> str | None:
         return DECISION_NO_RULE.format(model=model)
     if rules.config_only:
         return DECISION_CONFIG_ONLY.format(model=model, family=rules.family)
-    if rules.enable_thinking is not None:
-        return DECISION_THINKING.format(model=model, family=rules.family)
     return None
 
 
@@ -333,13 +330,6 @@ def decision_model_limitation(model: str) -> str | None:
         return DECISION_MODEL_UNMEASURED.format(model=model)
     return None
 
-
-DECISION_THINKING = (
-    "{model} ({family}) is trained and measured with the chat template's enable_thinking set "
-    "(models.ModelRules.enable_thinking), and the decision paths -- the batched reference, the "
-    "runtime's option scoring and createDecider -- render their prompts without it, so a "
-    "decision would be scored on a prompt the model was not trained on"
-)
 
 EMBEDDING_NOT_A_DECISION = (
     f"{EMBEDDING_MODEL} is trained by litetune on a decision only (`tune --decision`): its rows "
@@ -757,9 +747,6 @@ QWEN35_CONTROL_TEXT = {
         "eos_token"
     ),
 }
-# Granite 4.2's are the same: the same regexes, and `<|im_end|>` its tokenizer's
-# eos_token (ibm-granite/granite-4.2-3b's tokenizer_config.json at 4e9c275, id 100257,
-# generation_config.json's eos_token_id).
 
 _CONTROL_TEXT_BY_FORMAT = {
     FUNCTIONGEMMA_CALLS.name: CONTROL_TEXT,
@@ -767,7 +754,6 @@ _CONTROL_TEXT_BY_FORMAT = {
     LFM2_CALLS.name: LFM2_CONTROL_TEXT,
     QWEN3_CALLS.name: QWEN3_CONTROL_TEXT,
     QWEN35_CALLS.name: QWEN35_CONTROL_TEXT,
-    GRANITE42_CALLS.name: QWEN35_CONTROL_TEXT,
 }
 
 
@@ -925,17 +911,14 @@ def _regex_name(name: str) -> bool:
 
 
 def _render_regex_call(call: ToolCall, fmt: CallFormat) -> str:
-    """A call as Qwen 3.5's and Granite 4.2's chat templates write one, which their runtime
-    reads back.
+    """A call as Qwen 3.5's chat templates write one, which its runtime reads back.
 
     `<tool_call>\\n<function=NAME>\\n`, then each argument
     `<parameter=KEY>\\nVALUE\\n</parameter>\\n` in `declared_order`, then
-    `</function>\\n</tool_call>`: the spelling the checkpoints' own templates
-    (Qwen/Qwen3.5-0.8B at 2fc0636, ibm-granite/granite-4.2-3b at 4e9c275) and the
-    bundles' write a call of the history in, a string as it is and a list or an
-    object through `tojson`
-    (`_render_regex_value`). The runtime reads it with the bundle's
-    `tool_call_config` (`metrics.QWEN35_CALLS`).
+    `</function>\\n</tool_call>`: the spelling the checkpoint's own template
+    (Qwen/Qwen3.5-0.8B at 2fc0636) and the bundle's write a call of the history in, a
+    string as it is and a list or an object through `tojson` (`_render_regex_value`). The
+    runtime reads it with the bundle's `tool_call_config` (`metrics.QWEN35_CALLS`).
 
     Whether a value comes back as its type depends on the declarations: the
     runtime hands a value over as the text it read where its property is

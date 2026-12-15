@@ -266,7 +266,7 @@ def parse_prompt_mode(raw: object, where: str) -> PromptMode:
 # hand-written copy in any of them agrees with the others only until one of
 # them is edited.
 RENDERING_SOURCE = r'''
-def render_prompt(tok, prompt, runtime_rendered, tools=None, enable_thinking=None):
+def render_prompt(tok, prompt, runtime_rendered, tools=None):
     """The text the tokenizer receives, and whether it may add special tokens.
 
     Two mutually exclusive conventions, and a model learns whichever one it was
@@ -288,21 +288,16 @@ def render_prompt(tok, prompt, runtime_rendered, tools=None, enable_thinking=Non
     Two calls rather than one with `tools=None`, on purpose. The no-declarations
     path has to stay byte-identical to what it rendered before, and passing a
     new keyword to someone else's template to find out whether it changes
-    nothing is not the same as not passing it. `enable_thinking` likewise: handed
-    to the template only where a family's rule sets it
-    (`models.ModelRules.enable_thinking`), as the serving runtime is asked to.
+    nothing is not the same as not passing it.
     """
     if not runtime_rendered:
         return prompt, True
     messages = [{"role": "user", "content": prompt}]
-    context = {} if enable_thinking is None else {"enable_thinking": enable_thinking}
     if tools:
         text = tok.apply_chat_template(
-            messages, tools=tools, tokenize=False, add_generation_prompt=True, **context
+            messages, tools=tools, tokenize=False, add_generation_prompt=True
         )
     else:
-        text = tok.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True, **context
-        )
+        text = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     return text, False
 '''

@@ -84,8 +84,7 @@ def read_declarations(path: Path, wire: str | None = None) -> tuple[list[Any], s
     place of FunctionGemma's (`DECLARATION_TEXT`), whose markers Gemma 4's
     template does not write; LFM2's the same (`LFM2_DECLARATION_TEXT`), and its
     call parser reads a narrower name than FunctionGemma's (`_refuse_python_names`);
-    Qwen 3.5's and Granite 4.2's the same (`QWEN35_DECLARATION_TEXT`,
-    `GRANITE42_DECLARATION_TEXT`), kept as given rather than sorted. Qwen's
+    Qwen 3.5's the same (`QWEN35_DECLARATION_TEXT`), kept as given rather than sorted. Qwen's
     (`qwen3`) are read as `_read_as_json` says: as given, not sorted.
     """
     try:
@@ -121,10 +120,10 @@ def read_declarations(path: Path, wire: str | None = None) -> tuple[list[Any], s
     if wire == QWEN3_CALLS.name:
         return _read_as_json(parsed, Path(path))
     _check(parsed, Path(path))
-    # Qwen 3.5's and Granite 4.2's are kept as given, as Qwen's are (`_read_as_json` says
-    # why): their templates write a mapping in the order they are handed it, the
-    # checkpoints' own through transformers' `tojson` or `items()`, the bundles' through
-    # MiniJinja's order-preserving `tojson`.
+    # Qwen 3.5's are kept as given, as Qwen's are (`_read_as_json` says why): its
+    # templates write a mapping in the order they are handed it, the checkpoint's own
+    # through transformers' `tojson`, the bundle's through MiniJinja's order-preserving
+    # `tojson`.
     ordered = parsed if wire in _AS_GIVEN else _ordered(parsed)
     _check_renderable(
         ordered, Path(path), _DECLARATION_TEXT_BY_FORMAT.get(wire or "", DECLARATION_TEXT)
@@ -532,34 +531,14 @@ QWEN35_DECLARATION_TEXT = {
     ),
 }
 
-# The same for Granite 4.2, whose chat templates -- the checkpoint's own and the one its
-# bundle carries (`models.GRANITE42_CANONICAL_TEMPLATE`) -- write each declaration's
-# `function` on a line of its own between `<tools>` and `</tools>` (LiteRT-LM's through
-# `tojson`, the checkpoint's own key by key, each value through `tojson`), in the system
-# turn between `<|im_start|>` and `<|im_end|>`, special tokens 100256 and
-# 100257 in ibm-granite/granite-4.2-3b's tokenizer_config.json at 4e9c275.
-_AROUND_THE_GRANITE_TURN = (
-    "Granite 4.2's chat templates write the declarations' system turn between `<|im_start|>` "
-    "and `<|im_end|>`, so the model would read a turn boundary there"
-)
-GRANITE42_DECLARATION_TEXT = {
-    "<|im_start|>": _AROUND_THE_GRANITE_TURN,
-    "<|im_end|>": _AROUND_THE_GRANITE_TURN,
-    "</tools>": (
-        "Granite 4.2's chat templates write the list of tools between `<tools>` and `</tools>`, "
-        "so the list would end there"
-    ),
-}
-
 # The call formats whose declarations reach both renderers in the order the file gives
 # them, not in `declared_order` (`read_declarations`).
-_AS_GIVEN = ("qwen35", "granite42")
+_AS_GIVEN = ("qwen35",)
 
 _DECLARATION_TEXT_BY_FORMAT = {
     "gemma4": GEMMA4_DECLARATION_TEXT,
     "lfm2": LFM2_DECLARATION_TEXT,
     "qwen35": QWEN35_DECLARATION_TEXT,
-    "granite42": GRANITE42_DECLARATION_TEXT,
 }
 
 

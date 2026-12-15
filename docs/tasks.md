@@ -108,9 +108,9 @@ litetune verify --model artifacts/<recipe>/<name>.litertlm \
 These models have this path: FunctionGemma; Gemma 4 E2B and E4B; NVIDIA's Nemotron 3.5 Bolt E2B and
 E4B, post-trained from them; LFM2.5-350M,
 -1.2B-Instruct and -1.2B-Thinking and LFM2-700M, -2.6B and -2.6B-Exp; Qwen3 0.6B
-and 1.7B and Qwen2.5 0.5B and 1.5B Instruct; Qwen3.5-0.8B and -2B; and Granite 4.2 3B
-(`google/gemma-4-E2B-it`, `LiquidAI/LFM2.5-350M`, `Qwen/Qwen3-0.6B`,
-`Qwen/Qwen3.5-0.8B` or `ibm-granite/granite-4.2-3b` in the commands above, the rest
+and 1.7B and Qwen2.5 0.5B and 1.5B Instruct; and Qwen3.5-0.8B and -2B
+(`google/gemma-4-E2B-it`, `LiquidAI/LFM2.5-350M`, `Qwen/Qwen3-0.6B` or
+`Qwen/Qwen3.5-0.8B` in the commands above, the rest
 unchanged). Every other model records no call format and refuses call targets on
 it, the other LFM checkpoints among them: LFM2.5-230M's own chat template writes a
 call otherwise than LFM2.5-350M's, and LFM2.5-1.2B-JP's and -1.2B-JP-202606's write
@@ -178,14 +178,13 @@ grammar-on mode as not measured and says why. Qwen3 1.7B and Qwen2.5 1.5B ship t
 templates byte for byte; only Qwen3 0.6B and Qwen2.5 0.5B have been measured
 ([MEASUREMENTS.md](../MEASUREMENTS.md#qwen3-and-qwen25-through-the-runtimes-tool-path)).
 
-Qwen 3.5's and Granite 4.2's bundles are typed `generic_model`, and LiteRT-LM's
+Qwen 3.5's bundles are typed `generic_model`, and LiteRT-LM's
 generic reader reads a reply's calls only where the bundle's metadata carries a
 `tool_call_config`: the call fences, `<tool_call>` and `</tool_call>`, and two
 regexes that read `<function=NAME>` and each `<parameter=KEY>` inside it. The
 exporter litetune pins writes none, so `convert litertlm` writes LiteRT-LM's own
-config for these families into every bundle's metadata after the export (both
-families' are the same config, field for field), checks the bytes it wrote, and
-refuses a bundle without it. For Qwen 3.5 it also adds `<|im_end|>` to the bundle's
+config into every bundle's metadata after the export, checks the bytes it wrote, and
+refuses a bundle without it. It also adds `<|im_end|>` to the bundle's
 stop tokens: the checkpoint ships no `generation_config.json`, so the exporter names
 only `<|endoftext|>`, and without `<|im_end|>` the runtime runs on past the end of a
 turn into further turns, reading calls from them. The runtime reads that config from LiteRT-LM 0.19.0
@@ -194,32 +193,23 @@ the model wrote, trimmed of whitespace at both ends, where its property is decla
 `string`, and read as JSON otherwise. The runtime has no grammar for this reader: with constrained decoding on
 it decodes without one, so `verify` reports the grammar-on mode as not measured. A
 checkpoint trained with `--declarations` is converted with the template its family's
-other bundles carry — LiteRT-LM's own Qwen 3.5 template with litetune's edits, and
-LiteRT-LM's Granite 4.2 template as it is — which render the declarations, a tool
-response turn and the next prompt as the checkpoint's own does, and ships merged. A
-call of a conversation's history they write otherwise than the checkpoints' own
-templates: a boolean as `true` where the checkpoints' write `True`, and Qwen 3.5's
-without the empty think block and one newline after text where the checkpoint's
+other bundles carry — LiteRT-LM's own Qwen 3.5 template with litetune's edits —
+which renders the declarations, a tool response turn and the next prompt as the
+checkpoint's own does, and ships merged. A call of a conversation's history it writes
+otherwise than the checkpoint's own template: a boolean as `true` where the
+checkpoint's writes `True`, without the empty think block and one newline after text where the checkpoint's
 writes two. Qwen3.5-2B ships
 the 0.8B's chat template byte for byte and has not been run on this path itself.
 
-Granite 4.2 thinks by default: with nothing asked, its template opens a think block
-in the generation prompt. litetune trains and verifies it with thinking off, the
-prompt ending `<think></think>`, and **an application has to ask for the same**:
-`enable_thinking` false (LiteRT-LM's `ThinkingConfig`). With thinking on the model is
-served a prompt it was not trained on. In one untuned probe it wrote a sentence
-before a call; the runtime hands that over as the reply's text beside the call.
-Qwen3.5-0.8B is measured, and Granite 4.2 3B untuned; a Granite 4.2 3B tuned here on
-tool calls returned a call on fewer than half of the held-out prompts, so its conversion
-cost was not measured
-([MEASUREMENTS.md](../MEASUREMENTS.md#qwen35-and-granite-42-through-the-runtimes-tool-path)).
+Qwen3.5-0.8B is measured
+([MEASUREMENTS.md](../MEASUREMENTS.md#qwen35-through-the-runtimes-tool-path)).
 
 **The order of its keys is settled for you.** FunctionGemma's runtime prints a
 declaration's keys in the order it is given; FunctionGemma's own chat template
 sorts them with `dictsort`, which ignores case, and so do both Gemma 4 templates. So litetune sorts every mapping in the file the
 same way when it reads it, and the training prompt and the runtime then render
 the same tokens — the rendering check compares them on every `verify`. The
-templates of Qwen, Qwen 3.5 and Granite 4.2 and their runtime print each declaration
+templates of Qwen and Qwen 3.5 and their runtime print each declaration
 in the order it is given, so for these litetune keeps the file as written: the training prompt is the
 file, and the declarations your application sends have to be that file, in that
 order.
@@ -246,7 +236,7 @@ carry back:
   declaration marker or a turn marker, which would end the declaration it is
   written in — for Gemma 4, `<|"|>`, `<|tool>`, `<tool|>`, `<|turn>` or `<turn|>`;
   for LFM, `<|im_start|>`, `<|im_end|>`, `<|tool_list_start|>` or `<|tool_list_end|>`;
-  for Qwen 3.5 and Granite 4.2, `<|im_start|>`, `<|im_end|>` or `</tools>`.
+  for Qwen 3.5, `<|im_start|>`, `<|im_end|>` or `</tools>`.
 
 These rules were measured on FunctionGemma's two renderers and are applied to
 Gemma 4's unchanged, though both of its renderers are templates and print some of what
@@ -277,19 +267,18 @@ ended by `<|tool_response>`, where its own template ends a call turn; for LFM
 `False` and `None` as Python writes them, a string holding a double quote between
 single quotes, ended by `<|im_end|>`; for Qwen
 `<tool_call>\n{"name": "set_alarm", "arguments": {"hour": 7, "label": "wake"}}\n</tool_call>`,
-the arguments in the order the row gives them, ended by `<|im_end|>`; for Qwen 3.5 and
-Granite 4.2 `<tool_call>`, `<function=set_alarm>`, `<parameter=hour>`, `7`,
+the arguments in the order the row gives them, ended by `<|im_end|>`; for Qwen 3.5
+`<tool_call>`, `<function=set_alarm>`, `<parameter=hour>`, `7`,
 `</parameter>`, `<parameter=label>`, `wake`, `</parameter>`, `</function>`,
 `</tool_call>`, one to a line, the arguments sorted by name ignoring case, a string as written, a list or an object as JSON, a
-boolean as `true` or `false`, ended by `<|im_end|>` (Granite's by a newline and
-`<|im_end|>`). Only what
+boolean as `true` or `false`, ended by `<|im_end|>`. Only what
 the runtime reads back is trained: a string holding an escape, the end-of-call
 marker or one of the family's stop tokens (FunctionGemma's `<end_of_turn>`,
 `<start_function_response>`, `<eos>`; Gemma 4's `<turn|>`, `<|tool_response>`,
-`<eos>`; LFM's, Qwen 3.5's and Granite 4.2's `<|im_end|>`; Qwen's `<|im_end|>`,
+`<eos>`; LFM's and Qwen 3.5's `<|im_end|>`; Qwen's `<|im_end|>`,
 `<|endoftext|>`, and its `<|im_start|>`), for LFM a backslash (its parser hands an
 escape back as written), both kinds of quote, a list or dict argument (supply the row's
-`completion`) and an integer outside 64 bits, for Qwen 3.5 and Granite 4.2
+`completion`) and an integer outside 64 bits, for Qwen 3.5
 `</parameter>`, `</function>`, a string that begins or ends in whitespace (the
 runtime trims it) and a null (no spelling reads back as one where the templates write
 it), NaN or infinity, an integer a double

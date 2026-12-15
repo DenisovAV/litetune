@@ -100,12 +100,3 @@ log reader is tested on them.
 | `text-cpu.logcat.txt` | `2026-10-31-eg2-npu-aot/device/pa3q-35/cpu_ft4.logcat.txt` |
 | `image-npu-ours.logcat.txt` | `2026-11-04-eg2-image-npu/device/ours_npu.logcat.txt` |
 | `image-npu-google.logcat.txt` | `2026-11-04-eg2-image-npu/device/google_npu.logcat.txt` |
-
-`granite-4.2-3b-4e9c275.chat_template.jinja` is `ibm-granite/granite-4.2-3b`'s
-`chat_template.jinja` at `4e9c275e232f10211ec88644d106a1f6a1b60e06`, byte for byte
-(Apache-2.0; `-8b` at `a704214` ships the same bytes).
-`litert-lm-03c9acd-granite4_2.chat_template.jinja` is LiteRT-LM's
-`models/granite4_2/chat_template.jinja` at commit
-`03c9acd68df04111d6a93166ff58713faa897757` on main (git blob
-`f3751164d83a81b08e690c7d93202b1865ff29da`, Apache-2.0); `test_granite42_tools.py`
-checks both.

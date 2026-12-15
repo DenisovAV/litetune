@@ -353,25 +353,7 @@ recorded for Qwen3.5-0.8B, which was measured, and -2B, whose chat template is t
 `int4` bundle (`dynamic_wi4b32_afp32`) does not open on LiteRT-LM 0.20.0's CPU: XNNPACK
 refuses a quantization scale of 0 in two of its int4 weights, by GPTQ or rounded to
 nearest, with the embedding table at int4 or int8; the channelwise `dynamic_wi4_afp32`
-opens ([measured](../MEASUREMENTS.md#qwen35-and-granite-42-through-the-runtimes-tool-path)).
-
-## Granite 4.2
-
-One rule claims `ibm-granite/granite-4.2-3b` and checkpoints tuned from it; Granite
-4.1's rule is its own. The 8B ships the 3B's chat template byte for byte but has not
-been run, so it is not claimed, and neither are the GGUF, FP8, MXFP4, NVFP4 and MLX
-builds or litert-community's bundle. The bundle carries LiteRT-LM's Granite 4.2 chat
-template, which renders single turns as the checkpoint's own does. **Granite 4.2 is
-trained and verified with thinking off**: its template opens a think block unless
-`enable_thinking` is false, and litetune hands it false in training and asks the
-runtime for the same in `verify`, so an application has to ask for it too (LiteRT-LM's
-`ThinkingConfig`); with thinking on, the model is served a prompt it was not trained on.
-Its tool calls need LiteRT-LM 0.19.0 or later and have no grammar, as Qwen 3.5's. LoRA
-files and `convert onnx` are refused for it, as for Granite 4.1. **A Granite 4.2 3B tuned
-here on tool calls did not end its turns**: its float model wrote on past its call, and
-its int8 bundle returned a call on 309 of 640 held-out prompts, where the untuned model's
-returned one on 626; its conversion cost is not measured
-([measured](../MEASUREMENTS.md#qwen35-and-granite-42-through-the-runtimes-tool-path)).
+opens ([measured](../MEASUREMENTS.md#qwen35-through-the-runtimes-tool-path)).
 
 ## NVIDIA Nemotron 3.5 Bolt
 

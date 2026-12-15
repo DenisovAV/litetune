@@ -36,9 +36,9 @@ explained under [What it knows](verify.md#what-it-knows-that-a-shell-script-does
   be checked, says so in `convert litertlm`'s report;
 - for an LFM2 or LFM2.5 checkpoint, the model type `lfm2`, written into the bundle's
   metadata after the export, without which LiteRT-LM hands its calls back as text;
-- for a Qwen 3.5 or Granite 4.2 checkpoint, LiteRT-LM's own `tool_call_config`,
+- for a Qwen 3.5 checkpoint, LiteRT-LM's own `tool_call_config`,
   written into the bundle's metadata after the export, without which LiteRT-LM hands
-  its calls back as text; LiteRT-LM reads it from 0.19.0 on; and for Qwen 3.5,
+  its calls back as text; LiteRT-LM reads it from 0.19.0 on; and
   `<|im_end|>` among its stop tokens, which the exporter leaves out;
 - for a checkpoint with a SentencePiece `tokenizer.model`, a SentencePiece
   tokenizer section rather than an HF one, which would lose FST-constrained

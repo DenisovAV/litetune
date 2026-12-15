@@ -522,8 +522,6 @@ def main():
         ),
         # The LoRA file, on every conversation, when one is measured.
         **lora_kwargs(spec),
-        # And `enable_thinking`, where the family's rule sets it.
-        **thinking_kwargs(spec),
     }
 
     needed = spec.get("model_type")
@@ -810,9 +808,6 @@ class ToolPathProbe:
     # Why each prompt gets an Engine of its own (`ModelRules.engine_per_prompt_reason`);
     # empty for one Engine per mode.
     engine_per_prompt_reason: str = ""
-    # What every conversation asks the template for as `enable_thinking`
-    # (`ModelRules.enable_thinking`); `None` asks nothing.
-    enable_thinking: bool | None = None
     # What the script saw of its process after building the engine.
     device_report: dict[str, Any] | None = field(default=None, init=False)
     # Filled by `observe`, from the runtime's own metadata: which runtime
@@ -857,7 +852,6 @@ class ToolPathProbe:
                             else None
                         ),
                         "engine_per_prompt": bool(self.engine_per_prompt_reason),
-                        "enable_thinking": self.enable_thinking,
                         "cache_dir": cache_dir,
                         **runtime_engine_spec(self.backend_flag, self.thread_count),
                         **lora_spec(self.lora_file, self.lora_rank),
@@ -1055,8 +1049,6 @@ class ToolPathBackend:
     call_config: str | None = None
     # Why each prompt gets an Engine of its own (`ToolPathProbe.engine_per_prompt_reason`).
     engine_per_prompt_reason: str = ""
-    # The template's `enable_thinking` (`ToolPathProbe.enable_thinking`).
-    enable_thinking: bool | None = None
     # What both modes' CPU engines used; `None` before a run and on the GPU.
     cpu_threads: devices.CpuThreads | None = field(default=None, init=False)
     # One `ToolPathProbe.device_report` per decoding mode that ran.
@@ -1134,7 +1126,6 @@ class ToolPathBackend:
             BACKEND_OBSERVED: self.backend_observed,
             "engine_per_prompt": bool(self.engine_per_prompt_reason),
             "engine_per_prompt_reason": self.engine_per_prompt_reason or None,
-            "enable_thinking": self.enable_thinking,
             **(
                 {"lora_file": str(self.lora_file), "lora_rank": self.lora_rank}
                 if self.lora_file is not None
@@ -1235,7 +1226,6 @@ class ToolPathBackend:
             model_type=self.model_type,
             call_config=self.call_config,
             engine_per_prompt_reason=self.engine_per_prompt_reason,
-            enable_thinking=self.enable_thinking,
         )
         self.rows, self.unavailable, self.runtime_version = {}, {}, None
         self.runtime_versions = []
