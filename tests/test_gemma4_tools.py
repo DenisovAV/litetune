@@ -932,15 +932,15 @@ def test_a_call_format_of_another_syntax_is_not_read_or_written_as_fc(monkeypatc
     from litetune import metrics
     from litetune.metrics import CallFormat
 
-    regex_calls = CallFormat(
-        name="regexish", start="<tool_call>", end="</tool_call>", escape="", syntax="regex"
+    xml_calls = CallFormat(
+        name="xmlish", start="<tool_call>", end="</tool_call>", escape="", syntax="xml"
     )
-    monkeypatch.setitem(metrics.CALL_FORMATS, "regexish", regex_calls)
+    monkeypatch.setitem(metrics.CALL_FORMATS, "xmlish", xml_calls)
 
     with pytest.raises(KeyError):
-        runtime_calls("<tool_call><function=f></function></tool_call>", "regexish")
-    with pytest.raises(ValueError, match="writes no 'regex' call"):
-        render_call(ToolCall("f", {}), "regexish")
+        runtime_calls("<tool_call><f/></tool_call>", "xmlish")
+    with pytest.raises(ValueError, match="writes no 'xml' call"):
+        render_call(ToolCall("f", {}), "xmlish")
 
 
 def test_an_unreadable_record_of_a_gemma4_checkpoint_is_refused_not_given_a_template(tmp_path):

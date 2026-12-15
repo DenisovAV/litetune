@@ -129,7 +129,10 @@ def read_declarations(path: Path, wire: str | None = None) -> tuple[list[Any], s
         _refuse_python_names(ordered, Path(path))
     if wire in ("lfm2", "qwen35"):
         # These templates write each whole entry through `tojson`, not only its
-        # `function`, so the rest of it is held to the same text.
+        # `function`, so the rest of it is held to the same text. Qwen 3.5's and
+        # Granite 4.2's are read as FunctionGemma's are, every mapping sorted
+        # (`_ordered`), not as given as Qwen's: the order its runs were trained and
+        # measured in, which the bundle's declarations carry (`bundle`).
         for entry in ordered:
             rest = {key: value for key, value in entry.items() if key != "function"}
             _refuse_control_text(

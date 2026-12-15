@@ -1130,15 +1130,28 @@ def nlohmann_json_value(text: str) -> tuple[bool, Any]:
     which nlohmann refuses, is not read.
     """
     try:
-        value = json.loads(text, parse_constant=_refuse_constant)
-    except ValueError:
-        return False, None
-    if _lone_surrogate(value):
-        return False, None
-    try:
+        value = json.loads(
+            text, parse_constant=_refuse_constant, object_pairs_hook=_nlohmann_object
+        )
+        if _lone_surrogate(value):
+            return False, None
         return True, _as_nlohmann(value)
-    except _Overflow:
+    except (ValueError, _Overflow):
         return False, None
+    except RecursionError:
+        # Deeper than Python's reader goes; nlohmann's parser has no such limit, so
+        # this is where the emulation stops: such a value is counted as text.
+        return False, None
+
+
+def _nlohmann_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """An object as nlohmann reads one: every value read, a key given twice keeping its
+    last, and a value a later key replaces still refusing the whole text where it would."""
+    for key, value in pairs:
+        if _lone_surrogate(key) or _lone_surrogate(value):
+            raise ValueError("a lone surrogate")
+        _as_nlohmann(value)
+    return dict(pairs)
 
 
 class _Overflow(Exception):
