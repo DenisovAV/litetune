@@ -573,6 +573,11 @@ def test_json_value_reads_as_nlohmann_reads():
     assert nlohmann_json_value('{"a": [1e999]}') == (False, None)
     assert nlohmann_json_value("1" * 400) == (False, None)
     assert nlohmann_json_value("1" * 300) == (True, float("1" * 300))
+    # A repeated key's earlier value is read too, and refuses the text where it would.
+    assert nlohmann_json_value('{"x": 1e999, "x": 0}') == (False, None)
+    assert nlohmann_json_value('{"x": "\\ud800", "x": 0}') == (False, None)
+    assert nlohmann_json_value('{"x": 1, "x": 2}') == (True, {"x": 2})
+    assert nlohmann_json_value("[" * 5000 + "]" * 5000) == (False, None)
     assert nlohmann_json_value(str(2**63)) == (True, 2**63)
     assert nlohmann_json_value(str(-(2**63))) == (True, -(2**63))
 
