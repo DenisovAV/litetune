@@ -1070,6 +1070,15 @@ class FakeToolchain:
         assert not (len(args) > 1 and Path(args[1]).name in ONNX_SCRIPTS), args
         if args[0] == "pip":
             return subprocess.CompletedProcess(args, 0, self.pip_stdout, "")
+        if args[0] == "python" and str(args[1]).endswith("litetune_gptq.py"):
+            # The GPTQ step of an int4 recipe: no torch here, so the step reports, as the
+            # script does for a model it cannot take, that GPTQ does not apply.
+            # tests/test_int4_gptq.py drives the step itself.
+            Path(args[3]).write_text(
+                json.dumps({"method": "round_to_nearest", "reason": "the test fake runs no GPTQ"}),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(args, 0, "", "")
         if args[0] == "python" and str(args[1]).endswith("repack.py"):
             # This fake has no export environment to run the repack script in:
             # the repack reports that and the export stays a passed, CPU-only one.

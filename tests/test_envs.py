@@ -4990,6 +4990,16 @@ def test_a_stage_pipe_carries_a_non_ascii_generation_whole(monkeypatch, tmp_path
     assert result.stdout.strip() == answer
 
 
+def test_a_stage_with_no_time_limit_runs_to_its_end():
+    """`timeout=None` (the GPTQ step's default) waits the child out, as `communicate` does."""
+    code = "import time; time.sleep(0.3); print('done')"
+
+    result = envs._run_guarded([sys.executable, "-c", code], timeout=None)
+
+    assert result.returncode == 0, result.stderr[-300:]
+    assert result.stdout.strip() == "done"
+
+
 def test_a_pin_with_no_wheel_for_this_machine_is_named_as_that():
     """pip's "no matching distribution" is a different fact from a broken install.
 

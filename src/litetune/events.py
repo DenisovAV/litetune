@@ -246,7 +246,14 @@ class TerminalRenderer:
             print(f"  {d.get('name')}: {shown}{suffix}", file=self._out, flush=True)
         elif event.kind == "check":
             mark = self.SYMBOL.get(d.get("outcome", ""), "?")
-            print(f"  {mark} {d.get('name')} — {d.get('detail')}", file=self._out, flush=True)
+            caveat = d.get("caveat")
+            if caveat and d.get("outcome") == "passed":
+                # A pass with a known cost (`checks.Check.caveat`): never a plain ✓.
+                mark = "!"
+            line = f"  {mark} {d.get('name')} — {d.get('detail')}"
+            if caveat:
+                line += f" [! {caveat}]"
+            print(line, file=self._out, flush=True)
         elif event.kind == "note":
             print(f"  {d.get('message')}", file=self._out, flush=True)
 

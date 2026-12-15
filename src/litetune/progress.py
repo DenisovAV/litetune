@@ -484,7 +484,7 @@ class ProgressWatcher:
                 if not raw.strip():
                     continue
                 try:
-                    record = ProgressRecord.parse(raw.decode("utf-8"))
+                    record = self._parse(raw.decode("utf-8"))
                 except (UnicodeDecodeError, ValueError) as exc:
                     self.malformed += 1
                     if self.malformed == 1:
@@ -495,4 +495,14 @@ class ProgressWatcher:
                         )
                     continue
                 self.records += 1
-                emit(self._events, record, self._pace.eta_seconds(record), self._label)
+                self._emit(record)
+
+    # A training script's records. A watcher of another script's records overrides the two
+    # (`int4_gptq.GptqProgressWatcher`); what `_emit` raises is a subscriber's, not a record's.
+
+    def _parse(self, line: str) -> Any:
+        """The record on one line; ValueError for a line that is not one."""
+        return ProgressRecord.parse(line)
+
+    def _emit(self, record: Any) -> None:
+        emit(self._events, record, self._pace.eta_seconds(record), self._label)

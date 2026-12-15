@@ -1072,6 +1072,16 @@ def test_the_wait_comes_back_to_the_interpreter_and_keeps_what_was_said():
     assert stage.waits == [0.25, 0.25, 0.25, 0.25]
 
 
+def test_no_timeout_is_no_deadline_and_the_slices_wait_the_stage_out():
+    clock = FakeClock()
+    stage = FakeStage(answers=("wait",) * 30 + (("done", ""),), clock=clock)
+
+    out, _ = envs._communicate_in_slices(stage, timeout=None, clock=clock)
+
+    assert out == "done"
+    assert len(stage.waits) == 31 and set(stage.waits) == {0.25}
+
+
 def test_the_slices_stop_at_the_stages_own_deadline():
     clock = FakeClock()
     stage = FakeStage(answers=("wait",), clock=clock)

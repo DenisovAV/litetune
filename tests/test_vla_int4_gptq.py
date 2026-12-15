@@ -38,6 +38,7 @@ from litetune.vla_litert import (
     calibration_for,
     int4_verdict,
     run_vla_litert_export,
+    summarise,
 )
 
 # The base module's fixtures, by name: its stand-in for the export script and its home folder.
@@ -292,6 +293,12 @@ def test_without_a_split_int4_is_published_rounded_and_says_why(run, tmp_path):
     assert "records no split" in report["int4_weights"]["reason"]
     assert report["recipe_rules"][0]["algorithm_key"] == "OCTAV"
     assert any("not computed by GPTQ" in t for t in report["limitations"])
+    # The summary shows the rounded int4 with "!", never as a plain pass.
+    summary = "\n".join(summarise(result))
+    assert (
+        f"  ! int4 (dynamic_wi4b32_fb8_emb8_afp32): {check} — int4 weights rounded to nearest, "
+        "not computed by GPTQ: no --calibration-data" in summary
+    )
 
 
 def test_a_gptq_step_that_failed_in_the_script_publishes_rounded(run, tmp_path):
@@ -321,6 +328,12 @@ def test_a_reason_naming_a_local_path_is_left_out_of_the_report(run, tmp_path):
 def test_gptq_without_a_comparison_is_could_not_check():
     check = int4_verdict("int4", {"method": "gptq"})
     assert check.outcome is Outcome.UNCHECKED
+
+
+def test_rounded_int4_passes_with_a_caveat_not_a_plain_pass():
+    check = int4_verdict("int4", {"method": "round_to_nearest", "reason": "no split"})
+    assert check.outcome is Outcome.PASSED
+    assert check.caveat == "int4 weights rounded to nearest, not computed by GPTQ: no split"
 
 
 def test_other_recipes_carry_no_int4_record(run, tmp_path):

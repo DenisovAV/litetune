@@ -88,7 +88,7 @@ import shutil
 import subprocess
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, NoReturn, TypeGuard
 
@@ -729,8 +729,10 @@ def int4_verdict(recipe: str, record: Mapping[str, Any]) -> Check:
     comparison); a file that does not hold them fails. Rounded to nearest passes, saying why."""
     name = INT4_CHECK.format(recipe=recipe)
     if record.get("method") != int4_gptq.GPTQ:
-        return Check.passed(
-            name, f"int4 weights rounded to nearest, GPTQ skipped: {record.get('reason')}"
+        reason = record.get("reason")
+        return replace(
+            Check.passed(name, f"int4 weights rounded to nearest, GPTQ skipped: {reason}"),
+            caveat=int4_gptq.rounded_caveat(reason if isinstance(reason, str) else None),
         )
     held = record.get("bundle_check")
     if not isinstance(held, dict):
@@ -1689,7 +1691,10 @@ def folder_report(
         "verified": False,
         "outcome": so_far.outcome.value,
         "checks": [
-            c.as_dict() if not local(c.detail) else {**c.as_dict(), "detail": PATH_LEFT_OUT}
+            {
+                k: PATH_LEFT_OUT if k in ("detail", "caveat") and local(v) else v
+                for k, v in c.as_dict().items()
+            }
             for c in checks
         ],
         "checks_note": PUBLISH_WHERE,
@@ -1825,6 +1830,9 @@ def summarise(result: VlaLitertExportResult) -> list[str]:
         for check in export.checks.checks:
             if check.outcome is not Outcome.PASSED:
                 lines.append(f"  {check.outcome.value}: {check.name} — {check.detail}")
+            elif check.caveat:
+                # A pass with a known cost (`checks.Check.caveat`): never shown as a plain pass.
+                lines.append(f"  ! {label}: {check.name} — {check.caveat}")
     for text in result.limitations:
         lines.append(f"  note: {text}")
     if any(e.published for e in result.exports):

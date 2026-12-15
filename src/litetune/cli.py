@@ -1111,8 +1111,10 @@ def _add_convert(sub) -> None:
     )
     timeout = (
         f"seconds the conversion may run (default {ExportRequest.timeout_s}; "
-        f"{GRAFT_TIMEOUT_S} for an embedding checkpoint's graft). For the int4 block-32 recipes "
-        "it also bounds the GPTQ step and the bundle check, each. With --npu it also bounds "
+        f"{GRAFT_TIMEOUT_S} for an embedding checkpoint's graft). For the int4 block-32 recipes, "
+        "when given, it also bounds the GPTQ step and the bundle check, each; without it they "
+        "have no time limit, and a GPTQ step it ends exports nothing for the recipe rather than "
+        "rounded int4 in its place. With --npu it also bounds "
         f"each SoC's compile (default {NPU_TIMEOUT_S}). Provisioning an environment has its "
         f"own budget, {PROVISION_TIMEOUT_S} s"
     )
@@ -1259,8 +1261,8 @@ def _add_convert(sub) -> None:
             "Without --npu, for the int4 block-32 recipes (int4, dynamic_wi4b32_emb8_afp32, "
             "dynamic_wi4b32_afp32): the rows GPTQ calibrates the int4 weights on, 256 of them "
             "drawn at random; by default the training split `tune` recorded beside the "
-            "checkpoint, and with neither the weights are rounded to nearest and the report "
-            "says so. With --lora-slots (recipe dynamic_wi4b32_afp32): the rows the shared "
+            "checkpoint; with neither, or fewer than 16 usable rows, rows the model writes "
+            "itself. With --lora-slots (recipe dynamic_wi4b32_afp32): the rows the shared "
             "base is calibrated on, best the union of the training splits of the tasks its "
             "adapters are for; without it, rows the model writes itself. VLA policies, for "
             "int4: the split.json `prepare` wrote, whose training episodes give the 256 frames "
@@ -2545,6 +2547,8 @@ def _convert_lora(args: argparse.Namespace) -> int:
             auto_provision=not args.no_provision,
             timeout_s=args.timeout_s if args.timeout_s is not None else BASE_TIMEOUT_S,
             calibration_data=args.calibration_data,
+            # GPTQ has no time limit unless one is given (`int4_gptq.GPTQ_UNFINISHED`).
+            gptq_timeout_s=args.timeout_s,
         )
         result = export_lora_base(request, events=events)
         outcomes.append(result.checks.outcome)
@@ -2564,6 +2568,13 @@ def _convert_lora(args: argparse.Namespace) -> int:
             f"    {c['outcome']}: {c['name']} — {c['detail']}"
             for c in r["checks"]["checks"]
             if c["outcome"] != "passed"
+        ]
+        # A pass with a known cost (`checks.Check.caveat`) is said with "!", never hidden
+        # among the passes this summary leaves out.
+        lines += [
+            f"    ! {c['name']} — {c['caveat']}"
+            for c in r["checks"]["checks"]
+            if c["outcome"] == "passed" and c.get("caveat")
         ]
         lines += [f"    limitation: {text}" for text in r.get("limitations", ())]
     _report({"bases": records}, lambda: lines, args.json)
@@ -2741,9 +2752,13 @@ def _convert(args: argparse.Namespace) -> int:
         timeout_s=args.timeout_s if args.timeout_s is not None else ExportRequest.timeout_s,
         auto_provision=not args.no_provision,
         # The block-32 int4 recipes get GPTQ's weights (`int4_gptq`), calibrated on
-        # --calibration-data or on the training split `tune` recorded.
+        # --calibration-data or on the training split `tune` recorded; without either, or
+        # with fewer than 16 usable rows, on rows the model writes itself, as a LoRA base is.
         gptq=True,
         calibration_data=args.calibration_data,
+        self_calibration=True,
+        # No time limit on GPTQ unless one is given: a limit that ends it ends the recipe.
+        gptq_timeout_s=args.timeout_s,
     )
     result = run_export(request, events=events)
     delivered = _report(result.as_dict(), lambda: summarise_convert(result), args.json)
@@ -2884,10 +2899,16 @@ def _artifact_line(export: RecipeExport) -> str:
     # Named on the line, not only in the JSON: a bundle without it floods on a GPU
     # and looks identical to one with it from every other field here.
     gpu = describe_gpu_activation(export.gpu_activation)
-    return (
+    line = (
         f"  {export.recipe}: {export.artifact_bytes:,} bytes{companions} "
         f"in {export.seconds:.1f}s, {gpu} — {export.artifact}"
     )
+    if export.check.caveat:
+        # On the artifact's own line: a bundle whose int4 weights were rounded to nearest is
+        # usable and worse than asked for, and must not read like the others.
+        line = f"! {line.lstrip()}\n    ! {export.check.caveat}"
+        line = "  " + line
+    return line
 
 
 def summarise_convert(result: ExportResult) -> list[str]:
