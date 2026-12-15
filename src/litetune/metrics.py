@@ -928,6 +928,20 @@ def _json_value(value: Any) -> Any:
     return value
 
 
+def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """An object as `serde_json` reads one: every value read and checked, a key given twice
+    keeping its last; a value a later key replaces still refuses the block where it would,
+    and still counts toward the nesting limit (`_json_value`, `JSON_DEPTH`)."""
+    deepest = 0
+    for key, value in pairs:
+        _json_value(key)
+        _json_value(value)
+        deepest = max(deepest, json_depth(value))
+    if 1 + deepest > JSON_DEPTH:
+        raise _NotJson("nested too deep")
+    return dict(pairs)
+
+
 def _json_calls(block: str) -> list[ToolCall] | None:
     """A `json` block as the runtime reads it (`json_parser.rs`, LiteRT-LM v0.20.0 to v0.20.2).
 
@@ -941,7 +955,12 @@ def _json_calls(block: str) -> list[ToolCall] | None:
     """
     try:
         root = _json_value(
-            json.loads(block, parse_float=_json_number, parse_constant=_refuse_constant)
+            json.loads(
+                block,
+                parse_float=_json_number,
+                parse_constant=_refuse_constant,
+                object_pairs_hook=_json_object,
+            )
         )
     except (ValueError, RecursionError):
         return None

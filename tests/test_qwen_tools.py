@@ -1010,19 +1010,28 @@ def test_json_nested_past_serde_jsons_limit_is_refused_on_both_sides():
         render_call(ToolCall("f", {"x": _nested(126)}), "qwen3")
 
 
-def test_verify_measures_qwen_on_the_tool_path(tmp_path):
+@pytest.mark.parametrize(
+    "reference, typed", [("Qwen/Qwen3-0.6B", "qwen3"), ("Qwen/Qwen2.5-0.5B-Instruct", "qwen2p5")]
+)
+def test_verify_measures_qwen_on_the_tool_path_holding_the_bundle_to_its_type(
+    reference, typed, tmp_path
+):
+    """The exporter writes the type; verify refuses to measure a bundle typed otherwise,
+    whose reader would hand every call back as text -- and convert writes nothing."""
     from litetune.verify import VerifyRequest, build_backends
 
     request = VerifyRequest(
         model=tmp_path / "model.litertlm",
-        reference=QWEN3,
+        reference=reference,
         data=tmp_path / "heldout.jsonl",
         prompt_mode=PromptMode.RUNTIME_RENDERED,
     )
 
-    assert isinstance(
-        build_backends(request, declarations=MOBILE_ACTIONS).candidate, ToolPathBackend
-    )
+    candidate = build_backends(request, declarations=MOBILE_ACTIONS).candidate
+    assert isinstance(candidate, ToolPathBackend)
+    assert candidate.model_type == typed
+    rules = models.identify(reference)
+    assert rules.tool_path_model_type == typed and rules.bundle_model_type is None
 
 
 @pytest.mark.parametrize("typed", ["qwen3", "qwen2p5"])
@@ -1052,3 +1061,18 @@ def test_the_grammar_off_mode_runs_on_a_bundle_typed_for_qwen(tmp_path, monkeypa
     code, out = run_script(runtime, tmp_path, monkeypatch, model_type="qwen3", constrained=False)
 
     assert code == 0 and out.exists()
+
+
+@pytest.mark.parametrize(
+    "replaced",
+    ['"\\ud800"', "1" + "0" * 400, json.dumps(_nested(127)), "NaN"],
+)
+def test_a_value_a_later_key_replaces_still_refuses_the_block(replaced):
+    """serde_json reads every value of an object, so one it refuses refuses the block even
+    where a later value of the same key would have replaced it."""
+    block = '{"name": "a", "arguments": {"x": ' + replaced + '}, "arguments": {}}'
+
+    assert runtime_calls(f"<tool_call>{block}</tool_call>", "qwen3") is None
+    assert runtime_calls(
+        '<tool_call>{"name": "a", "arguments": {"x": 1}, "arguments": {}}</tool_call>', "qwen3"
+    ) == [ToolCall("a", {})]

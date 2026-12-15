@@ -395,6 +395,13 @@ class ModelRules:
     # this case. `None` where the exporter's own case is kept.
     bundle_model_type: str | None = None
     bundle_model_type_reason: str = ""
+    # The `llm_model_type` case a bundle of this family needs for its tool path where the
+    # exporter writes that case itself -- Qwen's: litert-torch-nightly 0.10.0.dev20260926
+    # types it from the checkpoint's config (`litert_lm_builder.py`, `case 'qwen3'`,
+    # `case 'qwen2' | 'qwen2p5'`). Nothing is written, and `verify` measures no bundle typed
+    # otherwise, whose reader would hand every call back as text (`toolpath.WRONG_TYPE`).
+    # `bundle_model_type` is the case where litetune writes it.
+    tool_path_model_type: str | None = None
     # Where set, the tool path above is the rule's only for the checkpoints these
     # patterns claim -- those whose own chat template is, byte for byte, one the
     # tool path was measured with -- and every other checkpoint of the rule records
@@ -527,6 +534,7 @@ class ModelRules:
                     ("prompt_opens_reasoning", self.prompt_opens_reasoning),
                     ("tool_path_template", self.tool_path_template),
                     ("bundle_model_type", self.bundle_model_type),
+                    ("tool_path_model_type", self.tool_path_model_type),
                 )
                 if value
             },
@@ -2155,6 +2163,7 @@ RULES: tuple[ModelRules, ...] = (
         wire_format="qwen3",
         tool_path_reason=_QWEN3_TOOL_PATH_REASON,
         tool_path_template=QWEN3_CANONICAL_TEMPLATE,
+        tool_path_model_type="qwen3",
     ),
     ModelRules(
         family="qwen-2.5",
@@ -2254,6 +2263,7 @@ RULES: tuple[ModelRules, ...] = (
         wire_format="qwen3",
         tool_path_reason=_QWEN25_TOOL_PATH_REASON,
         tool_path_template=QWEN25_TOOL_TEMPLATE,
+        tool_path_model_type="qwen2p5",
     ),
     ModelRules(
         family="granite-4.1",
