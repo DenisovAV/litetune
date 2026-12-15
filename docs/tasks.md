@@ -131,8 +131,9 @@ template writes an assistant's text before its tool calls, where LiteRT-LM's wri
 after, and writes nothing between a system message and the first declaration, where
 LiteRT-LM's writes a newline. So a Bolt checkpoint trained with `--declarations` is
 converted with LiteRT-LM's Gemma 4 template edited for those two turns, which renders
-the declarations, a call, a tool's response and the turns after it as Bolt's own does;
-the rest is as for Gemma 4. Bolt E4B's chat template is E2B's byte for byte; only E2B
+the declarations, a call, a tool's response and the turns after it as Bolt's own does,
+but for a null value in a conversation's history, which it writes `none` where Bolt's
+writes `null`; the rest is as for Gemma 4. Bolt E4B's chat template is E2B's byte for byte; only E2B
 has been measured
 ([MEASUREMENTS.md](../MEASUREMENTS.md#nemotron-35-bolt-e2b-through-the-runtimes-tool-path)).
 Gemma 4's repository ships no `tokenizer.model`, so its bundle carries a Hugging Face

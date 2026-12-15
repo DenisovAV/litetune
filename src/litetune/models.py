@@ -941,15 +941,16 @@ BOLT_TOOL_TEMPLATE = "litert-lm-v0.20.0-gemma4-e2b-e4b-bolt-litetune.jinja"
 
 What a bundle of an NVIDIA Nemotron 3.5 Bolt E2B or E4B checkpoint trained with
 tool declarations carries (`ModelRules.tool_path_template`). Bolt's own chat
-template (`BOLT_TEMPLATE_SHA256`) renders a prompt with declarations, a call
-turn, a tool's response and the turns after it as Google's does, which
-`GEMMA4_TOOL_TEMPLATE` renders alike, but for two turns LiteRT-LM's file writes
-otherwise: a model message with text and tool calls, whose text Bolt's writes
-before the calls and LiteRT-LM's after them; and a system message followed by
-declarations, where LiteRT-LM's writes `\n` between them and Bolt's -- and
-Google's -- nothing. The first edit is Gemma 4's, the bos_token; the other two
+template (`BOLT_TEMPLATE_SHA256`) renders as Google's does on every case
+recorded but a model message with text and tool calls, whose text it writes
+before the calls. LiteRT-LM's file renders as Bolt's on every case recorded but
+two: that turn, whose text it writes after the calls, and a system message
+followed by declarations, where it writes `\n` between them and Bolt's and
+Google's write nothing. The first edit is Gemma 4's, the bos_token; the other two
 make those turns Bolt's (tests/test_nemotron_bolt.py, on renderings of Bolt's
-template, `fixtures/nemotron-3.5-bolt-a72c56a.renderings.json`).
+template, `fixtures/nemotron-3.5-bolt-a72c56a.renderings.json`). As for
+`GEMMA4_TOOL_TEMPLATE`, a null argument or response value in a conversation's
+history it writes `none`, where Bolt's writes `null`; no case recorded has one.
 """
 
 # sha256 of the chat template both Bolt checkpoints ship, `chat_template.jinja` and
@@ -1145,9 +1146,11 @@ CANONICAL_EDITS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
             ),
         ),
     ),
-    # Gemma 4's edit, then two that render as Bolt's own template does: nothing
-    # between a system message and the first declaration, and a model message's
-    # text before its tool calls (`BOLT_TOOL_TEMPLATE`).
+    # Gemma 4's edit, then two that render as Bolt's own template does, in three
+    # replacements: nothing between a system message and the first declaration,
+    # and a model message's text before its tool calls, which takes two -- one
+    # writing it ahead of the calls, one no longer writing it after
+    # (`BOLT_TOOL_TEMPLATE`).
     BOLT_TOOL_TEMPLATE: (
         "5cdb725e75377d5781c44649fcf72da05c3b13eaeb1e559f66b4366042487b5d",
         (
@@ -2039,7 +2042,8 @@ _BOLT_TOOL_PATH_REASON = (
     "of a checkpoint trained with declarations carries LiteRT-LM v0.20.0's own Gemma 4 template "
     f"edited to render as Bolt's own does ({BOLT_TOOL_TEMPLATE}): the declarations, a call, a "
     "tool's response, an assistant's text before its calls and a system message ahead of the "
-    "declarations. E4B's chat template on the Hub is E2B's byte for byte"
+    "declarations; a null value in a conversation's history it writes `none` where Bolt's "
+    "writes `null`. E4B's chat template on the Hub is E2B's byte for byte"
 )
 
 RULES: tuple[ModelRules, ...] = (

@@ -281,6 +281,8 @@ def test_the_renderings_are_of_the_template_the_checkpoints_ship():
     names = {c["name"] for c in _RECORDED["cases"]}
     assert {"runtime call, response as a mapping", "runtime text before a call"} <= names
     assert len(TEXT_BEFORE_CALLS) == 4
+    # The sets the tests below are parametrized over name recorded cases.
+    assert SYSTEM_AND_DECLARATIONS <= names
 
 
 @pytest.mark.parametrize("case", _cases())
@@ -332,6 +334,33 @@ def test_a_trained_call_is_the_call_prepare_writes_and_ends_where_the_runtime_st
     after it: `<|tool_response>`, a stop token of the family's rule."""
     assert case["rendered"].endswith(case["call_written"] + "<|tool_response>")
     assert "<|tool_response>" in identify(BOLT_E2B).extra_stop_tokens
+
+
+@pytest.mark.parametrize(
+    "case", _cases({c["name"] for c in _RECORDED["cases"] if c["name"].startswith("training call")})
+)
+def test_prepare_writes_the_recorded_call_for_bolt(case):
+    """The call text the renderings end with is what `prepare` writes for Bolt."""
+    from litetune.metrics import ToolCall
+    from litetune.prepare import render_call
+
+    function = case["messages"][-1]["tool_calls"][0]["function"]
+    call = ToolCall(function["name"], function["arguments"])
+    assert render_call(call, models.wire_format_for(BOLT_E2B).name) == case["call_written"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    _cases({c["name"] for c in _RECORDED["cases"] if c["name"].startswith("training prompt")}),
+)
+def test_the_recorded_declarations_are_what_the_reader_gives_for_bolt(case, tmp_path):
+    """The declarations the renderings were made with are the reader's output for
+    Bolt's wire format: read again, they come back unchanged."""
+    from litetune.declarations import read_declarations
+
+    path = tmp_path / "tools.json"
+    path.write_text(json.dumps(case["tools"]), encoding="utf-8")
+    assert read_declarations(path, models.wire_format_for(BOLT_E2B).name)[0] == case["tools"]
 
 
 def test_the_bundle_template_prints_the_bos_the_exporter_takes_for_a_start_token():
@@ -421,16 +450,24 @@ def test_a_bolt_checkpoint_trained_with_declarations_converts_with_bolts_templat
     )
 
 
-def test_any_other_bolt_checkpoint_converts_with_the_litert_community_template(tmp_path):
+@pytest.mark.parametrize("base, variant", [(BOLT_E2B, "E2B"), (BOLT_E4B, "E4B")])
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"prompt_mode": "runtime_rendered"},
+        {"prompt_mode": "prerendered", "declarations_sha256": "sha256:ab"},
+    ],
+)
+def test_any_other_bolt_checkpoint_converts_with_the_litert_community_template(
+    tmp_path, base, variant, record
+):
     from litetune.export import ExportRequest
 
     request = ExportRequest(
-        model=_trained(tmp_path, BOLT_E2B, {"prompt_mode": "runtime_rendered"}),
-        output_dir=tmp_path / "out",
-        recipes=["none"],
+        model=_trained(tmp_path, base, record), output_dir=tmp_path / "out", recipes=["none"]
     )
 
-    assert _template_flag(request) == "litert-community/gemma-4-E2B-it-litert-lm"
+    assert _template_flag(request) == f"litert-community/gemma-4-{variant}-it-litert-lm"
 
 
 def test_verify_takes_the_tool_path_for_bolt_with_declarations(tmp_path):
@@ -467,3 +504,38 @@ def test_declarations_with_an_adapter_delivery_name_bolts_template(tmp_path):
     )
     assert refused is not None
     assert models.BOLT_TOOL_TEMPLATE in refused.detail
+
+
+def test_an_adapter_without_declarations_is_still_delivered_for_bolt_e2b(tmp_path):
+    """Only declarations take the adapter delivery away: a text LoRA file on Bolt E2B stays."""
+    from litetune import tune
+
+    request = tune.TuneRequest(
+        model=BOLT_E2B,
+        data=tmp_path / "train.jsonl",
+        output_dir=tmp_path / "tuned",
+        method="lora",
+        delivery="adapter",
+    )
+    assert (
+        tune._refuse_adapter_delivery(request, identify(BOLT_E2B), pictures=False, audio=False)
+        is None
+    )
+
+
+@pytest.mark.parametrize("model", [BOLT_E2B, BOLT_E4B])
+def test_tune_asks_bolt_for_declarations_and_takes_them(model, tmp_path):
+    """Call rows on the runtime path need declarations; given, they are not refused."""
+    from litetune import tune
+    from litetune.metrics import ToolCall
+    from litetune.prompt_mode import PromptMode
+
+    rows = [tune.Row(prompt="x", completion="c", target=ToolCall("f", {}), lineno=1)]
+    bare = tune.TuneRequest(model=model, data=tmp_path / "d.jsonl", output_dir=tmp_path / "o")
+    refused = tune._refuse_calls_without_declarations(bare, PromptMode.RUNTIME_RENDERED, rows)
+    assert refused is not None and refused.name == tune.DECLARATIONS_CHECK
+
+    given = dataclasses.replace(bare, declarations=tmp_path / "tools.json")
+    mode = PromptMode.RUNTIME_RENDERED
+    assert tune._refuse_declarations_for_an_unrecorded_tool_channel(given, mode) is None
+    assert "<|tool_response>" in identify(model).extra_stop_tokens
