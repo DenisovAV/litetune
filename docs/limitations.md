@@ -348,12 +348,17 @@ post-trains of Gemma 4 E2B and E4B, and give each the rules of its Gemma 4 varia
 export flags, the template override of that variant, the LoRA run kept inside the text tower,
 and for E2B a base with attention slots. NVIDIA's other Bolt repositories (GGUF files, and a
 DFlash draft model) match neither rule, nor does a repack named after either (GGUF, FP8, NVFP4,
-AWQ and the like). The bundle carries the LiteRT-LM template of the Gemma 4 variant, not the
-checkpoint's own chat template. Against Google's chat template for that variant, the
-checkpoint's own adds a `conversational_mode` switch that adds a system instruction, and writes
-an assistant's text before its tool calls rather than after. `verify`'s rendering check compares
-the bundle's template with the checkpoint's own on your rows; on the banking77 rows measured they
-gave the same token ids for every prompt
+AWQ and the like). The bundle carries a LiteRT-LM template of the Gemma 4 variant, not the
+checkpoint's own chat template, which adds a `conversational_mode` switch that adds a system
+instruction; no bundle template has it. Against Google's chat template for that variant, the
+checkpoint's own also writes an assistant's text before its tool calls rather than after. A
+checkpoint trained with `--declarations` takes the runtime's tool path, and its bundle carries
+LiteRT-LM's Gemma 4 template edited to write that text before the calls too, and nothing between
+a system message and the declarations, as Bolt's own template does
+([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)); every other
+bundle carries the litert-community template, which writes the text after. `verify`'s rendering
+check compares the bundle's template with the checkpoint's own on your rows; on the banking77 rows
+and the tool-call rows measured they gave the same token ids for every prompt
 ([MEASUREMENTS.md](../MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b)). Pictures and audio
 clips are trained for `google/gemma-4-E2B-it` only: `prepare` refuses a Bolt E2B split with them
 and names that checkpoint, and leaves them out of a Bolt E4B split with a note, as for every
