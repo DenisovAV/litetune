@@ -1573,7 +1573,7 @@ def _run_reference_script(tmp_path, monkeypatch, stop_tokens, vocabulary) -> lis
     return seen
 
 
-def test_the_reference_also_stops_at_the_bundles_stop_token(tmp_path, monkeypatch):
+def test_the_reference_adds_the_bundles_stop_token_to_its_end_ids(tmp_path, monkeypatch):
     # Qwen3.5-0.8B ends at <|endoftext|> (248044); every turn its template writes ends at
     # <|im_end|> (248046), where the bundle stops.
     seen = _run_reference_script(tmp_path, monkeypatch, ["<|im_end|>"], {"<|im_end|>": [248046]})

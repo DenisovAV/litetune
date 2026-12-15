@@ -362,7 +362,7 @@ One rule claims `ibm-granite/granite-4.2-3b` and checkpoints tuned from it; Gran
 been run, so it is not claimed, and neither are the GGUF, FP8, MXFP4, NVFP4 and MLX
 builds or litert-community's bundle. The bundle carries LiteRT-LM's Granite 4.2 chat
 template, which renders single turns as the checkpoint's own does. **Granite 4.2 is
-trained and measured with thinking off**: its template opens a think block unless
+trained and verified with thinking off**: its template opens a think block unless
 `enable_thinking` is false, and litetune hands it false in training and asks the
 runtime for the same in `verify`, so an application has to ask for it too (LiteRT-LM's
 `ThinkingConfig`); with thinking on, the model is served a prompt it was not trained on.

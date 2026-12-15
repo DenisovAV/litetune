@@ -204,7 +204,7 @@ writes two. Qwen3.5-2B ships
 the 0.8B's chat template byte for byte and has not been run on this path itself.
 
 Granite 4.2 thinks by default: with nothing asked, its template opens a think block
-in the generation prompt. litetune trains and measures it with thinking off, the
+in the generation prompt. litetune trains and verifies it with thinking off, the
 prompt ending `<think></think>`, and **an application has to ask for the same**:
 `enable_thinking` false (LiteRT-LM's `ThinkingConfig`). With thinking on the model is
 served a prompt it was not trained on. In one untuned probe it wrote a sentence
