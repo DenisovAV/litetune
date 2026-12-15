@@ -58,7 +58,7 @@ from pathlib import Path
 from typing import Any
 
 from litetune import jsonfile
-from litetune.metrics import NAME_RULE, readable_name
+from litetune.metrics import NAME_RULE, PYTHON_NAME_RULE, python_name, readable_name
 from litetune.storage import HASH_ALGORITHM, hash_file
 
 
@@ -75,7 +75,8 @@ def read_declarations(path: Path, wire: str | None = None) -> tuple[list[Any], s
     (`metrics.CALL_FORMATS`); Gemma 4's template writes them in markers of its
     own, which a string in them then cannot carry (`GEMMA4_DECLARATION_TEXT`), in
     place of FunctionGemma's (`DECLARATION_TEXT`), whose markers Gemma 4's
-    template does not write.
+    template does not write; LFM2's the same (`LFM2_DECLARATION_TEXT`), and its
+    call parser reads a narrower name than FunctionGemma's (`_refuse_python_names`).
     """
     try:
         raw = Path(path).read_bytes()
@@ -110,8 +111,17 @@ def read_declarations(path: Path, wire: str | None = None) -> tuple[list[Any], s
     _check(parsed, Path(path))
     ordered = _ordered(parsed)
     _check_renderable(
-        ordered, Path(path), GEMMA4_DECLARATION_TEXT if wire == "gemma4" else DECLARATION_TEXT
+        ordered, Path(path), _DECLARATION_TEXT_BY_FORMAT.get(wire or "", DECLARATION_TEXT)
     )
+    if wire == "lfm2":
+        _refuse_python_names(ordered, Path(path))
+        # LFM2's templates write each whole entry through `tojson`, not only its
+        # `function`, so the rest of it is held to the same text.
+        for entry in ordered:
+            rest = {key: value for key, value in entry.items() if key != "function"}
+            _refuse_control_text(
+                rest, f"{path}: tool {entry['function']['name']!r}", LFM2_DECLARATION_TEXT
+            )
     try:
         return ordered, content_digest(ordered)
     except UnicodeEncodeError as exc:
@@ -373,6 +383,59 @@ GEMMA4_DECLARATION_TEXT = {
         "so the model would read a turn boundary there"
     ),
 }
+
+# The same for LFM2 and LFM2.5, whose chat templates -- the checkpoints' own and the
+# ones their bundles carry (`models.LFM2_CANONICAL_TEMPLATE` and its two siblings) --
+# write the declarations, each through `tojson`, into the system turn between
+# `<|im_start|>` and `<|im_end|>`; LFM2's write the list between `<|tool_list_start|>`
+# and `<|tool_list_end|>`. Refused for every LFM checkpoint, since the one call format
+# serves both. All four are special tokens in LFM2.5-350M's tokenizer.json (ids 6
+# to 9), so the tokenizer reads each as the marker, not as text.
+_AROUND_THE_LFM_TURN = (
+    "LFM2's chat templates write the declarations' system turn between `<|im_start|>` and "
+    "`<|im_end|>`, so the model would read a turn boundary there"
+)
+_AROUND_THE_LFM_LIST = (
+    "LFM2's chat templates write the list of tools between `<|tool_list_start|>` and "
+    "`<|tool_list_end|>`, so the list would end there"
+)
+LFM2_DECLARATION_TEXT = {
+    "<|im_start|>": _AROUND_THE_LFM_TURN,
+    "<|im_end|>": _AROUND_THE_LFM_TURN,
+    "<|tool_list_start|>": _AROUND_THE_LFM_LIST,
+    "<|tool_list_end|>": _AROUND_THE_LFM_LIST,
+}
+
+_DECLARATION_TEXT_BY_FORMAT = {
+    "gemma4": GEMMA4_DECLARATION_TEXT,
+    "lfm2": LFM2_DECLARATION_TEXT,
+}
+
+
+def _refuse_python_names(parsed: list[Any], path: Path) -> None:
+    """A tool or a top-level argument LFM2's call parser cannot name, refused.
+
+    LFM2's runtime reads a call with the `python` syntax, whose NAME is
+    `[a-zA-Z_][a-zA-Z0-9_]*` and not `True`, `False` or `None`
+    (`AntlrPythonLexer.g4`, LiteRT-LM v0.20.0): narrower than the `fc` name
+    `_check` holds every family to, which takes `.` and `-`. A call to a tool
+    named outside it, or carrying such an argument, fails the reply.
+    """
+    for entry in parsed:
+        function = entry["function"]
+        names = [(function["name"], f"{path}: tool {function['name']!r}")]
+        parameters = function.get("parameters")
+        properties = parameters.get("properties") if isinstance(parameters, dict) else None
+        if isinstance(properties, dict):
+            names += [
+                (key, f"{path}: tool {function['name']!r}, argument {key!r}") for key in properties
+            ]
+        for name, where in names:
+            if not python_name(name):
+                raise DeclarationsError(
+                    f"{where} is not a name LFM2's call parser reads as one ({PYTHON_NAME_RULE}, "
+                    "AntlrPythonLexer.g4), so the runtime could not hand back a call naming it"
+                )
 
 
 def _refuse_control_text(

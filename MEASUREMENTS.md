@@ -2864,6 +2864,44 @@ reply; every tool name was right, and every loss is in the arguments, `show_map`
 - Every argument in the dataset is a string, so no number went through the
   runtime here, as in FunctionGemma's run.
 
+## LFM2 and LFM2.5 through the runtime's tool path
+
+`LiquidAI/LFM2.5-350M` (at 9921cd4) and `LiquidAI/LFM2-700M` (at 86f49fc), each
+LoRA-tuned on the same rows and split as the FunctionGemma run above (6434 single-call
+rows of `google/mobile-actions`, 5794 trained, 640 held out, split `26e32222f3acc2f4`),
+in `runtime_rendered` with the dataset's seven declarations (rank 16, the eight LFM
+projections, 1 epoch, bfloat16, max sequence 1024, on an A100). Converted at fp32, fp16,
+int8 and int4 (`dynamic_wi4b32_afp32`, by GPTQ on 256 rows of the training split), each
+bundle typed `lfm2`, and measured through `create_conversation(tools=...)` on litert-lm
+0.20.0's CPU backend against the tuned checkpoint in float32 on the same machine's CPU,
+2026-12-14. Exact match is the whole call right; the rendering check found identical
+token ids on all 640 prompts in every run.
+
+| | LFM2.5-350M | cost | LFM2-700M | cost |
+|---|---|---|---|---|
+| Float reference | 0.9125 ±0.0219 | | 0.9297 ±0.0198 | |
+| fp32 | 0.9125 | 0.0000 *(no discordant row)* | 0.9297 | 0.0000 *(no discordant row)* |
+| fp16 | 0.9125 | 0.0000 *(no discordant row)* | 0.9297 | 0.0000 *(no discordant row)* |
+| int8 | 0.9109 | +0.0016 ±0.0081 *(7 discordant)* | 0.9313 | −0.0016 ±0.0031 *(1 discordant)* |
+| int4 (GPTQ) | 0.8469 | **+0.0656** ±0.0225 *(resolved, 54 discordant)* | 0.9234 | +0.0063 ±0.0087 *(8 discordant)* |
+
+The tool name was right on 0.9906 to 0.9938 of the 350M's rows and on every row of
+LFM2-700M's. The runtime gave no reply to 2 to 4 of the 350M's 640 prompts in each
+run, each refused by its call parser, and to none of LFM2-700M's.
+
+**No grammar.** LiteRT-LM 0.20.0 refuses a conversation on a bundle typed `lfm2` with
+constrained decoding on (`FAILED_PRECONDITION: Constrained decoding is not supported for
+Lfm2DataProcessor.`, asked directly of LFM2.5-350M's int8 bundle), so `verify` reports the
+grammar-on mode as not measured; with it off the same bundle answered.
+
+**The type changes nothing on the text path.** The same weights typed `lfm2` and
+`generic_model`, one bundle each, the second made from the first by setting the type
+back and nothing else, verified `exact-text` on banking77 (600 held out): LFM2.5-230M
+fully fine-tuned as in [More LiquidAI checkpoints](#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b),
+at int8, gave the same text on all 600 rows either way, and the same text as that
+section's run on all 600 (0.7533 against 0.7533); LFM2-700M untuned, at int8, the same
+text on all 600 rows either way.
+
 ## Structured output: JSON by a schema
 
 Amazon MASSIVE 1.1, en-US (CC BY 4.0): each utterance becomes a row whose

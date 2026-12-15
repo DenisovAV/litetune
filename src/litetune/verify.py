@@ -1001,6 +1001,7 @@ def _candidate_backend(
     audio: AudioInputs | None = None,
 ) -> GenerationBackend:
     chosen, _ = _tool_path_reason(request, declarations)
+    _, rules = _model_rules(request)
     if chosen:
         return ToolPathBackend(
             model=request.model,
@@ -1009,8 +1010,8 @@ def _candidate_backend(
             backend_flag=request.backend,
             lora_file=request.lora_file,
             lora_rank=request.lora_rank,
+            model_type=rules.bundle_model_type if rules is not None else None,
         )
-    _, rules = _model_rules(request)
     return LiteRtLmBackend(
         model=request.model,
         decode=request.decode,
@@ -3202,8 +3203,10 @@ def run_verify(
                 "of": len(read),
                 "no_reply": sum(1 for calls in read if calls is None),
                 "several_calls": sum(1 for calls in read if calls is not None and len(calls) > 1),
-                "read_as": "the runtime reads a reply: between the call markers, one whole "
-                "call to a block, a block that is not one refusing the reply",
+                "read_as": "the runtime reads a reply: between the call markers, by the "
+                "family's call syntax (one whole call to a block for fc, any number of calls, "
+                "in a list or one after another, for python), a block it cannot read refusing "
+                "the reply",
             }
         else:
             tool_path = None

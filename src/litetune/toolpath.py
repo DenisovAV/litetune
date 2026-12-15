@@ -133,6 +133,9 @@ from pathlib import Path
 # rather than being scored, in either decoding mode.
 NO_REPLY = "send_message failed"
 
+# The line an ANTLR parser or lexer writes for an error: `line <n>:<col> ...`.
+ANTLR_LINE = re.compile(r"^line [0-9]+:[0-9]+ ")
+
 # absl's line prefix: severity, date, time, thread, file:line].
 ABSL_PREFIX = re.compile(r"^[IWEF][0-9]{4} [0-9:.]+ +[0-9]+ [^ \]]+:[0-9]+\] *")
 
@@ -148,6 +151,10 @@ FINISHED = "finished prompt"
 CREATE_REFUSED = 4
 # The script's exit when the engine was built on a software adapter.
 SOFTWARE_ADAPTER = 5
+# The script's exit when the bundle is not typed as the family needs: its runtime
+# reader would hand every call back as text, and the rows would read as a model
+# that never called a tool.
+WRONG_TYPE = 6
 
 
 def tokenizer_sections(path):
@@ -182,10 +189,74 @@ def tokenizer_sections(path):
     return found
 
 
+def bundle_model_type(path):
+    """The `llm_model_type` case the bundle's LlmMetadata sets, or None. Raises when unread.
+
+    The header is read as `tokenizer_sections` reads it, section types by name.
+    """
+    import io
+
+    from litert_lm_builder import litertlm_core as core
+    from litert_lm_builder import litertlm_peek as peek
+
+    header = peek.read_litertlm_header(str(path), io.StringIO())
+    listed = header.SectionMetadata()
+    for index in range(listed.ObjectsLength() if listed else 0):
+        section = listed.Objects(index)
+        try:
+            name = core.any_section_data_type_to_string(section.DataType())
+        except ValueError:
+            continue
+        if name != "LlmMetadataProto":
+            continue
+        from litert_lm_builder.runtime.proto import llm_metadata_pb2
+
+        begin, end = section.BeginOffset(), section.EndOffset()
+        if not 0 <= begin <= end <= os.path.getsize(path):
+            raise ValueError(
+                "its LlmMetadata section spans bytes %d to %d of a %d-byte file"
+                % (begin, end, os.path.getsize(path))
+            )
+        with open(path, "rb") as handle:
+            handle.seek(begin)
+            data = handle.read(end - begin)
+        meta = llm_metadata_pb2.LlmMetadata()
+        meta.ParseFromString(data)
+        if not meta.HasField("llm_model_type"):
+            return None
+        return meta.llm_model_type.WhichOneof("model_type")
+    return None
+
+
+# Why a bundle typed lfm2 has no grammar-on mode, on every runtime read: LiteRT-LM
+# v0.20.0's `Lfm2DataProcessor::Create` returns FAILED_PRECONDITION "Constrained
+# decoding is not supported for Lfm2DataProcessor." when it is enabled, so no
+# conversation is created (lfm2_data_processor.cc); from commit 4630f51c
+# (first in nightly 0.21.0-nightly.20261201) it logs a warning and decodes
+# unconstrained (lora_project/measurements/2026-12-14-tool-formats-research/).
+LFM2_NO_GRAMMAR = (
+    "the bundle is typed lfm2, and LiteRT-LM's LFM2 reader has no grammar: v0.20 refuses a "
+    "conversation with constrained decoding on (Lfm2DataProcessor, FAILED_PRECONDITION), and "
+    "later builds decode without one while this mode would be reported as grammar on"
+)
+
+
 def grammar_refusal(spec):
     """Why the grammar-on mode cannot be what it says, or None when it can."""
     if not spec["constrained"]:
         return None
+    try:
+        if bundle_model_type(spec["model"]) == "lfm2":
+            return LFM2_NO_GRAMMAR
+    except (ImportError, AttributeError):
+        # The builder's API, not the bundle: every family's grammar-on mode would
+        # read as declined, so the run ends instead.
+        raise
+    except Exception as exc:  # noqa: BLE001
+        return (
+            "could not read the bundle's model type (%s: %s), so whether the runtime has a "
+            "grammar for it is not established" % (type(exc).__name__, exc)
+        )
     try:
         found = tokenizer_sections(spec["model"])
     except Exception as exc:  # noqa: BLE001
@@ -286,23 +357,31 @@ def logged(action, log_path, row, mark):
     return result, error, log
 
 
-def reason_of(log, quote=True):
+def reason_of(log, quote=True, raised=""):
     """(kind, reason) for a reply the runtime did not give, without the model's text.
 
     A parse failure's message carries the model's code block and full response
     (`parser_utils.cc`), and that must not travel into a manifest a bundle
     ships, so a parse failure is its kind alone. In 0.20.0 the exception carries
-    the same last error (`_ffi.py:1326-1355`), so this deliberately classifies
-    the captured log instead. The two kinds are told apart by the runtime's own
+    the same last error (`_ffi.py:1326-1355`), so the reason kept is never the
+    exception's: the kind is read off the log and the exception, and any other
+    reason is quoted from the log alone. The two kinds are told apart by the runtime's own
     sentences, in `liblitert-lm` 0.17.1 through 0.20.0
     (`parser_utils.cc`, `tasks.cc`). Any other reason is the runtime's last
     error line, or its last line -- only where `quote` says the runtime is
     the version those sentences were read from: on another, a parse failure
     worded differently would land here, model text and all.
+
+    `raised` is the binding's exception text, read for the kind and never kept:
+    a reply LFM2's call parser rejects leaves no such sentence on the log of
+    LiteRT-LM 0.20.0, only the ANTLR parser's own lines, which quote the model
+    (measured 2026-12-14 on LFM2.5-350M's int8 bundle), while the exception
+    carries the status `ParseTextAndToolCalls` returned (`parser_utils.cc`,
+    `_ffi.py` `check_status`).
     """
-    if "Failed to parse tool calls" in log:
+    if "Failed to parse tool calls" in log or "Failed to parse tool calls" in raised:
         return "parse", "its call parser rejected the generation"
-    if "Input token ids are too long" in log:
+    if "Input token ids are too long" in log or "Input token ids are too long" in raised:
         return (
             "too_long",
             "the prompt, with the declarations the runtime renders into it, reached the "
@@ -311,7 +390,9 @@ def reason_of(log, quote=True):
     if not quote:
         return "other", "not quoted: litetune read the log of another runtime version"
     lines = [ABSL_PREFIX.sub("", line).strip() for line in log.splitlines()]
-    lines = [line for line in lines if line]
+    # Not the ANTLR parser's own lines (`line 1:12 no viable alternative at input
+    # '...'`), which quote the model.
+    lines = [line for line in lines if line and not ANTLR_LINE.match(line)]
     errors = [line for line in lines if "rror" in line or "ailed" in line] or lines
     return "other", (errors[-1] if errors else "nothing in its log")[:200]
 
@@ -370,6 +451,21 @@ def main():
         # The LoRA file, on every conversation, when one is measured.
         **lora_kwargs(spec),
     }
+
+    needed = spec.get("model_type")
+    if needed:
+        try:
+            carried = bundle_model_type(spec["model"])
+        except Exception as exc:  # noqa: BLE001
+            carried = "unread (%s: %s)" % (type(exc).__name__, exc)
+        if carried != needed:
+            sys.stderr.write(
+                "the bundle is typed %s where this family needs %s: LiteRT-LM picks the reader "
+                "of a reply's calls by the bundle's type, and with another it would not hand "
+                "back this family's calls; convert litertlm writes the type\n"
+                % (carried or "nothing", needed)
+            )
+            return WRONG_TYPE
 
     refused = grammar_refusal(spec)
     if refused is not None:
@@ -430,7 +526,9 @@ def main():
             if exc is not None:
                 # A result about this row: the runtime gave no reply an
                 # application could act on. Its reason is in its log.
-                kind, reason = reason_of(log, quote=version == spec["log_read_from"])
+                kind, reason = reason_of(
+                    log, quote=version == spec["log_read_from"], raised=str(exc)
+                )
                 rows.append(
                     {"index": index, "calls": [], "text": "", "error": reason, "kind": kind}
                 )
@@ -604,6 +702,9 @@ class ToolPathProbe:
     # The LoRA file every conversation is opened with, and the slots' rank.
     lora_file: Path | None = None
     lora_rank: int | None = None
+    # The `llm_model_type` case the family's runtime reads its calls by
+    # (`ModelRules.bundle_model_type`); a bundle typed otherwise is not measured.
+    model_type: str | None = None
     # What the script saw of its process after building the engine.
     device_report: dict[str, Any] | None = field(default=None, init=False)
     # Filled by `observe`, from the runtime's own metadata: which runtime
@@ -641,6 +742,7 @@ class ToolPathProbe:
                         "tools": self.declarations,
                         "max_tokens": self.max_tokens,
                         "constrained": constrained,
+                        "model_type": self.model_type,
                         "cache_dir": cache_dir,
                         **runtime_engine_spec(self.backend_flag, self.thread_count),
                         **lora_spec(self.lora_file, self.lora_rank),
@@ -832,6 +934,8 @@ class ToolPathBackend:
     # (`verify --lora-file`); `None` for a merged model.
     lora_file: Path | None = None
     lora_rank: int | None = None
+    # The bundle type the family needs (`ToolPathProbe.model_type`).
+    model_type: str | None = None
     # What both modes' CPU engines used; `None` before a run and on the GPU.
     cpu_threads: devices.CpuThreads | None = field(default=None, init=False)
     # One `ToolPathProbe.device_report` per decoding mode that ran.
@@ -1004,6 +1108,7 @@ class ToolPathBackend:
             thread_count=self.cpu_threads.used if self.cpu_threads else None,
             lora_file=self.lora_file,
             lora_rank=self.lora_rank,
+            model_type=self.model_type,
         )
         self.rows, self.unavailable, self.runtime_version = {}, {}, None
         self.runtime_versions = []

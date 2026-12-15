@@ -98,13 +98,14 @@ class CallFormat:
     `start` and `end` are the fences a family's data processor cuts a reply at
     (`parser_utils.cc`, `ParseTextAndToolCalls`). `syntax` names the language of
     the block between them, as LiteRT-LM's `SyntaxType` does: `fc` is
-    `ParseFcExpression`'s, the one both formats here use, read by
-    `_whole_call` and written by `prepare.render_call`; a family whose runtime
-    reads another syntax (`json`, `python`, `regex`) needs a reader of its own in
-    `BLOCK_READERS`, and `prepare.render_call` a writer for it, before a format
-    naming it can be read or trained: `render_call` refuses one it has none for.
-    `escape` is the spelling an `fc` string is trained in, one of
-    `ESCAPE_SPELLINGS`, which its lexer reads alike.
+    `ParseFcExpression`'s, read by `_whole_call`; `python` is
+    `ParsePythonExpression`'s, read by `_python_calls`; `prepare.render_call`
+    writes both. A family whose runtime reads another syntax (`json`, `regex`)
+    needs a reader of its own in `BLOCK_READERS`, and `prepare.render_call` a
+    writer for it, before a format naming it can be read or trained:
+    `render_call` refuses one it has none for. `escape` is what a string is
+    trained between: for `fc` one of `ESCAPE_SPELLINGS`, which its lexer reads
+    alike; for `python` the quote.
     """
 
     name: str
@@ -129,7 +130,20 @@ FUNCTIONGEMMA_CALLS = CallFormat(
 # and the checkpoint's own chat template writes a call in them.
 GEMMA4_CALLS = CallFormat(name="gemma4", start="<|tool_call>", end="<tool_call|>", escape='<|"|>')
 
-CALL_FORMATS = {fmt.name: fmt for fmt in (FUNCTIONGEMMA_CALLS, GEMMA4_CALLS)}
+# LFM2 and LFM2.5: `Lfm2DataProcessorConfig` (LiteRT-LM v0.20.0,
+# `lfm2_data_processor_config.h`) cuts a reply at `<|tool_call_start|>` and
+# `<|tool_call_end|>`, and `Lfm2DataProcessor::ToMessageImpl` parses the block
+# with the `python` syntax (`lfm2_data_processor.cc`): a Python list of calls,
+# `[name(k="v", n=3)]`. A string is trained between double quotes, as the model
+# cards (LiquidAI/LFM2.5-1.2B-Instruct at b9d816a, LiquidAI/LFM2-700M at 86f49fc)
+# show the models writing one, or between single quotes where it holds a double
+# one; the checkpoints' own templates write a call of the history between single
+# quotes, and the runtime's lexer reads either (`AntlrPythonLexer.g4`).
+LFM2_CALLS = CallFormat(
+    name="lfm2", start="<|tool_call_start|>", end="<|tool_call_end|>", escape='"', syntax="python"
+)
+
+CALL_FORMATS = {fmt.name: fmt for fmt in (FUNCTIONGEMMA_CALLS, GEMMA4_CALLS, LFM2_CALLS)}
 
 
 def call_format(name: str | None) -> CallFormat:
@@ -597,9 +611,253 @@ def _whole_call(block: str) -> ToolCall | None:
         return None
 
 
+def _fc_calls(block: str) -> list[ToolCall] | None:
+    """An `fc` block: one whole call (`_whole_call`), or `None`."""
+    call = _whole_call(block)
+    return None if call is None else [call]
+
+
+# The `python` syntax's lexer (`AntlrPythonLexer.g4`, LiteRT-LM v0.20.0), rule by rule in
+# the order it declares them, read as `_runtime_tokens` reads the `fc` one: the longest
+# match wins, a tie goes to the rule declared first (`True` is a BOOL, `None` a NONE, not
+# a NAME), `WS` is skipped, and so is a character no rule matches. A string is anything
+# but its own quote and a backslash, or a backslash and any one character, between
+# double or single quotes; a number has no exponent.
+_PYTHON_LEXER_RULES = (
+    ("=", re.compile("=")),
+    (":", re.compile(":")),
+    (",", re.compile(",")),
+    ("(", re.compile(r"\(")),
+    (")", re.compile(r"\)")),
+    ("{", re.compile(r"\{")),
+    ("}", re.compile(r"\}")),
+    ("[", re.compile(r"\[")),
+    ("]", re.compile(r"\]")),
+    ("BOOL", re.compile("True|False")),
+    ("INT", re.compile("-?[0-9]+")),
+    ("FLOAT", re.compile(r"-?[0-9]+\.[0-9]*|-?[0-9]*\.[0-9]+")),
+    ("STRING", re.compile(r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'", re.DOTALL)),
+    ("NONE", re.compile("None")),
+    ("NAME", re.compile("[a-zA-Z_][a-zA-Z0-9_]*")),
+    ("WS", re.compile("[ \t\n\r]+")),
+)
+
+PYTHON_NAME_RULE = "[a-zA-Z_][a-zA-Z0-9_]*, and not `True`, `False` or `None`"
+
+
+def python_name(name: str) -> bool:
+    """Whether the `python` syntax's lexer reads `name` as a NAME (`AntlrPythonLexer.g4`)."""
+    return bool(re.fullmatch("[a-zA-Z_][a-zA-Z0-9_]*", name)) and name not in (
+        "True",
+        "False",
+        "None",
+    )
+
+
+def _python_tokens(block: str) -> list[tuple[str, str]]:
+    """`block` as the `python` lexer reads it: (rule, text), `WS` and unmatched characters gone."""
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    while pos < len(block):
+        best: tuple[str, str] | None = None
+        for rule, pattern in _PYTHON_LEXER_RULES:
+            match = pattern.match(block, pos)
+            if match is not None and match.end() > pos:
+                if best is None or len(match.group()) > len(best[1]):
+                    best = (rule, match.group())
+        if best is None:
+            pos += _unlexed(block, pos)
+            continue
+        pos += len(best[1])
+        if best[0] != "WS":
+            tokens.append(best)
+    return tokens
+
+
+def _unlexed(block: str, pos: int) -> int:
+    """How much of `block` the `python` lexer drops where no rule matches at `pos`.
+
+    ANTLR4's lexer reports a token recognition error over what it scanned toward
+    a token that then failed -- a `-` or `.` with no digit after it, a string
+    never closed -- and its `recover` consumes one character more (ANTLR4
+    `Lexer.nextToken`, `Lexer.recover`, `LexerATNSimulator.failOrAccept`;
+    antlr4rust follows them). So `-)` goes whole, a quote with no closing one takes
+    the rest of the block, and any other character goes alone.
+    """
+    char = block[pos]
+    if char in "\"'":
+        return len(block) - pos
+    scanned = 0
+    if char == "-":
+        scanned = 2 if block[pos + 1 : pos + 2] == "." else 1
+    elif char == ".":
+        scanned = 1
+    return min(len(block) - pos, scanned + 1)
+
+
+class _PythonReader:
+    """`AntlrPythonParser.g4` over `_python_tokens`, with `python_parser.rs`'s values.
+
+    `main : expr EOF`, `expr : functionCall+ | functionCallList`; bails on the
+    first error, as the runtime's `BailErrorStrategy` does. A string loses its
+    two quotes and nothing else: an escape in it is handed over as written
+    (`strip_quotes`). An INT is what `parse::<i64>` takes, or a failure; a FLOAT
+    a double, `null` where it is not finite. A call's argument named twice is a
+    failure; a dict's key given twice keeps its first value, and the later one
+    is parsed but never read. A call written as a value is an object with its
+    name under `__type__`.
+    """
+
+    def __init__(self, tokens: list[tuple[str, str]]):
+        self.tokens = tokens
+        self.pos = 0
+
+    def take(self, rule: str) -> str:
+        if self.pos >= len(self.tokens) or self.tokens[self.pos][0] != rule:
+            raise _NotACall
+        self.pos += 1
+        return self.tokens[self.pos - 1][1]
+
+    def peek(self, ahead: int = 0) -> str | None:
+        at = self.pos + ahead
+        return self.tokens[at][0] if at < len(self.tokens) else None
+
+    def calls(self) -> list[ToolCall]:
+        calls: list[ToolCall] = []
+        if self.peek() == "[":
+            self.take("[")
+            if self.peek() != "]":
+                while True:
+                    calls.append(self.call())
+                    if self.peek() != ",":
+                        break
+                    self.take(",")
+                    if self.peek() == "]":
+                        break
+            self.take("]")
+        else:
+            calls.append(self.call())
+            while self.peek() == "NAME":
+                calls.append(self.call())
+        if self.peek() is not None:
+            raise _NotACall
+        return calls
+
+    def call(self) -> ToolCall:
+        name = self.take("NAME")
+        return ToolCall(name=name, args=self.arguments(read=True, duplicate_fails=True))
+
+    def arguments(self, read: bool, duplicate_fails: bool) -> dict[str, Any]:
+        self.take("(")
+        values: dict[str, Any] = {}
+        if self.peek() != ")":
+            while True:
+                key = self.take("NAME")
+                self.take("=")
+                if key in values and duplicate_fails:
+                    raise _NotACall
+                values[key] = self.value(read)
+                if self.peek() != ",":
+                    break
+                self.take(",")
+                if self.peek() == ")":
+                    break
+        self.take(")")
+        return values
+
+    def value(self, read: bool) -> Any:
+        rule = self.peek()
+        if rule == "[":
+            self.take("[")
+            items: list[Any] = []
+            if self.peek() != "]":
+                while True:
+                    items.append(self.value(read))
+                    if self.peek() != ",":
+                        break
+                    self.take(",")
+                    if self.peek() == "]":
+                        break
+            self.take("]")
+            return items
+        if rule == "{":
+            self.take("{")
+            mapping: dict[str, Any] = {}
+            if self.peek() != "}":
+                while True:
+                    key = _strip_quotes(self.take("STRING"))
+                    self.take(":")
+                    fresh = key not in mapping
+                    value = self.value(read and fresh)
+                    if fresh:
+                        mapping[key] = value
+                    if self.peek() != ",":
+                        break
+                    self.take(",")
+                    if self.peek() == "}":
+                        break
+            self.take("}")
+            return mapping
+        if rule == "NAME":
+            # `object : NAME '(' argValExpr? ')'`; `parse_object` fails on a name
+            # given twice, as a call does.
+            name = self.take("NAME")
+            # `parse_dict` skips a repeated key's value unparsed, so a duplicate
+            # inside it fails nothing.
+            return {"__type__": name, **self.arguments(read, duplicate_fails=read)}
+        if rule == "STRING":
+            return _strip_quotes(self.take("STRING"))
+        if rule == "BOOL":
+            return self.take("BOOL") == "True"
+        if rule == "NONE":
+            self.take("NONE")
+            return None
+        if rule == "INT":
+            text = self.take("INT")
+            if not read:
+                return None
+            # What `parse::<i64>` takes: at most 19 digits and a sign, in range.
+            if len(text.lstrip("-")) > 19:
+                raise _NotACall
+            whole = int(text)
+            if not -(2**63) <= whole < 2**63:
+                raise _NotACall
+            return whole
+        if rule == "FLOAT":
+            text = self.take("FLOAT")
+            if not read:
+                return None
+            number = float(text)
+            return number if math.isfinite(number) else None
+        raise _NotACall
+
+
+def _strip_quotes(text: str) -> str:
+    """`python_parser.rs`'s `strip_quotes`: one matching quote off each end, escapes kept."""
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        return text[1:-1]
+    return text
+
+
+def _python_calls(block: str) -> list[ToolCall] | None:
+    """A `python` block as the runtime reads it: every call in it, or `None`.
+
+    A list of calls or calls one after another (`AntlrPythonParser.g4`); `[]` is
+    no call. Anything else fails the reply, as a block `fc` cannot read does.
+    """
+    try:
+        return _PythonReader(_python_tokens(block)).calls()
+    except _NotACall:
+        return None
+
+
 # How the runtime reads one block between a format's markers, by `CallFormat.syntax`: the
-# block as exactly one call, or `None` where the runtime refuses the reply.
-BLOCK_READERS: dict[str, Callable[[str], ToolCall | None]] = {"fc": _whole_call}
+# calls in it -- one for `fc`, any number for `python` -- or `None` where the runtime
+# refuses the reply.
+BLOCK_READERS: dict[str, Callable[[str], list[ToolCall] | None]] = {
+    "fc": _fc_calls,
+    "python": _python_calls,
+}
 
 
 def runtime_calls(text: str, wire: str | None = None) -> list[ToolCall] | None:
@@ -615,17 +873,18 @@ def runtime_calls(text: str, wire: str | None = None) -> list[ToolCall] | None:
     reply, and two pairs are two calls.
 
     `wire` names the family's `CallFormat`, whose markers are the pair; a block
-    is read the same way for every format.
+    is read by its syntax's reader (`BLOCK_READERS`). In the `python` syntax one
+    pair may hold several calls, `[a(), b()]`, and each is a call.
     """
     calls: list[ToolCall] = []
     fmt = call_format(wire)
     for block in _marked_blocks(text, fmt)[0]:
         if not block:
             continue
-        call = BLOCK_READERS[fmt.syntax](block)
-        if call is None:
+        read = BLOCK_READERS[fmt.syntax](block)
+        if read is None:
             return None
-        calls.append(call)
+        calls.extend(read)
     return calls
 
 

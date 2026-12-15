@@ -539,6 +539,8 @@ def read_litertlm_header(path, output_stream):
 # repack script uses them, reading the one-field-per-line text the fake
 # builder's `unpack` writes.
 FAKE_LLM_METADATA_PB2 = """
+import json
+
 # Scalars a real message reads as their zero value when unset.
 _ZERO = {
     "jinja_prompt_template": "",
@@ -588,11 +590,15 @@ class _Descriptor:
 
 class _Message:
     # A message over a dict: a field is set when its name is a key, a nested
-    # dict is a message, and an unset scalar reads as its zero.
+    # dict is a message, and an unset scalar reads as its zero. An unset
+    # message read is empty and unset until `SetInParent`, as protobuf's is; a
+    # oneof's case is the one key its dict holds (`llm_model_type`).
     DESCRIPTOR = _Descriptor()
 
-    def __init__(self, fields=None):
+    def __init__(self, fields=None, parent=None, name=None):
         self.__dict__["fields"] = {} if fields is None else fields
+        self.__dict__["parent"] = parent
+        self.__dict__["name"] = name
 
     def HasField(self, name):
         if name in _NO_PRESENCE:
@@ -600,10 +606,35 @@ class _Message:
         return name in self.fields
 
     def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
         value = self.fields.get(name)
-        if isinstance(value, dict) or (value is None and name not in _ZERO):
-            return _Message(value or {})
+        if isinstance(value, dict):
+            return _Message(value, self, name)
+        if value is None and name not in _ZERO:
+            return _Message({}, self, name)
         return _ZERO.get(name) if value is None else value
+
+    def __eq__(self, other):
+        return isinstance(other, _Message) and self.fields == other.fields
+
+    def __deepcopy__(self, memo):
+        return type(self)(json.loads(json.dumps(self.fields)))
+
+    def WhichOneof(self, group):
+        return next(iter(self.fields), None)
+
+    def ByteSize(self):
+        return len(json.dumps(self.fields)) if self.fields else 0
+
+    def Clear(self):
+        self.fields.clear()
+
+    def SetInParent(self):
+        parent = self.parent
+        if parent is not None and self.name not in parent.fields:
+            parent.fields[self.name] = self.fields
+            parent.SetInParent()
 
 
 class LlmMetadata(_Message):
@@ -620,6 +651,10 @@ def Parse(text, message):
             name, _, value = line.partition(": ")
             message.fields[name] = json.loads(value)
     return message
+
+
+def MessageToString(message):
+    return "".join(f"{name}: {json.dumps(value)}\\n" for name, value in message.fields.items())
 """
 
 
@@ -4169,6 +4204,8 @@ def test_an_lfm_export_packs_litert_lms_template(toolchain, qwen_request, tmp_pa
     ).read_text(encoding="utf-8")
     toolchain.special_tokens = {"bos_token": "<|startoftext|>", "eos_token": "<|im_end|>"}
     toolchain.start_token_embedded = "<|startoftext|>"
+    # What the pinned exporter writes for LFM2: generic_model, no field set.
+    toolchain.metadata_extra = GENERIC_MODEL
     result = run_export(qwen_request(model="LiquidAI/LFM2.5-350M"))
 
     assert result.outcome is Outcome.PASSED, result.checks.as_dict()
@@ -4176,3 +4213,169 @@ def test_an_lfm_export_packs_litert_lms_template(toolchain, qwen_request, tmp_pa
     assert result.chat_template.source == "canonical"
     assert result.chat_template.canonical == models.LFM2_CANONICAL_TEMPLATE
     assert result.chat_template.start_token == "<|startoftext|>"
+    plan = qwen_request(model="LiquidAI/LFM2.5-350M").plan
+    assert any("typed lfm2 after the export" in note for note in plan.notes), plan.notes
+
+
+GENERIC_MODEL = 'llm_model_type: {"generic_model": {}}\n'
+
+
+@pytest.mark.parametrize(
+    ("written", "left"),
+    [
+        (GENERIC_MODEL, "lfm2"),
+        # Already the wanted type: left alone, and read back as it.
+        ('llm_model_type: {"lfm2": {}}\n', "lfm2"),
+        # Another case, or generic_model carrying a field: not litetune's to
+        # replace, and reported as it is.
+        ('llm_model_type: {"qwen3": {}}\n', "qwen3"),
+        ('llm_model_type: {"generic_model": {"image_enabled": true}}\n', "generic_model"),
+        ("", None),
+    ],
+)
+def test_the_repack_types_a_generic_bundle_and_nothing_else(written, left, toolchain, tmp_path):
+    from litetune.export import repack_bundle
+
+    toolchain.metadata_extra = written
+    artifact = _artifact(tmp_path)
+
+    repack = repack_bundle(artifact, _fake_env(toolchain, tmp_path), model_type="lfm2")
+
+    assert repack.model_type == left, repack.note
+    assert repack.declared is not None, repack.note
+
+
+def test_a_bundle_that_declares_its_activation_type_is_still_typed(toolchain, tmp_path):
+    """The GPU key already there is no reason to leave the type: the rebuild is for both."""
+    from litetune.export import repack_bundle
+
+    toolchain.repack_toml = FAKE_TOML.replace(
+        'model_type = "prefill_decode"\n',
+        'model_type = "prefill_decode"\nprefer_activation_type = "fp32_fp16"\n',
+    )
+    toolchain.metadata_extra = GENERIC_MODEL
+    artifact = _artifact(tmp_path)
+
+    repack = repack_bundle(artifact, _fake_env(toolchain, tmp_path), model_type="lfm2")
+
+    assert repack.model_type == "lfm2", repack.note
+    assert repack.declared == "fp32_fp16"
+    assert 'prefer_activation_type = "fp32_fp16"' in _toml_in(artifact)
+
+
+def test_the_repack_leaves_the_type_unread_where_none_is_asked(toolchain, tmp_path):
+    from litetune.export import repack_bundle
+
+    toolchain.metadata_extra = GENERIC_MODEL
+    repack = repack_bundle(_artifact(tmp_path), _fake_env(toolchain, tmp_path))
+
+    assert repack.model_type is None
+    assert repack.declared is not None
+
+
+@pytest.mark.parametrize(
+    ("written", "why"),
+    [
+        (
+            'llm_model_type: {"qwen3": {}}\n',
+            "it is typed qwen3, which is not litetune's to replace",
+        ),
+        ("", "its LlmMetadata sets no llm_model_type"),
+    ],
+)
+def test_an_lfm_bundle_left_untyped_is_refused(written, why, toolchain, qwen_request, tmp_path):
+    """Not a limitation, as a missing GPU key is: the bundle would answer text and hand
+    back every call as text (LiteRT-LM's generic reader)."""
+    toolchain.chat_template = (
+        Path(__file__).parent / "fixtures" / "lfm2.5-350m-9921cd4.chat_template.jinja"
+    ).read_text(encoding="utf-8")
+    toolchain.special_tokens = {"bos_token": "<|startoftext|>", "eos_token": "<|im_end|>"}
+    toolchain.start_token_embedded = "<|startoftext|>"
+    toolchain.metadata_extra = written
+    result = run_export(qwen_request(model="LiquidAI/LFM2.5-350M", recipes=("dynamic_wi8_afp32",)))
+
+    (export,) = result.exports
+    assert export.check.outcome is Outcome.FAILED
+    assert "where lfm2.5 needs lfm2" in export.check.detail
+    assert why in export.check.detail
+
+
+def _lfm_export(toolchain, qwen_request):
+    toolchain.chat_template = (
+        Path(__file__).parent / "fixtures" / "lfm2.5-350m-9921cd4.chat_template.jinja"
+    ).read_text(encoding="utf-8")
+    toolchain.special_tokens = {"bos_token": "<|startoftext|>", "eos_token": "<|im_end|>"}
+    toolchain.start_token_embedded = "<|startoftext|>"
+    toolchain.metadata_extra = GENERIC_MODEL
+    (export,) = run_export(
+        qwen_request(model="LiquidAI/LFM2.5-350M", recipes=("dynamic_wi8_afp32",))
+    ).exports
+    return export
+
+
+@pytest.mark.parametrize(
+    ("knob", "said"),
+    [
+        ("repack_pack_fails", "pack: boom"),
+        ("repack_unpack_fails", "unpack: boom"),
+        ("repack_script_returncode", "exited 1"),
+    ],
+)
+def test_an_lfm_export_whose_repack_fails_is_refused_and_says_why(
+    knob, said, toolchain, qwen_request, tmp_path
+):
+    """A repack that could not be made is a limitation for other families; for LFM it
+    leaves the bundle generic_model, which hands every call back as text."""
+    setattr(toolchain, knob, 1 if knob == "repack_script_returncode" else True)
+
+    export = _lfm_export(toolchain, qwen_request)
+
+    assert export.check.outcome is Outcome.FAILED
+    assert "where lfm2.5 needs lfm2" in export.check.detail
+    assert said in export.check.detail
+    assert export.check.observed["model_type"] in (None, "generic_model")
+
+
+def test_a_bundle_already_typed_and_keyed_is_left_as_written(toolchain, tmp_path):
+    from litetune.export import repack_bundle
+
+    toolchain.repack_toml = FAKE_TOML.replace(
+        'model_type = "prefill_decode"\n',
+        'model_type = "prefill_decode"\nprefer_activation_type = "fp32_fp16"\n',
+    )
+    toolchain.metadata_extra = 'llm_model_type: {"lfm2": {}}\n'
+    artifact = _artifact(tmp_path)
+    before = artifact.read_bytes()
+
+    repack = repack_bundle(artifact, _fake_env(toolchain, tmp_path), model_type="lfm2")
+
+    assert repack.model_type == "lfm2"
+    assert "left as written" in (repack.note or "")
+    assert repack.type_note is None
+    assert artifact.read_bytes() == before
+
+
+def test_a_bundle_whose_prefill_cannot_be_found_says_its_type(toolchain, tmp_path):
+    from litetune.export import repack_bundle
+
+    toolchain.repack_toml = FAKE_TOML.replace('model_type = "prefill_decode"', 'model_type = "aux"')
+    toolchain.metadata_extra = 'llm_model_type: {"lfm2": {}}\n'
+
+    repack = repack_bundle(_artifact(tmp_path), _fake_env(toolchain, tmp_path), model_type="lfm2")
+
+    assert repack.model_type == "lfm2"
+    assert repack.declared is None
+
+
+def test_a_rebuild_that_changes_more_than_the_type_is_refused(toolchain, tmp_path):
+    """The repack's own comparison: the template rewritten in the same rebuild."""
+    from litetune.export import repack_bundle
+
+    toolchain.metadata_extra = GENERIC_MODEL
+    toolchain.embedded = {}
+    toolchain.repack_pack_rewrites_template = True
+    repack = repack_bundle(_artifact(tmp_path), _fake_env(toolchain, tmp_path), model_type="lfm2")
+
+    assert repack.declared is None
+    assert "LlmMetadata beyond its model type" in (repack.note or "")
+    assert repack.model_type == "generic_model"

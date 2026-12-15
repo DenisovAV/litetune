@@ -383,9 +383,23 @@ class ModelRules:
     # declarations carries, in place of the one the family's export rule names,
     # for a family whose usual bundle template renders the declarations otherwise
     # than the checkpoint's own template, which training renders them with
-    # (`export._recorded_tool_template`). `None` where the rule's template is
-    # used as it is.
+    # (`export._recorded_tool_template`) -- Gemma 4's -- or whose rule's template
+    # is otherwise composed for a checkpoint trained with declarations, and the
+    # composed one does not render -- LFM's, where this is the rule's own
+    # canonical template. `None` where the rule's template is used as it is.
     tool_path_template: str | None = None
+    # The `llm_model_type` case a bundle of this family has to carry, which
+    # `convert litertlm` writes into its LlmMetadata after the exporter has
+    # written `generic_model` (`export.repack_bundle`), and refuses a bundle
+    # without: LiteRT-LM picks the data processor that reads a reply's calls by
+    # this case. `None` where the exporter's own case is kept.
+    bundle_model_type: str | None = None
+    bundle_model_type_reason: str = ""
+    # Where set, the tool path above is the rule's only for the checkpoints these
+    # patterns claim -- those whose own chat template is, byte for byte, one the
+    # tool path was measured with -- and every other checkpoint of the rule records
+    # no call format (`wire_format_for`, `_UNMEASURED_TEMPLATE`).
+    tool_path_patterns: tuple[str, ...] = ()
 
     # Whether this rule's patterns may be satisfied by the *path*. `hint_for`
     # merges the model string and the config values into one text, so by default
@@ -461,6 +475,15 @@ class ModelRules:
         """
         return not self.lora_mlp_refused
 
+    def claims_tool_path(self, model: str) -> bool:
+        """Whether the rule's tool path is this checkpoint's (`tool_path_patterns`)."""
+        if self.wire_format is None:
+            return False
+        if not self.tool_path_patterns:
+            return True
+        text = hint_for(model).text
+        return any(re.search(pattern, text) for pattern in self.tool_path_patterns)
+
     def matches_hint(self, hint: ModelHint) -> bool:
         if self.config_only:
             # The path is precisely the evidence this rule declares worthless.
@@ -503,6 +526,7 @@ class ModelRules:
                     ("rewind_refused_reason", self.rewind_refused_reason),
                     ("prompt_opens_reasoning", self.prompt_opens_reasoning),
                     ("tool_path_template", self.tool_path_template),
+                    ("bundle_model_type", self.bundle_model_type),
                 )
                 if value
             },
@@ -1593,9 +1617,19 @@ def _lfm2_rule(
     template: str,
     template_reason: str,
     prompt_opens_reasoning: bool = False,
+    tool_path: tuple[str, ...] = (),
 ) -> ModelRules:
     """A rule for LFM2-architecture checkpoints whose chat template is `template`'s
-    format: everything but the names and the template is the architecture's."""
+    format: everything but the names and the template is the architecture's.
+
+    Every LFM bundle is typed `lfm2` (`_LFM2_MODEL_TYPE_REASON`). `tool_path`
+    names the checkpoints of the rule whose runtime tool path it records
+    (`_LFM2_TOOL_PATH_REASON`, `ModelRules.tool_path_patterns`): those whose own
+    chat template is, byte for byte, one the path was measured with. Their bundle
+    of a checkpoint trained with declarations carries `template`, the one their
+    other bundles carry, since the composed template a checkpoint trained with
+    declarations would otherwise get does not render in MiniJinja.
+    """
     return ModelRules(
         family=family,
         lora_container_reason=_LFM2_NO_CONTAINER,
@@ -1634,7 +1668,56 @@ def _lfm2_rule(
         lora_attention_names=("q_proj", "k_proj", "v_proj", "out_proj"),
         rewind_refused_reason=_LFM2_REWIND_REASON,
         prompt_opens_reasoning=prompt_opens_reasoning,
+        bundle_model_type="lfm2",
+        bundle_model_type_reason=_LFM2_MODEL_TYPE_REASON,
+        renders_declarations=bool(tool_path),
+        wire_format="lfm2" if tool_path else None,
+        tool_path_reason=_LFM2_TOOL_PATH_REASON if tool_path else "",
+        tool_path_template=template if tool_path else None,
+        tool_path_patterns=tool_path,
     )
+
+
+# Sourced from LiteRT-LM v0.20.0. `model_data_processor_factory.cc` picks
+# `Lfm2DataProcessor` for a bundle typed `lfm2`; it does not override
+# `ModelDataProcessor::FormatTools`, so the bundle's chat template renders the
+# declarations as given (`model_data_processor.h`), and it reads a reply's calls
+# between `<|tool_call_start|>` and `<|tool_call_end|>` with the `python` syntax
+# (`lfm2_data_processor.cc`, `lfm2_data_processor_config.h`). Its `Create` refuses
+# constrained decoding (`FAILED_PRECONDITION`, `lfm2_data_processor.cc`).
+_LFM2_TOOL_PATH_REASON = (
+    "LFM2's runtime renders tool declarations into the system turn of the prompt through the "
+    "bundle's chat template, which LiteRT-LM hands the tools as given, and reads the calls of a "
+    "reply as a Python list between `<|tool_call_start|>` and `<|tool_call_end|>`: "
+    '`<|tool_call_start|>[name(who="ann", n=3)]<|tool_call_end|>`, a string between quotes and '
+    "handed back with its escapes as written, a number without an exponent, True, False and "
+    "None as Python spells them (LiteRT-LM v0.20.0, lfm2_data_processor.cc, "
+    "AntlrPythonParser.g4). It does so only in a bundle typed lfm2, which litetune writes into "
+    "every LFM bundle. LiteRT-LM's LFM2 reader has no grammar: v0.20 refuses a conversation "
+    "with constrained decoding on. Measured on LFM2.5-350M and LFM2-700M (MEASUREMENTS.md); "
+    "recorded too for LFM2.5-1.2B-Instruct and -1.2B-Thinking, whose chat template is "
+    "LFM2.5-350M's byte for byte, and LFM2-2.6B and -2.6B-Exp, whose is LFM2-700M's; no other "
+    "LFM checkpoint records one"
+)
+
+# Sourced: litert-torch-nightly 0.10.0.dev20260926's `build_llm_metadata`
+# (`generative/export_hf/core/litert_lm_builder.py`) matches `model_type` against
+# its own list, which has no `lfm2`, and writes `generic_model`; a
+# `--litert_lm_model_type_override=lfm2` reaches the same case and also skips the
+# model's metadata builder. LiteRT-LM v0.20.0's `GenericDataProcessor` returns a
+# reply as text, calls and all (`generic_data_processor.cc`), so a litetune LFM
+# bundle on 2026-12-13 handed back `<|tool_call_start|>[get_weather(city="Paris")]
+# <|tool_call_end|>` as text with no `tool_calls`
+# (lora_project/measurements/2026-12-13-lfm-text/). What is written is `lfm2 {}`
+# with no field set, the type litert-community's LFM2.5-1.2B-Instruct bundle
+# (`LFM2.5-1.2B-Instruct_int8_v0200`) carries, from which LiteRT-LM 0.20.1 parsed a
+# call (lora_project/measurements/2026-12-14-tool-formats-research/). LiteRT-LM's own
+# `models/lfm2/LlmMetadataProto.pbtext` sets image-token fields besides, for LFM2-VL.
+_LFM2_MODEL_TYPE_REASON = (
+    "the exporter litetune pins has no lfm2 case and types an LFM bundle generic_model, whose "
+    "runtime reader returns a call as text; LiteRT-LM reads LFM2's calls only in a bundle typed "
+    "lfm2, which litetune writes into the bundle's metadata after the export"
+)
 
 
 # What a merged LoRA run adapts on an LFM2 checkpoint (`_LFM2_LORA_TARGETS_REASON`).
@@ -2134,9 +2217,12 @@ RULES: tuple[ModelRules, ...] = (
         # (`litert_lm_builder.py:345-376`, litert-torch-nightly 0.10.0.dev20260926),
         # so it packs `generic_model`; it exports the model through its own
         # `model_ext/lfm2` (the short-convolution state as cache inputs). LiteRT-LM
-        # 0.20.0 has an `lfm2` type, reachable only by a metadata override, which
-        # litetune refuses; what it adds is a tool-call parser
-        # (`lfm2_data_processor.cc`) litetune's text path does not use.
+        # 0.20.0's `lfm2` type, which carries its tool-call parser
+        # (`lfm2_data_processor.cc`), the override cannot reach and a metadata
+        # override would replace the template with; `convert litertlm` writes it
+        # into the bundle after the export instead (`bundle_model_type`,
+        # `_LFM2_MODEL_TYPE_REASON`). Text-path verifies on the typed bundles:
+        # MEASUREMENTS.md, "LFM2 and LFM2.5 through the runtime's tool path".
         #
         # No `engine_per_prompt_reason`, unlike qwen-3.5, though LFM2's short-
         # convolution layers carry state from token to token as Qwen 3.5's
@@ -2156,6 +2242,11 @@ RULES: tuple[ModelRules, ...] = (
         patterns=(r"lfm-?2-5-(?:230m|350m|1-2b-(?:instruct|thinking|jp))" + _LFM2_TAIL,),
         template=LFM2_CANONICAL_TEMPLATE,
         template_reason=_LFM2_TEMPLATE_REASON,
+        # The tool path: LFM2.5-350M, measured, and the two whose chat_template.jinja
+        # is its bytes (`CANONICAL_UPSTREAM`). LFM2.5-230M's own writes a string
+        # argument unescaped, and LFM2.5-1.2B-JP's writes no tool calls at all
+        # (`_LFM2_TEMPLATE_REASON`), so neither is claimed.
+        tool_path=(r"lfm-?2-5-(?:350m|1-2b-(?:instruct|thinking))" + _LFM2_TAIL,),
     ),
     _lfm2_rule(
         family="lfm2",
@@ -2167,6 +2258,10 @@ RULES: tuple[ModelRules, ...] = (
         ),
         template=LFM2_TOOL_LIST_CANONICAL_TEMPLATE,
         template_reason=_LFM2_TOOL_LIST_TEMPLATE_REASON,
+        # The tool path: LFM2-700M, measured, and -2.6B and -2.6B-Exp, whose
+        # chat_template.jinja is its bytes. LFM2.5-1.2B-JP-202606's own writes no tool
+        # calls at all (`_LFM2_TOOL_LIST_TEMPLATE_REASON`), so it is not claimed.
+        tool_path=(r"lfm-?2-(?:700m|2-6b(?:-exp)?)" + _LFM2_TAIL,),
     ),
     _lfm2_rule(
         family="lfm2.5-2.6b",
@@ -2174,6 +2269,8 @@ RULES: tuple[ModelRules, ...] = (
         template=LFM2_THINK_CANONICAL_TEMPLATE,
         template_reason=_LFM2_THINK_TEMPLATE_REASON,
         prompt_opens_reasoning=True,
+        # Typed lfm2 like every LFM bundle, but no tool path recorded: its prompt
+        # opens a think block, and a call trained after one has not been measured.
     ),
     ModelRules(
         family="gemma3-text-unidentified",
@@ -2737,6 +2834,14 @@ _NO_FORMAT = (
 )
 
 
+_UNMEASURED_TEMPLATE = (
+    "litetune records {family}'s tool path only for the checkpoints whose own chat template is, "
+    "byte for byte, one it was measured with, and this one's is not: the call format training "
+    "would write and the prompt it would render are unmeasured for it. Supply each row's "
+    "completion text instead, which is trained exactly as written"
+)
+
+
 def wire_format_for(model: str) -> WireFormat:
     """The spelling this family's calls use, with the reason it was recorded."""
     rules = identify(model)
@@ -2745,6 +2850,10 @@ def wire_format_for(model: str) -> WireFormat:
     if rules.wire_format is None:
         return WireFormat(
             family=rules.family, name=None, reason=_NO_FORMAT.format(family=rules.family)
+        )
+    if not rules.claims_tool_path(model):
+        return WireFormat(
+            family=rules.family, name=None, reason=_UNMEASURED_TEMPLATE.format(family=rules.family)
         )
     return WireFormat(family=rules.family, name=rules.wire_format, reason=rules.tool_path_reason)
 
@@ -2760,6 +2869,8 @@ def renders_declarations_for(model: str) -> tuple[bool, str]:
     rules = identify(model)
     if rules is None:
         return False, ""
+    if rules.wire_format is not None and not rules.claims_tool_path(model):
+        return False, _UNMEASURED_TEMPLATE.format(family=rules.family)
     return rules.renders_declarations, rules.tool_path_reason
 
 
@@ -2950,6 +3061,12 @@ def plan_export(
         if override is not None and override.value:
             reason = _METADATA_OVERRIDE_REASON if composes else _METADATA_OVERRIDE_OWN_REASON
             raise FlagRefused(f"{model}: litetune refuses {override.token!r}. {reason}")
+
+    if rules.bundle_model_type:
+        notes.append(
+            f"the bundle is typed {rules.bundle_model_type} after the export: "
+            f"{rules.bundle_model_type_reason}"
+        )
 
     recommendations: list[str] = []
     if rules.recommended_recipes and recipes:

@@ -110,19 +110,41 @@ def test_each_rule_offers_its_template_and_no_type_override(model):
     assert "<|startoftext|>" in reason
 
 
-def test_the_three_rules_differ_in_names_and_template_alone():
+def test_the_three_rules_differ_in_names_templates_and_tool_path_alone():
     rules = {r.family: r for r in models.RULES if r.family in LFM_FAMILIES}
     assert set(rules) == LFM_FAMILIES
     shared = {
         k: v
         for k, v in rules["lfm2.5"].as_dict().items()
-        if k not in ("family", "required_flags", "canonical_template", "prompt_opens_reasoning")
+        if k
+        not in (
+            "family",
+            "required_flags",
+            "canonical_template",
+            "prompt_opens_reasoning",
+            *TOOL_PATH_KEYS,
+        )
     }
     for family, rule in rules.items():
         mine = rule.as_dict()
         assert {k: mine[k] for k in shared} == shared, family
         assert rule.repack_guard and rule.patterns
+        # Every LFM bundle is typed lfm2; the tool path where it was measured, with
+        # the rule's own template (tests/test_lfm_tools.py).
+        assert rule.bundle_model_type == "lfm2", family
+        if rule.wire_format is not None:
+            assert rule.tool_path_template == rule.canonical_template, family
     assert len({r.canonical_template for r in rules.values()}) == 3
+    assert {f for f, r in rules.items() if r.wire_format} == {"lfm2.5", "lfm2"}
+
+
+TOOL_PATH_KEYS = (
+    "renders_declarations",
+    "wire_format",
+    "tool_path_reason",
+    "tool_path_template",
+    "tool_path_patterns",
+)
 
 
 # ---------------------------------------------------------------------------

@@ -141,10 +141,12 @@ def _run(
     tmp_path: Path,
     monkeypatch,
     tokenizers: frozenset[str] | Exception = frozenset({"SP_Tokenizer"}),
+    model_type: str | None | Exception = None,
     **spec_extra,
 ) -> tuple[int, Path]:
     """Run the real script against a fake runtime; `tokenizers` is what the
-    bundle's header is read to carry, or what reading it raises."""
+    bundle's header is read to carry, or what reading it raises; `model_type`
+    the same for its LlmMetadata's model type."""
     fake = _fake_litert_lm(runtime)
     monkeypatch.setitem(sys.modules, "litert_lm", fake)
     monkeypatch.setitem(sys.modules, "litert_lm.interfaces", fake.interfaces)
@@ -174,7 +176,13 @@ def _run(
             raise tokenizers
         return set(tokenizers)
 
+    def read_type(path):
+        if isinstance(model_type, Exception):
+            raise model_type
+        return model_type
+
     script["tokenizer_sections"] = read_header
+    script["bundle_model_type"] = read_type
     code = script["main"]()
     return code, out
 
@@ -278,6 +286,142 @@ def test_a_header_that_cannot_be_read_does_not_pass_as_grammar_on(tmp_path, monk
 
     assert code == SCRIPT["CREATE_REFUSED"]
     assert "OSError: truncated" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "tokenizers", [frozenset({"SP_Tokenizer"}), frozenset({"HF_Tokenizer_Zlib"})]
+)
+def test_the_grammar_mode_is_refused_on_a_bundle_typed_lfm2(
+    tokenizers, tmp_path, monkeypatch, capsys
+):
+    """LiteRT-LM v0.20's LFM2 reader refuses a conversation with constrained decoding
+    on; later builds decode without a grammar. Said as that, whatever the tokenizer,
+    before any conversation."""
+    runtime = FakeRuntime(replies=[_reply("set_colour", {})])
+
+    code, out = _run(
+        runtime, tmp_path, monkeypatch, tokenizers=tokenizers, model_type="lfm2", constrained=True
+    )
+
+    assert code == SCRIPT["CREATE_REFUSED"]
+    assert not out.exists()
+    assert runtime.conversations == []
+    err = capsys.readouterr().err
+    assert "the bundle is typed lfm2" in err
+    assert "SentencePiece" not in err
+
+
+@pytest.mark.parametrize("carried", ["generic_model", None, OSError("truncated")])
+def test_a_bundle_not_typed_as_its_family_needs_is_not_measured(
+    carried, tmp_path, monkeypatch, capsys
+):
+    """Typed otherwise, LFM's runtime reader hands every call back as text, and the
+    rows would read as a model that never called a tool. Refused before any
+    conversation; a spec that names no type checks none (every other test here)."""
+    runtime = FakeRuntime(replies=[_reply("set_colour", {})])
+
+    code, out = _run_needing(runtime, tmp_path, monkeypatch, carried)
+
+    assert code == SCRIPT["WRONG_TYPE"]
+    assert not out.exists()
+    assert runtime.conversations == []
+    assert "where this family needs lfm2" in capsys.readouterr().err
+
+
+def _run_needing(runtime, tmp_path, monkeypatch, carried):
+    """`_run` with the spec naming lfm2 as the type the family needs."""
+    fake = _fake_litert_lm(runtime)
+    monkeypatch.setitem(sys.modules, "litert_lm", fake)
+    monkeypatch.setitem(sys.modules, "litert_lm.interfaces", fake.interfaces)
+    out = tmp_path / "rows-needing.json"
+    spec_path = tmp_path / "spec-needing.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "model": "bundle.litertlm",
+                "prompts": ["make it red"],
+                "tools": TOOLS,
+                "max_tokens": 64,
+                "constrained": False,
+                "cache_dir": None,
+                "out": str(out),
+                "log": str(tmp_path / "runtime.log"),
+                "mark": "litetune-test",
+                "log_read_from": None,
+                "model_type": "lfm2",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["toolpath.py", str(spec_path)])
+    script = _exec(_TOOL_PATH_SCRIPT, "toolpath_script_under_test")
+
+    def read_type(path):
+        if isinstance(carried, Exception):
+            raise carried
+        return carried
+
+    script["tokenizer_sections"] = lambda path: {"SP_Tokenizer"}
+    script["bundle_model_type"] = read_type
+    return script["main"](), out
+
+
+def test_a_bundle_typed_as_its_family_needs_is_measured(tmp_path, monkeypatch):
+    runtime = FakeRuntime(replies=[_reply("set_colour", {})])
+
+    code, out = _run_needing(runtime, tmp_path, monkeypatch, "lfm2")
+
+    assert code == 0 and out.exists()
+
+
+def test_the_builders_api_missing_ends_the_run_rather_than_declining_the_grammar(
+    tmp_path, monkeypatch
+):
+    """Every family's grammar-on mode would otherwise read as the runtime's refusal."""
+    runtime = FakeRuntime(replies=[_reply("set_colour", {})])
+
+    with pytest.raises(ImportError):
+        _run(runtime, tmp_path, monkeypatch, model_type=ImportError("no proto"), constrained=True)
+
+
+def test_a_reason_keeps_no_antlr_line_that_quotes_the_model():
+    reason_of = _exec(_TOOL_PATH_SCRIPT, "toolpath_script_under_test")["reason_of"]
+    log = (
+        "E0918 12:00:00.000000 4242 conversation.cc:552] INTERNAL: y\n"
+        "line 1:12 no viable alternative at input 'privateText'\n"
+    )
+
+    assert reason_of(log, True, "failed with status INTERNAL (13): y") == ("other", "INTERNAL: y")
+
+
+def test_the_grammar_off_mode_runs_on_a_bundle_typed_lfm2(tmp_path, monkeypatch):
+    runtime = FakeRuntime(replies=[_reply("set_colour", {})])
+
+    code, out = _run(runtime, tmp_path, monkeypatch, model_type="lfm2", constrained=False)
+
+    assert code == 0 and out.exists()
+
+
+@pytest.mark.parametrize("model_type", ["generic_model", "function_gemma", None])
+def test_another_model_type_leaves_the_grammar_to_the_tokenizer(model_type, tmp_path, monkeypatch):
+    runtime = FakeRuntime(replies=[_reply("set_colour", {})])
+
+    code, out = _run(runtime, tmp_path, monkeypatch, model_type=model_type, constrained=True)
+
+    assert code == 0 and out.exists()
+
+
+def test_a_model_type_that_cannot_be_read_does_not_pass_as_grammar_on(
+    tmp_path, monkeypatch, capsys
+):
+    runtime = FakeRuntime(replies=[_reply("set_colour", {})])
+
+    code, _ = _run(
+        runtime, tmp_path, monkeypatch, model_type=OSError("truncated"), constrained=True
+    )
+
+    assert code == SCRIPT["CREATE_REFUSED"]
+    assert "could not read the bundle's model type (OSError: truncated)" in capsys.readouterr().err
 
 
 # -- what it writes ----------------------------------------------------------
@@ -451,6 +595,47 @@ def test_a_reply_the_runtime_refused_carries_the_kind_of_reason_from_its_log(tmp
     # Anything else in the runtime's own words, without absl's prefix.
     assert rows[3]["error"] == "Failed to send message: INTERNAL: something else"
     assert all(row["calls"] == [] for row in rows[1:])
+
+
+def test_a_reply_refused_with_its_reason_in_the_exception_alone_is_scored_as_parse(
+    tmp_path, monkeypatch
+):
+    """The script hands `reason_of` the exception, and keeps none of it."""
+    raised = RuntimeError(
+        "litert_lm_conversation_send_message failed with status INVALID_ARGUMENT (3): Failed "
+        "to parse tool calls from code block: [secret_tool(x=Bella Ristorante)]"
+    )
+    runtime = FakeRuntime(
+        replies=[raised], logs={0: "line 1:12 no viable alternative at input 'x'\n"}
+    )
+
+    code, out = _run(runtime, tmp_path, monkeypatch)
+
+    assert code == 0
+    (row,) = _rows_written(out)
+    assert row["kind"] == "parse"
+    assert "secret_tool" not in json.dumps(row)
+
+
+def test_a_parse_failure_said_only_in_the_exception_is_a_parse_failure():
+    """LiteRT-LM 0.20.0's LFM2 reader: the log holds only the ANTLR parser's line,
+    which quotes the model; the binding's exception carries the status. Read for
+    the kind, and neither is kept."""
+    reason_of = _exec(_TOOL_PATH_SCRIPT, "toolpath_script_under_test")["reason_of"]
+    raised = (
+        "litert_lm_conversation_send_message failed with status INVALID_ARGUMENT (3): Failed "
+        "to parse tool calls from code block: [show_map(query=Ristorante Bella)]"
+    )
+
+    kind, reason = reason_of(
+        "line 1:12 no viable alternative at input 'RistoranteBella'\n", True, raised
+    )
+
+    assert kind == "parse"
+    assert "Ristorante" not in reason
+    too_long = "failed with status INVALID_ARGUMENT (3): Input token ids are too long. 4101 >= 4096"
+    assert reason_of("", True, too_long)[0] == "too_long"
+    assert reason_of("", True, "failed with status INTERNAL (13): arena")[0] == "other"
 
 
 @pytest.mark.parametrize(
@@ -2147,6 +2332,129 @@ def test_the_real_header_read_decides_the_grammar_mode(monkeypatch, sections, re
     assert (reason is not None) is refused
 
 
+def _fake_builder_with_metadata(monkeypatch, tmp_path, sections: list[tuple[str, bytes]]):
+    """A litert_lm_builder whose header lists these sections, each over its bytes in
+    one file, and whose LlmMetadata reads JSON: `{"llm_model_type": {"<case>": {}}}`."""
+    path = tmp_path / "bundle.litertlm"
+    blob, spans = b"", []
+    for _, data in sections:
+        spans.append((len(blob), len(blob) + len(data)))
+        blob += data
+    path.write_bytes(blob)
+    names = {i: n for i, n in enumerate(sorted({n for n, _ in sections}))}
+    codes = {n: i for i, n in names.items()}
+
+    class _Section:
+        def __init__(self, code, span):
+            self.code, self.span = code, span
+
+        def DataType(self):  # noqa: N802 -- the flatbuffer's spelling
+            return self.code
+
+        def BeginOffset(self):  # noqa: N802
+            return self.span[0]
+
+        def EndOffset(self):  # noqa: N802
+            return self.span[1]
+
+    class _Sections:
+        def __init__(self):
+            self.items = [
+                _Section(codes[n], span) for (n, _), span in zip(sections, spans, strict=True)
+            ] + [_Section(99, (0, 0))]
+
+        def ObjectsLength(self):  # noqa: N802
+            return len(self.items)
+
+        def Objects(self, i):  # noqa: N802
+            return self.items[i]
+
+    def to_string(code):
+        if code not in names:
+            raise ValueError(f"Unknown AnySectionDataType value: {code}")
+        return names[code]
+
+    class _Oneof:
+        def __init__(self, fields):
+            self.fields = fields
+
+        def WhichOneof(self, group):  # noqa: N802
+            return next(iter(self.fields), None)
+
+    class LlmMetadata:
+        def __init__(self):
+            self.fields = {}
+
+        def ParseFromString(self, data):  # noqa: N802
+            self.fields = json.loads(data)
+
+        def HasField(self, name):  # noqa: N802
+            return name in self.fields
+
+        @property
+        def llm_model_type(self):
+            return _Oneof(self.fields.get("llm_model_type", {}))
+
+    core = types.SimpleNamespace(any_section_data_type_to_string=to_string)
+    peek = types.SimpleNamespace(
+        read_litertlm_header=lambda p, out: types.SimpleNamespace(SectionMetadata=_Sections)
+    )
+    proto = types.SimpleNamespace(llm_metadata_pb2=types.SimpleNamespace(LlmMetadata=LlmMetadata))
+    package = types.ModuleType("litert_lm_builder")
+    setattr(package, "litertlm_core", core)  # noqa: B010 -- a stand-in module
+    setattr(package, "litertlm_peek", peek)  # noqa: B010
+    for name, module in (
+        ("litert_lm_builder", package),
+        ("litert_lm_builder.litertlm_core", core),
+        ("litert_lm_builder.litertlm_peek", peek),
+        ("litert_lm_builder.runtime", types.SimpleNamespace(proto=proto)),
+        ("litert_lm_builder.runtime.proto", proto),
+        ("litert_lm_builder.runtime.proto.llm_metadata_pb2", proto.llm_metadata_pb2),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("metadata", "case"),
+    [
+        ({"llm_model_type": {"lfm2": {}}}, "lfm2"),
+        ({"llm_model_type": {"generic_model": {}}}, "generic_model"),
+        ({}, None),
+    ],
+)
+def test_the_real_header_read_finds_the_model_type(monkeypatch, tmp_path, metadata, case):
+    """Read past a section before it, at the LlmMetadata section's own offsets."""
+    path = _fake_builder_with_metadata(
+        monkeypatch,
+        tmp_path,
+        [("SP_Tokenizer", b"tokenizer bytes"), ("LlmMetadataProto", json.dumps(metadata).encode())],
+    )
+    script = _exec(_TOOL_PATH_SCRIPT, "toolpath_type_read")
+
+    assert script["bundle_model_type"](str(path)) == case
+    refused = script["grammar_refusal"]({"constrained": True, "model": str(path)})
+    assert (refused is not None and "typed lfm2" in refused) is (case == "lfm2")
+
+
+def test_a_metadata_section_past_the_end_of_the_file_is_not_read(monkeypatch, tmp_path):
+    path = _fake_builder_with_metadata(
+        monkeypatch, tmp_path, [("LlmMetadataProto", b'{"llm_model_type": {"lfm2": {}}}')]
+    )
+    path.write_bytes(path.read_bytes()[:5])
+    script = _exec(_TOOL_PATH_SCRIPT, "toolpath_type_read")
+
+    with pytest.raises(ValueError, match="of a 5-byte file"):
+        script["bundle_model_type"](str(path))
+
+
+def test_a_bundle_with_no_metadata_section_has_no_model_type(monkeypatch, tmp_path):
+    path = _fake_builder_with_metadata(monkeypatch, tmp_path, [("SP_Tokenizer", b"t")])
+    script = _exec(_TOOL_PATH_SCRIPT, "toolpath_type_read")
+
+    assert script["bundle_model_type"](str(path)) is None
+
+
 def test_modes_that_ran_different_runtimes_are_not_given_one(tmp_path):
     """Found in review: the backend kept the last mode's runtime and the first
     mode's CPU and published both modes' scores under that pair. Two processes
@@ -2624,3 +2932,17 @@ def test_a_gemma4_reference_is_read_at_gemma4s_markers_through_verify(tmp_path):
 
     assert result.manifest["quality"]["reference"]["exact_match"]["value"] == pytest.approx(1.0)
     assert result.manifest["tool_path"]["reference"]["no_reply"] == 0
+
+
+@pytest.mark.parametrize("model_type", ["lfm2", None])
+def test_the_bundle_type_the_family_needs_reaches_every_run(model_type, tmp_path):
+    """The script refuses a bundle typed otherwise only if it is told the type."""
+    rows_ = labelled_rows(4)
+    env = CannedEnv(by_mode={"constrained": _rows(rows_, 4), "unconstrained": _rows(rows_, 4)})
+    backend = ToolPathBackend(
+        model=tmp_path / "m.litertlm", declarations=DECLS, env=env, model_type=model_type
+    )
+
+    backend.generate([r["prompt"] for r in rows_])
+
+    assert [spec["model_type"] for spec in env.specs] == [model_type, model_type]

@@ -406,6 +406,16 @@ rendering of a conversation a prefix of the next; LFM2.5-230M's own writes a str
 argument unescaped and a list argument Python-style; LFM2.5-1.2B-JP's and
 -1.2B-JP-202606's write no tool calls at all.
 
+**Tool calls through the runtime.** Every LFM bundle is typed `lfm2`, which
+`convert litertlm` writes after the export because the exporter litetune pins
+types it `generic_model`; LiteRT-LM reads an LFM model's calls only in a bundle
+typed `lfm2`. That type has no grammar: on LiteRT-LM 0.20 a conversation with
+constrained decoding on is refused, so an app that turns it on gets no
+conversation. The tool path is recorded for LFM2.5-350M and LFM2-700M, which were
+measured, and the four checkpoints that ship one of their chat templates byte for
+byte; LFM2.5-230M, -1.2B-JP, -1.2B-JP-202606 and -2.6B record no call format
+([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
+
 **LFM2.5-2.6B at four bits does not load.** Its `dynamic_wi4b32_afp32` bundle, what
 `--recipe int4` builds now, and its `dynamic_wi4b32_emb8_afp32` bundle, what it built
 before the embedding table went to int4, rounded to nearest and with GPTQ, were each
