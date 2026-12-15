@@ -896,7 +896,7 @@ def test_every_other_familys_rule_reads_as_on_main():
             # Qwen 3.5 and Granite 4.2, whose tool path carries the rule's template and a
             # call config; Granite 4.2 also hands its template enable_thinking.
             thinking = {"enable_thinking"} if rules.enable_thinking is not None else set()
-            tool_keys = {"tool_path_template", "bundle_call_config"}
+            tool_keys = {"tool_path_template", "bundle_call_config", "tool_path_model_type"}
             if rules.bundle_stop_tokens:
                 tool_keys.add("bundle_stop_tokens")
             assert keys == MAIN_RULE_KEYS | tool_keys | thinking, rules.family

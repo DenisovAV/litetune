@@ -1301,13 +1301,14 @@ def test_the_path_is_chosen_from_the_model_and_the_declarations(tmp_path):
 @pytest.mark.parametrize(
     "reference, mode",
     [
-        ("Qwen/Qwen3.5-0.8B", PromptMode.RUNTIME_RENDERED),
+        ("Qwen/Qwen3.5-4B", PromptMode.RUNTIME_RENDERED),
         (FUNCTIONGEMMA, PromptMode.PRERENDERED),
     ],
 )
 def test_a_family_or_a_mode_with_no_tool_path_stays_on_the_text_path(tmp_path, reference, mode):
     """Two different reasons, and neither is a preference: litetune records no
-    tool channel for Qwen 3.5, and a pre-rendered prompt routes the runtime past
+    tool channel for Qwen3.5-4B, whose chat template is not the measured 0.8B's, and a
+    pre-rendered prompt routes the runtime past
     the conversation the tool path needs."""
     request = VerifyRequest(
         model=tmp_path / "m.litertlm",
@@ -1478,7 +1479,7 @@ def test_declarations_reach_the_reference_and_the_rendering_check_only_on_the_to
     assert tool_path.reference.declarations == DECLS
     assert tool_path.rendering.declarations == DECLS
 
-    text_path = build_backends(request("Qwen/Qwen3.5-0.8B"), declarations=DECLS)
+    text_path = build_backends(request("Qwen/Qwen3.5-4B"), declarations=DECLS)
     assert text_path.reference.declarations is None
     assert text_path.rendering.declarations is None
 

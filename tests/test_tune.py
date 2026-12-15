@@ -3942,7 +3942,7 @@ def test_that_refusal_does_not_fire_on_a_family_with_no_tool_channel(
     )
 
     result = run_tune(
-        request_for(model="Qwen/Qwen3.5-0.8B", data=data, prompt_mode=PromptMode.RUNTIME_RENDERED)
+        request_for(model="Qwen/Qwen3.5-4B", data=data, prompt_mode=PromptMode.RUNTIME_RENDERED)
     )
 
     failed = [c for c in result.checks.checks if c.outcome is Outcome.FAILED]
@@ -4171,7 +4171,7 @@ def test_declarations_for_a_family_litetune_records_no_tool_channel_for_are_refu
 
     result = run_tune(
         request_for(
-            model="Qwen/Qwen3.5-0.8B",
+            model="Qwen/Qwen3.5-4B",
             data=data,
             prompt_mode=PromptMode.RUNTIME_RENDERED,
             declarations=declarations,

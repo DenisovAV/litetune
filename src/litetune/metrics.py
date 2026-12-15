@@ -1119,7 +1119,7 @@ def string_parameter(tools: Sequence[Any], function: str, key: str) -> bool:
 _NLOHMANN_INT = (-(2**63), 2**64)
 
 
-def json_value(text: str) -> tuple[bool, Any]:
+def nlohmann_json_value(text: str) -> tuple[bool, Any]:
     """(read, value): `text` as nlohmann's `json::parse` reads it, without exceptions.
 
     `parse_constant` refuses `NaN` and `Infinity`, which nlohmann does not read.
@@ -1186,7 +1186,7 @@ def _regex_calls(block: str, fmt: CallFormat, tools: Sequence[Any] | None) -> li
     whitespace stripped, and in its arguments every match of
     `fmt.argument_regex`, the key stripped the same way. A value is the text the
     pattern captured where `string_parameter` says so, else what nlohmann reads
-    of it as JSON (`json_value`), else that text again. A key given twice keeps
+    of it as JSON (`nlohmann_json_value`), else that text again. A key given twice keeps
     its last value. A block with no match at all fails the reply. Text around
     and between the matches is not read.
     """
@@ -1208,7 +1208,7 @@ def _regex_calls(block: str, fmt: CallFormat, tools: Sequence[Any] | None) -> li
             if string_parameter(tools, name, key):
                 values[key] = text
                 continue
-            read, value = json_value(text)
+            read, value = nlohmann_json_value(text)
             values[key] = value if read else text
         calls.append(ToolCall(name=name, args=values))
     return calls or None

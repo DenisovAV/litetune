@@ -43,7 +43,7 @@ from litetune.export import ExportRequest
 from litetune.metrics import (
     QWEN35_CALLS,
     ToolCall,
-    json_value,
+    nlohmann_json_value,
     python_regex,
     runtime_calls,
     string_parameter,
@@ -564,17 +564,17 @@ def test_text_after_the_call_is_the_replys():
 
 
 def test_json_value_reads_as_nlohmann_reads():
-    assert json_value(" [1, 2.5, true] ") == (True, [1, 2.5, True])
-    assert json_value("Infinity") == (False, None)
-    assert json_value("-Infinity") == (False, None)
-    assert json_value('{"a": "\\udc00"}') == (False, None)
-    assert json_value('{"\\udc00": 1}') == (False, None)
-    assert json_value('[["\\ud800"]]') == (False, None)
-    assert json_value('{"a": [1e999]}') == (False, None)
-    assert json_value("1" * 400) == (False, None)
-    assert json_value("1" * 300) == (True, float("1" * 300))
-    assert json_value(str(2**63)) == (True, 2**63)
-    assert json_value(str(-(2**63))) == (True, -(2**63))
+    assert nlohmann_json_value(" [1, 2.5, true] ") == (True, [1, 2.5, True])
+    assert nlohmann_json_value("Infinity") == (False, None)
+    assert nlohmann_json_value("-Infinity") == (False, None)
+    assert nlohmann_json_value('{"a": "\\udc00"}') == (False, None)
+    assert nlohmann_json_value('{"\\udc00": 1}') == (False, None)
+    assert nlohmann_json_value('[["\\ud800"]]') == (False, None)
+    assert nlohmann_json_value('{"a": [1e999]}') == (False, None)
+    assert nlohmann_json_value("1" * 400) == (False, None)
+    assert nlohmann_json_value("1" * 300) == (True, float("1" * 300))
+    assert nlohmann_json_value(str(2**63)) == (True, 2**63)
+    assert nlohmann_json_value(str(-(2**63))) == (True, -(2**63))
 
 
 # -- prepare's writer -------------------------------------------------------------------
@@ -910,7 +910,7 @@ def _run(
     monkeypatch,
     runtime: FakeRuntime,
     carried: Any = None,
-    model_type: str | None = "generic_model",
+    carried_type: str | None = "generic_model",
     **spec: Any,
 ) -> tuple[int, Path, dict]:
     """The tool-path script against a fake runtime; `carried` is the bundle's config, or
@@ -960,7 +960,7 @@ def _run(
         return carried
 
     script["bundle_call_config"] = read_config
-    script["bundle_model_type"] = lambda path: model_type
+    script["bundle_model_type"] = lambda path: carried_type
     script["tokenizer_sections"] = lambda path: {"HF_Tokenizer_Zlib"}
     return script["main"](), out, opened
 
@@ -1251,7 +1251,7 @@ def test_verify_takes_the_tool_path_for_qwen35_with_declarations(tmp_path):
     assert chosen and "qwen-3.5" in why
     assert isinstance(backend, ToolPathBackend)
     assert backend.call_config == "qwen35"
-    assert backend.model_type is None
+    assert backend.model_type == "generic_model"
     assert backend.engine_per_prompt_reason == models.identify(QWEN35).engine_per_prompt_reason
     described = backend.describe()
     assert described["engine_per_prompt"] is True
@@ -1349,15 +1349,23 @@ def test_the_bundles_template_writes_a_null_of_the_history_as_none(tmp_path):
 def test_a_bundle_carrying_the_config_but_typed_otherwise_is_not_measured(
     typed, tmp_path, monkeypatch, capsys
 ):
-    """The config is read only in a bundle typed generic_model."""
+    """The config is read only in a bundle typed generic_model, the type the rule names
+    (`ModelRules.tool_path_model_type`), which the script holds the bundle to."""
+    from litetune.toolpath import _script
+
     runtime = FakeRuntime(replies=[_reply("set_colour", {})])
 
     code, out, _ = _run(
-        tmp_path, monkeypatch, runtime, carried=dict(LITERT_LM_CONFIG), model_type=typed
+        tmp_path,
+        monkeypatch,
+        runtime,
+        carried=dict(LITERT_LM_CONFIG),
+        carried_type=typed,
+        model_type="generic_model",
     )
 
-    assert code == 7 and not out.exists()
-    assert f"typed {typed or 'nothing'}" in capsys.readouterr().err
+    assert code == _script()["WRONG_TYPE"] and not out.exists()
+    assert "this family needs generic_model" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("value", [[2**53 + 1], {"k": [2**64 + 1]}, {"k": -(2**63) - 1}])
@@ -1376,7 +1384,7 @@ def test_a_call_cut_off_before_its_end_fence_is_text():
 
 
 def test_a_surrogate_pair_escape_reads_as_its_character():
-    assert json_value('"\\ud83d\\ude00"') == (True, "\U0001f600")
+    assert nlohmann_json_value('"\\ud83d\\ude00"') == (True, "\U0001f600")
 
 
 def _repack_helpers(monkeypatch) -> dict:
