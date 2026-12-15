@@ -2023,7 +2023,8 @@ _BOLT_TEMPLATE_LIMITATION = (
     "tool calls rather than after: a bundle of a checkpoint trained with tool declarations "
     f"carries {BOLT_TOOL_TEMPLATE}, which writes it before as well, and every other bundle the "
     "litert-community template, which writes it after. verify's rendering check compares the "
-    "bundle's template with the checkpoint's own on your rows"
+    "bundle's template with the checkpoint's own on your rows' prompts, a user turn and the "
+    "declarations; the turns after a call are not among them"
 )
 
 # The same runtime facts as `_GEMMA4_TOOL_PATH_REASON`: Bolt's bundle is typed

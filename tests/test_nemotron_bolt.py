@@ -224,7 +224,10 @@ _RECORDED = json.loads(RENDERINGS.read_text(encoding="utf-8"))
 # a model message's text with its calls, and a system message ahead of the
 # declarations. Every other case renders alike through it.
 TEXT_BEFORE_CALLS = {c["name"] for c in _RECORDED["cases"] if "text before a call" in c["name"]}
-SYSTEM_AND_DECLARATIONS = {"runtime system message and declarations"}
+SYSTEM_AND_DECLARATIONS = {
+    "runtime system message and declarations",
+    "runtime thinking, system message and declarations",
+}
 
 
 def _cases(names=None):
@@ -239,8 +242,15 @@ def _bundle(name: str = models.BOLT_TOOL_TEMPLATE) -> str:
     return models.canonical_template_text(name)
 
 
-def _served(template: str, case: dict) -> str:
+def _context(case: dict) -> dict:
     context = {} if case["tools"] is None else {"tools": case["tools"]}
+    if case.get("enable_thinking"):
+        context["enable_thinking"] = True
+    return context
+
+
+def _served(template: str, case: dict) -> str:
+    context = _context(case)
     return minijinja_render(
         template,
         case["runtime_messages"],
@@ -253,7 +263,7 @@ def _jinja2(source: str, case: dict) -> str:
     env = ImmutableSandboxedEnvironment(
         trim_blocks=True, lstrip_blocks=True, extensions=[loopcontrols]
     )
-    context = {} if case["tools"] is None else {"tools": case["tools"]}
+    context = _context(case)
     return env.from_string(source).render(
         messages=case["messages"],
         bos_token=case["bos_token"],
@@ -270,7 +280,7 @@ def test_the_renderings_are_of_the_template_the_checkpoints_ship():
     # The runtime cases go through calls, responses and the turns after them.
     names = {c["name"] for c in _RECORDED["cases"]}
     assert {"runtime call, response as a mapping", "runtime text before a call"} <= names
-    assert len(TEXT_BEFORE_CALLS) == 3
+    assert len(TEXT_BEFORE_CALLS) == 4
 
 
 @pytest.mark.parametrize("case", _cases())
