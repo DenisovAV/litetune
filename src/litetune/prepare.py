@@ -111,14 +111,17 @@ from litetune.metrics import (
     ESCAPE_SPELLINGS,
     FUNCTIONGEMMA_CALLS,
     GEMMA4_CALLS,
+    JSON_DEPTH,
     LFM2_CALLS,
     NAME_RULE,
     PYTHON_NAME_RULE,
+    QWEN3_CALLS,
     CallFormat,
     Proportion,
     ToolCall,
     Unavailable,
     call_format,
+    json_depth,
     python_name,
     read_row_target,
     readable_name,
@@ -419,13 +422,15 @@ class TokenCountUnavailable(RuntimeError):
 def render_call(call: ToolCall, wire: str | None = None) -> str:
     """Render a target back into a family's wire format, FunctionGemma's where none is named.
 
-    `wire` is the family's recorded call format (`metrics.CALL_FORMATS`). The body
-    is one language for every format the runtime parses with its `fc` syntax;
-    what a format changes is the markers around the call and the escape around a
-    string -- FunctionGemma's `<start_function_call>` and `<escape>`, Gemma 4's
-    `<|tool_call>` and `<|"|>`, which its chat template writes a call in. The
-    rules below were measured on FunctionGemma; what the runtime's parser reads
-    back holds for both, since Gemma 4's replies go through the same `fc` parser
+    `wire` is the family's recorded call format (`metrics.CALL_FORMATS`). A format
+    the runtime parses with its `json` syntax -- Qwen's -- is written by
+    `_render_json_call`, and what follows is about the `fc` syntax. Its body is
+    one language for every format; what a format changes is the markers around
+    the call and the escape around a string -- FunctionGemma's
+    `<start_function_call>` and `<escape>`, Gemma 4's `<|tool_call>` and
+    `<|"|>`, which its chat template writes a call in. The rules below were
+    measured on FunctionGemma; what the runtime's parser reads back holds for
+    both, since Gemma 4's replies go through the same `fc` parser
     (`gemma4_data_processor.cc`), while the grammar's hold on argument order has
     been measured on FunctionGemma alone. LFM2's runtime reads another syntax,
     `python`, which `_render_python_call` writes.
@@ -480,6 +485,8 @@ def render_call(call: ToolCall, wire: str | None = None) -> str:
     fmt = call_format(wire)
     if fmt.syntax == "python":
         return _render_python_call(call, fmt)
+    if fmt.syntax == "json":
+        return _render_json_call(call, fmt)
     if fmt.syntax != "fc":
         # A format whose block is another language needs a writer of its own here.
         raise ValueError(
@@ -493,6 +500,92 @@ def render_call(call: ToolCall, wire: str | None = None) -> str:
         )
     body = ",".join(_render_argument(key, call.raw[key], fmt) for key in declared_order(call.args))
     return f"{fmt.start}call:{call.name}{{{body}}}{fmt.end}"
+
+
+def _render_json_call(call: ToolCall, fmt: CallFormat) -> str:
+    """A call in a `json` format, as the family's chat template writes one in a conversation.
+
+    Qwen 3's and Qwen 2.5's own templates, and LiteRT-LM's Qwen 3 template, write an
+    assistant's call as `<tool_call>\n{"name": "` + the name + `", "arguments": ` + the
+    arguments `| tojson` + `}\n</tool_call>` (tests/fixtures/qwen3-0.6b-c1899de.chat_template
+    .jinja, qwen2.5-0.5b-instruct-7ae5576; templates/litert-lm-v0.18.0-qwen3.jinja), so a completion
+    is that text: `tune` checks it against the template (`call_terminator`) and trains what the
+    template puts after it. transformers' `tojson` is `json.dumps` with `ensure_ascii=False`
+    and its default separators, and keeps the order it is given; so are the arguments here, in
+    the order the row gives them -- the runtime's JSON parser reads any order, and there is no
+    grammar to hold one (`metrics.QWEN3_CALLS`).
+
+    Only what the runtime's parser hands back as written is written (`json_parser.rs`,
+    `parsers.rs`, LiteRT-LM v0.20.2): a name the template writes between quotes unescaped is
+    refused when JSON would escape it, an empty one because the parser refuses it, a number
+    that is not finite because JSON has none, an integer a double does not hold because the web
+    binding reads every number as one, and a string or key holding `control_text`.
+    """
+    name = call.name
+    if not name or json.dumps(name, ensure_ascii=False) != f'"{name}"':
+        raise ValueError(
+            f"the tool name {name!r} is one the chat template cannot write in a call: it writes "
+            "the name between quotes as it is, unescaped, and the runtime's JSON parser refuses "
+            "an empty name, so no call to it can come back under that name"
+        )
+    _check_json_value("the tool name", name, fmt)
+    _check_json_value("the arguments", call.raw, fmt)
+    if 1 + json_depth(call.raw) > JSON_DEPTH:
+        raise ValueError(
+            f"the arguments nest {json_depth(call.raw)} arrays or objects deep, and the call "
+            f"around them one more: the runtime's JSON parser reads {JSON_DEPTH} at most "
+            "(serde_json's recursion limit), so the call would be refused"
+        )
+    arguments = json.dumps(call.raw, ensure_ascii=False)
+    return f'{fmt.start}\n{{"name": "{name}", "arguments": {arguments}}}\n{fmt.end}'
+
+
+def _check_json_value(where: str, value: Any, fmt: CallFormat) -> None:
+    """Raise `ValueError` for anything in `value` the runtime would not hand back as written."""
+    if isinstance(value, str):
+        control = control_text(fmt.name)
+        held = [text for text in control if text in value]
+        if held:
+            raise ValueError(
+                f"{where} contain {held[0]!r}, which does not survive inside a string: "
+                f"{control[held[0]]}, so the call would be cut there and the rest read as "
+                "something else"
+            )
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                f"{where} carry text that is not valid Unicode ({exc.reason}), a lone surrogate, "
+                "which the runtime's JSON parser refuses"
+            ) from exc
+    elif isinstance(value, bool) or value is None:
+        return
+    elif isinstance(value, int):
+        try:
+            exact = float(value) == value
+        except OverflowError:
+            exact = False
+        if not exact:
+            raise ValueError(
+                f"{where} hold {value}, which a double cannot hold exactly, and LiteRT-LM's web "
+                "binding reads every number as a double (JSON.parse, litert-lm 0.18.0): a web "
+                "app would receive a different number than the one trained. Send it as a string"
+            )
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(
+                f"{where} hold {value}, which JSON has no number for and the runtime's JSON "
+                "parser refuses"
+            )
+    elif isinstance(value, list):
+        for item in value:
+            _check_json_value(where, item, fmt)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _check_json_value(where, key, fmt)
+            _check_json_value(where, item, fmt)
+    else:
+        raise ValueError(f"{where} hold a {type(value).__name__}, which JSON cannot carry")
 
 
 def _render_argument(key: str, value: Any, fmt: CallFormat) -> str:
@@ -605,10 +698,33 @@ LFM2_CONTROL_TEXT = {
     ),
 }
 
+# The same for Qwen's calls, which are JSON: a string is quoted and escaped, so no
+# escape ends one; the end-of-call marker, at which `parser_utils.cc` ends the block
+# before the JSON parser reads it; the two tokens Qwen/Qwen3-0.6B's generation_config.json
+# at c1899de and Qwen/Qwen2.5-0.5B-Instruct's at 7ae5576 declare as eos_token_id
+# [151645, 151643], `<|im_end|>` and `<|endoftext|>`, at which the reference's generation
+# stops; and `<|im_start|>`, which opens a turn. Their tokenizers read each of the three
+# as its special token wherever the text holds it.
+_STOPS_QWEN = (
+    "the tokenizer reads the text as that special token, an end of sequence in Qwen's "
+    "generation_config.json (eos_token_id [151645, 151643]), so the model would be trained "
+    "to stop there"
+)
+QWEN3_CONTROL_TEXT = {
+    QWEN3_CALLS.end: _ENDS_THE_BLOCK,
+    "<|im_start|>": (
+        "the tokenizer reads the text as Qwen's turn-opening special token, so the model "
+        "would be trained to open a turn inside a call"
+    ),
+    "<|im_end|>": _STOPS_QWEN,
+    "<|endoftext|>": _STOPS_QWEN,
+}
+
 _CONTROL_TEXT_BY_FORMAT = {
     FUNCTIONGEMMA_CALLS.name: CONTROL_TEXT,
     GEMMA4_CALLS.name: GEMMA4_CONTROL_TEXT,
     LFM2_CALLS.name: LFM2_CONTROL_TEXT,
+    QWEN3_CALLS.name: QWEN3_CONTROL_TEXT,
 }
 
 
@@ -623,7 +739,8 @@ def control_text_held(value: Any, wire: str | None = None) -> str | None:
     if isinstance(value, str):
         return next((text for text in control if text in value), None)
     if isinstance(value, dict):
-        value = list(value.values())
+        # The keys too: a JSON format writes them as text, quoted like any string.
+        value = [*value.keys(), *value.values()]
     if isinstance(value, list):
         return next((held for item in value if (held := control_text_held(item, wire))), None)
     return None

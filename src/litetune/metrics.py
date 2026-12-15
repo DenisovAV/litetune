@@ -99,13 +99,14 @@ class CallFormat:
     (`parser_utils.cc`, `ParseTextAndToolCalls`). `syntax` names the language of
     the block between them, as LiteRT-LM's `SyntaxType` does: `fc` is
     `ParseFcExpression`'s, read by `_whole_call`; `python` is
-    `ParsePythonExpression`'s, read by `_python_calls`; `prepare.render_call`
-    writes both. A family whose runtime reads another syntax (`json`, `regex`)
-    needs a reader of its own in `BLOCK_READERS`, and `prepare.render_call` a
-    writer for it, before a format naming it can be read or trained:
-    `render_call` refuses one it has none for. `escape` is what a string is
-    trained between: for `fc` one of `ESCAPE_SPELLINGS`, which its lexer reads
-    alike; for `python` the quote.
+    `ParsePythonExpression`'s, read by `_python_calls`; `json` is
+    `ParseJsonExpression`'s, read by `_json_calls`; `prepare.render_call` writes
+    all three. A family whose runtime reads another syntax (`regex`) needs a
+    reader of its own in `BLOCK_READERS`, and `prepare.render_call` a writer for
+    it, before a format naming it can be read or trained: `render_call` refuses
+    one it has none for. `escape` is what a string is trained between: for `fc`
+    one of `ESCAPE_SPELLINGS`, which its lexer reads alike; for `python` the
+    quote; a `json` string is quoted and escaped as JSON, so it has none.
     """
 
     name: str
@@ -129,6 +130,14 @@ FUNCTIONGEMMA_CALLS = CallFormat(
 # (litert-torch-nightly 0.10.0.dev20260926, `model_ext/gemma4/metadata_builder.py`),
 # and the checkpoint's own chat template writes a call in them.
 GEMMA4_CALLS = CallFormat(name="gemma4", start="<|tool_call>", end="<tool_call|>", escape='<|"|>')
+# Qwen 3 and Qwen 2.5: a bundle typed `qwen3` or `qwen2p5` gets `Qwen3DataProcessor`
+# (`model_data_processor_factory.cc`, LiteRT-LM v0.20.0 to v0.20.2), which cuts a reply at
+# `<tool_call>` and `</tool_call>` (`qwen3_data_processor_config.h`) and parses the block
+# with the `json` syntax (`qwen3_data_processor.cc`, `ToMessageImpl`; `json_parser.rs`). It
+# has no grammar (`toolpath.QWEN_NO_GRAMMAR`).
+QWEN3_CALLS = CallFormat(
+    name="qwen3", start="<tool_call>", end="</tool_call>", escape="", syntax="json"
+)
 
 # LFM2 and LFM2.5: `Lfm2DataProcessorConfig` (LiteRT-LM v0.20.0,
 # `lfm2_data_processor_config.h`) cuts a reply at `<|tool_call_start|>` and
@@ -143,7 +152,9 @@ LFM2_CALLS = CallFormat(
     name="lfm2", start="<|tool_call_start|>", end="<|tool_call_end|>", escape='"', syntax="python"
 )
 
-CALL_FORMATS = {fmt.name: fmt for fmt in (FUNCTIONGEMMA_CALLS, GEMMA4_CALLS, LFM2_CALLS)}
+CALL_FORMATS = {
+    fmt.name: fmt for fmt in (FUNCTIONGEMMA_CALLS, GEMMA4_CALLS, LFM2_CALLS, QWEN3_CALLS)
+}
 
 
 def call_format(name: str | None) -> CallFormat:
@@ -851,12 +862,112 @@ def _python_calls(block: str) -> list[ToolCall] | None:
         return None
 
 
+# The deepest nesting of arrays and objects `serde_json::from_str` reads: it starts with a
+# depth of 128, takes one per array or object it enters and refuses the text when that reaches
+# 0 ("recursion limit exceeded", `de.rs`, serde_json 1.0.142 to 1.0.151); LiteRT-LM builds it
+# without `unbounded_depth` (`Cargo.toml`, v0.20.2).
+JSON_DEPTH = 127
+
+
+def json_depth(value: Any) -> int:
+    """How deep `value`'s arrays and objects nest; 0 for a scalar."""
+    if isinstance(value, dict):
+        return 1 + max((json_depth(item) for item in value.values()), default=0)
+    if isinstance(value, list):
+        return 1 + max((json_depth(item) for item in value), default=0)
+    return 0
+
+
+# The integers `serde_json` hands over as integers: `parsers.rs` (`is_integer`, LiteRT-LM
+# v0.20.2) passes an i64 on as one and every other number as an f64.
+_I64 = (-(2**63), 2**63 - 1)
+
+
+class _NotJson(ValueError):
+    pass
+
+
+def _json_number(text: str) -> float:
+    """A JSON number with a fraction or an exponent, as `serde_json` reads it: an f64, and an
+    error where it does not fit one ("number out of range")."""
+    value = float(text)
+    if math.isinf(value):
+        raise _NotJson(text)
+    return value
+
+
+def _refuse_constant(text: str) -> Any:
+    """`NaN`, `Infinity` and `-Infinity`, which Python's reader takes and `serde_json` does
+    not."""
+    raise _NotJson(text)
+
+
+def _json_value(value: Any) -> Any:
+    """A parsed value as the runtime hands it over: an integer past an i64 as the f64
+    `serde_json` reads it as, one past an f64 refused ("number out of range"), and a string
+    holding a lone surrogate refused, as `serde_json` refuses one."""
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, int):
+        if _I64[0] <= value <= _I64[1]:
+            return value
+        try:
+            return float(value)
+        except OverflowError as exc:
+            raise _NotJson(str(value)[:40]) from exc
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise _NotJson(value) from exc
+        return value
+    if isinstance(value, list):
+        return [_json_value(item) for item in value]
+    if isinstance(value, dict):
+        return {_json_value(key): _json_value(item) for key, item in value.items()}
+    return value
+
+
+def _json_calls(block: str) -> list[ToolCall] | None:
+    """A `json` block as the runtime reads it (`json_parser.rs`, LiteRT-LM v0.20.0 to v0.20.2).
+
+    `serde_json::from_str` over the whole block -- JSON whitespace around the value, nothing
+    else -- then an array is its items and anything else one item. An item that is not an
+    object is skipped, so `[]` or a bare string is no call and no error. An object is a call:
+    its `name` a string that is not empty, its arguments `arguments`, or `args` where there is
+    no `arguments`, an object or absent (`{}`); otherwise the block fails, and with it the
+    reply (`return_error_on_parse_failure`). A key given twice keeps its last value, as
+    `serde_json`'s map and Python's `dict` both do.
+    """
+    try:
+        root = _json_value(
+            json.loads(block, parse_float=_json_number, parse_constant=_refuse_constant)
+        )
+    except (ValueError, RecursionError):
+        return None
+    if json_depth(root) > JSON_DEPTH:
+        return None
+    calls: list[ToolCall] = []
+    for item in root if isinstance(root, list) else [root]:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or not name:
+            return None
+        arguments = item["arguments"] if "arguments" in item else item.get("args", {})
+        if not isinstance(arguments, dict):
+            return None
+        calls.append(ToolCall(name=name, args=arguments))
+    return calls
+
+
 # How the runtime reads one block between a format's markers, by `CallFormat.syntax`: the
-# calls in it -- one for `fc`, any number for `python` -- or `None` where the runtime
-# refuses the reply.
+# calls in it -- one for `fc`, any number for `python` and `json` -- or `None` where the
+# runtime refuses the reply.
 BLOCK_READERS: dict[str, Callable[[str], list[ToolCall] | None]] = {
     "fc": _fc_calls,
     "python": _python_calls,
+    "json": _json_calls,
 }
 
 
@@ -874,7 +985,8 @@ def runtime_calls(text: str, wire: str | None = None) -> list[ToolCall] | None:
 
     `wire` names the family's `CallFormat`, whose markers are the pair; a block
     is read by its syntax's reader (`BLOCK_READERS`). In the `python` syntax one
-    pair may hold several calls, `[a(), b()]`, and each is a call.
+    pair may hold several calls, `[a(), b()]`, and in the `json` syntax an array
+    of them; each is a call.
     """
     calls: list[ToolCall] = []
     fmt = call_format(wire)

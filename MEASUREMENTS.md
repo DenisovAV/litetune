@@ -2941,6 +2941,80 @@ at int8, gave the same text on all 600 rows either way, and the same text as tha
 section's run on all 600 (0.7533 against 0.7533); LFM2-700M untuned, at int8, the same
 text on all 600 rows either way.
 
+## Qwen3 and Qwen2.5 through the runtime's tool path
+
+`Qwen/Qwen3-0.6B` at `c1899de` and `Qwen/Qwen2.5-0.5B-Instruct` at `7ae5576`,
+LoRA-tuned on the task and split of
+[Gemma 4 above](#gemma-4-e2b-through-the-runtimes-tool-path): the 6434
+single-call rows of `google/mobile-actions`, 5794 trained and 640 held out (the
+same rows), the dataset's seven declarations as written, `runtime_rendered`,
+`tune --method lora --max-seq-length 1024 --dtype bfloat16` with everything else
+default (one epoch, 725 steps, final loss 0.034 for both, on one A100). Each call
+was trained as `<tool_call>\n{"name": ..., "arguments": {...}}\n</tool_call>`
+ended by `<|im_end|>`, where the checkpoint's own template ends a call turn. The
+bundles carry LiteRT-LM's Qwen 3 template (`models.QWEN3_CANONICAL_TEMPLATE`) and
+LiteRT-LM's Qwen 2.5 template with its one edit (`models.QWEN25_TOOL_TEMPLATE`).
+`int4` is `dynamic_wi4b32_afp32` by GPTQ on 256 rows of the training split, no
+layer rounded to nearest. Every verify asked the runtime as an application does,
+`create_conversation(tools=...)`, and scored the calls it returned, on a 64-vCPU
+CPU; the reference is the float checkpoint in transformers on the same CPU. One
+run per row, 2026-12-14, LiteRT-LM 0.20.0.
+
+| candidate | exact match | tool name | cost against its reference |
+|---|---|---|---|
+| Qwen3-0.6B float reference, tuned | 0.9234 ±0.0206 | 0.9984 | |
+| `dynamic_wi8_afp32` | 0.9203 ±0.0210 | 1.0000 | +0.0031 ±0.0061 *(unresolved, 4 discordant)* |
+| `dynamic_wi4b32_afp32` (GPTQ) | 0.9094 ±0.0222 | 0.9984 | **+0.0141** ±0.0133 *(resolved, 19 discordant)* |
+| `weight_only_wf16_afp32` | 0.9234 ±0.0206 | 0.9984 | 0.0000 *(no discordant row)* |
+| float32 `.litertlm` (`none`) | 0.9234 ±0.0206 | 0.9984 | 0.0000 *(no discordant row)* |
+| Qwen2.5-0.5B-Instruct float reference, tuned | 0.9281 ±0.0200 | 0.9984 | |
+| `dynamic_wi8_afp32` | 0.9297 ±0.0198 | 0.9984 | −0.0016 ±0.0031 *(unresolved, 1 discordant)* |
+| `dynamic_wi4b32_afp32` (GPTQ) | 0.9141 ±0.0217 | 0.9953 | **+0.0141** ±0.0140 *(resolved, 21 discordant)* |
+| `weight_only_wf16_afp32` | 0.9281 ±0.0200 | 0.9984 | 0.0000 *(no discordant row)* |
+| float32 `.litertlm` (`none`) | 0.9281 ±0.0200 | 0.9984 | 0.0000 *(no discordant row)* |
+| Qwen2.5-0.5B-Instruct float reference, untuned base | 0.4734 ±0.0387 | 0.9547 | |
+| base `dynamic_wi8_afp32` | 0.4359 ±0.0384 | 0.9906 | **+0.0375** ±0.0221 *(resolved, 52 discordant)* |
+
+The rendering check found identical token ids on all 640 prompts in every run
+above, declarations included, and the runtime's prefill count equal to the
+reference's. The runtime refused one reply, of the Qwen2.5 int4 bundle (a call
+whose JSON lost a closing brace), scored as a wrong answer; it read one call from
+every other tuned reply.
+
+### What the run established
+
+- **fp16 and float32 are the model; four bits cost about a point and a half.**
+  Both families' fp16 and float32 bundles gave the reference's verdict on all 640
+  rows. int8 is within noise on both; int4 by GPTQ costs a resolved +0.0141 on
+  both.
+- **Tuning is what makes Qwen2.5 call these tools.** The untuned Qwen2.5 scored
+  0.4734 in float and its int8 bundle 0.4359, almost every tool name right and
+  the arguments wrong; tuned, 0.9281 and 0.9297.
+- **There is no grammar to measure.** LiteRT-LM's Qwen data processor builds no
+  constraint (it does not override `CreateConstraint`, v0.20.0 to v0.20.2), and a
+  conversation with constrained decoding enabled decodes without one. Measured on
+  each family's int8 bundle, 40 held-out prompts: the replies with constrained
+  decoding off and on were identical on 40 of 40. `verify` reports the grammar-on
+  mode of a bundle typed `qwen3` or `qwen2p5` as not measured, and says why.
+- **A tool response renders as the checkpoint's own template renders one.** One
+  round trip per family on the int8 bundle: the call came back parsed, and the tool
+  response was rendered as a user turn `<tool_response>\n{"status": "done"}\n</tool_response>`.
+
+### Limitations carried by these numbers
+
+- One run, one dataset, one seed; Qwen3 0.6B and Qwen2.5 0.5B only. Qwen3 1.7B and
+  Qwen2.5 1.5B ship the smaller sizes' chat templates byte for byte, and no run of
+  them was made.
+- Every argument in the dataset is a string, so no number went through the
+  runtime here.
+- The untuned Qwen3-0.6B has no row. Its first verify ended at the rendering check: the
+  prompts rendered identically on both sides, but the runtime reported 2 prefilled tokens
+  where the prompt is 728. The untuned model's first token opens its thought channel, and
+  LiteRT-LM 0.20.0 then prefills again to take the channel text out of its cache; with that
+  filter off the same prompt read 728. `verify` now sends its prefill sample with the
+  filter off. The run with that fix did not finish within four hours on 64 vCPUs (the
+  untuned model reasons through its 256-token budget on both sides) and was stopped.
+
 ## Structured output: JSON by a schema
 
 Amazon MASSIVE 1.1, en-US (CC BY 4.0): each utterance becomes a row whose

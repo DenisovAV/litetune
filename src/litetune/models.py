@@ -885,6 +885,22 @@ MINICPM5_CANONICAL_TEMPLATE = "litert-lm-v0.18.0-minicpm5-litetune.jinja"
 QWEN35_CANONICAL_TEMPLATE = "litert-lm-v0.18.0-qwen3_5-litetune.jinja"
 """LiteRT-LM v0.18.0's `models/qwen3_5/chat_template.jinja` with `CANONICAL_EDITS`' edits."""
 
+QWEN25_TOOL_TEMPLATE = "litert-lm-v0.18.0-qwen2_5-litetune.jinja"
+"""LiteRT-LM v0.18.0's `models/qwen2_5/chat_template.jinja` with `CANONICAL_EDITS`' edit.
+
+What a bundle of a Qwen 2.5 checkpoint trained with tool declarations carries
+(`ModelRules.tool_path_template`). The template every other Qwen 2.5 bundle carries,
+the checkpoint's own behind the text-parts block (`COMPOSED_TEMPLATE`), keeps a
+tool response as the runtime hands it over, a list of parts, and prints that list
+where the response belongs (rendered 2026-12-14 on LiteRT-LM 0.20.1, measurements
+2026-12-14-tool-formats-research). LiteRT-LM's own prints a tool response's
+`response`, but writes no system turn where the checkpoint's own writes its default
+one ("You are Qwen, created by Alibaba Cloud. You are a helpful assistant."), so a
+prompt with no system message would differ; the edit writes it. With it, a prompt
+with declarations and a call turn render as the checkpoint's own does
+(tests/test_qwen_tools.py, on Qwen/Qwen2.5-0.5B-Instruct's template at 7ae5576).
+"""
+
 GEMMA4_TOOL_TEMPLATE = "litert-lm-v0.20.0-gemma4-e2b-e4b-litetune.jinja"
 """LiteRT-LM v0.20.0's `models/gemma4/chat_template_e2b_e4b.jinja` with `CANONICAL_EDITS`' edit.
 
@@ -943,6 +959,7 @@ CANONICAL_TEMPLATES = {
         "9d092dae60d314328c065432b4ab48aeec154ba1bdce4478d5d12cb91695c05c"
     ),
     GEMMA4_TOOL_TEMPLATE: "86010c51e376cf57c5c4d4f7383b048821ff119e086477f7bca0379eeb0590a2",
+    QWEN25_TOOL_TEMPLATE: "b4a05ffe75395b05cd2c3e240507c1ac5ab7caf560daea4ab0ef7bc3fa9d1d28",
 }
 
 # The edits that make a packaged LFM template write a conversation's tool history as
@@ -1043,6 +1060,43 @@ _LFM2_HISTORY = (
 # tests/test_template_checks.py renders both before and after, and checks that
 # these edits applied to the upstream fixture give the packaged text.
 CANONICAL_EDITS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
+    # LiteRT-LM's Qwen 2.5 template writes a system turn only for a system message or
+    # tools; Qwen/Qwen2.5-0.5B-Instruct's own at 7ae5576 always writes one, with its
+    # default system message where there is none, and puts the tools after it.
+    QWEN25_TOOL_TEMPLATE: (
+        "16c167641c699bda0948e9247f385adaac72ee3f969ed61d446fccd938b7c65b",
+        (
+            (
+                (
+                    "{%- if tools or messages[0]['role'] == 'system' -%}\n"
+                    "    {{- '<|im_start|>system\\n' -}}\n"
+                    "\n"
+                    "    {%- if messages[0]['role'] == 'system' -%}\n"
+                    "        {{- format_content(messages[0]['content']) -}}\n"
+                    "    {%- endif -%}\n"
+                    "\n"
+                    "    {%- if tools -%}\n"
+                    "        {%- if messages[0]['role'] == 'system' -%}\n"
+                    "            {{- '\\n\\n' -}}\n"
+                    "        {%- endif -%}\n"
+                ),
+                (
+                    "{%- if true -%}\n"
+                    "    {{- '<|im_start|>system\\n' -}}\n"
+                    "\n"
+                    "    {%- if messages[0]['role'] == 'system' -%}\n"
+                    "        {{- format_content(messages[0]['content']) -}}\n"
+                    "    {%- else -%}\n"
+                    "        {{- 'You are Qwen, created by Alibaba Cloud. "
+                    "You are a helpful assistant.' -}}\n"
+                    "    {%- endif -%}\n"
+                    "\n"
+                    "    {%- if tools -%}\n"
+                    "        {{- '\\n\\n' -}}\n"
+                ),
+            ),
+        ),
+    ),
     # Gemma 4's own template begins `{{- bos_token -}}`, LiteRT-LM's does not;
     # the exporter writes the BOS as the bundle's start token only for a template
     # that prints one, and LiteRT-LM's own Gemma 4 metadata carries it
@@ -1774,6 +1828,54 @@ _GEMMA4_TOOL_PATH_REASON = (
     "and no E4B run has been made"
 )
 
+# Sourced from LiteRT-LM v0.20.0 to v0.20.2. A bundle typed `qwen3` gets
+# `Qwen3DataProcessor` (`model_data_processor_factory.cc`), which does not override
+# `ModelDataProcessor::FormatTools`, so the bundle's chat template renders the
+# declarations, and which reads a reply's calls between `<tool_call>` and `</tool_call>`
+# with the `json` syntax (`qwen3_data_processor_config.h`, `qwen3_data_processor.cc`,
+# `json_parser.rs`). The pinned exporter types a checkpoint whose config says
+# `model_type: "qwen3"` `qwen3` (litert-torch-nightly 0.10.0.dev20260926,
+# `litert_lm_builder.py`, `case 'qwen3'`). The templates: the fixture
+# `qwen3-0.6b-c1899de.chat_template.jinja` and the packaged
+# `litert-lm-v0.18.0-qwen3.jinja`, rendered in tests/test_qwen_tools.py.
+_QWEN3_TOOL_PATH_REASON = (
+    "Qwen 3's runtime renders tool declarations into the system turn of the prompt through "
+    "the bundle's chat template, which LiteRT-LM hands the tools as given, each one as JSON "
+    "between `<tools>` and `</tools>`, and reads a call as a JSON object between `<tool_call>` "
+    'and `</tool_call>`: `<tool_call>\\n{"name": "f", "arguments": {"who": "ann", "n": 3}}'
+    "\\n</tool_call>` (LiteRT-LM v0.20.0, qwen3_data_processor.cc, json_parser.rs). It has no "
+    "grammar for these calls: with constrained decoding enabled it decodes as without. A "
+    "bundle of a checkpoint trained with declarations carries LiteRT-LM v0.18.0's own Qwen 3 "
+    f"template ({QWEN3_CANONICAL_TEMPLATE}), which renders the declarations and a call as "
+    "the checkpoint's own template does; the composed template such a checkpoint would "
+    "otherwise get, LiteRT-LM's being withheld from one trained with declarations, renders a "
+    "tool response empty. Declarations reach the prompt in "
+    "the order they are written, so the file the application sends has to be the one the "
+    "model was trained with"
+)
+
+# Sourced as `_QWEN3_TOOL_PATH_REASON`: a bundle typed `qwen2p5` gets the same
+# `Qwen3DataProcessor` (`model_data_processor_factory.cc`, LiteRT-LM v0.20.0), and the
+# pinned exporter types a checkpoint whose config says `model_type: "qwen2"` `qwen2p5`
+# (`litert_lm_builder.py`, `case 'qwen2' | 'qwen2p5'`). The templates: the fixtures
+# `qwen2.5-0.5b-instruct-7ae5576.chat_template.jinja` and
+# `litert-lm-v0.18.0-qwen2_5.chat_template.jinja`, rendered in tests/test_qwen_tools.py.
+_QWEN25_TOOL_PATH_REASON = (
+    "Qwen 2.5's runtime is Qwen 3's: LiteRT-LM reads a bundle typed qwen2p5 with the same "
+    "data processor, so it renders tool declarations into the system turn through the bundle's "
+    "chat template, each one as JSON between `<tools>` and `</tools>`, and reads a call as a "
+    'JSON object between `<tool_call>` and `</tool_call>`: `<tool_call>\\n{"name": "f", '
+    '"arguments": {"who": "ann"}}\\n</tool_call>` (LiteRT-LM v0.20.0, '
+    "model_data_processor_factory.cc, qwen3_data_processor.cc). It has no grammar for these "
+    "calls. A bundle of a checkpoint trained with declarations carries LiteRT-LM v0.18.0's own "
+    f"Qwen 2.5 template with one edit ({QWEN25_TOOL_TEMPLATE}): it writes the checkpoint's "
+    "default system message where there is none, so that it renders the declarations and a "
+    "call as the checkpoint's own template does; the composed template other Qwen 2.5 bundles "
+    "carry would print a tool response as a list of parts. Declarations reach the prompt in "
+    "the order they are written, so the file the application sends has to be the one the "
+    "model was trained with"
+)
+
 _FUNCTION_RESPONSE_REASON = (
     "a FunctionGemma turn does not end at the call: after `<end_function_call>` the "
     "application has to execute the tool and send the result back, and the model must stop "
@@ -2049,6 +2151,10 @@ RULES: tuple[ModelRules, ...] = (
             ),
         ),
         canonical_template=QWEN3_CANONICAL_TEMPLATE,
+        renders_declarations=True,
+        wire_format="qwen3",
+        tool_path_reason=_QWEN3_TOOL_PATH_REASON,
+        tool_path_template=QWEN3_CANONICAL_TEMPLATE,
     ),
     ModelRules(
         family="qwen-2.5",
@@ -2144,6 +2250,10 @@ RULES: tuple[ModelRules, ...] = (
                 reason=_TEXT_PARTS_REASON,
             ),
         ),
+        renders_declarations=True,
+        wire_format="qwen3",
+        tool_path_reason=_QWEN25_TOOL_PATH_REASON,
+        tool_path_template=QWEN25_TOOL_TEMPLATE,
     ),
     ModelRules(
         family="granite-4.1",
@@ -2807,7 +2917,7 @@ class WireFormat:
     is `None` when litetune has no entry for this model at all -- knowing nothing
     about Llama is not knowing it is wrong, and
     `test_an_architecture_with_no_rules_is_a_note_not_a_refusal` pins that. A
-    named family with `name` `None` is the live case: Qwen-3 has an entry that
+    named family with `name` `None` is the live case: Qwen 3.5 has an entry that
     deliberately records no format, and under a single "is it known" question it
     would read as fine.
     """
@@ -2988,8 +3098,6 @@ def plan_export(
                 f"{model}: litetune refuses {supplied.token!r}: this family needs "
                 f"{required.name}. {required.reason}"
             )
-        if supplied is not None and required.value in WRITTEN_AT_EXPORT:
-            limitations.append(_CALLER_TEMPLATE.format(flag=supplied.shown))
         if supplied is not None and supplied.token in (litetune_flags or {}):
             reason = (litetune_flags or {})[supplied.token]
             checks.append(
@@ -3005,6 +3113,10 @@ def plan_export(
                 )
             )
             continue
+        if supplied is not None and required.value in WRITTEN_AT_EXPORT:
+            # The caller's own template. One litetune set for this checkpoint (a
+            # family's `tool_path_template`) is a packaged file pinned by its sha256.
+            limitations.append(_CALLER_TEMPLATE.format(flag=supplied.shown))
         if supplied is not None:
             wanted = required.rendered
             detail = f"{supplied.shown} was supplied by the caller"

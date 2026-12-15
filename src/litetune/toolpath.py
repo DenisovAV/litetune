@@ -240,14 +240,30 @@ LFM2_NO_GRAMMAR = (
     "later builds decode without one while this mode would be reported as grammar on"
 )
 
+# Why a bundle typed qwen3 or qwen2p5 has no grammar-on mode: both get
+# `Qwen3DataProcessor` (`model_data_processor_factory.cc`, LiteRT-LM v0.20.0 to v0.20.2),
+# which does not override `CreateConstraint`; the base class's Unimplemented is what a
+# conversation with constrained decoding enabled gets, and `conversation.cc` then decodes
+# without a constraint and says nothing. Measured 2026-12-14 on LiteRT-LM 0.20.0: Qwen3-0.6B's
+# and Qwen2.5-0.5B-Instruct's tuned int8 bundles gave the same reply with it on as off on 40
+# of 40 prompts each (MEASUREMENTS.md).
+QWEN_NO_GRAMMAR = (
+    "the bundle is typed %s, and LiteRT-LM's Qwen reader (Qwen3DataProcessor) has no grammar: "
+    "with constrained decoding on it decodes without one and says nothing, so this mode would "
+    "be the grammar-off run reported as grammar on"
+)
+
 
 def grammar_refusal(spec):
     """Why the grammar-on mode cannot be what it says, or None when it can."""
     if not spec["constrained"]:
         return None
     try:
-        if bundle_model_type(spec["model"]) == "lfm2":
+        typed = bundle_model_type(spec["model"])
+        if typed == "lfm2":
             return LFM2_NO_GRAMMAR
+        if typed in ("qwen3", "qwen2p5"):
+            return QWEN_NO_GRAMMAR % typed
     except (ImportError, AttributeError):
         # The builder's API, not the bundle: every family's grammar-on mode would
         # read as declined, so the run ends instead.
@@ -377,7 +393,9 @@ def reason_of(log, quote=True, raised=""):
     LiteRT-LM 0.20.0, only the ANTLR parser's own lines, which quote the model
     (measured 2026-12-14 on LFM2.5-350M's int8 bundle), while the exception
     carries the status `ParseTextAndToolCalls` returned (`parser_utils.cc`,
-    `_ffi.py` `check_status`).
+    `_ffi.py` `check_status`). A Qwen bundle's JSON parser refusing a reply on the
+    same runtime wrote nothing to the log at all, and the exception carried the
+    same sentence (measured 2026-12-14 on Qwen2.5-0.5B-Instruct's int4 bundle).
     """
     if "Failed to parse tool calls" in log or "Failed to parse tool calls" in raised:
         return "parse", "its call parser rejected the generation"
