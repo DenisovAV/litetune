@@ -105,7 +105,8 @@ litetune verify --model artifacts/<recipe>/<name>.litertlm \
 
 `tools.json` is a list of OpenAI function objects, the shape `bundle` takes.
 
-These models have this path: FunctionGemma; Gemma 4 E2B and E4B; LFM2.5-350M,
+These models have this path: FunctionGemma; Gemma 4 E2B and E4B; NVIDIA's Nemotron 3.5 Bolt E2B and
+E4B, post-trained from them; LFM2.5-350M,
 -1.2B-Instruct and -1.2B-Thinking and LFM2-700M, -2.6B and -2.6B-Exp; and Qwen3 0.6B
 and 1.7B and Qwen2.5 0.5B and 1.5B Instruct (`google/gemma-4-E2B-it`,
 `LiquidAI/LFM2.5-350M` or `Qwen/Qwen3-0.6B` in the commands above, the rest
@@ -125,6 +126,16 @@ model ships merged: `--delivery adapter` with `--declarations` is refused on
 Gemma 4, because the shared base a LoRA file runs on carries the usual template.
 E4B's chat template is E2B's byte for byte; only E2B has been measured
 ([MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-e2b-through-the-runtimes-tool-path)).
+Bolt runs on Gemma 4's runtime path and writes its calls the same way, but its own chat
+template writes an assistant's text before its tool calls, where LiteRT-LM's writes it
+after, and writes nothing between a system message and the first declaration, where
+LiteRT-LM's writes a newline. So a Bolt checkpoint trained with `--declarations` is
+converted with LiteRT-LM's Gemma 4 template edited for those two turns, which renders
+the declarations, a call, a tool's response and the turns after it as Bolt's own does,
+but for a null value in a conversation's history, which it writes `none` where Bolt's
+writes `null`; the rest is as for Gemma 4. Bolt E4B's chat template is E2B's byte for byte; E2B was measured at
+fp32, int8 and int4, and E4B at int8
+([MEASUREMENTS.md](../MEASUREMENTS.md#nemotron-35-bolt-e2b-through-the-runtimes-tool-path)).
 Gemma 4's repository ships no `tokenizer.model`, so its bundle carries a Hugging Face
 tokenizer, and LiteRT-LM 0.20.0 as its default build compiles it (the PyPI wheel `verify`
 runs) builds its tool-call grammar from a SentencePiece one only: `verify` reports the

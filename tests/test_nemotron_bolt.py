@@ -10,9 +10,14 @@ unknown.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
+from pathlib import Path
 
 import pytest
+from jinja2.ext import loopcontrols
+from jinja2.sandbox import ImmutableSandboxedEnvironment
+from minijinja_runtime import minijinja_render
 
 from litetune import models
 from litetune.models import identify, plan_export
@@ -102,19 +107,19 @@ def test_bolt_is_its_gemma_4_variant_but_for_its_name_and_one_limitation(bolt, g
     mine, base = _rule(bolt), _rule(gemma)
     assert mine.limitations == (*base.limitations, models._BOLT_TEMPLATE_LIMITATION)
     assert mine.repack_guard and not base.repack_guard
-    # Bolt's own template writes tool calls differently from Gemma 4's
-    # (_BOLT_TEMPLATE_LIMITATION), and Bolt has not been measured through the
-    # runtime's tool path, so it does not take Gemma 4's.
-    assert mine.wire_format is None and not mine.renders_declarations
-    assert mine.tool_path_template is None and mine.tool_path_reason == ""
+    # Gemma 4's runtime path and call syntax, with a bundle template of its own:
+    # Bolt's chat template writes two turns otherwise than Google's
+    # (test_the_bundle_template_renders_what_bolts_own_renders).
+    assert mine.wire_format == base.wire_format == "gemma4" and mine.renders_declarations
+    assert mine.tool_path_template == models.BOLT_TOOL_TEMPLATE
+    assert base.tool_path_template == models.GEMMA4_TOOL_TEMPLATE
+    assert mine.tool_path_reason == models._BOLT_TOOL_PATH_REASON
     renamed = dataclasses.replace(
         mine,
         family=base.family,
         patterns=base.patterns,
         limitations=base.limitations,
         repack_guard=base.repack_guard,
-        renders_declarations=base.renders_declarations,
-        wire_format=base.wire_format,
         tool_path_reason=base.tool_path_reason,
         tool_path_template=base.tool_path_template,
     )
@@ -202,3 +207,335 @@ def test_onnx_refuses_bolt_for_gemma_4s_reason(model):
     refused = onnx_convert.family_refusal(identify(model).family, model)
     assert refused is not None
     assert onnx_convert.GEMMA4_REFUSAL in refused
+
+
+# -- the tool path ---------------------------------------------------------------
+#
+# Bolt's own chat template (`models.BOLT_TEMPLATE_SHA256`) is not committed here;
+# `fixtures/nemotron-3.5-bolt-a72c56a.renderings.json` holds what it renders,
+# through Jinja2 as transformers does, for the turns training and the runtime
+# produce, each with the same conversation as LiteRT-LM hands it to the bundle's
+# template (tests/fixtures/README.md).
+
+RENDERINGS = Path(__file__).parent / "fixtures" / "nemotron-3.5-bolt-a72c56a.renderings.json"
+GOOGLE = Path(__file__).parent / "fixtures" / "gemma-4-e2b-it-3e22461.chat_template.jinja"
+_RECORDED = json.loads(RENDERINGS.read_text(encoding="utf-8"))
+# The turns LiteRT-LM's Gemma 4 file writes otherwise than Bolt's own template:
+# a model message's text with its calls, and a system message ahead of the
+# declarations. Every other case renders alike through it.
+TEXT_BEFORE_CALLS = {c["name"] for c in _RECORDED["cases"] if "text before a call" in c["name"]}
+SYSTEM_AND_DECLARATIONS = {
+    "runtime system message and declarations",
+    "runtime thinking, system message and declarations",
+}
+
+
+def _cases(names=None):
+    return [
+        pytest.param(c, id=c["name"])
+        for c in _RECORDED["cases"]
+        if c["bos_token"] == "" and (names is None or c["name"] in names)
+    ]
+
+
+def _bundle(name: str = models.BOLT_TOOL_TEMPLATE) -> str:
+    return models.canonical_template_text(name)
+
+
+def _context(case: dict) -> dict:
+    context = {} if case["tools"] is None else {"tools": case["tools"]}
+    if case.get("enable_thinking"):
+        context["enable_thinking"] = True
+    return context
+
+
+def _served(template: str, case: dict) -> str:
+    context = _context(case)
+    return minijinja_render(
+        template,
+        case["runtime_messages"],
+        add_generation_prompt=case["add_generation_prompt"],
+        **context,
+    )
+
+
+def _jinja2(source: str, case: dict) -> str:
+    env = ImmutableSandboxedEnvironment(
+        trim_blocks=True, lstrip_blocks=True, extensions=[loopcontrols]
+    )
+    context = _context(case)
+    return env.from_string(source).render(
+        messages=case["messages"],
+        bos_token=case["bos_token"],
+        add_generation_prompt=case["add_generation_prompt"],
+        **context,
+    )
+
+
+def test_the_renderings_are_of_the_template_the_checkpoints_ship():
+    template = _RECORDED["template"]
+    assert template["sha256"] == models.BOLT_TEMPLATE_SHA256
+    assert template["repository"] == BOLT_E2B
+    assert template["revision"].startswith("a72c56a6")
+    # The runtime cases go through calls, responses and the turns after them.
+    names = {c["name"] for c in _RECORDED["cases"]}
+    assert {"runtime call, response as a mapping", "runtime text before a call"} <= names
+    assert len(TEXT_BEFORE_CALLS) == 4
+    # The sets the tests below are parametrized over name recorded cases.
+    assert SYSTEM_AND_DECLARATIONS <= names
+
+
+@pytest.mark.parametrize("case", _cases())
+def test_the_bundle_template_renders_what_bolts_own_renders(case):
+    """What the runtime renders from a Bolt tool-path bundle (MiniJinja, content as
+    parts, a tool's response as LiteRT-LM hands it) is what Bolt's own template
+    renders for the same conversation -- for the prompt and call training renders,
+    and for every turn after it."""
+    assert _served(_bundle(), case) == case["rendered"]
+
+
+@pytest.mark.parametrize("case", _cases(TEXT_BEFORE_CALLS | SYSTEM_AND_DECLARATIONS))
+def test_gemma_4s_tool_template_renders_two_turns_otherwise(case):
+    """Why Bolt does not carry `GEMMA4_TOOL_TEMPLATE`: on these turns it serves a
+    prompt Bolt's own template does not render."""
+    assert _served(_bundle(models.GEMMA4_TOOL_TEMPLATE), case) != case["rendered"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    _cases({c["name"] for c in _RECORDED["cases"]} - TEXT_BEFORE_CALLS - SYSTEM_AND_DECLARATIONS),
+)
+def test_gemma_4s_tool_template_renders_every_other_turn_as_bolts(case):
+    """On every other turn it renders as Bolt's own: the edits reach only the two above."""
+    assert _served(_bundle(models.GEMMA4_TOOL_TEMPLATE), case) == case["rendered"]
+
+
+@pytest.mark.parametrize("case", _cases())
+def test_bolts_own_template_differs_from_googles_on_text_before_calls_only(case):
+    """Google's template, rendered as Bolt's was, gives Bolt's rendering on every case
+    but an assistant's text with its calls (`_BOLT_TEMPLATE_LIMITATION`)."""
+    google = _jinja2(GOOGLE.read_text(encoding="utf-8"), case)
+    assert (google == case["rendered"]) is (case["name"] not in TEXT_BEFORE_CALLS)
+
+
+def test_bolt_writes_the_text_before_its_calls():
+    (case,) = [c for c in _RECORDED["cases"] if c["name"] == "runtime text before a call"]
+    assert case["rendered"].endswith(
+        '<|turn>model\nSending it.<|tool_call>call:send_email{subject:<|"|>Hi<|"|>,'
+        'to:<|"|>a@b.c<|"|>}<tool_call|><|tool_response>'
+    )
+
+
+@pytest.mark.parametrize(
+    "case", _cases({c["name"] for c in _RECORDED["cases"] if c["name"].startswith("training call")})
+)
+def test_a_trained_call_is_the_call_prepare_writes_and_ends_where_the_runtime_stops(case):
+    """`tune` trains the call `prepare` writes, followed by what Bolt's template puts
+    after it: `<|tool_response>`, a stop token of the family's rule."""
+    assert case["rendered"].endswith(case["call_written"] + "<|tool_response>")
+    assert "<|tool_response>" in identify(BOLT_E2B).extra_stop_tokens
+
+
+@pytest.mark.parametrize(
+    "case", _cases({c["name"] for c in _RECORDED["cases"] if c["name"].startswith("training call")})
+)
+def test_prepare_writes_the_recorded_call_for_bolt(case):
+    """The call text the renderings end with is what `prepare` writes for Bolt."""
+    from litetune.metrics import ToolCall
+    from litetune.prepare import render_call
+
+    function = case["messages"][-1]["tool_calls"][0]["function"]
+    call = ToolCall(function["name"], function["arguments"])
+    assert render_call(call, models.wire_format_for(BOLT_E2B).name) == case["call_written"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    _cases({c["name"] for c in _RECORDED["cases"] if c["name"].startswith("training prompt")}),
+)
+def test_the_recorded_declarations_are_what_the_reader_gives_for_bolt(case, tmp_path):
+    """The declarations the renderings were made with are the reader's output for
+    Bolt's wire format: read again, they come back unchanged."""
+    from litetune.declarations import read_declarations
+
+    path = tmp_path / "tools.json"
+    path.write_text(json.dumps(case["tools"]), encoding="utf-8")
+    assert read_declarations(path, models.wire_format_for(BOLT_E2B).name)[0] == case["tools"]
+
+
+def test_the_bundle_template_prints_the_bos_the_exporter_takes_for_a_start_token():
+    """The exporter writes a start token only where the template, rendered through
+    transformers for one user message, begins with the BOS (`GEMMA4_TOOL_TEMPLATE`);
+    Bolt's own begins with it too."""
+    (case,) = [c for c in _RECORDED["cases"] if c["bos_token"]]
+    body = _bundle().partition(models.CANONICAL_HEADER_END)[2]
+    served = {**case, "messages": case["runtime_messages"]}
+    assert case["rendered"].startswith("<bos>")
+    assert _jinja2(body, served) == case["rendered"]
+
+
+def test_the_packaged_template_is_litert_lms_file_with_its_three_edits():
+    header, _, body = _bundle().partition(models.CANONICAL_HEADER_END)
+    upstream_sha, edits = models.CANONICAL_EDITS[models.BOLT_TOOL_TEMPLATE]
+    upstream = body
+    for before, after in reversed(edits):
+        assert upstream.count(after) == 1
+        upstream = upstream.replace(after, before, 1)
+
+    assert hashlib.sha256(upstream.encode("utf-8")).hexdigest() == upstream_sha
+    assert upstream_sha == models.CANONICAL_EDITS[models.GEMMA4_TOOL_TEMPLATE][0]
+    # The first edit is Gemma 4's own.
+    assert edits[0] == models.CANONICAL_EDITS[models.GEMMA4_TOOL_TEMPLATE][1][0]
+    # Three edits in four replacements: the text before the calls takes two, one
+    # writing it ahead of them and one no longer writing it after.
+    assert len(edits) == 4
+    assert "models/gemma4/chat_template_e2b_e4b.jinja" in header
+    assert models.BOLT_TEMPLATE_SHA256 in header
+
+
+@pytest.mark.parametrize("edit", [1, 2, 3])
+def test_each_of_bolts_edits_is_needed(edit):
+    """Undo one replacement and a case the bundle must render as Bolt's no longer does."""
+    _, edits = models.CANONICAL_EDITS[models.BOLT_TOOL_TEMPLATE]
+    before, after = edits[edit]
+    undone = _bundle().replace(after, before, 1)
+    assert undone != _bundle()
+    names = SYSTEM_AND_DECLARATIONS if edit == 1 else TEXT_BEFORE_CALLS
+    for case in _RECORDED["cases"]:
+        if case["name"] in names:
+            assert _served(undone, case) != case["rendered"], case["name"]
+
+
+@pytest.mark.parametrize("model", [BOLT_E2B, BOLT_E4B])
+def test_bolt_records_the_tool_path(model):
+    rules = identify(model)
+    assert rules.renders_declarations
+    assert rules.wire_format == "gemma4"
+    assert rules.tool_path_template == models.BOLT_TOOL_TEMPLATE
+    assert models.wire_format_for(model).known
+    assert models.BOLT_TOOL_TEMPLATE in rules.tool_path_reason
+
+
+def _trained(tmp_path, base: str, record: dict | None) -> str:
+    checkpoint = tmp_path / "model"
+    checkpoint.mkdir()
+    config = {"model_type": "gemma4", "architectures": ["Gemma4ForConditionalGeneration"]}
+    (checkpoint / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (checkpoint / models.PROVENANCE_NAME).write_text(
+        json.dumps({"base_model": base, **(record or {})}), encoding="utf-8"
+    )
+    return str(checkpoint)
+
+
+def _template_flag(request) -> str:
+    (flag,) = [f for f in request.extra_flags if f.startswith(models.TEMPLATE_FLAG + "=")]
+    return flag.split("=", 1)[1]
+
+
+@pytest.mark.parametrize("base", [BOLT_E2B, BOLT_E4B])
+def test_a_bolt_checkpoint_trained_with_declarations_converts_with_bolts_template(tmp_path, base):
+    from litetune.export import ExportRequest
+
+    trained = {"prompt_mode": "runtime_rendered", "declarations_sha256": "sha256:ab"}
+    request = ExportRequest(
+        model=_trained(tmp_path, base, trained), output_dir=tmp_path / "out", recipes=["none"]
+    )
+
+    assert Path(_template_flag(request)) == Path(
+        models.packaged_template(models.BOLT_TOOL_TEMPLATE)
+    )
+    assert any(
+        "was set by litetune" in c.detail and models.BOLT_TOOL_TEMPLATE in c.detail
+        for c in request.plan.checks
+    )
+
+
+@pytest.mark.parametrize("base, variant", [(BOLT_E2B, "E2B"), (BOLT_E4B, "E4B")])
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"prompt_mode": "runtime_rendered"},
+        {"prompt_mode": "prerendered", "declarations_sha256": "sha256:ab"},
+    ],
+)
+def test_any_other_bolt_checkpoint_converts_with_the_litert_community_template(
+    tmp_path, base, variant, record
+):
+    from litetune.export import ExportRequest
+
+    request = ExportRequest(
+        model=_trained(tmp_path, base, record), output_dir=tmp_path / "out", recipes=["none"]
+    )
+
+    assert _template_flag(request) == f"litert-community/gemma-4-{variant}-it-litert-lm"
+
+
+def test_verify_takes_the_tool_path_for_bolt_with_declarations(tmp_path):
+    from litetune.prompt_mode import PromptMode
+    from litetune.verify import VerifyRequest, _tool_path_reason
+
+    request = VerifyRequest(
+        model=tmp_path / "model.litertlm",
+        reference=BOLT_E2B,
+        data=tmp_path / "heldout.jsonl",
+        prompt_mode=PromptMode.RUNTIME_RENDERED,
+    )
+    tools = [{"type": "function", "function": {"name": "f", "description": "d"}}]
+
+    chosen, why = _tool_path_reason(request, tools)
+
+    assert chosen
+    assert "nemotron-3.5-bolt-e2b" in why
+
+
+def test_declarations_with_an_adapter_delivery_name_bolts_template(tmp_path):
+    from litetune import tune
+
+    request = tune.TuneRequest(
+        model=BOLT_E2B,
+        data=tmp_path / "train.jsonl",
+        output_dir=tmp_path / "tuned",
+        method="lora",
+        delivery="adapter",
+        declarations=tmp_path / "tools.json",
+    )
+    refused = tune._refuse_adapter_delivery(
+        request, identify(BOLT_E2B), pictures=False, audio=False
+    )
+    assert refused is not None
+    assert models.BOLT_TOOL_TEMPLATE in refused.detail
+
+
+def test_an_adapter_without_declarations_is_still_delivered_for_bolt_e2b(tmp_path):
+    """Only declarations take the adapter delivery away: a text LoRA file on Bolt E2B stays."""
+    from litetune import tune
+
+    request = tune.TuneRequest(
+        model=BOLT_E2B,
+        data=tmp_path / "train.jsonl",
+        output_dir=tmp_path / "tuned",
+        method="lora",
+        delivery="adapter",
+    )
+    assert (
+        tune._refuse_adapter_delivery(request, identify(BOLT_E2B), pictures=False, audio=False)
+        is None
+    )
+
+
+@pytest.mark.parametrize("model", [BOLT_E2B, BOLT_E4B])
+def test_tune_asks_bolt_for_declarations_and_takes_them(model, tmp_path):
+    """Call rows on the runtime path need declarations; given, they are not refused."""
+    from litetune import tune
+    from litetune.metrics import ToolCall
+    from litetune.prompt_mode import PromptMode
+
+    rows = [tune.Row(prompt="x", completion="c", target=ToolCall("f", {}), lineno=1)]
+    bare = tune.TuneRequest(model=model, data=tmp_path / "d.jsonl", output_dir=tmp_path / "o")
+    refused = tune._refuse_calls_without_declarations(bare, PromptMode.RUNTIME_RENDERED, rows)
+    assert refused is not None and refused.name == tune.DECLARATIONS_CHECK
+
+    given = dataclasses.replace(bare, declarations=tmp_path / "tools.json")
+    mode = PromptMode.RUNTIME_RENDERED
+    assert tune._refuse_declarations_for_an_unrecorded_tool_channel(given, mode) is None
+    assert "<|tool_response>" in identify(model).extra_stop_tokens

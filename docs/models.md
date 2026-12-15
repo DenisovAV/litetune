@@ -59,15 +59,16 @@ with that checkpoint's conversion cost; the nineteen are listed under
   ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
 - **Tool calls through the runtime** (`--declarations` in `runtime_rendered`):
   FunctionGemma, Gemma 4 E2B and Gemma 4 E4B, whose chat template is E2B's byte
-  for byte, LFM2.5-350M, -1.2B-Instruct and -1.2B-Thinking, and LFM2-700M, -2.6B and
+  for byte, Nemotron 3.5 Bolt E2B and E4B, whose E4B template is Bolt E2B's byte for
+  byte, LFM2.5-350M, -1.2B-Instruct and -1.2B-Thinking, and LFM2-700M, -2.6B and
   -2.6B-Exp, whose chat templates are LFM2.5-350M's and LFM2-700M's byte for byte, and
   Qwen3 0.6B and 1.7B and Qwen2.5 0.5B and 1.5B Instruct, whose larger sizes ship the
-  smaller ones' chat templates byte for byte; FunctionGemma, E2B, LFM2.5-350M, LFM2-700M,
+  smaller ones' chat templates byte for byte; FunctionGemma, E2B, Bolt E2B and E4B, LFM2.5-350M, LFM2-700M,
   Qwen3 0.6B and Qwen2.5 0.5B are measured. Every other model records
   no call format ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 - **LoRA files** carry a task on one shared base: text, structured output and
   decisions for the families marked, tool calls through the runtime for
-  FunctionGemma (Gemma 4's, LFM's and Qwen's ship merged), and rows with a picture or an audio clip for Gemma 4 E2B. Slots
+  FunctionGemma (Gemma 4's, Bolt's, LFM's and Qwen's ship merged), and rows with a picture or an audio clip for Gemma 4 E2B. Slots
   for the seven projections by default, the MLP's under attention names, which rests
   on undocumented runtime behaviour; `--lora-slot-targets attention` gives q, k, v
   and o only, and Gemma 4 E2B, Nemotron 3.5 Bolt E2B, LFM2 and LFM2.5 take those only ([the LoRA section](formats.md#lora-files-on-one-base)).

@@ -52,6 +52,16 @@ is `litert-community/gemma-4-E2B-it-litert-lm`'s `chat_template.jinja` at
 `b3ca0d2f076785a8f4b2219ddbd2bdb99954eae1` (Apache-2.0), the template every Gemma 4
 bundle but a tool-path one carries; `test_gemma4_tools.py` checks both.
 
+`nemotron-3.5-bolt-a72c56a.renderings.json` is not a template: it holds what the chat
+template of `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` at
+`a72c56a64fbff24246ca8ffb44e7e445c1d08631` renders, through Jinja2 as transformers 5 does, for
+30 conversations made up here: the prompts and turns `tune` renders, and the turns the runtime
+renders through a call, a tool's response and after it. Each carries the same conversation in
+the shape LiteRT-LM hands a bundle's template. The template itself, which
+`-E4B-BF16` at `45cdd367821cb229f1484dfa665954f738f710dc` ships byte for byte, is named by its
+sha256 (`models.BOLT_TEMPLATE_SHA256`) and not committed. `test_nemotron_bolt.py` checks the
+renderings against the bundle's template.
+
 The goldens are what LiteRT-LM's own `chat_template_test_runner.cc` compares
 `PromptTemplate::Apply` -- MiniJinja, after `EditTemplateForMinijinja` -- with,
 for `models/qwen3/chat_template.jinja`: `<name>.txt` with `enable_thinking`

@@ -2230,8 +2230,8 @@ adapter run's merged checkpoint: 0.6550 against 0.6717, a cost of +0.0167 ±0.01
 the file moved the probe by 21.6 nats.
 
 Not measured: int4 by GPTQ on E4B, merged fp16 and int8 `.litertlm` files, a GPU candidate and a
-phone, a LoRA file on E4B (no base with slots is exported for it), tool calls, and more than one
-seed.
+phone, a LoRA file on E4B (no base with slots is exported for it), and more than one seed. Tool
+calls through the runtime are measured [below](#nemotron-35-bolt-e2b-through-the-runtimes-tool-path).
 
 ## What four bits cost
 
@@ -2902,6 +2902,61 @@ reply; every tool name was right, and every loss is in the arguments, `show_map`
   others; each manifest records its device.
 - Every argument in the dataset is a string, so no number went through the
   runtime here, as in FunctionGemma's run.
+
+## Nemotron 3.5 Bolt E2B through the runtime's tool path
+
+`nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` at `a72c56a6`, NVIDIA's post-train of Gemma 4 E2B,
+through [Gemma 4 E2B's run above](#gemma-4-e2b-through-the-runtimes-tool-path): the same 6434
+rows of `google/mobile-actions`, 5794 trained and 640 held out (split `26e32222f3acc2f4`, the same
+rows), the same seven declarations and the same `tune` settings (205 modules inside the text
+tower, one epoch, final loss 0.0070, 20 minutes on one A100). The call ending `tune` read off Bolt's
+own template is `<|tool_response>`, as on Gemma 4. Bolt's own template writes an assistant's text
+before its tool calls and nothing between a system message and the declarations, where
+LiteRT-LM's Gemma 4 template does otherwise, so each bundle carries that template with those two
+turns edited to render as Bolt's (`models.BOLT_TOOL_TEMPLATE`; `convert` chose it from the
+training record). Every candidate ran on LiteRT-LM 0.20.0's CPU backend on a 64-vCPU Intel Xeon @
+2.80GHz, and its reference, the float checkpoint in transformers, on the same machine's CPU; the
+tuned rows ran on three such machines, whose references wrote the same text on all 640 rows. One
+run per row, 2026-12-15.
+
+| candidate | bytes | exact match | tool name | cost against its reference |
+|---|---|---|---|---|
+| Float reference, tuned | | 0.9391 ±0.0185 | | |
+| `dynamic_wi8_afp32` | 5,071,853,520 | 0.9375 ±0.0188 | 1.0000 | +0.0016 ±0.0031 *(unresolved, 1 discordant)* |
+| `weight_only_wf16_afp32` | 10,072,430,720 | *not measured: no result inside the CPU budget* | | |
+| float32 `.litertlm` (`none`) | 20,134,074,464 | 0.9391 ±0.0185 | 1.0000 | 0.0000 *(no discordant row)* |
+| `dynamic_wi4b32_afp32`, GPTQ | 2,840,467,600 | 0.9297 ±0.0198 | 1.0000 | **+0.0094** ±0.0075 *(resolved, 6 discordant)* |
+| Float reference, untuned base | | 0.9266 ±0.0202 | | |
+| base `dynamic_wi8_afp32` | 5,071,853,520 | 0.9187 ±0.0212 | 1.0000 | +0.0078 ±0.0081 *(unresolved, 7 discordant)* |
+
+The rendering check found identical token ids on all 640 prompts in every run, declarations
+included. Every reply held exactly one call and every tool name was right; every loss is in the
+arguments, `show_map`'s `query` most often (27 of the tuned int8 bundle's 40 misses). The base
+bundle was converted with the same packaged template, so it is asked the same prompt. As on Gemma
+4, the bundle carries a Hugging Face tokenizer, and `verify` reported the grammar-on mode as not
+measured on every run. The int4 bundle is `convert --recipe int4` with GPTQ as #190 left it: 276
+of its 277 weights computed by GPTQ on 256 rows of the training split, Gemma 4's
+`per_layer_model_projection` rounded to nearest; it was verified on a second 64-vCPU machine of
+the same type, whose float reference wrote the same text as the first's on all 640 rows. Against
+the float32 bundle it differs by the same +0.0094 ±0.0075 *(resolved, 6 discordant)*, and against
+the int8 one by +0.0078 ±0.0068 *(resolved, 5 discordant)*.
+
+The fp16 bundle was converted and passed the rendering check, but its tool path on the CPU gave no
+result inside `verify`'s budget there, an hour and 30 seconds a prompt (22,800 s for 640 prompts):
+the run used about 3.7 of the 64 vCPU throughout (user time 84,076 s over 6 h 22 min), where the
+int8 bundle's whole verify, reference included, took 2 h 06 min on the same machine. `verify`
+reported it as a harness failure, not a score.
+
+Tuning moved neither the float model nor the int8 bundle resolvably: tuned − base +0.0125 ±0.0233
+in float *(58 discordant)* and +0.0187 ±0.0237 for the int8 bundles *(60 discordant)*. Against Gemma
+4 E2B's tool-path run on the same rows, Bolt's tuned int8 bundle differs by +0.0000 ±0.0061 and its
+float reference by +0.0031 ±0.0061 *(4 discordant each; Gemma 4's reference ran on cuda)*.
+
+**Bolt E4B**, `nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16` at `45cdd367`, the same way (258 modules,
+34,881,536 parameters, final loss 0.0067, 31 minutes on one A100; the same call ending), at int8
+only: a bundle of 8,187,140,048 bytes scored 0.9391 ±0.0185 against its float reference's 0.9375
+±0.0188, a cost of −0.0016 ±0.0031 *(unresolved, 1 discordant)*, with identical token ids on all
+640 prompts, one call in every reply and every tool name right.
 
 ## LFM2 and LFM2.5 through the runtime's tool path
 
