@@ -2230,8 +2230,8 @@ adapter run's merged checkpoint: 0.6550 against 0.6717, a cost of +0.0167 ±0.01
 the file moved the probe by 21.6 nats.
 
 Not measured: int4 by GPTQ on E4B, merged fp16 and int8 `.litertlm` files, a GPU candidate and a
-phone, a LoRA file on E4B (no base with slots is exported for it), tool calls, and more than one
-seed.
+phone, a LoRA file on E4B (no base with slots is exported for it), and more than one seed. Tool
+calls through the runtime are measured [below](#nemotron-35-bolt-e2b-through-the-runtimes-tool-path).
 
 ## What four bits cost
 
@@ -2902,6 +2902,39 @@ reply; every tool name was right, and every loss is in the arguments, `show_map`
   others; each manifest records its device.
 - Every argument in the dataset is a string, so no number went through the
   runtime here, as in FunctionGemma's run.
+
+## Nemotron 3.5 Bolt E2B through the runtime's tool path
+
+`nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` at `a72c56a6`, NVIDIA's post-train of Gemma 4 E2B,
+through [Gemma 4 E2B's run above](#gemma-4-e2b-through-the-runtimes-tool-path): the same 6434
+rows of `google/mobile-actions`, 5794 trained and 640 held out (split `26e32222f3acc2f4`, the same
+rows), the same seven declarations and the same `tune` settings (205 modules inside the text
+tower, one epoch, final loss 0.0070, 20 minutes on one A100). The call ending `tune` read off Bolt's
+own template is `<|tool_response>`, as on Gemma 4. Bolt's own template writes an assistant's text
+before its tool calls and nothing between a system message and the declarations, where
+LiteRT-LM's Gemma 4 template does otherwise, so each bundle carries that template with those two
+turns edited to render as Bolt's (`models.BOLT_TOOL_TEMPLATE`; `convert` chose it from the
+training record). Every candidate ran on LiteRT-LM 0.20.0's CPU backend on a 64-vCPU Intel Xeon @
+2.80GHz, and every reference, the float checkpoint in transformers, on that machine's CPU. One run
+per row, 2026-12-15.
+
+| candidate | bytes | exact match | tool name | cost against its reference |
+|---|---|---|---|---|
+| Float reference, tuned | | 0.9391 ±0.0185 | | |
+| `dynamic_wi8_afp32` | 5,071,853,520 | 0.9375 ±0.0188 | 1.0000 | +0.0016 ±0.0031 *(unresolved, 1 discordant)* |
+| `weight_only_wf16_afp32` | 10,072,430,720 | PENDING | | |
+| float32 `.litertlm` (`none`) | 20,134,074,464 | PENDING | | |
+| Float reference, untuned base | | 0.9266 ±0.0202 | | |
+| base `dynamic_wi8_afp32` | 5,071,853,520 | 0.9187 ±0.0212 | 1.0000 | +0.0078 ±0.0081 *(unresolved, 7 discordant)* |
+
+The rendering check found identical token ids on all 640 prompts in every run, declarations
+included. Every reply held exactly one call and every tool name was right; every loss is in the
+arguments, `show_map`'s `query` most often (27 of the tuned int8 bundle's 40 misses). The base
+bundle was converted with the same packaged template, so it is asked the same prompt. As on Gemma
+4, the bundle carries a Hugging Face tokenizer, and `verify` reported the grammar-on mode as not
+measured on every run. int4 was not converted: GPTQ int4 of a Gemma 4 E2B text checkpoint is
+refused by `convert`'s bundle check on this version
+([NVIDIA Nemotron 3.5 Bolt E2B and E4B](#nvidia-nemotron-35-bolt-e2b-and-e4b)).
 
 ## LFM2 and LFM2.5 through the runtime's tool path
 
