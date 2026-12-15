@@ -418,13 +418,15 @@ def test_no_checkpoints_template_ships_in_the_package():
     carries litetune's block, FunctionGemma's template and LiteRT-LM's Qwen 3,
     MiniCPM5, Qwen 3.5 and LFM2 templates, MiniCPM5's, Qwen 3.5's and two of LFM2's
     edited (`CANONICAL_EDITS`), which their rules hand over only when they render
-    single turns as the checkpoint's own does, and LiteRT-LM's Gemma 4 E2B/E4B template,
-    which a checkpoint trained with tool declarations is converted with."""
+    single turns as the checkpoint's own does, and LiteRT-LM's Gemma 4 E2B/E4B template
+    and its Qwen 2.5 template edited, which a checkpoint trained with tool declarations
+    is converted with."""
     templates = Path(models.packaged_template(models.TEXT_PARTS_BLOCK)).parent
     assert sorted(p.name for p in templates.iterdir()) == sorted(
         [
             "functiongemma.jinja",
             models.GEMMA4_TOOL_TEMPLATE,
+            models.QWEN25_TOOL_TEMPLATE,
             models.LFM2_CANONICAL_TEMPLATE,
             models.LFM2_THINK_CANONICAL_TEMPLATE,
             models.LFM2_TOOL_LIST_CANONICAL_TEMPLATE,
@@ -1748,11 +1750,11 @@ def test_the_one_family_whose_tool_path_was_measured_carries_it():
     assert renders_declarations_for(FUNCTIONGEMMA) == (True, fg.reason)
 
 
-@pytest.mark.parametrize("model", ["Qwen/Qwen3-0.6B", "google/gemma-3-270m-it"])
+@pytest.mark.parametrize("model", ["Qwen/Qwen3.5-0.8B", "google/gemma-3-270m-it"])
 def test_a_family_with_an_entry_and_no_measured_format_says_so(model):
     """Why the answer has three states rather than two.
 
-    Qwen-3 has an entry that deliberately records nothing about its calls. Under
+    Qwen 3.5 has an entry that deliberately records nothing about its calls. Under
     a single "does litetune know this model" question it would read as fine, and
     a structured target would be rendered in FunctionGemma's spelling for a
     runtime that does not read it.

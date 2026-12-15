@@ -3178,16 +3178,10 @@ def test_a_qwen3_checkpoint_gets_litert_lms_template_and_holds_a_conversation(
             f"carries no {models.PROVENANCE_NAME}, so nothing records that it was",
         ),
         ({"prompt_mode": "prerendered"}, QWEN3_TEMPLATE, "records that it was trained prerendered"),
-        (
-            {"declarations_sha256": "ab" * 32},
-            QWEN3_TEMPLATE,
-            "records that it was trained with tool declarations (sha256 abababababab)",
-        ),
         ({"prompt_mode": None}, QWEN3_TEMPLATE, "records no prompt_mode"),
         ({"prompt_mode": "rendered-somehow"}, QWEN3_TEMPLATE, "could not be read (ValueError"),
-        ("{not json", QWEN3_TEMPLATE, "could not be read (JSONDecodeError"),
     ],
-    ids=["no-record", "prerendered", "declarations", "no-mode", "unknown-mode", "unreadable"],
+    ids=["no-record", "prerendered", "no-mode", "unknown-mode"],
 )
 def test_a_qwen3_checkpoint_whose_training_the_cases_do_not_cover_keeps_its_own(
     toolchain, qwen_request, trained, record, carried, says
@@ -3215,6 +3209,26 @@ def test_a_qwen3_checkpoint_whose_training_the_cases_do_not_cover_keeps_its_own(
     assert "canonical_differences" not in check.observed
     (limitation,) = _one_message(result)
     assert "google-ai-edge/LiteRT-LM#3443" in limitation
+
+
+def test_a_qwen3_checkpoint_trained_with_declarations_exports_with_the_tool_template(
+    toolchain, qwen_request, trained
+):
+    """Trained runtime_rendered with declarations: the bundle carries the family's
+    `tool_path_template`, LiteRT-LM's packaged Qwen 3 template, handed to every
+    recipe's exporter as litetune's own flag -- not composed, and not reported as a
+    template the caller brought."""
+    toolchain.chat_template = QWEN3_TEMPLATE
+    result = run_export(qwen_request(trained({"declarations_sha256": "sha256:" + "ab" * 32})))
+
+    packaged = Path(models.packaged_template(models.QWEN3_CANONICAL_TEMPLATE)).absolute()
+    assert result.outcome is Outcome.PASSED
+    assert result.chat_template is None
+    assert len(toolchain.exports) == 2
+    for call in toolchain.exports:
+        assert _template_flags(call.argv) == [f"{models.TEMPLATE_FLAG}={packaged}"]
+    assert set(toolchain.embedded.values()) == {packaged.read_text(encoding="utf-8")}
+    assert not any("was passed by the caller" in text for text in result.limitations)
 
 
 @pytest.mark.parametrize("checkpoint", ["hub", "local"])
@@ -3260,46 +3274,44 @@ def _not_an_object(sidecar: Path) -> None:
     sidecar.write_text("[]", encoding="utf-8")
 
 
-def _withheld_for_an_unreadable_record(result: ExportResult) -> str:
-    """Why LiteRT-LM's template was withheld, asserting that the bundle kept the
-    checkpoint's own and says it answers one message."""
-    assert result.outcome is Outcome.PASSED
-    template = result.chat_template
-    assert template is not None and template.source == "composed"
-    assert template.path.read_bytes() == _BLOCK + QWEN3_TEMPLATE.encode("utf-8")
-    check = _chat_template_check(result)
-    assert check.observed["canonical_offered"] is None
-    withheld = check.observed["canonical_withheld"]
-    assert "could not be read (" in withheld
-    assert f"carries no {models.PROVENANCE_NAME}" not in withheld
-    (limitation,) = _one_message(result)
-    assert "google-ai-edge/LiteRT-LM#3443" in limitation
-    return withheld
+def _refused_for_an_unreadable_record(qwen_request, model: str) -> str:
+    """Why convert refused a Qwen 3 checkpoint whose record cannot be read. The record
+    says whether it was trained with tool declarations, which decides its bundle template
+    (`export._recorded_tool_template`), so it is refused before anything is exported,
+    not read as absent."""
+    with pytest.raises(models.FlagRefused) as refused:
+        qwen_request(model)
+    said = str(refused.value)
+    assert f"its {models.PROVENANCE_NAME} cannot be read" in said
+    assert models.QWEN3_CANONICAL_TEMPLATE in said
+    return said
 
 
 @pytest.mark.parametrize(
     ("spoil", "raised"),
     [
         # Refused before it is opened, on every platform.
-        (_a_directory, ("OSError: ", "is not a regular file: it is a directory")),
-        (_a_link_going_nowhere, ("FileNotFoundError: ",)),
-        (_not_json, ("JSONDecodeError: ",)),
-        (_not_an_object, ("ValueError: ",)),
+        (_a_directory, ("is not a regular file: it is a directory",)),
+        # The OS words a missing target its own way (POSIX "No such file or
+        # directory", Windows "cannot find the file specified"): only the refusal is pinned.
+        (_a_link_going_nowhere, ("litetune.json cannot be read",)),
+        (_not_json, ("Expecting property name enclosed in double quotes",)),
+        (_not_an_object, ("does not contain a JSON object",)),
     ],
     ids=["directory", "dangling-symlink", "malformed-json", "not-an-object"],
 )
 def test_a_record_that_is_there_and_cannot_be_read_is_not_an_absent_one(
     toolchain, qwen_request, trained, spoil, raised
 ):
-    """Only a checkpoint with no litetune.json at all is offered LiteRT-LM's
-    template on its template's bytes. A litetune.json that is there and cannot
-    be read keeps the checkpoint's own -- here Qwen's template, byte for byte,
-    which the base model with no record is offered LiteRT-LM's on."""
+    """Only a checkpoint with no litetune.json at all is read as having no record. A
+    litetune.json that is there and cannot be read is refused: it would say whether the
+    checkpoint was trained with tool declarations, which decides its template."""
     toolchain.chat_template = QWEN3_TEMPLATE
     model = trained(_NOT_RECORDED)
     spoil(Path(model) / models.PROVENANCE_NAME)
-    withheld = _withheld_for_an_unreadable_record(run_export(qwen_request(model)))
-    assert all(said in withheld for said in raised), withheld
+    said = _refused_for_an_unreadable_record(qwen_request, model)
+    assert all(text in said for text in raised), said
+    assert toolchain.exports == []
 
 
 # What a reader that opened it would read: a record that offers LiteRT-LM's
@@ -3337,14 +3349,13 @@ def test_a_record_that_is_not_a_regular_file_is_refused_unopened(
     opened = record_opens(monkeypatch)
     if make is _a_fifo:
         with fifo_released_after(sidecar, 5, _OFFERING_RECORD) as released:
-            result = run_export(qwen_request(model))
+            said = _refused_for_an_unreadable_record(qwen_request, model)
         assert released == [], "convert waited on the FIFO"
     else:
         # No watchdog: opening the device for writing would not tell a reader.
-        result = run_export(qwen_request(model))
+        said = _refused_for_an_unreadable_record(qwen_request, model)
     assert not {sidecar, sidecar.resolve()} & set(opened)
-    withheld = _withheld_for_an_unreadable_record(result)
-    assert f"(OSError: {sidecar} is not a regular file: it is {kind})" in withheld
+    assert f"{sidecar} is not a regular file: it is {kind}" in said
 
 
 @pytest.mark.posix
@@ -3356,10 +3367,10 @@ def test_a_record_that_cannot_be_opened_is_not_an_absent_one(toolchain, qwen_req
     sidecar = Path(model) / models.PROVENANCE_NAME
     sidecar.chmod(0)
     try:
-        result = run_export(qwen_request(model))
+        said = _refused_for_an_unreadable_record(qwen_request, model)
     finally:
         sidecar.chmod(0o600)
-    assert "(PermissionError: " in _withheld_for_an_unreadable_record(result)
+    assert "Permission denied" in said
 
 
 def test_a_base_model_whose_single_turns_differ_is_not_given_litert_lms_template(

@@ -302,7 +302,20 @@ def main():
                 # unrendered, and the parent does not count it as sent.
                 row["prefill_skipped"] = True
                 continue
-            with engine.create_conversation(**conversation_args) as conversation:
+            # With channel content kept in the KV cache: by default the runtime takes a
+            # reply's channel text (a thinking model's `<think>`) out of the cache by
+            # prefilling again, and `last_prefill_token_count` is then that prefill's.
+            # Measured 2026-12-14 on LiteRT-LM 0.20.0 with the untuned Qwen3-0.6B, whose
+            # first token opens its thought channel: 2 tokens by default, 728 -- the
+            # prompt, as the reference renders it -- with the filter off, on the same
+            # prompt. A binding without the argument is asked as before.
+            try:
+                probe = engine.create_conversation(
+                    **conversation_args, filter_channel_content_from_kv_cache=False
+                )
+            except TypeError:
+                probe = engine.create_conversation(**conversation_args)
+            with probe as conversation:
                 conversation.send_message(spec["prompts"][row["index"]])
                 row["prefill_tokens"] = conversation.get_benchmark_info().last_prefill_token_count
     Path(spec["out"]).write_text(json.dumps(rows), encoding="utf-8")

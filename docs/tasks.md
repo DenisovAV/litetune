@@ -105,9 +105,10 @@ litetune verify --model artifacts/<recipe>/<name>.litertlm \
 
 `tools.json` is a list of OpenAI function objects, the shape `bundle` takes.
 
-These models have this path: FunctionGemma; Gemma 4 E2B and E4B; and LFM2.5-350M,
--1.2B-Instruct and -1.2B-Thinking and LFM2-700M, -2.6B and -2.6B-Exp
-(`google/gemma-4-E2B-it` or `LiquidAI/LFM2.5-350M` in the commands above, the rest
+These models have this path: FunctionGemma; Gemma 4 E2B and E4B; LFM2.5-350M,
+-1.2B-Instruct and -1.2B-Thinking and LFM2-700M, -2.6B and -2.6B-Exp; and Qwen3 0.6B
+and 1.7B and Qwen2.5 0.5B and 1.5B Instruct (`google/gemma-4-E2B-it`,
+`LiquidAI/LFM2.5-350M` or `Qwen/Qwen3-0.6B` in the commands above, the rest
 unchanged). Every other model records no call format and refuses call targets on
 it, the other LFM checkpoints among them: LFM2.5-230M's own chat template writes a
 call otherwise than LFM2.5-350M's, and LFM2.5-1.2B-JP's and -1.2B-JP-202606's write
@@ -148,11 +149,32 @@ measured, and an app on 0.20 that turns it on gets no conversation. LFM2.5-2.6B,
 but records no call format. LFM2.5-350M and LFM2-700M are measured
 ([MEASUREMENTS.md](../MEASUREMENTS.md#lfm2-and-lfm25-through-the-runtimes-tool-path)).
 
+Qwen's runtime (a bundle typed `qwen3` or `qwen2p5`, which the exporter writes
+from the checkpoint's own config) renders the declarations through the bundle's
+chat template, each tool as JSON between `<tools>` and `</tools>`, and reads a
+call as a JSON object between `<tool_call>` and `</tool_call>`. A Qwen
+checkpoint trained with `--declarations` is converted with LiteRT-LM's own Qwen 3
+template, or for Qwen2.5 LiteRT-LM's Qwen 2.5 template with one edit that writes
+the checkpoint's default system message; each renders the declarations, a call
+and a tool response as the checkpoint's own template does, where the composed
+template such a checkpoint would otherwise get renders a tool response empty
+(Qwen3) or as the list of parts the runtime hands it (Qwen2.5). As for Gemma 4,
+`convert` refuses a `--jinja_chat_template_override` of yours for it, and such a
+model ships merged. LiteRT-LM has no tool-call grammar for Qwen: with
+constrained decoding on it decodes as with it off, so `verify` reports the
+grammar-on mode as not measured and says why. Qwen3 1.7B and Qwen2.5 1.5B ship the smaller sizes' chat
+templates byte for byte; only Qwen3 0.6B and Qwen2.5 0.5B have been measured
+([MEASUREMENTS.md](../MEASUREMENTS.md#qwen3-and-qwen25-through-the-runtimes-tool-path)).
+
 **The order of its keys is settled for you.** FunctionGemma's runtime prints a
 declaration's keys in the order it is given; FunctionGemma's own chat template
 sorts them with `dictsort`, which ignores case, and so do both Gemma 4 templates. So litetune sorts every mapping in the file the
 same way when it reads it, and the training prompt and the runtime then render
-the same tokens — the rendering check compares them on every `verify`.
+the same tokens — the rendering check compares them on every `verify`. Qwen's
+templates and its runtime both print each declaration as JSON in the order it is
+given, so for Qwen litetune keeps the file as written: the training prompt is the
+file, and the declarations your application sends have to be that file, in that
+order.
 
 It refuses what the two still render differently, and what a call could not
 carry back:
@@ -181,6 +203,13 @@ These rules were measured on FunctionGemma's two renderers and are applied to
 Gemma 4's unchanged, though both of its renderers are templates and print some of what
 FunctionGemma's do not, `nullable` among them.
 
+For Qwen these are replaced by: a key given twice, a tool declared twice or text
+that is not valid Unicode; a name its templates cannot write in a call (empty, or
+holding a quote, a backslash, a character below U+0020, `</tool_call>` or one of
+the special tokens below); a string or key holding `</tools>`, `<|im_start|>`,
+`<|im_end|>` or `<|endoftext|>`; and NaN or infinity. The rest are FunctionGemma's renderers'
+disagreements, which Qwen's do not have.
+
 Some are capability you give up — `nullable`, the reserved names, `enum` on a
 number, and OpenAI's strict mode; the rest you fix by writing the file
 differently. Whatever you remove, remove from what your application sends too:
@@ -197,11 +226,14 @@ Gemma 4 `<|tool_call>call:set_alarm{hour:7,label:<|"|>wake<|"|>}<tool_call|>`,
 ended by `<|tool_response>`, where its own template ends a call turn; for LFM
 `<|tool_call_start|>[set_alarm(hour=7, label="wake")]<|tool_call_end|>`, `True`,
 `False` and `None` as Python writes them, a string holding a double quote between
-single quotes, ended by `<|im_end|>`. Only what
+single quotes, ended by `<|im_end|>`; for Qwen
+`<tool_call>\n{"name": "set_alarm", "arguments": {"hour": 7, "label": "wake"}}\n</tool_call>`,
+the arguments in the order the row gives them, ended by `<|im_end|>`. Only what
 the runtime reads back is trained: a string holding an escape, the end-of-call
 marker or one of the family's stop tokens (FunctionGemma's `<end_of_turn>`,
 `<start_function_response>`, `<eos>`; Gemma 4's `<turn|>`, `<|tool_response>`,
-`<eos>`; LFM's `<|im_end|>`), for LFM a backslash (its parser hands an escape back
+`<eos>`; LFM's `<|im_end|>`; Qwen's `<|im_end|>`, `<|endoftext|>`, and its
+`<|im_start|>`), for LFM a backslash (its parser hands an escape back
 as written), both kinds of quote, a list or dict argument (supply the row's
 `completion`) and an integer outside 64 bits, NaN or infinity, an integer a double
 cannot hold exactly and a name outside its grammar are refused with the row

@@ -3942,7 +3942,7 @@ def test_that_refusal_does_not_fire_on_a_family_with_no_tool_channel(
     )
 
     result = run_tune(
-        request_for(model="Qwen/Qwen3-0.6B", data=data, prompt_mode=PromptMode.RUNTIME_RENDERED)
+        request_for(model="Qwen/Qwen3.5-0.8B", data=data, prompt_mode=PromptMode.RUNTIME_RENDERED)
     )
 
     failed = [c for c in result.checks.checks if c.outcome is Outcome.FAILED]
@@ -4165,13 +4165,13 @@ def test_declarations_for_a_family_litetune_records_no_tool_channel_for_are_refu
 ):
     """Found in review: a Qwen split trained with --declarations carried a
     declaration turn in every training prompt, rendered in a way nothing here
-    has measured Qwen's runtime to render -- so the candidate would be measured
-    on a prompt it was not trained on."""
+    had measured Qwen's runtime to render -- so the candidate would be measured
+    on a prompt it was not trained on. Qwen 3.5 records none still."""
     data, declarations = _functiongemma_split(tmp_path, lambda i: f"answer {i}")
 
     result = run_tune(
         request_for(
-            model="Qwen/Qwen3-0.6B",
+            model="Qwen/Qwen3.5-0.8B",
             data=data,
             prompt_mode=PromptMode.RUNTIME_RENDERED,
             declarations=declarations,
@@ -4180,7 +4180,7 @@ def test_declarations_for_a_family_litetune_records_no_tool_channel_for_are_refu
 
     assert result.outcome is Outcome.FAILED
     failed = [c for c in result.checks.checks if c.outcome is Outcome.FAILED]
-    assert any("records no tool channel for qwen-3" in c.detail for c in failed)
+    assert any("records no tool channel for qwen-3.5" in c.detail for c in failed)
     assert trainer.configs == []
 
 

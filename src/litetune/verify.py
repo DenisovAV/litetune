@@ -1010,7 +1010,11 @@ def _candidate_backend(
             backend_flag=request.backend,
             lora_file=request.lora_file,
             lora_rank=request.lora_rank,
-            model_type=rules.bundle_model_type if rules is not None else None,
+            model_type=(
+                (rules.bundle_model_type or rules.tool_path_model_type)
+                if rules is not None
+                else None
+            ),
         )
     return LiteRtLmBackend(
         model=request.model,

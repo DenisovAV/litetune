@@ -53,12 +53,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 from litetune import jsonfile
-from litetune.metrics import NAME_RULE, PYTHON_NAME_RULE, python_name, readable_name
+from litetune.metrics import (
+    NAME_RULE,
+    PYTHON_NAME_RULE,
+    QWEN3_CALLS,
+    python_name,
+    readable_name,
+)
 from litetune.storage import HASH_ALGORITHM, hash_file
 
 
@@ -77,6 +84,7 @@ def read_declarations(path: Path, wire: str | None = None) -> tuple[list[Any], s
     place of FunctionGemma's (`DECLARATION_TEXT`), whose markers Gemma 4's
     template does not write; LFM2's the same (`LFM2_DECLARATION_TEXT`), and its
     call parser reads a narrower name than FunctionGemma's (`_refuse_python_names`).
+    Qwen's (`qwen3`) are read as `_read_as_json` says: as given, not sorted.
     """
     try:
         raw = Path(path).read_bytes()
@@ -108,6 +116,8 @@ def read_declarations(path: Path, wire: str | None = None) -> tuple[list[Any], s
             "the last, refuse the object, or keep both), so the application and the model could "
             "be reading different lists"
         ) from exc
+    if wire == QWEN3_CALLS.name:
+        return _read_as_json(parsed, Path(path))
     _check(parsed, Path(path))
     ordered = _ordered(parsed)
     _check_renderable(
@@ -133,6 +143,87 @@ def read_declarations(path: Path, wire: str | None = None) -> tuple[list[Any], s
 
 class _RepeatedKey(Exception):
     pass
+
+
+# Text a Qwen declaration cannot carry, and why. Qwen 3's and Qwen 2.5's own chat
+# templates and LiteRT-LM's Qwen 3 template write every declaration `| tojson` on a
+# line of its own between `<tools>` and `</tools>`, in a system turn between
+# `<|im_start|>` and `<|im_end|>` (tests/fixtures/qwen3-0.6b-c1899de.chat_template.jinja,
+# qwen2.5-0.5b-instruct-7ae5576; the packaged templates/litert-lm-v0.18.0-qwen3.jinja);
+# JSON escapes none of them, and the tokenizer reads the three special ones as their tokens.
+QWEN3_DECLARATION_TEXT = {
+    "</tools>": (
+        "Qwen's chat templates write the declarations between `<tools>` and `</tools>`, so the "
+        "list would end there"
+    ),
+    "<|im_start|>": (
+        "Qwen's chat templates write the declarations' turn between `<|im_start|>` and "
+        "`<|im_end|>`, and the tokenizer reads the text as that token, so the model would read a "
+        "turn boundary there"
+    ),
+    "<|im_end|>": (
+        "Qwen's chat templates write the declarations' turn between `<|im_start|>` and "
+        "`<|im_end|>`, and the tokenizer reads the text as that token, so the model would read a "
+        "turn boundary there"
+    ),
+    "<|endoftext|>": (
+        "the tokenizer reads the text as Qwen's end-of-text token, which Qwen/Qwen3-0.6B's "
+        "generation_config.json at c1899de declares an end of sequence"
+    ),
+}
+
+
+def _read_as_json(parsed: Any, path: Path) -> tuple[list[Any], str]:
+    """Declarations for a family whose chat template writes each one `| tojson`: Qwen's.
+
+    As given, not sorted. Both renderers print a mapping in the order they are handed it:
+    transformers' `tojson` is `json.dumps` without `sort_keys`, and LiteRT-LM's MiniJinja
+    `tojson` is `serde_json` built with `preserve_order` (`minijinja_template.rs`,
+    `Cargo.toml`, v0.20.2), with the same `", "` and `": "` separators. So the file a caller
+    writes is the prompt in the order it gives, and the one their application sends has to be
+    that file; sorting it here would train the model on an order the application does not
+    send. Both print every key, so the refusals `_check_renderable` makes where FunctionGemma's
+    two renderers disagree do not apply.
+
+    What is refused: the runtime's own three rules (`_check`) with the name as Qwen's templates
+    write it in a call, between quotes unescaped; `QWEN3_DECLARATION_TEXT`; and a number JSON
+    has none for. Any other difference between the two renderings is the rendering check's to
+    find (`verify`), as it is for every family.
+    """
+    _check(parsed, path, json_names=True)
+    for entry in parsed:
+        _refuse_json_text(entry, f"{path}: tool {entry['function']['name']!r}")
+    try:
+        return parsed, content_digest(parsed)
+    except UnicodeEncodeError as exc:
+        raise DeclarationsError(
+            f"the declarations at {path} carry text that is not valid Unicode ({exc.reason} at "
+            f"position {exc.start}), a lone surrogate from a \\u escape; no renderer can write it"
+        ) from exc
+
+
+def _refuse_json_text(value: Any, where: str) -> None:
+    """Every string and key in a Qwen declaration, at any depth, against
+    `QWEN3_DECLARATION_TEXT`; and every number, which JSON has to have one for."""
+    if isinstance(value, float) and not math.isfinite(value):
+        raise DeclarationsError(
+            f"{where} is {value}, which JSON has no number for: transformers' `tojson` would "
+            "write it as `NaN` or `Infinity`, which is not JSON"
+        )
+    if isinstance(value, str):
+        held = [text for text in QWEN3_DECLARATION_TEXT if text in value]
+        if held:
+            raise DeclarationsError(
+                f"{where} contains {held[0]!r}: {QWEN3_DECLARATION_TEXT[held[0]]}, and the model "
+                "would be shown the rest as something other than this declaration's text"
+            )
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _refuse_json_text(key, f"{where} (a key)")
+            _refuse_json_text(item, f"{where}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _refuse_json_text(item, f"{where}[{index}]")
 
 
 def _refuse_repeated_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -226,8 +317,12 @@ def _ordered(value: Any) -> Any:
     return value
 
 
-def _check(parsed: Any, path: Path) -> None:
-    """The runtime's own three rules, refused here instead of at conversation time."""
+def _check(parsed: Any, path: Path, json_names: bool = False) -> None:
+    """The runtime's own three rules, refused here instead of at conversation time.
+
+    And each name one a call can come back under: for the `fc` syntax one its lexer reads as
+    a name, and with `json_names` one Qwen's templates can write in a call (`_refuse_json_name`).
+    """
     if not isinstance(parsed, list):
         raise DeclarationsError(
             f"the declarations at {path} are a {type(parsed).__name__}, and the runtime takes a "
@@ -245,7 +340,10 @@ def _check(parsed: Any, path: Path) -> None:
                 "The runtime refuses anything else before it renders a declaration, and the "
                 "reference chat template reads the same two keys"
             )
-        _refuse_unreadable_name(function["name"], f"{where} is named {function['name']!r}")
+        if json_names:
+            _refuse_json_name(function["name"], f"{where} is named {function['name']!r}")
+        else:
+            _refuse_unreadable_name(function["name"], f"{where} is named {function['name']!r}")
     names = [entry["function"]["name"] for entry in parsed]
     repeated = sorted({name for name in names if names.count(name) > 1})
     if repeated:
@@ -496,6 +594,29 @@ def _refuse_unreadable_name(name: str, where: str) -> None:
             f"takes {NAME_RULE} (AntlrFcLexer.g4, LiteRT-LM v0.18.0, unchanged since v0.17.1), "
             "so no call can come back "
             "under that name. Rename it here and in the declarations your application sends"
+        )
+
+
+def _refuse_json_name(name: str, where: str) -> None:
+    """A name Qwen's templates write in a call as it is, between quotes (`prepare.render_call`).
+
+    So one JSON would escape is written as text the JSON parser does not read back, and the
+    parser refuses an empty one (`json_parser.rs`, "Tool call missing name.").
+    """
+    if not name or json.dumps(name, ensure_ascii=False) != f'"{name}"':
+        raise DeclarationsError(
+            f"{where}, which Qwen's chat templates cannot write in a call: they write the name "
+            "between quotes as it is, unescaped, and the runtime's JSON parser refuses an empty "
+            "name, so no call can come back under that name. Rename it here and in the "
+            "declarations your application sends"
+        )
+    held = [text for text in (*QWEN3_DECLARATION_TEXT, QWEN3_CALLS.end) if text in name]
+    if held:
+        raise DeclarationsError(
+            f"{where}, which holds {held[0]!r}: a call to it would carry that text in its name, "
+            "where the runtime ends the call at `</tool_call>` and the tokenizer reads the "
+            "others as special tokens. Rename it here and in the declarations your "
+            "application sends"
         )
 
 
