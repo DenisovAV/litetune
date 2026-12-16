@@ -5,7 +5,7 @@
 **Linux, macOS on Apple Silicon or Windows on x64**, Python 3.10–3.12 — with
 an LLM's `convert litertlm` needing Linux x86_64 or an Apple Silicon Mac, for the reason below,
 and `convert onnx` and `verify` of its folders Python 3.11 or newer (the ceilings are below);
-a robot policy's stages need Python 3.12 or newer
+a robot policy's stages need Python 3.12 or 3.13, run on 3.12, and on Linux `ffmpeg`
 ([Python versions](#python-versions)).
 The pinned wheels set the minimums. On Linux: glibc 2.27 for `convert litertlm`,
 `verify` of a `.litertlm` and `towers` (`litert-lm-api` and `litert-converter` are
@@ -88,9 +88,15 @@ for the float reference, so it runs on 3.11 and 3.12, on 3.13 on Linux x86_64 on
 3.14 nowhere.
 
 A robot policy's environments (`vla`, `vla-litert-export`, `vla-sim`, and GR00T N1.7's
-`vla-groot` and `vla-groot-sim`) need Python 3.12 or newer: LeRobot 0.7.0 requires it. They have
+`vla-groot` and `vla-groot-sim`) need Python 3.12 or 3.13: LeRobot 0.7.0 requires 3.12, and
+their `numpy==2.2.6` publishes no wheel for 3.14. They have
 been built and run on Python 3.12, on macOS on Apple Silicon and on Linux x86-64; `vla-sim` and
 `vla-groot-sim`, LIBERO's simulator, are built on Linux x86-64 only.
+
+On Linux they also need system packages pip cannot install: `ffmpeg` for `vla` and `vla-groot`
+(LeRobot decodes the dataset's video through torchcodec, which loads the system FFmpeg), and
+`libegl1`, `libgl1`, `libosmesa6`, `libglib2.0-0` and `ffmpeg` for `vla-sim` and
+`vla-groot-sim`.
 
 ### Stage environments
 

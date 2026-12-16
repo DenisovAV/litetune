@@ -14,7 +14,10 @@ images, the robot's state and an instruction into actions.
 Any task shaped as prompt → completion works. What "correct" means is the one
 thing you choose: `--scorer tool-call` for function calling, where the operation
 name and every argument value must match, or `--scorer exact-text` where there
-is one right string; rows that give a schema choose `json-schema` themselves. Everything after scoring — the paired comparison, the
+is one right string; rows that give a schema choose `json-schema` themselves. The
+default is `tool-call`, so a text task passes `--scorer exact-text`: without it a
+string target never matches, on either side, and `verify` reports no conversion
+cost. Everything after scoring — the paired comparison, the
 intervals, whether a difference resolves, the exit code — reads only whether
 each example was right, so it does not know or care which task you brought.
 The README's classifier, scored `exact-text`, is such a task
@@ -640,11 +643,39 @@ litetune tune --model lerobot/smolvla_base --data split/split.json --output-dir 
 #    by GPTQ on frames of the training episodes), or with `convert onnx` one ONNX
 #    graph per recipe (fp32, int8).
 litetune convert litertlm --model tuned --output-dir conv --recipe fp32 --recipe int8
+#    or ONNX:  litetune convert onnx --model tuned --output-dir onnx --recipe fp32 --recipe int8
 
 # 4. Compare with the float policy: actions offline on held-out episodes, then task
 #    success in LIBERO's simulator, paired episode by episode (Linux x86-64 only).
 litetune verify --model conv/int8 --reference tuned --data split/split.json --scorer action
+#    an ONNX folder the same way:  litetune verify --model onnx/int8 --reference tuned \
+#                                  --data split/split.json --scorer action
 ```
+
+Before you start:
+
+- **Python and system packages.** The robot-policy stages run on Python 3.12 or 3.13 (run on
+  3.12), and on Linux they need `ffmpeg`; LIBERO's simulator also needs `libegl1`, `libgl1`,
+  `libosmesa6` and `libglib2.0-0` ([Install](../README.md#install)).
+- **The dataset.** `prepare` reads LeRobot dataset format v3.0, the one LeRobot 0.7.0 reads;
+  convert an older one with LeRobot's `convert_dataset_v21_to_v30` first. litetune reads each
+  episode's task instructions from its frames' `task_index` and `meta/tasks.parquet`. The policy must list at least
+  one camera (a `VISUAL` input feature) in its `config.json`, or `convert` refuses it.
+- **Where to start.** `tune` has run from `lerobot/smolvla_libero` only; it has not been run
+  from `lerobot/smolvla_base`. It passes LeRobot no camera rename map and lets LeRobot take the
+  input features, cameras included, from your dataset, as LeRobot's PEFT example does; that is
+  read from LeRobot's code, not established by a run.
+- **How long `tune` runs.** By default 20,000 steps at batch 64; `--epochs` sets the steps
+  instead, as `ceil(epochs × training frames / batch)`. The run stops at `--timeout-s`, 86,400
+  seconds (24 h) by default. It chooses CUDA, then MPS, then the CPU.
+- **What `tune` writes.** `tuned/policy/` is a plain LeRobot policy directory (`config.json`,
+  `model.safetensors` and the pre- and post-processor files), loaded back with
+  `SmolVLAPolicy.from_pretrained` before `tune` finishes; `tuned/litetune.json` records the run
+  and `tuned/tune.json` is the report. `convert` and `verify` take `tuned` itself.
+- **What `convert` takes.** A directory `tune` wrote, or a LeRobot policy directory of plain
+  files: a Hub id is not taken, and a file that is a symbolic link, as in a Hugging Face cache
+  snapshot, is refused; download a Hub policy into a directory of its own first
+  ([A VLA policy](formats.md#a-vla-policy-convert-litertlm-and-convert-onnx)).
 
 `verify --scorer action` measures two things. Offline, the held-out episodes' frames go through
 the policy's own preprocessor and then through both sides with the same noise, and it reports
@@ -659,7 +690,8 @@ sides — and pairs the episodes. The task-success difference is the conversion 
 `--max-conversion-cost` gates, and a resolved cost is printed under the status
 ([What verify checks](verify.md#what-verify-checks-and-what-litetune-checks-for-you)). Where the
 closed loop cannot run (not Linux x86-64, or a dataset that is not LIBERO) the run ends
-`unmeasured`, never `passed`.
+`unmeasured`, never `passed`, and exits 3. On your own LeRobot dataset that is always the
+outcome: the offline |Δ| is the result, and it has no threshold.
 
 The float side of the closed loop is the slow half, and it is the same for every recipe: litetune
 keeps a complete one in its cache and reuses it, also from another machine

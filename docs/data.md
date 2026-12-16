@@ -20,7 +20,8 @@ A bare string is the answer itself:
 
 These two shapes rather than a target plus a `--target-kind`, because those two could
 disagree and a shape cannot disagree with itself. Match it with `--scorer` when
-you get to `verify`.
+you get to `verify`: the default is `tool-call`, so string targets need
+`--scorer exact-text`.
 
 A row that also gives a `schema` is the third shape: its `target` is a JSON
 value that schema accepts, and `verify` picks its scorer from the rows —
@@ -40,9 +41,14 @@ tells the two apart by the control tokens in the prompts, and refuses a file
 that mixes them unless you declare which one it is.
 
 `prepare` splits one raw file into `train.jsonl` and `heldout.jsonl`; it refuses
-malformed JSON and rows with no `prompt`. Given
+malformed JSON and rows with no `prompt`. Text rows need `--context-length`. Given
 `--tokenizer` it also reports the token-length distribution, so a row too long
-for the sequence limit fails before you rent a GPU rather than after.
+for the sequence limit fails before you rent a GPU rather than after; without
+`--tokenizer` the split is written and `prepare` exits 4, could not check.
+
+`convert onnx` takes only a checkpoint trained on bare prompts (`runtime_rendered`): a
+prompt that already carries the model's turn markers trains `prerendered`, and that
+checkpoint is refused at `convert onnx`, after training.
 
 The held-out rows — a fifth of the file by default, `--heldout-fraction` or
 `--heldout-size` to change it — are never trained on. Scoring a model on rows it was fitted to
@@ -54,5 +60,6 @@ A robot policy's data is not JSONL: `prepare --data` takes a LeRobot dataset, a 
 holding `meta/info.json` or a Hub id such as `lerobot/libero`, and writes `split.json`. The
 split is by episode, per task, seeded: the same fifth by default, an episode on one side only,
 the dataset's commit and the digests of its metadata recorded so that `tune` and `verify` can
-refuse a dataset that changed. The JSONL flags (`--tokenizer`, `--context-length` and the rest)
+refuse a dataset that changed. The dataset must be LeRobot format v3.0, the one LeRobot 0.7.0
+reads; convert an older one with LeRobot's `convert_dataset_v21_to_v30` first. The JSONL flags (`--tokenizer`, `--context-length` and the rest)
 are refused on that path ([Robot actions](tasks.md#robot-actions-a-vla-policy)).

@@ -60,8 +60,10 @@ with that checkpoint's conversion cost; the nineteen are listed under
   channelwise `dynamic_wi4_afp32` opens; LFM2.5-2.6B's int4 bundle is written and does not
   load ([Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4),
   [LiquidAI LFM2 and LFM2.5](limitations.md#liquidai-lfm2-and-lfm25)).
-- **`convert onnx`**: a checkpoint trained on tool declarations, a decision
-  checkpoint or a LoRA adapter is refused whatever its family
+- **`convert onnx`** reads a local checkpoint directory only, not a Hub id, and refuses
+  a checkpoint trained on tool declarations or on `prerendered` prompts, a decision
+  checkpoint and a LoRA adapter, whatever its family: train with bare prompts
+  (`runtime_rendered`) for this path
   ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
 - **Tool calls through the runtime** (`--declarations` in `runtime_rendered`):
   FunctionGemma, Gemma 4 E2B and Gemma 4 E4B, whose chat template is E2B's byte
@@ -73,7 +75,9 @@ with that checkpoint's conversion cost; the nineteen are listed under
   is the 0.8B's byte for byte; FunctionGemma, E2B, Bolt E2B and E4B, LFM2.5-350M,
   LFM2-700M, Qwen3 0.6B, Qwen2.5 0.5B and Qwen3.5-0.8B are measured. Every other model records no call format
   ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
-- **LoRA files** carry a task on one shared base: text, structured output and
+- **LoRA files** is session-level LoRA on a `.litertlm` base, not how `tune --method lora`
+  adapts a model: with the default merged delivery, LFM2 and LFM2.5 train all eight of their
+  projections. LoRA files carry a task on one shared base: text, structured output and
   decisions for the families marked, tool calls through the runtime for
   FunctionGemma (Gemma 4's, Bolt's, LFM's, Qwen's and Qwen 3.5's ship merged), and rows with a picture or an audio clip for Gemma 4 E2B. Slots
   for the seven projections by default, the MLP's under attention names, which rests
@@ -159,7 +163,10 @@ writes a chunk of actions. Its data is a LeRobot dataset rather than rows
 
 - **prepare** splits a LeRobot dataset by episode.
 - **tune** runs LeRobot's `lerobot-train`, full (LeRobot's default for the policy) or LoRA,
-  merged into a plain policy.
+  merged into a plain LeRobot policy in `<output-dir>/policy/` (it loads with
+  `SmolVLAPolicy.from_pretrained`), beside `litetune.json` and `tune.json`; `convert` and
+  `verify` take `<output-dir>` itself. It has run from `lerobot/smolvla_libero` only, not yet
+  from `lerobot/smolvla_base`.
 - **convert litertlm** writes a LiteRT file per recipe, fp32, fp16, int8 and int4;
   **convert onnx** an ONNX graph, fp32 and int8
   ([A VLA policy](formats.md#a-vla-policy-convert-litertlm-and-convert-onnx)).

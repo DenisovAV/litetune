@@ -911,10 +911,12 @@ def _add_tune(sub) -> None:
     tune.add_argument(
         "--learning-rate",
         type=float,
-        help="default is per method: 1e-5 for full, 2e-4 for lora",
+        help="default is per method: 1e-5 for full, 2e-4 for lora (VLA: 1e-4 and 1e-3)",
     )
-    tune.add_argument("--epochs", type=float, help="default 1 (VLA: 20,000 steps)")
-    tune.add_argument("--batch-size", type=int, help="default 8")
+    tune.add_argument(
+        "--epochs", type=float, help="default 1 (VLA: 20,000 steps; GR00T N1.7: 10,000)"
+    )
+    tune.add_argument("--batch-size", type=int, help="default 8 (VLA: 64; GR00T N1.7: 32)")
     tune.add_argument(
         "--micro-batch-size",
         type=int,
@@ -925,8 +927,8 @@ def _add_tune(sub) -> None:
     )
     tune.add_argument("--max-seq-length", type=int, help="default 1024")
     tune.add_argument("--seed", type=int, help="default 0")
-    tune.add_argument("--lora-rank", type=int, help="default 16")
-    tune.add_argument("--lora-alpha", type=int, help="default 32")
+    tune.add_argument("--lora-rank", type=int, help="default 16 (VLA: 64)")
+    tune.add_argument("--lora-alpha", type=int, help="default 32 (VLA: 64)")
     tune.add_argument("--lora-dropout", type=float, help="default 0.05")
     tune.add_argument(
         "--adapter-targets",

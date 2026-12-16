@@ -281,6 +281,13 @@ names the wrong stop token, `convert litertlm` adds the right one to the bundle 
 un-merged, so the rank-16 delta is the only form you can re-apply to a different
 base, inspect, or ship on its own.
 
+**What `tune` writes for a language model.** The merged Hugging Face checkpoint goes to
+`<output-dir>/model`: safetensors, the tokenizer, and a `litetune.json` naming the base model
+and the prompt mode. With the default merged delivery it is saved in the dtype it trained in
+(bfloat16 unless `--dtype float32`, or on MPS, where the default is float32), and its
+`config.json` carries `use_cache: false`, set for training and not reset. A LoRA run also keeps
+the PEFT adapter in `<output-dir>/adapter`, and the run's record is `<output-dir>/metrics.json`.
+
 **`tokenizer.model` is carried back.** `transformers` 5.x stopped writing it and
 the tokenizer classes stopped exposing `vocab_file`, so the exporter's
 SentencePiece branch never fires and the bundle silently gets an HF tokenizer

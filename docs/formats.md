@@ -359,7 +359,8 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   WebGPU. DirectML, TensorRT-RTX, QNN and OpenVINO are not built: the builder has no QNN or
   OpenVINO target, and litetune has not run the other two.
 - **Recipes:** `fp32`, `fp16`, `int8` and `int4`, and no default; every recipe is built for
-  every provider it works on. `int4` is k_quant with the lm_head at int8
+  every provider it works on, and no flag builds fewer: `--recipe fp32` writes `cpu-fp32` and
+  `webgpu-fp32` (LFM2.5-2.6B's `cpu-fp32` alone is 10,840,506,669 bytes). `int4` is k_quant with the lm_head at int8
   (`--extra_options algo_config=k_quant_last`). In a research run outside litetune it cost
   gemma-3-270m-it less than the builder's default int4, resolved, on the CPU, CUDA and WebGPU, and
   Qwen2.5-0.5B-Instruct no differently that 600 rows resolve. Two pairs are not built, each with its reason in the report:
@@ -419,8 +420,8 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   ([MEASUREMENTS.md](../MEASUREMENTS.md#liquidai-lfm25),
   [More LiquidAI checkpoints](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b)).
   gemma-3-1b, Qwen 3, Qwen2.5-1.5B and the other LFM checkpoints were not measured on this
-  path. Per provider, two other
-  fine-tunes of those models, on WebGPU on a Mac and on CUDA and WebGPU on an NVIDIA T4 under
+  path, and no LFM folder has been run on CUDA or WebGPU. Per provider, two other
+  fine-tunes of gemma-3-270m-it and Qwen2.5-0.5B-Instruct, on WebGPU on a Mac and on CUDA and WebGPU on an NVIDIA T4 under
   Linux: fp32 on WebGPU gave the reference's text on every row, fp16 and int8 cost nothing
   resolved, and int4 cost gemma-3-270m-it 0.35 to 0.36 everywhere and Qwen2.5-0.5B-Instruct
   0.02 to 0.03
@@ -1025,7 +1026,7 @@ the sampler starts from — and, per recipe, the rules applied, the parity again
 policy on four seeded inputs with the same noise, a dtype audit read from the flatbuffer, and
 the sha256 of every file. The export runs in its own environment, `vla-litert-export`
 (litert-torch 0.10.0 with torch 2.14.1, ai-edge-quantizer 0.10.1, ai-edge-litert 2.3.0), on
-macOS on Apple Silicon or Linux x86-64 with Python 3.12 or newer. Before export it rewrites
+macOS on Apple Silicon or Linux x86-64 with Python 3.12 or 3.13 (run on 3.12). Before export it rewrites
 parts of the policy in its own process only — each rewrite is in `convert.json` with its reason
 and its measured effect on the torch policy's actions — so that LiteRT lowers the graph and its
 Metal GPU delegate runs all of it. It reads `--recipe`, `--output-dir`, `--calibration-data`,
@@ -1110,10 +1111,12 @@ litetune convert onnx --model policy --output-dir onnx --recipe fp32 --recipe in
 `convert onnx` exports the same sampler as one ONNX graph per recipe into `<output-dir>/<recipe>/`
 (`model.onnx` and its `model.onnx.data`, the processor files and `convert.json`): `fp32`, and
 `int8`, ONNX Runtime's dynamic quantization of it, which must contain INT8 weights and
-`MatMulInteger` nodes. It runs in the `vla` environment (Python 3.12 or newer), and `verify`
-runs such a folder on ONNX Runtime's CPU execution provider only.
+`MatMulInteger` nodes, so an engine that runs the int8 graph needs that operator. It runs in the
+`vla` environment (Python 3.12 or 3.13, run on 3.12), and `verify` runs such a folder on ONNX
+Runtime's CPU execution provider only.
 
-An app that runs `model.tflite` does what LeRobot's processors do around it, as `convert.json`'s
+An app that runs `model.tflite`, or the ONNX folder's `model.onnx`, whose `convert.json` carries
+the same `interface` block, does what LeRobot's processors do around it, as `convert.json`'s
 `interface` spells out: images as float32 in [-1, 1] resized with padding, the instruction
 tokenized and padded to the language width, the state normalised and zero-padded, standard
 normal noise in, and the actions out normalised and padded, before the post-processor turns
