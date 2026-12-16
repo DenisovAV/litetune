@@ -251,6 +251,139 @@ def test_a_call_turn_renders_as_prepare_writes_it_and_ends_where_the_runtime_sto
     assert served == trained
 
 
+# Conversations with declarations, as training hands them to the checkpoint's
+# template through transformers and as LiteRT-LM hands them to the bundle's
+# (content as a list of parts, a tool's response a message of its own), and
+# whether the prompt ends asking for the model's turn. Each is rendered with
+# and without a system message ahead of it.
+_CALL = {"type": "function", "function": {"name": "send_email", "arguments": {"to": "a@b.c"}}}
+_RESPONSE = {"name": "send_email", "response": {"ok": True}}
+
+
+def _text(text: str) -> list:
+    return [{"type": "text", "text": text}]
+
+
+CONVERSATIONS: dict[str, tuple[list, list, bool]] = {
+    "one question": (
+        [{"role": "user", "content": "Send it"}],
+        [{"role": "user", "content": _text("Send it")}],
+        True,
+    ),
+    "a call turn": (
+        [{"role": "user", "content": "Send it"}, {"role": "assistant", "tool_calls": [_CALL]}],
+        [
+            {"role": "user", "content": _text("Send it")},
+            {"role": "assistant", "content": [], "tool_calls": [_CALL]},
+        ],
+        False,
+    ),
+    "a call, its response, the answer, the next question": (
+        [
+            {"role": "user", "content": "Send it"},
+            {"role": "assistant", "tool_calls": [_CALL], "tool_responses": [_RESPONSE]},
+            {"role": "assistant", "content": "Sent."},
+            {"role": "user", "content": "Thanks"},
+        ],
+        [
+            {"role": "user", "content": _text("Send it")},
+            {"role": "assistant", "content": [], "tool_calls": [_CALL]},
+            {"role": "tool", "content": [_RESPONSE]},
+            {"role": "assistant", "content": _text("Sent.")},
+            {"role": "user", "content": _text("Thanks")},
+        ],
+        True,
+    ),
+    "two text turns": (
+        [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello."},
+            {"role": "user", "content": "Send it"},
+        ],
+        [
+            {"role": "user", "content": _text("Hi")},
+            {"role": "assistant", "content": _text("Hello.")},
+            {"role": "user", "content": _text("Send it")},
+        ],
+        True,
+    ),
+}
+SYSTEM = "Be brief."
+
+
+def _conversation(name: str, system: bool) -> tuple[list, list, bool]:
+    trained, served, prompt = CONVERSATIONS[name]
+    if system:
+        trained = [{"role": "system", "content": SYSTEM}, *trained]
+        served = [{"role": "system", "content": _text(SYSTEM)}, *served]
+    return trained, served, prompt
+
+
+@pytest.mark.parametrize("system", [False, True], ids=["no system message", "system message"])
+@pytest.mark.parametrize("name", sorted(CONVERSATIONS))
+def test_a_conversation_with_declarations_renders_as_training_rendered_it(name, system, tmp_path):
+    """With a system message or without, in one turn or several, the runtime
+    renders from the bundle what the checkpoint's own template renders through
+    transformers."""
+    tools = _declared(MOBILE_ACTIONS, tmp_path)
+    trained_messages, served_messages, prompt = _conversation(name, system)
+
+    trained = _transformers(
+        OWN.read_text(encoding="utf-8"),
+        trained_messages,
+        tools=tools,
+        add_generation_prompt=prompt,
+    )
+    served = minijinja_render(
+        _bundle_template(), served_messages, add_generation_prompt=prompt, tools=tools
+    )
+
+    assert served == trained
+    assert served.startswith(
+        f"<|turn>system\n{SYSTEM}<|tool>declaration:"
+        if system
+        else "<|turn>system\n<|tool>declaration:"
+    )
+
+
+@pytest.mark.parametrize("system", [False, True], ids=["no system message", "system message"])
+def test_thinking_with_declarations_renders_as_training_rendered_it(system, tmp_path):
+    tools = _declared(MOBILE_ACTIONS, tmp_path)
+    trained_messages, served_messages, _ = _conversation("one question", system)
+
+    trained = _transformers(
+        OWN.read_text(encoding="utf-8"),
+        trained_messages,
+        tools=tools,
+        add_generation_prompt=True,
+        enable_thinking=True,
+    )
+    served = minijinja_render(
+        _bundle_template(), served_messages, tools=tools, enable_thinking=True
+    )
+
+    assert served == trained
+
+
+def test_litert_lms_file_writes_a_newline_between_a_system_message_and_the_declarations(
+    tmp_path,
+):
+    """Why the second edit: LiteRT-LM's file serves a system message followed by
+    declarations with a `\\n` between them, where the checkpoint's own writes
+    nothing; without a system message the two agree."""
+    tools = _declared(MOBILE_ACTIONS, tmp_path)
+    own = OWN.read_text(encoding="utf-8")
+    for system in (False, True):
+        trained_messages, served_messages, _ = _conversation("one question", system)
+        trained = _transformers(own, trained_messages, tools=tools, add_generation_prompt=True)
+        upstream = minijinja_render(_upstream_body(), served_messages, tools=tools)
+        if system:
+            assert upstream != trained
+            assert upstream.replace(f"{SYSTEM}\n<|tool>", f"{SYSTEM}<|tool>", 1) == trained
+        else:
+            assert upstream == trained
+
+
 def test_the_probe_call_tune_asks_the_template_for_is_gemma4s(tmp_path):
     """The training script finds `prepare`'s probe text in the template's call
     turn and trains what follows it; on Gemma 4's own template that is
@@ -274,14 +407,26 @@ def test_the_probe_call_tune_asks_the_template_for_is_gemma4s(tmp_path):
     assert rendered.split(probe)[-1] == "<|tool_response>"
 
 
-def test_the_packaged_template_is_litert_lms_file_with_its_one_edit():
-    text = _bundle_template()
-    header, _, body = text.partition(models.CANONICAL_HEADER_END)
-    upstream_sha, ((before, after),) = models.CANONICAL_EDITS[models.GEMMA4_TOOL_TEMPLATE]
-    upstream = body.replace(after, before, 1)
+def _upstream_body() -> str:
+    """LiteRT-LM's file: the packaged body with every listed edit undone."""
+    body = _bundle_template().partition(models.CANONICAL_HEADER_END)[2]
+    for before, after in reversed(models.CANONICAL_EDITS[models.GEMMA4_TOOL_TEMPLATE][1]):
+        assert body.count(after) == 1
+        body = body.replace(after, before, 1)
+    return body
 
-    assert hashlib.sha256(upstream.encode("utf-8")).hexdigest() == upstream_sha
-    assert body.startswith("{{- bos_token -}}\n")
+
+def test_the_packaged_template_is_litert_lms_file_with_its_two_edits():
+    header = _bundle_template().partition(models.CANONICAL_HEADER_END)[0]
+    upstream_sha, edits = models.CANONICAL_EDITS[models.GEMMA4_TOOL_TEMPLATE]
+
+    assert hashlib.sha256(_upstream_body().encode("utf-8")).hexdigest() == upstream_sha
+    assert len(edits) == 2
+    assert (
+        _bundle_template()
+        .partition(models.CANONICAL_HEADER_END)[2]
+        .startswith("{{- bos_token -}}\n")
+    )
     assert "models/gemma4/chat_template_e2b_e4b.jinja" in header
     assert upstream_sha in header
 
@@ -300,7 +445,7 @@ def test_the_bundle_template_prints_the_bos_the_exporter_takes_for_a_start_token
             add_generation_prompt=False,
         )
 
-    upstream_sha, ((before, after),) = models.CANONICAL_EDITS[models.GEMMA4_TOOL_TEMPLATE]
+    before, after = models.CANONICAL_EDITS[models.GEMMA4_TOOL_TEMPLATE][1][0]
     assert first(_bundle_template()).startswith("<bos>")
     assert not first(_bundle_template().replace(after, before, 1)).startswith("<bos>")
 

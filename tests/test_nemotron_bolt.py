@@ -222,7 +222,8 @@ GOOGLE = Path(__file__).parent / "fixtures" / "gemma-4-e2b-it-3e22461.chat_templ
 _RECORDED = json.loads(RENDERINGS.read_text(encoding="utf-8"))
 # The turns LiteRT-LM's Gemma 4 file writes otherwise than Bolt's own template:
 # a model message's text with its calls, and a system message ahead of the
-# declarations. Every other case renders alike through it.
+# declarations. Every other case renders alike through it. Gemma 4's tool
+# template edits the second away, as Google's template writes it too.
 TEXT_BEFORE_CALLS = {c["name"] for c in _RECORDED["cases"] if "text before a call" in c["name"]}
 SYSTEM_AND_DECLARATIONS = {
     "runtime system message and declarations",
@@ -294,19 +295,19 @@ def test_the_bundle_template_renders_what_bolts_own_renders(case):
     assert _served(_bundle(), case) == case["rendered"]
 
 
-@pytest.mark.parametrize("case", _cases(TEXT_BEFORE_CALLS | SYSTEM_AND_DECLARATIONS))
-def test_gemma_4s_tool_template_renders_two_turns_otherwise(case):
+@pytest.mark.parametrize("case", _cases(TEXT_BEFORE_CALLS))
+def test_gemma_4s_tool_template_renders_text_before_calls_otherwise(case):
     """Why Bolt does not carry `GEMMA4_TOOL_TEMPLATE`: on these turns it serves a
     prompt Bolt's own template does not render."""
     assert _served(_bundle(models.GEMMA4_TOOL_TEMPLATE), case) != case["rendered"]
 
 
 @pytest.mark.parametrize(
-    "case",
-    _cases({c["name"] for c in _RECORDED["cases"]} - TEXT_BEFORE_CALLS - SYSTEM_AND_DECLARATIONS),
+    "case", _cases({c["name"] for c in _RECORDED["cases"]} - TEXT_BEFORE_CALLS)
 )
 def test_gemma_4s_tool_template_renders_every_other_turn_as_bolts(case):
-    """On every other turn it renders as Bolt's own: the edits reach only the two above."""
+    """On every other turn it renders as Bolt's own, a system message ahead of the
+    declarations included: Bolt's own edit reaches only the turn above."""
     assert _served(_bundle(models.GEMMA4_TOOL_TEMPLATE), case) == case["rendered"]
 
 
@@ -384,8 +385,8 @@ def test_the_packaged_template_is_litert_lms_file_with_its_three_edits():
 
     assert hashlib.sha256(upstream.encode("utf-8")).hexdigest() == upstream_sha
     assert upstream_sha == models.CANONICAL_EDITS[models.GEMMA4_TOOL_TEMPLATE][0]
-    # The first edit is Gemma 4's own.
-    assert edits[0] == models.CANONICAL_EDITS[models.GEMMA4_TOOL_TEMPLATE][1][0]
+    # The first two edits are Gemma 4's own.
+    assert edits[:2] == models.CANONICAL_EDITS[models.GEMMA4_TOOL_TEMPLATE][1]
     # Three edits in four replacements: the text before the calls takes two, one
     # writing it ahead of them and one no longer writing it after.
     assert len(edits) == 4
