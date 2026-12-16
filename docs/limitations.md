@@ -101,18 +101,26 @@
   `ibm-granite/granite-4.1-3b`, `LiquidAI/LFM2.5-230M`, `LiquidAI/LFM2.5-350M`,
   `LiquidAI/LFM2-700M`, `LiquidAI/LFM2.5-2.6B`, `google/gemma-4-E2B-it`, `google/gemma-4-E4B-it`,
   `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` and `-E4B-BF16` with `exact-text`, each with a conversion
-  cost against its own float twin. Beside them, two robot policies, `lerobot/smolvla_libero` and
+  cost against its own float twin. The tool-call scorer through the runtime's tool path is
+  measured on seven of them besides FunctionGemma, each on one task, `google/mobile-actions`:
+  `google/gemma-4-E2B-it`, `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`, `Qwen/Qwen3-0.6B`,
+  `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen3.5-0.8B`, `LiquidAI/LFM2.5-350M` and
+  `LiquidAI/LFM2-700M`; the other checkpoints the tool path is recorded for share a measured
+  one's chat template byte for byte and were not run on it
+  ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)). Beside them, two robot policies, `lerobot/smolvla_libero` and
   `nvidia/gr00t17-lerobot-libero_spatial-640`, converted rather than tuned here and measured by
   the tasks they complete in LIBERO ([SmolVLA](#smolvla), [GR00T N1.7](#gr00t-n17)). `json-schema`, structured output, is measured on
   `google/gemma-3-270m-it` and `Qwen/Qwen2.5-0.5B-Instruct` alone, on one dataset
-  ([Structured output](../MEASUREMENTS.md#structured-output-json-by-a-schema)). Only FunctionGemma also has a training gain:
-  no banking77 run has an untuned base figure to subtract — Gemma 3 270M's base
+  ([Structured output](../MEASUREMENTS.md#structured-output-json-by-a-schema)). On banking77 only FunctionGemma has a training gain:
+  no other banking77 run has an untuned base figure to subtract — Gemma 3 270M's base
   was run and refused to score, the 1B's and Qwen2.5 0.5B's scored 0.0000 on
   both sides, Qwen3 0.6B's never reached the base step at all, the Qwen3 1.7B
   and Qwen2.5 1.5B runs did not score one, nor did the Qwen3.5, MiniCPM5,
   granite, LFM2 and LFM2.5 runs, and the tuned Gemma 4 and Nemotron 3.5 Bolt runs
   record no base figure either — and every one of those manifests
-  records the gain as unavailable. `gemma-4-E2B-it` carries a second,
+  records the gain as unavailable. On the runtime's tool path the untuned bases of
+  Gemma 4 E2B, Nemotron 3.5 Bolt E2B, Qwen2.5-0.5B-Instruct and Qwen3.5-0.8B were scored
+  in runs of their own, beside the fine-tunes, in MEASUREMENTS.md. `gemma-4-E2B-it` carries a second,
   earlier run as well: two conversions of its untouched base weights against
   the float reference, on prompts that list all 77 labels rather than the
   prompts the tuned runs use, so that figure is not comparable with the eighteen
@@ -265,8 +273,8 @@
   missing argument in an otherwise well-formed call.
   Not diagnosed beyond that; not yet measured on the fine-tuned weights. The
   full table across prompt sets is in [MEASUREMENTS.md](../MEASUREMENTS.md).
-- **Two prompt renderings are in the field** for the same model, and they
-  disagree for every declaration with more than one property. Costly on a base
+- **Two prompt renderings of FunctionGemma's declarations are in the field** for the
+  same model, and they disagree for every declaration with more than one property. Costly on a base
   checkpoint, near-free after fine-tuning; `contract.json` records which you
   used. See [MEASUREMENTS.md](../MEASUREMENTS.md).
 
@@ -306,6 +314,14 @@
   training splits on seven of eight pairs (resolved on one, LFM2.5-350M banking77, by 0.038)
   and the same on one; its GPTQ
   step takes longer (1,322 s and 20.0 GB on gemma-3-1b-it, against 561 s and 13.4 GB).
+- **GPTQ covers the language model only.** It computes the fully connected weights of the
+  decoder layers and the output projection. Encoders beside them, Gemma 4's vision and audio
+  towers, keep the exporter's own quantization (int8 fully connected weights in Gemma 4 E2B's
+  vision encoder), and the bundle check fails an int4 block-32 weight there. Where a
+  checkpoint's config declares a constant the converter folds into some weights, Granite's
+  `residual_multiplier` into o_proj and down_proj, those weights hold GPTQ's integers at
+  scales that constant times GPTQ's, and the check counts them as `scaled`
+  ([int4 by GPTQ](formats.md#int4-by-gptq)).
 - **The NPU path is unchanged.** `--npu --recipe int4` is channelwise w4a16, built by the
   NPU exporter, and gets no GPTQ.
 - **`int4` keeps its embedding table at int4.** Against the int8-table int4 it replaced, on the
@@ -324,7 +340,9 @@
 Qwen3.5's rule hands the exporter LiteRT-LM's Qwen 3.5 chat template, edited
 so that it renders a single turn as the checkpoint's own does, needs a
 `transformers` floor, and gives every prompt `verify` scores an Engine of its
-own (google-ai-edge/LiteRT-LM#3165). Gemma 4 exports once you name the variant
+own (google-ai-edge/LiteRT-LM#3165). `convert litertlm` refuses its block-32 int4 recipes,
+`dynamic_wi4b32_afp32` and `dynamic_wi4b32_emb8_afp32`, before exporting anything (below).
+Gemma 4 exports once you name the variant
 — `E2B` or `E4B` — because the chat template override is per-variant; a bare
 `gemma-4` is refused rather than guessed at, and the refusal names the flag
 to pass if you want to choose the template yourself. It carries two numbers
@@ -353,7 +371,9 @@ recorded for Qwen3.5-0.8B, which was measured, and -2B, whose chat template is t
 `int4` bundle (`dynamic_wi4b32_afp32`) does not open on LiteRT-LM 0.20.0's CPU: XNNPACK
 refuses a quantization scale of 0 in two of its int4 weights, by GPTQ or rounded to
 nearest, with the embedding table at int4 or int8; the channelwise `dynamic_wi4_afp32`
-opens ([measured](../MEASUREMENTS.md#qwen35-through-the-runtimes-tool-path)).
+opens ([measured](../MEASUREMENTS.md#qwen35-through-the-runtimes-tool-path)). So
+`convert litertlm` refuses both block-32 recipes for every Qwen 3.5 checkpoint, and int8 is
+the recipe measured.
 
 ## NVIDIA Nemotron 3.5 Bolt
 
@@ -545,10 +565,22 @@ on the GPU and its first message failed.
   device, so the reference is held to an explicit token limit while the device
   runs to the runtime's own. The manifest says so and counts unterminated
   generations.
+- **The runtime's tool path for every family.** It is recorded for FunctionGemma,
+  Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E2B and E4B, Qwen3 0.6B and 1.7B, Qwen2.5 0.5B
+  and 1.5B Instruct, Qwen3.5 0.8B and 2B, LFM2.5-350M, -1.2B-Instruct and -1.2B-Thinking,
+  and LFM2-700M, -2.6B and -2.6B-Exp. Gemma 3 270M and 1B have none, because their chat
+  template has no call format, and a call target on them is refused with FunctionGemma
+  and the families above named instead; Granite 4.1, MiniCPM5, the other Qwen 3.5
+  sizes, LFM2.5-230M, -1.2B-JP, -1.2B-JP-202606 and -2.6B, and every checkpoint no rule
+  claims record no call format
+  ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
+- **Tool calls through a LoRA file on any family but FunctionGemma.** `tune --delivery
+  adapter` refuses `--declarations` for the other families on the tool path; they ship
+  merged ([LoRA files on one base](formats.md#lora-files-on-one-base)).
 - **`convert litertlm --npu` does not compile a tool-calling model.** It compiles an
   EmbeddingGemma 2 encoder and a generation bundle for `gemma-3-text`, `qwen-3`,
   `qwen-2.5` and `minicpm5` ([NPU targets](formats.md#npu-targets)), and
-  refuses FunctionGemma. The tool-calling NPU bundle described under
+  refuses FunctionGemma and any checkpoint `tune` trained with tool declarations. The tool-calling NPU bundle described under
   *Known to be broken* was built by hand: the four functions in litert-torch's
   `generative/export_hf/experimental/npu_export/stages.py` — `npu_export`,
   `npu_calibrate` on 64 tool prompts disjoint from the scored set,

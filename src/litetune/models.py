@@ -2146,8 +2146,8 @@ _GEMMA3_NO_TOOL_PATH_REASON = (
     "Gemma 3's own chat template has no tool-call format: it renders no tool declarations, "
     "drops an assistant turn's tool calls and refuses a tool turn. For tool calls on a 270M "
     "model use google/functiongemma-270m-it, which is Gemma 3 270M trained for them; otherwise "
-    "a family with the runtime's tool path: Gemma 4 E2B/E4B, Qwen3.5, Qwen3, Qwen2.5, LFM2 or "
-    "LFM2.5"
+    "a family with the runtime's tool path: Gemma 4 E2B/E4B, Nemotron 3.5 Bolt E2B/E4B, Qwen3.5, "
+    "Qwen3, Qwen2.5, LFM2 or LFM2.5"
 )
 
 
@@ -3427,7 +3427,10 @@ def plan_export(
             f"{rules.bundle_call_config_reason}"
         )
 
-    refused = [r for r in recipes if r in rules.unloadable_recipes]
+    # By the recipe a name stands for: `int4` is an alias of a refused recipe.
+    from litetune.recipes import resolve as _resolve_recipe
+
+    refused = [r for r in recipes if _resolve_recipe(r) in rules.unloadable_recipes]
     if refused:
         raise FlagRefused(
             f"{model}: litetune refuses the recipe(s) {refused} for {rules.family}: "

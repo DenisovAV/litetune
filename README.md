@@ -131,8 +131,8 @@ that stops part way continues with the same command and `--resume`:
 **Step 3 already gives you something shippable** — one `.litertlm` per recipe,
 under `artifacts/<recipe>/`; what is in it, and what each recipe costs, is under
 [A `.litertlm` bundle][formats/a-litertlm-bundle-for-litert-lm-convert-litertlm].
-Steps 1–3 are also the part most tooling makes you assemble by hand; see [What it knows][verify/what-it-knows-that-a-shell-script-does-not]
-for what they do beyond calling the exporter yourself.
+What steps 1–3 do beyond calling the exporter yourself:
+[What it knows][verify/what-it-knows-that-a-shell-script-does-not].
 
 Bring your own checkpoint and skip the first two steps, or bring a `.litertlm`
 and its float checkpoint and run only `verify`.
@@ -168,6 +168,11 @@ What each path accepts, as the code stands; the columns and the conditions are e
 | LFM2 2.6B | no | yes | yes | attention only | no | no | no |
 | LFM2 2.6B Exp | no | yes | yes | attention only | no | no | no |
 
+Tool calls through the runtime (`--declarations`): FunctionGemma, Gemma 4 E2B and E4B,
+Nemotron 3.5 Bolt E2B and E4B, Qwen3, Qwen2.5, Qwen 3.5 0.8B and 2B, LFM2.5 350M, 1.2B
+Instruct and 1.2B Thinking, and LFM2 700M, 2.6B and 2.6B Exp. The other rows record no call
+format: [Tool calling through the runtime][tasks/tool-calling-through-the-runtime].
+
 A robot policy is not a language model: what each path takes is under
 [Robot policies: SmolVLA][models/robot-policies-smolvla] and
 [Robot policies: GR00T N1.7][models/robot-policies-gr00t-n17].
@@ -180,7 +185,7 @@ A robot policy is not a language model: what each path takes is under
 - [What you ship: formats, delivery, NPU targets][formats]: `.litertlm` and its recipes, the `bundle` step, ONNX folders, LoRA files, NPU files, Gemma 4 towers, a robot policy's LiteRT and ONNX files
 - [Load it in your app][apps]: which runtime to choose, a Flutter loading example, Google's LiteRT-LM APIs and the Flutter packages, what the app has to do itself, holding a reply to a schema, serving a tool-calling model
 - [What verify checks, and what litetune checks for you][verify]: the float twin, which rows were wrong, and what litetune knows that a shell script does not
-- [Limitations][limitations]: what is broken, the limits on the numbers, the conditions on Qwen 3.5, Gemma 4, LFM2, LFM2.5, SmolVLA and GR00T N1.7, what is not built yet
+- [Limitations][limitations]: what is broken, the limits on the numbers, the conditions on int4 by GPTQ, Qwen 3.5, Gemma 4, Nemotron 3.5 Bolt, LFM2, LFM2.5, SmolVLA and GR00T N1.7, what is not built yet
 - [Reference][reference]: install in detail, runtime versions, device selection, `--resume`, flags, exit codes
 
 ## Status

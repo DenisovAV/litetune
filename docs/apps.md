@@ -177,7 +177,34 @@ measured through the runtime's tool path has to be served the way it was measure
 
 A model trained with tools the runtime renders
 ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime))
-is served as it was measured by:
+— FunctionGemma, Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E2B and E4B, six LFM2 and
+LFM2.5 checkpoints, Qwen3 0.6B and 1.7B, Qwen2.5 0.5B and 1.5B Instruct, and
+Qwen3.5-0.8B and -2B — needs four things of the app, whatever the API:
+
+- **The declarations are the bundle's `declarations.json`, in its order.** It is the
+  file the model was trained on, as `tune` read it: for Qwen3, Qwen2.5 and Qwen 3.5 the
+  file as written, for the other families with every mapping sorted, as
+  FunctionGemma's and Gemma 4's templates sort them. Send that file, not a list
+  rebuilt from your own types: the runtime renders what it is given.
+- **The runtime renders the declarations and reads the calls itself**, natively:
+  `create_conversation(tools=...)` in Python, tools on the conversation in Kotlin. Its
+  reader is the one the bundle's metadata names: `function_gemma`, `gemma4` (Gemma 4
+  and Bolt), `lfm2` (which `convert litertlm` writes into every LFM bundle), `qwen3`
+  or `qwen2p5`, and for Qwen 3.5 the generic reader with the `tool_call_config`
+  `convert litertlm` writes. LiteRT-LM reads that config from 0.19.0 on; an older
+  runtime hands every Qwen 3.5 call back as text.
+- **A reply ends at the contract's `stop_tokens`** (`contract.json`): FunctionGemma's
+  include `<start_function_response>`, Gemma 4's and Bolt's `<turn|>` and
+  `<|tool_response>`, the second the token their templates write after a call. A Qwen 3.5 bundle
+  names `<|im_end|>` among its own stop tokens, which `convert litertlm` adds; without
+  it the runtime runs on past the end of a turn and reads calls from the turns after.
+- **Constrained decoding**: `verify` measures it on FunctionGemma only. LiteRT-LM 0.20
+  refuses a conversation with it on for an LFM bundle; Qwen's and Qwen 3.5's readers
+  have no grammar and decode as with it off; Gemma 4's and Bolt's bundles carry a
+  Hugging Face tokenizer, from which LiteRT-LM 0.20.0's default build builds no
+  grammar.
+
+It is served as it was measured by:
 
 LiteRT-LM's Python API, as
 `create_conversation(tools=...)` handed each entry of the bundle's
@@ -213,6 +240,7 @@ flutter_gemma core 1.8.4 with `flutter_gemma_litertlm` 1.7.1; releases before co
 1.8.4 rendered FunctionGemma's declarations in Dart and are not served the way it is
 measured. `flutter_gemma_litertlm` 1.8.0 shipped LiteRT-LM 0.17.1;
 `flutter_edge_ai_litertlm` 1.22.0 runs LiteRT-LM 0.20.0 (its CHANGELOG; the native tag is `native-v0.20.0`), the
-runtime this litetune verifies on. On a bundle typed `lfm2` LiteRT-LM 0.20 refuses a
+runtime this litetune verifies on. Which other families it hands the declarations
+natively for has not been read here. On a bundle typed `lfm2` LiteRT-LM 0.20 refuses a
 conversation with constrained decoding on, so on those litertlm_dart releases an LFM
 bundle with tools gets no conversation.

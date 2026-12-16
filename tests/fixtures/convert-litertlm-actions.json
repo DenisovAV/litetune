@@ -76,7 +76,7 @@
   "nargs": 0,
   "required": false,
   "choices": null,
-  "help": "write the tied embedding as its own section (default: on). Required for Gemma 4, and every artifact this project has measured was exported with it -- on Gemma-3-270M the embedding is over 60%% of the parameters, so the same model is 286 MB without it and 457 MB with it, and two exports differing in it cannot be compared on .litertlm size at all. Defaulting it off meant a plain `convert litertlm` produced an artifact structurally unlike every size in the catalogue. `--no-externalize-embedder` turns it off"
+  "help": "write the tied embedding as its own section (default: on). Required for Gemma 4, and every artifact this project has measured but MEASUREMENTS.md's one-table rows was exported with it -- on Gemma-3-270M the embedding is over 60%% of the parameters, so the same model is 286 MB without it and 457 MB with it, and two exports differing in it cannot be compared on .litertlm size at all. Defaulting it off meant a plain `convert litertlm` produced an artifact structurally unlike every size in the catalogue. `--no-externalize-embedder` turns it off: the language model then holds one table that the lookup and the projection both read, and an int4 recipe rounds that table to nearest and computes the other weights with GPTQ"
  },
  {
   "option_strings": [

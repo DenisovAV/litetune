@@ -42,13 +42,14 @@ class Hero extends StatelessComponent {
   /// LLM's `convert litertlm` needs Linux x86_64 or an Apple Silicon Mac, and is
   /// one of the two stages Windows does not run. A robot policy's environments
   /// need Python 3.12 and install on 3.13 (`envs.VLA*`, lerobot 0.7.0's floor);
-  /// its `convert litertlm` is the other stage Windows does not run, since
-  /// litert-converter 0.5.0 has no Windows wheel.
+  /// its `convert litertlm` does not run on Windows, since litert-converter
+  /// 0.5.0 has no Windows wheel, nor does its `verify` in LIBERO, and its other
+  /// stages have not been run there (README, *Install*).
   static const compatibility =
       'Apache-2.0 · Python 3.10–3.12; ONNX: convert 3.11–3.14, verify '
       '3.11–3.12 (3.13 on Linux x86_64); robot policies 3.12–3.13 · Linux '
-      'x86_64 and Apple Silicon macOS · Windows except convert litertlm of an '
-      'LLM or a robot policy';
+      "x86_64 and Apple Silicon macOS · Windows except an LLM's convert "
+      'litertlm and robot policies';
 
   /// A recorded run of litetune 0.9.1, the same file the README shows. The
   /// name carries the version because `firebase.json` caches images as

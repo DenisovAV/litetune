@@ -24,7 +24,11 @@ and no exit code, and a resolved improvement is not warned about.
 
 If you already have a `.litertlm` or an ONNX folder and the checkpoint it came from,
 `verify` runs on its own; `--dump-rows rows.jsonl` lists the rows the converted model got wrong
-([Which rows were wrong](#which-rows-were-wrong)). Packaging the model with what
+([Which rows were wrong](#which-rows-were-wrong)). The float reference of a language model is
+generated once: a complete reference run is kept under `LITETUNE_CACHE_DIR`, and a later
+`verify` of another recipe with the same reference folder, rows, settings, environment, device
+and host reuses it rather than generating it again
+([Where litetune keeps things](reference.md#where-litetune-keeps-things)). Packaging the model with what
 `verify` measured is `bundle`'s job:
 [A tool-calling model, and the bundle step](formats.md#a-tool-calling-model-and-the-bundle-step).
 
@@ -99,6 +103,15 @@ Each of these was paid for once, by an artifact that looked fine and was not.
 | `lfm2.5` (LFM2.5 230M, 350M, 1.2B Instruct, 1.2B Thinking and 1.2B JP) | `--jinja_chat_template_override=<LiteRT-LM's LFM2 template if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
 | `lfm2` (LFM2 700M, 2.6B and 2.6B Exp, LFM2.5 1.2B JP-202606) | `--jinja_chat_template_override=<LiteRT-LM's LFM2 template with the list of tools between LFM2's markers if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
 | `lfm2.5-2.6b` (LFM2.5 2.6B) | `--jinja_chat_template_override=<LiteRT-LM's LFM2 template with a generation prompt that opens a think block if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
+
+A checkpoint `tune` trained with tool declarations, of a family with the runtime's tool path,
+is handed a different template: the one that renders the declarations as training did
+(LiteRT-LM's Gemma 4 template with its edits, Bolt's edit of it, LiteRT-LM's Qwen 3 template,
+its Qwen 2.5 template with one edit, its Qwen 3.5 template with litetune's edits, or the LFM
+rule's own; [Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
+`convert litertlm` also writes what the exporter leaves out of some families' bundles: the
+model type `lfm2` into every LFM bundle, and Qwen 3.5's `tool_call_config` and its
+`<|im_end|>` stop token ([What litetune puts into it](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)).
 
 **A LoRA scope keyed on model identity.** On a multimodal checkpoint the
 vision and audio towers use the same projection names as the text layers, so
@@ -205,7 +218,11 @@ these checkpoints, with your template or litetune's: the exporter puts it in pla
 the metadata it builds, which is the only way a template reaches the bundle. A tool
 response LiteRT-LM sends as a `tool_response` part stays a list, as on 0.17.1, and
 neither Qwen3-0.6B's nor Qwen2.5-0.5B-Instruct's template reads it as text, so tool
-use with these bundles is not covered.
+use with a bundle carrying the checkpoint's own template is not covered. A checkpoint
+`tune` trained with tool declarations is converted with LiteRT-LM's own Qwen 3 template,
+or its Qwen 2.5 template with one edit, instead, which renders the declarations and a
+call as the checkpoint's own template does
+([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 
 **Exporter flags are read once, as the exporter reads them.** `litert-torch export_hf`
 parses its command line with Fire, and `convert litertlm` parses every `--flag=` the same way
@@ -254,7 +271,11 @@ it reads a list.
 **The terminator comes from the chat template, not from `eos_token_id`.** They
 are not always the same token, and a model trained to emit the wrong one never
 closes its turn — on a device it emits call after call, and a consumer that
-delimits the reply by the turn marker cannot find the end of one.
+delimits the reply by the turn marker cannot find the end of one. Where the exporter
+names the wrong stop token, `convert litertlm` adds the right one to the bundle and
+`verify`'s float reference stops at it too: Qwen 3.5's `config.json` names
+`<|endoftext|>` while its template ends every turn at `<|im_end|>`, and a bundle without
+`<|im_end|>` ran on into further turns.
 
 **The adapter is saved before the merge.** A merged checkpoint cannot be
 un-merged, so the rank-16 delta is the only form you can re-apply to a different

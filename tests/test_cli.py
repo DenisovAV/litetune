@@ -920,7 +920,8 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     when given, it bounds their GPTQ step and bundle check, which otherwise have no limit, and
     that a GPTQ step it ends exports nothing for the recipe, and --calibration-data's that
     --lora-slots reads it too, and what a base calibrates on without it, and int4 standing for
-    dynamic_wi4b32_afp32, and that a VLA policy's int4 reads it."""
+    dynamic_wi4b32_afp32, and that a VLA policy's int4 reads it, and --externalize-embedder's
+    saying the one-table rows were measured without it and what an int4 recipe does then."""
     expected = json.loads(
         (Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json").read_text()
     )

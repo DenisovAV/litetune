@@ -1615,7 +1615,7 @@ def test_endoftext_in_a_value_is_refused_because_the_bundle_stops_at_it():
     assert control_text_held({"label": "tea<|endoftext|>"}, "qwen35") == "<|endoftext|>"
 
 
-@pytest.mark.parametrize("recipe", ["dynamic_wi4b32_afp32", "dynamic_wi4b32_emb8_afp32"])
+@pytest.mark.parametrize("recipe", ["int4", "dynamic_wi4b32_afp32", "dynamic_wi4b32_emb8_afp32"])
 def test_a_block_int4_qwen35_bundle_is_refused_before_export(recipe):
     """Its bundle does not open on LiteRT-LM 0.20.0's CPU; convert must not ship it green."""
     with pytest.raises(models.FlagRefused, match="does not open"):

@@ -130,8 +130,8 @@ class LlmModels extends StatelessComponent {
       name: 'Gemma 3 270M',
       how: 'exact-text scoring, 600 held-out rows',
       what:
-          '270M parameters, text only — the smallest checkpoint '
-          'measured here. In the banking77 run it was fine-tuned on 2,400 '
+          '270M parameters, text only. In the banking77 run it was '
+          'fine-tuned on 2,400 '
           'examples and evaluated as a 77-way intent classifier, rather than '
           'as a conversational model.',
       hubId: 'google/gemma-3-270m-it',
@@ -412,8 +412,10 @@ class LlmModels extends StatelessComponent {
       what:
           "About 5B parameters: NVIDIA's post-train of Gemma 4 E2B, with the "
           'same architecture, a text tower with vision and audio towers beside '
-          "it. It takes Gemma 4 E2B's export flags and template, LoRA on the "
-          'text tower, and a LoRA file on a shared base, attention only.',
+          "it. It takes Gemma 4 E2B's export flags and template (for a "
+          "checkpoint trained with tools, edited to render as Bolt's own "
+          'does), LoRA on the text tower, and a LoRA file on a shared base, '
+          'attention only.',
       hubId: 'nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16',
       revision: 'a72c56a6',
       anchor: _bolt,
@@ -424,8 +426,9 @@ class LlmModels extends StatelessComponent {
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
           "About 8B parameters: NVIDIA's post-train of Gemma 4 E4B, with the "
-          "same architecture. It takes Gemma 4 E4B's export flags and template, "
-          'and LoRA on the text tower.',
+          "same architecture. It takes Gemma 4 E4B's export flags and template "
+          "(for a checkpoint trained with tools, edited to render as Bolt's own "
+          'does), and LoRA on the text tower.',
       hubId: 'nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16',
       revision: '45cdd367',
       anchor: _bolt,
