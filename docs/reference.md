@@ -395,8 +395,9 @@ why there are five and not two.
 | **4** | could not check — a harness fault (a float twin that disagrees with the reference among them; a constrained run with a reply that is not a JSON value the schema accepts, since LiteRT-LM 0.20 reports no finish reason and a reply cut short cannot be told apart from one the constraint did not hold), a bad command line, or a refused request | same | same |
 
 **4 is not a failure of the model.** It means no answer could be obtained: a
-missing shared library, a malformed input, a killed process — or a command line
-litetune would not run. That last one is why a usage error exits 4 and not
+missing shared library, a malformed input, a killed process, an int4 GPTQ step
+`convert litertlm` could not finish (that recipe exports nothing; the others export
+as usual) — or a command line litetune would not run. That last one is why a usage error exits 4 and not
 argparse's usual 2: here 2 means *inconclusive*, which is a claim about a
 measurement, and a typo should not produce one.
 

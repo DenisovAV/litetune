@@ -6,8 +6,8 @@ included, or on EmbeddingGemma 2, an embedding model, where abstaining is the ap
 calibration and `verify` reports it ungated. Text, structured output and decisions, FunctionGemma's tool
 calls and Gemma 4 E2B's pictures and audio clips can also ship as a [LoRA file on a
 shared base](formats.md#lora-files-on-one-base). The last section is not a language model:
-[robot actions](#robot-actions-a-vla-policy), a SmolVLA policy that turns camera images, the
-robot's state and an instruction into actions.
+[robot actions](#robot-actions-a-vla-policy), a SmolVLA or GR00T N1.7 policy that turns camera
+images, the robot's state and an instruction into actions.
 
 ## Text in, text out
 
@@ -125,7 +125,11 @@ calls go through. Its usual bundle template, litert-community's, puts two more
 newlines ahead of the declarations than the checkpoint's own template, the one
 `tune` renders the training prompt with; so a Gemma 4 checkpoint trained with
 `--declarations` is converted with LiteRT-LM's own Gemma 4 E2B/E4B template
-instead, which renders the declarations and a call as the checkpoint's does, and
+instead, with two edits: it writes the start token first, and nothing between a
+system message and the first declaration, where LiteRT-LM's file writes a newline.
+That template renders the declarations, with or without a system message, and a
+call as the checkpoint's does, but for a null value in a conversation's history,
+which it writes `none` where the checkpoint's writes `null`, and
 `convert` refuses a `--jinja_chat_template_override` of yours for it. Such a
 model ships merged: `--delivery adapter` with `--declarations` is refused on
 Gemma 4, because the shared base a LoRA file runs on carries the usual template.
@@ -142,8 +146,8 @@ writes `null`; the rest is as for Gemma 4. Bolt E4B's chat template is E2B's byt
 fp32, int8 and int4, and E4B at int8
 ([MEASUREMENTS.md](../MEASUREMENTS.md#nemotron-35-bolt-e2b-through-the-runtimes-tool-path)).
 Gemma 4's repository ships no `tokenizer.model`, so its bundle carries a Hugging Face
-tokenizer, and LiteRT-LM 0.20.0 as its default build compiles it (the PyPI wheel `verify`
-runs) builds its tool-call grammar from a SentencePiece one only: `verify` reports the
+tokenizer, and LiteRT-LM 0.20.0, as its default build compiles it (the PyPI wheel `verify`
+runs), builds its tool-call grammar from a SentencePiece one only: `verify` reports the
 grammar-on mode as not measured, and on that build an app that turns constrained decoding
 on gets the grammar-off decoding `verify` measured. A build with LiteRT-LM's LLGuidance
 constraints instead builds the grammar from any tokenizer; none was measured here.
@@ -191,7 +195,8 @@ config into every bundle's metadata after the export, checks the bytes it wrote,
 refuses a bundle without it. It also adds `<|im_end|>` to the bundle's
 stop tokens: the checkpoint ships no `generation_config.json`, so the exporter names
 only `<|endoftext|>`, and without `<|im_end|>` the runtime runs on past the end of a
-turn into further turns, reading calls from them. The runtime reads that config from LiteRT-LM 0.19.0
+turn into further turns, reading calls from them; `verify`'s float reference stops at
+`<|im_end|>` too. The runtime reads that config from LiteRT-LM 0.19.0
 on; an older runtime hands every call back as text. A value comes back as the text
 the model wrote, trimmed of whitespace at both ends, where its property is declared
 `string`, and read as JSON otherwise. The runtime has no grammar for this reader: with constrained decoding on
@@ -242,11 +247,11 @@ carry back:
   for LFM, `<|im_start|>`, `<|im_end|>`, `<|tool_list_start|>` or `<|tool_list_end|>`;
   for Qwen 3.5, `<|im_start|>`, `<|im_end|>` or `</tools>`.
 
-These rules were measured on FunctionGemma's two renderers and are applied to
-Gemma 4's unchanged, though both of its renderers are templates and print some of what
-FunctionGemma's do not, `nullable` among them.
+These rules were measured on FunctionGemma's two renderers and are applied
+unchanged to Gemma 4's, LFM's and Qwen 3.5's, whose renderers are templates; Gemma 4's
+print some of what FunctionGemma's do not, `nullable` among them.
 
-For Qwen these are replaced by: a key given twice, a tool declared twice or text
+For Qwen3 and Qwen2.5 these are replaced by: a key given twice, a tool declared twice or text
 that is not valid Unicode; a name its templates cannot write in a call (empty, or
 holding a quote, a backslash, a character below U+0020, `</tool_call>` or one of
 the special tokens below); a string or key holding `</tools>`, `<|im_start|>`,
@@ -302,7 +307,9 @@ and a family whose runtime renders them, it asks the runtime for a structured
 call instead of reading text, twice: with constrained decoding off — the
 runtime's default, and what the reference is compared with — and on, which is
 what an application that enables it gets. How far the two differ, and which way,
-is reported. A prompt the runtime gives no reply to is scored as a wrong answer
+is reported. Where the family's runtime builds no grammar for its calls (Gemma 4's
+and Bolt's on a Hugging Face tokenizer, LFM's, Qwen's and Qwen 3.5's, above), the
+second mode is reported as not measured, with why. A prompt the runtime gives no reply to is scored as a wrong answer
 and counted apart by reason: its call parser rejecting what the model wrote, or
 a prompt reaching the bundle's token limit. Any other reason, on any prompt,
 leaves that mode unmeasured — with the grammar off the run ends as a harness
@@ -466,7 +473,10 @@ What has and has not been measured:
   ([MEASUREMENTS.md](../MEASUREMENTS.md#every-family-on-emotion)); those runs
   used the threshold rule the certified one replaced. `LFM2.5-350M` was measured
   later, with the certified rule, its options scored on an Engine each
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#liquidai-lfm25)). Another model
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#liquidai-lfm25)). `LFM2.5-1.2B-Thinking`
+  was run too, on 500 calibration rows: its runtime agreed with the reference, no
+  abstain threshold was certified, and `verify` ended `failed_gate`
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b)). Another model
   of a family litetune has a rule for is accepted with a limitation saying
   which of its family's models were measured; for every family but Gemma 3
   text `verify` also needs `--float-twin`, which checks the runtime's scoring
@@ -626,8 +636,9 @@ litetune prepare --data lerobot/libero --output-dir split
 litetune tune --model lerobot/smolvla_base --data split/split.json --output-dir tuned \
               --method lora
 
-# 3. Convert: one LiteRT file per recipe (fp32, fp16, int8, int4), or with
-#    `convert onnx` one ONNX graph per recipe (fp32, int8).
+# 3. Convert: one LiteRT file per recipe (fp32, fp16, int8, int4; SmolVLA's int4
+#    by GPTQ on frames of the training episodes), or with `convert onnx` one ONNX
+#    graph per recipe (fp32, int8).
 litetune convert litertlm --model tuned --output-dir conv --recipe fp32 --recipe int8
 
 # 4. Compare with the float policy: actions offline on held-out episodes, then task

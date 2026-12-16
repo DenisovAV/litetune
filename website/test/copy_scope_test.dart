@@ -140,7 +140,7 @@ void main() {
     );
     expect(
       Hero.compatibility,
-      contains('Windows except convert litertlm of an LLM or a robot policy'),
+      contains("Windows except an LLM's convert litertlm and robot policies"),
     );
     expect(kOperatingSystems, contains('Windows'));
     expect(WhereToRun.galleryNote, contains('Android, iOS and macOS'));

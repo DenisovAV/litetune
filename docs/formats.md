@@ -34,12 +34,24 @@ explained under [What it knows](verify.md#what-it-knows-that-a-shell-script-does
   execute; every bundle's template is checked after export to hold a LiteRT-LM
   conversation past its first message, and a bundle that does not, or could not
   be checked, says so in `convert litertlm`'s report;
-- for an LFM2 or LFM2.5 checkpoint, the model type `lfm2`, written into the bundle's
-  metadata after the export, without which LiteRT-LM hands its calls back as text;
+- for a checkpoint `tune` trained with tool declarations, on a family with the
+  runtime's tool path, the chat template that renders the declarations as training
+  did, in place of the family's usual one: LiteRT-LM's own Gemma 4 template with its
+  edits (Gemma 4 E2B and E4B; for Nemotron 3.5 Bolt E2B and E4B, edited further to
+  render as Bolt's own), its Qwen 3 template, its Qwen 2.5 template with one edit,
+  its Qwen 3.5 template with litetune's edits, or the LFM rule's own template
+  ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime));
+- for every LFM2 or LFM2.5 checkpoint, the model type `lfm2`, written into the bundle's
+  metadata after the export, because the exporter types it `generic_model` and
+  LiteRT-LM reads LFM calls only in a bundle typed `lfm2`; a Qwen 3 or Qwen 2.5 bundle
+  keeps the type the exporter writes, `qwen3` or `qwen2p5`, which LiteRT-LM reads their
+  calls by, and `verify` measures the tool path on no bundle typed otherwise;
 - for a Qwen 3.5 checkpoint, LiteRT-LM's own `tool_call_config`,
   written into the bundle's metadata after the export, without which LiteRT-LM hands
   its calls back as text; LiteRT-LM reads it from 0.19.0 on; and
-  `<|im_end|>` among its stop tokens, which the exporter leaves out;
+  `<|im_end|>` added to its stop tokens, which the exporter leaves out, so that a turn
+  ends where the checkpoint's template ends it; `convert litertlm` refuses a bundle that
+  does not carry any of these;
 - for a checkpoint with a SentencePiece `tokenizer.model`, a SentencePiece
   tokenizer section rather than an HF one, which would lose FST-constrained
   decoding: `tune` copies the file back beside the checkpoint and records in
@@ -75,7 +87,16 @@ with `--backend gpu`, its GPU, against the float twin on the held-out rows. In
 to the reference's token ids; then it reports the conversion cost with its interval and
 gives the verdict as the exit code ([Exit codes](reference.md#exit-codes)). With tool
 declarations, for a family whose runtime renders them, it asks the runtime for
-structured calls, with constrained decoding off and on ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
+structured calls, with constrained decoding off, and on where the runtime applies a
+grammar to the bundle: of the families on the tool path, FunctionGemma's alone. For
+the others (no grammar in the runtime's reader for LFM2, Qwen 3, Qwen 2.5 and Qwen 3.5;
+a Hugging Face tokenizer in a Gemma 4 or Bolt bundle, where the grammar needs a
+SentencePiece one) the grammar-on mode is reported as not measured, with why ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
+The float reference stops at the stop tokens `convert litertlm` adds to a family's
+bundle (Qwen 3.5's `<|im_end|>`), as the bundle does.
+A complete float reference run of an LLM is kept and reused by a later `verify` of
+the same reference, rows and settings on the same host
+([Where litetune keeps things](reference.md#where-litetune-keeps-things)).
 For rows that give a schema it measures the candidate a second time with every
 reply constrained to that schema ([Structured output](tasks.md#structured-output-json-by-a-schema)).
 The conditions are under [Limits on the numbers](limitations.md#limits-on-the-numbers).
@@ -119,8 +140,8 @@ takes recipe names only, from its own list; the precision names are not among th
 
 The figures in the table above for `dynamic_wi4b32_afp32` and
 `dynamic_wi4b32_emb8_afp32` are round-to-nearest: every weight rounded to the
-nearest of sixteen levels in its block of 32. Since this release `convert litertlm`
-computes the integers of both recipes, and of `int4`, with GPTQ instead, and
+nearest of sixteen levels in its block of 32. `convert litertlm` computes the integers
+of both recipes, and of `int4`, with GPTQ instead, and
 exports the same layout: int4 fully connected weights in blocks of 32 with fp16
 scales, the embedding table as the recipe asks. The runtime, the ops and the file
 size do not change. How:
@@ -194,6 +215,12 @@ its place; so does an export of GPTQ's weights that is killed or runs out of mem
 which is not a refusal. The recipe's check is `could_not_check`, so is the run (exit code
 4), and `exports[].int4.method` is `gptq_unfinished`, with the reason. The other recipes are
 exported as usual.
+
+For a Qwen 3.5 checkpoint `convert litertlm` refuses `dynamic_wi4b32_afp32` and
+`dynamic_wi4b32_emb8_afp32` before exporting anything: such a bundle does not open on
+LiteRT-LM 0.20.0's CPU, by GPTQ or rounded to nearest
+([Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4)). The channelwise
+`dynamic_wi4_afp32` opens.
 
 `exports[].int4` also records the calibration source (path and sha256), how the rows
 were rendered, the rows and tokens, the GPTQ step's seconds, where they went
@@ -577,7 +604,12 @@ the same form.
   files; files on the seven projections on a GPU, an NPU or in an app; tool
   calls, pictures and audio clips through a file anywhere but the wheel on a CPU;
   ranks other than 16. The MLP slots rest on undocumented runtime behaviour
-  (google-ai-edge/LiteRT-LM#4827).
+  (google-ai-edge/LiteRT-LM#4827). Tool calls through a file are FunctionGemma's
+  only: for every other family on the runtime's tool path `tune --delivery adapter`
+  refuses `--declarations`, because no such file of theirs has been measured, and a
+  Gemma 4 E2B, Bolt E2B or Qwen 2.5 base carries the family's usual template, which
+  renders the declarations otherwise than the tool path is trained. Train them
+  `--delivery merged`.
 - **Same function in float32, not in int8.** In float32, base plus adapter
   scored as the merged model (9.5e-5 nats for a q, k, v, o file on Gemma 3
   270M; 3.5e-5 to 9.0e-4 nats for seven-projection files on six models). On an
@@ -646,7 +678,9 @@ litetune convert litertlm --model ./tuned/model --output-dir ./out --npu SM8750 
   safetensors besides the output layer, within 1% of its family's measured count (room for
   added tokens), and by its name only when it has none; a larger size of the same family
   is refused, as is any other family — Gemma 4 and Qwen 3.5 with the defect that stops
-  them, FunctionGemma because tool prompts have not been measured on this toolchain.
+  them, FunctionGemma because tool prompts have not been measured on this toolchain, and so
+  is a checkpoint of any family that `tune` trained with tool declarations: a tool-calling
+  bundle has not been measured on this path, and its calibration would not render them.
   **Generation only:** a decision checkpoint is refused —
   option scoring rewinds the session to the prompt once per option, and LiteRT-LM's NPU
   executor rolls back one token only.
@@ -718,7 +752,7 @@ API from the same `native-v0.18.0-h` archive; the float reference runs here, as 
   tokenized as prefill tokenizes it, for the rendering check, which compares those ids and
   the prefill count the runtime reports with the reference's on every prompt; then sent on
   a conversation of its own with `top_k` 1 and the decoding cap. With declarations the tool
-  path runs both decoding modes, constrained decoding off and on, as on the CPU.
+  path runs constrained decoding off, and on where the runtime applies a grammar, as on the CPU.
 - **Proof it ran on the NPU:** the runner's logcat must show `prefill_128`, `decode` and
   both mask signatures each initialised with a QNN context, with the dispatch, QNN and the
   HTP Skel from the runner's own APK; otherwise the run is not scored.

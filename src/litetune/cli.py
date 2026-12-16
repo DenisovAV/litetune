@@ -799,7 +799,7 @@ def _add_prepare(sub) -> None:
             "refuses a family whose calls it has never measured, rather than rendering "
             "FunctionGemma's format for everyone. Not --tokenizer, which is declared as a "
             "tokenizer. Without it a tool-call target is rendered in FunctionGemma's format, "
-            "the one this project has measured, and the report says that format was assumed. "
+            "and the report says that format was assumed. "
             "A row that gives a schema is spelled one way for every family"
         ),
     )
@@ -1182,12 +1182,15 @@ def _add_convert(sub) -> None:
         default=None,
         help=(
             "write the tied embedding as its own section (default: on). Required for Gemma 4, "
-            "and every artifact this project has measured was exported with it -- on "
+            "and every artifact this project has measured but MEASUREMENTS.md's one-table rows "
+            "was exported with it -- on "
             "Gemma-3-270M the embedding is over 60%% of the parameters, so the same model is "
             "286 MB without it and 457 MB with it, and two exports differing in it cannot be "
             "compared on .litertlm size at all. Defaulting it off meant a plain `convert litertlm` "
             "produced an artifact structurally unlike every size in the catalogue. "
-            "`--no-externalize-embedder` turns it off"
+            "`--no-externalize-embedder` turns it off: the language model then holds one table "
+            "that the lookup and the projection both read, and an int4 recipe rounds that table "
+            "to nearest and computes the other weights with GPTQ"
         ),
     )
     convert.add_argument(

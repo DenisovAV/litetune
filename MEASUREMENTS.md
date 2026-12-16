@@ -9,9 +9,12 @@ section after them is another family: `gemma-3-270m-it` with the second scorer,
 `Qwen2.5-0.5B-Instruct`, the one checkpoint here on which channelwise four bits
 produced a score, then the larger Qwen sizes, Granite 4.1, MiniCPM5, Qwen 3.5,
 LiquidAI's LFM2 and LFM2.5 checkpoints, and NVIDIA's Nemotron 3.5 Bolt E2B and E4B beside
-Gemma 4 E2B and E4B. Then `functiongemma-270m-it` again, measured through the
-runtime's tool path the way an application calls it, and `gemma-4-E2B-it` the same
-way, `gemma-3-270m-it` and
+Gemma 4 E2B and E4B. Then what four bits cost: rounded to nearest, by GPTQ, with the
+embedding table at int4, and with one table for the embedding and the head. Then
+`functiongemma-270m-it` again, measured through the runtime's tool path the way an
+application calls it, and the same way Gemma 4 E2B, Nemotron 3.5 Bolt E2B and E4B,
+LFM2.5-350M and LFM2-700M, Qwen3-0.6B and Qwen2.5-0.5B-Instruct, and Qwen3.5-0.8B; then
+`gemma-3-270m-it` and
 `Qwen2.5-0.5B-Instruct` trained to answer with JSON a schema describes, and
 `gemma-3-270m-it` trained to choose one of an application's options rather
 than to write an answer; the sections after those cover EmbeddingGemma 2, NPUs,
@@ -61,7 +64,7 @@ as 1.52 nats on a single token, and across the two runtimes one did, by as much
 as 1.33.
 So a litert-lm number belongs to a runtime version *and* a CPU, and two compare
 only when both match. The model name is not enough to say two CPUs match: the
-machine the tool-path section's 0.17.1 runs used reports the same
+machine FunctionGemma's tool-path section's 0.17.1 runs used reports the same
 `Intel(R) Xeon(R) CPU @ 2.20GHz` as the Intel builds above but has AVX-512,
 which the one Intel build that recorded its features did not, so a CPU is its
 name and its features together. From 0.2.0 a `verify` manifest records
@@ -615,8 +618,7 @@ difference you get:
 The headline table therefore comes from two runs, not one. `verify` reports the
 missing figure as `unavailable` with the reason, rather than deriving it from
 the two points it has — deriving it is the mistake the third point exists to
-prevent. Composing the three into a single command is the first thing on the
-list after this alpha; [docs/limitations.md](docs/limitations.md) records what is not wired.
+prevent. No single `verify` run of a language model composes the three.
 
 ### The same model on an NPU
 
@@ -752,7 +754,7 @@ on its family.
 
 An earlier draft asserted instead that Gemma emits `<end_of_turn>\n<eos>` — two
 markers, newline between — in its docstrings, its tests and its commit message.
-It does not, for either supported family. The stacked shape belongs to a family whose
+It does not, for either Gemma family measured here. The stacked shape belongs to a family whose
 eos set excludes its own template close, which is why the trimmer strips
 whitespace between removals; that case is constructed in the tests and labelled
 as such.
@@ -931,11 +933,11 @@ Paired, the difference is **+0.2400 ±0.0457, resolved**, on 196 of 600
 discordant. The interval would have to be more than five times wider to contain zero.
 
 **What it establishes.** On this task the projection set matters more than the
-model does. The seven checkpoints measured on this split span 0.6717 to 0.7883 --
+model does. The seven checkpoints measured on this split by then span 0.6717 to 0.7883 --
 11.7 points between the smallest checkpoint and the largest -- and changing
 which projections a LoRA run adapts moved one checkpoint 24. Taking peft's
 default would have left 5.1 billion parameters scoring 0.5483, below every
-other family here.
+family measured by then.
 
 **What it does not.** That seven is the right number, that a third set would not
 do better, or that any of this holds on another task or another family. It is
@@ -972,7 +974,7 @@ section](#gemma-4-e2b-on-litert-lm-0171). Sizes are 5,071,853,520 and
 **On 0.16.1 both eight-bit costs resolve, which no earlier section here has had
 happen together.** Each recipe has resolved before on its own:
 `dynamic_wi8_afp32` in run A of the FunctionGemma triple, on both phone backends
-for Qwen3-0.6B, and on the tool path; `weight_only_wi8_afp32` in FunctionGemma's
+for Qwen3-0.6B, and on FunctionGemma's tool path; `weight_only_wi8_afp32` in FunctionGemma's
 run B, on Qwen3-0.6B and on gemma-3-1b (on 0.16.1; on 0.17.1 neither does). What
 has not happened before is both in one run -- the closest is the FunctionGemma
 triple, where run A resolved one recipe and run B the other.
@@ -1362,7 +1364,7 @@ one clip, bfloat16, the audio tower's attention mask fixed for transformers 5.16
 ## A fourth family, and the first that is not Gemma
 
 Every section above measures a Gemma: FunctionGemma and Gemma 3 fine-tuned
-here, Gemma 4 converted from its base weights. This one is `Qwen/Qwen3-0.6B`
+here, Gemma 4 converted from its base weights and fine-tuned here. This one is `Qwen/Qwen3-0.6B`
 @ `c1899de2`, the first model measured here that litetune had no per-model
 rule for — `convert` said "no per-model rules for this checkpoint" on the
 tuned checkpoint and on the base.
@@ -1667,7 +1669,7 @@ untuned base, so training and conversion are confounded and both attribution
 fields are unavailable. Of the five models fine-tuned and measured on banking77 up to
 this run, not one has a recorded training gain — two scored zero on both sides, one was refused for
 empty output, one was never scored, and Gemma 4's tuned run records no base figure at
-all. FunctionGemma, at the top of this file, is the only model
+all. FunctionGemma, at the top of this file, was then the only model
 here with one at all — on another task, with another scorer, and with three
 readings of the figure that section sets against each other.
 
@@ -1859,7 +1861,10 @@ four verifies the runtime and the reference rendered identical token ids on all
 | Same answer as the float model | — | 600 of 600 | 600 of 600 | 578 of 600 | 510 of 600 |
 
 Sizes 1,688,784,772, 845,844,576, 431,804,336 and 270,831,536 bytes, each exported
-in 41-57 s; each verify took 10 to 12 minutes. The untuned base was not scored.
+in 41-57 s; each verify took 10 to 12 minutes. The untuned base was not scored. The int4
+column is `--recipe int4` as it was then, before [int4 by GPTQ](#int4-by-gptq): rounded to
+nearest, the embedding table at int8. That section measures GPTQ on another LFM2.5-350M
+fine-tune.
 
 **LoRA adapts LFM2's own names.** Of the seven projections `tune` adapts on the
 other families, LFM2 has only `q_proj`, `k_proj` and `v_proj`, and only in its 6
@@ -2063,7 +2068,7 @@ prefilled what the reference holds. The 2.6B's bundles declare none.
 **LFM2.5-2.6B at four bits does not load.** Its `dynamic_wi4b32_emb8_afp32` bundle,
 built before #179, rounded to nearest (1,788,899,248 bytes) and again with GPTQ
 (1,788,899,248 bytes, its GPTQ step given 4 h on a VM of its own; convert's default
-1,800 s ran out beside the other exports), and its current `dynamic_wi4b32_afp32` bundle
+1,800 s ran out beside the other exports, a limit #190 removed), and its current `dynamic_wi4b32_afp32` bundle
 (above) were each refused by litert-lm 0.20.0's CPU backend at Engine creation, "Failed
 to allocate tensors", so none was scored. Its fp32, fp16 and int8 bundles loaded and were.
 
@@ -2205,7 +2210,7 @@ in `verify`'s rendering check.
 Bundles of 20,134,074,464 (fp32) and 2,840,467,600 bytes (int4) for both E2B checkpoints, and
 32,547,133,536 and 4,588,411,024 for both E4B checkpoints.
 
-**int4 was rounded to nearest by default.** `convert litertlm --recipe int4`, with no other
+**int4 was rounded to nearest by default, before #190.** `convert litertlm --recipe int4`, with no other
 flag, wrote every int4 bundle in the table's rounded column: the GPTQ step did not finish inside
 `convert`'s default `--timeout-s` of 1,800 s, on the 24-vCPU machine and, for Gemma 4 E4B, on the
 64-vCPU one, and `convert` exported the
@@ -2218,7 +2223,11 @@ two embedding projections, which a bundle of a checkpoint tuned on text does not
 column is each checkpoint's refused bundle, verified as it was written: its 277 weights are the GPTQ
 step's. Against the rounded bundle on the same 600 rows it is ahead by **+0.0383** ±0.0229 on
 Gemma 4 E2B *(resolved; 36 rows only GPTQ right, 13 only rounded)* and **+0.0317** ±0.0219 on
-Bolt E2B *(resolved; 32 and 13)*.
+Bolt E2B *(resolved; 32 and 13)*. Since #190 the GPTQ step has no time limit unless `--timeout-s`
+is given, a step that does not finish exports nothing for the recipe and ends the run
+`could_not_check` (exit 4) rather than rounding in its place, and the step leaves the towers out:
+[Gemma 4 E2B](#gemma-4-e2b) under *int4 by GPTQ* is the same command with the towers left out,
+its bundle check passed.
 
 **A LoRA file on Bolt E2B.** An attention-only adapter (q, k, v and o; `tune --delivery
 adapter`), a base with rank-16 slots exported from the Hub's checkpoint, named without a
@@ -2235,9 +2244,11 @@ calls through the runtime are measured [below](#nemotron-35-bolt-e2b-through-the
 
 ## What four bits cost
 
-Everything in the sections before the LiquidAI ones is 8-bit, except the Gemma 4
-table, whose `dynamic_wi4b32_afp32` row is a block-wise four-bit export of base
-weights rather than a tuned checkpoint; the LiquidAI and Nemotron 3.5 Bolt sections
+In the sections before the LiquidAI ones every converted row is eight-bit but three:
+the first Gemma 4 table's `dynamic_wi4b32_afp32` row, a block-wise four-bit export of base
+weights rather than a tuned checkpoint, the four-bit row of the Gemma 4 beans pictures, and
+the float32 bundle of the Gemma 4 audio clips; the 0.18.0 table near the top re-measures
+this section's four-bit bundles. The LiquidAI and Nemotron 3.5 Bolt sections
 have four-bit columns of their own. This section converts four tuned checkpoints four more
 ways: the `gemma-3-270m-it` run of the second family, `Qwen/Qwen3-0.6B` @
 `c1899de2`, the `gemma-3-1b-it` run, and the `Qwen2.5-0.5B-Instruct` run above,
@@ -2479,12 +2490,13 @@ so that is not a paired test, and it is not attributed.
 
 ## int4 by GPTQ
 
-Every four-bit row above, but the LiquidAI and Nemotron 3.5 Bolt sections', is
-round-to-nearest: each weight rounded to the nearest of
+Every four-bit row above is round-to-nearest but the GPTQ columns of *More LiquidAI
+checkpoints* and of the Nemotron 3.5 Bolt section: each weight rounded to the nearest of
 sixteen levels in its block of 32, which is what the toolchain's recipes do and what
 `convert litertlm` did up to 0.11.2. From the release after 0.11.2 `convert litertlm`
 computes `int4`'s integers with GPTQ instead ([Recipes](docs/formats.md#int4-by-gptq)).
-This section measures the two side by side on five models, on 2026-12-12 and 2026-12-13.
+This section measures the two side by side on five models, on 2026-12-12 and 2026-12-13,
+and then on Gemma 4 E2B tuned on text and on pictures, on 2026-12-14 and 2026-12-15.
 
 Each model was tuned here with litetune, LoRA r16/α32, lr 2e-4, one epoch, float32,
 256-token limit, on 2,400 banking77 rows, and scored on the same 600 held-out rows
@@ -2565,13 +2577,13 @@ and the other three alone; the GPTQ ones on 2026-12-13, each alone.
 
 `google/gemma-4-E2B-it` fine-tuned on the same 3,000 banking77 rows (2,400 train / 600
 held out), converted with `convert litertlm --recipe int4` and nothing else, on 2026-12-14.
-The GPTQ step ran on a 64-vCPU machine (n2-standard-64, nothing else running) in 2,310 s at
+The GPTQ step ran on a 64-vCPU machine (nothing else running) in 2,310 s at
 68.6 GB peak memory; the whole convert took 49 min. It put 276 decoder weights and the
 untied output projection on the grid by GPTQ and left out the 249 fully connected weights
 of the audio and vision towers, which the text bundle does not hold; the bundle check found
 the bundle's 277 int4 weights to be the 277 GPTQ wrote. The rounded bundle is the same
 command run by an earlier build, whose GPTQ step ran out of its 1,800 s on a 24-vCPU
-machine and which rounded in its place.
+machine and which rounded in its place, as no build since #190 does.
 
 | | float reference | int4 | cost of conversion (paired) | agreement with the reference |
 |---|---|---|---|---|
@@ -2607,13 +2619,17 @@ Both bundles are 3,013,053,776 bytes.
 - The rounded and GPTQ bundles share the float twin and the rows, so their paired
   difference is the comparison; the earlier rounded rows of this file used other
   checkpoints and other runtimes, and are not this run's baseline.
-- CPU numbers on one machine type, the GPU number on one GPU for one model.
+- CPU numbers of the five models on one machine type, the GPU number on one GPU for one
+  model. Gemma 4 E2B's rounded text bundle was verified on another machine, a 24-vCPU Xeon @
+  2.20GHz, with its reference on an A100 (*NVIDIA Nemotron 3.5 Bolt E2B and E4B*).
 - Three more families were converted, not verified, by the earlier builds (3927f5a, and
   df9246a for Qwen3.5): the base checkpoints of FunctionGemma 270M, Qwen3.5-0.8B and
   MiniCPM5-1B from the Hub, with `--calibration-data` the gemma-3-270m-it run's training
   split. GPTQ computed every fully connected weight of each (127, 187 and 169),
   MiniCPM5-1B's untied output projection included, and the bundle check of those builds
-  passed on each. The final build has not converted them. Gemma 4 E2B was not converted.
+  passed on each. The final build has not converted them, and `convert litertlm` now refuses
+  Qwen 3.5's block-32 int4, which LiteRT-LM 0.20.0 does not open (*Qwen3.5 through the
+  runtime's tool path*).
 
 ## int4 embeddings
 
@@ -2883,7 +2899,7 @@ reply; every tool name was right, and every loss is in the arguments, `show_map`
   differ on 2 of 640 rows (+0.0031 ±0.0043, unresolved). The tuned float
   reference gave the same text on all 640 rows in all four runs, twice on cuda
   and twice on a CPU.
-- **The float32 bundle is the model; four bits cost a resolved point.** The
+- **The float32 bundle is the model; four bits rounded to nearest cost a resolved 0.0109.** The
   float32 twin gave the reference's verdict on all 640 rows. Against it, the
   int8 bundle differs by −0.0016 ±0.0031 (1 row discordant) and the int4 one,
   rounded to nearest, by +0.0109 ±0.0102, resolved (11 rows), every loss again in
@@ -2897,7 +2913,9 @@ reply; every tool name was right, and every loss is in the arguments, `show_map`
 - The int4 bundle is rounded to nearest: the GPTQ step `convert` runs for
   `dynamic_wi4b32_afp32` ran on the CPU and did not finish in 1800 s, nor in 85
   minutes when given four hours (an earlier build, which also put the towers on the grid;
-  [Gemma 4 E2B](#gemma-4-e2b) has the step's time on a 64-vCPU machine).
+  [Gemma 4 E2B](#gemma-4-e2b) has the step's time on a 64-vCPU machine). Since #190 a GPTQ
+  step that does not finish exports nothing for the recipe rather than a rounded bundle. The
+  tool path was not measured on a GPTQ bundle of Gemma 4 E2B; Bolt E2B's is below.
 - The reference ran on cuda for the tuned int8 rows and on the CPU for the
   others; each manifest records its device.
 - Every argument in the dataset is a string, so no number went through the
@@ -3038,7 +3056,7 @@ every other tuned reply.
 
 ### What the run established
 
-- **fp16 and float32 are the model; four bits cost about a point and a half.**
+- **fp16 and float32 are the model; four bits cost 0.0141.**
   Both families' fp16 and float32 bundles gave the reference's verdict on all 640
   rows. int8 is within noise on both; int4 by GPTQ costs a resolved +0.0141 on
   both.
@@ -3128,6 +3146,7 @@ tuned reply.
   0 in two int4 weights and does not prepare the node. The same holds rounded to nearest
   rather than by GPTQ, and with the embedding table at int8; the channelwise
   `dynamic_wi4_afp32` opens and answers. Which weights those are was not established.
+  `convert litertlm` refuses both block-32 int4 recipes for Qwen 3.5, with this reason.
 
 ### Limitations carried by these numbers
 
@@ -3307,7 +3326,8 @@ rows:
 ### Every family on emotion
 
 The emotion task again, from the same split, on one or two models of every
-family litetune has a rule for, each from its Hub revision through the same
+family litetune had a rule for then (the LiquidAI checkpoints, added later, are measured on
+it in their own sections; Nemotron 3.5 Bolt was not), each from its Hub revision through the same
 five stages with the flags above: prepare, tune, convert, verify with the
 `none` file as `--float-twin`, bundle. Every family but Gemma 3 text needs that
 twin to be verified. Each model ran at `d686851` but Gemma 4, whose reference
@@ -4675,7 +4695,7 @@ into the package, and the runtime names on stderr the adapter it selected:
   (`Win32_PerfRawData_GPUPerformanceCounters_GPUEngine`) had no instance for the
   process before its engine was built, had instances once a GPU engine existed, and
   their running time grew with work: from 60,343 to 30,493,406 (100 ns units) over
-  40 embeddings, all of it on one adapter's engines (`windows-ptl/gpu_split.json`).
+  40 embeddings, all of it on one adapter's engines.
   A CPU engine's process had none at either reading.
 
 `verify --backend gpu` reads those signals. On Windows: the counters at the two
@@ -4717,8 +4737,8 @@ and the GPU on a Mac*:
   Why: *Why the decision failed on Intel Arc*, below.
 - DXGI listed two adapters on the Windows machine: the Arc B390 and the Microsoft
   Basic Render Driver, DXGI's software adapter. The process held counters on both; all its engine time was on the
-  Arc's, and the Basic Render Driver's stayed at 0. The first Windows records
-  (`windows-ptl-verify/`), taken before the reading was restricted to the selected
+  Arc's, and the Basic Render Driver's stayed at 0. The first Windows records,
+  taken before the reading was restricted to the selected
   adapter, summed both and named an instance on the software adapter; the totals agree
   only because the other adapter's time was 0.
 - The beans gates were inconclusive for the reason in *EmbeddingGemma 2 on images:
@@ -4740,13 +4760,13 @@ and the GPU on a Mac*:
   `verify --backend gpu` on beans failed the harness: the candidate's script read
   the llvmpipe line from its stderr once its engine existed and stopped, and the
   candidate check named the adapter and the variable that chose it.
-- The L4 records (`linux-l4-verify-r4/`) name the adapter's vendor as `nvidia`,
-  and nvidia-smi's reading in each lists one GPU on the host, the L4, with the process's row on it. The same two runs at `cc4bdbe`
-  (`linux-l4-verify-r3/`), before the reading carried the GPU count, gave the
+- The L4 records name the adapter's vendor as `nvidia`,
+  and nvidia-smi's reading in each lists one GPU on the host, the L4, with the process's row on it. The same two runs at `cc4bdbe`,
+  before the reading carried the GPU count, gave the
   same accuracies, cosines and agreements; the Windows rule changed since
   `cc4bdbe` only for two adapters of one name, and the Windows records list one
   hardware adapter of that name, so they read the same under `792ba63`.
-- The forced llvmpipe run above was taken at `cc4bdbe` (`linux-l4-verify-r3/`).
+- The forced llvmpipe run above was taken at `cc4bdbe`.
 - Not run on these machines: the text and tool paths on the GPU. Their reading is
   the same code and is held by tests, not by a run.
 
@@ -5654,7 +5674,8 @@ bundle, so on the GPU the fp16 weights are computed with fp32 activations.
 | `dynamic_wi8_afp32` (int8) | 455,759,152 | not run | 0.6683, 0.0017 ±0.0150 (571/600) |
 
 fp32 is the float model on both backends; fp16 costs nothing this sample resolves, at half the
-bytes. One checkpoint of one model; fp16 is not measured on any other family or on a phone.
+bytes. One checkpoint of one model here; fp16 of other families is in the LiquidAI sections and
+the Qwen tool-path sections, and fp16 is not measured on a phone.
 
 ## A robot policy: SmolVLA in LIBERO
 

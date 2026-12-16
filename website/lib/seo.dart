@@ -32,13 +32,17 @@ const List<String> kKeywords = [
   'FunctionGemma',
   'EmbeddingGemma',
   'Qwen',
+  'LFM2',
+  'Nemotron',
   'quantization',
+  'GPTQ',
   'on-device',
   'edge AI',
   'NPU',
   'small language models',
   'ONNX',
   'onnxruntime-genai',
+  'tool calling',
   'multimodal',
   'Android',
   'Flutter',
@@ -191,20 +195,19 @@ const Map<String, String> kDocsDescriptions = {
       'a schema, tool calls, decisions among options, and a robot '
       "policy's actions.",
   'formats':
-      'The .litertlm bundle and its recipes, ONNX folders for ONNX Runtime '
-      'GenAI, LoRA files, NPU targets, Gemma 4 towers, and a robot '
-      "policy's LiteRT files.",
+      'The .litertlm bundle and its recipes, the bundle step, ONNX folders, '
+      'LoRA files, NPU targets, Gemma 4 towers, and a robot '
+      "policy's LiteRT and ONNX files.",
   'apps':
       'Which runtimes and apps load what litetune converts, what the app sets '
-      'up (OpenCL, output cap, cache directory), and holding a reply to a '
-      'schema.',
+      'up, holding a reply to a schema, and serving a tool-calling model.',
   'verify':
       'How verify compares a converted model with its float twin, how to see '
       'which held-out rows were wrong, and what litetune checks for you.',
   'limitations':
-      'What is known to be broken in litetune, the limits on the numbers it '
-      'reports, the conditions on Qwen 3.5, Gemma 4, LFM and VLAs, what is '
-      'not built.',
+      "What is known to be broken, the limits on litetune's numbers, the "
+      'conditions on int4 by GPTQ, Qwen 3.5, Gemma 4, Bolt, LFM and VLAs, '
+      'what is not built.',
   'reference':
       'Install in detail, which runtime each litetune version measures on, '
       'which device each stage uses, --resume, other flags and exit codes.',

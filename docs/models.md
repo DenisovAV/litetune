@@ -3,8 +3,8 @@
 The README's classifier ([From your data to a shippable bundle](../README.md#from-your-data-to-a-shippable-bundle))
 starts from text and a language model. Below: which models
 litetune takes, then the two kinds of rows that carry more than text — a picture,
-for Gemma 4 E2B and EmbeddingGemma 2, and an audio clip, for Gemma 4 E2B. One family is not a
-language model: two robot policies, [SmolVLA](#robot-policies-smolvla) and
+for Gemma 4 E2B and EmbeddingGemma 2, and an audio clip, for Gemma 4 E2B. Two of the models are
+not language models but robot policies, [SmolVLA](#robot-policies-smolvla) and
 [GR00T N1.7](#robot-policies-gr00t-n17). The
 conditions some families carry are under [Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4)
 and [LiquidAI LFM2 and LFM2.5](limitations.md#liquidai-lfm2-and-lfm25), the robot policies' under
@@ -53,7 +53,13 @@ with that checkpoint's conversion cost; the nineteen are listed under
   Qwen3, Qwen2.5, MiniCPM5, Granite, LFM2 and LFM2.5 rules name their sizes, and another size of
   those families matches no rule and exports under the unknown-family note; the
   FunctionGemma and Qwen 3.5 rules take any size; a bare `gemma-4` is refused
-  until you name `E2B` or `E4B`.
+  until you name `E2B` or `E4B`. `--recipe int4` is `dynamic_wi4b32_afp32`, its
+  block-32 weights computed by GPTQ and the embedding table at int4 too
+  ([int4 by GPTQ](formats.md#int4-by-gptq)). Qwen 3.5's block-32 int4 recipes are
+  refused, since such a bundle does not open on LiteRT-LM 0.20.0's CPU, and the
+  channelwise `dynamic_wi4_afp32` opens; LFM2.5-2.6B's int4 bundle is written and does not
+  load ([Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4),
+  [LiquidAI LFM2 and LFM2.5](limitations.md#liquidai-lfm2-and-lfm25)).
 - **`convert onnx`**: a checkpoint trained on tool declarations, a decision
   checkpoint or a LoRA adapter is refused whatever its family
   ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
