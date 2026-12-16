@@ -3306,8 +3306,9 @@ def _check_scoreability(result: PrepareResult, rows: Sequence[Row], events: Even
                 "every target is a JSON value its row's schema describes, scored whole and field "
                 "by field by `json-schema`, so there are no call arguments to profile"
                 if result.structured_output is not None
-                else "every target is a string, so there are no arguments to profile. With "
-                "`--scorer exact-text` the whole answer is the unit and per-argument "
+                else "every target is a string, so there are no arguments to profile. Scored "
+                "by exact-text, as `verify` scores string targets, the whole answer is the "
+                "unit and per-argument "
                 "cardinality does not apply; this check has nothing to say about such a "
                 "split, which is not the same as saying the split is fine"
             )

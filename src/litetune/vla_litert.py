@@ -72,7 +72,7 @@ arXiv 2609.14146 found in another tool's int8 export).
 
 Each recipe's folder, `<output-dir>/<recipe as given>/`, holds `model.tflite`, the policy's
 processor files (`vla_dataset.processor_files`) and `convert.json` with `"format": "litert"`;
-`verify --scorer action` measures it (`vla_verify`). Publishing is as on the ONNX path: staged
+`verify`, scored by action, measures it (`vla_verify`). Publishing is as on the ONNX path: staged
 under the output folder, every file hashed and searched for a local path, moved into place in one
 rename that refuses an existing destination.
 """
@@ -463,7 +463,7 @@ PATCHES: Final = (
 NOT_VERIFIED: Final = (
     "convert checks that the graph is the policy's function on random inputs; what it costs in "
     "task terms is measured by `litetune verify --model <folder> --reference <tune output> "
-    "--data <split.json> --scorer action`"
+    "--data <split.json>`, scored by action"
 )
 CPU_ONLY: Final = (
     "the parity run used LiteRT's CompiledModel with the CPU accelerator; the GPU and NPU "

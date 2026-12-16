@@ -592,9 +592,17 @@ def test_a_decision_checkpoint_with_a_cpu_bundle_and_backend_npu_is_refused_too(
     other = tmp_path / "cpu.litertlm"
     other.write_bytes(b"cpu bundle")
     reference = _checkpoint(tmp_path, decision={"options": ["a", "b"]})
-    result = _verify(tmp_path, model=other, reference=reference)
+    from dataclasses import replace
+
+    # No --scorer: a decision run is not scored from the rows, and says so.
+    request = replace(_request(tmp_path, model=other, reference=reference), scorer=None)
+    result = run_verify(request, EventStream(echo_json=False))
     assert result.status is Status.FAILED_HARNESS
     assert _detail(result, "request") == NPU_DECISION_REFUSAL
+    # A decision run is not scored from the rows, so its early stop says so.
+    from litetune.verify import NOT_CHOSEN_BY_KIND
+
+    assert result.manifest["scorer"] == {"name": None, "chosen_by": NOT_CHOSEN_BY_KIND}
 
 
 def test_an_npu_llm_file_with_an_embedding_reference_is_refused(tmp_path):

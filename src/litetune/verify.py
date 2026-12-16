@@ -828,9 +828,17 @@ def _picture_inputs(
             f"{PromptMode.RUNTIME_RENDERED.value} only"
         )
     if request.scorer == "tool-call":
+        # `choose_scorer` has run: tool-call means the labelled targets are calls,
+        # or that --scorer asked for it on rows with no target.
+        if any(isinstance(e.target, ToolCall) for e in split.labelled):
+            return refused(
+                "the held-out rows carry pictures, and their targets are calls, scored "
+                "tool-call. litetune measures a picture row's answer as text: give each a "
+                "string target"
+            )
         return refused(
-            "the held-out rows carry pictures, and their targets are calls, scored tool-call. "
-            "litetune measures a picture row's answer as text: give each a string target"
+            "the held-out rows carry pictures, and --scorer tool-call was asked. litetune "
+            "measures a picture row's answer as text: drop --scorer"
         )
     try:
         mismatch = llm_images.processor_mismatch(request.reference, record)
@@ -959,10 +967,16 @@ def _audio_inputs(request: VerifyRequest, split: Split) -> tuple[Check | None, A
             f"{PromptMode.RUNTIME_RENDERED.value} only"
         )
     if request.scorer == "tool-call":
+        # As for pictures: calls in the rows, or --scorer on rows with no target.
+        if any(isinstance(e.target, ToolCall) for e in split.labelled):
+            return refused(
+                "the held-out rows carry audio clips, and their targets are calls, scored "
+                "tool-call. litetune measures an audio row's answer as text: give each a "
+                "string target"
+            )
         return refused(
-            "the held-out rows carry audio clips, and their targets are calls, scored "
-            "tool-call. litetune measures an audio row's answer as text: give each a string "
-            "target"
+            "the held-out rows carry audio clips, and --scorer tool-call was asked. litetune "
+            "measures an audio row's answer as text: drop --scorer"
         )
     if request.backend != AUDIO_BACKEND:
         return refused(
@@ -1431,6 +1445,50 @@ NOT_CHOSEN = (
     "before reading them"
 )
 NO_TARGETS = "none: no held-out row carries a target, so nothing is scored"
+VLA_NOT_CHOSEN = (
+    "not chosen: one of the model and the reference is a robot policy's and the other is not, "
+    "so neither the rows nor the pair decides"
+)
+# A decision or embedding run is scored by what its reference is, never from the
+# rows or --scorer; this is what its manifest says until that scorer is recorded.
+NOT_CHOSEN_BY_KIND = (
+    "not chosen: a decision or embedding run is scored by what its reference is, and this "
+    "run stopped before that was recorded"
+)
+
+
+def _scored_by_kind(run: _Run, request: VerifyRequest) -> None:
+    """A decision or embedding run's manifest, until its own scorer is recorded.
+
+    `_Run` starts every manifest as a text run's, whose scorer is chosen from
+    the rows; these runs never choose one there, so a run of theirs that stops
+    early must not say it did. An explicit --scorer stays named: they refuse it.
+    """
+    if request.scorer is None:
+        run.manifest["scorer"] = {"name": None, "chosen_by": NOT_CHOSEN_BY_KIND}
+
+
+def _tool_path_scorer_refusal(scorer: str, chosen_by: str) -> str:
+    """Why a text scorer cannot measure a candidate on the tool path.
+
+    The candidate answers with calls and the reference with text; scored by
+    different rules the two sides would not be one comparison, and a string
+    target has no call to compare a call with. The scorer agrees with the rows
+    by now (`choose_scorer`): asked by --scorer, the rows may carry no target
+    at all, so only the flag is named.
+    """
+    if chosen_by == BY_FLAG:
+        return (
+            f"--scorer {scorer} compares text, and the tool path returns calls. A model whose "
+            "runtime renders its declarations is measured on rows whose targets are calls"
+        )
+    return (
+        "the candidate is measured through the tool path, which returns calls, and the "
+        f"held-out rows are scored by {scorer}, which compares text ({chosen_by}). A model "
+        "whose runtime renders its declarations is measured on rows whose targets are calls"
+    )
+
+
 CONTRACT_CHECK = "prompt-rendering mode is known"
 
 
@@ -2249,6 +2307,7 @@ def run_verify(
     # decider the application builds from its vectors: first.
     embedding_record = _embedding_record(request.reference)
     if embedding_record is not None:
+        _scored_by_kind(run, request)
         return _verify_embedding(request, embedding_record, run, events)
     # -- can the rows file be written where it was asked for? -------------------
     # Before anything runs: a path that exists, or a directory that does not,
@@ -2264,6 +2323,7 @@ def run_verify(
     # checkpoint, where the file's probe compares the twin with the file to the reference.
     decision_twin = request.float_twin is not None and request.lora_file is None
     if decision_record is not None or request.calibration is not None or decision_twin:
+        _scored_by_kind(run, request)
         if request.backend == "npu":
             run.record(Check.failed("request", NPU_DECISION_REFUSAL))
             return run.finish(Status.FAILED_HARNESS)
@@ -2497,6 +2557,21 @@ def run_verify(
     if request.declarations is not None:
         run.manifest["harness"]["declarations_sha256"] = digest
 
+    # -- does the scorer read what the tool path returns? -------------------
+    # Known from the rule alone, so refused here: before the LoRA probe and the
+    # backends, each of which can take minutes. Backends the caller supplies
+    # choose the path themselves and are checked once they exist (below).
+    if backends is None and request.scorer is not None and request.scorer != "tool-call":
+        on_tool_path, _ = _tool_path_reason(request, declarations)
+        if on_tool_path:
+            run.record(
+                Check.failed(
+                    SCORER_CHECK,
+                    _tool_path_scorer_refusal(request.scorer, run.manifest["scorer"]["chosen_by"]),
+                )
+            )
+            return run.finish(Status.FAILED_HARNESS)
+
     # -- what does litetune know about this model family? ------------------
     rules_for, rules = _model_rules(request)
     run.manifest["model_rules"] = models.report(rules_for)
@@ -2608,19 +2683,13 @@ def run_verify(
         "tool_path": ran,
         "why": why if ran == chosen else SUPPLIED_BACKENDS,
     }
-    if ran and request.scorer not in (None, "tool-call"):
-        # The candidate answers with calls and the reference with text; scored
-        # by different rules, the two sides would not be one comparison, and a
-        # string target has no call to compare a call with at all. The scorer
-        # agrees with the rows by now (`choose_scorer`), so it is the rows that
-        # are not calls.
+    if ran and request.scorer is not None and request.scorer != "tool-call":
+        # Here only for backends the caller supplied: with litetune's own, the
+        # rule's answer was refused before anything was built (above).
         run.record(
             Check.failed(
                 SCORER_CHECK,
-                "the candidate is measured through the tool path, which returns calls, and "
-                f"the held-out rows are scored by {request.scorer}, which compares text "
-                f"({run.manifest['scorer']['chosen_by']}). A model whose runtime renders its "
-                "declarations is measured on rows whose targets are calls",
+                _tool_path_scorer_refusal(request.scorer, run.manifest["scorer"]["chosen_by"]),
             )
         )
         return run.finish(Status.FAILED_HARNESS)
@@ -3910,27 +3979,39 @@ def _verify_vla(request: VerifyRequest, events: EventStream) -> VerifyResult:
     litert = is_vla_litert_folder(Path(request.model))
     vla_model = litert or is_vla_onnx_folder(Path(request.model))
     vla_reference = is_vla_policy(Path(request.reference))
+    pair = (
+        f"a VLA folder from `convert litertlm` or `convert onnx` as --model "
+        f"({'it is' if vla_model else 'it is not'}) and the VLA policy it was converted from as "
+        f"--reference ({'it is' if vla_reference else 'it is not'})"
+    )
     mismatch = None
     if request.scorer is not None and request.scorer != VLA_SCORER:
-        mismatch = (
-            f"--scorer {request.scorer}: {request.model} and {request.reference} are a VLA "
-            f"export and policy, whose output is actions: drop --scorer, or pass --scorer "
-            f"{VLA_SCORER}"
-        )
+        if vla_model and vla_reference:
+            mismatch = (
+                f"--scorer {request.scorer}: {request.model} and {request.reference} are a VLA "
+                f"export and policy, whose output is actions: drop --scorer, or pass --scorer "
+                f"{VLA_SCORER}"
+            )
+        else:
+            mismatch = (
+                f"--scorer {request.scorer} was asked, and a robot policy's run needs {pair}; "
+                f"such a pair is scored by {VLA_SCORER}"
+            )
     elif not (vla_model and vla_reference):
-        mismatch = (
-            f"--scorer {VLA_SCORER} needs a VLA folder from `convert litertlm` or `convert onnx` "
-            "as --model "
-            f"({'it is' if vla_model else 'it is not'}) and the VLA policy it was converted "
-            f"from as --reference ({'it is' if vla_reference else 'it is not'})"
-        )
+        # Named by what was given, not by a flag: without --scorer, nobody asked
+        # for `action`; one side being a robot policy's is what routed the run here.
+        asked = f"--scorer {VLA_SCORER}" if request.scorer is not None else VLA_SCORER
+        mismatch = f"{asked} needs {pair}"
     if mismatch is not None:
         manifest: dict[str, Any] = {
             "schema": MANIFEST_SCHEMA,
             "status": Status.FAILED_HARNESS.value,
             "model": str(request.model),
             "reference": request.reference,
-            "scorer": {"name": request.scorer},
+            "scorer": {
+                "name": request.scorer,
+                "chosen_by": BY_FLAG if request.scorer is not None else VLA_NOT_CHOSEN,
+            },
             "checks": [Check.failed("scorer", mismatch).as_dict()],
         }
         events.stage_finished(Status.FAILED_HARNESS.value)

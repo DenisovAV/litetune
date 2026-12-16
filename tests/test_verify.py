@@ -1655,6 +1655,26 @@ def test_targets_that_carry_a_turn_marker_are_named_as_a_limitation(write_split)
     )
 
 
+def test_targets_that_carry_a_turn_marker_are_named_when_the_rows_chose_exact_text(write_split):
+    """The limitation reads the scorer the run uses, not the one asked: with no
+    --scorer, string rows choose exact-text and the limitation still applies."""
+    from litetune.verify import BY_STRINGS
+
+    rows = markup_rows(40)
+    answers = [r["target"] for r in rows]
+    result = verify(
+        write_split,
+        rows,
+        candidate=FakeBackend(texts=answers),
+        reference=FakeBackend(model="org/reference", texts=answers),
+    )
+    assert result.manifest["scorer"]["chosen_by"] == BY_STRINGS
+    assert any(
+        "40 of 40 held-out targets end in a turn marker" in note
+        for note in result.manifest["limitations"]
+    )
+
+
 def test_a_candidate_that_emits_its_terminator_as_text_is_named_as_a_limitation(write_split):
     """On a litert-lm candidate the runtime consumes its own stop token before
     this tool ever sees the text, so a candidate generation ending in one is

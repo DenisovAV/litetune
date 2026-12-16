@@ -234,6 +234,26 @@ def test_a_manifest_that_stops_before_the_rows_says_no_scorer_was_chosen(tmp_pat
     assert manifest["scorer"]["chosen_by"] == verify_module.NOT_CHOSEN
 
 
+def test_a_manifest_that_stops_before_the_rows_names_the_flag_it_was_given(tmp_path, capsys):
+    code, manifest = _verify(tmp_path, capsys, tmp_path / "missing.jsonl", "--scorer", "exact-text")
+
+    assert code != 0
+    assert manifest["scorer"] == {
+        "name": "exact-text",
+        "means": verify_module.SCORERS["exact-text"].describes,
+        "chosen_by": BY_FLAG,
+    }
+
+
+def test_the_vla_summary_says_how_the_scorer_was_chosen():
+    manifest = {
+        "status": "unmeasured",
+        "scorer": {"name": "action", "means": "m", "chosen_by": verify_module.BY_POLICY},
+    }
+    lines = summarise(manifest)
+    assert f"  scorer: action, chosen from the data: {verify_module.BY_POLICY}" in lines
+
+
 def test_the_summary_says_how_the_scorer_was_chosen():
     manifest = {
         "status": "passed",
