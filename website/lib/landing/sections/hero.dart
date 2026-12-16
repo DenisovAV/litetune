@@ -88,12 +88,12 @@ class Hero extends StatelessComponent {
   /// CPU or GPU, drawn as a humanoid, a robot dog and a robot arm. The owner's
   /// own artwork (2400×1350), saved as RGB like the LoRA picture. The alt text
   /// says what the picture shows and what litetune does, nothing more.
-  static const vlaPicturePath = '/images/vla-flow.png';
+  static const vlaPicturePath = '/images/vla-flow-2.png';
   static const vlaPictureAlt =
       'Robot demonstrations fine-tune a policy; litetune converts it to LiteRT '
       'and ONNX and verifies each file in simulation, paired with the float '
-      'model; the file runs on-device, on the CPU or GPU of a robot, drawn as '
-      'a humanoid, a robot dog and a robot arm.';
+      'model; the file runs on the robot, drawn as a humanoid, a robot dog and '
+      'a robot arm.';
 
   @override
   Component build(BuildContext context) {
