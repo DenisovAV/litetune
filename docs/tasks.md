@@ -113,9 +113,10 @@ and 1.7B and Qwen2.5 0.5B and 1.5B Instruct (`google/gemma-4-E2B-it`,
 unchanged). Every other model records no call format and refuses call targets on
 it, the other LFM checkpoints among them: LFM2.5-230M's own chat template writes a
 call otherwise than LFM2.5-350M's, and LFM2.5-1.2B-JP's and -1.2B-JP-202606's write
-none. Gemma 3 270M and 1B have none either: their own chat template renders no tool
-declarations, drops an assistant turn's calls and refuses a tool turn, so the refusal
-names FunctionGemma, which is Gemma 3 270M trained for calls, and the families above.
+none. Gemma 3 270M and 1B have none either. The 270M's own chat template renders no
+tool declarations, drops an assistant turn's calls and refuses a tool turn (the 1B's
+was not read), so the refusal names FunctionGemma, which is Gemma 3 270M trained for
+calls, and the families above.
 Gemma 4's
 runtime renders the declarations through the bundle's chat template and reads a
 call between `<|tool_call>` and `<tool_call|>`, with the parser FunctionGemma's
