@@ -2057,6 +2057,20 @@ _BOLT_TOOL_PATH_REASON = (
     "writes `null`. E4B's chat template on the Hub is E2B's byte for byte"
 )
 
+# Gemma 3 text records no wire format, and says why. Its checkpoint template
+# (google/gemma-3-270m-it at ac82b4e) renders no `tools`, drops
+# `tool_calls` and raises on a `tool` turn, so there is no call format training
+# could render. FunctionGemma is Gemma 3 270M trained for calls and is on the
+# tool path; for the 1B the families below have one.
+_GEMMA3_NO_TOOL_PATH_REASON = (
+    "Gemma 3's own chat template has no tool-call format: it renders no tool declarations, "
+    "drops an assistant turn's tool calls and refuses a tool turn. For tool calls on a "
+    "270M model use google/functiongemma-270m-it, which is Gemma 3 270M trained for them; "
+    "otherwise a family with the runtime's tool path: Gemma 4 E2B/E4B, Qwen3, Qwen2.5, "
+    "LFM2 or LFM2.5"
+)
+
+
 RULES: tuple[ModelRules, ...] = (
     _gemma4(
         "nemotron-3.5-bolt-e2b",
@@ -2124,6 +2138,7 @@ RULES: tuple[ModelRules, ...] = (
     ModelRules(
         family="gemma-3-text",
         lora_container_reason=_NO_CONTAINER_UPSTREAM,
+        tool_path_reason=_GEMMA3_NO_TOOL_PATH_REASON,
         lora_slots_exporter="gemma3",
         # After functiongemma, which is also a gemma3_text config and needs a
         # different value. Order in this tuple is the disambiguation.
@@ -3073,9 +3088,10 @@ def wire_format_for(model: str) -> WireFormat:
     if rules is None:
         return WireFormat(family=None, name=None, reason=_NO_ENTRY)
     if rules.wire_format is None:
-        return WireFormat(
-            family=rules.family, name=None, reason=_NO_FORMAT.format(family=rules.family)
-        )
+        reason = _NO_FORMAT.format(family=rules.family)
+        if rules.tool_path_reason:
+            reason = f"{reason}. {rules.tool_path_reason}"
+        return WireFormat(family=rules.family, name=None, reason=reason)
     if not rules.claims_tool_path(model):
         return WireFormat(
             family=rules.family, name=None, reason=_UNMEASURED_TEMPLATE.format(family=rules.family)
