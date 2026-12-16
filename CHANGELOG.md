@@ -3,6 +3,9 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
+## 0.12.1 — 2026-12-16
+- `verify` chooses its scorer from what it is given when `--scorer` is omitted: `tool-call` for call targets, `exact-text` for string targets, `json-schema` for rows with a schema, `action` for a robot policy; a file that mixes calls and strings, or a `--scorer` the rows contradict, is refused before anything is generated, and the report says how the scorer was chosen (#199).
+
 ## 0.12.0 — 2026-12-16
 - Convert again a Qwen 3.5 bundle made by 0.11.2 or earlier: it does not stop at `<|im_end|>`, and its int4 does not open on LiteRT-LM's CPU; `convert litertlm` now adds the stop token and refuses the block-32 int4 recipes for Qwen 3.5 (#194).
 - Convert again an earlier int4 bundle whose report says its weights were rounded to nearest for any reason but a load or input-width refusal or a refused readback: `convert litertlm` int4 no longer rounds to nearest when GPTQ does not finish; the GPTQ step has no time limit unless `--timeout-s` is given, one that runs out or crashes exports nothing for the recipe and ends the run `could_not_check`, it reports each decoder layer as it goes, leaves out the encoders beside the language model, covers checkpoints trained on pictures or audio, and calibrates on rows the model writes itself where none or too few are given; where GPTQ still cannot apply the export reads `!`, not ✓ (#190).
