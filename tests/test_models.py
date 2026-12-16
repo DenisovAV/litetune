@@ -2217,3 +2217,22 @@ def test_only_functiongemma_has_a_tool_path_twin_tolerance():
         for r in models.RULES
         if r.tool_path_twin_tolerance is None
     )
+
+
+@pytest.mark.parametrize("model", ["google/gemma-3-270m-it", "google/gemma-3-1b-it"])
+def test_gemma_3_records_no_tool_path_and_names_where_to_go_instead(model):
+    """Gemma 3's own template has no call format, so it records none and says why."""
+    wire = models.wire_format_for(model)
+    assert wire.family == "gemma-3-text"
+    assert wire.name is None
+    assert "google/functiongemma-270m-it" in wire.reason
+    assert "Gemma 3's own chat template has no tool-call format" in wire.reason
+    renders, reason = models.renders_declarations_for(model)
+    assert renders is False
+    assert "functiongemma" in reason
+
+
+def test_a_family_with_no_reason_of_its_own_keeps_the_general_refusal():
+    wire = models.wire_format_for("Qwen/Qwen3.5-0.8B")
+    if wire.name is None:
+        assert "Gemma 3" not in wire.reason
