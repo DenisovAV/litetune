@@ -1791,8 +1791,10 @@ def test_the_changelog_says_what_the_limitations_say_of_groot_tune():
     root = Path(__file__).resolve().parent.parent
     limitations = (root / "docs" / "limitations.md").read_text(encoding="utf-8")
     assert "**`tune` has not run on GR00T.**" in limitations
-    unreleased = (root / "CHANGELOG.md").read_text(encoding="utf-8").split("\n## ")[1]
-    (line,) = [ln for ln in unreleased.splitlines() if "GR00T N1.7" in ln]
+    # The newest section that names GR00T N1.7: a later release need not mention it.
+    sections = (root / "CHANGELOG.md").read_text(encoding="utf-8").split("\n## ")[1:]
+    newest = next(s for s in sections if "GR00T N1.7" in s)
+    (line,) = [ln for ln in newest.splitlines() if "GR00T N1.7" in ln]
     # The line may name `tune` only as not run yet.
     if "`tune`" in line:
         assert "has not been run" in line.split("`tune`", 1)[1].split(";")[0]
