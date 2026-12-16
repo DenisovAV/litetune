@@ -3,7 +3,8 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
-## Unreleased
+## 0.12.0 — 2026-12-16
+- Convert again a Qwen 3.5 bundle made by 0.11.2 or earlier: it does not stop at `<|im_end|>`, and its int4 does not open on LiteRT-LM's CPU; `convert litertlm` now adds the stop token and refuses the block-32 int4 recipes for Qwen 3.5 (#194).
 - Convert again an earlier int4 bundle whose report says its weights were rounded to nearest for any reason but a load or input-width refusal or a refused readback: `convert litertlm` int4 no longer rounds to nearest when GPTQ does not finish; the GPTQ step has no time limit unless `--timeout-s` is given, one that runs out or crashes exports nothing for the recipe and ends the run `could_not_check`, it reports each decoder layer as it goes, leaves out the encoders beside the language model, covers checkpoints trained on pictures or audio, and calibrates on rows the model writes itself where none or too few are given; where GPTQ still cannot apply the export reads `!`, not ✓ (#190).
 - Gemma 3 270M and 1B record why they have no tool path (their template has no call format), and a call target on them is refused with FunctionGemma and the families on the runtime's tool path named instead (#195).
 - Qwen3.5-0.8B and -2B take the runtime's tool path: with `--declarations`, `prepare` and `tune` train calls in Qwen 3.5's format, `convert litertlm` writes LiteRT-LM's own `tool_call_config` into the bundle, which LiteRT-LM reads from 0.19.0 on, and `<|im_end|>` into its stop tokens, and `verify` measures the calls the runtime returns against a float reference that also stops at `<|im_end|>` (#194).
