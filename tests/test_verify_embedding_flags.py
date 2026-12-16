@@ -181,6 +181,10 @@ def test_dump_rows_on_an_embedding_checkpoint_is_refused_and_writes_nothing(tmp_
     assert "--dump-rows is not written for an embedding checkpoint" in check["detail"]
     assert not dump.exists()
     assert result.manifest["rows_file"]["written"] is False
+    # An embedding run is not scored from the rows, so its early stop says so.
+    from litetune.verify import NOT_CHOSEN_BY_KIND
+
+    assert result.manifest["scorer"] == {"name": None, "chosen_by": NOT_CHOSEN_BY_KIND}
     assert any(line.startswith("  rows: not written -- ") for line in summarise(result.manifest))
 
 

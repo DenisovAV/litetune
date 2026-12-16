@@ -5,7 +5,7 @@
 **Linux, macOS on Apple Silicon or Windows on x64**, Python 3.10–3.12 — with
 an LLM's `convert litertlm` needing Linux x86_64 or an Apple Silicon Mac, for the reason below,
 and `convert onnx` and `verify` of its folders Python 3.11 or newer (the ceilings are below);
-a robot policy's stages need Python 3.12 or newer
+a robot policy's stages need Python 3.12 or 3.13, run on 3.12, and on Linux `ffmpeg`
 ([Python versions](#python-versions)).
 The pinned wheels set the minimums. On Linux: glibc 2.27 for `convert litertlm`,
 `verify` of a `.litertlm` and `towers` (`litert-lm-api` and `litert-converter` are
@@ -88,9 +88,15 @@ for the float reference, so it runs on 3.11 and 3.12, on 3.13 on Linux x86_64 on
 3.14 nowhere.
 
 A robot policy's environments (`vla`, `vla-litert-export`, `vla-sim`, and GR00T N1.7's
-`vla-groot` and `vla-groot-sim`) need Python 3.12 or newer: LeRobot 0.7.0 requires it. They have
+`vla-groot` and `vla-groot-sim`) need Python 3.12 or 3.13: LeRobot 0.7.0 requires 3.12, and
+their `numpy==2.2.6` publishes no wheel for 3.14. They have
 been built and run on Python 3.12, on macOS on Apple Silicon and on Linux x86-64; `vla-sim` and
 `vla-groot-sim`, LIBERO's simulator, are built on Linux x86-64 only.
+
+On Linux they also need system packages pip cannot install: `ffmpeg` for `vla` and `vla-groot`
+(LeRobot decodes the dataset's video through torchcodec, which loads the system FFmpeg), and
+`libegl1`, `libgl1`, `libosmesa6`, `libglib2.0-0` and `ffmpeg` for `vla-sim` and
+`vla-groot-sim`.
 
 ### Stage environments
 
@@ -377,7 +383,7 @@ EmbeddingGemma 2 runs keep no checkpoint and refuse `--resume`.
 | `--dtype` | Training precision for `tune`. Default `bfloat16`, except on `mps`, where it is `float32`, the dtype the float reference loads at; pass `--dtype bfloat16` to train in it there. Only the float32 default has had a guarded MPS training run, reported in #63, and neither dtype has an MPS model-quality result. The report's `request` records what you passed (`dtype_declared`), what the run trained in (`dtype`) and why (`dtype_source`); a run that stopped before its device was known, or was refused on `mps`, records `dtype: null` and an `undecided` source. On the one CPU measured, bfloat16 matmuls ran single-threaded, and `--dtype float32` trains on every core instead of one. It is not a mismatch with the rest of the pipeline — export passes no dtype at all, and the float reference always loads at float32 whatever this flag says. What it changes is comparability with a particular published run: [MEASUREMENTS.md](../MEASUREMENTS.md) records the banking77 runs' dtype — bfloat16, trained on a GPU where this flag's reason does not apply — and says nothing about the headline table's, so the report records yours. |
 | `--micro-batch-size` | Examples in one training forward. `--batch-size` remains the optimiser batch: losses are weighted by their number of supervised tokens, gradients accumulate across its microbatches, and the optimiser still steps once per effective batch. The default is 1 on MPS to bound unified-memory use and the full `--batch-size` on CPU and CUDA, preserving their previous path. |
 | `--base-model-revision` | Takes a commit sha. `main` and other moving refs are refused: they resolve to different weights on different days while the bundle reads identically. |
-| `--scorer` | What counts as correct, on `verify`. `tool-call` (default) or `exact-text`, or `action` for a robot policy ([Robot actions](tasks.md#robot-actions-a-vla-policy)). It has to match the shape of your targets; nothing else in the pipeline changes. Rows that give a `schema` are scored `json-schema` without it, and `--scorer exact-text` is refused for them ([Structured output](tasks.md#structured-output-json-by-a-schema)). The manifest records which one ran, because two manifests scored differently are not comparable. |
+| `--scorer` | What counts as correct, on `verify`. Without it, the rows choose: targets that are calls are scored `tool-call`, strings `exact-text`, rows that give a `schema` `json-schema`, and a robot policy's export `action` ([Robot actions](tasks.md#robot-actions-a-vla-policy)). Given, it has to agree with the rows, or `verify` refuses before anything runs; a file that mixes calls and strings is refused either way ([Structured output](tasks.md#structured-output-json-by-a-schema)). The manifest records which one ran and how it was chosen, because two manifests scored differently are not comparable. |
 | `--wire-convention` | Which property order your tool declarations were rendered in. Optional; unset is recorded as unknown rather than guessed. It applies to prompts your application renders. When the runtime renders the declarations, litetune settles the order itself — see [Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime). See [MEASUREMENTS.md](../MEASUREMENTS.md). |
 
 ## Exit codes

@@ -166,7 +166,7 @@ from litetune.tune import (
     run_tune,
     write_report,
 )
-from litetune.verify import EXIT_CODES, ReferenceRole, Status, VerifyRequest, run_verify
+from litetune.verify import BY_FLAG, EXIT_CODES, ReferenceRole, Status, VerifyRequest, run_verify
 from litetune.vla_dataset import VlaError, is_vla_policy, is_vla_split, looks_like_lerobot_dataset
 from litetune.vla_verify import SCORER as VLA_SCORER
 from litetune.vla_verify import summarise as summarise_vla_verify
@@ -433,7 +433,7 @@ def _add_verify(sub) -> None:
         description=(
             "Evaluate a converted .litertlm model or `convert onnx` folder against a float "
             "reference on held-out data, or a robot policy's converted folder against the "
-            f"policy (--scorer action). {EXIT_CODE_HELP}"
+            f"policy (scored by action). {EXIT_CODE_HELP}"
         ),
     )
     verify.add_argument(
@@ -446,7 +446,7 @@ def _add_verify(sub) -> None:
             "the execution provider its genai_config.json names, with --backend cpu for a cpu-* "
             "folder and --backend gpu for a cuda-* or webgpu-* one; or a folder `convert "
             "litertlm` or `convert onnx` wrote for a robot policy (SmolVLA, or GR00T N1.7's "
-            "LiteRT graphs), with --scorer action"
+            "LiteRT graphs), scored by action"
         ),
     )
     verify.add_argument(
@@ -479,18 +479,19 @@ def _add_verify(sub) -> None:
         "--scorer",
         # `json-schema` is chosen by rows that give a `schema`, never by this flag.
         choices=sorted({*(name for name in SCORERS if name != structured.SCORER), VLA_SCORER}),
-        default="tool-call",
         help=(
-            "what counts as correct. tool-call (default): the parsed call's operation name "
-            "and every argument value match the target. exact-text: matches the target text "
-            "once whitespace is collapsed; the generation must still contain every terminator "
-            "the target ends with, counting repeats, and any terminator beyond that is ignored "
-            "— for any task with one right answer and no structure inside it. Rows that give a "
-            "'schema' are scored json-schema without this flag. Everything after "
-            "scoring is task-agnostic, so this is the only flag a different text task has to "
-            "change. "
-            "action: a robot policy's LiteRT or ONNX export against the float policy -- action "
-            "error offline, and task success in LIBERO's simulator in closed loop (Linux x86-64)"
+            "what counts as correct. Without it, verify chooses from what it is given: rows "
+            "whose targets are calls (objects with a 'name') are scored tool-call, rows whose "
+            "targets are strings exact-text, rows that give a 'schema' json-schema, and a "
+            "robot policy's export action; a file that mixes calls and strings is refused. "
+            "Given, it must agree with the rows, or verify refuses before running anything. "
+            "tool-call: the parsed call's operation name and every argument value match the "
+            "target. exact-text: matches the target text once whitespace is collapsed; the "
+            "generation must still contain every terminator the target ends with, counting "
+            "repeats, and any terminator beyond that is ignored — for any task with one right "
+            "answer and no structure inside it. action: a robot policy's "
+            "LiteRT or ONNX export against the float policy -- action error offline, and task "
+            "success in LIBERO's simulator in closed loop (Linux x86-64)"
         ),
     )
     verify.add_argument(
@@ -911,10 +912,12 @@ def _add_tune(sub) -> None:
     tune.add_argument(
         "--learning-rate",
         type=float,
-        help="default is per method: 1e-5 for full, 2e-4 for lora",
+        help="default is per method: 1e-5 for full, 2e-4 for lora (VLA: 1e-4 and 1e-3)",
     )
-    tune.add_argument("--epochs", type=float, help="default 1 (VLA: 20,000 steps)")
-    tune.add_argument("--batch-size", type=int, help="default 8")
+    tune.add_argument(
+        "--epochs", type=float, help="default 1 (VLA: 20,000 steps; GR00T N1.7: 10,000)"
+    )
+    tune.add_argument("--batch-size", type=int, help="default 8 (VLA: 64; GR00T N1.7: 32)")
     tune.add_argument(
         "--micro-batch-size",
         type=int,
@@ -925,8 +928,8 @@ def _add_tune(sub) -> None:
     )
     tune.add_argument("--max-seq-length", type=int, help="default 1024")
     tune.add_argument("--seed", type=int, help="default 0")
-    tune.add_argument("--lora-rank", type=int, help="default 16")
-    tune.add_argument("--lora-alpha", type=int, help="default 32")
+    tune.add_argument("--lora-rank", type=int, help="default 16 (VLA: 64)")
+    tune.add_argument("--lora-alpha", type=int, help="default 32 (VLA: 64)")
     tune.add_argument("--lora-dropout", type=float, help="default 0.05")
     tune.add_argument(
         "--adapter-targets",
@@ -1763,6 +1766,17 @@ def summarise_decision(manifest: dict) -> list[str]:
     return lines
 
 
+def scorer_lines(scorer: object) -> list[str]:
+    """How the scorer was chosen: by `--scorer`, or by what verify was given."""
+    record = _mapping(scorer)
+    name, chosen_by = record.get("name"), record.get("chosen_by")
+    if name is None or not chosen_by:
+        return []
+    if chosen_by == BY_FLAG:
+        return [f"  scorer: {name}, chosen by --scorer"]
+    return [f"  scorer: {name}, chosen from the data: {chosen_by}"]
+
+
 def summarise(manifest: dict) -> list[str]:
     """The human-readable result. Every number printed carries n and its interval."""
     rows_line = verify_rows.pointer(manifest.get("rows_file"))
@@ -1772,9 +1786,13 @@ def summarise(manifest: dict) -> list[str]:
     if _mapping(manifest.get("scorer")).get("name") == EMBEDDING_SCORER:
         return summarise_embedding_verify(manifest) + rows_lines
     if _mapping(manifest.get("scorer")).get("name") == VLA_SCORER:
-        return summarise_vla_verify(manifest) + rows_lines
+        return summarise_vla_verify(manifest) + scorer_lines(manifest.get("scorer")) + rows_lines
     status = manifest.get("status")
-    lines = [f"status: {status}", *warning_lines(manifest.get("limitations"))]
+    lines = [
+        f"status: {status}",
+        *warning_lines(manifest.get("limitations")),
+        *scorer_lines(manifest.get("scorer")),
+    ]
     onnx = _mapping(_mapping(manifest.get("harness")).get("onnx"))
     if onnx:
         lines.append(

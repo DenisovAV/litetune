@@ -186,8 +186,9 @@ _STDOUT_TAIL = 4000
 
 NOT_VERIFIED = (
     "training completed and nothing has been measured: LeRobot's training loss says how the "
-    "policy fits the training episodes, not how it acts on the held-out ones. `litetune verify "
-    "--scorer action` on the split's held-out episodes is what measures it"
+    "policy fits the training episodes, not how it acts on the held-out ones. `litetune verify` "
+    "of a converted folder on the split's held-out episodes, scored by action, is what measures "
+    "it"
 )
 
 # The `tune` flags the VLA path does not read, by `argparse` dest, with the flag as typed

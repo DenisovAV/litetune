@@ -1026,7 +1026,9 @@ def test_an_unknown_scorer_is_refused_before_anything_runs():
         )
 
 
-def test_the_default_scorer_is_named_not_assumed():
+def test_an_unasked_scorer_is_left_for_the_rows_to_choose():
+    """No default: `run_verify` chooses from the rows (`choose_scorer`), and the
+    manifest names the one it chose and how (tests/test_scorer_choice.py)."""
     from litetune.verify import VerifyRequest
 
     request = VerifyRequest(
@@ -1034,7 +1036,7 @@ def test_the_default_scorer_is_named_not_assumed():
         reference="checkpoint",
         data=Path("held.jsonl"),
     )
-    assert request.scorer == "tool-call"
+    assert request.scorer is None
 
 
 # -- a trailing terminator is termination, not part of the answer ----------
@@ -1647,6 +1649,26 @@ def test_targets_that_carry_a_turn_marker_are_named_as_a_limitation(write_split)
         reference=FakeBackend(model="org/reference", texts=answers),
         scorer="exact-text",
     )
+    assert any(
+        "40 of 40 held-out targets end in a turn marker" in note
+        for note in result.manifest["limitations"]
+    )
+
+
+def test_targets_that_carry_a_turn_marker_are_named_when_the_rows_chose_exact_text(write_split):
+    """The limitation reads the scorer the run uses, not the one asked: with no
+    --scorer, string rows choose exact-text and the limitation still applies."""
+    from litetune.verify import BY_STRINGS
+
+    rows = markup_rows(40)
+    answers = [r["target"] for r in rows]
+    result = verify(
+        write_split,
+        rows,
+        candidate=FakeBackend(texts=answers),
+        reference=FakeBackend(model="org/reference", texts=answers),
+    )
+    assert result.manifest["scorer"]["chosen_by"] == BY_STRINGS
     assert any(
         "40 of 40 held-out targets end in a turn marker" in note
         for note in result.manifest["limitations"]

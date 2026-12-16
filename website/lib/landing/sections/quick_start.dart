@@ -36,7 +36,7 @@ class QuickStart extends StatelessComponent {
       'as in banking77. google/gemma-3-270m-it is fine-tuned with LoRA (leave '
       'out --method for a full fine-tune, the default), converted to .litertlm '
       'with two quantization recipes, and compared with the float model on the '
-      'held-out split with --scorer exact-text.';
+      'held-out split, scored exact-text because its targets are strings.';
 
   static const commands = [
     '# 1. Validate and split the data: a fifth is held out and never trained on.',
@@ -56,8 +56,7 @@ class QuickStart extends StatelessComponent {
     '# 4. Compare a converted model with the float model it came from.',
     '#    Take <name> from the path step 3 prints for that recipe.',
     r'litetune verify --model artifacts/dynamic_wi8_afp32/<name>.litertlm \',
-    r'                --reference tuned/model --data data/heldout.jsonl \',
-    '                --scorer exact-text',
+    '                --reference tuned/model --data data/heldout.jsonl',
   ];
 
   @override

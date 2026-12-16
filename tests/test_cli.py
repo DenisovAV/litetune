@@ -2258,7 +2258,11 @@ def test_the_manifest_records_the_scorer_it_was_run_with(
         ]
     )
     manifest = json.loads(capsys.readouterr().out)
-    assert manifest["scorer"] == {"name": scorer_name, "means": SCORERS[scorer_name].describes}
+    assert manifest["scorer"] == {
+        "name": scorer_name,
+        "means": SCORERS[scorer_name].describes,
+        "chosen_by": "--scorer",
+    }
 
 
 def test_main_is_reusable_in_one_process(tmp_path):

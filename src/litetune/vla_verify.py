@@ -1,6 +1,6 @@
 """`verify` for a SmolVLA export: the same actions offline, the same successes in LIBERO.
 
-`litetune verify --scorer action` lands here when the model is a folder `convert litertlm`
+`litetune verify` lands here, scored by action, when the model is a folder `convert litertlm`
 (`vla_dataset.is_vla_litert_folder`) or `convert onnx` (`is_vla_onnx_folder`) wrote for a VLA
 checkpoint and the reference is that checkpoint (`vla_dataset.is_vla_policy`). Wherever ONNX
 Runtime is named below, a LiteRT folder is served by ai-edge-litert's CompiledModel instead, on

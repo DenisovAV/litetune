@@ -43,6 +43,7 @@ from litetune.rendering import (
 from litetune.verify import (
     PICTURE_THREADS,
     PICTURES_CHECK,
+    SCORER_CHECK,
     VISION_BACKEND_CHECK,
     BackendPair,
     PictureInputs,
@@ -174,9 +175,11 @@ def test_pictures_are_measured_with_what_the_checkpoint_recorded(tmp_path):
     ],
 )
 def test_what_pictures_cannot_be_measured_with_is_refused(tmp_path, kwargs, said):
+    # Picture rows' targets are strings, so the scorer the rows choose refuses
+    # tool-call before the picture checks are reached (`choose_scorer`).
     result = run_verify(_request(tmp_path, **kwargs), backends=_pair())
     assert result.status is Status.FAILED_HARNESS
-    refused = _check(result, PICTURES_CHECK)
+    refused = _check(result, SCORER_CHECK)
     assert refused.outcome is Outcome.FAILED and said in refused.detail
 
 
@@ -1318,3 +1321,54 @@ def test_a_reference_tokenizer_config_that_is_not_an_object_is_refused(tmp_path,
     result = run_verify(_request(tmp_path, reference=reference), backends=_pair())
     assert result.status is Status.FAILED_HARNESS
     assert "JSON, not an object" in _check(result, PICTURES_CHECK).detail
+
+
+def _rewrite_targets(path: Path, target: Any) -> Path:
+    """Rewrite every row's target after `_request` wrote the split.
+
+    `_request` writes its own split even when `data` is given, so a test that
+    needs other targets rewrites the file it wrote rather than passing one in.
+    """
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    for row in rows:
+        if target is None:
+            row.pop("target", None)
+        else:
+            row["target"] = target(row["target"])
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    return path
+
+
+def test_picture_rows_whose_targets_are_calls_are_refused_without_a_flag(tmp_path):
+    # With no --scorer, call targets choose tool-call, and only the picture check
+    # stands between such rows and a whole run.
+    pair = _pair()
+    request = _request(tmp_path, scorer=None)
+    _rewrite_targets(request.data, lambda label: {"name": "diagnose", "args": {"label": label}})
+    result = run_verify(request, backends=pair)
+    assert result.status is Status.FAILED_HARNESS
+    refused = _check(result, PICTURES_CHECK)
+    assert refused.outcome is Outcome.FAILED and "their targets are calls" in refused.detail
+    assert pair.candidate.prompts_seen == [] and pair.reference.prompts_seen == []
+
+
+def test_tool_call_asked_on_picture_rows_with_no_target_names_the_flag(tmp_path):
+    pair = _pair()
+    request = _request(tmp_path, scorer="tool-call")
+    _rewrite_targets(request.data, None)
+    result = run_verify(request, backends=pair)
+    assert result.status is Status.FAILED_HARNESS
+    refused = _check(result, PICTURES_CHECK)
+    assert refused.outcome is Outcome.FAILED
+    assert "--scorer tool-call was asked" in refused.detail and "drop --scorer" in refused.detail
+    assert "their targets are calls" not in refused.detail
+    assert pair.candidate.prompts_seen == [] and pair.reference.prompts_seen == []
+
+
+def test_picture_rows_with_string_targets_choose_exact_text_without_a_flag(tmp_path):
+    from litetune.verify import BY_STRINGS
+
+    result = run_verify(_request(tmp_path, scorer=None), backends=_pair())
+    assert result.status is not Status.FAILED_HARNESS, result.manifest["checks"]
+    assert result.manifest["scorer"]["name"] == "exact-text"
+    assert result.manifest["scorer"]["chosen_by"] == BY_STRINGS

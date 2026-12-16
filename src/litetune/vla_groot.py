@@ -307,7 +307,7 @@ PATCHES: Final = (
 NOT_VERIFIED: Final = (
     "convert checks that the graphs are the policy's function on seeded inputs; what they cost "
     "in task terms is measured by `litetune verify --model <folder> --reference <policy> --data "
-    "<split.json> --scorer action`"
+    "<split.json>`, scored by action"
 )
 CPU_ONLY: Final = vl.CPU_ONLY
 RANDOM_INPUTS: Final = (

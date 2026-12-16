@@ -124,8 +124,9 @@
   earlier run as well: two conversions of its untouched base weights against
   the float reference, on prompts that list all 77 labels rather than the
   prompts the tuned runs use, so that figure is not comparable with the eighteen
-  above it. Every headline candidate was evaluated on LiteRT-LM's CPU backend,
-  and two Qwen3 artifacts also on a phone's CPU and GPU. EmbeddingGemma 2, an
+  above it. Every headline `.litertlm` candidate was evaluated on LiteRT-LM's CPU backend,
+  and two Qwen3 artifacts also on a phone's CPU and GPU; every ONNX number is from
+  onnxruntime-genai's CPU provider unless the ONNX section says otherwise. EmbeddingGemma 2, an
   embedding model, is measured in sections of its own.
   A Gemma 4 without its variant
   is still refused unless you supply the template override yourself.
@@ -151,8 +152,8 @@
   all of them if the split is shorter, it also compares the prefill count the
   runtime reports when the prompt is actually sent. Any difference is a harness failure (exit 4) with the prompt, both
   counts and the first differing position at `harness.rendering_check`, not a
-  conversion cost. On every tuned export of both families all 600 banking77
-  prompts matched, and on the `gemma-3-270m-it` base export too; a rendering that adds
+  conversion cost. On the tuned exports this check has run on, all 600 banking77
+  prompts matched (MEASUREMENTS.md, per family), and on the `gemma-3-270m-it` base export too; a rendering that adds
   an empty `<think></think>` is refused on every prompt, which is constructed
   in the tests rather than seen in a run. Reasoning is removed from both sides before scoring,
   through the last `[/thought]` or `</think>`, and counted per side at
@@ -428,6 +429,13 @@ LFM2.5-230M, both resolved, where those two models' merged eight-projection int4
 bundles cost nothing that resolves
 ([MEASUREMENTS.md](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b)).
 
+**ONNX.** `convert onnx` takes all ten checkpoints. Banking77 fine-tunes of LFM2.5-230M,
+-350M, LFM2-700M and LFM2.5-2.6B were verified on their `cpu-*` folders only: fp32 gave the
+reference's answer on every row; int4 cost LFM2.5-230M +0.0367 and LFM2.5-2.6B +0.0183, both
+resolved; every other int8 and int4 cost did not resolve. Their CUDA and WebGPU folders were
+built, not run, and the other six checkpoints were not measured on this path
+([ONNX folders](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
+
 A decision scores its options on an Engine of its own each, because a rewound
 LiteRT-LM session keeps LFM2's short-convolution state: 9.3 s a decision on one
 thread of an Apple M5 Pro's CPU for the 350M, where rewinding took 0.25 s and missed
@@ -515,12 +523,13 @@ on the GPU and its first message failed.
   `passed`.
 - **Task success is measured in LIBERO only, on Linux x86-64.** The closed loop runs LeRobot's
   LIBERO environment, which is Linux-only; on another host, or for a dataset that is not
-  LIBERO, `verify` reports the offline action difference and ends `unmeasured`. Offline |Δ| has
-  no threshold.
+  LIBERO, `verify` reports the offline action difference and ends `unmeasured` (exit 3).
+  Offline |Δ| has no threshold, so on your own LeRobot dataset that is always the outcome.
 - **One policy measured, converted rather than tuned here.** The numbers are
   `lerobot/smolvla_libero`'s, which LeRobot trained on all of `lerobot/libero`, the held-out
-  episodes included. `tune` has run, LoRA and merged, as a check of the pipeline, and no policy
-  `tune` wrote has been measured in closed loop.
+  episodes included. `tune` has run once, LoRA and merged, as a check of the pipeline, from
+  `lerobot/smolvla_libero`; a policy `tune` wrote has run in LIBERO only as a float policy,
+  outside `verify`, and no converted file of one has a closed-loop cost.
 - **The reference runs on the candidate's device class.** A candidate on the CPU (or an NPU) is
   compared with the float policy on the CPU, one on the GPU with the float policy on CUDA, and a
   cached reference from the other class is not reused. On SmolVLA the float policy succeeded in

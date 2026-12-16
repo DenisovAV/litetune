@@ -108,7 +108,7 @@ PUBLISH_CHECK: Final = "vla onnx publish {recipe}"
 NOT_VERIFIED: Final = (
     "convert checks that the graph is the policy's function on random inputs; what it costs in "
     "task terms is measured by `litetune verify --model <folder> --reference <tune output> "
-    "--data <split.json> --scorer action`"
+    "--data <split.json>`, scored by action"
 )
 CPU_ONLY: Final = (
     "the parity run used ONNX Runtime's CPU execution provider; other providers were not run"

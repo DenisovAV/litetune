@@ -26,7 +26,10 @@ brew install DenisovAV/tap/litetune
 
 Each of `tune`, `convert`, `verify` and `towers`, `bundle` for a decision model or a
 LoRA file, and `prepare` of a robot policy's dataset, installs what it needs into a cached environment of its own the first time it
-runs ([sizes][reference/stage-environments]).
+runs ([sizes][reference/stage-environments]). Each environment is built from the
+interpreter you run litetune with, so pick a Python every stage you need accepts: a language
+model's stages run on 3.10–3.12 (ONNX on 3.11–3.12), a robot policy's on 3.12–3.13; the
+table below has the exceptions.
 Where each stage runs:
 
 | stage | Linux | macOS on Apple Silicon | Windows x64 | Python |
@@ -37,25 +40,31 @@ Where each stage runs:
 | `convert litertlm` of EmbeddingGemma 2 | yes | yes | yes; only `--npu PTL\|LNL` of a text checkpoint has been run there, and that compile needs Python 3.12 | 3.10–3.12 |
 | `verify` of a `.litertlm` | yes | yes | yes | 3.10–3.12 |
 | `convert onnx` | yes | yes | yes | 3.11–3.14 |
-| `verify` of an ONNX folder | yes | yes | yes | 3.11–3.12; 3.13 on Linux x86_64 only |
+| `verify` of an ONNX folder | yes | yes; `cuda-*` folders refused | yes for `cpu-*`; GPU folders not run | 3.11–3.12; 3.13 on Linux x86_64 only |
 | a robot policy (SmolVLA): `convert litertlm` | x86_64 only | yes | no | 3.12–3.13; run on 3.12 |
-| a robot policy (GR00T N1.7): `convert litertlm`, `verify` offline | x86_64 only | yes | no | run on 3.12 |
-| a robot policy: `prepare`, `tune`, `convert onnx`, `verify` offline | x86_64; ARM not run | yes; `tune` not run there | not run | 3.12–3.13; run on 3.12 |
+| a robot policy (GR00T N1.7): `convert litertlm`, `verify` offline | x86_64 only | yes | no | 3.12–3.13; run on 3.12 |
+| a robot policy: `prepare`, `tune`, `convert onnx`, `verify` offline | x86_64; ARM not run (GR00T's `tune`: x86_64 only) | yes; `tune` not run there | not run (GR00T's `tune`: no) | 3.12–3.13; run on 3.12 |
 | a robot policy: `verify` in LIBERO's simulator | x86_64 only | no | no | 3.12–3.13; run on 3.12 |
 
 No stage that builds an environment runs on an Intel Mac, a 32-bit Python, an
 ARM64 Python on Windows or musl Linux (Alpine). Why, the glibc and macOS minimums,
 Windows and the Python ceilings: [Install in detail][reference/install-in-detail].
 
-On Linux you also need
-`libvulkan1` —
-`litert-lm` `dlopen()`s a Vulkan-linked library even for the CPU backend, and
-without it every invocation, `--help` included, dies in under a second:
+On Linux some stages need system packages pip cannot install (Debian/Ubuntu names):
+
+| what you run | packages |
+|---|---|
+| `convert litertlm` or `verify` of a language model's `.litertlm` | `libvulkan1`: `litert-lm` `dlopen()`s a Vulkan-linked library even for the CPU backend, and without it every `litert-lm` invocation, `--help` included, dies in under a second |
+| `convert litertlm --npu` for a Qualcomm SoC | `libc++1`, `libatomic1`, and `libvulkan1` for a language model |
+| a robot policy: `prepare`, `tune`, `convert onnx`, `verify` offline, and GR00T's `convert litertlm` | `ffmpeg` |
+| a robot policy: `verify` in LIBERO's simulator | `libegl1`, `libgl1`, `libosmesa6`, `libglib2.0-0`, `ffmpeg` |
 
 ```bash
-sudo apt-get install -y libvulkan1     # Debian/Ubuntu
+sudo apt-get install -y libvulkan1     # e.g. for a language model's .litertlm
 ```
 
+`tune` and `convert onnx` of a language model need none of these; `verify` of an ONNX folder
+for WebGPU needs a Vulkan driver that lists a GPU ([ONNX folders][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]).
 macOS needs nothing extra; Colab works out of the box.
 
 ## From your data to a shippable bundle
@@ -65,7 +74,9 @@ model all five. Each is separate because each fails differently, and a single
 `run` would hide which one you are in.
 
 - **prepare** — validate the data and make a reproducible train/held-out split
-- **tune** — LoRA or full fine-tuning, with the wiring the export needs
+- **tune** — LoRA or full fine-tuning, with the wiring the export needs; a language model's
+  merged Hugging Face checkpoint lands in `<output-dir>/model`
+  ([what tune writes][verify/what-it-knows-that-a-shell-script-does-not])
 - **convert** — checkpoint to `.litertlm` (`convert litertlm`) or to an onnxruntime-genai
   folder (`convert onnx`), across quantization recipes; a robot policy to a LiteRT file or an
   ONNX graph
@@ -99,19 +110,20 @@ litetune convert litertlm --model tuned/model --output-dir artifacts \
 # 4. Compare a converted model with the float model it came from.
 #    Take <name> from the path step 3 prints for that recipe.
 litetune verify --model artifacts/dynamic_wi8_afp32/<name>.litertlm \
-                --reference tuned/model --data data/heldout.jsonl \
-                --scorer exact-text
+                --reference tuned/model --data data/heldout.jsonl
 ```
 
 The same checkpoint as ONNX folders for onnxruntime-genai, one per execution
-provider (CPU, CUDA, WebGPU) each recipe runs on, which needs Python 3.11 or newer; on
+provider (CPU, CUDA, WebGPU) each recipe runs on. The whole path needs Python 3.11 or 3.12
+(3.13 on Linux x86_64): `tune`, `convert onnx` and `verify` all build their environments
+from the interpreter you run litetune with. On
 Windows, where `convert litertlm` of a language model does not run, this is the path:
 
 ```bash
 litetune convert onnx --model tuned/model --train-metrics tuned/metrics.json \
                  --recipe fp32 --recipe int8 --output-dir onnx
 litetune verify --model onnx/cpu-int8 --reference tuned/model \
-                --data data/heldout.jsonl --scorer exact-text
+                --data data/heldout.jsonl
 ```
 
 The families it takes and what `verify` checks for a folder:

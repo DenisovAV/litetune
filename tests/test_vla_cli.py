@@ -201,7 +201,9 @@ def _onnx_folder(tmp_path: Path) -> Path:
     return folder
 
 
-def _verify(tmp_path: Path, model: Path, reference: Path, scorer: str) -> verify.VerifyResult:
+def _verify(
+    tmp_path: Path, model: Path, reference: Path, scorer: str | None
+) -> verify.VerifyResult:
     request = verify.VerifyRequest(
         model=model, reference=str(reference), data=_split(tmp_path), scorer=scorer
     )
@@ -212,16 +214,44 @@ def test_verify_refuses_a_text_scorer_on_a_vla_pair(tmp_path: Path, monkeypatch)
     monkeypatch.setattr(vla_verify, "run_vla_verify", lambda req, events: pytest.fail("ran"))
     result = _verify(tmp_path, _onnx_folder(tmp_path), _policy(tmp_path), "tool-call")
     assert result.status is Status.FAILED_HARNESS
-    assert "--scorer action" in json.dumps(result.manifest)
+    assert "drop --scorer" in json.dumps(result.manifest)
+    assert result.manifest["scorer"] == {"name": "tool-call", "chosen_by": verify.BY_FLAG}
 
 
-def test_verify_refuses_the_action_scorer_without_a_vla_pair(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("scorer", ["action", None])
+def test_verify_refuses_the_action_scorer_without_a_vla_pair(
+    tmp_path: Path, monkeypatch, scorer: str | None
+) -> None:
     monkeypatch.setattr(vla_verify, "run_vla_verify", lambda req, events: pytest.fail("ran"))
     model = tmp_path / "plain"
     model.mkdir()
-    result = _verify(tmp_path, model, _policy(tmp_path), "action")
+    result = _verify(tmp_path, model, _policy(tmp_path), scorer)
     assert result.status is Status.FAILED_HARNESS
-    assert "it is not" in json.dumps(result.manifest)
+    detail = json.dumps(result.manifest)
+    assert "it is not" in detail
+    if scorer is None:
+        # Nobody passed a flag: the refusal must not name one.
+        assert "--scorer" not in detail
+        assert result.manifest["scorer"] == {
+            "name": None,
+            "chosen_by": verify.VLA_NOT_CHOSEN,
+        }
+    else:
+        assert result.manifest["scorer"] == {"name": "action", "chosen_by": verify.BY_FLAG}
+
+
+def test_a_text_scorer_on_a_half_vla_pair_says_what_the_pair_needs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(vla_verify, "run_vla_verify", lambda req, events: pytest.fail("ran"))
+    model = tmp_path / "plain"
+    model.mkdir()
+    result = _verify(tmp_path, model, _policy(tmp_path), "exact-text")
+    assert result.status is Status.FAILED_HARNESS
+    detail = json.dumps(result.manifest)
+    # Not "are a VLA export and policy": only the reference is a policy here.
+    assert "are a VLA export and policy" not in detail
+    assert "--scorer exact-text was asked" in detail and "it is not" in detail
 
 
 def test_verify_hands_a_vla_pair_to_vla_verify(tmp_path: Path, monkeypatch) -> None:
@@ -240,3 +270,24 @@ def test_verify_hands_a_vla_pair_to_vla_verify(tmp_path: Path, monkeypatch) -> N
     assert (request.model, request.reference) == (folder, policy)
     assert request.not_applicable == ()
     assert request.threads is None  # not given: vla_verify uses every CPU
+
+
+@pytest.mark.parametrize(
+    ("scorer", "chosen_by"), [(None, verify.BY_POLICY), ("action", verify.BY_FLAG)]
+)
+def test_a_vla_pair_is_scored_by_action_and_says_how_it_was_chosen(
+    tmp_path: Path, monkeypatch, scorer: str | None, chosen_by: str
+) -> None:
+    def fake(request: vla_verify.VlaVerifyRequest, events: Any) -> Any:
+        manifest = {"status": "inconclusive", "scorer": {"name": "action", "means": "m"}}
+        return SimpleNamespace(status=Status.INCONCLUSIVE, manifest=manifest)
+
+    monkeypatch.setattr(vla_verify, "run_vla_verify", fake)
+    request = verify.VerifyRequest(
+        model=_onnx_folder(tmp_path),
+        reference=str(_policy(tmp_path)),
+        data=_split(tmp_path),
+        scorer=scorer,
+    )
+    result = verify.run_verify(request)
+    assert result.manifest["scorer"] == {"name": "action", "means": "m", "chosen_by": chosen_by}

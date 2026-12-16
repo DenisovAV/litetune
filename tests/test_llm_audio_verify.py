@@ -52,6 +52,7 @@ from litetune.verify import (
     AUDIO_ENCODER_CPU,
     AUDIO_PREFILL_UNCHECKED,
     NPU_AUDIO,
+    SCORER_CHECK,
     AudioInputs,
     BackendPair,
     Status,
@@ -298,17 +299,19 @@ def test_a_reference_that_does_not_show_a_working_mask_fails_the_run(tmp_path, a
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "said"),
+    ("kwargs", "check", "said"),
     [
-        ({"scorer": "tool-call"}, "--scorer tool-call"),
-        ({"backend": "gpu"}, "--backend gpu"),
+        # Audio rows' targets are strings, so the scorer the rows choose refuses
+        # tool-call before the audio checks are reached (`choose_scorer`).
+        ({"scorer": "tool-call"}, SCORER_CHECK, "--scorer tool-call"),
+        ({"backend": "gpu"}, AUDIO_CHECK, "--backend gpu"),
     ],
 )
-def test_what_audio_cannot_be_measured_with_is_refused(tmp_path, kwargs, said):
+def test_what_audio_cannot_be_measured_with_is_refused(tmp_path, kwargs, check, said):
     pair = _pair()
     result = run_verify(_request(tmp_path, **kwargs), backends=pair)
     assert result.status is Status.FAILED_HARNESS
-    refused = _check(result, AUDIO_CHECK)
+    refused = _check(result, check)
     assert refused.outcome is Outcome.FAILED and said in refused.detail
     assert pair.candidate.prompts_seen == [] and pair.reference.prompts_seen == []
 
@@ -1366,3 +1369,46 @@ def test_audio_rows_with_a_target_are_scored(tmp_path):
     result = run_verify(_request(tmp_path), backends=_pair())
     assert result.manifest["quality"]["available"] is True
     assert result.manifest["attribution"]["conversion_cost"]["available"] is True
+
+
+def _rewrite_targets(path: Path, target: Any) -> Path:
+    """Every row's target rewritten: by `target(old)`, or removed when `target` is None."""
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    for row in rows:
+        if target is None:
+            row.pop("target", None)
+        else:
+            row["target"] = target(row["target"])
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    return path
+
+
+def test_audio_rows_whose_targets_are_calls_are_refused_without_a_flag(tmp_path):
+    path = _rewrite_targets(_split(tmp_path), lambda word: {"name": "hear", "args": {"word": word}})
+    pair = _pair()
+    result = run_verify(_request(tmp_path, scorer=None, data=path), backends=pair)
+    assert result.status is Status.FAILED_HARNESS
+    refused = _check(result, AUDIO_CHECK)
+    assert refused.outcome is Outcome.FAILED and "their targets are calls" in refused.detail
+    assert pair.candidate.prompts_seen == [] and pair.reference.prompts_seen == []
+
+
+def test_tool_call_asked_on_audio_rows_with_no_target_names_the_flag(tmp_path):
+    path = _rewrite_targets(_split(tmp_path), None)
+    pair = _pair()
+    result = run_verify(_request(tmp_path, scorer="tool-call", data=path), backends=pair)
+    assert result.status is Status.FAILED_HARNESS
+    refused = _check(result, AUDIO_CHECK)
+    assert refused.outcome is Outcome.FAILED
+    assert "--scorer tool-call was asked" in refused.detail and "drop --scorer" in refused.detail
+    assert "their targets are calls" not in refused.detail
+    assert pair.candidate.prompts_seen == [] and pair.reference.prompts_seen == []
+
+
+def test_audio_rows_with_string_targets_choose_exact_text_without_a_flag(tmp_path):
+    from litetune.verify import BY_STRINGS
+
+    result = run_verify(_request(tmp_path, scorer=None), backends=_pair())
+    assert result.status is not Status.FAILED_HARNESS, result.manifest["checks"]
+    assert result.manifest["scorer"]["name"] == "exact-text"
+    assert result.manifest["scorer"]["chosen_by"] == BY_STRINGS

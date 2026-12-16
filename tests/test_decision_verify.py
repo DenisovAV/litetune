@@ -2668,7 +2668,10 @@ def test_run_verify_hands_every_decision_field_to_the_decision_path(tmp_path, mo
     assert (job.device, job.device_error, job.not_applicable) == ("cpu", None, ())
 
 
-def test_verify_flags_a_decision_does_not_use_are_refused_by_name(split, tmp_path):
+@pytest.mark.parametrize("scorer", ["exact-text", "tool-call"])
+def test_verify_flags_a_decision_does_not_use_are_refused_by_name(split, tmp_path, scorer):
+    """`tool-call` too: it was the default once, so naming it was indistinguishable
+    from not naming a scorer, and a decision run let it through."""
     from litetune.verify import VerifyRequest, run_verify
 
     s = split()
@@ -2682,7 +2685,7 @@ def test_verify_flags_a_decision_does_not_use_are_refused_by_name(split, tmp_pat
             reference=str(cp),
             data=s["heldout"],
             calibration=s["calibration"],
-            scorer="exact-text",
+            scorer=scorer,
             max_conversion_cost=0.0,
         )
     )

@@ -1223,10 +1223,13 @@ def test_a_tool_path_that_cannot_run_is_a_harness_failure_naming_the_runtime(tmp
     assert "no tool support" in json.dumps(result.manifest)
 
 
-def test_a_scorer_that_reads_text_is_refused_on_the_tool_path(tmp_path):
+def test_exact_text_asked_on_call_rows_is_refused_before_the_tool_path_runs(tmp_path):
     """Found in review: `--scorer exact-text` scored the candidate's calls by the
     tool-call rule and the reference's text by exact-text, two different rules
-    under one conversion cost, and crashed outright on a string target."""
+    under one conversion cost. Call rows now choose tool-call, so `choose_scorer`
+    refuses exact-text before the tool path is reached; the tool-path refusal
+    itself is `test_string_targets_are_refused_on_the_tool_path` and the two
+    tests after it."""
     rows_ = labelled_rows(8)
     split = tmp_path / "heldout.jsonl"
     split.write_text("\n".join(json.dumps(r) for r in rows_) + "\n", encoding="utf-8")
@@ -1249,8 +1252,39 @@ def test_a_scorer_that_reads_text_is_refused_on_the_tool_path(tmp_path):
 
     result = run_verify(request, backends=BackendPair(candidate=candidate, reference=reference))
 
+    # The rows are calls, so the scorer they choose refuses exact-text before
+    # anything is built (`choose_scorer`).
     assert result.status is Status.FAILED_HARNESS
-    assert "--scorer tool-call" in json.dumps(result.manifest["checks"])
+    assert "these rows are scored by tool-call" in json.dumps(result.manifest["checks"])
+
+
+def test_string_targets_are_refused_on_the_tool_path(tmp_path):
+    """Rows whose targets are strings choose exact-text, and the tool path returns
+    calls: the two sides would not be one comparison, so it is refused before
+    anything generates."""
+    rows_ = [{"prompt": f"p{i}", "target": f"answer {i}"} for i in range(8)]
+    split = tmp_path / "heldout.jsonl"
+    split.write_text("\n".join(json.dumps(r) for r in rows_) + "\n", encoding="utf-8")
+    candidate = ToolPathBackend(
+        model=tmp_path / "m.litertlm", declarations=DECLS, env=CannedEnv(by_mode={})
+    )
+    reference = FakeBackend(
+        model="org/reference", texts=["x"], prompt_mode=PromptMode.RUNTIME_RENDERED
+    )
+    request = VerifyRequest(
+        model=tmp_path / "m.litertlm",
+        reference="org/reference",
+        data=split,
+        prompt_mode=PromptMode.RUNTIME_RENDERED,
+    )
+
+    result = run_verify(request, backends=BackendPair(candidate=candidate, reference=reference))
+
+    assert result.status is Status.FAILED_HARNESS
+    checks = json.dumps(result.manifest["checks"])
+    assert "scored by exact-text" in checks
+    assert "every labelled held-out target is a string" in checks
+    assert reference.prompts_seen == []
 
 
 def test_the_runtime_version_is_in_the_manifest(tmp_path):
@@ -2947,3 +2981,74 @@ def test_the_bundle_type_the_family_needs_reaches_every_run(model_type, tmp_path
     backend.generate([r["prompt"] for r in rows_])
 
     assert [spec["model_type"] for spec in env.specs] == [model_type, model_type]
+
+
+def test_string_targets_on_the_tool_path_are_refused_before_the_lora_probe(tmp_path, monkeypatch):
+    """The rule chooses the tool path from the reference and the declarations
+    alone, so a scorer that reads text is refused before the LoRA probe and the
+    backends, each of which can take minutes: neither may be reached."""
+    from litetune import verify as verify_module
+
+    rows_ = [{"prompt": f"p{i}", "target": f"answer {i}"} for i in range(8)]
+    split = tmp_path / "heldout.jsonl"
+    split.write_text("\n".join(json.dumps(r) for r in rows_) + "\n", encoding="utf-8")
+    decls = tmp_path / "tools.json"
+    decls.write_text(json.dumps(DECLS), encoding="utf-8")
+    lora = tmp_path / "adapter.litertlm"
+    lora.write_bytes(b"lora")
+
+    def never(*args, **kwargs):
+        pytest.fail("reached after the scorer was known not to fit the tool path")
+
+    monkeypatch.setattr(verify_module, "_check_lora_generation", never)
+    monkeypatch.setattr(verify_module, "build_backends", never)
+    request = VerifyRequest(
+        model=tmp_path / "m.litertlm",
+        reference=FUNCTIONGEMMA,
+        data=split,
+        prompt_mode=PromptMode.RUNTIME_RENDERED,
+        declarations=decls,
+        lora_file=lora,
+    )
+
+    result = run_verify(request)
+
+    assert result.status is Status.FAILED_HARNESS
+    checks = json.dumps(result.manifest["checks"])
+    assert "the tool path, which returns calls" in checks
+    assert "every labelled held-out target is a string" in checks
+
+
+def test_an_explicit_text_scorer_on_unlabelled_rows_is_refused_naming_only_the_flag(
+    tmp_path, monkeypatch
+):
+    """With --scorer on rows that carry no target, the rows say nothing, so the
+    refusal names the flag and does not describe targets that are not there."""
+    from litetune import verify as verify_module
+
+    split = tmp_path / "heldout.jsonl"
+    split.write_text(
+        "\n".join(json.dumps({"prompt": f"p{i}"}) for i in range(8)) + "\n", encoding="utf-8"
+    )
+    decls = tmp_path / "tools.json"
+    decls.write_text(json.dumps(DECLS), encoding="utf-8")
+
+    def never(*args, **kwargs):
+        pytest.fail("reached after the scorer was known not to fit the tool path")
+
+    monkeypatch.setattr(verify_module, "build_backends", never)
+    request = VerifyRequest(
+        model=tmp_path / "m.litertlm",
+        reference=FUNCTIONGEMMA,
+        data=split,
+        prompt_mode=PromptMode.RUNTIME_RENDERED,
+        declarations=decls,
+        scorer="exact-text",
+    )
+
+    result = run_verify(request)
+
+    assert result.status is Status.FAILED_HARNESS
+    checks = json.dumps(result.manifest["checks"])
+    assert "--scorer exact-text compares text, and the tool path returns calls" in checks
+    assert "held-out rows are scored" not in checks
