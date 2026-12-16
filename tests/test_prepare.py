@@ -964,7 +964,7 @@ def test_a_family_with_no_measured_call_format_is_refused_by_row(write_jsonl, re
     gate exists to close.
     """
     with pytest.raises(PrepareError) as caught:
-        prepare(request_for(write_jsonl(CALL_ROWS * 40), base_model="Qwen/Qwen3.5-0.8B"))
+        prepare(request_for(write_jsonl(CALL_ROWS * 40), base_model="Qwen/Qwen3.5-4B"))
 
     assert "qwen-3.5" in str(caught.value)
     assert "completion" in str(caught.value)
@@ -1267,7 +1267,7 @@ def test_the_report_records_the_declarations_the_targets_were_checked_against(
         {"tokens": None},  # no lengths were measured, so none undercount
         # A counter that raised measured nothing either.
         {"tokens": FakeTokenCounter(raises=TokenCountUnavailable("environment unavailable"))},
-        {"base_model": "Qwen/Qwen3.5-0.8B"},  # no declaration turn is added for it
+        {"base_model": "Qwen/Qwen3.5-4B"},  # no declaration turn is added for it
     ],
 )
 def test_the_length_note_is_said_only_where_it_is_true(tmp_path, write_jsonl, request_for, extra):

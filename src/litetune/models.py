@@ -310,6 +310,10 @@ class ModelRules:
     min_transformers: str | None = None
     min_transformers_reason: str = ""
     recommended_recipes: tuple[str, ...] = ()
+    # Recipes whose bundle this family's runtime cannot open, with the reason.
+    # `plan_export` refuses them rather than ship a bundle that fails at load.
+    unloadable_recipes: tuple[str, ...] = ()
+    unloadable_recipes_reason: str = ""
     recipe_reason: str = ""
     limitations: tuple[str, ...] = ()
     # Terminators the serving convention requires that a training run cannot
@@ -407,6 +411,18 @@ class ModelRules:
     # tool path was measured with -- and every other checkpoint of the rule records
     # no call format (`wire_format_for`, `_UNMEASURED_TEMPLATE`).
     tool_path_patterns: tuple[str, ...] = ()
+    # The call format (`metrics.CALL_FORMATS`) whose fences and regexes a bundle of
+    # this family has to carry as its LlmMetadata's `tool_call_config`, which
+    # `convert litertlm` writes after the export (`export.repack_bundle`) and
+    # refuses a bundle without: a bundle typed `generic_model` reads a reply's calls
+    # only with one. `None` where the family's bundle needs none.
+    bundle_call_config: str | None = None
+    bundle_call_config_reason: str = ""
+    # Stop tokens, by their text, a bundle of this family has to name: `convert litertlm`
+    # adds each the exporter left out to its LlmMetadata after the export
+    # (`export.repack_bundle`) and refuses a bundle without them.
+    bundle_stop_tokens: tuple[str, ...] = ()
+    bundle_stop_tokens_reason: str = ""
 
     # Whether this rule's patterns may be satisfied by the *path*. `hint_for`
     # merges the model string and the config values into one text, so by default
@@ -535,6 +551,9 @@ class ModelRules:
                     ("tool_path_template", self.tool_path_template),
                     ("bundle_model_type", self.bundle_model_type),
                     ("tool_path_model_type", self.tool_path_model_type),
+                    ("bundle_call_config", self.bundle_call_config),
+                    ("bundle_stop_tokens", list(self.bundle_stop_tokens)),
+                    ("unloadable_recipes", list(self.unloadable_recipes)),
                 )
                 if value
             },
@@ -1746,6 +1765,65 @@ _LFM2_GPU_COMPOSITES_REFUSED = (
     "export ran on that GPU"
 )
 
+# After a Qwen 3.5 name, what may follow it: a Hub snapshot's folder, and a local
+# checkpoint's config values (`-qwen3-5-...`); anything else, a -Base build among them,
+# is not the checkpoint whose template was read.
+_QWEN35_TAIL = r"(?:-snapshots-[0-9a-f]{40})?(?:$|-qwen3-5\b)"
+
+# Sourced from LiteRT-LM v0.20.2: a bundle typed `generic_model` gets
+# `GenericDataProcessor`, which returns a reply as text unless the bundle's
+# LlmMetadata carries a `tool_call_config` (`generic_data_processor.cc`,
+# `ToMessageImpl`), and then cuts it at the config's fences and reads each block with
+# its regexes (`parser_utils.cc`, `ParseRegexExpression`); a value whose property is
+# declared `string` is handed over as read, any other read as JSON where it parses
+# (`IsStringParameter`). It does not override `FormatTools`, so the bundle's chat
+# template renders the declarations as given, and it has no `CreateConstraint`, so a
+# conversation opened with constrained decoding decodes unconstrained. The field is
+# new in 0.19.0 (`models/qwen3_5/LlmMetadataProto.pbtext`: "Function calling support
+# is added in 0.19.0"), and an older runtime does not read it.
+_QWEN35_TOOL_PATH_REASON = (
+    "Qwen 3.5's runtime renders tool declarations into the system turn of the prompt through "
+    "the bundle's chat template, which LiteRT-LM hands the tools as given, and reads a call "
+    "between `<tool_call>` and `</tool_call>` with two regexes: "
+    "`<tool_call>` `<function=name>` `<parameter=who>` `ann` `</parameter>` `</function>` "
+    "`</tool_call>`, one to a line, a value handed over as written where its property is "
+    "declared string and read as JSON otherwise (LiteRT-LM v0.20.2, generic_data_processor.cc, "
+    "parser_utils.cc). "
+    "It does so only in a bundle whose metadata carries that tool_call_config, which litetune "
+    "writes into the bundle, and only on LiteRT-LM 0.19.0 or later. The runtime has no grammar "
+    "for it: with constrained decoding on, it decodes unconstrained. Measured on Qwen3.5-0.8B "
+    "(MEASUREMENTS.md); recorded too for Qwen3.5-2B, whose chat template is the 0.8B's byte "
+    "for byte; no other Qwen 3.5 checkpoint records one"
+)
+
+# Sourced: litert-torch-nightly 0.10.0.dev20260926's `build_llm_metadata` writes a
+# Qwen 3.5 bundle `generic_model` with no `tool_call_config` -- the builder it pins,
+# litert-lm-builder 0.18.0, has no such field (`llm_metadata.proto`) -- and LiteRT-LM
+# 0.20.1 then handed back `<tool_call>\n<function=get_weather>...` as text with no
+# `tool_calls`; with LiteRT-LM v0.20.2's own Qwen 3.5 config added to the same bundle
+# it parsed the call (lora_project/measurements/2026-12-15-qwen35-tools/).
+# A newer litert-torch's `qwen3_5` metadata override types the bundle `qwen3`, whose
+# reader parses JSON calls, not these.
+# Sourced: Qwen/Qwen3.5-0.8B at 2fc0636 ships no generation_config.json, its config.json
+# names eos_token_id 248044 (`<|endoftext|>`) and its tokenizer_config.json eos_token
+# `<|im_end|>`, which ends every turn its chat template writes. The pinned exporter wrote
+# a stop token of 248044 alone (the untuned base's int8 bundle, 2026-12-15), and on
+# LiteRT-LM 0.20.0 that bundle went on past `<|im_end|>` into further turns, which the
+# runtime then read calls from (lora_project/measurements/2026-12-15-qwen35-tools/).
+# LiteRT-LM's own `models/qwen3_5/LlmMetadataProto.pbtext` names `<|im_end|>`.
+_QWEN35_STOP_REASON = (
+    "the checkpoint ships no generation_config.json and its config.json names <|endoftext|> as "
+    "its end, so the exporter litetune pins writes that stop token alone, while every turn its "
+    "chat template writes ends at <|im_end|>; without it the runtime runs on past the end of a "
+    "turn"
+)
+
+_QWEN35_CALL_CONFIG_REASON = (
+    "the exporter litetune pins writes a Qwen 3.5 bundle with no tool_call_config, and "
+    "LiteRT-LM then returns a call as text; litetune writes LiteRT-LM's own Qwen 3.5 config "
+    "into the bundle's metadata after the export"
+)
+
 # After a name, what may follow it: a Hub snapshot's folder, and a local
 # checkpoint's `-lfm2-lfm2forcausallm` (not `-lfm2-vl`); anything else, a -Base,
 # -GGUF or -VL build among them, is not the checkpoint read.
@@ -2068,7 +2146,16 @@ _GEMMA3_NO_TOOL_PATH_REASON = (
     "Gemma 3's own chat template has no tool-call format: it renders no tool declarations, "
     "drops an assistant turn's tool calls and refuses a tool turn. For tool calls on a 270M "
     "model use google/functiongemma-270m-it, which is Gemma 3 270M trained for them; otherwise "
-    "a family with the runtime's tool path: Gemma 4 E2B/E4B, Qwen3, Qwen2.5, LFM2 or LFM2.5"
+    "a family with the runtime's tool path: Gemma 4 E2B/E4B, Qwen3.5, Qwen3, Qwen2.5, LFM2 or "
+    "LFM2.5"
+)
+
+
+_QWEN35_INT4_BLOCK_REASON = (
+    "a block-32 int4 Qwen 3.5 bundle does not open on LiteRT-LM 0.20.0's CPU: XNNPACK refuses a "
+    "zero scale in one channel of an int4 tensor and the engine fails to allocate tensors, "
+    "rounded to nearest or by GPTQ alike, with the embedding table at int4 or int8. "
+    "dynamic_wi4_afp32 (channelwise int4) opens; int8 is the measured recipe"
 )
 
 
@@ -2173,6 +2260,8 @@ RULES: tuple[ModelRules, ...] = (
     ModelRules(
         family="qwen-3.5",
         lora_container_reason=_NO_CONTAINER_NOT_ESTABLISHED,
+        unloadable_recipes=("dynamic_wi4b32_afp32", "dynamic_wi4b32_emb8_afp32"),
+        unloadable_recipes_reason=_QWEN35_INT4_BLOCK_REASON,
         # Same guard: `Qwen3-5B` would be a Qwen 3, not a Qwen 3.5.
         patterns=(r"qwen-?3-5(?![\db])",),
         min_transformers="5.0.0",
@@ -2202,6 +2291,22 @@ RULES: tuple[ModelRules, ...] = (
         engine_per_prompt_reason=_ENGINE_PER_PROMPT_REASON,
         decision_twin_tolerance=5e-2,
         decision_twin_tolerance_reason=_QWEN35_TWIN_REASON,
+        # The tool path: the 0.8B, measured, and the 2B, whose chat_template.jinja is
+        # the 0.8B's bytes (read from the Hub 2026-12-15: Qwen/Qwen3.5-2B at 15852e8,
+        # sha256 273d8e0e...). The 4B's and 9B's are other bytes, so neither is claimed.
+        # Its bundle carries the rule's own canonical template, which renders the
+        # declarations as the checkpoint's own does (tests/test_qwen35_tools.py).
+        renders_declarations=True,
+        wire_format="qwen35",
+        tool_path_reason=_QWEN35_TOOL_PATH_REASON,
+        tool_path_template=QWEN35_CANONICAL_TEMPLATE,
+        tool_path_patterns=(r"qwen-?3-5-(?:0-8b|2b)" + _QWEN35_TAIL,),
+        bundle_call_config="qwen35",
+        bundle_call_config_reason=_QWEN35_CALL_CONFIG_REASON,
+        # The exporter's own case, which LiteRT-LM reads the config in.
+        tool_path_model_type="generic_model",
+        bundle_stop_tokens=("<|im_end|>",),
+        bundle_stop_tokens_reason=_QWEN35_STOP_REASON,
     ),
     ModelRules(
         family="qwen-3",
@@ -3310,6 +3415,23 @@ def plan_export(
         notes.append(
             f"the bundle is typed {rules.bundle_model_type} after the export: "
             f"{rules.bundle_model_type_reason}"
+        )
+    if rules.bundle_stop_tokens:
+        notes.append(
+            f"the bundle names {', '.join(rules.bundle_stop_tokens)} as a stop token after the "
+            f"export: {rules.bundle_stop_tokens_reason}"
+        )
+    if rules.bundle_call_config:
+        notes.append(
+            "the bundle's tool_call_config is written after the export: "
+            f"{rules.bundle_call_config_reason}"
+        )
+
+    refused = [r for r in recipes if r in rules.unloadable_recipes]
+    if refused:
+        raise FlagRefused(
+            f"{model}: litetune refuses the recipe(s) {refused} for {rules.family}: "
+            f"{rules.unloadable_recipes_reason}"
         )
 
     recommendations: list[str] = []

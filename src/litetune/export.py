@@ -39,7 +39,16 @@ from typing import Any
 
 from packaging.requirements import InvalidRequirement, Requirement
 
-from litetune import envs, int4_gptq, llm_audio, llm_images, models, template_checks, wheels
+from litetune import (
+    envs,
+    int4_gptq,
+    llm_audio,
+    llm_images,
+    metrics,
+    models,
+    template_checks,
+    wheels,
+)
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.events import EventStream
 from litetune.exits import read_returncode
@@ -2197,6 +2206,23 @@ LlmMetadata says `llm_model_type { generic_model {} }` with no field set is
 typed that case instead, an empty message, and a rebuild whose LlmMetadata is
 anything but the original with that one field changed is refused. The report's
 `model_type` is the case the file left at `artifact` carries.
+
+With `stop_tokens` set (`ModelRules.bundle_stop_tokens`), each one the LlmMetadata does
+not name by its text is added as a `stop_tokens { token_str }`, in the same edit as the
+type; the report's `stop_tokens` are the ones the file left at `artifact` names by text.
+
+With `call_config` set (hex of a serialized `ToolCallConfig`,
+`ModelRules.bundle_call_config`), a bundle whose LlmMetadata carries no field 15
+gets that message as its `tool_call_config`. This builder's proto may have no
+such field: its text `unpack` would drop one, and a text it packed could not say
+one. So the LlmMetadata is serialized with this proto and the field appended to
+the bytes, a tag, a length and the message, and handed to `pack` as a binary
+file, which it copies as it is. The check reads the rebuilt bundle's LlmMetadata
+section by its header's offsets: its bytes must be the ones written, byte for
+byte, and a rebuild whose bytes are not is refused. The report's `call_config`
+says whether the file left at `artifact` carries exactly that message as its one
+field 15. This is the last rebuild of a bundle `convert` makes; `decision_section`'s,
+which `bundle` makes later, carries the field through as bytes too.
 """
 import copy
 import io
@@ -2426,10 +2452,23 @@ def sampler_in(meta):
 
 
 TYPE_NOTE = {}
+CONFIG = {}
+STOPS = {}
+def stop_strings(meta):
+    """The stop tokens `meta` names by their text."""
+    return [s.token_str for s in meta.stop_tokens if s.HasField("token_str")]
+def with_stops(meta, missing):
+    """`meta` with a stop token added by its text for each of `missing`."""
+    out = copy.deepcopy(meta)
+    for text in missing:
+        out.stop_tokens.add(token_str=text)
+    return out
 def report(declared=None, written=False, reason=None, broken=None, model_type=None):
     """This script's whole result. The exit status says only whether the script
     itself ran; every outcome the parent tells apart is in here. `type_note` says
-    why a model type asked for was not written, where it was not."""
+    why a model type asked for was not written, where it was not; `call_config`
+    whether the file at `artifact` carries the config asked for, and
+    `call_config_note` why not, where it was asked for."""
     return {
         "declared": declared,
         "written": written,
@@ -2437,7 +2476,74 @@ def report(declared=None, written=False, reason=None, broken=None, model_type=No
         "broken": broken,
         "model_type": model_type,
         "type_note": TYPE_NOTE.get("note"),
+        "call_config": CONFIG.get("carried"),
+        "call_config_note": CONFIG.get("note"),
+        "stop_tokens": STOPS.get("carried"),
     }
+CALL_CONFIG_FIELD = 15
+def read_varint(data, pos):
+    shift = value = 0
+    while True:
+        if pos >= len(data) or shift > 63:
+            raise ValueError("a varint runs past the message")
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        shift += 7
+        if not byte & 0x80:
+            return value, pos
+def field_payloads(data, number):
+    """Every top-level occurrence of length-delimited field `number` in a serialized
+    message, as bytes; raises on bytes that are not a message."""
+    found, pos = [], 0
+    while pos < len(data):
+        tag, pos = read_varint(data, pos)
+        kind = tag & 7
+        if kind == 0:
+            _, pos = read_varint(data, pos)
+        elif kind == 1:
+            pos += 8
+        elif kind == 5:
+            pos += 4
+        elif kind == 2:
+            size, pos = read_varint(data, pos)
+            if tag >> 3 == number:
+                found.append(bytes(data[pos:pos + size]))
+            pos += size
+        else:
+            raise ValueError(f"wire type {kind} is not one this reader takes")
+        if pos > len(data):
+            raise ValueError("a field runs past the message")
+    return found
+def length_delimited(number, payload):
+    def varint(value):
+        out = bytearray()
+        while True:
+            low = value & 0x7F
+            value >>= 7
+            out.append(low | (0x80 if value else 0))
+            if not value:
+                return bytes(out)
+    return varint((number << 3) | 2) + varint(len(payload)) + payload
+def llm_metadata_bytes(path):
+    """The bytes of the bundle's one LlmMetadata section, by its header's offsets, or None."""
+    header = litertlm_peek.read_litertlm_header(str(path), io.StringIO())
+    listed = header.SectionMetadata()
+    found = []
+    for index in range(listed.ObjectsLength() if listed else 0):
+        section = listed.Objects(index)
+        try:
+            name = litertlm_core.any_section_data_type_to_string(section.DataType())
+        except ValueError:
+            continue
+        if name == "LlmMetadataProto":
+            found.append((section.BeginOffset(), section.EndOffset()))
+    if len(found) != 1:
+        return None
+    begin, end = found[0]
+    with open(path, "rb") as handle:
+        handle.seek(begin)
+        return handle.read(end - begin)
 def llm_metadata_in(directory, doc):
     """The LlmMetadata section's file and its message, as `unpack` wrote them, or None."""
     from google.protobuf import text_format
@@ -2518,10 +2624,15 @@ def main(spec):
     # The model type, where one is asked for, read before anything can fail:
     # every report then says what the file left at `artifact` is typed.
     wanted_type = spec.get("model_type")
-    found = llm_metadata_in(before_dir, before) if wanted_type else None
+    wanted_stops = list(spec.get("stop_tokens") or [])
+    found = (
+        llm_metadata_in(before_dir, before)
+        if wanted_type or spec.get("call_config") or wanted_stops
+        else None
+    )
     case = type_case(found[1]) if found is not None else None
     typed = None
-    if found is not None and case != wanted_type:
+    if wanted_type and found is not None and case != wanted_type:
         typed = retyped(found[1], wanted_type)
     if wanted_type and case != wanted_type and typed is None:
         TYPE_NOTE["note"] = (
@@ -2533,6 +2644,37 @@ def main(spec):
         )
     elif typed is not None:
         TYPE_NOTE["note"] = "not written: the rebuild did not finish"
+    # Stop tokens the bundle has to carry by their text, where they are asked for: each
+    # missing one added, in the same edit as the type (`typed` is the LlmMetadata written).
+    edited_from = typed if typed is not None else (found[1] if found is not None else None)
+    missing_stops = (
+        [t for t in wanted_stops if t not in stop_strings(edited_from)]
+        if edited_from is not None
+        else []
+    )
+    if missing_stops:
+        typed = with_stops(edited_from, missing_stops)
+    STOPS["carried"] = stop_strings(edited_from) if edited_from is not None else None
+    # The tool_call_config, where one is asked for, read off the bundle's own bytes:
+    # this builder's text unpack would not show it.
+    wanted_config = bytes.fromhex(spec["call_config"]) if spec.get("call_config") else None
+    # Whether the rebuild can carry the config: written where the bundle has none, and
+    # written again where it has this one, since a rebuild through `unpack` drops it.
+    config_writable = False
+    if wanted_config is not None:
+        raw = llm_metadata_bytes(artifact)
+        carried = field_payloads(raw, CALL_CONFIG_FIELD) if raw is not None else None
+        CONFIG["carried"] = carried == [wanted_config]
+        if raw is None:
+            CONFIG["note"] = "the bundle has no single LlmMetadata section"
+        elif found is None:
+            CONFIG["note"] = "its LlmMetadata section could not be read as unpack wrote it"
+        elif carried and carried != [wanted_config]:
+            CONFIG["note"] = (
+                "it carries another tool_call_config, which is not litetune's to replace"
+            )
+        else:
+            config_writable = True
     targets = prefill_sections(before)
     if len(targets) != 1:
         return report(
@@ -2549,10 +2691,22 @@ def main(spec):
         if section_type_of(s) in wanted
         and s.get("backend_constraint") != wanted[section_type_of(s)]
     ]
-    if existing is not None and not constrain and typed is None:
+    config_missing = config_writable and not CONFIG["carried"]
+    if existing is not None and not constrain and typed is None and not config_missing:
         shown = existing or "(empty)"
         reason = f"the bundle already declares {key} = {shown}; left as written"
         return report(declared=existing, reason=reason, model_type=case)
+    if wanted_config is not None and not config_writable:
+        # A rebuild through `unpack` would drop the config it carries, or could not
+        # be held to the bytes: left as the exporter wrote it.
+        return report(
+            reason=f"the bundle's tool_call_config cannot be carried through a rebuild: "
+            f"{CONFIG.get('note')}",
+            model_type=case,
+        )
+    write_config = config_writable
+    if write_config:
+        CONFIG["note"] = "not written: the rebuild did not finish"
 
     # Patch the structure, not the text.
     patched = copy.deepcopy(before)
@@ -2564,11 +2718,27 @@ def main(spec):
             s["backend_constraint"] = wanted[section_type_of(s)]
     for s in patched["section"]:
         s["data_path"] = str(before_dir / os.path.basename(s["data_path"]))
-    if typed is not None:
+    packed = patched
+    blob = None
+    if write_config:
+        # The LlmMetadata as bytes, the config appended, and the section pointed at
+        # them; `patched` keeps the path `unpack` gave it, which is what the rebuild's
+        # own unpack is compared with.
+        base = copy.deepcopy(typed if typed is not None else found[1])
+        if "tool_call_config" in base.DESCRIPTOR.fields_by_name:
+            base.ClearField("tool_call_config")
+        blob = base.SerializeToString() + length_delimited(CALL_CONFIG_FIELD, wanted_config)
+        binary = work / "llm_metadata_with_call_config.pb"
+        binary.write_bytes(blob)
+        packed = copy.deepcopy(patched)
+        for s in packed["section"]:
+            if s.get("section_type") == "LlmMetadata":
+                s["data_path"] = str(binary)
+    elif typed is not None:
         from google.protobuf import text_format
         found[0].write_text(text_format.MessageToString(typed), encoding="utf-8")
     patched_toml = work / "patched.toml"
-    write_toml(patched, patched_toml)
+    write_toml(packed, patched_toml)
     rebuilt = work / Path(artifact).name
     lb.pack(str(patched_toml), str(rebuilt))
 
@@ -2587,14 +2757,26 @@ def main(spec):
             reason=f"the rebuild wrote {key} = {read_back!r}; {expected!r} was asked",
             model_type=case,
         )
-    # Where a type was asked for, the LlmMetadata field for field: the original,
-    # or the original typed `wanted_type` and nothing else changed.
-    rebuilt_meta = llm_metadata_in(after_dir, after) if wanted_type else None
-    if wanted_type:
+    # Where a type or a config was asked for, the LlmMetadata field for field: the
+    # original, or the original typed `wanted_type` and nothing else changed. A
+    # config is not among the fields this builder's unpack reads: it is held to the
+    # section's bytes below.
+    asked = wanted_type or wanted_config is not None or wanted_stops
+    rebuilt_meta = llm_metadata_in(after_dir, after) if asked else None
+    if asked:
         expected_meta = typed if typed is not None else (found[1] if found is not None else None)
         if (rebuilt_meta[1] if rebuilt_meta is not None else None) != expected_meta:
             return report(
-                reason="the rebuild changed the bundle's LlmMetadata beyond its model type",
+                reason="the rebuild changed the bundle's LlmMetadata beyond its model type "
+                "and stop tokens",
+                model_type=case,
+            )
+    if blob is not None:
+        # The bytes themselves: the field is where this builder cannot look.
+        if llm_metadata_bytes(rebuilt) != blob:
+            return report(
+                reason="the rebuild's LlmMetadata section is not the bytes written with the "
+                "tool_call_config",
                 model_type=case,
             )
     rebuilt_reading = chat_template_in(after_dir, after) if template_out else None
@@ -2603,6 +2785,12 @@ def main(spec):
     os.replace(rebuilt, artifact)
     if typed is not None:
         TYPE_NOTE.pop("note", None)
+    if wanted_stops and rebuilt_meta is not None:
+        STOPS["carried"] = stop_strings(rebuilt_meta[1])
+    if blob is not None:
+        # The file left at `artifact` is the rebuild whose bytes were read above.
+        CONFIG["carried"] = True
+        CONFIG.pop("note", None)
     if template_out:
         # What the file left at `artifact` carries now, its constraints included.
         Path(template_out).write_text(json.dumps(rebuilt_reading), encoding="utf-8")
@@ -2690,6 +2878,15 @@ class Repack:
     model_type: str | None = None
     # Why a model type asked for was not written, as the script said it.
     type_note: str | None = None
+    # Whether the file left at `artifact` carries the tool_call_config asked for,
+    # read off its LlmMetadata section's bytes; `None` where none was asked for or
+    # no reading was made.
+    call_config: bool | None = None
+    # Why a config asked for is not carried, as the script said it.
+    call_config_note: str | None = None
+    # The stop tokens the file left at `artifact` names by their text, where some were
+    # asked for and its LlmMetadata was read; `None` otherwise.
+    stop_tokens: tuple[str, ...] | None = None
 
 
 def repack_bundle(
@@ -2700,6 +2897,8 @@ def repack_bundle(
     read_template: bool = False,
     constraints: Mapping[str, str] | None = None,
     model_type: str | None = None,
+    call_config: bytes | None = None,
+    stop_tokens: Sequence[str] = (),
 ) -> Repack:
     """`set_gpu_activation`, and with `read_template` the bundle's chat template too.
 
@@ -2711,7 +2910,10 @@ def repack_bundle(
     header places a section past the end of the file is `broken`, and is
     neither unpacked nor read. With `model_type` (`ModelRules.bundle_model_type`)
     a bundle the exporter typed `generic_model` is typed that case in the same
-    rebuild; `Repack.model_type` is what the file carries afterwards.
+    rebuild; `Repack.model_type` is what the file carries afterwards. With
+    `call_config` (a serialized `ToolCallConfig`, `ModelRules.bundle_call_config`)
+    a bundle carrying none gets it as its LlmMetadata's `tool_call_config` in the
+    same rebuild; `Repack.call_config` says whether the file carries it afterwards.
     """
     # Absolute before anything is derived from it. Below Python 3.12
     # `tempfile.mkdtemp(dir=...)` returns a relative path for a relative `dir`,
@@ -2736,16 +2938,20 @@ def repack_bundle(
             # the script's final `os.replace` is one rename.
             work = Path(tempfile.mkdtemp(prefix=f".{artifact.stem}-repack-", dir=artifact.parent))
             template_out = work / "template.json" if read_template else None
-            declared, note, broken, typed, type_note = _run_repack(
-                artifact, env, work, timeout, template_out, constraints, model_type
+            ran = _run_repack(
+                artifact,
+                env,
+                work,
+                timeout,
+                template_out,
+                constraints,
+                model_type,
+                call_config,
+                stop_tokens,
             )
         except subprocess.TimeoutExpired:
-            declared, note, broken, typed, type_note = (
-                None,
-                f"the repack did not finish within {timeout}s; the original was kept",
-                None,
-                None,
-                None,
+            ran = Repack(
+                None, f"the repack did not finish within {timeout}s; the original was kept"
             )
         except Exception as exc:  # noqa: BLE001 - a broken repack must not unmake a good export
             # Whatever went wrong here, the toolchain's artifact is intact and is a
@@ -2754,15 +2960,9 @@ def repack_bundle(
             # available: exported, without the GPU key, and here is why. The frame is kept in
             # the log; the note is what the user reads.
             logger.exception("GPU activation repack of %s failed", artifact)
-            declared, note, broken, typed, type_note = (
-                None,
-                f"{type(exc).__name__}: {exc}; the original was kept",
-                None,
-                None,
-                None,
-            )
-        template = _bundle_template(template_out, note) if read_template else None
-        return Repack(declared, note, template, broken, typed, type_note)
+            ran = Repack(None, f"{type(exc).__name__}: {exc}; the original was kept")
+        template = _bundle_template(template_out, ran.note) if read_template else None
+        return replace(ran, template=template)
     finally:
         if work is not None:
             # A scratch dir the size of two bundles; a leak has to be said,
@@ -2785,9 +2985,11 @@ def _run_repack(
     template_out: Path | None,
     constraints: Mapping[str, str] | None = None,
     model_type: str | None = None,
-) -> tuple[str | None, str | None, str | None, str | None, str | None]:
-    """Run `_REPACK_SCRIPT` on `artifact` in `work`: (declared, note, broken, model type,
-    why a model type asked for was not written)."""
+    call_config: bytes | None = None,
+    stop_tokens: Sequence[str] = (),
+) -> Repack:
+    """Run `_REPACK_SCRIPT` on `artifact` in `work`: everything `Repack` says but the
+    template, which the caller reads off `template_out`."""
     script = work / "repack.py"
     script.write_text(_REPACK_SCRIPT, encoding="utf-8")
     spec = work / "spec.json"
@@ -2802,6 +3004,8 @@ def _run_repack(
                 "template_out": str(template_out) if template_out is not None else None,
                 "constraints": dict(constraints or {}),
                 "model_type": model_type,
+                "call_config": call_config.hex() if call_config is not None else None,
+                "stop_tokens": list(stop_tokens),
             }
         ),
         encoding="utf-8",
@@ -2815,25 +3019,50 @@ def _run_repack(
         last = next((ln for ln in reversed(stderr.splitlines()) if ln.strip()), "no stderr")
         logger.warning("GPU activation repack of %s failed:\n%s", artifact, _tail(stderr, 2000))
         note = f"the repack script exited {proc.returncode}: {last}; the original was kept"
-        return None, note, None, None, None
+        return Repack(None, note)
     report = json.loads(result.read_text(encoding="utf-8"))
     declared = report.get("declared")
     reason = report.get("reason")
     broken = str(report["broken"]) if report.get("broken") else None
     typed = str(report["model_type"]) if report.get("model_type") else None
     type_note = str(report["type_note"]) if report.get("type_note") else None
+    carried = bool(report.get("call_config")) if call_config is not None else None
+    config_note = str(report["call_config_note"]) if report.get("call_config_note") else None
+    stops = report.get("stop_tokens")
+    carried_stops = (
+        tuple(str(t) for t in stops) if stop_tokens and isinstance(stops, list) else None
+    )
     if declared is None:
-        return None, f"{reason}; the original was kept", broken, typed, type_note
+        return Repack(
+            None,
+            f"{reason}; the original was kept",
+            broken=broken,
+            model_type=typed,
+            type_note=type_note,
+            call_config=carried,
+            call_config_note=config_note,
+            stop_tokens=carried_stops,
+        )
     if report.get("written") and reason is not None:
         # The script's contract: a replaced file has no reason to give.
-        return (
+        return Repack(
             None,
             f"the repack reported both a rebuild and a reason ({reason}); refused",
-            broken,
-            None,
-            type_note,
+            broken=broken,
+            type_note=type_note,
+            call_config=False if call_config is not None else None,
+            call_config_note=config_note,
         )
-    return str(declared), reason, broken, typed, type_note
+    return Repack(
+        str(declared),
+        reason,
+        broken=broken,
+        model_type=typed,
+        type_note=type_note,
+        call_config=carried,
+        call_config_note=config_note,
+        stop_tokens=carried_stops,
+    )
 
 
 def _bundle_template(path: Path | None, note: str | None) -> BundleTemplate:
@@ -3578,17 +3807,35 @@ def _export_recipe(
     # written in the same rebuild (`ModelRules.bundle_model_type`).
     rules = request.plan.rules
     wanted_type = rules.bundle_model_type if rules is not None else None
+    # And a tool_call_config, where the family's bundle reads calls only with one
+    # (`ModelRules.bundle_call_config`): written in this rebuild, the last one.
+    config_format = rules.bundle_call_config if rules is not None else None
+    wanted_config = (
+        metrics.tool_call_config_bytes(metrics.call_format(config_format))
+        if config_format
+        else None
+    )
+    # And stop tokens by their text, where the exporter's are not the ones the family's
+    # turns end at (`ModelRules.bundle_stop_tokens`).
+    wanted_stops = rules.bundle_stop_tokens if rules is not None else ()
     repack = repack_bundle(
         artifact,
         request.env,
-        # A type the family needs is not cut short by what the export used.
-        timeout=REPACK_TIMEOUT_S if wanted_type else min(REPACK_TIMEOUT_S, remaining),
+        # A type, a config or a stop token the family needs is not cut short by what the
+        # export used.
+        timeout=(
+            REPACK_TIMEOUT_S
+            if wanted_type or wanted_config is not None or wanted_stops
+            else min(REPACK_TIMEOUT_S, remaining)
+        ),
         read_template=True,
         # A picture bundle keeps the vision constraints the exporter wrote.
         # In particular, litetune does not copy the CPU adapter constraint from
         # Google's E2B bundle at llm_images.TEMPLATE_REVISION.
         constraints=llm_images.VISION_CONSTRAINTS if request.images is not None else None,
         model_type=wanted_type,
+        call_config=wanted_config,
+        stop_tokens=wanted_stops,
     )
     gpu_activation, gpu_note = repack.declared, repack.note
     if gpu_activation is None:
@@ -3613,6 +3860,42 @@ def _export_recipe(
             "(model_data_processor_factory.cc), and litetune writes this one after the export; "
             f"it was not written: {repack.type_note or repack.note or 'the repack gave no reason'}",
             observed=observed | {"artifact": str(artifact), "model_type": repack.model_type},
+        )
+    elif wanted_config is not None and repack.call_config is not True:
+        # As a missing type: the bundle would load and hand back every call as text.
+        refused = Check.failed(
+            name,
+            f"{artifact.name} does not carry the tool_call_config "
+            f"{rules.family if rules is not None else 'this family'} needs, LiteRT-LM's own "
+            f"({config_format}): its runtime reads a reply's calls only with one "
+            "(generic_data_processor.cc), and litetune writes it after the export; it was not "
+            f"written: {repack.call_config_note or repack.note or 'the repack gave no reason'}",
+            observed=observed | {"artifact": str(artifact), "call_config": repack.call_config},
+        )
+    elif (
+        wanted_config is not None
+        and rules is not None
+        and repack.model_type != rules.tool_path_model_type
+    ):
+        # LiteRT-LM reads a tool_call_config only in a bundle typed generic_model
+        # (llm_metadata.proto, `tool_call_config`); in another the type's own reader
+        # reads the calls, not this config.
+        refused = Check.failed(
+            name,
+            f"{artifact.name} is typed {repack.model_type or 'unknown'} where "
+            f"{rules.family} needs {rules.tool_path_model_type}: "
+            "LiteRT-LM reads the tool_call_config litetune writes only in a bundle of that type",
+            observed=observed | {"artifact": str(artifact), "model_type": repack.model_type},
+        )
+    elif wanted_stops and not set(wanted_stops) <= set(repack.stop_tokens or ()):
+        # A turn that does not stop where the model ends it runs on into what it writes next.
+        refused = Check.failed(
+            name,
+            f"{artifact.name} does not name {', '.join(wanted_stops)} as a stop token, which "
+            f"{rules.family if rules is not None else 'this family'} ends a turn with "
+            f"({rules.bundle_stop_tokens_reason if rules is not None else ''}); it was not "
+            f"written: {repack.note or 'the repack read no stop tokens'}",
+            observed=observed | {"artifact": str(artifact), "stop_tokens": repack.stop_tokens},
         )
     if refused is None and composed is not None:
         refused = _template_carried(name, artifact, composed, repack.template)

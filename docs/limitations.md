@@ -341,6 +341,20 @@ rather than as a LoRA file, and its bundle carries a Hugging Face tokenizer
 it without its tool-call grammar even where an app turns constrained decoding
 on ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 
+**Qwen 3.5's tool calls through the runtime** need LiteRT-LM 0.19.0 or later: its
+bundle is typed `generic_model`, whose reader returns calls only from the
+`tool_call_config` `convert litertlm` writes into the bundle's metadata, and an older
+runtime does not read that field and hands every call back as text. The reader has no
+grammar, so an app that turns constrained decoding on gets unconstrained decoding. A
+value comes back as the text the model wrote, trimmed of whitespace at both ends,
+where its property is declared `string`, and read as JSON otherwise. A checkpoint trained with tool declarations ships merged. The tool path is
+recorded for Qwen3.5-0.8B, which was measured, and -2B, whose chat template is the
+0.8B's byte for byte; the other sizes record no call format. The tuned 0.8B's
+`int4` bundle (`dynamic_wi4b32_afp32`) does not open on LiteRT-LM 0.20.0's CPU: XNNPACK
+refuses a quantization scale of 0 in two of its int4 weights, by GPTQ or rounded to
+nearest, with the embedding table at int4 or int8; the channelwise `dynamic_wi4_afp32`
+opens ([measured](../MEASUREMENTS.md#qwen35-through-the-runtimes-tool-path)).
+
 ## NVIDIA Nemotron 3.5 Bolt
 
 Two rules claim `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` and `-E4B-BF16`, NVIDIA's

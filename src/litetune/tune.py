@@ -89,7 +89,13 @@ from litetune.llm_images import (
     is_image_model,
     split_media,
 )
-from litetune.metrics import START_CALL, ToolCall, runtime_calls, text_after_the_calls
+from litetune.metrics import (
+    START_CALL,
+    ToolCall,
+    call_format,
+    runtime_calls,
+    text_after_the_calls,
+)
 from litetune.models import (
     PROVENANCE_NAME,
     identify,
@@ -388,8 +394,19 @@ def _refuse_calls_the_runtime_would_not_read(
     wire = wire_format_for(request.model)
     if mode is not PromptMode.RUNTIME_RENDERED or not wire.known:
         return None
+    # A format whose runtime types a value by the declarations (`regex`) is read
+    # with them. Without readable ones this check waits for the refusal that says
+    # so (`_refuse_calls_without_declarations`, the declarations check below).
+    tools: list | None = None
+    if call_format(wire.name).syntax == "regex":
+        if request.declarations is None:
+            return None
+        try:
+            tools = read_declarations(request.declarations, wire.name)[0]
+        except DeclarationsError:
+            return None
     for row in rows:
-        calls = runtime_calls(row.completion, wire.name)
+        calls = runtime_calls(row.completion, wire.name, tools)
         if not isinstance(row.target, ToolCall):
             if calls == []:
                 continue

@@ -782,3 +782,15 @@ def test_no_calibration_length_in_the_report_is_said(phone, tmp_path):
     said = _limitations(bundle, backend)
     assert any("names no longest calibration prompt" in s for s in said)
     assert not any("of 3 prompts are longer" in s for s in said)
+
+
+def test_the_npu_reference_stops_where_the_family_bundle_does(tmp_path, monkeypatch):
+    """The NPU float reference gets the rule's bundle stop tokens, as on the CPU and GPU."""
+    import types as _types
+
+    from litetune import verify as verify_mod
+
+    rules = _types.SimpleNamespace(bundle_stop_tokens=("<|im_end|>",))
+    monkeypatch.setattr(verify_mod, "_model_rules", lambda request: (None, rules))
+    pair = build_backends(_request(tmp_path), None)
+    assert pair.reference.stop_tokens == ("<|im_end|>",)
