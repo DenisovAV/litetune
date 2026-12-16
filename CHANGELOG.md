@@ -4,6 +4,7 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
+- Gemma 3 270M and 1B record why they have no tool path, and a call target on them is refused with FunctionGemma and the families on the runtime's tool path named instead (#TBD).
 - `convert litertlm` of a Gemma 4 E2B or E4B checkpoint trained with `--declarations` packs a template that writes nothing between a system message and the declarations, as the checkpoint's own chat template does, so an app that sends a system message with its tools is served the prompt the model was trained on (#TBD).
 - NVIDIA's Nemotron 3.5 Bolt E2B and E4B take the runtime's tool path: with `--declarations` they train calls in Gemma 4's format, and `convert litertlm` packs LiteRT-LM's Gemma 4 template edited to render as Bolt's own chat template does, an assistant's text before its calls included (#192).
 - Qwen3 0.6B and 1.7B and Qwen2.5 0.5B and 1.5B Instruct take the runtime's tool path: `prepare`, `tune`, `verify` and `bundle` with `--declarations` train and measure calls as JSON between `<tool_call>` markers, keep the declarations in the order written, and `convert litertlm` packs LiteRT-LM's Qwen 3 or Qwen 2.5 template for a checkpoint trained with them (#191).
