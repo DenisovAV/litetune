@@ -1272,6 +1272,7 @@ def _limit_phone_left(run: Any, candidate: GenerationBackend) -> None:
 def _npu_backends(request: VerifyRequest, declarations: list | None) -> BackendPair:
     """The phone's NPU as the candidate and the rendering check's runtime side, both from one
     run on the phone (`llm_npu_verify.PhoneGeneration`); the reference as on every path."""
+    _, _npu_rules = _model_rules(request)
     bundle = llm_npu.npu_bundle(Path(request.model))
     if bundle is None:
         raise ValueError(f"{request.model} is not a file `convert litertlm --npu` wrote")
@@ -1301,6 +1302,7 @@ def _npu_backends(request: VerifyRequest, declarations: list | None) -> BackendP
             env=envs.TRAIN,
             declared_prompt_mode=request.prompt_mode,
             declarations=declarations,
+            stop_tokens=_npu_rules.bundle_stop_tokens if _npu_rules is not None else (),
         ),
         rendering=llm_npu_verify.NpuRenderingProbe(
             model=request.model,

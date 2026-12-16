@@ -1607,3 +1607,21 @@ def test_verify_hands_the_reference_qwen35s_stop_token(tmp_path):
     # A family whose rule names no stop token sends none, and its spec, the reference
     # cache's key, is what it was.
     assert "stop_tokens" not in pair("Qwen/Qwen3-0.6B").reference._spec_inputs(["p"])
+
+
+def test_endoftext_in_a_value_is_refused_because_the_bundle_stops_at_it():
+    """The exporter names <|endoftext|> as the bundle's stop token: a call carrying it would end
+    on the device where training read on."""
+    assert control_text_held({"label": "tea<|endoftext|>"}, "qwen35") == "<|endoftext|>"
+
+
+@pytest.mark.parametrize("recipe", ["dynamic_wi4b32_afp32", "dynamic_wi4b32_emb8_afp32"])
+def test_a_block_int4_qwen35_bundle_is_refused_before_export(recipe):
+    """Its bundle does not open on LiteRT-LM 0.20.0's CPU; convert must not ship it green."""
+    with pytest.raises(models.FlagRefused, match="does not open"):
+        models.plan_export("Qwen/Qwen3.5-0.8B", recipes=[recipe])
+
+
+def test_other_qwen35_recipes_and_other_families_block_int4_are_not_refused():
+    models.plan_export("Qwen/Qwen3.5-0.8B", recipes=["dynamic_wi8_afp32", "dynamic_wi4_afp32"])
+    models.plan_export("Qwen/Qwen3-0.6B", recipes=["dynamic_wi4b32_afp32"])

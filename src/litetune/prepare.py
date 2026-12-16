@@ -746,6 +746,10 @@ QWEN35_CONTROL_TEXT = {
         "generation stops at it: it is the stop token the bundle names, the tokenizer's "
         "eos_token"
     ),
+    "<|endoftext|>": (
+        "generation stops at it: the exporter names it as the bundle's own stop token, so a "
+        "call carrying it would end on the device where training read on"
+    ),
 }
 
 _CONTROL_TEXT_BY_FORMAT = {

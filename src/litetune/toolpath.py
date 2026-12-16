@@ -543,7 +543,18 @@ def main():
     if wanted:
         try:
             carried = bundle_call_config(spec["model"])
+        except ImportError as exc:
+            # The runtime environment, not the bundle: its builder cannot read field 15.
+            raise RuntimeError(
+                "this runtime environment cannot read a bundle's tool_call_config (%s); the "
+                "bundle was not judged" % exc
+            ) from exc
         except Exception as exc:  # noqa: BLE001
+            if "has no tool_call_config" in str(exc):
+                raise RuntimeError(
+                    "this runtime environment's litert_lm_builder has no tool_call_config "
+                    "field, so the bundle's could not be read; the bundle was not judged"
+                ) from exc
             carried = "unread (%s: %s)" % (type(exc).__name__, exc)
         if carried != wanted:
             # The type it is read in, generic_model, is the family's `model_type` above.
