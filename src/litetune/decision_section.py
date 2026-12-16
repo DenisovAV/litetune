@@ -114,6 +114,29 @@ def main(spec):
         return {"written": False, "reason": None, "replaced": 0, "header_end_before": end_before}
     for s in kept:
         s["data_path"] = str(before_dir / os.path.basename(s["data_path"]))
+    # A tool_call_config (LlmMetadata field 15) the builder's text unpack cannot show:
+    # carried into the rebuild as bytes, as litetune's repack writes it, and held to them.
+    raw = R.llm_metadata_bytes(artifact)
+    configs = R.field_payloads(raw, R.CALL_CONFIG_FIELD) if raw is not None else []
+    blob = None
+    packed_sections = kept
+    if configs:
+        found = R.llm_metadata_in(before_dir, before)
+        if found is None:
+            return {"written": False, "reason": "the bundle carries a tool_call_config, and its "
+                    "LlmMetadata could not be read to carry it through the rebuild"}
+        meta = found[1]
+        if "tool_call_config" in meta.DESCRIPTOR.fields_by_name:
+            meta.ClearField("tool_call_config")
+        blob = meta.SerializeToString() + b"".join(
+            R.length_delimited(R.CALL_CONFIG_FIELD, p) for p in configs
+        )
+        binary = work / "llm_metadata_with_call_config.pb"
+        binary.write_bytes(blob)
+        packed_sections = copy.deepcopy(kept)
+        for s in packed_sections:
+            if s.get("section_type") == "LlmMetadata":
+                s["data_path"] = str(binary)
     added = []
     if payload is not None:
         # Named as `unpack` names it, so the round trip compares like with like.
@@ -129,7 +152,7 @@ def main(spec):
     built = copy.deepcopy(before)
     built["section"] = kept + added
     toml = work / "decision.toml"
-    R.write_toml(built, toml)
+    R.write_toml({**built, "section": packed_sections + added}, toml)
     rebuilt = work / Path(artifact).name
     lb.pack(str(toml), str(rebuilt))
     end = header_end(rebuilt)
@@ -141,6 +164,9 @@ def main(spec):
     after = R.load(after_dir / "model.toml")
     if R.comparable(after) != R.comparable(built):
         return {"written": False, "reason": "the rebuilt bundle unpacks to something else"}
+    if blob is not None and R.llm_metadata_bytes(rebuilt) != blob:
+        return {"written": False, "reason": "the rebuilt bundle's LlmMetadata is not the bytes "
+                "written with the tool_call_config it carried"}
     read = section_bytes(rebuilt, name)
     if read != ([] if payload is None else [payload]):
         return {"written": False, "reason": f"{len(read)} section(s) named {name} read back, "

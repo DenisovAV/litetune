@@ -16,7 +16,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pytest
@@ -29,7 +29,8 @@ from conftest import (
     run_compose_script,
 )
 
-from litetune import envs, models, onnx_convert, onnx_verify, template_checks
+from litetune import envs, metrics, models, onnx_convert, onnx_verify, template_checks
+from litetune import export as export_module
 from litetune.checks import Check, Outcome
 from litetune.cli import summarise_convert
 from litetune.events import Event, EventStream
@@ -164,6 +165,13 @@ class FakeToolchain:
     # the header reader raise that message, as the real one does on a wrong magic.
     repack_section_ends: list[int] | None = None
     repack_header_raises: str = ""
+    # Where a pristine artifact's LlmMetadata section lies in its bytes, for the
+    # header's offsets (`litertlm_peek`); `None` lists no such section. A bundle the
+    # fake `pack` wrote carries its own, after its TOML.
+    repack_metadata_span: tuple[int, int] | None = None
+    # `pack` drops the last byte of a binary LlmMetadata file, as a builder that
+    # re-serialized it without a field its proto lacks would.
+    repack_pack_drops_binary: bool = False
     bundle_header_end: int | None = None  # what the exporter fake writes at byte 24
     # What the exporter embeds as the bundle's template, and how a test changes it.
     embedded: dict[str, str | None] = field(default_factory=dict)
@@ -309,16 +317,19 @@ class FakeToolchain:
                 start_token=self.start_token_embedded,
                 metadata_extra=self.metadata_extra,
                 embedded_path=str(embedded),
+                pack_drops_binary=self.repack_pack_drops_binary,
             ),
             encoding="utf-8",
         )
         (shim / "litertlm_peek.py").write_text(
             f"SECTION_ENDS = {self.repack_section_ends!r}\n"
-            f"HEADER_RAISES = {self.repack_header_raises!r}\n" + FAKE_PEEK_HEADER,
+            f"HEADER_RAISES = {self.repack_header_raises!r}\n"
+            f"METADATA_SPAN = {self.repack_metadata_span!r}\n" + FAKE_PEEK_HEADER,
             encoding="utf-8",
         )
-        # The real layout constant (`litertlm_core.py`): where a bundle names its header's end.
-        (shim / "litertlm_core.py").write_text("HEADER_END_LOCATION_BYTE_OFFSET = 24\n")
+        # The real layout constant (`litertlm_core.py`): where a bundle names its header's end;
+        # and the one section type name the scripts look for.
+        (shim / "litertlm_core.py").write_text(FAKE_CORE)
         # The builder's own proto and protobuf's text format, which the script
         # imports to read the LlmMetadata text `unpack` wrote.
         for package, module, source in (
@@ -367,6 +378,7 @@ PACK_MISPLACES = {pack_misplaces}
 PACK_REWRITES_TEMPLATE = {pack_rewrites_template}
 START_TOKEN = {start_token!r}
 METADATA_EXTRA = {metadata_extra!r}
+PACK_DROPS_BINARY = {pack_drops_binary}
 EMBEDDED = json.loads(Path({embedded_path!r}).read_text(encoding="utf-8"))
 # The LlmMetadata text of each bundle `pack` wrote, by path: kept beside the
 # fake rather than inside the bundle, so that a bundle's size stays the
@@ -399,8 +411,18 @@ def _contents_of(bundle_path):
         # A pristine artifact from the export fake: its template is the one the
         # exporter fake embedded.
         return DEFAULT_TOML, _metadata_text(EMBEDDED.get(os.path.abspath(bundle_path)))
-    toml = raw[len(MAGIC):].rstrip(b"\\0").decode("utf-8")
+    toml = raw[len(MAGIC):].split(b"\\0", 1)[0].decode("utf-8")
     return toml, _packed().get(os.path.abspath(bundle_path), "")
+
+
+def _text_of(raw):
+    # What `unpack` writes for LlmMetadata bytes: the fields field 1 carries, as text.
+    # Any other field is one this proto does not know, which text cannot say.
+    from google.protobuf import text_format
+    from litert_lm_builder.runtime.proto import llm_metadata_pb2
+    message = llm_metadata_pb2.LlmMetadata()
+    message.ParseFromString(raw)
+    return text_format.MessageToString(message)
 
 
 def unpack(litertlm_path, output_dir, jinja_prompt_template_path=None):
@@ -437,12 +459,18 @@ def pack(toml_path, output_path, jinja_prompt_template_path=None):
     metadata = []
     # Resolve and open every data_path as the real builder does; a relative
     # path the caller forgot to absolutize fails here, not silently.
+    binary = []
     def resolve(m):
         raw = m.group(2)
         path = Path(raw) if os.path.isabs(raw) else toml_path.parent / raw
         with open(path, "rb") as handle:
             if os.path.basename(raw) == METADATA:
                 metadata.append(handle.read())
+            elif os.path.basename(raw).endswith(".pb"):
+                # A binary LlmMetadata, copied as it is, as the real builder does when
+                # nothing overrides it; its section is named as `unpack` names it.
+                binary.append(handle.read())
+                return m.group(1) + METADATA + m.group(3)
         return m.group(1) + os.path.basename(raw) + m.group(3)
     toml = re.sub(r'(data_path\\s*=\\s*")([^"]+)(")', resolve, toml)
     toml = _regenerate_system(toml)
@@ -457,6 +485,12 @@ def pack(toml_path, output_path, jinja_prompt_template_path=None):
             lines[idx:idx + 1] = [lines[idx], "additional_metadata = [", act[0], "]"]
             toml = "\\n".join(lines)
     body = MAGIC + toml.encode("utf-8")
+    raw = None
+    if binary:
+        # Only a binary section's bytes are kept in the file: no check reads a text
+        # one's, and the bundle keeps the exporter fake's size.
+        raw = binary[0][:-1] if PACK_DROPS_BINARY else binary[0]
+        metadata = [_text_of(raw).encode("utf-8")]
     if metadata:
         packed = _packed()
         text = metadata[0].decode("utf-8")
@@ -464,6 +498,9 @@ def pack(toml_path, output_path, jinja_prompt_template_path=None):
             _metadata_text("rewritten") if PACK_REWRITES_TEMPLATE else text
         )
         Path(PACKED).write_text(json.dumps(packed), encoding="utf-8")
+    if raw is not None:
+        # The section's bytes after the TOML and their length, for the header to find.
+        body += b"\\0" + len(raw).to_bytes(4, "little") + raw
     target = Path(output_path)
     original = target.parent.parent / target.name
     size = original.stat().st_size if original.exists() else len(body)
@@ -500,38 +537,81 @@ data_path = "embedder.tflite"
 FAKE_PEEK_HEADER = """
 import os
 
+# A section type this fake names (`FAKE_CORE`), and one it does not.
+LLM_METADATA, OTHER = 1, 0
+
 
 class _Section:
-    def __init__(self, end):
+    def __init__(self, end, begin=0, kind=OTHER):
         self.end = end
+        self.begin = begin
+        self.kind = kind
 
     def EndOffset(self):
         return self.end
 
+    def BeginOffset(self):
+        return self.begin
+
+    def DataType(self):
+        return self.kind
+
 
 class _Sections:
-    def __init__(self, ends):
-        self.ends = ends
+    def __init__(self, sections):
+        self.sections = sections
 
     def ObjectsLength(self):
-        return len(self.ends)
+        return len(self.sections)
 
     def Objects(self, index):
-        return _Section(self.ends[index])
+        return self.sections[index]
 
 
 class _Header:
-    def __init__(self, ends):
-        self.ends = ends
+    def __init__(self, sections):
+        self.sections = sections
 
     def SectionMetadata(self):
-        return _Sections(self.ends)
+        return _Sections(self.sections)
+
+
+def _metadata_span(path):
+    # A bundle the fake `pack` wrote keeps a binary LlmMetadata after its TOML, behind
+    # its length; a pristine one is given its span by the test.
+    with open(path, "rb") as handle:
+        raw = handle.read()
+    if not raw.startswith(b"LITERTLM"):
+        return METADATA_SPAN
+    cut = raw.find(b"\\0")
+    if cut < 0 or not any(raw[cut + 1 : cut + 5]):
+        return None
+    begin = cut + 5
+    return begin, begin + int.from_bytes(raw[cut + 1 : cut + 5], "little")
 
 
 def read_litertlm_header(path, output_stream):
     if HEADER_RAISES:
         raise ValueError(HEADER_RAISES)
-    return _Header(SECTION_ENDS if SECTION_ENDS is not None else [os.path.getsize(path)])
+    ends = SECTION_ENDS if SECTION_ENDS is not None else [os.path.getsize(path)]
+    sections = [_Section(end) for end in ends]
+    span = _metadata_span(path)
+    if span is not None:
+        sections.append(_Section(span[1], span[0], LLM_METADATA))
+    return _Header(sections)
+"""
+
+# `litertlm_core`, as far as the scripts read it: where a bundle names its header's end
+# (the real layout constant), and the name of the one section type this fake's header
+# gives a number (`FAKE_PEEK_HEADER`); any other number is one it does not name.
+FAKE_CORE = """
+HEADER_END_LOCATION_BYTE_OFFSET = 24
+
+
+def any_section_data_type_to_string(kind):
+    if kind == 1:
+        return "LlmMetadataProto"
+    raise ValueError(kind)
 """
 
 
@@ -608,6 +688,8 @@ class _Message:
     def __getattr__(self, name):
         if name.startswith("__"):
             raise AttributeError(name)
+        if name == "stop_tokens":
+            return _Repeated(self, name)
         value = self.fields.get(name)
         if isinstance(value, dict):
             return _Message(value, self, name)
@@ -637,8 +719,43 @@ class _Message:
             parent.SetInParent()
 
 
+class _Repeated:
+    # A repeated message field over a list in its owner's dict, created on the first add.
+    def __init__(self, owner, name):
+        self.owner = owner
+        self.name = name
+
+    def __iter__(self):
+        return iter([_Message(item) for item in self.owner.fields.get(self.name, [])])
+
+    def add(self, **fields):
+        self.owner.fields.setdefault(self.name, []).append(dict(fields))
+
+
 class LlmMetadata(_Message):
-    pass
+    # Its fields as JSON in one length-delimited field 1: bytes a protobuf reader
+    # walks as a message, and any field appended after them one it does not know.
+    def SerializeToString(self):
+        data = json.dumps(self.fields).encode("utf-8")
+        size, length = len(data), bytearray()
+        while True:
+            low, size = size & 0x7F, size >> 7
+            length.append(low | (0x80 if size else 0))
+            if not size:
+                break
+        return b"\\x0a" + bytes(length) + data
+
+    def ParseFromString(self, raw):
+        size, shift, pos = 0, 0, 1
+        while True:
+            byte = raw[pos]
+            pos += 1
+            size |= (byte & 0x7F) << shift
+            shift += 7
+            if not byte & 0x80:
+                break
+        self.fields.clear()
+        self.fields.update(json.loads(raw[pos:pos + size].decode("utf-8")))
 """
 
 FAKE_TEXT_FORMAT = """
@@ -1617,7 +1734,7 @@ def _toml_in(artifact: Path) -> str:
     from a file the fake `pack` wrote -- so only after the original was replaced."""
     raw = artifact.read_bytes()
     assert raw.startswith(b"LITERTLM"), "not a repacked fake bundle: was the original replaced?"
-    return raw[len(b"LITERTLM") :].rstrip(b"\0").decode("utf-8")
+    return raw[len(b"LITERTLM") :].split(b"\0", 1)[0].decode("utf-8")
 
 
 def _toml_loads(text: str):
@@ -4390,3 +4507,287 @@ def test_a_rebuild_that_changes_more_than_the_type_is_refused(toolchain, tmp_pat
     assert repack.declared is None
     assert "LlmMetadata beyond its model type" in (repack.note or "")
     assert repack.model_type == "generic_model"
+
+
+# -- a tool_call_config, for Qwen 3.5 ---------------------------------------------------
+
+
+QWEN35_CONFIG = metrics.tool_call_config_bytes(metrics.QWEN35_CALLS)
+
+
+def _field15(payload: bytes) -> bytes:
+    return metrics._length_delimited(15, payload)
+
+
+def _with_metadata(toolchain, tmp_path, suffix: bytes = b"") -> Path:
+    """A pristine artifact whose LlmMetadata section holds the fake proto's bytes for
+    the exporter's (empty) metadata and then `suffix`, where its header says."""
+    raw = b"\x0a\x02{}" + suffix
+    artifact = _artifact(tmp_path)
+    data = bytearray(artifact.read_bytes())
+    data[64 : 64 + len(raw)] = raw
+    artifact.write_bytes(bytes(data))
+    toolchain.repack_metadata_span = (64, 64 + len(raw))
+    return artifact
+
+
+def _section_bytes(artifact: Path) -> bytes:
+    """A repacked fake bundle's LlmMetadata bytes: after its TOML, behind their length."""
+    raw = artifact.read_bytes()
+    assert raw.startswith(b"LITERTLM"), "not a repacked fake bundle"
+    cut = raw.index(b"\0")
+    size = int.from_bytes(raw[cut + 1 : cut + 5], "little")
+    return raw[cut + 5 : cut + 5 + size]
+
+
+def test_the_repack_writes_the_call_config_into_a_bundle_without_one(toolchain, tmp_path):
+    from litetune.export import repack_bundle
+
+    artifact = _with_metadata(toolchain, tmp_path)
+
+    repack = repack_bundle(artifact, _fake_env(toolchain, tmp_path), call_config=QWEN35_CONFIG)
+
+    assert repack.call_config is True, (repack.note, repack.call_config_note)
+    assert repack.call_config_note is None
+    assert repack.declared is not None
+    assert _section_bytes(artifact) == b"\x0a\x02{}" + _field15(QWEN35_CONFIG)
+
+
+def test_a_bundle_carrying_the_config_gets_it_again_in_a_rebuild(toolchain, tmp_path):
+    """A rebuild through `unpack` would drop it, so the one made for the GPU key writes it."""
+    from litetune.export import repack_bundle
+
+    artifact = _with_metadata(toolchain, tmp_path, _field15(QWEN35_CONFIG))
+
+    repack = repack_bundle(artifact, _fake_env(toolchain, tmp_path), call_config=QWEN35_CONFIG)
+
+    assert repack.call_config is True, repack.note
+    assert repack.declared == export_module.GPU_ACTIVATION
+    assert _section_bytes(artifact) == b"\x0a\x02{}" + _field15(QWEN35_CONFIG)
+
+
+def test_a_bundle_carrying_the_config_and_the_key_is_left_as_written(toolchain, tmp_path):
+    from litetune.export import repack_bundle
+
+    toolchain.repack_toml = FAKE_TOML.replace(
+        'model_type = "prefill_decode"\n',
+        'model_type = "prefill_decode"\nprefer_activation_type = "fp32"\n',
+    )
+    artifact = _with_metadata(toolchain, tmp_path, _field15(QWEN35_CONFIG))
+    before = artifact.read_bytes()
+
+    repack = repack_bundle(artifact, _fake_env(toolchain, tmp_path), call_config=QWEN35_CONFIG)
+
+    assert repack.call_config is True
+    assert "left as written" in (repack.note or "")
+    assert artifact.read_bytes() == before
+
+
+def test_a_bundle_missing_only_the_config_is_rebuilt_for_it(toolchain, tmp_path):
+    from litetune.export import repack_bundle
+
+    toolchain.repack_toml = FAKE_TOML.replace(
+        'model_type = "prefill_decode"\n',
+        'model_type = "prefill_decode"\nprefer_activation_type = "fp32"\n',
+    )
+    artifact = _with_metadata(toolchain, tmp_path)
+
+    repack = repack_bundle(artifact, _fake_env(toolchain, tmp_path), call_config=QWEN35_CONFIG)
+
+    assert repack.call_config is True, repack.note
+    assert repack.declared == "fp32"
+    assert _section_bytes(artifact).endswith(_field15(QWEN35_CONFIG))
+
+
+def test_a_bundle_carrying_another_config_is_not_rebuilt(toolchain, tmp_path):
+    from litetune.export import repack_bundle
+
+    other = metrics.tool_call_config_bytes(replace(metrics.QWEN35_CALLS, end="</call>"))
+    artifact = _with_metadata(toolchain, tmp_path, _field15(other))
+    before = artifact.read_bytes()
+
+    repack = repack_bundle(artifact, _fake_env(toolchain, tmp_path), call_config=QWEN35_CONFIG)
+
+    assert repack.call_config is False
+    assert "another tool_call_config" in (repack.call_config_note or "")
+    assert "cannot be carried through a rebuild" in (repack.note or "")
+    assert repack.declared is None
+    assert artifact.read_bytes() == before
+
+
+def test_a_rebuild_that_does_not_keep_the_bytes_is_refused(toolchain, tmp_path):
+    """The check reads the section's bytes, where the builder's text cannot look."""
+    from litetune.export import repack_bundle
+
+    toolchain.repack_pack_drops_binary = True
+    artifact = _with_metadata(toolchain, tmp_path)
+    before = artifact.read_bytes()
+
+    repack = repack_bundle(artifact, _fake_env(toolchain, tmp_path), call_config=QWEN35_CONFIG)
+
+    assert repack.call_config is False
+    assert "not the bytes written" in (repack.note or "")
+    assert "did not finish" in (repack.call_config_note or "")
+    assert artifact.read_bytes() == before
+
+
+def test_a_bundle_whose_header_lists_no_metadata_says_so(toolchain, tmp_path):
+    from litetune.export import repack_bundle
+
+    artifact = _artifact(tmp_path)
+
+    repack = repack_bundle(artifact, _fake_env(toolchain, tmp_path), call_config=QWEN35_CONFIG)
+
+    assert repack.call_config is False
+    assert repack.call_config_note == "the bundle has no single LlmMetadata section"
+
+
+def test_a_type_and_a_config_are_written_in_one_rebuild(toolchain, tmp_path):
+    from litetune.export import repack_bundle
+
+    toolchain.metadata_extra = GENERIC_MODEL
+    artifact = _with_metadata(toolchain, tmp_path)
+
+    repack = repack_bundle(
+        artifact, _fake_env(toolchain, tmp_path), model_type="lfm2", call_config=QWEN35_CONFIG
+    )
+
+    assert repack.model_type == "lfm2", repack.note
+    assert repack.call_config is True
+    raw = _section_bytes(artifact)
+    assert raw.endswith(_field15(QWEN35_CONFIG))
+    assert b'"lfm2"' in raw and b"generic_model" not in raw
+
+
+def test_the_repack_asks_for_no_config_where_none_is_given(toolchain, tmp_path):
+    from litetune.export import repack_bundle
+
+    artifact = _with_metadata(toolchain, tmp_path)
+
+    repack = repack_bundle(artifact, _fake_env(toolchain, tmp_path))
+
+    assert repack.call_config is None
+    assert repack.declared is not None
+
+
+def _qwen35_export(toolchain, qwen_request, recipes=("dynamic_wi8_afp32",)):
+    toolchain.chat_template = (
+        Path(__file__).parent / "fixtures" / "qwen3.5-0.8b-2fc0636.chat_template.jinja"
+    ).read_text(encoding="utf-8")
+    toolchain.special_tokens = {"eos_token": "<|im_end|>", "pad_token": "<|endoftext|>"}
+    # What the pinned exporter writes for Qwen 3.5: generic_model, no field set.
+    toolchain.metadata_extra = toolchain.metadata_extra or GENERIC_MODEL
+    (result,) = [run_export(qwen_request(model="Qwen/Qwen3.5-0.8B", recipes=recipes))]
+    return result
+
+
+def test_a_qwen35_export_carries_the_call_config(toolchain, qwen_request, tmp_path):
+    toolchain.repack_metadata_span = (0, 16)
+
+    result = _qwen35_export(toolchain, qwen_request)
+
+    (export_,) = result.exports
+    assert export_.check.outcome is Outcome.PASSED, export_.check.detail
+    plan = qwen_request(model="Qwen/Qwen3.5-0.8B").plan
+    assert any("tool_call_config is written after the export" in n for n in plan.notes)
+
+
+def test_a_qwen35_bundle_left_without_the_config_is_refused(toolchain, qwen_request, tmp_path):
+    """Not a limitation, as a missing GPU key is: its runtime would hand every call back
+    as text."""
+    result = _qwen35_export(toolchain, qwen_request)
+
+    (export_,) = result.exports
+    assert export_.check.outcome is Outcome.FAILED
+    assert "does not carry the tool_call_config qwen-3.5 needs" in export_.check.detail
+    assert "no single LlmMetadata section" in export_.check.detail
+    assert export_.check.observed["call_config"] is False
+
+
+def test_a_qwen35_export_whose_repack_crashed_is_refused(toolchain, qwen_request, tmp_path):
+    """No reading at all is not a config carried."""
+    toolchain.repack_script_returncode = 1
+
+    result = _qwen35_export(toolchain, qwen_request)
+
+    (export_,) = result.exports
+    assert export_.check.outcome is Outcome.FAILED
+    assert "does not carry the tool_call_config" in export_.check.detail
+    assert "exited 1" in export_.check.detail
+    assert export_.check.observed["call_config"] is None
+
+
+def test_a_qwen35_bundle_typed_otherwise_is_refused(toolchain, qwen_request, tmp_path):
+    """LiteRT-LM reads the config only in a bundle typed generic_model."""
+    toolchain.repack_metadata_span = (0, 16)
+    toolchain.metadata_extra = 'llm_model_type: {"qwen3": {}}\n'
+
+    result = _qwen35_export(toolchain, qwen_request)
+
+    (export_,) = result.exports
+    assert export_.check.outcome is Outcome.FAILED
+    assert "is typed qwen3 where qwen-3.5 needs generic_model" in export_.check.detail
+
+
+@pytest.mark.parametrize(
+    ("written", "carried"),
+    [
+        ("", ["<|im_end|>"]),
+        ('stop_tokens: [{"token_ids": {"ids": [7]}}]\n', ["<|im_end|>"]),
+        ('stop_tokens: [{"token_str": "<|im_end|>"}]\n', ["<|im_end|>"]),
+    ],
+)
+def test_the_repack_names_the_familys_stop_tokens(written, carried, toolchain, tmp_path):
+    from litetune.export import repack_bundle
+
+    toolchain.metadata_extra = GENERIC_MODEL + written
+    artifact = _with_metadata(toolchain, tmp_path)
+
+    repack = repack_bundle(
+        artifact,
+        _fake_env(toolchain, tmp_path),
+        call_config=QWEN35_CONFIG,
+        stop_tokens=("<|im_end|>",),
+    )
+
+    assert list(repack.stop_tokens or ()) == carried, repack.note
+    assert repack.call_config is True
+    raw = _section_bytes(artifact)
+    assert raw.count(b"<|im_end|>") == 1
+    if "ids" in written:
+        assert b'"ids": [7]' in raw
+
+
+def test_the_repack_reads_no_stop_tokens_where_none_are_asked(toolchain, tmp_path):
+    from litetune.export import repack_bundle
+
+    repack = repack_bundle(_with_metadata(toolchain, tmp_path), _fake_env(toolchain, tmp_path))
+
+    assert repack.stop_tokens is None
+
+
+def test_a_qwen35_bundle_names_im_end_as_a_stop_token(toolchain, qwen_request, tmp_path):
+    toolchain.repack_metadata_span = (0, 16)
+
+    (export_,) = _qwen35_export(toolchain, qwen_request).exports
+
+    assert export_.check.outcome is Outcome.PASSED, export_.check.detail
+
+
+def test_a_qwen35_bundle_whose_stop_token_was_not_written_is_refused(
+    toolchain, qwen_request, tmp_path, monkeypatch
+):
+    from litetune import export as export_module
+
+    real = export_module.repack_bundle
+
+    def without_stops(*args, **kwargs):
+        return replace(real(*args, **kwargs), stop_tokens=())
+
+    monkeypatch.setattr(export_module, "repack_bundle", without_stops)
+    toolchain.repack_metadata_span = (0, 16)
+
+    (export_,) = _qwen35_export(toolchain, qwen_request).exports
+
+    assert export_.check.outcome is Outcome.FAILED
+    assert "does not name <|im_end|> as a stop token" in export_.check.detail

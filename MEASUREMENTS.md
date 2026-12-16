@@ -3070,6 +3070,72 @@ every other tuned reply.
   filter off. The run with that fix did not finish within four hours on 64 vCPUs (the
   untuned model reasons through its 256-token budget on both sides) and was stopped.
 
+## Qwen3.5 through the runtime's tool path
+
+`Qwen/Qwen3.5-0.8B` at `2fc0636`, LoRA-tuned on the task and split of
+[Gemma 4 above](#gemma-4-e2b-through-the-runtimes-tool-path): the 6434 single-call rows
+of `google/mobile-actions`, 5794 trained and 640 held out (the same rows), the
+dataset's seven declarations, `runtime_rendered`, `tune --method lora --dtype bfloat16
+--max-seq-length 1280` with everything else default (one epoch, 725 steps, final loss
+0.0067, on one A100). Each call was trained as `<tool_call>`, `<function=NAME>`, one
+`<parameter=KEY>` per argument, `</function>`, `</tool_call>`, a line each, ended by
+`<|im_end|>`. The bundles are typed `generic_model` and carry LiteRT-LM's own Qwen 3.5
+`tool_call_config`, which `convert litertlm` writes into the metadata, `<|im_end|>`
+among their stop tokens, and LiteRT-LM's Qwen 3.5 template with litetune's edits. Every
+verify asked the runtime as an application does, `create_conversation(tools=...)`, and
+scored the calls it returned, on a 64-vCPU CPU, against the float checkpoint in
+transformers on the same CPU; the held-out rows were split into shards run at once and
+merged. One run per row, 2026-12-15, LiteRT-LM 0.20.0. The declarations reached both
+sides with every mapping sorted by key, as this reader then handed them; it now keeps
+them in the order written, which these runs did not measure.
+
+| candidate | exact match | tool name | cost against its reference |
+|---|---|---|---|
+| Float reference, tuned | 0.9219 ±0.0208 | 0.9969 | |
+| `dynamic_wi8_afp32` | 0.9203 ±0.0210 | 0.9969 | +0.0016 ±0.0068 *(unresolved, 5 discordant)* |
+| `weight_only_wf16_afp32` | 0.9219 ±0.0208 | 0.9969 | 0.0000 *(no discordant row)* |
+| float32 `.litertlm` (`none`) | 0.9219 ±0.0208 | 0.9969 | 0.0000 *(no discordant row)* |
+| Float reference, untuned base | 0.7406 ±0.0340 | 0.9484 | |
+| base `dynamic_wi8_afp32` | 0.7906 ±0.0315 | 0.9922 | **−0.0500** ±0.0194 *(resolved, 40 discordant)* |
+
+The rendering check found identical token ids on all 640 prompts in every run above,
+declarations included, and the runtime's prefill count equal to the reference's on
+every prompt it sampled. The runtime refused no reply, and read one call from every
+tuned reply.
+
+### What the run established
+
+- **fp16 and float32 are the model.** The fp16 and float32 bundles gave the reference's
+  verdict on all 640 rows, and int8 is within noise.
+- **The reference has to stop where the bundle stops.** Qwen3.5-0.8B's checkpoint ends
+  at `<|endoftext|>`, while its template ends every turn at `<|im_end|>`, where the bundle
+  stops. As first run, the float reference generated on past `<|im_end|>` into further
+  turns on 40 of 640 rows, was scored on the last of them, and read 0.8641, under its own
+  bundles. `verify`'s reference now also stops at the stop tokens the family's bundle
+  carries. The reference rows above are the same generations ended at their first
+  `<|im_end|>`, which is what a greedy reference stopping there generates; scored again by
+  `verify`'s rule, the texts as run give back the verdicts the runs recorded on 640 of 640
+  rows.
+- **No grammar.** A `generic_model` bundle's reader builds no constraint, and `verify`
+  reports the grammar-on mode as not measured, with why. On the tuned int8 bundle, 40
+  held-out prompts, the calls with constrained decoding off and on were identical on 40
+  of 40.
+- **The untuned model's int8 bundle scored above its float reference**, by a resolved
+  0.05; the bundle was right on 36 of the 40 rows where the two differed. Tuning took the
+  float model from 0.7406 to 0.9219.
+- **The block-32 int4 bundle does not open on the CPU.** LiteRT-LM 0.20.0 refuses it at
+  engine creation ("Failed to allocate tensors"): XNNPACK reports a quantization scale of
+  0 in two int4 weights and does not prepare the node. The same holds rounded to nearest
+  rather than by GPTQ, and with the embedding table at int8; the channelwise
+  `dynamic_wi4_afp32` opens and answers. Which weights those are was not established.
+
+### Limitations carried by these numbers
+
+- One run, one dataset, one seed; Qwen3.5-0.8B only. Qwen3.5-2B ships the 0.8B's chat
+  template byte for byte, and no run of it was made.
+- Every argument in the dataset is a string, so no number went through the runtime here.
+- The declarations were sorted by key on both sides (above).
+
 ## Structured output: JSON by a schema
 
 Amazon MASSIVE 1.1, en-US (CC BY 4.0): each utterance becomes a row whose

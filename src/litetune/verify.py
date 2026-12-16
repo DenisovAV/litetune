@@ -561,7 +561,7 @@ def _one_call(calls: Sequence[ToolCall] | None) -> ToolCall | None:
 
 
 def _reference_on_the_tool_path(
-    texts: Sequence[str], reference: str
+    texts: Sequence[str], reference: str, tools: Sequence[Any] | None = None
 ) -> list[list[ToolCall] | None]:
     """The reference's texts read as the runtime reads a reply (`runtime_calls`).
 
@@ -569,10 +569,12 @@ def _reference_on_the_tool_path(
     so its text is read by the rule the runtime reads the candidate's with:
     only between the call markers of the reference's family, each block one
     whole call. Read any other way, the difference between the two readings
-    would be reported as conversion cost.
+    would be reported as conversion cost. `tools` are the declarations the
+    candidate's conversations were opened with, by which a format that types a
+    value by them (`regex`) reads one.
     """
     wire = wire_format_for(reference).name
-    return [runtime_calls(strip_reasoning(text), wire) for text in texts]
+    return [runtime_calls(strip_reasoning(text), wire, tools) for text in texts]
 
 
 def _unanswered(rows: list[ToolPathRow], indices: list[int]) -> dict[str, Any]:
@@ -1015,6 +1017,8 @@ def _candidate_backend(
                 if rules is not None
                 else None
             ),
+            call_config=rules.bundle_call_config if rules is not None else None,
+            engine_per_prompt_reason=rules.engine_per_prompt_reason if rules else "",
         )
     return LiteRtLmBackend(
         model=request.model,
@@ -1174,6 +1178,7 @@ def build_backends(
     """
     chosen, _ = _tool_path_reason(request, declarations)
     rendered = declarations if chosen else None
+    _, rules = _model_rules(request)
     if request.backend == "npu":
         return _npu_backends(request, rendered)
     if onnx_convert.is_onnx_folder(Path(request.model)):
@@ -1196,6 +1201,7 @@ def build_backends(
             env=reference_env,
             declared_prompt_mode=request.prompt_mode,
             declarations=rendered,
+            stop_tokens=rules.bundle_stop_tokens if rules is not None else (),
             images=pictures.images if pictures is not None else None,
             template=template,
             vision_tokens=pictures.vision_tokens if pictures is not None else None,
@@ -1266,6 +1272,7 @@ def _limit_phone_left(run: Any, candidate: GenerationBackend) -> None:
 def _npu_backends(request: VerifyRequest, declarations: list | None) -> BackendPair:
     """The phone's NPU as the candidate and the rendering check's runtime side, both from one
     run on the phone (`llm_npu_verify.PhoneGeneration`); the reference as on every path."""
+    _, _npu_rules = _model_rules(request)
     bundle = llm_npu.npu_bundle(Path(request.model))
     if bundle is None:
         raise ValueError(f"{request.model} is not a file `convert litertlm --npu` wrote")
@@ -1295,6 +1302,7 @@ def _npu_backends(request: VerifyRequest, declarations: list | None) -> BackendP
             env=envs.TRAIN,
             declared_prompt_mode=request.prompt_mode,
             declarations=declarations,
+            stop_tokens=_npu_rules.bundle_stop_tokens if _npu_rules is not None else (),
         ),
         rendering=llm_npu_verify.NpuRenderingProbe(
             model=request.model,
@@ -3132,7 +3140,9 @@ def run_verify(
         if isinstance(pair.candidate, ToolPathBackend):
             check = divergence_check(
                 candidate,
-                _reference_on_the_tool_path(reference.texts, request.reference),
+                _reference_on_the_tool_path(
+                    reference.texts, request.reference, pair.candidate.declarations
+                ),
                 "the untuned base",
                 request.thresholds,
                 calls=[row.handed for row in pair.candidate.rows["unconstrained"]],
@@ -3181,15 +3191,17 @@ def run_verify(
                 "there is no text-to-text agreement to report. The scored comparison is between "
                 "the call the runtime returned and the call the reference's text parses to"
             )
-            read = _reference_on_the_tool_path(reference_texts, request.reference)
+            # `_score_tool_path` has refused any other backend by now.
+            assert isinstance(pair.candidate, ToolPathBackend)
+            read = _reference_on_the_tool_path(
+                reference_texts, request.reference, pair.candidate.declarations
+            )
             # Every target is a call here: a scorer that reads text is refused
             # on the tool path, and a string among them would fail alignment.
             reference_metrics = score_parsed(
                 [t for t in targets if isinstance(t, ToolCall)],
                 [_one_call(calls) for calls in read],
             )
-            # `_score_tool_path` has refused any other backend by now.
-            assert isinstance(pair.candidate, ToolPathBackend)
             tool_rows = pair.candidate.rows
 
             def rows_for() -> list[dict[str, Any]]:
@@ -3209,8 +3221,9 @@ def run_verify(
                 "several_calls": sum(1 for calls in read if calls is not None and len(calls) > 1),
                 "read_as": "the runtime reads a reply: between the call markers, by the "
                 "family's call syntax (one whole call to a block for fc, any number of calls, "
-                "in a list or one after another, for python), a block it cannot read refusing "
-                "the reply",
+                "in a list or one after another, for python, every match of the bundle's call "
+                "regex for regex, a value typed by the declarations), a block it cannot read "
+                "refusing the reply",
             }
         else:
             tool_path = None

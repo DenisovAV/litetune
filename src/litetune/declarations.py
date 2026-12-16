@@ -83,8 +83,9 @@ def read_declarations(path: Path, wire: str | None = None) -> tuple[list[Any], s
     own, which a string in them then cannot carry (`GEMMA4_DECLARATION_TEXT`), in
     place of FunctionGemma's (`DECLARATION_TEXT`), whose markers Gemma 4's
     template does not write; LFM2's the same (`LFM2_DECLARATION_TEXT`), and its
-    call parser reads a narrower name than FunctionGemma's (`_refuse_python_names`).
-    Qwen's (`qwen3`) are read as `_read_as_json` says: as given, not sorted.
+    call parser reads a narrower name than FunctionGemma's (`_refuse_python_names`);
+    Qwen 3.5's the same (`QWEN35_DECLARATION_TEXT`), kept as given rather than sorted. Qwen's
+    (`qwen3`) are read as `_read_as_json` says: as given, not sorted.
     """
     try:
         raw = Path(path).read_bytes()
@@ -119,18 +120,25 @@ def read_declarations(path: Path, wire: str | None = None) -> tuple[list[Any], s
     if wire == QWEN3_CALLS.name:
         return _read_as_json(parsed, Path(path))
     _check(parsed, Path(path))
-    ordered = _ordered(parsed)
+    # Qwen 3.5's are kept as given, as Qwen's are (`_read_as_json` says why): its
+    # templates write a mapping in the order they are handed it, the checkpoint's own
+    # through transformers' `tojson`, the bundle's through MiniJinja's order-preserving
+    # `tojson`.
+    ordered = parsed if wire in _AS_GIVEN else _ordered(parsed)
     _check_renderable(
         ordered, Path(path), _DECLARATION_TEXT_BY_FORMAT.get(wire or "", DECLARATION_TEXT)
     )
     if wire == "lfm2":
         _refuse_python_names(ordered, Path(path))
-        # LFM2's templates write each whole entry through `tojson`, not only its
+    if wire in ("lfm2", "qwen35"):
+        # These templates write each whole entry through `tojson`, not only its
         # `function`, so the rest of it is held to the same text.
         for entry in ordered:
             rest = {key: value for key, value in entry.items() if key != "function"}
             _refuse_control_text(
-                rest, f"{path}: tool {entry['function']['name']!r}", LFM2_DECLARATION_TEXT
+                rest,
+                f"{path}: tool {entry['function']['name']!r}",
+                _DECLARATION_TEXT_BY_FORMAT[wire],
             )
     try:
         return ordered, content_digest(ordered)
@@ -408,8 +416,8 @@ def _check_renderable(parsed: Any, path: Path, control: dict[str, str]) -> None:
     """Refuse what the runtime and the reference template render differently.
 
     Every rule is one measured difference, not a preference: see the module
-    docstring. Runs after `_ordered`, so a mapping here is already in the order
-    both renderers will be given.
+    docstring. Runs after `_ordered` where the family sorts, so a mapping here is
+    already in the order both renderers will be given.
     """
     for entry in parsed:
         function = entry["function"]
@@ -504,9 +512,33 @@ LFM2_DECLARATION_TEXT = {
     "<|tool_list_end|>": _AROUND_THE_LFM_LIST,
 }
 
+# The same for Qwen 3.5, whose chat templates -- the checkpoint's own and the one its
+# bundle carries (`models.QWEN35_CANONICAL_TEMPLATE`) -- write each declaration whole
+# through `tojson` on a line of its own between `<tools>` and `</tools>`, in the system
+# turn between `<|im_start|>` and `<|im_end|>`. Both of those are special tokens in
+# Qwen/Qwen3.5-0.8B's tokenizer_config.json at 2fc0636 (ids 248045 and 248046), so the
+# tokenizer reads each as the marker, not as text.
+_AROUND_THE_QWEN_TURN = (
+    "Qwen 3.5's chat templates write the declarations' system turn between `<|im_start|>` and "
+    "`<|im_end|>`, so the model would read a turn boundary there"
+)
+QWEN35_DECLARATION_TEXT = {
+    "<|im_start|>": _AROUND_THE_QWEN_TURN,
+    "<|im_end|>": _AROUND_THE_QWEN_TURN,
+    "</tools>": (
+        "Qwen 3.5's chat templates write the list of tools between `<tools>` and `</tools>`, so "
+        "the list would end there"
+    ),
+}
+
+# The call formats whose declarations reach both renderers in the order the file gives
+# them, not in `declared_order` (`read_declarations`).
+_AS_GIVEN = ("qwen35",)
+
 _DECLARATION_TEXT_BY_FORMAT = {
     "gemma4": GEMMA4_DECLARATION_TEXT,
     "lfm2": LFM2_DECLARATION_TEXT,
+    "qwen35": QWEN35_DECLARATION_TEXT,
 }
 
 
