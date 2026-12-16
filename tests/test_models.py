@@ -2226,8 +2226,7 @@ def test_gemma_3_records_no_tool_path_and_names_where_to_go_instead(model):
     assert wire.family == "gemma-3-text"
     assert wire.name is None
     assert "google/functiongemma-270m-it" in wire.reason
-    assert "Gemma 3 270M's own chat template" in wire.reason
-    assert "the 1B's template has not been read" in wire.reason
+    assert "Gemma 3's own chat template has no tool-call format" in wire.reason
     renders, reason = models.renders_declarations_for(model)
     assert renders is False
     assert "functiongemma" in reason
