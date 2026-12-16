@@ -47,15 +47,21 @@ No stage that builds an environment runs on an Intel Mac, a 32-bit Python, an
 ARM64 Python on Windows or musl Linux (Alpine). Why, the glibc and macOS minimums,
 Windows and the Python ceilings: [Install in detail][reference/install-in-detail].
 
-On Linux you also need
-`libvulkan1` —
-`litert-lm` `dlopen()`s a Vulkan-linked library even for the CPU backend, and
-without it every invocation, `--help` included, dies in under a second:
+On Linux some stages need system packages pip cannot install (Debian/Ubuntu names):
+
+| what you run | packages |
+|---|---|
+| `convert litertlm` or `verify` of a language model's `.litertlm` | `libvulkan1`: `litert-lm` `dlopen()`s a Vulkan-linked library even for the CPU backend, and without it every invocation, `--help` included, dies in under a second |
+| `convert litertlm --npu` for a Qualcomm SoC | `libc++1`, `libatomic1`, and `libvulkan1` for a language model |
+| a robot policy: `prepare`, `tune`, `convert onnx`, `verify` offline, and GR00T's `convert litertlm` | `ffmpeg` |
+| a robot policy: `verify` in LIBERO's simulator | `libegl1`, `libgl1`, `libosmesa6`, `libglib2.0-0`, `ffmpeg` |
 
 ```bash
-sudo apt-get install -y libvulkan1     # Debian/Ubuntu
+sudo apt-get install -y libvulkan1     # e.g. for a language model's .litertlm
 ```
 
+`tune` and `convert onnx` of a language model need none of these; `verify` of an ONNX folder
+for WebGPU needs a Vulkan driver that lists a GPU ([ONNX folders][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]).
 macOS needs nothing extra; Colab works out of the box.
 
 ## From your data to a shippable bundle
