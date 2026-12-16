@@ -915,7 +915,7 @@ with declarations and a call turn render as the checkpoint's own does
 """
 
 GEMMA4_TOOL_TEMPLATE = "litert-lm-v0.20.0-gemma4-e2b-e4b-litetune.jinja"
-"""LiteRT-LM v0.20.0's `models/gemma4/chat_template_e2b_e4b.jinja` with `CANONICAL_EDITS`' edit.
+"""LiteRT-LM v0.20.0's `models/gemma4/chat_template_e2b_e4b.jinja` with `CANONICAL_EDITS`' edits.
 
 What a bundle of a Gemma 4 E2B or E4B checkpoint trained with tool declarations
 carries (`ModelRules.tool_path_template`). The template the family's rule names
@@ -924,16 +924,18 @@ for every other Gemma 4 bundle, `chat_template.jinja` of
 writes `\n\n` between `<|turn>system\n` and the first declaration, where the
 checkpoint's own template -- the one training renders the prompt with --
 writes none; so a model trained on the one would be served the other. This
-one renders a prompt with declarations, and a call turn with string arguments, as
-the checkpoint's own does (tests/test_gemma4_tools.py, on google/gemma-4-E2B-it's
-template); a null argument in a conversation's history it writes `none`, where the
-checkpoint's writes `null`. The
-edit makes it print `bos_token` first, as the checkpoint's own does: without it
-the exporter writes no start token (it writes one where plain tokenization or the
-template puts the BOS first: `_tokenizer_prepends_bos`, litert-torch-nightly
-0.10.0.dev20260926), and the runtime then sent every prompt
+one renders a prompt with declarations, with or without a system message, and a
+call turn with string arguments, as the checkpoint's own does
+(tests/test_gemma4_tools.py, on google/gemma-4-E2B-it's template); a null argument
+in a conversation's history it writes `none`, where the checkpoint's writes `null`.
+The first edit makes it print `bos_token` first, as the checkpoint's own does:
+without it the exporter writes no start token (it writes one where plain
+tokenization or the template puts the BOS first: `_tokenizer_prepends_bos`,
+litert-torch-nightly 0.10.0.dev20260926), and the runtime then sent every prompt
 without the BOS the model was trained after (measured 2026-12-14: 587 tokens
-where the reference rendered 588, differing at position 0, on 640 of 640).
+where the reference rendered 588, differing at position 0, on 640 of 640). The
+second makes it write nothing between a system message and the first
+declaration, where LiteRT-LM's file writes `\n` and the checkpoint's own nothing.
 """
 
 BOLT_TOOL_TEMPLATE = "litert-lm-v0.20.0-gemma4-e2b-e4b-bolt-litetune.jinja"
@@ -946,9 +948,10 @@ recorded but a model message with text and tool calls, whose text it writes
 before the calls. LiteRT-LM's file renders as Bolt's on every case recorded but
 two: that turn, whose text it writes after the calls, and a system message
 followed by declarations, where it writes `\n` between them and Bolt's and
-Google's write nothing. The first edit is Gemma 4's, the bos_token; the other two
-make those turns Bolt's (tests/test_nemotron_bolt.py, on renderings of Bolt's
-template, `fixtures/nemotron-3.5-bolt-a72c56a.renderings.json`). As for
+Google's write nothing. The first two edits are Gemma 4's, the bos_token and no
+`\n` there; the third writes a model message's text before its calls, as Bolt's
+does (tests/test_nemotron_bolt.py, on renderings of Bolt's template,
+`fixtures/nemotron-3.5-bolt-a72c56a.renderings.json`). As for
 `GEMMA4_TOOL_TEMPLATE`, a null argument or response value in a conversation's
 history it writes `none`, where Bolt's writes `null`; no case recorded has one.
 """
@@ -993,7 +996,7 @@ CANONICAL_TEMPLATES = {
     LFM2_THINK_CANONICAL_TEMPLATE: (
         "9d092dae60d314328c065432b4ab48aeec154ba1bdce4478d5d12cb91695c05c"
     ),
-    GEMMA4_TOOL_TEMPLATE: "86010c51e376cf57c5c4d4f7383b048821ff119e086477f7bca0379eeb0590a2",
+    GEMMA4_TOOL_TEMPLATE: "c159efc75dd6a36b0298db251b8b76ad79a9ae7dad4c589847d44e991079afb6",
     QWEN25_TOOL_TEMPLATE: "b4a05ffe75395b05cd2c3e240507c1ac5ab7caf560daea4ab0ef7bc3fa9d1d28",
     BOLT_TOOL_TEMPLATE: "17774f52800fb3935ecbbb507d60089ac8fd4dbd42ccee655368b9d702b88f47",
 }
@@ -1137,6 +1140,8 @@ CANONICAL_EDITS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
     # the exporter writes the BOS as the bundle's start token only for a template
     # that prints one, and LiteRT-LM's own Gemma 4 metadata carries it
     # (`models/gemma4/LlmMetadataProto.pbtext` at v0.20.0, start_token id 2).
+    # And Gemma 4's own writes nothing between a system message and the first
+    # declaration, where LiteRT-LM's writes `\n`.
     GEMMA4_TOOL_TEMPLATE: (
         "5cdb725e75377d5781c44649fcf72da05c3b13eaeb1e559f66b4366042487b5d",
         (
@@ -1144,11 +1149,17 @@ CANONICAL_EDITS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
                 "{%- macro format_parameters(properties) -%}",
                 "{{- bos_token -}}\n{%- macro format_parameters(properties) -%}",
             ),
+            (
+                "    {%- if tools -%}\n        {{- '\\n' -}}\n",
+                "    {%- if tools -%}\n"
+                "        {%- if not is_first_system -%}\n"
+                "            {{- '\\n' -}}\n"
+                "        {%- endif -%}\n",
+            ),
         ),
     ),
-    # Gemma 4's edit, then two that render as Bolt's own template does, in three
-    # replacements: nothing between a system message and the first declaration,
-    # and a model message's text before its tool calls, which takes two -- one
+    # Gemma 4's two edits, then one that renders as Bolt's own template does, in
+    # two replacements: a model message's text before its tool calls -- one
     # writing it ahead of the calls, one no longer writing it after
     # (`BOLT_TOOL_TEMPLATE`).
     BOLT_TOOL_TEMPLATE: (
