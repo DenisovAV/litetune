@@ -1249,8 +1249,39 @@ def test_a_scorer_that_reads_text_is_refused_on_the_tool_path(tmp_path):
 
     result = run_verify(request, backends=BackendPair(candidate=candidate, reference=reference))
 
+    # The rows are calls, so the scorer they choose refuses exact-text before
+    # anything is built (`choose_scorer`).
     assert result.status is Status.FAILED_HARNESS
-    assert "--scorer tool-call" in json.dumps(result.manifest["checks"])
+    assert "these rows are scored by tool-call" in json.dumps(result.manifest["checks"])
+
+
+def test_string_targets_are_refused_on_the_tool_path(tmp_path):
+    """Rows whose targets are strings choose exact-text, and the tool path returns
+    calls: the two sides would not be one comparison, so it is refused before
+    anything generates."""
+    rows_ = [{"prompt": f"p{i}", "target": f"answer {i}"} for i in range(8)]
+    split = tmp_path / "heldout.jsonl"
+    split.write_text("\n".join(json.dumps(r) for r in rows_) + "\n", encoding="utf-8")
+    candidate = ToolPathBackend(
+        model=tmp_path / "m.litertlm", declarations=DECLS, env=CannedEnv(by_mode={})
+    )
+    reference = FakeBackend(
+        model="org/reference", texts=["x"], prompt_mode=PromptMode.RUNTIME_RENDERED
+    )
+    request = VerifyRequest(
+        model=tmp_path / "m.litertlm",
+        reference="org/reference",
+        data=split,
+        prompt_mode=PromptMode.RUNTIME_RENDERED,
+    )
+
+    result = run_verify(request, backends=BackendPair(candidate=candidate, reference=reference))
+
+    assert result.status is Status.FAILED_HARNESS
+    checks = json.dumps(result.manifest["checks"])
+    assert "scored by exact-text" in checks
+    assert "every labelled held-out target is a string" in checks
+    assert reference.prompts_seen == []
 
 
 def test_the_runtime_version_is_in_the_manifest(tmp_path):

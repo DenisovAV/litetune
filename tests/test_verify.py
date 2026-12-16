@@ -1026,7 +1026,9 @@ def test_an_unknown_scorer_is_refused_before_anything_runs():
         )
 
 
-def test_the_default_scorer_is_named_not_assumed():
+def test_an_unasked_scorer_is_left_for_the_rows_to_choose():
+    """No default: `run_verify` chooses from the rows (`choose_scorer`), and the
+    manifest names the one it chose and how (tests/test_scorer_choice.py)."""
     from litetune.verify import VerifyRequest
 
     request = VerifyRequest(
@@ -1034,7 +1036,7 @@ def test_the_default_scorer_is_named_not_assumed():
         reference="checkpoint",
         data=Path("held.jsonl"),
     )
-    assert request.scorer == "tool-call"
+    assert request.scorer is None
 
 
 # -- a trailing terminator is termination, not part of the answer ----------

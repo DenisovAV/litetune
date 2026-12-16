@@ -1943,6 +1943,7 @@ def test_too_few_training_rows_for_the_gated_k_is_refused_before_any_run(fake, t
         ({"calibration": Path("calibration.jsonl")}, "--calibration"),
         ({"float_twin": Path("twin.litertlm")}, "--float-twin"),
         ({"scorer": "exact-text"}, "--scorer"),
+        ({"scorer": "tool-call"}, "--scorer"),
         ({"engine_rows": 7}, "--engine-rows"),
     ],
 )

@@ -240,3 +240,24 @@ def test_verify_hands_a_vla_pair_to_vla_verify(tmp_path: Path, monkeypatch) -> N
     assert (request.model, request.reference) == (folder, policy)
     assert request.not_applicable == ()
     assert request.threads is None  # not given: vla_verify uses every CPU
+
+
+@pytest.mark.parametrize(
+    ("scorer", "chosen_by"), [(None, verify.BY_POLICY), ("action", verify.BY_FLAG)]
+)
+def test_a_vla_pair_is_scored_by_action_and_says_how_it_was_chosen(
+    tmp_path: Path, monkeypatch, scorer: str | None, chosen_by: str
+) -> None:
+    def fake(request: vla_verify.VlaVerifyRequest, events: Any) -> Any:
+        manifest = {"status": "inconclusive", "scorer": {"name": "action", "means": "m"}}
+        return SimpleNamespace(status=Status.INCONCLUSIVE, manifest=manifest)
+
+    monkeypatch.setattr(vla_verify, "run_vla_verify", fake)
+    request = verify.VerifyRequest(
+        model=_onnx_folder(tmp_path),
+        reference=str(_policy(tmp_path)),
+        data=_split(tmp_path),
+        scorer=scorer,
+    )
+    result = verify.run_verify(request)
+    assert result.manifest["scorer"] == {"name": "action", "means": "m", "chosen_by": chosen_by}

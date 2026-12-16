@@ -11,13 +11,13 @@ images, the robot's state and an instruction into actions.
 
 ## Text in, text out
 
-Any task shaped as prompt → completion works. What "correct" means is the one
-thing you choose: `--scorer tool-call` for function calling, where the operation
-name and every argument value must match, or `--scorer exact-text` where there
-is one right string; rows that give a schema choose `json-schema` themselves. The
-default is `tool-call`, so a text task passes `--scorer exact-text`: without it a
-string target never matches, on either side, and `verify` reports no conversion
-cost. Everything after scoring — the paired comparison, the
+Any task shaped as prompt → completion works. What "correct" means is chosen by
+your rows ([Data](data.md)): targets that are calls are scored `tool-call`, where
+the operation name and every argument value must match; targets that are strings
+are scored `exact-text`, where there is one right string; rows that give a schema
+are scored `json-schema`. `verify` names the scorer it chose and why. A file that
+mixes calls and strings is refused, and so is a `--scorer` the rows contradict,
+before anything runs. Everything after scoring — the paired comparison, the
 intervals, whether a difference resolves, the exit code — reads only whether
 each example was right, so it does not know or care which task you brought.
 The README's classifier, scored `exact-text`, is such a task
@@ -52,8 +52,8 @@ for any text task: litetune does not put the schema into it.
   `properties` lists them, so every row is spelled one way. `tune` records the
   schema's digest beside the checkpoint, and `verify` refuses held-out rows that
   give another schema.
-- **`verify`** scores the rows with `json-schema`, chosen by the rows, not by
-  `--scorer`. An answer is the generation with its turn markers off, and it has
+- **`verify`** scores the rows with `json-schema`, chosen by the rows; a text
+  `--scorer` is refused for them. An answer is the generation with its turn markers off, and it has
   to be one JSON value: a code fence or a sentence around it is not one.
   `exact_match` — the same value once keys are sorted and `1.0` reads as `1` —
   is what the paired comparison and the gates read; `schema_valid`,
@@ -337,8 +337,8 @@ tool the declarations do not offer, and a call in a row whose target is text.
 Marked calls in `runtime_rendered` for a local checkpoint whose `config.json`
 says `gemma3_text`, which is FunctionGemma and Gemma 3 alike: say which it is in
 its `litetune.json`. `verify` without `--declarations`
-for a `runtime_rendered` checkpoint that recorded some, and `--scorer
-exact-text` on the tool path. In `prerendered` the declarations file's bytes are
+for a `runtime_rendered` checkpoint that recorded some, and rows whose targets
+are strings on the tool path. In `prerendered` the declarations file's bytes are
 the record, so the file `tune` read has to reach `verify` and `bundle`
 unchanged. `prepare` without `--base-model` still renders FunctionGemma's
 format, and the report says that it assumed it.
@@ -647,9 +647,9 @@ litetune convert litertlm --model tuned --output-dir conv --recipe fp32 --recipe
 
 # 4. Compare with the float policy: actions offline on held-out episodes, then task
 #    success in LIBERO's simulator, paired episode by episode (Linux x86-64 only).
-litetune verify --model conv/int8 --reference tuned --data split/split.json --scorer action
+litetune verify --model conv/int8 --reference tuned --data split/split.json
 #    an ONNX folder the same way:  litetune verify --model onnx/int8 --reference tuned \
-#                                  --data split/split.json --scorer action
+#                                  --data split/split.json
 ```
 
 Before you start:
@@ -677,7 +677,7 @@ Before you start:
   snapshot, is refused; download a Hub policy into a directory of its own first
   ([A VLA policy](formats.md#a-vla-policy-convert-litertlm-and-convert-onnx)).
 
-`verify --scorer action` measures two things. Offline, the held-out episodes' frames go through
+`verify` scores a policy's export by `action`, which it chooses itself for a policy, and measures two things. Offline, the held-out episodes' frames go through
 the policy's own preprocessor and then through both sides with the same noise, and it reports
 mean and max |Δ| of the actions, per dimension, in normalised and in robot units, with an
 interval over episodes; this has no threshold. In closed loop, on a LIBERO split, it runs

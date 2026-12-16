@@ -52,6 +52,7 @@ from litetune.verify import (
     AUDIO_ENCODER_CPU,
     AUDIO_PREFILL_UNCHECKED,
     NPU_AUDIO,
+    SCORER_CHECK,
     AudioInputs,
     BackendPair,
     Status,
@@ -298,17 +299,19 @@ def test_a_reference_that_does_not_show_a_working_mask_fails_the_run(tmp_path, a
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "said"),
+    ("kwargs", "check", "said"),
     [
-        ({"scorer": "tool-call"}, "--scorer tool-call"),
-        ({"backend": "gpu"}, "--backend gpu"),
+        # Audio rows' targets are strings, so the scorer the rows choose refuses
+        # tool-call before the audio checks are reached (`choose_scorer`).
+        ({"scorer": "tool-call"}, SCORER_CHECK, "--scorer tool-call"),
+        ({"backend": "gpu"}, AUDIO_CHECK, "--backend gpu"),
     ],
 )
-def test_what_audio_cannot_be_measured_with_is_refused(tmp_path, kwargs, said):
+def test_what_audio_cannot_be_measured_with_is_refused(tmp_path, kwargs, check, said):
     pair = _pair()
     result = run_verify(_request(tmp_path, **kwargs), backends=pair)
     assert result.status is Status.FAILED_HARNESS
-    refused = _check(result, AUDIO_CHECK)
+    refused = _check(result, check)
     assert refused.outcome is Outcome.FAILED and said in refused.detail
     assert pair.candidate.prompts_seen == [] and pair.reference.prompts_seen == []
 

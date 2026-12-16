@@ -43,6 +43,7 @@ from litetune.rendering import (
 from litetune.verify import (
     PICTURE_THREADS,
     PICTURES_CHECK,
+    SCORER_CHECK,
     VISION_BACKEND_CHECK,
     BackendPair,
     PictureInputs,
@@ -174,9 +175,11 @@ def test_pictures_are_measured_with_what_the_checkpoint_recorded(tmp_path):
     ],
 )
 def test_what_pictures_cannot_be_measured_with_is_refused(tmp_path, kwargs, said):
+    # Picture rows' targets are strings, so the scorer the rows choose refuses
+    # tool-call before the picture checks are reached (`choose_scorer`).
     result = run_verify(_request(tmp_path, **kwargs), backends=_pair())
     assert result.status is Status.FAILED_HARNESS
-    refused = _check(result, PICTURES_CHECK)
+    refused = _check(result, SCORER_CHECK)
     assert refused.outcome is Outcome.FAILED and said in refused.detail
 
 

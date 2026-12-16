@@ -336,10 +336,9 @@ litetune bundle --output-dir bundle \
 ```
 litetune convert onnx --model ./tuned/model --train-metrics ./tuned/metrics.json \
                  --recipe fp16 --recipe int8 --output-dir ./onnx
-litetune verify --model ./onnx/cpu-int8 --reference ./tuned/model --data ./data/heldout.jsonl \
-                --scorer exact-text
+litetune verify --model ./onnx/cpu-int8 --reference ./tuned/model --data ./data/heldout.jsonl
 litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
-                --data ./data/heldout.jsonl --scorer exact-text --backend gpu
+                --data ./data/heldout.jsonl --backend gpu
 ```
 
 - **Writes** one folder per recipe and execution provider, `onnx/<provider>-<recipe>/`
@@ -738,7 +737,7 @@ litetune convert litertlm --model ./tuned/model --output-dir ./out --npu SM8750 
 
 ```
 litetune verify --model ./out/npu-SM8750/model.litertlm --reference ./tuned/model \
-  --data ./data/heldout.jsonl --scorer exact-text --backend npu
+  --data ./data/heldout.jsonl --backend npu
 ```
 
 The phone, the runner build and the clean-up are those of

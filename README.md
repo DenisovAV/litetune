@@ -110,8 +110,7 @@ litetune convert litertlm --model tuned/model --output-dir artifacts \
 # 4. Compare a converted model with the float model it came from.
 #    Take <name> from the path step 3 prints for that recipe.
 litetune verify --model artifacts/dynamic_wi8_afp32/<name>.litertlm \
-                --reference tuned/model --data data/heldout.jsonl \
-                --scorer exact-text
+                --reference tuned/model --data data/heldout.jsonl
 ```
 
 The same checkpoint as ONNX folders for onnxruntime-genai, one per execution
@@ -124,7 +123,7 @@ Windows, where `convert litertlm` of a language model does not run, this is the 
 litetune convert onnx --model tuned/model --train-metrics tuned/metrics.json \
                  --recipe fp32 --recipe int8 --output-dir onnx
 litetune verify --model onnx/cpu-int8 --reference tuned/model \
-                --data data/heldout.jsonl --scorer exact-text
+                --data data/heldout.jsonl
 ```
 
 The families it takes and what `verify` checks for a folder:

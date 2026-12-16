@@ -19,9 +19,9 @@ A bare string is the answer itself:
 ```
 
 These two shapes rather than a target plus a `--target-kind`, because those two could
-disagree and a shape cannot disagree with itself. Match it with `--scorer` when
-you get to `verify`: the default is `tool-call`, so string targets need
-`--scorer exact-text`.
+disagree and a shape cannot disagree with itself. `verify` reads the shape and
+chooses the scorer: `tool-call` for calls, `exact-text` for strings. A file of
+both shapes is refused, and so is a `--scorer` that contradicts the rows.
 
 A row that also gives a `schema` is the third shape: its `target` is a JSON
 value that schema accepts, and `verify` picks its scorer from the rows —
