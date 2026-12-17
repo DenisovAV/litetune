@@ -180,10 +180,33 @@ def test_a_link_at_the_record_is_refused_and_not_followed(tmp_path):
     victim.write_text("keep me", encoding="utf-8")
     (model.parent / litertlm_source.NAME).symlink_to(victim)
 
-    with pytest.raises(litertlm_source.NotOurs, match="link"):
+    with pytest.raises(litertlm_source.NotOurs, match="is a link"):
         litertlm_source.write(model, sha, litertlm_source.describe("org/base"))
     assert victim.read_text(encoding="utf-8") == "keep me"
     assert (model.parent / litertlm_source.NAME).is_symlink()
+
+
+def test_a_link_to_a_record_of_this_very_file_is_refused_too(tmp_path):
+    # Its target reads as ours; it is still not written through, nor replaced.
+    model, sha = _candidate(tmp_path, "org/base")
+    record = model.parent / litertlm_source.NAME
+    kept = tmp_path / "kept.json"
+    record.rename(kept)
+    record.symlink_to(kept)
+
+    with pytest.raises(litertlm_source.NotOurs, match="is a link"):
+        litertlm_source.write(model, sha, litertlm_source.describe("org/other"))
+    assert record.is_symlink()
+
+
+def test_a_file_naming_this_sha_without_the_schema_is_not_ours(tmp_path):
+    model, sha = _candidate(tmp_path, "org/base", record=False)
+    existing = model.parent / litertlm_source.NAME
+    existing.write_text(json.dumps({"sha256": sha, "mine": True}), encoding="utf-8")
+
+    with pytest.raises(litertlm_source.NotOurs):
+        litertlm_source.write(model, sha, litertlm_source.describe("org/base"))
+    assert json.loads(existing.read_text(encoding="utf-8"))["mine"] is True
 
 
 @pytest.mark.parametrize(
