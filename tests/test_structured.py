@@ -280,6 +280,24 @@ def test_other_scorers_keep_their_manifest_shape():
 # ---------------------------------------------------------------------------
 
 
+def test_a_schema_split_that_passes_every_check_ends_passed(tmp_path):
+    """With lengths counted, a schema split's outcome is that of the checks that apply."""
+    from test_prepare import FakeTokenCounter
+
+    data = write_rows(tmp_path / "raw.jsonl", [row(i) for i in range(40)])
+    result = prepare(
+        PrepareRequest(
+            data=data, output_dir=tmp_path / "out", context_length=512, tokens=FakeTokenCounter()
+        )
+    )
+
+    record = result.as_dict()
+    assert record["outcome"] == "passed"
+    assert {"name": SCOREABILITY_CHECK, "reason": NO_SCOREABILITY_FOR_SCHEMA} in record["checks"][
+        "skipped"
+    ]
+
+
 def test_prepare_renders_the_target_and_carries_the_schema_into_the_split(tmp_path):
     data = write_rows(tmp_path / "raw.jsonl", [row(i) for i in range(40)])
     result = prepare(PrepareRequest(data=data, output_dir=tmp_path / "out", context_length=512))
@@ -296,7 +314,6 @@ def test_prepare_renders_the_target_and_carries_the_schema_into_the_split(tmp_pa
     assert {"name": SCOREABILITY_CHECK, "reason": NO_SCOREABILITY_FOR_SCHEMA} in record["checks"][
         "skipped"
     ]
-    assert "json-schema" in NO_SCOREABILITY_FOR_SCHEMA
 
     first = json.loads((tmp_path / "out" / "heldout.jsonl").read_text().splitlines()[0])
     assert first["schema"] == SCHEMA

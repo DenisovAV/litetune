@@ -402,13 +402,15 @@ NO_SCOREABILITY_FOR_DECISIONS = (
 # as a check that could not run, which would end every text split
 # `could_not_check` (exit 4) however sound it is.
 NO_SCOREABILITY_FOR_STRINGS = (
-    "every target is a string: verify scores it by exact-text, the whole answer as one unit, "
-    "so there are no call arguments to profile"
+    "does not apply: every target is a string, which verify scores by exact-text as one whole "
+    "answer, so there are no call arguments to profile. Skipping it says nothing else about "
+    "the split"
 )
 
 NO_SCOREABILITY_FOR_SCHEMA = (
-    "every target is a JSON value its row's schema describes: verify scores it by json-schema, "
-    "whole and field by field, so there are no call arguments to profile"
+    "does not apply: every target is a JSON value its row's schema describes, which verify "
+    "scores by json-schema, whole and field by field, so there are no call arguments to "
+    "profile. Skipping it says nothing else about the split"
 )
 
 
@@ -1436,6 +1438,19 @@ def _rows_from(
         raise PrepareError(
             f"{path}:{other.lineno}: no 'schema', beside rows that give one. A split is one "
             "task; every row of a structured-output split gives the same schema"
+        )
+    # Calls and strings in one file are two tasks as well, and `verify` refuses
+    # such held-out rows whatever --scorer says (`verify.choose_scorer`). Refused
+    # here, with the same words, before anyone trains on them.
+    calls = [row for row in rows if isinstance(row.target, ToolCall)]
+    texts = [row for row in rows if isinstance(row.target, str)]
+    if calls and texts:
+        # The first row whose kind differs from the first labelled row's.
+        odd = max(calls[0], texts[0], key=lambda row: row.lineno)
+        raise PrepareError(
+            f"{path}:{odd.lineno}: the rows mix two tasks: of their targets, {len(calls)} are "
+            f"calls (objects with a 'name', scored tool-call) and {len(texts)} are strings "
+            "(scored exact-text). One run measures one task; put each kind in a file of its own"
         )
     try:
         structured.one_schema(row.target for row in rows)
@@ -3316,7 +3331,20 @@ def _check_scoreability(result: PrepareResult, rows: Sequence[Row], events: Even
         # news. String targets are a task with no arguments -- there is nothing
         # to warn about. Absent targets are a split nobody can score at all.
         labelled = sum(1 for row in rows if row.target is not None)
-        if labelled:
+        calls = sum(1 for row in rows if isinstance(row.target, ToolCall))
+        observed = {"rows": len(rows), "labelled": labelled}
+        if calls == len(rows):
+            # Calls that carry no arguments: profiled, and there is nothing in
+            # them exact match could fail to measure but the operation name.
+            scoreability = Check.passed(
+                SCOREABILITY_CHECK,
+                f"{calls} calls profiled, 0 arguments: tool-call scores each call on its "
+                "operation name alone",
+                observed=observed | {"calls": calls},
+            )
+        elif labelled == len(rows):
+            # Every row labelled and not all calls: `_rows_from` refuses a file
+            # that mixes kinds, so every target is a string or a schema's value.
             # The profile does not apply: skipped, not unchecked (see
             # NO_SCOREABILITY_FOR_STRINGS).
             result.skipped.append(
@@ -3328,12 +3356,23 @@ def _check_scoreability(result: PrepareResult, rows: Sequence[Row], events: Even
                 )
             )
             return
-        scoreability = Check.unchecked(
-            SCOREABILITY_CHECK,
-            "no row carries a 'target', so there are no arguments to profile and "
-            "nothing here can say whether exact match would measure anything",
-            observed={"rows": len(rows), "labelled": labelled},
-        )
+        elif labelled:
+            # `verify` scores only labelled rows, so a partly labelled split may
+            # hold far fewer scoreable held-out rows than it looks.
+            scoreability = Check.unchecked(
+                SCOREABILITY_CHECK,
+                f"only {labelled} of {len(rows)} rows carry a 'target'; verify scores labelled "
+                "rows alone, and this check cannot say whether the held-out half holds enough "
+                "of them to measure anything",
+                observed=observed,
+            )
+        else:
+            scoreability = Check.unchecked(
+                SCOREABILITY_CHECK,
+                "no row carries a 'target', so there are no arguments to profile and "
+                "nothing here can say whether exact match would measure anything",
+                observed=observed,
+            )
     elif len(unscoreable) == len(result.arguments):
         # Every argument invented rather than quoted: exact match has nothing
         # left to measure on this dataset, and it will read 0.00 for the tuned

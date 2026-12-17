@@ -21,7 +21,9 @@ A bare string is the answer itself:
 These two shapes rather than a target plus a `--target-kind`, because those two could
 disagree and a shape cannot disagree with itself. `verify` reads the shape and
 chooses the scorer: `tool-call` for calls, `exact-text` for strings. A file of
-both shapes is refused, and so is a `--scorer` that contradicts the rows.
+both shapes is two tasks: `prepare` refuses it, naming how many rows are calls
+and how many strings, as `verify` would; and `verify` refuses a `--scorer` that
+contradicts the rows.
 
 A row that also gives a `schema` is the third shape: its `target` is a JSON
 value that schema accepts, and `verify` picks its scorer from the rows —
@@ -45,9 +47,12 @@ malformed JSON and rows with no `prompt`. Text rows need `--context-length`. Giv
 `--tokenizer` it also reports the token-length distribution, so a row too long
 for the sequence limit fails before you rent a GPU rather than after; without
 `--tokenizer` the split is written and `prepare` exits 4, could not check. It also
-profiles every tool call's arguments, to warn when exact match cannot measure them;
-string and JSON-schema targets have no call arguments, so for them the report lists
-that check as skipped, and a split that passes the rest ends `passed`.
+profiles every tool call's arguments, to warn when exact match cannot measure them.
+That check does not apply where every row's target is a string or a schema's JSON
+value: the report lists it as skipped, which says nothing else about the split, and
+a split that passes the rest ends `passed`. Calls with no arguments pass it. Where
+only some rows carry a `target`, it ends could not check: `verify` scores labelled
+rows alone.
 
 `convert onnx` takes only a checkpoint trained on bare prompts (`runtime_rendered`): a
 prompt that already carries the model's turn markers trains `prerendered`, and that

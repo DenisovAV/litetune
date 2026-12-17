@@ -583,6 +583,58 @@ def test_a_text_split_that_passes_every_check_ends_passed(write_jsonl, request_f
     ]
 
 
+def test_a_partly_labelled_split_leaves_scoreability_unchecked(write_jsonl, request_for):
+    """One string target among completion-only rows is not a text task to skip.
+
+    `verify` scores labelled rows alone; such a split's held-out half may hold none.
+    """
+    records = [{"prompt": "classify: item 0", "target": "red"}] + [
+        {"prompt": f"do thing {i}", "completion": f"done {i}"} for i in range(1, 40)
+    ]
+
+    result = prepare(request_for(write_jsonl(records)))
+
+    check = next(c for c in result.checks.checks if c.name == SCOREABILITY_CHECK)
+    assert check.outcome is Outcome.UNCHECKED
+    assert check.observed == {"rows": 40, "labelled": 1}
+    assert "only 1 of 40 rows carry a 'target'" in check.detail
+    assert not any(s.name == SCOREABILITY_CHECK for s in result.skipped)
+    assert result.outcome is Outcome.UNCHECKED
+
+
+def test_calls_without_arguments_are_profiled_and_pass(write_jsonl, request_for):
+    """A call with `args: {}` is scored by tool-call, not exact-text; nothing is skipped."""
+    records = [
+        {"prompt": f"turn the light off, please {i}", "target": {"name": "light_off", "args": {}}}
+        for i in range(40)
+    ]
+
+    result = prepare(request_for(write_jsonl(records)))
+
+    check = next(c for c in result.checks.checks if c.name == SCOREABILITY_CHECK)
+    assert check.outcome is Outcome.PASSED
+    assert check.detail.startswith("40 calls profiled, 0 arguments")
+    assert "tool-call" in check.detail
+    assert not any(s.name == SCOREABILITY_CHECK for s in result.skipped)
+    assert result.outcome is Outcome.PASSED
+
+
+@pytest.mark.parametrize("call_args", [{}, {"color": "swatch1"}])
+def test_a_file_that_mixes_calls_and_strings_is_refused(write_jsonl, request_for, call_args):
+    """Two tasks in one file: refused as `verify` refuses such held-out rows."""
+    records = [{"prompt": f"classify: item {i}", "target": "red"} for i in range(20)] + [
+        {"prompt": f"set colour swatch{i}", "target": {"name": "paint", "args": call_args}}
+        for i in range(20)
+    ]
+    path = write_jsonl(records)
+
+    with pytest.raises(
+        PrepareError,
+        match=r":21: the rows mix two tasks: of their targets, 20 are calls .* and 20 are strings",
+    ):
+        prepare(request_for(path))
+
+
 def test_unlabelled_rows_leave_scoreability_unchecked(write_jsonl, request_for):
     records = [{"prompt": f"do thing {i}", "completion": f"done {i}"} for i in range(40)]
 
