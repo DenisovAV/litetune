@@ -89,7 +89,11 @@ derived from the file's content hash, so re-running `prepare` puts the same rows
 on the same side. Rows that repeat a prompt, whitespace collapsed as the exact-text
 scorer compares text, stay on one side, under any `group` they name; the report
 counts them under `duplicates`. A prompt trained toward two different answers, as
-completions or targets, fails the stage, with the lines named, and no split is written.
+completions or targets, is kept, its rows on one side like any repeated prompt; the report
+lists each such prompt under `duplicates.conflicts`, by line, with every answer and how many
+rows give it, and the summary counts them. Training teaches the model toward every answer,
+and a held-out prompt given different answers caps every model's score on it; the limitation
+says how many held-out rows that is.
 
 A robot policy's data is not JSONL: `prepare --data` takes a LeRobot dataset, a directory
 holding `meta/info.json` or a Hub id such as `lerobot/libero`, and writes `split.json`. The

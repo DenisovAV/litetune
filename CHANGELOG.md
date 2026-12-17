@@ -3,6 +3,10 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
+## Unreleased
+- `prepare` keeps a prompt given two different answers, each prompt's rows on one side, and lists the conflicts in the report and the summary with a limitation, where it used to fail the stage (#TBD).
+- `prepare` fails a decision split whose calibration rows `verify` cannot fit on, and a grouped split gives calibration a group whenever there are three (#TBD).
+
 ## 0.12.3 — 2026-12-17
 - Convert again any SmolVLA ONNX `int8` made by 0.12.2 or earlier: `convert onnx` int8 now quantizes every weight-reading MatMul (weight-only 8-bit `MatMulNBits` after folding the exporter's transposes), where it used to quantize only the language model's layers (#204).
 - Run `verify` again where a gate passed with no, one or two discordant rows: the paired interval is now at least 3/n and at most 1 (#204).

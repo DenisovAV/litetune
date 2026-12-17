@@ -238,6 +238,13 @@ DECLARATIONS_NOT_COUNTED = (
 
 
 OPTIONS_CHECK = "every option has a training row"
+CONFLICTING_ANSWERS = (
+    "{n} prompt(s) are given two or more different answers (prepare.json lists them under "
+    "duplicates.conflicts, by line, with each answer and its count). Their rows are kept, each "
+    "prompt's on one side: in training the model is taught toward every answer, and a held-out "
+    "prompt given different answers caps every model's score on it, since one answer cannot "
+    "match them all."
+)
 CALIBRATION_ROWS_CHECK = "the calibration rows can fit the threshold"
 
 # The one family whose decisions have been trained and scored by option
@@ -2710,15 +2717,27 @@ class DuplicateProfile:
     rows: int
     groups: int
     contradicting: tuple[tuple[int, ...], ...] = ()
+    # Per contradicting prompt, in the same order: each answer trained, whitespace
+    # collapsed, with how many of its rows give it -- most given first, then by text.
+    answers: tuple[tuple[tuple[str, int], ...], ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "rows": self.rows,
             "groups": self.groups,
             "contradicting_groups": len(self.contradicting),
-            "contradicting_lines": [list(lines) for lines in self.contradicting[:20]],
+            "contradicting_lines": [list(lines) for lines in self.contradicting],
+            "conflicts": [
+                {"lines": list(lines), "answers": [{"answer": a, "rows": n} for a, n in given]}
+                for lines, given in zip(self.contradicting, self.answers, strict=True)
+            ],
             "key": "the prompt with whitespace collapsed, and the picture or clip a row gives",
         }
+
+    @property
+    def contradicting_lines(self) -> frozenset[int]:
+        """The lines of every row whose prompt is given more than one answer."""
+        return frozenset(n for lines in self.contradicting for n in lines)
 
 
 def duplicate_profile(rows: Sequence[Row]) -> DuplicateProfile:
@@ -2727,15 +2746,20 @@ def duplicate_profile(rows: Sequence[Row]) -> DuplicateProfile:
     for row in rows:
         by_key.setdefault(content_key(row), []).append(row)
     repeated = [members for members in by_key.values() if len(members) > 1]
-    contradicting = tuple(
-        tuple(row.lineno for row in members)
-        for members in repeated
-        if len({_trained_answer(row) for row in members}) > 1
-    )
+    conflicting = [
+        members for members in repeated if len({_trained_answer(row) for row in members}) > 1
+    ]
+    answers = []
+    for members in conflicting:
+        counts: dict[str, int] = {}
+        for row in members:
+            counts[_trained_answer(row)] = counts.get(_trained_answer(row), 0) + 1
+        answers.append(tuple(sorted(counts.items(), key=lambda item: (-item[1], item[0]))))
     return DuplicateProfile(
         rows=sum(len(members) - 1 for members in repeated),
         groups=len(repeated),
-        contradicting=contradicting,
+        contradicting=tuple(tuple(row.lineno for row in members) for members in conflicting),
+        answers=tuple(answers),
     )
 
 
@@ -4185,19 +4209,22 @@ def _note_moved_groups(result: PrepareResult, moved: Sequence[str]) -> None:
 
 
 def _answers_check(profile: DuplicateProfile) -> Check:
-    """Whether every prompt given more than once is given one answer."""
+    """Every prompt given more than once, and how many of them are given different answers.
+
+    A prompt given two answers is label noise a real dataset carries, not a fault of
+    the split: it passes, its rows stay on one side, and the limitation
+    (`CONFLICTING_ANSWERS`) says what it costs."""
     observed = profile.as_dict()
     if profile.contradicting:
         named = "; ".join(
             "lines " + ", ".join(str(n) for n in lines[:5]) for lines in profile.contradicting[:5]
         )
         more = len(profile.contradicting) - 5
-        return Check.failed(
+        return Check.passed(
             ANSWERS_CHECK,
-            f"{len(profile.contradicting)} prompt(s) are given two or more different answers "
-            f"({named}{f' and {more} more' if more > 0 else ''}). The model is trained toward "
-            "each, and a held-out copy is scored against one of them. Give each prompt one "
-            "answer, or make the prompts say what tells the answers apart",
+            f"{profile.groups} prompt(s) are given more than once; "
+            f"{len(profile.contradicting)} of them with different answers "
+            f"({named}{f' and {more} more' if more > 0 else ''}), kept, each on one side",
             observed=observed,
         )
     return Check.passed(
@@ -4206,6 +4233,21 @@ def _answers_check(profile: DuplicateProfile) -> Check:
         if profile.groups
         else "no prompt is given twice",
         observed=observed,
+    )
+
+
+def _conflicting_answers_note(profile: DuplicateProfile, heldout: Sequence[Row] | None) -> str:
+    """`CONFLICTING_ANSWERS`, with the held-out rows it touches when a split was made."""
+    text = CONFLICTING_ANSWERS.format(n=len(profile.contradicting))
+    if heldout is None:
+        return text
+    held = {row.lineno for row in heldout}
+    affected = len(held & profile.contradicting_lines)
+    prompts = sum(1 for lines in profile.contradicting if lines[0] in held)
+    if not affected:
+        return text + " None of them is in the held-out split"
+    return text + (
+        f" {prompts} of them are in the held-out split, as {affected} of its {len(heldout)} rows"
     )
 
 
@@ -5021,6 +5063,15 @@ def _prepare(
                 "does not reject out-of-scope inputs reliably. Add out-of-scope rows, or a larger "
                 "calibration split"
             )
+    if result.duplicates.contradicting:
+        # After the split, so it can say which held-out rows a conflict reaches.
+        written = halves is not None and not any(
+            check is not None and check.outcome is Outcome.FAILED
+            for check in (length_check, options_check, calibration_check)
+        )
+        result.limitation(
+            _conflicting_answers_note(result.duplicates, halves[1] if written and halves else None)
+        )
     if halves is None:
         pictures = f" of {image_stats.files} picture(s)" if image_stats is not None else ""
         if audio_stats is not None:
@@ -5040,16 +5091,6 @@ def _prepare(
         )
         result.checks.add(split_check)
         events.check(split_check)
-    elif answers_check.outcome is Outcome.FAILED:
-        # As for rows that do not fit: a split is the next stage's input, and
-        # one whose prompts carry two answers trains one and scores the other.
-        result.skipped.append(
-            SkippedCheck(
-                SPLIT_CHECK,
-                f"not reached: {ANSWERS_CHECK} did not pass, so no split was written. Give each "
-                "prompt it named one answer and run prepare again",
-            )
-        )
     elif length_check is not None and length_check.outcome is Outcome.FAILED:
         # Deliberate: no split is written when rows do not fit. Writing one
         # anyway would put the over-length rows into a file that the next stage

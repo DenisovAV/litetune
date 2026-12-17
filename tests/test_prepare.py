@@ -2615,33 +2615,109 @@ def test_identical_rows_under_different_groups_do_not_straddle():
         ), seed
 
 
-def test_one_prompt_with_two_answers_fails_with_counts_and_writes_no_split(
+def _conflicting_records() -> list[dict]:
+    records = [{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)]
+    records += [
+        {"prompt": "q0 ", "target": "b0"},
+        {"prompt": "q1", "target": "b1"},
+        {"prompt": "q1", "target": "b1"},
+    ]
+    return records
+
+
+def test_one_prompt_with_two_answers_passes_with_a_limitation_and_keeps_the_rows(
     write_jsonl, request_for
 ):
-    """Decided: a failed check, not a refusal. Every conflicting prompt is
-    counted and named in one run, and the other checks still report."""
-    records = [{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)]
-    records += [{"prompt": "q0 ", "target": "b0"}, {"prompt": "q1", "target": "b1"}]
+    """Owner, 2026-12-17: label noise a real dataset carries (dair-ai/emotion has 51 such
+    prompts) is a limitation, not a failure. The rows are kept, each prompt's on one side."""
+    result = prepare(request_for(write_jsonl(_conflicting_records())))
 
-    result = prepare(request_for(write_jsonl(records)))
-
-    assert result.outcome is Outcome.FAILED
+    assert result.outcome is Outcome.PASSED
     check = next(c for c in result.checks.checks if c.name == "one answer per prompt")
-    assert check.outcome is Outcome.FAILED
-    assert "2 prompt(s)" in check.detail and "lines 1, 31" in check.detail
-    assert result.train is None and result.heldout is None
-    report = json.loads(result.report_path.read_text(encoding="utf-8"))
-    assert report["duplicates"]["contradicting_groups"] == 2
+    assert check.outcome is Outcome.PASSED
+    assert "2 of them with different answers" in check.detail and "lines 1, 31" in check.detail
+    assert result.train is not None and result.heldout is not None
+    assert result.train.n + result.heldout.n == 33
+    train, held = _split_prompts(result)
+    assert not set(train) & set(held)
+    note = next(t for t in result.limitations if "given two or more different answers" in t)
+    assert note.startswith("2 prompt(s)")
+    assert "caps every model's score on it" in note
+    held_lines = {r["source_line"] for r in split_records(result.heldout)}
+    conflicting = {1, 31, 2, 32, 33}
+    affected = len(held_lines & conflicting)
+    if affected:
+        assert f"as {affected} of its {result.heldout.n} rows" in note
+    else:
+        assert note.endswith("None of them is in the held-out split")
 
 
-def test_contradicting_decision_labels_fail(write_jsonl, request_for, questions):
+def test_the_report_lists_each_conflicting_prompt_by_line_with_its_answers(
+    write_jsonl, request_for
+):
+    result = prepare(request_for(write_jsonl(_conflicting_records())))
+
+    report = json.loads(result.report_path.read_text(encoding="utf-8"))["duplicates"]
+    assert report["contradicting_groups"] == 2
+    assert report["conflicts"] == [
+        {"lines": [1, 31], "answers": [{"answer": "a0", "rows": 1}, {"answer": "b0", "rows": 1}]},
+        {
+            "lines": [2, 32, 33],
+            "answers": [{"answer": "b1", "rows": 2}, {"answer": "a1", "rows": 1}],
+        },
+    ]
+
+
+def test_a_held_out_conflict_is_counted_in_held_out_rows(write_jsonl, request_for):
+    from litetune.prepare import DuplicateProfile, Row, _conflicting_answers_note
+
+    profile = DuplicateProfile(3, 2, ((1, 31), (2, 32, 33)), ((("a", 1), ("b", 1)),) * 2)
+    held = [Row(n, f"p{n}", "c", None) for n in (2, 32, 33, 7)]
+    note = _conflicting_answers_note(profile, held)
+    assert note.endswith("1 of them are in the held-out split, as 3 of its 4 rows")
+    assert "None of them" in _conflicting_answers_note(profile, [Row(7, "p", "c", None)])
+    assert not _conflicting_answers_note(profile, None).endswith("split")
+
+
+def test_the_summary_counts_the_conflicting_prompts(write_jsonl, request_for):
+    from litetune.cli import summarise_prepare
+
+    result = prepare(request_for(write_jsonl(_conflicting_records())))
+
+    assert (
+        "  prompts given different answers: 2 (kept; listed in the report under "
+        "duplicates.conflicts)" in summarise_prepare(result)
+    )
+
+
+def test_a_split_with_conflicting_answers_is_the_same_twice(write_jsonl, request_for, tmp_path):
+    data = write_jsonl(_conflicting_records() * 2)
+
+    first = prepare(request_for(data, output_dir=tmp_path / "one"))
+    second = prepare(request_for(data, output_dir=tmp_path / "two"))
+
+    assert first.outcome is Outcome.PASSED
+    assert first.heldout.content_sha256 == second.heldout.content_sha256
+    assert first.train.content_sha256 == second.train.content_sha256
+    assert first.duplicates.as_dict() == second.duplicates.as_dict()
+    assert first.limitations == second.limitations
+
+
+def test_contradicting_decision_labels_pass_with_the_limitation(
+    write_jsonl, request_for, questions
+):
     records = decision_rows(n_per_option=10)
     records.append({"prompt": "text 0 about joy", "label": "anger"})
 
     result = prepare(request_for(write_jsonl(records), questions=questions()))
 
-    assert result.outcome is Outcome.FAILED
-    assert result.train is None
+    assert result.outcome is Outcome.PASSED
+    assert result.train is not None
+    assert result.duplicates.as_dict()["conflicts"][0]["answers"] == [
+        {"answer": "anger", "rows": 1},
+        {"answer": "joy", "rows": 1},
+    ]
+    assert any("given two or more different answers" in t for t in result.limitations)
 
 
 def test_a_file_with_duplicates_splits_the_same_way_twice(write_jsonl, request_for, tmp_path):
@@ -3239,11 +3315,8 @@ def test_a_failed_run_in_its_own_folder_says_the_earlier_split_is_not_its_own(
     """Decided: an earlier run's files stay, and prepare.json says they are not this run's."""
     good = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)], "good.jsonl")
     assert prepare(request_for(good)).train is not None
-    bad = write_jsonl(
-        [{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)]
-        + [{"prompt": "q0", "target": "b"}],
-        "bad.jsonl",
-    )
+    # One prompt, given 30 times: one group, which no split can divide.
+    bad = write_jsonl([{"prompt": "q0", "target": "a0"} for _ in range(30)], "bad.jsonl")
 
     second = prepare(request_for(bad))
 
@@ -3517,7 +3590,9 @@ def test_the_split_is_recorded_before_the_report_is_written(write_jsonl, request
         ({"target": "yes"}, {"completion": "no"}),
     ],
 )
-def test_one_prompt_trained_toward_two_completions_fails(write_jsonl, request_for, first, second):
+def test_one_prompt_trained_toward_two_completions_is_a_conflict(
+    write_jsonl, request_for, first, second
+):
     """Codex pass 4: completion-only answers were not compared, and both trained."""
     records = [{"prompt": f"q{i}", "completion": f"a{i}"} for i in range(30)]
     records += [{"prompt": "same", **first}, {"prompt": "same ", **second}]
@@ -3525,8 +3600,8 @@ def test_one_prompt_trained_toward_two_completions_fails(write_jsonl, request_fo
     result = prepare(request_for(write_jsonl(records)))
 
     check = next(c for c in result.checks.checks if c.name == "one answer per prompt")
-    assert check.outcome is Outcome.FAILED
-    assert result.train is None
+    assert "1 of them with different answers" in check.detail
+    assert result.duplicates.as_dict()["conflicts"][0]["lines"] == [31, 32]
 
 
 def test_one_prompt_trained_toward_one_completion_passes(write_jsonl, request_for):
