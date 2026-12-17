@@ -647,3 +647,160 @@ def test_the_fold_parity_compares_the_two_graphs_in_onnx_runtime(monkeypatch):
     outputs["folded.onnx"] = np.zeros((1, 3, 3))
     with pytest.raises(ValueError, match="the folded graph returned"):
         fold_parity(np, "fp32.onnx", "folded.onnx", ["x"], [(Probe(),)], 1e-4)
+
+
+# ---------------------------------------------------------------------------
+# What the mutation run of 2026-12-17 found the tests above did not hold
+# ---------------------------------------------------------------------------
+
+
+def test_the_fold_transposes_by_the_nodes_perm_not_by_reversing_the_axes(monkeypatch):
+    # On a 2-D weight perm (1, 0) and reversing the axes agree; on three axes they do not.
+    np = pytest.importorskip("numpy")
+    w = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+    model = _model(
+        [
+            _Node("Transpose", ["w"], ["w_t"], attribute=[_Attr("perm", [0, 2, 1])]),
+            _Node("MatMul", ["x", "w_t"], ["y"]),
+        ],
+        [_Tensor("w", w)],
+    )
+    _fake_onnx(monkeypatch, np)
+    assert _script()["fold_constant_transposes"](np, model) == 1
+    (folded,) = [t.values for t in model.graph.initializer if t.name == "w_t"]
+    assert folded.shape == (2, 4, 3) and np.array_equal(folded, np.transpose(w, (0, 2, 1)))
+
+
+def test_a_transpose_of_an_initializer_that_is_also_a_graph_input_is_not_folded(monkeypatch):
+    # A graph input may replace the initializer at run time; a folded copy would not follow it.
+    np = pytest.importorskip("numpy")
+    model = _model(
+        [
+            _Node("Transpose", ["w"], ["w_t"], attribute=[_Attr("perm", [1, 0])]),
+            _Node("MatMul", ["x", "w_t"], ["y"]),
+        ],
+        [_Tensor("w", np.ones((2, 3), dtype=np.float32))],
+    )
+    model.graph.input.append(_Value("w"))
+    _fake_onnx(monkeypatch, np)
+    assert _script()["fold_constant_transposes"](np, model) == 0
+    assert [n.op_type for n in model.graph.node] == ["Transpose", "MatMul"]
+    assert [t.name for t in model.graph.initializer] == ["w"]
+
+
+def test_the_fold_keeps_an_initializer_that_only_a_graph_output_names(monkeypatch):
+    np = pytest.importorskip("numpy")
+    model = _model(
+        [
+            _Node("Transpose", ["w"], ["w_t"], attribute=[_Attr("perm", [1, 0])]),
+            _Node("MatMul", ["x", "w_t"], ["y"]),
+        ],
+        [_Tensor("w", np.ones((2, 3), dtype=np.float32)), _Tensor("c", np.zeros(2))],
+        outputs=("y", "c"),
+    )
+    _fake_onnx(monkeypatch, np)
+    assert _script()["fold_constant_transposes"](np, model) == 1
+    assert sorted(t.name for t in model.graph.initializer) == ["c", "w_t"]
+
+
+def test_int8_gives_the_quantizer_the_whole_folded_graph_without_restricting_it(
+    monkeypatch, tmp_path
+):
+    # No node excluded and no operator list: every MatMul with a constant weight is its to take.
+    go, calls = _run_int8(
+        monkeypatch, tmp_path, {"probe_inputs": 1, "max_abs": 0.0, "finite": True, "within": True}
+    )
+    go()
+    (kw,) = [c[3] for c in calls if c[0] == "quantizer"]
+    assert kw == {}
+
+
+def test_a_fold_that_moved_the_actions_by_a_thousandth_fails():
+    # The script's own `within` is not what decides: the host holds the bound.
+    assert fold_verdict("int8", _fold(max_abs=1e-3, within=True)).outcome is Outcome.FAILED
+    assert fold_verdict("int8", _fold(max_abs=FOLD_TOLERANCE, within=True)).outcome is (
+        Outcome.PASSED
+    )
+
+
+def test_a_matmul_reading_a_transpose_of_an_activation_is_not_eligible(monkeypatch):
+    # Attention's q @ k^T has no weight to quantize; counting it would ask for a MatMulNBits
+    # the quantizer cannot write.
+    np = pytest.importorskip("numpy")
+    model = _model(
+        [
+            _Node("MatMul", ["x", "wq"], ["q"], name="q_proj"),
+            _Node("Transpose", ["q"], ["q_t"], name="t", attribute=[_Attr("perm", [1, 0])]),
+            _Node("MatMul", ["q", "q_t"], ["y"], name="scores"),
+        ],
+        [_Tensor("wq")],
+    )
+    _fake_onnx(monkeypatch, np)
+    assert _script()["constant_weight_reads"](model, "MatMul") == [("q_proj", "wq")]
+
+
+def test_the_int8_audit_names_float_weights_of_every_weight_reader(monkeypatch):
+    np = pytest.importorskip("numpy")
+    fp32 = _model([_Node("MatMul", ["x", "w"], ["y"], name="mm")], [_Tensor("w", dims=(4, 4))])
+    nbits = _Node(
+        "MatMulNBits",
+        ["h", "w_q", "w_s"],
+        ["y"],
+        name="mm",
+        attribute=[_Attr("bits", i=8), _Attr("block_size", i=32)],
+    )
+    written = _model(
+        [
+            _Node("Gather", ["emb", "x"], ["e"], name="embed"),
+            _Node("Conv", ["e", "k"], ["h"], name="conv"),
+            nbits,
+        ],
+        [
+            _Tensor("emb", dims=(10, 4)),
+            _Tensor("k", dims=(4, 4, 1, 1)),
+            _Tensor("w_q", data_type=2, dims=(4, 1, 32)),
+            _Tensor("w_s", dims=(4, 1)),
+        ],
+    )
+    fake = _fake_onnx(monkeypatch, np)
+    fake.load = lambda path, load_external_data: fp32 if path == "fp32.onnx" else written
+    got = _script()["nbits_coverage"]("fp32.onnx", "int8.onnx")
+    assert got["float_weights_by_op"] == {"Conv": ["k"], "Gather": ["emb"]}
+
+
+def test_the_dtype_audit_counts_matmulnbits_as_a_quantization_operator(monkeypatch):
+    np = pytest.importorskip("numpy")
+    model = _model(
+        [
+            _Node("MatMulNBits", ["x", "w_q", "w_s"], ["h"]),
+            _Node("MatMul", ["h", "h"], ["y"]),
+        ],
+        [_Tensor("w_q", data_type=2), _Tensor("w_s")],
+    )
+    fake = _fake_onnx(monkeypatch, np, model)
+    names = {1: "FLOAT", 2: "UINT8"}
+    fake.TensorProto.DataType = type("DataType", (), {"Name": staticmethod(names.__getitem__)})
+    got = _script()["audit"]("int8.onnx")
+    assert got["quant_ops"] == 1 and got["quant_ops_by_type"] == {"MatMulNBits": 1}
+    assert got["initializers_by_dtype"] == {"FLOAT": 1, "UINT8": 1}
+    assert got["unquantized_matmul_gemm"] == 1
+
+
+def test_the_int8_answer_carries_the_coverage_of_the_fp32_graph(tmp_path):
+    np = pytest.importorskip("numpy")
+    script = _script()
+    seen: list[Any] = []
+    script["int8"] = lambda np, spec, src, dst, names, probes: {"transposes_folded": 3}
+    script["parity"] = lambda *args: {"probe_inputs": 1}
+    script["audit"] = lambda path: {"quant_ops": 1}
+
+    def coverage(src: Any, path: Any) -> dict[str, Any]:
+        seen.append((src, path))
+        return {"eligible_matmuls": 1}
+
+    script["nbits_coverage"] = coverage
+    spec = {"dirs": {"fp32": str(tmp_path / "fp32"), "int8": str(tmp_path / "int8")}, "seed": 0}
+    got = script["recipe_answer"](spec, "int8", None, np, None, ["x"], [()], [], 7)
+    assert got["dtype_audit"] == {"quant_ops": 1, "eligible_matmuls": 1}
+    assert got["fold"] == {"transposes_folded": 3}
+    assert seen == [(tmp_path / "fp32" / "model.onnx", tmp_path / "int8" / "model.onnx")]
