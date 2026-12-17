@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from litetune import envs, jsonfile, structured
+from litetune.calibration import certification_split, min_certifiable_rows
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.decisions import (
     TYPE_MEASURED,
@@ -237,6 +238,7 @@ DECLARATIONS_NOT_COUNTED = (
 
 
 OPTIONS_CHECK = "every option has a training row"
+CALIBRATION_ROWS_CHECK = "the calibration rows can fit the threshold"
 
 # The one family whose decisions have been trained and scored by option
 # scoring on several tasks: google/gemma-3-270m-it, on 2026-10-15, as four models
@@ -2558,7 +2560,9 @@ def split_grouped(
     are permuted as `split_rows` permutes rows; the held-out split takes whole
     groups from the front until it holds at least `heldout` rows, calibration
     the next ones until it holds `calibration`, and at least one group is left
-    for training. When every group is one row this is the split `split_rows`
+    for training; past its first group, the held-out split stops short of the
+    group calibration would need, so calibration gets one whenever there are
+    three groups. When every group is one row this is the split `split_rows`
     and `split_calibration` give. `None` when there are fewer than two groups.
     """
     order_of: dict[str, int] = {}
@@ -2572,9 +2576,11 @@ def split_grouped(
     order = _permutation(len(members), split_seed(content_sha256, seed))
     taken: list[set[int]] = []
     place = 0
-    for wanted in (heldout, calibration):
+    for wanted, spare in ((heldout, 1 if calibration else 0), (calibration, 0)):
         part: set[int] = set()
-        while len(part) < wanted and place < len(order) - 1:
+        # Training keeps a group; past its first, the held-out split also leaves
+        # one for calibration when calibration rows are asked for.
+        while len(part) < wanted and place < len(order) - 1 - (spare if part else 0):
             part.update(members[order[place]])
             place += 1
         taken.append(part)
@@ -3836,6 +3842,60 @@ def _options_check(profile: DecisionProfile) -> Check:
     )
 
 
+def _calibration_rows_check(profile: DecisionProfile) -> Check:
+    """Whether the calibration split holds what `verify`'s fit needs (`calibration.fit`).
+
+    `verify` refuses a calibration file with no rows, and a fit with no in-scope
+    row. A Choice decision whose calibration split has no out-of-scope row is held
+    to the error budget, whose threshold is certified on the in-scope rows
+    `certification_split` leaves after the temperature's share; with fewer there
+    than `min_certifiable_rows`, no threshold can be certified whatever the model
+    does, and `verify` fails.
+    """
+    counts = profile.calibration or {}
+    total = sum(counts.values())
+    none_option = profile.decision.none_option
+    out_of_scope = counts.get(none_option, 0) if none_option is not None else 0
+    in_scope = total - out_of_scope
+    observed: dict[str, Any] = {"rows": total, "in_scope": in_scope, "out_of_scope": out_of_scope}
+    if total == 0:
+        return Check.failed(
+            CALIBRATION_ROWS_CHECK,
+            "no row is left for the calibration split: the rows, or their groups, all went to "
+            "training and the held-out split, and `verify` refuses a decision checkpoint "
+            "without calibration rows. Add rows, or groups",
+            observed=observed,
+        )
+    if in_scope == 0:
+        return Check.failed(
+            CALIBRATION_ROWS_CHECK,
+            f"every calibration row is labelled {none_option!r}, and `verify` fits the "
+            "temperature on in-scope rows. Add rows, or a larger --calibration-size",
+            observed=observed,
+        )
+    if profile.decision.type == "choice" and out_of_scope == 0:
+        need = min_certifiable_rows()
+        certifying = len(certification_split(in_scope)[1])
+        if certifying < need:
+            enough = in_scope
+            while len(certification_split(enough)[1]) < need:
+                enough += 1
+            return Check.failed(
+                CALIBRATION_ROWS_CHECK,
+                f"the calibration split holds {in_scope} in-scope row(s) and no out-of-scope "
+                "row, so `verify` certifies the abstain threshold under the error budget on "
+                f"the {certifying} of them the temperature is not fitted on, and no threshold "
+                f"can be certified on fewer than {need}. Give the calibration split at least "
+                f"{enough} in-scope rows (--calibration-size), or out-of-scope rows",
+                observed={**observed, "certifying": certifying, "needed": need},
+            )
+    return Check.passed(
+        CALIBRATION_ROWS_CHECK,
+        f"{in_scope} in-scope and {out_of_scope} out-of-scope calibration row(s)",
+        observed=observed,
+    )
+
+
 def _check_scoreability(result: PrepareResult, rows: Sequence[Row], events: EventStream) -> None:
     """Profile every argument, and record whether exact match can measure them."""
     result.arguments = profile_arguments(rows)
@@ -4863,6 +4923,7 @@ def _prepare(
     # are moved into place: media first, then the split, the report last.
     staged_files: list[str] = []
     options_check = None
+    calibration_check = None
     if decision is not None and halves is not None:
         calibration_n = calibration_size_for(
             len(rows),
@@ -4933,6 +4994,10 @@ def _prepare(
         decision.heldout = _count_by_option(decision.decision, halves[1])
         options_check = result.checks.add(_options_check(decision))
         events.check(options_check)
+        if not embedding and options_check.outcome is not Outcome.FAILED:
+            # The embedding path reads no calibration split (EMBEDDING_CALIBRATION_UNUSED).
+            calibration_check = result.checks.add(_calibration_rows_check(decision))
+            events.check(calibration_check)
         if embedding:
             # Lazy: embedding_verify imports this module.
             from litetune.embedding_verify import GATED_K
@@ -5011,6 +5076,16 @@ def _prepare(
                 f"not reached: {OPTIONS_CHECK} did not pass, so no split was written. Add "
                 "training rows for the options it named, or leave them out of the decision, and "
                 "run prepare again",
+            )
+        )
+    elif calibration_check is not None and calibration_check.outcome is Outcome.FAILED:
+        # As for an option with no training row: `verify` cannot fit on this
+        # calibration split, so a split written now would pass here and fail there.
+        result.skipped.append(
+            SkippedCheck(
+                SPLIT_CHECK,
+                f"not reached: {CALIBRATION_ROWS_CHECK} did not pass, so no split was written. "
+                "Do what it says and run prepare again",
             )
         )
     else:

@@ -1722,7 +1722,9 @@ def _decision_dataset(tmp_path: Path) -> tuple[Path, Path]:
     return data, questions
 
 
-def test_prepare_renders_decision_rows_and_says_what_it_asked(tmp_path, capsys):
+def test_prepare_renders_decision_rows_and_says_what_it_asked(
+    tmp_path, capsys, certify_on_few_rows
+):
     data, questions = _decision_dataset(tmp_path)
 
     code = main(

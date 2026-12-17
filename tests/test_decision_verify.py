@@ -1330,8 +1330,11 @@ def test_without_out_of_scope_rows_the_error_budget_is_used_and_said(split, tmp_
     assert fit["temperature_rows"] + fit["certification"]["rows"] == fit["in_scope_rows"]
 
 
-def test_no_certifiable_threshold_fails_the_gate_not_the_harness(split, tmp_path):
-    # 90 rows, 30 % of them calibration: too few to show 5 % at 95 %.
+def test_no_certifiable_threshold_fails_the_gate_not_the_harness(
+    split, tmp_path, certify_on_few_rows
+):
+    # 90 rows, 30 % of them calibration: too few to show 5 % at 95 %. `prepare` refuses
+    # such a split; a calibration file made another way reaches verify.
     s = split(with_none=False)
 
     status, fields = run(job_for(s, tmp_path), s["record"])

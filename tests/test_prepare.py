@@ -1500,6 +1500,12 @@ def decision_rows(n_per_option: int = 4, options: Sequence[str] = EMOTIONS) -> l
     ]
 
 
+@pytest.fixture(autouse=True)
+def _few_calibration_rows(certify_on_few_rows):
+    """These tests split a few dozen decision rows; the certification minimum is tested
+    on its own (`test_a_choice_split_too_small_to_certify_a_threshold_fails`)."""
+
+
 @pytest.fixture
 def questions(tmp_path):
     def _write(obj: dict[str, Any] | None = None) -> Path:
@@ -2034,6 +2040,134 @@ def test_a_key_split_of_three_groups_fills_every_split_and_names_what_it_moved(s
             assert part == expected
 
 
+def _real_certification_minimum(monkeypatch):
+    import litetune.prepare
+    from litetune.calibration import min_certifiable_rows
+
+    monkeypatch.setattr(litetune.prepare, "min_certifiable_rows", min_certifiable_rows)
+
+
+def _calibration_rows_check(result):
+    from litetune.prepare import CALIBRATION_ROWS_CHECK
+
+    return next((c for c in result.checks.checks if c.name == CALIBRATION_ROWS_CHECK), None)
+
+
+def test_two_groups_leave_no_calibration_row_and_the_split_fails(
+    write_jsonl, request_for, questions
+):
+    # The audit's two_groups2.jsonl: two supplied groups, each with both labels.
+    records = [
+        {"prompt": f"state {i}", "label": "ab"[i % 2], "group": f"g{i // 10}"} for i in range(20)
+    ]
+    result = prepare(request_for(write_jsonl(records)))
+
+    assert result.outcome is Outcome.FAILED
+    check = _calibration_rows_check(result)
+    assert check is not None and check.outcome is Outcome.FAILED
+    assert check.detail.startswith("no row is left for the calibration split")
+    assert result.train is None and result.calibration is None and result.heldout is None
+    assert not (result.request.output_dir / "calibration.jsonl").exists()
+    assert not (result.request.output_dir / "train.jsonl").exists()
+
+
+def test_three_groups_always_give_calibration_a_group():
+    from litetune.prepare import split_grouped
+
+    # Two small groups and a large one: a held-out split that asks for nearly every
+    # row takes whole groups, and must stop short of the one calibration needs.
+    for seed in range(24):
+        rows = [Row(i + 1, f"p{i}", "c", None, group="ab"[i] if i < 2 else "c") for i in range(12)]
+        groups = row_split_groups(rows, pictures=False)
+        split = split_grouped(rows, groups, "sha256:x", seed, 10, 1)
+        assert split is not None
+        train, calibration, held = split
+        assert train and calibration and held, seed
+        sides = [{row.group for row in part} for part in (train, calibration, held)]
+        assert [len(side) for side in sides] == [1, 1, 1]
+
+
+def test_a_choice_split_too_small_to_certify_a_threshold_fails(
+    write_jsonl, request_for, questions, monkeypatch
+):
+    from litetune.calibration import certification_split, min_certifiable_rows
+
+    _real_certification_minimum(monkeypatch)
+    result = prepare(
+        request_for(write_jsonl(decision_rows(n_per_option=20)), questions=questions())
+    )
+
+    check = _calibration_rows_check(result)
+    assert check is not None and check.outcome is Outcome.FAILED
+    in_scope = check.observed["in_scope"]
+    assert check.observed["certifying"] == len(certification_split(in_scope)[1])
+    assert check.observed["needed"] == min_certifiable_rows()
+    assert "--calibration-size" in check.detail
+    assert result.outcome is Outcome.FAILED and result.calibration is None
+    # The size it names is the smallest that can certify.
+    enough = int(check.detail.split("at least ")[1].split(" ")[0])
+    assert len(certification_split(enough)[1]) == min_certifiable_rows()
+    assert len(certification_split(enough - 1)[1]) < min_certifiable_rows()
+
+
+def test_a_choice_split_large_enough_to_certify_passes(
+    write_jsonl, request_for, questions, monkeypatch
+):
+    from litetune.calibration import certification_split, min_certifiable_rows
+
+    _real_certification_minimum(monkeypatch)
+    n = next(n for n in range(1, 500) if len(certification_split(n)[1]) >= min_certifiable_rows())
+    data = write_jsonl(decision_rows(n_per_option=60))
+    short = prepare(request_for(data, questions=questions(), calibration_size=n - 1))
+    assert short.outcome is Outcome.FAILED
+
+    exact = prepare(request_for(data, questions=questions(), calibration_size=n))
+    check = _calibration_rows_check(exact)
+    assert check is not None and check.outcome is Outcome.PASSED
+    assert exact.calibration is not None and exact.calibration.n == n
+
+
+def test_out_of_scope_calibration_rows_need_no_certification_minimum(
+    write_jsonl, request_for, questions, monkeypatch
+):
+    _real_certification_minimum(monkeypatch)
+    data = decision_rows(n_per_option=20) + [
+        {"prompt": f"weather {i}", "label": None} for i in range(40)
+    ]
+    result = prepare(request_for(write_jsonl(data), questions=_none_option_questions(questions)))
+
+    assert result.decision.calibration["other"] > 0
+    check = _calibration_rows_check(result)
+    assert check is not None and check.outcome is Outcome.PASSED
+    assert result.calibration is not None
+
+
+def test_calibration_rows_all_out_of_scope_fail(write_jsonl, request_for, questions):
+    from litetune.prepare import DecisionProfile, _calibration_rows_check
+
+    decision = _none_option_decision(questions)
+    profile = DecisionProfile(
+        decision, None, None, {}, calibration={**{e: 0 for e in EMOTIONS}, "other": 3}
+    )
+    check = _calibration_rows_check(profile)
+    assert check.outcome is Outcome.FAILED
+    assert "every calibration row is labelled 'other'" in check.detail
+
+
+def test_a_noul_split_needs_no_certification_minimum(
+    write_jsonl, request_for, questions, monkeypatch
+):
+    _real_certification_minimum(monkeypatch)
+    data = [{"prompt": f"text {i}", "label": NOUL_IDS[i % 2]} for i in range(60)]
+    result = prepare(
+        request_for(write_jsonl(data), questions=questions({"type": "noul", "question": "Yes?"}))
+    )
+
+    check = _calibration_rows_check(result)
+    assert check is not None and check.outcome is Outcome.PASSED
+    assert result.calibration is not None and result.calibration.n > 0
+
+
 @pytest.mark.parametrize("with_decision", [False, True])
 def test_a_group_placed_to_fill_a_split_is_a_limitation(
     write_jsonl, request_for, questions, with_decision
@@ -2099,6 +2233,12 @@ def test_a_none_option_with_no_calibration_row_says_the_threshold_falls_back(
 
     assert result.decision.calibration["other"] == 0
     assert any("falls back to the error budget" in text for text in result.limitations)
+
+
+def _none_option_decision(questions):
+    from litetune.decisions import read_questions
+
+    return read_questions(_none_option_questions(questions))[0]
 
 
 def _none_option_questions(questions):

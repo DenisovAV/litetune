@@ -204,6 +204,18 @@ FAKE_SYSCTL = {
 
 
 @pytest.fixture
+def certify_on_few_rows(monkeypatch):
+    """`prepare` takes a Choice split's error-budget threshold as certifiable on any rows.
+
+    For tests about other parts of a decision split, on a few dozen rows: without
+    it, `prepare` refuses a calibration split with fewer in-scope rows than the
+    certification needs (`CALIBRATION_ROWS_CHECK`)."""
+    import litetune.prepare
+
+    monkeypatch.setattr(litetune.prepare, "min_certifiable_rows", lambda: 0)
+
+
+@pytest.fixture
 def sme2_host(monkeypatch):
     """This host as a Mac on arm64 whose sysctl says its CPU has SME2, on any OS.
 
