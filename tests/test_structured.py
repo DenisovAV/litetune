@@ -8,6 +8,7 @@ drives it, with only the model faked.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
@@ -813,9 +814,11 @@ def test_a_schema_edited_after_verify_is_refused():
 
 
 def _bundle_argv(tmp_path: Path, manifest: dict[str, Any], *extra: str) -> list[str]:
+    model = tmp_path / "m.litertlm"
+    model.write_text("{}", encoding="utf-8")
+    measured = {"sha256": hashlib.sha256(model.read_bytes()).hexdigest()}
     path = tmp_path / "verify.json"
-    path.write_text(json.dumps(manifest), encoding="utf-8")
-    (tmp_path / "m.litertlm").write_text("{}", encoding="utf-8")
+    path.write_text(json.dumps({"model": measured, **manifest}), encoding="utf-8")
     return [
         "bundle",
         "--output-dir",

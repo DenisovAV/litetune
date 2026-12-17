@@ -1838,6 +1838,7 @@ def test_bundle_carries_a_verify_manifest_into_the_report(tmp_path, deliverable,
         json.dumps(
             {
                 "status": "passed",
+                "model": _measured(model),
                 "reference": {"role": "float_twin"},
                 "measurements": {
                     "candidate": {"label": "candidate"},
@@ -1861,6 +1862,168 @@ def test_bundle_carries_a_verify_manifest_into_the_report(tmp_path, deliverable,
     assert "measured on the cpu backend" in report["limitations"]
 
 
+def _measured(model: Path) -> dict:
+    """The `model` entry verify writes for `model`: its path and sha256."""
+    return {
+        "path": str(model),
+        "exists": True,
+        "sha256": hashlib.sha256(model.read_bytes()).hexdigest(),
+    }
+
+
+def _manifest_file(tmp_path: Path, **fields) -> Path:
+    path = tmp_path / "verify.json"
+    path.write_text(json.dumps(fields), encoding="utf-8")
+    return path
+
+
+def test_bundle_refuses_a_manifest_that_measured_another_file(tmp_path, deliverable, capsys):
+    """Audit 2026-12-17 #1: the digest was compared for decision models only, so a passing
+    verify of one file was carried into the bundle of another, exit 0."""
+    from litetune import cli
+
+    model, declarations = deliverable
+    other = tmp_path / "other.litertlm"
+    other.write_bytes(b"the file verify measured")
+    manifest = _manifest_file(tmp_path, status="passed", model=_measured(other))
+
+    code = main(_bundle_argv(tmp_path, model, declarations, "--verify-manifest", str(manifest)))
+
+    err = capsys.readouterr().err
+    assert code == cli.EXIT_CODES[cli.Status.ERROR]
+    assert "is not the file verify measured" in err
+    assert not (tmp_path / "bundle").exists()
+
+
+def test_bundle_refuses_a_manifest_that_records_no_digest(tmp_path, deliverable, capsys):
+    from litetune import cli
+
+    model, declarations = deliverable
+    manifest = _manifest_file(tmp_path, status="passed", model={"path": str(model)})
+
+    code = main(_bundle_argv(tmp_path, model, declarations, "--verify-manifest", str(manifest)))
+
+    err = capsys.readouterr().err
+    assert code == cli.EXIT_CODES[cli.Status.ERROR]
+    assert "records no sha256 for the file it measured" in err
+    assert not (tmp_path / "bundle").exists()
+
+
+def test_bundle_checks_an_onnx_folder_against_the_files_verify_measured(tmp_path, capsys):
+    from litetune import cli
+
+    folder = tmp_path / "onnx"
+    folder.mkdir()
+    (folder / onnx_convert.GENAI_CONFIG).write_text("{}", encoding="utf-8")
+    (folder / "model.onnx").write_bytes(b"graph")
+    declarations = tmp_path / "tools.json"
+    declarations.write_text("[]", encoding="utf-8")
+    files, _ = onnx_convert.folder_digests(folder)
+    measured = {"path": str(folder), "exists": True, "kind": "onnx", "files": files.as_dict()}
+    manifest = _manifest_file(tmp_path, status="passed", model=measured)
+    argv = _bundle_argv(tmp_path, folder, declarations, "--verify-manifest", str(manifest))
+
+    assert main(argv) == 0
+    capsys.readouterr()
+
+    (folder / "model.onnx").write_bytes(b"another graph")
+    argv[argv.index("--output-dir") + 1] = str(tmp_path / "again")
+    code = main(argv)
+
+    err = capsys.readouterr().err
+    assert code == cli.EXIT_CODES[cli.Status.ERROR]
+    assert "is not the folder verify measured" in err
+    assert "model.onnx" in err
+    assert not (tmp_path / "again").exists()
+
+
+@pytest.mark.parametrize(
+    ("recorded", "given"),
+    [
+        ("failed_harness", "passed"),
+        ("failed_gate", "passed"),
+        ("inconclusive", "passed"),
+        ("unmeasured", "passed"),
+        ("failed_harness", "failed_gate"),
+        ("error", "failed_harness"),
+    ],
+)
+def test_status_cannot_better_the_verify_manifest(tmp_path, deliverable, capsys, recorded, given):
+    """Audit 2026-12-17 #2: `--status passed` replaced a failed_harness manifest, exit 0."""
+    from litetune import cli
+
+    model, declarations = deliverable
+    manifest = _manifest_file(tmp_path, status=recorded, model=_measured(model))
+
+    code = main(
+        _bundle_argv(
+            tmp_path, model, declarations, "--verify-manifest", str(manifest), "--status", given
+        )
+    )
+
+    err = capsys.readouterr().err
+    assert code == cli.EXIT_CODES[cli.Status.ERROR]
+    assert f"--status {given}" in err
+    assert f"verify recorded {recorded}" in err
+    assert not (tmp_path / "bundle").exists()
+
+
+def test_status_cannot_stand_in_for_a_manifest_that_records_none(tmp_path, deliverable, capsys):
+    from litetune import cli
+
+    model, declarations = deliverable
+    manifest = _manifest_file(tmp_path, model=_measured(model))
+
+    code = main(
+        _bundle_argv(
+            tmp_path, model, declarations, "--verify-manifest", str(manifest), "--status", "passed"
+        )
+    )
+
+    err = capsys.readouterr().err
+    assert code == cli.EXIT_CODES[cli.Status.ERROR]
+    assert "--status passed" in err
+    assert not (tmp_path / "bundle").exists()
+
+
+@pytest.mark.parametrize(
+    ("recorded", "given"),
+    [("passed", "passed"), ("passed", "failed_gate"), ("failed_gate", "failed_harness")],
+)
+def test_status_may_repeat_or_worsen_the_verify_manifest(
+    tmp_path, deliverable, capsys, recorded, given
+):
+    from litetune import cli
+
+    model, declarations = deliverable
+    manifest = _manifest_file(tmp_path, status=recorded, model=_measured(model))
+
+    code = main(
+        _bundle_argv(
+            tmp_path,
+            model,
+            declarations,
+            "--verify-manifest",
+            str(manifest),
+            "--status",
+            given,
+            "--json",
+        )
+    )
+
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == given
+    assert code == cli.EXIT_CODES[cli.Status(given)]
+
+
+def test_status_without_a_manifest_is_carried_as_given(tmp_path, deliverable, capsys):
+    model, declarations = deliverable
+    code = main(_bundle_argv(tmp_path, model, declarations, "--status", "passed", "--json"))
+
+    assert code == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "passed"
+
+
 def _as_powershell_writes_it(path: Path, payload: dict) -> Path:
     """`verify --json > manifest.json` in Windows PowerShell 5.1: UTF-16LE, with a mark."""
     path.write_bytes(codecs.BOM_UTF16_LE + json.dumps(payload).encode("utf-16-le"))
@@ -1871,7 +2034,9 @@ def test_a_manifest_windows_powershell_wrote_is_read(tmp_path, deliverable, caps
     """Read as UTF-8 it raised `UnicodeDecodeError`, which the reader did not
     catch, so `bundle` ended in "could not complete the run" naming no file."""
     model, declarations = deliverable
-    manifest = _as_powershell_writes_it(tmp_path / "verify.json", {"status": "passed"})
+    manifest = _as_powershell_writes_it(
+        tmp_path / "verify.json", {"status": "passed", "model": _measured(model)}
+    )
 
     code = main(
         _bundle_argv(tmp_path, model, declarations, "--verify-manifest", str(manifest), "--json")
