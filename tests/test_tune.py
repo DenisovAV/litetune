@@ -8923,12 +8923,13 @@ def test_a_run_stopped_by_its_loss_ends_failed_not_could_not_check(trainer, requ
     assert MASKING_CHECK not in [c.name for c in result.checks.checks]
 
 
+@pytest.mark.parametrize("where", ["model", "model/base", "adapter"])
 def test_a_base_inside_the_output_directory_is_refused_without_asking_to_remove_it(
-    trainer, request_for, tmp_path, monkeypatch
+    trainer, request_for, tmp_path, monkeypatch, where
 ):
     _refuse_provisioning(monkeypatch)
     out = tmp_path / "out"
-    base = out / "model"
+    base = out / where
     base.mkdir(parents=True)
     (base / "config.json").write_text("{}", encoding="utf-8")
 
