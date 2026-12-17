@@ -717,3 +717,60 @@ def test_a_bundle_member_is_not_moved_through_a_link_made_after_the_claim(tmp_pa
     finally:
         bundle._LEDGER.reset(token)
     assert not (out / bundle.OWNED_MARKER).exists()
+
+
+# -- mutation round: what the first run of mutants showed untested -------------
+
+
+def test_a_staging_folder_turned_into_a_link_is_not_removed_through(tmp_path):
+    folder = _owned(tmp_path / "out", {})
+    staging = folder.stage()
+    staging.rmdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "keep.txt").write_text("keep", encoding="utf-8")
+    staging.symlink_to(elsewhere, target_is_directory=True)
+
+    folder.discard_staging()
+
+    assert (elsewhere / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert folder.staging is None
+
+
+def test_a_tune_record_naming_what_tune_does_not_write_is_refused(tmp_path):
+    out = tmp_path / "tuned"
+    out.mkdir()
+    (out / owned.MARKER).write_text(
+        json.dumps({"schema": SCHEMA, "run_id": "r", "files": {"notes.txt": "0" * 64}}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RecordRefused, match="not a file this stage writes"):
+        owned.read_record(out, ("model", "tune.json"))
+    assert not owned.valid_key("notes.txt", ("model",))
+    assert owned.valid_key("model/a.bin", ("model",))
+
+
+def test_what_a_stopped_run_vouches_for_never_covers_a_link(tmp_path):
+    out = tmp_path / "tuned"
+    (out / "checkpoint").mkdir(parents=True)
+    owned.write_marker(out, "r")
+    (out / "checkpoint" / "link").symlink_to(tmp_path)
+
+    left = owned.unrecorded(out, ("checkpoint",), also=lambda _path: True)
+
+    assert left == [out / "checkpoint" / "link"]
+
+
+def test_removing_a_recorded_folder_keeps_what_else_it_holds(tmp_path):
+    out = tmp_path / "tuned"
+    (out / "model").mkdir(parents=True)
+    (out / "model" / "a.bin").write_bytes(b"a")
+    owned.write_marker(out, "r")
+    owned.record_outputs(out, ("model",))
+    (out / "model" / "theirs.txt").write_text("theirs", encoding="utf-8")
+
+    removed = owned.remove_recorded(out, ("model",), ("model",))
+
+    assert removed == [out / "model" / "a.bin"]
+    assert (out / "model" / "theirs.txt").read_text(encoding="utf-8") == "theirs"
