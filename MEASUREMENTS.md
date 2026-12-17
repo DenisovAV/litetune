@@ -3168,7 +3168,9 @@ target is `{"intent": ..., "<slot type>": [values]}`, under one schema — the 6
 intents as an `enum`, the 55 slot types as optional arrays of strings,
 `additionalProperties: false`. 11,514 rows from MASSIVE's train partition;
 `prepare --heldout-size 640 --seed 0` held out 640 and left 10,874 to train on,
-the same rows for both models (split `01ddc4e2bacba16b`).
+the same rows for both models (split `01ddc4e2bacba16b`). That split, made before
+litetune 0.12.3 kept repeated prompts on one side, held out 4 prompts that are also
+training rows, so the tables score the other 636 held-out rows.
 Each model LoRA-tuned one epoch in float32 on a T4, `runtime_rendered`, then
 converted and measured against its own tuned float reference (transformers on
 cuda) by `verify` with the `json-schema` scorer; every candidate on LiteRT-LM
@@ -3179,22 +3181,22 @@ the tables, 2026-12-09.
 
 | candidate | exact match | schema-valid | fields | cost against the reference | constrained: exact match | constrained: cost |
 |---|---|---|---|---|---|---|
-| Float reference | 0.5969 | 0.9953 | 0.7743 | | | |
-| float32 `.litertlm` | 0.5969 | 0.9953 | 0.7743 | 0.0000 *(no discordant row)* | 0.5969 | 0.0000 *(no discordant row)* |
-| `dynamic_wi8_afp32` | 0.5969 | 0.9922 | 0.7791 | 0.0000 ±0.0184 *(unresolved, 36 discordant)* | 0.5938 | +0.0031 ±0.0173 *(unresolved, 32)* |
-| int8 base + LoRA file | 0.5922 | 0.9953 | 0.7743 | +0.0047 ±0.0171 *(unresolved, 31)* | 0.5891 | +0.0078 ±0.0165 *(unresolved, 29)* |
+| Float reference | 0.5975 | 0.9953 | 0.7740 | | | |
+| float32 `.litertlm` | 0.5975 | 0.9953 | 0.7740 | 0.0000 *(no discordant row)* | 0.5975 | 0.0000 *(no discordant row)* |
+| `dynamic_wi8_afp32` | 0.5975 | 0.9921 | 0.7788 | 0.0000 ±0.0185 *(unresolved, 36 discordant)* | 0.5943 | +0.0031 ±0.0174 *(unresolved, 32)* |
+| int8 base + LoRA file | 0.5928 | 0.9969 | 0.7748 | +0.0047 ±0.0172 *(unresolved, 31)* | 0.5896 | +0.0079 ±0.0166 *(unresolved, 29)* |
 
 `Qwen/Qwen2.5-0.5B-Instruct`:
 
 | candidate | exact match | schema-valid | fields | cost against the reference | constrained: exact match | constrained: cost |
 |---|---|---|---|---|---|---|
-| Float reference | 0.6156 | 0.9953 | 0.7823 | | | |
-| float32 `.litertlm` | 0.6156 | 0.9953 | 0.7823 | 0.0000 *(no discordant row)* | 0.6063 | +0.0094 ±0.0137 *(unresolved, 20)* |
-| `dynamic_wi8_afp32` | 0.6266 | 0.9969 | 0.7846 | −0.0109 ±0.0119 *(unresolved, 15)* | 0.6172 | −0.0016 ±0.0153 *(unresolved, 25)* |
-| int8 base + LoRA file | 0.6156 | 0.9953 | 0.7838 | 0.0000 ±0.0123 *(unresolved, 16)* | 0.6156 | 0.0000 ±0.0156 *(unresolved, 26)* |
+| Float reference | 0.6164 | 0.9953 | 0.7819 | | | |
+| float32 `.litertlm` | 0.6164 | 0.9953 | 0.7819 | 0.0000 *(no discordant row)* | 0.6053 | +0.0110 ±0.0134 *(unresolved, 19)* |
+| `dynamic_wi8_afp32` | 0.6258 | 0.9969 | 0.7835 | −0.0094 ±0.0115 *(unresolved, 14)* | 0.6164 | 0.0000 ±0.0151 *(unresolved, 24)* |
+| int8 base + LoRA file | 0.6148 | 0.9953 | 0.7827 | +0.0016 ±0.0119 *(unresolved, 15)* | 0.6148 | +0.0016 ±0.0154 *(unresolved, 25)* |
 
 Exact match is the same JSON value as the target once keys are sorted; the
-95 % intervals of the exact-match proportions are ±0.037 to ±0.038. "Fields" is the share
+95 % intervals of the exact-match proportions are ±0.038. "Fields" is the share
 of the targets' top-level fields given back with the same value. Every verify
 passed; no `--max-conversion-cost` was set, so the cost gate was not applied.
 
@@ -3210,22 +3212,22 @@ passed; no `--max-conversion-cost` was set, so the cost gate was not applied.
 - **On Qwen2.5 the constraint takes away the spaces.** Unconstrained, every
   reply of both models carries the `", "` and `": "` it was trained on.
   Constrained, Gemma 3 270M's float32 replies were byte-identical to its
-  unconstrained ones on 635 of 640 rows, spacing kept on all 640; Qwen2.5's kept
-  it on none of 640 in any of its three runs — `{"intent":"play_music"}` — while
+  unconstrained ones on 631 of 636 rows, spacing kept on all 636; Qwen2.5's kept
+  it on none of 636 in any of its three runs — `{"intent":"play_music"}` — while
   spaces inside string values stayed. The values still parse.
 - **The bundles carry the schema as trained.** Both `contract.json` files and
   both LoRA files' `generation.structured_output` give the schema in the rows'
   property order, hashing to the digest `tune` recorded beside the checkpoint
   (`sha256:e333b81a…`).
-- **Where the misses are.** Of the 258 rows the 270M float32 model got wrong,
-  112 had the wrong intent and 146 the right intent with a wrong slot.
+- **Where the misses are.** Of the 256 rows the 270M float32 model got wrong,
+  111 had the wrong intent and 145 the right intent with a wrong slot.
 
 ### Limitations carried by these numbers
 
 - One dataset, two models, one seed each; CPU only. No constrained run was taken
   on a GPU or an NPU.
 - The reference runs on cuda and the candidates on a CPU, as every manifest
-  records; the float32 candidates give the reference's verdict on all 640 rows
+  records; the float32 candidates give the reference's verdict on all 636 rows
   regardless (no discordant row). Two Qwen2.5 float32 rows, the same text on both
   sides, are not one JSON value on either: one closes a string with a brace, the
   other gives a key twice. These runs used commit 041cacf, whose
@@ -3299,6 +3301,15 @@ CPU and a reference on a GPU.
 - Emotion's threshold abstains: the reference answered 0.9805 of the held-out
   rows, and was wrong on 0.0571 of those it answered. A `noul` or `score`
   question never abstains.
+- The held-out splits share prompts with their training rows, as `prepare` split
+  rows one by one before 0.12.3: emotion 4 of 2,000, each labelled otherwise in
+  training; SST-2 3 of 1,821 and SST-5 4 of 2,210, each with the same label; irony
+  none. Dropping them moves the reference accuracy on every held-out row by at most
+  0.0019: emotion 0.9334 to 0.9354, SST-2 0.9054 to 0.9070, SST-5 0.5322 to 0.5340.
+  One of emotion's is among its 300 runtime rows, and the reference and the runtime
+  both gave it its training label: without it both read 0.9565 on 299 rows, and
+  their top-option agreement stays 1.0000. SST-2's and SST-5's are not among their
+  300. No verdict changes.
 - `bundle` wrote emotion's `litetune.decision` section. For irony, `b49aaab`
   bundled the file without one, as it should, but reported `failed_harness`
   rather than verify's `failed_gate`; #83 carries verify's status.
@@ -3359,6 +3370,12 @@ model, the float checkpoint on an A100.
 - Every family but Qwen 3.5 had its options scored by rewinding one session,
   the method measured on Gemma 3, and every one of their twins was within
   3.80e-04 nats of the reference, under the 1e-3 the check allows.
+- The split's 4 held-out prompts that are also training prompts (see the
+  decisions above) move each 2,000-row reference accuracy by at most 0.0019 and,
+  with the one among the 300 runtime rows, each runtime accuracy by at most
+  0.0032. The abstain rule's lower bound moves by at most 0.0019: gemma-3-1b's
+  stays at 0.0524 or above, over the 0.05, and every passing model's at 0.0488 or
+  below. No verdict changes.
 - gemma-3-1b was refused by the abstain rule, not by the runtime: the
   reference was wrong on 0.0629 of the 1,971 held-out rows it answered, a 95 %
   lower bound of 0.0541 against the 0.05 the threshold was fitted to keep. The
@@ -3424,6 +3441,11 @@ same scores.
   writing a weight cache: every session was a fresh install.
 - Not measured: thermal state and clock frequencies, GPU memory, another phone
   model, the NPU, and reading the section out of the file on the phone.
+- One of emotion's 300 rows repeats a training prompt with another label (see
+  *Decisions*); the server, both phone backends and the reference all gave it
+  the training label. Without it every agreement share above reads the same, and the
+  phone's accuracy is 0.9565 on its CPU (0.9533 on 300 rows) and 0.9532 on its
+  GPU (0.9500). SST-2's and SST-5's 300 rows hold none of their splits' repeats.
 
 ### The reference, sixteen rows at a time
 
@@ -3708,6 +3730,13 @@ embedding:
   that read distances directly, retrieval among them.
 - Training took 2,880 s (banking77) and 3,189 s (CLINC150) on the 32 vCPUs,
   in float32. Nothing was trained on a GPU.
+- These are the datasets' own test rows, not a `prepare` split: 7 of
+  banking77's 3,080 and 2 of CLINC150's 4,500 repeat a training text, each with
+  the same label. Dropping them moves each accuracy above by at most 0.0021
+  (banking77) and 0.0005 (CLINC150), and a difference between two of them by at
+  most 0.0023 and 0.0005. Per-row results were not kept. The conclusions above
+  rest on larger differences, except the int4-with-int8-embedder comparison
+  (within 0.0007 and 0.0013), which could read up to that much wider.
 
 ### litetune end to end
 
@@ -3729,6 +3758,14 @@ All six stages exited 0. `tune` took 2,347 s.
   ±0.0021) and +0.0037 for int4 (per draw +0.0019 to +0.0050, intervals about
   ±0.004). Three of the five int4 draws resolve the cost as above zero; every
   draw's upper bound is under 0.01.
+- The held-out split shares 3 of its 2,617 prompts with the training rows, as
+  `prepare` split rows one by one before 0.12.3 (each differs from its training
+  copy only in whitespace, and has the same label). Dropping them moves each
+  accuracy here by at most 0.0011 and each paired cost by at most 0.0012. Every
+  draw's upper bound stays under 0.01 even in the worst case, so both gates still
+  pass; per-row results were not kept, and if the dropped rows were among the
+  discordant ones, two of the three int4 draws that resolve would not. The
+  sections below that use these 2,617 rows carry the same 3.
 - The files' gain over Google's at k=10 was +0.0177 (int8) and +0.0138
   (int4), the float32 fine-tune's +0.0175. With a linear layer on every training row Google's file scored
   higher than the fine-tune, 0.9534 against 0.9389.
