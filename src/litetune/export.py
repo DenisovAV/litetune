@@ -42,6 +42,7 @@ from packaging.requirements import InvalidRequirement, Requirement
 from litetune import (
     envs,
     int4_gptq,
+    litertlm_source,
     llm_audio,
     llm_images,
     metrics,
@@ -3453,6 +3454,39 @@ def _no_template_to_render(reading: BundleTemplate | None) -> str | None:
     return None
 
 
+def _record_sources(result: ExportResult, request: ExportRequest, events: EventStream) -> None:
+    """`source.json` beside each exported `.litertlm`: its sha256 and the checkpoint it was
+    converted from (`litertlm_source`), which `verify` reads before it calls a difference
+    against a float reference a conversion cost. The checkpoint is digested once, after the
+    sweep and after `repair_vocab_file` edited it, so the digest is of the files as they are
+    left. A record that could not be written is a limitation, not a failed recipe: the file is
+    the same file, and verify then says the relation was not established."""
+    exported = [e for e in result.succeeded if e.artifact is not None and e.artifact.is_file()]
+    if not exported:
+        return
+    source = litertlm_source.describe(request.model)
+    if source.get("problem"):
+        result.limitations.append(
+            f"{request.model}: {source['problem']}. The {litertlm_source.NAME} written beside "
+            "each file names the folder without a digest, so verify cannot show that a "
+            "reference is the checkpoint it was converted from"
+        )
+    for export in exported:
+        assert export.artifact is not None
+        try:
+            digest = export.sha256 or _sha256(export.artifact)
+            path = litertlm_source.write(export.artifact, digest, source)
+        except OSError as exc:
+            logger.exception("could not write %s beside %s", litertlm_source.NAME, export.artifact)
+            result.limitations.append(
+                f"{litertlm_source.NAME} could not be written beside {export.artifact} "
+                f"({type(exc).__name__}: {exc}); verify will not find what it was converted from"
+            )
+            continue
+        # A note, not an artifact event: the artifacts are the files that ship.
+        events.note(f"wrote {path}", recipe=export.recipe)
+
+
 def _check_conversations(result: ExportResult, request: ExportRequest, events: EventStream) -> None:
     """Fill in each produced bundle's `conversation`, and say which ones answer one message.
 
@@ -4503,6 +4537,7 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
         result.limitations.append(int4_gptq.rounded_limitation(reason))
 
     _check_conversations(result, request, events)
+    _record_sources(result, request, events)
 
     # A recipe whose definition could not be read never ran, and `not_attempted`
     # is where a reader looks for that. Without this it held only the recipes an

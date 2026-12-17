@@ -1017,6 +1017,61 @@ def test_artifact_is_identified_by_content(toolchain, request_for):
     assert export.sha256 == hashlib.sha256(export.artifact.read_bytes()).hexdigest()
 
 
+def test_each_artifact_records_what_it_was_converted_from(toolchain, request_for):
+    """Audit 2026-12-17 #4: verify reads this before it calls a difference a conversion cost."""
+    from litetune import litertlm_source
+
+    result = run_export(request_for(("weight_only_wi8_afp32", "dynamic_wi8_afp32")))
+
+    assert len(result.succeeded) == 2
+    for export in result.succeeded:
+        assert export.artifact is not None
+        record = json.loads((export.artifact.parent / "source.json").read_text(encoding="utf-8"))
+        assert record["sha256"] == export.sha256
+        assert record["source"] == {
+            "model": "google/functiongemma-270m-it",
+            "kind": "hub",
+            "checkpoint_sha256": None,
+            "problem": None,
+        }
+        check = litertlm_source.twin_check(
+            export.artifact, export.sha256, "google/functiongemma-270m-it"
+        )
+        assert check.relation is litertlm_source.Relation.SAME
+
+
+def test_a_local_checkpoint_is_recorded_by_the_digest_of_its_files(toolchain, tmp_path):
+    from litetune import litertlm_source
+
+    checkpoint = tmp_path / "tuned" / "model"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "config.json").write_text("{}", encoding="utf-8")
+    (checkpoint / "model.safetensors").write_bytes(b"weights")
+    request = ExportRequest(
+        model=str(checkpoint),
+        base_model="google/functiongemma-270m-it",
+        output_dir=tmp_path / "out",
+        recipes=("weight_only_wi8_afp32",),
+    )
+
+    exported = run_export(request).succeeded
+
+    assert len(exported) == 1 and exported[0].artifact is not None
+    record = json.loads((exported[0].artifact.parent / "source.json").read_text(encoding="utf-8"))
+    assert record["source"]["kind"] == "local"
+    assert record["source"]["checkpoint_sha256"] == litertlm_source.checkpoint_sha256(
+        str(checkpoint)
+    )
+
+
+def test_a_failed_recipe_gets_no_source_record(toolchain, request_for):
+    toolchain.default = RecipeRun(returncode=2, stderr="boom", writes=())
+    result = run_export(request_for(("weight_only_wi8_afp32",)))
+
+    assert not result.succeeded
+    assert not (result.request.output_dir / "weight_only_wi8_afp32" / "source.json").exists()
+
+
 # ---------------------------------------------------------------------------
 # Failures are data
 # ---------------------------------------------------------------------------

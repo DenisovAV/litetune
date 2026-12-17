@@ -1556,12 +1556,14 @@ def test_a_reference_that_sometimes_runs_to_the_token_bound_is_still_scored(writ
         for check in result.manifest["checks"]
         if check["name"] == "reference terminator recognised"
     ]
-    # 5 limitations: the inferred prompt mode, the rendering check the supplied
+    # 6 limitations: the inferred prompt mode, the rendering check the supplied
     # backends could not run, the candidate backend's supplied-vs-resolved mode
-    # mismatch, the CPU-vs-GPU note, and the unresolved-difference note from the
-    # paired comparison. Any sixth -- regardless of wording -- would be a
+    # mismatch, the CPU-vs-GPU note, the candidate that records no source (no
+    # source.json beside it), and the unresolved-difference note from the
+    # paired comparison. Any seventh -- regardless of wording -- would be a
     # sub-threshold terminator note that must not exist.
-    assert len(result.manifest["limitations"]) == 5, result.manifest["limitations"]
+    assert len(result.manifest["limitations"]) == 6, result.manifest["limitations"]
+    assert any("not shown to be the candidate's source" in t for t in result.manifest["limitations"])
 
 
 def test_a_reference_just_over_the_unterminated_share_threshold_is_refused(write_split):

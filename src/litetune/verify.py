@@ -44,6 +44,7 @@ from typing import Any
 from litetune import (
     devices,
     envs,
+    litertlm_source,
     llm_audio,
     llm_images,
     llm_npu,
@@ -3505,7 +3506,8 @@ def run_verify(
             "candidate's absolute quality"
         )
 
-    cost, gain = _attribute(request, candidate_metrics, reference_metrics)
+    twin = _twin(run, request)
+    cost, gain = _attribute(request, candidate_metrics, reference_metrics, twin)
     run.manifest["attribution"] = {
         "conversion_cost": cost.as_dict(),
         "training_gain": gain.as_dict(),
@@ -3819,18 +3821,52 @@ def _unattributable(reason: str) -> dict[str, Any]:
     }
 
 
+def _twin(run: _Run, request: VerifyRequest) -> litertlm_source.TwinCheck | None:
+    """Whether a `float_twin` reference is the checkpoint the candidate was converted from,
+    recorded under the manifest's `reference`; None for any other role.
+
+    A candidate with no record of its source is measured as before, with a limitation that
+    says the relation was taken from the role and not checked.
+    """
+    if request.reference_role is not ReferenceRole.FLOAT_TWIN:
+        return None
+    sha = _mapping_of(run.manifest.get("model")).get("sha256")
+    twin = litertlm_source.twin_check(
+        Path(request.model), sha if isinstance(sha, str) else None, request.reference
+    )
+    run.manifest["reference"]["twin"] = twin.as_dict()
+    if twin.relation is litertlm_source.Relation.UNRECORDED:
+        run.limitation(f"the reference was not shown to be the candidate's source: {twin.detail}")
+    return twin
+
+
+def _mapping_of(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
 def _attribute(
     request: VerifyRequest,
     candidate: QualityMetrics,
     reference: QualityMetrics,
+    twin: litertlm_source.TwinCheck | None = None,
 ) -> tuple[Difference | Unavailable, Difference | Unavailable]:
     """Split the observed difference into what conversion cost and what training gained.
 
     Standalone `verify` has two measurement points, not three, so exactly one of
     these can ever be a number. Deriving the other from the points that exist is
     the mistake this returns `Unavailable` to avoid.
+
+    `twin` is `_twin`'s finding. A reference the candidate's record shows is not its source
+    leaves the difference unattributed: it measures what training changed as well as what
+    conversion did (audit 2026-12-17 #4).
     """
     if request.reference_role is ReferenceRole.FLOAT_TWIN:
+        if twin is not None and twin.relation is litertlm_source.Relation.NOT_SHOWN:
+            not_twin = (
+                f"the reference is not shown to be the checkpoint the candidate was converted "
+                f"from: {twin.detail}. The difference between them is not a conversion cost"
+            )
+            return Unavailable(not_twin), Unavailable(not_twin)
         if reference.exact_match.value <= NEAR_ZERO:
             # A conversion cost is how far the converted model fell below its own
             # float twin, and nothing falls below a baseline already on the floor.
