@@ -2930,48 +2930,79 @@ GEMMA3_TEXT_SHAPES = (
 )
 
 
-def config_conflict(model: str, identity: str) -> str | None:
-    """Why the local checkpoint `model` cannot be `identity`, by what its config.json says, or
-    None. Only what config.json can settle is compared: a `gemma3_text` checkpoint is Gemma 3
-    or FunctionGemma, at the size its shape is, and a Gemma 3 or FunctionGemma identity needs a
-    `gemma3_text` checkpoint. Any other pair is not compared; nor is a Hub id, a folder
-    whose config.json cannot be read, or a field config.json does not give."""
-    config_path = Path(model) / CONFIG_NAME
-    if not config_path.is_file():
-        return None
+def _read_config(folder: Path) -> dict[str, Any] | None:
+    """A folder's config.json as an object, or None when there is none to read."""
     try:
-        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config = json.loads((folder / CONFIG_NAME).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError):
         return None
-    if not isinstance(config, dict):
+    return config if isinstance(config, dict) else None
+
+
+def _shape(config: Mapping[str, Any]) -> tuple[Any, Any, Any]:
+    return config.get("model_type"), config.get("hidden_size"), config.get("num_hidden_layers")
+
+
+def config_conflict(model: str, identity: str) -> str | None:
+    """Why the local checkpoint `model` cannot be `identity`, by what its config.json says, or
+    None. Only what can be settled is compared, and every fact about `identity` is taken from
+    one source:
+
+    - `identity` a local checkpoint with a config.json: the two configs, by model_type,
+      hidden_size and num_hidden_layers, where both give them. Its name, its folder's name,
+      and the family its record names settle nothing more than its own config.json does.
+    - `identity` a name (a Hub id, or a local folder with no config.json, by what its record
+      names): its family by the rules; a `gemma3_text` checkpoint is Gemma 3 or FunctionGemma
+      and a Gemma 3 or FunctionGemma identity needs `gemma3_text`, and the size is the one the
+      name carries (`GEMMA3_TEXT_SHAPES`). A name that is a local path is never read for a size.
+
+    An identity litetune has no rule for, or cannot tell apart (`gemma3-text-unidentified`),
+    is not compared by family; nor is a field config.json does not give."""
+    config = _read_config(Path(model))
+    if config is None or config.get("model_type") is None:
         return None
-    rules = identify(identity)
-    family = rules.family if rules is not None else None
-    model_type = config.get("model_type")
-    if model_type is None:
-        return None  # a config.json that does not say its architecture settles nothing
+    mine = _shape(config)
+    if Path(identity).is_dir():
+        theirs_config = _read_config(Path(identity))
+        if theirs_config is not None:
+            theirs = _shape(theirs_config)
+            for field, left, right in zip(
+                ("model_type", "hidden_size", "num_hidden_layers"), mine, theirs, strict=True
+            ):
+                if left is not None and right is not None and left != right:
+                    return (
+                        f"{identity}'s config.json says {field} {right!r}, and the "
+                        f"checkpoint's says {left!r}: it is not that model"
+                    )
+            return None
+        name = recorded_identity(identity)
+        if not name:
+            return None  # a local path names nothing; its folder's name is no evidence
+    else:
+        name = identity
+    rules = identify(name)
+    family = rules.family if rules is not None and not rules.config_only else None
+    if family is None:
+        return None
+    model_type = mine[0]
     if model_type != "gemma3_text":
         if family in GEMMA3_TEXT_FAMILIES:
             return (
-                f"{identity!r} is {family}, whose config.json says model_type 'gemma3_text', "
+                f"{name!r} is {family}, whose config.json says model_type 'gemma3_text', "
                 f"and the checkpoint's says {model_type!r}: it is not that model"
             )
         return None
     if family not in GEMMA3_TEXT_FAMILIES:
         return (
             f"the checkpoint's config.json says model_type 'gemma3_text', which only "
-            f"{' and '.join(GEMMA3_TEXT_FAMILIES)} declare, and {identity!r} is "
-            f"{family or 'a model litetune has no rule for'}: it is not that model"
+            f"{' and '.join(GEMMA3_TEXT_FAMILIES)} declare, and {name!r} is {family}: it is "
+            "not that model"
         )
-    shape = (config.get("hidden_size"), config.get("num_hidden_layers"))
+    shape = mine[1:]
     for pattern, hidden, layers in GEMMA3_TEXT_SHAPES:
-        if (
-            re.search(pattern, _normalise(identity))
-            and None not in shape
-            and shape != (hidden, layers)
-        ):
+        if re.search(pattern, _normalise(name)) and None not in shape and shape != (hidden, layers):
             return (
-                f"{identity!r} has hidden_size {hidden} and {layers} layers, and the "
+                f"{name!r} has hidden_size {hidden} and {layers} layers, and the "
                 f"checkpoint's config.json says {shape[0]!r} and {shape[1]!r}: it is not that "
                 "model"
             )
