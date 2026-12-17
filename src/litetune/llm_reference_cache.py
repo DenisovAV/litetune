@@ -6,9 +6,10 @@ rows. A complete reference run is written to `reference_cache_dir()` under a key
 generation script is given, the files it reads, the environment it runs in and the host it runs
 on (`reference_key_fields`), and a later run with the same key takes its generations instead of
 starting the script again. An entry that cannot be read, or that was written for other key
-fields, is not used and is replaced by the next complete run; a usable entry is never
-overwritten or deleted here: delete it, or point LITETUNE_CACHE_DIR elsewhere, to run the
-reference again.
+fields, is not used; the next complete run replaces it only when it is an entry of this cache
+(`_ours`: a JSON object naming `CACHE_SCHEMA`), and leaves any other file at its name as it
+is, uncached. A usable entry is never overwritten or deleted here: delete it, or point
+LITETUNE_CACHE_DIR elsewhere, to run the reference again.
 """
 
 from __future__ import annotations
@@ -389,11 +390,12 @@ def store_reference(
 
     The entry is written to a partial file and then given its name without overwriting
     (`_publish`), so a run that finds the key taken leaves the entry as it is and its own
-    generations stay in its own report. An entry `load_reference` refuses is first renamed
-    aside under a name of this writer's own; only the writer whose rename succeeds removes it,
-    and every writer then publishes without overwriting, so of several writers repairing one
-    entry the first to publish wins. Returns (the path, None) or (None, why it was not
-    written)."""
+    generations stay in its own report. An entry `load_reference` refuses, and only one of
+    this cache's own (`_ours`), is first renamed aside under a name of this writer's own; only
+    the writer whose rename succeeds removes it, and every writer then publishes without
+    overwriting, so of several writers repairing one entry the first to publish wins. Any
+    other file at the name is left as it is, and nothing is cached. Returns (the path, None)
+    or (None, why it was not written)."""
     key = reference_key(fields)
     path = reference_cache_path(key, root)
     record: dict[str, Any] = {
@@ -442,6 +444,13 @@ def store_reference(
                     f"{path} holds an entry that cannot be used and was written less than "
                     f"{REPAIR_AFTER_S // 60} minutes ago, maybe still being written; left as it is"
                 )
+            # Only an entry of this cache is replaced: a file it cannot read as one may be
+            # anything a user put there, and is not renamed or removed.
+            if not _ours(path):
+                return None, (
+                    f"{path} holds a file that is not a {CACHE_SCHEMA} entry; it is not "
+                    "litetune's to replace, so it is left as it is and this run is not cached"
+                )
             aside = path.with_name(f".{path.name}.{uuid.uuid4().hex}.refused")
             try:
                 os.rename(path, aside)
@@ -469,6 +478,19 @@ def store_reference(
         except OSError:
             logger.exception("could not remove %s", partial)
     return path, None
+
+
+def _ours(path: Path) -> bool:
+    """Whether `path` is an entry of this cache, usable or not: a regular file, not a link,
+    holding a JSON object whose `schema` is `CACHE_SCHEMA`. Anything else at an entry's name
+    is not this cache's to rename or remove."""
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return False
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    return isinstance(record, dict) and record.get("schema") == CACHE_SCHEMA
 
 
 # What `os.link` raises on a file system without hard links (FAT and exFAT, some network and

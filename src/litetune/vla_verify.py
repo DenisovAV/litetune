@@ -3516,7 +3516,8 @@ def store_reference(
 
     key = reference_key(fields)
     path = reference_cache_path(key, root)
-    if path.exists():
+    # `lexists`: a link at the name, dangling or not, is something there and is left.
+    if _os.path.lexists(path):
         return None, f"{path} already holds this key; left as it is"
     record = {
         "schema": REFERENCE_CACHE_SCHEMA,
@@ -3531,11 +3532,15 @@ def store_reference(
         "timings": timings,
         "report": dict(report),
     }
-    partial = path.with_name(f".{path.name}.{_os.getpid()}.partial")
+    partial: Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        partial.write_text(json.dumps(record), encoding="utf-8")
-        if path.exists():
+        # A new file of this run's own (O_CREAT | O_EXCL), never one already at a name.
+        handle, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".partial")
+        partial = Path(name)
+        with _os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(record))
+        if _os.path.lexists(path):
             partial.unlink()
             return None, f"{path} appeared while this run wrote it; left as it is"
         _os.replace(partial, path)
@@ -3543,7 +3548,8 @@ def store_reference(
         logger.exception("could not write the reference cache entry %s", path)
         # A half-written file is not left beside the entries for a later run to trip on.
         try:
-            partial.unlink(missing_ok=True)
+            if partial is not None:
+                partial.unlink(missing_ok=True)
         except OSError:
             logger.exception("could not remove %s", partial)
         return None, f"{path} could not be written: {type(exc).__name__}: {exc}"

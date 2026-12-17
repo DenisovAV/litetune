@@ -154,7 +154,9 @@ share one.
   of running the reference again. Only a local reference folder is cached, and only on a host
   whose CPU, Mac chip or CUDA GPUs could be read. The reference's `engine.reference_cache` in
   the manifest says whether it ran or was reused, under which key and from which file. To run
-  a cached reference again, delete its file or point `LITETUNE_CACHE_DIR` elsewhere.
+  a cached reference again, delete its file or point `LITETUNE_CACHE_DIR` elsewhere. An entry
+  of its own that cannot be used is replaced by the next complete run; any other file at an
+  entry's name is left as it is, and that run is not cached.
   `vla-reference/` holds the float policy's
   side of a VLA closed-loop `verify` in LIBERO, one JSON file per key. A complete reference side
   is written there before the candidate side starts, and a later `verify` with the same key

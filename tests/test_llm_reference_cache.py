@@ -524,11 +524,37 @@ def _edit(path: Path, change, resign: bool = True) -> None:
 
 
 @pytest.mark.parametrize(
+    "damage",
+    [
+        lambda p: p.write_text('{"schema": "lite', encoding="utf-8"),
+        lambda p: p.write_bytes(b"\xff\xfe\x00"),
+        lambda p: _edit(p, lambda r: r.update(schema="other/1")),
+        lambda p: p.write_text("unrelated notes, please keep\n", encoding="utf-8"),
+    ],
+    ids=["truncated", "not utf-8", "schema", "notes"],
+)
+def test_a_file_at_an_entry_name_that_is_not_an_entry_is_never_replaced(fake, checkpoint, damage):
+    """Audit 2: a file the cache cannot read as one of its entries may be anything a user put
+    there; it is not renamed or removed, and the run is not cached."""
+    path = _stored_path(fake, checkpoint)
+    damage(path)
+    _age(path)
+    kept = path.read_bytes()
+    again = _backend(checkpoint)
+    generations = again.generate(PROMPTS)
+    assert fake.scripts == 2
+    assert [g.text for g in generations] == TEXTS
+    cache = again.describe()[REFERENCE_CACHE]
+    assert cache["source"] == "run"
+    assert "is not a litetune.llm.reference/1 entry" in cache["note"]
+    assert "left as it is and this run is not cached" in cache["note"]
+    assert path.read_bytes() == kept
+    assert sorted(p.name for p in path.parent.iterdir()) == [path.name]
+
+
+@pytest.mark.parametrize(
     ("damage", "said"),
     [
-        (lambda p: p.write_text('{"schema": "lite', encoding="utf-8"), "could not be read"),
-        (lambda p: p.write_bytes(b"\xff\xfe\x00"), "could not be read"),
-        (lambda p: _edit(p, lambda r: r.update(schema="other/1")), "is not a"),
         (lambda p: _edit(p, lambda r: r["fields"].update(device="mps")), "other key fields"),
         (lambda p: _edit(p, lambda r: r.update(texts=r["texts"][:2])), "one generation for each"),
         (lambda p: _edit(p, lambda r: r["texts"].__setitem__(0, "x"), resign=False), "digest"),
@@ -539,9 +565,6 @@ def _edit(path: Path, change, resign: bool = True) -> None:
         (lambda p: _edit(p, lambda r: r.update(limitations=[1])), "limitations"),
     ],
     ids=[
-        "truncated",
-        "not utf-8",
-        "schema",
         "fields",
         "count",
         "edited text",
@@ -1075,12 +1098,26 @@ def test_a_refused_entry_is_replaced_by_the_next_writer(tmp_path):
     root = tmp_path / "cache"
     path, _ = store_reference(fields, ["old"], {}, [], root)
     assert path is not None
-    path.write_text("not json", encoding="utf-8")
+    _edit(path, lambda r: r.update(texts=["edited"]), resign=False)
     _age(path)
     again, why = store_reference(fields, ["new"], {}, [], root)
     assert again == path and why is None
     record, _ = load_reference(fields, 1, root)
     assert record is not None and record["texts"] == ["new"]
+
+
+@pytest.mark.parametrize("content", [b"not json", b"[]", b'{"schema": "mine/1"}', b"\xff"])
+def test_a_foreign_file_at_the_key_is_kept_and_the_run_not_cached(tmp_path, content):
+    fields = {"key": "foreign"}
+    root = tmp_path / "cache"
+    path = reference_cache_path(reference_key(fields), root)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(content)
+    _age(path)
+    written, why = store_reference(fields, ["new"], {}, [], root)
+    assert written is None and "is not a litetune.llm.reference/1 entry" in (why or "")
+    assert path.read_bytes() == content
+    assert [p.name for p in root.iterdir()] == [path.name]
 
 
 @pytest.mark.parametrize(
@@ -1140,7 +1177,8 @@ def test_a_folder_past_the_bounds_is_not_cacheable(tmp_path, monkeypatch):
 def _corrupt_entry(fields: dict[str, Any], root: Path) -> Path:
     path = reference_cache_path(reference_key(fields), root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("not json", encoding="utf-8")
+    # One of this cache's entries that cannot be used: only those are repaired.
+    path.write_text(json.dumps({"schema": llm_reference_cache.CACHE_SCHEMA}), encoding="utf-8")
     _age(path)
     return path
 
@@ -1252,8 +1290,10 @@ def test_a_recent_entry_that_cannot_be_used_is_left_as_it_may_be_being_written(t
     assert written is None and "maybe still being written" in (why or "")
     assert path.read_text(encoding="utf-8") == '{"schema": "lite'
     _age(path)
+    # Old, and still not an entry this cache can read as its own: left, uncached.
     written, why = store_reference(fields, ["mine"], {}, [], root)
-    assert written == path, why
+    assert written is None and "is not a litetune.llm.reference/1 entry" in (why or "")
+    assert path.read_text(encoding="utf-8") == '{"schema": "lite'
 
 
 def test_a_folder_at_the_key_is_left_alone(tmp_path):
