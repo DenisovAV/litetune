@@ -421,18 +421,13 @@ def _stop(result: VlaPrepareResult, events: EventStream, check: Check) -> VlaPre
 
 def _output_refusal(request: VlaPrepareRequest) -> str | None:
     """Why `prepare.json` or `split.json` in --output-dir cannot be written, or None: a link,
-    or a file where a folder goes, on the way to either, or a file at either name that is not
-    an earlier one of this stage's (by its schema). Nothing there is touched."""
+    a folder, or a file at either name that is not an earlier one of this stage's (by its
+    schema). Nothing there is touched."""
     for path, schema in (
         (request.output_dir / REPORT_NAME, VLA_PREPARE_SCHEMA),
         (request.split_path, SPLIT_SCHEMA),
     ):
-        below = owned.link_below(request.output_dir, path)
-        if below is not None:
-            return (
-                f"{below} is a link, or a file where a folder goes, and prepare writes nothing "
-                "through one; move it away or pass another --output-dir"
-            )
+        # Both sit directly in the output folder: a link at either name is refused here.
         try:
             owned.check_destination(path, owned.has_schema(schema))
         except owned.NotOurs as exc:
