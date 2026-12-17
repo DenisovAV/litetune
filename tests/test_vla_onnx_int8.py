@@ -169,6 +169,8 @@ def test_the_fold_is_a_check_of_its_own_before_the_audit(run, tmp_path):
         (_fold(within=False), Outcome.FAILED),
         (_fold(max_abs=float("nan")), Outcome.FAILED),
         (_fold(finite=False, within=False), Outcome.FAILED),
+        # The host does not take the script's `within` on trust.
+        (_fold(finite=False), Outcome.FAILED),
         (_fold(finite=None), Outcome.UNCHECKED),
         (_fold(probe_inputs=1), Outcome.UNCHECKED),
         (None, Outcome.UNCHECKED),
