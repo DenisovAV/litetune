@@ -59,7 +59,9 @@ measure in task terms, not convert's to invent. What fails a recipe here is a gr
 inputs or output are not the interface, an output that is not finite, and a written file whose
 operators contradict the recipe: arXiv 2609.14146 found another tool's "int8" to be a
 byte-identical fp32 graph, so an int8 file without MatMulNBits fails ("requested int8, wrote
-float"), and so does one where any MatMul still reads a constant weight in float. Parity is
+float"), and so does one where any MatMul still reads a constant weight in float; an fp16
+file without float16 weights, an fp16 or int4 file where a MatMul or Gemm weight is still read
+as float32, and an int4 file that does not hold every packed weight as written fail too. Parity is
 measured over the first `action_dim` columns, the action the policy emits; the numbers over the
 whole padded output are kept beside them.
 
@@ -2541,9 +2543,11 @@ def recipe_answer(spec, recipe, torch, np, policy, names, probes, refs, action_d
         elif recipe == "fp16":
             made["halved"] = phase("quantize", lambda: half(np, src, path,
                                                            spec["half_min_elements"]))
-        else:
+        elif recipe == "int4":
             made["int4_weights"] = phase("quantize", lambda: int4(spec, torch, np, policy, src,
                                                                   path))
+        else:
+            raise ValueError(f"no quantizer for recipe {recipe!r}")
     block = phase("parity", lambda: parity(np, path, names, probes, refs, spec["seed"],
                                            action_dim))
 

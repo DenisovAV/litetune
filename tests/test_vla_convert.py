@@ -792,7 +792,7 @@ class _Attribute:
         return name == "g"
 
 
-def test_the_script_audit_counts_what_quantize_dynamic_left_in_float(monkeypatch):
+def test_the_script_audit_counts_the_matmul_and_gemm_weights_left_in_float(monkeypatch):
     namespace: dict[str, Any] = {"__name__": "vla_onnx_export"}
     exec(compile(_EXPORT_SCRIPT, SCRIPT_NAME, "exec"), namespace)
     names = {1: "FLOAT", 3: "INT8"}
