@@ -6,6 +6,7 @@ disk, because what is under test is what travels with it.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1721,3 +1722,38 @@ def test_a_rebuild_replaces_and_removes_only_its_own(tmp_path, request_for, mode
     assert (out / "notes.txt").read_text(encoding="utf-8") == _PLANTED, "beside it is not"
     record = json.loads((out / ".litetune-bundle-run").read_text(encoding="utf-8"))
     assert "notes.txt" not in record["files"] and "second.litertlm" in record["files"]
+
+
+def test_a_link_at_a_recorded_name_to_the_same_bytes_is_not_ours(tmp_path, request_for):
+    out = tmp_path / "bundle"
+    build_bundle(request_for(output_dir=out))
+    copy = tmp_path / "copy.json"
+    copy.write_bytes((out / CONTRACT_NAME).read_bytes())
+    (out / CONTRACT_NAME).unlink()
+    (out / CONTRACT_NAME).symlink_to(copy)
+
+    with pytest.raises(BundleError, match="a link"):
+        build_bundle(request_for(output_dir=out))
+    assert (out / CONTRACT_NAME).is_symlink()
+
+
+def test_a_record_of_another_schema_is_refused(tmp_path, request_for):
+    out = tmp_path / "bundle"
+    out.mkdir()
+    record = {"schema": "someone.else/1", "files": {}}
+    (out / ".litetune-bundle-run").write_text(json.dumps(record), encoding="utf-8")
+
+    with pytest.raises(BundleError, match="cannot be read as a bundle's record"):
+        build_bundle(request_for(output_dir=out))
+
+
+def test_a_previous_file_changed_after_the_check_is_left_not_removed(tmp_path):
+    from litetune.bundle import _remove_previous
+
+    out = tmp_path / "bundle"
+    out.mkdir()
+    (out / "old.litertlm").write_text("edited after the check", encoding="utf-8")
+    recorded = {"old.litertlm": hashlib.sha256(b"what was written").hexdigest()}
+
+    assert _remove_previous(out, recorded, set()) == ["old.litertlm"]
+    assert (out / "old.litertlm").read_text(encoding="utf-8") == "edited after the check"
