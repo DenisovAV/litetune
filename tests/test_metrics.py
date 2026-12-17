@@ -1130,4 +1130,4 @@ def test_a_candidate_better_than_its_reference_can_pass_on_fewer_rows():
     reference = [True] * 95 + [False] * 5
     candidate = [True] * 100
     cost = paired_difference(reference, candidate)
-    assert cost.value + cost.ci95 <= 0.01 and 100 < rows_to_resolve(0.01)  # type: ignore[operator]
+    assert cost.value + cost.ci95 <= 0.01 and 100 < rows_to_resolve(0.01)
