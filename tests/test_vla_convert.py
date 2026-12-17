@@ -126,9 +126,9 @@ def _parity(interface: dict[str, Any], **over: Any) -> dict[str, Any]:
 def _audit(recipe: str) -> dict[str, Any]:
     if recipe == "int8":
         return {
-            "initializers_by_dtype": {"FLOAT": 340, "FLOAT16": 296, "UINT8": 108},
-            "quant_ops": 200,
-            "quant_ops_by_type": {"MatMulNBits": 200},
+            "initializers_by_dtype": {"FLOAT": 40, "INT8": 200},
+            "quant_ops": 400,
+            "quant_ops_by_type": {"DynamicQuantizeLinear": 200, "MatMulInteger": 200},
             "unquantized_matmul_gemm": 37,
             "nodes": 9000,
             "quantizable_weights": 108,
@@ -198,17 +198,6 @@ class FakeRun:
                 "ok": True,
                 "parity": _parity(interface, **self.parity_over.get(recipe, {})),
                 "dtype_audit": {**_audit(recipe), **self.audit_over.get(recipe, {})},
-                **(
-                    {
-                        "int8_weights": {
-                            "method": "round_to_nearest",
-                            "weights": 108,
-                            "file_check": {"weights": 108, "equal": 108, "differ": []},
-                        }
-                    }
-                    if recipe == "int8"
-                    else {}
-                ),
                 "seconds": 12.5,
             }
         return {
@@ -368,12 +357,19 @@ def test_each_recipe_is_checked_and_published_with_its_report(run, provisions, t
         assert report["parity"]["max_abs"] == 5.7e-6 and report["parity"]["probe_inputs"] == 4
         assert report["parity"]["action_dims"] == 6
         assert report["parity"]["padded"]["max_abs"] == 9e-6
+        unquantized = [t for t in report["limitations"] if "were not quantized" in t]
+        assert unquantized == (
+            [
+                "37 MatMul/Gemm node(s) in the int8 graph were not quantized by quantize_dynamic; "
+                "only the MatMulInteger nodes run on int8 weights"
+            ]
+            if recipe == "int8"
+            else []
+        )
         assert report["dtype_audit"] == _audit(recipe)
         assert report["versions"]["lerobot"] == "0.7.0"
         assert report["seconds"]["export_fp32"] == 243.0 and report["seconds"]["recipe"] == 12.5
-        nbits = report["exporter"]["matmul_nbits"]
-        assert (nbits["bits"] if nbits else None) == (8 if recipe == "int8" else None)
-        assert (report["int8_weights"] is not None) == (recipe == "int8")
+        assert (report["exporter"]["quantize_dynamic"] is not None) == (recipe == "int8")
         assert report["exporter"]["scrubbed"] == {"node_metadata_props": 10, "doc_strings": 0}
         assert str(tmp_path) not in text
         names = [c["name"] for c in report["checks"]]
@@ -381,7 +377,7 @@ def test_each_recipe_is_checked_and_published_with_its_report(run, provisions, t
         assert f"vla onnx publish {recipe}" not in names
     assert all(e.published for e in result.exports)
     assert _checks(result)["vla onnx publish int8"] == "passed"
-    assert result.as_dict()["exports"][1]["dtype_audit"]["quant_ops"] == 200
+    assert result.as_dict()["exports"][1]["dtype_audit"]["quant_ops"] == 400
     assert any("int8" in line and "bytes" in line for line in summarise(result))
 
 
@@ -416,7 +412,7 @@ def test_int8_with_no_quantization_operator_fails_and_is_not_published(run, tmp_
 
     assert result.outcome is Outcome.FAILED
     assert _checks(result)["vla onnx dtype audit int8"] == "failed"
-    assert "requested int8, wrote 0 MatMulNBits" in _detail(result, "vla onnx dtype audit int8")
+    assert "requested int8, wrote float" in _detail(result, "vla onnx dtype audit int8")
     assert _published(tmp_path) == ["fp32"]
     assert "vla onnx publish int8" not in _checks(result)
 
@@ -424,64 +420,42 @@ def test_int8_with_no_quantization_operator_fails_and_is_not_published(run, tmp_
 @pytest.mark.parametrize(
     "audit, said",
     [
-        # Activation quantization: what quantize_dynamic wrote up to 2026-12-17.
+        # Activation quantization alone: int8 weights but no integer matmul.
         (
             {
-                "quant_ops": 170,
-                "quant_ops_by_type": {"DynamicQuantizeLinear": 62, "MatMulInteger": 108},
+                "quant_ops": 62,
+                "quant_ops_by_type": {"DynamicQuantizeLinear": 62},
                 "initializers_by_dtype": {"FLOAT": 755, "INT8": 216},
             },
-            "0 MatMulNBits node(s) among 170",
+            "0 MatMulInteger",
         ),
+        # Integer matmuls over weights that are still float.
         (
             {
-                "quant_ops": 120,
-                "quant_ops_by_type": {"MatMulNBits": 108, "MatMulInteger": 12},
-                "initializers_by_dtype": {"FLOAT": 755, "UINT8": 108},
+                "quant_ops": 108,
+                "quant_ops_by_type": {"MatMulInteger": 108},
+                "initializers_by_dtype": {"FLOAT": 755},
             },
-            "108 MatMulNBits node(s) among 120",
+            "0 INT8 initializer",
         ),
     ],
 )
-def test_int8_is_weight_only_matmulnbits_and_nothing_else(run, tmp_path, audit, said):
+def test_int8_needs_both_int8_weights_and_integer_matmuls(run, tmp_path, audit, said):
     run.audit_over["int8"] = audit
     result = run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int8",)))
     assert _checks(result)["vla onnx dtype audit int8"] == "failed"
     detail = _detail(result, "vla onnx dtype audit int8")
-    assert "where int8 is MatMulNBits alone" in detail and said in detail
-    assert _published(tmp_path) == []
-
-
-@pytest.mark.parametrize(
-    ("file_check", "outcome"),
-    [
-        ({"weights": 108, "equal": 107, "differ": ["w"]}, "failed"),
-        ({"weights": 108}, "could_not_check"),
-        (None, "could_not_check"),
-    ],
-)
-def test_an_int8_file_that_does_not_hold_the_written_weights_is_not_published(
-    run, tmp_path, file_check, outcome
-):
-    run.recipe_answer["int8"] = {
-        "ok": True,
-        "parity": _parity(interface_block(_raw_interface())),
-        "dtype_audit": _audit("int8"),
-        "int8_weights": {"method": "round_to_nearest", "file_check": file_check},
-        "seconds": 1.0,
-    }
-    result = run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int8",)))
-    assert _checks(result)["vla onnx int8 weights int8"] == outcome
+    assert "requested int8, wrote float" in detail and said in detail
     assert _published(tmp_path) == []
 
 
 def test_every_weight_of_the_fp32_graph_must_be_quantized_in_int8(run, tmp_path):
-    # One weight left float is enough.
+    # One weight left float is enough: one MatMulInteger and one INT8 initializer are not.
     run.audit_over["int8"] = {"float_weights": ["m.state_proj.weight"]}
     result = run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int8",)))
     assert _checks(result)["vla onnx dtype audit int8"] == "failed"
     detail = _detail(result, "vla onnx dtype audit int8")
-    assert "1 of the fp32 graph's 108 MatMul/Gemm weights are still float32" in detail
+    assert "1 of the fp32 graph's 108 MatMul/Gemm weights are still float" in detail
     assert "m.state_proj.weight" in detail
     assert _published(tmp_path) == []
 
@@ -499,10 +473,12 @@ def test_an_int8_audit_without_the_weight_comparison_is_could_not_check(run, tmp
 def test_the_export_script_compares_int8_with_the_fp32_graph():
     from litetune.vla_convert import _EXPORT_SCRIPT
 
-    assert 'if recipe != "fp32":\n            found.update(float_weights(src, path, recipe))' in (
+    assert 'if recipe == "int8":\n            found.update(weight_coverage(src, path))' in (
         _EXPORT_SCRIPT
     )
-    assert "nbits_held(np, path, written, int(recipe[3:]))" in _EXPORT_SCRIPT
+    body = _EXPORT_SCRIPT[_EXPORT_SCRIPT.index("def weight_coverage(src, path):") :]
+    body = body[: body.index("\ndef ")]
+    assert "_Transposed_quantized" in body and '"MatMulInteger" in readers' in body
 
 
 def test_fp32_with_quantization_operators_fails(run, tmp_path):
