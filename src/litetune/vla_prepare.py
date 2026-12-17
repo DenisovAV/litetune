@@ -30,7 +30,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Final, TypeGuard
 
-from litetune import envs
+from litetune import envs, owned
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
@@ -423,7 +423,13 @@ def _write_report(result: VlaPrepareResult, events: EventStream) -> None:
     path = result.request.output_dir / REPORT_NAME
     try:
         result.request.output_dir.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(result.as_dict(), indent=2), encoding="utf-8")
+        # Never through a link, and over an earlier report of this stage only.
+        owned.write_owned_file(
+            path, json.dumps(result.as_dict(), indent=2), owned.has_schema(VLA_PREPARE_SCHEMA)
+        )
+    except owned.NotOurs as exc:
+        events.note(f"{REPORT_NAME} was not written: {exc}")
+        return
     except OSError:
         logger.exception("could not write %s", path)
         return
@@ -595,6 +601,8 @@ def _write_split(result: VlaPrepareResult, events: EventStream, record: Mapping[
     text = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        # Over an earlier split of this stage only, and never a link at its name.
+        owned.check_destination(path, owned.has_schema(SPLIT_SCHEMA))
         fd, staged = tempfile.mkstemp(prefix=".split-", suffix=".json", dir=path.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -603,6 +611,9 @@ def _write_split(result: VlaPrepareResult, events: EventStream, record: Mapping[
         except BaseException:
             Path(staged).unlink(missing_ok=True)
             raise
+    except owned.NotOurs as exc:
+        _add(result, events, Check.unchecked(OUTPUT_CHECK, f"{exc}; move it away"))
+        return
     except OSError as exc:
         logger.exception("could not write %s", path)
         _add(result, events, Check.unchecked(OUTPUT_CHECK, f"{path} could not be written: {exc}"))

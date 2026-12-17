@@ -478,6 +478,20 @@ def check_destination(path: Path, owned: Callable[[Path], bool]) -> None:
         raise NotOurs(f"{path} is already there and is not one litetune wrote")
 
 
+def has_schema(schema: object) -> Callable[[Path], bool]:
+    """The `owned` rule of a stage whose file there is a JSON object naming `schema`: a file
+    of that schema is the stage's own to replace, and anything else is not."""
+
+    def ours(path: Path) -> bool:
+        try:
+            found = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return False
+        return isinstance(found, dict) and found.get("schema") == schema
+
+    return ours
+
+
 def write_owned_file(path: Path, text: str, owned: Callable[[Path], bool]) -> None:
     """Write `text`, as UTF-8 bytes, to `path` through `write_owned`, after
     `check_destination`. Raises `OSError` for a write that fails, which leaves no

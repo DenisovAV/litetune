@@ -927,3 +927,29 @@ def test_the_summary_names_the_440m_file_and_the_vision_tokens(hub, grafter, spl
     lines = "\n".join(embedding_export.summarise(result))
     assert VISION_FILE in lines and "70 vision tokens per image" in lines
     assert str(tmp_path / "out" / "int8" / ARTIFACT_NAME) in lines
+
+
+def test_a_file_of_the_users_at_the_report_name_is_kept(hub, grafter, tmp_path):
+    """Audit 2: convert.json was written over whatever was at its name, and through a link."""
+    model = _checkpoint(tmp_path)
+    folder = tmp_path / "out" / DEFAULT_WEIGHTS
+    folder.mkdir(parents=True)
+    (folder / REPORT_NAME).write_text("my notes\n", encoding="utf-8")
+    hub.fail = True
+    _run(tmp_path, model=model)
+    assert (folder / REPORT_NAME).read_text(encoding="utf-8") == "my notes\n"
+    (folder / REPORT_NAME).unlink()
+    elsewhere = tmp_path / "elsewhere.json"
+    (folder / REPORT_NAME).symlink_to(elsewhere)
+    _run(tmp_path, model=model)
+    assert (folder / REPORT_NAME).is_symlink() and not elsewhere.exists()
+
+
+def test_its_own_earlier_report_is_replaced(hub, grafter, tmp_path):
+    model = _checkpoint(tmp_path)
+    hub.fail = True
+    _run(tmp_path, model=model)
+    first = (tmp_path / "out" / DEFAULT_WEIGHTS / REPORT_NAME).read_bytes()
+    hub.fail = False
+    result = _run(tmp_path, model=model)
+    assert result.request.report_path.read_bytes() != first

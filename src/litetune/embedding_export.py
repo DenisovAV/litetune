@@ -62,7 +62,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, get_args
 
-from litetune import envs
+from litetune import envs, owned
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.embedding_convert import (
     BASE_MODEL,
@@ -673,10 +673,18 @@ def run_embedding_export(
         if request.npu:
             _npus_on_disk(request, result, events)
         request.report_path.parent.mkdir(parents=True, exist_ok=True)
-        request.report_path.write_text(
-            json.dumps(result.as_dict(), indent=2, default=str) + "\n", encoding="utf-8"
-        )
-        events.artifact(str(request.report_path), name=REPORT_NAME)
+        try:
+            # Never through a link below the output folder, and over an earlier report of
+            # this stage only.
+            owned.check_owned(request.output_dir, request.report_path)
+            owned.write_owned_file(
+                request.report_path,
+                json.dumps(result.as_dict(), indent=2, default=str) + "\n",
+                owned.has_schema(EMBEDDING_CONVERT_SCHEMA),
+            )
+            events.artifact(str(request.report_path), name=REPORT_NAME)
+        except (owned.NotOurs, owned.OwnedPathError) as exc:
+            events.note(f"{REPORT_NAME} was not written: {exc}")
         events.stage_finished(result.outcome.value, direction="embedding")
     return result
 

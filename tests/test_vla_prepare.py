@@ -816,3 +816,29 @@ def test_meta_and_data_in_different_snapshots_stop_the_read(script, tmp_path):
     namespace["download"] = lambda r, s, pattern: root if pattern == "meta/**" else tmp_path
     with pytest.raises(namespace["Stopped"], match="not beside meta/"):
         namespace["main"]({"repo_id": "lerobot/libero", "path": None, "ref": "v3.0"})
+
+
+def test_a_file_of_the_users_at_the_split_or_report_name_is_kept(run, tmp_path):
+    """Audit 2: prepare.json and split.json were written over whatever was at their names,
+    and prepare.json through a link."""
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "split.json").write_text("my notes\n", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere.json"
+    (out / "prepare.json").symlink_to(elsewhere)
+    result = run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=out))
+
+    assert result.outcome is Outcome.UNCHECKED
+    assert "not one litetune wrote" in _last(result)
+    assert (out / "split.json").read_text(encoding="utf-8") == "my notes\n"
+    assert (out / "prepare.json").is_symlink() and not elsewhere.exists()
+    assert result.report_path is None
+
+
+def test_a_second_run_replaces_its_own_split_and_report(run, tmp_path):
+    out = tmp_path / "out"
+    run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=out, seed=1))
+    result = run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=out, seed=2))
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert json.loads((out / "split.json").read_text(encoding="utf-8"))["seed"] == 2
+    assert json.loads((out / "prepare.json").read_text(encoding="utf-8"))["outcome"] == "passed"
