@@ -499,6 +499,7 @@ def test_a_threshold_finer_than_the_interval_is_inconclusive(write_split):
     [
         (1, 0.0, Status.INCONCLUSIVE),
         (1, 0.5, Status.INCONCLUSIVE),
+        (1, 1.0, Status.PASSED),
         (400, 0.0, Status.INCONCLUSIVE),
         (400, 0.0075, Status.PASSED),
     ],
@@ -516,7 +517,7 @@ def test_agreement_on_every_row_does_not_prove_a_zero_cost(write_split, n, thres
     )
     assert result.status is status
     gate = result.manifest["gates"][0]
-    assert gate["ci95"] == pytest.approx(3 / n)
+    assert gate["ci95"] == pytest.approx(min(3 / n, 1.0))
 
 
 def test_a_cost_within_the_threshold_passes(write_split):

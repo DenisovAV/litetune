@@ -26,6 +26,7 @@ import contextvars
 import errno
 import json
 import logging
+import math
 import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -282,6 +283,18 @@ def _positive(text: str) -> int:
     return value
 
 
+def _finite(text: str) -> float:
+    """A number that must be finite. `--max-conversion-cost inf` passed every run, exit 0,
+    and `-inf` failed every run: a gate that judged nothing. `nan` read as inconclusive."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(f"must be a finite number, got {text}")
+    return value
+
+
 CONVERT_FORMATS = (
     "`litetune convert litertlm` writes the .litertlm bundles LiteRT-LM loads; "
     "`litetune convert onnx` writes the folders onnxruntime-genai loads, one per execution "
@@ -499,7 +512,7 @@ def _add_verify(sub) -> None:
     )
     verify.add_argument(
         "--max-conversion-cost",
-        type=float,
+        type=_finite,
         help=(
             "fail if conversion costs more than this much exact match (VLA: task success). A "
             "threshold finer than "

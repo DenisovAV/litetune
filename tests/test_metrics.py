@@ -522,8 +522,18 @@ def test_no_discordant_pair_is_not_a_zero_width_interval(n):
     No discordant pair in n bounds the discordant rate by the rule of three, 3/n."""
     same = [True] * n
     d = paired_difference(same, same)
-    assert d.ci95 == pytest.approx(3 / n)
+    assert d.ci95 == pytest.approx(min(3 / n, 1.0))
     assert d.as_dict()["ci95_rule"].startswith("rule of three")
+
+
+@pytest.mark.parametrize(
+    ("a", "b"), [([True], [True]), ([True], [False]), ([True] * 3, [False] * 3), ([True] * 2, [True] * 2)]
+)
+def test_the_paired_interval_is_never_wider_than_one(a, b):
+    # No difference of two proportions exceeds 1; a 3.0 at n=1 made a threshold of 2 unresolvable.
+    d = paired_difference(a, b)
+    assert d.ci95 == 1.0
+    assert "capped at 1" in d.as_dict()["ci95_rule"]
 
 
 @pytest.mark.parametrize("discordant", [1, 2])

@@ -1474,10 +1474,12 @@ def paired_difference(a: Sequence[bool], b: Sequence[bool]) -> Difference:
     # disagreement must not read surer than one that saw none, so 3/n stands
     # there too: that is a consequence of the floor, not a separate coverage
     # result. From three on, 1.96*sqrt(3)/n = 3.39/n > 3/n and the McNemar
-    # width is reported as before.
+    # width is reported as before. Never above 1, the largest difference two
+    # proportions can have: wider says nothing more, and a 3.0 at n=1 read a
+    # threshold of 2 as unresolvable.
     mcnemar = Z95 * math.sqrt(discordant) / n
     floor = RULE_OF_THREE / n
-    half = max(mcnemar, floor)
+    half = min(max(mcnemar, floor), 1.0)
     rule = (
         "McNemar: 1.96*sqrt(discordant)/n"
         if mcnemar >= floor
@@ -1485,10 +1487,12 @@ def paired_difference(a: Sequence[bool], b: Sequence[bool]) -> Difference:
         "none of n is discordant, which bounds the difference; the McNemar width at one or two "
         "discordant pairs is narrower, and is not used"
     )
+    if half < max(mcnemar, floor):
+        rule += "; capped at 1, the largest difference two proportions can have"
     if discordant == 0:
         detail = (
             f"the two sides agreed on all {n} examples: the observed difference is zero, and "
-            f"at n={n} that bounds it only to ±{half:.4f} (rule of three, 3/n)"
+            f"at n={n} that bounds it only to ±{half:.4f} (rule of three, 3/n, at most 1)"
         )
     else:
         detail = (

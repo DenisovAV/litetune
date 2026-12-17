@@ -2236,6 +2236,39 @@ def test_a_count_below_one_is_refused_not_rounded(flag, value):
         )
 
 
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", "1e400", "abc"])
+def test_a_threshold_that_is_not_a_finite_number_is_refused(value, capsys):
+    """`--max-conversion-cost inf` passed every run (exit 0) and `-inf` failed every run: a
+    gate that judges nothing. `nan` read as inconclusive. Found 2026-12-17 by a real run."""
+    from litetune.cli import build_parser
+
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(
+            [
+                "verify",
+                "--model",
+                "m",
+                "--reference",
+                "r",
+                "--data",
+                "d",
+                f"--max-conversion-cost={value}",
+            ]
+        )
+    assert "--max-conversion-cost" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["0", "0.05", "-0.5", "1"])
+def test_a_finite_threshold_is_taken_as_given(value):
+    from litetune.cli import build_parser
+
+    args = build_parser().parse_args(
+        ["verify", "--model", "m", "--reference", "r", "--data", "d"]
+        + [f"--max-conversion-cost={value}"]
+    )
+    assert args.max_conversion_cost == float(value)
+
+
 def test_a_rendering_fault_cannot_change_the_verdict(capsys):
     """A KeyError in the summary used to turn `passed` into exit 4.
 
