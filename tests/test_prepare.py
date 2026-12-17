@@ -3245,7 +3245,7 @@ def test_a_move_that_fails_part_way_says_which_files_are_this_runs(
     report = json.loads((out / "prepare.json").read_text(encoding="utf-8"))
     assert report["split_written"] == "partly"
     assert report["installed"] == ["train.jsonl"]
-    assert report["not_installed"] == ["heldout.jsonl", "prepare.json"]
+    assert report["not_installed"] == ["heldout.jsonl"]
     # The folder is still prepare's: the next run, with nothing failing, goes through.
     assert prepare(request_for(other)).train is not None
 
@@ -3283,3 +3283,75 @@ def test_an_exact_fraction_is_not_reported(write_jsonl, request_for):
     result = prepare(request_for(data))
 
     assert not any("--heldout-fraction" in t for t in result.limitations)
+
+
+def test_a_failure_after_the_split_is_in_place_leaves_an_honest_report_and_record(
+    tmp_path, write_jsonl, request_for, questions, monkeypatch
+):
+    """Codex pass 3: a failure after install left a success report, and a manifest that
+    refused the next run its own files."""
+    from litetune.owned_folder import OwnedFolder, sha256_of
+
+    out = prepare(
+        request_for(write_jsonl(decision_rows(n_per_option=10), "d.jsonl"), questions=questions())
+    ).request.output_dir
+    text = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
+
+    def broken(self, relatives):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(OwnedFolder, "remove_owned", broken)
+    with pytest.raises(OSError, match="Input/output error"):
+        prepare(request_for(text))
+    monkeypatch.undo()
+
+    report = json.loads((out / "prepare.json").read_text(encoding="utf-8"))
+    assert report["outcome"] == "error"
+    assert report["split_written"] is True
+    assert {"train.jsonl", "heldout.jsonl"} <= set(report["installed"])
+    recorded = json.loads((out / ".litetune-prepare-run").read_text(encoding="utf-8"))["files"]
+    assert recorded["train.jsonl"] == sha256_of(out / "train.jsonl")
+    assert recorded["prepare.json"] == sha256_of(out / "prepare.json")
+    # The leftovers the failed step did not remove are still recorded as the earlier run's.
+    assert recorded["calibration.jsonl"] == sha256_of(out / "calibration.jsonl")
+    assert prepare(request_for(text)).train is not None
+
+
+def test_a_manifest_naming_a_file_outside_the_folder_is_refused(tmp_path, write_jsonl, request_for):
+    """Codex pass 3: the stale-file removal deleted a file a manifest key pointed outside to."""
+    from litetune.owned_folder import sha256_of
+
+    data = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
+    out = prepare(request_for(data)).request.output_dir
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"keep")
+    manifest = out / ".litetune-prepare-run"
+    recorded = json.loads(manifest.read_text(encoding="utf-8"))
+    recorded["files"]["../outside.txt"] = sha256_of(outside)
+    manifest.write_text(json.dumps(recorded), encoding="utf-8")
+
+    with pytest.raises(PrepareError, match="not a file this stage writes"):
+        prepare(request_for(data))
+    assert outside.read_bytes() == b"keep"
+
+
+def test_the_split_is_recorded_before_the_report_is_written(write_jsonl, request_for, monkeypatch):
+    """The order `_install_split` keeps: whatever happens to the report, the manifest
+    already records the split this run moved into place."""
+    from litetune import prepare as prepare_module
+    from litetune.owned_folder import sha256_of
+
+    data = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
+    out = prepare(request_for(data)).request.output_dir
+    other = write_jsonl([{"prompt": f"x{i}", "target": f"b{i}"} for i in range(30)], "o.jsonl")
+
+    def no_report(folder, result):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(prepare_module, "_install_report", no_report)
+    monkeypatch.setattr(prepare_module, "_refusal_report", lambda request, exc, folder: None)
+    with pytest.raises(OSError):
+        prepare(request_for(other))
+
+    recorded = json.loads((out / ".litetune-prepare-run").read_text(encoding="utf-8"))["files"]
+    assert recorded["train.jsonl"] == sha256_of(out / "train.jsonl")

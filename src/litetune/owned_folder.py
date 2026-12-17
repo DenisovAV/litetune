@@ -2,19 +2,35 @@
 
 A stage may overwrite or delete a path in its output folder only when that path
 is a regular file whose bytes are the ones the stage's previous run recorded in
-the folder's manifest. Anything else at a path it would touch -- a file the
-manifest does not name, one whose bytes changed since, a symbolic link, a
-folder -- is someone else's, and the run is refused before the folder is
-written, naming the paths. A name alone proves nothing: a stage that deleted
-its own file names deleted `--data DIR/train.jsonl`, and one that replaced its
-`images` folder whole deleted a user's `images/notes.txt` beside the pictures.
+the folder's manifest, reached through real folders only. Anything else at a
+path it would touch -- a file the manifest does not name, one whose bytes
+changed since, a symbolic link, a folder, a file below a link -- is someone
+else's, and the run is refused before the folder is written, naming the paths.
+A name alone proves nothing: a stage that deleted its own file names deleted
+`--data DIR/train.jsonl`, and one that replaced its `images` folder whole
+deleted a user's `images/notes.txt` beside the pictures.
+
+The manifest itself is checked on reading: every path it records is relative,
+written plainly (no `.` or `..`, no absolute path), and one of the names the
+stage writes -- `files` at the top, or a file directly inside one of `folders`.
+A manifest with any other path is unreadable, and the run is refused, so a
+manifest cannot point a removal outside the folder.
 
 A run writes its outputs into a staging folder of its own inside the output
 folder, then moves each into place with `os.replace`, so a reader sees an old
 file or a new one, never half of one, and a symbolic link in the way is
-replaced rather than followed. When a move fails part way, `InstallError` names
-which files were moved and which were not. Only the staging folder this run
-created is removed afterwards.
+replaced rather than followed. The folders between the output folder and each
+file are checked to be real folders (`lstat`) immediately before each move and
+each removal. When a move fails part way, `InstallError` names which files were
+moved and which were not, and `actual()` is what is on disk from this run. Only
+the staging folder this run created is removed afterwards.
+
+What this guards against: a user's mistakes and unrelated files in the output
+folder. What it does not: a process that writes into the folder while the stage
+runs, or a manifest forged by someone who can write the folder. Between a check
+and the move that follows it such a process can still swap a folder for a link;
+litetune runs on the user's own folders, and does not defend them against
+another writer with the same access.
 
 `prepare` uses it with `.litetune-prepare-run`; `tune` keeps a manifest of the
 same kind.
@@ -30,7 +46,7 @@ import stat
 import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 MANIFEST_SCHEMA = "litetune.owned-folder/1"
 _CHUNK = 1 << 20
@@ -58,24 +74,44 @@ def sha256_of(path: Path) -> str:
 
 
 def _regular(path: Path) -> bool:
-    """A regular file, not reached through a symbolic link."""
+    """A regular file, not a symbolic link."""
     try:
         return stat.S_ISREG(path.lstat().st_mode)
     except FileNotFoundError:
         return False
 
 
+def _real_folder(path: Path) -> bool:
+    """A folder, not a symbolic link to one."""
+    try:
+        return stat.S_ISDIR(path.lstat().st_mode)
+    except FileNotFoundError:
+        return False
+
+
 @dataclass
 class OwnedFolder:
-    """`root`, whose files listed in `manifest` with their sha256 a previous run wrote."""
+    """`root`, whose files listed in `previous` with their sha256 a previous run wrote.
+
+    `files` are the names the stage writes at the top of `root`, `folders` the
+    folders it writes files directly into; a manifest naming anything else is
+    refused (`claim`).
+    """
 
     root: Path
     marker: str
+    files: tuple[str, ...] = ()
+    folders: tuple[str, ...] = ()
     previous: dict[str, str] = field(default_factory=dict)
     staging: Path | None = None
+    # What this run moved into place, with its digest, and removed.
+    moved: dict[str, str] = field(default_factory=dict)
+    removed: set[str] = field(default_factory=set)
 
     @classmethod
-    def claim(cls, root: Path, marker: str) -> OwnedFolder:
+    def claim(
+        cls, root: Path, marker: str, files: Iterable[str] = (), folders: Iterable[str] = ()
+    ) -> OwnedFolder:
         """The folder, with its previous run's manifest; refuses a folder that is someone else's.
 
         A folder that does not exist, or is empty, is claimed with no previous
@@ -83,7 +119,7 @@ class OwnedFolder:
         """
         if root.is_symlink() or (root.exists() and not root.is_dir()):
             raise FolderRefused(f"{root} exists and is not a folder; name a new or empty folder")
-        folder = cls(root=root, marker=marker)
+        folder = cls(root=root, marker=marker, files=tuple(files), folders=tuple(folders))
         if not root.is_dir():
             return folder
         held = sorted(entry.name for entry in root.iterdir())
@@ -98,30 +134,64 @@ class OwnedFolder:
             )
         try:
             recorded = json.loads(manifest.read_text(encoding="utf-8"))
-            files = recorded["files"]
-            if recorded.get("schema") != MANIFEST_SCHEMA or not isinstance(files, dict):
+            files_recorded = recorded["files"]
+            if recorded.get("schema") != MANIFEST_SCHEMA or not isinstance(files_recorded, dict):
                 raise ValueError("not a manifest")
-            folder.previous = {str(k): str(v) for k, v in files.items()}
+            for key, value in files_recorded.items():
+                if not folder.writes(key) or not isinstance(value, str):
+                    raise ValueError(f"it records {key!r}, which is not a file this stage writes")
+            folder.previous = dict(files_recorded)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise FolderRefused(
                 f"{manifest} is not a manifest this stage can read ({exc}); move the folder away"
             ) from exc
         return folder
 
+    def writes(self, relative: str) -> bool:
+        """Whether `relative` is a plain relative path to a file this stage writes."""
+        if not isinstance(relative, str) or "\\" in relative or not relative:
+            return False
+        path = PurePosixPath(relative)
+        if path.is_absolute() or str(path) != relative:
+            return False
+        parts = path.parts
+        if any(part in (".", "..") for part in parts):
+            return False
+        if len(parts) == 1:
+            return parts[0] in self.files
+        return len(parts) == 2 and parts[0] in self.folders
+
+    def parents_real(self, relative: str) -> bool:
+        """Whether every folder between `root` and `relative` is a real folder, not a link."""
+        current = self.root
+        for part in PurePosixPath(relative).parts[:-1]:
+            current = current / part
+            if not _real_folder(current):
+                return False
+        return True
+
     def owned(self, relative: str) -> bool:
-        """Whether `relative` is a regular file with the bytes the previous run recorded."""
+        """Whether `relative` is a regular file, reached through real folders, with the bytes
+        the previous run recorded."""
         path = self.root / relative
         return (
             relative in self.previous
+            and self.parents_real(relative)
             and _regular(path)
             and sha256_of(path) == self.previous[relative]
         )
 
     def refuse_foreign(self, targets: Iterable[str]) -> None:
-        """Refuse when any existing path among `targets` is not this stage's own file."""
+        """Refuse when any path among `targets` is below a link, or exists and is not this
+        stage's own file."""
         foreign = []
         for relative in sorted(set(targets)):
             path = self.root / relative
+            parent = path.parent
+            if parent != self.root and (parent.exists() or parent.is_symlink()):
+                if not self.parents_real(relative):
+                    foreign.append(f"{relative} (below a link or a file, not a folder)")
+                    continue
             if not (path.exists() or path.is_symlink()):
                 continue
             if not self.owned(relative):
@@ -156,18 +226,25 @@ class OwnedFolder:
         """Move each staged file to its place under `root`, in order; returns them.
 
         Each target is checked first (`refuse_foreign`), so nothing is moved
-        when one of them is someone else's.
+        when one of them is someone else's; each staged file's digest is taken
+        before the first move; and the folders above each target are checked
+        again right before it is moved.
         """
         order = list(relatives)
         self.refuse_foreign(order)
         if self.staging is None:
             raise RuntimeError("install() before stage(): there is nothing staged to move")
+        staging = self.staging
+        digests = {relative: sha256_of(staging / relative) for relative in order}
         installed: list[str] = []
         for relative in order:
             target = self.root / relative
             try:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(self.staging / relative, target)
+                if target.parent != self.root and not target.parent.exists():
+                    target.parent.mkdir()
+                if not self.parents_real(relative):
+                    raise OSError(f"{target.parent} is not a real folder any more")
+                os.replace(staging / relative, target)
             except OSError as exc:
                 missing = order[len(installed) :]
                 raise InstallError(
@@ -177,6 +254,8 @@ class OwnedFolder:
                     missing,
                 ) from exc
             installed.append(relative)
+            self.moved[relative] = digests[relative]
+            self.removed.discard(relative)
         return installed
 
     def remove_owned(self, relatives: Iterable[str]) -> tuple[list[str], list[str]]:
@@ -186,9 +265,21 @@ class OwnedFolder:
             if self.owned(relative):
                 (self.root / relative).unlink()
                 removed.append(relative)
+                self.removed.add(relative)
             elif (self.root / relative).exists() or (self.root / relative).is_symlink():
                 left.append(relative)
         return removed, left
+
+    def actual(self) -> dict[str, str]:
+        """What is this stage's on disk now: the previous run's files still unchanged and
+        not removed, and what this run moved into place."""
+        files = {
+            rel: sha
+            for rel, sha in self.previous.items()
+            if rel not in self.moved and self.owned(rel)
+        }
+        files.update(self.moved)
+        return files
 
     def record(self, files: Mapping[str, str]) -> None:
         """Write the manifest: `files`, relative path to sha256, are this stage's now."""
@@ -205,12 +296,8 @@ class OwnedFolder:
             Path(temporary).unlink(missing_ok=True)
             raise
 
-    def current(self) -> dict[str, str]:
-        """The previous run's files that are still its own, with their digests."""
-        return {rel: sha for rel, sha in self.previous.items() if self.owned(rel)}
-
     def discard_staging(self) -> None:
         """Remove the staging folder this run created, and nothing else."""
-        if self.staging is not None and self.staging.is_dir() and not self.staging.is_symlink():
+        if self.staging is not None and _real_folder(self.staging):
             shutil.rmtree(self.staging)
         self.staging = None

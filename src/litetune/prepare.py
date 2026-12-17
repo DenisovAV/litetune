@@ -139,7 +139,7 @@ from litetune.models import (
     renders_declarations_for,
     wire_format_for,
 )
-from litetune.owned_folder import FolderRefused, InstallError, OwnedFolder, sha256_of
+from litetune.owned_folder import FolderRefused, InstallError, OwnedFolder
 from litetune.prompt_mode import PromptMode, prompt_evidence
 from litetune.spec import DEFAULT_MIN_HELDOUT_EXAMPLES
 from litetune.storage import hash_file
@@ -4239,7 +4239,9 @@ def claim_output_dir(output_dir: Path, data: Path) -> OwnedFolder:
     under a name this stage writes.
     """
     try:
-        folder = OwnedFolder.claim(output_dir, OWNER_MARKER)
+        folder = OwnedFolder.claim(
+            output_dir, OWNER_MARKER, files=STAGE_FILES, folders=(IMAGES_DIR, AUDIO_DIR)
+        )
     except FolderRefused as exc:
         raise PrepareError(f"--output-dir: {exc}") from exc
     where, source = output_dir.resolve(), data.resolve()
@@ -4265,36 +4267,43 @@ def claim_output_dir(output_dir: Path, data: Path) -> OwnedFolder:
     return folder
 
 
-def _install(
+def _install_split(
     folder: OwnedFolder, staged: Sequence[str], remove: Sequence[str], result: PrepareResult
 ) -> None:
-    """Move this run's staged files into place, and record them as this stage's.
+    """Move the staged split into place, remove the earlier run's leftovers, record both.
 
-    `staged` in order, the report last; then the earlier run's files in
-    `remove`, each only if it is still the one that run wrote; then the
-    manifest: what was moved, and what the earlier run wrote that is still in
-    place. A move that fails part way is recorded by `_refusal_report`.
+    In this order, the report afterwards (`_install_report`): the manifest that
+    records the split is on disk before any report says it was written, so a
+    failure at any step leaves a manifest of what is on disk -- written here, or
+    by `_refusal_report` from `OwnedFolder.actual()` -- and never a success
+    report beside a manifest that does not know this run's files.
     """
-    files = folder.current()
     try:
-        moved = folder.install(staged)
+        folder.install(staged)
     except FolderRefused as exc:
         # Nothing was moved: a picture or clip this run writes is someone
         # else's file under the same name.
         raise PrepareError(f"--output-dir: {exc}") from exc
-    except InstallError:
-        # `_refusal_report` records the files that were moved, with its report.
-        raise
-    files.update({rel: sha256_of(folder.root / rel) for rel in moved})
-    removed, left = folder.remove_owned(remove)
-    for rel in removed:
-        files.pop(rel, None)
+    _, left = folder.remove_owned(remove)
+    result.removed_from_an_earlier_run = sorted(folder.removed)
     if left:
         result.limitation(
             f"{', '.join(left)} were left in place: an earlier run wrote them, and they changed "
             "since, so they are no longer this stage's to remove"
         )
-    folder.record(files)
+    folder.record(folder.actual())
+
+
+def _install_report(folder: OwnedFolder, result: PrepareResult) -> None:
+    """The report, staged, moved into place and recorded, after everything it describes."""
+    (folder.stage() / "prepare.json").write_text(
+        json.dumps(result.as_dict(), indent=2, default=str), encoding="utf-8"
+    )
+    try:
+        folder.install(["prepare.json"])
+    except FolderRefused as exc:
+        raise PrepareError(f"--output-dir: {exc}") from exc
+    folder.record(folder.actual())
 
 
 def _refusal_report(request: PrepareRequest, exc: BaseException, folder: OwnedFolder) -> None:
@@ -4310,7 +4319,10 @@ def _refusal_report(request: PrepareRequest, exc: BaseException, folder: OwnedFo
     if not request.output_dir.is_dir():
         # Nothing was written, and a refusal leaves no folder behind.
         return
-    partial = isinstance(exc, InstallError) and bool(exc.installed)
+    # Exactly what this run moved into place, from the folder's own record.
+    installed = sorted(rel for rel in folder.moved if rel != "prepare.json")
+    missing = list(exc.missing) if isinstance(exc, InstallError) else []
+    written = [rel for rel in installed if rel in SPLIT_FILES]
     report = {
         "schema": PREPARE_SCHEMA,
         # `refused`: the data or the request; `error`: anything else that ended
@@ -4318,9 +4330,10 @@ def _refusal_report(request: PrepareRequest, exc: BaseException, folder: OwnedFo
         "outcome": "refused" if isinstance(exc, ValueError | DeclarationsError) else "error",
         "reason": str(exc),
         "request": request.as_dict(),
-        "split_written": "partly" if partial else False,
-        "installed": list(exc.installed) if isinstance(exc, InstallError) else [],
-        "not_installed": list(exc.missing) if isinstance(exc, InstallError) else [],
+        "split_written": ("partly" if missing else True) if written else False,
+        "installed": installed,
+        "not_installed": missing,
+        "removed_from_an_earlier_run": sorted(folder.removed),
         "files_from_an_earlier_run": [name for name in folder.previous if name in SPLIT_FILES],
     }
     try:
@@ -4329,16 +4342,17 @@ def _refusal_report(request: PrepareRequest, exc: BaseException, folder: OwnedFo
         (staging / "prepare.json").write_text(
             json.dumps(report, indent=2, default=str), encoding="utf-8"
         )
-        files = folder.current()
-        if isinstance(exc, InstallError):
-            files.update({rel: sha256_of(folder.root / rel) for rel in exc.installed})
         folder.install(["prepare.json"])
-        files["prepare.json"] = sha256_of(folder.root / "prepare.json")
-        folder.record(files)
     except (OSError, FolderRefused):
         # The refusal is what the caller must see; a report that could not
         # be written is logged and does not replace it.
         logger.exception("could not write the refusal to %s", request.output_dir)
+    try:
+        # What is on disk from this run, the report included when it was
+        # moved, whatever failed before.
+        folder.record(folder.actual())
+    except OSError:
+        logger.exception("could not record this run's files in %s", request.output_dir)
     finally:
         folder.discard_staging()
 
@@ -5103,21 +5117,17 @@ def _prepare(
     # -- the report --------------------------------------------------------
     # Written whatever the outcome: a prepare that failed is exactly the run
     # whose reasons someone needs to read.
-    remove: list[str] = []
     if result.train is not None:
         # This run's set is whole: a file an earlier run wrote and this one did
         # not -- a calibration split, a decision, a picture no row names any
         # more -- is removed, when it is still the one that run wrote, so the
         # folder holds one run's split.
         remove = sorted(set(folder.previous) - set(staged_files) - {"prepare.json"})
-        result.removed_from_an_earlier_run = remove
+        _install_split(folder, staged_files, remove, result)
     else:
         result.files_from_an_earlier_run = [n for n in folder.previous if n in SPLIT_FILES]
     report_path = request.output_dir / "prepare.json"
-    (folder.stage() / "prepare.json").write_text(
-        json.dumps(result.as_dict(), indent=2, default=str), encoding="utf-8"
-    )
-    _install(folder, [*staged_files, "prepare.json"], remove, result)
+    _install_report(folder, result)
     result.report_path = report_path
     events.artifact(str(report_path), name="prepare.json")
 
