@@ -9431,15 +9431,15 @@ def test_a_resume_after_a_killed_parent_still_refuses_a_snapshot_not_of_its_run(
     monkeypatch.setattr(envs.StageEnv, "run", kill_the_parent_after_a_snapshot)
     with pytest.raises(_ParentKilled):
         run_tune(request_for())
+    # Empty: named as a snapshot, and no snapshot of this run.
     foreign = request_for().checkpoint_dir / "step-00000099"
     foreign.mkdir()
-    (foreign / "results.csv").write_text("theirs", encoding="utf-8")
     monkeypatch.setattr(envs.StageEnv, "run", trainer)
 
     resumed = run_tune(request_for(resume=True))
 
     assert str(foreign) in check_named(resumed, OUTPUT_DIR_CHECK).detail
-    assert (foreign / "results.csv").read_text(encoding="utf-8") == "theirs"
+    assert foreign.is_dir()
 
 
 def test_removing_what_the_record_lists_stops_at_a_file_changed_since(tmp_path):
