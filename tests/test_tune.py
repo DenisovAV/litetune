@@ -9116,3 +9116,148 @@ def test_the_script_does_not_end_a_row_at_a_bare_carriage_return(request_for, st
 
     assert proc.returncode != 0
     assert "JSONDecodeError" in proc.stderr
+
+
+def _owned():
+    from litetune import tune
+
+    return tune._OWNED
+
+
+def test_a_write_or_removal_never_goes_through_a_link(tmp_path):
+    owned = _owned()
+    root = tmp_path / "out"
+    root.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "f.txt").write_text("theirs", encoding="utf-8")
+    (root / "linkdir").symlink_to(elsewhere, target_is_directory=True)
+    (root / "link.txt").symlink_to(elsewhere / "f.txt")
+
+    for path in (root / "linkdir" / "f.txt", root / "linkdir" / "new.txt", root / "link.txt"):
+        with pytest.raises(owned["OwnedPathError"], match="is a symlink"):
+            owned["write_owned"](root, path, b"ours")
+        with pytest.raises(owned["OwnedPathError"], match="is a symlink"):
+            owned["unlink_owned"](root, path)
+    with pytest.raises(owned["OwnedPathError"], match="is a symlink"):
+        owned["make_owned_dir"](root, root / "linkdir" / "sub")
+    assert sorted(p.name for p in elsewhere.iterdir()) == ["f.txt"]
+    assert (elsewhere / "f.txt").read_text(encoding="utf-8") == "theirs"
+
+
+def test_a_write_replaces_a_file_and_refuses_a_directory(tmp_path):
+    owned = _owned()
+    root = tmp_path / "out"
+    (root / "d").mkdir(parents=True)
+    (root / "f.txt").write_text("old", encoding="utf-8")
+
+    owned["write_owned"](root, root / "f.txt", b"new")
+    assert (root / "f.txt").read_text(encoding="utf-8") == "new"
+    with pytest.raises(owned["OwnedPathError"], match="not a file"):
+        owned["write_owned"](root, root / "d", b"x")
+    with pytest.raises(owned["OwnedPathError"], match="not a file"):
+        owned["unlink_owned"](root, root / "d")
+    assert (root / "d").is_dir()
+    assert sorted(p.name for p in root.iterdir()) == ["d", "f.txt"]
+
+
+def test_a_model_is_not_saved_into_a_directory_holding_a_link(tmp_path):
+    owned = _owned()
+    root = tmp_path / "out"
+    (root / "model").mkdir(parents=True)
+    (root / "model" / "config.json").symlink_to(tmp_path / "anywhere.json")
+
+    with pytest.raises(owned["OwnedPathError"], match="is a symlink"):
+        owned["save_dir"](root, root / "model")
+
+
+def _snapshot(path: Path, run_id, files=None) -> Path:
+    path.mkdir(parents=True)
+    for name in files or ("weights.pt", "optimiser.pt", "rng.pt", "state.json"):
+        (path / name).write_bytes(b"x")
+    if files is None or "manifest.json" in files:
+        (path / "manifest.json").write_text(
+            json.dumps({"spec": {"run_id": run_id}}), encoding="utf-8"
+        )
+    return path
+
+
+def test_only_a_complete_snapshot_of_this_run_is_its_own(tmp_path):
+    owned = _owned()
+    root = tmp_path / "checkpoint"
+    mine = _snapshot(root / "step-00000001", "me")
+    theirs = _snapshot(root / "step-00000002", "them")
+    empty = root / "step-00000003"
+    empty.mkdir()
+    partial = _snapshot(root / "step-00000004", "me", files=("weights.pt",))
+    (root / "LATEST").write_text("not a step", encoding="utf-8")
+
+    assert owned["own_snapshot"](mine, "me")
+    for other in (theirs, empty, partial):
+        assert not owned["own_snapshot"](other, "me")
+    left = owned["remove_own_checkpoints"](root, "me")
+
+    assert not mine.exists()
+    assert sorted(p.name for p in left) == [
+        "LATEST",
+        "step-00000002",
+        "step-00000003",
+        "step-00000004",
+    ]
+    assert all(p.exists() for p in left)
+
+
+def test_a_marker_that_is_a_link_is_not_litetunes(trainer, request_for, tmp_path):
+    real = tmp_path / "real-marker"
+    real.write_text(json.dumps({"run_id": "x"}), encoding="utf-8")
+    out = tmp_path / "tuned"
+    out.mkdir()
+    (out / OWNER_MARKER).symlink_to(real)
+
+    result = run_tune(request_for(output_dir=out))
+
+    assert "is not a file litetune wrote" in check_named(result, OUTPUT_DIR_CHECK).detail
+    assert trainer.calls == []
+
+
+def test_a_resume_into_a_directory_litetune_did_not_mark_is_refused_as_such(
+    trainer, request_for, tmp_path
+):
+    out = tmp_path / "tuned"
+    (out / "checkpoint").mkdir(parents=True)
+
+    result = run_tune(request_for(output_dir=out, resume=True))
+
+    assert "continues a run in the output directory it claimed" in (
+        check_named(result, OUTPUT_DIR_CHECK).detail
+    )
+
+
+def test_a_refused_directory_gets_no_report_and_the_refusal_is_printed(
+    trainer, request_for, tmp_path, capsys
+):
+    out = tmp_path / "tuned"
+    out.mkdir()
+    (out / "notes.txt").write_text("theirs", encoding="utf-8")
+    request = request_for(output_dir=out)
+
+    code = main(
+        [
+            "tune",
+            "--model",
+            request.model,
+            "--data",
+            str(request.data),
+            "--output-dir",
+            str(out),
+            "--prompt-mode",
+            "prerendered",
+        ]
+    )
+
+    assert code == 4
+    assert sorted(p.name for p in out.iterdir()) == ["notes.txt"]
+    assert "output directory" in capsys.readouterr().out
+    result = run_tune(request)
+    with pytest.raises(OSError, match="is not this run's"):
+        write_report(result)
