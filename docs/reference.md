@@ -143,7 +143,10 @@ share one.
 - `LITETUNE_ENV_DIR`: the stage environments. Default `~/.cache/litetune/envs` (under
   `XDG_CACHE_HOME` when set).
 - `LITETUNE_CACHE_DIR`: what litetune measured and may reuse. Default `~/.cache/litetune` (under
-  `XDG_CACHE_HOME` when set). It holds two things. `llm-reference/` holds the float reference's
+  `XDG_CACHE_HOME` when set). It holds two things, and while a `verify` runs a third:
+  `engine-cache/` holds one folder per running `verify`, the cache of every LiteRT-LM engine
+  it opens on the CPU, removed when that `verify` ends (a run killed outright can leave its
+  folder; delete it). `llm-reference/` holds the float reference's
   generations of an LLM `verify`, one JSON file per key: a complete reference run is written
   there, and a later `verify` with the same key (the digest of every file of the reference
   folder and its subfolders, linked files by what they point at and names starting with a dot

@@ -65,9 +65,13 @@ for any text task: litetune does not put the schema into it.
   the `.litertlm` candidate a second time that way, in `runtime_rendered`, and
   records it under `structured_output.constrained` with its own paired
   comparison against the same reference and against the unconstrained run.
-  Each reply is sent the way the unconstrained run sends it, with no
-  output-token cap. A reply that is not a JSON value the schema accepts (empty,
-  not JSON, unterminated, or a value the schema rejects) is recorded as
+  Each reply is sent the way the unconstrained run sends it, but for a cap on
+  output tokens: held to a schema, a reply can run on inside a value until the
+  runtime's own limit. The cap is taken from the data so that no valid reply
+  meets it: four times the longest target answer or reference reply in UTF-8
+  bytes (no token of such text is shorter than a byte), plus 16, and at least
+  the reference's decode limit; the manifest records it. A reply that is not a JSON value the schema accepts (empty,
+  not JSON, unterminated or cut at the cap, or a value the schema rejects) is recorded as
   observed: scored as wrong, counted in `schema_valid` and `not_accepted`, and
   the first one quoted. LiteRT-LM 0.20 reports no finish reason, so a reply cut
   short cannot be told apart from one the constraint did not hold, and `verify`

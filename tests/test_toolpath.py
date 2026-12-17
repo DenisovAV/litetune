@@ -2148,6 +2148,14 @@ def test_a_cpu_tool_path_run_asks_the_engine_for_no_file_cache(tmp_path, monkeyp
     backend.generate([r["prompt"] for r in rows_])
 
     assert [spec["cache_dir"] for spec in env.specs] == [":nocache", ":nocache"]
+    # Inside a verify run, that run's own cache folder (`evaluate.cpu_engine_cache`).
+    from litetune.evaluate import cpu_engine_cache
+
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "litetune-cache"))
+    env.specs.clear()
+    with cpu_engine_cache() as folder:
+        backend.generate([r["prompt"] for r in rows_])
+    assert [spec["cache_dir"] for spec in env.specs] == [str(folder), str(folder)]
 
 
 def _reading(client="pid 4242, python3.12", gpu_time=None):

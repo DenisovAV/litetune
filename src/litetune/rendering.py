@@ -47,7 +47,7 @@ from typing import Any, Protocol
 
 from litetune import devices, envs, llm_audio
 from litetune.checks import Check
-from litetune.evaluate import lora_spec
+from litetune.evaluate import cpu_cache_dir, lora_spec
 from litetune.events import EventStream
 from litetune.exits import read_returncode
 from litetune.prompt_mode import RENDERING_SOURCE
@@ -234,8 +234,8 @@ def main():
     clips = spec.get("audio")
     engine_args = {"backend": cpu, "enable_benchmark": True}
     if spec.get("cache_dir") is not None:
-        # `:nocache` from the parent: the runtime's default on the CPU writes an XNNPACK
-        # cache file beside the model.
+        # The verify run's cache folder, or `:nocache`, from the parent: the runtime's
+        # default on the CPU writes an XNNPACK cache file beside the model.
         engine_args["cache_dir"] = spec["cache_dir"]
     if spec.get("lora_file"):
         engine_args["lora_rank_config"] = litert_lm.LoraRankConfig(lora_rank=int(spec["lora_rank"]))
@@ -829,8 +829,9 @@ class RenderingProbe:
             found = work / "sections.json"
             spec_path = work / "spec.json"
             extra: dict[str, Any] = {"sections_out": str(found)} if sections else {}
-            # Always the CPU here: no file cache, which the default writes beside the model.
-            extra["cache_dir"] = ":nocache"
+            # Always the CPU here: the verify run's cache folder, never the default beside
+            # the model (`evaluate.cpu_engine_cache`).
+            extra["cache_dir"] = cpu_cache_dir()
             spec_path.write_text(json.dumps({**spec, **extra, "out": str(out)}), encoding="utf-8")
             try:
                 proc = env.run(["python", str(script), str(spec_path)], timeout=self.timeout_s)

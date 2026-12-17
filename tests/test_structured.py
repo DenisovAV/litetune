@@ -35,8 +35,8 @@ from litetune.prepare import (
     read_rows,
 )
 from litetune.prompt_mode import PromptMode
-from litetune.structured import SchemaError, StructuredTarget
-from litetune.verify import BackendPair
+from litetune.structured import SchemaError, StructuredTarget, render
+from litetune.verify import BackendPair, constrained_token_cap
 
 # An extracted record with a field called `name`: the shape `read_target` reads
 # as a tool call, and the reason a row has to say it is structured output.
@@ -817,15 +817,27 @@ def test_the_driver_opens_the_provider_without_the_tool_grammar_flag(monkeypatch
     assert constrained.constrained_decoding_config == module.ConstrainedDecodingConfig(
         enable=True, provider="llg"
     )
-    # The response format and nothing else: no output-token cap, as the
-    # unconstrained send has none.
+    # The response format, and no cap the parent did not send.
     assert constrained.sent == [{"response_format": module.ResponseFormat(SCHEMA)}]
+    assert "max_output_tokens" not in constrained.kwargs
     # Every other row is sent as it always was.
     assert "constrained_decoding_config" not in free.kwargs
     assert free.sent == [{}]
     rows = [json.loads(line) for line in (tmp_path / "out.jsonl").read_text().splitlines()]
     # A row is its index and text: nothing claims a token count.
     assert rows == [{"index": 0, "text": '{"a": 1}'}, {"index": 1, "text": '{"a": 1}'}]
+
+
+def test_the_driver_caps_the_constrained_conversation_it_is_asked_to(monkeypatch, tmp_path):
+    _fake_constraining_litert_lm(monkeypatch)
+    script = _litertlm_script()
+    engine = _Engine()
+    out = (tmp_path / "out.jsonl").open("w", encoding="utf-8")
+    script["score_one"](engine, True, 0, "p", out, schema=SCHEMA, max_tokens=300)
+    out.close()
+
+    (constrained,) = engine.runners
+    assert constrained.kwargs["max_output_tokens"] == 300
 
 
 def test_the_driver_refuses_a_schema_on_a_session(monkeypatch, tmp_path):
@@ -852,19 +864,21 @@ def test_the_spec_carries_the_schema_only_when_asked(monkeypatch, tmp_path):
 
     monkeypatch.setattr(envs.StageEnv, "run", fake_run)
     monkeypatch.setattr(LiteRtLmBackend, "_ensure_env", lambda self, events=None: None)
-    for schema in (None, SCHEMA):
+    for schema, cap in ((None, None), (SCHEMA, 300)):
         backend = LiteRtLmBackend(
             model=tmp_path / "m.litertlm",
             auto_provision=False,
             declared_prompt_mode=PromptMode.RUNTIME_RENDERED,
             response_schema=schema,
+            max_output_tokens=cap,
         )
         backend.generate(["p"])
-    assert "response_schema" not in specs[0]
+    assert "response_schema" not in specs[0] and "max_output_tokens" not in specs[0]
     assert specs[1]["response_schema"] == SCHEMA
-    # The constrained spec differs from the unconstrained one by the schema
-    # alone: no output-token cap, nor anything else.
-    per_run = ("response_schema", "out", "report", "cache_dir")
+    assert specs[1]["max_output_tokens"] == 300
+    # The constrained spec differs from the unconstrained one by the schema and its cap
+    # alone.
+    per_run = ("response_schema", "max_output_tokens", "out", "report", "cache_dir")
     assert {k: v for k, v in specs[1].items() if k not in per_run} == {
         k: v for k, v in specs[0].items() if k not in per_run
     }
@@ -1448,8 +1462,9 @@ def test_agreement_compares_json_values_for_schema_rows(tmp_path, capsys, write_
 # up to the first such reply; `k` of the 4 rows `_run_constrained` writes.
 NOT_ACCEPTED = (
     "{k} of 4 constrained replies are not a JSON value the schema accepts (unterminated JSON "
-    "included: LiteRT-LM 0.20 reports no finish reason, so a reply cut short cannot be told "
-    "apart from one the constraint did not hold); the first: "
+    "included: LiteRT-LM 0.20 reports no finish reason, so a reply cut short -- at the cap of "
+    "256 output tokens or otherwise -- cannot be told apart from one the constraint did not "
+    "hold); the first: "
 )
 
 
@@ -1964,11 +1979,12 @@ def test_verify_refuses_plain_rows_against_a_contract_with_a_schema(
     assert any("and the held-out rows give none" in c["detail"] for c in manifest["checks"])
 
 
-def test_the_constrained_run_is_sent_as_the_unconstrained_one(
+def test_the_constrained_run_is_sent_as_the_unconstrained_one_but_capped(
     tmp_path, capsys, write_split, backends
 ):
-    """The schema is the only difference: no output-token cap the unconstrained
-    run lacks, so a long reply cannot fail on one side alone."""
+    """The schema and a cap from the data are the only differences (audit 2): a reply held
+    to a schema can run on inside a value to the runtime's limit, and no valid reply meets
+    the cap."""
     rows = [row(i) for i in range(4)]
     right = _answers(rows)
     runs: list[Any] = []
@@ -1984,4 +2000,30 @@ def test_the_constrained_run_is_sent_as_the_unconstrained_one(
     code, _ = _verify(tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered")
     assert code == 0
     unconstrained, constrained = runs
-    assert constrained == unconstrained
+    assert unconstrained.max_output_tokens is None
+    cap = constrained.max_output_tokens
+    assert constrained == replace(unconstrained, max_output_tokens=cap)
+    assert cap == constrained_token_cap(
+        [read_row_target(r) for r in rows], [json.dumps(json.loads(t)) for t in right]
+    )
+
+
+SCHEMA_ANY: dict[str, Any] = {"type": "object", "properties": {"name": {"type": "string"}}}
+
+
+def test_the_constrained_cap_leaves_every_valid_reply_room():
+    from litetune.evaluate import DEFAULT_MAX_TOKENS
+
+    short = StructuredTarget({"name": "N"}, SCHEMA_ANY)
+    # Never below the reference's own decode limit.
+    assert constrained_token_cap([short], ["{}"]) == DEFAULT_MAX_TOKENS
+    long_value = StructuredTarget({"name": "N" * 400}, SCHEMA_ANY)
+    rendered = render({"name": "N" * 400}, SCHEMA_ANY)
+    assert constrained_token_cap([short, long_value], []) == 4 * len(rendered) + 16
+    # Bytes, not characters: a token may hold one byte of a character.
+    wide = StructuredTarget({"name": "é" * 100}, SCHEMA_ANY)
+    assert (
+        constrained_token_cap([wide], []) == 4 * len(render(wide.value, SCHEMA_ANY).encode()) + 16
+    )
+    # A reference reply longer than every target counts too.
+    assert constrained_token_cap([short], ["x" * 300]) == 4 * 300 + 16

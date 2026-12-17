@@ -44,6 +44,8 @@ from litetune.evaluate import (
     _read_device_report,
     assemble_generations,
     bundle_activation_error_of,
+    cpu_cache_dir,
+    cpu_engine_cache,
     device_mismatch,
     engine_init_of,
     evaluate,
@@ -5176,8 +5178,91 @@ def test_the_cpu_parent_asks_the_engine_for_no_file_cache(monkeypatch, tmp_path)
     monkeypatch.setattr(envs.StageEnv, "run", fake_run)
 
     _litertlm(tmp_path, backend_flag="cpu").generate(["one"])
+    # Inside a verify run, that run's own cache folder (`cpu_engine_cache`).
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "litetune-cache"))
+    with cpu_engine_cache() as folder:
+        _litertlm(tmp_path, backend_flag="cpu").generate(["one"])
+        assert folder.is_dir() and folder.parent == tmp_path / "litetune-cache" / "engine-cache"
 
-    assert seen == [":nocache"]
+    assert seen == [":nocache", str(folder)]
+    assert not folder.exists()
+
+
+@pytest.mark.parametrize("engine_per_prompt", [False, True])
+def test_the_script_hands_the_constrained_cap_to_every_row(
+    tmp_path, monkeypatch, engine_per_prompt
+):
+    calls: list[tuple] = []
+    _fake_litert_lm(monkeypatch)
+    script = _litertlm_script()
+    monkeypatch.setitem(script, "bundle_sampler", lambda path: None)
+    monkeypatch.setitem(script, "score_one", lambda *args: calls.append(args))
+    spec = tmp_path / "spec.json"
+    spec.write_text(
+        json.dumps(
+            {
+                "model": str(tmp_path / "m.litertlm"),
+                "prompts": ["one", "two"],
+                "runtime_rendered": True,
+                **runtime_engine_spec("cpu"),
+                "cache_dir": "",
+                "out": str(tmp_path / "out.jsonl"),
+                "engine_per_prompt": engine_per_prompt,
+                "response_schema": {"type": "object"},
+                "max_output_tokens": 300,
+            }
+        ),
+        encoding="utf-8",
+    )
+    script["main"](str(spec))
+    assert [c[-1] for c in calls] == [300, 300]
+
+
+def test_a_verify_run_s_engine_cache_is_removed_however_the_run_ends(monkeypatch, tmp_path):
+    from litetune import verify as verify_module
+
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "litetune-cache"))
+    seen: list[Path] = []
+
+    def ends_badly(request, events=None, backends=None):
+        folder = Path(cpu_cache_dir())
+        (folder / "model.xnnpack_cache").write_bytes(b"x")
+        seen.append(folder)
+        raise envs.StageInterrupted(15)
+
+    monkeypatch.setattr(verify_module, "_run_verify", ends_badly)
+    with pytest.raises(envs.StageInterrupted):
+        verify_module.run_verify(None)
+
+    (folder,) = seen
+    assert folder.parent == tmp_path / "litetune-cache" / "engine-cache"
+    assert not folder.exists()
+    assert cpu_cache_dir() == ":nocache"
+    # The folders it made on the way go too; one that was there, with something in it, stays.
+    assert not (tmp_path / "litetune-cache").exists()
+    kept = tmp_path / "litetune-cache" / "llm-reference"
+    kept.mkdir(parents=True)
+    with pytest.raises(envs.StageInterrupted):
+        verify_module.run_verify(None)
+    assert kept.is_dir() and not (tmp_path / "litetune-cache" / "engine-cache").exists()
+    # And an empty folder that was there before is not removed either.
+    kept.rmdir()
+    with pytest.raises(envs.StageInterrupted):
+        verify_module.run_verify(None)
+    assert (tmp_path / "litetune-cache").is_dir()
+
+
+def test_a_cache_folder_that_cannot_be_made_does_not_stop_verify(monkeypatch, tmp_path):
+    from litetune import verify as verify_module
+
+    blocked = tmp_path / "a-file"
+    blocked.write_text("not a folder", encoding="utf-8")
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(blocked))
+    monkeypatch.setattr(
+        verify_module, "_run_verify", lambda request, events=None, backends=None: cpu_cache_dir()
+    )
+
+    assert verify_module.run_verify(None) == ":nocache"
 
 
 def test_a_gpu_split_on_a_software_adapter_is_a_harness_failure_on_every_row(

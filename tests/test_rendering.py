@@ -660,6 +660,13 @@ def test_the_runtime_engine_writes_no_file_cache(monkeypatch, tmp_path):
 
     name, spec = seen[0]
     assert name == envs.RUNTIME.name and spec["cache_dir"] == ":nocache"
+    # Inside a verify run, that run's own cache folder (`evaluate.cpu_engine_cache`).
+    from litetune.evaluate import cpu_engine_cache
+
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "litetune-cache"))
+    with cpu_engine_cache() as folder:
+        probe.observe(["hi"])
+    assert seen[-2][1]["cache_dir"] == str(folder)
 
     engine = FakeEngine(bos=2)
     fake = _fake_litert_lm(engine)

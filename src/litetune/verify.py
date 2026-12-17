@@ -36,6 +36,7 @@ import re
 import sys
 import traceback
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
@@ -65,6 +66,7 @@ from litetune.embedding_tune import EMBEDDING_MODEL, model_dir_hint
 from litetune.evaluate import (
     AUDIO_BACKEND,
     BATCH_KILLED,
+    DEFAULT_MAX_TOKENS,
     GENERATION_SETTINGS_NOT_APPLIED,
     GPU_IDLE_READING,
     GREEDY,
@@ -77,6 +79,7 @@ from litetune.evaluate import (
     MeasurementPoint,
     Split,
     backend_established,
+    cpu_engine_cache,
     device_mismatch,
     evaluate,
     harness_mismatch,
@@ -2279,6 +2282,27 @@ def run_verify(
     events: EventStream | None = None,
     backends: BackendPair | None = None,
 ) -> VerifyResult:
+    """Verify one converted artifact (`_run_verify`), every CPU LiteRT-LM engine it opens caching
+    into one folder of this run's own, removed when the run ends (`evaluate.cpu_engine_cache`).
+
+    A cache folder that cannot be made is no reason not to verify: the engines then write no
+    file cache, as before there was one, and only load more slowly.
+    """
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(cpu_engine_cache())
+        except OSError:
+            logger.warning(
+                "no engine cache folder could be made; engines load without one", exc_info=True
+            )
+        return _run_verify(request, events, backends)
+
+
+def _run_verify(
+    request: VerifyRequest,
+    events: EventStream | None = None,
+    backends: BackendPair | None = None,
+) -> VerifyResult:
     """Verify one converted artifact. Returns a status and a manifest.
 
     Raises nothing about the model: every failure becomes a check and a status,
@@ -3663,6 +3687,39 @@ def _constrained_failure(reason: str, **extra: Any) -> _ConstrainedOutcome:
     )
 
 
+# The constrained pass's output-token cap, from the data: every target's answer as training
+# wrote it and every reference reply, in UTF-8 bytes, which no token of such text is shorter
+# than, times a factor that leaves a valid reply room for whitespace and key order the
+# target's spelling lacks; at least the reference's own decode limit.
+CONSTRAINED_CAP_FACTOR = 4
+CONSTRAINED_CAP_SLACK = 16
+CONSTRAINED_CAP_RULE = (
+    f"{CONSTRAINED_CAP_FACTOR} times the longest target answer or reference reply in UTF-8 "
+    "bytes (no token of that text is shorter than a byte), plus "
+    f"{CONSTRAINED_CAP_SLACK}, at least the reference's decode limit; a reply cut at it is "
+    "one the schema rejects"
+)
+
+
+def constrained_token_cap(targets: Sequence[Any], reference_scored: Sequence[str]) -> int:
+    """The output-token cap of the constrained pass (`CONSTRAINED_CAP_RULE`).
+
+    A valid reply is the target's value, spelled with whatever whitespace and key order the
+    constraint leaves: as many tokens as the target's own spelling, give or take whitespace,
+    and that spelling has no more tokens than bytes. So the cap is never below what a valid
+    reply needs, and well below the runtime's own limit, which a reply running on inside a
+    value would otherwise reach.
+    """
+    answers = [
+        structured.render(t.value, t.schema)
+        if isinstance(t, structured.StructuredTarget)
+        else (t if isinstance(t, str) else json.dumps(t, ensure_ascii=False))
+        for t in targets
+    ]
+    longest = max((len(a.encode("utf-8")) for a in [*answers, *reference_scored]), default=0)
+    return max(DEFAULT_MAX_TOKENS, CONSTRAINED_CAP_FACTOR * longest + CONSTRAINED_CAP_SLACK)
+
+
 def _constrained_pass(
     candidate: GenerationBackend,
     split: Split,
@@ -3696,9 +3753,15 @@ def _constrained_pass(
             f"the prompt mode is {candidate.prompt_mode.value}: a reply is constrained through "
             "a conversation, which renders the template, and this split's prompts carry their own"
         )
-    # Sent as the unconstrained run is, with no output-token cap: a cap on
-    # this run alone would fail a long reply the unconstrained run passes.
-    constrained = replace(candidate, response_schema=dict(schema))
+    # Sent as the unconstrained run is, but for a cap on output tokens. Held to a
+    # schema, a reply can run on inside a value -- whitespace between tokens of the
+    # JSON -- until the runtime's own limit: measured on a weakly tuned Gemma 3 270M,
+    # about 3,000 characters and 30 s a row where the unconstrained reply took under
+    # a second. The cap is taken from the data so that no valid reply meets it
+    # (`constrained_token_cap`), and a reply cut there is one the schema rejects,
+    # observed and scored as wrong as any unterminated one.
+    cap = constrained_token_cap(targets, reference_scored)
+    constrained = replace(candidate, response_schema=dict(schema), max_output_tokens=cap)
     try:
         point = evaluate(constrained, split, label="candidate constrained", events=events)
     except Exception as exc:  # noqa: BLE001 - the run's failure, recorded with its traceback
@@ -3756,8 +3819,9 @@ def _constrained_pass(
         failures.append(
             f"{len(rejected)} of {len(texts)} constrained replies are not a JSON value the "
             "schema accepts (unterminated JSON included: LiteRT-LM 0.20 reports no finish "
-            "reason, so a reply cut short cannot be told apart from one the constraint did not "
-            f"hold); the first: {texts[rejected[0]][:200]!r}"
+            "reason, so a reply cut short -- at the cap of "
+            f"{cap} output tokens or otherwise -- cannot be told apart from one the constraint "
+            f"did not hold); the first: {texts[rejected[0]][:200]!r}"
         )
     if live.outcome is not Outcome.PASSED:
         # A leaked token or a degenerate repetition, as on the unconstrained run.
@@ -3793,6 +3857,8 @@ def _constrained_pass(
                 "unconstrained candidate"
             ),
             "engine": constrained.describe(),
+            "max_output_tokens": cap,
+            "max_output_tokens_rule": CONSTRAINED_CAP_RULE,
             "liveness": live.as_dict(),
             "note": CONSTRAINED_NOTE,
         },

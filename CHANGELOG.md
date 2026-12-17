@@ -11,7 +11,8 @@ Newest first. Full notes for each release are on
 - A base export that is killed, runs out of memory or crashes without refusing the checkpoint is could not check (exit 4), not failed (#TBD).
 - `verify` of rows that give a schema keeps the unconstrained measurement's status when the constrained run fails: the constrained check is reported beside it, and a reply the schema rejects under the constraint, unterminated JSON included, is recorded as observed and scored as wrong (#TBD).
 - `verify --lora-file` probes a held-out row without a `completion` with its target written as `prepare` writes it: a call in the family's spelling, a schema row's JSON (#TBD).
-- `verify` opens its LiteRT-LM CPU engines with no file cache, so nothing is written beside `--model` (#TBD).
+- `verify` caches its LiteRT-LM CPU engines in one folder of its own under `LITETUNE_CACHE_DIR`, removed when the run ends, so nothing is written beside `--model` (#TBD).
+- `verify` caps the constrained run of rows that give a schema at an output-token limit taken from the data, so a reply that runs on inside a value stops there and is counted as not accepted (#TBD).
 - Scoring no longer trims a tool call's name: a Qwen or JSON call whose name carries surrounding whitespace is wrong, as it matches no declaration (#TBD).
 - `bundle --lora-file` names its check by the task, and the check follows the manifest's status rather than passing whenever the copy is written; a manifest that is not a JSON object is refused (exit 4) (#TBD).
 
