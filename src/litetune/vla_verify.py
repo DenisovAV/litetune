@@ -3698,8 +3698,15 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
         names = sorted(Path(path).name for path in candidate["groot"]["paths"].values())
         if not litert:
             names = sorted(groot_onnx_files(convert))
-        found = (files_problem(model, convert.get("files"), name) for name in names)
-        problem = next((p for p in found if p is not None), None)
+        recorded = convert.get("files")
+        unlisted = [n for n in names if not isinstance(recorded, dict) or n not in recorded]
+        if not names:
+            problem: str | None = f"its {CONVERT_RECORD_NAME} names no graph files"
+        elif unlisted:
+            problem = f"its {CONVERT_RECORD_NAME} does not list {unlisted[0]}"
+        else:
+            # Every recorded file hashed once, the graphs among them.
+            problem = files_problem(model, recorded, names[0])
     else:
         problem = files_problem(model, convert.get("files"), LITERT_NAME if litert else ONNX_NAME)
     if problem is not None:

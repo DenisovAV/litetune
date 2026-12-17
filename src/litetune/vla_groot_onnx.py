@@ -34,7 +34,8 @@ the head is 4.6 GB in float32, over protobuf's 2 GB.
 Recipes, each made from the float32 graphs by ONNX Runtime's tools: `fp32`; `fp16`, float16
 weights read through a Cast to float32 (the LiteRT `weight_only_wf16_fc_afp32` meaning); `int8`,
 `quantize_dynamic` of every MatMul and Gemm weight and the embedding table; `int4`,
-`MatMulNBitsQuantizer` in blocks of 32 for the MatMul weights, the embedding table int8. Each
+`MatMulNBitsQuantizer` in blocks of 32 for the MatMul weights, int8 for the weights it leaves,
+the embedding table 8-bit (`quantize_dynamic` of a Gather writes it uint8). Each
 written graph is audited against its recipe. The export runs in `envs.VLA_GROOT`.
 """
 
@@ -130,14 +131,16 @@ RECIPE_RULES: Final[Mapping[str, Mapping[str, Any]]] = {
     "int8": {
         "name": "dynamic_int8",
         "what": "onnxruntime quantize_dynamic: int8 weights of every MatMul and Gemm, the "
-        "embedding table int8; activations quantized at run time",
+        "embedding table 8-bit (uint8, as quantize_dynamic writes a Gather's table, read through "
+        "DequantizeLinear); activations quantized at run time",
         "weight_dtype": "INT8",
         "op": "MatMulInteger",
     },
     "int4": {
         "name": f"matmul_nbits_int4_b{INT4_BLOCK}",
         "what": f"onnxruntime MatMulNBitsQuantizer: MatMul weights int4 symmetric in blocks of "
-        f"{INT4_BLOCK}; the embedding table int8 (quantize_dynamic)",
+        f"{INT4_BLOCK}, int8 (quantize_dynamic) for a weight the quantizer leaves; the embedding "
+        "table 8-bit as in int8",
         "weight_dtype": "UINT8",
         "op": "MatMulNBits",
     },
@@ -528,10 +531,18 @@ def chained_verdict(name: str, block: Any, what: str) -> Check:
     )
 
 
+# What int8 and int4 write for the embed graph's table: `quantize_dynamic` of a Gather writes the
+# table uint8 and a DequantizeLinear before the Gather (onnxruntime 1.32.0, measured on a random
+# GR00T policy, 2026-12-17).
+EMBED_RULE: Final[Mapping[str, str]] = {"op": "DequantizeLinear", "weight_dtype": "UINT8"}
+
+
 def audit_verdict(recipe: str, graph: str, audit: Any) -> Check:
     """A written graph against its recipe: fp32 holds no narrow weight; fp16, int8 and int4 hold
-    the op their rule writes and leave no quantizable weight float32 ("requested int8, wrote
-    float" is a failure, not a pass)."""
+    the op their rule writes (the embed graph's table its own, `EMBED_RULE`) and leave no
+    quantizable weight float32 ("requested int8, wrote float" is a failure, not a pass). A graph
+    in which the audit found no weight to cover could not be checked: every graph holds
+    weights, so none found means the audit did not see them."""
     name = AUDIT_CHECK.format(recipe=recipe, graph=graph)
     if not isinstance(audit, dict):
         return Check.unchecked(name, "no dtype audit")
@@ -550,8 +561,12 @@ def audit_verdict(recipe: str, graph: str, audit: Any) -> Check:
             return Check.failed(name, f"requested fp32 and the graph holds {narrow}")
         return Check.passed(name, f"float32: {by_dtype}")
     want_op, want_dtype = rule["op"], rule["weight_dtype"]
+    if graph == "embed" and recipe in ("int8", "int4"):
+        want_op, want_dtype = EMBED_RULE["op"], EMBED_RULE["weight_dtype"]
     if weights == 0:
-        return Check.passed(name, f"no weight a {recipe} rule covers; {by_dtype}")
+        return Check.unchecked(
+            name, f"the audit found no weight a {recipe} rule covers in {graph}; {by_dtype}"
+        )
     if not ops.get(want_op) or not by_dtype.get(want_dtype):
         return Check.failed(
             name,
@@ -1131,9 +1146,13 @@ def groot_onnx_graphs(
     for g in GRAPHS:
         entry = graphs[g]
         file = entry.get("file") if isinstance(entry, dict) else None
+        data = entry.get("data") if isinstance(entry, dict) else None
         ins = entry.get("inputs") if isinstance(entry, dict) else None
-        if file != GRAPH_FILES[g] or not isinstance(ins, list):
-            return f"its {CONVERT_RECORD_NAME} interface entry for {g} is not {GRAPH_FILES[g]}"
+        if file != GRAPH_FILES[g] or data != DATA_FILES[g] or not isinstance(ins, list):
+            return (
+                f"its {CONVERT_RECORD_NAME} interface entry for {g} is not {GRAPH_FILES[g]} "
+                f"with {DATA_FILES[g]}"
+            )
         if [e.get("role") if isinstance(e, dict) else None for e in ins] != list(ROLES[g]):
             return f"its {CONVERT_RECORD_NAME} interface gives {g} inputs other than {ROLES[g]}"
         paths[g] = str(model / file)
@@ -1693,9 +1712,10 @@ def int8_dynamic(src, dst, ops, nodes=None):
 
 def int4_nbits(src, dst, block):
     """MatMulNBits in blocks of `block` for every MatMul weight the quantizer takes; a weight it
-    leaves float32 (a Gemm's, or one whose input dimension `block` does not divide) is then
-    written int8 by quantize_dynamic, as the LiteRT int4 writes those int8 channelwise. Returns
-    the weights written int8."""
+    leaves float32 (a Gemm's, on the random GR00T policy) is then written int8 by
+    quantize_dynamic, as the LiteRT int4 writes the weights its blocks do not take int8. Returns
+    the weights the written graph holds int8 (`<weight>_quantized` or
+    `<weight>_Transposed_quantized` read by a MatMulInteger)."""
     import onnx
     from onnxruntime.quantization.matmul_nbits_quantizer import MatMulNBitsQuantizer
 
@@ -1722,17 +1742,27 @@ def int4_nbits(src, dst, block):
     for name in (nbits.name, nbits.name + ".data"):
         if (nbits.parent / name).exists():
             (nbits.parent / name).unlink()
-    return sorted(n.input[1] for n in left)
+    out = onnx.load(str(dst), load_external_data=False)
+    int8 = {t.name for t in out.graph.initializer if t.data_type == onnx.TensorProto.INT8}
+    read = {i for n in all_nodes(out) if n.op_type == "MatMulInteger" for i in n.input}
+    return sorted(
+        w for w in (n.input[1] for n in left)
+        if {f"{w}_quantized", f"{w}_Transposed_quantized"} & int8 & read
+    )
 
 
-def link_graph(src, dst):
+def copy_graph(src, dst):
+    """A copy, not a hard link: onnx refuses external data with more than one link (\"a
+    potential hardlink attack\"), so a published folder must not share its files."""
+    import shutil
+
     for name in (src.name, src.name + ".data"):
-        link_or_copy(src.parent / name, dst.parent / name)
+        shutil.copyfile(src.parent / name, dst.parent / name)
 
 
 def build(recipe, g, src, dst, block):
     if recipe == "fp32":
-        link_graph(src, dst)
+        copy_graph(src, dst)
     elif recipe == "fp16":
         fp16_weights(src, dst, ["Gather"] if g == "embed" else ["MatMul"])
     elif recipe == "int8":
@@ -1992,10 +2022,7 @@ def main(spec, answer):
     answer["signatures"] = signatures
     del modules, policy, backbone, lm
     gc.collect()
-    # fp32 last: its folder holds hard links to the float graphs, and onnx refuses to read
-    # external data with more than one link ("a potential hardlink attack"), which the other
-    # recipes read from.
-    for entry in sorted(spec["recipes"], key=lambda e: e["name"] == "fp32"):
+    for entry in spec["recipes"]:
         try:
             answer["recipes"][entry["name"]] = onnx_recipe(spec, entry, np, torch, inputs,
                                                            records, lay, post)

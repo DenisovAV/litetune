@@ -113,10 +113,19 @@ AUDITS: dict[str, dict[str, Any]] = {
 }
 
 
-def graph_audit(recipe: str, **over: Any) -> dict[str, Any]:
-    weights = 0 if recipe == "fp32" else 30
+# The embed graph's table under int8 and int4: uint8 through a DequantizeLinear, as
+# quantize_dynamic writes a Gather's (the random-policy run of 2026-12-17).
+EMBED_8BIT: dict[str, Any] = {
+    "initializers_by_dtype": {"FLOAT": 1, "UINT8": 2},
+    "ops": {"DequantizeLinear": 1, "Gather": 1},
+}
+
+
+def graph_audit(recipe: str, graph: str = "llm", **over: Any) -> dict[str, Any]:
+    weights = 0 if recipe == "fp32" else (1 if graph == "embed" else 30)
+    base = EMBED_8BIT if graph == "embed" and recipe in ("int8", "int4") else AUDITS[recipe]
     return {
-        **AUDITS[recipe],
+        **base,
         "nodes": 100,
         "quantizable_weights": weights,
         "float_weights": [],
@@ -178,7 +187,7 @@ class FakeOnnxRun:
                 continue
             graphs = {
                 g: {
-                    "dtype_audit": graph_audit(name),
+                    "dtype_audit": graph_audit(name, g),
                     "ort_inputs": SIGNATURES[g]["inputs"],
                     "ort_outputs": SIGNATURES[g]["outputs"],
                     "parity": stats(),
@@ -428,8 +437,15 @@ def test_audit_verdict_follows_each_recipe():
         assert audit_verdict(recipe, "llm", no_op).outcome is Outcome.FAILED
         left = graph_audit(recipe, float_weights=["w"])
         assert audit_verdict(recipe, "llm", left).outcome is Outcome.FAILED
-    nothing = graph_audit("int8", quantizable_weights=0, ops={}, initializers_by_dtype={})
-    assert audit_verdict("int8", "embed", nothing).outcome is Outcome.PASSED
+    # Every graph holds weights: an audit that found none did not see them.
+    nothing = graph_audit("int8", quantizable_weights=0)
+    assert audit_verdict("int8", "llm", nothing).outcome is Outcome.UNCHECKED
+    # The table is the embed graph's own rule: 8-bit through DequantizeLinear, not MatMulInteger.
+    for recipe in ("int8", "int4"):
+        table = graph_audit(recipe, "embed")
+        assert audit_verdict(recipe, "embed", table).outcome is Outcome.PASSED
+        assert audit_verdict(recipe, "llm", table).outcome is Outcome.FAILED
+        assert audit_verdict(recipe, "embed", graph_audit(recipe)).outcome is Outcome.FAILED
     assert audit_verdict("int8", "llm", None).outcome is Outcome.UNCHECKED
     assert audit_verdict("int8", "llm", {"ops": {}}).outcome is Outcome.UNCHECKED
 
@@ -734,8 +750,11 @@ def test_groot_candidate_picks_the_runtime_the_folder_names(monkeypatch):
     for name in ("GrootCandidate", "GrootOnnxCandidate"):
         ns[name] = type(name, (), {"__init__": lambda self, g, t, n=name: made.append(n)})
     ns["groot_candidate"]({"runtime": "onnx"}, 1)
+    ns["groot_candidate"]({"runtime": "litert"}, 1)
     ns["groot_candidate"]({}, 1)
-    assert made == ["GrootOnnxCandidate", "GrootCandidate"]
+    assert made == ["GrootOnnxCandidate", "GrootCandidate", "GrootCandidate"]
+    with pytest.raises(RuntimeError, match="tflite"):
+        ns["groot_candidate"]({"runtime": "tflite"}, 1)
 
 
 def test_the_candidate_lists_the_export_graphs():
@@ -823,6 +842,18 @@ def test_verify_refuses_an_onnx_groot_folder_whose_weights_are_not_recorded(tmp_
     assert offline.specs == []
 
 
+def test_verify_refuses_an_onnx_groot_record_without_its_weights_files(tmp_path):
+    folder, tune, split = onnx_tree(tmp_path)
+    convert = json.loads((folder / CONVERT_RECORD_NAME).read_text(encoding="utf-8"))
+    for entry in convert["interface"]["graphs"].values():
+        del entry["data"]
+    _write_json(folder / CONVERT_RECORD_NAME, convert)
+    offline = FakeEnv("vla-groot", lambda spec: (0, offline_report()))
+    result = vla_verify.run_vla_verify(request((folder, tune, split), offline))
+    assert offline.specs == [] and result.manifest["status"].startswith("failed")
+    assert "embed.onnx.data" in json.dumps(result.manifest["checks"])
+
+
 def test_groot_onnx_graphs_refuses_a_foreign_file_and_moved_roles(tmp_path):
     iface = interface_block(ONNX_RAW, SIGNATURES)
     got = groot_onnx_graphs(tmp_path, iface, "cpu")
@@ -830,6 +861,9 @@ def test_groot_onnx_graphs_refuses_a_foreign_file_and_moved_roles(tmp_path):
     bad = json.loads(json.dumps(iface))
     bad["graphs"]["vision"]["file"] = "../vision.onnx"
     assert isinstance(groot_onnx_graphs(tmp_path, bad, "cpu"), str)
+    no_data = json.loads(json.dumps(iface))
+    del no_data["graphs"]["llm"]["data"]
+    assert isinstance(groot_onnx_graphs(tmp_path, no_data, "cpu"), str)
     moved = json.loads(json.dumps(iface))
     moved["graphs"]["head_step"]["inputs"].reverse()
     assert isinstance(groot_onnx_graphs(tmp_path, moved, "cpu"), str)
@@ -880,3 +914,82 @@ def test_a_groot_childs_memory_counts_the_onnx_weights(tmp_path):
 
 def test_the_onnx_config_is_exported():
     assert vla_groot.config_refusal(CONFIG) is None
+
+
+# ---------------------------------------------------------------------------
+# The recipes on real ONNX graphs (where onnx and onnxruntime are importable)
+# ---------------------------------------------------------------------------
+
+
+def _tiny_graphs(tmp_path: Path) -> tuple[Any, Path, Path]:
+    """A one-Gather embed graph and a MatMul + Gemm graph, float32, with external data."""
+    onnx = pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    TensorProto, helper, numpy_helper = onnx.TensorProto, onnx.helper, onnx.numpy_helper
+
+    rng = np.random.default_rng(0)
+    ns = _namespace(GROOT_ONNX_EXPORT_SCRIPT)
+    table = numpy_helper.from_array(rng.standard_normal((300, 64)).astype(np.float32), "table")
+    embed = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Gather", ["table", "input_ids"], ["inputs_embeds"])],
+            "embed",
+            [helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, 8])],
+            [helper.make_tensor_value_info("inputs_embeds", TensorProto.FLOAT, [1, 8, 64])],
+            [table],
+        ),
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    w = numpy_helper.from_array(rng.standard_normal((64, 128)).astype(np.float32), "w")
+    g = numpy_helper.from_array(rng.standard_normal((32, 128)).astype(np.float32), "g")
+    llm = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("MatMul", ["x", "w"], ["h"]),
+                helper.make_node("Gemm", ["t", "g"], ["u"], transB=1),
+            ],
+            "llm",
+            [
+                helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 8, 64]),
+                helper.make_tensor_value_info("t", TensorProto.FLOAT, [1, 128]),
+            ],
+            [
+                helper.make_tensor_value_info("h", TensorProto.FLOAT, [1, 8, 128]),
+                helper.make_tensor_value_info("u", TensorProto.FLOAT, [1, 32]),
+            ],
+            [w, g],
+        ),
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    float_dir = tmp_path / "_float"
+    float_dir.mkdir()
+    for name, model in (("embed", embed), ("llm", llm)):
+        ns["save_with_data"](model, float_dir / f"{name}.onnx")
+    return ns, float_dir, tmp_path
+
+
+@pytest.mark.parametrize("recipe", RECIPES)
+def test_each_recipe_writes_what_its_audit_passes(tmp_path, recipe):
+    ns, float_dir, root = _tiny_graphs(tmp_path)
+    out = root / recipe
+    out.mkdir()
+    for g in ("embed", "llm"):
+        src, dst = float_dir / f"{g}.onnx", out / f"{g}.onnx"
+        ns["build"](recipe, g, src, dst, 32)
+        assert ns["external_locations"](dst) == [f"{g}.onnx.data"]
+        assert os.stat(out / f"{g}.onnx.data").st_nlink == 1
+        audit = ns["audit"](src, dst, recipe, g)
+        check = audit_verdict(recipe, g, audit)
+        assert check.outcome is Outcome.PASSED, (g, check.detail, audit)
+        session = ns["Ort"](dst, 1)
+        assert session.names == (["input_ids"] if g == "embed" else ["x", "t"])
+
+
+def test_int4_writes_the_weights_matmulnbits_leaves_int8_and_says_which(tmp_path):
+    ns, float_dir, root = _tiny_graphs(tmp_path)
+    out = root / "int4"
+    out.mkdir()
+    left = ns["build"]("int4", "llm", float_dir / "llm.onnx", out / "llm.onnx", 32)
+    audit = ns["audit"](float_dir / "llm.onnx", out / "llm.onnx", "int4", "llm")
+    assert audit["float_weights"] == [] and audit["ops"].get("MatMulNBits")
+    assert left == ["g"] and audit["ops"].get("MatMulInteger")

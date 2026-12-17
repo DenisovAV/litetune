@@ -138,7 +138,8 @@ def is_groot_policy(path: Path) -> bool:
 
 
 def config_refusal(config: Mapping[str, Any]) -> str | None:
-    """Why `convert litertlm` does not export a GR00T policy with this config.json, or None.
+    """Why `convert litertlm` or `convert onnx` does not export a GR00T policy with this
+    config.json, or None.
 
     Each refused setting moves work into or out of what the graphs cover in a way no run here
     has checked (lerobot 0.7.0, `policies/groot/modeling_groot.py`)."""
@@ -1424,6 +1425,7 @@ def groot_graphs(model: Path, interface: Mapping[str, Any], backend: str) -> dic
     if not (isinstance(positions, list) and all(isinstance(p, int) for p in positions)):
         return f"its {CONVERT_RECORD_NAME} interface has no image_positions"
     return {
+        "runtime": "litert",
         "paths": paths,
         "accelerator": backend,
         "threads": None,
@@ -2772,8 +2774,9 @@ class GrootOnnxCandidate:
             self.sessions[g] = s
             self.names[g] = [i.name for i in s.get_inputs()]
             self.types[g] = {i.name: i.type for i in s.get_inputs()}
+        providers = sorted({p for s in self.sessions.values() for p in s.get_providers()})
         self.runtime = {"name": "onnxruntime", "api": "InferenceSession",
-                        "providers": ["CPUExecutionProvider"], "accelerator": "cpu",
+                        "providers": providers, "accelerator": "cpu",
                         "threads": threads, "graphs": list(GROOT_ONNX_GRAPHS)}
         self.seconds = {g: [] for g in GROOT_ONNX_GRAPHS}
 
@@ -2784,7 +2787,7 @@ class GrootOnnxCandidate:
         kinds = {"tensor(float)": np.float32, "tensor(int64)": np.int64,
                  "tensor(bool)": np.bool_, "tensor(int32)": np.int32}
         feeds = {n: np.ascontiguousarray(np.asarray(a).astype(kinds[self.types[g][n]]))
-                 for n, a in zip(self.names[g], arrays)}
+                 for n, a in zip(self.names[g], arrays, strict=True)}
         started = time.perf_counter()
         out = self.sessions[g].run(None, feeds)
         self.seconds[g].append(time.perf_counter() - started)
@@ -2812,9 +2815,12 @@ class GrootOnnxCandidate:
 def groot_candidate(groot, threads):
     """The candidate a GR00T folder's runtime names: ONNX Runtime for `convert onnx`'s folder,
     LiteRT's CompiledModel for `convert litertlm`'s."""
-    if groot.get("runtime") == "onnx":
+    runtime = groot.get("runtime", "litert")
+    if runtime == "onnx":
         return GrootOnnxCandidate(groot, threads)
-    return GrootCandidate(groot, threads)
+    if runtime == "litert":
+        return GrootCandidate(groot, threads)
+    raise RuntimeError(f"no GR00T candidate for runtime {runtime!r}")
 
 
 def groot_feeds(model, inputs):
