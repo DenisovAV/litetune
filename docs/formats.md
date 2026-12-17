@@ -1118,8 +1118,14 @@ float32. A folder where any such `MatMul` is not an 8-bit `MatMulNBits` is not p
 engine that runs the int8 graph needs that operator. The quantizer takes `MatMul` only, so the
 weights other operators read stay float32, and the report counts them by operator: on
 `lerobot/smolvla_libero`, the state projection's `Gemm`, the token and position embedding tables
-a `Gather` reads, and the vision patch embedding's `Conv`. There the int8 weights file is 0.64
-GB, fp32's 1.63 GB. It runs in the
+a `Gather` reads, and the vision patch embedding's `Conv`.
+
+What int8 buys is size, not speed. On a LoRA tune of `lerobot/smolvla_libero` its weights file is
+0.64 GB against fp32's 1.63 GB. In LIBERO on the CPU it succeeded in 0.7875 of 400 episodes, with
+fp32 at 0.785. On ONNX Runtime's CPU provider with 4 threads it is slower than fp32, because
+`MatMulNBits` with `accuracy_level` unset turns the weights back into float32 inside every call.
+One action chunk took 3.70 s against fp32's 2.50 s on an Intel Xeon (n2-standard-128). On an M5
+Pro Mac it took 2.29 s against 1.31 s. `convert onnx` runs in the
 `vla` environment (Python 3.12 or 3.13, run on 3.12), and `verify` runs such a folder on ONNX
 Runtime's CPU execution provider only.
 

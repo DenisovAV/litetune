@@ -100,9 +100,10 @@ PARITY_INPUTS: Final = 4
 PARITY_SEED: Final = 0
 # int8: weight-only com.microsoft MatMulNBits by onnxruntime's MatMulNBitsQuantizer, 8 bits,
 # symmetric, blocks of 32 along K, `accuracy_level` unset (activations stay float32). On
-# lerobot/smolvla_libero's 60 LIBERO frames (lora_project onnx-int8-diag, 2026-12-17) mean |Δ|
-# from torch was 0.0044 with these settings, 0.0075 with accuracy_level 4, and 0.0316 for the
-# quantize_dynamic recipe it replaces.
+# lerobot/smolvla_libero's 60 LIBERO frames (2026-12-17), mean |Δ| from torch was 0.0044 with
+# these settings and 0.0316 for the quantize_dynamic recipe it replaces. The file is smaller than
+# fp32 but slower on the CPU: on ONNX Runtime's CPU provider at 4 threads, an action chunk of a
+# LoRA tune of it took 3.70 s against fp32's 2.50 s on an n2-standard-128 Xeon.
 INT8_NBITS: Final[Mapping[str, Any]] = {
     "bits": 8,
     "block_size": 32,
