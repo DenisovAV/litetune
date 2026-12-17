@@ -774,3 +774,18 @@ def test_removing_a_recorded_folder_keeps_what_else_it_holds(tmp_path):
 
     assert removed == [out / "model" / "a.bin"]
     assert (out / "model" / "theirs.txt").read_text(encoding="utf-8") == "theirs"
+
+
+def test_a_file_a_stopped_run_moved_in_is_the_earlier_runs_to_keep(tmp_path, monkeypatch):
+    folder = _owned(tmp_path / "out", {})
+    (folder.stage() / "a.txt").write_bytes(b"moved")
+    (folder.stage() / "same.txt").write_bytes(b"not moved")
+    _stop_before(monkeypatch, "same.txt")
+    with pytest.raises(KeyboardInterrupt):
+        folder.install(["a.txt", "same.txt"])
+    monkeypatch.undo()
+
+    again = OwnedFolder.claim(folder.root, MARKER, files=FILES, folders=("pics",))
+
+    assert set(again.previous) == {"a.txt"}
+    assert again.actual() == {"a.txt": sha256_of(folder.root / "a.txt")}
