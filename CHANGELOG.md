@@ -48,6 +48,7 @@ Newest first. Full notes for each release are on
 - `tune` prints its outcome when `tune.json` cannot be written, and exits 4 for that unless training failed (#TBD).
 - `convert litertlm` never edits the checkpoint: a stale `vocab_file` is repaired in a linked copy (#TBD).
 - `convert litertlm` keeps a file it did not write at a composed template's or refused bundle's name (#TBD).
+- Convert again any SmolVLA ONNX `int8` made by 0.12.2 or earlier: `convert onnx` int8 now quantizes every weight-reading MatMul (weight-only 8-bit `MatMulNBits` after folding the exporter's transposes), where it used to quantize only the language model's layers (#TBD).
 
 ## 0.12.2 — 2026-12-17
 - A decision or embedding `verify` keeps `scorer.chosen_by` in its report, saying the reference's kind fixes the scorer, and names a refused `--scorer` as `asked` (#201).

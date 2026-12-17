@@ -528,8 +528,8 @@ on the GPU and its first message failed.
 - **One policy measured, converted rather than tuned here.** The numbers are
   `lerobot/smolvla_libero`'s, which LeRobot trained on all of `lerobot/libero`, the held-out
   episodes included. `tune` has run once, LoRA and merged, as a check of the pipeline, from
-  `lerobot/smolvla_libero`; a policy `tune` wrote has run in LIBERO only as a float policy,
-  outside `verify`, and no converted file of one has a closed-loop cost.
+  `lerobot/smolvla_libero`. A policy `tune` wrote from it has closed-loop numbers for its ONNX
+  folders, on the CPU only (below).
 - **10 episodes per task, and what that resolves.** The closed loop runs 10 episodes per task,
   as LeRobot's LIBERO protocol does: 400 per side when the dataset covers all four suites of 10
   tasks, fewer when it covers fewer. The LIBERO evaluation scripts of openpi
@@ -550,8 +550,17 @@ on the GPU and its first message failed.
   Mac's GPU offline only. `--backend npu` on a Mac was
   refused by the runtime for an int8 file of the LLM path's recipe; the VLA recipes' files were
   not tried there. An ONNX folder runs on ONNX Runtime's CPU execution provider
-  only, and no ONNX folder has finished a closed loop: both runs tried ended when the reference
-  side ran out of its 24-hour budget.
+  only.
+- **ONNX int8 is smaller, not faster.** On a LoRA tune of `lerobot/smolvla_libero`, the closed loop
+  ran on the CPU against the float policy (0.785 of 400 LIBERO episodes):
+  - ONNX fp32 succeeded in 0.79;
+  - ONNX int8 succeeded in 0.7875 (a paired difference of -0.0025 ± 0.026, which does not
+    resolve);
+  - the int8 `quantize_dynamic` wrote in 0.12.2 and earlier succeeded in 0.615. Convert those again.
+
+  int8's weights are 0.64 GB against fp32's 1.63 GB. On ONNX Runtime's CPU provider with 4
+  threads, one action chunk takes longer than fp32: 3.70 s against 2.50 s on an Intel Xeon, and
+  2.29 s against 1.31 s on an M5 Pro Mac.
 
 ## GR00T N1.7
 

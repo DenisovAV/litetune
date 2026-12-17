@@ -1127,8 +1127,26 @@ litetune convert onnx --model policy --output-dir onnx --recipe fp32 --recipe in
 
 `convert onnx` exports the same sampler as one ONNX graph per recipe into `<output-dir>/<recipe>/`
 (`model.onnx` and its `model.onnx.data`, the processor files and `convert.json`): `fp32`, and
-`int8`, ONNX Runtime's dynamic quantization of it, which must contain INT8 weights and
-`MatMulInteger` nodes, so an engine that runs the int8 graph needs that operator. It runs in the
+`int8`, weight-only 8-bit of it. The exporter reads most linear weights through a `Transpose`,
+which ONNX Runtime's quantizers skip, so `int8` first folds each `Transpose` of a weight into the
+weight, and publishes nothing unless the folded graph gives the fp32 graph's actions on the
+parity inputs within 1e-4. ONNX Runtime's `MatMulNBitsQuantizer` then writes every `MatMul` that
+reads a weight as a com.microsoft `MatMulNBits`: 8 bits, symmetric, blocks of 32, activations in
+float32. A folder where any such `MatMul` is not an 8-bit `MatMulNBits` is not published, and an
+engine that runs the int8 graph needs that operator. The check counts the `MatMul`s of the main
+graph only, so int8 of a graph that holds subgraphs (an `If`, `Loop` or `Scan` body) or local
+functions ends `could_not_check` and is not published; SmolVLA's export holds none. The quantizer
+takes `MatMul` only, so the weight initializers other operators read are left unquantized in
+float32, and the report names them by operator: on
+`lerobot/smolvla_libero`, the state projection's `Gemm`, the token and position embedding tables
+a `Gather` reads, and the vision patch embedding's `Conv`.
+
+What int8 buys is size, not speed. On a LoRA tune of `lerobot/smolvla_libero` its weights file is
+0.64 GB against fp32's 1.63 GB. In LIBERO on the CPU it succeeded in 0.7875 of 400 episodes, with
+fp32 at 0.785. On ONNX Runtime's CPU provider with 4 threads it is slower than fp32, because
+`MatMulNBits` with `accuracy_level` unset turns the weights back into float32 inside every call.
+One action chunk took 3.70 s against fp32's 2.50 s on an Intel Xeon (n2-standard-128). On an M5
+Pro Mac it took 2.29 s against 1.31 s. `convert onnx` runs in the
 `vla` environment (Python 3.12 or 3.13, run on 3.12), and `verify` runs such a folder on ONNX
 Runtime's CPU execution provider only.
 

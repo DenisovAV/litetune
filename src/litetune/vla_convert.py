@@ -22,16 +22,21 @@ Measured before this module existed (docs/notes/vla.md, 2026-12-08, `probe_expor
 `lerobot/smolvla_base` exported this way ran in ONNX Runtime's CPU provider within max |Δ|
 5.7e-6 of torch fp32 on one random input with the same noise.
 
-Recipes: `fp32`, the export as it is; `int8`, `onnxruntime.quantization.quantize_dynamic` of it
-(weights QInt8, MatMul and Gemm, external data). Each recipe's graph is run in ONNX Runtime's CPU
+Recipes: `fp32`, the export as it is; `int8`, weight-only 8-bit `MatMulNBits` of it. The export
+reads most linear weights through a `Transpose` of an initializer, which ONNX Runtime's weight
+quantizers do not take, so int8 first folds each such Transpose into a constant weight and checks
+the folded graph against the fp32 graph (`FOLD_TOLERANCE`); then `MatMulNBitsQuantizer` writes
+every MatMul with a constant weight as `MatMulNBits` (`INT8_NBITS`), activations float32, external
+data. Each recipe's graph is run in ONNX Runtime's CPU
 provider against torch CPU fp32 on `PARITY_INPUTS` seeded random inputs with the same noise, and
 the result is recorded with no threshold: a numeric bar for "the same policy" is verify's to
 measure in task terms, not convert's to invent. What fails a recipe here is a graph whose
 inputs or output are not the interface, an output that is not finite, and a written file whose
 operators contradict the recipe: arXiv 2609.14146 found another tool's "int8" to be a
-byte-identical fp32 graph, so an int8 file without both INT8 weights and MatMulInteger nodes
-fails ("requested int8, wrote float"). Parity is measured over the first `action_dim` columns,
-the action the policy emits; the numbers over the whole padded output are kept beside them.
+byte-identical fp32 graph, so an int8 file without MatMulNBits fails ("requested int8, wrote
+float"), and so does one where any MatMul still reads a constant weight in float. Parity is
+measured over the first `action_dim` columns, the action the policy emits; the numbers over the
+whole padded output are kept beside them.
 
 Publishing is `onnx_convert`'s: each recipe is assembled in a staging folder under the output
 folder and moved to `<output>/<recipe>` in one rename that refuses an existing destination
@@ -93,6 +98,24 @@ OPSET: Final = 18
 DEFAULT_TIMEOUT_S: Final = 3600
 PARITY_INPUTS: Final = 4
 PARITY_SEED: Final = 0
+# int8: weight-only com.microsoft MatMulNBits by onnxruntime's MatMulNBitsQuantizer, 8 bits,
+# symmetric, blocks of 32 along K, `accuracy_level` unset (activations stay float32). On
+# lerobot/smolvla_libero's 60 LIBERO frames (2026-12-17), mean |Δ| from torch was 0.0044 with
+# these settings and 0.0316 for the quantize_dynamic recipe it replaces. The file is smaller than
+# fp32 but slower on the CPU: on ONNX Runtime's CPU provider at 4 threads, an action chunk of a
+# LoRA tune of it took 3.70 s against fp32's 2.50 s on an n2-standard-128 Xeon.
+INT8_NBITS: Final[Mapping[str, Any]] = {
+    "bits": 8,
+    "block_size": 32,
+    "symmetric": True,
+    "accuracy_level": None,
+}
+# The largest |Δ| allowed between the fp32 graph and the same graph with its Transposes of
+# initializers folded, both in ONNX Runtime's CPU provider on the parity inputs. A transpose
+# moves values and computes nothing; on lerobot/smolvla_libero the difference was 0.0 (M5 Pro,
+# 2026-12-17). The bound leaves room for a kernel that sums in another order for a constant
+# weight, and is a fortieth of int8's own mean |Δ| above.
+FOLD_TOLERANCE: Final = 1e-4
 
 REQUEST_CHECK: Final = "vla onnx request"
 ENV_CHECK: Final = "vla onnx environment"
@@ -102,6 +125,7 @@ INTERFACE_CHECK: Final = "vla onnx interface"
 BUILD_CHECK: Final = "vla onnx build {recipe}"
 PARITY_CHECK: Final = "vla onnx parity {recipe}"
 AUDIT_CHECK: Final = "vla onnx dtype audit {recipe}"
+FOLD_CHECK: Final = "vla onnx fold {recipe}"
 FOLDER_CHECK: Final = "vla onnx folder {recipe}"
 PUBLISH_CHECK: Final = "vla onnx publish {recipe}"
 
@@ -576,13 +600,20 @@ def _count(value: Any) -> TypeGuard[int]:
 
 
 def unquantized_limitation(recipe: str, audit: Any) -> str | None:
-    """The sentence naming the MatMul/Gemm nodes an int8 graph still holds, or None."""
-    left = audit.get("unquantized_matmul_gemm") if isinstance(audit, dict) else None
-    if recipe != "int8" or not _count(left) or left == 0:
+    """The sentence naming the weight initializers an int8 graph leaves unquantized, in
+    float32, by the operator that reads them (`float_weights_by_op`, the script's
+    `WEIGHT_READERS`), or None. MatMulNBitsQuantizer takes MatMul only (onnxruntime 1.32.0)."""
+    by_op = audit.get("float_weights_by_op") if isinstance(audit, dict) else None
+    if recipe != "int8" or not isinstance(by_op, dict) or not any(by_op.values()):
         return None
+    shown = "; ".join(
+        f"{op}: {', '.join(map(str, names[:5]))}" + (" ..." if len(names) > 5 else "")
+        for op, names in sorted(by_op.items())
+        if isinstance(names, list) and names
+    )
     return (
-        f"{left} MatMul/Gemm node(s) in the int8 graph were not quantized by quantize_dynamic; "
-        "only the MatMulInteger nodes run on int8 weights"
+        f"weight initializers left unquantized, in float32, in the int8 graph ({shown}); ONNX "
+        "Runtime's MatMulNBitsQuantizer quantizes MatMul only"
     )
 
 
@@ -637,18 +668,83 @@ def parity_verdict(recipe: str, parity: Any, interface: Mapping[str, Any]) -> Ch
     )
 
 
-# Weights of the fp32 graph an int8 graph may keep in float: none. A weight quantize_dynamic is
-# shown not to take would be named here, with the reason.
+# Weights MatMuls of the int8 graph may still read in float: none. A weight MatMulNBitsQuantizer
+# is shown not to take would be named here, with the reason.
 FLOAT_WEIGHTS_ALLOWED: tuple[str, ...] = ()
 
 
+def _int8_verdict(name: str, audit: Mapping[str, Any], quant: int, shown: str) -> Check | None:
+    """int8's part of `audit_verdict`: None when the file is what the recipe writes."""
+    by_type = audit["quant_ops_by_type"]
+    nbits = by_type.get("MatMulNBits", 0)
+    if nbits == 0:
+        return Check.failed(
+            name,
+            f"requested int8, wrote float: 0 MatMulNBits node(s) in the written graph "
+            f"(initializers: {shown}; {quant} quantization operator(s) in all)",
+            observed=dict(audit),
+        )
+    if quant != nbits:
+        others = ", ".join(f"{k} {v}" for k, v in sorted(by_type.items()) if k != "MatMulNBits")
+        return Check.failed(
+            name,
+            f"requested int8, which is MatMulNBits alone, and the written graph also has {others}",
+            observed=dict(audit),
+        )
+    eligible, written = audit.get("eligible_matmuls"), audit.get("matmul_nbits")
+    left, by_bits = audit.get("float_matmuls"), audit.get("matmul_nbits_by_bits")
+    by_block, by_op = audit.get("matmul_nbits_by_block"), audit.get("float_weights_by_op")
+    if not (
+        _count(eligible)
+        and eligible > 0
+        and _count(written)
+        and isinstance(left, list)
+        and isinstance(by_bits, dict)
+        and isinstance(by_block, dict)
+        and isinstance(by_op, dict)
+        and isinstance(audit.get("constant_gemms"), list)
+        and _count(audit.get("subgraphs"))
+    ):
+        return Check.unchecked(
+            name, "the dtype audit does not say which of the fp32 graph's MatMuls it quantized"
+        )
+    if audit["subgraphs"]:
+        return Check.unchecked(
+            name,
+            f"the fp32 graph holds {audit['subgraphs']} subgraph(s) or local function(s), and the "
+            "int8 audit counts the MatMuls of the main graph only, so it cannot say every one "
+            "of them was quantized; int8 is not published for such a graph",
+            observed=dict(audit),
+        )
+    left = [w for w in left if w not in FLOAT_WEIGHTS_ALLOWED]
+    if left:
+        shown_left = ", ".join(map(str, left[:5])) + (" ..." if len(left) > 5 else "")
+        return Check.failed(
+            name,
+            f"requested int8, and MatMuls of the written graph still read {len(left)} constant "
+            f"weight(s) in float: {shown_left}",
+            observed=dict(audit),
+        )
+    bits, block = str(INT8_NBITS["bits"]), str(INT8_NBITS["block_size"])
+    if written != eligible or by_bits != {bits: written} or by_block != {block: written}:
+        return Check.failed(
+            name,
+            f"requested int8, and the written graph has {written} MatMulNBits node(s) (by bits: "
+            f"{by_bits}; by block size: {by_block}) for the fp32 graph's {eligible} MatMuls "
+            f"that read an initializer, directly or through a Transpose, where each must be one "
+            f"{bits}-bit MatMulNBits in blocks of {block}",
+            observed=dict(audit),
+        )
+    return None
+
+
 def audit_verdict(recipe: str, audit: Any) -> Check:
-    """The written file's operators and weights against the recipe. int8 must hold INT8
-    initializers and MatMulInteger nodes, what `quantize_dynamic` writes for a QInt8 MatMul
-    (measured on smolvla_base, 2026-12-08: 216 INT8 initializers, 108 MatMulInteger), and every
-    weight of the fp32 graph a MatMul or Gemm reads must be one of them (`weight_coverage`), but
-    those `FLOAT_WEIGHTS_ALLOWED` names; a file without them is the failure arXiv 2609.14146 found
-    in another tool. fp32 with any quantization operator is the converse."""
+    """The written file's operators and weights against the recipe. int8 must be MatMulNBits
+    alone, one 8-bit MatMulNBits for each of the fp32 graph's MatMuls that reads a constant
+    weight, directly or through a Transpose (`eligible_matmuls`), and no MatMul of the written
+    graph may still read a constant weight in float (`float_matmuls`) but those
+    `FLOAT_WEIGHTS_ALLOWED` names; a file without them is the failure arXiv 2609.14146 found in
+    another tool. fp32 with any quantization operator is the converse."""
     name = AUDIT_CHECK.format(recipe=recipe)
     if not isinstance(audit, dict):
         return Check.unchecked(name, "the script's answer has no dtype audit")
@@ -662,30 +758,17 @@ def audit_verdict(recipe: str, audit: Any) -> Check:
     ):
         return Check.unchecked(name, "the dtype audit does not say what the file holds")
     shown = ", ".join(f"{k} {v}" for k, v in sorted(by_dtype.items())) or "none"
-    int8_weights, matmul_integer = by_dtype.get("INT8", 0), by_type.get("MatMulInteger", 0)
-    if recipe == "int8" and not (int8_weights > 0 and matmul_integer > 0):
-        return Check.failed(
-            name,
-            f"requested int8, wrote float: {int8_weights} INT8 initializer(s) and "
-            f"{matmul_integer} MatMulInteger node(s) in the written graph, where int8 needs both "
-            f"(initializers: {shown}; {quant} quantization operator(s) in all)",
-            observed=dict(audit),
-        )
     if recipe == "int8":
-        expected, left = audit.get("quantizable_weights"), audit.get("float_weights")
-        if not (_count(expected) and expected > 0 and isinstance(left, list)):
-            return Check.unchecked(
-                name, "the dtype audit does not say which of the fp32 graph's weights it quantized"
-            )
-        left = [w for w in left if w not in FLOAT_WEIGHTS_ALLOWED]
-        if left:
-            shown_left = ", ".join(map(str, left[:5])) + (" ..." if len(left) > 5 else "")
-            return Check.failed(
-                name,
-                f"requested int8, and {len(left)} of the fp32 graph's {expected} MatMul/Gemm "
-                f"weights are still float: {shown_left}",
-                observed=dict(audit),
-            )
+        wrong = _int8_verdict(name, audit, quant, shown)
+        if wrong is not None:
+            return wrong
+        return Check.passed(
+            name,
+            f"{audit['matmul_nbits']} {INT8_NBITS['bits']}-bit MatMulNBits for the fp32 graph's "
+            f"{audit['eligible_matmuls']} MatMuls that read an initializer, directly or through "
+            "a Transpose; none of those left float; "
+            f"initializers: {shown}",
+        )
     if recipe == "fp32" and quant > 0:
         return Check.failed(
             name,
@@ -693,6 +776,63 @@ def audit_verdict(recipe: str, audit: Any) -> Check:
             observed=dict(audit),
         )
     return Check.passed(name, f"{quant} quantization operator(s); initializers: {shown}")
+
+
+def fold_verdict(recipe: str, fold: Any) -> Check:
+    """int8's fold as a check: the Transposes of initializers folded before quantizing, and the
+    folded fp32 graph against the fp32 graph (the script's `fold_parity`). Failed when they
+    differ by more than `FOLD_TOLERANCE` or are not finite; could-not-check when the answer does
+    not say."""
+    name = FOLD_CHECK.format(recipe=recipe)
+    parity = fold.get("parity") if isinstance(fold, dict) else None
+    if not isinstance(parity, dict):
+        return Check.unchecked(name, "the script's answer does not say what folding did")
+    count, probes, worst = (
+        fold.get("transposes_folded"),
+        parity.get("probe_inputs"),
+        parity.get("max_abs"),
+    )
+    finite = parity.get("finite")
+    if not (_count(count) and _count(probes) and _number(worst) and isinstance(finite, bool)):
+        return Check.unchecked(name, "the fold's comparison does not say what it compared")
+    if probes != PARITY_INPUTS:
+        return Check.unchecked(
+            name, f"the fold was compared on {probes} inputs, not the {PARITY_INPUTS} parity inputs"
+        )
+    if not finite or not math.isfinite(worst):
+        return Check.failed(
+            name,
+            f"folding {count} Transpose(s) of initializers gave actions that are not finite",
+            observed=dict(fold),
+        )
+    if parity.get("within") is not True or worst > FOLD_TOLERANCE:
+        return Check.failed(
+            name,
+            f"folding {count} Transpose(s) of initializers changed the fp32 graph's actions by "
+            f"up to {worst:.3g} on {probes} parity inputs, beyond {FOLD_TOLERANCE:.3g}",
+            observed=dict(fold),
+        )
+    return Check.passed(
+        name,
+        f"{count} Transpose(s) of initializers folded into constant weights before quantizing; "
+        f"the folded fp32 graph against the fp32 graph in ONNX Runtime CPU on {probes} parity "
+        f"inputs: max |Δ| {worst:.3g} (bound {FOLD_TOLERANCE:.3g})" + _quantizer_notes(fold),
+    )
+
+
+def _quantizer_notes(fold: Mapping[str, Any]) -> str:
+    """What the quantizer warned of or skipped (the script's `Notes`), for the fold's line: every
+    warning and error, then the skip lines it kept and how many more there were."""
+    warnings, skips = fold.get("quantizer_warnings"), fold.get("quantizer_skips")
+    said = [
+        *(warnings if isinstance(warnings, list) else []),
+        *(skips if isinstance(skips, list) else []),
+    ]
+    if not said:
+        return ""
+    dropped = fold.get("quantizer_skips_dropped")
+    more = f" ({dropped} more skip line(s) not kept)" if _count(dropped) and dropped else ""
+    return "; the quantizer said: " + " | ".join(map(str, said)) + more
 
 
 def _phase_check(name: str, answer: Mapping[str, Any], what: str) -> Check:
@@ -843,9 +983,9 @@ def _remove_staging(result: VlaOnnxExportResult, staging: _Staging) -> None:
 def script_spec(
     request: VlaOnnxExportRequest, source: PolicySource, staging: _Staging
 ) -> dict[str, Any]:
-    """What the script is told: the policy, where each recipe goes, and the parity draw. The
-    fp32 export is always written (int8 is quantized from it) and is discarded with the
-    staging folder when fp32 was not asked for."""
+    """What the script is told: the policy, where each recipe goes, the parity draw, and int8's
+    MatMulNBits settings and fold tolerance. The fp32 export is always written (int8 is
+    quantized from it) and is discarded with the staging folder when fp32 was not asked for."""
     dirs = {r: str(staging.out(r)) for r in ("fp32", *request.recipes)}
     return {
         "policy": str(source.policy_dir.absolute()),
@@ -854,6 +994,8 @@ def script_spec(
         "opset": OPSET,
         "probe_inputs": PARITY_INPUTS,
         "seed": PARITY_SEED,
+        "int8": dict(INT8_NBITS),
+        "fold_tolerance": FOLD_TOLERANCE,
         "answer": str(staging.answer),
     }
 
@@ -975,10 +1117,13 @@ def _finish_one(
         got = answer["recipes"][recipe]
         export.parity, export.dtype_audit = got.get("parity"), got.get("dtype_audit")
         assert result.interface is not None
-        for check in (
+        verdicts = [
             parity_verdict(recipe, export.parity, result.interface),
             audit_verdict(recipe, export.dtype_audit),
-        ):
+        ]
+        if recipe == "int8":
+            verdicts.insert(0, fold_verdict(recipe, got.get("fold")))
+        for check in verdicts:
             if check.outcome is not Outcome.PASSED:
                 _stop(export.checks, events, check)
             _add(export.checks, events, check)
@@ -1033,7 +1178,9 @@ def _built(
     how = (
         "torch.onnx.export, dynamo, external data"
         if export.recipe == "fp32"
-        else "quantize_dynamic of the fp32 export, QInt8 weights, MatMul and Gemm, external data"
+        else "the fp32 export with its Transposes of initializers folded, every MatMul with a "
+        "constant weight in MatMulNBits (8 bits, symmetric, blocks of "
+        f"{INT8_NBITS['block_size']}, activations float32), external data"
     )
     _add(export.checks, events, Check.passed(name, how))
     return out
@@ -1100,8 +1247,14 @@ def folder_report(
         "source": result.source,
         "exporter": {
             "torch_onnx_export": {"dynamo": True, "opset_version": OPSET, "external_data": True},
-            "quantize_dynamic": (
-                {"weight_type": "QInt8", "op_types_to_quantize": ["MatMul", "Gemm"]}
+            "matmul_nbits": (
+                {
+                    "quantizer": "onnxruntime MatMulNBitsQuantizer",
+                    "domain": "com.microsoft",
+                    **INT8_NBITS,
+                    "op_types": ["MatMul"],
+                    "fold": got.get("fold"),
+                }
                 if export.recipe == "int8"
                 else None
             ),
@@ -1236,6 +1389,7 @@ _EXPORT_SCRIPT = r'''
 """Export a SmolVLA policy's sample_actions to ONNX, compare it with torch, quantize it."""
 import importlib.metadata
 import json
+import logging
 import sys
 import time
 import traceback
@@ -1244,6 +1398,8 @@ VERSIONED = ("lerobot", "torch", "transformers", "onnx", "onnxruntime", "onnxscr
              "numpy", "peft")
 QUANT_PREFIXES = ("QLinear", "DynamicQuantize")
 QUANT_OPS = ("MatMulInteger", "MatMulNBits", "DequantizeLinear")
+# Operators other than MatMul whose weight int8 leaves in float32 (`nbits_coverage`).
+WEIGHT_READERS = ("Gemm", "Gather", "Conv", "ConvTranspose")
 FIXED_INPUTS = ("image_mask", "lang_tokens", "lang_mask", "state", "noise")
 # Token ids of the parity inputs are drawn below this, as the probe export drew them.
 TOKEN_BOUND = 1000
@@ -1382,11 +1538,145 @@ def scrub(path):
     return {"node_metadata_props": props, "doc_strings": docs}
 
 
-def quantize(src, dst):
-    from onnxruntime.quantization import QuantType, quantize_dynamic
+def fold_constant_transposes(np, model):
+    """Fold each main-graph Transpose that reads an initializer into an initializer holding the
+    transposed values under the Transpose's output name, and drop the initializers nothing reads
+    any more. The dynamo export reads most linear weights through such a Transpose, and
+    ONNX Runtime's weight quantizers take a MatMul only when its second input is an initializer.
+    A Transpose whose output is a graph output, or whose initializer is also a graph input, is
+    left as it is. Returns the number folded."""
+    from onnx import numpy_helper
 
-    quantize_dynamic(str(src), str(dst), op_types_to_quantize=["MatMul", "Gemm"],
-                     weight_type=QuantType.QInt8, use_external_data_format=True)
+    graph = model.graph
+    inits = {t.name: t for t in graph.initializer}
+    graph_io = {v.name for v in (*graph.input, *graph.output)}
+    nodes, made = [], []
+    for node in graph.node:
+        if (node.op_type == "Transpose" and node.input and node.input[0] in inits
+                and node.input[0] not in graph_io and node.output[0] not in graph_io):
+            perm = [list(a.ints) for a in node.attribute if a.name == "perm"]
+            values = numpy_helper.to_array(inits[node.input[0]])
+            values = np.transpose(values, perm[0] if perm and perm[0] else None)
+            # A copy in C order that keeps the shape: np.ascontiguousarray makes a 0-d array 1-d.
+            made.append(numpy_helper.from_array(np.array(values, copy=True, order="C"),
+                                                node.output[0]))
+        else:
+            nodes.append(node)
+    del graph.node[:]
+    graph.node.extend(nodes)
+    read = graph_io | {name for node in all_nodes(model) for name in node.input}
+    kept = [t for t in graph.initializer if t.name in read]
+    del graph.initializer[:]
+    graph.initializer.extend(kept + made)
+    return len(made)
+
+
+def save_external(onnx, model, path):
+    onnx.save_model(model, str(path), save_as_external_data=True, all_tensors_to_one_file=True,
+                    location=f"{path.name}.data", size_threshold=1024)
+
+
+def fold_parity(np, src, folded, names, probes, tolerance):
+    """The folded fp32 graph against the fp32 graph it came from, both in ONNX Runtime's CPU
+    provider on the probe inputs: max |Δ| over the whole output, and whether it is within
+    `tolerance`."""
+    import onnxruntime as ort
+
+    sessions = [ort.InferenceSession(str(p), providers=["CPUExecutionProvider"])
+                for p in (src, folded)]
+    worst, finite = 0.0, True
+    for args in probes:
+        feeds = dict(zip(names, (a.numpy() for a in args)))
+        before, after = (s.run(["actions"], feeds)[0] for s in sessions)
+        if before.shape != after.shape:
+            raise ValueError(f"the folded graph returned {list(after.shape)}, the fp32 graph "
+                             f"{list(before.shape)}")
+        finite = finite and bool(np.isfinite(before).all() and np.isfinite(after).all())
+        worst = max(worst, float(np.abs(after.astype(np.float64)
+                                        - before.astype(np.float64)).max()))
+    return {"probe_inputs": len(probes), "max_abs": worst, "finite": finite,
+            "tolerance": tolerance, "within": finite and worst <= tolerance}
+
+
+# The line the quantizer logs for a MatMul whose second input is no initializer: on SmolVLA the
+# attention products of two activations, which have no weight to quantize. Counted, not kept.
+NO_WEIGHT = "doesn't have const weight"
+SKIPS_KEPT = 50
+
+
+class Notes(logging.Handler):
+    """Keeps the quantizer's warnings and errors, and the INFO lines in which it gives up on a
+    node ("... Skip to quantize") for any reason but `NO_WEIGHT`, which it counts; the rest of
+    its INFO lines, one or more per node it visits, are dropped."""
+
+    def __init__(self):
+        super().__init__(logging.INFO)
+        self.warnings = []
+        self.skips = []
+        self.no_weight = 0
+
+    def emit(self, record):
+        message = record.getMessage()
+        if record.levelno >= logging.WARNING:
+            self.warnings.append(f"{record.levelname}: {message}")
+        elif NO_WEIGHT in message:
+            self.no_weight += 1
+        elif "Skip to quantize" in message:
+            self.skips.append(f"{record.levelname}: {message}"[:300])
+
+
+def int8(np, spec, src, dst, names, probes):
+    """int8: every Transpose of an initializer folded (`fold_constant_transposes`), the folded
+    graph checked against the fp32 graph (`fold_parity`), then every MatMul with a constant
+    weight in com.microsoft MatMulNBits by ONNX Runtime's MatMulNBitsQuantizer, weight-only, as
+    `spec["int8"]` says (8 bits, symmetric, blocks along K); activations stay float32. Returns
+    what the fold did."""
+    import onnx
+    from onnxruntime.quantization.matmul_nbits_quantizer import (
+        DefaultWeightOnlyQuantConfig,
+        MatMulNBitsQuantizer,
+    )
+
+    # The module sets the root logger to INFO on import (logging.basicConfig) and logs a line
+    # for every node it visits. Its lines go to `Notes` instead, which keeps the ones that say
+    # something went wrong or a node was skipped, and the answer carries them.
+    notes = Notes()
+    quant_log = logging.getLogger(MatMulNBitsQuantizer.__module__)
+    quant_log.propagate = False
+    quant_log.setLevel(logging.INFO)
+    quant_log.addHandler(notes)
+    nbits = spec["int8"]
+    where = dst.parent.with_name(f"{dst.parent.name}-folded")
+    where.mkdir(parents=True, exist_ok=True)
+    folded = where / "model.onnx"
+    model = onnx.load(str(src), load_external_data=True)
+    count = fold_constant_transposes(np, model)
+    save_external(onnx, model, folded)
+    del model
+    check = fold_parity(np, src, folded, names, probes, spec["fold_tolerance"])
+    if not check["within"]:
+        said = ("by up to " f"{check['max_abs']:.3g}, beyond {check['tolerance']:.3g}"
+                if check["finite"] else "to values that are not finite")
+        raise ValueError(f"folding {count} Transpose(s) of initializers changed the fp32 graph's "
+                         f"actions {said}")
+    config = DefaultWeightOnlyQuantConfig(block_size=nbits["block_size"],
+                                          is_symmetric=nbits["symmetric"],
+                                          accuracy_level=nbits["accuracy_level"],
+                                          bits=nbits["bits"])
+    quantizer = MatMulNBitsQuantizer(onnx.load(str(folded), load_external_data=True),
+                                     algo_config=config)
+    quantizer.process()
+    quantizer.model.save_model_to_file(str(dst), use_external_data_format=True)
+    # The folded copy goes now, not with the staging folder: it is as large as the fp32 graph.
+    for name in (folded.name, f"{folded.name}.data"):
+        (where / name).unlink(missing_ok=True)
+    where.rmdir()
+    # Every warning and error is kept; skip lines past SKIPS_KEPT are counted.
+    return {"transposes_folded": count, "parity": check,
+            "quantizer_warnings": notes.warnings,
+            "quantizer_skips": notes.skips[:SKIPS_KEPT],
+            "quantizer_skips_dropped": max(0, len(notes.skips) - SKIPS_KEPT),
+            "matmuls_without_weight": notes.no_weight}
 
 
 def signature(items):
@@ -1459,33 +1749,72 @@ def audit(path):
             "nodes": sum(ops.values())}
 
 
-def weight_coverage(src, path):
-    """Each weight of the fp32 graph that quantize_dynamic can quantize -- a MatMul's or Gemm's
-    second input that is an initializer -- and whether the int8 graph holds it as an INT8
-    initializer a MatMulInteger reads: `<weight>_quantized`, or `<weight>_Transposed_quantized`
-    for a Gemm with transB (what onnxruntime 1.32.0 wrote for smolvla_base's state_proj,
-    2026-12-08), with no MatMul or Gemm still reading the float weight."""
+def constant_weight_reads(model, op_type):
+    """The main graph's `op_type` nodes whose second input is a constant weight: an initializer,
+    or a Transpose of one (which `fold_constant_transposes` makes an initializer). Each as
+    (node name, the initializer it reads), in graph order."""
+    inits = {t.name for t in model.graph.initializer}
+    made = {o: n for n in model.graph.node for o in n.output}
+    found = []
+    for node in model.graph.node:
+        if node.op_type != op_type or len(node.input) < 2:
+            continue
+        b = node.input[1]
+        if b in inits:
+            found.append((node.name, b))
+        elif (b in made and made[b].op_type == "Transpose" and made[b].input
+              and made[b].input[0] in inits):
+            found.append((node.name, made[b].input[0]))
+    return found
+
+
+def subgraphs(model):
+    """How many subgraphs (an If's, Loop's or Scan's body) and local functions `model` holds:
+    `constant_weight_reads` walks the main graph only, so the int8 audit cannot vouch for them."""
+    count = len(model.functions)
+    for node in all_nodes(model):
+        for attr in node.attribute:
+            count += (1 if attr.HasField("g") else 0) + len(attr.graphs)
+    return count
+
+
+def nbits_coverage(src, path):
+    """The int8 graph against the fp32 graph it was made from. `eligible_matmuls`: the fp32
+    graph's MatMuls with a constant weight, read directly or through a Transpose
+    (`constant_weight_reads`); `float_matmuls`: the weights MatMuls of the int8 graph still read
+    as float that way, every one a failure; `matmul_nbits` and `matmul_nbits_by_bits`: what the
+    int8 graph has in their place; `constant_gemms`: the fp32 graph's Gemm weights, which
+    MatMulNBitsQuantizer does not take (onnxruntime 1.32.0 quantizes MatMul and Gather only)."""
+    import collections
+
     import onnx
 
     fp32 = onnx.load(str(src), load_external_data=False)
-    int8 = onnx.load(str(path), load_external_data=False)
-    initializers = {t.name for t in fp32.graph.initializer}
-    weights = sorted({n.input[1] for n in all_nodes(fp32)
-                      if n.op_type in ("MatMul", "Gemm") and len(n.input) > 1
-                      and n.input[1] in initializers})
-    written = {t.name: t.data_type for t in int8.graph.initializer}
-    readers = {}
-    for node in all_nodes(int8):
-        for name in node.input:
-            readers.setdefault(name, set()).add(node.op_type)
-    left = []
-    for weight in weights:
-        quantized = [q for q in (f"{weight}_quantized", f"{weight}_Transposed_quantized")
-                     if written.get(q) == onnx.TensorProto.INT8
-                     and "MatMulInteger" in readers.get(q, ())]
-        if not quantized or readers.get(weight, set()) & {"MatMul", "Gemm"}:
-            left.append(weight)
-    return {"quantizable_weights": len(weights), "float_weights": left}
+    written = onnx.load(str(path), load_external_data=False)
+    nbits = [n for n in all_nodes(written) if n.op_type == "MatMulNBits"]
+    def attr(node, name):
+        return str(next((a.i for a in node.attribute if a.name == name), None))
+
+    by_bits = collections.Counter(attr(n, "bits") for n in nbits)
+    by_block = collections.Counter(attr(n, "block_size") for n in nbits)
+    # The float32 weights of the other operators that read one (a Gemm's, an embedding table a
+    # Gather reads, a convolution's): what weight-only MatMulNBits leaves in float.
+    floats = {t.name for t in written.graph.initializer
+              if t.data_type == onnx.TensorProto.FLOAT and len(t.dims) >= 2}
+    others = collections.defaultdict(set)
+    for node in written.graph.node:
+        if node.op_type in WEIGHT_READERS:
+            for name in node.input:
+                if name in floats:
+                    others[node.op_type].add(name)
+    return {"eligible_matmuls": len(constant_weight_reads(fp32, "MatMul")),
+            "matmul_nbits": len(nbits),
+            "matmul_nbits_by_bits": dict(sorted(by_bits.items())),
+            "matmul_nbits_by_block": dict(sorted(by_block.items())),
+            "float_weights_by_op": {op: sorted(v) for op, v in sorted(others.items())},
+            "subgraphs": subgraphs(fp32),
+            "float_matmuls": sorted({w for _, w in constant_weight_reads(written, "MatMul")}),
+            "constant_gemms": sorted({w for _, w in constant_weight_reads(fp32, "Gemm")})}
 
 
 def recipe_answer(spec, recipe, np, names, probes, refs, action_dim):
@@ -1493,19 +1822,20 @@ def recipe_answer(spec, recipe, np, names, probes, refs, action_dim):
 
     started = time.time()
     src = Path(spec["dirs"]["fp32"]) / "model.onnx"
+    made = {}
     if recipe == "fp32":
         path = src
     else:
         out = Path(spec["dirs"][recipe])
         out.mkdir(parents=True, exist_ok=True)
         path = out / "model.onnx"
-        phase("quantize", lambda: quantize(src, path))
+        made["fold"] = phase("quantize", lambda: int8(np, spec, src, path, names, probes))
     block = phase("parity", lambda: parity(np, path, names, probes, refs, spec["seed"],
                                            action_dim))
     return {"ok": True, "parity": block,
             "dtype_audit": phase("audit", lambda: {
-                **audit(path), **(weight_coverage(src, path) if recipe == "int8" else {})}),
-            "seconds": time.time() - started}
+                **audit(path), **(nbits_coverage(src, path) if recipe == "int8" else {})}),
+            **made, "seconds": time.time() - started}
 
 
 def main(spec):
