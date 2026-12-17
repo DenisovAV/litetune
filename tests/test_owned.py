@@ -842,3 +842,9 @@ def test_has_schema_owns_only_a_json_object_naming_that_schema(tmp_path):
         (tmp_path / name).write_text(text, encoding="utf-8")
         assert ours(tmp_path / name) is expected, name
     assert ours(tmp_path / "absent.json") is False
+
+
+def test_the_lora_bundle_marker_is_bundles():
+    from litetune import bundle, lora_export
+
+    assert lora_export.BUNDLE_MARKER == bundle.OWNED_MARKER

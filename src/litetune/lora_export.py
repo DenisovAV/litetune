@@ -1831,7 +1831,9 @@ def _keep_int4_reports(
     return renamed(int4)
 
 
-def _claim_artifact(output_dir: Path, artifact: Path) -> str | None:
+def _claim_artifact(
+    output_dir: Path, artifact: Path, marker: str = export.CONVERT_MARKER
+) -> str | None:
     """Why `artifact` and its `.json` cannot be written under `output_dir`, or None, having
     removed an earlier run's -- so a failure here cannot leave one in place.
 
@@ -1839,7 +1841,7 @@ def _claim_artifact(output_dir: Path, artifact: Path) -> str | None:
     output folder) lists them with the bytes there: a file of anyone else's, a folder or a
     link at either name, or a link on the way to them, refuses the base and is kept."""
     try:
-        ledger = owned.OwnedRecord.read(output_dir, export.CONVERT_MARKER)
+        ledger = owned.OwnedRecord.read(output_dir, marker)
     except owned.RecordRefused as exc:
         return str(exc)
     paths = (artifact, artifact.with_suffix(".json"))
@@ -1852,8 +1854,8 @@ def _claim_artifact(output_dir: Path, artifact: Path) -> str | None:
             )
         if os.path.lexists(path) and not ledger.owns(path.relative_to(output_dir).as_posix()):
             return (
-                f"{path} is already there and {export.CONVERT_MARKER} does not record it as "
-                "convert's own; it is left as it is. Move it away or pass another --output-dir"
+                f"{path} is already there and {marker} does not record it as this stage's "
+                "own; it is left as it is. Move it away or pass another --output-dir"
             )
     owned.make_owned_dir(output_dir, artifact.parent)
     for path in paths:
@@ -1861,13 +1863,18 @@ def _claim_artifact(output_dir: Path, artifact: Path) -> str | None:
     return None
 
 
-def _record_artifact(output_dir: Path, artifact: Path, record: dict[str, Any]) -> None:
+def _record_artifact(
+    output_dir: Path,
+    artifact: Path,
+    record: dict[str, Any],
+    marker: str = export.CONVERT_MARKER,
+) -> None:
     """Write `artifact`'s `.json` (`owned.write_owned`) and record both in the convert record
     as this stage's, so a later run may replace them."""
     text = json.dumps(record, indent=2).encode("utf-8")
     path = artifact.with_suffix(".json")
     owned.write_owned(output_dir, path, text)
-    ledger = owned.OwnedRecord.read(output_dir, export.CONVERT_MARKER)
+    ledger = owned.OwnedRecord.read(output_dir, marker)
     ledger.settle(
         {p.relative_to(output_dir).as_posix(): owned.sha256_of(p) for p in (artifact, path)},
         replace_all=False,
@@ -2155,10 +2162,28 @@ def adapter_identity_problems(
     return problems
 
 
-def _unlink_staging(staging: Path) -> None:
-    """Remove a staged file and the adapter script's own partial write, if either is there."""
-    for path in (staging, Path(f"{staging}.partial")):
-        path.unlink(missing_ok=True)
+# `bundle.OWNED_MARKER`: the record of a bundle's output folder, which `bundle --lora-file`
+# writes into as `bundle` does. Named here, as bundle imports what this module needs.
+BUNDLE_MARKER = ".litetune-bundle-run"
+
+
+def _staging_dir(output_dir: Path) -> Path:
+    """A new folder of this run's own in `output_dir` (made if absent, never through a link):
+    the adapter is written there, its partial write too, and the folder goes when the run
+    ends -- so no name an earlier run or anyone else left is written or removed."""
+    owned.make_owned_dir(output_dir, output_dir)
+    return Path(tempfile.mkdtemp(prefix=".litetune-adapter-", dir=output_dir))
+
+
+def _install_adapter(output_dir: Path, staged: Path, final: Path, marker: str) -> str | None:
+    """Move `staged` to `final`, or say why not: `final` and its `.json` are written only where
+    nothing is, or where `marker`'s record lists them as this stage's (`_claim_artifact`)."""
+    claimed = _claim_artifact(output_dir, final, marker)
+    if claimed is not None:
+        return claimed
+    owned.check_owned(output_dir, final)
+    os.replace(staged, final)
+    return None
 
 
 def convert_adapter(
@@ -2184,7 +2209,7 @@ def convert_adapter(
     events = events or EventStream()
     checks = CheckSet(name=f"lora-adapter:{adapter_dir}")
     result = AdapterResult(checks=checks)
-    adapter_dir, output_dir = Path(adapter_dir), Path(output_dir)
+    adapter_dir, output_dir = Path(adapter_dir), output_root(output_dir)
     try:
         if auto_provision:
             env.provision(events=events)
@@ -2228,8 +2253,12 @@ def convert_adapter(
         return result
     name = file_stem(task or adapter_dir.parent.name)
     metadata = lora.adapter_metadata(base, peft, task=name, source_sha256=source_sha256)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    staging = output_dir / f".{name}.staging.lora.tflite"
+    try:
+        stage = _staging_dir(output_dir)
+    except OSError as exc:
+        checks.add(Check.unchecked(ADAPTER_CHECK, f"{output_dir}: {exc}"))
+        return result
+    staging = stage / f"{name}.lora.tflite"
     try:
         spec = lora_adapter.adapter_spec(
             safetensors=weights,
@@ -2248,13 +2277,16 @@ def convert_adapter(
             checks.add(Check.failed(ADAPTER_CHECK, "; ".join(problems[:5])))
             return result
         final = output_dir / f"{name}.{written.report['sha256'][:8]}.lora.tflite"
-        staging.replace(final)
+        refused = _install_adapter(output_dir, staging, final, export.CONVERT_MARKER)
+        if refused is not None:
+            checks.add(Check.unchecked(ADAPTER_CHECK, refused))
+            return result
     except lora.LoraError as exc:
         checks.add(Check.failed(ADAPTER_CHECK, str(exc)))
         return result
     finally:
-        # Whatever did not become the deliverable is not left beside it.
-        _unlink_staging(staging)
+        # Whatever did not become the deliverable is not left beside it: the run's own folder.
+        shutil.rmtree(stage, ignore_errors=True)
     result.artifact, result.metadata = final, metadata
     result.record = {
         "adapter_dir": str(adapter_dir),
@@ -2268,7 +2300,7 @@ def convert_adapter(
         "scale": peft.scale,
         "metadata": metadata,
     }
-    final.with_suffix(".json").write_text(json.dumps(result.record, indent=2), encoding="utf-8")
+    _record_artifact(output_dir, final, result.record, export.CONVERT_MARKER)
     checks.add(
         Check.passed(
             ADAPTER_CHECK,
@@ -2468,9 +2500,13 @@ def bundle_adapter(
             )
         )
         return result, status
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    staging = output_dir / f".{Path(lora_file).name}.staging"
+    output_dir = output_root(output_dir)
+    try:
+        stage = _staging_dir(output_dir)
+    except OSError as exc:
+        checks.add(Check.unchecked(BUNDLE_CHECK, f"{output_dir}: {exc}"))
+        return result, status
+    staging = stage / f"{Path(lora_file).name}.staging"
     ordered = sorted(adapter.tensors.values(), key=lambda t: t.offset)
     spec = {
         "from_lora": str(Path(lora_file).absolute()),
@@ -2501,13 +2537,16 @@ def bundle_adapter(
         # From the file's own metadata, which is data: never a path.
         task = file_stem(source.get("task"))
         final = output_dir / f"{task}.{written.report['sha256'][:8]}.lora.tflite"
-        staging.replace(final)
+        refused = _install_adapter(output_dir, staging, final, BUNDLE_MARKER)
+        if refused is not None:
+            checks.add(Check.unchecked(BUNDLE_CHECK, refused))
+            return result, status
     except lora.LoraError as exc:
         checks.add(Check.failed(BUNDLE_CHECK, str(exc)))
         return result, status
     finally:
         # A copy that failed its own read-back is not left beside the deliverables.
-        _unlink_staging(staging)
+        shutil.rmtree(stage, ignore_errors=True)
     result.artifact, result.metadata = final, metadata
     result.record = {
         "artifact": str(final),
@@ -2520,7 +2559,7 @@ def bundle_adapter(
         "generation_written": generation is not None,
         "metadata": metadata,
     }
-    final.with_suffix(".json").write_text(json.dumps(result.record, indent=2), encoding="utf-8")
+    _record_artifact(output_dir, final, result.record, BUNDLE_MARKER)
     checks.add(
         Check.passed(
             BUNDLE_CHECK,
