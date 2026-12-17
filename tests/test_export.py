@@ -2129,7 +2129,12 @@ def test_a_work_dir_that_cannot_be_created_is_a_note_not_an_unchecked_export(
 
     from litetune.export import run_export
 
+    real = tempfile.mkdtemp
+
     def refuse(*args, **kwargs):
+        # The recipe's own staging folder is made; the repack's work dir is not.
+        if str(kwargs.get("prefix", "")).startswith(".litetune-staging-"):
+            return real(*args, **kwargs)
         raise PermissionError("no")
 
     monkeypatch.setattr(tempfile, "mkdtemp", refuse)
@@ -2473,13 +2478,17 @@ def test_the_report_carries_the_owned_recipe_and_its_rules(toolchain, request_fo
     preset = next(e for e in result.exports if e.recipe == "dynamic_wi8_afp32").as_dict()
     assert preset["recipe_source"] == "toolchain"
     assert preset["recipe_definition"] is None
-    # What ran is the file, under the recipe's own directory.
+    # What ran is the file; the exporter wrote into a staging folder, and the bundle was put
+    # in the recipe's own directory.
     (owned_call,) = [
         c.argv for c in toolchain.exports if any(a.endswith(f"{OWNED}.json") for a in c.argv)
     ]
     assert any(
-        Path(a.partition("=")[2]).name == OWNED for a in owned_call if a.startswith("--output_dir=")
+        Path(a.partition("=")[2]).name.startswith(".litetune-staging-")
+        for a in owned_call
+        if a.startswith("--output_dir=")
     )
+    assert owned.artifact is not None and owned.artifact.parent.name == OWNED
 
 
 def test_an_owned_recipe_is_not_flagged_as_passed_through(toolchain, request_for):
@@ -5022,3 +5031,51 @@ def test_a_source_json_name_held_by_a_folder_or_link_is_kept_and_said(
 
     _untouched(held / "source.json", kind, victim)
     assert any("source.json was not written" in t for t in result.limitations)
+
+
+@pytest.mark.parametrize("kind", ["file", "folder", "link"])
+def test_an_exporter_output_name_held_by_something_else_is_kept(
+    toolchain, request_for, tmp_path, kind
+):
+    """Codex 2026-12-17: the exporter wrote straight into the recipe folder, over a user's file
+    or through a link at the name it writes."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me", encoding="utf-8")
+    held = request_for(("weight_only_wi8_afp32",)).output_dir / "weight_only_wi8_afp32"
+    _plant(held / "model.litertlm", kind, victim)
+
+    result = run_export(request_for(("weight_only_wi8_afp32",)))
+
+    _untouched(held / "model.litertlm", kind, victim)
+    (export,) = result.exports
+    assert export.check.outcome is Outcome.UNCHECKED
+    assert ".litetune-convert-run does not record it" in export.check.detail
+    assert export.artifact is None
+    assert not list(held.parent.glob(".litetune-staging-*")), "the staging folder is removed"
+
+
+def test_re_converting_in_place_replaces_convert_s_own_files(toolchain, request_for):
+    first = run_export(request_for(("weight_only_wi8_afp32",)))
+    again = run_export(request_for(("weight_only_wi8_afp32",)))
+
+    assert first.outcome is Outcome.PASSED and again.outcome is Outcome.PASSED
+    (export,) = again.exports
+    assert export.artifact == first.exports[0].artifact
+    assert export.artifact is not None and export.artifact.is_file()
+    record = json.loads(
+        (export.artifact.parent.parent / ".litetune-convert-run").read_text(encoding="utf-8")
+    )
+    assert "weight_only_wi8_afp32/model.litertlm" in record["files"]
+    assert "pending" not in record
+
+
+def test_a_bundle_convert_did_not_record_is_not_replaced(toolchain, request_for):
+    """A `model.litertlm` from before the record, or from anything else, is not convert's."""
+    held = request_for(("weight_only_wi8_afp32",)).output_dir / "weight_only_wi8_afp32"
+    held.mkdir(parents=True)
+    (held / "model.litertlm").write_bytes(b"an earlier export, unrecorded")
+
+    (export,) = run_export(request_for(("weight_only_wi8_afp32",))).exports
+
+    assert export.check.outcome is Outcome.UNCHECKED
+    assert (held / "model.litertlm").read_bytes() == b"an earlier export, unrecorded"

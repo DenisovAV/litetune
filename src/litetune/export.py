@@ -721,6 +721,8 @@ class ExportRequest:
         # A repaired copy of the checkpoint the exporter reads instead (`repaired_checkpoint`),
         # set by `run_export` for its sweep.
         object.__setattr__(self, "_exporter_model", None)
+        # recipe -> the staging folder its export is written into, while it runs.
+        object.__setattr__(self, "_staging", {})
         object.__setattr__(self, "_plan", plan)
 
     @property
@@ -774,9 +776,12 @@ class ExportRequest:
         """One output directory per recipe, named as given: the sweep's artifacts must not collide.
 
         `__post_init__` keeps one name per resolved recipe, so two names for
-        one recipe never reach here together.
+        one recipe never reach here together. While a recipe exports, the exporter is given
+        the staging folder `_export_recipe` made for it instead (`_staging`); its files are
+        put in place afterwards (`_install_recipe`).
         """
-        return self.output_dir / recipe
+        staging = self._staging.get(recipe)  # type: ignore[attr-defined]
+        return staging if staging is not None else self.output_dir / recipe
 
     @property
     def merged_recipes(self) -> tuple[dict[str, str], ...]:
@@ -3751,7 +3756,123 @@ def _int4_said(weights: int4_gptq.Int4Weights) -> str:
     return f"int4 weights rounded to nearest, GPTQ skipped: {weights.reason}"
 
 
+# The record of every file `convert litertlm` put into its recipe folders, with its sha256
+# (`owned_write.OwnedRecord`, the owned-folder/1 shape `bundle`, `prepare` and `tune` keep).
+CONVERT_MARKER = ".litetune-convert-run"
+
+
 def _export_recipe(
+    request: ExportRequest,
+    recipe: str,
+    composed: ComposedTemplate | None = None,
+    weights: int4_gptq.Int4Weights | None = None,
+) -> RecipeExport:
+    """Run one export into a staging folder of its own, then put its files in place.
+
+    The exporter writes whatever names it writes; into the recipe folder itself it would
+    overwrite, or write through, anything already there under those names. Staged first,
+    the files are moved in only where nothing is, or where `CONVERT_MARKER` records the file
+    there as this stage's own with those bytes (`_install_recipe`)."""
+    request.output_dir.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".litetune-staging-", dir=request.output_dir))
+    request._staging[recipe] = staging  # type: ignore[attr-defined]
+    try:
+        try:
+            done = _export_recipe_staged(request, recipe, composed, weights)
+        finally:
+            request._staging.pop(recipe, None)  # type: ignore[attr-defined]
+        return _install_recipe(request, recipe, staging, done)
+    finally:
+        # This run's own folder; what was not moved in is the run's own too.
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def _moved(value: Any, renames: Sequence[tuple[str, str]]) -> Any:
+    """`value` with every string's staged paths replaced by where they were put."""
+    if isinstance(value, str):
+        for old, new in renames:
+            value = value.replace(old, new)
+        return value
+    if isinstance(value, dict):
+        return {k: _moved(v, renames) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return type(value)(_moved(v, renames) for v in value)
+    return value
+
+
+def _install_recipe(
+    request: ExportRequest, recipe: str, staging: Path, done: RecipeExport
+) -> RecipeExport:
+    """Move what the export staged into the recipe folder, under `CONVERT_MARKER`.
+
+    Each target must be free, or a regular file the record names with its bytes (a convert
+    run here before, re-run in place). Anything else there -- a user's file, a link, a folder
+    -- refuses the recipe, could-not-check, and is kept; the staged files are discarded. A
+    refused bundle (`REFUSED_SUFFIX`) goes to a name nothing holds (`_new_aside`). Each new
+    digest is recorded as pending before its file is moved, so a run stopped part way can be
+    run again."""
+    final = request.output_dir / recipe
+    staged = sorted(p for p in staging.rglob("*") if p.is_file() and not p.is_symlink())
+    renames: list[tuple[str, str]] = []
+    places: list[tuple[Path, Path, str]] = []
+    foreign: list[str] = []
+    try:
+        ledger = owned_write.OwnedRecord(request.output_dir, CONVERT_MARKER)
+    except owned_write.RecordRefused as exc:
+        ledger = None
+        foreign.append(str(exc))
+    for path in staged:
+        rel = path.relative_to(staging).as_posix()
+        if rel.endswith(REFUSED_SUFFIX):
+            dest = _new_aside(final / rel[: -len(REFUSED_SUFFIX)])
+        else:
+            dest = final / rel
+            name = f"{recipe}/{rel}"
+            if os.path.lexists(dest) and (ledger is None or not ledger.owns(name)):
+                what = (
+                    "a link"
+                    if dest.is_symlink()
+                    else "a folder"
+                    if dest.is_dir()
+                    else "not one convert recorded"
+                )
+                foreign.append(f"{dest} ({what})")
+        places.append((path, dest, dest.relative_to(request.output_dir).as_posix()))
+        renames.append((str(path), str(dest)))
+    renames.append((str(staging), str(final)))
+    if foreign or ledger is None:
+        check = Check.unchecked(
+            done.check.name,
+            f"what the export wrote for {recipe} was not put in place: {', '.join(foreign[:5])}"
+            f"; {CONVERT_MARKER} does not record it as convert's own, and it was left as it is. "
+            "Move it away, or pass another --output-dir",
+            observed={"recipe": recipe, "in_the_way": foreign},
+        )
+        return replace(_moved_export(done, renames), check=check, artifact=None, sha256=None)
+    if places:
+        final.mkdir(parents=True, exist_ok=True)
+        ledger.expect({name: owned_write.sha256_hex(path) for path, _, name in places})
+        for path, dest, _ in places:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(path, dest)
+        ledger.settle(
+            {name: owned_write.sha256_hex(dest) for _, dest, name in places}, replace_all=False
+        )
+    return _moved_export(done, renames)
+
+
+def _moved_export(done: RecipeExport, renames: Sequence[tuple[str, str]]) -> RecipeExport:
+    artifact = Path(_moved(str(done.artifact), renames)) if done.artifact is not None else None
+    check = Check(
+        done.check.name,
+        done.check.outcome,
+        _moved(done.check.detail, renames),
+        _moved(dict(done.check.observed), renames) if done.check.observed else done.check.observed,
+    )
+    return replace(done, artifact=artifact, check=check)
+
+
+def _export_recipe_staged(
     request: ExportRequest,
     recipe: str,
     composed: ComposedTemplate | None = None,

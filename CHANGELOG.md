@@ -13,6 +13,8 @@ Newest first. Full notes for each release are on
 - `convert litertlm` refuses an `--output-dir` inside the checkpoint it converts, or a recipe folder that is a link (#TBD).
 - A decision `verify`, and an embedding `verify` beside a `source.json`, refuse a candidate whose record shows another source (#TBD).
 - `bundle` replaces or removes only files its own `.litetune-bundle-run` records with those bytes, and refuses anything else at a name it writes (#TBD).
+- `convert litertlm` exports each recipe into a staging folder and moves its files in only over its own recorded ones (#TBD).
+- `bundle` refuses a `--model`, `--adapter` or `--declarations` inside `--output-dir`, and a rebuild stopped part way can run again in place (#TBD).
 - `convert litertlm` never edits the checkpoint: a stale `vocab_file` is repaired in a linked copy (#TBD).
 - `convert litertlm` keeps a file it did not write at a composed template's or refused bundle's name (#TBD).
 
