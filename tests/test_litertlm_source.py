@@ -430,3 +430,14 @@ def test_a_record_of_ours_for_another_artifact_name_is_kept(tmp_path):
     with pytest.raises(litertlm_source.NotOurs):
         litertlm_source.write(model, sha, litertlm_source.describe("org/base"))
     assert json.loads(existing.read_text(encoding="utf-8")) == other
+
+
+def test_a_file_naming_this_artifact_without_our_schema_is_kept(tmp_path):
+    model, sha = _candidate(tmp_path, "org/base", record=False)
+    existing = model.parent / litertlm_source.NAME
+    theirs = {"schema": "someone.else/1", "artifact": model.name}
+    existing.write_text(json.dumps(theirs), encoding="utf-8")
+
+    with pytest.raises(litertlm_source.NotOurs):
+        litertlm_source.write(model, sha, litertlm_source.describe("org/base"))
+    assert json.loads(existing.read_text(encoding="utf-8")) == theirs
