@@ -177,7 +177,11 @@ stand in: FunctionGemma and Gemma 3 270M/1B all declare `model_type:
 gemma3_text` and need different values. A checkpoint from elsewhere says so with
 `--base-model` or `--train-metrics`; one that says nothing is refused rather than
 guessed at, because guessing wrong ships a bundle with no tool-call channel that
-passes every check.
+passes every check. `verify` given such a checkpoint as `--reference` takes the identity
+convert was given: the `--base-model` in `source.json` beside a `.litertlm` that names this
+checkpoint as its source, or the identity in an ONNX folder's `convert.json`, whose size the
+checkpoint's `config.json` must match as it did for convert. Without either, its family is
+not compared.
 
 **The prompt template has to be one the device can execute.** FunctionGemma's
 own template uses `macro` and `dictsort`; LiteRT-LM renders with MiniJinja,

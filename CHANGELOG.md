@@ -5,6 +5,7 @@ Newest first. Full notes for each release are on
 
 ## Unreleased
 - `prepare` keeps a prompt given two different answers, each prompt's rows on one side, and lists the conflicts in the report and the summary with a limitation, where it used to fail the stage (#TBD).
+- `verify` identifies a local `gemma3_text` reference by the identity `convert` was given (an ONNX folder's `convert.json`, the `--base-model` now recorded in `source.json`), where it refused a checkpoint `convert onnx --base-model` accepted (#TBD).
 - `prepare` fails a decision split whose calibration rows `verify` cannot fit on, and a grouped split gives calibration a group whenever there are three (#TBD).
 
 ## 0.12.3 — 2026-12-17

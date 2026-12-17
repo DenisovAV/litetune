@@ -29,7 +29,7 @@ from typing import Any
 
 from litetune import llm_reference_cache
 from litetune.owned import NotOurs as NotOurs  # re-exported for convert's report
-from litetune.owned import write_owned_file
+from litetune.owned import sha256_of, write_owned_file
 from litetune.storage import hash_file
 
 logger = logging.getLogger(__name__)
@@ -183,6 +183,22 @@ def read(candidate: Path, candidate_sha256: str | None) -> tuple[dict[str, Any] 
             f"{candidate_sha256[:16]})"
         )
     return source, ""
+
+
+def recorded_base_model(candidate: Path, reference: str) -> str | None:
+    """The `--base-model` `convert litertlm` was given for `candidate`, as the `source.json`
+    beside it records it, when that record describes this very file and names `reference`
+    as the checkpoint it was converted from (`twin_check`); else None. A local checkpoint
+    whose config.json cannot say which family it is (`gemma3_text`) was identified by it."""
+    try:
+        sha = sha256_of(candidate)
+    except OSError:
+        return None
+    check = twin_check(candidate, sha, reference)
+    if check.relation is not Relation.SAME or check.source is None:
+        return None
+    base = check.source.get("base_model")
+    return base if isinstance(base, str) and base else None
 
 
 class Relation(str, Enum):

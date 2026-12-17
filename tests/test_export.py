@@ -1038,6 +1038,7 @@ def test_each_artifact_records_what_it_was_converted_from(toolchain, request_for
             "kind": "hub",
             "checkpoint_sha256": None,
             "problem": None,
+            "base_model": None,
         }
         check = litertlm_source.twin_check(
             export.artifact, export.sha256, "google/functiongemma-270m-it"
@@ -1064,6 +1065,8 @@ def test_a_local_checkpoint_is_recorded_by_the_digest_of_its_files(toolchain, tm
     assert len(exported) == 1 and exported[0].artifact is not None
     record = json.loads((exported[0].artifact.parent / "source.json").read_text(encoding="utf-8"))
     assert record["source"]["kind"] == "local"
+    # The identity convert was given, which verify identifies a gemma3_text checkpoint by.
+    assert record["source"]["base_model"] == "google/functiongemma-270m-it"
     assert record["source"]["checkpoint_sha256"] == litertlm_source.checkpoint_sha256(
         str(checkpoint)
     )

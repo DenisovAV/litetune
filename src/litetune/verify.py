@@ -28,6 +28,7 @@ model is alive and can never establish that it is right.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -1389,6 +1390,24 @@ def _onnx_comparable(request: VerifyRequest, folder: onnx_convert.OnnxFolder) ->
         return problem
     if folder.family is not None:
         rules = models.identify(request.reference)
+        if rules is not None and rules.config_only:
+            # The reference's config.json says only what FunctionGemma and Gemma 3 share
+            # (`gemma3-text-unidentified`): no family to compare. Convert took the identity
+            # it was given, which convert.json records, once config.json was that size's;
+            # the same check here, and only a reference that is not that size is refused.
+            identity = folder.report.identity if folder.report is not None else None
+            size = onnx_convert.size_of(identity) if identity else None
+            refusal = (
+                onnx_convert.config_refusal(Path(request.reference), size)
+                if size is not None
+                else None
+            )
+            if refusal is not None:
+                return (
+                    f"the folder's convert.json says it was built from {identity}, and the "
+                    f"reference {request.reference} is not that model: {refusal}"
+                )
+            return None
         if rules is not None and rules.family != folder.family:
             return (
                 f"the folder's convert.json says it was built from a {folder.family} checkpoint, "
@@ -1681,9 +1700,42 @@ def _model_rules(request: VerifyRequest) -> tuple[str, models.ModelRules | None]
     """
     for candidate in (request.reference, str(request.model)):
         rules = models.identify(candidate)
+        if rules is not None and candidate == request.reference and rules.config_only:
+            # A local checkpoint whose config.json cannot say its family: identified, as
+            # convert identified it, by the name convert was given for this artifact.
+            given = _conversion_identity(request)
+            named = models.identify(given) if given else None
+            if given and named is not None and not named.config_only:
+                return given, named
         if rules is not None:
             return candidate, rules
     return request.reference, None
+
+
+def _conversion_identity(request: VerifyRequest) -> str | None:
+    """The identity `convert` was given for the candidate, from the record it left: an ONNX
+    folder's convert.json, or `--base-model` in the `source.json` beside a `.litertlm` that
+    names this reference as its checkpoint. None when there is none."""
+    path = Path(request.model)
+    if onnx_convert.is_onnx_folder(path):
+        folder = onnx_convert.onnx_folder(path)
+        report = folder.report if folder is not None else None
+        return report.identity if report is not None else None
+    if path.is_file():
+        try:
+            seen = path.stat()
+        except OSError:
+            return None
+        return _recorded_base_model(str(path), request.reference, seen.st_mtime_ns, seen.st_size)
+    return None
+
+
+@functools.lru_cache(maxsize=8)
+def _recorded_base_model(model: str, reference: str, mtime_ns: int, size: int) -> str | None:
+    """`litertlm_source.recorded_base_model`, once per file as it is: it digests the file and
+    the checkpoint, and `_model_rules` is asked several times in one run."""
+    del mtime_ns, size  # part of the key only
+    return litertlm_source.recorded_base_model(Path(model), reference)
 
 
 @dataclass
