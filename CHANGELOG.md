@@ -3,6 +3,16 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
+## Unreleased
+- Run `verify` again for a SmolVLA policy whose camera keys are IPEC-COMMUNITY's (`wrist_image` before `image`): its closed loop fed the wrist camera as the agent view; LIBERO's cameras now go to the policy's by name, and names that say neither are could not check (#TBD).
+- `convert onnx` and `convert litertlm` publish a robot policy tuned from a local base, every GR00T tune output among them: `convert.json` names the base by its Hub id, cache snapshot repo id and revision, or folder name, never its path (#TBD).
+- `convert` takes a robot policy in a Hugging Face cache snapshot, as `tune` does, and a refused request no longer reads "not a VLA policy" (#TBD).
+- `convert onnx` int4 of a robot policy is rounded to nearest with the reason, marked `!`, when its GPTQ calibration cannot run or raises, as `convert litertlm` does, and a stopped phase's reason keeps the error itself (#TBD).
+- `prepare` of a robot dataset with no `action` feature or no camera fails with the reason, and `tune` fails before training on a state or action wider than the base policy takes (#TBD).
+- `prepare` of a robot dataset writes only into a new or empty `--output-dir` or one it recorded in `.litetune-prepare-run`, never through a link, and `split.json` takes the folder's normal file mode (#TBD).
+- `tune` of a robot policy from a Hub id reads the base from the cached snapshot with `HF_HUB_OFFLINE` set or the Hub unreachable, and records that snapshot's commit (#TBD).
+- `tune` of a robot policy records no `scheduler_decay_lr` for GR00T, which is not given one, and says "training completed" only on a run that trained (#TBD).
+
 ## 0.12.3 — 2026-12-17
 - Convert again any SmolVLA ONNX `int8` made by 0.12.2 or earlier: `convert onnx` int8 now quantizes every weight-reading MatMul (weight-only 8-bit `MatMulNBits` after folding the exporter's transposes), where it used to quantize only the language model's layers (#204).
 - Run `verify` again where a gate passed with no, one or two discordant rows: the paired interval is now at least 3/n and at most 1 (#204).

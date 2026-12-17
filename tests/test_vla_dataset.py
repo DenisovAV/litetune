@@ -9,7 +9,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from vla_processors import POSTPROCESSOR, PREPROCESSOR, PROCESSOR_FILES, write_processors
+from vla_processors import (
+    POSTPROCESSOR,
+    PREPROCESSOR,
+    PROCESSOR_FILES,
+    hub_snapshot,
+    shared_blob_snapshot,
+    write_processors,
+)
 
 from litetune.vla_dataset import (
     DIGEST_SOURCE,
@@ -526,3 +533,54 @@ def test_a_single_file_artifact_and_a_windows_separator_are_read_as_posix(tmp_pa
     expected = sorted([*PROCESSOR_FILES, "vocab/merges.txt"])
     assert processor_files(tmp_path) == expected
     assert _source_processor_files(tmp_path) == expected
+
+
+@pytest.mark.parametrize("layout", [hub_snapshot, shared_blob_snapshot])
+def test_a_hub_cache_snapshot_s_links_into_its_blobs_are_taken_by_both_definitions(
+    tmp_path, layout
+):
+    snapshot = layout(tmp_path / "hub", PROCESSOR_FILES)
+    assert all((snapshot / name).is_symlink() for name in PROCESSOR_FILES)
+    assert processor_files(snapshot) == sorted(PROCESSOR_FILES)
+    assert _source_processor_files(snapshot) == sorted(PROCESSOR_FILES)
+
+
+@pytest.mark.parametrize("where", ["outside", "other_repo", "cache_root"])
+def test_a_hub_cache_snapshot_s_link_out_of_its_models_folder_is_refused(tmp_path, where):
+    snapshot = hub_snapshot(tmp_path / "hub", PROCESSOR_FILES)
+    if where == "outside":
+        target = tmp_path / "secret.safetensors"
+        target.write_bytes(b"x")
+    elif where == "cache_root":
+        # In the cache, and not in its blob store.
+        target = tmp_path / "hub" / "version.txt"
+        target.write_bytes(b"x")
+    else:
+        other = hub_snapshot(tmp_path / "hub", {"stats.safetensors": b"x"}, repo="org/other")
+        target = (other / "stats.safetensors").resolve()
+    state = snapshot / "policy_postprocessor_step_0_unnormalizer_processor.safetensors"
+    state.unlink()
+    state.symlink_to(target)
+    with pytest.raises(VlaError, match="symbolic link"):
+        processor_files(snapshot)
+    with pytest.raises(ValueError, match="symbolic link"):
+        _source_processor_files(snapshot)
+
+
+def test_a_linked_folder_in_a_hub_cache_snapshot_is_refused(tmp_path):
+    snapshot = hub_snapshot(tmp_path / "hub", PROCESSOR_FILES)
+    real = snapshot.parent / "tokenizer-real"
+    (snapshot / "tokenizer").rename(real)
+    (snapshot / "tokenizer").symlink_to(real)
+    with pytest.raises(VlaError, match="symbolic link"):
+        processor_files(snapshot)
+    with pytest.raises(ValueError, match="symbolic link"):
+        _source_processor_files(snapshot)
+
+
+def test_a_folder_named_like_a_snapshot_outside_a_models_folder_takes_no_link(tmp_path):
+    policy = tmp_path / "plain" / "snapshots" / "abc"
+    write_processors(policy)
+    _link_state_file(policy)
+    with pytest.raises(VlaError, match="symbolic link"):
+        processor_files(policy)

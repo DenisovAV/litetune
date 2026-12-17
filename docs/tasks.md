@@ -659,12 +659,19 @@ Before you start:
   `libosmesa6` and `libglib2.0-0` ([Install](../README.md#install)).
 - **The dataset.** `prepare` reads LeRobot dataset format v3.0, the one LeRobot 0.7.0 reads;
   convert an older one with LeRobot's `convert_dataset_v21_to_v30` first. litetune reads each
-  episode's task instructions from its frames' `task_index` and `meta/tasks.parquet`. The policy must list at least
+  episode's task instructions from its frames' `task_index` and `meta/tasks.parquet`. The
+  dataset must list an `action` feature and at least one camera (a feature of dtype `image` or
+  `video`), or `prepare` fails (exit 1) and writes no split; `tune` fails (exit 1) before
+  training on a state or action wider than the base policy's `max_state_dim` or
+  `max_action_dim` in its `config.json`. The policy must list at least
   one camera (a `VISUAL` input feature) in its `config.json`, or `convert` refuses it.
 - **Where to start.** `tune` has run from `lerobot/smolvla_libero` only; it has not been run
   from `lerobot/smolvla_base`. It passes LeRobot no camera rename map and lets LeRobot take the
   input features, cameras included, from your dataset, as LeRobot's PEFT example does; that is
-  read from LeRobot's code, not established by a run.
+  read from LeRobot's code, not established by a run. With `HF_HUB_OFFLINE=1` set, or when the
+  Hub does not answer, a Hub id's base is read from the snapshot huggingface_hub's cache holds,
+  and `litetune.json` records that snapshot's commit as `base_revision` and where it came from
+  as `base_revision_source`.
 - **How long `tune` runs.** By default 20,000 steps at batch 64; `--epochs` sets the steps
   instead, as `ceil(epochs × training frames / batch)`. The run stops at `--timeout-s`, 86,400
   seconds (24 h) by default. It chooses CUDA, then MPS, then the CPU.
@@ -672,9 +679,10 @@ Before you start:
   `model.safetensors` and the pre- and post-processor files), loaded back with
   `SmolVLAPolicy.from_pretrained` before `tune` finishes; `tuned/litetune.json` records the run
   and `tuned/tune.json` is the report. `convert` and `verify` take `tuned` itself.
-- **What `convert` takes.** A directory `tune` wrote, or a LeRobot policy directory of plain
-  files: a Hub id is not taken, and a file that is a symbolic link, as in a Hugging Face cache
-  snapshot, is refused; download a Hub policy into a directory of its own first
+- **What `convert` takes.** A directory `tune` wrote, or a LeRobot policy directory: a Hub id is
+  not taken, and a policy file that is a symbolic link is refused, except in a Hugging Face cache
+  snapshot (`.../models--<org>--<name>/snapshots/<revision>`), whose files link into the same
+  cache, which `convert` takes as `tune` does
   ([A VLA policy](formats.md#a-vla-policy-convert-litertlm-and-convert-onnx)).
 
 `verify` scores a policy's export by `action`, which it chooses itself for a policy, and measures two things. Offline, the held-out episodes' frames go through
@@ -685,6 +693,9 @@ LeRobot's LIBERO protocol — four suites × 10 tasks × 10 episodes per side (f
 that is not LeRobot's own, such as a local conversion of IPEC-COMMUNITY's, the suites its tasks
 come from), from the same initial
 states and seeds, with the cameras rendered at the size the policy's `config.json` declares and
+fed to the policy's cameras by name (LIBERO's agent view to `image` or `camera1`, its wrist to
+`image2`, `wrist_image` or `camera2`; a policy whose camera names say neither is could not check,
+exit 4, and never fed in the order it lists them), and
 each episode's noise drawn from a generator seeded by its suite, task and seed, the same on both
 sides — and pairs the episodes. The task-success difference is the conversion cost
 `--max-conversion-cost` gates, and a resolved cost is printed under the status

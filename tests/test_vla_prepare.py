@@ -10,8 +10,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import random
 import re
+import stat
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -26,12 +28,15 @@ from litetune.checks import Outcome
 from litetune.vla_dataset import VlaError, read_split
 from litetune.vla_prepare import (
     CODEBASE_VERSION,
+    FEATURES_CHECK,
     METADATA_SCRIPT,
+    OWNER_MARKER,
     SCRIPT_NAME,
     Episode,
     VlaPrepareError,
     VlaPrepareRequest,
     episodes_from,
+    features_problem,
     heldout_count,
     heldout_rule,
     placement_key,
@@ -816,3 +821,123 @@ def test_meta_and_data_in_different_snapshots_stop_the_read(script, tmp_path):
     namespace["download"] = lambda r, s, pattern: root if pattern == "meta/**" else tmp_path
     with pytest.raises(namespace["Stopped"], match="not beside meta/"):
         namespace["main"]({"repo_id": "lerobot/libero", "path": None, "ref": "v3.0"})
+
+
+# ---------------------------------------------------------------------------
+# A dataset no policy tune trains can learn from
+# ---------------------------------------------------------------------------
+
+NO_ACTION = {k: v for k, v in FEATURES.items() if k != "action"}
+NO_CAMERA = {k: v for k, v in FEATURES.items() if not k.startswith("observation.images.")}
+
+
+@pytest.mark.parametrize(
+    ("features", "said"), [(NO_ACTION, "no `action` feature"), (NO_CAMERA, "no camera")]
+)
+def test_a_hub_dataset_tune_cannot_train_on_fails_with_the_reason(run, tmp_path, features, said):
+    run.info = {**_info(episodes=len(run.episodes), frames=sum(e.length for e in run.episodes))}
+    run.info["features"] = features
+    result = run_vla_prepare(VlaPrepareRequest(data="lerobot/x", output_dir=tmp_path / "out"))
+    assert result.outcome is Outcome.FAILED
+    assert _checks(result)[FEATURES_CHECK] == "failed"
+    assert said in _last(result)
+    assert not (tmp_path / "out" / "split.json").exists()
+    report = json.loads((tmp_path / "out" / "prepare.json").read_text(encoding="utf-8"))
+    assert report["outcome"] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("features", "said"),
+    [
+        (NO_ACTION, "no `action` feature"),
+        (NO_CAMERA, "no camera"),
+        ({**NO_CAMERA, "observation.images.top": {"dtype": "image", "shape": [64, 64, 3]}}, None),
+    ],
+)
+def test_a_local_dataset_tune_cannot_train_on_fails_before_anything_is_provisioned(
+    run, provisions, local, tmp_path, features, said
+):
+    info = {**_info(), "features": features}
+    (local / "meta" / "info.json").write_text(json.dumps(info), encoding="utf-8")
+    result = run_vla_prepare(VlaPrepareRequest(data=str(local), output_dir=tmp_path / "out"))
+    if said is None:
+        assert FEATURES_CHECK not in _checks(result)
+        return
+    assert result.outcome is Outcome.FAILED
+    assert _checks(result)[FEATURES_CHECK] == "failed" and said in _last(result)
+    assert run.calls == [] and provisions == []
+
+
+def test_features_problem_reads_the_features_alone():
+    assert features_problem(FEATURES) is None
+    assert "action" in (features_problem(NO_ACTION) or "")
+    assert "camera" in (features_problem(NO_CAMERA) or "")
+
+
+# ---------------------------------------------------------------------------
+# --output-dir: only what an earlier prepare wrote is replaced, never through a link
+# ---------------------------------------------------------------------------
+
+
+def test_split_json_is_written_with_the_folder_s_normal_mode(run, tmp_path):
+    out = tmp_path / "out"
+    result = run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=out))
+    assert result.outcome is Outcome.PASSED
+    umask = os.umask(0)
+    os.umask(umask)
+    for name in ("split.json", "prepare.json"):
+        assert stat.S_IMODE((out / name).stat().st_mode) == 0o666 & ~umask, name
+    assert (out / OWNER_MARKER).is_file()
+
+
+def test_prepare_runs_again_into_its_own_folder(run, tmp_path):
+    out = tmp_path / "out"
+    run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=out, seed=0))
+    result = run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=out, seed=5))
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert read_split(out / "split.json").seed == 5
+
+
+@pytest.mark.parametrize("name", ["prepare.json", "split.json"])
+def test_a_link_where_prepare_writes_is_refused_and_its_target_is_left_alone(run, tmp_path, name):
+    out, target = tmp_path / "out", tmp_path / "unrelated" / "notes.txt"
+    target.parent.mkdir()
+    target.write_text("my notes", encoding="utf-8")
+    out.mkdir()
+    (out / name).symlink_to(target)
+    result = run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=out))
+    assert result.outcome is Outcome.UNCHECKED
+    assert "--output-dir" in _last(result)
+    assert target.read_text(encoding="utf-8") == "my notes"
+    assert run.calls == []
+
+
+@pytest.mark.parametrize("name", ["prepare.json", "split.json"])
+def test_a_link_put_in_place_of_an_earlier_run_s_file_is_refused(run, tmp_path, name):
+    out, target = tmp_path / "out", tmp_path / "notes.txt"
+    run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=out))
+    target.write_text("my notes", encoding="utf-8")
+    (out / name).unlink()
+    (out / name).symlink_to(target)
+    result = run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=out))
+    assert result.outcome is Outcome.UNCHECKED
+    assert "symbolic link" in _last(result)
+    assert target.read_text(encoding="utf-8") == "my notes"
+
+
+def test_a_folder_of_other_files_is_not_written_into(run, tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "notes.txt").write_text("mine", encoding="utf-8")
+    result = run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=out))
+    assert result.outcome is Outcome.UNCHECKED
+    assert sorted(p.name for p in out.iterdir()) == ["notes.txt"]
+
+
+def test_a_split_changed_since_prepare_wrote_it_is_not_replaced(run, tmp_path):
+    out = tmp_path / "out"
+    run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=out))
+    (out / "split.json").write_text("edited by hand", encoding="utf-8")
+    result = run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=out))
+    assert result.outcome is Outcome.UNCHECKED
+    assert (out / "split.json").read_text(encoding="utf-8") == "edited by hand"

@@ -60,7 +60,7 @@ import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Final, Protocol
 
 from litetune import devices as cpu_devices
 from litetune import envs
@@ -99,7 +99,6 @@ from litetune.vla_groot import (
     GROOT_CANDIDATE_SOURCE,
     groot_graphs,
     groot_processor_model,
-    libero_rename_map,
 )
 from litetune.vla_groot import OFFLINE_SCRIPT as GROOT_OFFLINE_SCRIPT
 from litetune.vla_groot_onnx import data_files as groot_onnx_files
@@ -188,6 +187,7 @@ DEVICE_CHECK = "the policies ran where the environment's torch could run them"
 PROTOCOL_CHECK = "each side ran the whole LIBERO protocol"
 PAIRING_CHECK = "closed-loop episodes pair by start state"
 GATE_CHECK = "conversion cost within threshold"
+CAMERA_CHECK = "LIBERO's cameras map onto the policy's by name"
 
 LIMITATIONS = (
     "the simulator's initial states are not held-out episodes of the training data: the closed "
@@ -3120,12 +3120,33 @@ def observation_hw(camera_shapes: Any) -> list[int] | None:
     return list(size)
 
 
+# Which LIBERO camera each policy camera key that names one is fed: LIBERO's own (`image`, the
+# agent view, and `image2`, the wrist: lerobot 0.7.0 `sim/integrations/libero.py:194-195` names
+# agentview_image image and the wrist camera image2), the IPEC-COMMUNITY conversions' (`image`,
+# `wrist_image`, `LIBERO_DATASET_CAMERAS`), and SmolVLA's slots as lerobot/smolvla_libero was
+# trained into them (its train_config.json `rename_map`: `image` -> `camera1`, `image2` ->
+# `camera2`).
+_LIBERO_CAMERA_FOR: Final = {
+    "observation.images.image": LIBERO_CAMERAS[0],
+    "observation.images.image2": LIBERO_CAMERAS[1],
+    "observation.images.wrist_image": LIBERO_CAMERAS[1],
+    "observation.images.camera1": LIBERO_CAMERAS[0],
+    "observation.images.camera2": LIBERO_CAMERAS[1],
+}
+
+
+class CameraNamesError(ValueError):
+    """The policy's camera keys do not say which is LIBERO's agent view and which its wrist."""
+
+
 def camera_rename_map(camera_keys: Any) -> dict[str, str]:
     """LIBERO's camera observations onto the policy's camera keys, for lerobot-eval's --rename_map.
 
-    A policy that already names LIBERO's cameras gets no map. Otherwise its keys, in the export's
-    order (`interface.camera_keys`), take LIBERO's in theirs: image, then image2. `ValueError` for
-    no cameras or more than LIBERO has.
+    By name, never by position (`_LIBERO_CAMERA_FOR`): a policy trained on the IPEC-COMMUNITY
+    LIBERO data lists `wrist_image` before `image`, and its order says nothing about which camera
+    is which. A key that is LIBERO's own needs no entry. `CameraNamesError` when a key names no
+    LIBERO camera, or two keys name the same one; `ValueError` for no cameras or more than LIBERO
+    has.
     """
     if not isinstance(camera_keys, list) or not all(isinstance(k, str) for k in camera_keys):
         raise ValueError("the export's interface lists no camera keys")
@@ -3136,13 +3157,20 @@ def camera_rename_map(camera_keys: Any) -> dict[str, str]:
             f"the policy takes {len(camera_keys)} cameras ({', '.join(camera_keys)}); LIBERO "
             f"gives {len(LIBERO_CAMERAS)}"
         )
-    if set(camera_keys) <= set(LIBERO_CAMERAS):
-        return {}
-    return {
-        libero: key
-        for libero, key in zip(LIBERO_CAMERAS, camera_keys, strict=False)
-        if libero != key
-    }
+    unknown = [key for key in camera_keys if key not in _LIBERO_CAMERA_FOR]
+    if unknown:
+        raise CameraNamesError(
+            f"the policy's camera key(s) {', '.join(unknown)} name neither of LIBERO's cameras "
+            f"(the agent view and the wrist: {', '.join(sorted(_LIBERO_CAMERA_FOR))}), so which "
+            "camera feeds which cannot be told, and the order they are listed in does not say"
+        )
+    fed = [_LIBERO_CAMERA_FOR[key] for key in camera_keys]
+    if len(set(fed)) != len(fed):
+        raise CameraNamesError(
+            f"the policy's camera keys {', '.join(camera_keys)} name one LIBERO camera twice "
+            f"({', '.join(fed)})"
+        )
+    return {libero: key for key, libero in zip(camera_keys, fed, strict=True) if libero != key}
 
 
 # ---------------------------------------------------------------------------
@@ -4082,10 +4110,11 @@ def _closed_loop(
         "candidate": "cpu" if groot else reference_device,
     }
     try:
-        if groot:
-            rename_map = libero_rename_map(interface.get("camera_keys"))
-        else:
-            rename_map = camera_rename_map(interface.get("camera_keys"))
+        rename_map = camera_rename_map(interface.get("camera_keys"))
+    except CameraNamesError as exc:
+        manifest["closed_loop"] = {"status": "could_not_check", "reason": str(exc)}
+        state.add(Check.unchecked(CAMERA_CHECK, str(exc)))
+        return finish(Status.FAILED_HARNESS)
     except ValueError as exc:
         return _not_closed(
             state, manifest, finish, "not_applicable", f"{exc}; LIBERO cannot feed this policy"

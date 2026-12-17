@@ -185,6 +185,7 @@ POLICY_REQUIRED_FILES = (
 DATA_CHECK = "episode split"
 DATASET_CHECK = "dataset LeRobot loads is the split's"
 MODEL_CHECK = "base policy"
+FEATURES_CHECK = "dataset fits the policy"
 POLICY_CHECK = "merged policy written"
 
 REFUSED_EXIT = 3
@@ -195,6 +196,11 @@ NOT_VERIFIED = (
     "policy fits the training episodes, not how it acts on the held-out ones. `litetune verify` "
     "of a converted folder on the split's held-out episodes, scored by action, is what measures "
     "it"
+)
+# `unverified_reason` of a run whose training did not pass: NOT_VERIFIED says training completed.
+NOT_TRAINED = (
+    "this run produced no trained policy, so there is nothing to verify; the checks say why it "
+    "stopped"
 )
 
 # The `tune` flags the VLA path does not read, by `argparse` dest, with the flag as typed
@@ -451,6 +457,24 @@ def _float_arg(value: float) -> str:
     return repr(float(value))
 
 
+def feature_widths(split: VlaSplit) -> dict[str, int]:
+    """The width of the split's `observation.state` and `action`, from meta/info.json's features
+    as prepare recorded them, where a feature is one-dimensional."""
+    features = split.dataset.get("features")
+    widths: dict[str, int] = {}
+    for key in ("observation.state", "action"):
+        feature = features.get(key) if isinstance(features, Mapping) else None
+        shape = feature.get("shape") if isinstance(feature, Mapping) else None
+        if (
+            isinstance(shape, list)
+            and len(shape) == 1
+            and isinstance(shape[0], int)
+            and not isinstance(shape[0], bool)
+        ):
+            widths[key] = shape[0]
+    return widths
+
+
 def dataset_args(split: VlaSplit) -> tuple[str, str | None, str | None]:
     """`(repo_id, root, revision)` as LeRobot is given them, by `lerobot-train` and the script."""
     repo_id = split.repo_id
@@ -625,18 +649,56 @@ def versions():
     return out
 
 
+def hub_offline():
+    """HF_HUB_OFFLINE as huggingface_hub reads it (`constants._is_true`: 1, ON, YES or TRUE)."""
+    return os.environ.get("HF_HUB_OFFLINE", "").upper() in ("1", "ON", "YES", "TRUE")
+
+
 def model_config(spec):
-    """The base policy's config.json and the commit it was read at (None for a local dir)."""
+    """The base policy's config.json, the commit it was read at (None for a local dir), a
+    problem, and where the commit came from: None for a local dir, "hub" when the Hub resolved
+    the revision, else "cache: <why>". With HF_HUB_OFFLINE set, or when the Hub does not answer,
+    the revision is the snapshot huggingface_hub's cache holds for it (`local_files_only`; the
+    snapshot folder is named by its commit); with no such snapshot the Hub's error stands."""
     if spec["model_is_local"]:
         path = Path(spec["policy_path"]) / "config.json"
         if not path.is_file():
-            return None, None, f"{spec['policy_path']} has no config.json"
-        return json.loads(path.read_text(encoding="utf-8")), None, None
+            return None, None, f"{spec['policy_path']} has no config.json", None
+        return json.loads(path.read_text(encoding="utf-8")), None, None, None
     from huggingface_hub import HfApi, hf_hub_download
 
-    sha = HfApi().model_info(spec["model"], revision=spec["revision"]).sha
-    path = hf_hub_download(spec["model"], "config.json", revision=sha)
-    return json.loads(Path(path).read_text(encoding="utf-8")), sha, None
+    asked = None
+    if not hub_offline():
+        try:
+            sha = HfApi().model_info(spec["model"], revision=spec["revision"]).sha
+        except Exception as exc:  # noqa: BLE001 -- a cached snapshot may still answer
+            asked = exc
+        else:
+            path = hf_hub_download(spec["model"], "config.json", revision=sha)
+            return json.loads(Path(path).read_text(encoding="utf-8")), sha, None, "hub"
+    try:
+        path = Path(hf_hub_download(spec["model"], "config.json", revision=spec["revision"],
+                                    local_files_only=True))
+    except Exception:
+        if asked is not None:
+            raise asked from None
+        raise
+    how = ("cache: HF_HUB_OFFLINE is set" if asked is None else
+           f"cache: the Hub did not answer ({type(asked).__name__}: {asked})"[:600])
+    return json.loads(path.read_text(encoding="utf-8")), path.parent.name, None, how
+
+
+def width_problem(config, widths):
+    """Why the dataset's state or action is wider than the policy takes (`max_state_dim`,
+    `max_action_dim` in its config.json), or None. SmolVLA pads a narrower vector to those widths
+    and passes a wider one through unpadded (`pad_vector`, lerobot/policies/common/
+    vla_utils.py:116-127); GR00T refuses a wider one (groot/configuration_groot.py:482-500)."""
+    for key, limit_name in (("observation.state", "max_state_dim"), ("action", "max_action_dim")):
+        width, limit = (widths or {}).get(key), config.get(limit_name)
+        if isinstance(width, int) and isinstance(limit, int) and width > limit:
+            return (f"the dataset's {key} is {width} wide, and the policy takes at most {limit} "
+                    f"({limit_name} in its config.json)")
+    return None
 
 
 def policy_class(kind):
@@ -761,7 +823,8 @@ def main():
     write(out, result)
 
     kind = spec.get("policy_type", POLICY_TYPE)
-    config, sha, problem = model_config(spec)
+    config, sha, problem, how = model_config(spec)
+    refused_check = "model"
     if problem is None and config.get("type") != kind:
         problem = (
             f"{spec['model']} is a {config.get('type')!r} policy (config.json 'type'); this "
@@ -772,12 +835,16 @@ def main():
                 ": a GR00T policy is trained from a local directory (download it first and "
                 "give the directory as --model)"
             )
+    if problem is None:
+        problem = width_problem(config, spec.get("widths"))
+        refused_check = "features"
     if problem is not None:
-        result.update(refused=problem, refused_check="model")
+        result.update(refused=problem, refused_check=refused_check)
         write(out, result)
         print(problem, file=sys.stderr)
         sys.exit(REFUSED_EXIT)
-    result.update(base_revision=sha, policy_type=config.get("type"), stage="dataset")
+    result.update(base_revision=sha, base_revision_source=how, policy_type=config.get("type"),
+                  stage="dataset")
     write(out, result)
 
     found, problem = check_dataset(spec)
@@ -797,8 +864,11 @@ def main():
     result.update(stage="train", argv=argv[3:])
     write(out, result)
     started = time.perf_counter()
+    # Resolved from the cache because the Hub did not answer: LeRobot reads the same snapshot.
+    child_env = (dict(os.environ, HF_HUB_OFFLINE="1")
+                 if how is not None and how.startswith("cache") else None)
     with open(spec["train_log"], "w", encoding="utf-8", errors="replace") as log:
-        proc = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT)
+        proc = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, env=child_env)
     result["train_seconds"] = time.perf_counter() - started
     text = Path(spec["train_log"]).read_text(encoding="utf-8", errors="replace")
     result["train_loss_last"], result["train_loss_line"] = last_loss(text)
@@ -899,7 +969,9 @@ class VlaTuneResult:
             "schema": VLA_TUNE_SCHEMA,
             "direction": DIRECTION,
             "verified": False,
-            "unverified_reason": NOT_VERIFIED,
+            "unverified_reason": (
+                NOT_VERIFIED if NOT_VERIFIED in self.limitations else NOT_TRAINED
+            ),
             "outcome": self.outcome.value,
             "request": self.request.as_dict(),
             "split": (
@@ -1239,7 +1311,8 @@ def _run(
         steps=steps,
         plan=plan,
     )
-    result.limitation(NOT_VERIFIED)
+    # NOT_VERIFIED says training completed; it is added where the training check passes, so a run
+    # refused or failed does not carry it.
     if plan.steps_from == "default" and request.policy_type == GROOT:
         result.limitation(
             f"no --epochs: {plan.steps} steps, GrootConfig's max_steps, which is "
@@ -1398,6 +1471,7 @@ def _run(
         "run_dir": str(request.run_dir),
         "policy_dir": str(partial),
         "result_out": str(result_out),
+        "widths": feature_widths(split),
         # What lerobot-train is given, and the digests prepare recorded for what it loads.
         "dataset": {
             "repo_id": repo_id,
@@ -1511,6 +1585,21 @@ def _run(
                     "split": {k: split.dataset.get(k) for k in DATASET_DIGESTS},
                     "loaded": script_result.get("dataset"),
                 },
+            ),
+            attempted=True,
+        )
+    if (
+        proc.returncode == REFUSED_EXIT
+        and "refused" in script_result
+        and script_result.get("refused_check") == "features"
+    ):
+        return _finish(
+            result,
+            events,
+            Check.failed(
+                FEATURES_CHECK,
+                str(script_result["refused"]),
+                observed={"widths": feature_widths(split)},
             ),
             attempted=True,
         )
@@ -1670,6 +1759,7 @@ def _run(
     )
     result.checks.add(trained)
     events.check(trained)
+    result.limitations.insert(0, NOT_VERIFIED)
 
     problem = _policy_problem(request, script_result, partial)
     if problem is not None:
@@ -1686,6 +1776,7 @@ def _run(
         "policy": request.policy_type,
         "base_model": request.model,
         "base_revision": script_result.get("base_revision"),
+        "base_revision_source": script_result.get("base_revision_source"),
         "method": request.method,
         "lora": (
             {
@@ -1720,7 +1811,8 @@ def _run(
         "epochs": plan.epochs,
         "steps_from": plan.steps_from,
         "learning_rate": request.rate,
-        "scheduler_decay_lr": request.decay_rate,
+        # What lerobot-train was given: GR00T's run passes no decay floor (`train_argv`).
+        "scheduler_decay_lr": None if request.policy_type == GROOT else request.decay_rate,
         "device": probe.as_dict() | {"trained_on": saved.get("device")},
         "versions": script_result.get("versions"),
         "train_loss_last": script_result.get("train_loss_last"),

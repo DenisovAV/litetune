@@ -299,7 +299,13 @@ def groot_graph_files(record: dict[str, Any]) -> list[str]:
 # absolute, or with a `..` component; and further, since a bare policy directory can come from the
 # Hub: any `:` (a Windows drive, `C:tok`, which is neither absolute nor `..`), and any listed file
 # that is, or is reached through, a symbolic link, or that resolves outside the policy, so that
-# nothing outside the policy directory is hashed or copied as part of it. Refusing every `:` is
+# nothing outside the policy directory is hashed or copied as part of it. One exception: a policy
+# directory that is a snapshot of the Hugging Face Hub cache (`<cache>/models--<org>--<name>/
+# snapshots/<revision>`, as `huggingface_hub` lays it out) holds its files as links into the
+# repo's `blobs/`, and huggingface_hub 2.6.0 links a Xet-stored blob there on into the cache-wide
+# store `<cache>/blobs/<2 hex>/<hash>` (`utils/_shared_blobs.py:14-19`), so there a link to a file
+# is taken when it resolves inside the same `models--…` folder or that store, and any other link
+# is refused as before. Refusing every `:` is
 # deliberate: such a name cannot be written on Windows at all, so a policy carrying one is not
 # portable, and the cost is a named refusal, never a file taken that should not be.
 # A config is a pipeline config as LeRobot's `_is_processor_config` (`:1572-1590`) has it: an
@@ -326,27 +332,51 @@ def _processor_relative(value: Any, where: str) -> PurePosixPath:
     return PurePosixPath(windows.as_posix())
 
 
+def hub_cache_repo(policy_dir: Path) -> Path | None:
+    """The Hub cache's `models--<org>--<name>` folder, resolved, when `policy_dir` is one of its
+    snapshots (`.../models--<org>--<name>/snapshots/<revision>`); else None."""
+    real = policy_dir.resolve()
+    if real.parent.name == "snapshots" and real.parent.parent.name.startswith("models--"):
+        return real.parent.parent
+    return None
+
+
+def _cache_link(cache: Path | None, path: Path) -> bool:
+    """Whether the link `path` is one a Hub cache snapshot holds: to a file, inside the
+    snapshot's `models--…` folder `cache` or the cache-wide blob store beside it."""
+    if cache is None or not path.is_file():
+        return False
+    target = path.resolve()
+    return target.is_relative_to(cache) or target.is_relative_to(cache.parent / "blobs")
+
+
 def _inside(policy_dir: Path, relative: PurePosixPath, where: str) -> Path:
     """`policy_dir / relative`, refused when a component below `policy_dir` is a symbolic link
-    or the path resolves outside it."""
+    or the path resolves outside it. In a Hub cache snapshot (`hub_cache_repo`) a link to a file
+    that resolves inside the same `models--…` folder or the cache-wide blob store is taken."""
+    cache = hub_cache_repo(policy_dir)
     current = policy_dir
     for part in relative.parts:
         current = current / part
-        if current.is_symlink():
+        if current.is_symlink() and not _cache_link(cache, current):
             raise VlaError(f"{where}: {relative} is or passes through a symbolic link; {_OUTSIDE}")
+    if _cache_link(cache, current):
+        return current
     if current.exists() and not current.resolve().is_relative_to(policy_dir.resolve()):
         raise VlaError(f"{where}: {relative} resolves outside the policy; {_OUTSIDE}")
     return current
 
 
 def _directory_files(policy_dir: Path, target: Path, where: str) -> list[str]:
-    """Every file under the artifact directory `target`; any link or non-regular entry refused."""
+    """Every file under the artifact directory `target`; any link (but a Hub cache snapshot's
+    file links, as `_inside` takes them) or non-regular entry refused."""
+    cache = hub_cache_repo(policy_dir)
     files: list[str] = []
     for dirpath, dirnames, filenames in os.walk(target):
         for name in (*dirnames, *filenames):
             entry = Path(dirpath) / name
             shown = entry.relative_to(policy_dir).as_posix()
-            if entry.is_symlink():
+            if entry.is_symlink() and not _cache_link(cache, entry):
                 raise VlaError(f"{where}: {shown} is a symbolic link; {_OUTSIDE}")
             if name in filenames and not entry.is_file():
                 raise VlaError(f"{where}: {shown} is not a regular file; {_OUTSIDE}")
@@ -428,26 +458,44 @@ def _processor_relative(value, where):
     return _ProcessorPosix(windows.as_posix())
 
 
+def _hub_cache_repo(policy_dir):
+    real = policy_dir.resolve()
+    if real.parent.name == "snapshots" and real.parent.parent.name.startswith("models--"):
+        return real.parent.parent
+    return None
+
+
+def _cache_link(cache, path):
+    if cache is None or not path.is_file():
+        return False
+    target = path.resolve()
+    return target.is_relative_to(cache) or target.is_relative_to(cache.parent / "blobs")
+
+
 def _inside(policy_dir, relative, where):
+    cache = _hub_cache_repo(policy_dir)
     current = policy_dir
     for part in relative.parts:
         current = current / part
-        if current.is_symlink():
+        if current.is_symlink() and not _cache_link(cache, current):
             raise ValueError(
                 f"{where}: {relative} is or passes through a symbolic link; {_OUTSIDE}"
             )
+    if _cache_link(cache, current):
+        return current
     if current.exists() and not current.resolve().is_relative_to(policy_dir.resolve()):
         raise ValueError(f"{where}: {relative} resolves outside the policy; {_OUTSIDE}")
     return current
 
 
 def _directory_files(policy_dir, target, where):
+    cache = _hub_cache_repo(policy_dir)
     files = []
     for dirpath, dirnames, filenames in _processor_os.walk(target):
         for name in (*dirnames, *filenames):
             entry = _ProcessorPath(dirpath) / name
             shown = entry.relative_to(policy_dir).as_posix()
-            if entry.is_symlink():
+            if entry.is_symlink() and not _cache_link(cache, entry):
                 raise ValueError(f"{where}: {shown} is a symbolic link; {_OUTSIDE}")
             if name in filenames and not entry.is_file():
                 raise ValueError(f"{where}: {shown} is not a regular file; {_OUTSIDE}")

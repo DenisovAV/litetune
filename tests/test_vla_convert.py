@@ -19,7 +19,13 @@ from typing import Any
 import pytest
 from conftest import buildable_here, mark_provisioned
 from test_script_names import _undefined_globals
-from vla_processors import PREPROCESSOR, PROCESSOR_FILES, write_processors
+from vla_processors import (
+    PREPROCESSOR,
+    PROCESSOR_FILES,
+    hub_snapshot,
+    shared_blob_snapshot,
+    write_processors,
+)
 
 from litetune import cli, envs, vla_convert
 from litetune.checks import Outcome
@@ -884,3 +890,103 @@ def test_the_script_measures_parity_over_the_action_columns_and_keeps_the_padded
         {"max_abs": pytest.approx(1e-3), "mean_abs": pytest.approx(1e-3 / 6), "language_tokens": 3}
     ]
     assert block["finite"] is True and block["reference_finite"] is True
+
+
+# ---------------------------------------------------------------------------
+# Where the policy came from: a local base, a Hub cache snapshot
+# ---------------------------------------------------------------------------
+
+LOCAL_BASES = [
+    ("/litetune-test-home/models/smolvla-libero", "smolvla-libero", None),
+    (
+        "/litetune-test-home/.cache/huggingface/hub/models--lerobot--smolvla_base/snapshots/"
+        + "5e8d" * 10,
+        "lerobot/smolvla_base",
+        "5e8d" * 10,
+    ),
+]
+
+
+@pytest.mark.parametrize(("base", "name", "revision"), LOCAL_BASES)
+def test_a_tune_output_whose_base_was_a_local_directory_is_published(
+    run, tmp_path, base, name, revision
+):
+    # tune records the base as given; the home folder is a needle (`_home_elsewhere`).
+    record = {"direction": "vla", "policy": "smolvla", "base_model": base, "base_revision": None}
+    model = _tune_output(tmp_path, record)
+    result = run_vla_onnx_export(_request(model, tmp_path))
+    assert result.outcome is Outcome.PASSED, _checks(result)
+    text = (tmp_path / "out" / "fp32" / REPORT_NAME).read_text(encoding="utf-8")
+    source = json.loads(text)["source"]
+    assert source["base_model"] == name and source["base_revision"] == revision
+    assert "/litetune-test-home" not in text
+
+
+def test_a_hub_base_keeps_its_id_and_the_revision_tune_recorded(run, tmp_path):
+    record = {
+        "direction": "vla",
+        "policy": "smolvla",
+        "base_model": "lerobot/smolvla_base",
+        "base_revision": "b" * 40,
+    }
+    result = run_vla_onnx_export(_request(_tune_output(tmp_path, record), tmp_path))
+    assert result.outcome is Outcome.PASSED, _checks(result)
+    source = json.loads((tmp_path / "out" / "fp32" / REPORT_NAME).read_text("utf-8"))["source"]
+    assert source["base_model"] == "lerobot/smolvla_base" and source["base_revision"] == "b" * 40
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        (None, (None, None)),
+        ("lerobot/smolvla_base", ("lerobot/smolvla_base", None)),
+        ("/a/b/models--IPEC-COMMUNITY--x.y/snapshots/abc", ("IPEC-COMMUNITY/x.y", "abc")),
+        ("/a/b/models--IPEC-COMMUNITY--x.y/snapshots/abc/", ("IPEC-COMMUNITY/x.y", "abc")),
+        ("/a/b/models--solo/snapshots/abc", ("abc", None)),
+        ("/a/b/snapshots/abc", ("abc", None)),
+        ("/a/models--org--name/refs/main", ("main", None)),
+        ("/a/gr00t-base", ("gr00t-base", None)),
+    ],
+)
+def test_shareable_base_names_a_local_base_without_its_path(name, expected):
+    assert vla_convert.shareable_base(name) == expected
+
+
+def test_a_hub_cache_snapshot_is_exported_as_tune_takes_it(run, tmp_path):
+    files = {
+        "config.json": json.dumps(CONFIG).encode(),
+        "model.safetensors": b"weights" * 64,
+        **PROCESSOR_FILES,
+    }
+    snapshot = hub_snapshot(tmp_path / "hub", files)
+    result = run_vla_onnx_export(_request(snapshot, tmp_path))
+    assert result.outcome is Outcome.PASSED, _checks(result)
+    folder = tmp_path / "out" / "fp32"
+    for name, data in PROCESSOR_FILES.items():
+        assert not (folder / name).is_symlink() and (folder / name).read_bytes() == data
+    source = json.loads((folder / REPORT_NAME).read_text(encoding="utf-8"))["source"]
+    assert source["model"] == "lerobot/smolvla_base"
+    assert source["kind"] == "LeRobot policy directory"
+    assert source["policy_weights_sha256"] == hashlib.sha256(b"weights" * 64).hexdigest()
+
+
+def test_a_refused_request_does_not_say_the_folder_is_not_a_policy(run, tmp_path):
+    model = _policy_dir(tmp_path / "smolvla_base")
+    (model / "policy_postprocessor.json").unlink()
+    result = run_vla_onnx_export(_request(model, tmp_path))
+    assert result.outcome is Outcome.UNCHECKED
+    lines = summarise(result)
+    assert "not a VLA policy" not in lines[1] and "(policy not read)" in lines[1]
+
+
+def test_a_snapshot_whose_blobs_are_in_the_cache_wide_store_is_exported(run, tmp_path):
+    files = {
+        "config.json": json.dumps(CONFIG).encode(),
+        "model.safetensors": b"weights" * 64,
+        **PROCESSOR_FILES,
+    }
+    snapshot = shared_blob_snapshot(tmp_path / "hub", files)
+    result = run_vla_onnx_export(_request(snapshot, tmp_path))
+    assert result.outcome is Outcome.PASSED, _checks(result)
+    for name, data in PROCESSOR_FILES.items():
+        assert (tmp_path / "out" / "fp32" / name).read_bytes() == data

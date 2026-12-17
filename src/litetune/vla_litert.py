@@ -108,6 +108,7 @@ from litetune.vla_convert import (
     PARITY_SEED,
     POLICY_SUBDIR,
     PolicySource,
+    _reason,
     copy_exclusive,
     interface_block,
     raw_interface_problem,
@@ -1151,16 +1152,6 @@ def audit_verdict(recipe: str, audit: Any) -> Check:
     )
 
 
-def _reason(text: Any, tail: int = 900) -> str:
-    """The script's reason, `<error>\\n<traceback>`, cut to its first line and the traceback's
-    end: the error itself leads, and the frame that raised it stays."""
-    text = str(text)
-    head, _, rest = text.partition("\n")
-    if len(text) <= len(head) + tail + 1:
-        return text
-    return f"{head[:600]}\n…{rest[-tail:]}"
-
-
 def _phase_check(name: str, answer: Mapping[str, Any], what: str) -> Check:
     """A stopped phase as a check: failed when the phase is about the policy or the graph,
     could-not-check when it is about the environment or the harness."""
@@ -1800,7 +1791,7 @@ def _publish(
 def summarise(result: VlaLitertExportResult) -> list[str]:
     lines = [
         f"outcome: {result.outcome.value}",
-        f"  {result.request.model} ({result.policy or 'not a VLA policy'}): LiteRT of "
+        f"  {result.request.model} ({result.policy or 'policy not read'}): LiteRT of "
         f"sample_actions, {', '.join(result.request.recipes)}",
     ]
     if result.interface is not None:
