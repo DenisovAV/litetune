@@ -318,7 +318,9 @@ def test_preparing_again_into_the_same_directory_replaces_the_clips(tmp_path):
     prepare(_request(tmp_path, rows))
     second = sorted(p.name for p in (split / "audio").iterdir())
     assert second != first and len(second) == 30
-    assert sorted(p.name for p in split.iterdir() if p.name.startswith(".")) == []
+    # Only the marker that makes the folder this stage's (`prepare.OWNER_MARKER`).
+    hidden = sorted(p.name for p in split.iterdir() if p.name.startswith("."))
+    assert hidden == [".litetune-prepare-run"]
     for row in _records(split / "train.jsonl") + _records(split / "heldout.jsonl"):
         assert (split / row["audio"]).is_file()
 
@@ -486,3 +488,28 @@ def test_embeddinggemma_2_says_it_leaves_an_audio_out_without_naming_tune(tmp_pa
     assert [t for t in result.limitations if "carry an 'audio'" in t] == [said]
     written = list((tmp_path / "out").glob("*.jsonl"))
     assert written and all("audio" not in r for path in written for r in _records(path))
+
+
+def test_a_tokenizer_that_cannot_run_on_audio_rows_is_could_not_check(tmp_path):
+    """Codex P1: the audio rows were counted outside the length check's guard."""
+    from litetune.prepare import TokenCountUnavailable
+
+    class Down:
+        name = "down"
+        calls = 0
+
+        def describe(self):
+            return {"counter": "down"}
+
+        def count(self, texts):
+            Down.calls += 1
+            raise TokenCountUnavailable("environment 'train' unavailable: offline")
+
+    result = prepare(_request(tmp_path, tokens=Down()))
+
+    # Asked once: the failure is the one the length check reports.
+    assert Down.calls == 1
+
+    check = next(c for c in result.checks.checks if c.name == LENGTH_CHECK)
+    assert check.outcome is Outcome.UNCHECKED
+    assert "offline" in check.detail

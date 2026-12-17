@@ -720,7 +720,15 @@ def _add_prepare(sub) -> None:
         type=Path,
         help="raw JSONL dataset, or a LeRobot dataset (a directory or a Hub id), split by episode",
     )
-    prep.add_argument("--output-dir", required=True, type=Path, help="where the splits are written")
+    prep.add_argument(
+        "--output-dir",
+        required=True,
+        type=Path,
+        help=(
+            "where the splits are written. For JSONL rows: a new or empty folder, or one an "
+            "earlier prepare wrote; any other is refused"
+        ),
+    )
     prep.add_argument(
         "--context-length",
         type=int,

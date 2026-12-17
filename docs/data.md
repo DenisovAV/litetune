@@ -45,12 +45,18 @@ a tool call whose declarations the runtime renders, in
 tells the two apart by the control tokens in the prompts, and refuses a file
 that mixes them unless you declare which one it is; `prepare` refuses it too.
 
-`prepare` splits one raw file into `train.jsonl` and `heldout.jsonl`; it refuses
+`prepare` splits one raw file into `train.jsonl` and `heldout.jsonl`, in an
+`--output-dir` that is new, empty, or one an earlier `prepare` wrote (it marks it with
+`.litetune-prepare-run`); any other folder, or one holding the `--data` file under a
+name it writes, is refused before a row is read. When a run writes no split, its
+`prepare.json` says so and names the split files an earlier run left. It refuses
 malformed JSON, rows with no `prompt` or one that is not text, and a key given twice
 in one row. Text rows need `--context-length`. Given `--tokenizer`, or `--base-model`
 alone, whose tokenizer it then uses (another `--tokenizer` beside `--base-model` is
-refused), it measures every row as the sequence `tune` trains: the prompt through
+refused), it measures every text row as the sequence `tune` trains: the prompt through
 the tokenizer's chat template, the completion and the ending `tune` appends. A row
+with a picture or an audio clip is measured as its text plus the most the picture or
+clip becomes. A row
 too long for the sequence limit fails before you rent a GPU rather than after;
 without a tokenizer the split is written and `prepare` exits 4, could not check.
 With `--base-model` it also runs `tune`'s own checks of the calls and the tool

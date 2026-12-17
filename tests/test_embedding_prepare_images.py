@@ -155,8 +155,9 @@ def test_image_rows_are_split_with_their_images_copied_byte_for_byte(tmp_path):
     assert sorted(p.name for p in (split / "images").iterdir()) == sorted(
         f"{r['image_sha256']}.png" for r in records
     )
-    # Nothing left beside the split from the build.
+    # Nothing left beside the split from the build but the folder's marker.
     assert sorted(p.name for p in split.iterdir()) == [
+        ".litetune-prepare-run",
         "calibration.jsonl",
         "decision.json",
         "heldout.jsonl",

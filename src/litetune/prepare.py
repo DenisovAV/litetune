@@ -41,6 +41,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import statistics
 import subprocess
@@ -62,6 +63,7 @@ from litetune.decisions import (
     state_problem,
 )
 from litetune.declarations import (
+    DeclarationsError,
     argument_problem,
     declared_order,
     read_declarations,
@@ -198,6 +200,12 @@ TOKEN_COUNT_TIMEOUT_S = 600
 
 # The files a text, decision or picture split writes into --output-dir.
 STAGE_FILES = ("train.jsonl", "heldout.jsonl", "calibration.jsonl", "decision.json", "prepare.json")
+SPLIT_FILES = STAGE_FILES[:4]
+
+# Written into --output-dir by the first run that claims it (`claim_output_dir`):
+# the folder's files are then this stage's to replace. A folder without it,
+# and with anything in it, is someone else's.
+OWNER_MARKER = ".litetune-prepare-run"
 
 LENGTH_CHECK = "every example fits the context window"
 ANSWERS_CHECK = "one answer per prompt"
@@ -3674,6 +3682,10 @@ class PrepareResult:
     skipped: list[SkippedCheck] = field(default_factory=list)
     limitations: list[str] = field(default_factory=list)
     report_path: Path | None = None
+    # What an earlier run left in --output-dir: the split files still there
+    # when this run wrote none, and the ones this run's split replaced.
+    files_from_an_earlier_run: list[str] = field(default_factory=list)
+    removed_from_an_earlier_run: list[str] = field(default_factory=list)
 
     @property
     def outcome(self) -> Outcome:
@@ -3731,6 +3743,11 @@ class PrepareResult:
                 "groups": {"used": self.groups_used, "count": self.groups_count},
             },
             "duplicates": self.duplicates.as_dict(),
+            # Whether this run wrote the split beside this report. When it did
+            # not, the split files named here are an earlier run's.
+            "split_written": self.train is not None,
+            "files_from_an_earlier_run": list(self.files_from_an_earlier_run),
+            "removed_from_an_earlier_run": list(self.removed_from_an_earlier_run),
             "train": self.train.as_dict() if self.train else None,
             "heldout": self.heldout.as_dict() if self.heldout else None,
             "calibration": self.calibration.as_dict() if self.calibration else None,
@@ -3789,7 +3806,7 @@ def _write_split(path: Path, rows: Sequence[Row]) -> SplitFile:
     # platform that turns `\n` into `\r\n` would give the same rows a different
     # `content_sha256` -- the one a user pastes into a spec, and the one the
     # report says the split is a function of.
-    path.write_text(payload, encoding="utf-8", newline="")
+    write_atomically(path, payload)
     return SplitFile(name=path.stem, path=path, n=len(rows), content_sha256=hash_file(path))
 
 
@@ -3929,13 +3946,15 @@ def _check_lengths(
     measured_already: LengthStats | None = None,
     tools: list[Any] | None = None,
     call_probe: Mapping[str, str] | None = None,
+    failed_already: TokenCountUnavailable | None = None,
 ) -> Check:
     """Measure every row against `context_length`, and record the check on `result`.
 
     `picture_tokens` is added to every row: the most a row's picture becomes.
     `measured_already` is that measurement when it was taken before, and is
-    reported instead of a second one. A text row without media is measured as
-    the sequence `tune` trains (`measure_trained_lengths`), with `tools`, the
+    reported instead of a second one; `failed_already`, why it could not be. A
+    text row without media is measured as the sequence `tune` trains
+    (`measure_trained_lengths`), with `tools`, the
     declarations its template renders, and `call_probe`, the call whose ending
     the template is asked for.
     """
@@ -3959,6 +3978,10 @@ def _check_lengths(
             )
         else:
             refusal: str | None = None
+            if failed_already is not None:
+                # The measurement taken before the media were opened could not
+                # run; raised here so the guard records it as for text rows.
+                raise failed_already
             if measured_already is not None:
                 stats = measured_already
             elif embedding and decision is not None:
@@ -4200,24 +4223,128 @@ def _context_length_for(request: PrepareRequest, image_mode: bool) -> int | None
     return request.context_length
 
 
+def write_atomically(path: Path, text: str) -> None:
+    """`text` as `path`'s UTF-8 bytes, whole or not at all, never through a link.
+
+    Written to a file of its own beside `path` and renamed over it
+    (`os.replace`), so a reader sees the old file or the new one, and a
+    symbolic link at `path` is replaced rather than followed. `newline=""`: a
+    split's digest is taken over the bytes written, and a platform turning
+    `\n` into `\r\n` would give the same rows another `content_sha256`.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="") as out:
+            out.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+def claim_output_dir(output_dir: Path, data: Path) -> list[str]:
+    """Make `output_dir` this stage's, or refuse it; return the stage files already there.
+
+    This stage writes only into a folder that does not exist, is empty, or
+    carries `OWNER_MARKER`, which only an earlier `prepare` writes. Anything
+    else is someone else's folder, and is refused before a row is read,
+    naming what is in it. So is an `--output-dir` that is the `--data` file,
+    or holds it under a name this stage writes: a run that deleted its
+    stage files first deleted `--data DIR/train.jsonl` with them.
+    """
+    if (output_dir.exists() or output_dir.is_symlink()) and not output_dir.is_dir():
+        raise PrepareError(
+            f"--output-dir {output_dir} exists and is not a folder; name a new or empty folder"
+        )
+    where, source = output_dir.resolve(), data.resolve()
+    owned = (*STAGE_FILES, IMAGES_DIR, AUDIO_DIR, OWNER_MARKER)
+    # An --output-dir that is the data file itself is refused above: it is no folder.
+    if (source.parent == where and source.name in owned) or any(
+        source.is_relative_to(where / name) for name in (IMAGES_DIR, AUDIO_DIR)
+    ):
+        raise PrepareError(
+            f"--output-dir {output_dir} would overwrite --data {data}: prepare writes "
+            f"{', '.join(STAGE_FILES)} there. Name another folder, or move the data"
+        )
+    marker = output_dir / OWNER_MARKER
+    if output_dir.is_dir():
+        held = sorted(entry.name for entry in output_dir.iterdir())
+        mine = marker.is_file() and not marker.is_symlink()
+        if held and not mine:
+            more = f" and {len(held) - 5} more" if len(held) > 5 else ""
+            raise PrepareError(
+                f"--output-dir {output_dir} holds {', '.join(held[:5])}{more}, and no earlier "
+                f"`prepare` claimed it ({OWNER_MARKER}). prepare writes only into a new or "
+                "empty folder, or one it wrote before; name one, or move these away"
+            )
+    return [name for name in STAGE_FILES if (output_dir / name).is_file()]
+
+
+def _mark_owned(output_dir: Path) -> None:
+    """Write `OWNER_MARKER` before the first file this run writes; a refusal creates no folder."""
+    marker = output_dir / OWNER_MARKER
+    if not marker.is_file():
+        write_atomically(marker, "litetune prepare writes this folder's split and report\n")
+
+
+def _refusal_report(request: PrepareRequest, exc: BaseException, earlier: Sequence[str]) -> None:
+    """`prepare.json` for a run that refused: the reason, and that the split here is not its own.
+
+    Decided against deleting an earlier run's split instead: a refusal is
+    often a mistyped flag, and the split it would delete is the last good one.
+    `tune` does not read this report, so the split files stay trainable; the
+    report is where a reader learns they are another run's.
+    """
+    report = {
+        "schema": PREPARE_SCHEMA,
+        # `refused`: the data or the request; `error`: anything else that ended
+        # the run, which the command line reports as an error too.
+        "outcome": "refused" if isinstance(exc, ValueError | DeclarationsError) else "error",
+        "reason": str(exc),
+        "request": request.as_dict(),
+        "split_written": False,
+        "files_from_an_earlier_run": [name for name in earlier if name in SPLIT_FILES],
+    }
+    if not request.output_dir.is_dir():
+        # Nothing was written, and a refusal leaves no folder behind.
+        return
+    try:
+        _mark_owned(request.output_dir)
+        write_atomically(
+            request.output_dir / "prepare.json", json.dumps(report, indent=2, default=str)
+        )
+    except OSError:
+        # The refusal is what the caller must see; a report that could not
+        # be written is logged and does not replace it.
+        logger.exception("could not write the refusal to %s", request.output_dir)
+
+
 def prepare(request: PrepareRequest, events: EventStream | None = None) -> PrepareResult:
     """Read, measure and split a dataset. Raises only if the file is not a dataset.
 
     Every other problem -- a row too long, a held-out set too small, an argument
     nothing can score -- is a recorded result, because those are facts about the
-    data that a report has to carry rather than exceptions that lose them.
+    data that a report has to carry rather than exceptions that lose them. A
+    refusal is recorded in `prepare.json` too, and raised (`_refusal_report`).
     """
+    earlier = claim_output_dir(request.output_dir, request.data)
+    try:
+        return _prepare(request, events, earlier)
+    except Exception as exc:
+        _refusal_report(request, exc, earlier)
+        raise
+
+
+def _prepare(
+    request: PrepareRequest, events: EventStream | None, earlier: Sequence[str]
+) -> PrepareResult:
     # This run's own record of which host variables it dropped, so a second
     # run in one process -- a notebook, a service -- says what the first
     # one did instead of inheriting its silence.
     envs.forget_reported_drops()
     events = events or EventStream(echo_json=False)
     events.stage_started("prepare", data=str(request.data), seed=request.seed)
-    # What an earlier run wrote here goes first: a run that refuses, or fails
-    # before writing a split, would otherwise leave that run's split, and its
-    # report, beside nothing that says they are not this run's.
-    for name in STAGE_FILES:
-        (request.output_dir / name).unlink(missing_ok=True)
 
     # The family decides how a structured target is spelled, and it is read
     # from the model rather than asked of the caller. A run that named no
@@ -4280,8 +4407,10 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
     decision: DecisionProfile | None = None
     image_stats: ImageStats | None = None
     audio_stats: AudioStats | None = None
-    # The rows' lengths when they were measured before the pictures were opened.
+    # The rows' lengths when they were measured before the pictures were opened,
+    # or why they could not be.
     lengths: LengthStats | None = None
+    length_failure: TokenCountUnavailable | None = None
     if llm_audio and is_decision_split(objects, request.questions):
         raise PrepareError(
             f"these rows give audio clips and are read as decisions (labels, or --questions). "
@@ -4387,7 +4516,11 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
             # length check below reports this measurement.
             picture_files = locate_llm_images(request.data, objects, rows)
             if request.tokens is not None and context_length is not None:
-                lengths = measure_lengths(rows, request.tokens, context_length, PICTURE_TOKENS)
+                try:
+                    lengths = measure_lengths(rows, request.tokens, context_length, PICTURE_TOKENS)
+                except TokenCountUnavailable as exc:
+                    # Reported by the length check's guard, as for text rows.
+                    length_failure = exc
             if lengths is None or not lengths.over_length:
                 rows, image_stats = open_llm_images(
                     request.data,
@@ -4409,7 +4542,10 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
             rows = [replace(row, audio=clip) for row, clip in zip(rows, clips, strict=True)]
             audio_stats = _audio_stats(rows)
             if request.tokens is not None and context_length is not None:
-                lengths = measure_lengths(rows, request.tokens, context_length, CLIP_TOKENS)
+                try:
+                    lengths = measure_lengths(rows, request.tokens, context_length, CLIP_TOKENS)
+                except TokenCountUnavailable as exc:
+                    length_failure = exc
     # Before anything is profiled or split: a row calling a tool the prompt will
     # never offer is a row that cannot be trained, and saying so after a split
     # has been written means the caller re-runs the stage to learn it.
@@ -4539,6 +4675,7 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
             lengths,
             tools,
             _call_probe(request.base_model, evidence),
+            length_failure,
         )
 
     # -- scoreability, before anyone pays for a GPU -------------------------
@@ -4580,12 +4717,12 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
 
     # -- the split ---------------------------------------------------------
     heldout_n = heldout_size_for(len(rows), request.heldout_fraction, request.heldout_size)
-    if request.heldout_size is None and heldout_n != round(len(rows) * request.heldout_fraction):
+    asked_rows = len(rows) * request.heldout_fraction
+    if request.heldout_size is None and not math.isclose(heldout_n, asked_rows, abs_tol=1e-9):
         result.limitation(
-            f"--heldout-fraction {request.heldout_fraction} of {len(rows)} rows rounds to "
-            f"{round(len(rows) * request.heldout_fraction)}, and a split holds out at least one "
-            f"row and trains on at least one, so {heldout_n} were held out: a share of "
-            f"{heldout_n / len(rows):.2f}"
+            f"--heldout-fraction {request.heldout_fraction} of {len(rows)} rows is "
+            f"{asked_rows:g} rows; rounded, and with at least one row held out and one trained "
+            f"on, {heldout_n} were held out: a share of {heldout_n / len(rows):.2f}"
         )
     # Rows split by picture report their sizes once, after the grouping
     # (`_split_pictures`), which may move them again; so do rows that repeat
@@ -4832,6 +4969,7 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
         )
     else:
         train_rows, heldout_rows = halves
+        _mark_owned(request.output_dir)
         if image_stats is not None:
             # Before the rows that name them, so no split row names a missing file.
             try:
@@ -4892,9 +5030,7 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
             # Beside the split it was rendered with, so `verify` and `bundle`
             # work from the decision the model learned, inferred ones included.
             decision.path = request.output_dir / "decision.json"
-            decision.path.write_text(
-                decision.decision.canonical_text(), encoding="utf-8", newline=""
-            )
+            write_atomically(decision.path, decision.decision.canonical_text())
             events.artifact(
                 str(decision.path), name="decision.json", content_hash=decision.decision.digest()
             )
@@ -4933,9 +5069,22 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
     # -- the report --------------------------------------------------------
     # Written whatever the outcome: a prepare that failed is exactly the run
     # whose reasons someone needs to read.
-    request.output_dir.mkdir(parents=True, exist_ok=True)
+    written = {"prepare.json"}
+    if result.train is not None:
+        # This run's set is whole: a file of the set an earlier run left and
+        # this one did not write -- a calibration split, a decision -- is
+        # removed, so the folder holds one run's split. The folder is this
+        # stage's (`claim_output_dir`), and only its own names are touched.
+        written |= {"train.jsonl", "heldout.jsonl"}
+        written |= {"calibration.jsonl", "decision.json"} if decision is not None else set()
+        for name in sorted(set(earlier) - written):
+            (request.output_dir / name).unlink(missing_ok=True)
+            result.removed_from_an_earlier_run.append(name)
+    else:
+        result.files_from_an_earlier_run = [n for n in earlier if n in SPLIT_FILES]
     report_path = request.output_dir / "prepare.json"
-    report_path.write_text(json.dumps(result.as_dict(), indent=2, default=str), encoding="utf-8")
+    _mark_owned(request.output_dir)
+    write_atomically(report_path, json.dumps(result.as_dict(), indent=2, default=str))
     result.report_path = report_path
     events.artifact(str(report_path), name="prepare.json")
 

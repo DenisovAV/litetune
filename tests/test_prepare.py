@@ -3082,10 +3082,12 @@ def test_an_empty_prompt_beside_a_picture_the_model_does_not_read_is_refused(
         prepare(request_for(write_jsonl(records), base_model="Qwen/Qwen2.5-0.5B-Instruct"))
 
 
-def test_a_run_that_writes_no_split_leaves_none_from_an_earlier_run(write_jsonl, request_for):
+def test_a_failed_run_in_its_own_folder_says_the_earlier_split_is_not_its_own(
+    write_jsonl, request_for
+):
+    """Decided: an earlier run's files stay, and prepare.json says they are not this run's."""
     good = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)], "good.jsonl")
-    first = prepare(request_for(good))
-    assert first.train is not None
+    assert prepare(request_for(good)).train is not None
     bad = write_jsonl(
         [{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)]
         + [{"prompt": "q0", "target": "b"}],
@@ -3095,5 +3097,139 @@ def test_a_run_that_writes_no_split_leaves_none_from_an_earlier_run(write_jsonl,
     second = prepare(request_for(bad))
 
     assert second.train is None
-    out = second.request.output_dir
-    assert not (out / "train.jsonl").exists() and not (out / "heldout.jsonl").exists()
+    report = json.loads(second.report_path.read_text(encoding="utf-8"))
+    assert report["split_written"] is False
+    assert set(report["files_from_an_earlier_run"]) == {"train.jsonl", "heldout.jsonl"}
+
+
+def test_a_refused_run_in_its_own_folder_writes_its_status(write_jsonl, request_for):
+    good = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)], "good.jsonl")
+    first = prepare(request_for(good))
+    bad = write_jsonl([{"prompt": None, "target": "a"}], "bad.jsonl")
+
+    with pytest.raises(PrepareError):
+        prepare(request_for(bad))
+
+    report = json.loads((first.request.output_dir / "prepare.json").read_text(encoding="utf-8"))
+    assert report["outcome"] == "refused"
+    assert "prompt" in report["reason"]
+    assert report["split_written"] is False
+    assert "train.jsonl" in report["files_from_an_earlier_run"]
+    assert (first.request.output_dir / "train.jsonl").is_file()
+
+
+def test_the_input_under_a_stage_name_in_the_output_folder_is_refused_and_kept(
+    write_jsonl, request_for
+):
+    """Codex P1: `--data DIR/train.jsonl --output-dir DIR` deleted the input. Here DIR is
+    prepare's own, so only the name stops it: preparing a split it wrote, in place."""
+    first = prepare(
+        request_for(write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)]))
+    )
+    data = first.train.path
+    before = data.read_bytes()
+
+    with pytest.raises(PrepareError, match="would overwrite --data"):
+        prepare(request_for(data, output_dir=first.request.output_dir))
+    assert data.read_bytes() == before
+
+
+def test_an_unowned_folder_holding_the_input_is_refused_and_kept(tmp_path, request_for):
+    out = tmp_path / "out"
+    out.mkdir()
+    data = out / "train.jsonl"
+    data.write_text(
+        "".join(json.dumps({"prompt": f"q{i}", "target": "a"}) + "\n" for i in range(20)),
+        encoding="utf-8",
+    )
+    before = data.read_bytes()
+
+    with pytest.raises(PrepareError, match="train.jsonl"):
+        prepare(request_for(data, output_dir=out))
+    assert data.read_bytes() == before
+
+
+def test_an_output_path_that_is_the_data_file_is_refused(tmp_path, write_jsonl, request_for):
+    data = write_jsonl([{"prompt": f"q{i}", "target": "a"} for i in range(20)])
+    before = data.read_bytes()
+
+    with pytest.raises(PrepareError, match="--output-dir"):
+        prepare(request_for(data, output_dir=data))
+    assert data.read_bytes() == before
+
+
+def test_the_input_inside_the_images_folder_prepare_replaces_is_refused(
+    tmp_path, write_jsonl, request_for
+):
+    data = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
+    out = prepare(request_for(data)).request.output_dir
+    inside = out / "images" / "rows.jsonl"
+    inside.parent.mkdir()
+    inside.write_bytes(data.read_bytes())
+
+    with pytest.raises(PrepareError, match="would overwrite --data"):
+        prepare(request_for(inside, output_dir=out))
+
+
+def test_a_folder_prepare_did_not_write_is_refused_before_reading(tmp_path, request_for):
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "heldout.jsonl").write_text("mine\n", encoding="utf-8")
+    (out / "notes.txt").write_text("mine\n", encoding="utf-8")
+
+    with pytest.raises(PrepareError, match="heldout.jsonl, notes.txt"):
+        # The data does not exist: the folder is refused before it is read.
+        prepare(request_for(tmp_path / "missing.jsonl", output_dir=out))
+    assert (out / "heldout.jsonl").read_text(encoding="utf-8") == "mine\n"
+
+
+def test_a_stage_file_that_is_a_symlink_is_replaced_not_followed(
+    tmp_path, write_jsonl, request_for
+):
+    data = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
+    first = prepare(request_for(data))
+    out = first.request.output_dir
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep\n", encoding="utf-8")
+    (out / "train.jsonl").unlink()
+    (out / "train.jsonl").symlink_to(victim)
+
+    prepare(request_for(data))
+
+    assert victim.read_text(encoding="utf-8") == "keep\n"
+    assert not (out / "train.jsonl").is_symlink()
+
+
+def test_a_successful_run_drops_its_own_stale_files(tmp_path, write_jsonl, request_for, questions):
+    decision = prepare(
+        request_for(write_jsonl(decision_rows(n_per_option=10), "d.jsonl"), questions=questions())
+    )
+    out = decision.request.output_dir
+    assert (out / "calibration.jsonl").is_file()
+
+    text = prepare(
+        request_for(write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)]))
+    )
+
+    assert text.train is not None
+    assert not (out / "calibration.jsonl").exists() and not (out / "decision.json").exists()
+    report = json.loads(text.report_path.read_text(encoding="utf-8"))
+    assert set(report["removed_from_an_earlier_run"]) == {"calibration.jsonl", "decision.json"}
+
+
+def test_ordinary_fraction_rounding_is_reported(write_jsonl, request_for):
+    """Codex P2: 10 rows at 0.25 hold out 2, and nothing said so."""
+    data = write_jsonl([{"prompt": f"q{i}", "target": "a"} for i in range(10)])
+
+    result = prepare(request_for(data, heldout_fraction=0.25))
+
+    assert result.heldout.n == 2
+    assert any("--heldout-fraction 0.25 of 10 rows" in t for t in result.limitations)
+
+
+def test_an_exact_fraction_is_not_reported(write_jsonl, request_for):
+    data = write_jsonl([{"prompt": f"q{i}", "target": "a"} for i in range(40)])
+
+    result = prepare(request_for(data))
+
+    assert not any("--heldout-fraction" in t for t in result.limitations)
