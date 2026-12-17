@@ -196,6 +196,9 @@ UNRENDERED_LENGTH = "the bare prompt and completion, plus sequence_overhead_toke
 # surface again in a more expensive way.
 TOKEN_COUNT_TIMEOUT_S = 600
 
+# The files a text, decision or picture split writes into --output-dir.
+STAGE_FILES = ("train.jsonl", "heldout.jsonl", "calibration.jsonl", "decision.json", "prepare.json")
+
 LENGTH_CHECK = "every example fits the context window"
 ANSWERS_CHECK = "one answer per prompt"
 SPLIT_CHECK = "held-out split is usable"
@@ -1309,7 +1312,13 @@ def refuse_undeclared_tools(
                 f"{data}:{row.lineno}: the calls in the completion could not be read against "
                 f"{declarations}: {exc}"
             ) from exc
-        for call in read or ():
+        if read is None:
+            raise PrepareError(
+                f"{data}:{row.lineno}: the runtime would give no reply for this completion: a "
+                "block between its call markers is not one call, so what it calls cannot be "
+                f"checked against {declarations}"
+            )
+        for call in read:
             check(row, call, "completion")
     return digest
 
@@ -1517,7 +1526,12 @@ def _refuse_mixed_prompt_modes(rows: Sequence[Row]) -> None:
     try:
         decide_prompt_mode([row.prompt for row in rows], None)
     except TuneError as exc:
-        raise PrepareError(str(exc)) from exc
+        # `tune` may take such a split with --prompt-mode; this stage has no
+        # such flag, so its advice is left out.
+        said = str(exc).replace(", or pass --prompt-mode to decide", "")
+        raise PrepareError(
+            f"{said}. `prepare` takes no --prompt-mode: it writes one split for one prompt mode"
+        ) from exc
 
 
 def _refuse_what_tune_refuses(
@@ -2680,9 +2694,8 @@ class DuplicateProfile:
 
     `rows` counts every row after the first of its prompt; `groups` the prompts
     given more than once. `contradicting` holds, per prompt given labelled
-    answers that differ, the lines of its rows. Rows without a target -- a
-    completion and nothing to score it against -- are not contradictions when
-    their completions differ: nothing scores them against one answer.
+    answers that differ, the lines of its rows. Only targets are compared: a
+    row without one is a completion nothing scores, and is held to no answer.
     """
 
     rows: int
@@ -2708,8 +2721,7 @@ def duplicate_profile(rows: Sequence[Row]) -> DuplicateProfile:
     contradicting = tuple(
         tuple(row.lineno for row in members)
         for members in repeated
-        if any(row.target is not None for row in members)
-        and len({_answer_key(row) for row in members}) > 1
+        if len({_answer_key(row) for row in members if row.target is not None}) > 1
     )
     return DuplicateProfile(
         rows=sum(len(members) - 1 for members in repeated),
@@ -3194,8 +3206,8 @@ def measure_trained_lengths(
     runtime_rendered: bool,
     tools: list[Any] | None = None,
     call_probe: Mapping[str, str] | None = None,
-) -> tuple[LengthStats, list[str]]:
-    """The sequence `tune` trains for every row, and what this measurement could not do.
+) -> tuple[LengthStats, list[str], str | None]:
+    """The sequence `tune` trains for every row, what it could not do, and why `tune` would refuse.
 
     The counter's `count_sequences` builds it with `tune`'s own code
     (`HuggingFaceTokenCounter.count_sequences`): the prompt through the
@@ -3203,8 +3215,10 @@ def measure_trained_lengths(
     the ending the template writes after an answer -- 520 tokens for a row the
     bare count put at 512. Where it cannot -- a counter without the method, a
     tokenizer without a chat template -- the bare count plus
-    `SEQUENCE_OVERHEAD_TOKENS` is measured instead, and the returned
-    limitation says so with the margin the longest row leaves.
+    `SEQUENCE_OVERHEAD_TOKENS` is measured instead. For a counter without it
+    the returned limitation says so with the margin; for a tokenizer without a
+    template, and a template that will not end a call, the third value is the
+    reason `tune` would refuse, which fails the length check.
     """
     notes: list[str] = []
     count = getattr(counter, "count_sequences", None)
@@ -3213,30 +3227,45 @@ def measure_trained_lengths(
         answer = count([row.as_record() for row in rows], runtime_rendered, tools, call_probe)
     if answer is None or answer.get("template") is not True:
         stats = measure_lengths(rows, counter, context_length)
-        why = (
-            f"the tokenizer {counter.describe().get('tokenizer', counter.name)!r} has no chat "
-            "template, so the template `tune` renders around each prompt was not counted"
-            if answer is not None
-            else f"the token counter {counter.name!r} does not render the chat template"
-        )
+        if answer is not None:
+            # `render_prompt` renders a bare prompt through the chat template,
+            # so `tune` cannot build these rows at all.
+            return (
+                stats,
+                notes,
+                f"the prompts are bare, and the tokenizer "
+                f"{counter.describe().get('tokenizer', counter.name)!r} has no chat template: "
+                "`tune` renders every bare prompt through it, and cannot build these rows. "
+                "Name a model whose tokenizer carries its chat template, or render the prompts",
+            )
         notes.append(
             f"token lengths are the bare prompt and completion plus {SEQUENCE_OVERHEAD_TOKENS} "
-            f"tokens: {why}, so they undercount the sequence `tune` trains. The longest row is "
+            f"tokens: the token counter {counter.name!r} does not render the chat template, so "
+            f"they undercount the sequence `tune` trains. The longest row is "
             f"{stats.total['max']} tokens, a margin of {context_length - stats.total['max']} "
             f"against the {context_length}-token window"
         )
-        return stats, notes
+        return stats, notes, None
     pairs = [(int(p), int(c)) for p, c in answer["counts"]]
     if len(pairs) != len(rows):
         raise PrepareError(
             f"the token counter returned {len(pairs)} sequence lengths for {len(rows)} rows; "
             "the over-length check cannot be performed on a partial answer"
         )
-    if answer.get("call_ending_note"):
+    refusal = (
+        f"`tune` would refuse these rows: {answer['call_ending_note']}"
+        if answer.get("call_ending_note")
+        else None
+    )
+    if (
+        call_probe is None
+        and runtime_rendered
+        and any(isinstance(row.target, ToolCall) for row in rows)
+    ):
         notes.append(
-            "call rows were measured with the ending a text answer gets, because the chat "
-            f"template would not end a call: {answer['call_ending_note']}. `tune` refuses to "
-            "train such rows"
+            "call rows were measured with the ending a text answer gets: no --base-model names "
+            "the call format, so the chat template was not asked how a call ends, and a call "
+            "row may be a few tokens longer in `tune`"
         )
     totals = [p + c for p, c in pairs]
     return (
@@ -3258,6 +3287,7 @@ def measure_trained_lengths(
             overhead=0,
         ),
         notes,
+        refusal,
     )
 
 
@@ -3327,8 +3357,10 @@ def is_extractive(value: str, prompt: str) -> bool:
     cleaned = _normalise(value)
     if not cleaned:
         return False
-    before = r"(?<!\w)" if re.match(r"\w", cleaned) else ""
-    after = r"(?!\w)" if re.search(r"\w$", cleaned) else ""
+    # ASCII letters and digits only: in Chinese or Japanese text, which has no
+    # spaces, a quoted value sits between other word characters.
+    before = r"(?<![A-Za-z0-9_])" if re.match(r"[A-Za-z0-9_]", cleaned) else ""
+    after = r"(?![A-Za-z0-9_])" if re.search(r"[A-Za-z0-9_]$", cleaned) else ""
     return re.search(before + re.escape(cleaned) + after, _normalise(prompt)) is not None
 
 
@@ -3926,12 +3958,13 @@ def _check_lengths(
                 )
             )
         else:
+            refusal: str | None = None
             if measured_already is not None:
                 stats = measured_already
             elif embedding and decision is not None:
                 stats = measure_embedded_lengths(rows, decision.decision, request.tokens, window)
             elif picture_tokens == 0:
-                stats, notes = measure_trained_lengths(
+                stats, notes, refusal = measure_trained_lengths(
                     rows,
                     request.tokens,
                     context_length,
@@ -3944,7 +3977,11 @@ def _check_lengths(
             else:
                 stats = measure_lengths(rows, request.tokens, context_length, picture_tokens)
             measured.append(stats)
-            if stats.over_length:
+            if refusal is not None:
+                sink.append(
+                    Check.failed(LENGTH_CHECK, refusal, observed={"context_length": window})
+                )
+            elif stats.over_length:
                 named = ", ".join(
                     f"line {o.lineno} ({o.tokens} tokens)" for o in stats.over_length[:10]
                 )
@@ -4176,6 +4213,11 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
     envs.forget_reported_drops()
     events = events or EventStream(echo_json=False)
     events.stage_started("prepare", data=str(request.data), seed=request.seed)
+    # What an earlier run wrote here goes first: a run that refuses, or fails
+    # before writing a split, would otherwise leave that run's split, and its
+    # report, beside nothing that says they are not this run's.
+    for name in STAGE_FILES:
+        (request.output_dir / name).unlink(missing_ok=True)
 
     # The family decides how a structured target is spelled, and it is read
     # from the model rather than asked of the caller. A run that named no
@@ -4224,6 +4266,16 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
         raise PrepareError(AUDIO_FOR_ANOTHER_ID.format(model=request.base_model))
     if llm_audio:
         refuse_mixed_media(request.data, objects)
+    for lineno, obj in objects:
+        # `_refuse_prompt` lets an empty prompt through beside a picture or a
+        # clip; one this model does not read leaves the row asking nothing.
+        read = (has_image(obj) and (llm_images or embedding)) or (has_audio(obj) and llm_audio)
+        if isinstance(obj.get("prompt"), str) and not obj["prompt"].strip() and not read:
+            raise PrepareError(
+                f"{request.data}:{lineno}: the prompt is empty, and the picture or clip this row "
+                f"gives is not read for {request.base_model or 'no model'}, so the row asks "
+                "nothing"
+            )
     context_length = _context_length_for(request, image_mode)
     decision: DecisionProfile | None = None
     image_stats: ImageStats | None = None
@@ -4410,6 +4462,12 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
     # as written, in whatever format it is in.
     if wire is None and any(isinstance(row.target, ToolCall) and row.rendered for row in rows):
         result.limitation(ASSUMED_WIRE_FORMAT)
+    if request.declarations is not None and wire is None and any(not r.rendered for r in rows):
+        result.limitation(
+            f"the completions this file gives were read against {request.declarations} in "
+            "FunctionGemma's call format, because no --base-model was named; a call written in "
+            "another family's format reads as no call there and was not checked"
+        )
     if (
         request.declarations is not None
         and wire is not None

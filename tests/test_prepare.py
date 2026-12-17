@@ -2909,18 +2909,6 @@ def test_lengths_are_the_sequence_tune_trains(write_jsonl, request_for):
     assert "chat template" in report["lengths"]["measures"]
 
 
-def test_lengths_without_a_chat_template_are_a_limitation_with_the_margin(write_jsonl, request_for):
-    records = [{"prompt": f"q{i}", "target": "a"} for i in range(30)]
-
-    result = prepare(
-        request_for(
-            write_jsonl(records), context_length=64, tokens=FakeSequenceCounter(template=False)
-        )
-    )
-
-    assert any("no chat template" in text and "margin" in text for text in result.limitations)
-
-
 FAKE_TRANSFORMERS_WITH_TEMPLATE = """
 class _Tokenizer:
     chat_template = "set"
@@ -2995,3 +2983,117 @@ def test_the_counter_measures_rows_with_tunes_own_build_examples(tmp_path):
     # Verbatim with the tokenizer's BOS, closed by its EOS.
     assert bare["counts"] == [[4, 3]]
     assert tools["counts"] == [[11, 3]]
+
+
+# -- review round 1 -----------------------------------------------------------
+
+
+def test_a_target_and_an_unlabelled_repeat_with_the_same_text_are_not_two_answers(
+    write_jsonl, request_for
+):
+    records = [{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)]
+    records.append({"prompt": "q0", "completion": "a0"})
+
+    result = prepare(request_for(write_jsonl(records)))
+
+    check = next(c for c in result.checks.checks if c.name == "one answer per prompt")
+    assert check.outcome is Outcome.PASSED
+
+
+def test_an_unreadable_call_block_in_a_completion_is_refused_against_declarations(
+    tmp_path, write_jsonl, request_for
+):
+    records = [
+        {
+            "prompt": f"q{i}",
+            "completion": "<start_function_call>call:evil{x:<escape>1<escape>}junk"
+            "<end_function_call>",
+        }
+        for i in range(20)
+    ]
+
+    with pytest.raises(PrepareError, match=r":1: the runtime would give no reply"):
+        prepare(request_for(write_jsonl(records), declarations=_declarations(tmp_path, "ok")))
+
+
+def test_no_chat_template_for_bare_prompts_fails_the_length_check(write_jsonl, request_for):
+    """`tune` renders a bare prompt through the template and cannot build these rows."""
+    records = [{"prompt": f"q{i}", "target": "a"} for i in range(30)]
+
+    result = prepare(
+        request_for(
+            write_jsonl(records), context_length=64, tokens=FakeSequenceCounter(template=False)
+        )
+    )
+
+    check = next(c for c in result.checks.checks if c.name == LENGTH_CHECK)
+    assert check.outcome is Outcome.FAILED
+    assert "no chat template" in check.detail
+    assert result.train is None
+
+
+def test_a_counter_that_does_not_render_is_a_limitation_with_the_margin(write_jsonl, request_for):
+    records = [{"prompt": f"q{i}", "target": "a"} for i in range(30)]
+
+    result = prepare(request_for(write_jsonl(records), context_length=64))
+
+    assert any(
+        "does not render the chat template" in t and "margin" in t for t in result.limitations
+    )
+
+
+def test_a_template_that_will_not_end_a_call_fails_the_length_check(write_jsonl, request_for):
+    class NoCallEnding(FakeSequenceCounter):
+        def count_sequences(self, records, runtime_rendered, tools=None, call_probe=None):
+            answer = super().count_sequences(records, runtime_rendered, tools, call_probe)
+            return answer | {"call_ending_note": "the chat template could not render a tool call"}
+
+    records = [{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)]
+
+    result = prepare(request_for(write_jsonl(records), tokens=NoCallEnding()))
+
+    check = next(c for c in result.checks.checks if c.name == LENGTH_CHECK)
+    assert check.outcome is Outcome.FAILED
+    assert "`tune` would refuse these rows" in check.detail
+
+
+def test_the_mixed_prompt_refusal_gives_advice_prepare_can_take(write_jsonl, request_for):
+    records = [{"prompt": f"q{i}", "target": f"a{i}"} for i in range(20)]
+    for i in range(0, 20, 2):
+        records[i]["prompt"] = f"<start_of_turn>user\nq{i}<end_of_turn>\n<start_of_turn>model\n"
+
+    with pytest.raises(PrepareError) as exc:
+        prepare(request_for(write_jsonl(records)))
+    assert "or pass --prompt-mode to decide" not in str(exc.value)
+    assert "takes no --prompt-mode" in str(exc.value)
+
+
+def test_cjk_values_are_quoted_without_spaces():
+    assert is_extractive("北京", "我住在北京市")
+
+
+def test_an_empty_prompt_beside_a_picture_the_model_does_not_read_is_refused(
+    write_jsonl, request_for
+):
+    records = [{"prompt": f"q{i}", "image": "x.png", "completion": f"a{i}"} for i in range(20)]
+    records[2]["prompt"] = ""
+
+    with pytest.raises(PrepareError, match=r":3: the prompt is empty"):
+        prepare(request_for(write_jsonl(records), base_model="Qwen/Qwen2.5-0.5B-Instruct"))
+
+
+def test_a_run_that_writes_no_split_leaves_none_from_an_earlier_run(write_jsonl, request_for):
+    good = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)], "good.jsonl")
+    first = prepare(request_for(good))
+    assert first.train is not None
+    bad = write_jsonl(
+        [{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)]
+        + [{"prompt": "q0", "target": "b"}],
+        "bad.jsonl",
+    )
+
+    second = prepare(request_for(bad))
+
+    assert second.train is None
+    out = second.request.output_dir
+    assert not (out / "train.jsonl").exists() and not (out / "heldout.jsonl").exists()
