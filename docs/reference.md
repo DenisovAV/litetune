@@ -201,6 +201,13 @@ check. The manifest records the threads used, the threads asked for and why,
 and says so in its limitations; what one thread changes in generated text was
 not measured. Off such a CPU nothing changes.
 
+A robot policy's `verify` uses the CPU in two ways. Its offline comparison is one process that
+runs torch's float policy and then the export on each chunk, and without `--threads` each of
+them gets four threads (fewer on a machine with fewer CPUs): given every CPU, the export's
+runtime ran that part slower, not faster. The closed loop shares every CPU of the machine among
+its simulator processes. `--threads` sets both counts. The manifest's `threads` records what
+each half was given, and `offline.threads` what each side of the offline comparison ran with.
+
 Which runtime and toolchain every release pinned, from 0.1.0 on, and which release
 to install to reproduce a published number, are in MEASUREMENTS.md under
 [Which runtime each release pins](../MEASUREMENTS.md#which-runtime-each-release-pins).

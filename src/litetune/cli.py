@@ -172,6 +172,7 @@ from litetune.tune import (
 )
 from litetune.verify import BY_FLAG, EXIT_CODES, ReferenceRole, Status, VerifyRequest, run_verify
 from litetune.vla_dataset import VlaError, is_vla_policy, is_vla_split, looks_like_lerobot_dataset
+from litetune.vla_verify import OFFLINE_THREADS
 from litetune.vla_verify import SCORER as VLA_SCORER
 from litetune.vla_verify import summarise as summarise_vla_verify
 
@@ -668,7 +669,9 @@ def _add_verify(sub) -> None:
         default=None,
         help=(
             "decision and embedding checkpoints: the runtime's CPU threads (default "
-            f"{DEFAULT_THREADS}; a VLA export: every CPU of the machine). On a Mac whose CPU "
+            f"{DEFAULT_THREADS}; a VLA export: {OFFLINE_THREADS}, or every CPU where there are "
+            "fewer, for the offline comparison, and every CPU of the machine shared among the "
+            "closed loop's processes; given, it sets both). On a Mac whose CPU "
             "has SME2, or whose answer cannot be read, "
             "every LiteRT-LM CPU run uses one thread instead and the manifest says so; an "
             "embedding checkpoint's torch reference keeps this count"

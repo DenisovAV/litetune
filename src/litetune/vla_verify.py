@@ -114,7 +114,13 @@ SCORER_MEANS = (
     "per-episode LIBERO success paired by start state, gated on the drop in success"
 )
 
-DEFAULT_THREADS = 4
+# The offline run's torch and its export's runtime, each, without --threads (`run_threads`); the
+# same count as the LLM path's DEFAULT_THREADS. Measured on a Mac whose os.cpu_count() is 18
+# (the ONNX fp32 file of lerobot/smolvla_libero, 11 chunks of two held-out episodes, two runs
+# each, 2026-12-17), seconds per chunk, torch / ONNX Runtime: 1 thread 1.20 / 1.17, 2 threads
+# 0.96 / 0.92, 4 threads 0.85 / 0.85, 8 threads 0.98 / 0.88, all 18 1.21 / 2.68 (the quieter
+# of the two runs; in the other all 18 gave ONNX Runtime 4.68 against 1.16 at 4).
+OFFLINE_THREADS = 4
 # Bounds on a stage run, not measurements of one: a run past them is reported as a timeout.
 OFFLINE_TIMEOUT_S = 4 * 3600
 LISTING_TIMEOUT_S = 3600
@@ -255,9 +261,13 @@ class VlaVerifyRequest:
     data: Path
     limit: int | None = None
     max_conversion_cost: float | None = None
-    # None: every CPU this machine reports (`os.cpu_count()`), for torch and ONNX Runtime alike.
-    # A fixed 4 left 12 of 16 vCPUs idle and doubled the closed loop's ONNX side on a 16-vCPU
-    # machine (2026-12-08: ~32% CPU for 20 h; the cross-check on all cores took 82.7 s/episode).
+    # None: the closed loop shares every CPU this machine reports (`os.cpu_count()`) among its
+    # child processes, and the offline run, one process, takes OFFLINE_THREADS (`run_threads`).
+    # A fixed 4 for the closed loop left 12 of 16 vCPUs idle and doubled its ONNX side on a
+    # 16-vCPU machine (2026-12-08: ~32% CPU for 20 h; the cross-check on all cores took 82.7
+    # s/episode). Every CPU for the offline run made it slower (OFFLINE_THREADS); on two cloud
+    # machines, not one, the same 693 chunks of ONNX fp32 took 13,192 s at 128 threads on 128
+    # vCPUs (2026-12-16) and 4,698 s at 4 threads on 16 vCPUs (2026-12-08).
     threads: int | None = None
     timeout_s: int | None = None
     auto_provision: bool = True
@@ -3573,6 +3583,24 @@ def _mapping(value: object) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def run_threads(given: int | None, cpus: int | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The CPU threads of the offline run and of the closed loop: ({count, from}, {count, from}).
+
+    `--threads` sets both. Without it the closed loop gets every CPU (`cpus`, `os.cpu_count()`),
+    which it shares among its child processes, and the offline run, one process, gets
+    OFFLINE_THREADS, or every CPU where there are fewer.
+    """
+    if given is not None:
+        return {"count": given, "from": "--threads"}, {"count": given, "from": "--threads"}
+    every = cpus or 1
+    offline = (
+        {"count": OFFLINE_THREADS, "from": "default"}
+        if every > OFFLINE_THREADS
+        else {"count": every, "from": "os.cpu_count()"}
+    )
+    return offline, {"count": every, "from": "os.cpu_count()"}
+
+
 def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None) -> VlaVerifyResult:
     """Verify one VLA ONNX folder against its reference policy. Returns a status and a manifest.
 
@@ -3581,9 +3609,8 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
     """
     events = events or EventStream(echo_json=False)
     state = _State(events=events)
-    threads_from = "--threads" if request.threads is not None else "os.cpu_count()"
-    if request.threads is None:
-        request = replace(request, threads=_os.cpu_count() or 1)
+    offline_threads, closed_loop_threads = run_threads(request.threads, _os.cpu_count())
+    request = replace(request, threads=closed_loop_threads["count"])
     manifest: dict[str, Any] = {
         "schema": MANIFEST_SCHEMA,
         "tool_version": __version__,
@@ -3598,7 +3625,9 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
         "gates": [],
         "versions": {"litetune": __version__},
         "limitations": state.limitations,
-        "threads": {"count": request.threads, "from": threads_from},
+        # What each half was given: the offline run is one process, the closed loop's count is
+        # shared among its children (`threads_per_child`, in closed_loop.devices).
+        "threads": {"offline": offline_threads, "closed_loop": closed_loop_threads},
     }
 
     def finish(status: Status) -> VlaVerifyResult:
@@ -3802,7 +3831,7 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
     offline_candidate = dict(candidate)
     if litert and request.backend == "cpu":
         # As convert's parity runs: one thread on a CPU with SME2 or where that is unknown.
-        cpu = cpu_devices.runtime_cpu_threads(request.threads)
+        cpu = cpu_devices.runtime_cpu_threads(offline_threads["count"])
         key = "groot" if groot else "litert"
         offline_candidate[key] = {**candidate[key], "threads": cpu.used}
         said = cpu.limitation("the offline run's export")
@@ -3819,7 +3848,7 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
                 "episodes": episodes,
                 "tasks": tasks,
                 "seed": split.seed,
-                "threads": request.threads,
+                "threads": offline_threads["count"],
             },
             Path(tmp),
             "vla_offline",
@@ -3904,7 +3933,18 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
         "noise": "one tensor per sample, seeded by sha256('{seed}:{episode}:{frame}'), both sides",
         "device": report.get("device"),
         "dtype": report.get("dtype"),
-        "threads": report.get("threads"),
+        # The script's: torch's set_num_threads for the reference; for the candidate LiteRT's
+        # count as its runtime record gives it (one on a CPU with SME2), else ONNX Runtime's
+        # intra_op_num_threads, which the script sets to torch's. None for a candidate on the
+        # GPU or the NPU, where no CPU thread count governs the graph.
+        "threads": {
+            "reference": report.get("threads"),
+            "candidate": (
+                runtime.get("threads", report.get("threads"))
+                if runtime.get("accelerator", "cpu") == "cpu"
+                else None
+            ),
+        },
         "metadata_root": report.get("metadata_root"),
         "dataset": report.get("dataset"),
         "export_width": report.get("width"),

@@ -281,7 +281,7 @@ def test_the_decision_flags_default_to_two_hundred_rows_and_threads_left_to_the_
 
     assert (request.calibration, request.float_twin) == (None, None)
     # Not given: each path resolves it (decision and embedding: DEFAULT_THREADS, 4; a VLA
-    # export: every CPU of the machine).
+    # export: four offline, every CPU of the machine in closed loop).
     assert (request.engine_rows, request.threads) == (200, None)
 
 

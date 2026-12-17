@@ -291,7 +291,8 @@ class VerifyRequest:
     lora_rank: int | None = None
     engine_rows: int = DEFAULT_ENGINE_ROWS
     # None: not given. The decision and embedding paths read it as DEFAULT_THREADS; the VLA path
-    # as every CPU of the machine (`vla_verify.VlaVerifyRequest.threads`).
+    # as OFFLINE_THREADS offline and every CPU of the machine in closed loop
+    # (`vla_verify.run_threads`).
     threads: int | None = None
     # An embedding checkpoint (`tune --model google/embeddinggemma-2`) only. The
     # split the decider's examples are drawn from (`None`: train.jsonl beside

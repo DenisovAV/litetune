@@ -530,6 +530,16 @@ on the GPU and its first message failed.
   episodes included. `tune` has run once, LoRA and merged, as a check of the pipeline, from
   `lerobot/smolvla_libero`; a policy `tune` wrote has run in LIBERO only as a float policy,
   outside `verify`, and no converted file of one has a closed-loop cost.
+- **10 episodes per task, and what that resolves.** The closed loop runs 10 episodes per task,
+  as LeRobot's LIBERO protocol does: 400 per side when the dataset covers all four suites of 10
+  tasks, fewer when it covers fewer. The LIBERO evaluation scripts of openpi
+  (`examples/libero/main.py`) and OpenVLA (`experiments/robot/libero/run_libero_eval.py`)
+  default to 50 per task (`num_trials_per_task`, read on their `main` branches 2026-12-17). The
+  interval on the success drop is paired, ±1.96·√(discordant)/n over n episodes a side: its
+  width depends on how many episodes the two sides disagree on, not on the success rate. At 20
+  discordant episodes of 400 it is ±0.0219, so a measured drop smaller than 0.0219 either way
+  does not resolve; at 50 per task and the same share of discordant episodes (100 of 2,000) it
+  would be ±0.0098.
 - **The reference runs on the candidate's device class.** A candidate on the CPU (or an NPU) is
   compared with the float policy on the CPU, one on the GPU with the float policy on CUDA, and a
   cached reference from the other class is not reused. On SmolVLA the float policy succeeded in
