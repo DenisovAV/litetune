@@ -160,8 +160,11 @@ def write(artifact: Path, artifact_sha256: str, source: dict[str, Any]) -> Path:
 
     Through `write_owned_file`: a record cut short is one `twin_check` reads as showing
     nothing, and the rename leaves either the whole record or none. A `source.json` already
-    there is replaced only when it is this schema's record of this very file (the same sha256);
-    anything else raises `NotOurs` and is kept."""
+    there is replaced only when it is this schema's record of the artifact of this name: a
+    re-convert into the same folder writes a file with a new sha256 (every build stamps its
+    own), and the record of the file it replaced is ours to replace. A link there, or a file
+    without this schema or naming another artifact, raises `NotOurs` and is kept.
+    """
     path = artifact.parent / NAME
     record = {"schema": SCHEMA, "artifact": artifact.name, "sha256": artifact_sha256}
 
@@ -173,7 +176,7 @@ def write(artifact: Path, artifact_sha256: str, source: dict[str, Any]) -> Path:
         return (
             isinstance(found, dict)
             and found.get("schema") == SCHEMA
-            and found.get("sha256") == artifact_sha256
+            and found.get("artifact") == artifact.name
         )
 
     write_owned_file(path, json.dumps(record | {"source": source}, indent=2) + "\n", ours)

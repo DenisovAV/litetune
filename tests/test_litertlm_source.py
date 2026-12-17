@@ -403,3 +403,30 @@ def test_a_vocabulary_that_cannot_be_read_establishes_nothing(tmp_path):
     assert record["source"]["checkpoint_sha256"] is None
     assert "vocab_file" in record["source"]["problem"]
     assert twin_check(model, sha, str(base)).relation is Relation.NOT_SHOWN
+
+
+def test_re_converting_in_place_replaces_our_own_earlier_record(tmp_path):
+    """Each build of the same checkpoint has a new sha256; the record convert wrote for the
+    previous file at that name is ours, and is replaced, so the new file is attributed."""
+    base = _checkpoint(tmp_path / "base", b"base weights")
+    model, _ = _candidate(tmp_path, str(base))
+    model.write_bytes(b"converted again, another sha")
+    sha = hashlib.sha256(model.read_bytes()).hexdigest()
+
+    litertlm_source.write(model, sha, litertlm_source.describe(str(base)))
+
+    assert twin_check(model, sha, str(base)).relation is Relation.SAME
+    result = _verify(tmp_path, model, str(base))
+    assert result.status is Status.PASSED
+    assert result.manifest["attribution"]["conversion_cost"]["available"] is True
+
+
+def test_a_record_of_ours_for_another_artifact_name_is_kept(tmp_path):
+    model, sha = _candidate(tmp_path, "org/base", record=False)
+    existing = model.parent / litertlm_source.NAME
+    other = {"schema": litertlm_source.SCHEMA, "artifact": "other.litertlm", "sha256": "0" * 64}
+    existing.write_text(json.dumps(other), encoding="utf-8")
+
+    with pytest.raises(litertlm_source.NotOurs):
+        litertlm_source.write(model, sha, litertlm_source.describe("org/base"))
+    assert json.loads(existing.read_text(encoding="utf-8")) == other
