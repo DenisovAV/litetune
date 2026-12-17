@@ -492,5 +492,23 @@ def test_a_base_model_recorded_for_another_checkpoint_identifies_nothing(tmp_pat
         litertlm_source.describe(str(other)) | {"base_model": "google/gemma-3-270m-it"},
     )
 
-    assert litertlm_source.recorded_base_model(model, str(reference)) is None
+    found, why = litertlm_source.recorded_base_model(model, str(reference))
+    assert found is None and why
     assert _rules_for(model, reference) == "gemma3-text-unidentified"
+
+
+def test_why_a_recorded_identity_cannot_be_used_is_said(tmp_path):
+    from litetune.verify import _unidentified_reference
+
+    reference = _gemma3_text_checkpoint(tmp_path / "ref")
+    model, sha = _candidate(tmp_path, str(reference), record=False)
+    litertlm_source.write(model, sha, litertlm_source.describe(str(reference)))
+    request = VerifyRequest(model=model, reference=str(reference), data=Path("held.jsonl"))
+    note = _unidentified_reference(request)
+    assert note is not None and "records no --base-model" in note
+    litertlm_source.write(
+        model,
+        sha,
+        litertlm_source.describe(str(reference)) | {"base_model": "google/gemma-3-270m-it"},
+    )
+    assert _unidentified_reference(request) is None

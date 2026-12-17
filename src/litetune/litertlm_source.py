@@ -185,20 +185,26 @@ def read(candidate: Path, candidate_sha256: str | None) -> tuple[dict[str, Any] 
     return source, ""
 
 
-def recorded_base_model(candidate: Path, reference: str) -> str | None:
+def recorded_base_model(candidate: Path, reference: str) -> tuple[str | None, str]:
     """The `--base-model` `convert litertlm` was given for `candidate`, as the `source.json`
     beside it records it, when that record describes this very file and names `reference`
-    as the checkpoint it was converted from (`twin_check`); else None. A local checkpoint
-    whose config.json cannot say which family it is (`gemma3_text`) was identified by it."""
+    as the checkpoint it was converted from (`twin_check`); else None, and why. A local
+    checkpoint whose config.json cannot say which family it is (`gemma3_text`) was
+    identified by it."""
     try:
         sha = sha256_of(candidate)
-    except OSError:
-        return None
+    except OSError as exc:
+        return None, f"{candidate.name} could not be read to match its {NAME} ({exc})"
     check = twin_check(candidate, sha, reference)
     if check.relation is not Relation.SAME or check.source is None:
-        return None
+        return None, check.detail
     base = check.source.get("base_model")
-    return base if isinstance(base, str) and base else None
+    if not isinstance(base, str) or not base:
+        return None, (
+            f"the {NAME} beside {candidate.name} records no --base-model (convert was given "
+            "none, or an earlier litetune wrote it)"
+        )
+    return base, ""
 
 
 class Relation(str, Enum):

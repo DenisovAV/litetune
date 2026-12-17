@@ -790,6 +790,24 @@ def test_a_reference_convert_identified_by_base_model_is_measured(runs, tmp_path
     assert result.manifest["model_rules"]["family"] == "gemma-3-text"
 
 
+def test_a_reference_convert_did_not_identify_says_so_in_a_limitation(runs, tmp_path):
+    folder, reference = _folder(tmp_path, report=False), _unrecorded_reference(tmp_path)
+    pair = _pair(folder, reference, ["t10.<end_of_turn>"] * 3)
+    request = _request(tmp_path, model=folder, reference=reference)
+    result = run_verify(request, EventStream(echo_json=False), backends=pair)
+    assert result.manifest["model_rules"]["family"] == "gemma3-text-unidentified"
+    note = next(t for t in result.manifest["limitations"] if "says only `gemma3_text`" in t)
+    assert "the folder's convert.json cannot be used" in note
+
+
+def test_an_identified_reference_carries_no_such_limitation(runs, tmp_path):
+    folder, reference = _folder(tmp_path), _unrecorded_reference(tmp_path)
+    pair = _pair(folder, reference, ["t10.<end_of_turn>"] * 3)
+    request = _request(tmp_path, model=folder, reference=reference)
+    result = run_verify(request, EventStream(echo_json=False), backends=pair)
+    assert not any("says only `gemma3_text`" in t for t in result.manifest["limitations"])
+
+
 def test_a_reference_not_the_size_convert_was_given_is_still_refused(tmp_path):
     reference = _unrecorded_reference(tmp_path, hidden_size=1152, layers=26)
     result = run_verify(_request(tmp_path, reference=reference), EventStream())
