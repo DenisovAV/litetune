@@ -439,7 +439,14 @@ class ToolCall:
         args = obj.get("args") or {}
         if not isinstance(args, dict):
             raise ValueError(f"target 'args' must be an object, got {args!r}")
-        return cls(name=str(obj["name"]), args=args)
+        name = obj["name"]
+        if not isinstance(name, str):
+            # `str()` made `null` the tool "None" and `5` the tool "5".
+            raise ValueError(
+                "the target's 'name' must be a string, the tool's name; got "
+                f"{json.dumps(name, default=repr)}"
+            )
+        return cls(name=name, args=args)
 
     def as_dict(self) -> dict:
         """The call as a split records it: arguments with their types.
@@ -1663,7 +1670,17 @@ def score_parsed(targets: Sequence[ToolCall], parsed: Sequence[ToolCall | None])
     )
 
 
-def _reproduces_target(target: str, output: str) -> bool:
+def collapse_whitespace(text: str) -> str:
+    """Whitespace collapsed to single spaces and the ends stripped.
+
+    How `score_exact_text` compares an answer with its target, once trailing
+    terminators are off; `prepare` keys duplicate rows with it, so that two rows
+    this scorer cannot tell apart are kept on one side of a split.
+    """
+    return " ".join(text.split())
+
+
+def reproduces_target(target: str, output: str) -> bool:
     """One row of `score_exact_text`: did this generation reproduce this target?
 
     The two conditions that function describes, named: the answers agree once
@@ -1682,7 +1699,7 @@ def _reproduces_target(target: str, output: str) -> bool:
     """
     target_core, target_markers = _strip_terminators(target)
     output_core, output_markers = _strip_terminators(output)
-    same_answer = " ".join(target_core.split()) == " ".join(output_core.split())
+    same_answer = collapse_whitespace(target_core) == collapse_whitespace(output_core)
     # A subsequence, not a bag: order carries meaning here. `<eos></s>` and
     # `</s><eos>` are different endings, and a set or a `Counter` would call
     # them the same. A subsequence still forgives what the decoder inserts
@@ -1721,7 +1738,7 @@ def score_exact_text(targets: Sequence[Any], outputs: Sequence[str]) -> QualityM
     """
     n = _require_alignment(targets, outputs)
     correct = [
-        _reproduces_target(str(target), text) for target, text in zip(targets, outputs, strict=True)
+        reproduces_target(str(target), text) for target, text in zip(targets, outputs, strict=True)
     ]
     no_split = Unavailable(
         "exact-text scoring has no operation/argument split: the answer is one "

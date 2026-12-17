@@ -75,8 +75,8 @@ reused in silence. Either way the run records what it got: `device` and
 
 ### Python versions
 
-Python 3.13 runs `bundle`, and `prepare` without `--tokenizer`, everywhere;
-`tune`, and `prepare --tokenizer`, on Linux x86_64 only; and `convert litertlm` and
+Python 3.13 runs `bundle`, and `prepare` without `--tokenizer` or `--base-model`, everywhere;
+`tune`, and `prepare` with either, on Linux x86_64 only; and `convert litertlm` and
 `verify` of a `.litertlm` nowhere. Each stage builds its environment from the interpreter you
 launched: `torch==2.5.1` publishes its one cp313 wheel for manylinux x86_64,
 and `numpy==2.0.2`, pinned for `convert litertlm` and `verify` of a `.litertlm`, publishes
@@ -109,7 +109,8 @@ section in the export environment. Measured on macOS:
 | `verify` of a `.litertlm` | the runtime (`litert-lm`, `numpy`) for the candidate, and `tune`'s environment for the float reference | **~740 MB** for the two |
 | `tune` | `torch`, `transformers`, `peft` | 588 MB |
 | `convert litertlm` | the `litert-torch` export toolchain | **1.6 GB** |
-| `prepare`, and `bundle` of any other model | nothing | — |
+| `prepare` with `--tokenizer`, or with `--base-model` of a language model, whose tokenizer it then counts with | `tune`'s environment | as for `tune` |
+| `prepare` without either, and `bundle` of any other model | nothing | — |
 | `bundle` of a decision model or a LoRA file | the export environment | as for `convert litertlm` |
 | `towers` | the runtime environment alone, the candidate's half of `verify`'s | part of `verify`'s |
 | `convert onnx` | onnxruntime-genai and the builder's toolchain (`torch`, `transformers`, `onnx`) | not measured |

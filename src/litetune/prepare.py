@@ -123,10 +123,13 @@ from litetune.metrics import (
     ToolCall,
     Unavailable,
     call_format,
+    collapse_whitespace,
     json_depth,
     python_name,
     read_row_target,
     readable_name,
+    reproduces_target,
+    runtime_calls,
 )
 from litetune.models import (
     WireFormat,
@@ -166,7 +169,8 @@ HIGH_CARDINALITY_SHARE = 0.9
 
 # ... and this is what separates them. Below this share of values appearing
 # verbatim in their own prompt, a high-cardinality argument is being *invented*
-# rather than *quoted*, and exact match on it is unscoreable by construction.
+# rather than *quoted*, and exact match on it may not tell models apart -- a
+# heuristic, reported as a limitation (`_check_scoreability`).
 MIN_EXTRACTIVE_SHARE = 0.5
 
 # A base model already at or above this on a slice leaves no room to improve, so
@@ -180,12 +184,20 @@ NO_HEADROOM_ABOVE = 0.98
 # than two token counts that happen to be adjacent.
 SEQUENCE_OVERHEAD_TOKENS = 2
 
+# What a row's measured length is (`LengthStats.measures`).
+TRAINED_LENGTH = (
+    "the sequence tune trains: the prompt as its chat template renders it (verbatim for a "
+    "rendered prompt), the completion, and the ending tune appends"
+)
+UNRENDERED_LENGTH = "the bare prompt and completion, plus sequence_overhead_tokens"
+
 # Reading a tokenizer is metadata work, not model work; a tokenizer that has not
 # answered in ten minutes is an environment problem the training run will
 # surface again in a more expensive way.
 TOKEN_COUNT_TIMEOUT_S = 600
 
 LENGTH_CHECK = "every example fits the context window"
+ANSWERS_CHECK = "one answer per prompt"
 SPLIT_CHECK = "held-out split is usable"
 SCOREABILITY_CHECK = "arguments are scoreable"
 
@@ -1240,7 +1252,12 @@ def refuse_calls_without_declarations(rows: Sequence[Row], base_model: str) -> N
 
 
 def refuse_undeclared_tools(
-    rows: Sequence[Row], data: Path, declarations: Path, wire: str | None = None
+    rows: Sequence[Row],
+    data: Path,
+    declarations: Path,
+    wire: str | None = None,
+    *,
+    completions: bool = False,
 ) -> str:
     """Refuse a row whose target calls a tool the declarations do not offer.
 
@@ -1257,27 +1274,43 @@ def refuse_undeclared_tools(
     type or outside its enum would train a call that contradicts the contract
     the prompt shows the model.
 
-    Only a structured target is checked. A row that supplies its own completion
-    text is the caller saying what to train, and litetune does not parse it back
-    to second-guess which tool it names.
+    A structured target is checked. With `completions`, so is every call the
+    runtime would read in a completion the row gives (`metrics.runtime_calls`,
+    in `wire`'s format), because that completion is what `tune` trains: a
+    completion-only row calling an undeclared tool passed when only targets
+    were read. `prepare` asks for it where it knows the format.
     """
     parsed, digest = read_declarations(declarations, wire)
     offered = tool_names(parsed)
-    for row in rows:
-        if not isinstance(row.target, ToolCall):
-            continue
-        if row.target.name not in offered:
+
+    def check(row: Row, call: ToolCall, what: str) -> None:
+        if call.name not in offered:
             raise PrepareError(
-                f"{data}:{row.lineno}: the target calls {row.target.name!r}, which "
+                f"{data}:{row.lineno}: the {what} calls {call.name!r}, which "
                 f"{declarations} does not declare. It offers "
                 f"{', '.join(sorted(offered)) if offered else 'no tools at all'}"
             )
-        problem = argument_problem(parsed, row.target.name, row.target.raw)
+        problem = argument_problem(parsed, call.name, call.raw)
         if problem is not None:
             raise PrepareError(
-                f"{data}:{row.lineno}: the target {problem} in {declarations}. Training it "
+                f"{data}:{row.lineno}: the {what} {problem} in {declarations}. Training it "
                 "would teach a call that contradicts the declaration the prompt shows"
             )
+
+    for row in rows:
+        if isinstance(row.target, ToolCall):
+            check(row, row.target, "target")
+        if not completions or row.rendered:
+            continue
+        try:
+            read = runtime_calls(row.completion, wire, parsed)
+        except ValueError as exc:
+            raise PrepareError(
+                f"{data}:{row.lineno}: the calls in the completion could not be read against "
+                f"{declarations}: {exc}"
+            ) from exc
+        for call in read or ():
+            check(row, call, "completion")
     return digest
 
 
@@ -1345,19 +1378,43 @@ def read_objects(path: Path, images: bool = False) -> list[tuple[int, dict[str, 
         raise PrepareError(f"{path} is not UTF-8 ({exc}); save it as UTF-8") from exc
 
     objects: list[tuple[int, dict[str, Any]]] = []
-    for lineno, line in enumerate(text.splitlines(), start=1):
+    # A JSONL row ends at `\n` alone. `str.splitlines()` also ends one at U+2028,
+    # U+2029, U+0085 and five more, which JSON allows raw inside a string, so a
+    # valid row was cut in two and refused as invalid JSON. A `\r` before the
+    # `\n` is whitespace to the JSON reader.
+    for lineno, line in enumerate(text.split("\n"), start=1):
         if not line.strip():
             continue
         try:
             obj = json.loads(line)
         except json.JSONDecodeError as exc:
-            raise PrepareError(f"{path}:{lineno}: not valid JSON: {exc}") from exc
-        if isinstance(obj, dict) and "schema" in obj and (key := structured.repeated_key(line)):
+            hint = (
+                "; the line holds a carriage return, and rows end at a line feed: save the file "
+                "with LF or CRLF line endings"
+                if "\r" in line.rstrip("\r")
+                else ""
+            )
+            raise PrepareError(f"{path}:{lineno}: not valid JSON: {exc}{hint}") from exc
+        # Every row, not only one that gives a schema: Python's reader keeps the
+        # last of two values for a key, so a row with two targets trained one.
+        if isinstance(obj, dict) and (key := structured.repeated_key(line)):
             raise PrepareError(
                 f"{path}:{lineno}: the key {key!r} is given twice in one object. JSON leaves "
-                "which one counts to the reader (RFC 8259, 4), so the schema or the answer could "
-                "be another one to another reader"
+                "which one counts to the reader (RFC 8259, 4), so the prompt, the answer or the "
+                "schema could be another one to another reader"
             )
+        try:
+            # A `\ud800` escape alone decodes to a lone surrogate, which no
+            # UTF-8 encoder writes: the tokenizer's input and the split's bytes
+            # would both fail on it later, or carry it into a key nothing reads.
+            json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise PrepareError(
+                f"{path}:{lineno}: a string holds a lone UTF-16 surrogate "
+                f"({exc.object[exc.start : exc.end]!r}), half of a pair, which is no character "
+                "and has no UTF-8 spelling. Write the character itself, or both halves of its "
+                "escape"
+            ) from exc
         if not isinstance(obj, dict) or not ("prompt" in obj or (images and "image" in obj)):
             said = f"{path}:{lineno}: expected an object with a 'prompt' field"
             if images:
@@ -1365,10 +1422,147 @@ def read_objects(path: Path, images: bool = False) -> list[tuple[int, dict[str, 
             elif isinstance(obj, dict) and "image" in obj:
                 said += f"; a row with an 'image' and no 'prompt' is an image row, {IMAGE_ROWS_FOR}"
             raise PrepareError(said)
+        if "prompt" in obj:
+            _refuse_prompt(f"{path}:{lineno}", obj)
         objects.append((lineno, obj))
     if not objects:
         raise PrepareError(f"{path}: no examples")
     return objects
+
+
+def _refuse_prompt(where: str, obj: Mapping[str, Any]) -> None:
+    """A row's `prompt` is text, and text there is, unless a picture or a clip asks the question.
+
+    `str()` made `null`, `123` and `["a"]` into the prompts "None", "123" and
+    "['a']", and a model was trained on them.
+    """
+    prompt = obj["prompt"]
+    if not isinstance(prompt, str):
+        raise PrepareError(
+            f"{where}: the 'prompt' must be a string, the text the model is asked; got "
+            f"{json.dumps(prompt)[:80]}"
+        )
+    if not prompt.strip() and not (has_image(obj) or has_audio(obj)):
+        raise PrepareError(
+            f"{where}: the prompt is empty. A text row asks the model something; a row that "
+            "asks nothing trains an answer to no question"
+        )
+
+
+def _completion_problem(
+    target: ToolCall | str | StructuredTarget | None, completion: str
+) -> str | None:
+    """Why a completion the row gives is not its target's, or `None` when it is.
+
+    `tune` trains the completion and `verify` scores the target, so a row
+    whose two answers disagree trains one thing and is scored on another. A
+    string target is compared as the exact-text scorer compares an answer with
+    it (`metrics.reproduces_target`). A call is held to the least every format
+    shares: its completion names the tool, as a word. For a family whose
+    format litetune records, `tune`'s own check -- the runtime's reading of the
+    completion against the target -- runs too (`_refuse_what_tune_refuses`).
+    A schema row is compared before this (`_rows_from`).
+    """
+    if isinstance(target, str):
+        if reproduces_target(target, completion):
+            return None
+        return (
+            f"the 'completion' {completion[:80]!r} is not the 'target' {target[:80]!r}, compared "
+            "as the exact-text scorer compares them (whitespace collapsed). `tune` trains the "
+            "completion and `verify` scores the target; give one answer, or drop the "
+            "completion to have it written from the target"
+        )
+    if isinstance(target, ToolCall):
+        named = re.search(rf"(?<![\w.-]){re.escape(target.name)}(?![\w.-])", completion)
+        if named is not None:
+            return None
+        return (
+            f"the 'completion' {completion[:80]!r} does not name the target's tool "
+            f"{target.name!r}. `tune` trains the completion and `verify` scores the target's "
+            "call; drop the completion to have it written from the target"
+        )
+    return None
+
+
+def _refuse_disagreeing_answers(path: Path, rows: Sequence[Row], *, calls_read: bool) -> None:
+    """Refuse an empty string target, and a given completion that is not its row's target.
+
+    `calls_read` says `tune`'s own call check has read every call row's
+    completion against its target (`_refuse_what_tune_refuses`); the tool-name
+    test is then not asked again.
+    """
+    for row in rows:
+        if isinstance(row.target, str) and not row.target.strip():
+            # Scored exact-text, an empty answer is matched by a model that says
+            # nothing, and a completion beside it trains something else.
+            raise PrepareError(
+                f"{path}:{row.lineno}: the 'target' is empty. A string target is the answer "
+                "`verify` scores; give the answer, or leave the target out of a row that has none"
+            )
+        if row.rendered or (calls_read and isinstance(row.target, ToolCall)):
+            continue
+        problem = _completion_problem(row.target, row.completion)
+        if problem is not None:
+            raise PrepareError(f"{path}:{row.lineno}: {problem}")
+
+
+def _refuse_mixed_prompt_modes(rows: Sequence[Row]) -> None:
+    """Refuse prompts that mix rendered and bare text, as `tune` refuses them, in its words.
+
+    `prepare` takes no `--prompt-mode`, so this is `tune.decide_prompt_mode`
+    with none declared.
+    """
+    from litetune.tune import TuneError, decide_prompt_mode
+
+    try:
+        decide_prompt_mode([row.prompt for row in rows], None)
+    except TuneError as exc:
+        raise PrepareError(str(exc)) from exc
+
+
+def _refuse_what_tune_refuses(
+    request: PrepareRequest, base_model: str, mode: PromptMode, rows: Sequence[Row]
+) -> bool:
+    """Run `tune`'s checks of calls and tool channels on these rows, for `--base-model`.
+
+    The functions `tune` runs before it provisions anything
+    (`_refuse_calls_of_a_family_litetune_cannot_tell`,
+    `_refuse_calls_the_runtime_would_not_read`,
+    `_refuse_declarations_for_an_unrecorded_tool_channel`), on the rows this
+    stage is about to write: a split they refuse was written here and refused
+    there, on the machine rented to train it. Returns whether the call check
+    read the completions -- a family with a recorded format, `runtime_rendered`.
+    """
+    from litetune.tune import (
+        TuneError,
+        TuneRequest,
+        _refuse_calls_of_a_family_litetune_cannot_tell,
+        _refuse_calls_the_runtime_would_not_read,
+        _refuse_declarations_for_an_unrecorded_tool_channel,
+    )
+
+    try:
+        asked = TuneRequest(
+            model=base_model,
+            data=request.data,
+            output_dir=request.output_dir,
+            declarations=request.declarations,
+        )
+    except TuneError as exc:
+        raise PrepareError(str(exc)) from exc
+    for refusal in (
+        _refuse_calls_of_a_family_litetune_cannot_tell(asked, mode, rows),
+        _refuse_calls_the_runtime_would_not_read(asked, mode, rows),
+        _refuse_declarations_for_an_unrecorded_tool_channel(asked, mode),
+    ):
+        if refusal is not None:
+            raise PrepareError(f"`tune` would refuse this split: {refusal.detail}")
+    wire = wire_format_for(base_model)
+    if mode is not PromptMode.RUNTIME_RENDERED or not wire.known:
+        return False
+    # A `regex` format is read with readable declarations only; without them
+    # `tune` waits for its declarations check, and so does this.
+    return call_format(wire.name).syntax != "regex" or request.declarations is not None
 
 
 def _rows_from(
@@ -1398,6 +1592,12 @@ def _rows_from(
                 )
 
         completion = obj.get("completion")
+        if completion is not None and (not isinstance(completion, str) or not completion.strip()):
+            raise PrepareError(
+                f"{path}:{lineno}: the 'completion' is empty or not a string "
+                f"({json.dumps(completion)[:40]}): it is the text `tune` trains. Give it, or "
+                "leave it out of a row with a 'target' to have it written from the target"
+            )
         rendered = completion is None and target is not None
         if rendered:
             # A string target is already the text to supervise; a call has to be
@@ -1423,7 +1623,7 @@ def _rows_from(
         rows.append(
             Row(
                 lineno=lineno,
-                prompt=str(obj["prompt"]),
+                prompt=obj["prompt"],
                 completion=completion,
                 target=target,
                 rendered=rendered,
@@ -2448,14 +2648,86 @@ def split_grouped_by_key(
     )
 
 
+def content_key(row: Row) -> str:
+    """What makes two rows one example to a split: the prompt, and the picture or clip.
+
+    The prompt with its whitespace collapsed, as the exact-text scorer compares
+    text (`metrics.collapse_whitespace`): a row repeated with another space in
+    it is the same question to the model, and one copy trained on and the other
+    held out scores memory, not the task.
+    """
+    media = row.image.sha256 if row.image is not None else ""
+    if row.audio is not None:
+        media = row.audio.sha256
+    return f"{media}\x00{collapse_whitespace(row.prompt)}"
+
+
+def _answer_key(row: Row) -> str:
+    """A row's answer, for telling two rows of one prompt apart: its target, else its completion."""
+    target = row.target
+    if isinstance(target, ToolCall):
+        return "call:" + json.dumps(target.as_dict(), sort_keys=True)
+    if isinstance(target, StructuredTarget):
+        return "json:" + json.dumps(target.value, sort_keys=True)
+    if isinstance(target, str):
+        return "text:" + collapse_whitespace(target)
+    return "completion:" + collapse_whitespace(row.completion)
+
+
+@dataclass(frozen=True)
+class DuplicateProfile:
+    """Rows that are one example to the split (`content_key`), and the ones that disagree.
+
+    `rows` counts every row after the first of its prompt; `groups` the prompts
+    given more than once. `contradicting` holds, per prompt given labelled
+    answers that differ, the lines of its rows. Rows without a target -- a
+    completion and nothing to score it against -- are not contradictions when
+    their completions differ: nothing scores them against one answer.
+    """
+
+    rows: int
+    groups: int
+    contradicting: tuple[tuple[int, ...], ...] = ()
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "rows": self.rows,
+            "groups": self.groups,
+            "contradicting_groups": len(self.contradicting),
+            "contradicting_lines": [list(lines) for lines in self.contradicting[:20]],
+            "key": "the prompt with whitespace collapsed, and the picture or clip a row gives",
+        }
+
+
+def duplicate_profile(rows: Sequence[Row]) -> DuplicateProfile:
+    """Which rows repeat a prompt, and which of those give it two answers."""
+    by_key: dict[str, list[Row]] = {}
+    for row in rows:
+        by_key.setdefault(content_key(row), []).append(row)
+    repeated = [members for members in by_key.values() if len(members) > 1]
+    contradicting = tuple(
+        tuple(row.lineno for row in members)
+        for members in repeated
+        if any(row.target is not None for row in members)
+        and len({_answer_key(row) for row in members}) > 1
+    )
+    return DuplicateProfile(
+        rows=sum(len(members) - 1 for members in repeated),
+        groups=len(repeated),
+        contradicting=contradicting,
+    )
+
+
 def row_split_groups(rows: Sequence[Row], *, pictures: bool) -> list[str]:
     """One transitive split-group id per row.
 
-    Explicit `group` values join rows. In an image split, identical picture
+    Explicit `group` values join rows, and so do rows that are one example to
+    the split (`content_key`), whatever group each names: identical rows under
+    two group names went to both sides. In an image split, identical picture
     digests join rows too, including rows whose named groups differ, and so do
     identical clip digests in an audio split (`pictures` covers both: a row
-    carries one or the other). Rows joined by either relation therefore stay in
-    the same component.
+    carries one or the other). Rows joined by any of these relations therefore
+    stay in the same component.
     """
     parent = list(range(len(rows)))
 
@@ -2472,7 +2744,7 @@ def row_split_groups(rows: Sequence[Row], *, pictures: bool) -> list[str]:
 
     first: dict[tuple[str, str], int] = {}
     for i, row in enumerate(rows):
-        keys: list[tuple[str, str]] = []
+        keys: list[tuple[str, str]] = [("content", content_key(row))]
         if row.group is not None:
             keys.append(("group", row.group))
         if pictures and row.image is not None:
@@ -2535,6 +2807,10 @@ def main() -> int:
 
     kwargs = {"revision": spec["revision"]} if spec.get("revision") else {}
     tok = AutoTokenizer.from_pretrained(spec["model"], **kwargs)
+    if spec.get("sequences") is not None:
+        measured = sequences(tok, spec["sequences"])
+        Path(spec["out"]).write_text(json.dumps(measured), encoding="utf-8")
+        return 0
     if spec.get("specials"):
         found = [first_special(tok, text) for text in spec["texts"]]
         Path(spec["out"]).write_text(json.dumps({"specials": found}), encoding="utf-8")
@@ -2545,6 +2821,44 @@ def main() -> int:
         json.dumps({"counts": counts, "tokenizer": type(tok).__name__}), encoding="utf-8"
     )
     return 0
+
+
+def sequences(tok, job):
+    """Per row, the prompt's and the supervised tokens of the sequence `tune` trains.
+
+    `build_examples` is `tune`'s own (`tune.EXAMPLES_SOURCE`, pasted in ahead of
+    this script): the prompt rendered as training renders it, the completion,
+    and the ending the chat template writes after it. `runtime_rendered` with
+    no chat template is a sequence `tune` cannot build either, and is said as
+    `template: False` rather than counted some other way.
+    """
+    runtime_rendered = bool(job["runtime_rendered"])
+    if runtime_rendered and not getattr(tok, "chat_template", None):
+        return {"template": False, "counts": None}
+    tools, probe, note = job.get("tools"), job.get("call_probe"), None
+    try:
+        examples, _, _, ending = build_examples(
+            tok, job["rows"], 1 << 62, runtime_rendered, tools, probe
+        )
+    except ValueError as exc:
+        if probe is None:
+            raise
+        # `call_terminator`: the template does not end a call the way the
+        # family's calls are written. `tune` stops there; the rows are still
+        # measured, each call row with the text turn's ending.
+        note = str(exc)[:400]
+        examples, _, _, ending = build_examples(tok, job["rows"], 1 << 62, runtime_rendered, tools)
+    counts = [
+        [sum(1 for label in labels if label == IGNORE_INDEX),
+         sum(1 for label in labels if label != IGNORE_INDEX)]
+        for _, labels in examples
+    ]
+    return {
+        "template": True,
+        "counts": counts,
+        "terminator": ending["source"],
+        "call_ending_note": note,
+    }
 
 
 def special_ids(tok):
@@ -2572,6 +2886,19 @@ def first_special(tok, text):
 if __name__ == "__main__":
     sys.exit(main())
 '''
+
+
+def _token_count_script() -> str:
+    """`_TOKEN_COUNT_SCRIPT` with training's rendering and `build_examples` ahead of it.
+
+    `tune.EXAMPLES_SOURCE` and `prompt_mode.RENDERING_SOURCE`, the source
+    `tune`'s script and `convert`'s GPTQ step paste in too, so a length here is
+    the length of the sequence `tune` builds, not a second account of it.
+    """
+    from litetune.prompt_mode import RENDERING_SOURCE
+    from litetune.tune import EXAMPLES_SOURCE
+
+    return "\nIGNORE_INDEX = -100\n" + RENDERING_SOURCE + EXAMPLES_SOURCE + _TOKEN_COUNT_SCRIPT
 
 
 @dataclass
@@ -2624,7 +2951,42 @@ class HuggingFaceTokenCounter:
             )
         return [None if f is None else str(f) for f in found]
 
-    def _run(self, texts: Sequence[str], specials: bool) -> dict[str, Any]:
+    def count_sequences(
+        self,
+        records: Sequence[Mapping[str, Any]],
+        runtime_rendered: bool,
+        tools: list[Any] | None = None,
+        call_probe: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """The sequences `tune` trains on these split records (`sequences` in the script).
+
+        `{"template": False}` when the rows are `runtime_rendered` and the
+        tokenizer carries no chat template; otherwise `counts`, one
+        `[prompt_tokens, supervised_tokens]` per record, the supervised ones
+        ending with the terminator `tune` appends.
+        """
+        payload = self._run(
+            [],
+            specials=False,
+            sequences={
+                "rows": [dict(record) for record in records],
+                "runtime_rendered": runtime_rendered,
+                "tools": tools,
+                "call_probe": dict(call_probe) if call_probe is not None else None,
+            },
+        )
+        if payload.get("template") is not True:
+            return {"template": False, "counts": None}
+        counts = payload.get("counts")
+        if not isinstance(counts, list) or len(counts) != len(records):
+            raise TokenCountUnavailable(
+                f"the tokenizer returned no sequence lengths for {len(records)} rows"
+            )
+        return payload
+
+    def _run(
+        self, texts: Sequence[str], specials: bool, sequences: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         if self.auto_provision:
             try:
                 self.env.provision()
@@ -2637,7 +2999,7 @@ class HuggingFaceTokenCounter:
         with tempfile.TemporaryDirectory(prefix="litetune-tokens-") as tmp:
             work = Path(tmp)
             script = work / "count_tokens.py"
-            script.write_text(_TOKEN_COUNT_SCRIPT, encoding="utf-8")
+            script.write_text(_token_count_script(), encoding="utf-8")
             out = work / "counts.json"
             config = work / "config.json"
             config.write_text(
@@ -2648,6 +3010,7 @@ class HuggingFaceTokenCounter:
                         "texts": list(texts),
                         "specials": specials,
                         "add_special_tokens": self.special_tokens,
+                        "sequences": sequences,
                         "out": str(out),
                     }
                 ),
@@ -2724,6 +3087,14 @@ class LengthStats:
     # The embedding path's lengths (`measure_embedded_lengths`): one text per
     # row, no completion and nothing supervised in the LLM sense.
     embedded: bool = False
+    # What a row's length is: the sequence `tune` trains (`measure_trained_lengths`),
+    # or the bare prompt and completion plus `overhead`.
+    measures: str = UNRENDERED_LENGTH
+    overhead: int = SEQUENCE_OVERHEAD_TOKENS
+
+    @property
+    def trained_sequence(self) -> bool:
+        return self.measures == TRAINED_LENGTH
 
     @property
     def available(self) -> bool:
@@ -2761,7 +3132,8 @@ class LengthStats:
             "total_tokens": self.total,
             "expected_supervised_token_fraction": round(self.expected_supervised_fraction, 6),
             "over_length": [o.as_dict() for o in self.over_length],
-            "sequence_overhead_tokens": SEQUENCE_OVERHEAD_TOKENS,
+            "measures": self.measures,
+            "sequence_overhead_tokens": self.overhead,
         }
 
 
@@ -2812,6 +3184,80 @@ def measure_lengths(
         supervised_tokens=sum(completion_counts),
         total_tokens=sum(totals),
         over_length=over,
+    )
+
+
+def measure_trained_lengths(
+    rows: Sequence[Row],
+    counter: TokenCounter,
+    context_length: int,
+    runtime_rendered: bool,
+    tools: list[Any] | None = None,
+    call_probe: Mapping[str, str] | None = None,
+) -> tuple[LengthStats, list[str]]:
+    """The sequence `tune` trains for every row, and what this measurement could not do.
+
+    The counter's `count_sequences` builds it with `tune`'s own code
+    (`HuggingFaceTokenCounter.count_sequences`): the prompt through the
+    tokenizer's chat template where the prompts are bare, the completion, and
+    the ending the template writes after an answer -- 520 tokens for a row the
+    bare count put at 512. Where it cannot -- a counter without the method, a
+    tokenizer without a chat template -- the bare count plus
+    `SEQUENCE_OVERHEAD_TOKENS` is measured instead, and the returned
+    limitation says so with the margin the longest row leaves.
+    """
+    notes: list[str] = []
+    count = getattr(counter, "count_sequences", None)
+    answer: Mapping[str, Any] | None = None
+    if callable(count):
+        answer = count([row.as_record() for row in rows], runtime_rendered, tools, call_probe)
+    if answer is None or answer.get("template") is not True:
+        stats = measure_lengths(rows, counter, context_length)
+        why = (
+            f"the tokenizer {counter.describe().get('tokenizer', counter.name)!r} has no chat "
+            "template, so the template `tune` renders around each prompt was not counted"
+            if answer is not None
+            else f"the token counter {counter.name!r} does not render the chat template"
+        )
+        notes.append(
+            f"token lengths are the bare prompt and completion plus {SEQUENCE_OVERHEAD_TOKENS} "
+            f"tokens: {why}, so they undercount the sequence `tune` trains. The longest row is "
+            f"{stats.total['max']} tokens, a margin of {context_length - stats.total['max']} "
+            f"against the {context_length}-token window"
+        )
+        return stats, notes
+    pairs = [(int(p), int(c)) for p, c in answer["counts"]]
+    if len(pairs) != len(rows):
+        raise PrepareError(
+            f"the token counter returned {len(pairs)} sequence lengths for {len(rows)} rows; "
+            "the over-length check cannot be performed on a partial answer"
+        )
+    if answer.get("call_ending_note"):
+        notes.append(
+            "call rows were measured with the ending a text answer gets, because the chat "
+            f"template would not end a call: {answer['call_ending_note']}. `tune` refuses to "
+            "train such rows"
+        )
+    totals = [p + c for p, c in pairs]
+    return (
+        LengthStats(
+            n=len(rows),
+            context_length=context_length,
+            counter=counter.describe(),
+            prompt=_summary([p for p, _ in pairs]),
+            completion=_summary([c for _, c in pairs]),
+            total=_summary(totals),
+            supervised_tokens=sum(c for _, c in pairs),
+            total_tokens=sum(totals),
+            over_length=tuple(
+                OverLength(lineno=row.lineno, tokens=p + c, prompt_tokens=p, completion_tokens=c)
+                for row, (p, c) in zip(rows, pairs, strict=True)
+                if p + c > context_length
+            ),
+            measures=TRAINED_LENGTH,
+            overhead=0,
+        ),
+        notes,
     )
 
 
@@ -2872,9 +3318,18 @@ def is_extractive(value: str, prompt: str) -> bool:
     across a line break is still quoted. An empty value is not extractive: `""
     in prompt` is true for every prompt, and counting it would report an
     unscoreable argument as perfectly quoted.
+
+    A span of words, not of characters: where the value begins or ends with a
+    letter, digit or underscore, the prompt may not continue it with another.
+    As a substring, `00` was "quoted" from a ticket number made of digits, and
+    `art` from "start".
     """
     cleaned = _normalise(value)
-    return bool(cleaned) and cleaned in _normalise(prompt)
+    if not cleaned:
+        return False
+    before = r"(?<!\w)" if re.match(r"\w", cleaned) else ""
+    after = r"(?!\w)" if re.search(r"\w$", cleaned) else ""
+    return re.search(before + re.escape(cleaned) + after, _normalise(prompt)) is not None
 
 
 @dataclass(frozen=True)
@@ -2912,11 +3367,12 @@ class ArgumentProfile:
         return (
             f"{self.tool}.{self.argument} has {self.unique_values} distinct values in {self.n} "
             f"examples and only {self.extractive.value:.2f} of them appear verbatim in their own "
-            "prompt: the label is invented rather than quoted, so exact match on this argument is "
-            "unscoreable by construction and will read 0.00 for every model including the untuned "
-            "base. One measured dataset failed exactly this way (92 distinct values in 95 "
-            "examples); a comparable field with 2,270 distinct values in 2,276 examples scored "
-            "normally because it was always a literal span of the prompt"
+            "prompt: the label looks invented rather than quoted, and exact match on such an "
+            "argument may not be able to tell models apart. A heuristic, not a measurement: one "
+            "measured dataset of this shape (92 distinct values in 95 examples) read 0.00 for "
+            "every model including the untuned base, while a field with 2,270 distinct values in "
+            "2,276 examples scored normally because it was always a literal span of the prompt. "
+            "Exact match still scores a model that gives the right value as right"
         )
 
     def as_dict(self) -> dict[str, Any]:
@@ -3084,20 +3540,25 @@ class PrepareRequest:
         object.__setattr__(self, "data", Path(self.data))
         object.__setattr__(self, "output_dir", Path(self.output_dir))
         if self.context_length is not None and self.context_length < 1:
-            raise ValueError(f"context_length must be at least 1, got {self.context_length}")
+            raise PrepareError(f"context_length must be at least 1, got {self.context_length}")
         if not 0.0 < self.heldout_fraction < 1.0:
-            raise ValueError(
+            raise PrepareError(
                 f"heldout_fraction must be between 0 and 1 exclusive, got {self.heldout_fraction}"
             )
         if self.heldout_size is not None and self.heldout_size < 1:
-            raise ValueError(f"heldout_size must be at least 1, got {self.heldout_size}")
+            # A `PrepareError`, so the command line says so rather than print a
+            # traceback for `--heldout-size 0`.
+            raise PrepareError(
+                f"--heldout-size must be at least 1, got {self.heldout_size}: a split with no "
+                "held-out rows has nothing to measure on"
+            )
         if self.calibration_fraction is not None and not 0.0 < self.calibration_fraction < 1.0:
-            raise ValueError(
+            raise PrepareError(
                 "calibration_fraction must be between 0 and 1 exclusive, got "
                 f"{self.calibration_fraction}"
             )
         if self.calibration_size is not None and self.calibration_size < 1:
-            raise ValueError(f"calibration_size must be at least 1, got {self.calibration_size}")
+            raise PrepareError(f"calibration_size must be at least 1, got {self.calibration_size}")
 
     def as_dict(self) -> dict[str, Any]:
         # An image split has no window: it is not reported as one.
@@ -3173,6 +3634,8 @@ class PrepareResult:
     images: ImageStats | None = None
     # Gemma 4 splits of rows with an audio clip only: what the clips are.
     audio: AudioStats | None = None
+    # Rows that repeat a prompt (`duplicate_profile`), and those that disagree.
+    duplicates: DuplicateProfile = field(default_factory=lambda: DuplicateProfile(0, 0))
     # Caller-supplied split groups, before picture identity joins them.
     groups_used: bool = False
     groups_count: int = 0
@@ -3235,6 +3698,7 @@ class PrepareResult:
                 "split_seed": split_seed(self.content_sha256, self.request.seed),
                 "groups": {"used": self.groups_used, "count": self.groups_count},
             },
+            "duplicates": self.duplicates.as_dict(),
             "train": self.train.as_dict() if self.train else None,
             "heldout": self.heldout.as_dict() if self.heldout else None,
             "calibration": self.calibration.as_dict() if self.calibration else None,
@@ -3374,18 +3838,18 @@ def _check_scoreability(result: PrepareResult, rows: Sequence[Row], events: Even
                 observed=observed,
             )
     elif len(unscoreable) == len(result.arguments):
-        # Every argument invented rather than quoted: exact match has nothing
-        # left to measure on this dataset, and it will read 0.00 for the tuned
-        # model, the base model and every quantization recipe alike. That is not
-        # a gradient of quality with a caveat on it, it is no instrument at all,
-        # and it is the state the measured 92-distinct-values-in-95-examples
-        # dataset was in. Reported before a GPU is booked, which is the whole
-        # point of this stage running first.
-        scoreability = Check.failed(
+        # Every argument looks invented rather than quoted: the shape the
+        # measured 92-distinct-values-in-95-examples dataset had, which read
+        # 0.00 for every model. A shape is not a measurement, though: exact
+        # match scores a model that gives the right value as right, whatever
+        # the prompt quotes. So it is said before a GPU is booked, as a
+        # limitation, and the stage does not fail on it.
+        scoreability = Check.passed(
             SCOREABILITY_CHECK,
             f"all {len(result.arguments)} profiled argument(s) are high-cardinality and "
-            f"non-extractive ({', '.join(f'{a.tool}.{a.argument}' for a in unscoreable)}): exact "
-            "match cannot measure anything on this dataset and will read 0.00 for every model",
+            f"non-extractive ({', '.join(f'{a.tool}.{a.argument}' for a in unscoreable)}); a "
+            "heuristic, not a measurement: exact match on such arguments may not tell models "
+            "apart, which the limitations say",
             observed={"arguments": [a.as_dict() for a in unscoreable]},
         )
         for profile in unscoreable:
@@ -3400,8 +3864,8 @@ def _check_scoreability(result: PrepareResult, rows: Sequence[Row], events: Even
             SCOREABILITY_CHECK,
             f"{len(result.arguments) - len(unscoreable)} of {len(result.arguments)} arguments are "
             f"scoreable; {', '.join(f'{a.tool}.{a.argument}' for a in unscoreable)} "
-            "cannot be scored by exact match and will drag every model's argument accuracy down "
-            "by the same amount",
+            "look invented rather than quoted, and exact match on them may not tell models "
+            "apart (a heuristic, which the limitations say)",
             observed={
                 "scoreable": [f"{a.tool}.{a.argument}" for a in result.arguments if a.scoreable],
                 "unscoreable": [a.as_dict() for a in unscoreable],
@@ -3431,12 +3895,17 @@ def _check_lengths(
     events: EventStream,
     picture_tokens: int = 0,
     measured_already: LengthStats | None = None,
+    tools: list[Any] | None = None,
+    call_probe: Mapping[str, str] | None = None,
 ) -> Check:
     """Measure every row against `context_length`, and record the check on `result`.
 
     `picture_tokens` is added to every row: the most a row's picture becomes.
     `measured_already` is that measurement when it was taken before, and is
-    reported instead of a second one.
+    reported instead of a second one. A text row without media is measured as
+    the sequence `tune` trains (`measure_trained_lengths`), with `tools`, the
+    declarations its template renders, and `call_probe`, the call whose ending
+    the template is asked for.
     """
     embedding = request.base_model == EMBEDDING_MODEL
     measured: list[LengthStats] = []
@@ -3461,6 +3930,17 @@ def _check_lengths(
                 stats = measured_already
             elif embedding and decision is not None:
                 stats = measure_embedded_lengths(rows, decision.decision, request.tokens, window)
+            elif picture_tokens == 0:
+                stats, notes = measure_trained_lengths(
+                    rows,
+                    request.tokens,
+                    context_length,
+                    evidence is not PromptMode.PRERENDERED,
+                    tools,
+                    call_probe,
+                )
+                for note in notes:
+                    result.limitation(note)
             else:
                 stats = measure_lengths(rows, request.tokens, context_length, picture_tokens)
             measured.append(stats)
@@ -3505,6 +3985,7 @@ def _check_lengths(
         # declaration turn in front of them.
         if (
             declarations_sha256 is not None
+            and not result.lengths.trained_sequence
             and evidence is PromptMode.RUNTIME_RENDERED
             and request.base_model is not None
             and renders_declarations_for(request.base_model)[0]
@@ -3582,6 +4063,44 @@ def _note_moved_groups(result: PrepareResult, moved: Sequence[str]) -> None:
         )
 
 
+def _answers_check(profile: DuplicateProfile) -> Check:
+    """Whether every prompt given more than once is given one answer."""
+    observed = profile.as_dict()
+    if profile.contradicting:
+        named = "; ".join(
+            "lines " + ", ".join(str(n) for n in lines[:5]) for lines in profile.contradicting[:5]
+        )
+        more = len(profile.contradicting) - 5
+        return Check.failed(
+            ANSWERS_CHECK,
+            f"{len(profile.contradicting)} prompt(s) are given two or more different answers "
+            f"({named}{f' and {more} more' if more > 0 else ''}). The model is trained toward "
+            "each, and a held-out copy is scored against one of them. Give each prompt one "
+            "answer, or make the prompts say what tells the answers apart",
+            observed=observed,
+        )
+    return Check.passed(
+        ANSWERS_CHECK,
+        f"{profile.groups} prompt(s) are given more than once, each with one answer"
+        if profile.groups
+        else "no prompt is given twice",
+        observed=observed,
+    )
+
+
+def _note_repeated_prompt_sizes(
+    result: PrepareResult,
+    rows: Sequence[Row],
+    train: Sequence[Row],
+    heldout: Sequence[Row],
+    asked: int,
+) -> None:
+    """Say when rows that repeat a prompt make the held-out split another size."""
+    _note_supplied_group_sizes(
+        result, rows, train, (), heldout, asked, 0, why="rows that repeat a prompt"
+    )
+
+
 def _note_supplied_group_sizes(
     result: PrepareResult,
     rows: Sequence[Row],
@@ -3590,16 +4109,34 @@ def _note_supplied_group_sizes(
     heldout: Sequence[Row],
     asked_heldout: int,
     asked_calibration: int,
+    why: str = "rows in the same supplied group",
 ) -> None:
-    """Say when explicit text groups make either requested split another size."""
+    """Say when explicit text groups, or repeated prompts, make either split another size."""
     if (len(heldout), len(calibration)) != (asked_heldout, asked_calibration):
         result.limitation(
-            f"rows in the same supplied group are kept in one split, and {len(rows)} rows are "
+            f"{why} are kept in one split, and {len(rows)} rows are "
             f"available, so {len(heldout)} rows were held out, {len(calibration)} set aside for "
             f"calibration and {len(train)} kept for training, where {asked_heldout} and "
             f"{asked_calibration} were asked. Every interval on this split is computed at "
             f"n={len(heldout)}"
         )
+
+
+def _call_probe(base_model: str | None, evidence: PromptMode | None) -> dict[str, str] | None:
+    """The probe call `tune` asks the chat template to end, as `TuneRequest` builds it.
+
+    Only for a family with a recorded call format, `runtime_rendered`; without
+    a model there is no format to ask for, and a call row is measured with the
+    text turn's ending.
+    """
+    if base_model is None or evidence is not PromptMode.RUNTIME_RENDERED:
+        return None
+    wire = wire_format_for(base_model)
+    if not wire.known:
+        return None
+    from litetune.tune import CALL_PROBE_NAME
+
+    return {"name": CALL_PROBE_NAME, "text": render_call(ToolCall(CALL_PROBE_NAME, {}), wire.name)}
 
 
 def _context_length_for(request: PrepareRequest, image_mode: bool) -> int | None:
@@ -3781,6 +4318,9 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
                 "decisions: they give completions or targets, and no --questions was given"
             )
         rows = _rows_from(request.data, objects, wire)
+        # Before the media are located or opened: `tune` refuses such a split
+        # before training, and with these words.
+        _refuse_mixed_prompt_modes(rows)
         if llm_images:
             if prompt_evidence([row.prompt for row in rows]).mode is PromptMode.PRERENDERED:
                 raise PrepareError(
@@ -3823,13 +4363,27 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
     # has been written means the caller re-runs the stage to learn it.
     declarations_sha256 = None
     evidence = prompt_evidence([row.prompt for row in rows]).mode
+    tune_read_the_calls = False
+    if request.base_model is not None and not embedding and evidence is not None:
+        tune_read_the_calls = _refuse_what_tune_refuses(request, request.base_model, evidence, rows)
+    _refuse_disagreeing_answers(request.data, rows, calls_read=tune_read_the_calls)
+    # The format the calls in a completion are read in: the family's, else
+    # FunctionGemma's when no model was named, as the rows are rendered.
+    calls_wire = wire.name if wire is not None else None
+    # What the chat template renders ahead of a bare prompt, as `tune` hands it over.
+    tools = (
+        read_declarations(request.declarations, calls_wire)[0]
+        if request.declarations is not None
+        else None
+    )
     if request.declarations is not None:
         declarations_sha256 = recorded_digest(
             refuse_undeclared_tools(
                 rows,
                 request.data,
                 request.declarations,
-                wire_format_for(request.base_model).name if request.base_model else None,
+                calls_wire,
+                completions=wire is None or wire.known,
             ),
             request.declarations,
             evidence is PromptMode.PRERENDERED,
@@ -3850,9 +4404,23 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
         groups_used=any(row.group is not None for row in rows),
         groups_count=len({row.group for row in rows if row.group is not None}),
         structured_output=structured.one_schema(row.target for row in rows),
+        duplicates=duplicate_profile(rows),
     )
-    if wire is None and any(isinstance(row.target, ToolCall) for row in rows):
+    # Only where a call was rendered: a row that gives its completion is trained
+    # as written, in whatever format it is in.
+    if wire is None and any(isinstance(row.target, ToolCall) and row.rendered for row in rows):
         result.limitation(ASSUMED_WIRE_FORMAT)
+    if (
+        request.declarations is not None
+        and wire is not None
+        and not wire.known
+        and any(not row.rendered for row in rows)
+    ):
+        result.limitation(
+            f"the completions this file gives were not read against {request.declarations}: "
+            f"litetune records no call format for {request.base_model}, so it cannot read the "
+            "calls in them. Only the targets were checked against the declarations"
+        )
     if decision is not None:
         if embedding:
             result.limitation(EMBEDDING_CALIBRATION_UNUSED)
@@ -3911,6 +4479,8 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
             events,
             PICTURE_TOKENS if llm_images else CLIP_TOKENS if llm_audio else 0,
             lengths,
+            tools,
+            _call_probe(request.base_model, evidence),
         )
 
     # -- scoreability, before anyone pays for a GPU -------------------------
@@ -3939,12 +4509,40 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
                     "the slice cannot show a gain and should not be read as evidence of one"
                 )
 
+    # -- one answer per prompt ---------------------------------------------
+    answers_check = result.checks.add(_answers_check(result.duplicates))
+    events.check(answers_check)
+    if result.duplicates.rows:
+        result.limitation(
+            f"{result.duplicates.rows} row(s) repeat the prompt of an earlier row "
+            f"({result.duplicates.groups} prompt(s) given more than once, whitespace collapsed). "
+            "The rows of one prompt are kept in one split, so no held-out row asks what training "
+            "already answered; each copy still weighs as a row of its own in training"
+        )
+
     # -- the split ---------------------------------------------------------
     heldout_n = heldout_size_for(len(rows), request.heldout_fraction, request.heldout_size)
+    if request.heldout_size is None and heldout_n != round(len(rows) * request.heldout_fraction):
+        result.limitation(
+            f"--heldout-fraction {request.heldout_fraction} of {len(rows)} rows rounds to "
+            f"{round(len(rows) * request.heldout_fraction)}, and a split holds out at least one "
+            f"row and trains on at least one, so {heldout_n} were held out: a share of "
+            f"{heldout_n / len(rows):.2f}"
+        )
     # Rows split by picture report their sizes once, after the grouping
-    # (`_split_pictures`), which may move them again.
+    # (`_split_pictures`), which may move them again; so do rows that repeat
+    # a prompt (`content_key`).
     explicit_groups = result.groups_used
-    grouped = llm_images or llm_audio or image_stats is not None or explicit_groups
+    grouped = (
+        llm_images
+        or llm_audio
+        or image_stats is not None
+        or explicit_groups
+        or result.duplicates.rows > 0
+    )
+    # The rows each split group holds, when the split is by group: whether a
+    # failed split had only one.
+    split_groups: list[str] = []
     if request.heldout_size is not None and heldout_n != request.heldout_size and not grouped:
         # Silently handing back 99 when 500 was asked for is the shape of every
         # failure in this codebase's history: the caller reads their own number
@@ -3986,9 +4584,8 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
             noun="audio clip",
         )
     elif explicit_groups and image_stats is None and heldout_n >= 1:
-        grouped_rows = split_grouped_by_key(
-            rows, row_split_groups(rows, pictures=False), request.seed, heldout_n, 0
-        )
+        split_groups = row_split_groups(rows, pictures=False)
+        grouped_rows = split_grouped_by_key(rows, split_groups, request.seed, heldout_n, 0)
         halves = (grouped_rows[0], grouped_rows[2]) if grouped_rows is not None else None
         if decision is None and grouped_rows is not None:
             _note_moved_groups(result, grouped_rows[3])
@@ -4001,10 +4598,26 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
                 request.heldout_size if request.heldout_size is not None else heldout_n,
                 0,
             )
-    else:
+    elif image_stats is not None:
+        # EmbeddingGemma 2's image rows: split by picture once the calibration
+        # size is known, below.
         halves = (
             split_rows(rows, content_sha256, request.seed, heldout_n) if heldout_n >= 1 else None
         )
+    else:
+        # Rows that repeat a prompt are one group (`row_split_groups`); with
+        # none repeated every group is one row, and this is `split_rows`.
+        split_groups = row_split_groups(rows, pictures=False)
+        by_content = (
+            split_grouped(rows, split_groups, content_sha256, request.seed, heldout_n, 0)
+            if heldout_n >= 1
+            else None
+        )
+        halves = (by_content[0], by_content[2]) if by_content is not None else None
+        if decision is None and by_content is not None and result.duplicates.rows:
+            _note_repeated_prompt_sizes(
+                result, rows, by_content[0], by_content[2], request.heldout_size or heldout_n
+            )
     calibration_rows: list[Row] = []
     options_check = None
     if decision is not None and halves is not None:
@@ -4021,10 +4634,26 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
                 f"{calibration_n} were set aside"
             )
         if image_stats is None and not explicit_groups:
-            train_part, calibration_rows = split_calibration(
-                rows, content_sha256, request.seed, heldout_n, calibration_n
+            # As `split_calibration` does, by the same groups as the rows above.
+            by_content = split_grouped(
+                rows, split_groups, content_sha256, request.seed, heldout_n, calibration_n
             )
-            halves = (train_part, halves[1])
+            if by_content is None:
+                halves = None
+            else:
+                train_part, calibration_rows, heldout_part = by_content
+                halves = (train_part, heldout_part)
+                if result.duplicates.rows:
+                    _note_supplied_group_sizes(
+                        result,
+                        rows,
+                        train_part,
+                        calibration_rows,
+                        heldout_part,
+                        request.heldout_size if request.heldout_size is not None else heldout_n,
+                        calibration_n,
+                        why="rows that repeat a prompt",
+                    )
         elif image_stats is not None:
             halves, calibration_rows = _split_pictures(
                 result,
@@ -4038,7 +4667,7 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
             )
         else:
             grouped_rows = split_grouped_by_key(
-                rows, row_split_groups(rows, pictures=False), request.seed, heldout_n, calibration_n
+                rows, split_groups, request.seed, heldout_n, calibration_n
             )
             if grouped_rows is None:
                 halves = None
@@ -4088,14 +4717,31 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
         pictures = f" of {image_stats.files} picture(s)" if image_stats is not None else ""
         if audio_stats is not None:
             pictures = f" of {audio_stats.files} audio clip(s)"
+        unsplit = "cannot be split into a training set and a held-out set"
+        if len(rows) >= 2:
+            # Two rows or more give no split only when they are one group.
+            unsplit = (
+                "form only one group -- the rows of a supplied group, and rows that repeat a "
+                f"prompt, a picture or a clip, stay in one split -- so they {unsplit}"
+            )
         split_check = Check.failed(
             SPLIT_CHECK,
-            f"{len(rows)} row(s){pictures} cannot be split into a training set and a held-out "
-            "set; with no held-out data nothing downstream can be measured at all",
-            observed={"rows": len(rows)},
+            f"{len(rows)} row(s){pictures} {unsplit}; with no held-out data nothing downstream "
+            "can be measured at all",
+            observed={"rows": len(rows), "groups": len(set(split_groups)) or None},
         )
         result.checks.add(split_check)
         events.check(split_check)
+    elif answers_check.outcome is Outcome.FAILED:
+        # As for rows that do not fit: a split is the next stage's input, and
+        # one whose prompts carry two answers trains one and scores the other.
+        result.skipped.append(
+            SkippedCheck(
+                SPLIT_CHECK,
+                f"not reached: {ANSWERS_CHECK} did not pass, so no split was written. Give each "
+                "prompt it named one answer and run prepare again",
+            )
+        )
     elif length_check is not None and length_check.outcome is Outcome.FAILED:
         # Deliberate: no split is written when rows do not fit. Writing one
         # anyway would put the over-length rows into a file that the next stage
@@ -4195,6 +4841,19 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
                 str(decision.path), name="decision.json", content_hash=decision.decision.digest()
             )
 
+        if not embedding:
+            # No floor for a training split is measured in litetune, so this
+            # is a limitation, not a refusal; the one number to point at is
+            # `tune`'s default optimiser batch, which such a split does not fill.
+            from litetune.tune import TuneRequest
+
+            if result.train.n < TuneRequest.batch_size:
+                result.limitation(
+                    f"the training split has {result.train.n} row(s), fewer than one batch of "
+                    f"`tune`'s default --batch-size {TuneRequest.batch_size}, so each epoch is one "
+                    "optimiser step. litetune has measured no minimum training size, and nothing "
+                    "here says a split this small can teach the task"
+                )
         if result.heldout.n < request.min_heldout_examples:
             # A warning that travels with every number measured on this split,
             # not a refusal. See the module docstring: 0.172 at n=64 against

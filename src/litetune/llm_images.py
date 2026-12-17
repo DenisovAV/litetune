@@ -422,7 +422,8 @@ def split_media(
     path = Path(path)
     root = path.parent.resolve()
     objects: list[tuple[int, dict[str, Any]]] = []
-    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    # Rows end at `\n` alone, as `prepare` and `evaluate.load_split` read them.
+    for lineno, line in enumerate(path.read_text(encoding="utf-8").split("\n"), start=1):
         if not line.strip():
             continue
         try:

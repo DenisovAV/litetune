@@ -2,8 +2,11 @@
 
 One JSON object per line. Scoring rows need a `prompt` and a `target`; training
 rows add the `completion` text the model should produce, or let `prepare` derive
-it from the target. A row that gives a `schema` gives no completion of its own:
-`prepare` always writes it from the target.
+it from the target. A row that gives both is refused when they disagree: a string
+target must equal its completion once whitespace is collapsed, and a call's
+completion must name its tool (with `--base-model` of a family whose call format
+litetune records, it must read as exactly that call). A row that gives a `schema`
+gives no completion of its own: `prepare` always writes it from the target.
 
 **The shape of the row is how you declare the task.** An object target with a
 `name` is a tool call:
@@ -40,14 +43,20 @@ applies the model's own chat template, so it trains `runtime_rendered` — as do
 a tool call whose declarations the runtime renders, in
 [Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime). `tune`
 tells the two apart by the control tokens in the prompts, and refuses a file
-that mixes them unless you declare which one it is.
+that mixes them unless you declare which one it is; `prepare` refuses it too.
 
 `prepare` splits one raw file into `train.jsonl` and `heldout.jsonl`; it refuses
-malformed JSON and rows with no `prompt`. Text rows need `--context-length`. Given
-`--tokenizer` it also reports the token-length distribution, so a row too long
-for the sequence limit fails before you rent a GPU rather than after; without
-`--tokenizer` the split is written and `prepare` exits 4, could not check. It also
-profiles every tool call's arguments, to warn when exact match cannot measure them.
+malformed JSON, rows with no `prompt` or one that is not text, and a key given twice
+in one row. Text rows need `--context-length`. Given `--tokenizer`, or `--base-model`
+alone, whose tokenizer it then uses (another `--tokenizer` beside `--base-model` is
+refused), it measures every row as the sequence `tune` trains: the prompt through
+the tokenizer's chat template, the completion and the ending `tune` appends. A row
+too long for the sequence limit fails before you rent a GPU rather than after;
+without a tokenizer the split is written and `prepare` exits 4, could not check.
+With `--base-model` it also runs `tune`'s own checks of the calls and the tool
+channel, so a split `tune` would refuse is refused here. It also profiles every
+tool call's arguments, to warn, in the report's limitations, when exact match may
+not tell models apart.
 That check does not apply where every row's target is a string or a schema's JSON
 value: the report lists it as skipped, which says nothing else about the split, and
 a split that passes the rest ends `passed`. Calls with no arguments pass it. Where
@@ -62,7 +71,10 @@ The held-out rows — a fifth of the file by default, `--heldout-fraction` or
 `--heldout-size` to change it — are never trained on. Scoring a model on rows it was fitted to
 measures memorisation rather than whether it answers new inputs. The split is
 derived from the file's content hash, so re-running `prepare` puts the same rows
-on the same side.
+on the same side. Rows that repeat a prompt, whitespace collapsed as the exact-text
+scorer compares text, stay on one side, under any `group` they name; the report
+counts them under `duplicates`. A prompt given two different answers fails the
+stage, with the lines named, and no split is written.
 
 A robot policy's data is not JSONL: `prepare --data` takes a LeRobot dataset, a directory
 holding `meta/info.json` or a Hub id such as `lerobot/libero`, and writes `split.json`. The

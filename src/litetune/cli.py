@@ -733,7 +733,14 @@ def _add_prepare(sub) -> None:
     )
     prep.add_argument("--seed", type=int, default=0, help="split seed (with the file's content)")
     prep.add_argument("--heldout-fraction", type=float, default=0.2)
-    prep.add_argument("--heldout-size", type=int, help="exact number of held-out rows")
+    prep.add_argument(
+        "--heldout-size",
+        type=int,
+        help=(
+            "number of held-out rows; rows kept on one side (a group, a repeated prompt, a "
+            "picture) can make it another, which the report says"
+        ),
+    )
     prep.add_argument(
         "--calibration-fraction",
         type=float,
@@ -754,9 +761,12 @@ def _add_prepare(sub) -> None:
     prep.add_argument(
         "--tokenizer",
         help=(
-            "HF id whose tokenizer measures example lengths. Without it no example is measured "
-            "against the context window and that check reports could_not_check. Refused for "
-            "image rows, which have no text"
+            "HF id whose tokenizer measures example lengths, as the sequence tune trains: the "
+            "prompt through its chat template, the completion and the ending tune appends. "
+            "Defaults to --base-model's for a language model, and another one beside "
+            "--base-model is refused. "
+            "Without either no example is measured against the context window and that check "
+            "reports could_not_check. Refused for image rows, which have no text"
         ),
     )
     prep.add_argument("--tokenizer-revision", help="revision of --tokenizer")
@@ -766,7 +776,8 @@ def _add_prepare(sub) -> None:
         help=(
             "tool declarations JSON, the same file bundle takes. A row whose target names a "
             "tool the declarations do not offer is rejected, rather than teaching a call the "
-            "prompt never offers, and so is one whose arguments contradict its declaration. "
+            "prompt never offers, and so is one whose arguments contradict its declaration; "
+            "so is a call in a completion the row gives, where the call format is known. "
             "Without it no row is checked against a tool list"
         ),
     )
@@ -798,8 +809,9 @@ def _add_prepare(sub) -> None:
             "the model this split is for, resolved the way convert and bundle resolve it. It "
             "decides how a tool-call target is spelled: litetune records that per family and "
             "refuses a family whose calls it has never measured, rather than rendering "
-            "FunctionGemma's format for everyone. Not --tokenizer, which is declared as a "
-            "tokenizer. Without it a tool-call target is rendered in FunctionGemma's format, "
+            "FunctionGemma's format for everyone. Its tokenizer measures the rows unless "
+            "--tokenizer names the same model, and tune's checks of calls and tool channels "
+            "run here. Without it a tool-call target is rendered in FunctionGemma's format, "
             "and the report says that format was assumed. "
             "A row that gives a schema is spelled one way for every family"
         ),
@@ -1958,12 +1970,25 @@ def _token_counter(args: argparse.Namespace) -> HuggingFaceTokenCounter | None:
     pinned revision: TRAIN's transformers predates the model
     (`envs.EMBED_TRAIN`). A split for that model counted with another
     tokenizer would measure rows the model never sees, and is refused.
+
+    For any other `--base-model` the same holds: `tune` trains with the base's
+    own tokenizer, so another `--tokenizer` is refused, and none given takes the
+    base's. EmbeddingGemma 2 is the exception to the default: its image rows
+    take no tokenizer (`prepare.IMAGE_FLAGS_FOR_TEXT`).
     """
     if args.base_model == EMBEDDING_MODEL and args.tokenizer not in (None, EMBEDDING_MODEL):
         raise PrepareError(
             f"--tokenizer {args.tokenizer}: a split for {EMBEDDING_MODEL} is measured with its "
             "own tokenizer; pass that one, or none"
         )
+    if args.base_model is not None and args.tokenizer not in (None, args.base_model):
+        raise PrepareError(
+            f"--tokenizer {args.tokenizer} and --base-model {args.base_model}: `tune` trains "
+            "with the base model's own tokenizer, so lengths counted with another one are not "
+            "the lengths it trains. Leave out --tokenizer to count with the base's"
+        )
+    if args.tokenizer is None and args.base_model not in (None, EMBEDDING_MODEL):
+        return HuggingFaceTokenCounter(model=args.base_model, revision=args.tokenizer_revision)
     if args.tokenizer is None:
         return None
     if args.tokenizer != EMBEDDING_MODEL:

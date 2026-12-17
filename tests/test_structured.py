@@ -1472,10 +1472,12 @@ def test_a_repeated_key_in_a_schema_row_is_refused(tmp_path, write_split, reader
         read_rows(path) if reader == "prepare" else load_split(path)
 
 
-def test_a_repeated_key_outside_a_schema_row_reads_as_before(tmp_path):
+def test_a_repeated_key_outside_a_schema_row_is_refused_too(tmp_path):
+    """It read as the last value, and a row with two targets trained one (CLI audit, 13)."""
     path = tmp_path / "rows.jsonl"
     path.write_text('{"prompt": "p", "target": "a", "target": "b"}\n', encoding="utf-8")
-    assert read_rows(path)[0].target == "b"
+    with pytest.raises(PrepareError, match="the key 'target' is given twice"):
+        read_rows(path)
 
 
 def test_a_schema_field_that_is_not_a_json_schema_says_how_to_keep_it():
