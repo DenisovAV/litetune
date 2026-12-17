@@ -11,7 +11,7 @@ Newest first. Full notes for each release are on
 - `tune`, `verify` of a decision and GPTQ calibration read JSONL rows ending at a line feed only, so a row holding U+2028, U+2029 or U+0085 is read whole and a bare carriage return is not a row end (#TBD).
 - `tune --epochs` rounds a part of an epoch up to whole optimiser steps, at least one, and records the steps it trained (#TBD).
 - `tune`'s masking check compares the masked positions with the prompt's tokens, so a long-generation split that masked its prompt passes (#TBD).
-- `tune` refuses an `--output-dir` holding another run's `model/`, `adapter/` or `metrics.json`, or a local base inside its `model/`, and leaves that run's `tune.json` as it was; `--resume` refuses a `model/` or `adapter/` that holds files rather than remove them (#TBD).
+- `tune` refuses an `--output-dir` holding a `model/`, `adapter/` or `metrics.json` it did not record, or a local base inside its `model/`, and leaves that directory's `tune.json` as it was; a run again in its own directory replaces what it recorded there, and a `--resume` after the parent was killed accepts that run's own snapshots (#TBD).
 - `tune` from a local base whose family `convert` cannot name says so and how to fix it (#TBD).
 - `tune --method full` refuses `--lora-rank`, `--lora-alpha`, `--lora-dropout` and `--adapter-targets` (#TBD).
 - `tune` says "training completed" only on a run that trained, ends a run whose training failed as failed rather than could not check, and refuses a prompt that is not a string, naming its line (#TBD).

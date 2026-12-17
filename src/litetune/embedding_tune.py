@@ -2486,24 +2486,7 @@ def write_report(result: EmbeddingTuneResult, path: Path | None = None) -> Path:
     """`tune.json`, written for a run that did not finish too."""
     # A NaN or infinite number, which `json.dumps` writes as no JSON, as a string.
     text = jsonfile.dumps(result.as_dict(), indent=2, default=str).encode("utf-8")
-    if path is not None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(text)
-        return path
-    # Into the output directory the run claimed, through `owned`, and recorded.
-    out = result.request.output_dir
-    if result.run_id is None:
-        raise owned.OwnedPathError(f"{out} is not this run's, so its report is not written there")
-    owned.write_marker(out, result.run_id)
-    target = out / "tune.json"
-    OWNED["write_owned"](out, target, text)
-    owned.record_outputs(out, WRITTEN_NAMES)
-    return target
-
-
-# ---------------------------------------------------------------------------
-# The stage
-# ---------------------------------------------------------------------------
+    return owned.write_report(result.request.output_dir, WRITTEN_NAMES, result.run_id, text, path)
 
 
 def _read_split(path: Path, decision: Decision, what: str) -> list[LabelledText]:
@@ -3021,6 +3004,15 @@ def _run_embedding_tune(
     workspace = request.output_dir
     OWNED["make_owned_dir"](workspace, workspace)
     owned.write_marker(workspace, run_id)
+    # A rerun replaces the model and metrics an earlier run recorded here rather
+    # than saving over them file by file; the image cache is kept, keyed by what
+    # it holds. Anything unrecorded was refused when the directory was claimed.
+    replaced = owned.remove_recorded(workspace, WRITTEN_NAMES, ("model", "embed_metrics.json"))
+    if replaced:
+        result.limitations.append(
+            f"replaced the outputs an earlier run recorded in {workspace} ({len(replaced)} "
+            "entries under model/ and embed_metrics.json)"
+        )
     if checked_tasks:
         script = workspace / MULTITASK_IMAGE_SCRIPT_NAME
         source = _EMBED_IMAGE_MULTITASK_SCRIPT

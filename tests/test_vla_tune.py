@@ -953,16 +953,28 @@ def recorded(out: Path) -> Path:
     return out
 
 
-def test_an_existing_run_directory_is_refused(toolchain, split, tmp_path):
+def test_an_earlier_runs_recorded_run_directory_is_replaced(toolchain, split, tmp_path):
     (tmp_path / "tuned" / "lerobot").mkdir(parents=True)
+    (tmp_path / "tuned" / "lerobot" / "earlier.txt").write_text("earlier", encoding="utf-8")
     recorded(tmp_path / "tuned")
-    _refused(toolchain, _request(split, tmp_path), "LeRobot's run directory")
+
+    result = run_vla_tune(_request(split, tmp_path))
+
+    assert toolchain.specs
+    assert not (tmp_path / "tuned" / "lerobot" / "earlier.txt").exists()
+    assert any("replaced the outputs an earlier run recorded" in t for t in result.limitations)
 
 
-def test_an_existing_policy_directory_is_refused(toolchain, split, tmp_path):
+def test_an_earlier_runs_recorded_policy_directory_is_replaced(toolchain, split, tmp_path):
     (tmp_path / "tuned" / "policy").mkdir(parents=True)
+    (tmp_path / "tuned" / "policy" / "earlier.txt").write_text("earlier", encoding="utf-8")
     recorded(tmp_path / "tuned")
-    _refused(toolchain, _request(split, tmp_path), "the policy directory")
+
+    result = run_vla_tune(_request(split, tmp_path))
+
+    assert toolchain.specs
+    assert not (tmp_path / "tuned" / "policy" / "earlier.txt").exists()
+    assert any("replaced the outputs an earlier run recorded" in t for t in result.limitations)
 
 
 @pytest.mark.parametrize(
@@ -1372,3 +1384,17 @@ def test_a_second_run_into_a_directory_the_first_recorded_is_let_in(toolchain, s
     second = run_vla_tune(_request(split, tmp_path))
 
     assert second.run_id == first.run_id
+
+
+def test_a_report_path_inside_an_unclaimed_directory_is_refused(split, tmp_path):
+    from litetune.checks import CheckSet
+    from litetune.vla_tune import VlaTuneResult
+    from litetune.vla_tune import write_report as write
+
+    out = tmp_path / "tuned"
+    out.mkdir()
+    result = VlaTuneResult(request=_request(split, tmp_path), checks=CheckSet(name="t"))
+
+    with pytest.raises(OSError, match="is not this run's"):
+        write(result, out / "report.json")
+    assert list(out.iterdir()) == []

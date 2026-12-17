@@ -230,6 +230,7 @@ class FakeTrainer:
                 # As the script records it: taken by a CPU retry after mps ran
                 # out of memory.
                 cpu_after_mps_oom=config.get("mps_out_of_memory") is not None,
+                recorded=False,
             )
 
         finished = self.returncode >= 0
@@ -306,10 +307,13 @@ def leave_checkpoint(
     steps: int = 10,
     epoch_index: int | None = None,
     cpu_after_mps_oom: bool = False,
+    recorded: bool = True,
 ) -> Path:
     """A checkpoint in the training script's layout: a snapshot, and `LATEST` naming it.
 
-    In a directory a run claimed, as only such a directory can hold one."""
+    In a directory a run claimed, as only such a directory can hold one, and
+    recorded there, unless `recorded` is False: as the script leaves it, which
+    records nothing itself."""
     claim(root.parent)
     snapshot = root / f"step-{step:08d}"
     snapshot.mkdir(parents=True, exist_ok=True)
@@ -321,7 +325,8 @@ def leave_checkpoint(
     for name in ("weights.pt", "optimiser.pt", "rng.pt"):
         (snapshot / name).write_bytes(name.encode())
     (root / "LATEST").write_text(snapshot.name, encoding="utf-8")
-    record(root.parent)
+    if recorded:
+        record(root.parent)
     return snapshot
 
 
@@ -8810,28 +8815,21 @@ def test_an_output_dir_holding_another_runs_outputs_is_refused(
     assert (target if left.endswith(".json") else target / "config.json").read_text() == "{}"
 
 
-def test_a_resume_refuses_a_model_it_cannot_prove_the_stopped_attempt_wrote(
-    trainer, request_for, monkeypatch
-):
+def test_a_resume_replaces_a_model_the_record_vouches_for(trainer, request_for):
     # The stopped attempt left files in model/ (forced here: the script saves
-    # only as it finishes). Nothing says they are its, so nothing is removed.
+    # only as it finishes), and its parent recorded them as it ended.
     trainer.returncode = -9
     trainer.write_model = True
     trainer.checkpoint_step = 3
     stopped = run_tune(request_for())
     assert stopped.outcome is Outcome.UNCHECKED
-    left = stopped.request.model_dir / "config.json"
-    assert left.is_file()
-    before = len(_training_calls(trainer))
+    assert (stopped.request.model_dir / "config.json").is_file()
+    trainer.returncode = 0
 
     resumed = run_tune(request_for(resume=True))
 
-    refused = check_named(resumed, OUTPUT_DIR_CHECK)
-    assert refused.outcome is Outcome.UNCHECKED
-    assert str(stopped.request.model_dir) in refused.detail
-    assert "does not remove" in refused.detail
-    assert left.is_file()
-    assert len(_training_calls(trainer)) == before
+    assert resumed.ok
+    assert any("replaced the outputs an earlier run recorded" in t for t in resumed.limitations)
 
 
 def test_a_local_base_whose_family_cannot_be_told_says_how_to_record_it(
@@ -9349,3 +9347,70 @@ def test_a_parent_that_is_a_file_is_not_written_through(tmp_path):
     assert owned["link_below"](root, root / "model" / "config.json") == root / "model"
     with pytest.raises(owned["OwnedPathError"], match="not a directory on the way"):
         owned["write_owned"](root, root / "model" / "config.json", b"x")
+
+
+class _ParentKilled(BaseException):
+    """The parent process ending while its script trains: a kill, a power cut."""
+
+
+def test_a_run_whose_parent_was_killed_after_a_snapshot_resumes(trainer, request_for, monkeypatch):
+    def kill_the_parent_after_a_snapshot(stage, args, timeout=3600, **kwargs):
+        if FakeTrainer.is_probe(args):
+            return trainer.probe_result(args)
+        trainer._train(args)
+        raise _ParentKilled
+
+    # The script writes its metrics as it finishes, so a run stopped mid-way has none.
+    trainer.returncode = -9
+    trainer.write_metrics = False
+    trainer.checkpoint_step = 3
+    monkeypatch.setattr(envs.StageEnv, "run", kill_the_parent_after_a_snapshot)
+    with pytest.raises(_ParentKilled):
+        run_tune(request_for())
+    request = request_for()
+    marker = json.loads((request.output_dir / OWNER_MARKER).read_text(encoding="utf-8"))
+    assert not any(key.startswith("checkpoint") for key in [*marker["files"], *marker["dirs"]])
+    monkeypatch.setattr(envs.StageEnv, "run", trainer)
+    trainer.returncode = 0
+    trainer.write_metrics = True
+
+    resumed = run_tune(request_for(resume=True))
+
+    assert resumed.ok, [c.detail for c in resumed.checks.checks if c.outcome is not Outcome.PASSED]
+    assert check_named(resumed, RESUME_CHECK).outcome is Outcome.PASSED
+
+
+def test_a_completed_run_is_run_again_in_its_own_directory(trainer, request_for):
+    first = run_tune(request_for())
+    assert first.ok
+    write_report(first)
+
+    again = run_tune(request_for())
+
+    assert again.ok
+    assert again.run_id == first.run_id
+    assert any("replaced the outputs an earlier run recorded" in t for t in again.limitations)
+
+
+def test_a_report_path_is_written_through_owned_wherever_it_points(trainer, request_for, tmp_path):
+    out = tmp_path / "tuned"
+    out.mkdir()
+    (out / "notes.txt").write_text("theirs", encoding="utf-8")
+    refused = run_tune(request_for(output_dir=out))
+    assert refused.run_id is None
+
+    # Inside an output directory the run did not claim: not written there.
+    with pytest.raises(OSError, match="is not this run's"):
+        write_report(refused, out / "elsewhere.json")
+    assert sorted(p.name for p in out.iterdir()) == ["notes.txt"]
+
+    # Outside it: never through a link at the path.
+    target = tmp_path / "theirs.json"
+    target.write_text("theirs", encoding="utf-8")
+    (tmp_path / "report.json").symlink_to(target)
+    with pytest.raises(OSError, match="symlink"):
+        write_report(refused, tmp_path / "report.json")
+    assert target.read_text(encoding="utf-8") == "theirs"
+
+    written = write_report(refused, tmp_path / "reports" / "tune.json")
+    assert json.loads(written.read_text(encoding="utf-8"))["run_id"] is None

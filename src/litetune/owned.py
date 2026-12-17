@@ -26,7 +26,7 @@ import re
 import stat
 import tempfile
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -265,15 +265,20 @@ def write_marker(out: Path, run_id: str) -> None:
     write_record(out, {"run_id": run_id, "written_by": "litetune tune", "dirs": [], "files": {}})
 
 
-def unrecorded(out: Path, names: Sequence[str]) -> list[Path]:
+def unrecorded(
+    out: Path, names: Sequence[str], also: Callable[[Path], bool] | None = None
+) -> list[Path]:
     """The entries under `names` the record does not vouch for: a symlink, a
     directory it does not list, a file it does not list or whose sha256 differs,
-    or anything that is neither."""
+    or anything that is neither. `also` vouches for more: what a run that was
+    stopped before it could record them leaves, checked by the caller's own rule."""
     record = read_record(out, names)
     files, dirs = record["files"], set(record["dirs"])
     left: list[Path] = []
     for path in written_entries(out, names):
         rel = path.relative_to(out).as_posix()
+        if also is not None and not path.is_symlink() and also(path):
+            continue
         if path.is_symlink():
             left.append(path)
         elif path.is_dir():
@@ -301,7 +306,66 @@ def record_outputs(out: Path, names: Sequence[str]) -> None:
     write_record(out, {**record, "dirs": dirs, "files": files})
 
 
-def claim(out: Path, names: Sequence[str], resume: bool = False) -> tuple[str | None, str | None]:
+def remove_recorded(out: Path, names: Sequence[str], tops: Sequence[str]) -> list[Path]:
+    """Remove what the record lists under the top-level names `tops`, so a rerun
+    replaces an earlier run's outputs rather than mixing with them. Each file is
+    checked again right before it goes -- a regular file, no link on the way, the
+    recorded sha256 -- and a directory goes only once it is empty. Raises
+    `OwnedPathError` at the first entry that fails, with what went before it gone."""
+    record = read_record(out, names)
+    removed: list[Path] = []
+    for rel, digest in sorted(record["files"].items()):
+        if rel.split("/")[0] not in tops:
+            continue
+        path = out / rel
+        if not os.path.lexists(path):
+            continue
+        OWNED["check_owned"](out, path)
+        if not path.is_file() or hash_file(path) != digest:
+            raise OwnedPathError(f"{path} is not what {MARKER} records; it is not removed")
+        path.unlink()
+        removed.append(path)
+    for rel in sorted(record["dirs"], key=lambda r: r.count("/"), reverse=True):
+        if rel.split("/")[0] not in tops:
+            continue
+        path = out / rel
+        if not os.path.lexists(path):
+            continue
+        OWNED["check_owned"](out, path)
+        if path.is_dir() and not any(path.iterdir()):
+            path.rmdir()
+            removed.append(path)
+    return removed
+
+
+def write_report(
+    out: Path, names: Sequence[str], run_id: str | None, text: bytes, path: Path | None = None
+) -> Path:
+    """Write a run's report: to `path`, or `out/tune.json`, always through `write_owned`.
+
+    Inside `out` only for a run that claimed it (`run_id`), and recorded there;
+    anywhere else, beside the file it replaces and never through a link at it.
+    """
+    target = Path(path) if path is not None else out / "tune.json"
+    inside = os.path.abspath(target).startswith(os.path.abspath(out) + os.sep)
+    if inside:
+        if run_id is None:
+            raise OwnedPathError(f"{out} is not this run's, so its report is not written there")
+        write_marker(out, run_id)
+        OWNED["write_owned"](out, target, text)
+        record_outputs(out, names)
+    else:
+        OWNED["make_owned_dir"](target.parent, target.parent)
+        OWNED["write_owned"](target.parent, target, text)
+    return target
+
+
+def claim(
+    out: Path,
+    names: Sequence[str],
+    resume: bool = False,
+    also: Callable[[str], Callable[[Path], bool]] | None = None,
+) -> tuple[str | None, str | None]:
     """The run id `out` is this run's under, and `None`; or `None` and why not.
 
     New or empty: a new id, whose marker is written with the run's first file
@@ -323,7 +387,7 @@ def claim(out: Path, names: Sequence[str], resume: bool = False) -> tuple[str | 
                 run_id = None
             if not isinstance(run_id, str) or not run_id:
                 return None, f"{marker} names no run id; litetune did not write it"
-            left = unrecorded(out, names)
+            left = unrecorded(out, names, also(run_id) if also is not None else None)
             if left:
                 shown = ", ".join(str(p) for p in left[:5])
                 more = f" and {len(left) - 5} more" if len(left) > 5 else ""

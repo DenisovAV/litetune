@@ -995,10 +995,9 @@ def _add_tune(sub) -> None:
             "checkpoint whose run differs in anything that decides training (model and what it "
             "resolved to, revision, method, device, dtype, hyperparameters, prompt mode, "
             "declarations or decision, split, litetune version, training script) is refused, "
-            "naming each difference. Without it a checkpoint there is refused, not overwritten, "
-            "and so is another run's model/, adapter/ or metrics.json. A run writes only into an "
-            "--output-dir that is new, empty, or one an earlier tune marked as its own. LLM "
-            "runs only"
+            "naming each difference. Without it a checkpoint there is refused, not overwritten. "
+            "A run writes only into an --output-dir that is new, empty, or one an earlier tune "
+            "marked as its own, and replaces the outputs that tune recorded there. LLM runs only"
         ),
     )
     # None, resolved per path: the LLM and embedding paths take `TuneRequest.timeout_s`, the VLA

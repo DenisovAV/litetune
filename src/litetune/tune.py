@@ -46,7 +46,7 @@ import os
 import re
 import subprocess
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypeVar
@@ -4643,10 +4643,48 @@ def _claim_output_dir(request: TuneRequest) -> tuple[str | None, Check | None]:
             "--output-dir, or train from a copy of the base kept elsewhere",
             model=request.model,
         )
-    run_id, why = owned.claim(out, _WRITTEN_NAMES, resume=request.resume)
+    run_id, why = owned.claim(
+        out,
+        _WRITTEN_NAMES,
+        resume=request.resume,
+        also=(lambda run_id: _left_by_a_stopped_run(out, run_id)) if request.resume else None,
+    )
     if why is not None:
         return refused(why)
     return run_id, None
+
+
+def _left_by_a_stopped_run(out: Path, run_id: str) -> Callable[[Path], bool]:
+    """What a run of `run_id` writes while it trains, before its parent can record it,
+    vouched for by the snapshot rule (`own_snapshot`) rather than the record: so a
+    run whose parent was killed after a snapshot can be resumed. The checkpoint
+    directory, its complete snapshots of this run and their files, its pointer, what
+    a kill while writing a snapshot leaves (never removed), and the progress file the
+    script appends to. Nothing else: a model or metrics the record does not list
+    still refuse the resume."""
+    checkpoint = out / CHECKPOINT_DIR_NAME
+
+    def vouched(path: Path) -> bool:
+        if path == checkpoint:
+            return path.is_dir()
+        if path == out / PROGRESS_FILE_NAME:
+            return path.is_file()
+        if path.parent == checkpoint:
+            if path.name == _OWNED["OWN_POINTER"]:
+                return bool(_OWNED["own_pointer"](path))
+            if bool(_OWNED["own_snapshot"](path, run_id)):
+                return True
+            # A kill while a snapshot or the pointer was written; left in place.
+            return (path.name.startswith(".litetune-") and path.is_file()) or (
+                ".partial-" in path.name and path.is_dir()
+            )
+        if path.parent.parent == checkpoint:
+            return bool(_OWNED["own_snapshot"](path.parent, run_id)) or (
+                ".partial-" in path.parent.name and path.is_file()
+            )
+        return False
+
+    return vouched
 
 
 def _write_marker(request: TuneRequest, run_id: str) -> None:
@@ -4655,66 +4693,6 @@ def _write_marker(request: TuneRequest, run_id: str) -> None:
 
 def _record_outputs(out: Path) -> None:
     owned.record_outputs(out, _WRITTEN_NAMES)
-
-
-def _outputs_refusal(request: TuneRequest) -> Check | None:
-    """Whether the output directory already holds what a run writes: `None` when it does not.
-
-    An empty `model/` or `adapter/` -- a directory made ready for the run, or a
-    link to one on another disk -- holds no run's output and is not refused.
-    On a `--resume` a `metrics.json` is the stopped attempt's and is replaced,
-    but a `model/` or `adapter/` that holds anything is refused too: nothing
-    proves the stopped attempt wrote it, and litetune removes nothing it cannot
-    prove is its own. Nothing here deletes or follows a link into a deletion.
-    """
-    names = ("model", "adapter") if request.resume else RUN_OUTPUTS
-    inside = _base_inside_outputs(request)
-    if inside is not None:
-        return Check.unchecked(
-            OUTPUT_DIR_CHECK,
-            f"training was not attempted: --model {request.model} is inside {inside}, where this "
-            "run writes its own outputs, so training would write over the base it trains from. "
-            "Pass another --output-dir, or train from a copy of the base kept elsewhere",
-            observed={"output_dir": str(request.output_dir), "model": request.model},
-        )
-
-    def holds(path: Path) -> bool:
-        if path.is_dir():
-            return _directory_is_populated(path)
-        return path.exists() or path.is_symlink()
-
-    try:
-        left = [request.output_dir / name for name in names if holds(request.output_dir / name)]
-    except OSError as exc:
-        return Check.unchecked(
-            OUTPUT_DIR_CHECK,
-            f"training was not attempted: what {request.output_dir} holds could not be read "
-            f"({type(exc).__name__}: {exc})",
-            observed={"output_dir": str(request.output_dir)},
-        )
-    if not left:
-        return None
-    if request.resume:
-        said = (
-            f"training was not attempted: {', '.join(str(p) for p in left)} hold files, which a "
-            "run writes only as it finishes, so litetune cannot tell they are the stopped "
-            "attempt's and does not remove them. A resumed run that failed would leave them "
-            f"under its report. Move them out of {request.output_dir}, then run the same command "
-            f"with {RESUME_FLAG} again"
-        )
-    else:
-        said = (
-            f"training was not attempted: {', '.join(str(p) for p in left)} already in "
-            f"{request.output_dir}, from another run. This run would write its own beside them, "
-            "and a run that failed would leave them there under its report, read as its own. "
-            "Pass another --output-dir, or move them out; a run that stopped is continued with "
-            f"{RESUME_FLAG}"
-        )
-    return Check.unchecked(
-        OUTPUT_DIR_CHECK,
-        said,
-        observed={"output_dir": str(request.output_dir), "present": [str(p) for p in left]},
-    )
 
 
 def _base_inside_outputs(request: TuneRequest) -> Path | None:
@@ -4986,11 +4964,6 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
     checkpoint_refusal = _checkpoint_refusal(request)
     if checkpoint_refusal is not None:
         return _refused(result, events, checkpoint_refusal)
-    # Before the split is read, so no ending of this run, a refusal included,
-    # sits beside another run's model, adapter or metrics, which would read as
-    # this run's outputs.
-    if (outputs_refusal := _outputs_refusal(request)) is not None:
-        return _refused(result, events, outputs_refusal)
 
     # -- is there a split, and which convention does it train? -------------
     # Before the environment, so a refusal costs nothing: provisioning installs
@@ -5827,6 +5800,17 @@ def _train(
         _OWNED["make_owned_dir"](workspace, workspace)
         if result.run_id is not None:
             _write_marker(request, result.run_id)
+            # A rerun replaces what an earlier run recorded here rather than
+            # mixing with it (`owned.remove_recorded`); anything unrecorded was
+            # refused when the directory was claimed.
+            replaced = owned.remove_recorded(
+                workspace, _WRITTEN_NAMES, ("model", "adapter", "metrics.json")
+            )
+            if replaced:
+                result.limitation(
+                    f"replaced the outputs an earlier run recorded in {workspace} "
+                    f"({len(replaced)} entries under model/, adapter/ and metrics.json)"
+                )
         _OWNED["write_owned"](workspace, script, _TRAIN_SCRIPT.encode("utf-8"))
         # A previous attempt's progress records removed, or None -- no
         # progress for this run -- where they cannot be; never a reason not to
@@ -5853,6 +5837,10 @@ def _train(
         # A previous attempt's metrics in place would be read as this attempt's,
         # the same way `export` refuses to inherit a stale artifact by mtime.
         _OWNED["unlink_owned"](workspace, metrics_out)
+        # Recorded before the script runs, so a parent killed while it trains
+        # leaves these on the record (`_left_by_a_stopped_run` vouches for the rest).
+        if result.run_id is not None:
+            _record_outputs(workspace)
     except OSError as exc:
         logger.exception("could not write the training run's files into %s", workspace)
         _refused(
@@ -6319,21 +6307,8 @@ def _merge_check(request: TuneRequest, result: TuneResult, events: EventStream) 
 
 
 def write_report(result: TuneResult, path: Path | None = None) -> Path:
-    """Persist the training report. Written for a failed run too."""
+    """Persist the training report. Written for a failed run too, through `owned`:
+    into the output directory only as the run that claimed it."""
     # A loss or a rate can be NaN or infinite, which `json.dumps` writes as no JSON.
     text = jsonfile.dumps(result.as_dict(), indent=2, default=str).encode("utf-8")
-    if path is not None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(text)
-        return path
-    # Into the output directory only as the run that claimed it, and never
-    # through a link there (`_claim_output_dir`, `write_owned`).
-    if result.run_id is None:
-        raise _OWNED["OwnedPathError"](
-            f"{result.request.output_dir} is not this run's, so its report is not written there"
-        )
-    target = result.request.output_dir / "tune.json"
-    _write_marker(result.request, result.run_id)
-    _OWNED["write_owned"](result.request.output_dir, target, text)
-    _record_outputs(result.request.output_dir)
-    return target
+    return owned.write_report(result.request.output_dir, _WRITTEN_NAMES, result.run_id, text, path)

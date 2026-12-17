@@ -361,11 +361,13 @@ checkpoint whose run differs in anything that decides training (model and what
 it resolved to, revision, method, device, dtype, hyperparameters, prompt mode,
 declarations or decision, split, litetune version, training script), and names
 each difference; without `--resume`, a checkpoint in the output directory is
-refused rather than overwritten, and so is another run's `model/`, `adapter/` or
-`metrics.json`. A `--resume` refuses a `model/` or `adapter/` that holds files,
-which litetune cannot tell are the stopped attempt's, rather than remove them.
-A finished run removes its own snapshots from the checkpoint directory, and the
-directory if that empties it.
+refused rather than overwritten. A run again into the same output directory
+replaces what the earlier run recorded there (below) -- its `model/`,
+`adapter/` and `metrics.json` -- and so does a `--resume`. A `--resume` after
+the parent process itself was killed also accepts the checkpoint snapshots of
+the same run that the record does not list yet: complete, no links, and naming
+the run in their manifest. A finished run removes its own snapshots from the
+checkpoint directory, and the directory if that empties it.
 
 `tune` writes only into an `--output-dir` that is new or empty, or one an earlier
 `tune` wrote into, which it marks with a `.litetune-tune-run` file naming a run

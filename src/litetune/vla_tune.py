@@ -920,21 +920,9 @@ class VlaTuneResult:
 
 def write_report(result: VlaTuneResult, path: Path | None = None) -> Path:
     """`tune.json`, written for a run that did not finish too."""
-    # LeRobot's logged loss can be NaN, which `json.dumps` writes as no JSON.
+    # A NaN or infinite number, which `json.dumps` writes as no JSON, as a string.
     text = jsonfile.dumps(result.as_dict(), indent=2, default=str).encode("utf-8")
-    if path is not None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(text)
-        return path
-    # Into the output directory the run claimed, through `owned`, and recorded.
-    out = result.request.output_dir
-    if result.run_id is None:
-        raise owned.OwnedPathError(f"{out} is not this run's, so its report is not written there")
-    owned.write_marker(out, result.run_id)
-    target = out / "tune.json"
-    OWNED["write_owned"](out, target, text)
-    owned.record_outputs(out, WRITTEN_NAMES)
-    return target
+    return owned.write_report(result.request.output_dir, WRITTEN_NAMES, result.run_id, text, path)
 
 
 def summarise(result: VlaTuneResult) -> list[str]:
@@ -1053,16 +1041,8 @@ def _read_request(request: VlaTuneRequest) -> tuple[VlaSplit, int]:
                 f"trains {POLICY_TYPE!r} and {GROOT!r}"
             )
     # `read_split` has refused a split without the digests tune re-checks (`_check_digests`).
-    for existing, what in (
-        (request.run_dir, "LeRobot's run directory"),
-        (request.policy_dir, "the policy directory"),
-    ):
-        if existing.exists():
-            raise VlaTuneError(
-                f"{existing} exists ({what} of an earlier run); LeRobot does not train into an "
-                "existing run directory and litetune does not overwrite a policy. Give another "
-                "--output-dir, or remove it"
-            )
+    # An earlier run's run directory and policy, which the record vouches for
+    # (`owned.claim`), are replaced before this run writes (`_run`).
     return split, train_frames
 
 
@@ -1355,6 +1335,27 @@ def _run(
     workspace = request.output_dir
     OWNED["make_owned_dir"](workspace, workspace)
     owned.write_marker(workspace, run_id)
+    # A rerun replaces what an earlier run recorded here: LeRobot does not
+    # train into an existing run directory, and a policy is not overwritten
+    # file by file. Anything unrecorded was refused when the directory was claimed.
+    replaced = owned.remove_recorded(
+        workspace, WRITTEN_NAMES, (RUN_DIR_NAME, POLICY_DIR_NAME, RECORD_NAME, RESULT_NAME)
+    )
+    if replaced:
+        result.limitation(
+            f"replaced the outputs an earlier run recorded in {workspace} ({len(replaced)} "
+            f"entries under {RUN_DIR_NAME}/, {POLICY_DIR_NAME}/ and {RECORD_NAME})"
+        )
+    for existing, what in (
+        (request.run_dir, "LeRobot's run directory"),
+        (request.policy_dir, "the policy directory"),
+    ):
+        if existing.exists():
+            raise VlaTuneError(
+                f"{existing} is still there after the earlier run's recorded files were "
+                f"removed ({what}); LeRobot does not train into an existing run directory and "
+                "litetune does not overwrite a policy. Give another --output-dir"
+            )
     script = workspace / SCRIPT_NAME
     OWNED["write_owned"](workspace, script, _VLA_TRAIN_SCRIPT.encode("utf-8"))
     result_out = workspace / RESULT_NAME

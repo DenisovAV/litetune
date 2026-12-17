@@ -1158,3 +1158,31 @@ def test_nothing_planted_in_the_output_directory_is_written_through_or_deleted(
     assert planting.tree(target) == before
     assert planting.left_alone(planted, kind)
     assert toolchain.calls == []
+
+
+def test_a_rerun_replaces_the_model_an_earlier_run_recorded(toolchain, split, tmp_path):
+    out = tmp_path / "tuned"
+    (out / "model").mkdir(parents=True)
+    (out / "model" / "earlier.bin").write_bytes(b"earlier")
+    recorded(out)
+
+    result = run_embedding_tune(_request(split, tmp_path))
+
+    assert not (out / "model" / "earlier.bin").exists()
+    assert any("replaced the outputs an earlier run recorded" in t for t in result.limitations)
+
+
+def test_a_report_path_inside_an_unclaimed_directory_is_refused(split, tmp_path):
+    from litetune.checks import CheckSet
+    from litetune.embedding_tune import EmbeddingTuneResult
+    from litetune.embedding_tune import write_report as write
+
+    out = tmp_path / "unclaimed"
+    out.mkdir()
+    result = EmbeddingTuneResult(
+        request=_request(split, tmp_path, output_dir=out), checks=CheckSet(name="t")
+    )
+
+    with pytest.raises(OSError, match="is not this run's"):
+        write(result, out / "report.json")
+    assert list(out.iterdir()) == []
