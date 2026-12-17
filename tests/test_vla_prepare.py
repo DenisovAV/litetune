@@ -506,7 +506,11 @@ def test_an_episode_table_that_disagrees_with_info_json_is_refused(run, tmp_path
 def test_a_dataset_of_single_episode_tasks_cannot_be_split(run, tmp_path):
     run.episodes = _episodes({"a": 1, "b": 1, "c": 1})
     result = run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=tmp_path / "o"))
-    assert _checks(result)["vla episode split"] == "could_not_check"
+    # Failed, as text prepare's unsplittable rows are: the dataset was read, and
+    # what it holds is the answer. "Could not check" would send the user to
+    # run it again.
+    assert _checks(result)["vla episode split"] == "failed"
+    assert result.outcome is Outcome.FAILED
     assert "every one of the 3 task(s) has a single episode" in _last(result)
     assert not (tmp_path / "o" / "split.json").exists()
 

@@ -1660,6 +1660,11 @@ def verify_decision(
             harness=True,
         )
 
+    # A gate that failed outranks a check that could not run, as everywhere
+    # (`checks.worst`). A failed harness check outranks the gate: the only one that
+    # can sit beside a gate's result is the float twin's, which runs the same
+    # option scoring on the unconverted model, and when it disagrees with the
+    # reference the runtime's scores the gate read are not established either.
     if state.harness_failed:
         return finish("failed_harness")
     if state.gate_failed:

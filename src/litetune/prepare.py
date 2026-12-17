@@ -4052,10 +4052,8 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
         # only once its training environment is provisioned.
         #
         # Recorded as *skipped* rather than as an UNCHECKED check, following
-        # `liveness.liveness_tier`. An unchecked item makes the whole CheckSet
-        # `could not check`, which would bury a measured failure -- rows that do
-        # not fit -- under "we could not tell". The check was never in scope;
-        # that is a different statement from "it could not be performed".
+        # `liveness.liveness_tier`. The check was never in scope; that is a
+        # different statement from "it could not be performed".
         result.skipped.append(
             SkippedCheck(
                 SPLIT_CHECK,

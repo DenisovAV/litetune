@@ -11,7 +11,8 @@ and whatever training did, and the verdict is the exit code
 ([Exit codes](reference.md#exit-codes)). Point it at a different checkpoint — an
 untuned base, say — and pass `--reference-role untuned_base`, and both the
 training gain and the conversion cost come back unavailable, because one number
-cannot separate two effects.
+cannot separate two effects. A `--max-conversion-cost` with that role is refused
+before either model runs (exit 4): there is no cost for it to gate.
 
 When the converted model scores worse than its float twin and the 95 % interval of
 that difference excludes zero, the summary says so on the line under the status,

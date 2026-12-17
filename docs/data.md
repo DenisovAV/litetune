@@ -44,7 +44,8 @@ that mixes them unless you declare which one it is.
 malformed JSON and rows with no `prompt`. Text rows need `--context-length`. Given
 `--tokenizer` it also reports the token-length distribution, so a row too long
 for the sequence limit fails before you rent a GPU rather than after; without
-`--tokenizer` the split is written and `prepare` exits 4, could not check.
+`--tokenizer` the split is written and `prepare` exits 4, could not check (1 when
+another check failed).
 
 `convert onnx` takes only a checkpoint trained on bare prompts (`runtime_rendered`): a
 prompt that already carries the model's turn markers trains `prerendered`, and that

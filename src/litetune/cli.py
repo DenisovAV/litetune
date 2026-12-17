@@ -44,7 +44,7 @@ from litetune.bundle import (
     build_bundle,
     versions_from,
 )
-from litetune.checks import Outcome
+from litetune.checks import Outcome, worst
 from litetune.decision_verify import (
     DEFAULT_ENGINE_ROWS,
     DEFAULT_THREADS,
@@ -2599,8 +2599,9 @@ def _convert_lora(args: argparse.Namespace) -> int:
         ]
         lines += [f"    limitation: {text}" for text in r.get("limitations", ())]
     _report({"bases": records}, lambda: lines, args.json)
-    worst = max(outcomes, key=lambda o: OUTCOME_EXIT_CODES[o])
-    return OUTCOME_EXIT_CODES[worst]
+    # Not the highest exit code: that put "could not check" (4) above a recipe
+    # that was measured and failed (1).
+    return OUTCOME_EXIT_CODES[worst(outcomes)]
 
 
 def _convert_onnx(args: argparse.Namespace) -> int:

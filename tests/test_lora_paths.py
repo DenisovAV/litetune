@@ -1360,6 +1360,42 @@ def test_lora_slots_hands_every_recipe_its_request(tmp_path, monkeypatch, capsys
     assert all(r.timeout_s == 77 and r.auto_provision is False for r in requests)
 
 
+def test_lora_slots_exits_failed_when_one_recipe_failed_and_another_could_not_check(
+    tmp_path, monkeypatch, capsys
+):
+    """A measured failure in one recipe is not hidden by another that could not be checked."""
+    outcomes = iter(
+        [Check.failed("export", "the section is wrong"), Check.unchecked("export", "killed")]
+    )
+
+    def fake_export(request, events=None):
+        checks = CheckSet(name="lora-base")
+        checks.add(next(outcomes))
+        return LoraBaseResult(request=request, checks=checks, record={})
+
+    monkeypatch.setattr("litetune.cli.export_lora_base", fake_export)
+
+    code = main(
+        [
+            "convert",
+            "litertlm",
+            "--model",
+            "google/gemma-3-270m",
+            "--lora-slots",
+            "8",
+            "--recipe",
+            "none",
+            "--recipe",
+            "dynamic_wi8_afp32",
+            "--no-provision",
+            "--output-dir",
+            str(tmp_path),
+        ]
+    )
+
+    assert code == 1, capsys.readouterr().err
+
+
 def test_tune_adapter_delivery_with_a_full_fine_tune_is_refused(tmp_path, capsys):
     data = tmp_path / "train.jsonl"
     data.write_text("", encoding="utf-8")

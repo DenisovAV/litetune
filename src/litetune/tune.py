@@ -893,6 +893,10 @@ REFUSED_EXIT = 3
 # What the script prints, at the start of a line on stderr, when a
 # checkpoint could not be written and it trains on without them.
 CHECKPOINTS_STOPPED_MARKER = "litetune-checkpoints-stopped: "
+# What the script prints, at the start of a line on stderr, when it stops on a
+# fault of the run's own data or settings (`RunRefused`): the one non-zero exit
+# the parent reads as a failed run rather than as unperformed.
+RUN_REFUSED_MARKER = "litetune-run-refused: "
 # Config keys that say where files go, what the parent observed about the
 # machine, or how the checkpoint is kept, not what is trained: a resumed run
 # may differ in these. The data is compared by its digest instead of its
@@ -1197,6 +1201,14 @@ def _tail(text: str, limit: int = _DETAIL_TAIL) -> str:
 # sequences training saw. Uses `render_prompt` and `IGNORE_INDEX` from its host script.
 EXAMPLES_SOURCE = r'''
 
+class RunRefused(ValueError):
+    """A fault of this run's data or settings, raised on purpose by this script.
+
+    The training script ends on one with `RUN_REFUSED_MARKER`, which the parent
+    reads as a failed run; any other error, unnamed, is read as unperformed.
+    A `ValueError`, so a host that catches those still does.
+    """
+
 def turn_terminator(tok, runtime_rendered, template=None):
     """The token ids the serving convention puts after the model's answer.
 
@@ -1281,6 +1293,8 @@ def call_terminator(tok, runtime_rendered, probe):
     """
     if not runtime_rendered or not probe:
         return None
+    import jinja2
+
     try:
         rendered = tok.apply_chat_template(
             [{"role": "user", "content": "x"},
@@ -1288,13 +1302,17 @@ def call_terminator(tok, runtime_rendered, probe):
                  {"type": "function", "function": {"name": probe["name"], "arguments": {}}}]}],
             tokenize=False, add_generation_prompt=False,
         )
-    except Exception as exc:  # noqa: BLE001 - reported, and training stops
-        raise ValueError(
+    except (jinja2.exceptions.TemplateError, ValueError) as exc:
+        # What a template refuses with: its own `raise_exception` raises a jinja2
+        # TemplateError, and transformers raises ValueError for a tokenizer with
+        # no chat template. Anything else -- out of memory, a defect in the
+        # tokenizer -- is not about the template, and is not a refusal.
+        raise RunRefused(
             "the chat template could not render a tool call, so there is no ending to train a "
             f"call with: {type(exc).__name__}: {exc}"[:400]
         ) from exc
     if probe["text"] not in rendered:
-        raise ValueError(
+        raise RunRefused(
             "the chat template renders a tool call differently from the completions this run "
             f"trains: prepare wrote {probe['text']!r}, and the template rendered "
             f"{rendered[-200:]!r}. Training on the first teaches a call the runtime would not read"
@@ -1302,7 +1320,7 @@ def call_terminator(tok, runtime_rendered, probe):
     tail = rendered.split(probe["text"])[-1]
     ids = tok(tail, add_special_tokens=False)["input_ids"]
     if not ids:
-        raise ValueError(
+        raise RunRefused(
             "the chat template puts nothing after a tool call, so a trained call would never stop"
         )
     return {"ids": list(ids), "source": "chat_template_call", "text": tok.decode(ids)}
@@ -1332,7 +1350,7 @@ def build_examples(tok, rows, max_seq_length, runtime_rendered, tools=None, call
             # Never truncate. Cutting the sequence removes the end of the
             # completion -- the answer -- and the row then costs a full training
             # step while teaching nothing, with no sign of it in the loss.
-            raise ValueError(
+            raise RunRefused(
                 "row on source line %s is %d tokens, over max_seq_length %d. Truncating it would "
                 "drop the supervised span; fix the row or raise the limit"
                 % (row.get("source_line", "?"), len(input_ids), max_seq_length)
@@ -1395,6 +1413,7 @@ MPS_SAMPLE_POINTS = ("after forward", "after backward", "after optimiser step")
     # the parent reads as a refusal (`_script_refusal`).
     + f"\nREFUSED_MARKER = {REFUSED_MARKER!r}\nREFUSED_EXIT = {REFUSED_EXIT!r}\n"
     + f"CHECKPOINTS_STOPPED_MARKER = {CHECKPOINTS_STOPPED_MARKER!r}\n"
+    + f"RUN_REFUSED_MARKER = {RUN_REFUSED_MARKER!r}\n"
     + RENDERING_SOURCE
     + devices.MPS_SCRIPT_SOURCE
     + PROGRESS_SCRIPT_SOURCE
@@ -1458,7 +1477,7 @@ def bundle_template(images, media="pictures"):
     ))
     raw = path.read_bytes()
     if sha256_of(raw) != images["template_sha256"]:
-        raise ValueError(
+        raise RunRefused(
             "%s at %s hashes to %s, not the %s this litetune trains %s with"
             % (images["template_repo"], images["template_revision"], sha256_of(raw),
                images["template_sha256"], media)
@@ -1481,13 +1500,13 @@ def picture_terminator(tok, template):
         chat_template=template, tokenize=False, add_generation_prompt=False,
     )
     if rendered.count(probe) != 1:
-        raise ValueError(
+        raise RunRefused(
             "the bundle template renders an answer %d times where once was asked, so what it "
             "puts after one cannot be read off it" % rendered.count(probe)
         )
     ids = list(tok(rendered.split(probe)[-1], add_special_tokens=False)["input_ids"])
     if not ids:
-        raise ValueError("the bundle template puts nothing after an answer, so none would stop")
+        raise RunRefused("the bundle template puts nothing after an answer, so none would stop")
     return ids, "chat_template"
 
 
@@ -1515,7 +1534,7 @@ def build_image_examples(tok, processor, rows, data_dir, max_seq_length, templat
         line = row.get("source_line", "?")
         data = (Path(data_dir) / row["image"]).read_bytes()
         if sha256_of(data) != row["image_sha256"]:
-            raise ValueError(
+            raise RunRefused(
                 "the picture of the row on source line %s hashes to %s, not the %s the row "
                 "names; it changed after prepare wrote the split" % (
                     line, sha256_of(data), row["image_sha256"])
@@ -1532,7 +1551,7 @@ def build_image_examples(tok, processor, rows, data_dir, max_seq_length, templat
         prompt_ids = [int(i) for i in enc["input_ids"][0].tolist()]
         count = prompt_ids.count(image_id)
         if not 0 < count <= vision_tokens:
-            raise ValueError(
+            raise RunRefused(
                 "the row on source line %s became %d image tokens, where a picture is between "
                 "one and %d" % (line, count, vision_tokens)
             )
@@ -1541,7 +1560,7 @@ def build_image_examples(tok, processor, rows, data_dir, max_seq_length, templat
         completion_ids += list(terminator)
         input_ids = prompt_ids + completion_ids
         if len(input_ids) > max_seq_length:
-            raise ValueError(
+            raise RunRefused(
                 "row on source line %s is %d tokens with its picture, over max_seq_length %d. "
                 "Truncating it would drop the supervised span; fix the row or raise the limit"
                 % (line, len(input_ids), max_seq_length)
@@ -1607,7 +1626,7 @@ def build_audio_examples(tok, processor, rows, data_dir, max_seq_length, templat
         try:
             samples = clip_samples(Path(data_dir) / row["audio"], row["audio_sha256"])
         except ValueError as exc:
-            raise ValueError("the row on source line %s: %s" % (line, exc)) from exc
+            raise RunRefused("the row on source line %s: %s" % (line, exc)) from exc
         text = tok.apply_chat_template(
             audio_turn(row["prompt"]), chat_template=template, tokenize=False,
             add_generation_prompt=True,
@@ -1618,7 +1637,7 @@ def build_audio_examples(tok, processor, rows, data_dir, max_seq_length, templat
         prompt_ids = [int(i) for i in enc["input_ids"][0].tolist()]
         count = prompt_ids.count(audio_id)
         if not 0 < count <= audio["max_audio_tokens"]:
-            raise ValueError(
+            raise RunRefused(
                 "the row on source line %s became %d audio tokens, where a clip is between one "
                 "and %d" % (line, count, audio["max_audio_tokens"])
             )
@@ -1627,7 +1646,7 @@ def build_audio_examples(tok, processor, rows, data_dir, max_seq_length, templat
         completion_ids += list(terminator)
         input_ids = prompt_ids + completion_ids
         if len(input_ids) > max_seq_length:
-            raise ValueError(
+            raise RunRefused(
                 "row on source line %s is %d tokens with its audio clip %s, over max_seq_length "
                 "%d. Truncating it would drop the supervised span; fix the row or raise the limit"
                 % (line, len(input_ids), row["audio"], max_seq_length)
@@ -1734,7 +1753,7 @@ def epoch_schedule(epochs, n_examples, batch_size):
     if tail_steps > 0:
         schedule.append((whole + 1, epochs - whole, tail_steps))
     if not schedule:
-        raise ValueError(
+        raise RunRefused(
             "epochs %s over %d examples in batches of %d schedules no training steps at all"
             % (epochs, n_examples, batch_size)
         )
@@ -1793,7 +1812,7 @@ def micro_batches(examples, size):
     """Yield microbatches and their share of the effective batch's token loss."""
     total = supervised_shifted_tokens(examples)
     if total <= 0:
-        raise ValueError("an optimiser batch has no supervised shifted tokens")
+        raise RunRefused("an optimiser batch has no supervised shifted tokens")
     for start in range(0, len(examples), size):
         chunk = examples[start : start + size]
         yield chunk, supervised_shifted_tokens(chunk) / total
@@ -2280,7 +2299,7 @@ def main() -> int:
         if line.strip()
     ]
     if not rows:
-        raise ValueError("the training split is empty")
+        raise RunRefused("the training split is empty")
 
     from_kwargs = {"revision": spec["revision"]} if spec.get("revision") else {}
     images = spec.get("images")
@@ -2305,7 +2324,7 @@ def main() -> int:
         processor = AutoProcessor.from_pretrained(spec["model"], **from_kwargs)
         processor.image_processor.max_soft_tokens = images["vision_tokens"]
         if processor.image_processor.max_soft_tokens != images["vision_tokens"]:
-            raise ValueError(
+            raise RunRefused(
                 "the processor kept max_soft_tokens %r where %r was set"
                 % (processor.image_processor.max_soft_tokens, images["vision_tokens"])
             )
@@ -2314,11 +2333,11 @@ def main() -> int:
         tok = AutoTokenizer.from_pretrained(spec["model"], **from_kwargs)
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
     if pad_id is None:
-        raise ValueError("the tokenizer has neither a pad token nor an eos token to pad with")
+        raise RunRefused("the tokenizer has neither a pad token nor an eos token to pad with")
 
     mode = spec["prompt_mode"]
     if mode not in ("prerendered", "runtime_rendered"):
-        raise ValueError(
+        raise RunRefused(
             f"prompt_mode {mode!r} is not a mode this script can train. The parent decides it "
             "and writes it here; a missing one is not a default, because prerendered and "
             "runtime_rendered train different prompts."
@@ -2370,12 +2389,12 @@ def main() -> int:
     ]
     base = base_identity(model, spec["model"], written) if spec.get("checkpoint") else None
     if images and getattr(getattr(model, "model", None), "vision_tower", None) is None:
-        raise ValueError(
+        raise RunRefused(
             "%s loaded as %s, which has no vision tower: the rows' pictures would reach nothing"
             % (spec["model"], type(model).__name__)
         )
     if audio and getattr(getattr(model, "model", None), "audio_tower", None) is None:
-        raise ValueError(
+        raise RunRefused(
             "%s loaded as %s, which has no audio tower: the rows' audio clips would reach nothing"
             % (spec["model"], type(model).__name__)
         )
@@ -2761,7 +2780,7 @@ def main() -> int:
         # than it trained is never one `convert` takes.
         problem = saved_audio_config_problem(model_dir)
         if problem is not None:
-            raise ValueError(problem)
+            raise RunRefused(problem)
     tok.save_pretrained(str(model_dir))
     if processor is not None:
         processor.save_pretrained(str(model_dir))
@@ -3019,6 +3038,12 @@ if __name__ == "__main__":
         # refusal with this reason, not as a training failure.
         print(REFUSED_MARKER + str(exc), file=sys.stderr, flush=True)
         sys.exit(REFUSED_EXIT)
+    except RunRefused as exc:
+        # One line the parent reads as a failed run (`_run_refusal`), with this
+        # reason. Any other exception ends the script with its traceback, and
+        # the parent reads that run as unperformed.
+        print(RUN_REFUSED_MARKER + " ".join(str(exc).split()), file=sys.stderr, flush=True)
+        sys.exit(1)
 '''
 )
 
@@ -4460,6 +4485,16 @@ def _script_refusal(stderr: str) -> str | None:
     return _marked(stderr, REFUSED_MARKER)
 
 
+def _unmarked(stderr: str, marker: str) -> str:
+    """`stderr` without the lines that start with `marker`."""
+    return "\n".join(line for line in (stderr or "").splitlines() if not line.startswith(marker))
+
+
+def _run_refusal(stderr: str) -> str | None:
+    """The fault of the run's data or settings the script stopped on (`RUN_REFUSED_MARKER`)."""
+    return _marked(stderr, RUN_REFUSED_MARKER)
+
+
 def _point_at_checkpoint(result: TuneResult, events: EventStream) -> None:
     """On a run that did not finish: say where its checkpoint is and how to continue.
 
@@ -5571,7 +5606,13 @@ def _train(
         events.stage_finished(result.outcome.value, attempted=True)
         return None
 
-    gpu_failure = _GPU_FAILURE_RE.search(result.stderr or "") if proc.returncode != 0 else None
+    # Not in the script's own reason for a refusal: a clip named "No space left
+    # on device.wav" is the run's fault, not the machine's.
+    gpu_failure = (
+        _GPU_FAILURE_RE.search(_unmarked(result.stderr, RUN_REFUSED_MARKER))
+        if proc.returncode != 0
+        else None
+    )
     if gpu_failure is not None:
         # The machine, not the run. An out-of-memory allocation on the GPU or
         # the host, a device that disappeared between the probe and the run, a
@@ -5667,15 +5708,30 @@ def _train(
         return None
 
     if proc.returncode != 0:
-        training = Check.failed(
-            TRAINING_CHECK,
-            f"training exited {proc.returncode}: {_tail(result.stderr) or 'no stderr'}",
-            observed={
-                "returncode": proc.returncode,
-                "seconds": round(result.seconds, 3),
-                "stderr_tail": _tail(result.stderr, 2000),
-            },
-        )
+        observed = {
+            "returncode": proc.returncode,
+            "seconds": round(result.seconds, 3),
+            "stderr_tail": _tail(result.stderr, 2000),
+        }
+        refused = _run_refusal(result.stderr)
+        if refused is not None:
+            # The script named a fault of the run's own data or settings.
+            training = Check.failed(
+                TRAINING_CHECK, f"training exited {proc.returncode}: {refused}", observed=observed
+            )
+        else:
+            # Anything else -- a file it could not read or write, a Hub it could
+            # not reach, a package missing from its environment, a crash nobody
+            # anticipated -- is not established to be about the method or the
+            # data, and reading it as a verdict would send the user to fix
+            # rows that may be fine.
+            training = Check.unchecked(
+                TRAINING_CHECK,
+                f"training exited {proc.returncode} without naming a fault of the run's data or "
+                "settings, so this says nothing established about the method or the data: "
+                f"{_tail(result.stderr) or 'no stderr'}",
+                observed=observed,
+            )
     elif not _directory_is_populated(request.model_dir):
         # Exit zero and no checkpoint is the documented shape of this toolchain's
         # failures, and it is the reason `export` measures the same thing.
@@ -5717,8 +5773,23 @@ def _train(
         "whether the prompt was masked out of the loss is unknown. An unmasked run is the one "
         "that scored 0.0625 against a 0.5625 base",
     )
-    result.checks.add(mask)
-    events.check(mask)
+    # A run that did not finish and left no adapter and no resumable checkpoint
+    # left nothing for a mask to be a fact about, so a mask it did not report is
+    # left out rather than recorded as could-not-check about a model that does
+    # not exist. A fraction it did report is an observation, and is kept; so is
+    # the question, for an adapter a failed LoRA run left behind, which
+    # `_merge_check` announces as an artifact, and for a checkpoint a later
+    # `--resume` continues (`_point_at_checkpoint`).
+    adapter_left = request.adapter_dir is not None and _directory_is_populated(request.adapter_dir)
+    checkpoint_left = _directory_is_populated(request.checkpoint_dir)
+    if (
+        training.outcome is Outcome.PASSED
+        or mask.outcome is not Outcome.UNCHECKED
+        or adapter_left
+        or checkpoint_left
+    ):
+        result.checks.add(mask)
+        events.check(mask)
     if mask.outcome is Outcome.FAILED:
         result.limitation(
             "the loss was not masked to the completion; this checkpoint is expected to be worse "
@@ -5726,7 +5797,13 @@ def _train(
         )
 
     # -- the adapter, and the merge ----------------------------------------
-    result.checks.add(_merge_check(request, result, events))
+    # Not for a run that stopped before it kept anything: with no adapter, a
+    # LoRA run's merge check would record the delta as lost, and a full
+    # fine-tune's would pass a merge nobody reached.
+    if training.outcome is Outcome.PASSED or adapter_left:
+        result.checks.add(
+            _merge_check(request, result, events, finished=training.outcome is Outcome.PASSED)
+        )
     if request.trains_pictures and result.model_dir is not None:
         frozen = result.checks.add(_frozen_check(result.metrics))
         events.check(frozen)
@@ -5751,7 +5828,9 @@ def _train(
     return None
 
 
-def _merge_check(request: TuneRequest, result: TuneResult, events: EventStream) -> Check:
+def _merge_check(
+    request: TuneRequest, result: TuneResult, events: EventStream, *, finished: bool
+) -> Check:
     """For LoRA: the adapter is kept and the merged checkpoint is a separate thing.
 
     `convert` cannot take an adapter, so the merge has to happen before export.
@@ -5777,6 +5856,16 @@ def _merge_check(request: TuneRequest, result: TuneResult, events: EventStream) 
         )
     result.adapter_dir = adapter
     events.artifact(str(adapter), name="adapter", verified=False)
+    if not finished:
+        # Training stopped after keeping the adapter: the merge was never
+        # reached, or did not finish -- files in the model directory may be a
+        # save that crashed part-way -- and why is the training check's to say.
+        return Check.unchecked(
+            MERGE_CHECK,
+            f"the adapter was written to {adapter}, and training did not finish, so the merge "
+            f"into {request.model_dir} was not established",
+            observed={"adapter_dir": str(adapter), "model_dir": str(request.model_dir)},
+        )
     if not _directory_is_populated(request.model_dir):
         return Check.failed(
             MERGE_CHECK,
