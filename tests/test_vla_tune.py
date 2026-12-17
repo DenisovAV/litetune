@@ -405,6 +405,24 @@ def test_learning_rates_default_per_method(split, tmp_path):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("loss", [float("nan"), float("inf")])
+def test_a_run_whose_last_loss_is_not_finite_fails(toolchain, split, tmp_path, loss):
+    toolchain.result_overrides = {"train_loss_last": loss}
+
+    result = run_vla_tune(_request(split, tmp_path))
+
+    training = _check(result, TRAINING_CHECK)
+    assert training.outcome is Outcome.FAILED
+    assert "not finite" in training.detail
+    assert not (tmp_path / "tuned" / "litetune.json").exists()
+
+    def refuse(name):
+        raise ValueError(f"{name} is not JSON")
+
+    report = write_report(result).read_text(encoding="utf-8")
+    json.loads(report, parse_constant=refuse)
+
+
 def test_a_full_run_writes_the_record_with_every_policy_file_digest(toolchain, split, tmp_path):
     result = run_vla_tune(_request(split, tmp_path))
     assert result.outcome is Outcome.PASSED, result.checks.as_dict()

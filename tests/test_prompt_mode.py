@@ -595,6 +595,102 @@ def test_every_control_token_the_list_carries_marks_a_prompt_as_rendered(marker)
     assert decision.markers == (marker,)
 
 
+_FIXTURES = Path(__file__).parent / "fixtures"
+
+# Each family `models.RULES` holds, and the chat template its checkpoint ships:
+# the template `tune` renders a runtime_rendered prompt with. FunctionGemma's is
+# the template its bundle carries (`models.functiongemma_template`), which opens
+# the user turn as the checkpoint's does; Nemotron 3.5 Bolt's is not committed,
+# so its renderings stand in for it.
+_FAMILY_TEMPLATES = {
+    "gemma-4-e2b": "gemma-4-e2b-it-3e22461.chat_template.jinja",
+    "gemma-4-e4b": "gemma-4-e2b-it-3e22461.chat_template.jinja",
+    "gemma-4": "gemma-4-e2b-it-3e22461.chat_template.jinja",
+    "nemotron-3.5-bolt-e2b": "nemotron-3.5-bolt-a72c56a.renderings.json",
+    "nemotron-3.5-bolt-e4b": "nemotron-3.5-bolt-a72c56a.renderings.json",
+    "functiongemma": None,
+    "gemma-3-text": "gemma-3-270m-it-ac82b4e.chat_template.jinja",
+    "gemma3-text-unidentified": "gemma-3-270m-it-ac82b4e.chat_template.jinja",
+    "qwen-3.5": "qwen3.5-0.8b-2fc0636.chat_template.jinja",
+    "qwen-3": "qwen3-0.6b-c1899de.chat_template.jinja",
+    "qwen-2.5": "qwen2.5-0.5b-instruct-7ae5576.chat_template.jinja",
+    "granite-4.1": "granite-4.1-3b-c065040.chat_template.jinja",
+    "minicpm5": "minicpm5-1b-87179e5.chat_template.jinja",
+    "lfm2.5": "lfm2.5-350m-9921cd4.chat_template.jinja",
+    "lfm2": "lfm2-700m-86f49fc.chat_template.jinja",
+    "lfm2.5-2.6b": "lfm2.5-2.6b-7141b56.chat_template.jinja",
+}
+
+
+def _rendered_by(family: str, prompt: str) -> str:
+    """`prompt` as the user turn of `family`'s own template, as transformers 5 renders it."""
+    import jinja2
+    import jinja2.ext
+    import jinja2.sandbox
+
+    from litetune import models
+
+    name = _FAMILY_TEMPLATES[family]
+    if name is not None and name.endswith(".json"):
+        cases = json.loads((_FIXTURES / name).read_text(encoding="utf-8"))["cases"]
+        return next(c["rendered"] for c in cases if c["name"].startswith("training prompt"))
+    path = Path(models.functiongemma_template()) if name is None else _FIXTURES / name
+
+    class Generation(jinja2.ext.Extension):
+        # transformers 5.16.1's `AssistantTracker` with no tracker active, as
+        # `apply_chat_template` renders a prompt: the body, as it is. LFM2.5's
+        # templates wrap an assistant turn in one (as in conftest's fake).
+        tags = {"generation"}
+
+        def parse(self, parser):
+            lineno = next(parser.stream).lineno
+            body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+            call = self.call_method("_body")
+            return jinja2.nodes.CallBlock(call, [], [], body).set_lineno(lineno)
+
+        def _body(self, caller):
+            return caller()
+
+    env = jinja2.sandbox.ImmutableSandboxedEnvironment(
+        trim_blocks=True, lstrip_blocks=True, extensions=[jinja2.ext.loopcontrols, Generation]
+    )
+
+    def raise_exception(message):
+        raise jinja2.exceptions.TemplateError(message)
+
+    env.globals["raise_exception"] = raise_exception
+    env.globals["strftime_now"] = lambda fmt: "17 Dec 2026"
+    return env.from_string(path.read_text(encoding="utf-8")).render(
+        messages=[{"role": "user", "content": prompt}],
+        add_generation_prompt=True,
+        bos_token="",
+        eos_token="",
+    )
+
+
+def test_every_family_has_its_template_here():
+    from litetune import models
+
+    assert {rules.family for rules in models.RULES} == set(_FAMILY_TEMPLATES)
+
+
+@pytest.mark.parametrize("family", sorted(_FAMILY_TEMPLATES))
+def test_a_prompt_rendered_by_each_familys_own_template_reads_as_rendered(family):
+    """A family whose turn opens with a token `TURN_MARKERS` lacks reads as bare text.
+
+    `tune` then renders the template around a prompt that already carries it,
+    and `verify` measures it twice-wrapped: Granite's `<|start_of_role|>` was
+    such a token.
+    """
+    rendered = _rendered_by(family, BARE)
+
+    if not _FAMILY_TEMPLATES[family] or not _FAMILY_TEMPLATES[family].endswith(".json"):
+        assert BARE in rendered
+    evidence = prompt_evidence([rendered] * 10)
+    assert evidence.mode is PromptMode.PRERENDERED, rendered
+    assert prompt_evidence([BARE] * 10).mode is PromptMode.RUNTIME_RENDERED
+
+
 def test_the_markers_reach_the_record_a_reader_contradicts_it_with():
     # Asserted on the serialised form, not the attribute: the record is what
     # `litetune.json`, the tune metrics and the verify manifest carry.

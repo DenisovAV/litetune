@@ -785,6 +785,22 @@ def test_the_schedule_is_train_s5s(script):
     assert factor(26, warm, steps) == 0.0
 
 
+@pytest.mark.parametrize("loss", [float("nan"), float("inf"), float("-inf")])
+def test_the_script_stops_on_a_loss_that_is_not_finite(script, loss):
+    with pytest.raises(ValueError, match="not finite"):
+        script["finite_loss"](loss, 2, 7)
+    assert script["finite_loss"](1.25, 2, 7) == 1.25
+
+
+def test_every_embedding_training_loop_checks_its_loss():
+    from litetune.embedding_tune import _EMBED_IMAGE_MULTITASK_SCRIPT, _EMBED_IMAGE_SCRIPT
+
+    for source in (_EMBED_TRAIN_SCRIPT, _EMBED_IMAGE_SCRIPT, _EMBED_IMAGE_MULTITASK_SCRIPT):
+        loop = source.rsplit("\ndef main():", 1)[1]
+        assert loop.count("loss.backward()") == 1
+        assert "finite_loss(" in loop.split("loss.backward()", 1)[0]
+
+
 def test_the_script_batches_every_row_once_an_epoch(script):
     batches = script["epoch_batches"](10, 4, lambda order: order.reverse())
     assert batches == [[9, 8, 7, 6], [5, 4, 3, 2], [1, 0]]

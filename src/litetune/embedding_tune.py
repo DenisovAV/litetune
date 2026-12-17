@@ -74,7 +74,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Protocol
 
-from litetune import devices, envs, models
+from litetune import devices, envs, jsonfile, models
 from litetune._version import __version__
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.decisions import Decision, DecisionError, decision_from, read_questions
@@ -351,6 +351,21 @@ def is_embedding_model(model: str) -> bool:
 # whose training script is gone cannot be reproduced. Its helpers above `main`
 # import nothing, so the tests run them in this process.
 
+# Every embedding script's check of each step's loss, before the step: weights
+# stepped from a loss that is not finite are not finite either, and the run
+# would save them and report its accuracy on them. Uses the script's `math`.
+FINITE_LOSS_SOURCE = r'''
+
+def finite_loss(value, epoch, step):
+    """`value`, one step's loss, or a `ValueError` when it is NaN or infinite."""
+    if not math.isfinite(value):
+        raise ValueError(
+            "the training loss is %s at epoch %d, step %d: not finite, so training stopped "
+            "and no model was saved" % (value, epoch, step)
+        )
+    return value
+'''
+
 _EMBED_TRAIN_SCRIPT = (
     r'''
 """Fine-tune google/embeddinggemma-2 for a decision with the measured recipe.
@@ -370,6 +385,7 @@ REFUSED_EXIT = 3
 '''
     + devices.MPS_SCRIPT_SOURCE
     + PROGRESS_SCRIPT_SOURCE
+    + FINITE_LOSS_SOURCE
     + r'''
 
 def model_type_refusal(config, expected):
@@ -519,6 +535,7 @@ def main():
             ce = torch.nn.functional.cross_entropy(logits, target)
             brier = ((prob - torch.nn.functional.one_hot(target, k).float()) ** 2).sum(-1).mean()
             loss = ce + brier
+            finite_loss(loss.item(), epoch + 1, step + 1)
             optimiser.zero_grad()
             loss.backward()
             optimiser.step()
@@ -683,6 +700,7 @@ REFUSED_EXIT = 3
     + devices.MPS_SCRIPT_SOURCE
     + IMAGE_INPUT_SOURCE
     + PROGRESS_SCRIPT_SOURCE
+    + FINITE_LOSS_SOURCE
     + r'''
 
 def model_type_refusal(config, expected):
@@ -1069,6 +1087,7 @@ def main():
             loss = torch.nn.functional.cross_entropy(
                 logits, gold, weight=weight_tensor, reduction="sum"
             ) / len(chosen)
+            finite_loss(loss.item(), epoch + 1, step + 1)
             optimiser.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(lm_params, recipe["grad_clip"])
@@ -1376,6 +1395,7 @@ def main():
                 selected,
                 recipe["logit_scale"],
             )
+            finite_loss(loss.item(), epoch + 1, step + 1)
             optimiser.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(lm_params, recipe["grad_clip"])
@@ -2462,7 +2482,8 @@ def write_report(result: EmbeddingTuneResult, path: Path | None = None) -> Path:
     """`tune.json`, written for a run that did not finish too."""
     target = path or result.request.output_dir / "tune.json"
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(result.as_dict(), indent=2, default=str), encoding="utf-8")
+    # A NaN or infinite number, which `json.dumps` writes as no JSON, as a string.
+    target.write_text(jsonfile.dumps(result.as_dict(), indent=2, default=str), encoding="utf-8")
     return target
 
 

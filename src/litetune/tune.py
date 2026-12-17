@@ -16,11 +16,14 @@ at all. The loss curve reported success from the first step to the last, and the
 label-free liveness tier passed it too. The only instrument that caught it was
 held-out measurement.
 
-**So the mask is reported as a number, not assumed.** `supervised_token_fraction`
-is computed from the actual `labels` tensor and travels with the result. It
-should be near 0.07 on this data shape; a value near 1.0 means the mask silently
-did not apply and the run is the failure above. That is a `failed` check, and it
-is the one thing in this module that stops a pipeline.
+**So the mask is reported as a number, not assumed.** The script counts the
+positions its `labels` mask and the tokens its prompts rendered to, and both
+travel with the result beside `supervised_token_fraction`, which is near 0.07 on
+this data shape. Fewer masked positions than prompt tokens means the mask
+silently did not apply and the run is the failure above. That is a `failed`
+check, and it is the one thing in this module that stops a pipeline. A corpus
+whose completions are most of its tokens -- long generations -- masks every
+prompt token as well, and passes.
 
 **Learning rates are per method.** 1e-5 for a full fine-tune, 2e-4 for LoRA --
 roughly the twentyfold difference the two methods are documented and measured to
@@ -38,6 +41,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -48,7 +52,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypeVar
 
-from litetune import devices, envs, models, structured
+from litetune import devices, envs, jsonfile, models, structured
 from litetune._version import __version__
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.decisions import Decision, DecisionError, read_questions
@@ -109,6 +113,7 @@ from litetune.prepare import (
     control_text_held,
     decision_model_limitation,
     decision_model_refusal,
+    read_objects,
     read_rows,
     refuse_undeclared_tools,
     render_call,
@@ -119,7 +124,13 @@ from litetune.progress import (
     ProgressWatcher,
     fresh_progress_file,
 )
-from litetune.prompt_mode import RENDERING_SOURCE, PromptMode, PromptModeDecision, prompt_evidence
+from litetune.prompt_mode import (
+    RENDERING_SOURCE,
+    TURN_MARKERS,
+    PromptMode,
+    PromptModeDecision,
+    prompt_evidence,
+)
 from litetune.storage import hash_file
 
 logger = logging.getLogger(__name__)
@@ -798,11 +809,6 @@ LEARNING_RATES: dict[str, float] = {"full": 1e-5, "lora": 2e-4}
 # shorter declarations legitimately sits higher.
 EXPECTED_SUPERVISED_FRACTION = 0.07
 
-# ... but nothing legitimately sits *here*. A tool-calling corpus whose loss
-# covers 95% of its tokens is not a corpus with short prompts, it is a run whose
-# `labels` were never masked. This is the 0.0625-against-0.5625 signature.
-MASKING_NOT_APPLIED_ABOVE = 0.95
-
 # Eager attention, because every generative fine-tune in the README used it.
 # The choice ends with training: `save_pretrained` does not write it into
 # `config.json`, `verify`'s float reference loads eager whatever training used
@@ -1155,6 +1161,18 @@ NOT_VERIFIED = (
     "worked, and passed every label-free check afterwards. Quality is established by "
     "`litetune verify` on held-out data, and by nothing else."
 )
+# `unverified_reason` of a run that left no checkpoint: NOT_VERIFIED says
+# training completed, which such a run did not.
+NOT_TRAINED = (
+    "this run produced no checkpoint, so there is nothing to verify; the checks say why it "
+    "stopped"
+)
+
+# Where a run that would write over another run's outputs is refused.
+OUTPUT_DIR_CHECK = "output directory"
+# What a run writes into its output directory that a later reader takes as
+# this run's: the checkpoint `convert` is pointed at, the adapter, and the metrics.
+RUN_OUTPUTS = ("model", "adapter", "metrics.json")
 
 _STDOUT_TAIL = 4000
 _DETAIL_TAIL = 400
@@ -1350,6 +1368,51 @@ def build_examples(tok, rows, max_seq_length, runtime_rendered, tools=None, call
     }
 '''
 
+# How many optimiser steps each epoch of a run trains. Pasted as source into the
+# training script, and run here (`epoch_schedule`) so a run is planned before
+# its environment is provisioned. Imports nothing.
+EPOCH_SCHEDULE_SOURCE = r'''
+
+def epoch_schedule(epochs, n_examples, batch_size):
+    """[(number, portion, steps)] for a possibly fractional number of epochs.
+
+    A fractional `epochs` is a real request over a large corpus, and rounding it
+    down would train for two thirds of what the spec says while the manifest
+    records the spec's figure. So a part of an epoch is rounded up to whole
+    optimiser steps, and is at least one: `--epochs 1.5` over one step an epoch
+    is two steps, where rounding half to even made it one. The product is
+    rounded to nine places first, so 0.3 of ten steps -- 3.0000000000000004 in
+    floating point -- is three steps, not four. `portion` is the part asked for;
+    the steps are what trains.
+    """
+    steps_per_epoch = -(-n_examples // batch_size)
+    whole = int(epochs)
+    schedule = [(index + 1, 1.0, steps_per_epoch) for index in range(whole)]
+    portion = epochs - whole
+    if portion > 0 and steps_per_epoch > 0:
+        wanted = round(portion * steps_per_epoch, 9)
+        tail_steps = min(steps_per_epoch, max(1, -int(-wanted // 1)))
+        schedule.append((whole + 1, portion, tail_steps))
+    if not schedule or not all(steps > 0 for _, _, steps in schedule):
+        raise ValueError(
+            "epochs %s over %d examples in batches of %d schedules no training steps at all"
+            % (epochs, n_examples, batch_size)
+        )
+    return schedule
+'''
+
+_SCHEDULE: dict[str, Any] = {}
+exec(compile(EPOCH_SCHEDULE_SOURCE, "litetune epoch schedule", "exec"), _SCHEDULE)  # noqa: S102
+
+
+def epoch_schedule(epochs: float, n_examples: int, batch_size: int) -> list[tuple[int, float, int]]:
+    """The training script's schedule (`EPOCH_SCHEDULE_SOURCE`), planned in this process."""
+    schedule: list[tuple[int, float, int]] = _SCHEDULE["epoch_schedule"](
+        epochs, n_examples, batch_size
+    )
+    return schedule
+
+
 _TRAIN_SCRIPT = (
     r'''
 """Supervised fine-tuning with the loss masked to the completion.
@@ -1362,6 +1425,7 @@ directory, and with `checkpoint.resume` it starts from that checkpoint
 (`save_checkpoint`, `load_checkpoint`).
 """
 import json
+import math
 import os
 import random
 import re
@@ -1720,26 +1784,9 @@ def frozen_digests(model, prefixes, torch):
     return out
 
 
-def epoch_schedule(epochs, n_examples, batch_size):
-    """[(number, portion, steps)] for a possibly fractional number of epochs.
-
-    A fractional `epochs` is a real request over a large corpus, and rounding it
-    down would train for two thirds of what the spec says while the manifest
-    records the spec's figure.
-    """
-    steps_per_epoch = -(-n_examples // batch_size)
-    whole = int(epochs)
-    schedule = [(index + 1, 1.0, steps_per_epoch) for index in range(whole)]
-    tail_steps = int(round((epochs - whole) * steps_per_epoch))
-    if tail_steps > 0:
-        schedule.append((whole + 1, epochs - whole, tail_steps))
-    if not schedule:
-        raise ValueError(
-            "epochs %s over %d examples in batches of %d schedules no training steps at all"
-            % (epochs, n_examples, batch_size)
-        )
-    return schedule
-
+'''
+    + EPOCH_SCHEDULE_SOURCE
+    + r'''
 
 def batches(examples, size, pad_id, torch, pad_to_multiple_of=None, max_length=None):
     """Pad to the longest member of each batch. Padding is masked out of the loss.
@@ -2342,6 +2389,12 @@ def main() -> int:
             tok, rows, spec["max_seq_length"], runtime_rendered, spec.get("tools"),
             spec.get("call_probe"),
         )
+    # The tokens the prompts rendered to, and the positions the labels actually
+    # mask, counted from the labels themselves: the parent fails a run whose
+    # labels mask fewer positions than its prompts have tokens, which is a
+    # prompt the loss was computed on.
+    prompt_tokens = total - supervised
+    masked = sum(1 for example in examples for label in example[1] if label == IGNORE_INDEX)
 
     model = AutoModelForCausalLM.from_pretrained(
         spec["model"],
@@ -2658,6 +2711,16 @@ def main() -> int:
                 # Do not keep this microbatch's logits alive while the next one
                 # allocates its own -- that is the memory peak this split removes.
                 del out, logits, loss
+            if not math.isfinite(batch_loss):
+                # Before the step and before anything is saved: weights updated
+                # from a loss that is not finite are not finite either, and a
+                # checkpoint of them would be converted and shipped like any other.
+                raise ValueError(
+                    "the training loss is %s at step %d of %d (epoch %s): not finite, so "
+                    "training stopped and no model was saved. A learning rate too high for "
+                    "this run is one way to get there"
+                    % (batch_loss, done + 1, total_steps, number)
+                )
             optimiser.step()
             if mps_samples is not None:
                 sample_mps_memory(torch, mps_samples)
@@ -2947,7 +3010,10 @@ def main() -> int:
                 "supervised_tokens": supervised,
                 "total_tokens": total,
                 "supervised_token_fraction": (supervised / total) if total else None,
-                "masked_tokens": total - supervised,
+                # Counted from the labels; `prompt_tokens` from the prompts'
+                # token ids. Equal when every prompt token was masked.
+                "masked_tokens": masked,
+                "prompt_tokens": prompt_tokens,
                 # Which terminator the model was trained to emit, and where it
                 # came from. A model trained on one terminator while the runtime
                 # waits for another does not stop -- and that shows up as extra
@@ -2984,6 +3050,10 @@ def main() -> int:
                 "lora_match_note": match_note,
                 # Every epoch of the run, those trained before a resume included.
                 "epochs": epochs,
+                # The optimiser steps the run trained, and the epochs of this
+                # split they make: a part of an epoch is whole steps.
+                "steps_trained": done,
+                "epochs_trained": round(done / batches_per_epoch, 6) if batches_per_epoch else None,
                 # The optimiser step each resume started after; empty for a
                 # run that went through in one go. `None` without checkpoints.
                 "resumed_at_steps": resumes if checkpoint else None,
@@ -3028,18 +3098,42 @@ if __name__ == "__main__":
 # ---------------------------------------------------------------------------
 
 
+def _mixed_split_fix(prompts: Sequence[str], where: Sequence[str] | None) -> str:
+    """How to make a split that mixes rendered and bare prompts one convention, naming rows.
+
+    `where` names each prompt's row (`path:line`); without it the rows are
+    counted from one.
+    """
+    names = list(where) if where is not None else [f"row {i}" for i in range(1, len(prompts) + 1)]
+    rendered = [names[i] for i, p in enumerate(prompts) if any(m in p for m in TURN_MARKERS)]
+    bare = [names[i] for i, p in enumerate(prompts) if not any(m in p for m in TURN_MARKERS)]
+    return (
+        f"{len(rendered)} prompt(s) carry control tokens, the first at {rendered[0]}, and "
+        f"{len(bare)} do not, the first at {bare[0]}. Render every prompt the same way: take the "
+        "chat template out of the rendered ones, so that every prompt is bare text and trains "
+        "runtime_rendered, or render the bare ones with the model's chat template, so that "
+        "every prompt carries it and trains prerendered"
+    )
+
+
 def decide_prompt_mode(
-    prompts: Sequence[str], declared: PromptMode | None, force: bool = False
+    prompts: Sequence[str],
+    declared: PromptMode | None,
+    force: bool = False,
+    where: Sequence[str] | None = None,
 ) -> PromptModeDecision:
     """Which convention this run trains under. Raises `TuneError` rather than guess.
 
     `verify` measures a split whose prompts disagree with each other verbatim,
     because something has to run and a measurement costs minutes. Here a wrong
     guess costs a training run and leaves a checkpoint that expects a prompt no
-    caller sends, so an undeclared mixed split is refused, and so is a declared
-    mode the prompts contradict unless `force` says the contradiction is
-    deliberate. The check reads control tokens in the prompts; it cannot see how
-    an application will call the model, which is what `force` is for.
+    caller sends, so a mixed split is refused, declared or not, and so is a
+    declared mode the prompts contradict -- unless `force` says the
+    contradiction is deliberate. Under one mode a mixed split's other rows
+    train wrong: runtime_rendered wraps the rendered ones in the template a
+    second time. The check reads control tokens in the prompts; it cannot see
+    how an application will call the model, which is what `force` is for.
+    `where` names each prompt's row in a refusal (`path:line`).
     """
     evidence = prompt_evidence(prompts)
     found = ", ".join(evidence.markers) if evidence.markers else "none"
@@ -3067,8 +3161,8 @@ def decide_prompt_mode(
         if evidence.mode is None:
             raise TuneError(
                 f"{observed}: the split mixes rendered prompts and bare text, so no single prompt "
-                "mode fits it and litetune will not guess one for a training run. Render every "
-                "prompt the same way, or pass --prompt-mode to decide"
+                "mode fits it and litetune will not guess one for a training run. "
+                f"{_mixed_split_fix(prompts, where)}"
             )
         if evidence.mode is PromptMode.PRERENDERED:
             reason = "they were rendered before training, so the runtime must not template them"
@@ -3079,8 +3173,24 @@ def decide_prompt_mode(
             )
         return decided(evidence.mode, "inferred", f"{reason}. No mode was declared")
     if evidence.mode is None:
+        if declared is PromptMode.RUNTIME_RENDERED:
+            mixed = "training under the chat template would wrap the rendered ones a second time"
+        else:
+            mixed = (
+                "the bare ones would train as text with no turn around them, beside rendered ones "
+                "that carry one"
+            )
+        if not force:
+            raise TuneError(
+                f"{declared.value} was declared, but {observed}: the split mixes rendered prompts "
+                f"and bare text, and {mixed}. {_mixed_split_fix(prompts, where)}. Pass "
+                f"{FORCE_PROMPT_MODE_FLAG} only if the application really sends both"
+            )
         return decided(
-            declared, "declared", "the split mixes both conventions, so the declared mode decides"
+            declared,
+            "overridden",
+            f"the split mixes both conventions and {mixed}; {FORCE_PROMPT_MODE_FLAG} kept the "
+            "declared mode",
         )
     if evidence.mode is declared:
         return decided(declared, "declared", "the prompts agree with the declared mode")
@@ -3288,10 +3398,17 @@ class TuneRequest:
                 f"{FORCE_PROMPT_MODE_FLAG} keeps a declared prompt mode the training prompts "
                 "contradict, and no mode was declared; pass --prompt-mode with it"
             )
-        if self.learning_rate is not None and self.learning_rate <= 0:
-            raise TuneError(f"learning_rate must be positive, got {self.learning_rate}")
-        if self.epochs <= 0:
-            raise TuneError(f"epochs must be positive, got {self.epochs}")
+        # `isfinite` as well as the sign: `nan <= 0` is false, so a NaN rate or
+        # epoch count passed this check and failed inside the training script,
+        # after the environment was provisioned.
+        if self.learning_rate is not None and not (
+            math.isfinite(self.learning_rate) and self.learning_rate > 0
+        ):
+            raise TuneError(
+                f"learning_rate must be a finite positive number, got {self.learning_rate}"
+            )
+        if not (math.isfinite(self.epochs) and self.epochs > 0):
+            raise TuneError(f"epochs must be a finite positive number, got {self.epochs}")
         if self.batch_size < 1:
             raise TuneError(f"batch_size must be at least 1, got {self.batch_size}")
         if self.micro_batch_size is not None:
@@ -3678,11 +3795,24 @@ class TrainingMetrics:
     # a run that went through in one go, `None` from a script that kept no
     # checkpoints or predates the field.
     resumed_at_steps: tuple[int, ...] | None = None
+    # The tokens the prompts rendered to; `masked_tokens` beside it is counted
+    # from the labels, and fewer of those than of these is an unmasked prompt
+    # (`masking_check`). `None` from a script that predates the field.
+    prompt_tokens: int | None = None
+    # The optimiser steps the run trained and the epochs of the split they
+    # make; `None` from a script that predates the fields.
+    steps_trained: int | None = None
+    epochs_trained: float | None = None
     raw: Mapping[str, Any] = field(default_factory=dict)
 
     @property
     def final_loss(self) -> float | None:
         return self.epochs[-1].loss if self.epochs else None
+
+    @property
+    def non_finite_losses(self) -> tuple[EpochMetrics, ...]:
+        """The epochs whose loss is NaN or infinite."""
+        return tuple(e for e in self.epochs if e.loss is not None and not math.isfinite(e.loss))
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TrainingMetrics:
@@ -3733,6 +3863,15 @@ class TrainingMetrics:
                 if data.get("resumed_at_steps") is None
                 else tuple(int(step) for step in data["resumed_at_steps"])
             ),
+            prompt_tokens=(
+                None if data.get("prompt_tokens") is None else int(data["prompt_tokens"])
+            ),
+            steps_trained=(
+                None if data.get("steps_trained") is None else int(data["steps_trained"])
+            ),
+            epochs_trained=(
+                None if data.get("epochs_trained") is None else float(data["epochs_trained"])
+            ),
             raw=dict(data),
         )
 
@@ -3741,6 +3880,7 @@ class TrainingMetrics:
             "n_examples": self.n_examples,
             "supervised_tokens": self.supervised_tokens,
             "masked_tokens": self.masked_tokens,
+            "prompt_tokens": self.prompt_tokens,
             "total_tokens": self.total_tokens,
             "supervised_token_fraction": self.supervised_token_fraction,
             "expected_supervised_token_fraction": EXPECTED_SUPERVISED_FRACTION,
@@ -3779,6 +3919,8 @@ class TrainingMetrics:
             ),
             "epochs": [e.as_dict() for e in self.epochs],
             "final_loss": self.final_loss,
+            "steps_trained": self.steps_trained,
+            "epochs_trained": self.epochs_trained,
         }
 
 
@@ -3791,9 +3933,13 @@ def read_metrics(path: Path) -> TrainingMetrics:
 def masking_check(metrics: TrainingMetrics | None, detail_if_missing: str) -> Check:
     """The one check in this module that can stop a pipeline.
 
-    A fraction near 1.0 means `labels` was never masked, and the run is the
-    measured failure in the module docstring: lower training loss, 0.0625 exact
-    match against a 0.5625 base, every label-free check green.
+    Fewer masked label positions than prompt tokens means some of the prompt
+    was never masked, and the run is the measured failure in the module
+    docstring: lower training loss, 0.0625 exact match against a 0.5625 base,
+    every label-free check green. The share of tokens the loss covers is
+    reported, not judged: a corpus of long completions legitimately covers
+    most of its tokens, and the 0.95 bound this replaced failed one that had
+    masked every prompt token.
     """
     if metrics is None or metrics.supervised_token_fraction is None:
         # No number means the masking was not observed. That is not evidence
@@ -3806,24 +3952,37 @@ def masking_check(metrics: TrainingMetrics | None, detail_if_missing: str) -> Ch
         "expected": EXPECTED_SUPERVISED_FRACTION,
         "supervised_tokens": metrics.supervised_tokens,
         "masked_tokens": metrics.masked_tokens,
+        "prompt_tokens": metrics.prompt_tokens,
         "total_tokens": metrics.total_tokens,
     }
-    if metrics.masked_tokens <= 0 or fraction >= MASKING_NOT_APPLIED_ABOVE:
+    prompt = metrics.prompt_tokens
+    # Zero masked positions is conclusive with or without a prompt count.
+    if metrics.masked_tokens <= 0 or (prompt is not None and metrics.masked_tokens < prompt):
         return Check.failed(
             MASKING_CHECK,
-            f"loss was computed on {fraction:.4f} of tokens ({metrics.supervised_tokens} of "
-            f"{metrics.total_tokens}); at or above {MASKING_NOT_APPLIED_ABOVE} the prompt was not "
-            "masked. On this data shape the declarations are ~330 of ~350 tokens, so an unmasked "
-            "run spends ~94% of its gradient memorising a header the model already has on its "
-            "input. The measured outcome was a *lower* training loss (0.50 against 1.45) and "
-            "0.0625 exact match against a 0.5625 base -- nine times worse than not training",
+            f"{metrics.masked_tokens} of {prompt if prompt is not None else 'the'} prompt tokens "
+            f"were masked out of the loss, which was computed on {fraction:.4f} of tokens "
+            f"({metrics.supervised_tokens} of {metrics.total_tokens}): the prompt was not masked. "
+            "On the tool-calling data this was written for the declarations are ~330 of ~350 "
+            "tokens, so an unmasked run spends ~94% of its gradient memorising a header the "
+            "model already has on its input. The measured outcome was a *lower* training loss "
+            "(0.50 against 1.45) and 0.0625 exact match against a 0.5625 base -- nine times "
+            "worse than not training",
+            observed=observed,
+        )
+    if prompt is None:
+        return Check.unchecked(
+            MASKING_CHECK,
+            "the run reported no prompt token count, so whether every prompt token was masked "
+            "out of the loss is unknown",
             observed=observed,
         )
     return Check.passed(
         MASKING_CHECK,
         f"loss was computed on {fraction:.4f} of tokens ({metrics.supervised_tokens} of "
-        f"{metrics.total_tokens}); the prompt contributed no gradient "
-        f"(expected ~{EXPECTED_SUPERVISED_FRACTION} on this data shape)",
+        f"{metrics.total_tokens}); all {metrics.prompt_tokens} prompt tokens were masked, so the "
+        f"prompt contributed no gradient (~{EXPECTED_SUPERVISED_FRACTION} is typical of "
+        "tool-calling data, where the declarations are most of the prompt)",
         observed=observed,
     )
 
@@ -3942,6 +4101,9 @@ class TuneResult:
     # The micro-batch the run trained with, decided with the dtype. `None`
     # before that; the request record then decides it from `device`.
     micro_batch: MicroBatchDecision | None = None
+    # The optimiser steps the schedule plans for this split (`epoch_schedule`),
+    # planned before the environment. `None` when the run stopped before that.
+    steps_planned: int | None = None
 
     @property
     def outcome(self) -> Outcome:
@@ -3950,6 +4112,15 @@ class TuneResult:
     @property
     def ok(self) -> bool:
         return self.outcome is Outcome.PASSED
+
+    @property
+    def refused_over_another_run(self) -> bool:
+        """Whether the run was refused because its output directory holds another run's outputs.
+
+        That run's `tune.json` is then its record, and this report is not
+        written over it.
+        """
+        return any(check.name == OUTPUT_DIR_CHECK for check in self.checks.checks)
 
     @property
     def verified(self) -> bool:
@@ -3984,7 +4155,7 @@ class TuneResult:
         return {
             "schema": TUNE_SCHEMA,
             "verified": False,
-            "unverified_reason": NOT_VERIFIED,
+            "unverified_reason": NOT_VERIFIED if self.model_dir is not None else NOT_TRAINED,
             "outcome": self.outcome.value,
             # Top-level as well as inside `request`: this is the field a bundle's
             # contract is built from, and it must not be something a reader has
@@ -4028,6 +4199,7 @@ class TuneResult:
             "adapter_dir": str(self.adapter_dir) if self.adapter_dir else None,
             "returncode": self.returncode,
             "seconds": round(self.seconds, 3) if self.seconds is not None else None,
+            "steps_planned": self.steps_planned,
             "checks": self.checks.as_dict(),
             "stderr": self.stderr,
             "stdout_tail": self.stdout_tail,
@@ -4393,6 +4565,76 @@ def _checkpoint_refusal(request: TuneRequest) -> Check | None:
     return None
 
 
+def _outputs_refusal(request: TuneRequest) -> Check | None:
+    """Whether the output directory already holds what a run writes: `None` when it does not.
+
+    An empty `model/` or `adapter/` -- a directory made ready for the run, or a
+    link to one on another disk -- holds no run's output and is not refused.
+    """
+
+    def holds(path: Path) -> bool:
+        if path.is_dir():
+            return _directory_is_populated(path)
+        return path.exists() or path.is_symlink()
+
+    left = [request.output_dir / name for name in RUN_OUTPUTS if holds(request.output_dir / name)]
+    if not left:
+        return None
+    return Check.unchecked(
+        OUTPUT_DIR_CHECK,
+        f"training was not attempted: {', '.join(str(p) for p in left)} already in "
+        f"{request.output_dir}, from another run. This run would write its own beside them, and "
+        "a run that failed would leave them there under its report, read as its own. Pass "
+        "another --output-dir, or remove them; a run that stopped is continued with "
+        f"{RESUME_FLAG}",
+        observed={"output_dir": str(request.output_dir), "present": [str(p) for p in left]},
+    )
+
+
+def _remove_stopped_outputs(request: TuneRequest) -> list[Path]:
+    """Remove the model and adapter a stopped attempt of this run left, before it is resumed.
+
+    The resumed run writes both again when it finishes; left in place, a
+    resume that failed would leave the stopped attempt's model under its
+    report. A symlink is unlinked, not followed. Returns what was removed.
+    """
+    removed: list[Path] = []
+    for name in ("model", "adapter"):
+        path = request.output_dir / name
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        elif path.is_dir():
+            shutil.rmtree(path)
+        else:
+            continue
+        removed.append(path)
+    return removed
+
+
+# JSON's names for what a prompt that is not a string was.
+_JSON_TYPES = {type(None): "null", bool: "a boolean", int: "a number", float: "a number"}
+
+
+def _refuse_prompts_that_are_not_text(path: Path) -> None:
+    """Raise `TuneError` naming the first row whose prompt is not a JSON string.
+
+    `read_rows` reads such a prompt through `str()`, so the checks here saw
+    "12345" or "None", while the training script reads each row's JSON itself:
+    a list reached the chat template there, which raised after the environment
+    was provisioned.
+    """
+    for lineno, obj in read_objects(path):
+        prompt = obj.get("prompt")
+        if not isinstance(prompt, str):
+            kind = _JSON_TYPES.get(
+                type(prompt), "an array" if isinstance(prompt, list) else "an object"
+            )
+            raise TuneError(
+                f"{path}:{lineno}: the prompt is {kind}, not a string. A prompt is the text the "
+                "model is sent; write it as a JSON string"
+            )
+
+
 def _resume_check(request: TuneRequest, manifest: Mapping[str, Any]) -> Check:
     """Whether the checkpoint was written by this run: passed, or failed naming each difference.
 
@@ -4545,7 +4787,8 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
     # container there describes a restriction that did not happen -- the
     # docstring on the field said `None` for it before the code did.
     result.lora_container = lora_container if request.method == "lora" else None
-    result.limitation(NOT_VERIFIED)
+    # NOT_VERIFIED says training completed; it is added where a run's training
+    # check passes (`_train`), so a run refused or failed does not carry it.
     if request.attn_implementation != DEFAULT_ATTN_IMPLEMENTATION:
         result.limitation(
             f"this run trains with attention {request.attn_implementation!r}, not "
@@ -4560,6 +4803,20 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
             learning_rate=request.rate,
             method=request.method,
         )
+
+    # -- is the output directory this run's? --------------------------------
+    # A checkpoint left by a run that stopped is continued only when asked
+    # for, and never overwritten; `--resume` with none to continue is refused.
+    # Whether it is this run's to continue is decided once the device and
+    # dtype are known, below.
+    checkpoint_refusal = _checkpoint_refusal(request)
+    if checkpoint_refusal is not None:
+        return _refused(result, events, checkpoint_refusal)
+    # Before the split is read, so no ending of this run, a refusal included,
+    # sits beside another run's model, adapter or metrics, which would read as
+    # this run's outputs. A `--resume` continues the run that left them (`_train`).
+    if not request.resume and (outputs_refusal := _outputs_refusal(request)) is not None:
+        return _refused(result, events, outputs_refusal)
 
     # -- is there a split, and which convention does it train? -------------
     # Before the environment, so a refusal costs nothing: provisioning installs
@@ -4576,21 +4833,20 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
                 observed={"data": str(request.data)},
             ),
         )
-    # A checkpoint left by a run that stopped is continued only when asked
-    # for, and never overwritten; `--resume` with none to continue is refused.
-    # Whether it is this run's to continue is decided once the device and
-    # dtype are known, below.
-    checkpoint_refusal = _checkpoint_refusal(request)
-    if checkpoint_refusal is not None:
-        return _refused(result, events, checkpoint_refusal)
 
     try:
+        _refuse_prompts_that_are_not_text(request.data)
         rows = read_rows(request.data)
         prompts = [row.prompt for row in rows]
         # `read_rows` has refused a split with two schemas, or schema rows beside others.
         contract = structured.one_schema(row.target for row in rows)
         result.structured_output_sha256 = contract.schema_sha256 if contract else None
-        decision = decide_prompt_mode(prompts, request.prompt_mode, force=request.force_prompt_mode)
+        decision = decide_prompt_mode(
+            prompts,
+            request.prompt_mode,
+            force=request.force_prompt_mode,
+            where=[f"{request.data}:{row.lineno}" for row in rows],
+        )
     except (TuneError, PrepareError, OSError) as exc:
         return _refused(
             result,
@@ -4614,6 +4870,47 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
     )
     result.checks.add(decided)
     events.check(decided)
+
+    # -- how many steps, and is the base one convert can name? ---------------
+    # Before the environment: the script trains this same schedule
+    # (`EPOCH_SCHEDULE_SOURCE`) over one example per row.
+    try:
+        schedule = epoch_schedule(request.epochs, len(rows), request.batch_size)
+    except ValueError as exc:
+        return _refused(
+            result,
+            events,
+            Check.unchecked(
+                TRAINING_CHECK,
+                f"training was not attempted: {exc}",
+                observed={"epochs": request.epochs, "rows": len(rows)},
+            ),
+        )
+    result.steps_planned = sum(steps for _, _, steps in schedule)
+    per_epoch = -(-len(rows) // request.batch_size)
+    if not math.isclose(result.steps_planned, request.epochs * per_epoch, abs_tol=1e-9):
+        # Said before the run, where the reports said 1.5 for a run that trained 1.
+        result.limitation(
+            f"--epochs {request.epochs:g} over {len(rows)} rows in batches of "
+            f"{request.batch_size} is {request.epochs * per_epoch:g} optimiser steps; a part of "
+            f"an epoch is rounded up to whole steps, so this run trains {result.steps_planned} "
+            f"optimiser step(s), {result.steps_planned / per_epoch:g} epoch(s) of this split"
+        )
+    trained_from = models.identify_trained_from(request.model)
+    if trained_from is not None and trained_from.config_only:
+        # Not refused: `convert --base-model` takes the checkpoint as it is. But
+        # the run records the directory's path as its base, and neither that
+        # path nor the config names the family.
+        unnamed = (
+            f"litetune cannot tell which model family the checkpoint trained from "
+            f"{request.model} is: its config.json declares a model type more than one family "
+            "shares, and this run records the directory's path as its base, which names none. "
+            "`convert` refuses the checkpoint until it is told which model it is: pass "
+            "`convert --base-model <model id>`, or train from the model id (with --revision to "
+            "pin it)"
+        )
+        result.limitation(unnamed)
+        events.note(unnamed, model=request.model)
 
     # -- do the rows carry a picture? ----------------------------------------
     # Before the environment, like the mode: which environment to provision is
@@ -5342,6 +5639,29 @@ def _train(
         if resumed.outcome is not Outcome.PASSED:
             events.stage_finished(result.outcome.value, attempted=False)
             return None
+        # The checkpoint is this run's, so a model or adapter beside it is what
+        # a stopped attempt of this run wrote; it is written again at the end.
+        try:
+            stopped_outputs = _remove_stopped_outputs(request)
+        except OSError as exc:
+            logger.exception("could not remove what the stopped attempt wrote")
+            _refused(
+                result,
+                events,
+                Check.unchecked(
+                    RESUME_CHECK,
+                    "training was not attempted: the model or adapter the stopped attempt left in "
+                    f"{request.output_dir} could not be removed before resuming "
+                    f"({type(exc).__name__}: {exc}); remove them and resume again",
+                    observed={"output_dir": str(request.output_dir)},
+                ),
+            )
+            return None
+        if stopped_outputs:
+            result.limitation(
+                f"removed {', '.join(str(p) for p in stopped_outputs)}, which the stopped "
+                "attempt of this run wrote, before resuming it: the resumed run writes its own"
+            )
 
     workspace.mkdir(parents=True, exist_ok=True)
     script = workspace / "train_script.py"
@@ -5684,6 +6004,21 @@ def _train(
             f"training exited zero but wrote no checkpoint into {request.model_dir}",
             observed={"returncode": 0, "model_dir": str(request.model_dir)},
         )
+    elif result.metrics is not None and result.metrics.non_finite_losses:
+        # The script stops on a step whose loss is not finite before it saves
+        # anything; a metrics file that still reports one is not a trained model.
+        bad = result.metrics.non_finite_losses
+        training = Check.failed(
+            TRAINING_CHECK,
+            "the training loss is not finite ("
+            + ", ".join(f"epoch {e.epoch}: {e.loss}" for e in bad)
+            + f"), so the weights in {request.model_dir} are not a trained model",
+            observed={
+                "returncode": 0,
+                "model_dir": str(request.model_dir),
+                "epoch_losses": [str(e.loss) for e in result.metrics.epochs],
+            },
+        )
     else:
         result.model_dir = request.model_dir
         training = Check.passed(
@@ -5696,9 +6031,13 @@ def _train(
                 "model_dir": str(request.model_dir),
                 "learning_rate": request.rate,
                 "final_loss": result.metrics.final_loss if result.metrics else None,
+                "steps_planned": result.steps_planned,
+                "steps_trained": result.metrics.steps_trained if result.metrics else None,
+                "epochs_trained": result.metrics.epochs_trained if result.metrics else None,
                 "verified": False,
             },
         )
+        result.limitation(NOT_VERIFIED)
     result.checks.add(training)
     events.check(training)
     if training.outcome is Outcome.PASSED:
@@ -5795,5 +6134,6 @@ def write_report(result: TuneResult, path: Path | None = None) -> Path:
     """Persist the training report. Written for a failed run too."""
     target = path or result.request.output_dir / "tune.json"
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(result.as_dict(), indent=2, default=str), encoding="utf-8")
+    # A loss or a rate can be NaN or infinite, which `json.dumps` writes as no JSON.
+    target.write_text(jsonfile.dumps(result.as_dict(), indent=2, default=str), encoding="utf-8")
     return target

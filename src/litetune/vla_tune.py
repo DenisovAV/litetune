@@ -71,7 +71,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from litetune import devices, envs
+from litetune import devices, envs, jsonfile
 from litetune._version import __version__
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.events import EventStream
@@ -918,7 +918,8 @@ def write_report(result: VlaTuneResult, path: Path | None = None) -> Path:
     """`tune.json`, written for a run that did not finish too."""
     target = path or result.request.output_dir / "tune.json"
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(result.as_dict(), indent=2, default=str), encoding="utf-8")
+    # LeRobot's logged loss can be NaN, which `json.dumps` writes as no JSON.
+    target.write_text(jsonfile.dumps(result.as_dict(), indent=2, default=str), encoding="utf-8")
     return target
 
 
@@ -1551,6 +1552,24 @@ def _run(request: VlaTuneRequest, events: EventStream | None, partial: Path) -> 
                 f"LeRobot's last checkpoint is at step {script_result.get('checkpoint_step')!r}, "
                 f"not the {steps} steps planned",
                 observed={"checkpoint_step": script_result.get("checkpoint_step"), "steps": steps},
+            ),
+            attempted=True,
+        )
+    last = script_result.get("train_loss_last")
+    if isinstance(last, float) and not math.isfinite(last):
+        # LeRobot logs `loss:nan` and goes on to save the policy; a policy
+        # trained to a loss that is not finite holds no usable weights.
+        return _finish(
+            result,
+            events,
+            Check.failed(
+                TRAINING_CHECK,
+                f"LeRobot's last logged training loss is {last}: not finite, so the policy it "
+                f"saved is not a trained one ({script_result.get('train_loss_line')!r})",
+                observed={
+                    "train_loss_last": str(last),
+                    "train_loss_line": script_result.get("train_loss_line"),
+                },
             ),
             attempted=True,
         )

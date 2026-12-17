@@ -50,13 +50,16 @@ class PromptMode(str, Enum):
 
 
 # Control tokens that only appear in a prompt somebody already rendered. Bare
-# user text does not contain them.
+# user text does not contain them. Each family `models.RULES` holds opens a turn
+# with one of them; Granite 4.1's is `<|start_of_role|>`
+# (tests/fixtures/granite-4.1-3b-c065040.chat_template.jinja).
 TURN_MARKERS = (
     "<start_of_turn>",
     "<|turn>",
     "<|im_start|>",
     "<|start_header_id|>",
     "<start_of_image>",
+    "<|start_of_role|>",
 )
 
 # At or above this share of prompts carrying a marker the split is pre-rendered;

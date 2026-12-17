@@ -3,6 +3,17 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
+## Unreleased
+- `tune` stops at a training loss that is not finite before saving a model, refuses a NaN or infinite `--learning-rate` or `--epochs` before provisioning, and writes a NaN or infinite number into `tune.json` as a string, on the embedding and VLA paths too (#TBD).
+- `tune` refuses a split that mixes rendered and bare prompts even with `--prompt-mode`, naming the first row of each kind (#TBD).
+- Granite's `<|start_of_role|>` marks a prompt as rendered, so `tune` and `verify` no longer wrap a rendered Granite prompt in the template a second time (#TBD).
+- `tune --epochs` rounds a part of an epoch up to whole optimiser steps, at least one, and records the steps it trained (#TBD).
+- `tune`'s masking check compares the masked positions with the prompt's tokens, so a long-generation split that masked its prompt passes (#TBD).
+- `tune` refuses an `--output-dir` holding another run's `model/`, `adapter/` or `metrics.json` and leaves that run's `tune.json` as it was; `--resume` removes its stopped attempt's `model/` and `adapter/` first (#TBD).
+- `tune` from a local base whose family `convert` cannot name says so and how to fix it (#TBD).
+- `tune --method full` refuses `--lora-rank`, `--lora-alpha`, `--lora-dropout` and `--adapter-targets` (#TBD).
+- `tune` says "training completed" only on a run that trained, and refuses a prompt that is not a string, naming its line (#TBD).
+
 ## 0.12.2 — 2026-12-17
 - A decision or embedding `verify` keeps `scorer.chosen_by` in its report, saying the reference's kind fixes the scorer, and names a refused `--scorer` as `asked` (#201).
 

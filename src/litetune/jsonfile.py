@@ -12,12 +12,17 @@ A byte-order mark decides the encoding where there is one, and UTF-8 is read
 everywhere else. Nothing is guessed from bytes without a mark: a file that is
 neither is refused, by the caller, with its name.
 
-A leaf module, like `declarations`, so any stage can import it.
+A leaf module, like `declarations`, so any stage can import it. It also holds
+`dumps`, how a report is written: JSON with no `NaN` or `Infinity` in it.
 """
 
 from __future__ import annotations
 
 import codecs
+import json
+import math
+from collections.abc import Mapping
+from typing import Any
 
 # Longest first: UTF-32's little-endian mark begins with UTF-16's. The `utf-16`
 # and `utf-32` codecs read the mark to choose the byte order and drop it, as
@@ -53,3 +58,24 @@ def decode(raw: bytes) -> str:
         if raw.startswith(mark):
             return raw.decode(codec)
     return raw.decode("utf-8")
+
+
+def finite(value: Any) -> Any:
+    """`value` with every NaN or infinite float written as the string "nan", "inf" or "-inf".
+
+    `json.dumps` writes those as `NaN` and `Infinity`, which are not JSON (RFC
+    8259, section 6), and a strict reader -- `jq`, `JSON.parse` -- stops at
+    them. A string keeps what the number was.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return "nan" if math.isnan(value) else ("inf" if value > 0 else "-inf")
+    if isinstance(value, Mapping):
+        return {key: finite(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [finite(item) for item in value]
+    return value
+
+
+def dumps(value: Any, **kwargs: Any) -> str:
+    """`json.dumps` of `finite(value)`, refusing anything else that is not JSON."""
+    return json.dumps(finite(value), allow_nan=False, **kwargs)

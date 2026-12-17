@@ -42,6 +42,7 @@ from litetune.cli import OUTCOME_EXIT_CODES
 from litetune.declarations import read_declarations
 from litetune.events import EventStream
 from litetune.metrics import ToolCall
+from litetune.models import identify
 from litetune.prepare import read_rows, render_call
 from litetune.prompt_mode import PromptMode, PromptModeDecision
 from litetune.storage import hash_file
@@ -66,6 +67,8 @@ from litetune.tune import (
     MERGE_CHECK,
     MPS_DTYPE_SOURCE,
     MPS_MICRO_BATCH_SOURCE,
+    NOT_VERIFIED,
+    OUTPUT_DIR_CHECK,
     PROMPT_MODE_CHECK,
     RESUME_CHECK,
     RESUME_FLAG,
@@ -110,6 +113,9 @@ class FakeTrainer:
     stdout: str = ""
     supervised_tokens: int = 24
     total_tokens: int = 350
+    # Positions whose label is the ignore index, as the script counts them
+    # from the labels; `None` is every prompt token, a correctly masked run.
+    masked_tokens: int | None = None
     epoch_losses: tuple[float, ...] = (1.45,)
     write_model: bool = True
     write_adapter: bool = True
@@ -241,7 +247,12 @@ class FakeTrainer:
                 "n_examples": 40,
                 "supervised_tokens": self.supervised_tokens,
                 "total_tokens": self.total_tokens,
-                "masked_tokens": self.total_tokens - self.supervised_tokens,
+                "masked_tokens": (
+                    self.total_tokens - self.supervised_tokens
+                    if self.masked_tokens is None
+                    else self.masked_tokens
+                ),
+                "prompt_tokens": self.total_tokens - self.supervised_tokens,
                 "supervised_token_fraction": fraction,
                 "trainable_parameters": 1234,
                 "base_parameters": 270_000_000,
@@ -523,14 +534,17 @@ def test_no_metrics_file_leaves_the_mask_unobserved(trainer, request_for):
 
 
 def test_a_stale_metrics_file_is_not_read_as_this_run(trainer, request_for):
-    request = request_for()
-    request.output_dir.mkdir(parents=True, exist_ok=True)
-    (request.output_dir / "metrics.json").write_text(
-        json.dumps({"supervised_token_fraction": 0.07}), encoding="utf-8"
-    )
+    # Another run's is refused before anything runs; a stopped attempt's stays
+    # beside the checkpoint a --resume continues.
+    trainer.returncode = -9
+    trainer.write_model = False
+    stopped = run_tune(request_for())
+    assert (stopped.request.output_dir / "metrics.json").is_file()
+    trainer.returncode = 0
+    trainer.write_model = True
     trainer.write_metrics = False
 
-    result = run_tune(request)
+    result = run_tune(request_for(resume=True))
 
     # A previous attempt's numbers read as this attempt's is the same failure as
     # an export inheriting a stale artifact.
@@ -1809,6 +1823,12 @@ class _Functional:
         # A loss that follows the batch and the draw, for tests that compare
         # two runs' losses; 1.45 everywhere else.
         varying = os.environ.get("LITETUNE_STUB_VARYING_LOSS")
+        # A fixed loss from the n-th forward on, for a run whose loss diverges.
+        fixed = os.environ.get("LITETUNE_STUB_LOSS")
+        if fixed is not None:
+            _counts["loss"] = _counts.get("loss", 0) + 1
+            if _counts["loss"] >= int(os.environ.get("LITETUNE_STUB_LOSS_FROM", "1")):
+                return _Loss(float(fixed), gradient)
         return _Loss(1 + (gradient % 97) / 100 if varying else 1.45, gradient)
 
 
@@ -2358,9 +2378,9 @@ def test_the_real_script_reports_fractional_epochs_as_requested(request_for, stu
     assert proc.returncode == 0, proc.stderr
 
     records = [ProgressRecord.parse(line) for line in progress.read_text().splitlines()]
-    # Five steps, then round(0.5 * 5) = 2 of the second epoch.
-    assert [(r.epoch, r.step) for r in records if r.epoch_end] == [(1, 5), (2, 7)]
-    assert describe(records[-1], None).startswith("epoch 2/1.5  step 7/7")
+    # Five steps, then 0.5 * 5 = 2.5 of the second epoch, rounded up to 3.
+    assert [(r.epoch, r.step) for r in records if r.epoch_end] == [(1, 5), (2, 8)]
+    assert describe(records[-1], None).startswith("epoch 2/1.5  step 8/8")
 
 
 def test_the_real_script_writes_every_step_with_the_epochs_mean_loss(request_for, stub_env):
@@ -3746,7 +3766,8 @@ def test_a_mixed_split_with_no_declared_mode_is_refused_before_anything_runs(
     assert check.outcome is Outcome.FAILED
     assert result.outcome is Outcome.FAILED
     assert "50% of 40 training prompts" in check.detail
-    assert "--prompt-mode" in check.detail
+    # The data is what to fix: a declared mode is refused on this split too.
+    assert "--prompt-mode" not in check.detail
     assert trainer.calls == []
     assert not result.request.output_dir.exists()
     assert result.prompt_mode is None
@@ -3809,14 +3830,6 @@ def test_a_declared_mode_the_prompts_agree_with_is_recorded_as_declared(trainer,
     assert recorded["marker_share"] == 1.0
     # The request keeps what the caller said; the decision lives on the result.
     assert "prompt_mode_decision" not in result.as_dict()["request"]
-
-
-def test_a_mixed_split_trains_in_the_declared_mode(trainer, request_for, mixed_train_data):
-    result = run_tune(request_for(prompt_mode=PromptMode.PRERENDERED, data=mixed_train_data))
-
-    assert result.outcome is Outcome.PASSED
-    assert result.prompt_mode_decision is not None
-    assert result.prompt_mode_decision.source == "declared"
 
 
 def test_forcing_a_mode_nobody_declared_is_refused(tmp_path, train_data):
@@ -5125,7 +5138,7 @@ def test_an_mps_run_at_critical_pressure_does_not_train(trainer, request_for, mo
 
 
 def test_two_runs_in_one_process_each_read_the_memory_they_start_with(
-    trainer, request_for, monkeypatch
+    trainer, request_for, monkeypatch, tmp_path
 ):
     """M7: the second run computes its own budget, and records it as
     litetune's, rather than inheriting the first run's variables as the
@@ -5135,7 +5148,7 @@ def test_two_runs_in_one_process_each_read_the_memory_they_start_with(
     _mps_trainer(trainer)
     first = run_tune(request_for())
     monkeypatch.setattr(devices, "read_sysctl", fake_sysctl(sysctl_available(10 * 1024**3)))
-    second = run_tune(request_for())
+    second = run_tune(request_for(output_dir=tmp_path / "second"))
 
     budgets = [r.as_dict()["mps_memory"]["computed_budget_bytes"] for r in (first, second)]
     assert budgets == [13 * 1024**3, 7 * 1024**3]
@@ -5571,11 +5584,10 @@ def test_the_cpu_retry_shows_its_own_progress_under_its_own_label(trainer, reque
 def test_what_the_mps_attempt_wrote_goes_and_what_was_there_stays(trainer, request_for, tmp_path):
     _mps_trainer(trainer)
     model_dir = tmp_path / "tuned" / "model"
+    # Another run's files are refused before the run (`_outputs_refusal`), so
+    # an empty directory made ready for it is what can be there; files kept
+    # through the cleanup are `_remove_attempt_outputs`'s tests below.
     model_dir.mkdir(parents=True)
-    kept = model_dir / "notes.txt"
-    kept.write_text("mine", encoding="utf-8")
-    # A previous run's file the attempt overwrites is the attempt's afterwards.
-    (model_dir / "config.json").write_text('{"previous": "run"}', encoding="utf-8")
     # Out of memory in the merge: the adapter and part of the checkpoint are on disk.
     trainer.attempts = [{**_OOM_ATTEMPT, "write_model": True, "write_adapter": True}]
     # The CPU run fails before it writes anything.
@@ -5587,7 +5599,7 @@ def test_what_the_mps_attempt_wrote_goes_and_what_was_there_stays(trainer, reque
 
     result = run_tune(request_for(method="lora"))
 
-    assert kept.read_text(encoding="utf-8") == "mine"
+    assert model_dir.is_dir()
     assert not (model_dir / "model.safetensors").exists()
     assert not (model_dir / "config.json").exists()
     assert not (tmp_path / "tuned" / "adapter").exists()
@@ -5744,10 +5756,9 @@ def test_a_cleanup_that_stops_part_way_names_what_it_removed(
 
 
 def test_a_symlinked_output_directory_rules_out_the_retry(trainer, request_for, tmp_path):
+    # Empty: a link that holds another run's model is refused before the run.
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    theirs = elsewhere / "theirs.bin"
-    theirs.write_bytes(b"x")
     (tmp_path / "tuned").mkdir()
     (tmp_path / "tuned" / "model").symlink_to(elsewhere, target_is_directory=True)
     _mps_trainer(trainer)
@@ -5757,7 +5768,7 @@ def test_a_symlinked_output_directory_rules_out_the_retry(trainer, request_for, 
 
     assert len(_training_calls(trainer)) == 1
     assert result.mps_out_of_memory is None
-    assert theirs.read_bytes() == b"x"
+    assert (tmp_path / "tuned" / "model").is_symlink()
     assert check_named(result, TRAINING_CHECK).observed["matched"] == "MPS backend out of memory"
     assert any(
         "would not have been run again on the CPU" in t and "is a symlink" in t
@@ -5765,10 +5776,13 @@ def test_a_symlinked_output_directory_rules_out_the_retry(trainer, request_for, 
     ), result.limitations
 
 
-def test_a_symlink_inside_the_adapter_directory_rules_out_the_retry(trainer, request_for, tmp_path):
-    """A write through it leaves the link's own listing unchanged, so the
+def test_a_symlink_inside_the_adapter_directory_is_refused_before_the_run(
+    trainer, request_for, tmp_path
+):
+    """A write through it leaves the link's own listing unchanged, so an MPS
     attempt's artifact could not be found to remove, and a retry would write
-    through the link again."""
+    through the link again. An adapter directory holding anything is another
+    run's (`_outputs_refusal`), so nothing runs and the link stays."""
     outside = tmp_path / "outside.safetensors"
     outside.write_bytes(b"before")
     adapter = tmp_path / "tuned" / "adapter"
@@ -5780,16 +5794,10 @@ def test_a_symlink_inside_the_adapter_directory_rules_out_the_retry(trainer, req
 
     result = run_tune(request_for(method="lora"))
 
-    assert len(_training_calls(trainer)) == 1
-    assert result.mps_out_of_memory is None
+    assert _training_calls(trainer) == []
     assert os.path.islink(link)
-    assert check_named(result, TRAINING_CHECK).observed["matched"] == "MPS backend out of memory"
-    assert any(
-        "would not have been run again on the CPU" in t and f"{link} is a symlink" in t
-        for t in result.limitations
-    ), result.limitations
-    # Found before the run, not left for the cleanup after it to trip over.
-    assert not any("could not be removed first" in t for t in result.limitations)
+    assert outside.read_bytes() == b"before"
+    assert str(adapter) in check_named(result, OUTPUT_DIR_CHECK).detail
 
 
 def test_a_cpu_retry_that_times_out_keeps_nothing_of_the_mps_attempt(trainer, request_for):
@@ -7130,10 +7138,11 @@ def test_a_resumed_run_trains_the_weights_an_uninterrupted_run_trains(
         (2, 2, 6),
         # Every fifth step is an epoch's last: epoch ends only.
         (2, 5, 2),
-        # 2.5 epochs: five steps, five, then two of the third, which ends on
-        # its step limit rather than its last batch. Every step but the three
-        # epoch ends gets one, and each epoch end one more: 9 + 3.
-        (2.5, 1, 12),
+        # 2.5 epochs: five steps, five, then three of the third (2.5 rounded
+        # up), which ends on its step limit rather than its last batch. Every
+        # step but the three epoch ends gets one, and each epoch end one more:
+        # 10 + 3.
+        (2.5, 1, 13),
     ],
 )
 def test_checkpoints_are_taken_at_epoch_ends_and_every_few_steps(
@@ -8076,8 +8085,8 @@ def test_a_kill_while_naming_a_checkpoint_leaves_the_one_before_named(
     ("every", "crash_at", "resumed_from"),
     [
         # 2.5 epochs of 40 rows in batches of 8: five steps, five, then
-        # round(0.5 * 5) = 2. Every step kept: killed in step 12, it resumes
-        # after 11, inside the half epoch.
+        # 0.5 * 5 = 2.5 rounded up to 3. Every step kept: killed in step 12, it
+        # resumes after 11, inside the half epoch.
         (1, 12, 11),
         # Every second: killed in step 7, it resumes after 6, in epoch 2.
         (2, 7, 6),
@@ -8090,7 +8099,7 @@ def test_a_fractional_run_resumes_to_the_same_weights(
     whole = request_for(output_dir=tmp_path / "whole", **common)
     proc = run_real_script(whole, stub_env, extra_env=_VARYING_LOSS, checkpoint_every=every)
     assert proc.returncode == 0, proc.stderr
-    assert [e["steps"] for e in run_metrics(whole)["epochs"]] == [5, 5, 2]
+    assert [e["steps"] for e in run_metrics(whole)["epochs"]] == [5, 5, 3]
 
     stopped = request_for(output_dir=tmp_path / "stopped", **common)
     stop_at(stopped, stub_env, crash_at, every)
@@ -8469,3 +8478,301 @@ def test_a_structured_split_with_pictures_is_refused(trainer, request_for, tmp_p
     )
     refused = [c for c in result.checks.checks if c.name == "structured-output rows"]
     assert refused and "'schema' and media" in refused[0].detail
+
+
+# ---------------------------------------------------------------------------
+# The CLI audit of 2026-12-17
+# ---------------------------------------------------------------------------
+
+
+def _strict_json(text: str):
+    """`json.loads` that refuses `NaN` and `Infinity`, which are not JSON (RFC 8259, 6)."""
+
+    def refuse(name):
+        raise ValueError(f"{name} is not JSON")
+
+    return json.loads(text, parse_constant=refuse)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), 0.0, -1.0])
+@pytest.mark.parametrize("name", ["learning_rate", "epochs"])
+def test_a_rate_or_epochs_that_is_not_a_finite_positive_number_is_refused(
+    tmp_path, train_data, name, value
+):
+    with pytest.raises(TuneError, match=name):
+        TuneRequest(
+            model="m",
+            data=train_data,
+            output_dir=tmp_path,
+            prompt_mode=PromptMode.PRERENDERED,
+            **{name: value},
+        )
+
+
+def test_a_loss_that_is_not_finite_stops_the_script_before_it_saves_a_model(request_for, stub_env):
+    request = request_for(epochs=2)
+    proc = run_real_script(
+        request, stub_env, extra_env={"LITETUNE_STUB_LOSS": "nan", "LITETUNE_STUB_LOSS_FROM": "3"}
+    )
+
+    assert proc.returncode != 0
+    assert "not finite" in proc.stderr
+    assert "step 3" in proc.stderr
+    assert not (request.model_dir / "config.json").exists()
+    assert not (request.output_dir / "metrics.json").exists()
+
+
+@pytest.mark.parametrize("loss", [float("nan"), float("inf")])
+def test_a_run_whose_metrics_carry_a_non_finite_loss_fails(trainer, request_for, loss):
+    trainer.epoch_losses = (1.2, loss)
+
+    result = run_tune(request_for())
+
+    training = check_named(result, TRAINING_CHECK)
+    assert training.outcome is Outcome.FAILED
+    assert "not finite" in training.detail
+    assert result.outcome is Outcome.FAILED
+    assert result.model_dir is None
+    assert NOT_VERIFIED not in result.limitations
+
+
+def test_the_report_is_json_even_when_a_number_in_it_is_not_finite(trainer, request_for):
+    trainer.epoch_losses = (float("nan"),)
+    result = run_tune(request_for())
+
+    report = _strict_json(write_report(result).read_text(encoding="utf-8"))
+
+    assert report["metrics"]["epochs"][0]["loss"] == "nan"
+    assert report["metrics"]["final_loss"] == "nan"
+
+
+def test_a_split_that_mixes_conventions_is_refused_with_a_declared_mode_too(
+    trainer, request_for, mixed_train_data, monkeypatch
+):
+    _refuse_provisioning(monkeypatch)
+    for mode in PromptMode:
+        result = run_tune(request_for(prompt_mode=mode, data=mixed_train_data))
+
+        check = check_named(result, PROMPT_MODE_CHECK)
+        assert check.outcome is Outcome.FAILED
+        assert f"{mode.value} was declared" in check.detail
+        # How to fix the data: which rows are which, by line.
+        assert f"{mixed_train_data}:2" in check.detail
+        assert f"{mixed_train_data}:1" in check.detail
+        assert FORCE_PROMPT_MODE_FLAG in check.detail
+    assert trainer.calls == []
+
+
+def test_a_mixed_split_trains_in_a_forced_mode_and_says_it_was_overridden(
+    trainer, request_for, mixed_train_data
+):
+    result = run_tune(
+        request_for(
+            prompt_mode=PromptMode.PRERENDERED, force_prompt_mode=True, data=mixed_train_data
+        )
+    )
+
+    assert result.outcome is Outcome.PASSED
+    assert result.prompt_mode_decision is not None
+    assert result.prompt_mode_decision.source == "overridden"
+
+
+def test_an_undeclared_mixed_split_is_told_to_fix_the_data_not_to_pick_a_mode(
+    trainer, request_for, mixed_train_data
+):
+    result = run_tune(request_for(prompt_mode=None, data=mixed_train_data))
+
+    check = check_named(result, PROMPT_MODE_CHECK)
+    assert check.outcome is Outcome.FAILED
+    assert "--prompt-mode" not in check.detail
+    assert f"{mixed_train_data}:2" in check.detail
+    assert f"{mixed_train_data}:1" in check.detail
+
+
+@pytest.mark.parametrize(
+    ("epochs", "n", "batch", "schedule"),
+    [
+        # 1.5 epochs of one step each: the half epoch is one step, not none.
+        (1.5, 4, 4, [(1, 1.0, 1), (2, 0.5, 1)]),
+        (0.1, 4, 4, [(1, 0.1, 1)]),
+        # 0.3 x 10 is 3.0000000000000004 in floating point, and three steps.
+        (0.3, 10, 1, [(1, 0.3, 3)]),
+        (2.5, 40, 8, [(1, 1.0, 5), (2, 1.0, 5), (3, 0.5, 3)]),
+        (2.0, 40, 8, [(1, 1.0, 5), (2, 1.0, 5)]),
+    ],
+)
+def test_a_part_of_an_epoch_is_rounded_up_to_whole_steps(
+    script_namespace, epochs, n, batch, schedule
+):
+    assert script_namespace["epoch_schedule"](epochs, n, batch) == schedule
+
+
+def test_the_steps_a_fractional_run_trained_are_recorded(request_for, stub_env):
+    request = request_for(epochs=1.5, batch_size=40)
+    proc = run_real_script(request, stub_env)
+    assert proc.returncode == 0, proc.stderr
+
+    metrics = run_metrics(request)
+    assert [e["steps"] for e in metrics["epochs"]] == [1, 1]
+    assert metrics["steps_trained"] == 2
+    assert metrics["epochs_trained"] == 2.0
+
+
+def test_a_fraction_rounded_up_to_whole_steps_is_said_before_the_run(trainer, request_for):
+    result = run_tune(request_for(epochs=1.5, batch_size=40))
+
+    (said,) = [text for text in result.limitations if "rounded up" in text]
+    assert "2 optimiser step(s)" in said
+    assert "--epochs 1.5" in said
+    training = check_named(result, TRAINING_CHECK)
+    assert training.observed["steps_planned"] == 2
+
+
+def test_a_long_generation_corpus_that_masked_its_prompt_passes(trainer, request_for):
+    # The audit's corpus: 1448 of 1508 tokens are the completions, and every
+    # one of the 60 prompt tokens was masked.
+    trainer.supervised_tokens = 1448
+    trainer.total_tokens = 1508
+
+    result = run_tune(request_for())
+
+    mask = check_named(result, MASKING_CHECK)
+    assert mask.outcome is Outcome.PASSED
+    assert mask.observed["prompt_tokens"] == 60
+    assert mask.observed["masked_tokens"] == 60
+
+
+@pytest.mark.parametrize("masked", [0, 100, 325])
+def test_a_prompt_masked_only_in_part_fails(trainer, request_for, masked):
+    # The tool-call shape the threshold was written for: ~330 prompt tokens,
+    # ~24 completion tokens. Unmasked, or masked in part, it fails.
+    trainer.masked_tokens = masked
+
+    result = run_tune(request_for())
+
+    mask = check_named(result, MASKING_CHECK)
+    assert mask.outcome is Outcome.FAILED
+    assert f"{masked} of 326 prompt tokens" in mask.detail
+    assert "0.0625" in mask.detail and "0.5625" in mask.detail
+
+
+def test_the_script_counts_the_masked_tokens_from_the_labels(request_for, stub_env):
+    request = request_for()
+    proc = run_real_script(request, stub_env)
+    assert proc.returncode == 0, proc.stderr
+
+    metrics = run_metrics(request)
+    assert metrics["prompt_tokens"] == metrics["total_tokens"] - metrics["supervised_tokens"]
+    assert metrics["masked_tokens"] == metrics["prompt_tokens"]
+
+
+@pytest.mark.parametrize("left", ["model", "adapter", "metrics.json"])
+def test_an_output_dir_holding_another_runs_outputs_is_refused(
+    trainer, request_for, monkeypatch, left
+):
+    _refuse_provisioning(monkeypatch)
+    request = request_for(method="lora")
+    target = request.output_dir / left
+    if left.endswith(".json"):
+        target.parent.mkdir(parents=True)
+        target.write_text("{}", encoding="utf-8")
+    else:
+        target.mkdir(parents=True)
+        (target / "config.json").write_text("{}", encoding="utf-8")
+
+    result = run_tune(request)
+
+    # Not attempted, which says nothing about the model: could not check.
+    assert result.outcome is Outcome.UNCHECKED
+    refused = check_named(result, OUTPUT_DIR_CHECK)
+    assert str(target) in refused.detail
+    assert "--output-dir" in refused.detail
+    assert trainer.calls == []
+    assert (target if left.endswith(".json") else target / "config.json").read_text() == "{}"
+
+
+def test_a_resume_that_fails_leaves_no_model_from_the_attempt_before(trainer, request_for):
+    # The stopped attempt wrote its model and was killed before its metrics.
+    trainer.returncode = -9
+    trainer.write_metrics = False
+    trainer.checkpoint_step = 3
+    stopped = run_tune(request_for())
+    assert stopped.outcome is Outcome.UNCHECKED
+    assert (stopped.request.model_dir / "config.json").is_file()
+
+    trainer.returncode = 1
+    trainer.stderr = "ValueError: something"
+    trainer.write_model = False
+    resumed = run_tune(request_for(resume=True))
+
+    assert resumed.outcome is not Outcome.PASSED
+    assert resumed.model_dir is None
+    assert not resumed.request.model_dir.exists()
+
+
+def test_a_local_base_whose_family_cannot_be_told_says_how_to_record_it(
+    trainer, request_for, tmp_path
+):
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "config.json").write_text(
+        json.dumps({"model_type": "gemma3_text", "architectures": ["Gemma3ForCausalLM"]}),
+        encoding="utf-8",
+    )
+
+    result = run_tune(request_for(model=str(base)))
+
+    (said,) = [text for text in result.limitations if "--base-model" in text]
+    assert "convert" in said
+    assert str(base) in said
+    # What convert will see: the run's record names the directory, and its
+    # config the shared model type.
+    model = result.request.model_dir
+    (model / "litetune.json").write_text(json.dumps({"base_model": str(base)}), encoding="utf-8")
+    (model / "config.json").write_text((base / "config.json").read_text(), encoding="utf-8")
+    assert identify(str(model)).config_only
+
+    # A directory whose path names the model is one convert can name too.
+    named_base = tmp_path / "gemma-3-270m-it"
+    named_base.mkdir()
+    (named_base / "config.json").write_text((base / "config.json").read_text(), encoding="utf-8")
+    named = run_tune(request_for(model=str(named_base), output_dir=tmp_path / "named"))
+    assert not [text for text in named.limitations if "--base-model" in text]
+
+
+def test_a_run_that_trained_nothing_does_not_say_training_completed(trainer, request_for, tmp_path):
+    result = run_tune(request_for(data=tmp_path / "missing.jsonl"))
+
+    assert NOT_VERIFIED not in result.limitations
+    assert result.as_dict()["unverified_reason"] != NOT_VERIFIED
+    assert "training completed" not in json.dumps(result.as_dict())
+
+
+def test_a_run_that_trained_still_says_it_was_not_verified(trainer, request_for):
+    result = run_tune(request_for())
+
+    assert result.ok
+    assert NOT_VERIFIED in result.limitations
+    assert result.as_dict()["unverified_reason"] == NOT_VERIFIED
+
+
+@pytest.mark.parametrize("prompt", [12345, None, ["a"], {"text": "a"}])
+def test_a_prompt_that_is_not_text_is_refused_naming_its_line(
+    trainer, request_for, tmp_path, monkeypatch, prompt
+):
+    _refuse_provisioning(monkeypatch)
+    data = tmp_path / "rows.jsonl"
+    data.write_text(
+        json.dumps({"prompt": "plain text", "completion": "a"})
+        + "\n"
+        + json.dumps({"prompt": prompt, "completion": "b"})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = run_tune(request_for(data=data, prompt_mode=None))
+
+    refused = [c for c in result.checks.checks if c.outcome is Outcome.FAILED]
+    assert refused and f"{data}:2" in refused[0].detail
+    assert "not a string" in refused[0].detail
+    assert trainer.calls == []
