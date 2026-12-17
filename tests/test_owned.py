@@ -815,3 +815,19 @@ def test_a_write_is_flushed_to_disk_before_it_is_renamed_into_place(tmp_path, mo
     assert calls[0][1] is True, "the temporary file is the one flushed"
     assert calls[1][1].startswith(".litetune-"), "the temporary file, not the destination"
     assert (tmp_path / "f.txt").read_bytes() == b"bytes"
+
+
+def test_has_schema_owns_only_a_json_object_naming_that_schema(tmp_path):
+    from litetune.owned import has_schema
+
+    ours = has_schema("litetune.thing/1")
+    cases = {
+        "mine.json": ('{"schema": "litetune.thing/1", "x": 1}', True),
+        "other.json": ('{"schema": "someone.else/1"}', False),
+        "list.json": ('["litetune.thing/1"]', False),
+        "notes.txt": ("notes", False),
+    }
+    for name, (text, expected) in cases.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+        assert ours(tmp_path / name) is expected, name
+    assert ours(tmp_path / "absent.json") is False
