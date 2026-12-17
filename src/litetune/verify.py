@@ -1457,6 +1457,22 @@ NOT_CHOSEN_BY_KIND = (
 )
 
 
+BY_KIND = "the reference is a decision or embedding checkpoint, whose kind fixes how it is scored"
+
+
+def _keep_scorer_choice(manifest: dict[str, Any], request: VerifyRequest) -> None:
+    """Say how a decision or embedding run's scorer was chosen, after its verifier
+    replaced the record: by the reference's kind, never by --scorer, which these
+    runs refuse; a --scorer that was given stays named, as `asked`."""
+    scorer = manifest.get("scorer")
+    if not isinstance(scorer, dict):
+        return
+    record = {**scorer, "chosen_by": BY_KIND}
+    if request.scorer is not None:
+        record["asked"] = request.scorer
+    manifest["scorer"] = record
+
+
 def _scored_by_kind(run: _Run, request: VerifyRequest) -> None:
     """A decision or embedding run's manifest, until its own scorer is recorded.
 
@@ -1922,6 +1938,7 @@ def _verify_embedding(
     checks = fields.pop("checks")
     manifest["checks"] = list(manifest.get("checks") or []) + checks["checks"]
     manifest.update(fields)
+    _keep_scorer_choice(manifest, request)
     manifest["status"] = status
     events.stage_finished(status)
     return VerifyResult(status=Status(status), manifest=manifest)
@@ -1996,6 +2013,7 @@ def _verify_decision(
     for key in ("harness", "measurements", "quality"):
         manifest.pop(key, None)
     manifest.update(fields)
+    _keep_scorer_choice(manifest, request)
     if request.dump_rows is not None and rows_for is not None:
         _dump_rows(run, request.dump_rows, rows_for)
     _rows_not_reached(request, manifest, status)

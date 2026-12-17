@@ -4526,3 +4526,29 @@ def test_the_measured_runtime_is_the_one_verify_pins():
     """The twin limitation and check name MEASURED_RUNTIME as the runtime the method
     was measured on; verify must run that runtime for those words to hold."""
     assert f"litert-lm=={MEASURED_RUNTIME}" in envs.RUNTIME.requirements
+
+
+def test_a_decision_run_records_that_its_reference_fixed_the_scorer(split, tmp_path, monkeypatch):
+    """The decision verifier's own scorer record replaces the run's; how it was
+    chosen must survive that."""
+    from litetune.verify import BY_KIND
+
+    result = _verify_decision_through_run_verify(split(), tmp_path, monkeypatch, engine_rows=7)
+
+    assert result.status.value == "passed", result.manifest["checks"]
+    scorer = result.manifest["scorer"]
+    assert scorer["name"] == "option-scoring"
+    assert scorer["chosen_by"] == BY_KIND
+    assert "asked" not in scorer
+
+
+def test_a_refused_scorer_on_a_decision_run_stays_on_record(split, tmp_path, monkeypatch):
+    from litetune.verify import BY_KIND
+
+    result = _verify_decision_through_run_verify(
+        split(), tmp_path, monkeypatch, engine_rows=7, scorer="exact-text"
+    )
+
+    assert result.status.value == "failed_harness"
+    scorer = result.manifest["scorer"]
+    assert (scorer["chosen_by"], scorer["asked"]) == (BY_KIND, "exact-text")
