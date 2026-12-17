@@ -86,7 +86,9 @@ def test_a_folder_source_and_a_hub_reference_are_not_shown_to_be_one(tmp_path):
     base = _checkpoint(tmp_path / "base", b"base weights")
     model, sha = _candidate(tmp_path, str(base))
 
-    assert twin_check(model, sha, "org/base").relation is Relation.NOT_SHOWN
+    check = twin_check(model, sha, "org/base")
+    assert check.relation is Relation.NOT_SHOWN
+    assert f"Pass --reference {base}" in check.detail
 
 
 def test_a_file_with_no_record_is_unrecorded(tmp_path):
