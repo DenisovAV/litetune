@@ -1359,3 +1359,16 @@ def test_nothing_planted_in_the_output_directory_is_written_through_or_deleted(
     assert planting.tree(target) == before
     assert planting.left_alone(planted, kind)
     assert toolchain.calls == []
+
+
+def test_a_second_run_into_a_directory_the_first_recorded_is_let_in(toolchain, split, tmp_path):
+    toolchain.returncode = 1
+    toolchain.stderr = "Traceback: something"
+    first = run_vla_tune(_request(split, tmp_path))
+    assert (tmp_path / "tuned" / "vla_train_script.py").is_file()
+    marker = json.loads((tmp_path / "tuned" / planting.MARKER).read_text(encoding="utf-8"))
+    assert "vla_train_script.py" in marker["files"]
+
+    second = run_vla_tune(_request(split, tmp_path))
+
+    assert second.run_id == first.run_id
