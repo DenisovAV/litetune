@@ -100,6 +100,7 @@ def test_the_int8_audit_passes_what_the_recipe_writes_and_records_the_counts():
                 "quant_ops_by_type": {"MatMulNBits": 108},
                 "matmul_nbits": 108,
                 "matmul_nbits_by_bits": {"8": 108},
+                "matmul_nbits_by_block": {"32": 108},
             },
             "108 MatMulNBits node(s)",
         ),
