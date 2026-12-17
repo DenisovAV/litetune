@@ -3,7 +3,7 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
-## Unreleased
+## 0.12.2 — 2026-12-17
 - A decision or embedding `verify` keeps `scorer.chosen_by` in its report, saying the reference's kind fixes the scorer, and names a refused `--scorer` as `asked` (#201).
 
 ## 0.12.1 — 2026-12-16
