@@ -4,7 +4,7 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
-- Convert again any SmolVLA ONNX int8 made by 0.12.2 or earlier: only part of its graph was quantized and it cost 0.17 of LIBERO task success; `convert onnx` int8 now folds the weights' Transposes and writes every MatMul that reads a weight as 8-bit `MatMulNBits`, which makes the file smaller than fp32 but not faster on the CPU (#TBD).
+- Convert again any SmolVLA ONNX `int8` made by 0.12.2 or earlier: `convert onnx` int8 now quantizes every weight-reading MatMul (weight-only 8-bit `MatMulNBits` after folding the exporter's transposes), where it used to quantize only the language model's layers (#TBD).
 
 ## 0.12.2 — 2026-12-17
 - A decision or embedding `verify` keeps `scorer.chosen_by` in its report, saying the reference's kind fixes the scorer, and names a refused `--scorer` as `asked` (#201).
