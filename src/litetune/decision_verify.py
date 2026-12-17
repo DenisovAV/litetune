@@ -735,6 +735,46 @@ def outcome_metrics(
     return out
 
 
+def per_option(
+    side: Answers, targets: Sequence[int], decision: Decision, none_index: int | None
+) -> dict[str, dict[str, int]]:
+    """Per listed option: its held-out rows, and on how many of them `side`'s top option is it."""
+    out: dict[str, dict[str, int]] = {}
+    for index, option in enumerate(decision.ids):
+        if index == none_index:
+            continue
+        rows = [i for i, t in enumerate(targets) if t == index]
+        out[option] = {"rows": len(rows), "correct": sum(side.choice[i] == index for i in rows)}
+    return out
+
+
+def unseen_options(counts: Mapping[str, Mapping[str, int]], heldout_rows: int) -> str | None:
+    """A limitation naming the options the reference never chose rightly on held-out rows.
+
+    Accuracy over every row can be high while an option with few rows is never
+    answered rightly, and the gates still pass (audit 2026-12-17). No rule says
+    how many rows an option needs, so this is reported, not refused.
+    """
+    absent = [o for o, c in counts.items() if c["rows"] == 0]
+    missed = [f"{o!r} ({c['rows']})" for o, c in counts.items() if c["rows"] and not c["correct"]]
+    if not absent and not missed:
+        return None
+    said = []
+    if missed:
+        said.append(
+            f"the reference never chose {', '.join(missed)} on the held-out rows whose target it "
+            "is (their count in brackets)"
+        )
+    if absent:
+        said.append(f"{', '.join(repr(o) for o in absent)} is the target of no held-out row")
+    return (
+        f"{' and '.join(said)}, so of the {heldout_rows} held-out rows none shows the model "
+        "answering that option rightly; accuracy, agreement and the abstain rule are measured "
+        "on the other options. More rows of it, in training and in the held-out split, are what "
+        "would show it"
+    )
+
+
 def section_payload(
     decision: Decision,
     fit: calibration.Fit,
@@ -1046,6 +1086,24 @@ def verify_decision(
             f"--calibration and --data are the same rows ({job.calibration}); a threshold fitted "
             "on the rows it is then measured on shows nothing about new ones",
         )
+    trained = training_rows(job.reference, decision)
+    if isinstance(trained, str):
+        state.limitations.append(
+            "whether the calibration rows are rows the checkpoint was trained on was not "
+            f"checked: {trained}"
+        )
+    else:
+        overlap = len(set(calib.prompts) & set(trained.prompts))
+        if overlap:
+            return refuse(
+                CALIBRATION_CHECK,
+                f"{overlap} of the {len(calib.prompts)} --calibration rows ({job.calibration}) "
+                f"are rows the checkpoint was trained on ({trained.path}, which its tune run "
+                "names): a model is surer on rows it was trained on, so a temperature and a "
+                "threshold fitted on them say nothing about new ones. Pass the calibration.jsonl "
+                "`prepare` wrote beside the training split",
+                observed={"overlap": overlap, "training_data": str(trained.path)},
+            )
     shared = len(set(calib.prompts) & set(heldout.prompts))
     if shared:
         state.limitations.append(
@@ -1409,7 +1467,7 @@ def verify_decision(
             CALIBRATION_CHECK,
             f"temperature {fit.temperature:.4f}"
             + (
-                f", abstain below {fit.abstain_below:.4f} ({fit.rule})"
+                f", abstain below {calibration.threshold_text(fit.abstain_below)} ({fit.rule})"
                 if fit.rule is not None and fit.abstain_below is not None
                 else ""
             ),
@@ -1429,15 +1487,23 @@ def verify_decision(
             events,
         )
     elif fit.rule == calibration.C1 and cert is not None and fit.abstain_below is not None:
+        where = (
+            "every one of them answered, so no row abstains on its top probability: the "
+            "threshold is 0, the candidate after the lowest observed top probability, which "
+            "answers the same certification rows"
+            if cert.every_row
+            else f"at or above {calibration.threshold_text(fit.abstain_below)}"
+        )
         state.add(
             Check.passed(
                 CERTIFY_CHECK,
                 f"{cert.errors} errors on the {cert.answered} of the {cert.rows} certification "
-                f"rows that can answer, at or above {fit.abstain_below:.4f}; the "
+                f"rows that can answer, {where}; the "
                 f"{1 - calibration.CERTIFY_DELTA:.0%} upper bound "
                 f"{calibration.upper_bound(cert.errors, cert.answered):.4f} is within the "
                 f"{calibration.ERROR_BUDGET} budget (fixed-sequence test from the median, "
-                f"temperature fitted on {fit.temperature_rows} other rows)",
+                f"temperature {'taken' if fit.temperature_note else 'fitted'} on "
+                f"{fit.temperature_rows} other rows)",
                 observed=fit.as_dict().get("certification"),
             ),
             events,
@@ -1461,7 +1527,11 @@ def verify_decision(
     )
     ref_answers = answers(held_scores, fit.temperature)
     ref_metrics = outcome_metrics(ref_answers, heldout.targets, fit, none_index, decision.type)
+    ref_metrics["per_option"] = per_option(ref_answers, heldout.targets, decision, none_index)
     fields["measurements"] = {"reference": ref_metrics}
+    unanswered = unseen_options(ref_metrics["per_option"], len(heldout.prompts))
+    if unanswered is not None:
+        state.limitations.append(unanswered)
 
     # -- does the rule hold on held-out rows? (Choice) ----------------------------
     # Without a certified threshold there is no rule to hold: its check has failed.
@@ -1672,6 +1742,37 @@ def verify_decision(
     if state.unchecked:
         return finish("inconclusive")
     return finish("passed")
+
+
+def training_rows(reference: str, decision: Decision) -> DecisionRows | str:
+    """The rows the checkpoint at `reference` was trained on, or why they cannot be read.
+
+    `tune` writes its report, `tune.json`, into its --output-dir, and the
+    checkpoint into `model/` there; the report's `request.data` is the training
+    file, made absolute (`TuneRequest.as_dict`). The rows are compared by
+    content, so a copy of the training file under another name is caught too.
+    """
+    model = Path(reference)
+    if not model.is_dir():
+        return f"the reference {reference} is not a local folder, so no tune run names its data"
+    report = model.parent / "tune.json"
+    try:
+        loaded = json.loads(report.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return (
+            f"{report} is missing: `tune` writes it beside the checkpoint's folder, and it "
+            "names the training data"
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return f"{report} could not be read: {type(exc).__name__}: {exc}"
+    request = loaded.get("request") if isinstance(loaded, dict) else None
+    data = request.get("data") if isinstance(request, dict) else None
+    if not isinstance(data, str) or not data:
+        return f"{report} names no training data (request.data)"
+    try:
+        return read_decision_rows(Path(data), decision)
+    except DecisionRowsError as exc:
+        return f"the training data {report} names could not be read as the decision's rows: {exc}"
 
 
 def _recorded_turn(recorded: Any) -> tuple[list[int], str] | str:

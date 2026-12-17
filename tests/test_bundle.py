@@ -1895,3 +1895,16 @@ def test_a_failed_rebuild_that_cannot_write_its_report_removes_the_previous_one(
     record = json.loads((out / ".litetune-bundle-run").read_text(encoding="utf-8"))
     assert "report.json" not in record["files"] and "pending" not in record
     assert build_bundle(request_for(output_dir=out)).complete
+
+
+def test_a_bundle_without_tools_does_not_explain_its_prompt_mode_by_tool_declarations():
+    """Audit 2026-12-17: a decision bundle's contract said the runtime renders the tool
+    declarations, and a decision declares none."""
+    runtime = PromptMode.RUNTIME_RENDERED
+    decision = a_contract(prompt_mode=runtime, decision={"name": "litetune.decision"})
+    assert "decider" in decision.as_dict()["prompt_mode_meaning"]
+    assert "no tools are declared" in decision.as_dict()["prompt_mode_meaning"]
+    bare = a_contract(prompt_mode=runtime)
+    assert "declares no tools" in bare.as_dict()["prompt_mode_meaning"]
+    tools = a_contract(prompt_mode=runtime, declarations_sha256="sha256:" + "0" * 64)
+    assert "renders the tool declarations" in tools.as_dict()["prompt_mode_meaning"]

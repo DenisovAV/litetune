@@ -130,6 +130,7 @@ from litetune.metrics import (
     read_row_target,
     readable_name,
     reproduces_target,
+    rows_to_resolve,
     runtime_calls,
 )
 from litetune.models import (
@@ -380,6 +381,16 @@ EMBEDDING_THIN_OPTIONS = (
     "{count} option(s) have fewer than {k} training rows: {named}. `tune` trains on them, and "
     "`verify`'s {k}-shot gate draws {k} rows per option, so it will refuse this split. Add "
     "training rows for them or leave them out of the decision"
+)
+# `verify`'s default conversion-cost gate on the embedding path, read on the
+# held-out rows (`embedding_verify.gate`): its interval is never narrower than
+# the rule of three, 3/n (`metrics.paired_difference`).
+EMBEDDING_GATE_ROWS = (
+    "the held-out split has {n} rows, and `verify`'s default conversion-cost gate, {gate}, "
+    "needs at least {need} to pass: with no row on which the two sides disagree, the interval "
+    "on the cost is still 3/n wide (the rule of three), so on {n} rows the gate ends "
+    "inconclusive however close the bundle is. Give prepare more rows or a larger "
+    "--heldout-fraction or --heldout-size"
 )
 EMBEDDING_CALIBRATION_UNUSED = (
     "the calibration split is written as for every decision, and the embedding path does not "
@@ -5115,6 +5126,17 @@ def _prepare(
                 n=result.heldout.n,
                 minimum=request.min_heldout_examples,
             )
+        if embedding and decision is not None:
+            # Lazy: embedding_verify imports this module.
+            from litetune.embedding_verify import DEFAULT_MAX_CONVERSION_COST
+
+            need = rows_to_resolve(DEFAULT_MAX_CONVERSION_COST)
+            if need is not None and result.heldout.n < need:
+                result.limitation(
+                    EMBEDDING_GATE_ROWS.format(
+                        n=result.heldout.n, need=need, gate=DEFAULT_MAX_CONVERSION_COST
+                    )
+                )
 
     # -- the report --------------------------------------------------------
     # Written whatever the outcome: a prepare that failed is exactly the run

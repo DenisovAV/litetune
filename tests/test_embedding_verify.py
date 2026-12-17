@@ -4935,3 +4935,19 @@ def test_an_embedding_file_without_a_source_record_says_nothing_of_one(fake, tmp
     assert result.status is Status.PASSED
     assert "twin" not in result.manifest["reference"]
     assert not any("candidate's source" in t for t in result.manifest["limitations"])
+
+
+def test_an_inconclusive_gate_on_too_few_rows_names_the_rows_it_needs():
+    """Audit 2026-12-17: 210 agreeing held-out rows read +0.0000 ±0.0143 against 0.01."""
+    from litetune.metrics import paired_difference
+
+    agreeing = [True] * 210
+    status, check = gate([paired_difference(agreeing, agreeing)], 0.01)
+    assert status == "inconclusive"
+    assert "at least 300 held-out rows" in check.detail and "this split has 210" in check.detail
+    enough = [True] * 300
+    assert gate([paired_difference(enough, enough)], 0.01)[0] == "passed"
+    # A straddle on enough rows is not blamed on their number.
+    straddle = Difference(value=0.008, ci95=0.01, n_a=400, n_b=400, detail="", method="paired")
+    status, check = gate([straddle], 0.01)
+    assert status == "inconclusive" and "held-out rows to pass" not in check.detail

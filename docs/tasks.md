@@ -423,20 +423,29 @@ What each stage does differently for a decision:
   split, through the runtime and compares. It refuses a runtime that scored
   another prompt than the reference, a runtime whose answers agree with the
   reference's on fewer than 95 % of rows, a float twin whose per-token scores
-  differ by more than 1e-3 nats, and a threshold that answers no in-scope row.
+  differ by more than 1e-3 nats, a threshold that answers no in-scope row, and
+  calibration rows the checkpoint was trained on (the training file its
+  `tune.json` names, compared row by row; when that file cannot be read, it
+  says so among the limitations).
   Without out-of-scope calibration rows, the threshold must keep the error on
   answered rows within 5 % with 95 % confidence: the temperature is fitted on
   30 % of the in-scope calibration rows, and the threshold is certified on the
   rest by a fixed-sequence test (Learn then Test, arXiv 2110.01052) that starts
   at the threshold answering half of those that can answer (top option not the
   `none_option`) and moves down while the exact binomial bound stays within
-  5 %. A share in which every target wins with room to spare gives no
-  temperature (its NLL falls to the bottom of the grid) and takes temperature
-  1, the scores' own scale. Where nothing can be
+  5 %. When it passes the least confident of them, every row answers unless
+  its top option is the `none_option`: the threshold is 0, whose test on those
+  rows is the one just passed. Rows in which every target wins with room to
+  spare give no temperature (their NLL falls to the bottom of the grid, and
+  keeps falling below it), so under either rule, and for `noul` and `score`,
+  the temperature is then 1, the scores' own scale, and the limitations say so.
+  Where nothing can be
   certified, verify fails with "no certifiable threshold", and bundle refuses
   the manifest, as it refuses one verified before thresholds were certified;
   more calibration rows (`prepare --calibration-size`) narrow the bound. The
-  held-out rows then check that they do not clearly contradict it. The rule it
+  held-out rows then check that they do not clearly contradict it. An option
+  the reference never answers rightly on the held-out rows, or that no
+  held-out row has as its target, is named among the limitations. The rule it
   replaces, the lowest threshold whose calibration rows erred at most 5 %, sat
   on the budget's edge
   ([MEASUREMENTS.md](../MEASUREMENTS.md#the-abstain-threshold-certified)).
@@ -445,12 +454,14 @@ What each stage does differently for a decision:
   and selects the compatibility mode `once`.
 - **bundle** writes the decision and its calibration into the `.litertlm` as a
   `litetune.decision` section when verify passed or was inconclusive. With any
-  other status it bundles the file without the section, taking out one an
-  earlier bundle left, and carries that status: a failed gate exits 1, a verify
-  that could not check exits 4. A manifest whose error-budget threshold was not
-  certified, or was verified before thresholds were certified, it refuses
-  whatever its status, bundling nothing (exit 4). With the section, it prints
-  the call:
+  other status, when verify reached the calibration, it bundles the file
+  without the section, taking out one an earlier bundle left, and carries that
+  status: a failed gate exits 1, a verify that could not check exits 4. A
+  manifest from a verify that stopped before the calibration carries no
+  section, and one whose error-budget threshold was not certified, or was
+  verified before thresholds were certified, has none it may ship: bundle
+  refuses both whatever their status, bundling nothing (exit 4). With the
+  section, it prints the call:
 
   ```dart
   final decider = await model.createDecider(

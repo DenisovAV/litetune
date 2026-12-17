@@ -36,6 +36,23 @@ Z95 = 1.959963985
 RULE_OF_THREE = 3.0
 
 
+def rows_to_resolve(threshold: float) -> int | None:
+    """The fewest paired rows on which a cost gate at `threshold` can pass at all.
+
+    `paired_difference` never gives a half-width below `RULE_OF_THREE / n`, so
+    even with no discordant row the interval reaches `3/n`, and a gate that passes
+    an interval at or under `threshold` needs `3/n <= threshold`: 300 rows for
+    0.01. `None` for a threshold no interval can be at or under.
+    """
+    if not threshold > 0:
+        return None
+    n = math.ceil(RULE_OF_THREE / threshold)
+    # Floating point: the half-width is computed as 3/n, so hold n to that.
+    while RULE_OF_THREE / n > threshold:
+        n += 1
+    return n
+
+
 # ---------------------------------------------------------------------------
 # The wire format
 # ---------------------------------------------------------------------------

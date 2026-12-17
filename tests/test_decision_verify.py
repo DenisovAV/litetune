@@ -4621,3 +4621,141 @@ def test_a_decision_file_converted_from_its_reference_is_measured(split, tmp_pat
     assert result.manifest["reference"]["twin"]["relation"] == "same"
     assert "candidate's source" not in json.dumps(result.manifest["checks"])
     assert result.status.value == "passed", result.manifest["checks"]
+
+
+# ---------------------------------------------------------------------------
+# Audit 2026-12-17: a clean model, training rows as calibration, an option never answered
+# ---------------------------------------------------------------------------
+
+
+def separated(index, prompt, option, ids):
+    """Every row's target wins by 8 to 12 nats: the NLL falls to the bottom of the grid."""
+    right = label_of(prompt) or "none_of_these"
+    number = int(re.search(r"\d+", prompt).group())
+    return [0.0 if option == right else -8.0 - (number % 5)] + [-0.01] * (len(ids) - 1)
+
+
+def separated_less(index, prompt, option, ids):
+    """`separated` with every margin one nat narrower: the same top options, lower confidence."""
+    scores = separated(index, prompt, option, ids)
+    return [scores[0] + (1.0 if scores[0] < 0 else 0.0)] + scores[1:]
+
+
+def test_a_reference_that_separates_every_row_is_calibrated_under_the_reject_target(
+    split, tmp_path
+):
+    s = split()
+    job = job_for(
+        s,
+        tmp_path,
+        train_env=FakeScoringEnv("train", scores=separated),
+        runtime_env=FakeScoringEnv("runtime", scores=separated),
+    )
+
+    status, fields = run(job, s["record"])
+
+    assert check(fields, CALIBRATION_CHECK)["outcome"] == "passed"
+    fit = fields["decision"]["fit"]
+    assert fit["rule"] == calibration.C2
+    assert fit["temperature"] == calibration.FALLBACK_TEMPERATURE
+    assert fit["temperature_note"] in fields["limitations"]
+    assert status != "failed_harness"
+
+
+def test_an_error_free_reference_answers_every_row_and_agrees_on_answers(split, tmp_path):
+    # The runtime keeps every top option and is a little less sure of each: a
+    # threshold at the least confident calibration row would refuse its answers.
+    s = split(with_none=False, per_option=CERTIFIABLE)
+    job = job_for(
+        s,
+        tmp_path,
+        train_env=FakeScoringEnv("train", scores=separated),
+        runtime_env=FakeScoringEnv("runtime", scores=separated_less),
+    )
+
+    status, fields = run(job, s["record"])
+
+    fit = fields["decision"]["fit"]
+    assert fit["rule"] == calibration.C1 and fit["abstain_below"] == 0.0
+    assert fit["certification"]["answers_every_row"] is True
+    certified = check(fields, CERTIFY_CHECK)
+    assert certified["outcome"] == "passed" and "every one of them answered" in certified["detail"]
+    assert fields["quality"]["answer_agreement"] == fields["quality"]["argmax_agreement"] == 1.0
+    assert check(fields, AGREEMENT_CHECK)["outcome"] == "passed"
+    assert status in ("passed", "inconclusive")
+
+
+def _tune_report(tmp_path: Path, data: Path) -> Path:
+    """A checkpoint folder and the `tune.json` beside it naming `data`, as `tune` writes them."""
+    model = tmp_path / "tuned" / "model"
+    model.mkdir(parents=True)
+    report = {"request": {"data": str(data.absolute()), "model_dir": str(model)}}
+    (model.parent / "tune.json").write_text(json.dumps(report), encoding="utf-8")
+    return model
+
+
+def test_calibration_rows_the_checkpoint_was_trained_on_are_refused(split, tmp_path):
+    s = split()
+    # The training file under another name: compared by content, not by path.
+    copy = tmp_path / "elsewhere.jsonl"
+    copy.write_bytes(s["calibration"].read_bytes())
+    model = _tune_report(tmp_path, copy)
+
+    status, fields = run(job_for(s, tmp_path, reference=str(model)), s["record"])
+
+    assert status == "failed_harness"
+    refused = failed(fields, CALIBRATION_CHECK)
+    assert "trained on" in refused["detail"] and str(copy.absolute()) in refused["detail"]
+    assert refused["observed"]["overlap"] == len(
+        s["calibration"].read_text(encoding="utf-8").splitlines()
+    )
+
+
+def test_calibration_rows_apart_from_the_training_rows_pass_that_check(split, tmp_path):
+    s = split()
+    model = _tune_report(tmp_path, s["calibration"].parent / "train.jsonl")
+
+    status, fields = run(job_for(s, tmp_path, reference=str(model)), s["record"])
+
+    assert status != "failed_harness"
+    assert not any("was not checked" in t for t in fields["limitations"])
+
+
+@pytest.mark.parametrize("report", [None, "not json", {"request": {}}])
+def test_training_rows_that_cannot_be_read_are_a_limitation(split, tmp_path, report):
+    s = split()
+    model = tmp_path / "tuned" / "model"
+    model.mkdir(parents=True)
+    if report is not None:
+        text = report if isinstance(report, str) else json.dumps(report)
+        (model.parent / "tune.json").write_text(text, encoding="utf-8")
+
+    status, fields = run(job_for(s, tmp_path, reference=str(model)), s["record"])
+
+    assert status != "failed_harness"
+    (said,) = [t for t in fields["limitations"] if "was not checked" in t]
+    assert "tune.json" in said
+
+
+def test_an_option_the_reference_never_answers_rightly_is_named(split, tmp_path):
+    def no_fear(index, prompt, option, ids):
+        right = label_of(prompt) or "none_of_these"
+        picked = "joy" if right == "fear" else right
+        return [0.0 if option == picked else -3.0] + [-0.01] * (len(ids) - 1)
+
+    s = split()
+    job = job_for(
+        s,
+        tmp_path,
+        train_env=FakeScoringEnv("train", scores=no_fear),
+        runtime_env=FakeScoringEnv("runtime", scores=no_fear),
+    )
+
+    status, fields = run(job, s["record"])
+
+    per_option = fields["measurements"]["reference"]["per_option"]
+    assert per_option["fear"]["rows"] > 0 and per_option["fear"]["correct"] == 0
+    assert per_option["joy"]["correct"] == per_option["joy"]["rows"]
+    assert "none_of_these" not in per_option
+    (said,) = [t for t in fields["limitations"] if "never chose" in t]
+    assert "'fear'" in said and "'joy'" not in said
