@@ -2016,7 +2016,7 @@ def test_attribute_floors_a_float_twin_reference_exactly_at_near_zero():
     reference = _quality_at(NEAR_ZERO, correct=(False,) * 100)
     candidate = _quality_at(0.6, correct=(True,) * 60 + (False,) * 40)
 
-    cost, gain = _attribute(request, candidate, reference)
+    cost, gain = _attribute(request, candidate, reference, None)
 
     assert isinstance(cost, Unavailable)
     assert isinstance(gain, Unavailable)
@@ -2033,7 +2033,7 @@ def test_attribute_resolves_a_float_twin_reference_one_cent_above_near_zero():
     reference = _quality_at(just_above, correct=(True,) * 6 + (False,) * 94)
     candidate = _quality_at(0.6, correct=(True,) * 60 + (False,) * 40)
 
-    cost, gain = _attribute(request, candidate, reference)
+    cost, gain = _attribute(request, candidate, reference, None)
 
     # Paired over the aligned booleans above: candidate is right on 0-59 and
     # wrong on 60-99; reference is right on 0-5 and wrong on 6-99. The only

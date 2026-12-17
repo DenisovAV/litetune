@@ -3306,6 +3306,14 @@ def _bundle(args: argparse.Namespace) -> int:
         mismatch = _measured_model_problem(Path(args.model), manifest)
         if mismatch is not None:
             raise BundleInputError(f"{args.verify_manifest}: {mismatch}")
+        if isinstance(manifest.get("lora"), dict):
+            # `verify --lora-file` records the base as `model`, so the digest above
+            # matches the base alone, while the status and measurements are of the
+            # base with the adapter.
+            raise BundleInputError(
+                f"{args.verify_manifest} measured {args.model} with a LoRA file; its status "
+                "and measurements are of the two together. Bundle it with --lora-file"
+            )
 
     # A status string this version does not know is a fact about the file, not
     # about the model, so it lands in `REFUSALS` and exits "could not check"
@@ -3320,10 +3328,17 @@ def _bundle(args: argparse.Namespace) -> int:
     # `--status` carries a verdict in for a bundle with no manifest. Beside one it
     # may repeat verify's status or record a worse one, never a better one: that
     # turned a failed_harness verify into a passed bundle, exit 0 (audit
-    # 2026-12-17 #2). "Worse" is `worst_status`'s order, the one a run's stages
-    # combine by, so a verdict cannot stand in for "could not check" either.
+    # 2026-12-17 #2). Worse means: anything instead of passed, or a harness fault
+    # (failed_harness, error) in `worst_status`'s order. Not a move between a
+    # verdict about the model (failed_gate, failed_smoke) and "not established"
+    # (inconclusive, unmeasured), in either direction: each would claim something
+    # verify did not find.
     if args.status and args.verify_manifest is not None:
-        if worst_status((status, recorded_status)) is not status:
+        worse = recorded_status is RunStatus.PASSED or (
+            status in (RunStatus.FAILED_HARNESS, RunStatus.ERROR)
+            and worst_status((status, recorded_status)) is status
+        )
+        if status is not recorded_status and not worse:
             shown = manifest.get("status") or "no status (read as inconclusive)"
             raise BundleInputError(
                 f"--status {status.value}: verify recorded {shown} in "

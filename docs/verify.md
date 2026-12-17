@@ -15,14 +15,17 @@ cannot separate two effects.
 
 `convert litertlm` writes `source.json` beside each `.litertlm`: the file's sha256 and the
 checkpoint it was converted from — a local folder by the digest of its files, a Hub id by
-name. Before `verify` calls the difference a conversion cost it reads that record. A
-`--reference` that is another checkpoint, or one it cannot show is the same (a Hub id against a
-local folder, a folder retrained since), leaves the cost unavailable: the run is `unmeasured`,
-or `failed_harness` under `--max-conversion-cost`. A `.litertlm` with no `source.json` — from an
-earlier litetune, another tool, `--npu`, or `--lora-slots` for a Gemma 3 base — and an ONNX folder are measured as before, and the
-manifest records under `limitations` that the reference was not shown to be their source. The
-finding is under `reference.twin` in the manifest. With `--lora-file` the record is not read: it
-names what the base was converted from, and the adapter's twin is the tuned checkpoint.
+name. Before `verify` calls the difference in a language model's answers (`exact-text`,
+`tool-call`, `json-schema`) a conversion cost it reads that record; the decision, embedding and
+robot-policy paths do not read it. A `--reference` that is another checkpoint, or one it cannot
+show is the same (a Hub id against a local folder, a folder retrained since), leaves the cost
+unavailable: the run is `unmeasured`, or `failed_harness` under `--max-conversion-cost`. So does
+a `source.json` that cannot be read or describes another file. A `.litertlm` with no
+`source.json` — from an earlier litetune, another tool, `--npu` or `--lora-slots` — and an ONNX
+folder are measured as before, and the manifest records under `limitations` that the reference
+was not shown to be their source. The finding is under `reference.twin` in the manifest. With
+`--lora-file` the record is not read: it names what the base was converted from, and the
+adapter's twin is the tuned checkpoint.
 
 The interval is McNemar's paired one, except that it is never narrower than 3/n: rows on which
 the two sides never disagreed bound the cost, they do not show it is zero (the rule of three),

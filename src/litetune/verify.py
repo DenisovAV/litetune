@@ -3851,7 +3851,7 @@ def _attribute(
     request: VerifyRequest,
     candidate: QualityMetrics,
     reference: QualityMetrics,
-    twin: litertlm_source.TwinCheck | None = None,
+    twin: litertlm_source.TwinCheck | None,
 ) -> tuple[Difference | Unavailable, Difference | Unavailable]:
     """Split the observed difference into what conversion cost and what training gained.
 
@@ -3959,9 +3959,8 @@ def _gate(run: _Run, request: VerifyRequest, cost: Difference | Unavailable) -> 
     low, high = cost.value - cost.ci95, cost.value + cost.ci95
     observed: dict[str, Any] = {"threshold": threshold, "value": cost.value, "ci95": cost.ci95}
     if cost.ci95_rule is not None:
-        # The rule of three when no pair, or one or two, were discordant: an
-        # agreeing sample bounds the cost, it does not make it zero
-        # (`metrics.paired_difference`).
+        # Which rule gave the width: McNemar's, or the rule of three when no pair,
+        # or one or two, were discordant (`metrics.paired_difference`).
         observed["ci95_rule"] = cost.ci95_rule
     name = "conversion cost within threshold"
     # The comparison is between the *interval* and the threshold, not between

@@ -53,7 +53,28 @@ def test_a_tuned_folder_is_not_the_source_of_a_file_converted_from_the_base(tmp_
 
     check = twin_check(model, sha, str(tuned))
     assert check.relation is Relation.NOT_SHOWN
-    assert "not one checkpoint" in check.detail
+    assert "not shown to be one checkpoint" in check.detail
+    assert "model.safetensors differ(s)" in check.detail
+
+
+def test_a_vocab_file_path_rewritten_on_another_machine_is_the_same_checkpoint(tmp_path):
+    """`convert` rewrites tokenizer_config.json's `vocab_file` to this machine's path
+    (`export.repair_vocab_file`); the copy verify reads may still name the training host's."""
+    base = _checkpoint(tmp_path / "base", b"base weights")
+    config = {"vocab_file": "/train/host/model/tokenizer.model", "model_max_length": 8}
+    (base / "tokenizer_config.json").write_text(json.dumps(config), encoding="utf-8")
+    copy = _checkpoint(tmp_path / "copy", b"base weights")
+    moved = config | {"vocab_file": str(copy / "tokenizer.model")}
+    (copy / "tokenizer_config.json").write_text(json.dumps(moved), encoding="utf-8")
+    model, sha = _candidate(tmp_path, str(base))
+
+    assert twin_check(model, sha, str(copy)).relation is Relation.SAME
+    # Any other change to the file still counts.
+    changed = moved | {"model_max_length": 9}
+    (copy / "tokenizer_config.json").write_text(json.dumps(changed), encoding="utf-8")
+    check = twin_check(model, sha, str(copy))
+    assert check.relation is Relation.NOT_SHOWN
+    assert "tokenizer_config.json differ(s)" in check.detail
 
 
 def test_a_folder_changed_after_the_conversion_is_not_its_source(tmp_path):
@@ -99,13 +120,15 @@ def test_a_file_with_no_record_is_unrecorded(tmp_path):
     assert "has no source.json beside it" in check.detail
 
 
-def test_a_record_of_another_file_is_not_read(tmp_path):
+def test_a_record_of_another_file_shows_nothing_and_is_not_ignored(tmp_path):
+    # A record that is there but describes another file is not "no record": the file beside it
+    # was replaced after convert, and what it was converted from is unknown.
     model, _ = _candidate(tmp_path, "org/base")
     model.write_bytes(b"a later export over the same path")
     sha = hashlib.sha256(model.read_bytes()).hexdigest()
 
-    check = twin_check(model, sha, "org/tuned")
-    assert check.relation is Relation.UNRECORDED
+    check = twin_check(model, sha, "org/base")
+    assert check.relation is Relation.NOT_SHOWN
     assert "describes another file" in check.detail
 
 
@@ -113,11 +136,23 @@ def test_a_record_of_another_file_is_not_read(tmp_path):
     "content",
     ["not json", json.dumps([1]), json.dumps({"schema": "other"}), json.dumps({"schema": None})],
 )
-def test_a_record_that_cannot_be_read_is_unrecorded(tmp_path, content):
+def test_a_record_that_cannot_be_read_shows_nothing(tmp_path, content):
     model, sha = _candidate(tmp_path, "org/base", record=False)
     (model.parent / litertlm_source.NAME).write_text(content, encoding="utf-8")
 
-    assert twin_check(model, sha, "org/base").relation is Relation.UNRECORDED
+    assert twin_check(model, sha, "org/base").relation is Relation.NOT_SHOWN
+
+
+def test_the_record_is_written_whole_or_not_at_all(tmp_path, monkeypatch):
+    model, sha = _candidate(tmp_path, "org/base", record=False)
+
+    def broken(self, *args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "replace", broken)
+    with pytest.raises(OSError):
+        litertlm_source.write(model, sha, litertlm_source.describe("org/base"))
+    assert sorted(p.name for p in model.parent.iterdir()) == [model.name]
 
 
 def test_a_folder_that_could_not_be_digested_establishes_nothing(tmp_path):

@@ -1946,6 +1946,10 @@ def test_bundle_checks_an_onnx_folder_against_the_files_verify_measured(tmp_path
         ("unmeasured", "passed"),
         ("failed_harness", "failed_gate"),
         ("error", "failed_harness"),
+        # A verdict cannot be relabelled as no verdict, nor no verdict as one.
+        ("failed_gate", "inconclusive"),
+        ("failed_smoke", "unmeasured"),
+        ("inconclusive", "failed_gate"),
     ],
 )
 def test_status_cannot_better_the_verify_manifest(tmp_path, deliverable, capsys, recorded, given):
@@ -1988,7 +1992,13 @@ def test_status_cannot_stand_in_for_a_manifest_that_records_none(tmp_path, deliv
 
 @pytest.mark.parametrize(
     ("recorded", "given"),
-    [("passed", "passed"), ("passed", "failed_gate"), ("failed_gate", "failed_harness")],
+    [
+        ("passed", "passed"),
+        ("passed", "failed_gate"),
+        ("passed", "inconclusive"),
+        ("failed_gate", "failed_harness"),
+        ("unmeasured", "error"),
+    ],
 )
 def test_status_may_repeat_or_worsen_the_verify_manifest(
     tmp_path, deliverable, capsys, recorded, given
@@ -2014,6 +2024,24 @@ def test_status_may_repeat_or_worsen_the_verify_manifest(
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == given
     assert code == cli.EXIT_CODES[cli.Status(given)]
+
+
+def test_a_lora_file_manifest_is_not_bundled_without_its_file(tmp_path, deliverable, capsys):
+    """verify --lora-file records the base as `model`; its measurements are of base and adapter
+    together, and a bundle of the base alone must not carry them."""
+    from litetune import cli
+
+    model, declarations = deliverable
+    manifest = _manifest_file(
+        tmp_path, status="passed", model=_measured(model), lora={"file": {"sha256": "ab" * 32}}
+    )
+
+    code = main(_bundle_argv(tmp_path, model, declarations, "--verify-manifest", str(manifest)))
+
+    err = capsys.readouterr().err
+    assert code == cli.EXIT_CODES[cli.Status.ERROR]
+    assert "--lora-file" in err
+    assert not (tmp_path / "bundle").exists()
 
 
 def test_status_without_a_manifest_is_carried_as_given(tmp_path, deliverable, capsys):

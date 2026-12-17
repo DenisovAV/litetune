@@ -9,10 +9,11 @@ the checkpoint the file was converted from measures training and conversion toge
 2026-12-17 #4), so that difference is left unattributed.
 
 A `.litertlm` with no `source.json` beside it -- converted before this file was written, by
-another tool, or by a `convert` path that does not write one (`--npu`, `--lora-slots`,
-`--for-base`, an embedding graft) -- or with one that describes another file is not refused:
-the reference's role is then taken as given, and the manifest says that the relation was not
-established and why.
+another tool, or by a `convert` path that does not write one (`--npu`, a Gemma 3 base with
+`--lora-slots`, an embedding graft) -- is not refused: the reference's role is then taken as
+given, and the manifest says that the relation was not established and why. One with a
+`source.json` that cannot be read or describes another file shows nothing, and the cost is
+left unattributed.
 """
 
 from __future__ import annotations
@@ -31,17 +32,47 @@ logger = logging.getLogger(__name__)
 
 NAME = "source.json"
 SCHEMA = "litetune.litertlm.source/1"
+ABSENT = "{name} has no " + NAME + " beside it"
 
 
-def checkpoint_sha256(model: str) -> str:
-    """One digest over every file of a local checkpoint folder, by relative path.
+TOKENIZER_CONFIG = "tokenizer_config.json"
+
+
+def checkpoint_files(model: str) -> dict[str, str]:
+    """The digest of every file of a local checkpoint folder, by relative path
+    (`llm_reference_cache.checkpoint_digests`), with one exception.
+
+    `tokenizer_config.json` is digested with its `vocab_file` cut to the file's name. `tune`
+    writes an absolute path there and `convert` rewrites it to this machine's when the recorded
+    one does not exist (`export.repair_vocab_file`), so the same weights on two machines differ
+    in that one string. A file that is not a JSON object is digested as it is.
 
     Raises `llm_reference_cache.NotCacheable` for a folder those digests cannot be taken of
     (an adapter folder, one too deep or too large to walk) and `OSError` for one that cannot
     be read."""
     digests = llm_reference_cache.checkpoint_digests(model)
-    text = json.dumps(digests, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    if TOKENIZER_CONFIG in digests:
+        try:
+            data = json.loads((Path(model) / TOKENIZER_CONFIG).read_text(encoding="utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            data = None
+        if isinstance(data, dict) and isinstance(data.get("vocab_file"), str):
+            data["vocab_file"] = Path(data["vocab_file"]).name
+            text = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+            digests[TOKENIZER_CONFIG] = "vocab_file by name, sha256:" + (
+                hashlib.sha256(text.encode("utf-8")).hexdigest()
+            )
+    return digests
+
+
+def _combined(files: dict[str, str]) -> str:
+    text = json.dumps(files, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def checkpoint_sha256(model: str) -> str:
+    """One digest over `checkpoint_files`. Raises as it does."""
+    return _combined(checkpoint_files(model))
 
 
 def describe(model: str) -> dict[str, Any]:
@@ -51,7 +82,7 @@ def describe(model: str) -> dict[str, Any]:
     if not Path(model).is_dir():
         return {"model": model, "kind": "hub", "checkpoint_sha256": None, "problem": None}
     try:
-        digest = checkpoint_sha256(model)
+        files = checkpoint_files(model)
     except (OSError, llm_reference_cache.NotCacheable) as exc:
         logger.warning("could not digest the checkpoint %s", model, exc_info=True)
         return {
@@ -60,23 +91,40 @@ def describe(model: str) -> dict[str, Any]:
             "checkpoint_sha256": None,
             "problem": f"its files could not be digested: {type(exc).__name__}: {exc}",
         }
-    return {"model": model, "kind": "local", "checkpoint_sha256": digest, "problem": None}
+    return {
+        "model": model,
+        "kind": "local",
+        "checkpoint_sha256": _combined(files),
+        "checkpoint_files": files,
+        "problem": None,
+    }
 
 
 def write(artifact: Path, artifact_sha256: str, source: dict[str, Any]) -> Path:
-    """`source.json` beside `artifact`, naming its sha256 and the checkpoint it came from."""
+    """`source.json` beside `artifact`, naming its sha256 and the checkpoint it came from.
+
+    Written to a temporary name and renamed: a record cut short is one `twin_check` reads as
+    showing nothing, and the rename leaves either the whole record or none."""
     path = artifact.parent / NAME
     record = {"schema": SCHEMA, "artifact": artifact.name, "sha256": artifact_sha256}
-    path.write_text(json.dumps(record | {"source": source}, indent=2) + "\n", encoding="utf-8")
+    partial = artifact.parent / f".{NAME}.partial"
+    try:
+        partial.write_text(
+            json.dumps(record | {"source": source}, indent=2) + "\n", encoding="utf-8"
+        )
+        partial.replace(path)
+    finally:
+        partial.unlink(missing_ok=True)
     return path
 
 
 def read(candidate: Path, candidate_sha256: str | None) -> tuple[dict[str, Any] | None, str]:
     """The `source` block of the `source.json` beside `candidate` when it describes this very
-    file; else None and why there is none to read."""
+    file; else None and why there is none to read. Only an absent record says nothing
+    (`twin_check`); the reasons here for one that is present begin otherwise."""
     path = candidate.parent / NAME
     if not path.is_file():
-        return None, f"{candidate.name} has no {NAME} beside it"
+        return None, ABSENT.format(name=candidate.name)
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
@@ -86,11 +134,16 @@ def read(candidate: Path, candidate_sha256: str | None) -> tuple[dict[str, Any] 
     source = record.get("source")
     if not isinstance(source, dict) or source.get("kind") not in ("local", "hub"):
         return None, f"the {NAME} beside {candidate.name} names no source this version reads"
-    if not candidate_sha256 or record.get("sha256") != candidate_sha256:
+    if not candidate_sha256:
+        return None, (
+            f"{candidate.name} could not be hashed, so the {NAME} beside it cannot be matched "
+            "to it"
+        )
+    if record.get("sha256") != candidate_sha256:
         return None, (
             f"the {NAME} beside {candidate.name} describes another file (sha256 "
             f"{str(record.get('sha256'))[:16]}, and this one's is "
-            f"{(candidate_sha256 or 'unknown')[:16]})"
+            f"{candidate_sha256[:16]})"
         )
     return source, ""
 
@@ -127,11 +180,20 @@ def twin_check(candidate: Path, candidate_sha256: str | None, reference: str) ->
             "because its role says so, and that was not checked",
         )
     source, why = read(candidate, candidate_sha256)
-    if source is None:
+    if source is None and why == ABSENT.format(name=candidate.name):
         return TwinCheck(
             Relation.UNRECORDED,
             f"{why}, so it does not record what it was converted from; the reference is taken "
             "to be its float twin because its role says so, and that was not checked",
+        )
+    if source is None:
+        # A record that is there and cannot be used is not "no record": the file
+        # was replaced after convert wrote it, or the record was damaged, and
+        # what this file was converted from is then unknown.
+        return TwinCheck(
+            Relation.NOT_SHOWN,
+            f"{why}, so the reference cannot be shown to be the checkpoint this file was "
+            "converted from",
         )
     named = str(source.get("model"))
     if source.get("kind") == "hub":
@@ -173,7 +235,8 @@ def twin_check(candidate: Path, candidate_sha256: str | None, reference: str) ->
             source,
         )
     try:
-        digest = checkpoint_sha256(reference)
+        files = checkpoint_files(reference)
+        digest = _combined(files)
     except (OSError, llm_reference_cache.NotCacheable) as exc:
         logger.warning("could not digest the reference %s", reference, exc_info=True)
         return TwinCheck(
@@ -183,11 +246,27 @@ def twin_check(candidate: Path, candidate_sha256: str | None, reference: str) ->
             source,
         )
     if digest != recorded:
+        converted = source.get("checkpoint_files")
+        differ = (
+            sorted(
+                name
+                for name in set(converted) | set(files)
+                if converted.get(name) != files.get(name)
+            )
+            if isinstance(converted, dict)
+            else []
+        )
+        which = (
+            f"; {', '.join(differ[:5])}{' and others' if len(differ) > 5 else ''} differ(s) "
+            "in name or content"
+            if differ
+            else ""
+        )
         return TwinCheck(
             Relation.NOT_SHOWN,
             f"{candidate.name} was converted from the folder {named} (files sha256 "
-            f"{recorded[:16]}), and the reference's files hash to {digest[:16]}: they are not "
-            "one checkpoint",
+            f"{recorded[:16]}), and the reference's files hash to {digest[:16]}{which}: they "
+            "are not shown to be one checkpoint",
             source,
         )
     return TwinCheck(
