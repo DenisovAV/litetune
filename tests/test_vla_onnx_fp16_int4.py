@@ -710,3 +710,14 @@ def test_a_long_reason_keeps_the_error_and_the_frame_that_raised_it():
     check = _phase_check("vla onnx build int4", {"phase": "quantize", "reason": reason}, "int4")
     assert f"ValueError: {DATASET_PROBLEM}" in check.detail
     assert check.detail.endswith("raise X")
+
+
+def test_a_rounded_int4_whose_reason_names_a_local_path_is_published_without_it(run, tmp_path):
+    model = _tune_output(tmp_path)
+    reason = f"the GPTQ step failed: ValueError: LeRobot loads the dataset from {model}"
+    _answering(run, _int4_record(method="round_to_nearest", reason=reason))
+    result = run_vla_onnx_export(_request(model, tmp_path, recipes=("int4",)))
+    assert result.outcome is Outcome.PASSED, _checks(result)
+    assert _published(tmp_path) == ["int4"]
+    text = (tmp_path / "out" / "int4" / REPORT_NAME).read_text(encoding="utf-8")
+    assert str(model) not in text

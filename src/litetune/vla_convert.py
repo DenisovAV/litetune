@@ -1497,8 +1497,14 @@ def folder_report(
         "recipe": export.recipe,
         "verified": False,
         "outcome": so_far.outcome.value,
+        # A rounded int4's caveat carries its reason, which can name the split's dataset.
         "checks": [
-            c.as_dict() if not local(c.detail) else {**c.as_dict(), "detail": PATH_LEFT_OUT}
+            {
+                k: PATH_LEFT_OUT
+                if k in ("detail", "caveat") and isinstance(v, str) and local(v)
+                else v
+                for k, v in c.as_dict().items()
+            }
             for c in checks
         ],
         "checks_note": PUBLISH_WHERE,
