@@ -1,0 +1,882 @@
+"""GR00T N1.7 on the ONNX path (`litetune.vla_groot_onnx`): `convert onnx` of a `groot` policy into
+five ONNX graphs per recipe, driven against a stand-in for `StageEnv.run` (`FakeOnnxRun`) that does
+what the export script does inside `envs.VLA_GROOT`; the script's host loop and the verify
+candidate run on numpy with stand-in sessions; `verify` routing a GR00T ONNX folder.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from test_script_names import _undefined_globals
+from test_vla_groot import (
+    CONFIG,
+    POSITIONS,
+    RAW,
+    _closed_loop,
+    groot_tree,
+    policy_dir,
+    prompt,
+    run,  # noqa: F401 -- the fixture, for the CLI test's environment
+)
+from test_vla_verify import (
+    FakeEnv,
+    _sha,
+    _write_json,
+    offline_report,
+    request,
+    sim_handler,
+)
+
+from litetune import cli, envs, vla_groot, vla_groot_onnx, vla_verify
+from litetune.checks import Outcome
+from litetune.vla_dataset import CONVERT_RECORD_NAME, is_vla_litert_folder, is_vla_onnx_folder
+from litetune.vla_groot_onnx import (
+    DATA_FILES,
+    GRAPH_FILES,
+    GRAPHS,
+    GROOT_ONNX_EXPORT_SCRIPT,
+    OUT_ROLES,
+    RECIPES,
+    ROLES,
+    SCRIPT_NAME,
+    WIDTH,
+    GrootOnnxConvertError,
+    GrootOnnxExportRequest,
+    audit_verdict,
+    chained_verdict,
+    data_files,
+    graph_parity_verdict,
+    graph_signature_problem,
+    groot_onnx_graphs,
+    interface_block,
+    raw_interface_problem,
+    run_groot_onnx_export,
+)
+
+ONNX_RAW: dict[str, Any] = {**RAW, "num_timestep_buckets": 1000, "cross_attention_blocks": 16}
+
+SHAPES: dict[str, tuple[list[tuple[str, list[int]]], list[tuple[str, list[int]]]]] = {
+    "embed": ([("int64", [1, WIDTH])], [("float32", [1, WIDTH, 2048])]),
+    "vision": ([("float32", [1, 512, 1536])], [("float32", [1, 128, 2048])] * 4),
+    "llm": (
+        [("float32", [1, WIDTH, 2048]), ("float32", [3, 1, WIDTH])]
+        + [("float32", [1, 128, 2048])] * 4,
+        [("float32", [1, WIDTH, 2048])],
+    ),
+    "head_prefix": (
+        [("float32", [1, WIDTH, 2048]), ("bool", [1, WIDTH]), ("float32", [1, 1, 132])],
+        [
+            ("float32", [1, 1, 1536]),
+            ("float32", [16, 32, WIDTH, 48]),
+            ("float32", [16, 32, WIDTH, 48]),
+            ("float32", [16, 1, 1, WIDTH]),
+        ],
+    ),
+    "head_step": (
+        [
+            ("float32", [1, 40, 132]),
+            ("float32", [1]),
+            ("float32", [1, 1, 1536]),
+            ("float32", [16, 32, WIDTH, 48]),
+            ("float32", [16, 32, WIDTH, 48]),
+            ("float32", [16, 1, 1, WIDTH]),
+        ],
+        [("float32", [1, 40, 132])],
+    ),
+}
+
+
+def _named(names: tuple[str, ...], shapes: list[tuple[str, list[int]]]) -> list[dict[str, Any]]:
+    return [{"name": n, "dtype": d, "shape": s} for n, (d, s) in zip(names, shapes, strict=True)]
+
+
+SIGNATURES: dict[str, Any] = {
+    g: {"inputs": _named(ROLES[g], SHAPES[g][0]), "outputs": _named(OUT_ROLES[g], SHAPES[g][1])}
+    for g in GRAPHS
+}
+
+# Each recipe's graph as `audit` reports it: initializers by dtype, ops, weights covered, left.
+AUDITS: dict[str, dict[str, Any]] = {
+    "fp32": {"initializers_by_dtype": {"FLOAT": 40, "INT64": 4}, "ops": {"MatMul": 30}},
+    "fp16": {"initializers_by_dtype": {"FLOAT": 10, "FLOAT16": 30}, "ops": {"Cast": 30}},
+    "int8": {"initializers_by_dtype": {"FLOAT": 10, "INT8": 60}, "ops": {"MatMulInteger": 30}},
+    "int4": {"initializers_by_dtype": {"FLOAT": 10, "UINT8": 30}, "ops": {"MatMulNBits": 30}},
+}
+
+
+def graph_audit(recipe: str, **over: Any) -> dict[str, Any]:
+    weights = 0 if recipe == "fp32" else 30
+    return {
+        **AUDITS[recipe],
+        "nodes": 100,
+        "quantizable_weights": weights,
+        "float_weights": [],
+        **over,
+    }
+
+
+def stats(**over: Any) -> dict[str, Any]:
+    block = {
+        "max_abs": 1e-5,
+        "mean_abs": 1e-7,
+        "reference_mean_abs": 0.3,
+        "finite": True,
+        "reference_finite": True,
+        "probe_inputs": 4,
+        "cosine": 0.99999,
+    }
+    block.update(over)
+    return block
+
+
+@dataclass
+class FakeOnnxRun:
+    """Stands in for `StageEnv.run` with the GR00T ONNX export script: writes each recipe's five
+    graphs and their weights files into the staging folder and answers as the script does."""
+
+    calls: list[dict[str, Any]] = field(default_factory=list)
+    answer: Any = None
+    graph_over: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    head_over: dict[str, dict[str, Any]] = field(default_factory=dict)
+    e2e_over: dict[str, dict[str, Any]] = field(default_factory=dict)
+    recipe_answer: dict[str, Any] = field(default_factory=dict)
+    skip_file: str | None = None
+    signatures: dict[str, Any] = field(default_factory=lambda: json.loads(json.dumps(SIGNATURES)))
+
+    def __call__(self, args, timeout: int = 3600, env=None, **kwargs):
+        self.calls.append({"argv": list(args), "timeout": timeout})
+        assert args[0] == "python" and Path(args[1]).name == SCRIPT_NAME, args
+        assert Path(args[1]).read_text(encoding="utf-8") == GROOT_ONNX_EXPORT_SCRIPT
+        spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+        self.calls[-1]["spec"] = spec
+        for entry in spec["recipes"]:
+            out = Path(entry["out_dir"])
+            out.mkdir(parents=True, exist_ok=True)
+            for g in GRAPHS:
+                for name in (GRAPH_FILES[g], DATA_FILES[g]):
+                    if name != self.skip_file:
+                        (out / name).write_bytes(f"{name} {entry['name']}".encode())
+        answer = self.answer if self.answer is not None else self._answer(spec)
+        Path(spec["answer"]).write_text(json.dumps(answer), encoding="utf-8")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def _answer(self, spec: dict[str, Any]) -> dict[str, Any]:
+        recipes: dict[str, Any] = {}
+        for entry in spec["recipes"]:
+            name = entry["name"]
+            if name in self.recipe_answer:
+                recipes[name] = self.recipe_answer[name]
+                continue
+            graphs = {
+                g: {
+                    "dtype_audit": graph_audit(name),
+                    "ort_inputs": SIGNATURES[g]["inputs"],
+                    "ort_outputs": SIGNATURES[g]["outputs"],
+                    "parity": stats(),
+                    "external_data": [DATA_FILES[g]],
+                    **self.graph_over.get((name, g), {}),
+                }
+                for g in GRAPHS
+            }
+            recipes[name] = {
+                "ok": True,
+                "graphs": graphs,
+                "head": {**stats(), **self.head_over.get(name, {})},
+                "e2e": {**stats(), "raw": stats(), **self.e2e_over.get(name, {})},
+                "threads": 4,
+                "seconds": 50.0,
+            }
+        return {
+            "ok": True,
+            "versions": {"lerobot": "0.7.0", "torch": "2.14.1", "onnxruntime": "1.32.0"},
+            "interface": ONNX_RAW,
+            "signatures": self.signatures,
+            "probes": [{"task": "pick the bowl", "prompt_tokens": 141}],
+            "patches": {"counts": {"dit_blocks": 32}, "effect": {"head": stats()}},
+            "export_seconds": {g: 10.0 for g in GRAPHS},
+            "float_bytes": {g: 1000 for g in GRAPHS},
+            "recipes": recipes,
+        }
+
+    @property
+    def spec(self) -> dict[str, Any]:
+        return self.calls[-1]["spec"]
+
+
+@pytest.fixture
+def onnx_run(run, monkeypatch) -> FakeOnnxRun:  # noqa: F811 -- builds on test_vla_groot's
+    fake = FakeOnnxRun()
+    monkeypatch.setattr(envs.StageEnv, "run", fake)
+    return fake
+
+
+def export(tmp_path: Path, recipes: tuple[str, ...] = ("fp32",), **config: Any):
+    model = policy_dir(tmp_path / "policy", **config)
+    req = GrootOnnxExportRequest(model=str(model), output_dir=tmp_path / "out", recipes=recipes)
+    return run_groot_onnx_export(req)
+
+
+def checks(result) -> dict[str, str]:
+    every = [*result.checks.checks, *(c for e in result.exports for c in e.checks.checks)]
+    return {c.name: c.outcome.value for c in every}
+
+
+def detail(result, name: str) -> str:
+    every = [*result.checks.checks, *(c for e in result.exports for c in e.checks.checks)]
+    return next(c.detail for c in every if c.name == name)
+
+
+# ---------------------------------------------------------------------------
+# The request
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("recipes", [(), ("fp8",), ("fp32", "dynamic_wi8_afp32")])
+def test_a_recipe_outside_the_four_is_refused_before_anything_runs(recipes):
+    with pytest.raises(GrootOnnxConvertError):
+        GrootOnnxExportRequest(model="m", output_dir=Path("o"), recipes=recipes)
+
+
+def test_the_four_recipes_are_the_owner_rule():
+    assert RECIPES == ("fp32", "fp16", "int8", "int4")
+    req = GrootOnnxExportRequest(model="m", output_dir=Path("o"), recipes=(" int8", "int8"))
+    assert req.recipes == ("int8",) and req.stage_env is envs.VLA_GROOT
+
+
+def test_the_groot_environment_carries_the_onnx_exporter_and_runtime():
+    pins = set(envs.VLA_GROOT.requirements)
+    for pin in ("onnx==1.23.2", "onnx-ir==1.2.0", "onnxscript==0.7.2", "onnxruntime==1.32.0"):
+        assert pin in pins and pin in envs.VLA.requirements
+        assert pin in envs.VLA_GROOT_SIM.requirements
+
+
+# ---------------------------------------------------------------------------
+# convert onnx
+# ---------------------------------------------------------------------------
+
+
+def test_four_recipes_publish_five_graphs_and_their_weights_each(tmp_path, onnx_run):
+    result = export(tmp_path, recipes=RECIPES)
+    assert result.outcome is Outcome.PASSED, [
+        (n, v, detail(result, n)) for n, v in checks(result).items() if v != "passed"
+    ]
+    for recipe in RECIPES:
+        folder = tmp_path / "out" / recipe
+        for g in GRAPHS:
+            assert (folder / GRAPH_FILES[g]).is_file() and (folder / DATA_FILES[g]).is_file()
+        record = json.loads((folder / CONVERT_RECORD_NAME).read_text(encoding="utf-8"))
+        assert record["format"] == "onnx" and record["policy"] == "groot"
+        assert record["recipe"] == recipe
+        assert set(record["interface"]["graphs"]) == set(GRAPHS)
+        assert record["interface"]["graphs"]["head_step"]["calls"] == "once per denoising step"
+        assert "denoising" in record["interface"]["host"]
+        assert set(record["files"]) >= {*GRAPH_FILES.values(), *DATA_FILES.values()}
+        assert is_vla_onnx_folder(folder) and not is_vla_litert_folder(folder)
+    spec = onnx_run.spec
+    assert [r["name"] for r in spec["recipes"]] == list(RECIPES)
+    assert spec["opset"] == 18 and spec["int4_block"] == 32 and spec["width"] == WIDTH
+    assert result.as_dict()["request"]["environment"]["name"] == "vla-groot"
+
+
+def test_the_record_carries_head_and_end_to_end_parity_with_the_cosine(tmp_path, onnx_run):
+    onnx_run.e2e_over["fp32"] = {"cosine": 0.99997}
+    result = export(tmp_path)
+    assert "cosine 0.999970" in detail(result, "vla onnx parity fp32 end to end")
+    record = json.loads((tmp_path / "out/fp32" / CONVERT_RECORD_NAME).read_text(encoding="utf-8"))
+    assert record["parity"]["e2e"]["cosine"] == 0.99997
+    assert record["parity"]["head"]["max_abs"] == 1e-5
+    assert set(record["parity"]["graphs"]) == set(GRAPHS)
+
+
+@pytest.mark.parametrize("where", ["head", "e2e"])
+def test_non_finite_chained_actions_fail_the_recipe(tmp_path, onnx_run, where):
+    getattr(onnx_run, f"{where}_over")["fp32"] = {"finite": False}
+    result = export(tmp_path)
+    name = "head" if where == "head" else "end to end"
+    assert checks(result)[f"vla onnx parity fp32 {name}"] == "failed"
+    assert not (tmp_path / "out" / "fp32").exists()
+
+
+def test_a_graph_whose_signature_is_not_the_interface_is_not_published(tmp_path, onnx_run):
+    wrong = [{"name": "actions", "dtype": "float64", "shape": [1, 40, 132]}]
+    onnx_run.graph_over[("fp32", "head_step")] = {
+        "ort_inputs": wrong + SIGNATURES["head_step"]["inputs"][1:]
+    }
+    result = export(tmp_path)
+    assert checks(result)["vla onnx parity fp32 head_step"] == "failed"
+    assert not (tmp_path / "out" / "fp32").exists()
+
+
+def test_requested_int8_that_wrote_float_fails_and_the_others_publish(tmp_path, onnx_run):
+    onnx_run.graph_over[("int8", "llm")] = {
+        "dtype_audit": graph_audit("int8", float_weights=["layers.0.mlp.up_proj.weight"])
+    }
+    result = export(tmp_path, recipes=("fp32", "int8"))
+    assert checks(result)["vla onnx dtype audit int8 llm"] == "failed"
+    assert not (tmp_path / "out" / "int8").exists()
+    assert (tmp_path / "out" / "fp32" / CONVERT_RECORD_NAME).is_file()
+
+
+def test_a_stopped_recipe_is_a_build_failure_and_the_others_publish(tmp_path, onnx_run):
+    onnx_run.recipe_answer["int4"] = {"ok": False, "phase": "quantize", "reason": "boom"}
+    result = export(tmp_path, recipes=("fp32", "int4"))
+    assert checks(result)["vla onnx build int4"] == "failed"
+    assert (tmp_path / "out" / "fp32" / CONVERT_RECORD_NAME).is_file()
+
+
+def test_a_missing_weights_file_is_a_failed_build(tmp_path, onnx_run):
+    onnx_run.skip_file = DATA_FILES["llm"]
+    result = export(tmp_path)
+    assert checks(result)["vla onnx build fp32"] == "failed"
+    assert DATA_FILES["llm"] in detail(result, "vla onnx build fp32")
+
+
+def test_a_float_graph_set_that_is_not_the_five_stops_the_export(tmp_path, onnx_run):
+    del onnx_run.signatures["head_step"]
+    result = export(tmp_path)
+    assert checks(result)["vla onnx export"] == "could_not_check"
+    assert result.exports == [] and result.not_attempted == ("fp32",)
+
+
+def test_an_export_that_stops_at_the_policy_is_a_failure(tmp_path, onnx_run):
+    onnx_run.answer = {"ok": False, "phase": "export", "reason": "unsupported op", "versions": {}}
+    result = export(tmp_path)
+    assert checks(result)["vla onnx export"] == "failed"
+    onnx_run.answer = {"ok": False, "phase": "import", "reason": "no onnx", "versions": {}}
+    result = export(tmp_path / "again")
+    assert checks(result)["vla onnx export"] == "could_not_check"
+
+
+def test_a_relative_action_policy_is_refused_before_anything_runs(tmp_path, onnx_run):
+    result = export(tmp_path, use_relative_actions=True)
+    assert checks(result)["vla onnx request"] == "could_not_check"
+    assert onnx_run.calls == []
+
+
+def test_an_existing_recipe_folder_is_not_written_over(tmp_path, onnx_run):
+    (tmp_path / "out" / "fp32").mkdir(parents=True)
+    result = export(tmp_path)
+    assert "already exists" in detail(result, "vla onnx request")
+    assert onnx_run.calls == []
+
+
+def test_the_cli_routes_convert_onnx_of_a_groot_policy_to_its_own_export(
+    tmp_path, onnx_run, capsys
+):
+    model = policy_dir(tmp_path / "policy")
+    code = cli.main(
+        [
+            "convert",
+            "onnx",
+            "--model",
+            str(model),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--recipe",
+            "fp32",
+            "--recipe",
+            "int4",
+            "--json",
+        ]
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert code == 0, report
+    assert report["schema"] == vla_groot_onnx.SCHEMA and len(onnx_run.calls) == 1
+    assert (tmp_path / "out" / "int4" / "head_step.onnx").is_file()
+
+
+def test_the_cli_refuses_an_llm_flag_for_a_groot_policy(tmp_path, onnx_run, capsys):
+    model = policy_dir(tmp_path / "policy")
+    code = cli.main(
+        [
+            "convert",
+            "onnx",
+            "--model",
+            str(model),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--recipe",
+            "fp32",
+            "--base-model",
+            "x/y",
+        ]
+    )
+    assert code != 0 and onnx_run.calls == []
+
+
+# ---------------------------------------------------------------------------
+# Verdicts and the interface
+# ---------------------------------------------------------------------------
+
+
+def test_audit_verdict_follows_each_recipe():
+    assert audit_verdict("fp32", "llm", graph_audit("fp32")).outcome is Outcome.PASSED
+    narrow = graph_audit("fp32", initializers_by_dtype={"FLOAT": 3, "INT8": 1})
+    assert audit_verdict("fp32", "llm", narrow).outcome is Outcome.FAILED
+    for recipe in ("fp16", "int8", "int4"):
+        assert audit_verdict(recipe, "llm", graph_audit(recipe)).outcome is Outcome.PASSED
+        no_op = graph_audit(recipe, ops={"MatMul": 30})
+        assert audit_verdict(recipe, "llm", no_op).outcome is Outcome.FAILED
+        left = graph_audit(recipe, float_weights=["w"])
+        assert audit_verdict(recipe, "llm", left).outcome is Outcome.FAILED
+    nothing = graph_audit("int8", quantizable_weights=0, ops={}, initializers_by_dtype={})
+    assert audit_verdict("int8", "embed", nothing).outcome is Outcome.PASSED
+    assert audit_verdict("int8", "llm", None).outcome is Outcome.UNCHECKED
+    assert audit_verdict("int8", "llm", {"ops": {}}).outcome is Outcome.UNCHECKED
+
+
+def test_graph_parity_is_recorded_with_no_threshold_and_fails_only_non_finite():
+    iface = interface_block(ONNX_RAW, SIGNATURES)
+    got = {
+        "ort_inputs": SIGNATURES["llm"]["inputs"],
+        "ort_outputs": SIGNATURES["llm"]["outputs"],
+        "parity": stats(max_abs=12.0, against="LeRobot's backbone features"),
+    }
+    check = graph_parity_verdict("int4", "llm", got, iface)
+    assert check.outcome is Outcome.PASSED and "LeRobot's backbone features" in check.detail
+    got["parity"] = stats(finite=False)
+    assert graph_parity_verdict("int4", "llm", got, iface).outcome is Outcome.FAILED
+    got["parity"] = stats(reference_finite=False)
+    assert graph_parity_verdict("int4", "llm", got, iface).outcome is Outcome.UNCHECKED
+    got["parity"] = {"max_abs": 1.0}
+    assert graph_parity_verdict("int4", "llm", got, iface).outcome is Outcome.UNCHECKED
+    assert graph_parity_verdict("int4", "llm", None, iface).outcome is Outcome.UNCHECKED
+
+
+def test_chained_verdict():
+    assert chained_verdict("x", stats(), "y").outcome is Outcome.PASSED
+    assert chained_verdict("x", stats(max_abs=float("nan")), "y").outcome is Outcome.FAILED
+    assert chained_verdict("x", stats(reference_finite=False), "y").outcome is (Outcome.UNCHECKED)
+    assert chained_verdict("x", None, "y").outcome is Outcome.UNCHECKED
+
+
+def test_signatures_must_be_the_five_graphs_with_their_roles():
+    assert graph_signature_problem(SIGNATURES) is None
+    moved = json.loads(json.dumps(SIGNATURES))
+    moved["head_step"]["inputs"].reverse()
+    assert "head_step takes" in (graph_signature_problem(moved) or "")
+    assert graph_signature_problem({g: SIGNATURES[g] for g in GRAPHS[:4]}) is not None
+
+
+def test_the_interface_needs_the_timestep_buckets():
+    assert raw_interface_problem(ONNX_RAW) is None
+    assert "num_timestep_buckets" in (
+        raw_interface_problem({**ONNX_RAW, "num_timestep_buckets": 0}) or ""
+    )
+    assert raw_interface_problem({**ONNX_RAW, "width": 0}) is not None
+
+
+def test_the_interface_describes_the_host_loop_and_each_graphs_calls():
+    iface = interface_block(ONNX_RAW, SIGNATURES)
+    assert iface["runtime"] == "onnxruntime" and iface["num_timestep_buckets"] == 1000
+    assert iface["order"] == list(GRAPHS)
+    host = iface["host"]
+    assert "int(k / N * 1000)" in host["denoising"] and "(4)" in host["denoising"]
+    assert "noise" not in host
+    assert iface["graphs"]["embed"]["inputs"][0] == {
+        "name": "input_ids",
+        "dtype": "int64",
+        "shape": [1, WIDTH],
+        "role": "input_ids",
+    }
+    assert {iface["graphs"][g]["data"] for g in GRAPHS} == set(DATA_FILES.values())
+    assert data_files({"interface": iface}) == [
+        name for g in GRAPHS for name in (GRAPH_FILES[g], DATA_FILES[g])
+    ]
+    bad = json.loads(json.dumps(iface))
+    bad["graphs"]["llm"]["data"] = "../llm.onnx.data"
+    assert data_files({"interface": bad}) == []
+
+
+def test_the_patches_the_onnx_path_keeps_are_the_litert_paths_names():
+    names = {p["name"] for p in vla_groot.PATCHES}
+    assert vla_groot_onnx.ONNX_PATCHES <= names
+    # The LiteRT-only rewrites (the GPU delegate's) are not claimed for ONNX.
+    assert "layer_norm_keepdim" not in vla_groot_onnx.ONNX_PATCHES
+    assert "expand_by_matmul" not in vla_groot_onnx.ONNX_PATCHES
+
+
+# ---------------------------------------------------------------------------
+# The export script
+# ---------------------------------------------------------------------------
+
+
+def test_every_global_the_onnx_script_reads_is_defined():
+    compile(GROOT_ONNX_EXPORT_SCRIPT, "onnx", "exec")
+    assert _undefined_globals(GROOT_ONNX_EXPORT_SCRIPT, "onnx") == set()
+
+
+def test_the_onnx_script_shares_the_litert_scripts_graphs_and_loader():
+    for name in ("def vision_graph(", "def llm_graph(", "def record(", "def groot_load("):
+        assert name in GROOT_ONNX_EXPORT_SCRIPT
+    # One __main__, the ONNX script's own.
+    assert GROOT_ONNX_EXPORT_SCRIPT.count('if __name__ == "__main__":') == 1
+    assert "onnx_recipe(" in GROOT_ONNX_EXPORT_SCRIPT.split('if __name__ == "__main__":')[0]
+
+
+def test_the_export_script_answers_when_it_cannot_import_the_toolchain(tmp_path):
+    script = tmp_path / SCRIPT_NAME
+    script.write_text(GROOT_ONNX_EXPORT_SCRIPT, encoding="utf-8")
+    spec = {"answer": str(tmp_path / "answer.json"), "recipes": [], "threads": 1}
+    (tmp_path / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
+    keep = ("SYSTEMROOT", "SystemRoot", "WINDIR", "TEMP", "TMP")
+    env = {k: v for k, v in os.environ.items() if k in keep}
+    env.update(PATH="", PYTHONPATH="")
+    done = subprocess.run(
+        [sys.executable, str(script), str(tmp_path / "spec.json")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        env=env,
+    )
+    assert (tmp_path / "answer.json").is_file(), (done.returncode, done.stderr[-2000:])
+    answer = json.loads((tmp_path / "answer.json").read_text(encoding="utf-8"))
+    assert done.returncode == 0 and answer["ok"] is False and answer["phase"] == "import"
+    assert set(answer["versions"]) >= {"onnx", "onnxruntime", "onnxscript", "torch"}
+
+
+def _namespace(source: str) -> dict[str, Any]:
+    namespace: dict[str, Any] = {"__name__": "groot_onnx_test"}
+    exec(compile(source, "<groot-onnx>", "exec"), namespace)
+    return namespace
+
+
+def test_the_step_buckets_are_lerobots():
+    ns = _namespace(vla_groot_onnx.HEAD_SPLIT_SOURCE)
+    assert ns["step_buckets"](4, 1000) == [0, 250, 500, 750]
+    assert ns["step_buckets"](3, 1000) == [0, 333, 666]
+    assert ns["step_buckets"](1, 1000) == [0]
+
+
+def test_the_host_loop_is_lerobots_euler_loop():
+    ns = _namespace(vla_groot_onnx.HEAD_SPLIT_SOURCE)
+    rng = np.random.default_rng(0)
+    noise = rng.standard_normal((1, 40, 132)).astype(np.float32)
+    weights = rng.standard_normal((132, 132)).astype(np.float32) * 0.01
+    seen: list[Any] = []
+
+    def velocity(x, t):
+        return x @ weights + t[0] / 1000.0
+
+    got = ns["integrate"](np, velocity, noise, 4, 1000, seen)
+    # LeRobot's euler_integrate, NOISE_AT_ZERO: x += (1 / N) * v at t = k / N.
+    x = noise.copy()
+    for k in range(4):
+        x = x + np.float32(0.25) * velocity(x, np.array([k * 250.0], np.float32))
+    np.testing.assert_allclose(got, x, rtol=0, atol=1e-6)
+    assert [float(t[0]) for _, t in seen] == [0.0, 250.0, 500.0, 750.0]
+    assert got.dtype == np.float32
+    np.testing.assert_array_equal(seen[0][0], noise)
+
+
+def test_the_head_split_is_lerobots_action_head():
+    """head_prefix and head_step, with the host loop, against LeRobot's get_action on a random
+    N1.7 head (4 DiT blocks): needs lerobot's groot extra, which the test environment has only
+    where `envs.VLA_GROOT` is installed in it."""
+    torch = pytest.importorskip("torch")
+    groot_n1_7 = pytest.importorskip("lerobot.policies.groot.groot_n1_7")
+    BatchFeature = pytest.importorskip("transformers.feature_extraction_utils").BatchFeature
+
+    ns = _namespace(vla_groot_onnx.HEAD_SPLIT_SOURCE)
+    torch.manual_seed(0)
+    cfg = groot_n1_7.GR00TN17Config(load_bf16=False)
+    cfg.diffusion_model_cfg = {**cfg.diffusion_model_cfg, "num_layers": 4}
+    cfg.vl_self_attention_cfg = {**cfg.vl_self_attention_cfg, "num_layers": 2}
+    head = groot_n1_7.GR00TN17ActionHead(cfg).eval()
+    with torch.no_grad():
+        for p in head.parameters():
+            p.normal_(0, 0.05)
+    width, n, eid = 64, 50, 2
+    positions = list(range(4, 20)) + list(range(22, 38))
+    feats = torch.randn(1, width, 2048)
+    mask = torch.zeros(1, width, dtype=torch.bool)
+    mask[0, :n] = True
+    image = torch.zeros(1, width, dtype=torch.bool)
+    image[0, positions] = True
+    state = torch.randn(1, 1, cfg.max_state_dim)
+    noise = torch.randn(1, cfg.action_horizon, cfg.max_action_dim)
+    with torch.no_grad():
+        bo = BatchFeature(
+            data={
+                "backbone_features": feats[:, :n].clone(),
+                "backbone_attention_mask": mask[:, :n].clone(),
+                "image_mask": image[:, :n].clone(),
+            }
+        )
+        ai = BatchFeature(data={"state": state.clone(), "embodiment_id": torch.tensor([eid])})
+        ref = head.get_action(bo, ai, noise=noise.clone())["action_pred"].numpy()
+        prefix, step, _ = ns["head_split"](torch, head, eid, width, positions)
+        pre = prefix(feats, mask, state)
+
+        def velocity(x, t):
+            return step(torch.from_numpy(x), torch.from_numpy(t), *pre).numpy()
+
+        got = ns["integrate"](np, velocity, noise.numpy(), 4, 1000)
+    assert np.abs(got - ref).max() < 1e-3 * max(1.0, float(np.abs(ref).max()))
+
+
+# ---------------------------------------------------------------------------
+# The verify candidate
+# ---------------------------------------------------------------------------
+
+
+class FakeSessions:
+    """Stand-ins for the five ONNX Runtime sessions: record what each was given; head_step
+    answers a velocity of ones."""
+
+    def __init__(self) -> None:
+        self.given: dict[str, list[list[np.ndarray]]] = {}
+
+    def __call__(self, g: str, *arrays: Any) -> list[np.ndarray]:
+        self.given.setdefault(g, []).append([np.asarray(a) for a in arrays])
+        if g == "embed":
+            return [np.zeros((1, WIDTH, 4), np.float32)]
+        if g == "vision":
+            return [np.zeros((1, 2, 4), np.float32) for _ in range(4)]
+        if g == "llm":
+            return [np.ones((1, WIDTH, 4), np.float32)]
+        if g == "head_prefix":
+            return [np.full((1, 1, 3), 7.0, np.float32)] * 4
+        return [np.ones((1, 40, 132), np.float32)]
+
+
+def onnx_candidate(sessions: FakeSessions, steps: int = 4) -> Any:
+    ns = _namespace(
+        "class Refused(Exception):\n    def __init__(self, m, r):\n"
+        "        super().__init__(m)\n        self.refusal = r\n" + vla_groot.GROOT_CANDIDATE_SOURCE
+    )
+    cand = object.__new__(ns["GrootOnnxCandidate"])
+    cand.np = np
+    cand.width = WIDTH
+    cand.pad = RAW["pad_token_id"]
+    cand.image_token_id = RAW["image_token_id"]
+    cand.image_positions = list(POSITIONS)
+    cand.embodiment_id = 2
+    cand.steps = steps
+    cand.buckets = 1000
+    cand._run = sessions
+    return cand, ns
+
+
+def test_the_onnx_candidate_chains_the_graphs_and_runs_the_euler_loop():
+    sessions = FakeSessions()
+    cand, _ = onnx_candidate(sessions)
+    n = 150
+    positions = np.stack([np.arange(n)] * 4)[:, None, :]
+    noise = np.zeros((1, 40, 132), np.float32)
+    pred = cand.run(
+        prompt(n),
+        np.zeros((512, 1536), np.float32),
+        positions,
+        np.zeros((1, 1, 132), np.float32),
+        np.array([2]),
+        noise,
+    )
+    # Four steps of v = 1 at dt = 1/4 from zero noise.
+    np.testing.assert_allclose(pred, np.ones((1, 40, 132)), atol=1e-6)
+    (ids,) = sessions.given["embed"][0]
+    assert ids.dtype == np.int64 and ids.shape == (1, WIDTH)
+    assert ids[0, n:].tolist() == [RAW["pad_token_id"]] * (WIDTH - n)
+    features, mask, state = sessions.given["head_prefix"][0]
+    assert mask.dtype == bool and mask[0, :n].all() and not mask[0, n:].any()
+    steps = sessions.given["head_step"]
+    assert [float(s[1][0]) for s in steps] == [0.0, 250.0, 500.0, 750.0]
+    assert all(s[1].dtype == np.float32 and len(s) == 6 for s in steps)
+    assert all((s[2] == 7.0).all() for s in steps)
+    np.testing.assert_allclose(steps[1][0], np.full((1, 40, 132), 0.25), atol=1e-7)
+
+
+def test_the_onnx_candidate_takes_its_step_count_from_the_interface():
+    sessions = FakeSessions()
+    cand, _ = onnx_candidate(sessions, steps=2)
+    cand.run(
+        prompt(150),
+        np.zeros((512, 1536)),
+        np.zeros((4, 1, 150)),
+        np.zeros((1, 1, 132)),
+        np.array([2]),
+        np.zeros((1, 40, 132)),
+    )
+    assert [float(s[1][0]) for s in sessions.given["head_step"]] == [0.0, 500.0]
+
+
+def test_the_onnx_candidate_refuses_as_the_litert_one_does():
+    cand, ns = onnx_candidate(FakeSessions())
+    n = WIDTH + 1
+    with pytest.raises(ns["Refused"]) as caught:
+        cand.run(
+            prompt(n),
+            np.zeros((512, 1536)),
+            np.zeros((4, 1, n)),
+            np.zeros((1, 1, 132)),
+            np.array([2]),
+            np.zeros((1, 40, 132)),
+        )
+    assert caught.value.refusal["kind"] == "width"
+    args = (np.zeros((512, 1536)), np.zeros((4, 1, 150)), np.zeros((1, 1, 132)))
+    with pytest.raises(RuntimeError, match="embodiment 3"):
+        cand.run(prompt(150), *args, np.array([3]), np.zeros((1, 40, 132)))
+
+
+def test_groot_candidate_picks_the_runtime_the_folder_names(monkeypatch):
+    ns = _namespace("class Refused(Exception):\n    pass\n" + vla_groot.GROOT_CANDIDATE_SOURCE)
+    made = []
+    for name in ("GrootCandidate", "GrootOnnxCandidate"):
+        ns[name] = type(name, (), {"__init__": lambda self, g, t, n=name: made.append(n)})
+    ns["groot_candidate"]({"runtime": "onnx"}, 1)
+    ns["groot_candidate"]({}, 1)
+    assert made == ["GrootOnnxCandidate", "GrootCandidate"]
+
+
+def test_the_candidate_lists_the_export_graphs():
+    ns = _namespace("class Refused(Exception):\n    pass\n" + vla_groot.GROOT_CANDIDATE_SOURCE)
+    assert tuple(ns["GROOT_ONNX_GRAPHS"]) == GRAPHS
+
+
+# ---------------------------------------------------------------------------
+# verify
+# ---------------------------------------------------------------------------
+
+
+def onnx_tree(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """`groot_tree` as `convert onnx` writes it: five graphs and their weights files, an ONNX
+    GR00T convert.json."""
+    folder, tune, split = groot_tree(tmp_path)
+    convert = json.loads((folder / CONVERT_RECORD_NAME).read_text(encoding="utf-8"))
+    files = {k: v for k, v in convert["files"].items() if not k.endswith(".tflite")}
+    for path in folder.glob("*.tflite"):
+        path.unlink()
+    for g in GRAPHS:
+        for name in (GRAPH_FILES[g], DATA_FILES[g]):
+            (folder / name).write_bytes(name.encode())
+            files[name] = {"bytes": len(name), "sha256": _sha(folder / name)}
+    convert.update(
+        {
+            "format": "onnx",
+            "kind": "onnx",
+            "policy": "groot",
+            "interface": interface_block(ONNX_RAW, SIGNATURES),
+            "files": files,
+        }
+    )
+    _write_json(folder / CONVERT_RECORD_NAME, convert)
+    return folder, tune, split
+
+
+def onnx_runtime() -> dict[str, Any]:
+    return {
+        "name": "onnxruntime",
+        "api": "InferenceSession",
+        "providers": ["CPUExecutionProvider"],
+        "accelerator": "cpu",
+        "threads": 4,
+        "graphs": list(GRAPHS),
+    }
+
+
+def test_an_onnx_groot_folder_is_an_onnx_folder_by_its_graphs(tmp_path):
+    folder, _, _ = onnx_tree(tmp_path)
+    assert is_vla_onnx_folder(folder) and not is_vla_litert_folder(folder)
+    (folder / "head_step.onnx").unlink()
+    assert not is_vla_onnx_folder(folder)
+
+
+def test_verify_serves_an_onnx_groot_folder_with_the_groot_script(tmp_path):
+    tree = onnx_tree(tmp_path)
+    offline = FakeEnv("vla-groot", lambda spec: (0, offline_report(runtime=onnx_runtime())))
+    result = vla_verify.run_vla_verify(request(tree, offline, platform="darwin"))
+    assert offline.scripts == [vla_groot.OFFLINE_SCRIPT]
+    groot = offline.specs[0]["groot"]
+    assert groot["runtime"] == "onnx" and set(groot["paths"]) == set(GRAPHS)
+    assert groot["interface"]["num_inference_timesteps"] == 4
+    assert groot["interface"]["num_timestep_buckets"] == 1000
+    assert result.manifest["model"]["kind"] == "vla-onnx-groot"
+    assert result.manifest["model"]["format"] == "onnx"
+    assert "GR00T N1.7 ONNX" in "\n".join(vla_verify.summarise(result.manifest))
+
+
+def test_verify_refuses_an_onnx_groot_folder_on_another_backend(tmp_path):
+    tree = onnx_tree(tmp_path)
+    offline = FakeEnv("vla-groot", lambda spec: (0, offline_report()))
+    result = vla_verify.run_vla_verify(request(tree, offline, backend="gpu"))
+    assert offline.specs == [] and result.manifest["status"].startswith("failed")
+
+
+def test_verify_refuses_an_onnx_groot_folder_whose_weights_are_not_recorded(tmp_path):
+    folder, tune, split = onnx_tree(tmp_path)
+    convert = json.loads((folder / CONVERT_RECORD_NAME).read_text(encoding="utf-8"))
+    del convert["files"]["head_step.onnx.data"]
+    _write_json(folder / CONVERT_RECORD_NAME, convert)
+    offline = FakeEnv("vla-groot", lambda spec: (0, offline_report()))
+    result = vla_verify.run_vla_verify(request((folder, tune, split), offline))
+    assert "does not list head_step.onnx.data" in json.dumps(result.manifest["checks"])
+    assert offline.specs == []
+
+
+def test_groot_onnx_graphs_refuses_a_foreign_file_and_moved_roles(tmp_path):
+    iface = interface_block(ONNX_RAW, SIGNATURES)
+    got = groot_onnx_graphs(tmp_path, iface, "cpu")
+    assert isinstance(got, dict) and got["paths"]["head_step"] == str(tmp_path / "head_step.onnx")
+    bad = json.loads(json.dumps(iface))
+    bad["graphs"]["vision"]["file"] = "../vision.onnx"
+    assert isinstance(groot_onnx_graphs(tmp_path, bad, "cpu"), str)
+    moved = json.loads(json.dumps(iface))
+    moved["graphs"]["head_step"]["inputs"].reverse()
+    assert isinstance(groot_onnx_graphs(tmp_path, moved, "cpu"), str)
+    assert isinstance(groot_onnx_graphs(tmp_path, iface, "gpu"), str)
+
+
+@pytest.mark.parametrize("served", ["onnxruntime", "ai-edge-litert"])
+def test_the_closed_loop_checks_onnx_runtime_served_the_candidate(tmp_path, served):
+    tree = onnx_tree(tmp_path)
+    offline = FakeEnv("vla-groot", lambda spec: (0, offline_report(runtime=onnx_runtime())))
+    inner = sim_handler(*_closed_loop(0))
+
+    def handler(spec):
+        code, report = inner(spec)
+        if report is not None and spec.get("side") == "candidate":
+            report["runtime"] = {**onnx_runtime(), "name": served}
+        return code, report
+
+    sim = FakeEnv("vla-groot-sim", handler)
+    result = vla_verify.run_vla_verify(request(tree, offline, sim))
+    assert sim.scripts and all(s == vla_verify.GROOT_CLOSED_LOOP_SCRIPT for s in sim.scripts)
+    assert all(s["groot"]["runtime"] == "onnx" for s in sim.specs if "groot" in s)
+    said = [
+        c
+        for c in result.manifest["checks"]
+        if c["name"] == vla_verify.ACCELERATOR_CHECK and c["detail"].startswith("closed loop:")
+    ]
+    if served == "onnxruntime":
+        assert said == []
+        assert result.manifest["closed_loop"]["status"] == "measured"
+    else:
+        assert said and said[0]["outcome"] != "passed" and "ONNX Runtime" in said[0]["detail"]
+        assert result.manifest["closed_loop"]["status"] == "failed"
+
+
+def test_a_groot_childs_memory_counts_the_onnx_weights(tmp_path):
+    policy = tmp_path / "policy"
+    policy.mkdir()
+    (policy / "model.safetensors").write_bytes(b"w" * 1000)
+    folder = tmp_path / "f"
+    folder.mkdir()
+    (folder / "llm.onnx").write_bytes(b"g" * 10)
+    (folder / "llm.onnx.data").write_bytes(b"d" * 1000)
+    (folder / "convert.json").write_bytes(b"{}" * 500)
+    need = vla_verify.groot_memory(policy, folder)
+    assert need["gpu"] == 1300 and need["ram"] == 1300 + int(1010 * 2.4)
+
+
+def test_the_onnx_config_is_exported():
+    assert vla_groot.config_refusal(CONFIG) is None
