@@ -3,6 +3,12 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
+## Unreleased
+- `convert onnx` exports a GR00T N1.7 policy as five graphs, the action head split into a part run once per observation and a part run once per denoising step, in fp32, fp16, int8 and int4, and `verify` runs the folder offline and in LIBERO (#TBD).
+- GR00T's `tune` has run for the first time: LoRA on the LIBERO checkpoint's own data, then `convert litertlm` and `verify` of the tuned policy in LIBERO (#TBD).
+- `tune --method lora` of a GR00T policy defaults to a learning rate of 1e-4, GrootConfig's; SmolVLA's 1e-3 made the first run diverge (#TBD).
+- `tune` of a VLA policy fails a run whose last loss is not finite, and a merge that leaves non-finite values in the policy, instead of reporting a merge that changed nothing (#TBD).
+
 ## 0.12.2 — 2026-12-17
 - A decision or embedding `verify` keeps `scorer.chosen_by` in its report, saying the reference's kind fixes the scorer, and names a refused `--scorer` as `asked` (#201).
 

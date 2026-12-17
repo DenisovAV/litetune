@@ -5979,15 +5979,22 @@ LeRobot's `get_action`; the chained numbers over the normalised chunk, mean |act
 |---|---|---|---|---|---|---|---|
 | fp32 | 11.31 GB | 2.1e-4 / 1.0e-6 | 2.9e-3 / 3.5e-6 | 2.5e-5 / 8.5e-8 | 6.4e-6 / 5.7e-8 | 3.9e-5 / 5.1e-7 | 1.0000000 |
 | fp16 | 5.66 GB | 4.3e-4 / 1.2e-6 | 3.9e-3 / 3.6e-6 | 2.0e-3 / 2.3e-5 | 3.1e-3 / 2.3e-5 | 3.1e-3 / 5.3e-5 | 0.9999998 |
-| int8 | 2.84 GB | 9.67 / 0.128 | 189 / 1.18 | 0.24 / 5.4e-3 | 1.38 / 4.5e-3 | 1.91 / 0.043 | 0.934 |
-| int4 | 1.95 GB | 6.29 / 0.105 | 178 / 0.744 | 0.40 / 0.013 | 0.52 / 0.013 | 1.63 / 0.037 | 0.948 |
+| int8 | 3.15 GB | 1.41 / 9.4e-3 | 8.56 / 0.082 | 0.043 / 8.1e-4 | 0.094 / 8.4e-4 | 0.664 / 6.4e-3 | 0.995 |
+| int4 | 1.89 GB | 6.29 / 0.105 | 178 / 0.744 | 0.85 / 0.014 | 0.59 / 0.013 | 1.63 / 0.037 | 0.950 |
 
-`embed` is exact in fp32 and within 3.0e-8 in fp16, 1.2e-3 with its 8-bit table. In robot units
-the fp32 chain moved the actions by at most 1.9e-6. The head alone keeps a cosine of 0.9998 or
-more in every recipe; in `int8` and `int4` the vision tower and the language model, whose
-activations ONNX Runtime quantizes at run time, carry the difference, far more than the LiteRT
-int8 and int4 graphs do (chained 1.36 / 0.019 and 1.74 / 0.035 above). Per call on the CPU
-(fp32, median): vision 0.39 s, llm 0.32 s, head_prefix 0.18 s, head_step 0.10 s a step.
+`int8` and `int4` here are weight-only `MatMulNBits` (8 and 4 bits, blocks of 32, activations
+float32), converted again on the same host by a later build. The first build's `int8` was
+`quantize_dynamic`, which quantizes the activations at run time: vision 9.67 / 0.128, llm 189 /
+1.18, chained 1.91 / 0.043, cosine 0.934. Counted in the written graphs, both builds quantized every
+weight-reading MatMul (vision 105, llm 112, head_prefix 58, head_step 166 and its 35 Gemms); the
+export reads none through a Transpose, so the activations, not skipped weights, carried that
+error. `embed` is exact in fp32 and within 3.0e-8 in fp16, 1.2e-3 with its 8-bit table. In robot
+units the fp32 chain moved the actions by at most 1.9e-6. The weight-only int8 chain is closer to
+the float policy than the LiteRT int8 graphs are (chained 1.36 / 0.019 above); int4 is about as
+far as LiteRT's int4 (1.74 / 0.035), its error in the vision tower and the language model. Per
+call on the CPU (median, 64 threads): fp32 vision 0.39 s, llm 0.32 s, head_prefix 0.18 s,
+head_step 0.10 s a step; weight-only int8 vision 0.77 s, llm 0.56 s, head_prefix 1.16 s, head_step
+1.17 s a step, slower than fp32 on this CPU.
 
 The four folders were then measured by `verify --scorer action --limit 2 --backend cpu` on the
 same host, with the protocol of *Task success in LIBERO* above (libero_spatial, 100 episodes a
@@ -6001,13 +6008,15 @@ mean / max |Δ| normalised:
 | Float reference, torch on the CPU | 0.93 ±0.0500 | | |
 | fp32 | 0.96 ±0.0384 | −0.0300 ±0.0438 *(unresolved, 5 of 100 episodes discordant)* | 8.2e-7 / 2.8e-4 |
 | fp16 | 0.92 ±0.0532 | +0.0100 ±0.0438 *(unresolved, 5)* | 3.1e-5 / 2.6e-3 |
-| int8 | 0.87 ±0.0659 | +0.0600 ±0.0679 *(unresolved, 12)* | 0.037 / 2.03 |
-| int4 | 0.94 ±0.0465 | −0.0100 ±0.0588 *(unresolved, 9)* | 0.024 / 2.03 |
+| int8 | 0.94 ±0.0465 | −0.0100 ±0.0438 *(unresolved, 5)* | 6.6e-3 / 1.87 |
+| int4 | 0.93 ±0.0500 | 0.0000 ±0.0620 *(unresolved, 10)* | 0.024 / 2.03 |
 
-The reference succeeded in 0.93 of its episodes, as the LiteRT run's CPU reference did. No recipe
-has a cost this protocol resolves; int8's 0.06 is the largest, with twelve discordant episodes.
-`verify` said `passed` for all four: no `--max-conversion-cost` was set. The fp32 verify, the
-reference included, took 2,491 s; int8 1,170 s, int4 1,110 s, fp16 1,320 s.
+The reference succeeded in 0.93 of its episodes, as the LiteRT run's CPU reference did; int8 and
+int4 reused it from the cache. No recipe has a cost this protocol resolves. The first build's
+`quantize_dynamic` int8 succeeded in 0.87 (+0.0600 ±0.0679, unresolved, 12 discordant), and its
+int4 in 0.94 (−0.0100 ±0.0588, 9). `verify` said `passed` for every candidate: no
+`--max-conversion-cost` was set. The fp32 verify, the reference included, took 2,491 s; fp16
+1,320 s; the weight-only int8 2,250 s and int4 1,080 s.
 
 ### A GR00T N1.7 tuned by litetune
 

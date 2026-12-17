@@ -503,8 +503,12 @@ them) and `head_step` (the action encoder, the DiT, the action decoder: one step
 it departs from NVIDIA: the timestep embedding and AdaLN modulations stay in `head_step` (NVIDIA
 precomputes them for four steps), so the host chooses the step count; `embed` is a graph (NVIDIA
 keeps `embed_tokens` in PyTorch); everything is exported in float32 and quantized by ONNX Runtime's
-tools, fp32, fp16 (weights only), int8 (`quantize_dynamic`) and int4 (`MatMulNBits` block 32, int8
-for the weights it leaves), where NVIDIA's are bf16, fp8 and nvfp4 TensorRT engines. Every graph
+tools, fp32, fp16 (weights only), int8 and int4 (weight-only `MatMulNBits`, 8 and 4 bits, block 32,
+on each graph with its constant Transposes folded and its constant Gemms made MatMuls), where
+NVIDIA's are bf16, fp8 and nvfp4 TensorRT engines. The first int8 was `quantize_dynamic`, whose
+run-time activation quantization moved the chained actions to a cosine of 0.934 (every weight was
+quantized: GR00T's export reads none through a Transpose, the defect found on SmolVLA's); weight-
+only 8-bit brought it to 0.995. Every graph
 keeps its weights in `<graph>.onnx.data`. The head split against LeRobot's `get_action` on a random
 N1.7 head (4 DiT blocks) agrees to float rounding (`test_the_head_split_is_lerobots_action_head`);
 on `nvidia/gr00t17-lerobot-libero_spatial-640` the head with the host's loop moved the actions by

@@ -1087,8 +1087,14 @@ by ONNX Runtime's tools from the float32 export:
 |---|---|
 | `fp32` | the float32 export |
 | `fp16` | float16 weights for every MatMul and Gemm and the embedding table, read through a Cast to float32; float32 compute |
-| `int8` | `quantize_dynamic`: int8 weights of every MatMul and Gemm (MatMulInteger, activations quantized at run time); the embedding table 8-bit |
-| `int4` | `MatMulNBits`, symmetric in blocks of 32, for the MatMul weights; int8 as above for a weight it leaves (the Gemms of `head_step`); the table 8-bit |
+| `int8` | weight-only `MatMulNBits`, 8 bits, symmetric in blocks of 32, for every MatMul and Gemm weight; activations stay float32; the embedding table 8-bit |
+| `int4` | the same at 4 bits; the table 8-bit |
+
+Before `int8` and `int4` quantize, each graph's Transposes of initializers are folded into constant
+weights and its constant Gemms (the timestep and AdaLN linears of `head_step`) are made MatMuls,
+since ONNX Runtime's weight quantizer takes a MatMul whose weight is an initializer; the folded graph
+is checked against the float graph first. The audit fails a recipe in which a MatMul or Gemm still
+reads a constant weight in float, directly or through a Transpose.
 
 `convert.json` records each graph's audit (which weights each recipe wrote, and none left float
 where the recipe covers it, or the recipe is not published), each graph against LeRobot's module
