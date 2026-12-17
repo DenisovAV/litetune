@@ -1087,7 +1087,40 @@ runs for SmolVLA only. On the GPU, `verify` turns constant tensor sharing on for
 graph that holds no float embedding table: `vision`, `llm` and `head` always (they hold no table,
 and in `int4` they hold the blockwise weights the Metal delegate builds correctly only with it),
 `embed` in `int8` and `int4`.
-`convert onnx` refuses a GR00T policy: it has no exporter for the four graphs.
+
+`convert onnx` of a GR00T policy writes five ONNX graphs per recipe, split by how often a runtime
+calls them, as NVIDIA's own N1.7 export splits the policy: `embed.onnx`, `vision.onnx` and
+`llm.onnx` (the same three as the LiteRT folder, ids int64), then `head_prefix.onnx`, once per
+observation (the vlln, the VL self-attention, the state encoder, and every cross-attention
+block's keys and values over the VL features, computed once), and `head_step.onnx`, once per
+denoising step (the action encoder at the step's timestep bucket, the DiT reading those keys and
+values, the action decoder: the chunk's velocity). The host runs LeRobot's Euler loop over
+`head_step`, so the step count is the host's: `convert.json`'s `interface.host.denoising` writes
+the loop, and `num_inference_timesteps` (4) is the one the policy was trained with. Each graph
+keeps its weights in `<graph>.onnx.data` beside it. It runs in `vla-groot`, which carries onnx,
+onnxscript and ONNX Runtime at the `vla` environment's versions. The recipes, each made per graph
+by ONNX Runtime's tools from the float32 export:
+
+| `--recipe` | what it does |
+|---|---|
+| `fp32` | the float32 export |
+| `fp16` | float16 weights for every MatMul and Gemm and the embedding table, read through a Cast to float32; float32 compute |
+| `int8` | weight-only `MatMulNBits`, 8 bits, symmetric in blocks of 32, for every MatMul and Gemm weight; activations stay float32; the embedding table 8-bit |
+| `int4` | the same at 4 bits; the table 8-bit |
+
+Before `int8` and `int4` quantize, each graph's Transposes of initializers are folded into constant
+weights and its constant Gemms (the timestep and AdaLN linears of `head_step`) are made MatMuls,
+since ONNX Runtime's weight quantizer takes a MatMul whose weight is an initializer; the folded graph
+is checked against the float graph first. The audit fails a recipe in which a MatMul or Gemm still
+reads a constant weight in float, directly or through a Transpose.
+
+`convert.json` records each graph's audit (which weights each recipe wrote, and none left float
+where the recipe covers it, or the recipe is not published), each graph against LeRobot's module
+or its torch rewrite, the head with the host's loop against `get_action`, and the five chained
+against `predict_action_chunk` with the same noise, by max and mean |Δ| and by cosine. `verify`
+runs such a folder on ONNX Runtime's CPU execution provider, offline and in LIBERO, as it runs the
+LiteRT folder. The numbers for `nvidia/gr00t17-lerobot-libero_spatial-640` are in
+MEASUREMENTS.md, *GR00T N1.7 as ONNX*.
 
 #### int4 by GPTQ for a VLA policy
 

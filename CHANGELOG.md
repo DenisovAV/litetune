@@ -4,6 +4,7 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
+- Convert again any SmolVLA ONNX `int8` made by 0.12.2 or earlier: `convert onnx` int8 now quantizes every weight-reading MatMul (weight-only 8-bit `MatMulNBits` after folding the exporter's transposes), where it used to quantize only the language model's layers (#TBD).
 - Run `verify` again where a gate passed with no, one or two discordant rows: the paired interval is now at least 3/n and at most 1 (#TBD).
 - Run `verify` again for a manifest `bundle` now refuses: it must record the digest of the `--model` it measured, for every kind of model (#TBD).
 - Splits an earlier `prepare` wrote from a file that repeats a prompt can hold that prompt on both sides: prepare the file again and verify on the new held-out split (#TBD).
@@ -48,7 +49,12 @@ Newest first. Full notes for each release are on
 - `tune` prints its outcome when `tune.json` cannot be written, and exits 4 for that unless training failed (#TBD).
 - `convert litertlm` never edits the checkpoint: a stale `vocab_file` is repaired in a linked copy (#TBD).
 - `convert litertlm` keeps a file it did not write at a composed template's or refused bundle's name (#TBD).
-- Convert again any SmolVLA ONNX `int8` made by 0.12.2 or earlier: `convert onnx` int8 now quantizes every weight-reading MatMul (weight-only 8-bit `MatMulNBits` after folding the exporter's transposes), where it used to quantize only the language model's layers (#TBD).
+- `convert onnx` writes `fp16` and `int4` for a SmolVLA policy, int4 by GPTQ on the frames of a `tune` output's training split and rounded to nearest, saying so, without one (#TBD).
+- `convert onnx` exports a GR00T N1.7 policy as five graphs, the action head split into a part run once per observation and a part run once per denoising step, in fp32, fp16, int8 and int4, and `verify` runs the folder offline and in LIBERO (#TBD).
+- GR00T's `tune` has run for the first time: LoRA on the LIBERO checkpoint's own data, then `convert litertlm` and `verify` of the tuned policy in LIBERO (#TBD).
+- `tune --method lora` of a GR00T policy defaults to a learning rate of 1e-4, GrootConfig's; SmolVLA's 1e-3 made the first run diverge (#TBD).
+- `tune` of a VLA policy fails a merge that leaves non-finite values in the policy, instead of reporting a merge that changed nothing (#TBD).
+- `verify` of a robot policy runs its offline comparison on four threads unless `--threads` says otherwise, not on every CPU; the closed loop is unchanged (#TBD).
 
 ## 0.12.2 — 2026-12-17
 - A decision or embedding `verify` keeps `scorer.chosen_by` in its report, saying the reference's kind fixes the scorer, and names a refused `--scorer` as `asked` (#201).

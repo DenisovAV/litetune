@@ -582,11 +582,14 @@ on the GPU and its first message failed.
   loop has run its candidates on the CPU only, and `--backend npu` has not run a GR00T folder.
 - **One embodiment per file.** The action head is cut to the embodiment the policy was trained
   for (`libero_sim` on the LIBERO checkpoint); another robot needs a policy trained for it.
-- **`tune` has not run on GR00T.** It is wired with GR00T's own defaults and LoRA targets, from a
-  local policy directory; no run has been made. A LoRA run leaves the embodiment tables as they
+- **GR00T's `tune` has run once, LoRA, on the LIBERO checkpoint's own data.** `full` has not
+  run, and no run has trained a new embodiment. A LoRA run leaves the embodiment tables as they
   are, so it suits an embodiment the policy already has.
-- **`convert onnx` refuses GR00T**, and the policy's tokenizer, `nvidia/Cosmos-Reason2-2B`, is
-  fetched from the Hub rather than shipped in the folder. The closed loop resolves it to one
+- **GR00T's ONNX folder runs on ONNX Runtime's CPU execution provider only.** Its `int4` moves the
+  chained actions as far as LiteRT's int4 does (cosine 0.95 against the float policy on the parity
+  inputs), and its weight-only `int8` ran slower than `fp32` on the one CPU measured. In LIBERO no
+  recipe's cost resolved at 100 episodes a side (MEASUREMENTS.md *GR00T N1.7 as ONNX*). The policy's tokenizer,
+  `nvidia/Cosmos-Reason2-2B`, is fetched from the Hub rather than shipped in the folder. The closed loop resolves it to one
   commit, builds both sides from that commit and keys the cached reference on it; the offline
   run and `convert` take whatever the Hub's `main` is at the time.
 

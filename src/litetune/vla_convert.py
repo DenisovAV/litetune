@@ -406,12 +406,11 @@ def config_refusal(config: Mapping[str, Any], command: str = "convert onnx") -> 
     command a refusal names: `convert onnx`, or `convert litertlm` (`vla_litert`)."""
     kind = config.get("type")
     if kind == "groot":
-        # GR00T N1.7 is exported by `convert litertlm` only, by its own rules (`vla_groot`).
+        # GR00T N1.7 is exported by its own rules, the same for both formats (`vla_groot`,
+        # `vla_groot_onnx`).
         from litetune import vla_groot
 
-        if command == "convert litertlm":
-            return vla_groot.config_refusal(config)
-        return vla_groot.ONNX_REFUSAL
+        return vla_groot.config_refusal(config)
     if kind not in POLICY_TYPES:
         return f"the policy's config.json says type {kind!r}; {command} exports {POLICY_TYPES}"
     width = config.get("tokenizer_max_length")
@@ -1644,7 +1643,49 @@ def export_script() -> str:
 #                         fp16: "halved", int4: "int4_weights"}
 #                       | {"ok": false, "phase", "reason"}}}
 #   or {"ok": false, "phase": one of TOP_PHASES, "reason", "versions"}; exits 0 once written.
-_EXPORT_SCRIPT = r'''
+# The one Transpose fold every ONNX export of a VLA policy uses before a weight quantizer
+# (int8 here, GR00T's int8 and int4 in `vla_groot_onnx`), pasted into each export script. It
+# reads `all_nodes` from its host script.
+FOLD_TRANSPOSES_SOURCE: Final = r'''
+
+def fold_constant_transposes(np, model):
+    """Fold each main-graph Transpose that reads an initializer into an initializer holding the
+    transposed values under the Transpose's output name, and drop the initializers nothing reads
+    any more. The dynamo export reads most linear weights through such a Transpose, and
+    ONNX Runtime's weight quantizers take a MatMul only when its second input is an initializer.
+    A Transpose whose output is a graph output, or whose initializer is also a graph input, is
+    left as it is. Returns the number folded."""
+    from onnx import numpy_helper
+
+    graph = model.graph
+    inits = {t.name: t for t in graph.initializer}
+    graph_io = {v.name for v in (*graph.input, *graph.output)}
+    nodes, made = [], []
+    for node in graph.node:
+        if (node.op_type == "Transpose" and node.input and node.input[0] in inits
+                and node.input[0] not in graph_io and node.output[0] not in graph_io):
+            perm = [list(a.ints) for a in node.attribute if a.name == "perm"]
+            values = numpy_helper.to_array(inits[node.input[0]])
+            values = np.transpose(values, perm[0] if perm and perm[0] else None)
+            # A copy in C order that keeps the shape: np.ascontiguousarray makes a 0-d array 1-d.
+            made.append(numpy_helper.from_array(np.array(values, copy=True, order="C"),
+                                                node.output[0]))
+        else:
+            nodes.append(node)
+    del graph.node[:]
+    graph.node.extend(nodes)
+    read = graph_io | {name for node in all_nodes(model) for name in node.input}
+    kept = [t for t in graph.initializer if t.name in read]
+    del graph.initializer[:]
+    graph.initializer.extend(kept + made)
+    return len(made)
+
+
+'''
+
+
+_EXPORT_SCRIPT = (
+    r'''
 """Export a SmolVLA policy's sample_actions to ONNX, compare it with torch, quantize it."""
 import importlib.metadata
 import json
@@ -1797,39 +1838,9 @@ def scrub(path):
     return {"node_metadata_props": props, "doc_strings": docs}
 
 
-def fold_constant_transposes(np, model):
-    """Fold each main-graph Transpose that reads an initializer into an initializer holding the
-    transposed values under the Transpose's output name, and drop the initializers nothing reads
-    any more. The dynamo export reads most linear weights through such a Transpose, and
-    ONNX Runtime's weight quantizers take a MatMul only when its second input is an initializer.
-    A Transpose whose output is a graph output, or whose initializer is also a graph input, is
-    left as it is. Returns the number folded."""
-    from onnx import numpy_helper
-
-    graph = model.graph
-    inits = {t.name: t for t in graph.initializer}
-    graph_io = {v.name for v in (*graph.input, *graph.output)}
-    nodes, made = [], []
-    for node in graph.node:
-        if (node.op_type == "Transpose" and node.input and node.input[0] in inits
-                and node.input[0] not in graph_io and node.output[0] not in graph_io):
-            perm = [list(a.ints) for a in node.attribute if a.name == "perm"]
-            values = numpy_helper.to_array(inits[node.input[0]])
-            values = np.transpose(values, perm[0] if perm and perm[0] else None)
-            # A copy in C order that keeps the shape: np.ascontiguousarray makes a 0-d array 1-d.
-            made.append(numpy_helper.from_array(np.array(values, copy=True, order="C"),
-                                                node.output[0]))
-        else:
-            nodes.append(node)
-    del graph.node[:]
-    graph.node.extend(nodes)
-    read = graph_io | {name for node in all_nodes(model) for name in node.input}
-    kept = [t for t in graph.initializer if t.name in read]
-    del graph.initializer[:]
-    graph.initializer.extend(kept + made)
-    return len(made)
-
-
+'''
+    + FOLD_TRANSPOSES_SOURCE
+    + r'''
 def save_external(onnx, model, path):
     """`model` saved at `path` with its tensors in one external file beside it: what every
     recipe but fp32 writes (int8's folded copy, fp16 and int4 alike)."""
@@ -2608,3 +2619,4 @@ if __name__ == "__main__":
     with open(spec["answer"], "w", encoding="utf-8") as f:
         json.dump(answer, f)
 '''
+)

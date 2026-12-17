@@ -431,31 +431,13 @@ def test_the_checkpoint_config_is_exported(tmp_path):
     assert vla_convert.config_refusal(CONFIG, "convert litertlm") is None
 
 
-def test_convert_onnx_says_precisely_what_is_missing_for_groot():
-    said = vla_convert.config_refusal(CONFIG, "convert onnx")
-    assert said == vla_groot.ONNX_REFUSAL
-    for part in ("convert litertlm", "per-graph parity", "2 GB", "external data"):
-        assert part in said
-
-
-def test_the_cli_refuses_convert_onnx_of_a_groot_policy(tmp_path, run):
-    model = policy_dir(tmp_path / "policy")
-    out = tmp_path / "out"
-    code = cli.main(
-        [
-            "convert",
-            "onnx",
-            "--model",
-            str(model),
-            "--output-dir",
-            str(out),
-            "--recipe",
-            "fp32",
-            "--json",
-        ]
-    )
-    assert code != 0
-    assert run.calls == []
+@pytest.mark.parametrize(
+    "over",
+    [{}, {"use_relative_actions": True}, {"use_peft": True}, {"input_features": {}}],
+)
+def test_convert_onnx_refuses_a_groot_policy_by_the_litert_paths_rules(over):
+    config = {**CONFIG, **over}
+    assert vla_convert.config_refusal(config, "convert onnx") == config_refusal(config)
 
 
 # ---------------------------------------------------------------------------
@@ -1135,6 +1117,22 @@ def test_a_groot_tune_runs_in_vla_groot_with_its_own_defaults(tmp_path):
     assert req.as_dict()["policy"] == "groot"
 
 
+def test_a_groot_tune_defaults_to_its_own_learning_rate_for_lora_too(tmp_path):
+    model = policy_dir(tmp_path / "policy")
+    for method in ("full", "lora"):
+        req = vla_tune.VlaTuneRequest(
+            data=split_file(tmp_path / method),
+            output_dir=tmp_path / "T",
+            model=str(model),
+            method=method,
+        )
+        assert req.rate == 1e-4 and req.rate_is_default
+    smolvla = vla_tune.VlaTuneRequest(
+        data=split_file(tmp_path / "s"), output_dir=tmp_path / "T", method="lora"
+    )
+    assert smolvla.rate == 1e-3
+
+
 def test_a_groot_lora_tune_names_its_targets(tmp_path):
     import re
 
@@ -1790,7 +1788,9 @@ def test_the_embed_audit_reads_each_table_weight_by_weight():
 def test_the_changelog_says_what_the_limitations_say_of_groot_tune():
     root = Path(__file__).resolve().parent.parent
     limitations = (root / "docs" / "limitations.md").read_text(encoding="utf-8")
-    assert "**`tune` has not run on GR00T.**" in limitations
+    assert "**GR00T's `tune` has run once, LoRA, on the LIBERO checkpoint's own data.**" in (
+        limitations
+    )
     # The newest section that names GR00T N1.7: a later release need not mention it.
     sections = (root / "CHANGELOG.md").read_text(encoding="utf-8").split("\n## ")[1:]
     newest = next(s for s in sections if "GR00T N1.7" in s)

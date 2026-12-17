@@ -102,6 +102,8 @@ from litetune.vla_groot import (
     libero_rename_map,
 )
 from litetune.vla_groot import OFFLINE_SCRIPT as GROOT_OFFLINE_SCRIPT
+from litetune.vla_groot_onnx import data_files as groot_onnx_files
+from litetune.vla_groot_onnx import groot_onnx_graphs
 from litetune.vla_litert import EMBEDDING_TABLES_SOURCE
 from litetune.vla_tune import POLICY_DIR_NAME
 
@@ -1118,9 +1120,10 @@ def subset_sums(sizes):
 
 def serve_candidate(spec, served):
     """Replace VLAFlowMatching.sample_actions with the export (`open_candidate`); its width. A
-    GR00T folder replaces GR00TN17.get_action with its four graphs (`groot_serve`)."""
+    GR00T folder replaces GR00TN17.get_action with its graphs (`groot_serve`), in LiteRT or in
+    ONNX Runtime as its runtime says (`groot_candidate`)."""
     if spec.get("groot"):
-        candidate = GrootCandidate(spec["groot"], spec["threads"])
+        candidate = groot_candidate(spec["groot"], spec["threads"])
         served["runtime"] = candidate.runtime
         groot_serve(candidate, served)
         return candidate.width
@@ -2808,9 +2811,15 @@ GROOT_GRAPH_FACTOR = 2.4
 def groot_memory(policy: Path, folder: Path) -> dict[str, int]:
     """What one GR00T closed-loop child needs (`memory_children`): the float32 policy at
     `GROOT_POLICY_FACTOR` times its weights file, on the GPU for the reference and in RAM for
-    both sides, and for the candidate its graphs at `GROOT_GRAPH_FACTOR` times their files."""
+    both sides, and for the candidate its graphs at `GROOT_GRAPH_FACTOR` times their files: the
+    LiteRT `.tflite` files, or an ONNX folder's graphs and their `.onnx.data` weights (the factor
+    was measured on LiteRT; ONNX Runtime's own peak is not measured)."""
     weights = (policy / POLICY_WEIGHTS).stat().st_size
-    graphs = sum(p.stat().st_size for p in folder.glob("*.tflite"))
+    graphs = sum(
+        p.stat().st_size
+        for pattern in ("*.tflite", "*.onnx", "*.onnx.data")
+        for p in folder.glob(pattern)
+    )
     held = int(weights * GROOT_POLICY_FACTOR)
     return {"gpu": held, "ram": held + int(graphs * GROOT_GRAPH_FACTOR)}
 
@@ -3678,14 +3687,19 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
     convert = _json_object(model / CONVERT_RECORD_NAME) or {}
     interface = _mapping(convert.get("interface"))
     candidate: dict[str, Any] = {"onnx": str(model / ONNX_NAME)}
-    # A GR00T N1.7 folder: four graphs chained by the host (`vla_groot`).
-    groot = litert and convert.get("policy") == "groot"
+    # A GR00T N1.7 folder: four LiteRT graphs (`vla_groot`) or five ONNX graphs
+    # (`vla_groot_onnx`) chained by the host.
+    groot = convert.get("policy") == "groot"
     if groot:
-        graphs = groot_graphs(model, interface, request.backend)
+        graphs = (
+            groot_graphs(model, interface, request.backend)
+            if litert
+            else groot_onnx_graphs(model, interface, request.backend)
+        )
         if isinstance(graphs, str):
             return refuse(MODEL_CHECK, f"{model}: {graphs}")
         candidate = {"groot": graphs}
-        manifest["model"]["kind"] = "vla-litert-groot"
+        manifest["model"]["kind"] = "vla-litert-groot" if litert else "vla-onnx-groot"
     elif litert:
         graph = litert_graph(model, interface, request.backend)
         if isinstance(graph, str):
@@ -3707,8 +3721,17 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
     )
     if groot:
         names = sorted(Path(path).name for path in candidate["groot"]["paths"].values())
-        found = (files_problem(model, convert.get("files"), name) for name in names)
-        problem = next((p for p in found if p is not None), None)
+        if not litert:
+            names = sorted(groot_onnx_files(convert))
+        recorded = convert.get("files")
+        unlisted = [n for n in names if not isinstance(recorded, dict) or n not in recorded]
+        if not names:
+            problem: str | None = f"its {CONVERT_RECORD_NAME} names no graph files"
+        elif unlisted:
+            problem = f"its {CONVERT_RECORD_NAME} does not list {unlisted[0]}"
+        else:
+            # Every recorded file hashed once, the graphs among them.
+            problem = files_problem(model, recorded, names[0])
     else:
         problem = files_problem(model, convert.get("files"), LITERT_NAME if litert else ONNX_NAME)
     if problem is not None:
@@ -4487,7 +4510,14 @@ def _closed_loop(
         )
     )
     runtime = _mapping(sides["candidate"].report.get("runtime"))
-    if "litert" in candidate or "groot" in candidate:
+    onnx_groot = "groot" in candidate and candidate["groot"].get("runtime") == "onnx"
+    if onnx_groot and runtime.get("name") != "onnxruntime":
+        return failed(
+            ACCELERATOR_CHECK,
+            f"closed loop: the script does not say ONNX Runtime served the export (runtime "
+            f"{dict(runtime)!r})",
+        )
+    if ("litert" in candidate or "groot" in candidate) and not onnx_groot:
         ran = runtime_problem(runtime, request.backend)
         if ran is not None:
             return failed(ACCELERATOR_CHECK, f"closed loop: {ran}")
@@ -4638,7 +4668,11 @@ def summarise(manifest: dict[str, Any]) -> list[str]:
     """A VLA verification: offline |Δ|, closed-loop success on each side, the gate."""
     lines = [f"status: {manifest.get('status')}", *warning_lines(manifest.get("limitations"))]
     model = _mapping(manifest.get("model"))
-    policy = "GR00T N1.7 LiteRT" if model.get("kind") == "vla-litert-groot" else "SmolVLA ONNX"
+    policy = {
+        "vla-litert-groot": "GR00T N1.7 LiteRT",
+        "vla-onnx-groot": "GR00T N1.7 ONNX",
+        "vla-litert": "SmolVLA LiteRT",
+    }.get(str(model.get("kind")), "SmolVLA ONNX")
     lines.append(f"  {policy}, recipe {model.get('recipe') or 'unknown'}")
     offline = _mapping(manifest.get("offline"))
     if offline.get("status") == "measured":

@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -791,6 +792,29 @@ def test_a_lora_merge_that_changed_nothing_is_a_failure(toolchain, split, tmp_pa
     assert _no_record(tmp_path) and _no_policy(tmp_path)
 
 
+def test_a_merge_with_non_finite_tensors_is_a_failure(toolchain, split, tmp_path):
+    toolchain.adapter_overrides = {
+        "merge": {
+            "compared": 812,
+            "changed_tensors": 0,
+            "max_abs_change": 0.0,
+            "nonfinite_tensors": 24,
+        }
+    }
+    result = run_vla_tune(_request(split, tmp_path, method="lora"))
+    check = _check(result, POLICY_CHECK)
+    assert check.outcome is Outcome.FAILED and "non-finite values in 24" in check.detail
+    assert _no_record(tmp_path) and _no_policy(tmp_path)
+
+
+def test_a_training_whose_last_loss_is_nan_is_a_failure(toolchain, split, tmp_path):
+    toolchain.result_overrides = {"train_loss_last": math.nan}
+    result = run_vla_tune(_request(split, tmp_path, method="lora"))
+    check = _check(result, TRAINING_CHECK)
+    assert check.outcome is Outcome.FAILED and "diverged" in check.detail
+    assert _no_record(tmp_path) and _no_policy(tmp_path)
+
+
 def test_exit_zero_without_a_result_is_a_failure(toolchain, split, tmp_path):
     toolchain.write_result = False
     result = run_vla_tune(_request(split, tmp_path))
@@ -1200,6 +1224,17 @@ class _Tensor:
     def item(self) -> _Number:
         return self.values[0]
 
+    def isfinite(self) -> _Finite:
+        return _Finite(all(math.isfinite(v) for v in self.values))
+
+
+@dataclass
+class _Finite:
+    value: bool
+
+    def all(self) -> bool:
+        return self.value
+
 
 def test_the_merge_change_counts_tensors_the_merge_moved(script):
     before = {"q.weight": _Tensor((1.0, 2.0)), "v.weight": _Tensor((3.0,)), "x": _Tensor((0.0,))}
@@ -1208,9 +1243,18 @@ def test_the_merge_change_counts_tensors_the_merge_moved(script):
         "compared": 2,
         "changed_tensors": 1,
         "max_abs_change": 0.5,
+        "nonfinite_tensors": 0,
     }
     same = {"q.weight": _Tensor((1.0, 2.0))}
     assert script["merge_change"](same, dict(same))["changed_tensors"] == 0
+
+
+def test_the_merge_change_counts_a_nan_merge_as_non_finite_not_unchanged(script):
+    """A diverged adapter merges nan into the weights; nan - w compares as no change."""
+    before = {"q.weight": _Tensor((1.0, 2.0)), "v.weight": _Tensor((3.0,))}
+    after = {"q.weight": _Tensor((math.nan, 2.0)), "v.weight": _Tensor((3.5,))}
+    got = script["merge_change"](before, after)
+    assert got["nonfinite_tensors"] == 1 and got["changed_tensors"] == 1
 
 
 # -- check_dataset, against stand-ins for the two LeRobot names it imports ----

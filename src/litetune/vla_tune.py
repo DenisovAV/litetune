@@ -146,6 +146,11 @@ DEFAULT_SEED = 0
 DEFAULT_LORA_RANK = 64
 DEFAULT_LORA_ALPHA = 64
 DEFAULT_LEARNING_RATE = {"full": 1e-4, "lora": 1e-3}
+# GR00T's, LoRA included: GrootConfig's optimizer_lr. SmolVLA's LoRA rate, 1e-3, diverged on GR00T
+# N1.7: `tune --method lora` of nvidia/gr00t17-lerobot-libero_spatial-640 on its LIBERO-Spatial
+# data (batch 32, A100, 2026-12-17) went from loss 0.013 at step 200 to 1.24 by step 800 and nan
+# from about step 2,200, every adapter tensor non-finite; at 1e-4 the same run ended at 0.009.
+GROOT_DEFAULT_LEARNING_RATE = {"full": 1e-4, "lora": 1e-4}
 # Where the cosine schedule ends, as a fraction of the peak: SmolVLAConfig's 2.5e-6 / 1e-4, and
 # peft_training.mdx's 1e-4 / 1e-3.
 DECAY_FRACTION = {"full": 2.5e-6 / 1e-4, "lora": 1e-4 / 1e-3}
@@ -314,7 +319,9 @@ class VlaTuneRequest:
         return (
             self.learning_rate
             if self.learning_rate is not None
-            else DEFAULT_LEARNING_RATE[self.method]
+            else (
+                GROOT_DEFAULT_LEARNING_RATE if self.policy_type == GROOT else DEFAULT_LEARNING_RATE
+            )[self.method]
         )
 
     @property
@@ -586,20 +593,26 @@ def digest(path):
     + r'''
 
 def merge_change(before, after):
-    """How many tensors the merge changed, of those both state dicts hold."""
+    """How many tensors the merge changed, of those both state dicts hold, and how many of the
+    merged ones hold a value that is not finite (a diverged adapter: its nan would otherwise
+    compare as no change)."""
     shared = sorted(set(before) & set(after))
-    changed = 0
+    changed = nonfinite = 0
     worst = 0.0
     for key in shared:
         a = before[key].float()
         b = after[key].detach().float().cpu()
         if a.shape != b.shape:
             continue
+        if b.numel() and not bool(b.isfinite().all()):
+            nonfinite += 1
+            continue
         delta = (a - b).abs().max().item() if a.numel() else 0.0
         if delta > 0:
             changed += 1
             worst = max(worst, delta)
-    return {"compared": len(shared), "changed_tensors": changed, "max_abs_change": worst}
+    return {"compared": len(shared), "changed_tensors": changed, "max_abs_change": worst,
+            "nonfinite_tensors": nonfinite}
 
 
 def versions():
@@ -1098,6 +1111,13 @@ def _policy_problem(
                 dict(adapter),
             )
         merge = adapter.get("merge")
+        bad = merge.get("nonfinite_tensors") if isinstance(merge, Mapping) else None
+        if isinstance(bad, int) and not isinstance(bad, bool) and bad > 0:
+            return (
+                f"the merged policy holds non-finite values in {bad} tensor(s): the adapter "
+                "diverged, so nothing was written",
+                merge,
+            )
         changed = merge.get("changed_tensors") if isinstance(merge, Mapping) else None
         if not isinstance(changed, int) or isinstance(changed, bool) or changed < 1:
             return (
@@ -1628,7 +1648,8 @@ def _run(
             Check.failed(
                 TRAINING_CHECK,
                 f"LeRobot's last logged training loss is {last}: not finite, so the policy it "
-                f"saved is not a trained one ({script_result.get('train_loss_line')!r})",
+                "saved is not a trained one; the training diverged, try a lower "
+                f"--learning-rate ({script_result.get('train_loss_line')!r})",
                 observed={
                     "train_loss_last": str(last),
                     "train_loss_line": script_result.get("train_loss_line"),

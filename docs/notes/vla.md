@@ -492,9 +492,32 @@ block scales in float16, where they become 0. GR00T's int4 therefore also writes
 every fully connected weight with a block whose scale would round to 0 in float16 (read off the
 float graph's weights): one weight in the vision tower, none elsewhere. SmolVLA's int4 is unchanged.
 
-`convert onnx` refuses a GR00T policy and says what is missing: an ONNX exporter for the four graphs,
-their parity and recipes, and a verify runner that chains them; the head alone is 4.6 GB in float32,
-over protobuf's 2 GB, so it would need external data.
+`convert onnx` of a GR00T policy (`vla_groot_onnx`, 2026-12-17) follows NVIDIA's own N1.7 export
+(Isaac-GR00T `scripts/deployment/trt/export_onnx_n1d7.py`) in where it cuts, taking LeRobot's policy
+instead of an Isaac-GR00T checkpoint: five graphs split by call frequency. `embed`, `vision` and
+`llm` are the LiteRT path's modules (the same rewrites, exported with `torch.onnx.export(dynamo=True,
+opset_version=18)`); the action head is split into `head_prefix` (vlln, the VL self-attention with
+the key mask, the state encoder, and each of the 16 cross-attention blocks' keys and values over
+the VL features with its additive key bias, text or image tokens as AlternateVLDiT alternates
+them) and `head_step` (the action encoder, the DiT, the action decoder: one step's velocity). Where
+it departs from NVIDIA: the timestep embedding and AdaLN modulations stay in `head_step` (NVIDIA
+precomputes them for four steps), so the host chooses the step count; `embed` is a graph (NVIDIA
+keeps `embed_tokens` in PyTorch); everything is exported in float32 and quantized by ONNX Runtime's
+tools, fp32, fp16 (weights only), int8 and int4 (weight-only `MatMulNBits`, 8 and 4 bits, block 32,
+on each graph with its constant Transposes folded and its constant Gemms made MatMuls), where
+NVIDIA's are bf16, fp8 and nvfp4 TensorRT engines. The first int8 was `quantize_dynamic`, whose
+run-time activation quantization moved the chained actions to a cosine of 0.934 (every weight was
+quantized: GR00T's export reads none through a Transpose, the defect found on SmolVLA's); weight-
+only 8-bit brought it to 0.995. Every graph
+keeps its weights in `<graph>.onnx.data`. The head split against LeRobot's `get_action` on a random
+N1.7 head (4 DiT blocks) agrees to float rounding (`test_the_head_split_is_lerobots_action_head`);
+on `nvidia/gr00t17-lerobot-libero_spatial-640` the head with the host's loop moved the actions by
+2.0e-6 at most in torch, and the five graphs in ONNX Runtime matched `predict_action_chunk` within
+3.9e-5 (cosine 1.0000000; NVIDIA's bf16 TensorRT pipeline reports 0.999972). The rest is in
+MEASUREMENTS.md, *GR00T N1.7 as ONNX*. Two things the first runs found: `quantize_dynamic` writes a
+Gather's table uint8 behind a DequantizeLinear, not int8 behind a MatMulInteger, so the embed graph
+has its own audit rule; and onnx refuses to read external data with more than one hard link, so a
+published fp32 folder holds copies of the float files, not links.
 
 ### Verify
 
@@ -580,16 +603,26 @@ those files, passes all sixteen graphs.
 ### Tune
 
 `litetune tune --model <local GR00T policy dir> --data D/split.json` runs `lerobot-train` in
-`vla-groot` through GR00T's loader, with GrootConfig's defaults: batch 32, learning rate 1e-4,
-cosine to zero after a 5% warmup (`--policy.max_steps` is the run's steps), 10,000 steps
+`vla-groot` through GR00T's loader, with GrootConfig's defaults: batch 32, learning rate 1e-4 (for
+`--method lora` too), cosine to zero after a 5% warmup (`--policy.max_steps` is the run's steps), 10,000 steps
 (`GrootConfig.max_steps`). `full` trains what the policy's config sets (projector, DiT, vlln; language
 model and vision tower frozen). `--method lora` is LeRobot's PEFT with explicit targets, GrootPolicy
 having none: the attention projections (`to_q`, `to_k`, `to_v`, `to_out.0`) of the DiT's 32 blocks
 and the VL self-attention's 4. The embodiment tables (state encoder, action encoder and decoder) are
 `CategorySpecificLinear` parameters, not `nn.Linear`, so LoRA leaves them as they are: it suits an
 embodiment the policy already has, and a new robot needs `full`. A Hub id is refused for GR00T; the
-policy is trained from a local directory. Not run. NVIDIA trained this checkpoint at batch 640 for 20,000 steps
-(its train_config.json); what batch 32 needs in memory on one GPU is not measured.
+policy is trained from a local directory. NVIDIA trained this checkpoint at batch 640 for 20,000
+steps (its train_config.json).
+
+First run (2026-12-17, one A100 40 GB, `--method lora` from `nvidia/gr00t17-lerobot-libero_spatial-640`
+on its own LIBERO-Spatial split, 342 training episodes): 30.4M trainable parameters of 3.17B,
+19.4 GB of GPU memory at batch 32 by LeRobot's count, 1.5 steps a second, 10,000 steps in 6,661 s.
+The LoRA learning rate was then SmolVLA's, 1e-3: the loss went from 0.013 at step 200 to 1.24 by
+step 800 and to nan from about step 2,200, every adapter tensor non-finite, and `tune` reported a
+merge that changed nothing (a nan delta compared as no change). At 1e-4 the same run ended at a
+loss of 0.009 and merged into 144 of the policy's 1,031 tensors. So GR00T's LoRA rate is now
+GrootConfig's 1e-4, a nan last loss fails the training check, and a merge holding non-finite values
+fails the policy check.
 
 What the GPU machine needs, in order: the `vla-groot` environment on Linux x86-64 with CUDA (torch
 2.14.1's wheels), Hugging Face access to `nvidia/Cosmos-Reason2-2B` (gated) for the preprocessor's
