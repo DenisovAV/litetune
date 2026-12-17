@@ -1184,18 +1184,19 @@ def test_only_a_line_that_starts_with_the_marker_is_left_out_of_the_scan(trainer
     assert check.observed["matched"] == "CUDA out of memory"
 
 
-def test_a_merge_that_was_written_before_training_failed_is_still_passed(
-    trainer, request_for, tmp_path
-):
-    """Unfinished training leaves the merge unestablished only where nothing was merged."""
+def test_a_merge_is_never_passed_when_training_did_not_finish(trainer, request_for, tmp_path):
+    """A populated model directory may be a save that crashed part-way."""
     trainer.returncode = 1
-    trainer.stderr = f"{RUN_REFUSED_MARKER}something after the merge"
+    trainer.stderr = "RuntimeError: something while saving the merged model"
     trainer.write_model = True
     trainer.write_adapter = True
 
     result = run_tune(request_for(method="lora", output_dir=tmp_path / "lora"))
 
-    assert check_named(result, MERGE_CHECK).outcome is Outcome.PASSED
+    merge = check_named(result, MERGE_CHECK)
+    assert merge.outcome is Outcome.UNCHECKED
+    assert "was not established" in merge.detail
+    assert result.adapter_dir is not None
 
 
 class _TemplateRaises:

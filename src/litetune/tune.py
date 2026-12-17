@@ -5856,13 +5856,14 @@ def _merge_check(
         )
     result.adapter_dir = adapter
     events.artifact(str(adapter), name="adapter", verified=False)
-    if not _directory_is_populated(request.model_dir) and not finished:
+    if not finished:
         # Training stopped after keeping the adapter: the merge was never
-        # reached, or did not finish, and why is the training check's to say.
+        # reached, or did not finish -- files in the model directory may be a
+        # save that crashed part-way -- and why is the training check's to say.
         return Check.unchecked(
             MERGE_CHECK,
-            f"the adapter was written to {adapter}, and training did not finish, so whether it "
-            f"merges into {request.model_dir} was not established",
+            f"the adapter was written to {adapter}, and training did not finish, so the merge "
+            f"into {request.model_dir} was not established",
             observed={"adapter_dir": str(adapter), "model_dir": str(request.model_dir)},
         )
     if not _directory_is_populated(request.model_dir):
