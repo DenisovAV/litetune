@@ -126,7 +126,7 @@ OPSET: Final = 18
 # The probe export of smolvla_base took 243 s on an M5 Pro Mac mini (docs/notes/vla.md), and
 # this module's export of it 914 s on the same machine while it was shared with other work
 # (2026-12-08, fp32 and int8 together 980 s); the budget is for the whole script, and int4's
-# GPTQ step is in it: on an n2-standard-128, `convert litertlm`'s took 1112 s of a 1505 s
+# GPTQ step is in it: on a 128-vCPU Intel Xeon, `convert litertlm`'s took 1112 s of a 1505 s
 # convert (lora_project measurements/2026-12-13-vla-int4-gptq). A bound, as `vla_litert`'s.
 DEFAULT_TIMEOUT_S: Final = 3 * 3600
 # int4's MatMulNBits block: the block `convert litertlm`'s int4 and gptq_core.GROUP use.
@@ -142,7 +142,7 @@ PARITY_SEED: Final = 0
 # lerobot/smolvla_libero's 60 LIBERO frames (2026-12-17), mean |Δ| from torch was 0.0044 with
 # these settings and 0.0316 for the quantize_dynamic recipe it replaces. The file is smaller than
 # fp32 but slower on the CPU: on ONNX Runtime's CPU provider at 4 threads, an action chunk of a
-# LoRA tune of it took 3.70 s against fp32's 2.50 s on an n2-standard-128 Xeon.
+# LoRA tune of it took 3.70 s against fp32's 2.50 s on a 128-vCPU Intel Xeon.
 INT8_NBITS: Final[Mapping[str, Any]] = {
     "bits": 8,
     "block_size": 32,

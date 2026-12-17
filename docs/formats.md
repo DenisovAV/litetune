@@ -1201,7 +1201,7 @@ What int8 buys is size, not speed. On a LoRA tune of `lerobot/smolvla_libero` it
 0.64 GB against fp32's 1.63 GB. In LIBERO on the CPU it succeeded in 0.7875 of 400 episodes, with
 fp32 at 0.785. On ONNX Runtime's CPU provider with 4 threads it is slower than fp32, because
 `MatMulNBits` with `accuracy_level` unset turns the weights back into float32 inside every call.
-One action chunk took 3.70 s against fp32's 2.50 s on an Intel Xeon (n2-standard-128). On an M5
+One action chunk took 3.70 s against fp32's 2.50 s on a 128-vCPU Intel Xeon. On an M5
 Pro Mac it took 2.29 s against 1.31 s.
 
 An app that runs `model.tflite`, or the ONNX folder's `model.onnx`, whose `convert.json` carries
