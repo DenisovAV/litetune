@@ -1127,7 +1127,9 @@ def _add_convert_onnx(formats) -> None:
             "<recipe>/; its genai_config.json opens the session on that provider. "
             "`litetune verify --model <folder>` measures it, with --backend gpu for a cuda-* or "
             "webgpu-* folder. A robot policy's directory (SmolVLA) is exported instead as one "
-            "ONNX graph per recipe, fp32 or int8, into <output-dir>/<recipe>/. "
+            "ONNX graph per recipe -- fp32, fp16 (float16 weights), int8 (ONNX Runtime's "
+            "dynamic quantization) or int4 (MatMulNBits, by GPTQ on the split a tune output "
+            "records) -- into <output-dir>/<recipe>/. "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )

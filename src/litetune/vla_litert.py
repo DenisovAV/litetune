@@ -624,12 +624,20 @@ def _sha256(path: Path) -> str:
 
 
 def calibration_for(request: VlaLitertExportRequest) -> Calibration:
-    """`--calibration-data` when given, else the split `tune` recorded beside the policy (its
-    litetune.json's `split`, held to the digest recorded there), else none, with why.
+    """`calibration_of` the request's `--model` and `--calibration-data`."""
+    return calibration_of(request.model, request.calibration_data)
+
+
+def calibration_of(
+    model_name: str, given: Path | None, none_given: str = f"no {FROM_FLAG}, and "
+) -> Calibration:
+    """`given` (`--calibration-data`) when there is one, else the split `tune` recorded beside
+    the policy `model_name` names (its litetune.json's `split`, held to the digest recorded
+    there), else none, with why, each reason starting with `none_given`. `convert onnx` passes
+    None and no prefix: it takes no `--calibration-data`.
 
     A split given by the flag that is not one raises `VlaError`: the caller named it. A recorded
     one that is gone or changed is no calibration, said plainly."""
-    given = request.calibration_data
     if given is not None:
         split = read_split(given)
         try:
@@ -638,7 +646,7 @@ def calibration_for(request: VlaLitertExportRequest) -> Calibration:
             raise VlaError(f"{given.name} could not be read: {exc}") from None
         return Calibration(split, FROM_FLAG, f"{FROM_FLAG} {given.name}", digest, given)
     # `--model` names the tune output or the policy folder inside it, as `resolve_policy` takes.
-    model = Path(request.model)
+    model = Path(model_name)
     record = _json_object(model / RECORD_NAME)
     if record is None and model.name == POLICY_SUBDIR:
         record = _json_object(model.parent / RECORD_NAME)
@@ -646,7 +654,7 @@ def calibration_for(request: VlaLitertExportRequest) -> Calibration:
         return Calibration(
             None,
             None,
-            f"no {FROM_FLAG}, and the policy is not a tune output (no {RECORD_NAME} recording "
+            f"{none_given}the policy is not a tune output (no {RECORD_NAME} recording "
             "the split it was trained on)",
         )
     recorded = record.get("split")
@@ -654,33 +662,31 @@ def calibration_for(request: VlaLitertExportRequest) -> Calibration:
         recorded = {}
     path = recorded.get("path")
     if not isinstance(path, str) or not path:
-        return Calibration(None, None, f"no {FROM_FLAG}, and its {RECORD_NAME} records no split")
+        return Calibration(None, None, f"{none_given}its {RECORD_NAME} records no split")
     split_path = Path(path)
     if not split_path.is_file():
         return Calibration(
             None,
             None,
-            f"no {FROM_FLAG}, and the split its {RECORD_NAME} records ({split_path.name}) is not "
+            f"{none_given}the split its {RECORD_NAME} records ({split_path.name}) is not "
             "on this machine",
         )
     try:
         digest = _sha256(split_path)
     except OSError as exc:
-        return Calibration(
-            None, None, f"no {FROM_FLAG}, and the recorded split could not be read: {exc}"
-        )
+        return Calibration(None, None, f"{none_given}the recorded split could not be read: {exc}")
     if digest != recorded.get("sha256"):
         return Calibration(
             None,
             None,
-            f"no {FROM_FLAG}, and the split its {RECORD_NAME} records ({split_path.name}) hashes "
+            f"{none_given}the split its {RECORD_NAME} records ({split_path.name}) hashes "
             f"to {digest}, not to the {recorded.get('sha256')} tune trained on",
         )
     try:
         split = read_split(split_path)
     except VlaError as exc:
         return Calibration(
-            None, None, f"no {FROM_FLAG}, and the recorded split is not one: {exc}", path=split_path
+            None, None, f"{none_given}the recorded split is not one: {exc}", path=split_path
         )
     return Calibration(split, FROM_TUNE, f"the split {RECORD_NAME} records", digest, split_path)
 
@@ -2511,6 +2517,87 @@ def apply_patches(model):
 
 '''
 
+# The calibration half of GPTQ for a VLA policy, shared by the SmolVLA scripts of `convert
+# litertlm` (`EXPORT_SCRIPT`) and `convert onnx` (`vla_convert`): the policy's own frames, the
+# input Hessians of the layers GPTQ is for, and gptq_core.py, copied beside the script. Uses
+# `check_metadata` (vla_dataset.DATASET_CHECK_SOURCE), which each script puts ahead of it.
+GPTQ_CALIBRATION_SOURCE: Final = r'''
+def calibration_batches(torch, policy, cal):
+    """The policy's own preprocessor on `cal["frames"]` frames of the split's training episodes:
+    at most `max_episodes` of them drawn with the seed, then the frames drawn from their rows.
+    The dataset is held to the split's digests first (`check_metadata`, as tune and verify)."""
+    import random
+    from torch.utils.data import default_collate
+    from lerobot.datasets import LeRobotDataset, LeRobotDatasetMetadata, resolve_delta_timestamps
+    from lerobot.policies import make_pre_post_processors
+
+    ds = cal["dataset"]
+    meta = LeRobotDatasetMetadata(ds["repo_id"], root=ds["root"], revision=ds["revision"])
+    _, problem = check_metadata(meta, ds)
+    if problem is not None:
+        raise ValueError(problem)
+    rng = random.Random(cal["seed"])
+    pool = sorted(int(e) for e in cal["episodes"])
+    episodes = sorted(rng.sample(pool, min(cal["max_episodes"], len(pool))))
+    pre, _ = make_pre_post_processors(
+        policy_cfg=policy.config, pretrained_path=cal["policy"],
+        preprocessor_overrides={"device_processor": {"device": "cpu"}})
+    # PyAV, whose wheel carries FFmpeg: the export environment needs no system FFmpeg
+    # (envs.VLA_LITERT_EXPORT).
+    dataset = LeRobotDataset(ds["repo_id"], root=ds["root"], episodes=episodes,
+                             delta_timestamps=resolve_delta_timestamps(policy.config, meta),
+                             revision=ds["revision"], video_backend="pyav")
+    rows = sorted(rng.sample(range(len(dataset)), min(cal["frames"], len(dataset))))
+    return episodes, rows, (pre(default_collate([dataset[r]])) for r in rows)
+
+
+def input_hessians(torch, np, policy, targets, batches, seed):
+    """2/N X^T X of each target's input over every row the calibration frames feed it, through
+    `predict_action_chunk` with seeded noise: the prefix once, the action expert at each step.
+    Returns ({name: hessian or None}, frames, {name: rows})."""
+    sums = {n: None for n in targets}
+    counts = {n: 0 for n in targets}
+
+    def hook_for(name):
+        def hook(module, inputs):
+            x = inputs[0].detach().reshape(-1, inputs[0].shape[-1]).to(torch.float32)
+            part = (x.T @ x).to(torch.float64)
+            sums[name] = part if sums[name] is None else sums[name] + part
+            counts[name] += int(x.shape[0])
+        return hook
+
+    hooks = [m.register_forward_pre_hook(hook_for(n)) for n, m in targets.items()]
+    cfg = policy.config
+    frames = 0
+    try:
+        with torch.no_grad():
+            for i, batch in enumerate(batches):
+                generator = torch.Generator().manual_seed(seed + i)
+                noise = torch.randn((1, cfg.chunk_size, cfg.max_action_dim), generator=generator)
+                policy.reset()
+                policy.predict_action_chunk(batch, noise=noise)
+                frames += 1
+    finally:
+        for h in hooks:
+            h.remove()
+    hessians = {n: (None if not counts[n] else (2.0 / counts[n]) * sums[n].numpy())
+                for n in targets}
+    return hessians, frames, counts
+
+
+def gptq_core():
+    from pathlib import Path
+
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import gptq_core as core
+
+    return core
+
+
+'''
+
 _SMOLVLA_SCRIPT_TAIL: Final = r'''
 def parity(np, path, probes, refs, seed, action_dim, threads):
     """LiteRT on the CPU against the patched torch model on the probe inputs. The headline numbers
@@ -2566,35 +2653,6 @@ def parity(np, path, probes, refs, seed, action_dim, threads):
 # -- int4 by GPTQ (vla_litert, "int4 by GPTQ") ---------------------------------------------------
 
 
-def calibration_batches(torch, policy, cal):
-    """The policy's own preprocessor on `cal["frames"]` frames of the split's training episodes:
-    at most `max_episodes` of them drawn with the seed, then the frames drawn from their rows.
-    The dataset is held to the split's digests first (`check_metadata`, as tune and verify)."""
-    import random
-    from torch.utils.data import default_collate
-    from lerobot.datasets import LeRobotDataset, LeRobotDatasetMetadata, resolve_delta_timestamps
-    from lerobot.policies import make_pre_post_processors
-
-    ds = cal["dataset"]
-    meta = LeRobotDatasetMetadata(ds["repo_id"], root=ds["root"], revision=ds["revision"])
-    _, problem = check_metadata(meta, ds)
-    if problem is not None:
-        raise ValueError(problem)
-    rng = random.Random(cal["seed"])
-    pool = sorted(int(e) for e in cal["episodes"])
-    episodes = sorted(rng.sample(pool, min(cal["max_episodes"], len(pool))))
-    pre, _ = make_pre_post_processors(
-        policy_cfg=policy.config, pretrained_path=cal["policy"],
-        preprocessor_overrides={"device_processor": {"device": "cpu"}})
-    # PyAV, whose wheel carries FFmpeg: the export environment needs no system FFmpeg
-    # (envs.VLA_LITERT_EXPORT).
-    dataset = LeRobotDataset(ds["repo_id"], root=ds["root"], episodes=episodes,
-                             delta_timestamps=resolve_delta_timestamps(policy.config, meta),
-                             revision=ds["revision"], video_backend="pyav")
-    rows = sorted(rng.sample(range(len(dataset)), min(cal["frames"], len(dataset))))
-    return episodes, rows, (pre(default_collate([dataset[r]])) for r in rows)
-
-
 def gptq_targets(torch, model, block):
     """The linear layers whose weights the int4 rules write in blocks: an input width `block`
     divides and that is wider than one block (`generated_fully_connected` gives the others
@@ -2602,40 +2660,6 @@ def gptq_targets(torch, model, block):
     return {n: m for n, m in model.named_modules()
             if isinstance(m, torch.nn.Linear) and m.in_features % block == 0
             and m.in_features > block}
-
-
-def input_hessians(torch, np, policy, targets, batches, seed):
-    """2/N X^T X of each target's input over every row the calibration frames feed it, through
-    `predict_action_chunk` with seeded noise: the prefix once, the action expert at each step.
-    Returns ({name: hessian or None}, frames, {name: rows})."""
-    sums = {n: None for n in targets}
-    counts = {n: 0 for n in targets}
-
-    def hook_for(name):
-        def hook(module, inputs):
-            x = inputs[0].detach().reshape(-1, inputs[0].shape[-1]).to(torch.float32)
-            part = (x.T @ x).to(torch.float64)
-            sums[name] = part if sums[name] is None else sums[name] + part
-            counts[name] += int(x.shape[0])
-        return hook
-
-    hooks = [m.register_forward_pre_hook(hook_for(n)) for n, m in targets.items()]
-    cfg = policy.config
-    frames = 0
-    try:
-        with torch.no_grad():
-            for i, batch in enumerate(batches):
-                generator = torch.Generator().manual_seed(seed + i)
-                noise = torch.randn((1, cfg.chunk_size, cfg.max_action_dim), generator=generator)
-                policy.reset()
-                policy.predict_action_chunk(batch, noise=noise)
-                frames += 1
-    finally:
-        for h in hooks:
-            h.remove()
-    hessians = {n: (None if not counts[n] else (2.0 / counts[n]) * sums[n].numpy())
-                for n in targets}
-    return hessians, frames, counts
 
 
 def put_on_grid(torch, np, core, targets, hessians):
@@ -2665,17 +2689,6 @@ def put_on_grid(torch, np, core, targets, hessians):
         module.weight.data.copy_(torch.from_numpy(values))
         grid[name] = values
     return grid, report
-
-
-def gptq_core():
-    from pathlib import Path
-
-    here = str(Path(__file__).resolve().parent)
-    if here not in sys.path:
-        sys.path.insert(0, here)
-    import gptq_core as core
-
-    return core
 
 
 # The largest change folding the norms may make to the actions of the trace inputs (normalized
@@ -3215,5 +3228,9 @@ if __name__ == "__main__":
 # The dataset check tune and verify run (`vla_dataset.DATASET_CHECK_SOURCE`), first, so that
 # `check_metadata` is defined when the GPTQ step loads the calibration frames.
 EXPORT_SCRIPT: Final = (
-    DATASET_CHECK_SOURCE + _SMOLVLA_SCRIPT_HEAD + SCRIPT_TOOLS + _SMOLVLA_SCRIPT_TAIL
+    DATASET_CHECK_SOURCE
+    + _SMOLVLA_SCRIPT_HEAD
+    + SCRIPT_TOOLS
+    + GPTQ_CALIBRATION_SOURCE
+    + _SMOLVLA_SCRIPT_TAIL
 )

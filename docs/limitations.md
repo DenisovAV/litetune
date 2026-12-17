@@ -517,7 +517,9 @@ on the GPU and its first message failed.
   ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-by-gptq-against-the-same-reference)). fp32,
   fp16 and int8 cost nothing that resolves there. GPTQ calibrates on frames of the split's
   training episodes: `--calibration-data`, or the split `tune` recorded; a policy with neither is
-  rounded to nearest and the report says so, with `!` in place of ✓. GR00T's int4 is
+  rounded to nearest and the report says so, with `!` in place of ✓. `convert onnx` takes no
+  `--calibration-data`, so its `int4` is computed by GPTQ only for a `tune` output whose split is
+  on the machine; a Hub policy converted as it is gets rounded int4, with `!`. GR00T's int4 is
   rounded to nearest, and says so the same way. `verify`
   prints a resolved cost under the status and, without `--max-conversion-cost`, still says
   `passed`.
@@ -550,7 +552,10 @@ on the GPU and its first message failed.
   Mac's GPU offline only. `--backend npu` on a Mac was
   refused by the runtime for an int8 file of the LLM path's recipe; the VLA recipes' files were
   not tried there. An ONNX folder runs on ONNX Runtime's CPU execution provider
-  only.
+  only. In LIBERO, against the same CPU reference, the ONNX `fp16` file cost nothing that
+  resolves (+0.0050 ±0.0277) and the ONNX `int4` by GPTQ cost +0.0475 ±0.0424, which resolves;
+  rounded to nearest, the ONNX `int4` cost +0.3075
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#onnx-fp16-and-int4)).
 - **ONNX int8 is smaller, not faster.** On a LoRA tune of `lerobot/smolvla_libero`, the closed loop
   ran on the CPU against the float policy (0.785 of 400 LIBERO episodes):
   - ONNX fp32 succeeded in 0.79;

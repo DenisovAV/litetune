@@ -1122,12 +1122,35 @@ split by name and digest, the frames and episodes, the layers GPTQ computed and 
 rounded, the norms folded, the weights off the grid, and how the file compared.
 
 ```bash
-litetune convert onnx --model policy --output-dir onnx --recipe fp32 --recipe int8
+litetune convert onnx --model tuned --output-dir onnx \
+                 --recipe fp32 --recipe fp16 --recipe int8 --recipe int4
 ```
 
 `convert onnx` exports the same sampler as one ONNX graph per recipe into `<output-dir>/<recipe>/`
-(`model.onnx` and its `model.onnx.data`, the processor files and `convert.json`): `fp32`, and
-`int8`, weight-only 8-bit of it. The exporter reads most linear weights through a `Transpose`,
+(`model.onnx` and its `model.onnx.data`, the processor files and `convert.json`). Every recipe is
+made from the fp32 export:
+
+| `--recipe` | what the graph holds | an engine that runs it needs |
+|---|---|---|
+| `fp32` | the export as it is | standard ONNX operators (opset 18) |
+| `fp16` | every float32 initializer of at least 1024 values stored as float16 and read through a `Cast` to float32: float16 weights, float32 activations, the meaning `fp16` has in `convert litertlm`. It halves the file; ONNX Runtime 1.32.0's CPU provider folds each such `Cast` when it loads the graph, so the session holds those weights in float32 | `Cast` from float16 |
+| `int8` | every `MatMul` that reads a weight as `com.microsoft::MatMulNBits`: 8 bits, symmetric, blocks of 32, activations in float32, after each `Transpose` of a weight is folded into the weight; the weights other operators read (a `Gemm`, a `Gather`, a `Conv`) stay float32 and the report names them | ONNX Runtime's `MatMulNBits` contrib operator |
+| `int4` | every MatMul and Gemm that reads a constant weight as `com.microsoft::MatMulNBits`: 4 bits, symmetric (no zero points), blocks of 32 input columns, one float32 scale per row and block, `accuracy_level` unset; SmolVLA's 720-wide action expert padded to whole blocks; each weight packed once for every flow-matching step that reads it. The other float32 initializers as `fp16` writes them | ONNX Runtime's `MatMulNBits` contrib operator |
+
+The `int4` integers are computed by GPTQ with the frames `convert litertlm` uses
+([above](#int4-by-gptq-for-a-vla-policy)): 256 frames of the training episodes of the split a
+`tune` output records in its `litetune.json`. The graph's weights are the policy's own linear
+layers, each found by its value, so GPTQ's integers go into the file as they are; the
+written file is read back and must hold every packed weight as written, or nothing is published.
+`convert onnx` takes no `--calibration-data`: a policy that is not a `tune` output (a Hub
+policy downloaded as it is) has no split, its `int4` is rounded to nearest, and the int4 check's
+line reads `!` with the reason, as on the LiteRT path. In LIBERO, on `lerobot/smolvla_libero`,
+`fp16` cost nothing that resolves and `int4` by GPTQ +0.0475, which resolves; rounded, `int4`
+cost +0.3075 ([SmolVLA](limitations.md#smolvla)). It runs in the `vla` environment (Python
+3.12 or 3.13, run on 3.12), and `verify` runs such a folder on ONNX Runtime's CPU execution
+provider only.
+
+For `int8`, the exporter reads most linear weights through a `Transpose`,
 which ONNX Runtime's quantizers skip, so `int8` first folds each `Transpose` of a weight into the
 weight, and publishes nothing unless the folded graph gives the fp32 graph's actions on the
 parity inputs within 1e-4. ONNX Runtime's `MatMulNBitsQuantizer` then writes every `MatMul` that
@@ -1146,9 +1169,7 @@ What int8 buys is size, not speed. On a LoRA tune of `lerobot/smolvla_libero` it
 fp32 at 0.785. On ONNX Runtime's CPU provider with 4 threads it is slower than fp32, because
 `MatMulNBits` with `accuracy_level` unset turns the weights back into float32 inside every call.
 One action chunk took 3.70 s against fp32's 2.50 s on an Intel Xeon (n2-standard-128). On an M5
-Pro Mac it took 2.29 s against 1.31 s. `convert onnx` runs in the
-`vla` environment (Python 3.12 or 3.13, run on 3.12), and `verify` runs such a folder on ONNX
-Runtime's CPU execution provider only.
+Pro Mac it took 2.29 s against 1.31 s.
 
 An app that runs `model.tflite`, or the ONNX folder's `model.onnx`, whose `convert.json` carries
 the same `interface` block, does what LeRobot's processors do around it, as `convert.json`'s

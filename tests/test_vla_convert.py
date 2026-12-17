@@ -32,6 +32,7 @@ from litetune.vla_convert import (
     VlaConvertError,
     VlaOnnxExportRequest,
     audit_verdict,
+    export_script,
     interface_block,
     parity_verdict,
     run_vla_onnx_export,
@@ -183,7 +184,9 @@ class FakeRun:
     ) -> subprocess.CompletedProcess:
         self.calls.append({"argv": list(args), "timeout": timeout, "env": env})
         assert args[0] == "python" and Path(args[1]).name == SCRIPT_NAME, args
-        assert Path(args[1]).read_text(encoding="utf-8") == _EXPORT_SCRIPT
+        assert Path(args[1]).read_text(encoding="utf-8") == export_script()
+        # The GPTQ arithmetic the script imports from beside it.
+        assert (Path(args[1]).parent / "gptq_core.py").is_file()
         if self.raises is not None:
             raise self.raises
         spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
@@ -292,7 +295,11 @@ def _sha(path: Path) -> str:
 
 @pytest.mark.parametrize(
     "recipes, said",
-    [((), "needs --recipe"), (("int4",), "not one of them"), (("fp16",), "for a VLA policy")],
+    [
+        ((), "needs --recipe"),
+        (("int2",), "not one of them"),
+        (("dynamic_wi8_afp32",), "for a VLA policy"),
+    ],
 )
 def test_a_recipe_it_does_not_build_is_refused_before_anything(tmp_path, recipes, said):
     with pytest.raises(VlaConvertError, match=said):
@@ -534,7 +541,7 @@ def test_a_destination_made_while_the_script_ran_is_not_replaced(run, tmp_path):
         ),
         ({"returncode": 1}, "could_not_check", "exited 1"),
         ({"writes_answer": False}, "could_not_check", "no readable answer"),
-        ({"raises": subprocess.TimeoutExpired("python", 5)}, "could_not_check", "within 3600s"),
+        ({"raises": subprocess.TimeoutExpired("python", 5)}, "could_not_check", "within 10800s"),
         ({"raises": FileNotFoundError("python")}, "could_not_check", "could not be started"),
         ({"answer": [1, 2]}, "could_not_check", "not an object"),
         ({"answer": {"ok": True, "interface": {}}}, "could_not_check", "camera keys"),
@@ -726,12 +733,12 @@ def test_the_image_inputs_are_shaped_height_then_width():
 
 
 def test_the_export_script_reads_no_undefined_global():
-    assert _undefined_globals(_EXPORT_SCRIPT, SCRIPT_NAME) == set()
+    assert _undefined_globals(export_script(), SCRIPT_NAME) == set()
 
 
 def test_the_export_script_answers_when_it_stops_before_the_policy(tmp_path):
     script = tmp_path / SCRIPT_NAME
-    script.write_text(_EXPORT_SCRIPT, encoding="utf-8")
+    script.write_text(export_script(), encoding="utf-8")
     answer = tmp_path / "answer.json"
     spec = tmp_path / "spec.json"
     spec.write_text(

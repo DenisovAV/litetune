@@ -5784,6 +5784,34 @@ Per suite, successes out of 100 (reference / rounded / GPTQ): `libero_spatial` 7
   units: int4 rounded 0.126 / 2.04, int4 GPTQ 0.057 / 2.05.
 - GR00T's int4 is still rounded to nearest: GPTQ is not run for its graphs.
 
+### ONNX: fp16 and int4
+
+`convert onnx --recipe fp16 --recipe int4` of the same policy, 2026-12-17, verified in ONNX
+Runtime 1.32.0 on the CPU of a 128-vCPU x86-64 host, as above, against a float
+reference run there once and reused for every candidate (0.8200, the same value as above).
+`convert onnx` takes no `--calibration-data`, so for GPTQ the policy was given a `litetune.json`
+naming the split, the record a `tune` output carries; the same policy without it is the rounded
+int4.
+
+| candidate | file | task success | cost against the reference |
+|---|---|---|---|
+| Float reference, torch on the CPU | | 0.8200 ±0.0377 | |
+| fp16 | 815 MB | 0.8150 ±0.0381 | +0.0050 ±0.0277 *(unresolved, 32)* |
+| int4, rounded to nearest | 342 MB | 0.5125 ±0.0490 | +0.3075 ±0.0582 *(resolved, 141)* |
+| int4, GPTQ | 342 MB | 0.7725 ±0.0411 | +0.0475 ±0.0424 *(resolved, 75)* |
+
+Per suite, successes out of 100 (reference / fp16 / rounded / GPTQ): `libero_spatial` 79 / 76 /
+47 / 65, `libero_object` 92 / 90 / 67 / 90, `libero_goal` 86 / 88 / 45 / 81, `libero_10`
+71 / 72 / 46 / 73.
+
+- **int4 by GPTQ costs +0.0475, still resolved; rounded, +0.3075.** All 297 weights the graph's
+  1270 MatMul and Gemm nodes read are GPTQ's, each in 4-bit `MatMulNBits`; the Hessian-weighted
+  error of the rounded weights fell from 5595 to 1507. The GPTQ step took 1216 s and the whole
+  convert of fp16 and int4 1890 s.
+- **fp16 costs nothing that resolves.**
+- **Offline**, the first 2 held-out episodes (11 chunks), mean / max |Δ|: fp16 0.000068 /
+  0.00072, int4 rounded 0.115 / 2.03, int4 GPTQ 0.056 / 2.03.
+
 ### The same files on a Mac: CPU and Metal GPU
 
 Offline `verify` of `lerobot/smolvla_libero`'s files on an Apple M5 Pro against the float policy
