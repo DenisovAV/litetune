@@ -32,11 +32,15 @@ the cosine NVIDIA reports. Every graph carries its weights as external data (`<g
 the head is 4.6 GB in float32, over protobuf's 2 GB.
 
 Recipes, each made from the float32 graphs by ONNX Runtime's tools: `fp32`; `fp16`, float16
-weights read through a Cast to float32 (the LiteRT `weight_only_wf16_fc_afp32` meaning); `int8`,
-`quantize_dynamic` of every MatMul and Gemm weight and the embedding table; `int4`,
-`MatMulNBitsQuantizer` in blocks of 32 for the MatMul weights, int8 for the weights it leaves,
-the embedding table 8-bit (`quantize_dynamic` of a Gather writes it uint8). Each
-written graph is audited against its recipe. The export runs in `envs.VLA_GROOT`.
+weights read through a Cast to float32 (the LiteRT `weight_only_wf16_fc_afp32` meaning); `int8`
+and `int4`, weight-only `MatMulNBits` (8 and 4 bits, symmetric, blocks of 32, activations float32)
+of every MatMul and Gemm weight, after each graph's Transposes of initializers are folded into
+constant weights and its constant Gemms made MatMuls (ONNX Runtime's weight quantizers take a
+MatMul only, and only when its weight is an initializer), the folded graph checked against the
+float graph first; the embedding table 8-bit in both (`quantize_dynamic` of a Gather writes it
+uint8 behind a DequantizeLinear). Each written graph is audited against its recipe: a MatMul or
+Gemm that still reads a constant weight in float, directly or through a Transpose, fails it. The
+export runs in `envs.VLA_GROOT`.
 """
 
 from __future__ import annotations
@@ -105,6 +109,7 @@ PARITY_CHECK: Final = "vla onnx parity {recipe} {graph}"
 HEAD_CHECK: Final = "vla onnx parity {recipe} head"
 E2E_CHECK: Final = "vla onnx parity {recipe} end to end"
 AUDIT_CHECK: Final = "vla onnx dtype audit {recipe} {graph}"
+FOLD_CHECK: Final = "vla onnx fold {recipe} {graph}"
 FOLDER_CHECK: Final = "vla onnx folder {recipe}"
 PUBLISH_CHECK: Final = "vla onnx publish {recipe}"
 MODEL_PHASES: Final = frozenset({"patch", "export", "quantize", "session", "parity", "interface"})
@@ -129,20 +134,24 @@ RECIPE_RULES: Final[Mapping[str, Mapping[str, Any]]] = {
         "op": "Cast",
     },
     "int8": {
-        "name": "dynamic_int8",
-        "what": "onnxruntime quantize_dynamic: int8 weights of every MatMul and Gemm, the "
-        "embedding table 8-bit (uint8, as quantize_dynamic writes a Gather's table, read through "
-        "DequantizeLinear); activations quantized at run time",
-        "weight_dtype": "INT8",
-        "op": "MatMulInteger",
+        "name": f"matmul_nbits_int8_b{INT4_BLOCK}",
+        "what": "onnxruntime MatMulNBitsQuantizer, weight-only: every MatMul and Gemm weight "
+        f"8-bit symmetric in blocks of {INT4_BLOCK}, activations float32, after constant "
+        "Transposes are folded and constant Gemms made MatMuls; the embedding table 8-bit "
+        "(uint8, as quantize_dynamic writes a Gather's table, read through DequantizeLinear)",
+        "weight_dtype": "UINT8",
+        "op": "MatMulNBits",
+        "bits": 8,
     },
     "int4": {
         "name": f"matmul_nbits_int4_b{INT4_BLOCK}",
-        "what": f"onnxruntime MatMulNBitsQuantizer: MatMul weights int4 symmetric in blocks of "
-        f"{INT4_BLOCK}, int8 (quantize_dynamic) for a weight the quantizer leaves; the embedding "
-        "table 8-bit as in int8",
+        "what": "onnxruntime MatMulNBitsQuantizer, weight-only: every MatMul and Gemm weight "
+        f"4-bit symmetric in blocks of {INT4_BLOCK}, activations float32, after constant "
+        "Transposes are folded and constant Gemms made MatMuls; the embedding table 8-bit as in "
+        "int8",
         "weight_dtype": "UINT8",
         "op": "MatMulNBits",
+        "bits": 4,
     },
 }
 
@@ -577,12 +586,58 @@ def audit_verdict(recipe: str, graph: str, audit: Any) -> Check:
     if left:
         return Check.failed(
             name,
-            f"requested {recipe}: {len(left)} of {weights} weight(s) are still float32 "
-            f"({', '.join(map(str, left[:5]))}{'...' if len(left) > 5 else ''})",
+            f"requested {recipe}: {len(left)} of {weights} weight(s) are still read in float, "
+            f"directly or through a Transpose ({', '.join(map(str, left[:5]))}"
+            f"{'...' if len(left) > 5 else ''})",
             observed=dict(audit),
         )
+    if "bits" in rule and graph != "embed":
+        written, bits = audit.get("matmul_nbits"), audit.get("matmul_nbits_bits")
+        others = {k: v for k, v in ops.items() if k in ("MatMulInteger", "DynamicQuantizeLinear")}
+        if written != weights or bits != [rule["bits"]] or others:
+            return Check.failed(
+                name,
+                f"requested {recipe}: the written graph has {written!r} MatMulNBits of bits "
+                f"{bits!r} for the float graph's {weights} constant weights, and {others or 'no'} "
+                f"dynamic quantization ops; each weight must be one {rule['bits']}-bit "
+                "MatMulNBits",
+                observed=dict(audit),
+            )
     return Check.passed(
         name, f"{weights} weight(s) written as {want_dtype}, read by {want_op}: {by_dtype}"
+    )
+
+
+# The largest |Δ| allowed between a float graph and the same graph with its constant Transposes
+# folded and its constant Gemms made MatMuls, both in ONNX Runtime's CPU provider on the graph's
+# parity inputs. A transpose moves values; a MatMul plus Add for a Gemm sums in another order.
+# The SmolVLA path holds its fold to the same bound (fix/vla-onnx-int8).
+FOLD_TOLERANCE: Final = 1e-4
+
+
+def fold_verdict(recipe: str, graph: str, fold: Any) -> Check:
+    """int8 and int4's fold of one graph, before quantizing: what was folded, and the folded
+    float graph against the float graph. Failed beyond `FOLD_TOLERANCE` or not finite."""
+    name = FOLD_CHECK.format(recipe=recipe, graph=graph)
+    parity = fold.get("parity") if isinstance(fold, dict) else None
+    if not isinstance(parity, dict) or not _number(parity.get("max_abs")):
+        return Check.unchecked(name, "the script's answer does not say what folding did")
+    worst = parity["max_abs"]
+    if parity.get("finite") is not True or not math.isfinite(worst):
+        return Check.failed(name, f"the folded {graph} graph returned values that are not finite")
+    if worst > FOLD_TOLERANCE:
+        return Check.failed(
+            name,
+            f"folding changed {graph}'s outputs by up to {worst:.3g}, beyond "
+            f"{FOLD_TOLERANCE:.3g}",
+            observed=dict(fold),
+        )
+    return Check.passed(
+        name,
+        f"{fold.get('transposes_folded')} Transpose(s) of initializers folded and "
+        f"{fold.get('gemms_as_matmuls')} Gemm(s) made MatMuls before quantizing; the folded "
+        f"graph against the float graph on {parity.get('probe_inputs')} input(s): max |Δ| "
+        f"{worst:.3g} (bound {FOLD_TOLERANCE:.3g})",
     )
 
 
@@ -886,6 +941,8 @@ def _finish_one(
         for g in GRAPHS:
             entry = graphs.get(g)
             block: dict[str, Any] = entry if isinstance(entry, dict) else {}
+            if "bits" in RECIPE_RULES[recipe] and g != "embed":
+                verdicts.append(fold_verdict(recipe, g, block.get("fold")))
             verdicts.append(audit_verdict(recipe, g, block.get("dtype_audit")))
             verdicts.append(graph_parity_verdict(recipe, g, block, result.interface))
         verdicts.append(
@@ -1681,6 +1738,9 @@ def fp16_weights(src, dst, ops):
     from onnx import helper, numpy_helper
 
     model = onnx.load(str(src), load_external_data=True)
+    if "MatMul" in ops:
+        # A weight read through a Transpose is a weight too (`fold_constant_transposes`).
+        fold_constant_transposes(np, model)
     graph = model.graph
     chosen = set(weights_of(model, ops))
     kept, casts = [], []
@@ -1701,77 +1761,158 @@ def fp16_weights(src, dst, ops):
     save_with_data(model, dst)
 
 
-def int8_dynamic(src, dst, ops, nodes=None):
+def int8_dynamic(src, dst, ops):
+    """quantize_dynamic of `ops`: used for the embed graph's Gather only, whose table it writes
+    uint8 behind a DequantizeLinear (a weight-only lookup, no activation is quantized)."""
     from onnxruntime.quantization import QuantType, quantize_dynamic
 
     quantize_dynamic(str(src), str(dst), op_types_to_quantize=list(ops),
-                     weight_type=QuantType.QInt8, use_external_data_format=True,
-                     nodes_to_quantize=nodes)
+                     weight_type=QuantType.QInt8, use_external_data_format=True)
     one_data_file(dst)
 
 
-def int4_nbits(src, dst, block):
-    """MatMulNBits in blocks of `block` for every MatMul weight the quantizer takes; a weight it
-    leaves float32 (a Gemm's, on the random GR00T policy) is then written int8 by
-    quantize_dynamic, as the LiteRT int4 writes the weights its blocks do not take int8. Returns
-    the weights the written graph holds int8 (`<weight>_quantized` or
-    `<weight>_Transposed_quantized` read by a MatMulInteger)."""
+def constant_weights(model):
+    """(initializer names, outputs of a main-graph Transpose that reads an initializer)."""
+    inits = {t.name for t in model.graph.initializer}
+    transposed = {n.output[0] for n in model.graph.node
+                  if n.op_type == "Transpose" and n.input and n.input[0] in inits}
+    return inits, transposed
+
+
+def fold_constant_transposes(np, model):
+    """Fold each main-graph Transpose that reads an initializer into an initializer holding the
+    transposed values under the Transpose's output name, and drop the initializers nothing reads
+    any more: ONNX Runtime's weight quantizers take a MatMul only when its second input is an
+    initializer. A Transpose whose output is a graph output, or whose initializer is also a
+    graph input, is left as it is. Returns the number folded. (The same contract as the SmolVLA
+    path's helper on fix/vla-onnx-int8, so either can stand for the other.)"""
+    from onnx import numpy_helper
+
+    graph = model.graph
+    inits = {t.name: t for t in graph.initializer}
+    graph_io = {v.name for v in (*graph.input, *graph.output)}
+    nodes, made = [], []
+    for node in graph.node:
+        if (node.op_type == "Transpose" and node.input and node.input[0] in inits
+                and node.input[0] not in graph_io and node.output[0] not in graph_io):
+            perm = [list(a.ints) for a in node.attribute if a.name == "perm"]
+            values = numpy_helper.to_array(inits[node.input[0]])
+            values = np.transpose(values, perm[0] if perm and perm[0] else None)
+            made.append(numpy_helper.from_array(np.ascontiguousarray(values), node.output[0]))
+        else:
+            nodes.append(node)
+    del graph.node[:]
+    graph.node.extend(nodes)
+    read = graph_io | {name for node in all_nodes(model) for name in node.input}
+    kept = [t for t in graph.initializer if t.name in read]
+    del graph.initializer[:]
+    graph.initializer.extend(kept + made)
+    return len(made)
+
+
+def gemms_as_matmuls(np, model):
+    """Each main-graph Gemm with a constant B, alpha and beta 1 and no transA rewritten as
+    MatMul(A, B or B^T as a new initializer) plus Add(C): MatMulNBitsQuantizer takes MatMul only
+    (onnxruntime 1.32.0), and GR00T's head_step holds Gemms (its timestep and AdaLN linears on a
+    (1, 1536) input). The same arithmetic. Returns the number rewritten."""
+    from onnx import helper, numpy_helper
+
+    graph = model.graph
+    inits = {t.name: t for t in graph.initializer}
+    nodes, made, count = [], [], 0
+    for node in graph.node:
+        attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+        if (node.op_type != "Gemm" or len(node.input) < 2 or node.input[1] not in inits
+                or attrs.get("transA", 0) or attrs.get("alpha", 1.0) != 1.0
+                or attrs.get("beta", 1.0) != 1.0):
+            nodes.append(node)
+            continue
+        weight = numpy_helper.to_array(inits[node.input[1]])
+        if attrs.get("transB", 0):
+            weight = weight.T
+        name = f"{node.input[1]}__matmul_{count}"
+        made.append(numpy_helper.from_array(np.ascontiguousarray(weight), name))
+        out = node.output[0]
+        if len(node.input) > 2 and node.input[2]:
+            mid = f"{out}__matmul"
+            nodes.append(helper.make_node("MatMul", [node.input[0], name], [mid],
+                                          name=f"{node.name}__matmul"))
+            nodes.append(helper.make_node("Add", [mid, node.input[2]], [out],
+                                          name=f"{node.name}__add"))
+        else:
+            nodes.append(helper.make_node("MatMul", [node.input[0], name], [out],
+                                          name=f"{node.name}__matmul"))
+        count += 1
+    del graph.node[:]
+    graph.node.extend(nodes)
+    read = {v.name for v in (*graph.input, *graph.output)} | {
+        name for node in all_nodes(model) for name in node.input}
+    kept = [t for t in graph.initializer if t.name in read]
+    del graph.initializer[:]
+    graph.initializer.extend(kept + made)
+    return count
+
+
+def folded(np, src, dst):
+    """The float graph at `src` with its constant Transposes folded and its constant Gemms made
+    MatMuls, written to `dst`; what was done."""
+    import onnx
+
+    model = onnx.load(str(src), load_external_data=True)
+    done = {"transposes_folded": fold_constant_transposes(np, model),
+            "gemms_as_matmuls": gemms_as_matmuls(np, model)}
+    save_with_data(model, dst)
+    return done
+
+
+def nbits(np, src, dst, bits, block, compare):
+    """Weight-only com.microsoft MatMulNBits (onnxruntime's MatMulNBitsQuantizer, `bits` bits,
+    symmetric, blocks of `block` along K, accuracy_level unset: activations stay float32) of the
+    float graph after `folded`. `compare(path)` checks the folded float graph against the float
+    graph before anything is quantized. Returns the fold's record."""
     import onnx
     from onnxruntime.quantization.matmul_nbits_quantizer import MatMulNBitsQuantizer
 
-    model = onnx.load(str(src), load_external_data=True)
-    quantizer = MatMulNBitsQuantizer(model, block_size=block, is_symmetric=True,
-                                     op_types_to_quantize=("MatMul",))
+    stage = dst.parent / (dst.stem + ".folded.onnx")
+    fold = folded(np, src, stage)
+    fold["parity"] = compare(stage)
+    model = onnx.load(str(stage), load_external_data=True)
+    quantizer = MatMulNBitsQuantizer(model, bits=bits, block_size=block, is_symmetric=True,
+                                     accuracy_level=None, op_types_to_quantize=("MatMul",))
     quantizer.process()
-    nbits = dst.parent / (dst.stem + ".nbits.onnx")
-    save_with_data(quantizer.model.model, nbits)
+    save_with_data(quantizer.model.model, dst)
     del quantizer, model
-    written = onnx.load(str(nbits), load_external_data=False)
-    initializers = {t.name for t in written.graph.initializer}
-    left = [n for n in all_nodes(written) if n.op_type in ("MatMul", "Gemm")
-            and len(n.input) > 1 and n.input[1] in initializers]
-    if not left:
-        model = onnx.load(str(nbits), load_external_data=True)
-        save_with_data(model, dst)
-        del model
-    else:
-        # No node filter: quantize_dynamic rewrites a Gemm as a MatMul on `<weight>_Transposed`
-        # before choosing nodes, so the Gemm's own name would select nothing. The MatMulNBits
-        # nodes are not MatMul and are left as they are.
-        int8_dynamic(nbits, dst, ["MatMul", "Gemm"])
-    for name in (nbits.name, nbits.name + ".data"):
-        if (nbits.parent / name).exists():
-            (nbits.parent / name).unlink()
-    out = onnx.load(str(dst), load_external_data=False)
-    int8 = {t.name for t in out.graph.initializer if t.data_type == onnx.TensorProto.INT8}
-    read = {i for n in all_nodes(out) if n.op_type == "MatMulInteger" for i in n.input}
-    return sorted(
-        w for w in (n.input[1] for n in left)
-        if {f"{w}_quantized", f"{w}_Transposed_quantized"} & int8 & read
-    )
+    for name in (stage.name, stage.name + ".data"):
+        if (stage.parent / name).exists():
+            (stage.parent / name).unlink()
+    return fold
 
 
 def copy_graph(src, dst):
-    """A copy, not a hard link: onnx refuses external data with more than one link (\"a
-    potential hardlink attack\"), so a published folder must not share its files."""
+    """A copy, not a hard link: onnx refuses external data with more than one link (\\"a
+    potential hardlink attack\\"), so a published folder must not share its files."""
     import shutil
 
     for name in (src.name, src.name + ".data"):
         shutil.copyfile(src.parent / name, dst.parent / name)
 
 
-def build(recipe, g, src, dst, block):
+NBITS = {"int8": 8, "int4": 4}
+
+
+def build(np, recipe, g, src, dst, block, compare):
+    """Write `recipe` of graph `g`; the fold's record for int8 and int4 (None otherwise). The
+    embed graph's table is 8-bit in both (quantize_dynamic of its Gather); every other graph is
+    MatMulNBits weight-only, 8 or 4 bits, on the folded graph."""
     if recipe == "fp32":
         copy_graph(src, dst)
     elif recipe == "fp16":
         fp16_weights(src, dst, ["Gather"] if g == "embed" else ["MatMul"])
-    elif recipe == "int8":
-        int8_dynamic(src, dst, ["Gather"] if g == "embed" else ["MatMul", "Gemm"])
-    elif recipe == "int4":
+    elif recipe in NBITS:
         if g == "embed":
             int8_dynamic(src, dst, ["Gather"])
             return None
-        return int4_nbits(src, dst, block)
+        return nbits(np, src, dst, NBITS[recipe], block, compare)
     else:
         raise ValueError(f"no recipe {recipe!r}")
     return None
@@ -1791,11 +1932,35 @@ def weights_of(model, ops):
     return sorted(found)
 
 
+def matmul_forms(model):
+    """Every MatMul and Gemm of the main graph by what its second input is: an initializer, a
+    Transpose of one, or an activation; and the MatMulNBits by bits."""
+    import collections
+
+    from onnx import helper
+
+    inits, transposed = constant_weights(model)
+    forms = collections.Counter()
+    constant = []
+    for n in model.graph.node:
+        if n.op_type in ("MatMul", "Gemm") and len(n.input) > 1:
+            b = n.input[1]
+            kind = "initializer" if b in inits else "transpose" if b in transposed else "activation"
+            forms[f"{n.op_type}:{kind}"] += 1
+            if kind != "activation":
+                constant.append(b)
+        elif n.op_type == "MatMulNBits":
+            bits = next((helper.get_attribute_value(a) for a in n.attribute if a.name == "bits"), 4)
+            forms[f"MatMulNBits:{bits}"] += 1
+    return dict(sorted(forms.items())), sorted(constant)
+
+
 def audit(src, path, recipe, g):
-    """What the written graph holds; how many weights of the float graph the recipe covers; and
-    every weight of the written graph that a MatMul, Gemm or Gather (the table) still reads as
-    float32 -- read off the written graph, so a weight a tool renamed on the way (a Gemm's
-    `<weight>_Transposed`) is still seen."""
+    """What the written graph holds. `quantizable_weights`: the float graph's weights the recipe
+    covers (every MatMul or Gemm reading an initializer directly or through a Transpose; the
+    embed graph's table). `float_weights`: weights the written graph still reads in float32 by a
+    MatMul, Gemm or Gather, a Transpose of an initializer included. `forms`: both graphs'
+    MatMuls and Gemms by what they read."""
     import collections
 
     import onnx
@@ -1804,17 +1969,34 @@ def audit(src, path, recipe, g):
     by_dtype = collections.Counter(
         onnx.TensorProto.DataType.Name(t.data_type) for t in model.graph.initializer)
     ops = collections.Counter(n.op_type for n in all_nodes(model))
+    fp32 = onnx.load(str(src), load_external_data=False)
+    before, eligible = matmul_forms(fp32)
+    after, left_matmul = matmul_forms(model)
     block = {"initializers_by_dtype": dict(sorted(by_dtype.items())),
              "ops": {k: v for k, v in sorted(ops.items())
                      if k in QUANT_OPS or k in ("MatMul", "Gemm", "Gather", "Cast")},
-             "nodes": sum(ops.values()), "quantizable_weights": 0, "float_weights": []}
+             "nodes": sum(ops.values()), "quantizable_weights": 0, "float_weights": [],
+             "forms": {"fp32": before, "written": after}}
     if recipe == "fp32":
         return block
-    covered = ["Gather"] if g == "embed" else ["MatMul"]
-    fp32 = onnx.load(str(src), load_external_data=False)
-    weights = weights_of(fp32, covered)
-    floats = {t.name for t in model.graph.initializer if t.data_type == onnx.TensorProto.FLOAT}
-    left = [w for w in weights_of(model, covered) if w in floats]
+    if g == "embed":
+        weights = weights_of(fp32, ["Gather"])
+        floats = {t.name for t in model.graph.initializer
+                  if t.data_type == onnx.TensorProto.FLOAT}
+        left = [w for w in weights_of(model, ["Gather"]) if w in floats]
+    elif recipe == "fp16":
+        weights = eligible
+        floats = {t.name for t in model.graph.initializer
+                  if t.data_type == onnx.TensorProto.FLOAT}
+        inits, transposed = constant_weights(model)
+        # A Transpose of an initializer reads it in float whatever its type: fp16 does not fold.
+        left = [w for w in left_matmul if w in floats or w in transposed]
+    else:
+        weights = eligible
+        left = left_matmul
+        block["matmul_nbits"] = sum(v for k, v in after.items() if k.startswith("MatMulNBits:"))
+        block["matmul_nbits_bits"] = sorted(
+            int(k.split(":")[1]) for k in after if k.startswith("MatMulNBits:"))
     block.update({"quantizable_weights": len(weights), "float_weights": left})
     return block
 
@@ -1909,6 +2091,18 @@ def onnx_e2e(torch, np, graphs, records, width, pad, steps, buckets, post):
     return block
 
 
+def fold_parity(np, src, path, entries, threads):
+    """The folded float graph against the float graph it came from, both in ONNX Runtime's CPU
+    provider on the graph's parity inputs: max |Δ| over every output."""
+    before, after = Ort(src, threads), Ort(path, threads)
+    worst, finite = 0.0, True
+    for entry in entries:
+        for x, y in zip(before(*entry["inputs"]), after(*entry["inputs"]), strict=True):
+            finite = finite and bool(np.isfinite(x).all() and np.isfinite(y).all())
+            worst = max(worst, float(np.abs(np.asarray(x, np.float64) - y).max()))
+    return {"probe_inputs": len(entries), "max_abs": worst, "finite": finite}
+
+
 def onnx_recipe(spec, entry, np, torch, inputs, records, lay, post):
     from pathlib import Path
 
@@ -1922,8 +2116,13 @@ def onnx_recipe(spec, entry, np, torch, inputs, records, lay, post):
         src = Path(spec["float_dir"]) / f"{g}.onnx"
         dst = out_dir / f"{g}.onnx"
         began = time.time()
-        int8_left = phase("quantize", lambda: build(recipe, g, src, dst, spec["int4_block"]))
-        block = {"quantize_seconds": time.time() - began, "int8_weights": int8_left}
+
+        def compare(path, g=g, src=src):
+            return fold_parity(np, src, path, inputs[g], spec["threads"])
+
+        fold = phase("quantize", lambda: build(np, recipe, g, src, dst, spec["int4_block"],
+                                                compare))
+        block = {"quantize_seconds": time.time() - began, "fold": fold}
         block["dtype_audit"] = phase("audit", lambda: audit(src, dst, recipe, g))
         block["external_data"] = phase("audit", lambda: external_locations(dst))
         graph = phase("session", lambda: Ort(dst, spec["threads"]))

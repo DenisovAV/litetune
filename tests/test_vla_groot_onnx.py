@@ -108,8 +108,18 @@ SIGNATURES: dict[str, Any] = {
 AUDITS: dict[str, dict[str, Any]] = {
     "fp32": {"initializers_by_dtype": {"FLOAT": 40, "INT64": 4}, "ops": {"MatMul": 30}},
     "fp16": {"initializers_by_dtype": {"FLOAT": 10, "FLOAT16": 30}, "ops": {"Cast": 30}},
-    "int8": {"initializers_by_dtype": {"FLOAT": 10, "INT8": 60}, "ops": {"MatMulInteger": 30}},
-    "int4": {"initializers_by_dtype": {"FLOAT": 10, "UINT8": 30}, "ops": {"MatMulNBits": 30}},
+    "int8": {
+        "initializers_by_dtype": {"FLOAT": 10, "UINT8": 60},
+        "ops": {"MatMulNBits": 30},
+        "matmul_nbits": 30,
+        "matmul_nbits_bits": [8],
+    },
+    "int4": {
+        "initializers_by_dtype": {"FLOAT": 10, "UINT8": 60},
+        "ops": {"MatMulNBits": 30},
+        "matmul_nbits": 30,
+        "matmul_nbits_bits": [4],
+    },
 }
 
 
@@ -188,6 +198,11 @@ class FakeOnnxRun:
             graphs = {
                 g: {
                     "dtype_audit": graph_audit(name, g),
+                    "fold": {
+                        "transposes_folded": 3,
+                        "gemms_as_matmuls": 0,
+                        "parity": {"probe_inputs": 4, "max_abs": 0.0, "finite": True},
+                    },
                     "ort_inputs": SIGNATURES[g]["inputs"],
                     "ort_outputs": SIGNATURES[g]["outputs"],
                     "parity": stats(),
@@ -425,6 +440,44 @@ def test_the_cli_refuses_an_llm_flag_for_a_groot_policy(tmp_path, onnx_run, caps
 # ---------------------------------------------------------------------------
 # Verdicts and the interface
 # ---------------------------------------------------------------------------
+
+
+def test_a_matmulnbits_count_or_width_that_is_not_the_recipes_fails():
+    assert audit_verdict("int8", "llm", graph_audit("int8", matmul_nbits_bits=[4])).outcome is (
+        Outcome.FAILED
+    )
+    assert audit_verdict("int4", "llm", graph_audit("int4", matmul_nbits=29)).outcome is (
+        Outcome.FAILED
+    )
+    dynamic = graph_audit("int8", ops={"MatMulNBits": 30, "MatMulInteger": 2})
+    assert audit_verdict("int8", "llm", dynamic).outcome is Outcome.FAILED
+
+
+def test_the_fold_is_checked_before_quantizing():
+    fold = {
+        "transposes_folded": 2,
+        "gemms_as_matmuls": 1,
+        "parity": {"probe_inputs": 4, "max_abs": 0.0, "finite": True},
+    }
+    assert vla_groot_onnx.fold_verdict("int8", "llm", fold).outcome is Outcome.PASSED
+    far = {**fold, "parity": {**fold["parity"], "max_abs": 1e-3}}
+    assert vla_groot_onnx.fold_verdict("int8", "llm", far).outcome is Outcome.FAILED
+    nan = {**fold, "parity": {**fold["parity"], "finite": False}}
+    assert vla_groot_onnx.fold_verdict("int8", "llm", nan).outcome is Outcome.FAILED
+    assert vla_groot_onnx.fold_verdict("int8", "llm", None).outcome is Outcome.UNCHECKED
+
+
+def test_a_fold_that_moved_a_graph_is_not_published(tmp_path, onnx_run):
+    onnx_run.graph_over[("int8", "vision")] = {
+        "fold": {
+            "transposes_folded": 1,
+            "gemms_as_matmuls": 0,
+            "parity": {"probe_inputs": 4, "max_abs": 0.5, "finite": True},
+        }
+    }
+    result = export(tmp_path, recipes=("int8",))
+    assert checks(result)["vla onnx fold int8 vision"] == "failed"
+    assert not (tmp_path / "out" / "int8").exists()
 
 
 def test_audit_verdict_follows_each_recipe():
@@ -922,7 +975,9 @@ def test_the_onnx_config_is_exported():
 
 
 def _tiny_graphs(tmp_path: Path) -> tuple[Any, Path, Path]:
-    """A one-Gather embed graph and a MatMul + Gemm graph, float32, with external data."""
+    """A one-Gather embed graph, and a graph with a MatMul on an initializer, a MatMul on a
+    Transpose of an initializer (as the dynamo export writes linear weights on SmolVLA) and a
+    Gemm, float32, with external data."""
     onnx = pytest.importorskip("onnx")
     pytest.importorskip("onnxruntime")
     TensorProto, helper, numpy_helper = onnx.TensorProto, onnx.helper, onnx.numpy_helper
@@ -942,10 +997,13 @@ def _tiny_graphs(tmp_path: Path) -> tuple[Any, Path, Path]:
     )
     w = numpy_helper.from_array(rng.standard_normal((64, 128)).astype(np.float32), "w")
     g = numpy_helper.from_array(rng.standard_normal((32, 128)).astype(np.float32), "g")
+    wt = numpy_helper.from_array(rng.standard_normal((96, 64)).astype(np.float32), "wt")
     llm = helper.make_model(
         helper.make_graph(
             [
                 helper.make_node("MatMul", ["x", "w"], ["h"]),
+                helper.make_node("Transpose", ["wt"], ["wt_t"], perm=[1, 0]),
+                helper.make_node("MatMul", ["x", "wt_t"], ["k"]),
                 helper.make_node("Gemm", ["t", "g"], ["u"], transB=1),
             ],
             "llm",
@@ -955,9 +1013,10 @@ def _tiny_graphs(tmp_path: Path) -> tuple[Any, Path, Path]:
             ],
             [
                 helper.make_tensor_value_info("h", TensorProto.FLOAT, [1, 8, 128]),
+                helper.make_tensor_value_info("k", TensorProto.FLOAT, [1, 8, 96]),
                 helper.make_tensor_value_info("u", TensorProto.FLOAT, [1, 32]),
             ],
-            [w, g],
+            [w, g, wt],
         ),
         opset_imports=[helper.make_opsetid("", 18)],
     )
@@ -975,7 +1034,9 @@ def test_each_recipe_writes_what_its_audit_passes(tmp_path, recipe):
     out.mkdir()
     for g in ("embed", "llm"):
         src, dst = float_dir / f"{g}.onnx", out / f"{g}.onnx"
-        ns["build"](recipe, g, src, dst, 32)
+        fold = ns["build"](np, recipe, g, src, dst, 32, lambda path: {"max_abs": 0.0})
+        if recipe in ("int8", "int4") and g == "llm":
+            assert fold["transposes_folded"] == 1 and fold["gemms_as_matmuls"] == 1
         assert ns["external_locations"](dst) == [f"{g}.onnx.data"]
         assert os.stat(out / f"{g}.onnx.data").st_nlink == 1
         audit = ns["audit"](src, dst, recipe, g)
@@ -985,11 +1046,48 @@ def test_each_recipe_writes_what_its_audit_passes(tmp_path, recipe):
         assert session.names == (["input_ids"] if g == "embed" else ["x", "t"])
 
 
-def test_int4_writes_the_weights_matmulnbits_leaves_int8_and_says_which(tmp_path):
+@pytest.mark.parametrize(("recipe", "bits"), [("int8", 8), ("int4", 4)])
+def test_int8_and_int4_fold_then_write_every_weight_as_matmulnbits(tmp_path, recipe, bits):
     ns, float_dir, root = _tiny_graphs(tmp_path)
-    out = root / "int4"
+    out = root / recipe
     out.mkdir()
-    left = ns["build"]("int4", "llm", float_dir / "llm.onnx", out / "llm.onnx", 32)
-    audit = ns["audit"](float_dir / "llm.onnx", out / "llm.onnx", "int4", "llm")
-    assert audit["float_weights"] == [] and audit["ops"].get("MatMulNBits")
-    assert left == ["g"] and audit["ops"].get("MatMulInteger")
+    src, dst = float_dir / "llm.onnx", out / "llm.onnx"
+    fold = ns["build"](
+        np,
+        recipe,
+        "llm",
+        src,
+        dst,
+        32,
+        lambda path: ns["fold_parity"](
+            np,
+            src,
+            path,
+            [{"inputs": (np.ones((1, 8, 64), np.float32), np.ones((1, 128), np.float32))}],
+            1,
+        ),
+    )
+    assert fold["parity"]["max_abs"] < 1e-4 and fold["parity"]["finite"]
+    audit = ns["audit"](src, dst, recipe, "llm")
+    assert audit["forms"]["fp32"] == {
+        "Gemm:initializer": 1,
+        "MatMul:initializer": 1,
+        "MatMul:transpose": 1,
+    }
+    assert audit["forms"]["written"] == {f"MatMulNBits:{bits}": 3}
+    assert audit["quantizable_weights"] == 3 and audit["float_weights"] == []
+    assert "MatMulInteger" not in audit["ops"] and "DynamicQuantizeLinear" not in audit["ops"]
+    assert audit_verdict(recipe, "llm", audit).outcome is Outcome.PASSED
+
+
+def test_a_transpose_of_an_initializer_left_unquantized_fails_the_audit(tmp_path):
+    """The defect quantize_dynamic hid on SmolVLA: a MatMul reading a Transpose of an initializer
+    is not a weight to it, and stays float."""
+    ns, float_dir, root = _tiny_graphs(tmp_path)
+    out = root / "int8"
+    out.mkdir()
+    src, dst = float_dir / "llm.onnx", out / "llm.onnx"
+    ns["int8_dynamic"](src, dst, ["MatMul", "Gemm"])
+    audit = ns["audit"](src, dst, "int8", "llm")
+    assert "wt_t" in audit["float_weights"]
+    assert audit_verdict("int8", "llm", audit).outcome is Outcome.FAILED
