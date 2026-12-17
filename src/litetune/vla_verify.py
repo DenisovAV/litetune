@@ -2801,9 +2801,15 @@ GROOT_GRAPH_FACTOR = 2.4
 def groot_memory(policy: Path, folder: Path) -> dict[str, int]:
     """What one GR00T closed-loop child needs (`memory_children`): the float32 policy at
     `GROOT_POLICY_FACTOR` times its weights file, on the GPU for the reference and in RAM for
-    both sides, and for the candidate its graphs at `GROOT_GRAPH_FACTOR` times their files."""
+    both sides, and for the candidate its graphs at `GROOT_GRAPH_FACTOR` times their files: the
+    LiteRT `.tflite` files, or an ONNX folder's graphs and their `.onnx.data` weights (the factor
+    was measured on LiteRT; ONNX Runtime's own peak is not measured)."""
     weights = (policy / POLICY_WEIGHTS).stat().st_size
-    graphs = sum(p.stat().st_size for p in folder.glob("*.tflite"))
+    graphs = sum(
+        p.stat().st_size
+        for pattern in ("*.tflite", "*.onnx", "*.onnx.data")
+        for p in folder.glob(pattern)
+    )
     held = int(weights * GROOT_POLICY_FACTOR)
     return {"gpu": held, "ram": held + int(graphs * GROOT_GRAPH_FACTOR)}
 
