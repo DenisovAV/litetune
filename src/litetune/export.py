@@ -4279,7 +4279,7 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
     # it finds it, and does not know which subfolder a convert once wrote.
     model_dir = Path(request.model)
     if model_dir.is_dir() and _inside(request.output_dir, model_dir):
-        result.checks.add(
+        refusal = result.checks.add(
             Check.unchecked(
                 "output directory",
                 f"{request.output_dir} is inside the checkpoint {request.model}: what convert "
@@ -4287,6 +4287,10 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
                 "--output-dir outside it",
                 observed={"model": request.model, "output_dir": str(request.output_dir)},
             )
+        )
+        events.check(refusal)
+        result.limitations.append(
+            f"none of {list(request.recipes)} was attempted: {refusal.detail}"
         )
         result.not_attempted = tuple(request.recipes)
         events.stage_finished(result.outcome.value, attempted=0)

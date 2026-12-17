@@ -1087,6 +1087,7 @@ def test_an_output_dir_inside_the_checkpoint_is_refused_before_any_export(
     assert result.not_attempted == ("weight_only_wi8_afp32",)
     refusal = next(c for c in result.checks.checks if c.name == "output directory")
     assert "inside the checkpoint" in refusal.detail
+    assert any("inside the checkpoint" in t for t in result.limitations)
     assert sorted(p.name for p in checkpoint.iterdir()) == ["config.json", "model.safetensors"]
 
 
