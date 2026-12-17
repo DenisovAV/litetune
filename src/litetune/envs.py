@@ -4397,6 +4397,15 @@ VLA_GROOT = StageEnv(
         "ai-edge-quantizer==0.10.1",
         "jax==0.11.2",
         "jaxlib==0.11.2",
+        # `convert onnx` of a GR00T policy and `verify` of its ONNX folder (`vla_groot_onnx`):
+        # the exporter and runtime at VLA's versions. These requirements with them resolved with
+        # every pin above held (2026-12-17, Python 3.12: installed by uv on macOS arm64, where the
+        # export ran with torch 2.14.1's dynamo exporter; `uv pip compile` for manylinux_2_28
+        # x86-64, for these and for VLA_GROOT_SIM's).
+        "onnx==1.23.2",
+        "onnx-ir==1.2.0",
+        "onnxscript==0.7.2",
+        "onnxruntime==1.32.0",
     ),
     system_requirements=("ffmpeg",),
     python_floor=(3, 12),

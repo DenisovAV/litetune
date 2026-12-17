@@ -235,11 +235,23 @@ def is_vla_policy(path: Path) -> bool:
 
 
 def is_vla_onnx_folder(path: Path) -> bool:
-    """A folder `convert onnx` wrote for a VLA checkpoint."""
-    if not path.is_dir() or not (path / "model.onnx").is_file():
+    """A folder `convert onnx` wrote for a VLA checkpoint: SmolVLA's one `model.onnx`
+    (`vla_convert`), or GR00T's graphs, each named in its convert.json interface
+    (`vla_groot_onnx`)."""
+    if not path.is_dir():
         return False
     record = _json_object(path / CONVERT_RECORD_NAME)
-    return record is not None and record.get("direction") == DIRECTION
+    if record is None or record.get("direction") != DIRECTION:
+        return False
+    if (path / "model.onnx").is_file():
+        return True
+    files = groot_graph_files(record)
+    return (
+        record.get("policy") == "groot"
+        and record.get("format") == "onnx"
+        and bool(files)
+        and all((path / name).is_file() for name in files)
+    )
 
 
 def is_vla_litert_folder(path: Path) -> bool:

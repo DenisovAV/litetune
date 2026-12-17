@@ -2636,6 +2636,25 @@ def _convert_vla_onnx(args: argparse.Namespace) -> int:
             f"{', '.join(given)}: {args.model} is a VLA policy, which records its own base; "
             "these flags apply to LLM checkpoints only"
         )
+    from litetune import vla_groot
+
+    if vla_groot.is_groot_policy(Path(args.model)):
+        # GR00T N1.7: five graphs, its own environment and report (`vla_groot_onnx`).
+        from litetune import vla_groot_onnx
+
+        grequest = vla_groot_onnx.GrootOnnxExportRequest(
+            model=args.model,
+            output_dir=args.output_dir,
+            recipes=tuple(args.recipe or ()),
+            timeout_s=(
+                args.timeout_s if args.timeout_s is not None else vla_groot_onnx.DEFAULT_TIMEOUT_S
+            ),
+            auto_provision=not args.no_provision,
+        )
+        grooted = vla_groot_onnx.run_groot_onnx_export(grequest, events=_stream())
+        if not _report(grooted.as_dict(), lambda: vla_groot_onnx.summarise(grooted), args.json):
+            return EXIT_CODES[Status.ERROR]
+        return OUTCOME_EXIT_CODES[grooted.outcome]
     request = vla_convert.VlaOnnxExportRequest(
         model=args.model,
         output_dir=args.output_dir,

@@ -2694,35 +2694,136 @@ class GrootCandidate:
         observation: `input_ids` (1, n), `pixel_values` (patches, channels), `position_ids`
         LeRobot's four rows (4, 1, n), `state` (1, 1, max_state_dim), `noise`."""
         np = self.np
-        ids = np.asarray(input_ids, np.int64).reshape(-1)
-        n = int(ids.shape[0])
-        if n > self.width:
-            raise Refused(
-                f"a prompt reached the model as {n} tokens; the export takes {self.width}",
-                {"kind": "width", "width": self.width, "tokens": n})
-        images = np.nonzero(ids == self.image_token_id)[0].tolist()
-        if images != self.image_positions:
-            raise RuntimeError("the prompt's image tokens are not where the export put them")
-        eid = int(np.asarray(embodiment_id).reshape(-1)[0])
-        if eid != self.embodiment_id:
-            raise RuntimeError(
-                f"the observation names embodiment {eid}; the export's head serves "
-                f"{self.embodiment_id} only")
-        padded = np.concatenate([ids, np.full(self.width - n, self.pad, np.int64)])[None]
-        rows = np.asarray(position_ids, np.int64)[1:]
-        tail = rows.max() + 1 + np.arange(self.width - n)
-        tail = np.broadcast_to(tail.reshape(1, 1, -1), (3, 1, self.width - n))
-        positions = np.concatenate([rows, tail], -1).astype(np.float32)
-        mask = np.zeros((1, self.width), bool)
-        mask[0, :n] = True
-        pv = np.asarray(pixel_values, np.float32)
-        pv = pv.reshape(1, *pv.shape[-2:])
+        padded, positions, mask, pv = groot_glue(self, input_ids, pixel_values, position_ids,
+                                                 embodiment_id)
         (emb,) = self._run("embed", padded.astype(np.int32))
         vision = self._run("vision", pv)
         (features,) = self._run("llm", emb, positions, *vision)
         (pred,) = self._run("head", features, mask, np.asarray(state, np.float32),
                             np.asarray(noise, np.float32))
         return pred
+
+
+def groot_glue(candidate, input_ids, pixel_values, position_ids, embodiment_id):
+    """The host's part before the graphs, as convert.json's interface says, for either runtime's
+    candidate (its width, pad, image_token_id, image_positions, embodiment_id): the ids right-
+    padded with the pad token (int64), LeRobot's three M-RoPE rows continued past the prompt by
+    max + 1, max + 2, ... as float32, the key mask True on the prompt, the patches (1, P, C).
+    Refuses a prompt wider than the export; raises on image tokens moved or another embodiment.
+    """
+    import numpy as np
+
+    ids = np.asarray(input_ids, np.int64).reshape(-1)
+    n = int(ids.shape[0])
+    width = candidate.width
+    if n > width:
+        raise Refused(
+            f"a prompt reached the model as {n} tokens; the export takes {width}",
+            {"kind": "width", "width": width, "tokens": n})
+    images = np.nonzero(ids == candidate.image_token_id)[0].tolist()
+    if images != candidate.image_positions:
+        raise RuntimeError("the prompt's image tokens are not where the export put them")
+    eid = int(np.asarray(embodiment_id).reshape(-1)[0])
+    if eid != candidate.embodiment_id:
+        raise RuntimeError(
+            f"the observation names embodiment {eid}; the export's head serves "
+            f"{candidate.embodiment_id} only")
+    padded = np.concatenate([ids, np.full(width - n, candidate.pad, np.int64)])[None]
+    rows = np.asarray(position_ids, np.int64)[1:]
+    tail = rows.max() + 1 + np.arange(width - n)
+    tail = np.broadcast_to(tail.reshape(1, 1, -1), (3, 1, width - n))
+    positions = np.concatenate([rows, tail], -1).astype(np.float32)
+    mask = np.zeros((1, width), bool)
+    mask[0, :n] = True
+    pv = np.asarray(pixel_values, np.float32)
+    pv = pv.reshape(1, *pv.shape[-2:])
+    return padded, positions, mask, pv
+
+
+GROOT_ONNX_GRAPHS = ("embed", "vision", "llm", "head_prefix", "head_step")
+
+
+class GrootOnnxCandidate:
+    """A `convert onnx` GR00T folder's five graphs in ONNX Runtime's CPU execution provider,
+    chained by the host glue its convert.json describes (`groot_glue`), the denoising loop
+    LeRobot's Euler steps over head_step (`vla_groot_onnx` interface.host.denoising)."""
+
+    def __init__(self, groot, threads):
+        import numpy as np
+        import onnxruntime as ort
+
+        self.np = np
+        threads = groot["threads"] if groot.get("threads") is not None else threads
+        iface = groot["interface"]
+        self.width = int(iface["width"])
+        self.pad = int(iface["pad_token_id"])
+        self.image_token_id = int(iface["image_token_id"])
+        self.image_positions = [int(p) for p in iface["image_positions"]]
+        self.embodiment_id = int(iface["embodiment_id"])
+        self.steps = int(iface["num_inference_timesteps"])
+        self.buckets = int(iface["num_timestep_buckets"])
+        self.sessions, self.names, self.types = {}, {}, {}
+        for g in GROOT_ONNX_GRAPHS:
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = threads
+            options.inter_op_num_threads = 1
+            try:
+                s = ort.InferenceSession(groot["paths"][g], options,
+                                         providers=["CPUExecutionProvider"])
+            except Exception as exc:
+                said = f"{type(exc).__name__}: {exc}"
+                raise Refused(
+                    f"ONNX Runtime could not load the export's {g} graph on its CPU execution "
+                    f"provider: {said}",
+                    {"kind": "accelerator", "accelerator": "cpu", "graph": g,
+                     "error": said[-1500:]},
+                ) from exc
+            self.sessions[g] = s
+            self.names[g] = [i.name for i in s.get_inputs()]
+            self.types[g] = {i.name: i.type for i in s.get_inputs()}
+        self.runtime = {"name": "onnxruntime", "api": "InferenceSession",
+                        "providers": ["CPUExecutionProvider"], "accelerator": "cpu",
+                        "threads": threads, "graphs": list(GROOT_ONNX_GRAPHS)}
+        self.seconds = {g: [] for g in GROOT_ONNX_GRAPHS}
+
+    def _run(self, g, *arrays):
+        import time
+
+        np = self.np
+        kinds = {"tensor(float)": np.float32, "tensor(int64)": np.int64,
+                 "tensor(bool)": np.bool_, "tensor(int32)": np.int32}
+        feeds = {n: np.ascontiguousarray(np.asarray(a).astype(kinds[self.types[g][n]]))
+                 for n, a in zip(self.names[g], arrays)}
+        started = time.perf_counter()
+        out = self.sessions[g].run(None, feeds)
+        self.seconds[g].append(time.perf_counter() - started)
+        return out
+
+    def run(self, input_ids, pixel_values, position_ids, state, embodiment_id, noise):
+        """GrootCandidate.run's contract: the action head's (1, action_horizon,
+        max_action_dim) for one preprocessed observation and its noise."""
+        np = self.np
+        padded, positions, mask, pv = groot_glue(self, input_ids, pixel_values, position_ids,
+                                                 embodiment_id)
+        (emb,) = self._run("embed", padded)
+        vision = self._run("vision", pv)
+        (features,) = self._run("llm", emb, positions, *vision)
+        prefix = self._run("head_prefix", features, mask, np.asarray(state, np.float32))
+        x = np.asarray(noise, np.float32)
+        dt = 1.0 / self.steps
+        for k in range(self.steps):
+            t = np.full((1,), int((k / float(self.steps)) * self.buckets), np.float32)
+            (v,) = self._run("head_step", x, t, *prefix)
+            x = (x + dt * np.asarray(v, np.float32)).astype(np.float32)
+        return x
+
+
+def groot_candidate(groot, threads):
+    """The candidate a GR00T folder's runtime names: ONNX Runtime for `convert onnx`'s folder,
+    LiteRT's CompiledModel for `convert litertlm`'s."""
+    if groot.get("runtime") == "onnx":
+        return GrootOnnxCandidate(groot, threads)
+    return GrootCandidate(groot, threads)
 
 
 def groot_feeds(model, inputs):
@@ -2937,7 +3038,7 @@ def run(spec):
     cpu = {"device_processor": {"device": "cpu"}}
     pre, post = make_pre_post_processors(policy_cfg=config, pretrained_path=spec["policy"],
                                          preprocessor_overrides=cpu, postprocessor_overrides=cpu)
-    candidate = GrootCandidate(spec["groot"], spec["threads"])
+    candidate = groot_candidate(spec["groot"], spec["threads"])
     width = candidate.width
 
     dataset = LeRobotDataset(
