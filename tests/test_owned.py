@@ -648,6 +648,7 @@ def _stop_before(monkeypatch, name):
 def test_two_stopped_installs_in_a_row_leave_the_first_ones_file_owned(tmp_path, monkeypatch):
     """A second `expect` replaced the first run's pending digest of a file it had moved in,
     and the third run refused that file as changed."""
+    real = owned.os.replace
     folder = _owned(tmp_path / "out", {"a.txt": b"old"})
     (folder.stage() / "a.txt").write_bytes(b"first")
     (folder.stage() / "same.txt").write_bytes(b"s1")
@@ -662,7 +663,7 @@ def test_two_stopped_installs_in_a_row_leave_the_first_ones_file_owned(tmp_path,
     _stop_before(monkeypatch, "same.txt")
     with pytest.raises(KeyboardInterrupt):
         second.install(["same.txt", "a.txt"])
-    monkeypatch.undo()
+    monkeypatch.setattr(owned.os, "replace", real)
 
     third = OwnedFolder.claim(folder.root, MARKER, files=FILES, folders=("pics",))
     assert (folder.root / "a.txt").read_bytes() == b"first"
@@ -777,13 +778,14 @@ def test_removing_a_recorded_folder_keeps_what_else_it_holds(tmp_path):
 
 
 def test_a_file_a_stopped_run_moved_in_is_the_earlier_runs_to_keep(tmp_path, monkeypatch):
+    real = owned.os.replace
     folder = _owned(tmp_path / "out", {})
     (folder.stage() / "a.txt").write_bytes(b"moved")
     (folder.stage() / "same.txt").write_bytes(b"not moved")
     _stop_before(monkeypatch, "same.txt")
     with pytest.raises(KeyboardInterrupt):
         folder.install(["a.txt", "same.txt"])
-    monkeypatch.undo()
+    monkeypatch.setattr(owned.os, "replace", real)
 
     again = OwnedFolder.claim(folder.root, MARKER, files=FILES, folders=("pics",))
 

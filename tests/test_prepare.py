@@ -3251,7 +3251,7 @@ def test_a_move_that_fails_part_way_says_which_files_are_this_runs(
     other = write_jsonl([{"prompt": f"x{i}", "target": f"b{i}"} for i in range(30)], "o.jsonl")
     with pytest.raises(PrepareError, match="not moved into place whole"):
         prepare(request_for(other))
-    monkeypatch.undo()
+    monkeypatch.setattr(owned.os, "replace", real)
 
     report = json.loads((out / "prepare.json").read_text(encoding="utf-8"))
     assert report["split_written"] == "partly"
@@ -3308,13 +3308,15 @@ def test_a_failure_after_the_split_is_in_place_leaves_an_honest_report_and_recor
     ).request.output_dir
     text = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
 
+    real_remove = OwnedFolder.remove_owned
+
     def broken(self, relatives):
         raise OSError(5, "Input/output error")
 
     monkeypatch.setattr(OwnedFolder, "remove_owned", broken)
     with pytest.raises(OSError, match="Input/output error"):
         prepare(request_for(text))
-    monkeypatch.undo()
+    monkeypatch.setattr(OwnedFolder, "remove_owned", real_remove)
 
     report = json.loads((out / "prepare.json").read_text(encoding="utf-8"))
     assert report["outcome"] == "error"
@@ -3418,7 +3420,7 @@ def test_a_record_that_fails_after_the_report_ends_with_a_report_that_says_so(
     other = write_jsonl([{"prompt": f"x{i}", "target": f"b{i}"} for i in range(30)], "o.jsonl")
     with pytest.raises(OSError, match="No space left"):
         prepare(request_for(other))
-    monkeypatch.undo()
+    monkeypatch.setattr(OwnedFolder, "record_files", real)
 
     report = json.loads((out / "prepare.json").read_text(encoding="utf-8"))
     assert report["outcome"] == "error"

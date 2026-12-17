@@ -1851,7 +1851,7 @@ def test_a_rebuild_that_fails_writing_the_manifest_leaves_an_honest_report(
 
     monkeypatch.setattr(bundle_module, "_write_member", no_space_for_the_manifest)
     result = build_bundle(request_for(output_dir=out, contract=a_contract(notes=("second",))))
-    monkeypatch.undo()
+    monkeypatch.setattr(bundle_module, "_write_member", real)
 
     assert result.status.value == "failed_harness"
     assert check_named(result, "bundle written").outcome is Outcome.UNCHECKED
@@ -1888,7 +1888,7 @@ def test_a_failed_rebuild_that_cannot_write_its_report_removes_the_previous_one(
 
     monkeypatch.setattr(bundle_module, "_write_member", no_space)
     result = build_bundle(request_for(output_dir=out))
-    monkeypatch.undo()
+    monkeypatch.setattr(bundle_module, "_write_member", real)
 
     assert result.status.value == "failed_harness"
     assert not (out / "report.json").exists()
