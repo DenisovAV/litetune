@@ -61,5 +61,6 @@ def mark(out: Path) -> None:
     """The record an earlier tune leaves, recording nothing (`litetune.owned.MARKER`)."""
     out.mkdir(parents=True, exist_ok=True)
     (out / MARKER).write_text(
-        '{"run_id": "earlier-run", "dirs": [], "files": {}}', encoding="utf-8"
+        '{"schema": "litetune.owned-folder/1", "run_id": "earlier-run", "files": {}}',
+        encoding="utf-8",
     )

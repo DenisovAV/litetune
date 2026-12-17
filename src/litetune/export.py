@@ -47,7 +47,7 @@ from litetune import (
     llm_images,
     metrics,
     models,
-    owned_write,
+    owned,
     template_checks,
     wheels,
 )
@@ -2159,8 +2159,8 @@ def _compose_chat_template(
     # Content-addressed, so a regular file already at that name with these very bytes is
     # this template, from an earlier run: ours to replace. Anything else there is not.
     try:
-        owned_write.rename_owned(partial, final, lambda held: _sha256(held) == composed_sha256)
-    except owned_write.NotOurs as exc:
+        owned.rename_owned(partial, final, lambda held: _sha256(held) == composed_sha256)
+    except owned.NotOurs as exc:
         return Check.unchecked(
             CHAT_TEMPLATE_CHECK,
             f"the composed template was not put in place: {exc}. Nothing was exported with "
@@ -3757,7 +3757,7 @@ def _int4_said(weights: int4_gptq.Int4Weights) -> str:
 
 
 # The record of every file `convert litertlm` put into its recipe folders, with its sha256
-# (`owned_write.OwnedRecord`, the owned-folder/1 shape `bundle`, `prepare` and `tune` keep).
+# (`owned.OwnedRecord`, the record every stage keeps).
 CONVERT_MARKER = ".litetune-convert-run"
 
 
@@ -3817,8 +3817,8 @@ def _install_recipe(
     places: list[tuple[Path, Path, str]] = []
     foreign: list[str] = []
     try:
-        ledger = owned_write.OwnedRecord(request.output_dir, CONVERT_MARKER)
-    except owned_write.RecordRefused as exc:
+        ledger = owned.OwnedRecord.read(request.output_dir, CONVERT_MARKER)
+    except owned.RecordRefused as exc:
         ledger = None
         foreign.append(str(exc))
     for path in staged:
@@ -3828,7 +3828,10 @@ def _install_recipe(
         else:
             dest = final / rel
             name = f"{recipe}/{rel}"
-            if os.path.lexists(dest) and (ledger is None or not ledger.owns(name)):
+            below = owned.link_below(request.output_dir, dest.parent)
+            if below is not None:
+                foreign.append(f"{below} (a link, or a file where a folder goes)")
+            elif os.path.lexists(dest) and (ledger is None or not ledger.owns(name)):
                 what = (
                     "a link"
                     if dest.is_symlink()
@@ -3850,14 +3853,14 @@ def _install_recipe(
         )
         return replace(_moved_export(done, renames), check=check, artifact=None, sha256=None)
     if places:
-        final.mkdir(parents=True, exist_ok=True)
-        ledger.expect({name: owned_write.sha256_hex(path) for path, _, name in places})
+        owned.make_owned_dir(request.output_dir, final)
+        ledger.expect({name: owned.sha256_of(path) for path, _, name in places})
         for path, dest, _ in places:
-            dest.parent.mkdir(parents=True, exist_ok=True)
+            # Again right before the move: no link and no file on the way to it.
+            owned.make_owned_dir(request.output_dir, dest.parent)
+            owned.check_owned(request.output_dir, dest)
             os.replace(path, dest)
-        ledger.settle(
-            {name: owned_write.sha256_hex(dest) for _, dest, name in places}, replace_all=False
-        )
+        ledger.settle({name: owned.sha256_of(dest) for _, dest, name in places}, replace_all=False)
     return _moved_export(done, renames)
 
 

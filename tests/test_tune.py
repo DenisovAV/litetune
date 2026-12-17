@@ -16,6 +16,7 @@ one thing in this tool that failed silently and cost nine times the base score.
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import re
@@ -44,6 +45,7 @@ from litetune.declarations import read_declarations
 from litetune.events import EventStream
 from litetune.metrics import ToolCall
 from litetune.models import identify
+from litetune.owned import SCHEMA as OWNED_SCHEMA
 from litetune.prepare import read_rows, render_call
 from litetune.prompt_mode import PromptMode, PromptModeDecision
 from litetune.storage import hash_file
@@ -288,7 +290,9 @@ def claim(output_dir: Path, run_id: str = "test-run") -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     marker = output_dir / OWNER_MARKER
     if not marker.exists():
-        marker.write_text(json.dumps({"run_id": run_id}), encoding="utf-8")
+        marker.write_text(
+            json.dumps({"schema": OWNED_SCHEMA, "run_id": run_id, "files": {}}), encoding="utf-8"
+        )
     return output_dir
 
 
@@ -9389,95 +9393,6 @@ def test_the_script_does_not_end_a_row_at_a_bare_carriage_return(request_for, st
     assert "JSONDecodeError" in proc.stderr
 
 
-def _owned():
-    from litetune import tune
-
-    return tune._OWNED
-
-
-def test_a_write_or_removal_never_goes_through_a_link(tmp_path):
-    owned = _owned()
-    root = tmp_path / "out"
-    root.mkdir()
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    (elsewhere / "f.txt").write_text("theirs", encoding="utf-8")
-    (root / "linkdir").symlink_to(elsewhere, target_is_directory=True)
-    (root / "link.txt").symlink_to(elsewhere / "f.txt")
-
-    for path in (root / "linkdir" / "f.txt", root / "linkdir" / "new.txt", root / "link.txt"):
-        with pytest.raises(owned["OwnedPathError"], match="is a symlink"):
-            owned["write_owned"](root, path, b"ours")
-        with pytest.raises(owned["OwnedPathError"], match="is a symlink"):
-            owned["unlink_owned"](root, path)
-    with pytest.raises(owned["OwnedPathError"], match="is a symlink"):
-        owned["make_owned_dir"](root, root / "linkdir" / "sub")
-    assert sorted(p.name for p in elsewhere.iterdir()) == ["f.txt"]
-    assert (elsewhere / "f.txt").read_text(encoding="utf-8") == "theirs"
-
-
-def test_a_write_replaces_a_file_and_refuses_a_directory(tmp_path):
-    owned = _owned()
-    root = tmp_path / "out"
-    (root / "d").mkdir(parents=True)
-    (root / "f.txt").write_text("old", encoding="utf-8")
-
-    owned["write_owned"](root, root / "f.txt", b"new")
-    assert (root / "f.txt").read_text(encoding="utf-8") == "new"
-    with pytest.raises(owned["OwnedPathError"], match="not a file"):
-        owned["write_owned"](root, root / "d", b"x")
-    with pytest.raises(owned["OwnedPathError"], match="not a file"):
-        owned["unlink_owned"](root, root / "d")
-    assert (root / "d").is_dir()
-    assert sorted(p.name for p in root.iterdir()) == ["d", "f.txt"]
-
-
-def test_a_model_is_not_saved_into_a_directory_holding_a_link(tmp_path):
-    owned = _owned()
-    root = tmp_path / "out"
-    (root / "model").mkdir(parents=True)
-    (root / "model" / "config.json").symlink_to(tmp_path / "anywhere.json")
-
-    with pytest.raises(owned["OwnedPathError"], match="is a symlink"):
-        owned["save_dir"](root, root / "model")
-
-
-def _snapshot(path: Path, run_id, files=None) -> Path:
-    path.mkdir(parents=True)
-    for name in files or ("weights.pt", "optimiser.pt", "rng.pt", "state.json"):
-        (path / name).write_bytes(b"x")
-    if files is None or "manifest.json" in files:
-        (path / "manifest.json").write_text(
-            json.dumps({"spec": {"run_id": run_id}}), encoding="utf-8"
-        )
-    return path
-
-
-def test_only_a_complete_snapshot_of_this_run_is_its_own(tmp_path):
-    owned = _owned()
-    root = tmp_path / "checkpoint"
-    mine = _snapshot(root / "step-00000001", "me")
-    theirs = _snapshot(root / "step-00000002", "them")
-    empty = root / "step-00000003"
-    empty.mkdir()
-    partial = _snapshot(root / "step-00000004", "me", files=("weights.pt", "manifest.json"))
-    (root / "LATEST").write_text("not a step", encoding="utf-8")
-
-    assert owned["own_snapshot"](mine, "me")
-    for other in (theirs, empty, partial):
-        assert not owned["own_snapshot"](other, "me")
-    left = owned["remove_own_checkpoints"](root, "me")
-
-    assert not mine.exists()
-    assert sorted(p.name for p in left) == [
-        "LATEST",
-        "step-00000002",
-        "step-00000003",
-        "step-00000004",
-    ]
-    assert all(p.exists() for p in left)
-
-
 def test_a_marker_that_is_a_link_is_not_litetunes(trainer, request_for, tmp_path):
     real = tmp_path / "real-marker"
     real.write_text(json.dumps({"run_id": "x"}), encoding="utf-8")
@@ -9540,7 +9455,8 @@ def test_a_recorded_file_that_changed_since_is_refused(trainer, request_for, tmp
     assert first.run_id is not None
     write_report(first)
     report = out / "tune.json"
-    assert json.loads((out / OWNER_MARKER).read_text())["files"]["tune.json"] == hash_file(report)
+    recorded = json.loads((out / OWNER_MARKER).read_text())["files"]["tune.json"]
+    assert recorded == hashlib.sha256(report.read_bytes()).hexdigest()
 
     # Unchanged: a later run may write over it.
     assert run_tune(request_for(output_dir=out)).ok
@@ -9609,17 +9525,6 @@ def test_a_record_with_a_key_no_run_could_write_is_unreadable_and_refuses_the_ru
     assert trainer.calls == []
 
 
-def test_a_parent_that_is_a_file_is_not_written_through(tmp_path):
-    owned = _owned()
-    root = tmp_path / "out"
-    root.mkdir()
-    (root / "model").write_text("a file, not a directory", encoding="utf-8")
-
-    assert owned["link_below"](root, root / "model" / "config.json") == root / "model"
-    with pytest.raises(owned["OwnedPathError"], match="not a directory on the way"):
-        owned["write_owned"](root, root / "model" / "config.json", b"x")
-
-
 class _ParentKilled(BaseException):
     """The parent process ending while its script trains: a kill, a power cut."""
 
@@ -9640,7 +9545,9 @@ def test_a_run_whose_parent_was_killed_after_a_snapshot_resumes(trainer, request
         run_tune(request_for())
     request = request_for()
     marker = json.loads((request.output_dir / OWNER_MARKER).read_text(encoding="utf-8"))
-    assert not any(key.startswith("checkpoint") for key in [*marker["files"], *marker["dirs"]])
+    assert not any(
+        key.startswith("checkpoint") for key in [*marker["files"], *marker.get("dirs", [])]
+    )
     monkeypatch.setattr(envs.StageEnv, "run", trainer)
     trainer.returncode = 0
     trainer.write_metrics = True
@@ -9711,18 +9618,3 @@ def test_a_resume_after_a_killed_parent_still_refuses_a_snapshot_not_of_its_run(
 
     assert str(foreign) in check_named(resumed, OUTPUT_DIR_CHECK).detail
     assert foreign.is_dir()
-
-
-def test_removing_what_the_record_lists_stops_at_a_file_changed_since(tmp_path):
-    from litetune import owned
-
-    out = tmp_path / "tuned"
-    (out / "model").mkdir(parents=True)
-    (out / "model" / "a.bin").write_bytes(b"a")
-    owned.write_marker(out, "r")
-    owned.record_outputs(out, ("model",))
-    (out / "model" / "a.bin").write_bytes(b"changed")
-
-    with pytest.raises(owned.OwnedPathError, match="is not what"):
-        owned.remove_recorded(out, ("model",), ("model",))
-    assert (out / "model" / "a.bin").read_bytes() == b"changed"

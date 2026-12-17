@@ -55,7 +55,9 @@ or a file in the way that is not one of its own (edited since, a link, a folder)
 refused, naming the paths, and so is a folder holding the `--data` file under a name it
 writes. Files it did not write, inside `images/` too, are left alone. A run writes its
 files beside the folder's first and then moves them into place; when a run writes no
-split, or the move fails part way, its `prepare.json` says which files are its own. This guards against mistakes and unrelated files; it does not guard the folder against another process writing into it while `prepare` runs, or against a manifest forged by someone who can write the folder. It refuses
+split, or the move fails part way, its `prepare.json` says which files are its own;
+each file's sha256 is recorded before it moves, so a run stopped part way can run again
+in the same folder. This guards against mistakes and unrelated files; it does not guard the folder against another process writing into it while `prepare` runs, or against a manifest forged by someone who can write the folder. It refuses
 malformed JSON, rows with no `prompt` or one that is not text, and a key given twice
 in one row. Text rows need `--context-length`. Given `--tokenizer`, or `--base-model`
 alone, whose tokenizer it then uses (another `--tokenizer` beside `--base-model` is

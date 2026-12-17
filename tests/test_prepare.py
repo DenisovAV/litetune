@@ -3236,7 +3236,7 @@ def test_a_move_that_fails_part_way_says_which_files_are_this_runs(
     """Codex pass 2: `split_written: false` was written while train.jsonl was replaced."""
     import os as os_module
 
-    from litetune import owned_folder
+    from litetune import owned
 
     data = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
     out = prepare(request_for(data)).request.output_dir
@@ -3247,7 +3247,7 @@ def test_a_move_that_fails_part_way_says_which_files_are_this_runs(
             raise OSError(28, "No space left on device")
         return real(source, target)
 
-    monkeypatch.setattr(owned_folder.os, "replace", replace)
+    monkeypatch.setattr(owned.os, "replace", replace)
     other = write_jsonl([{"prompt": f"x{i}", "target": f"b{i}"} for i in range(30)], "o.jsonl")
     with pytest.raises(PrepareError, match="not moved into place whole"):
         prepare(request_for(other))
@@ -3301,7 +3301,7 @@ def test_a_failure_after_the_split_is_in_place_leaves_an_honest_report_and_recor
 ):
     """Codex pass 3: a failure after install left a success report, and a manifest that
     refused the next run its own files."""
-    from litetune.owned_folder import OwnedFolder, sha256_of
+    from litetune.owned import OwnedFolder, sha256_of
 
     out = prepare(
         request_for(write_jsonl(decision_rows(n_per_option=10), "d.jsonl"), questions=questions())
@@ -3330,7 +3330,7 @@ def test_a_failure_after_the_split_is_in_place_leaves_an_honest_report_and_recor
 
 def test_a_manifest_naming_a_file_outside_the_folder_is_refused(tmp_path, write_jsonl, request_for):
     """Codex pass 3: the stale-file removal deleted a file a manifest key pointed outside to."""
-    from litetune.owned_folder import sha256_of
+    from litetune.owned import sha256_of
 
     data = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
     out = prepare(request_for(data)).request.output_dir
@@ -3350,7 +3350,7 @@ def test_the_split_is_recorded_before_the_report_is_written(write_jsonl, request
     """The order `_install_split` keeps: whatever happens to the report, the manifest
     already records the split this run moved into place."""
     from litetune import prepare as prepare_module
-    from litetune.owned_folder import sha256_of
+    from litetune.owned import sha256_of
 
     data = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
     out = prepare(request_for(data)).request.output_dir
@@ -3401,11 +3401,11 @@ def test_a_record_that_fails_after_the_report_ends_with_a_report_that_says_so(
     write_jsonl, request_for, monkeypatch
 ):
     """Codex pass 4: the error report could not replace the report this run had installed."""
-    from litetune.owned_folder import OwnedFolder
+    from litetune.owned import OwnedFolder
 
     data = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
     out = prepare(request_for(data)).request.output_dir
-    real = OwnedFolder.record
+    real = OwnedFolder.record_files
     failed: list[bool] = []
 
     def record(self, files):
@@ -3414,7 +3414,7 @@ def test_a_record_that_fails_after_the_report_ends_with_a_report_that_says_so(
             raise OSError(28, "No space left on device")
         return real(self, files)
 
-    monkeypatch.setattr(OwnedFolder, "record", record)
+    monkeypatch.setattr(OwnedFolder, "record_files", record)
     other = write_jsonl([{"prompt": f"x{i}", "target": f"b{i}"} for i in range(30)], "o.jsonl")
     with pytest.raises(OSError, match="No space left"):
         prepare(request_for(other))

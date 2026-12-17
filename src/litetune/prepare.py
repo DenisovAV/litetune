@@ -139,7 +139,7 @@ from litetune.models import (
     renders_declarations_for,
     wire_format_for,
 )
-from litetune.owned_folder import FolderRefused, InstallError, OwnedFolder
+from litetune.owned import InstallError, NotOurs, OwnedFolder, RecordRefused
 from litetune.prompt_mode import PromptMode, prompt_evidence
 from litetune.spec import DEFAULT_MIN_HELDOUT_EXAMPLES
 from litetune.storage import hash_file
@@ -202,7 +202,7 @@ TOKEN_COUNT_TIMEOUT_S = 600
 STAGE_FILES = ("train.jsonl", "heldout.jsonl", "calibration.jsonl", "decision.json", "prepare.json")
 SPLIT_FILES = STAGE_FILES[:4]
 
-# The manifest of --output-dir (`owned_folder.OwnedFolder`): every file the last
+# The manifest of --output-dir (`owned.OwnedFolder`): every file the last
 # run wrote there, with its sha256. Only those, unchanged, are this stage's to
 # replace or remove.
 OWNER_MARKER = ".litetune-prepare-run"
@@ -4225,7 +4225,7 @@ def _context_length_for(request: PrepareRequest, image_mode: bool) -> int | None
 
 
 def claim_output_dir(output_dir: Path, data: Path) -> OwnedFolder:
-    """`output_dir` as this stage's folder (`owned_folder.OwnedFolder`), or a refusal.
+    """`output_dir` as this stage's folder (`owned.OwnedFolder`), or a refusal.
 
     Refused before a row is read: a folder that holds anything and no manifest
     of an earlier `prepare`; a stage file or a recorded picture or clip that is
@@ -4237,7 +4237,7 @@ def claim_output_dir(output_dir: Path, data: Path) -> OwnedFolder:
         folder = OwnedFolder.claim(
             output_dir, OWNER_MARKER, files=STAGE_FILES, folders=(IMAGES_DIR, AUDIO_DIR)
         )
-    except FolderRefused as exc:
+    except (RecordRefused, NotOurs) as exc:
         raise PrepareError(f"--output-dir: {exc}") from exc
     where, source = output_dir.resolve(), data.resolve()
     owned = (*STAGE_FILES, IMAGES_DIR, AUDIO_DIR, OWNER_MARKER)
@@ -4257,7 +4257,7 @@ def claim_output_dir(output_dir: Path, data: Path) -> OwnedFolder:
             )
     try:
         folder.refuse_foreign([*STAGE_FILES, *folder.previous])
-    except FolderRefused as exc:
+    except (RecordRefused, NotOurs) as exc:
         raise PrepareError(f"--output-dir: {exc}") from exc
     return folder
 
@@ -4275,7 +4275,7 @@ def _install_split(
     """
     try:
         folder.install(staged)
-    except FolderRefused as exc:
+    except (RecordRefused, NotOurs) as exc:
         # Nothing was moved: a picture or clip this run writes is someone
         # else's file under the same name.
         raise PrepareError(f"--output-dir: {exc}") from exc
@@ -4286,7 +4286,7 @@ def _install_split(
             f"{', '.join(left)} were left in place: an earlier run wrote them, and they changed "
             "since, so they are no longer this stage's to remove"
         )
-    folder.record(folder.actual())
+    folder.record_files(folder.actual())
 
 
 def _install_report(folder: OwnedFolder, result: PrepareResult) -> None:
@@ -4296,9 +4296,9 @@ def _install_report(folder: OwnedFolder, result: PrepareResult) -> None:
     )
     try:
         folder.install(["prepare.json"])
-    except FolderRefused as exc:
+    except (RecordRefused, NotOurs) as exc:
         raise PrepareError(f"--output-dir: {exc}") from exc
-    folder.record(folder.actual())
+    folder.record_files(folder.actual())
 
 
 def _refusal_report(request: PrepareRequest, exc: BaseException, folder: OwnedFolder) -> None:
@@ -4338,14 +4338,14 @@ def _refusal_report(request: PrepareRequest, exc: BaseException, folder: OwnedFo
             json.dumps(report, indent=2, default=str), encoding="utf-8"
         )
         folder.install(["prepare.json"])
-    except (OSError, FolderRefused):
+    except (OSError, RecordRefused, NotOurs):
         # The refusal is what the caller must see; a report that could not
         # be written is logged and does not replace it.
         logger.exception("could not write the refusal to %s", request.output_dir)
     try:
         # What is on disk from this run, the report included when it was
         # moved, whatever failed before.
-        folder.record(folder.actual())
+        folder.record_files(folder.actual())
     except OSError:
         logger.exception("could not record this run's files in %s", request.output_dir)
     finally:

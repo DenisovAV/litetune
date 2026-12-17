@@ -46,7 +46,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from litetune import envs, jsonfile, owned_write, structured, wheels
+from litetune import envs, jsonfile, owned, structured, wheels
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.decision_section import (
     SECTION_NAME,
@@ -753,14 +753,14 @@ def _copy_member(source: Path, destination: Path) -> None:
 # ---------------------------------------------------------------------------
 
 # The record of every file the last bundle in a folder wrote, with its sha256, and of the
-# files a bundle was putting in place when it stopped (`owned_write.OwnedRecord`). The
-# manifest shape `prepare` and `tune` keep; a later change gives the three one implementation.
+# files a bundle was putting in place when it stopped (`owned.OwnedRecord`, the record
+# every stage keeps).
 OWNED_MARKER = ".litetune-bundle-run"
 
 # The record of the build under way, for the functions that put a member in place: each
 # records its new digest as pending first (`_expect`).
-_LEDGER: contextvars.ContextVar[tuple[owned_write.OwnedRecord, Path] | None] = (
-    contextvars.ContextVar("bundle_ledger", default=None)
+_LEDGER: contextvars.ContextVar[tuple[owned.OwnedRecord, Path] | None] = contextvars.ContextVar(
+    "bundle_ledger", default=None
 )
 
 
@@ -771,10 +771,14 @@ def _expect(files: Mapping[Path, Path]) -> None:
     if active is None:
         return
     ledger, root = active
+    for destination in files:
+        # Right before the move, not only when the folder was claimed: nothing on the way
+        # from --output-dir to the destination is a link or a file.
+        owned.check_owned(root.absolute(), destination.absolute())
     ledger.expect(
         {
             destination.absolute().relative_to(root.absolute()).as_posix(): (
-                owned_write.sha256_hex(staged)
+                owned.sha256_of(staged)
             )
             for destination, staged in files.items()
         }
@@ -807,7 +811,7 @@ def _planned_names(request: BundleRequest) -> list[str]:
     return names
 
 
-def _foreign(output_dir: Path, ledger: owned_write.OwnedRecord, names: list[str]) -> list[str]:
+def _foreign(output_dir: Path, ledger: owned.OwnedRecord, names: list[str]) -> list[str]:
     """Each name among `names` and the record's at which something not this bundle's is found,
     with what it is (`OwnedRecord.owns`). A folder the bundle replaces whole (`model/`,
     `adapter/`) must hold nothing else, since replacing it removes what it holds."""
@@ -873,7 +877,7 @@ def _inputs_inside(request: BundleRequest) -> list[str]:
     return inside
 
 
-def _claim_output(request: BundleRequest) -> owned_write.OwnedRecord:
+def _claim_output(request: BundleRequest) -> owned.OwnedRecord:
     """The previous bundle's record in --output-dir, after refusing a folder in which this one
     would replace or remove anything that is not its own, or that holds one of its inputs.
     Nothing is written before this."""
@@ -888,8 +892,8 @@ def _claim_output(request: BundleRequest) -> owned_write.OwnedRecord:
             "replace or remove while reading it; bundle into another folder"
         )
     try:
-        ledger = owned_write.OwnedRecord(root, OWNED_MARKER)
-    except owned_write.RecordRefused as exc:
+        ledger = owned.OwnedRecord.read(root, OWNED_MARKER)
+    except owned.RecordRefused as exc:
         raise BundleError(str(exc)) from exc
     if mode is None:
         return ledger
@@ -904,9 +908,7 @@ def _claim_output(request: BundleRequest) -> owned_write.OwnedRecord:
     return ledger
 
 
-def _remove_previous(
-    output_dir: Path, ledger: owned_write.OwnedRecord, kept: set[str]
-) -> list[str]:
+def _remove_previous(output_dir: Path, ledger: owned.OwnedRecord, kept: set[str]) -> list[str]:
     """Remove the previous bundle's files this one did not write again, while each is still
     its own (`OwnedRecord.owns`), then the folders that leaves empty. Returns what was left
     because it no longer was."""
@@ -1038,7 +1040,7 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
 def _build(
     request: BundleRequest,
     result: BundleResult,
-    ledger: owned_write.OwnedRecord,
+    ledger: owned.OwnedRecord,
     events: EventStream,
 ) -> BundleResult:
     # -- the model ---------------------------------------------------------

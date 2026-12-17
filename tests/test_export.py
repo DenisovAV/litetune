@@ -5079,3 +5079,28 @@ def test_a_bundle_convert_did_not_record_is_not_replaced(toolchain, request_for)
 
     assert export.check.outcome is Outcome.UNCHECKED
     assert (held / "model.litertlm").read_bytes() == b"an earlier export, unrecorded"
+
+
+@pytest.mark.parametrize("kind", ["link", "file"])
+def test_nothing_is_moved_into_a_recipe_folder_that_is_not_a_real_folder(
+    toolchain, request_for, tmp_path, kind
+):
+    """The move into place checks every folder on the way by `lstat`, not only the name it
+    replaces: an empty folder elsewhere reached through a link at the recipe's name gets
+    nothing."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    held = request_for(("weight_only_wi8_afp32",)).output_dir / "weight_only_wi8_afp32"
+    held.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "link":
+        held.symlink_to(elsewhere, target_is_directory=True)
+    else:
+        held.write_text("a file where the recipe folder goes", encoding="utf-8")
+
+    result = run_export(request_for(("weight_only_wi8_afp32",)))
+
+    assert result.outcome is not Outcome.PASSED
+    assert all(e.artifact is None for e in result.exports)
+    assert list(elsewhere.iterdir()) == []
+    if kind == "file":
+        assert held.read_text(encoding="utf-8") == "a file where the recipe folder goes"

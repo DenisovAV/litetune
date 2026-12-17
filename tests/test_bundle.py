@@ -774,7 +774,7 @@ def test_a_record_pointing_outside_the_folder_is_refused(tmp_path, request_for):
     record = {"schema": "litetune.owned-folder/1", "files": {"../victim.txt": "0" * 64}}
     (out / ".litetune-bundle-run").write_text(json.dumps(record), encoding="utf-8")
 
-    with pytest.raises(BundleError, match="not a plain path"):
+    with pytest.raises(BundleError, match="not a file this stage writes"):
         build_bundle(request_for(output_dir=out))
     assert victim.read_text(encoding="utf-8") == "important"
 
@@ -1749,7 +1749,7 @@ def test_a_record_of_another_schema_is_refused(tmp_path, request_for):
 
 def test_a_previous_file_changed_after_the_check_is_left_not_removed(tmp_path):
     from litetune.bundle import OWNED_MARKER, _remove_previous
-    from litetune.owned_write import OwnedRecord
+    from litetune.owned import OwnedRecord
 
     out = tmp_path / "bundle"
     out.mkdir()

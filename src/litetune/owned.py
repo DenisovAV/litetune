@@ -1,36 +1,57 @@
-"""What a `tune` run may write into its output directory, and how.
+"""What a stage owns in its output folder, and how it writes and removes there.
 
-Every `tune` path -- the LLM one (`tune`), the embedding one
-(`embedding_tune`) and the VLA one (`vla_tune`) -- writes only into an output
-directory that is new, empty, or one an earlier `tune` marked as its own with
-`MARKER`. The marker is a record: the run id, and every directory and every
-file, by sha256, a run wrote under the names its path writes. A run overwrites
-or removes only an entry the record vouches for, and nothing through a symlink
-below the output directory (`OWNED_PATHS_SOURCE`). A leaf module, so any stage
-can import it.
+One rule for `prepare`, `tune`, `convert litertlm` and `bundle`. Each keeps a
+record in its output folder, under its own marker (`.litetune-prepare-run`,
+`.litetune-tune-run`, `.litetune-convert-run`, `.litetune-bundle-run`), in one
+format (`SCHEMA`):
+
+    {"schema": "litetune.owned-folder/1",
+     "files": {relative path: sha256 hex},
+     "pending": {relative path: sha256 hex},      # only while files move in
+     "dirs": [relative path, ...],                # only what `tune` lists
+     "run_id": "...", "written_by": "..."}        # only `tune`'s
+
+A path is the stage's own -- to replace, or to remove -- only when the record
+lists it, it is a regular file reached through real folders (`lstat` on every
+component below the output folder), and its sha256 is the recorded or the
+pending one (`OwnedRecord.owns`). A name alone proves nothing. Every key is
+checked when the record is read: a relative POSIX path, written plainly, under
+a name the stage writes (`plain_key` and the stage's own `accepts`); a record
+with any other key is refused whole, so it cannot point a removal outside the
+folder. A pending digest is written before a file moves in, and cleared when
+every file is in place (`expect`, `settle`), so a run stopped between the two
+can run again in place.
+
+Every write goes into a new file beside its destination, created with
+`O_CREAT | O_EXCL` (`tempfile.mkstemp`), flushed, then renamed over it with
+`os.replace`, never by opening what is there (`OWNED_PATHS_SOURCE`, which the
+training scripts carry too, and `write_owned_file`, `rename_owned`).
 
 What this guards against: a user's mistake -- the wrong `--output-dir`, a
-directory reused for something else, a file or a link put beside a run's
-outputs -- and files no run wrote. It does not guard against a process that
-writes into the directory while a run is going, nor against a record forged
-by hand: the checks are made, and made again right before each write or
-removal, but what happens between the check and the operation is not.
+folder reused for something else, a file or a link put beside a run's outputs
+-- and files no run wrote. It does not guard against a process that writes into
+the folder while a run is going, nor against a record forged by hand: the
+checks are made, and made again right before each write or removal, but what
+happens between the check and the operation is not.
 """
 
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import tempfile
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from litetune.storage import hash_file
+SCHEMA = "litetune.owned-folder/1"
 
 # The record of an output directory a `tune` run claimed.
 MARKER = ".litetune-tune-run"
@@ -40,7 +61,7 @@ MARKER = ".litetune-tune-run"
 # creates, replaces or removes there goes through these: none follows a symlink
 # below the output directory, and none opens an existing path to write it -- a
 # new file beside it is written and renamed over it. Uses `os`, `re`, `json`,
-# `tempfile` and `Path` from its host.
+# `stat`, `tempfile` and `Path` from its host.
 OWNED_PATHS_SOURCE = r'''
 
 class OwnedPathError(OSError):
@@ -203,10 +224,469 @@ OWNED: dict[str, Any] = {
 }
 exec(compile(OWNED_PATHS_SOURCE, "litetune owned paths", "exec"), OWNED)  # noqa: S102
 OwnedPathError: type[OSError] = OWNED["OwnedPathError"]
+link_below: Callable[[Path, Path], Path | None] = OWNED["link_below"]
+check_owned: Callable[[Path, Path], None] = OWNED["check_owned"]
+make_owned_dir: Callable[[Path, Path], None] = OWNED["make_owned_dir"]
+write_owned: Callable[[Path, Path, bytes], None] = OWNED["write_owned"]
+unlink_owned: Callable[[Path, Path], None] = OWNED["unlink_owned"]
+
+
+class RecordRefused(Exception):
+    """A folder's ownership record is there and cannot be trusted; the message says why."""
+
+
+class NotOurs(Exception):
+    """Something is where a stage would write or remove, and it cannot be shown to be the
+    stage's own, so it is left as it is."""
+
+
+class InstallError(OSError):
+    """A move into place failed part way: `installed` were moved, `missing` were not."""
+
+    def __init__(self, message: str, installed: list[str], missing: list[str]) -> None:
+        super().__init__(message)
+        self.installed = installed
+        self.missing = missing
+
+
+def sha256_of(path: Path) -> str:
+    """The sha256 of the bytes at `path`, as hex: the digest a record holds."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as reader:
+        for chunk in iter(lambda: reader.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _lstat_mode(path: Path) -> int | None:
+    try:
+        return os.lstat(path).st_mode
+    except FileNotFoundError:
+        return None
+
+
+def regular_file(path: Path) -> bool:
+    """A regular file, by `lstat`: not a link, not a folder."""
+    mode = _lstat_mode(path)
+    return mode is not None and stat.S_ISREG(mode)
+
+
+def real_folder(path: Path) -> bool:
+    """A folder, by `lstat`: not a link to one."""
+    mode = _lstat_mode(path)
+    return mode is not None and stat.S_ISDIR(mode)
+
+
+def plain_key(key: object) -> bool:
+    """Whether `key` can name a path inside a folder: a relative POSIX path, written
+    plainly -- no `.`, `..` or empty part, no backslash, not absolute."""
+    if not isinstance(key, str) or not key or key.startswith("/") or "\\" in key:
+        return False
+    return all(part not in ("", ".", "..") for part in key.split("/"))
+
+
+def parents_real(root: Path, relative: str) -> bool:
+    """Whether every folder from just below `root` down to `relative`'s parent is a real
+    folder, by `lstat`. One that is absent is not; `link_below` lets a write make it."""
+    current = Path(root)
+    for part in relative.split("/")[:-1]:
+        current = current / part
+        if not real_folder(current):
+            return False
+    return True
+
+
+class OwnedRecord:
+    """The record of what a stage wrote in `root`, in `root / marker` (`SCHEMA`).
+
+    `accepts` is the stage's rule for which keys it can have written, on top of
+    `plain_key`; `read` refuses a record with any other key. `files` are the
+    recorded digests, `pending` the ones about to be put in place (`expect`),
+    `dirs` the folders `tune` lists, `run_id` and `written_by` `tune`'s claim.
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        marker: str,
+        accepts: Callable[[str], bool] | None = None,
+    ) -> None:
+        self.root = Path(root)
+        self.marker = marker
+        self.accepts = accepts
+        self.files: dict[str, str] = {}
+        self.pending: dict[str, str] = {}
+        self.dirs: list[str] = []
+        self.run_id: str | None = None
+        self.written_by: str | None = None
+
+    @property
+    def path(self) -> Path:
+        return self.root / self.marker
+
+    def valid_key(self, key: object) -> bool:
+        return (
+            plain_key(key)
+            and isinstance(key, str)
+            and key.split("/")[0] != self.marker
+            and (self.accepts is None or self.accepts(key))
+        )
+
+    @classmethod
+    def read(
+        cls, root: Path, marker: str, accepts: Callable[[str], bool] | None = None
+    ) -> OwnedRecord:
+        """The record in `root / marker`; an empty one when there is none. Raises
+        `RecordRefused` for one that is not a regular file, not this schema, or that
+        records a key this stage cannot have written or a digest that is not text."""
+        record = cls(root, marker, accepts)
+        path = record.path
+        mode = _lstat_mode(path)
+        if mode is None:
+            return record
+        if not stat.S_ISREG(mode):
+            raise RecordRefused(f"{path} is not a regular file; move it away")
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("schema") != SCHEMA:
+                raise ValueError(f"not a {SCHEMA} record")
+            files = data["files"]
+            pending = data.get("pending", {})
+            dirs = data.get("dirs", [])
+            run_id = data.get("run_id")
+            written_by = data.get("written_by")
+            if (
+                not isinstance(files, dict)
+                or not isinstance(pending, dict)
+                or not isinstance(dirs, list)
+                or not (run_id is None or isinstance(run_id, str))
+                or not (written_by is None or isinstance(written_by, str))
+            ):
+                raise ValueError(f"not a {SCHEMA} record")
+        except (OSError, UnicodeDecodeError, ValueError, KeyError) as exc:
+            raise RecordRefused(
+                f"{path} cannot be read as a record of this stage's files ({exc}); move it away"
+            ) from exc
+        bad = [key for key in [*files, *pending, *dirs] if not record.valid_key(key)]
+        if bad:
+            raise RecordRefused(
+                f"{path} records {', '.join(sorted(map(repr, bad))[:3])}, which is not a file "
+                "this stage writes; move it away"
+            )
+        if not all(isinstance(d, str) for d in [*files.values(), *pending.values()]):
+            raise RecordRefused(f"{path} records a digest that is not text; move it away")
+        record.files = dict(files)
+        record.pending = dict(pending)
+        record.dirs = list(dirs)
+        record.run_id = run_id
+        record.written_by = written_by
+        return record
+
+    @property
+    def names(self) -> set[str]:
+        """Every file the record lists, recorded or pending."""
+        return {*self.files, *self.pending}
+
+    def owns(self, name: str, also: Mapping[str, str] | None = None) -> bool:
+        """Whether `name` is this stage's own: listed (or in `also`, digests this run put in
+        place), a regular file reached through real folders, with a listed digest."""
+        digests = {
+            d
+            for d in (
+                self.files.get(name),
+                self.pending.get(name),
+                (also or {}).get(name),
+            )
+            if d is not None
+        }
+        if not digests or not plain_key(name):
+            return False
+        path = self.root / name
+        if not parents_real(self.root, name) or not regular_file(path):
+            return False
+        return sha256_of(path) in digests
+
+    def expect(self, entries: Mapping[str, str]) -> None:
+        """Record `entries`, relative path to sha256, as about to be put in place."""
+        self._check(entries)
+        self.pending.update(entries)
+        self.write()
+
+    def settle(self, files: Mapping[str, str], *, replace_all: bool) -> None:
+        """Make `files` recorded: the whole set (`replace_all`), or added to what is there.
+        Clears `pending`."""
+        self._check(files)
+        self.files = dict(files) if replace_all else {**self.files, **files}
+        self.pending = {}
+        self.write()
+
+    def _check(self, entries: Iterable[str]) -> None:
+        bad = [key for key in entries if not self.valid_key(key)]
+        if bad:
+            raise ValueError(f"{self.path} cannot record {bad[:3]}: not a file this stage writes")
+
+    def as_dict(self) -> dict[str, Any]:
+        body: dict[str, Any] = {"schema": SCHEMA}
+        if self.run_id is not None:
+            body["run_id"] = self.run_id
+        if self.written_by is not None:
+            body["written_by"] = self.written_by
+        if self.dirs:
+            body["dirs"] = sorted(self.dirs)
+        body["files"] = dict(sorted(self.files.items()))
+        if self.pending:
+            body["pending"] = dict(sorted(self.pending.items()))
+        return body
+
+    def write(self) -> None:
+        """The record, through `write_owned`: a new file renamed over the old one."""
+        write_owned(self.root, self.path, json.dumps(self.as_dict(), indent=1).encode("utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# One destination at a time (`convert litertlm`'s source.json and templates)
+# ---------------------------------------------------------------------------
+
+
+def check_destination(path: Path, owned: Callable[[Path], bool]) -> None:
+    """Raise `NotOurs` when `path` is a link, or exists and is not a regular file that
+    `owned(path)` says is ours."""
+    if Path(path).is_symlink():
+        raise NotOurs(f"{path} is a link, and litetune never writes through one")
+    if os.path.lexists(path) and not (regular_file(path) and owned(Path(path))):
+        raise NotOurs(f"{path} is already there and is not one litetune wrote")
+
+
+def write_owned_file(path: Path, text: str, owned: Callable[[Path], bool]) -> None:
+    """Write `text`, as UTF-8 bytes, to `path` through `write_owned`, after
+    `check_destination`. Raises `OSError` for a write that fails, which leaves no
+    temporary file behind."""
+    path = Path(path)
+    check_destination(path, owned)
+    write_owned(path.parent, path, text.encode("utf-8"))
+
+
+def rename_owned(source: Path, destination: Path, owned: Callable[[Path], bool]) -> None:
+    """Rename `source` onto `destination` with `os.replace`, after `check_destination`."""
+    check_destination(destination, owned)
+    os.replace(source, destination)
+
+
+# ---------------------------------------------------------------------------
+# A folder installed from a staging folder (`prepare`)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class OwnedFolder:
+    """`root`, under `record`, written from a staging folder of this run's own.
+
+    `files` are the names the stage writes at the top of `root`, `folders` the
+    folders it writes files directly into; a record naming anything else is
+    refused (`claim`). Each file moves in with `os.replace` after its digest is
+    recorded as pending, so a reader sees an old file or a new one, a run
+    stopped part way can run again, and a link in the way is replaced rather
+    than followed.
+    """
+
+    record: OwnedRecord
+    files: tuple[str, ...] = ()
+    folders: tuple[str, ...] = ()
+    # What the previous run recorded, pending digests included, as claimed.
+    previous: dict[str, str] = field(default_factory=dict)
+    staging: Path | None = None
+    # What this run moved into place, with its digest, and removed.
+    moved: dict[str, str] = field(default_factory=dict)
+    removed: set[str] = field(default_factory=set)
+
+    @property
+    def root(self) -> Path:
+        return self.record.root
+
+    @property
+    def marker(self) -> str:
+        return self.record.marker
+
+    @classmethod
+    def claim(
+        cls, root: Path, marker: str, files: Iterable[str] = (), folders: Iterable[str] = ()
+    ) -> OwnedFolder:
+        """The folder, with its previous run's record; refuses a folder that is someone
+        else's. One that does not exist, or is empty, is claimed with no previous run;
+        one that holds anything and no readable record is refused (`RecordRefused`)."""
+        root = Path(root)
+        files, folders = tuple(files), tuple(folders)
+
+        def accepts(key: str) -> bool:
+            parts = key.split("/")
+            if len(parts) == 1:
+                return parts[0] in files
+            return len(parts) == 2 and parts[0] in folders
+
+        if root.is_symlink() or (os.path.lexists(root) and not real_folder(root)):
+            raise RecordRefused(f"{root} exists and is not a folder; name a new or empty folder")
+        empty = cls(record=OwnedRecord(root, marker, accepts), files=files, folders=folders)
+        if not real_folder(root):
+            return empty
+        held = sorted(entry.name for entry in root.iterdir())
+        if not held:
+            return empty
+        if not regular_file(root / marker):
+            more = f" and {len(held) - 5} more" if len(held) > 5 else ""
+            raise RecordRefused(
+                f"{root} holds {', '.join(held[:5])}{more}, and no record of an earlier run "
+                f"({marker}). Name a new or empty folder, or move these away"
+            )
+        record = OwnedRecord.read(root, marker, accepts)
+        return cls(
+            record=record,
+            files=files,
+            folders=folders,
+            previous={**record.files, **record.pending},
+        )
+
+    def owned(self, relative: str) -> bool:
+        """Whether `relative` is this stage's own: with the bytes this run moved there, or
+        else the ones the previous run recorded (`OwnedRecord.owns`). This run's own
+        moves count, so a failure handler can replace the report this run installed."""
+        path = self.root / relative
+        if relative in self.moved:
+            return (
+                parents_real(self.root, relative)
+                and regular_file(path)
+                and sha256_of(path) == self.moved[relative]
+            )
+        return self.record.owns(relative)
+
+    def refuse_foreign(self, targets: Iterable[str]) -> None:
+        """Raise `NotOurs` when any path among `targets` is below a link or a file, or
+        exists and is not this stage's own file."""
+        foreign = []
+        for relative in sorted(set(targets)):
+            path = self.root / relative
+            if link_below(self.root, path.parent) is not None:
+                foreign.append(f"{relative} (below a link or a file, not a folder)")
+                continue
+            if not os.path.lexists(path):
+                continue
+            if not self.owned(relative):
+                kind = (
+                    "a symbolic link"
+                    if path.is_symlink()
+                    else "a folder"
+                    if path.is_dir()
+                    else "not a regular file"
+                    if not regular_file(path)
+                    else "not one this stage recorded"
+                    if relative not in self.previous and relative not in self.moved
+                    else "changed since this stage wrote it"
+                )
+                foreign.append(f"{relative} ({kind})")
+        if foreign:
+            more = f" and {len(foreign) - 5} more" if len(foreign) > 5 else ""
+            raise NotOurs(
+                f"{self.root} holds {', '.join(foreign[:5])}{more}, where this run would write or "
+                f"remove a file of its own; {self.marker} does not record them as this stage's. "
+                "Move them away, or name another folder"
+            )
+
+    def stage(self) -> Path:
+        """A staging folder of this run's own inside `root`."""
+        make_owned_dir(self.root, self.root)
+        if self.staging is None:
+            self.staging = Path(tempfile.mkdtemp(prefix=f"{self.marker}-staging-", dir=self.root))
+        return self.staging
+
+    def install(self, relatives: Iterable[str]) -> list[str]:
+        """Move each staged file to its place under `root`, in order; returns them.
+
+        Each target is checked first (`refuse_foreign`), so nothing is moved when
+        one of them is someone else's; each staged file's digest is recorded as
+        pending before the first move; and the folders above each target are
+        checked again right before it is moved.
+        """
+        order = list(relatives)
+        self.refuse_foreign(order)
+        if self.staging is None:
+            raise RuntimeError("install() before stage(): there is nothing staged to move")
+        staging = self.staging
+        digests = {relative: sha256_of(staging / relative) for relative in order}
+        installed: list[str] = []
+        try:
+            self.record.expect(digests)
+        except OSError as exc:
+            raise InstallError(
+                f"recording what moves into {self.root} failed ({exc}); installed nothing",
+                [],
+                order,
+            ) from exc
+        for relative in order:
+            target = self.root / relative
+            try:
+                make_owned_dir(self.root, target.parent)
+                check_owned(self.root, target.parent)
+                if not parents_real(self.root, relative):
+                    raise OSError(f"{target.parent} is not a real folder any more")
+                os.replace(staging / relative, target)
+            except OSError as exc:
+                missing = order[len(installed) :]
+                raise InstallError(
+                    f"moving {relative} into {self.root} failed ({exc}); installed "
+                    f"{', '.join(installed) or 'nothing'}, not {', '.join(missing)}",
+                    installed,
+                    missing,
+                ) from exc
+            installed.append(relative)
+            self.moved[relative] = digests[relative]
+            self.removed.discard(relative)
+        return installed
+
+    def remove_owned(self, relatives: Iterable[str]) -> tuple[list[str], list[str]]:
+        """Remove each path that is still this stage's own; returns (removed, left)."""
+        removed, left = [], []
+        for relative in sorted(set(relatives)):
+            if self.owned(relative):
+                (self.root / relative).unlink()
+                removed.append(relative)
+                self.removed.add(relative)
+            elif os.path.lexists(self.root / relative):
+                left.append(relative)
+        return removed, left
+
+    def actual(self) -> dict[str, str]:
+        """What is this stage's on disk now: the previous run's files still unchanged and
+        not removed, and what this run moved into place."""
+        files = {
+            rel: sha256_of(self.root / rel)
+            for rel in self.previous
+            if rel not in self.moved and self.owned(rel)
+        }
+        files.update(self.moved)
+        return files
+
+    def record_files(self, files: Mapping[str, str]) -> None:
+        """Write the record: `files`, relative path to sha256, are this stage's now."""
+        make_owned_dir(self.root, self.root)
+        self.record.settle(files, replace_all=True)
+
+    def discard_staging(self) -> None:
+        """Remove the staging folder this run created, and nothing else."""
+        if self.staging is not None and real_folder(self.staging):
+            shutil.rmtree(self.staging)
+        self.staging = None
+
+
+# ---------------------------------------------------------------------------
+# A folder `tune` claims, and records after each run
+# ---------------------------------------------------------------------------
 
 
 def _matches(name: str, names: Sequence[str]) -> bool:
     return any(fnmatch.fnmatchcase(name, pattern) for pattern in names)
+
+
+def _tune_accepts(names: Sequence[str]) -> Callable[[str], bool]:
+    return lambda key: _matches(key.split("/")[0], names)
 
 
 def written_entries(out: Path, names: Sequence[str]) -> list[Path]:
@@ -226,54 +706,38 @@ def written_entries(out: Path, names: Sequence[str]) -> list[Path]:
 
 
 def valid_key(key: object, names: Sequence[str]) -> bool:
-    """Whether `key` can name an entry a run wrote: a relative POSIX path, normalised,
-    with no `..`, `.` or empty part, under a name the run writes."""
-    if not isinstance(key, str) or not key or key.startswith("/") or "\\" in key:
-        return False
-    parts = key.split("/")
-    if any(part in ("", ".", "..") for part in parts):
-        return False
-    return _matches(parts[0], names) and parts[0] != MARKER
+    """Whether `key` can name an entry a `tune` run wrote: `plain_key`, under a name
+    the run writes, and not the marker."""
+    return OwnedRecord(Path("."), MARKER, _tune_accepts(names)).valid_key(key)
 
 
-def read_record(out: Path, names: Sequence[str]) -> dict[str, Any]:
-    """The record in `MARKER`. Raises `ValueError` when it is not one this code wrote:
-    a key that is not `valid_key` for `names` makes the whole record unreadable,
-    so a record cannot point a run at anything outside what it writes."""
-    data = json.loads((out / MARKER).read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError(f"{out / MARKER} is not a record")
-    files = data.get("files", {})
-    dirs = data.get("dirs", [])
-    if not isinstance(files, dict) or not isinstance(dirs, list):
-        raise ValueError(f"{out / MARKER} is not a record")
-    bad = [key for key in [*files, *dirs] if not valid_key(key, names)]
-    if bad or not all(isinstance(digest, str) for digest in files.values()):
-        raise ValueError(f"{out / MARKER} records {bad[:3] or 'a digest'} it cannot have written")
-    return {**data, "files": dict(files), "dirs": list(dirs)}
-
-
-def write_record(out: Path, record: Mapping[str, Any]) -> None:
-    OWNED["write_owned"](out, out / MARKER, json.dumps(record, indent=2).encode("utf-8"))
+def read_record(out: Path, names: Sequence[str]) -> OwnedRecord:
+    """`tune`'s record in `out`. Raises `RecordRefused` when it is not one this code
+    wrote: a key that is not `valid_key` for `names` makes the whole record
+    unreadable, so a record cannot point a run at anything outside what it writes."""
+    return OwnedRecord.read(out, MARKER, _tune_accepts(names))
 
 
 def write_marker(out: Path, run_id: str) -> None:
     """Write `MARKER` naming `run_id` and recording nothing yet, unless it is there."""
     if os.path.lexists(out / MARKER):
         return
-    OWNED["make_owned_dir"](out, out)
-    write_record(out, {"run_id": run_id, "written_by": "litetune tune", "dirs": [], "files": {}})
+    make_owned_dir(out, out)
+    record = OwnedRecord(out, MARKER)
+    record.run_id = run_id
+    record.written_by = "litetune tune"
+    record.write()
 
 
 def unrecorded(
     out: Path, names: Sequence[str], also: Callable[[Path], bool] | None = None
 ) -> list[Path]:
     """The entries under `names` the record does not vouch for: a symlink, a
-    directory it does not list, a file it does not list or whose sha256 differs,
-    or anything that is neither. `also` vouches for more: what a run that was
+    directory it does not list, a file it does not own (`OwnedRecord.owns`), or
+    anything that is neither. `also` vouches for more: what a run that was
     stopped before it could record them leaves, checked by the caller's own rule."""
     record = read_record(out, names)
-    files, dirs = record["files"], set(record["dirs"])
+    dirs = set(record.dirs)
     left: list[Path] = []
     for path in written_entries(out, names):
         rel = path.relative_to(out).as_posix()
@@ -284,7 +748,7 @@ def unrecorded(
         elif path.is_dir():
             if rel not in dirs:
                 left.append(path)
-        elif not path.is_file() or files.get(rel) != hash_file(path):
+        elif not record.owns(rel):
             left.append(path)
     return left
 
@@ -301,37 +765,38 @@ def record_outputs(out: Path, names: Sequence[str]) -> None:
             continue
         if path.is_dir():
             dirs.append(rel)
-        elif path.is_file():
-            files[rel] = hash_file(path)
-    write_record(out, {**record, "dirs": dirs, "files": files})
+        elif regular_file(path):
+            files[rel] = sha256_of(path)
+    record.dirs = dirs
+    record.settle(files, replace_all=True)
 
 
 def remove_recorded(out: Path, names: Sequence[str], tops: Sequence[str]) -> list[Path]:
     """Remove what the record lists under the top-level names `tops`, so a rerun
     replaces an earlier run's outputs rather than mixing with them. Each file is
-    checked again right before it goes -- a regular file, no link on the way, the
-    recorded sha256 -- and a directory goes only once it is empty. Raises
-    `OwnedPathError` at the first entry that fails, with what went before it gone."""
+    checked again right before it goes (`OwnedRecord.owns`), and a directory goes
+    only once it is empty. Raises `OwnedPathError` at the first entry that fails,
+    with what went before it gone."""
     record = read_record(out, names)
     removed: list[Path] = []
-    for rel, digest in sorted(record["files"].items()):
+    for rel in sorted(record.names):
         if rel.split("/")[0] not in tops:
             continue
         path = out / rel
         if not os.path.lexists(path):
             continue
-        OWNED["check_owned"](out, path)
-        if not path.is_file() or hash_file(path) != digest:
+        check_owned(out, path)
+        if not record.owns(rel):
             raise OwnedPathError(f"{path} is not what {MARKER} records; it is not removed")
         path.unlink()
         removed.append(path)
-    for rel in sorted(record["dirs"], key=lambda r: r.count("/"), reverse=True):
+    for rel in sorted(record.dirs, key=lambda r: r.count("/"), reverse=True):
         if rel.split("/")[0] not in tops:
             continue
         path = out / rel
         if not os.path.lexists(path):
             continue
-        OWNED["check_owned"](out, path)
+        check_owned(out, path)
         if path.is_dir() and not any(path.iterdir()):
             path.rmdir()
             removed.append(path)
@@ -352,11 +817,11 @@ def write_report(
         if run_id is None:
             raise OwnedPathError(f"{out} is not this run's, so its report is not written there")
         write_marker(out, run_id)
-        OWNED["write_owned"](out, target, text)
+        write_owned(out, target, text)
         record_outputs(out, names)
     else:
-        OWNED["make_owned_dir"](target.parent, target.parent)
-        OWNED["write_owned"](target.parent, target, text)
+        make_owned_dir(target.parent, target.parent)
+        write_owned(target.parent, target, text)
     return target
 
 
@@ -379,13 +844,14 @@ def claim(
             return None, f"{out} is not a directory"
         entries = sorted(out.iterdir()) if out.is_dir() else []
         if os.path.lexists(marker):
-            if marker.is_symlink() or not marker.is_file():
+            if not regular_file(marker):
                 return None, f"{marker} is not a file litetune wrote"
             try:
-                run_id = json.loads(marker.read_text(encoding="utf-8")).get("run_id")
-            except (ValueError, AttributeError):
-                run_id = None
-            if not isinstance(run_id, str) or not run_id:
+                record = read_record(out, names)
+            except RecordRefused as exc:
+                return None, f"{out} could not be read ({exc})"
+            run_id = record.run_id
+            if not run_id:
                 return None, f"{marker} names no run id; litetune did not write it"
             left = unrecorded(out, names, also(run_id) if also is not None else None)
             if left:
@@ -411,6 +877,6 @@ def claim(
                 "directory that is new, empty, or one an earlier tune wrote into. Pass a new or "
                 "empty --output-dir"
             )
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecordRefused) as exc:
         return None, f"{out} could not be read ({type(exc).__name__}: {exc})"
     return uuid.uuid4().hex, None
