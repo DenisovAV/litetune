@@ -1117,6 +1117,22 @@ def test_a_groot_tune_runs_in_vla_groot_with_its_own_defaults(tmp_path):
     assert req.as_dict()["policy"] == "groot"
 
 
+def test_a_groot_tune_defaults_to_its_own_learning_rate_for_lora_too(tmp_path):
+    model = policy_dir(tmp_path / "policy")
+    for method in ("full", "lora"):
+        req = vla_tune.VlaTuneRequest(
+            data=split_file(tmp_path / method),
+            output_dir=tmp_path / "T",
+            model=str(model),
+            method=method,
+        )
+        assert req.rate == 1e-4 and req.rate_is_default
+    smolvla = vla_tune.VlaTuneRequest(
+        data=split_file(tmp_path / "s"), output_dir=tmp_path / "T", method="lora"
+    )
+    assert smolvla.rate == 1e-3
+
+
 def test_a_groot_lora_tune_names_its_targets(tmp_path):
     import re
 

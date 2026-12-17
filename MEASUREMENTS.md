@@ -5968,7 +5968,7 @@ success has not been measured on the GPU.
 
 The same checkpoint converted by `convert onnx` into five graphs per recipe (embed, vision, llm,
 head_prefix once per observation, head_step once per denoising step, the host running the four
-Euler steps), on 2026-12-17 on a 64-vCPU x86-64 host with 512 GB, by this branch's code; the whole
+Euler steps), on 2026-12-17 on a 64-vCPU x86-64 host with 512 GB, by a development build of this change; the whole
 command took 659 s for the four recipes (float export 115 s). Each graph in ONNX Runtime 1.32.0
 on the CPU execution provider (64 threads) against what it replaces on four seeded observations,
 and the five chained against LeRobot's `predict_action_chunk` with the same noise, max / mean |Δ|
