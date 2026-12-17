@@ -4806,3 +4806,16 @@ def test_options_no_heldout_row_targets_are_named():
     assert one is not None and "'a' is the target of no held-out row" in one
     assert "never chose" not in one
     assert unseen_options({"c": {"rows": 3, "correct": 1}}, 10) is None
+
+
+def test_a_single_calibration_row_trained_on_is_refused(split, tmp_path):
+    s = split()
+    first = s["calibration"].read_text(encoding="utf-8").splitlines()[0]
+    train = tmp_path / "one_row.jsonl"
+    train.write_text(first + "\n", encoding="utf-8")
+    model = _tune_report(tmp_path, train)
+
+    status, fields = run(job_for(s, tmp_path, reference=str(model)), s["record"])
+
+    assert status == "failed_harness"
+    assert failed(fields, CALIBRATION_CHECK)["observed"]["overlap"] == 1

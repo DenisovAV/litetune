@@ -551,3 +551,10 @@ def test_a_temperature_that_cannot_be_fitted_is_said_even_when_nothing_could_be_
         C.fit("choice", [[0.0, 0.0, 0.0]] * 10, [0] * 10, none_index=None)
     note = raised.value.fit.temperature_note
     assert note is not None and "could not be fitted" in note
+
+
+def test_a_target_tied_for_the_top_is_not_called_a_win():
+    rows = [[1.0, 0.0]] * 100 + [[0.0, 0.0]]
+    fit = C.fit("noul", rows, [0] * 101, none_index=None)
+    assert fit.temperature == 1.0 and fit.temperature_note is not None
+    assert "1 of them score another option at or above their target" in fit.temperature_note
