@@ -41,7 +41,6 @@ import hashlib
 import json
 import logging
 import math
-import os
 import re
 import statistics
 import subprocess
@@ -82,7 +81,7 @@ from litetune.images import (
     ImageInspector,
     PillowImageInspector,
     SplitImage,
-    write_images,
+    copy_checked,
 )
 from litetune.liveness import SkippedCheck
 from litetune.llm_audio import (
@@ -140,6 +139,7 @@ from litetune.models import (
     renders_declarations_for,
     wire_format_for,
 )
+from litetune.owned_folder import FolderRefused, InstallError, OwnedFolder, sha256_of
 from litetune.prompt_mode import PromptMode, prompt_evidence
 from litetune.spec import DEFAULT_MIN_HELDOUT_EXAMPLES
 from litetune.storage import hash_file
@@ -202,9 +202,9 @@ TOKEN_COUNT_TIMEOUT_S = 600
 STAGE_FILES = ("train.jsonl", "heldout.jsonl", "calibration.jsonl", "decision.json", "prepare.json")
 SPLIT_FILES = STAGE_FILES[:4]
 
-# Written into --output-dir by the first run that claims it (`claim_output_dir`):
-# the folder's files are then this stage's to replace. A folder without it,
-# and with anything in it, is someone else's.
+# The manifest of --output-dir (`owned_folder.OwnedFolder`): every file the last
+# run wrote there, with its sha256. Only those, unchanged, are this stage's to
+# replace or remove.
 OWNER_MARKER = ".litetune-prepare-run"
 
 LENGTH_CHECK = "every example fits the context window"
@@ -3792,6 +3792,12 @@ class PrepareResult:
 # ---------------------------------------------------------------------------
 
 
+def _staged_split(staging: Path, output_dir: Path, name: str, rows: Sequence[Row]) -> SplitFile:
+    """`_write_split` into `staging`, recorded under the path it is moved to."""
+    staged = _write_split(staging / name, rows)
+    return replace(staged, path=output_dir / name)
+
+
 def _write_split(path: Path, rows: Sequence[Row]) -> SplitFile:
     path.parent.mkdir(parents=True, exist_ok=True)
     # Sorted, as every split was written -- except a structured-output row: its
@@ -3806,7 +3812,7 @@ def _write_split(path: Path, rows: Sequence[Row]) -> SplitFile:
     # platform that turns `\n` into `\r\n` would give the same rows a different
     # `content_sha256` -- the one a user pastes into a spec, and the one the
     # report says the split is a function of.
-    write_atomically(path, payload)
+    path.write_text(payload, encoding="utf-8", newline="")
     return SplitFile(name=path.stem, path=path, n=len(rows), content_sha256=hash_file(path))
 
 
@@ -4223,43 +4229,21 @@ def _context_length_for(request: PrepareRequest, image_mode: bool) -> int | None
     return request.context_length
 
 
-def write_atomically(path: Path, text: str) -> None:
-    """`text` as `path`'s UTF-8 bytes, whole or not at all, never through a link.
+def claim_output_dir(output_dir: Path, data: Path) -> OwnedFolder:
+    """`output_dir` as this stage's folder (`owned_folder.OwnedFolder`), or a refusal.
 
-    Written to a file of its own beside `path` and renamed over it
-    (`os.replace`), so a reader sees the old file or the new one, and a
-    symbolic link at `path` is replaced rather than followed. `newline=""`: a
-    split's digest is taken over the bytes written, and a platform turning
-    `\n` into `\r\n` would give the same rows another `content_sha256`.
+    Refused before a row is read: a folder that holds anything and no manifest
+    of an earlier `prepare`; a stage file or a recorded picture or clip that is
+    not the file that run wrote (`OwnedFolder.refuse_foreign`); an `images` or
+    `audio` that is not a folder; and an `--output-dir` that holds `--data`
+    under a name this stage writes.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
-        with os.fdopen(handle, "w", encoding="utf-8", newline="") as out:
-            out.write(text)
-        os.replace(temporary, path)
-    except BaseException:
-        Path(temporary).unlink(missing_ok=True)
-        raise
-
-
-def claim_output_dir(output_dir: Path, data: Path) -> list[str]:
-    """Make `output_dir` this stage's, or refuse it; return the stage files already there.
-
-    This stage writes only into a folder that does not exist, is empty, or
-    carries `OWNER_MARKER`, which only an earlier `prepare` writes. Anything
-    else is someone else's folder, and is refused before a row is read,
-    naming what is in it. So is an `--output-dir` that is the `--data` file,
-    or holds it under a name this stage writes: a run that deleted its
-    stage files first deleted `--data DIR/train.jsonl` with them.
-    """
-    if (output_dir.exists() or output_dir.is_symlink()) and not output_dir.is_dir():
-        raise PrepareError(
-            f"--output-dir {output_dir} exists and is not a folder; name a new or empty folder"
-        )
+        folder = OwnedFolder.claim(output_dir, OWNER_MARKER)
+    except FolderRefused as exc:
+        raise PrepareError(f"--output-dir: {exc}") from exc
     where, source = output_dir.resolve(), data.resolve()
     owned = (*STAGE_FILES, IMAGES_DIR, AUDIO_DIR, OWNER_MARKER)
-    # An --output-dir that is the data file itself is refused above: it is no folder.
     if (source.parent == where and source.name in owned) or any(
         source.is_relative_to(where / name) for name in (IMAGES_DIR, AUDIO_DIR)
     ):
@@ -4267,35 +4251,66 @@ def claim_output_dir(output_dir: Path, data: Path) -> list[str]:
             f"--output-dir {output_dir} would overwrite --data {data}: prepare writes "
             f"{', '.join(STAGE_FILES)} there. Name another folder, or move the data"
         )
-    marker = output_dir / OWNER_MARKER
-    if output_dir.is_dir():
-        held = sorted(entry.name for entry in output_dir.iterdir())
-        mine = marker.is_file() and not marker.is_symlink()
-        if held and not mine:
-            more = f" and {len(held) - 5} more" if len(held) > 5 else ""
+    for media in (IMAGES_DIR, AUDIO_DIR):
+        path = output_dir / media
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
             raise PrepareError(
-                f"--output-dir {output_dir} holds {', '.join(held[:5])}{more}, and no earlier "
-                f"`prepare` claimed it ({OWNER_MARKER}). prepare writes only into a new or "
-                "empty folder, or one it wrote before; name one, or move these away"
+                f"--output-dir: {path} is not a folder; prepare writes pictures and clips into "
+                "it. Move it away"
             )
-    return [name for name in STAGE_FILES if (output_dir / name).is_file()]
+    try:
+        folder.refuse_foreign([*STAGE_FILES, *folder.previous])
+    except FolderRefused as exc:
+        raise PrepareError(f"--output-dir: {exc}") from exc
+    return folder
 
 
-def _mark_owned(output_dir: Path) -> None:
-    """Write `OWNER_MARKER` before the first file this run writes; a refusal creates no folder."""
-    marker = output_dir / OWNER_MARKER
-    if not marker.is_file():
-        write_atomically(marker, "litetune prepare writes this folder's split and report\n")
+def _install(
+    folder: OwnedFolder, staged: Sequence[str], remove: Sequence[str], result: PrepareResult
+) -> None:
+    """Move this run's staged files into place, and record them as this stage's.
 
-
-def _refusal_report(request: PrepareRequest, exc: BaseException, earlier: Sequence[str]) -> None:
-    """`prepare.json` for a run that refused: the reason, and that the split here is not its own.
-
-    Decided against deleting an earlier run's split instead: a refusal is
-    often a mistyped flag, and the split it would delete is the last good one.
-    `tune` does not read this report, so the split files stay trainable; the
-    report is where a reader learns they are another run's.
+    `staged` in order, the report last; then the earlier run's files in
+    `remove`, each only if it is still the one that run wrote; then the
+    manifest: what was moved, and what the earlier run wrote that is still in
+    place. A move that fails part way is recorded by `_refusal_report`.
     """
+    files = folder.current()
+    try:
+        moved = folder.install(staged)
+    except FolderRefused as exc:
+        # Nothing was moved: a picture or clip this run writes is someone
+        # else's file under the same name.
+        raise PrepareError(f"--output-dir: {exc}") from exc
+    except InstallError:
+        # `_refusal_report` records the files that were moved, with its report.
+        raise
+    files.update({rel: sha256_of(folder.root / rel) for rel in moved})
+    removed, left = folder.remove_owned(remove)
+    for rel in removed:
+        files.pop(rel, None)
+    if left:
+        result.limitation(
+            f"{', '.join(left)} were left in place: an earlier run wrote them, and they changed "
+            "since, so they are no longer this stage's to remove"
+        )
+    folder.record(files)
+
+
+def _refusal_report(request: PrepareRequest, exc: BaseException, folder: OwnedFolder) -> None:
+    """`prepare.json` for a run that refused or broke: the reason, and what of the split is its own.
+
+    Decided against deleting an earlier run's split: a refusal is often a
+    mistyped flag, and the split it would delete is the last good one. `tune`
+    does not read this report, so the split files stay trainable; the report
+    is where a reader learns they are another run's. When moving this run's
+    split into place failed part way (`InstallError`), it names which files are
+    this run's and which are not.
+    """
+    if not request.output_dir.is_dir():
+        # Nothing was written, and a refusal leaves no folder behind.
+        return
+    partial = isinstance(exc, InstallError) and bool(exc.installed)
     report = {
         "schema": PREPARE_SCHEMA,
         # `refused`: the data or the request; `error`: anything else that ended
@@ -4303,21 +4318,29 @@ def _refusal_report(request: PrepareRequest, exc: BaseException, earlier: Sequen
         "outcome": "refused" if isinstance(exc, ValueError | DeclarationsError) else "error",
         "reason": str(exc),
         "request": request.as_dict(),
-        "split_written": False,
-        "files_from_an_earlier_run": [name for name in earlier if name in SPLIT_FILES],
+        "split_written": "partly" if partial else False,
+        "installed": list(exc.installed) if isinstance(exc, InstallError) else [],
+        "not_installed": list(exc.missing) if isinstance(exc, InstallError) else [],
+        "files_from_an_earlier_run": [name for name in folder.previous if name in SPLIT_FILES],
     }
-    if not request.output_dir.is_dir():
-        # Nothing was written, and a refusal leaves no folder behind.
-        return
     try:
-        _mark_owned(request.output_dir)
-        write_atomically(
-            request.output_dir / "prepare.json", json.dumps(report, indent=2, default=str)
+        folder.discard_staging()
+        staging = folder.stage()
+        (staging / "prepare.json").write_text(
+            json.dumps(report, indent=2, default=str), encoding="utf-8"
         )
-    except OSError:
+        files = folder.current()
+        if isinstance(exc, InstallError):
+            files.update({rel: sha256_of(folder.root / rel) for rel in exc.installed})
+        folder.install(["prepare.json"])
+        files["prepare.json"] = sha256_of(folder.root / "prepare.json")
+        folder.record(files)
+    except (OSError, FolderRefused):
         # The refusal is what the caller must see; a report that could not
         # be written is logged and does not replace it.
         logger.exception("could not write the refusal to %s", request.output_dir)
+    finally:
+        folder.discard_staging()
 
 
 def prepare(request: PrepareRequest, events: EventStream | None = None) -> PrepareResult:
@@ -4328,16 +4351,20 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
     data that a report has to carry rather than exceptions that lose them. A
     refusal is recorded in `prepare.json` too, and raised (`_refusal_report`).
     """
-    earlier = claim_output_dir(request.output_dir, request.data)
+    folder = claim_output_dir(request.output_dir, request.data)
     try:
-        return _prepare(request, events, earlier)
+        return _prepare(request, events, folder)
     except Exception as exc:
-        _refusal_report(request, exc, earlier)
+        _refusal_report(request, exc, folder)
+        if isinstance(exc, InstallError):
+            raise PrepareError(f"the split was not moved into place whole: {exc}") from exc
         raise
+    finally:
+        folder.discard_staging()
 
 
 def _prepare(
-    request: PrepareRequest, events: EventStream | None, earlier: Sequence[str]
+    request: PrepareRequest, events: EventStream | None, folder: OwnedFolder
 ) -> PrepareResult:
     # This run's own record of which host variables it dropped, so a second
     # run in one process -- a notebook, a service -- says what the first
@@ -4814,6 +4841,9 @@ def _prepare(
                 result, rows, by_content[0], by_content[2], request.heldout_size or heldout_n
             )
     calibration_rows: list[Row] = []
+    # The files this run writes, relative to --output-dir, in the order they
+    # are moved into place: media first, then the split, the report last.
+    staged_files: list[str] = []
     options_check = None
     if decision is not None and halves is not None:
         calibration_n = calibration_size_for(
@@ -4969,34 +4999,35 @@ def _prepare(
         )
     else:
         train_rows, heldout_rows = halves
-        _mark_owned(request.output_dir)
+        # Every file into this run's staging folder first; moved into place
+        # together once the report is written (`_install`).
+        staging = folder.stage()
+        media: dict[str, tuple[Path, str]] = {}
+        for row in rows:
+            for item in (row.image, row.audio):
+                if item is not None:
+                    media[item.relative] = (item.source, item.sha256)
+        try:
+            for relative, (source, sha) in sorted(media.items()):
+                (staging / relative).parent.mkdir(parents=True, exist_ok=True)
+                copy_checked(source, staging / relative, sha)
+        except ImageCopyError as exc:
+            raise PrepareError(str(exc)) from exc
+        staged_files.extend(sorted(media))
         if image_stats is not None:
-            # Before the rows that name them, so no split row names a missing file.
-            try:
-                image_stats.path = write_images(
-                    request.output_dir,
-                    {row.image.name: row.image.source for row in rows if row.image is not None},
-                )
-            except ImageCopyError as exc:
-                raise PrepareError(str(exc)) from exc
+            image_stats.path = request.output_dir / IMAGES_DIR
             events.artifact(str(image_stats.path), name=IMAGES_DIR, n=image_stats.files)
         if audio_stats is not None:
-            # As the pictures: copied byte for byte, before the rows that name them.
-            try:
-                audio_stats.path = write_images(
-                    request.output_dir,
-                    {row.audio.name: row.audio.source for row in rows if row.audio is not None},
-                    directory=AUDIO_DIR,
-                )
-            except ImageCopyError as exc:
-                raise PrepareError(str(exc)) from exc
+            audio_stats.path = request.output_dir / AUDIO_DIR
             events.artifact(str(audio_stats.path), name=AUDIO_DIR, n=audio_stats.files)
-        result.train = _write_split(request.output_dir / "train.jsonl", train_rows)
-        result.heldout = _write_split(request.output_dir / "heldout.jsonl", heldout_rows)
+        result.train = _staged_split(staging, request.output_dir, "train.jsonl", train_rows)
+        result.heldout = _staged_split(staging, request.output_dir, "heldout.jsonl", heldout_rows)
+        staged_files.extend(["train.jsonl", "heldout.jsonl"])
         if decision is not None:
-            result.calibration = _write_split(
-                request.output_dir / "calibration.jsonl", calibration_rows
+            result.calibration = _staged_split(
+                staging, request.output_dir, "calibration.jsonl", calibration_rows
             )
+            staged_files.append("calibration.jsonl")
         for split in (result.train, result.calibration, result.heldout):
             if split is None:
                 continue
@@ -5030,7 +5061,10 @@ def _prepare(
             # Beside the split it was rendered with, so `verify` and `bundle`
             # work from the decision the model learned, inferred ones included.
             decision.path = request.output_dir / "decision.json"
-            write_atomically(decision.path, decision.decision.canonical_text())
+            (staging / "decision.json").write_text(
+                decision.decision.canonical_text(), encoding="utf-8", newline=""
+            )
+            staged_files.append("decision.json")
             events.artifact(
                 str(decision.path), name="decision.json", content_hash=decision.decision.digest()
             )
@@ -5069,22 +5103,21 @@ def _prepare(
     # -- the report --------------------------------------------------------
     # Written whatever the outcome: a prepare that failed is exactly the run
     # whose reasons someone needs to read.
-    written = {"prepare.json"}
+    remove: list[str] = []
     if result.train is not None:
-        # This run's set is whole: a file of the set an earlier run left and
-        # this one did not write -- a calibration split, a decision -- is
-        # removed, so the folder holds one run's split. The folder is this
-        # stage's (`claim_output_dir`), and only its own names are touched.
-        written |= {"train.jsonl", "heldout.jsonl"}
-        written |= {"calibration.jsonl", "decision.json"} if decision is not None else set()
-        for name in sorted(set(earlier) - written):
-            (request.output_dir / name).unlink(missing_ok=True)
-            result.removed_from_an_earlier_run.append(name)
+        # This run's set is whole: a file an earlier run wrote and this one did
+        # not -- a calibration split, a decision, a picture no row names any
+        # more -- is removed, when it is still the one that run wrote, so the
+        # folder holds one run's split.
+        remove = sorted(set(folder.previous) - set(staged_files) - {"prepare.json"})
+        result.removed_from_an_earlier_run = remove
     else:
-        result.files_from_an_earlier_run = [n for n in earlier if n in SPLIT_FILES]
+        result.files_from_an_earlier_run = [n for n in folder.previous if n in SPLIT_FILES]
     report_path = request.output_dir / "prepare.json"
-    _mark_owned(request.output_dir)
-    write_atomically(report_path, json.dumps(result.as_dict(), indent=2, default=str))
+    (folder.stage() / "prepare.json").write_text(
+        json.dumps(result.as_dict(), indent=2, default=str), encoding="utf-8"
+    )
+    _install(folder, [*staged_files, "prepare.json"], remove, result)
     result.report_path = report_path
     events.artifact(str(report_path), name="prepare.json")
 

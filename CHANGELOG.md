@@ -14,7 +14,7 @@ Newest first. Full notes for each release are on
 - `prepare` reports arguments that look invented rather than quoted as a limitation, not a failure, and counts a value as quoted only as whole words (#TBD).
 - `prepare --base-model` counts lengths with the base's tokenizer when no `--tokenizer` is given, and refuses a `--tokenizer` of another model (#TBD).
 - `prepare` refuses `--heldout-size 0` without a traceback, says when `--heldout-fraction` is rounded, and notes a training split smaller than one batch (#TBD).
-- `prepare` writes only into a new or empty `--output-dir` or one it wrote before, refuses one that holds `--data`, writes every file whole, and a refused or failed run's report says the split there is an earlier run's (#TBD).
+- `prepare` replaces or removes only files it recorded in `--output-dir` with their sha256 and that are unchanged, refuses anything else in the way and a folder holding `--data`, and moves its files into place from a staging folder, its report naming which are its own (#TBD).
 - `prepare` refuses a lone UTF-16 surrogate, naming the line, before any split is written (#TBD).
 - `prepare` names a single group as the reason a split failed, and says it assumed FunctionGemma's call format only when it rendered a call (#TBD).
 - `prepare` of a text or JSON-schema split no longer ends `could_not_check` (exit 4) for want of call arguments: the argument profile is listed as skipped there, calls with no arguments pass it, a partly labelled split still ends `could_not_check`, and a file that mixes calls and strings is refused, as `verify` refuses it (#TBD).

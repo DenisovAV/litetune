@@ -46,10 +46,14 @@ tells the two apart by the control tokens in the prompts, and refuses a file
 that mixes them unless you declare which one it is; `prepare` refuses it too.
 
 `prepare` splits one raw file into `train.jsonl` and `heldout.jsonl`, in an
-`--output-dir` that is new, empty, or one an earlier `prepare` wrote (it marks it with
-`.litetune-prepare-run`); any other folder, or one holding the `--data` file under a
-name it writes, is refused before a row is read. When a run writes no split, its
-`prepare.json` says so and names the split files an earlier run left. It refuses
+`--output-dir` that is new, empty, or one an earlier `prepare` wrote: it records every
+file it writes there, with its sha256, in `.litetune-prepare-run`, and replaces or
+removes only a file it recorded whose bytes are unchanged. A folder without that record,
+or a file in the way that is not one of its own (edited since, a link, a folder), is
+refused, naming the paths, and so is a folder holding the `--data` file under a name it
+writes. Files it did not write, inside `images/` too, are left alone. A run writes its
+files beside the folder's first and then moves them into place; when a run writes no
+split, or the move fails part way, its `prepare.json` says which files are its own. It refuses
 malformed JSON, rows with no `prompt` or one that is not text, and a key given twice
 in one row. Text rows need `--context-length`. Given `--tokenizer`, or `--base-model`
 alone, whose tokenizer it then uses (another `--tokenizer` beside `--base-model` is

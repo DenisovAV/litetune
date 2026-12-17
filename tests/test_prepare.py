@@ -3183,9 +3183,7 @@ def test_a_folder_prepare_did_not_write_is_refused_before_reading(tmp_path, requ
     assert (out / "heldout.jsonl").read_text(encoding="utf-8") == "mine\n"
 
 
-def test_a_stage_file_that_is_a_symlink_is_replaced_not_followed(
-    tmp_path, write_jsonl, request_for
-):
+def test_a_stage_file_that_is_a_symlink_is_refused_not_followed(tmp_path, write_jsonl, request_for):
     data = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
     first = prepare(request_for(data))
     out = first.request.output_dir
@@ -3194,10 +3192,62 @@ def test_a_stage_file_that_is_a_symlink_is_replaced_not_followed(
     (out / "train.jsonl").unlink()
     (out / "train.jsonl").symlink_to(victim)
 
-    prepare(request_for(data))
+    with pytest.raises(PrepareError, match=r"train.jsonl \(a symbolic link\)"):
+        prepare(request_for(data))
 
     assert victim.read_text(encoding="utf-8") == "keep\n"
-    assert not (out / "train.jsonl").is_symlink()
+    assert (out / "train.jsonl").is_symlink()
+
+
+def test_a_split_file_someone_edited_is_refused_and_kept(write_jsonl, request_for):
+    """Codex pass 2: a name proves nothing; the recorded digest does."""
+    data = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
+    out = prepare(request_for(data)).request.output_dir
+    (out / "heldout.jsonl").write_text("hand-edited\n", encoding="utf-8")
+
+    with pytest.raises(PrepareError, match=r"heldout.jsonl \(changed since this stage wrote it\)"):
+        prepare(request_for(data))
+    assert (out / "heldout.jsonl").read_text(encoding="utf-8") == "hand-edited\n"
+
+
+def test_a_folder_where_a_split_file_should_be_is_refused(write_jsonl, request_for):
+    data = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
+    out = prepare(request_for(data)).request.output_dir
+    (out / "calibration.jsonl").mkdir()
+
+    with pytest.raises(PrepareError, match=r"calibration.jsonl \(a folder\)"):
+        prepare(request_for(data))
+
+
+def test_a_move_that_fails_part_way_says_which_files_are_this_runs(
+    write_jsonl, request_for, monkeypatch
+):
+    """Codex pass 2: `split_written: false` was written while train.jsonl was replaced."""
+    import os as os_module
+
+    from litetune import owned_folder
+
+    data = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
+    out = prepare(request_for(data)).request.output_dir
+    real = os_module.replace
+
+    def replace(source, target):
+        if str(target).endswith("heldout.jsonl"):
+            raise OSError(28, "No space left on device")
+        return real(source, target)
+
+    monkeypatch.setattr(owned_folder.os, "replace", replace)
+    other = write_jsonl([{"prompt": f"x{i}", "target": f"b{i}"} for i in range(30)], "o.jsonl")
+    with pytest.raises(PrepareError, match="not moved into place whole"):
+        prepare(request_for(other))
+    monkeypatch.undo()
+
+    report = json.loads((out / "prepare.json").read_text(encoding="utf-8"))
+    assert report["split_written"] == "partly"
+    assert report["installed"] == ["train.jsonl"]
+    assert report["not_installed"] == ["heldout.jsonl", "prepare.json"]
+    # The folder is still prepare's: the next run, with nothing failing, goes through.
+    assert prepare(request_for(other)).train is not None
 
 
 def test_a_successful_run_drops_its_own_stale_files(tmp_path, write_jsonl, request_for, questions):

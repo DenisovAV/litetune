@@ -726,7 +726,8 @@ def _add_prepare(sub) -> None:
         type=Path,
         help=(
             "where the splits are written. For JSONL rows: a new or empty folder, or one an "
-            "earlier prepare wrote; any other is refused"
+            "earlier prepare wrote, whose files it replaces only while they are the ones it "
+            "recorded; any other is refused"
         ),
     )
     prep.add_argument(
