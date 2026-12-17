@@ -1655,6 +1655,7 @@ def test_for_base_given_a_merged_delivery_s_adapter_is_refused(tmp_path, capsys)
     (run / "model" / "litetune.json").write_text(
         json.dumps({"base_model": "google/gemma-3-270m", "delivery": "merged"}), encoding="utf-8"
     )
+    (tmp_path / "b.litertlm").write_bytes(b"a base")
 
     code = main(_for_base(run / "adapter", tmp_path))
 

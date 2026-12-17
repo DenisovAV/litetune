@@ -644,25 +644,22 @@ def test_both_sides_are_asked_about_the_same_declarations(monkeypatch, tmp_path)
     assert seen[1][1]["tools"] == TOOLS
 
 
-def test_the_runtime_engine_caches_into_a_directory_the_probe_owns(monkeypatch, tmp_path):
-    """Not beside --model: LiteRT-LM's default CPU cache is a file of about 1 GB next to the
-    model (audit 2). The directory is the probe's, and goes with it."""
-    seen: list[tuple[str, dict, bool]] = []
+def test_the_runtime_engine_writes_no_file_cache(monkeypatch, tmp_path):
+    """Not beside --model: LiteRT-LM's default CPU cache is an XNNPACK file next to the model
+    (audit 2)."""
+    seen: list[tuple[str, dict]] = []
 
     def run(self, args, timeout=3600, **kwargs):
         spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
-        cache = spec.get("cache_dir")
-        seen.append((self.name, spec, cache is not None and Path(cache).is_dir()))
+        seen.append((self.name, spec))
         Path(spec["out"]).write_text(json.dumps(rows([[1, 2]])), encoding="utf-8")
         return subprocess.CompletedProcess(args, 0, "", "")
 
     probe = _probe(monkeypatch, tmp_path, run)
     probe.observe(["hi"])
 
-    name, spec, existed = seen[0]
-    assert name == envs.RUNTIME.name and existed
-    assert Path(spec["cache_dir"]).parent == Path(spec["out"]).parent
-    assert not Path(spec["cache_dir"]).exists()
+    name, spec = seen[0]
+    assert name == envs.RUNTIME.name and spec["cache_dir"] == ":nocache"
 
     engine = FakeEngine(bos=2)
     fake = _fake_litert_lm(engine)

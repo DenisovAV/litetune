@@ -408,7 +408,8 @@ def patch_signature_names():
 
 def build_model(spec, checkpoint):
     if spec["builder"] != "gemma3":
-        raise SystemExit(f"no builder {spec['builder']!r}")
+        # litetune's fault, not the checkpoint's: unmarked (`BASE_REFUSED_MARKER`).
+        raise RuntimeError(f"no builder {spec['builder']!r}")
     g3 = patch_gemma3()
     layers = json.load(open(os.path.join(checkpoint, "config.json")))["num_hidden_layers"]
     builders = {18: g3.build_model_270m, 26: g3.build_model_1b}
@@ -498,10 +499,10 @@ def main(spec):
     if spec.get("readback"):
         try:
             tflite, tied_scopes = readback(tflite, spec["readback"], work)
-        except (MemoryError, OSError):
-            # The machine's, not the readback rules' refusal of these weights.
-            raise
-        except Exception as exc:
+        except (ValueError, AssertionError) as exc:
+            # What the readback raises on weights it will not take (one off GPTQ's grid, an
+            # op it did not reach). Anything else -- an import, the machine's memory or
+            # disk -- leaves an unmarked traceback, read as not performed.
             raise SystemExit(f"the readback rules refused the model: {type(exc).__name__}: {exc}")
     sigs = signatures(tflite)
     weights = hashlib.sha256()
@@ -543,7 +544,7 @@ def main(spec):
     )
     built = glob.glob(str(out_dir / "*.litertlm"))
     if len(built) != 1:
-        raise SystemExit(f"the builder wrote {len(built)} .litertlm files")
+        raise RuntimeError(f"the builder wrote {len(built)} .litertlm files")
     shutil.move(built[0], spec["output"])
     return {
         "written": True,
@@ -1048,7 +1049,14 @@ def _identity(model: str) -> tuple[str, str | None, Path | None, bool]:
             raise lora.LoraError(f"{record_path} holds {type(record).__name__}, not a record")
         base = record.get("base_model")
         if base:
-            return str(base), record.get("base_model_revision"), path, True
+            # A run trained from a cache snapshot directory records the path: its Hub id
+            # names the family and the files, as the snapshot names it.
+            return (
+                models.canonical_model_id(str(base)),
+                record.get("base_model_revision"),
+                path,
+                True,
+            )
         snapshot = models.hub_snapshot(path)
         if snapshot is not None and not record_path.is_file():
             return snapshot[0], snapshot[1], path, False
@@ -1094,8 +1102,8 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
             f"trained on, so export it from {base_model}"
             + (
                 f" (at the tune run's revision: --model "
-                f"{models.hub_snapshot_path(models.canonical_model_id(base_model), str(revision))})"
-                if revision
+                f"{models.hub_snapshot_path(base_model, str(revision))})"
+                if revision and not Path(base_model).is_absolute() and not Path(base_model).exists()
                 else ""
             )
             + ". A tuned checkpoint exports with --lora-slots 0, as the merged model a base "
@@ -1329,7 +1337,8 @@ def _through_builder(
         return None
 
     def rounded(record: dict[str, Any], exported: _Exported | None, reason: str | None):
-        limitations.append(int4_gptq.rounded_limitation(reason or "no reason given"))
+        if exported is not None:
+            limitations.append(int4_gptq.rounded_limitation(reason or "no reason given"))
         if exported is None:
             # Nothing was exported: how its weights were to be made goes with the check
             # that says why, the last one `_run_base_script` added.
@@ -1525,7 +1534,10 @@ def _run_base_script(
             observed = {"stderr": tail, "returncode": proc.returncode}
             refused = _base_refusal(stderr)
             reading = read_returncode(proc.returncode)
-            if refused is not None and reading.conclusive and not int4_gptq.exhausted(stderr):
+            exhausted = int4_gptq.exhausted(stderr) or (
+                refused is not None and int4_gptq.exhausted(refused)
+            )
+            if refused is not None and reading.conclusive and not exhausted:
                 checks.add(Check.failed(EXPORT_CHECK, refused, observed=observed))
             elif proc.returncode == 0:
                 checks.add(
@@ -2241,6 +2253,11 @@ def convert_adapter(
     # Refusals of the input -- `LoraError`, which `convert` exits 4 on -- come before anything
     # runs: the wrong directory, an adapter with no record, a merged delivery.
     record, record_path = adapter_record(adapter_dir)
+    if not Path(base_artifact).is_file():
+        raise lora.LoraError(
+            f"--for-base {base_artifact} is not a file: pass the .litertlm convert litertlm "
+            "--lora-slots wrote"
+        )
     if record.get("delivery") != "adapter":
         raise lora.LoraError(
             f"{record_path} records delivery {record.get('delivery', 'merged')!r}: the adapter "

@@ -893,6 +893,8 @@ def test_the_section_says_what_was_measured_under_the_schema():
         "candidate": {"exact_match": {"value": 0.9}, "schema_valid": {"value": 1.0}},
         "conversion_cost": {"value": 0.01},
         "engine": {"backend": "cpu", "runtime_version": "0.20.0"},
+        "held_all": True,
+        "held": "all 8 held",
     }
     section = structured.bundle_section(_structured_manifest(measured_pass))
     assert section is not None
@@ -905,7 +907,17 @@ def test_the_section_says_what_was_measured_under_the_schema():
         "exact_match": 0.9,
         "schema_valid": 1.0,
         "conversion_cost": {"value": 0.01},
+        "held": True,
+        "observed": "all 8 held",
     }
+    # A run whose replies did not hold says so in the contract (audit 2): schema-valid
+    # replies that failed liveness leave schema_valid at 1.0.
+    not_held = structured.bundle_section(
+        _structured_manifest({**measured_pass, "held_all": False, "held": "failed liveness"})
+    )
+    assert not_held is not None
+    assert not_held["constrained_decoding"]["held"] is False
+    assert not_held["constrained_decoding"]["observed"] == "failed liveness"
     unmeasured = structured.bundle_section(
         _structured_manifest({"available": False, "reason": "why"})
     )
@@ -1448,6 +1460,7 @@ def _observed(manifest: dict, k: int) -> dict:
     constrained = manifest["structured_output"]["constrained"]
     assert constrained["available"] is True and constrained["applicable"] is True
     assert constrained["not_accepted"] == {"count": k, "of": 4}
+    assert constrained["held_all"] is False
     assert constrained["candidate"]["schema_valid"]["value"] == (4 - k) / 4
     failed = [c for c in manifest["checks"] if c["name"] == "constrained run held the schema"]
     assert failed and failed[0]["outcome"] == "failed"
@@ -1894,7 +1907,7 @@ def test_a_contract_with_a_repeated_key_is_refused(tmp_path, capsys, write_split
 @pytest.mark.parametrize(
     "constrained, said",
     [
-        ({"available": False, "applicable": True, "reason": "r"}, "failed — r"),
+        ({"available": False, "applicable": True, "reason": "r"}, "could not check — r"),
         (
             {"available": False, "applicable": False, "reason": "not applicable: r"},
             "not applicable — r",

@@ -57,6 +57,7 @@ from litetune import devices, envs
 from litetune.evaluate import (
     BACKEND_OBSERVED,
     GREEDY,
+    NO_FILE_CACHE,
     RUNTIME_ENGINE_SOURCE,
     DecodeConfig,
     Generation,
@@ -837,12 +838,13 @@ class ToolPathProbe:
             self.env.provision(events=events)
         with tempfile.TemporaryDirectory(prefix="litetune-toolpath-") as tmp:
             work = Path(tmp)
-            # A cache of this run's own on either backend, removed with it: the GPU's as
-            # `LiteRtLmBackend.generate` keeps one, and the CPU's because the runtime's
-            # default writes one of about 1 GB beside --model.
-            cache = work / "cache-toolpath"
-            cache.mkdir()
-            cache_dir: str | None = str(cache)
+            # As `LiteRtLmBackend.generate`: no file cache on the CPU, whose default writes
+            # one beside --model, and a cache of this run's own on the GPU.
+            cache_dir: str | None = NO_FILE_CACHE
+            if self.backend_flag == "gpu":
+                cache = work / "cache-toolpath"
+                cache.mkdir()
+                cache_dir = str(cache)
             script = work / "toolpath.py"
             script.write_text(_TOOL_PATH_SCRIPT, encoding="utf-8")
             out = work / "rows.json"

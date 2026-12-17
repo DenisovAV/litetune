@@ -1914,11 +1914,13 @@ def summarise(manifest: dict) -> list[str]:
             f"{_num(valid.get('value'))}; against the reference {_num(cost.get('value'))} "
             f"±{_num(cost.get('ci95'))}"
         )
+        if constrained.get("held_all") is False:
+            lines.append(f"  {'':<9}  did not hold — {constrained.get('held')}")
     elif constrained.get("applicable") is False:
         reason = str(constrained.get("reason")).removeprefix("not applicable: ")
         lines.append(f"  constrained to the schema: not applicable — {reason}")
     elif constrained.get("applicable") is True:
-        lines.append(f"  constrained to the schema: failed — {constrained.get('reason')}")
+        lines.append(f"  constrained to the schema: could not check — {constrained.get('reason')}")
     elif constrained:
         # A manifest from before the run said whether it applied.
         lines.append(f"  constrained to the schema: not measured — {constrained.get('reason')}")

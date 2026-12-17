@@ -241,7 +241,7 @@
   there is WebGPU over Vulkan, that package holds NVIDIA's Vulkan driver, and
   the driver loads `libEGL.so.1` from `libegl1` — on the one host measured,
   without `libegl1` Vulkan offered only llvmpipe and `verify --backend gpu`
-  refuses. litetune's text, picture and tool-path runs use a cache directory of their own, on the GPU and the CPU. If you ran
+  refuses. litetune's text, picture and tool-path GPU runs use a cache directory of their own, and its CPU runs write no file cache. If you ran
   `verify --backend gpu` on Linux before installing `libegl1`, that refused run
   may have written `…_mldrift_weight_cache.bin` and
   `…_mldrift_program_cache.bin` beside the model; a later app or CLI run that

@@ -666,6 +666,40 @@ def test_slots_on_a_tuned_checkpoint_are_refused(tmp_path):
     assert env.calls == []
 
 
+def test_a_tuned_checkpoint_of_a_local_base_is_refused_without_a_snapshot_path(tmp_path):
+    checkpoint = tmp_path / "tuned" / "model"
+    checkpoint.mkdir(parents=True)
+    record = {"base_model": str(tmp_path / "my-gemma"), "base_model_revision": "abc123"}
+    (checkpoint / "litetune.json").write_text(json.dumps(record), encoding="utf-8")
+
+    with pytest.raises(lora.LoraError) as refused_:
+        export(tmp_path, BaseEnv(), model=str(checkpoint))
+
+    assert "snapshots" not in str(refused_.value)
+
+
+def test_a_twin_of_a_run_trained_from_a_snapshot_is_named_by_its_hub_id(tmp_path):
+    checkpoint = tmp_path / "tuned" / "model"
+    checkpoint.mkdir(parents=True)
+    snapshot = f"/cache/hub/models--google--gemma-3-270m-it/snapshots/{'c' * 40}"
+    record = {"base_model": snapshot, "base_model_revision": "c" * 40}
+    (checkpoint / "litetune.json").write_text(json.dumps(record), encoding="utf-8")
+
+    result = export(tmp_path, BaseEnv(), model=str(checkpoint), rank=0)
+
+    assert result.record["base_model"] == MODEL
+    assert result.artifact is not None and result.artifact.name.startswith("gemma-3-270m-it")
+
+
+def test_a_for_base_that_is_not_a_file_is_refused(tmp_path):
+    adapter_dir = tuned(tmp_path)
+    out = tmp_path / "adapters"
+
+    with pytest.raises(lora.LoraError, match="is not a file"):
+        convert_adapter(adapter_dir, tmp_path / "missing.litertlm", out, auto_provision=False)
+    assert not out.exists()
+
+
 def _hub_snapshot(tmp_path: Path, repo: str = MODEL, commit: str = "c" * 40) -> Path:
     path = tmp_path / "hub" / ("models--" + repo.replace("/", "--")) / "snapshots" / commit
     path.mkdir(parents=True)

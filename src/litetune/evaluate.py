@@ -1128,13 +1128,16 @@ class LiteRtLmBackend:
 
         with tempfile.TemporaryDirectory(prefix="litetune-litertlm-") as tmp:
             work = Path(tmp)
-            # A cache of this run's own, removed with it, on either backend: the GPU's
-            # because one built elsewhere changes answers (MEASUREMENTS.md#a-gpu-cache-
-            # built-on-a-software-adapter); the CPU's because the runtime's default writes
-            # one of about 1 GB beside --model, a file verify cannot prove it may leave there.
-            cache = work / "cache-candidate"
-            cache.mkdir()
-            cache_dir = str(cache)
+            # Never the runtime's default, which on the CPU writes an XNNPACK cache file
+            # beside --model, a file verify cannot prove it may leave there: on the CPU no
+            # file cache at all (`:nocache`, as the decision path opens its engines), on the
+            # GPU a cache of this run's own, removed with it, because one built elsewhere
+            # changes answers (MEASUREMENTS.md#a-gpu-cache-built-on-a-software-adapter).
+            cache_dir = NO_FILE_CACHE
+            if self.backend_flag == "gpu":
+                cache = work / "cache-candidate"
+                cache.mkdir()
+                cache_dir = str(cache)
             script = work / "generate.py"
             script.write_text(_LITERTLM_GENERATE_SCRIPT, encoding="utf-8")
             results = work / "generations.jsonl"
@@ -1462,6 +1465,12 @@ def audio_spec(clips: Sequence[Mapping[str, str]] | None) -> dict[str, Any]:
         "audio": [{"path": str(c["path"]), "sha256": str(c["sha256"])} for c in clips],
         "audio_backend": AUDIO_BACKEND,
     }
+
+
+# What a CPU engine verify opens is given as its cache: none written anywhere. The runtime's
+# default writes an XNNPACK cache file beside the model; the decision path has opened its
+# engines this way since it was written (`decision_scripts`).
+NO_FILE_CACHE = ":nocache"
 
 
 def runtime_engine_spec(backend: str, thread_count: int | None = None) -> dict[str, Any]:
@@ -3316,15 +3325,12 @@ def main(spec_path):
         write_report(None)
 
     with Path(spec["out"]).open("w", encoding="utf-8") as out:
-        # The parent sends a cache directory private to this run on either backend
-        # (`LiteRtLmBackend.generate`). `cache_dir=""` is what the CLI passes on its
-        # default `--cache` (`cache_dir_value_from_cache_mode`, common.py, maps both
-        # `None` and "disk" to it), and `Engine.__init__` reaches
-        # `litert_lm_engine_settings_set_cache_dir` only when `cache_dir is not None`
-        # (engine.py:149-151 at v0.17.1 and v0.18.0); on the CPU that default left a
-        # cache of about 1 GB beside the model. A GPU cache is private for another
-        # reason: MEASUREMENTS.md#a-gpu-cache-built-on-a-software-adapter records a
-        # default cache written on llvmpipe being read on NVIDIA and changing the answer.
+        # The parent sends `:nocache` for a CPU run and a cache directory private to the
+        # run for a GPU one (`LiteRtLmBackend.generate`), never the CLI's default
+        # `cache_dir=""`, which on the CPU left an XNNPACK cache file beside the model.
+        # A GPU cache is private for another reason:
+        # MEASUREMENTS.md#a-gpu-cache-built-on-a-software-adapter records a default cache
+        # written on llvmpipe being read on NVIDIA and changing the answer.
         if spec.get("engine_per_prompt"):
             # An Engine per prompt, each closed before the next opens: for a
             # model whose state a session on a shared Engine does not reset

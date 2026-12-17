@@ -3109,7 +3109,9 @@ def hub_snapshot_path(repo: str, commit: str) -> str:
         or os.environ.get("HUGGINGFACE_HUB_CACHE")
         or os.path.join(home, "hub")
     )
-    return os.path.join(cache, "models--" + repo.replace("/", "--"), "snapshots", commit)
+    return os.path.join(
+        os.path.expanduser(cache), "models--" + repo.replace("/", "--"), "snapshots", commit
+    )
 
 
 def identify(model: str) -> ModelRules | None:

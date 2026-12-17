@@ -1589,6 +1589,15 @@ def test_a_table_read_alike_by_both_but_laid_out_otherwise_fails(tmp_path, looku
             "DefaultCPUAllocator: can't allocate memory",
             Outcome.UNCHECKED,
         ),
+        # The same, with a shutdown warning printed after the marked line.
+        (
+            1,
+            "litetune-base-refused: the readback rules refused the model: RuntimeError: "
+            "DefaultCPUAllocator: can't allocate memory\n"
+            "resource_tracker: There appear to be 1 leaked semaphore objects\n"
+            "  warnings.warn('resource_tracker: ...')",
+            Outcome.UNCHECKED,
+        ),
     ],
 )
 def test_a_base_export_that_ends_on_the_machine_is_unchecked_and_a_refusal_failed(
@@ -1602,3 +1611,14 @@ def test_a_base_export_that_ends_on_the_machine_is_unchecked_and_a_refusal_faile
 
     assert result.checks.outcome is outcome, result.checks.as_dict()
     assert result.artifact is None
+
+
+def test_a_base_never_written_is_not_said_to_be_rounded(tmp_path):
+    """The GPTQ attempt and the rounded one both refused: no base, so no rounded base."""
+    env = GptqBaseEnv(tmp_path)
+    env.base_always_fails = True
+
+    result = gptq_export(tmp_path, env)
+
+    assert result.artifact is None
+    assert not any("rounded to nearest, not computed" in t for t in result.limitations)

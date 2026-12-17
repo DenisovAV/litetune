@@ -5162,16 +5162,13 @@ def test_the_gpu_parent_creates_a_private_cache_and_threads_it_through_the_spec(
     assert seen[0][1] != seen[1][1]
 
 
-def test_the_cpu_parent_gives_the_engine_a_cache_of_its_own(monkeypatch, tmp_path):
-    """Not the CLI's default, which writes a cache of about 1 GB beside --model (audit 2):
-    a directory the run owns and removes, as the GPU's."""
+def test_the_cpu_parent_asks_the_engine_for_no_file_cache(monkeypatch, tmp_path):
+    """Not the CLI's default, which writes an XNNPACK cache file beside --model (audit 2)."""
     seen = []
 
     def fake_run(self, args, timeout=3600, **kwargs):
-        spec_path = Path(args[2])
-        spec = json.loads(spec_path.read_text(encoding="utf-8"))
-        cache = Path(spec["cache_dir"])
-        seen.append((spec_path.parent, cache, cache.is_dir()))
+        spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+        seen.append(spec["cache_dir"])
         Path(spec["out"]).write_text('{"index": 0, "text": "a"}\n', encoding="utf-8")
         return subprocess.CompletedProcess(args, 0, "", "")
 
@@ -5180,9 +5177,7 @@ def test_the_cpu_parent_gives_the_engine_a_cache_of_its_own(monkeypatch, tmp_pat
 
     _litertlm(tmp_path, backend_flag="cpu").generate(["one"])
 
-    ((work, cache, existed),) = seen
-    assert existed and cache == work / "cache-candidate"
-    assert not cache.exists()
+    assert seen == [":nocache"]
 
 
 def test_a_gpu_split_on_a_software_adapter_is_a_harness_failure_on_every_row(

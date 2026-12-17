@@ -921,7 +921,9 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     that a GPTQ step it ends exports nothing for the recipe, and --calibration-data's that
     --lora-slots reads it too, and what a base calibrates on without it, and int4 standing for
     dynamic_wi4b32_afp32, and that a VLA policy's int4 reads it, and --externalize-embedder's
-    saying the one-table rows were measured without it and what an int4 recipe does then."""
+    saying the one-table rows were measured without it and what an int4 recipe does then, and
+    --for-base's naming the record the adapter carries, and --lora-slots' taking a Hugging Face
+    cache snapshot directory."""
     expected = json.loads(
         (Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json").read_text()
     )

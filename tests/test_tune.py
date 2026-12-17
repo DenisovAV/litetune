@@ -7376,6 +7376,10 @@ def test_an_adapter_records_the_revision_it_was_trained_on_without_revision(requ
     }
     metrics = json.loads((request.output_dir / "metrics.json").read_text("utf-8"))
     assert metrics["base_model_revision"] == "c0ffee"
+    # The float32 reference is merged onto the commit the records name, not `main` again.
+    loads = [e for e in stub_log(stub_env) if e["event"] == "load"]
+    assert loads[-1]["kwargs"]["dtype"] == "float32"
+    assert loads[-1]["kwargs"]["revision"] == "c0ffee"
 
 
 def test_an_adapter_whose_base_resolved_to_no_revision_is_refused(request_for, stub_env):

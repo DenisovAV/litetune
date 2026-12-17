@@ -2875,11 +2875,13 @@ def main() -> int:
             del model
             if on_mps:
                 torch.mps.empty_cache()
+            # At the commit the training load resolved to and the records name: a Hub id
+            # loaded again by `main` could have moved since.
             base = AutoModelForCausalLM.from_pretrained(
                 spec["model"],
                 dtype=torch.float32,
                 attn_implementation=spec["attn_implementation"],
-                **from_kwargs
+                **{**from_kwargs, "revision": resolved_revision}
             )
             if frozen_before is not None:
                 # The merge is checked against the model it merges into: this float32

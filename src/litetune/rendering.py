@@ -234,8 +234,8 @@ def main():
     clips = spec.get("audio")
     engine_args = {"backend": cpu, "enable_benchmark": True}
     if spec.get("cache_dir") is not None:
-        # The probe's own directory, removed with it: the runtime's default on the CPU is a
-        # cache of about 1 GB beside the model.
+        # `:nocache` from the parent: the runtime's default on the CPU writes an XNNPACK
+        # cache file beside the model.
         engine_args["cache_dir"] = spec["cache_dir"]
     if spec.get("lora_file"):
         engine_args["lora_rank_config"] = litert_lm.LoraRankConfig(lora_rank=int(spec["lora_rank"]))
@@ -828,10 +828,9 @@ class RenderingProbe:
             out = work / "rows.json"
             found = work / "sections.json"
             spec_path = work / "spec.json"
-            cache = work / "cache"
-            cache.mkdir()
             extra: dict[str, Any] = {"sections_out": str(found)} if sections else {}
-            extra["cache_dir"] = str(cache)
+            # Always the CPU here: no file cache, which the default writes beside the model.
+            extra["cache_dir"] = ":nocache"
             spec_path.write_text(json.dumps({**spec, **extra, "out": str(out)}), encoding="utf-8")
             try:
                 proc = env.run(["python", str(script), str(spec_path)], timeout=self.timeout_s)

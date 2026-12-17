@@ -3773,6 +3773,9 @@ def _constrained_pass(
         {
             "available": True,
             "applicable": True,
+            # Whether every reply was live and one JSON value the schema accepts; `held`
+            # says what was observed either way.
+            "held_all": not failures,
             "held": (
                 "; ".join(failures)
                 if failures
