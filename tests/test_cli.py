@@ -3477,3 +3477,48 @@ def test_the_decision_summary_puts_a_resolved_cost_under_the_status():
     lines = summarise_decision({"status": "passed", "limitations": ["a note", loud]})
     assert lines[:2] == ["status: passed", f"  ⚠ {loud}"]
     assert "  note: a note" in lines and f"  note: {loud}" not in lines
+
+
+@pytest.mark.parametrize(("trained", "expected"), [("passed", 4), ("failed", 1)])
+def test_a_tune_report_that_cannot_be_written_still_shows_the_training_outcome(
+    monkeypatch, tmp_path, capsys, trained, expected
+):
+    """Codex 2026-12-17: writing tune.json failed after training, and the result was never
+    printed. The outcome is printed; the unwritten report is could-not-check beside it, and a
+    run that failed still exits 1."""
+    import json as json_module
+
+    from litetune import cli
+    from litetune.checks import Check, CheckSet
+    from litetune.tune import TuneResult
+
+    def fake_run_tune(request, events=None):
+        checks = CheckSet(name="train")
+        made = Check.passed if trained == "passed" else Check.failed
+        checks.add(made("training run", "faked"))
+        return TuneResult(request=request, checks=checks, run_id="r")
+
+    def no_space(result, path=None):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(cli, "run_tune", fake_run_tune)
+    monkeypatch.setattr(cli, "write_report", no_space)
+    code = main(
+        [
+            "tune",
+            "--model",
+            "m",
+            "--data",
+            str(tmp_path / "d.jsonl"),
+            "--output-dir",
+            str(tmp_path / "run"),
+            "--json",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    report = json_module.loads(captured.out)
+    assert report["outcome"] == trained
+    assert any("tune.json could not be written" in text for text in report["limitations"])
+    assert "No space left on device" in captured.err
+    assert code == expected

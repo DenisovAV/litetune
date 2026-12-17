@@ -2255,11 +2255,22 @@ def _tune(args: argparse.Namespace) -> int:
         **given,
     )
     result = run_tune(request, events=events)
+    unwritten: str | None = None
     if result.run_id is not None and not result.refused_over_another_run:
         # Refused the directory (`run_id` None), or stopped before training in
         # one another run wrote into, the report is printed, not written there.
-        report = write_report(result)
-        events.artifact(str(report), name="tune.json")
+        try:
+            report = write_report(result)
+            events.artifact(str(report), name="tune.json")
+        except (OSError, ValueError) as exc:
+            # The training's own outcome is still printed below; the report that
+            # could not be written is a fault of the harness, said beside it.
+            logger.exception("could not write tune.json into %s", request.output_dir)
+            unwritten = (
+                f"tune.json could not be written into {request.output_dir} "
+                f"({type(exc).__name__}: {exc}); this output is the run's only report"
+            )
+            result.limitation(unwritten)
     # As `write_report` writes it: a NaN or infinite number as a string.
     delivered = _report(
         jsonfile.finite(result.as_dict()), lambda: summarise_tune(result), args.json
@@ -2268,6 +2279,10 @@ def _tune(args: argparse.Namespace) -> int:
         # The report is the deliverable when `--json` is on, and a run whose
         # result could not be written has not been reported.
         return EXIT_CODES[Status.ERROR]
+    if unwritten is not None:
+        print(f"litetune: {unwritten}", file=sys.stderr)
+        # Could not check, unless training itself measured a failure (`worst`).
+        return OUTCOME_EXIT_CODES[worst((result.outcome, Outcome.UNCHECKED))]
     return OUTCOME_EXIT_CODES[result.outcome]
 
 

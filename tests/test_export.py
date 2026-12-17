@@ -5104,3 +5104,32 @@ def test_nothing_is_moved_into_a_recipe_folder_that_is_not_a_real_folder(
     assert list(elsewhere.iterdir()) == []
     if kind == "file":
         assert held.read_text(encoding="utf-8") == "a file where the recipe folder goes"
+
+
+def test_a_recipe_stopped_part_way_keeps_its_files_after_another_recipe_settles(
+    toolchain, request_for, monkeypatch
+):
+    """Codex 2026-12-17: the second recipe's settle cleared the first one's pending digests,
+    and the next run refused the first recipe's own file."""
+    from litetune import owned as owned_module
+
+    recipes = ("weight_only_wi8_afp32", "dynamic_wi8_afp32")
+    real = owned_module.OwnedRecord.settle
+
+    def stop_the_first_recipe(self, files, *, replace_all):
+        if any(name.startswith("weight_only_wi8_afp32/") for name in files):
+            raise OSError("the record could not be written")
+        return real(self, files, replace_all=replace_all)
+
+    monkeypatch.setattr(owned_module.OwnedRecord, "settle", stop_the_first_recipe)
+    first = run_export(request_for(recipes))
+    monkeypatch.undo()
+    by_recipe = {e.recipe: e for e in first.exports}
+    assert by_recipe["weight_only_wi8_afp32"].check.outcome is not Outcome.PASSED
+    assert by_recipe["dynamic_wi8_afp32"].check.outcome is Outcome.PASSED
+    held = request_for(recipes).output_dir / "weight_only_wi8_afp32" / "model.litertlm"
+    assert held.is_file(), "moved in before the stop"
+
+    again = run_export(request_for(("weight_only_wi8_afp32",)))
+
+    assert again.outcome is Outcome.PASSED, [e.check.detail for e in again.exports]

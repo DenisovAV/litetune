@@ -426,11 +426,19 @@ class OwnedRecord:
         self.write()
 
     def settle(self, files: Mapping[str, str], *, replace_all: bool) -> None:
-        """Make `files` recorded: the whole set (`replace_all`), or added to what is there.
-        Clears `pending`."""
+        """Make `files` recorded: the whole set (`replace_all`), clearing every pending
+        digest; or added to what is there, clearing only the pending digests of `files`.
+
+        One install settles its own entries and no other's: `convert` installs each
+        recipe on its own, and a recipe stopped part way keeps its pending digests,
+        so its files stay owned until it runs again, after another recipe settled."""
         self._check(files)
-        self.files = dict(files) if replace_all else {**self.files, **files}
-        self.pending = {}
+        if replace_all:
+            self.files = dict(files)
+            self.pending = {}
+        else:
+            self.files = {**self.files, **files}
+            self.pending = {k: d for k, d in self.pending.items() if k not in files}
         self.write()
 
     def _check(self, entries: Iterable[str]) -> None:

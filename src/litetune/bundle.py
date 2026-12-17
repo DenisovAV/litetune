@@ -1032,9 +1032,82 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
     request.output_dir.mkdir(parents=True, exist_ok=True)
     recording = _LEDGER.set((ledger, request.output_dir))
     try:
-        return _build(request, result, ledger, events)
+        try:
+            return _build(request, result, ledger, events)
+        except OSError as exc:
+            # A write that failed after members may already have been replaced: the
+            # folder must not keep the previous build's report, which would describe
+            # bytes no longer there (`_written_part_way`).
+            return _written_part_way(request, result, ledger, events, exc)
     finally:
         _LEDGER.reset(recording)
+
+
+# The check a build that stopped writing part way records, so its status is
+# `failed_harness`: litetune could not assemble the bundle.
+WRITTEN_CHECK = "bundle written"
+
+
+def _written_part_way(
+    request: BundleRequest,
+    result: BundleResult,
+    ledger: owned.OwnedRecord,
+    events: EventStream,
+    exc: OSError,
+) -> BundleResult:
+    """End a build whose writing failed: an honest report in place of the previous one,
+    and a record of what of the bundle's own is on disk now, so a rebuild can run.
+
+    The report says the build failed, names the error and lists the members that were
+    written before it. When it cannot be written either, a `report.json` that is the
+    bundle's own (by its record) is removed rather than left to describe another build.
+    """
+    logger.exception("writing the bundle into %s failed part way", request.output_dir)
+    written = Check.unchecked(
+        WRITTEN_CHECK,
+        f"writing the bundle into {request.output_dir} failed part way "
+        f"({type(exc).__name__}: {exc}); the members listed were written before it, and "
+        "anything else there is the previous bundle's or nothing. Fix the cause and bundle "
+        "again",
+        observed={"output_dir": str(request.output_dir), "error": str(exc)},
+    )
+    result.checks.add(written)
+    events.check(written)
+    report_path = request.output_dir / REPORT_NAME
+    result.members = [m for m in result.members if m.name != REPORT_NAME]
+    try:
+        _write_member(
+            report_path, json.dumps(_sorted_keys(result.as_dict()), indent=2, default=str)
+        )
+        result.report_path = report_path
+        result.members.append(_member(REPORT_NAME, report_path))
+    except OSError:
+        logger.exception("could not write the failure report to %s", report_path)
+        try:
+            if ledger.owns(REPORT_NAME):
+                report_path.unlink()
+        except OSError:
+            logger.exception("could not remove the previous report %s", report_path)
+    # What of the bundle's own is on disk now: this build's members with the bytes it
+    # wrote, and the previous build's files it did not get to, each still owned.
+    this_build = {m.name: m.content_sha256.split(":", 1)[-1] for m in result.members}
+    on_disk = {
+        name: owned.sha256_of(request.output_dir / name)
+        for name in sorted(ledger.names | set(this_build))
+        if ledger.owns(name, this_build)
+    }
+    try:
+        ledger.settle(on_disk, replace_all=True)
+    except OSError:
+        logger.exception("could not record the bundle's files in %s", request.output_dir)
+    events.stage_finished(
+        result.status.value,
+        complete=False,
+        members=len(result.members),
+        missing_measurements=len(result.missing_measurements),
+        verified=False,
+    )
+    return result
 
 
 def _build(

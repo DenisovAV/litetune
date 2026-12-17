@@ -44,6 +44,8 @@ Newest first. Full notes for each release are on
 - `bundle` replaces or removes only files its own `.litetune-bundle-run` records with those bytes, and refuses anything else at a name it writes (#TBD).
 - `convert litertlm` exports each recipe into a staging folder and moves its files in only over its own recorded ones (#TBD).
 - `bundle` refuses a `--model`, `--adapter` or `--declarations` inside `--output-dir`, and a rebuild stopped part way can run again in place (#TBD).
+- `bundle` whose writing fails part way replaces the previous `report.json` with one that says so (`failed_harness`, exit 4) and records what is on disk, so it can run again (#TBD).
+- `tune` prints its outcome when `tune.json` cannot be written, and exits 4 for that unless training failed (#TBD).
 - `convert litertlm` never edits the checkpoint: a stale `vocab_file` is repaired in a linked copy (#TBD).
 - `convert litertlm` keeps a file it did not write at a composed template's or refused bundle's name (#TBD).
 

@@ -789,3 +789,27 @@ def test_a_file_a_stopped_run_moved_in_is_the_earlier_runs_to_keep(tmp_path, mon
 
     assert set(again.previous) == {"a.txt"}
     assert again.actual() == {"a.txt": sha256_of(folder.root / "a.txt")}
+
+
+def test_a_write_is_flushed_to_disk_before_it_is_renamed_into_place(tmp_path, monkeypatch):
+    calls: list[tuple[str, object]] = []
+    real_fsync, real_replace = owned.os.fsync, owned.os.replace
+
+    def fsync(fd):
+        # The file behind the descriptor: the temporary one, still at its own name.
+        temporaries = [p for p in tmp_path.iterdir() if p.name.startswith(".litetune-")]
+        calls.append(("fsync", owned.os.fstat(fd).st_ino == temporaries[0].stat().st_ino))
+        real_fsync(fd)
+
+    def replace(source, target):
+        calls.append(("replace", Path(source).name))
+        real_replace(source, target)
+
+    monkeypatch.setattr(owned.os, "fsync", fsync)
+    monkeypatch.setattr(owned.os, "replace", replace)
+    OWNED["write_owned"](tmp_path, tmp_path / "f.txt", b"bytes")
+
+    assert [kind for kind, _ in calls] == ["fsync", "replace"]
+    assert calls[0][1] is True, "the temporary file is the one flushed"
+    assert calls[1][1].startswith(".litetune-"), "the temporary file, not the destination"
+    assert (tmp_path / "f.txt").read_bytes() == b"bytes"

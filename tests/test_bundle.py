@@ -1810,11 +1810,12 @@ def test_a_rebuild_stopped_after_one_replacement_runs_again_in_place(
         if Path(dst).name != ".litetune-bundle-run":
             calls.append(dst)
             if len(calls) > 1:
-                raise OSError("power cut")
+                # A stop, not an error the build could report: a kill, a power cut.
+                raise KeyboardInterrupt("power cut")
         return real(src, dst)
 
     monkeypatch.setattr(bundle_module.os, "replace", stop_after_one)
-    with pytest.raises(OSError, match="power cut"):
+    with pytest.raises(KeyboardInterrupt, match="power cut"):
         build_bundle(request_for(output_dir=out, contract=a_contract(notes=("second",))))
     monkeypatch.setattr(bundle_module.os, "replace", real)
     assert Path(calls[0]).name == model_file.name
@@ -1828,3 +1829,69 @@ def test_a_rebuild_stopped_after_one_replacement_runs_again_in_place(
     assert (out / model_file.name).read_bytes() == b"\1" * 4096
     record = json.loads((out / ".litetune-bundle-run").read_text(encoding="utf-8"))
     assert "pending" not in record
+
+
+def test_a_rebuild_that_fails_writing_the_manifest_leaves_an_honest_report(
+    tmp_path, request_for, monkeypatch, model_file
+):
+    """Codex 2026-12-17: members were replaced, the manifest write failed, and the previous
+    build's report stayed beside them saying that build had passed."""
+    import litetune.bundle as bundle_module
+
+    out = tmp_path / "bundle"
+    first = build_bundle(request_for(output_dir=out, contract=a_contract(notes=("first",))))
+    assert json.loads((out / "report.json").read_text(encoding="utf-8"))["complete"]
+    model_file.write_bytes(b"\2" * 4096)
+    real = bundle_module._write_member
+
+    def no_space_for_the_manifest(destination, text):
+        if destination.name == "manifest.json":
+            raise OSError(28, "No space left on device")
+        return real(destination, text)
+
+    monkeypatch.setattr(bundle_module, "_write_member", no_space_for_the_manifest)
+    result = build_bundle(request_for(output_dir=out, contract=a_contract(notes=("second",))))
+    monkeypatch.undo()
+
+    assert result.status.value == "failed_harness"
+    assert check_named(result, "bundle written").outcome is Outcome.UNCHECKED
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    assert report["status"] == "failed_harness" and not report["complete"]
+    assert "No space left on device" in json.dumps(report["checks"])
+    names = {m["name"] for m in report["members"]}
+    assert model_file.name in names and "manifest.json" not in names
+    record = json.loads((out / ".litetune-bundle-run").read_text(encoding="utf-8"))
+    assert "pending" not in record
+    assert record["files"][model_file.name] == hashlib.sha256(b"\2" * 4096).hexdigest()
+    assert first.status.value != "failed_harness"
+
+    again = build_bundle(request_for(output_dir=out, contract=a_contract(notes=("second",))))
+
+    assert again.complete
+    assert json.loads((out / "report.json").read_text(encoding="utf-8"))["complete"]
+
+
+def test_a_failed_rebuild_that_cannot_write_its_report_removes_the_previous_one(
+    tmp_path, request_for, monkeypatch, model_file
+):
+    import litetune.bundle as bundle_module
+
+    out = tmp_path / "bundle"
+    build_bundle(request_for(output_dir=out))
+    model_file.write_bytes(b"\3" * 4096)
+    real = bundle_module._write_member
+
+    def no_space(destination, text):
+        if destination.name in ("manifest.json", "report.json"):
+            raise OSError(28, "No space left on device")
+        return real(destination, text)
+
+    monkeypatch.setattr(bundle_module, "_write_member", no_space)
+    result = build_bundle(request_for(output_dir=out))
+    monkeypatch.undo()
+
+    assert result.status.value == "failed_harness"
+    assert not (out / "report.json").exists()
+    record = json.loads((out / ".litetune-bundle-run").read_text(encoding="utf-8"))
+    assert "report.json" not in record["files"] and "pending" not in record
+    assert build_bundle(request_for(output_dir=out)).complete
