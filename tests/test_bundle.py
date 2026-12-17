@@ -762,7 +762,7 @@ def test_a_record_that_is_not_one_is_refused(tmp_path, request_for):
     out.mkdir()
     (out / ".litetune-bundle-run").write_text("{not json", encoding="utf-8")
 
-    with pytest.raises(BundleError, match="cannot be read as a bundle's record"):
+    with pytest.raises(BundleError, match="cannot be read as a record"):
         build_bundle(request_for(output_dir=out))
 
 
@@ -1743,17 +1743,88 @@ def test_a_record_of_another_schema_is_refused(tmp_path, request_for):
     record = {"schema": "someone.else/1", "files": {}}
     (out / ".litetune-bundle-run").write_text(json.dumps(record), encoding="utf-8")
 
-    with pytest.raises(BundleError, match="cannot be read as a bundle's record"):
+    with pytest.raises(BundleError, match="cannot be read as a record"):
         build_bundle(request_for(output_dir=out))
 
 
 def test_a_previous_file_changed_after_the_check_is_left_not_removed(tmp_path):
-    from litetune.bundle import _remove_previous
+    from litetune.bundle import OWNED_MARKER, _remove_previous
+    from litetune.owned_write import OwnedRecord
 
     out = tmp_path / "bundle"
     out.mkdir()
     (out / "old.litertlm").write_text("edited after the check", encoding="utf-8")
     recorded = {"old.litertlm": hashlib.sha256(b"what was written").hexdigest()}
+    ledger = OwnedRecord(out, OWNED_MARKER)
+    ledger.settle(recorded, replace_all=True)
 
-    assert _remove_previous(out, recorded, set()) == ["old.litertlm"]
+    assert _remove_previous(out, ledger, set()) == ["old.litertlm"]
     assert (out / "old.litertlm").read_text(encoding="utf-8") == "edited after the check"
+
+
+# Codex 2026-12-17: an input inside --output-dir, and a rebuild that stopped part way.
+
+
+@pytest.mark.parametrize("which", ["adapter", "declarations", "model folder", "model file"])
+def test_an_input_inside_the_output_folder_is_refused_and_kept(
+    tmp_path, request_for, model_file, which
+):
+    checkpoint = tmp_path / "ckpt"
+    checkpoint.mkdir()
+    (checkpoint / "weights.bin").write_bytes(b"w")
+    lora = tmp_path / "lora"
+    lora.mkdir()
+    (lora / "adapter.bin").write_bytes(b"a")
+    out = tmp_path / "bundle"
+    first = {"model": checkpoint} if which == "model folder" else {}
+    build_bundle(request_for(output_dir=out, adapter=lora, **first))
+    inside = {
+        "adapter": {"adapter": out / "adapter"},
+        "declarations": {"declarations": out / DECLARATIONS_NAME},
+        "model folder": {"model": out / "model"},
+        "model file": {"model": out / model_file.name},
+    }[which]
+    before = {p.relative_to(out).as_posix(): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+
+    with pytest.raises(BundleError, match="inside --output-dir"):
+        build_bundle(request_for(**{"output_dir": out, "adapter": lora, **first, **inside}))
+
+    after = {p.relative_to(out).as_posix(): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    assert after == before
+
+
+def test_a_rebuild_stopped_after_one_replacement_runs_again_in_place(
+    tmp_path, request_for, monkeypatch, model_file
+):
+    """The model is replaced with new bytes, then the run stops before the record names them."""
+    import litetune.bundle as bundle_module
+
+    out = tmp_path / "bundle"
+    build_bundle(request_for(output_dir=out, contract=a_contract(notes=("first",))))
+    model_file.write_bytes(b"\1" * 4096)
+    real = os.replace
+    calls = []
+
+    def stop_after_one(src, dst):
+        # The record's own writes go through too; members stop after the first.
+        if Path(dst).name != ".litetune-bundle-run":
+            calls.append(dst)
+            if len(calls) > 1:
+                raise OSError("power cut")
+        return real(src, dst)
+
+    monkeypatch.setattr(bundle_module.os, "replace", stop_after_one)
+    with pytest.raises(OSError, match="power cut"):
+        build_bundle(request_for(output_dir=out, contract=a_contract(notes=("second",))))
+    monkeypatch.setattr(bundle_module.os, "replace", real)
+    assert Path(calls[0]).name == model_file.name
+    assert (out / model_file.name).read_bytes() == b"\1" * 4096, "replaced, not yet recorded"
+
+    result = build_bundle(request_for(output_dir=out, contract=a_contract(notes=("second",))))
+
+    assert result.complete or result.members
+    contract = json.loads((out / CONTRACT_NAME).read_text(encoding="utf-8"))
+    assert "second" in contract["notes"]
+    assert (out / model_file.name).read_bytes() == b"\1" * 4096
+    record = json.loads((out / ".litetune-bundle-run").read_text(encoding="utf-8"))
+    assert "pending" not in record

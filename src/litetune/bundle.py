@@ -33,13 +33,14 @@ needs at the point they find out something is wrong.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
 import shutil
 import stat
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
@@ -632,6 +633,13 @@ def _replace_directory(source: Path, destination: Path, what: str) -> Path:
     previous = aside / "tree"
     try:
         shutil.copytree(source, staging)
+        _expect(
+            {
+                destination / path.relative_to(staging): path
+                for path in staging.rglob("*")
+                if path.is_file()
+            }
+        )
         moved_aside = False
         if destination.exists():
             destination.rename(previous)
@@ -664,7 +672,9 @@ def _replace_directory(source: Path, destination: Path, what: str) -> Path:
     return destination
 
 
-def _copy_model(source: Path, output_dir: Path) -> Path:
+def _copy_model(
+    source: Path, output_dir: Path, prepare: Callable[[Path], None] | None = None
+) -> Path:
     """Copy the artifact in, whether it is one `.litertlm` file or a checkpoint.
 
     The bundle owns its copy. A bundle that points at a path outside itself is
@@ -682,8 +692,16 @@ def _copy_model(source: Path, output_dir: Path) -> Path:
     # Copy first, then remove: the same invariant the directory branch above
     # spells out. Removing the recorded model before the copy meant a failure
     # partway -- a full disk, a source that vanished -- left the bundle without
-    # the old artifact and without the new one.
-    _copy_member(source, destination)
+    # the old artifact and without the new one. `prepare` changes the staged copy
+    # (a decision section) before it is put in place, so what is recorded as about
+    # to be there is what then is.
+
+    def write(staged: Path) -> None:
+        shutil.copyfile(source, staged)
+        if prepare is not None:
+            prepare(staged)
+
+    _replace_member(destination, write)
     return destination
 
 
@@ -695,7 +713,9 @@ def _replace_member(destination: Path, write: Any) -> None:
     `os.replace` swaps the directory entry and leaves whatever it pointed at
     alone. `write` fills the new file, created fresh beside the destination.
     """
-    handle, staging = tempfile.mkstemp(dir=destination.parent, prefix=f".{destination.name}.")
+    handle, staging = tempfile.mkstemp(
+        dir=destination.parent, prefix=f".{destination.name}.", suffix=destination.suffix
+    )
     os.close(handle)
     try:
         write(Path(staging))
@@ -704,6 +724,7 @@ def _replace_member(destination: Path, write: Any) -> None:
         mask = os.umask(0)
         os.umask(mask)
         os.chmod(staging, 0o666 & ~mask)
+        _expect({destination: Path(staging)})
         os.replace(staging, destination)
     except BaseException:
         Path(staging).unlink(missing_ok=True)
@@ -731,11 +752,33 @@ def _copy_member(source: Path, destination: Path) -> None:
 # What in --output-dir is the bundle's own
 # ---------------------------------------------------------------------------
 
-# The record of every file the last bundle in a folder wrote, with its sha256. The same
-# manifest shape `prepare` and `tune` keep (`litetune.owned-folder/1`); a later change gives
-# the three one implementation.
+# The record of every file the last bundle in a folder wrote, with its sha256, and of the
+# files a bundle was putting in place when it stopped (`owned_write.OwnedRecord`). The
+# manifest shape `prepare` and `tune` keep; a later change gives the three one implementation.
 OWNED_MARKER = ".litetune-bundle-run"
-OWNED_SCHEMA = "litetune.owned-folder/1"
+
+# The record of the build under way, for the functions that put a member in place: each
+# records its new digest as pending first (`_expect`).
+_LEDGER: contextvars.ContextVar[tuple[owned_write.OwnedRecord, Path] | None] = (
+    contextvars.ContextVar("bundle_ledger", default=None)
+)
+
+
+def _expect(files: Mapping[Path, Path]) -> None:
+    """Record each staged file's digest as pending for the destination it is about to
+    replace, when a build is recording (`_LEDGER`)."""
+    active = _LEDGER.get()
+    if active is None:
+        return
+    ledger, root = active
+    ledger.expect(
+        {
+            destination.absolute().relative_to(root.absolute()).as_posix(): (
+                owned_write.sha256_hex(staged)
+            )
+            for destination, staged in files.items()
+        }
+    )
 
 
 def _lstat_mode(path: Path) -> int | None:
@@ -743,48 +786,6 @@ def _lstat_mode(path: Path) -> int | None:
         return path.lstat().st_mode
     except FileNotFoundError:
         return None
-
-
-def _plain_relative(name: str) -> bool:
-    """A relative posix path with no `.`, `..` or empty part: one that stays in the folder."""
-    parts = name.split("/")
-    return bool(name) and not name.startswith("/") and all(p not in ("", ".", "..") for p in parts)
-
-
-def _sha256_hex(path: Path) -> str:
-    return hash_file(path).split(":", 1)[-1]
-
-
-def _owned_previous(output_dir: Path) -> dict[str, str]:
-    """The files the last bundle in `output_dir` recorded as its own, by relative path.
-
-    Read from `OWNED_MARKER` alone. `report.json` is never trusted for this: a report naming
-    `notes/draft.txt` used to remove `notes/` whole. A folder with no marker has no previous
-    bundle, and nothing in it is removed. A marker that is not a regular file, or does not
-    read as this schema with plain relative paths, is a refusal."""
-    marker = output_dir / OWNED_MARKER
-    mode = _lstat_mode(marker)
-    if mode is None:
-        return {}
-    if not stat.S_ISREG(mode):
-        raise BundleError(f"{marker} is not a regular file; move it away")
-    try:
-        recorded = json.loads(marker.read_text(encoding="utf-8"))
-        files = recorded["files"]
-        if recorded.get("schema") != OWNED_SCHEMA or not isinstance(files, dict):
-            raise ValueError("not a manifest of this schema")
-        previous = {str(k): str(v) for k, v in files.items()}
-    except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
-        raise BundleError(
-            f"{marker} cannot be read as a bundle's record ({exc}); move it away"
-        ) from exc
-    odd = [name for name in previous if not _plain_relative(name)]
-    if odd:
-        raise BundleError(
-            f"{marker} records {', '.join(sorted(odd)[:5])}, which is not a plain path inside "
-            "the folder; move it away"
-        )
-    return previous
 
 
 def _planned_names(request: BundleRequest) -> list[str]:
@@ -806,24 +807,12 @@ def _planned_names(request: BundleRequest) -> list[str]:
     return names
 
 
-def _foreign(output_dir: Path, previous: dict[str, str], names: list[str]) -> list[str]:
-    """Each name among `names` and `previous` at which something not this bundle's is found,
-    with what it is. Ours means: a regular file, not a link, reached through real folders,
-    recorded in `previous` with the bytes on disk. A folder the bundle replaces whole
-    (`model/`, `adapter/`) must hold nothing else, since replacing it removes what it holds."""
-
-    def owned(name: str) -> bool:
-        path = output_dir / name
-        mode = _lstat_mode(path)
-        return (
-            name in previous
-            and mode is not None
-            and stat.S_ISREG(mode)
-            and _sha256_hex(path) == previous[name]
-        )
-
+def _foreign(output_dir: Path, ledger: owned_write.OwnedRecord, names: list[str]) -> list[str]:
+    """Each name among `names` and the record's at which something not this bundle's is found,
+    with what it is (`OwnedRecord.owns`). A folder the bundle replaces whole (`model/`,
+    `adapter/`) must hold nothing else, since replacing it removes what it holds."""
     found: list[str] = []
-    for name in sorted(set(names) | set(previous)):
+    for name in sorted(set(names) | ledger.names):
         parts = name.split("/")
         blocked = False
         for depth in range(1, len(parts)):
@@ -831,15 +820,14 @@ def _foreign(output_dir: Path, previous: dict[str, str], names: list[str]) -> li
             mode = _lstat_mode(output_dir / ancestor)
             if mode is None or stat.S_ISDIR(mode):
                 continue
-            if not owned(ancestor):
+            if not ledger.owns(ancestor):
                 found.append(f"{ancestor} ({'a link' if stat.S_ISLNK(mode) else 'not a folder'})")
             blocked = True
             break
         if blocked:
             continue
-        path = output_dir / name
-        mode = _lstat_mode(path)
-        if mode is None or owned(name):
+        mode = _lstat_mode(output_dir / name)
+        if mode is None or ledger.owns(name):
             continue
         what = (
             "a link"
@@ -847,7 +835,7 @@ def _foreign(output_dir: Path, previous: dict[str, str], names: list[str]) -> li
             else "a folder"
             if stat.S_ISDIR(mode)
             else "not one this bundle recorded"
-            if name not in previous
+            if name not in ledger.names
             else "changed since this bundle wrote it"
         )
         found.append(f"{name} ({what})")
@@ -861,22 +849,51 @@ def _foreign(output_dir: Path, previous: dict[str, str], names: list[str]) -> li
             kind = _lstat_mode(path)
             if kind is not None and stat.S_ISDIR(kind):
                 continue
-            if not owned(name):
+            if not ledger.owns(name):
                 found.append(f"{name} ({'a link' if path.is_symlink() else 'not this bundle'})")
     return sorted(set(found))
 
 
-def _claim_output(request: BundleRequest) -> dict[str, str]:
-    """The previous bundle's files in --output-dir, after refusing a folder in which this one
-    would replace or remove anything that is not its own. Nothing is written before this."""
+def _inputs_inside(request: BundleRequest) -> list[str]:
+    """The inputs of this build that lie in --output-dir: the model, the adapter or the
+    declarations. A rebuild there replaces or removes the bundle's own files, and one of them
+    may be the very input it is reading."""
+    root = request.output_dir.resolve()
+    inside = []
+    for flag, source in (
+        ("--model", request.model),
+        ("--adapter", request.adapter),
+        ("--declarations", request.declarations),
+    ):
+        if source is None:
+            continue
+        resolved = source.resolve()
+        if resolved == root or root in resolved.parents:
+            inside.append(f"{flag} {source}")
+    return inside
+
+
+def _claim_output(request: BundleRequest) -> owned_write.OwnedRecord:
+    """The previous bundle's record in --output-dir, after refusing a folder in which this one
+    would replace or remove anything that is not its own, or that holds one of its inputs.
+    Nothing is written before this."""
     root = request.output_dir
     mode = _lstat_mode(root)
     if mode is not None and not stat.S_ISDIR(mode):
         raise BundleError(f"{root} exists and is not a folder; name a new or existing folder")
+    inside = _inputs_inside(request)
+    if inside:
+        raise BundleError(
+            f"{', '.join(inside)} lie(s) inside --output-dir {root}, which a rebuild there could "
+            "replace or remove while reading it; bundle into another folder"
+        )
+    try:
+        ledger = owned_write.OwnedRecord(root, OWNED_MARKER)
+    except owned_write.RecordRefused as exc:
+        raise BundleError(str(exc)) from exc
     if mode is None:
-        return {}
-    previous = _owned_previous(root)
-    found = _foreign(root, previous, _planned_names(request))
+        return ledger
+    found = _foreign(root, ledger, _planned_names(request))
     if found:
         more = f" and {len(found) - 5} more" if len(found) > 5 else ""
         raise BundleError(
@@ -884,20 +901,21 @@ def _claim_output(request: BundleRequest) -> dict[str, str]:
             f"file of its own, and {OWNED_MARKER} does not record them as a bundle's. Move them "
             "away, or name another --output-dir"
         )
-    return previous
+    return ledger
 
 
-def _remove_previous(output_dir: Path, previous: dict[str, str], kept: set[str]) -> list[str]:
-    """Remove the previous bundle's files this one did not write again, while each is still a
-    regular file with its recorded bytes, then the folders that leaves empty. Returns what
-    was left because it no longer was."""
+def _remove_previous(
+    output_dir: Path, ledger: owned_write.OwnedRecord, kept: set[str]
+) -> list[str]:
+    """Remove the previous bundle's files this one did not write again, while each is still
+    its own (`OwnedRecord.owns`), then the folders that leaves empty. Returns what was left
+    because it no longer was."""
     left: list[str] = []
-    for name in sorted(set(previous) - kept):
+    for name in sorted(ledger.names - kept):
         path = output_dir / name
-        mode = _lstat_mode(path)
-        if mode is None:
+        if _lstat_mode(path) is None:
             continue
-        if stat.S_ISREG(mode) and _sha256_hex(path) == previous[name]:
+        if ledger.owns(name):
             path.unlink()
             parent = path.parent
             while parent != output_dir and parent.is_dir() and not parent.is_symlink():
@@ -909,13 +927,6 @@ def _remove_previous(output_dir: Path, previous: dict[str, str], kept: set[str])
         else:
             left.append(name)
     return left
-
-
-def _record_owned(output_dir: Path, members: list[Member]) -> None:
-    """`OWNED_MARKER`: every member this bundle wrote, with its sha256."""
-    files = {m.name: m.content_sha256.split(":", 1)[-1] for m in members}
-    text = json.dumps({"schema": OWNED_SCHEMA, "files": dict(sorted(files.items()))}, indent=1)
-    owned_write.write_owned_file(output_dir / OWNED_MARKER, text, lambda _held: True)
 
 
 def _directory_members(name: str, directory: Path) -> list[Member]:
@@ -1015,12 +1026,25 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
 
     # Before anything is written: a folder holding, where this bundle writes or removes,
     # anything its own record does not name with those bytes is refused, naming the paths.
-    previous = _claim_output(request)
+    ledger = _claim_output(request)
     request.output_dir.mkdir(parents=True, exist_ok=True)
+    recording = _LEDGER.set((ledger, request.output_dir))
+    try:
+        return _build(request, result, ledger, events)
+    finally:
+        _LEDGER.reset(recording)
 
+
+def _build(
+    request: BundleRequest,
+    result: BundleResult,
+    ledger: owned_write.OwnedRecord,
+    events: EventStream,
+) -> BundleResult:
     # -- the model ---------------------------------------------------------
     copied: Path | None = None
     model_check: Check
+    decided: dict[str, tuple[Check | None, Check | None]] = {}
     if not request.model.exists():
         model_check = Check.failed(
             "model included",
@@ -1029,7 +1053,13 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
         )
     else:
         try:
-            copied = _copy_model(request.model, request.output_dir)
+            copied = _copy_model(
+                request.model,
+                request.output_dir,
+                prepare=_section_preparer(request, events, decided)
+                if request.decision is not None and request.model.is_file()
+                else None,
+            )
         except (OSError, shutil.Error) as exc:
             logger.exception("could not copy the model into %s", request.output_dir)
             model_check = Check.failed(
@@ -1048,12 +1078,11 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
     section_check: Check | None = None
     withheld: Check | None = None
     if request.decision is not None:
-        section_check = _section_target(request, copied)
-        if section_check is None and copied is not None:
-            if request.status in SECTION_STATUSES:
-                section_check = _write_decision_section(request, copied, events)
-            else:
-                section_check, withheld = _withhold_decision_section(request, copied, events)
+        if "model" in decided:
+            # Decided on the staged copy, before it was put in place (`_section_preparer`).
+            section_check, withheld = decided["model"]
+        else:
+            section_check = _section_target(request, copied)
     if copied is not None:
         members = (
             _directory_members(MODEL_DIR_NAME, copied)
@@ -1236,7 +1265,7 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
     # The previous bundle's files this one did not write again: removed while they are its
     # own, never by a name `report.json` gives.
     left = _remove_previous(
-        request.output_dir, previous, {m.name for m in result.members} | {REPORT_NAME}
+        request.output_dir, ledger, {m.name for m in result.members} | {REPORT_NAME}
     )
     if left:
         result.limitation(
@@ -1251,7 +1280,9 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
     # result so the caller can still identify it.
     result.members.append(_member(REPORT_NAME, report_path))
     events.artifact(str(report_path), name=REPORT_NAME)
-    _record_owned(request.output_dir, result.members)
+    ledger.settle(
+        {m.name: m.content_sha256.split(":", 1)[-1] for m in result.members}, replace_all=True
+    )
 
     events.stage_finished(
         result.status.value,
@@ -1261,6 +1292,28 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
         verified=False,
     )
     return result
+
+
+def _section_preparer(
+    request: BundleRequest,
+    events: EventStream,
+    decided: dict[str, tuple[Check | None, Check | None]],
+) -> Callable[[Path], None]:
+    """What a decision model's staged copy gets before it is put in place: its section
+    written, or any earlier one taken out, by verify's status; the checks go into
+    `decided["model"]`."""
+
+    def prepare(staged: Path) -> None:
+        section_check = _section_target(request, staged)
+        withheld = None
+        if section_check is None:
+            if request.status in SECTION_STATUSES:
+                section_check = _write_decision_section(request, staged, events)
+            else:
+                section_check, withheld = _withhold_decision_section(request, staged, events)
+        decided["model"] = (section_check, withheld)
+
+    return prepare
 
 
 def _section_target(request: BundleRequest, copied: Path | None) -> Check | None:
