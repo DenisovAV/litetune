@@ -1154,6 +1154,5 @@ def test_a_whole_opening_in_the_middle_of_a_line_is_not_a_rendered_turn(marker):
 def test_every_role_a_template_writes_opens_a_rendered_turn(family, messages, opening):
     rendered = _rendered_by(family, "", messages)
     assert opening in rendered, rendered
-    # Each turn of it on its own reads as rendered.
-    turn = opening + rendered.split(opening, 1)[1]
-    assert rendered_markers(turn), turn
+    # That opening on its own reads as a rendered turn.
+    assert rendered_markers(opening + "x"), opening
