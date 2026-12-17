@@ -431,31 +431,13 @@ def test_the_checkpoint_config_is_exported(tmp_path):
     assert vla_convert.config_refusal(CONFIG, "convert litertlm") is None
 
 
-def test_convert_onnx_says_precisely_what_is_missing_for_groot():
-    said = vla_convert.config_refusal(CONFIG, "convert onnx")
-    assert said == vla_groot.ONNX_REFUSAL
-    for part in ("convert litertlm", "per-graph parity", "2 GB", "external data"):
-        assert part in said
-
-
-def test_the_cli_refuses_convert_onnx_of_a_groot_policy(tmp_path, run):
-    model = policy_dir(tmp_path / "policy")
-    out = tmp_path / "out"
-    code = cli.main(
-        [
-            "convert",
-            "onnx",
-            "--model",
-            str(model),
-            "--output-dir",
-            str(out),
-            "--recipe",
-            "fp32",
-            "--json",
-        ]
-    )
-    assert code != 0
-    assert run.calls == []
+@pytest.mark.parametrize(
+    "over",
+    [{}, {"use_relative_actions": True}, {"use_peft": True}, {"input_features": {}}],
+)
+def test_convert_onnx_refuses_a_groot_policy_by_the_litert_paths_rules(over):
+    config = {**CONFIG, **over}
+    assert vla_convert.config_refusal(config, "convert onnx") == config_refusal(config)
 
 
 # ---------------------------------------------------------------------------

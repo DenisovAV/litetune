@@ -338,12 +338,11 @@ def config_refusal(config: Mapping[str, Any], command: str = "convert onnx") -> 
     command a refusal names: `convert onnx`, or `convert litertlm` (`vla_litert`)."""
     kind = config.get("type")
     if kind == "groot":
-        # GR00T N1.7 is exported by `convert litertlm` only, by its own rules (`vla_groot`).
+        # GR00T N1.7 is exported by its own rules, the same for both formats (`vla_groot`,
+        # `vla_groot_onnx`).
         from litetune import vla_groot
 
-        if command == "convert litertlm":
-            return vla_groot.config_refusal(config)
-        return vla_groot.ONNX_REFUSAL
+        return vla_groot.config_refusal(config)
     if kind not in POLICY_TYPES:
         return f"the policy's config.json says type {kind!r}; {command} exports {POLICY_TYPES}"
     width = config.get("tokenizer_max_length")

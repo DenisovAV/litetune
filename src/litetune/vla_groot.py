@@ -112,15 +112,6 @@ FOLDER_CHECK: Final = vl.FOLDER_CHECK
 PUBLISH_CHECK: Final = vl.PUBLISH_CHECK
 MODEL_PHASES: Final = frozenset({"patch", "export", "quantize", "compile", "parity", "interface"})
 
-# What `convert onnx` says of a GR00T policy (`vla_convert.config_refusal`).
-ONNX_REFUSAL: Final = (
-    "convert onnx does not export GR00T N1.7 yet: its graphs are the LiteRT path's four (embed, "
-    "vision, language model, action head, `convert litertlm`), and the ONNX side has no "
-    "exporter for them, no per-graph parity, no quantization recipe for them and no verify "
-    "runner that chains them; the action head alone is 4.6 GB in float32, over protobuf's 2 GB, "
-    "so it would need external data"
-)
-
 
 class GrootLitertConvertError(VlaError):
     """A GR00T `convert litertlm` request that cannot be run as asked; said before anything runs."""
