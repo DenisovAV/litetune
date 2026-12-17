@@ -71,11 +71,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from litetune import devices, envs
+from litetune import devices, envs, jsonfile, owned
 from litetune._version import __version__
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.events import EventStream
 from litetune.exits import read_returncode
+from litetune.owned import OWNED
 from litetune.tune import (
     _GPU_FAILURE_RE,
     DEVICE_CHECK,
@@ -858,6 +859,9 @@ class VlaTuneResult:
     returncode: int | None = None
     seconds: float | None = None
     stderr: str = ""
+    # The id the output directory was claimed under (`owned.claim`); `None` for a
+    # result no run made, whose report is written nowhere in that directory.
+    run_id: str | None = None
     stdout_tail: str = ""
     limitations: list[str] = field(default_factory=list)
 
@@ -916,10 +920,9 @@ class VlaTuneResult:
 
 def write_report(result: VlaTuneResult, path: Path | None = None) -> Path:
     """`tune.json`, written for a run that did not finish too."""
-    target = path or result.request.output_dir / "tune.json"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(result.as_dict(), indent=2, default=str), encoding="utf-8")
-    return target
+    # A NaN or infinite number, which `json.dumps` writes as no JSON, as a string.
+    text = jsonfile.dumps(result.as_dict(), indent=2, default=str).encode("utf-8")
+    return owned.write_report(result.request.output_dir, WRITTEN_NAMES, result.run_id, text, path)
 
 
 def summarise(result: VlaTuneResult) -> list[str]:
@@ -1038,16 +1041,8 @@ def _read_request(request: VlaTuneRequest) -> tuple[VlaSplit, int]:
                 f"trains {POLICY_TYPE!r} and {GROOT!r}"
             )
     # `read_split` has refused a split without the digests tune re-checks (`_check_digests`).
-    for existing, what in (
-        (request.run_dir, "LeRobot's run directory"),
-        (request.policy_dir, "the policy directory"),
-    ):
-        if existing.exists():
-            raise VlaTuneError(
-                f"{existing} exists ({what} of an earlier run); LeRobot does not train into an "
-                "existing run directory and litetune does not overwrite a policy. Give another "
-                "--output-dir, or remove it"
-            )
+    # An earlier run's run directory and policy, which the record vouches for
+    # (`owned.claim`), are replaced before this run writes (`_run`).
     return split, train_frames
 
 
@@ -1118,6 +1113,8 @@ def _policy_problem(
 def _discard(partial: Path) -> str | None:
     """Remove a policy directory that did not pass; what is left behind, said, if it cannot be."""
     try:
+        # Never through a link: it is this run's own directory or nothing.
+        OWNED["check_owned"](partial.parent, partial)
         shutil.rmtree(partial)
     except OSError as exc:
         logger.exception("could not remove the unchecked policy directory %s", partial)
@@ -1144,7 +1141,45 @@ def _last_logged_step(log: Path) -> str:
     return f"LeRobot had logged step {steps[-1]} (its {log.name})"
 
 
+# What a VLA run writes at the top of its output directory (`owned`).
+WRITTEN_NAMES = (
+    RUN_DIR_NAME,
+    POLICY_DIR_NAME,
+    PARTIAL_PREFIX + "*",
+    SCRIPT_NAME,
+    SPEC_NAME,
+    RESULT_NAME,
+    TRAIN_LOG_NAME,
+    RECORD_NAME,
+    "tune.json",
+)
+
+
 def run_vla_tune(request: VlaTuneRequest, events: EventStream | None = None) -> VlaTuneResult:
+    """`_run_vla_tune` in an output directory it claimed (`owned.claim`): one it may not
+    write into is refused before anything is read, and what the run wrote is recorded as
+    it ends."""
+    run_id, why = owned.claim(request.output_dir, WRITTEN_NAMES)
+    if why is not None or run_id is None:
+        raise VlaTuneError(f"training was not attempted: {why}")
+    result = _run_vla_tune(request, events, run_id)
+    result.run_id = run_id
+    out = request.output_dir
+    if os.path.isfile(out / owned.MARKER):
+        try:
+            owned.record_outputs(out, WRITTEN_NAMES)
+        except (OSError, ValueError) as exc:
+            logger.exception("could not record what the run wrote into %s", out)
+            result.limitation(
+                f"what this run wrote into {out} could not be recorded in {owned.MARKER} "
+                f"({type(exc).__name__}: {exc}); the next run there refuses what is unrecorded"
+            )
+    return result
+
+
+def _run_vla_tune(
+    request: VlaTuneRequest, events: EventStream | None, run_id: str
+) -> VlaTuneResult:
     """Fine-tune inside `request.env`. A refused request raises `VlaTuneError`; everything
     that happens once the environment is involved is a check in the result.
 
@@ -1155,7 +1190,7 @@ def run_vla_tune(request: VlaTuneRequest, events: EventStream | None = None) -> 
     partial = request.output_dir / f"{PARTIAL_PREFIX}{os.getpid()}"
     result: VlaTuneResult | None = None
     try:
-        result = _run(request, events, partial)
+        result = _run(request, events, partial, run_id)
         return result
     finally:
         if partial.exists():
@@ -1164,7 +1199,9 @@ def run_vla_tune(request: VlaTuneRequest, events: EventStream | None = None) -> 
                 result.limitation(left)
 
 
-def _run(request: VlaTuneRequest, events: EventStream | None, partial: Path) -> VlaTuneResult:
+def _run(
+    request: VlaTuneRequest, events: EventStream | None, partial: Path, run_id: str
+) -> VlaTuneResult:
     envs.forget_reported_drops()
     events = events or EventStream(echo_json=False)
 
@@ -1293,10 +1330,34 @@ def _run(request: VlaTuneRequest, events: EventStream | None, partial: Path) -> 
         )
 
     # -- run it ------------------------------------------------------------
+    # Through `owned` alone: no write follows a symlink there, and the
+    # directory's record lists what was written.
     workspace = request.output_dir
-    workspace.mkdir(parents=True, exist_ok=True)
+    OWNED["make_owned_dir"](workspace, workspace)
+    owned.write_marker(workspace, run_id)
+    # A rerun replaces what an earlier run recorded here: LeRobot does not
+    # train into an existing run directory, and a policy is not overwritten
+    # file by file. Anything unrecorded was refused when the directory was claimed.
+    replaced = owned.remove_recorded(
+        workspace, WRITTEN_NAMES, (RUN_DIR_NAME, POLICY_DIR_NAME, RECORD_NAME, RESULT_NAME)
+    )
+    if replaced:
+        result.limitation(
+            f"replaced the outputs an earlier run recorded in {workspace} ({len(replaced)} "
+            f"entries under {RUN_DIR_NAME}/, {POLICY_DIR_NAME}/ and {RECORD_NAME})"
+        )
+    for existing, what in (
+        (request.run_dir, "LeRobot's run directory"),
+        (request.policy_dir, "the policy directory"),
+    ):
+        if existing.exists():
+            raise VlaTuneError(
+                f"{existing} is still there after the earlier run's recorded files were "
+                f"removed ({what}); LeRobot does not train into an existing run directory and "
+                "litetune does not overwrite a policy. Give another --output-dir"
+            )
     script = workspace / SCRIPT_NAME
-    script.write_text(_VLA_TRAIN_SCRIPT, encoding="utf-8")
+    OWNED["write_owned"](workspace, script, _VLA_TRAIN_SCRIPT.encode("utf-8"))
     result_out = workspace / RESULT_NAME
     spec_path = workspace / SPEC_NAME
     result.argv = train_argv(request, split, steps=steps, device=probe.device)
@@ -1328,10 +1389,13 @@ def _run(request: VlaTuneRequest, events: EventStream | None, partial: Path) -> 
             "task_source_sha256": split.dataset["task_source_sha256"],
         },
     }
-    spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+    OWNED["write_owned"](workspace, spec_path, json.dumps(spec, indent=2).encode("utf-8"))
     # A previous attempt's result, or record, would be read as this one's.
-    result_out.unlink(missing_ok=True)
-    (workspace / RECORD_NAME).unlink(missing_ok=True)
+    OWNED["unlink_owned"](workspace, result_out)
+    OWNED["unlink_owned"](workspace, workspace / RECORD_NAME)
+    # Written by LeRobot and the script; neither may be reached through a link.
+    for written in (request.run_dir, partial, workspace / TRAIN_LOG_NAME):
+        OWNED["check_owned"](workspace, written)
 
     events.note(
         f"training {request.model} ({request.method}) on {len(split.train_episodes)} episodes, "
@@ -1554,6 +1618,24 @@ def _run(request: VlaTuneRequest, events: EventStream | None, partial: Path) -> 
             ),
             attempted=True,
         )
+    last = script_result.get("train_loss_last")
+    if isinstance(last, float) and not math.isfinite(last):
+        # LeRobot logs `loss:nan` and goes on to save the policy; a policy
+        # trained to a loss that is not finite holds no usable weights.
+        return _finish(
+            result,
+            events,
+            Check.failed(
+                TRAINING_CHECK,
+                f"LeRobot's last logged training loss is {last}: not finite, so the policy it "
+                f"saved is not a trained one ({script_result.get('train_loss_line')!r})",
+                observed={
+                    "train_loss_last": str(last),
+                    "train_loss_line": script_result.get("train_loss_line"),
+                },
+            ),
+            attempted=True,
+        )
     train_seconds = script_result.get("train_seconds")
     trained = Check.passed(
         TRAINING_CHECK,
@@ -1627,6 +1709,7 @@ def _run(request: VlaTuneRequest, events: EventStream | None, partial: Path) -> 
         "policy_files": file_digests(partial),
     }
     try:
+        OWNED["check_owned"](workspace, request.policy_dir)
         partial.rename(request.policy_dir)
     except OSError as exc:
         logger.exception("could not move %s to %s", partial, request.policy_dir)
@@ -1640,7 +1723,9 @@ def _run(request: VlaTuneRequest, events: EventStream | None, partial: Path) -> 
             ),
             attempted=True,
         )
-    (workspace / RECORD_NAME).write_text(json.dumps(record, indent=2), encoding="utf-8")
+    OWNED["write_owned"](
+        workspace, workspace / RECORD_NAME, json.dumps(record, indent=2).encode("utf-8")
+    )
     result.record = record
     result.policy_dir = request.policy_dir
     events.artifact(str(request.policy_dir), name="policy", verified=False)

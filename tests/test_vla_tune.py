@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import planting
 import pytest
 from conftest import mark_provisioned, probe_answer
 from vla_processors import PROCESSOR_FILES, write_processors
@@ -405,6 +406,25 @@ def test_learning_rates_default_per_method(split, tmp_path):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("loss", [float("nan"), float("inf")])
+def test_a_run_whose_last_loss_is_not_finite_fails(toolchain, split, tmp_path, loss):
+    toolchain.result_overrides = {"train_loss_last": loss}
+
+    result = run_vla_tune(_request(split, tmp_path))
+
+    training = _check(result, TRAINING_CHECK)
+    assert training.outcome is Outcome.FAILED
+    assert "not finite" in training.detail
+    assert not (tmp_path / "tuned" / "litetune.json").exists()
+    assert not (tmp_path / "tuned" / "policy").exists()
+
+    def refuse(name):
+        raise ValueError(f"{name} is not JSON")
+
+    report = write_report(result).read_text(encoding="utf-8")
+    json.loads(report, parse_constant=refuse)
+
+
 def test_a_full_run_writes_the_record_with_every_policy_file_digest(toolchain, split, tmp_path):
     result = run_vla_tune(_request(split, tmp_path))
     assert result.outcome is Outcome.PASSED, result.checks.as_dict()
@@ -615,6 +635,7 @@ def test_a_non_zero_exit_in_training_is_failed_with_the_stderr_tail(toolchain, s
     stale = tmp_path / "tuned" / "litetune.json"
     stale.parent.mkdir(parents=True)
     stale.write_text('{"direction": "vla"}', encoding="utf-8")
+    recorded(stale.parent)
     result = run_vla_tune(_request(split, tmp_path))
     check = _check(result, TRAINING_CHECK)
     assert check.outcome is Outcome.FAILED
@@ -922,14 +943,38 @@ def test_a_model_that_is_neither_a_directory_nor_a_hub_id_is_refused(toolchain, 
     _refused(toolchain, _request(split, tmp_path, model="./nowhere"), "neither")
 
 
-def test_an_existing_run_directory_is_refused(toolchain, split, tmp_path):
+def recorded(out: Path) -> Path:
+    """Record what is in `out` as an earlier tune's (`owned.MARKER`)."""
+    from litetune import owned
+    from litetune.vla_tune import WRITTEN_NAMES
+
+    owned.write_marker(out, "earlier-run")
+    owned.record_outputs(out, WRITTEN_NAMES)
+    return out
+
+
+def test_an_earlier_runs_recorded_run_directory_is_replaced(toolchain, split, tmp_path):
     (tmp_path / "tuned" / "lerobot").mkdir(parents=True)
-    _refused(toolchain, _request(split, tmp_path), "LeRobot's run directory")
+    (tmp_path / "tuned" / "lerobot" / "earlier.txt").write_text("earlier", encoding="utf-8")
+    recorded(tmp_path / "tuned")
+
+    result = run_vla_tune(_request(split, tmp_path))
+
+    assert toolchain.specs
+    assert not (tmp_path / "tuned" / "lerobot" / "earlier.txt").exists()
+    assert any("replaced the outputs an earlier run recorded" in t for t in result.limitations)
 
 
-def test_an_existing_policy_directory_is_refused(toolchain, split, tmp_path):
+def test_an_earlier_runs_recorded_policy_directory_is_replaced(toolchain, split, tmp_path):
     (tmp_path / "tuned" / "policy").mkdir(parents=True)
-    _refused(toolchain, _request(split, tmp_path), "the policy directory")
+    (tmp_path / "tuned" / "policy" / "earlier.txt").write_text("earlier", encoding="utf-8")
+    recorded(tmp_path / "tuned")
+
+    result = run_vla_tune(_request(split, tmp_path))
+
+    assert toolchain.specs
+    assert not (tmp_path / "tuned" / "policy" / "earlier.txt").exists()
+    assert any("replaced the outputs an earlier run recorded" in t for t in result.limitations)
 
 
 @pytest.mark.parametrize(
@@ -1290,3 +1335,66 @@ def test_a_changed_tasks_file_is_named(script, tmp_path, monkeypatch):
     _, problem = script["check_dataset"](_spec(digests, None))
     assert problem is not None and "task_source_sha256 (meta/tasks.parquet" in problem
     assert "info_sha256 (" not in problem
+
+
+_VLA_WRITTEN = (
+    "lerobot",
+    "policy",
+    ".policy.partial-12345",
+    "vla_train_script.py",
+    "vla_train_spec.json",
+    "vla_train_result.json",
+    "lerobot_train.log",
+    "litetune.json",
+    "tune.json",
+    ".litetune-tune-run",
+)
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+@pytest.mark.parametrize("kind", planting.KINDS)
+@pytest.mark.parametrize("name", _VLA_WRITTEN)
+def test_nothing_planted_in_the_output_directory_is_written_through_or_deleted(
+    toolchain, split, tmp_path, name, kind, claimed
+):
+    target = planting.outside(tmp_path)
+    before = planting.tree(target)
+    out = tmp_path / "tuned"
+    if claimed and name != planting.MARKER:
+        planting.mark(out)
+    planted = out / name
+    planting.plant(planted, kind, target)
+
+    with pytest.raises(VlaTuneError, match="training was not attempted"):
+        run_vla_tune(_request(split, tmp_path))
+
+    assert planting.tree(target) == before
+    assert planting.left_alone(planted, kind)
+    assert toolchain.calls == []
+
+
+def test_a_second_run_into_a_directory_the_first_recorded_is_let_in(toolchain, split, tmp_path):
+    toolchain.returncode = 1
+    toolchain.stderr = "Traceback: something"
+    first = run_vla_tune(_request(split, tmp_path))
+    assert (tmp_path / "tuned" / "vla_train_script.py").is_file()
+    marker = json.loads((tmp_path / "tuned" / planting.MARKER).read_text(encoding="utf-8"))
+    assert "vla_train_script.py" in marker["files"]
+
+    second = run_vla_tune(_request(split, tmp_path))
+
+    assert second.run_id == first.run_id
+
+
+def test_a_report_path_inside_an_unclaimed_directory_is_refused(split, tmp_path):
+    from litetune.checks import CheckSet
+    from litetune.vla_tune import VlaTuneResult
+    from litetune.vla_tune import write_report as write
+
+    out = tmp_path / "tuned"
+    out.mkdir()
+    result = VlaTuneResult(request=_request(split, tmp_path), checks=CheckSet(name="t"))
+
+    with pytest.raises(OSError, match="is not this run's"):
+        write(result, out / "report.json")
+    assert list(out.iterdir()) == []

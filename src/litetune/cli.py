@@ -863,7 +863,12 @@ def _add_tune(sub) -> None:
     # The LLM-only flags below default to None, not to their values, so that the
     # embedding path can tell a flag that was given from one that was not and
     # refuse it rather than ignore it. `_tune` fills in `TuneRequest`'s defaults.
-    tune.add_argument("--method", choices=list(METHODS), help="default full")
+    tune.add_argument(
+        "--method",
+        choices=list(METHODS),
+        help="default full, which refuses --lora-rank, --lora-alpha, --lora-dropout and "
+        "--adapter-targets",
+    )
     tune.add_argument("--revision", help="pin the base checkpoint's revision")
     tune.add_argument(
         "--prompt-mode",
@@ -873,10 +878,11 @@ def _add_tune(sub) -> None:
             "for the rest of its life. prerendered: the prompt carries the declarations and every "
             "control token, and the serving runtime must not template it. runtime_rendered: the "
             "prompt is bare text and the runtime applies its own chat template. Without it tune "
-            "reads the training prompts: control tokens in at least 90%% of them mean prerendered, "
-            "in at most 10%% runtime_rendered, and a split in between is refused. A declared mode "
-            "the prompts contradict is refused too, because calling a model in the wrong one "
-            "produces a fluent wrong answer rather than an error"
+            "reads the training prompts: a turn opened as the chat template writes it (marker, "
+            "role, separator) in every prompt means prerendered, in none runtime_rendered, and "
+            "a split with both is refused, naming a row of each. A declared mode any prompt "
+            "contradicts is refused too unless --force-prompt-mode, because calling a model in "
+            "the wrong one produces a fluent wrong answer rather than an error"
         ),
     )
     tune.add_argument(
@@ -915,7 +921,10 @@ def _add_tune(sub) -> None:
         help="default is per method: 1e-5 for full, 2e-4 for lora (VLA: 1e-4 and 1e-3)",
     )
     tune.add_argument(
-        "--epochs", type=float, help="default 1 (VLA: 20,000 steps; GR00T N1.7: 10,000)"
+        "--epochs",
+        type=float,
+        help="default 1; a part of an epoch is rounded up to whole optimiser steps "
+        "(VLA: 20,000 steps; GR00T N1.7: 10,000)",
     )
     tune.add_argument("--batch-size", type=int, help="default 8 (VLA: 64; GR00T N1.7: 32)")
     tune.add_argument(
@@ -987,7 +996,8 @@ def _add_tune(sub) -> None:
             "resolved to, revision, method, device, dtype, hyperparameters, prompt mode, "
             "declarations or decision, split, litetune version, training script) is refused, "
             "naming each difference. Without it a checkpoint there is refused, not overwritten. "
-            "LLM runs only"
+            "A run writes only into an --output-dir that is new, empty, or one an earlier tune "
+            "marked as its own, and replaces the outputs that tune recorded there. LLM runs only"
         ),
     )
     # None, resolved per path: the LLM and embedding paths take `TuneRequest.timeout_s`, the VLA
@@ -2120,6 +2130,14 @@ _LLM_ONLY_TUNE_FLAGS = (
     ("adapter_targets", "--adapter-targets"),
 )
 
+# The flags above that configure a LoRA adapter, which `--method full` refuses.
+_LORA_ONLY_TUNE_FLAGS = (
+    ("lora_rank", "--lora-rank"),
+    ("lora_alpha", "--lora-alpha"),
+    ("lora_dropout", "--lora-dropout"),
+    ("adapter_targets", "--adapter-targets"),
+)
+
 # What `TuneRequest` takes for the flags above when they were not given.
 _TUNE_DEFAULTED = (
     "method",
@@ -2154,6 +2172,16 @@ def _tune(args: argparse.Namespace) -> int:
         raise TuneError(
             f"{', '.join(image_flags)}: read only with --model {EMBEDDING_MODEL} on an image split"
         )
+    if (args.method or "full") == "full":
+        # Refused by name rather than recorded and ignored, as the embedding
+        # path refuses the flags its recipe does not read: a recorded value
+        # reads as one that took effect, and a --resume without it is refused.
+        lora = [flag for name, flag in _LORA_ONLY_TUNE_FLAGS if getattr(args, name) is not None]
+        if lora:
+            raise TuneError(
+                f"{', '.join(lora)}: --method full trains every weight and builds no LoRA "
+                "adapter, which these flags configure; pass --method lora, or leave them out"
+            )
     events = _stream()
     given = {
         name: getattr(args, name) for name in _TUNE_DEFAULTED if getattr(args, name) is not None
@@ -2176,9 +2204,15 @@ def _tune(args: argparse.Namespace) -> int:
         **given,
     )
     result = run_tune(request, events=events)
-    report = write_report(result)
-    events.artifact(str(report), name="tune.json")
-    delivered = _report(result.as_dict(), lambda: summarise_tune(result), args.json)
+    if result.run_id is not None and not result.refused_over_another_run:
+        # Refused the directory (`run_id` None), or stopped before training in
+        # one another run wrote into, the report is printed, not written there.
+        report = write_report(result)
+        events.artifact(str(report), name="tune.json")
+    # As `write_report` writes it: a NaN or infinite number as a string.
+    delivered = _report(
+        jsonfile.finite(result.as_dict()), lambda: summarise_tune(result), args.json
+    )
     if not delivered:
         # The report is the deliverable when `--json` is on, and a run whose
         # result could not be written has not been reported.
@@ -2306,9 +2340,13 @@ def _tune_embedding(args: argparse.Namespace) -> int:
         vision_tokens=args.vision_tokens,
     )
     result = run_embedding_tune(request, events=events)
-    report = write_embedding_report(result)
-    events.artifact(str(report), name="tune.json")
-    if not _report(result.as_dict(), lambda: summarise_embedding_tune(result), args.json):
+    if result.run_id is not None:
+        # Only into the directory the run claimed (`owned`).
+        report = write_embedding_report(result)
+        events.artifact(str(report), name="tune.json")
+    if not _report(
+        jsonfile.finite(result.as_dict()), lambda: summarise_embedding_tune(result), args.json
+    ):
         return EXIT_CODES[Status.ERROR]
     return OUTCOME_EXIT_CODES[result.outcome]
 
@@ -2346,9 +2384,13 @@ def _tune_vla(args: argparse.Namespace) -> int:
     )
     events = _stream()
     result = vla_tune.run_vla_tune(request, events)
-    report = vla_tune.write_report(result)
-    events.artifact(str(report), name="tune.json")
-    if not _report(result.as_dict(), lambda: vla_tune.summarise(result), args.json):
+    if result.run_id is not None:
+        # Only into the directory the run claimed (`owned`).
+        report = vla_tune.write_report(result)
+        events.artifact(str(report), name="tune.json")
+    if not _report(
+        jsonfile.finite(result.as_dict()), lambda: vla_tune.summarise(result), args.json
+    ):
         return EXIT_CODES[Status.ERROR]
     return OUTCOME_EXIT_CODES[result.outcome]
 

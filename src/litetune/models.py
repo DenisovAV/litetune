@@ -44,7 +44,7 @@ import os
 import re
 import stat
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
@@ -3065,6 +3065,20 @@ def identify(model: str) -> ModelRules | None:
     """
     hint = hint_for(model)
     return rules_for_hint(hint)
+
+
+def identify_trained_from(base: str) -> ModelRules | None:
+    """What `identify` makes of a checkpoint `tune` trains from `base`.
+
+    Its `config.json` is the base's, and its record names `base` as it was
+    given (`PROVENANCE_NAME`): for a local base that is the directory's path,
+    which is matched as a name, and not any record the base directory holds.
+    """
+    hint = hint_for(base)
+    if not hint.local or hint.config_error is not None:
+        return rules_for_hint(hint)
+    text = "-".join([_normalise(base), *(_normalise(value) for value in hint.from_config)])
+    return rules_for_hint(replace(hint, text=text, recorded=True))
 
 
 def rules_for_hint(hint: ModelHint) -> ModelRules | None:

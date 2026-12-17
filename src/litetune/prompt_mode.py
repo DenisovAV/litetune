@@ -33,6 +33,7 @@ recorded. How a prompt becomes tokenizer input is `RENDERING_SOURCE`.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -49,14 +50,18 @@ class PromptMode(str, Enum):
     RUNTIME_RENDERED = "runtime_rendered"
 
 
-# Control tokens that only appear in a prompt somebody already rendered. Bare
-# user text does not contain them.
+# Control tokens a chat template opens a turn with. Each family `models.RULES`
+# holds opens its turns with one of them; Granite 4.1's is `<|start_of_role|>`
+# (tests/fixtures/granite-4.1-3b-c065040.chat_template.jinja). A prompt counts as
+# rendered only where one opens a turn the way a template writes it
+# (`rendered_markers`, `TURN_OPENINGS`): text that mentions one is bare text.
 TURN_MARKERS = (
     "<start_of_turn>",
     "<|turn>",
     "<|im_start|>",
     "<|start_header_id|>",
     "<start_of_image>",
+    "<|start_of_role|>",
 )
 
 # At or above this share of prompts carrying a marker the split is pre-rendered;
@@ -103,6 +108,62 @@ class PromptModeDecision:
         }
 
 
+# What follows each marker where a template opens a turn: the role, then the
+# template's separator. Read from the templates the tests render:
+# - `<start_of_turn>`: `'<start_of_turn>' + role + '\n'`, the role `model` for an
+#   assistant and the message's own otherwise; Gemma 3 folds a first system
+#   message into the user turn and refuses roles that do not alternate
+#   (gemma-3-270m-it-ac82b4e), and FunctionGemma's writes `developer`
+#   (src/litetune/templates/functiongemma.jinja).
+# - `<|turn>`: `'<|turn>' + role + '\n'`, `model` for an assistant and the
+#   message's own role otherwise, tool messages excepted (gemma-4-e2b-it-3e22461).
+# - `<|im_start|>`: `'<|im_start|>' + message.role + '\n'` in Qwen 2.5, 3 and
+#   3.5, MiniCPM5 and LFM2/LFM2.5; LFM renders a tool message under its own
+#   role, `tool`, and Qwen's and MiniCPM5's under `user`.
+# - `<|start_of_role|>`: `'<|start_of_role|>' + message.role + '<|end_of_role|>'`
+#   for system, user and assistant, a tool reply under `user`
+#   (granite-4.1-3b-c065040).
+# - `<|start_header_id|>`: no family in `models.RULES` and no template here; the
+#   role must be closed by `<|end_header_id|>`, the token after it.
+# `<start_of_image>` opens no turn: it stands inside a user turn, which its own
+# marker shows, so alone it is no evidence.
+TURN_OPENINGS: dict[str, re.Pattern[str]] = {
+    "<start_of_turn>": re.compile(r"(?:user|model|developer)\n"),
+    "<|turn>": re.compile(r"(?:system|user|model|developer)\n"),
+    "<|im_start|>": re.compile(r"(?:system|user|assistant|tool)\n"),
+    "<|start_of_role|>": re.compile(r"(?:system|user|assistant)<\|end_of_role\|>"),
+    "<|start_header_id|>": re.compile(r"[a-z]+<\|end_header_id\|>"),
+}
+
+# What may stand on a line before a turn marker a template wrote: nothing, white
+# space, or other special tokens -- a BOS (`<bos>`, `<|startoftext|>`) or the
+# token that closed the turn before (Llama 3's `<|eot_id|>`).
+_BEFORE_A_MARKER = re.compile(r"(?:\s|<[^<>\s]{1,40}>)*")
+
+
+def rendered_markers(prompt: str) -> tuple[str, ...]:
+    """The turn markers in `prompt` that open a turn the way a chat template writes one.
+
+    At the start of the prompt or of a line, after nothing but white space and
+    other special tokens, and followed by a role and the template's separator
+    (`TURN_OPENINGS`). `say <|start_of_role|> in a sentence`, or a line that
+    begins `<|im_start|> marks a message`, carries none. A whole turn quoted in
+    a prompt, role and separator included, is not told from a rendered one.
+    """
+    found: list[str] = []
+    for marker, opening in TURN_OPENINGS.items():
+        start = prompt.find(marker)
+        while start != -1:
+            line_start = prompt.rfind("\n", 0, start) + 1
+            if _BEFORE_A_MARKER.fullmatch(prompt, line_start, start) and opening.match(
+                prompt, start + len(marker)
+            ):
+                found.append(marker)
+                break
+            start = prompt.find(marker, start + 1)
+    return tuple(found)
+
+
 def marker_share(prompts: Sequence[str]) -> tuple[float, tuple[str, ...]]:
     """Share of prompts already carrying a control token, and which ones were seen."""
     if not prompts:
@@ -110,7 +171,7 @@ def marker_share(prompts: Sequence[str]) -> tuple[float, tuple[str, ...]]:
     seen: list[str] = []
     hits = 0
     for prompt in prompts:
-        found = [marker for marker in TURN_MARKERS if marker in prompt]
+        found = rendered_markers(prompt)
         if found:
             hits += 1
             seen.extend(m for m in found if m not in seen)

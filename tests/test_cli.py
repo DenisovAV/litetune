@@ -1345,6 +1345,85 @@ def test_tune_refuses_to_force_a_prompt_mode_nobody_declared(monkeypatch, tmp_pa
     assert "--prompt-mode" in captured.out + captured.err
 
 
+@pytest.mark.parametrize(
+    ("given", "named"),
+    [
+        (["--lora-rank", "8"], "--lora-rank"),
+        (["--method", "full", "--lora-alpha", "16"], "--lora-alpha"),
+        (["--method", "full", "--lora-dropout", "0.1", "--lora-rank", "4"], "--lora-dropout"),
+        (["--adapter-targets", "attention"], "--adapter-targets"),
+    ],
+)
+def test_tune_refuses_lora_flags_on_a_full_fine_tune(monkeypatch, tmp_path, capsys, given, named):
+    # A flag that changed nothing reads as one that took effect, and the
+    # recorded value then blocks a --resume that leaves it out.
+    from litetune import cli
+
+    def never(request, events=None):
+        raise AssertionError("run_tune must not be reached")
+
+    monkeypatch.setattr(cli, "run_tune", never)
+    code = main(
+        [
+            "tune",
+            "--model",
+            "m",
+            "--data",
+            str(tmp_path / "d.jsonl"),
+            "--output-dir",
+            str(tmp_path / "run"),
+            *given,
+        ]
+    )
+    captured = capsys.readouterr()
+    said = captured.out + captured.err
+    assert code == 4
+    assert named in said
+    assert "--method full" in said
+
+
+def test_tune_into_another_runs_directory_keeps_that_runs_report(tmp_path, capsys):
+    out = tmp_path / "run"
+    (out / "model").mkdir(parents=True)
+    (out / "model" / "config.json").write_text("{}", encoding="utf-8")
+    (out / "tune.json").write_text('{"outcome": "passed"}', encoding="utf-8")
+
+    # The split is missing too: the directory is refused first, before any
+    # report of this run could sit beside the other run's model.
+    code = main(
+        [
+            "tune",
+            "--model",
+            "m",
+            "--data",
+            str(tmp_path / "missing.jsonl"),
+            "--output-dir",
+            str(out),
+        ]
+    )
+
+    assert code == 4
+    assert (out / "tune.json").read_text(encoding="utf-8") == '{"outcome": "passed"}'
+    captured = capsys.readouterr()
+    assert "output directory" in captured.out + captured.err
+
+
+def test_tune_resume_into_a_finished_run_keeps_that_runs_report(tmp_path, capsys):
+    out = tmp_path / "run"
+    (out / "model").mkdir(parents=True)
+    (out / "model" / "config.json").write_text("{}", encoding="utf-8")
+    (out / "metrics.json").write_text("{}", encoding="utf-8")
+    (out / "tune.json").write_text('{"outcome": "passed"}', encoding="utf-8")
+    data = tmp_path / "d.jsonl"
+    data.write_text('{"prompt": "a", "completion": "b"}\n', encoding="utf-8")
+
+    # A finished run removed its checkpoint, so --resume is refused for that.
+    code = main(["tune", "--model", "m", "--data", str(data), "--output-dir", str(out), "--resume"])
+
+    assert code != 0
+    assert (out / "tune.json").read_text(encoding="utf-8") == '{"outcome": "passed"}'
+
+
 def test_tune_refuses_an_unknown_method(tmp_path):
     with pytest.raises(SystemExit):
         build_parser().parse_args(

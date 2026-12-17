@@ -4552,3 +4552,38 @@ def test_a_refused_scorer_on_a_decision_run_stays_on_record(split, tmp_path, mon
     assert result.status.value == "failed_harness"
     scorer = result.manifest["scorer"]
     assert (scorer["chosen_by"], scorer["asked"]) == (BY_KIND, "exact-text")
+
+
+def test_a_row_holding_a_line_separator_in_its_state_is_one_row(tmp_path):
+    # JSON allows U+2028, U+2029 and U+0085 raw inside a string; a row ends at
+    # a line feed only.
+    from litetune.decision_verify import read_decision_rows
+    from litetune.decisions import Decision, Option
+
+    decision = Decision("choice", "Which emotion?", tuple(Option(o) for o in OPTIONS), "none")
+    path = tmp_path / "heldout.jsonl"
+    states = ["a b", "c d", "e\u0085f"]
+    path.write_text(
+        "".join(
+            json.dumps({"prompt": decision.render(s), "target": "none"}, ensure_ascii=False) + "\n"
+            for s in states
+        ),
+        encoding="utf-8",
+    )
+
+    rows = read_decision_rows(path, decision)
+
+    assert rows.prompts == tuple(decision.render(s) for s in states)
+
+
+def test_a_bare_carriage_return_between_rows_is_named(tmp_path):
+    from litetune.decision_verify import DecisionRowsError, read_decision_rows
+    from litetune.decisions import Decision, Option
+
+    decision = Decision("choice", "Which emotion?", tuple(Option(o) for o in OPTIONS), "none")
+    path = tmp_path / "heldout.jsonl"
+    row = json.dumps({"prompt": decision.render("a"), "target": "none"})
+    path.write_bytes((row + "\r" + row + "\n").encode("utf-8"))
+
+    with pytest.raises(DecisionRowsError, match="carriage return"):
+        read_decision_rows(path, decision)

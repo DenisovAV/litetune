@@ -44,6 +44,10 @@ the 350M's template bytes, and `LiquidAI/LFM2-2.6B` at
 `36ed799f7024ef169ba92ffe184821835e15cc66` and `LiquidAI/LFM2-2.6B-Exp` at
 `2251c865342649ffb4a9f57d07ab2428bb552cf5` ship LFM2-700M's.
 
+`gemma-3-270m-it-ac82b4e.chat_template.jinja` is `google/gemma-3-270m-it`'s
+`chat_template.jinja` at `ac82b4e820549b854eebf28ce6dedaf9fdfa17b3` (Gemma Terms of Use),
+byte for byte; `test_prompt_mode.py` renders a prompt with it.
+
 `gemma-4-e2b-it-3e22461.chat_template.jinja` is `google/gemma-4-E2B-it`'s
 `chat_template.jinja` at `3e22461f65e89153144f8adb70e3b8c2cc9845a7` (Apache-2.0),
 byte for byte; `google/gemma-4-E4B-it` at `4ecc2ba63bcac23ba4a767fc87025b1450f84c9c`

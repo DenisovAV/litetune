@@ -44,7 +44,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
-from litetune import models
+from litetune import jsonfile, models
 
 # The family `models.RULES` calls google/gemma-4-E2B-it, and the one model this
 # path trains: the family and size litetune trains on text, and the one the
@@ -422,13 +422,13 @@ def split_media(
     path = Path(path)
     root = path.parent.resolve()
     objects: list[tuple[int, dict[str, Any]]] = []
-    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        if not line.strip():
-            continue
+    for lineno, line in jsonfile.jsonl_lines(jsonfile.jsonl_text(path)):
         try:
             obj = json.loads(line)
         except json.JSONDecodeError as exc:
-            raise ImageRowError(f"{path}:{lineno}: not valid JSON: {exc}") from exc
+            raise ImageRowError(
+                f"{path}:{lineno}: not valid JSON: {exc}{jsonfile.bare_return_hint(line)}"
+            ) from exc
         if not isinstance(obj, dict):
             raise ImageRowError(f"{path}:{lineno}: not a JSON object")
         objects.append((lineno, obj))
