@@ -9189,7 +9189,7 @@ def test_only_a_complete_snapshot_of_this_run_is_its_own(tmp_path):
     theirs = _snapshot(root / "step-00000002", "them")
     empty = root / "step-00000003"
     empty.mkdir()
-    partial = _snapshot(root / "step-00000004", "me", files=("weights.pt",))
+    partial = _snapshot(root / "step-00000004", "me", files=("weights.pt", "manifest.json"))
     (root / "LATEST").write_text("not a step", encoding="utf-8")
 
     assert owned["own_snapshot"](mine, "me")
