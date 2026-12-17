@@ -3355,3 +3355,60 @@ def test_the_split_is_recorded_before_the_report_is_written(write_jsonl, request
 
     recorded = json.loads((out / ".litetune-prepare-run").read_text(encoding="utf-8"))["files"]
     assert recorded["train.jsonl"] == sha256_of(out / "train.jsonl")
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ({"completion": "yes"}, {"completion": "no"}),
+        ({"target": "yes"}, {"completion": "no"}),
+    ],
+)
+def test_one_prompt_trained_toward_two_completions_fails(write_jsonl, request_for, first, second):
+    """Codex pass 4: completion-only answers were not compared, and both trained."""
+    records = [{"prompt": f"q{i}", "completion": f"a{i}"} for i in range(30)]
+    records += [{"prompt": "same", **first}, {"prompt": "same ", **second}]
+
+    result = prepare(request_for(write_jsonl(records)))
+
+    check = next(c for c in result.checks.checks if c.name == "one answer per prompt")
+    assert check.outcome is Outcome.FAILED
+    assert result.train is None
+
+
+def test_one_prompt_trained_toward_one_completion_passes(write_jsonl, request_for):
+    records = [{"prompt": f"q{i}", "completion": f"a{i}"} for i in range(30)]
+    records += [{"prompt": "same", "target": "yes"}, {"prompt": "same", "completion": " yes "}]
+
+    result = prepare(request_for(write_jsonl(records)))
+
+    check = next(c for c in result.checks.checks if c.name == "one answer per prompt")
+    assert check.outcome is Outcome.PASSED
+
+
+def test_a_record_that_fails_after_the_report_ends_with_a_report_that_says_so(
+    write_jsonl, request_for, monkeypatch
+):
+    """Codex pass 4: the error report could not replace the report this run had installed."""
+    from litetune.owned_folder import OwnedFolder
+
+    data = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
+    out = prepare(request_for(data)).request.output_dir
+    real = OwnedFolder.record
+    failed: list[bool] = []
+
+    def record(self, files):
+        if "prepare.json" in self.moved and not failed:
+            failed.append(True)
+            raise OSError(28, "No space left on device")
+        return real(self, files)
+
+    monkeypatch.setattr(OwnedFolder, "record", record)
+    other = write_jsonl([{"prompt": f"x{i}", "target": f"b{i}"} for i in range(30)], "o.jsonl")
+    with pytest.raises(OSError, match="No space left"):
+        prepare(request_for(other))
+    monkeypatch.undo()
+
+    report = json.loads((out / "prepare.json").read_text(encoding="utf-8"))
+    assert report["outcome"] == "error"
+    assert prepare(request_for(other)).train is not None

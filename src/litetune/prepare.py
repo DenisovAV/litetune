@@ -2684,16 +2684,10 @@ def content_key(row: Row) -> str:
     return f"{media}\x00{collapse_whitespace(row.prompt)}"
 
 
-def _answer_key(row: Row) -> str:
-    """A row's answer, for telling two rows of one prompt apart: its target, else its completion."""
-    target = row.target
-    if isinstance(target, ToolCall):
-        return "call:" + json.dumps(target.as_dict(), sort_keys=True)
-    if isinstance(target, StructuredTarget):
-        return "json:" + json.dumps(target.value, sort_keys=True)
-    if isinstance(target, str):
-        return "text:" + collapse_whitespace(target)
-    return "completion:" + collapse_whitespace(row.completion)
+def _trained_answer(row: Row) -> str:
+    """What `tune` trains for a row: its completion -- the target's rendering where the row
+    gave none -- whitespace collapsed as the exact-text scorer compares text."""
+    return collapse_whitespace(row.completion)
 
 
 @dataclass(frozen=True)
@@ -2701,9 +2695,11 @@ class DuplicateProfile:
     """Rows that are one example to the split (`content_key`), and the ones that disagree.
 
     `rows` counts every row after the first of its prompt; `groups` the prompts
-    given more than once. `contradicting` holds, per prompt given labelled
-    answers that differ, the lines of its rows. Only targets are compared: a
-    row without one is a completion nothing scores, and is held to no answer.
+    given more than once. `contradicting` holds, per prompt trained toward
+    answers that differ, the lines of its rows. What is trained is compared
+    (`_trained_answer`), so a completion-only row is held to it as a labelled
+    one is: two answers to one prompt train both, whether or not a target
+    scores either.
     """
 
     rows: int
@@ -2729,7 +2725,7 @@ def duplicate_profile(rows: Sequence[Row]) -> DuplicateProfile:
     contradicting = tuple(
         tuple(row.lineno for row in members)
         for members in repeated
-        if len({_answer_key(row) for row in members if row.target is not None}) > 1
+        if len({_trained_answer(row) for row in members}) > 1
     )
     return DuplicateProfile(
         rows=sum(len(members) - 1 for members in repeated),

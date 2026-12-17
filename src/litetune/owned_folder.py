@@ -172,13 +172,17 @@ class OwnedFolder:
 
     def owned(self, relative: str) -> bool:
         """Whether `relative` is a regular file, reached through real folders, with the bytes
-        the previous run recorded."""
+        this run moved there, or else the ones the previous run recorded.
+
+        This run's own moves count, so a failure handler can replace the report
+        this run installed before the failure."""
         path = self.root / relative
+        expected = self.moved.get(relative, self.previous.get(relative))
         return (
-            relative in self.previous
+            expected is not None
             and self.parents_real(relative)
             and _regular(path)
-            and sha256_of(path) == self.previous[relative]
+            and sha256_of(path) == expected
         )
 
     def refuse_foreign(self, targets: Iterable[str]) -> None:
@@ -203,7 +207,7 @@ class OwnedFolder:
                     else "not a regular file"
                     if not _regular(path)
                     else "not one this stage recorded"
-                    if relative not in self.previous
+                    if relative not in self.previous and relative not in self.moved
                     else "changed since this stage wrote it"
                 )
                 foreign.append(f"{relative} ({kind})")

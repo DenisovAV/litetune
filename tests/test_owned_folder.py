@@ -134,3 +134,15 @@ def test_a_parent_turned_into_a_link_just_before_the_move_stops_it(tmp_path, mon
     with pytest.raises(InstallError, match="not a real folder"):
         folder.install(["pics/y.png"])
     assert not (elsewhere / "y.png").exists()
+
+
+def test_a_file_this_run_moved_is_its_own_to_replace(tmp_path):
+    folder = _owned(tmp_path / "out", {})
+    staging = folder.stage()
+    (staging / "a.txt").write_bytes(b"first")
+    folder.install(["a.txt"])
+    (staging / "a.txt").write_bytes(b"second")
+
+    assert folder.owned("a.txt")
+    folder.install(["a.txt"])
+    assert (folder.root / "a.txt").read_bytes() == b"second"

@@ -83,8 +83,8 @@ measures memorisation rather than whether it answers new inputs. The split is
 derived from the file's content hash, so re-running `prepare` puts the same rows
 on the same side. Rows that repeat a prompt, whitespace collapsed as the exact-text
 scorer compares text, stay on one side, under any `group` they name; the report
-counts them under `duplicates`. A prompt given two different answers fails the
-stage, with the lines named, and no split is written.
+counts them under `duplicates`. A prompt trained toward two different answers, as
+completions or targets, fails the stage, with the lines named, and no split is written.
 
 A robot policy's data is not JSONL: `prepare --data` takes a LeRobot dataset, a directory
 holding `meta/info.json` or a Hub id such as `lerobot/libero`, and writes `split.json`. The
