@@ -231,8 +231,11 @@ write_owned: Callable[[Path, Path, bytes], None] = OWNED["write_owned"]
 unlink_owned: Callable[[Path, Path], None] = OWNED["unlink_owned"]
 
 
-class RecordRefused(Exception):
-    """A folder's ownership record is there and cannot be trusted; the message says why."""
+class RecordRefused(ValueError):
+    """A folder's ownership record is there and cannot be trusted; the message says why.
+
+    A `ValueError`, as the record readers it replaces raised, so a caller that
+    catches those still does."""
 
 
 class NotOurs(Exception):
@@ -407,8 +410,18 @@ class OwnedRecord:
         return sha256_of(path) in digests
 
     def expect(self, entries: Mapping[str, str]) -> None:
-        """Record `entries`, relative path to sha256, as about to be put in place."""
+        """Record `entries`, relative path to sha256, as about to be put in place.
+
+        A pending digest this replaces whose bytes are still on disk -- a run
+        stopped after that file moved in and before `settle` -- is recorded
+        first, so a second stop does not disown a file litetune wrote."""
         self._check(entries)
+        for key, digest in entries.items():
+            earlier = self.pending.get(key)
+            if earlier is not None and earlier != digest and self.owns(key):
+                path = self.root / key
+                if sha256_of(path) == earlier:
+                    self.files[key] = earlier
         self.pending.update(entries)
         self.write()
 
@@ -463,6 +476,9 @@ def write_owned_file(path: Path, text: str, owned: Callable[[Path], bool]) -> No
     temporary file behind."""
     path = Path(path)
     check_destination(path, owned)
+    if not path.parent.is_dir():
+        # A destination's folder is the caller's to make; this writes no folder.
+        raise FileNotFoundError(f"{path.parent} is not a folder to write {path.name} into")
     write_owned(path.parent, path, text.encode("utf-8"))
 
 
@@ -542,7 +558,12 @@ class OwnedFolder:
             record=record,
             files=files,
             folders=folders,
-            previous={**record.files, **record.pending},
+            # A pending key counts only where its file is there: a run stopped
+            # before moving it in wrote nothing at that name.
+            previous={
+                **record.files,
+                **{k: d for k, d in record.pending.items() if os.path.lexists(root / k)},
+            },
         )
 
     def owned(self, relative: str) -> bool:
@@ -623,10 +644,8 @@ class OwnedFolder:
         for relative in order:
             target = self.root / relative
             try:
+                # Made if absent, and checked by `lstat` from `root` down, right before the move.
                 make_owned_dir(self.root, target.parent)
-                check_owned(self.root, target.parent)
-                if not parents_real(self.root, relative):
-                    raise OSError(f"{target.parent} is not a real folder any more")
                 os.replace(staging / relative, target)
             except OSError as exc:
                 missing = order[len(installed) :]

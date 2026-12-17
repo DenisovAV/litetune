@@ -3823,15 +3823,14 @@ def _install_recipe(
         foreign.append(str(exc))
     for path in staged:
         rel = path.relative_to(staging).as_posix()
-        if rel.endswith(REFUSED_SUFFIX):
-            dest = _new_aside(final / rel[: -len(REFUSED_SUFFIX)])
-        else:
-            dest = final / rel
+        aside = rel.endswith(REFUSED_SUFFIX)
+        dest = _new_aside(final / rel[: -len(REFUSED_SUFFIX)]) if aside else final / rel
+        below = owned.link_below(request.output_dir, dest.parent)
+        if below is not None:
+            foreign.append(f"{below} (a link, or a file where a folder goes)")
+        elif not aside:
             name = f"{recipe}/{rel}"
-            below = owned.link_below(request.output_dir, dest.parent)
-            if below is not None:
-                foreign.append(f"{below} (a link, or a file where a folder goes)")
-            elif os.path.lexists(dest) and (ledger is None or not ledger.owns(name)):
+            if os.path.lexists(dest) and (ledger is None or not ledger.owns(name)):
                 what = (
                     "a link"
                     if dest.is_symlink()

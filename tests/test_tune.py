@@ -1210,6 +1210,29 @@ def test_a_named_fault_whose_reason_reads_like_a_machine_failure_is_still_failed
     assert result.outcome is Outcome.FAILED
 
 
+def test_a_checkpoint_the_run_trained_past_is_not_the_reason_it_stopped(trainer, request_for):
+    """A full disk at a checkpoint is logged and trained past; the run then stopped on its
+    own loss, which the script named."""
+    from litetune.tune import CHECKPOINTS_STOPPED_MARKER
+
+    trainer.returncode = 1
+    trainer.stderr = (
+        f"{CHECKPOINTS_STOPPED_MARKER}checkpoint not written at step 4: OSError: [Errno 28] "
+        "No space left on device\n"
+        f"{RUN_REFUSED_MARKER}the training loss is nan at step 9 of 10 (epoch 1): "
+        f"{NON_FINITE_STOP}\n"
+    )
+    trainer.write_model = False
+    trainer.write_metrics = False
+
+    result = run_tune(request_for())
+
+    check = check_named(result, TRAINING_CHECK)
+    assert check.outcome is Outcome.FAILED, check.detail
+    assert NON_FINITE_STOP in check.detail
+    assert OUTCOME_EXIT_CODES[result.outcome] == 1
+
+
 def test_a_machine_failure_beside_the_marker_is_still_read(trainer, request_for):
     """Only the marker line is left out of the machine-failure scan."""
     trainer.returncode = 1

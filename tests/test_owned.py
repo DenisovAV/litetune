@@ -610,3 +610,110 @@ def test_removing_what_the_record_lists_stops_at_a_file_changed_since(tmp_path):
     with pytest.raises(owned.OwnedPathError, match="is not what"):
         owned.remove_recorded(out, ("model",), ("model",))
     assert (out / "model" / "a.bin").read_bytes() == b"changed"
+
+
+# -- review round: the gaps the first round left -------------------------------
+
+
+def test_a_name_that_is_not_a_plain_path_is_never_owned(tmp_path):
+    (tmp_path / "out").mkdir()
+    (tmp_path / "f").write_bytes(b"x")
+    record = OwnedRecord(tmp_path / "out", ".record")
+
+    assert not record.owns("../f", {"../f": sha256_of(tmp_path / "f")})
+
+
+def test_settling_the_whole_set_drops_what_it_does_not_name(tmp_path):
+    record = OwnedRecord(tmp_path, ".record")
+    record.settle({"a": "1" * 64, "b": "2" * 64}, replace_all=True)
+
+    record.settle({"c": "3" * 64}, replace_all=False)
+    assert set(record.files) == {"a", "b", "c"}
+    record.settle({"c": "3" * 64}, replace_all=True)
+    assert OwnedRecord.read(tmp_path, ".record").files == {"c": "3" * 64}
+
+
+def _stop_before(monkeypatch, name):
+    real = owned.os.replace
+
+    def replace(source, target):
+        if Path(target).name == name:
+            raise KeyboardInterrupt
+        real(source, target)
+
+    monkeypatch.setattr(owned.os, "replace", replace)
+    return real
+
+
+def test_two_stopped_installs_in_a_row_leave_the_first_ones_file_owned(tmp_path, monkeypatch):
+    """A second `expect` replaced the first run's pending digest of a file it had moved in,
+    and the third run refused that file as changed."""
+    folder = _owned(tmp_path / "out", {"a.txt": b"old"})
+    (folder.stage() / "a.txt").write_bytes(b"first")
+    (folder.stage() / "same.txt").write_bytes(b"s1")
+    _stop_before(monkeypatch, "same.txt")
+    with pytest.raises(KeyboardInterrupt):
+        folder.install(["a.txt", "same.txt"])
+    folder.discard_staging()
+
+    second = OwnedFolder.claim(folder.root, MARKER, files=FILES, folders=("pics",))
+    (second.stage() / "same.txt").write_bytes(b"s2")
+    (second.stage() / "a.txt").write_bytes(b"second")
+    _stop_before(monkeypatch, "same.txt")
+    with pytest.raises(KeyboardInterrupt):
+        second.install(["same.txt", "a.txt"])
+    monkeypatch.undo()
+
+    third = OwnedFolder.claim(folder.root, MARKER, files=FILES, folders=("pics",))
+    assert (folder.root / "a.txt").read_bytes() == b"first"
+    assert third.owned("a.txt")
+    third.refuse_foreign(["a.txt", "same.txt"])
+    assert "same.txt" not in third.previous, "pending, and never moved in"
+
+
+def test_a_record_that_cannot_be_written_moves_nothing(tmp_path, monkeypatch):
+    folder = _owned(tmp_path / "out", {})
+    (folder.stage() / "a.txt").write_bytes(b"new")
+
+    def refuse(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(OwnedRecord, "write", refuse)
+    with pytest.raises(InstallError) as exc:
+        folder.install(["a.txt"])
+    assert (exc.value.installed, exc.value.missing) == ([], ["a.txt"])
+    assert not (folder.root / "a.txt").exists()
+
+
+def test_a_file_is_not_written_into_a_folder_that_is_not_there(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        write_owned_file(tmp_path / "absent" / "f.json", "x", lambda _p: True)
+    assert not (tmp_path / "absent").exists()
+
+
+def test_an_unreadable_record_is_a_value_error_for_the_callers_that_catch_one(tmp_path):
+    out = tmp_path / "tuned"
+    out.mkdir()
+    (out / owned.MARKER).write_text("{}", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        owned.record_outputs(out, ("model",))
+
+
+def test_a_bundle_member_is_not_moved_through_a_link_made_after_the_claim(tmp_path):
+    from litetune import bundle
+
+    out = tmp_path / "bundle"
+    out.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (out / "model").symlink_to(elsewhere, target_is_directory=True)
+    staged = tmp_path / "staged"
+    staged.write_bytes(b"x")
+    token = bundle._LEDGER.set((OwnedRecord(out, bundle.OWNED_MARKER), out))
+    try:
+        with pytest.raises(owned.OwnedPathError, match="symlink"):
+            bundle._expect({out / "model" / "weights.bin": staged})
+    finally:
+        bundle._LEDGER.reset(token)
+    assert not (out / bundle.OWNED_MARKER).exists()

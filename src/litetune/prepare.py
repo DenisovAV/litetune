@@ -4349,7 +4349,7 @@ def _refusal_report(request: PrepareRequest, exc: BaseException, folder: OwnedFo
     except OSError:
         logger.exception("could not record this run's files in %s", request.output_dir)
     finally:
-        folder.discard_staging()
+        _discard_staging(folder)
 
 
 def prepare(request: PrepareRequest, events: EventStream | None = None) -> PrepareResult:
@@ -4369,7 +4369,16 @@ def prepare(request: PrepareRequest, events: EventStream | None = None) -> Prepa
             raise PrepareError(f"the split was not moved into place whole: {exc}") from exc
         raise
     finally:
+        _discard_staging(folder)
+
+
+def _discard_staging(folder: OwnedFolder) -> None:
+    """`folder.discard_staging()`, logged rather than raised: in a handler, an error
+    removing the staging folder would replace the reason the run ended."""
+    try:
         folder.discard_staging()
+    except OSError:
+        logger.exception("could not remove the staging folder in %s", folder.root)
 
 
 def _prepare(

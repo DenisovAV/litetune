@@ -5878,7 +5878,7 @@ def _train(
         # leaves these on the record (`_left_by_a_stopped_run` vouches for the rest).
         if result.run_id is not None:
             _record_outputs(workspace)
-    except OSError as exc:
+    except (OSError, owned.RecordRefused) as exc:
         logger.exception("could not write the training run's files into %s", workspace)
         _refused(
             result,
@@ -6098,8 +6098,12 @@ def _train(
 
     # Not in the script's own reason for a refusal: a clip named "No space left
     # on device.wav" is the run's fault, not the machine's.
+    # Nor in a failure the script logged and trained past: a checkpoint that hit a full
+    # disk (`CHECKPOINTS_STOPPED_MARKER`) did not end the run.
     gpu_failure = (
-        _GPU_FAILURE_RE.search(_unmarked(result.stderr, RUN_REFUSED_MARKER))
+        _GPU_FAILURE_RE.search(
+            _unmarked(_unmarked(result.stderr, RUN_REFUSED_MARKER), CHECKPOINTS_STOPPED_MARKER)
+        )
         if proc.returncode != 0
         else None
     )
