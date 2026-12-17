@@ -25,6 +25,7 @@ import types
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
+import planting
 import pytest
 from conftest import (
     fake_sysctl,
@@ -9041,28 +9042,8 @@ _WRITTEN = (
 )
 
 
-def _plant(path: Path, kind: str, outside: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if kind == "file":
-        path.write_text("theirs", encoding="utf-8")
-    elif kind == "dir":
-        path.mkdir()
-        (path / "theirs.txt").write_text("theirs", encoding="utf-8")
-    elif kind == "link to a file":
-        path.symlink_to(outside / "file.txt")
-    else:
-        path.symlink_to(outside / "dir", target_is_directory=True)
-
-
-def _tree(root: Path) -> dict:
-    return {
-        str(p.relative_to(root)): (p.read_bytes() if p.is_file() else None)
-        for p in sorted(root.rglob("*"))
-    }
-
-
 @pytest.mark.parametrize("claimed", [False, True])
-@pytest.mark.parametrize("kind", ["file", "dir", "link to a file", "link to a directory"])
+@pytest.mark.parametrize("kind", planting.KINDS)
 @pytest.mark.parametrize("name", _WRITTEN)
 def test_nothing_planted_in_the_output_directory_is_written_through_or_deleted(
     trainer, request_for, tmp_path, name, kind, claimed
@@ -9071,11 +9052,11 @@ def test_nothing_planted_in_the_output_directory_is_written_through_or_deleted(
     (outside / "dir").mkdir(parents=True)
     (outside / "file.txt").write_text("outside", encoding="utf-8")
     (outside / "dir" / "inside.txt").write_text("outside", encoding="utf-8")
-    before = _tree(outside)
+    before = planting.tree(outside)
     out = tmp_path / "tuned"
     if claimed and name != OWNER_MARKER:
         claim(out)
-    _plant(out / name, kind, outside)
+    planting.plant(out / name, kind, outside)
     planted = out / name
     request = request_for(output_dir=out)
 
@@ -9093,7 +9074,7 @@ def test_nothing_planted_in_the_output_directory_is_written_through_or_deleted(
         ]
     )
 
-    assert _tree(outside) == before
+    assert planting.tree(outside) == before
     assert os.path.lexists(planted), "a planted entry was deleted"
     if kind.startswith("link"):
         assert planted.is_symlink()
@@ -9327,3 +9308,44 @@ def test_an_empty_directory_the_record_does_not_list_is_refused(trainer, request
 
     assert str(out / "checkpoint") in check_named(result, OUTPUT_DIR_CHECK).detail
     assert (out / "checkpoint").is_dir()
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "../outside/file.txt",
+        "/etc/hosts",
+        "model/../../x",
+        "./tune.json",
+        "model//x",
+        "model/./x",
+        "elsewhere.txt",
+        "",
+        ".litetune-tune-run",
+        "model\\x",
+    ],
+)
+def test_a_record_with_a_key_no_run_could_write_is_unreadable_and_refuses_the_run(
+    trainer, request_for, tmp_path, key
+):
+    out = tmp_path / "tuned"
+    out.mkdir()
+    (out / OWNER_MARKER).write_text(
+        json.dumps({"run_id": "x", "dirs": [], "files": {key: "sha256:0"}}), encoding="utf-8"
+    )
+
+    result = run_tune(request_for(output_dir=out))
+
+    assert "could not be read" in check_named(result, OUTPUT_DIR_CHECK).detail
+    assert trainer.calls == []
+
+
+def test_a_parent_that_is_a_file_is_not_written_through(tmp_path):
+    owned = _owned()
+    root = tmp_path / "out"
+    root.mkdir()
+    (root / "model").write_text("a file, not a directory", encoding="utf-8")
+
+    assert owned["link_below"](root, root / "model" / "config.json") == root / "model"
+    with pytest.raises(owned["OwnedPathError"], match="not a directory on the way"):
+        owned["write_owned"](root, root / "model" / "config.json", b"x")

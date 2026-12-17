@@ -2341,8 +2341,10 @@ def _tune_embedding(args: argparse.Namespace) -> int:
         vision_tokens=args.vision_tokens,
     )
     result = run_embedding_tune(request, events=events)
-    report = write_embedding_report(result)
-    events.artifact(str(report), name="tune.json")
+    if result.run_id is not None:
+        # Only into the directory the run claimed (`owned`).
+        report = write_embedding_report(result)
+        events.artifact(str(report), name="tune.json")
     if not _report(
         jsonfile.finite(result.as_dict()), lambda: summarise_embedding_tune(result), args.json
     ):
@@ -2383,8 +2385,10 @@ def _tune_vla(args: argparse.Namespace) -> int:
     )
     events = _stream()
     result = vla_tune.run_vla_tune(request, events)
-    report = vla_tune.write_report(result)
-    events.artifact(str(report), name="tune.json")
+    if result.run_id is not None:
+        # Only into the directory the run claimed (`owned`).
+        report = vla_tune.write_report(result)
+        events.artifact(str(report), name="tune.json")
     if not _report(
         jsonfile.finite(result.as_dict()), lambda: vla_tune.summarise(result), args.json
     ):

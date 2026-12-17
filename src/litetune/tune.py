@@ -45,15 +45,13 @@ import math
 import os
 import re
 import subprocess
-import tempfile
 import time
-import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypeVar
 
-from litetune import devices, envs, jsonfile, models, structured
+from litetune import devices, envs, jsonfile, models, owned, structured
 from litetune._version import __version__
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.decisions import Decision, DecisionError, read_questions
@@ -107,6 +105,8 @@ from litetune.models import (
     renders_declarations_for,
     wire_format_for,
 )
+from litetune.owned import OWNED as _OWNED
+from litetune.owned import OWNED_PATHS_SOURCE
 from litetune.prepare import (
     PrepareError,
     Row,
@@ -1177,7 +1177,7 @@ NOT_TRAINED = (
 OUTPUT_DIR_CHECK = "output directory"
 # The file a run writes first into an output directory it claims, holding a run
 # id. A run writes only into a directory that is new, empty, or holds one.
-OWNER_MARKER = ".litetune-tune-run"
+OWNER_MARKER = owned.MARKER
 # What a run writes into its output directory that a later reader takes as
 # this run's: the checkpoint `convert` is pointed at, the adapter, and the metrics.
 RUN_OUTPUTS = ("model", "adapter", "metrics.json")
@@ -1410,149 +1410,6 @@ def epoch_schedule(epochs, n_examples, batch_size):
     return schedule
 '''
 
-# How a run writes and deletes under its output directory, and what of it is its
-# own. Pasted into the training script and run here (`_OWNED`). Every file a run
-# creates, replaces or removes there goes through these: none follows a symlink
-# below the output directory, and none opens an existing path to write it -- a
-# new file beside it is written and renamed over it. Uses `os`, `re`, `json`,
-# `tempfile` and `Path` from its host.
-OWNED_PATHS_SOURCE = r'''
-
-class OwnedPathError(OSError):
-    """A path under the output directory a run may not write or remove through."""
-
-
-def link_below(root, path):
-    """The first symlink from just below `root` down to `path`, `path` included, or None."""
-    current = Path(root)
-    for part in Path(path).relative_to(root).parts:
-        current = current / part
-        if current.is_symlink():
-            return current
-    return None
-
-
-def check_owned(root, path):
-    link = link_below(root, path)
-    if link is not None:
-        raise OwnedPathError("%s is a symlink, and a run writes nothing through one" % link)
-
-
-def make_owned_dir(root, path):
-    """`path`, a directory under `root`, made if it is not there; never through a link."""
-    check_owned(root, path)
-    Path(path).mkdir(parents=True, exist_ok=True)
-    check_owned(root, path)
-
-
-def write_owned(root, path, data):
-    """Write the bytes `data` to `path` under `root`: into a new file beside it,
-    flushed, then renamed over it -- never by opening what is there."""
-    path = Path(path)
-    make_owned_dir(root, path.parent)
-    check_owned(root, path)
-    if os.path.lexists(path) and not path.is_file():
-        raise OwnedPathError("%s is not a file, and a run replaces only its own files" % path)
-    handle, temporary = tempfile.mkstemp(dir=str(path.parent), prefix=".litetune-")
-    try:
-        with os.fdopen(handle, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    except BaseException:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
-        raise
-
-
-def unlink_owned(root, path):
-    """Remove the file at `path` under `root`, if there is one; never through a link."""
-    path = Path(path)
-    check_owned(root, path)
-    if not os.path.lexists(path):
-        return
-    if not path.is_file():
-        raise OwnedPathError("%s is not a file, and a run removes only its own files" % path)
-    path.unlink()
-
-
-def save_dir(root, path):
-    """`path` made ready to save a model into: under `root`, no link on the way,
-    and none in it -- a save writes into whatever a name there points at."""
-    make_owned_dir(root, path)
-    linked = [entry for entry in Path(path).iterdir() if entry.is_symlink()]
-    if linked:
-        raise OwnedPathError("%s is a symlink, and a run writes nothing through one" % linked[0])
-
-
-# What a run may delete from its checkpoint directory: the snapshots and the
-# pointer it wrote, and nothing else.
-OWN_SNAPSHOT_NAME = re.compile(r"step-\d{8}")
-OWN_SNAPSHOT_FILES = ("weights.pt", "optimiser.pt", "rng.pt", "state.json", "manifest.json")
-OWN_POINTER = "LATEST"
-
-
-def snapshot_run_id(manifest):
-    spec = manifest.get("spec") if isinstance(manifest, dict) else None
-    return spec.get("run_id") if isinstance(spec, dict) else None
-
-
-def own_snapshot(path, run_id):
-    """Whether `path` is a snapshot this run wrote: a directory, not a link,
-    named step-N, holding exactly a snapshot's five files, none a link, and a
-    manifest naming `run_id`. An empty or incomplete one is not."""
-    if path.is_symlink() or not path.is_dir() or not OWN_SNAPSHOT_NAME.fullmatch(path.name):
-        return False
-    children = list(path.iterdir())
-    if sorted(child.name for child in children) != sorted(OWN_SNAPSHOT_FILES):
-        return False
-    if any(child.is_symlink() or not child.is_file() for child in children):
-        return False
-    try:
-        manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return snapshot_run_id(manifest) == run_id
-
-
-def remove_snapshot(path):
-    """Remove a snapshot `own_snapshot` vouched for, file by file, then the directory."""
-    for name in OWN_SNAPSHOT_FILES:
-        (path / name).unlink()
-    path.rmdir()
-
-
-def own_pointer(path):
-    """Whether `path` is the pointer a run writes: a file, not a link, naming a step."""
-    if path.name != OWN_POINTER or path.is_symlink() or not path.is_file():
-        return False
-    try:
-        return bool(OWN_SNAPSHOT_NAME.fullmatch(path.read_text(encoding="utf-8").strip()))
-    except (OSError, ValueError):
-        return False
-
-
-def remove_own_checkpoints(root, run_id, keep=None):
-    """Remove the snapshots this run wrote under `root`, but `keep`, and with no
-    `keep` the pointer naming one. Returns what was left in place, not the run's."""
-    left = []
-    for entry in sorted(root.iterdir()):
-        if entry.name == keep or (keep is not None and entry.name == OWN_POINTER):
-            continue
-        if own_snapshot(entry, run_id):
-            remove_snapshot(entry)
-        elif keep is None and own_pointer(entry):
-            entry.unlink()
-        else:
-            left.append(entry)
-    return left
-'''
-
-_OWNED: dict[str, Any] = {"os": os, "re": re, "json": json, "tempfile": tempfile, "Path": Path}
-exec(compile(OWNED_PATHS_SOURCE, "litetune owned paths", "exec"), _OWNED)  # noqa: S102
 
 _SCHEDULE: dict[str, Any] = {}
 exec(compile(EPOCH_SCHEDULE_SOURCE, "litetune epoch schedule", "exec"), _SCHEDULE)  # noqa: S102
@@ -1583,6 +1440,7 @@ import os
 import random
 import re
 import shutil
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -4767,16 +4625,8 @@ _WRITTEN_NAMES = (
 
 
 def _claim_output_dir(request: TuneRequest) -> tuple[str | None, Check | None]:
-    """The run id the output directory is this run's under, or the refusal.
-
-    A run writes only into a directory that is new or empty -- claimed by
-    writing `OWNER_MARKER` with a new id -- or that holds the marker an earlier
-    run wrote, whose id it takes. A directory holding anything else is not
-    litetune's to write into, and a `--resume` needs the marker as well. In a
-    claimed directory a symlink under a name a run writes is refused too.
-    """
+    """The run id the output directory is this run's under, or the refusal (`owned.claim`)."""
     out = request.output_dir
-    marker = out / OWNER_MARKER
 
     def refused(said: str, **observed: Any) -> tuple[None, Check]:
         return None, Check.unchecked(
@@ -4793,129 +4643,18 @@ def _claim_output_dir(request: TuneRequest) -> tuple[str | None, Check | None]:
             "--output-dir, or train from a copy of the base kept elsewhere",
             model=request.model,
         )
-    try:
-        if os.path.lexists(out) and not out.is_dir():
-            return refused(f"{out} is not a directory")
-        entries = sorted(out.iterdir()) if out.is_dir() else []
-        if os.path.lexists(marker):
-            if marker.is_symlink() or not marker.is_file():
-                return refused(f"{marker} is not a file litetune wrote")
-            try:
-                run_id = json.loads(marker.read_text(encoding="utf-8")).get("run_id")
-            except (ValueError, AttributeError):
-                run_id = None
-            if not isinstance(run_id, str) or not run_id:
-                return refused(f"{marker} names no run id; litetune did not write it")
-            unrecorded = _unrecorded_outputs(out, _read_marker(out))
-            if unrecorded:
-                shown = ", ".join(str(p) for p in unrecorded[:5])
-                more = f" and {len(unrecorded) - 5} more" if len(unrecorded) > 5 else ""
-                return refused(
-                    f"{shown}{more} in {out} is not what an earlier tune wrote there, as "
-                    f"{OWNER_MARKER} records it -- another file, a changed one, or a symlink -- "
-                    "and a run overwrites or removes only what it recorded. Move it out of the "
-                    "output directory, or pass a new --output-dir",
-                    present=[str(p) for p in unrecorded],
-                )
-            return run_id, None
-        if entries and request.resume:
-            return refused(
-                f"{RESUME_FLAG} continues a run in the output directory it claimed, and {out} "
-                f"holds no {OWNER_MARKER}"
-            )
-        if entries:
-            shown = ", ".join(entry.name for entry in entries[:5])
-            more = f" and {len(entries) - 5} more" if len(entries) > 5 else ""
-            return refused(
-                f"{out} holds {shown}{more} and no {OWNER_MARKER}: a run writes only into an "
-                "output directory that is new, empty, or one an earlier tune wrote into. Pass a "
-                "new or empty --output-dir",
-                present=[str(entry) for entry in entries],
-            )
-    except OSError as exc:
-        return refused(f"{out} could not be read ({type(exc).__name__}: {exc})")
-    # A new id; the marker is written with the run's first file
-    # (`_write_marker`), so a run refused before that leaves nothing.
-    return uuid.uuid4().hex, None
+    run_id, why = owned.claim(out, _WRITTEN_NAMES, resume=request.resume)
+    if why is not None:
+        return refused(why)
+    return run_id, None
 
 
 def _write_marker(request: TuneRequest, run_id: str) -> None:
-    """Write `OWNER_MARKER` naming `run_id`, unless the directory already holds it."""
-    out = request.output_dir
-    if os.path.lexists(out / OWNER_MARKER):
-        return
-    _OWNED["make_owned_dir"](out, out)
-    _write_record(out, {"run_id": run_id, "written_by": "litetune tune", "dirs": [], "files": {}})
-
-
-# The owned-output record: `OWNER_MARKER` lists every directory and file a run
-# wrote under the names it writes (`_WRITTEN_NAMES`), each file with its sha256.
-# A run overwrites or removes only an entry that is recorded and unchanged.
-
-
-def _read_marker(out: Path) -> dict[str, Any]:
-    """The record in `OWNER_MARKER`; empty lists where it predates them."""
-    data = json.loads((out / OWNER_MARKER).read_text(encoding="utf-8"))
-    files = data.get("files")
-    dirs = data.get("dirs")
-    return {
-        **data,
-        "files": dict(files) if isinstance(files, dict) else {},
-        "dirs": list(dirs) if isinstance(dirs, list) else [],
-    }
-
-
-def _write_record(out: Path, record: Mapping[str, Any]) -> None:
-    _OWNED["write_owned"](out, out / OWNER_MARKER, json.dumps(record, indent=2).encode("utf-8"))
-
-
-def _written_entries(out: Path) -> list[Path]:
-    """Every entry under the names a run writes, links included, not followed."""
-    found: list[Path] = []
-    for name in _WRITTEN_NAMES:
-        top = out / name
-        if not os.path.lexists(top):
-            continue
-        found.append(top)
-        if top.is_dir() and not top.is_symlink():
-            for parent, dirnames, filenames in os.walk(top):
-                found.extend(Path(parent) / n for n in sorted([*dirnames, *filenames]))
-    return found
-
-
-def _unrecorded_outputs(out: Path, record: Mapping[str, Any]) -> list[Path]:
-    """The entries under the names a run writes that the record does not vouch for:
-    a symlink, a directory it does not list, a file it does not list or whose
-    sha256 differs, or anything that is neither."""
-    files, dirs = record["files"], set(record["dirs"])
-    left: list[Path] = []
-    for path in _written_entries(out):
-        rel = path.relative_to(out).as_posix()
-        if path.is_symlink():
-            left.append(path)
-        elif path.is_dir():
-            if rel not in dirs:
-                left.append(path)
-        elif not path.is_file() or files.get(rel) != hash_file(path):
-            left.append(path)
-    return left
+    owned.write_marker(request.output_dir, run_id)
 
 
 def _record_outputs(out: Path) -> None:
-    """Record in `OWNER_MARKER` what is under the names a run writes now: what this
-    run wrote, since it started only over entries the record vouched for."""
-    record = _read_marker(out)
-    files: dict[str, str] = {}
-    dirs: list[str] = []
-    for path in _written_entries(out):
-        rel = path.relative_to(out).as_posix()
-        if path.is_symlink():
-            continue
-        if path.is_dir():
-            dirs.append(rel)
-        elif path.is_file():
-            files[rel] = hash_file(path)
-    _write_record(out, {**record, "dirs": dirs, "files": files})
+    owned.record_outputs(out, _WRITTEN_NAMES)
 
 
 def _outputs_refusal(request: TuneRequest) -> Check | None:

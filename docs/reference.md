@@ -375,7 +375,13 @@ file or directory the list does not hold, a file changed since, or a symlink. A
 `--resume` needs the mark and a checkpoint of the same run id. It writes
 and removes nothing through a symlink under the output directory: a link under a
 name it writes is refused, and every file it writes is a new one renamed into
-place. When a run on `mps`
+place. This holds on every `tune` path: the LLM one, EmbeddingGemma 2 and the
+robot policies. It guards against mistakes and unrelated files -- the wrong
+`--output-dir`, a reused directory, a file or link put beside a run's outputs.
+It does not guard against another process writing into the directory while a
+run goes, nor against a record edited by hand: each write and removal is
+checked again right before it is made, and nothing closes the gap between the
+two. When a run on `mps`
 runs out of memory and starts again on the CPU, the checkpoints the `mps`
 attempt wrote go with the rest of what it wrote; a checkpoint the CPU run then
 leaves is continued with `LITETUNE_DEVICE=cpu` and `--resume`, in the dtype and

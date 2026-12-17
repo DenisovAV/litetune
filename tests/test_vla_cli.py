@@ -51,7 +51,8 @@ class _Captured:
 
     def result(self, request: Any) -> Any:
         self.requests.append(request)
-        return SimpleNamespace(outcome=Outcome.PASSED, as_dict=lambda: {"ok": True})
+        # As a run that claimed its output directory (`owned.claim`).
+        return SimpleNamespace(outcome=Outcome.PASSED, as_dict=lambda: {"ok": True}, run_id="faked")
 
 
 def test_prepare_on_a_lerobot_dataset_takes_the_vla_path(tmp_path: Path, monkeypatch) -> None:

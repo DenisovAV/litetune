@@ -74,13 +74,14 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Protocol
 
-from litetune import devices, envs, jsonfile, models
+from litetune import devices, envs, jsonfile, models, owned
 from litetune._version import __version__
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.decisions import Decision, DecisionError, decision_from, read_questions
 from litetune.embedding_convert import BASE_MODEL, BASE_REVISION
 from litetune.events import EventStream
 from litetune.exits import read_returncode
+from litetune.owned import OWNED
 from litetune.prepare import (
     PrepareError,
     Row,
@@ -2404,6 +2405,9 @@ class EmbeddingTuneResult:
 
     request: EmbeddingTuneRequest
     checks: CheckSet
+    # The id the output directory was claimed under (`owned.claim`); `None` for
+    # a result no run made, whose report is written nowhere in that directory.
+    run_id: str | None = field(default=None, kw_only=True)
     # What the split's rows are: "image" runs the image recipe.
     modality: str = DEFAULT_MODALITY
     labels: tuple[str, ...] = ()
@@ -2480,10 +2484,20 @@ class EmbeddingTuneResult:
 
 def write_report(result: EmbeddingTuneResult, path: Path | None = None) -> Path:
     """`tune.json`, written for a run that did not finish too."""
-    target = path or result.request.output_dir / "tune.json"
-    target.parent.mkdir(parents=True, exist_ok=True)
     # A NaN or infinite number, which `json.dumps` writes as no JSON, as a string.
-    target.write_text(jsonfile.dumps(result.as_dict(), indent=2, default=str), encoding="utf-8")
+    text = jsonfile.dumps(result.as_dict(), indent=2, default=str).encode("utf-8")
+    if path is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text)
+        return path
+    # Into the output directory the run claimed, through `owned`, and recorded.
+    out = result.request.output_dir
+    if result.run_id is None:
+        raise owned.OwnedPathError(f"{out} is not this run's, so its report is not written there")
+    owned.write_marker(out, result.run_id)
+    target = out / "tune.json"
+    OWNED["write_owned"](out, target, text)
+    owned.record_outputs(out, WRITTEN_NAMES)
     return target
 
 
@@ -2714,10 +2728,13 @@ def _check_request(request: EmbeddingTuneRequest, where: str | None = None) -> _
 
 
 def _write_rows(path: Path, rows: Sequence[LabelledText | LabelledImage]) -> None:
-    path.write_text(
-        "".join(json.dumps(row.as_dict(), ensure_ascii=False) + "\n" for row in rows),
-        encoding="utf-8",
-        newline="",
+    """The rows into the output directory `path` is in, through `owned`."""
+    OWNED["write_owned"](
+        path.parent,
+        path,
+        "".join(json.dumps(row.as_dict(), ensure_ascii=False) + "\n" for row in rows).encode(
+            "utf-8"
+        ),
     )
 
 
@@ -2763,11 +2780,49 @@ def _finish(
     return result
 
 
+# What an embedding run writes at the top of its output directory (`owned`).
+WRITTEN_NAMES = (
+    "model",
+    IMAGE_CACHE_DIR,
+    "embed_*.py",
+    "embed_*.json",
+    "embed_*.jsonl",
+    PROGRESS_FILE_NAME,
+    "tune.json",
+)
+
+
 def run_embedding_tune(
     request: EmbeddingTuneRequest, events: EventStream | None = None
 ) -> EmbeddingTuneResult:
     """Fine-tune inside `request.env`. A refused request raises `EmbeddingTuneError`;
-    everything that happens once the environment is involved is a check in the result."""
+    everything that happens once the environment is involved is a check in the result.
+
+    The output directory is claimed first (`owned.claim`): one this run may not write
+    into is refused before anything is read. What the run wrote is recorded as it ends.
+    """
+    run_id, why = owned.claim(request.output_dir, WRITTEN_NAMES)
+    if why is not None or run_id is None:
+        raise EmbeddingTuneError(f"training was not attempted: {why}")
+    result = _run_embedding_tune(request, events, run_id)
+    result.run_id = run_id
+    out = request.output_dir
+    if os.path.isfile(out / owned.MARKER):
+        try:
+            owned.record_outputs(out, WRITTEN_NAMES)
+        except (OSError, ValueError) as exc:
+            logger.exception("could not record what the run wrote into %s", out)
+            result.limitations.append(
+                f"what this run wrote into {out} could not be recorded in {owned.MARKER} "
+                f"({type(exc).__name__}: {exc}); the next run there refuses what is unrecorded"
+            )
+    return result
+
+
+def _run_embedding_tune(
+    request: EmbeddingTuneRequest, events: EventStream | None, run_id: str
+) -> EmbeddingTuneResult:
+    """`run_embedding_tune`'s run, in a directory claimed under `run_id`."""
     envs.forget_reported_drops()
     events = events or EventStream(echo_json=False)
 
@@ -2961,17 +3016,21 @@ def run_embedding_tune(
         )
 
     # -- run it ------------------------------------------------------------
+    # Through `owned` alone: no write follows a symlink there, and the
+    # directory's record lists what was written.
     workspace = request.output_dir
-    workspace.mkdir(parents=True, exist_ok=True)
+    OWNED["make_owned_dir"](workspace, workspace)
+    owned.write_marker(workspace, run_id)
     if checked_tasks:
         script = workspace / MULTITASK_IMAGE_SCRIPT_NAME
-        script.write_text(_EMBED_IMAGE_MULTITASK_SCRIPT, encoding="utf-8")
+        source = _EMBED_IMAGE_MULTITASK_SCRIPT
     elif image:
         script = workspace / IMAGE_SCRIPT_NAME
-        script.write_text(_EMBED_IMAGE_SCRIPT, encoding="utf-8")
+        source = _EMBED_IMAGE_SCRIPT
     else:
         script = workspace / "embed_train_script.py"
-        script.write_text(_EMBED_TRAIN_SCRIPT, encoding="utf-8")
+        source = _EMBED_TRAIN_SCRIPT
+    OWNED["write_owned"](workspace, script, source.encode("utf-8"))
     metrics_out = workspace / "embed_metrics.json"
     spec_path = workspace / "embed_train_spec.json"
     if checked_tasks:
@@ -3020,14 +3079,23 @@ def run_embedding_tune(
     # Where the script appends progress while it trains (`litetune.progress`),
     # a previous attempt's records removed; None, and no progress, where they
     # cannot be.
-    progress_out = fresh_progress_file(workspace / PROGRESS_FILE_NAME)
+    progress_path = workspace / PROGRESS_FILE_NAME
+    progress_out = (
+        fresh_progress_file(progress_path)
+        if OWNED["link_below"](workspace, progress_path) is None
+        else None
+    )
     spec = {**spec, "progress_out": str(progress_out) if progress_out is not None else None}
-    spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+    OWNED["write_owned"](workspace, spec_path, json.dumps(spec, indent=2).encode("utf-8"))
     # A previous attempt's metrics would be read as this one's.
-    metrics_out.unlink(missing_ok=True)
+    OWNED["unlink_owned"](workspace, metrics_out)
     # Likewise a previous run's record: if this run fails after the script
     # overwrote the weights, the old record would sit beside weights it does not describe.
-    (request.model_dir / models.PROVENANCE_NAME).unlink(missing_ok=True)
+    OWNED["unlink_owned"](workspace, request.model_dir / models.PROVENANCE_NAME)
+    # The script saves into these; none may hold a link (`save_dir`).
+    OWNED["save_dir"](workspace, request.model_dir)
+    if image:
+        OWNED["make_owned_dir"](workspace, request.output_dir / IMAGE_CACHE_DIR)
 
     events.note(
         (
@@ -3428,7 +3496,11 @@ def run_embedding_tune(
                 ),
                 attempted=True,
             )
-    write_embedding_record(request.model_dir, record)
+    OWNED["write_owned"](
+        request.output_dir,
+        request.model_dir / models.PROVENANCE_NAME,
+        (json.dumps(record.as_dict(), indent=2) + "\n").encode("utf-8"),
+    )
     result.record = record
     result.model_dir = request.model_dir
     events.artifact(str(request.model_dir), name="model", verified=False)
