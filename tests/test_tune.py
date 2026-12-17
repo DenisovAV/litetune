@@ -69,6 +69,7 @@ from litetune.tune import (
     PROMPT_MODE_CHECK,
     RESUME_CHECK,
     RESUME_FLAG,
+    RUN_REFUSED_MARKER,
     TRAINING_CHECK,
     TrainingMetrics,
     TuneError,
@@ -827,7 +828,7 @@ def test_a_full_fine_tune_has_no_adapter_and_says_so(trainer, request_for):
 
 def test_a_non_zero_exit_is_recorded_not_raised(trainer, request_for):
     trainer.returncode = 1
-    trainer.stderr = "ValueError: the training split is empty"
+    trainer.stderr = f"Traceback\n{RUN_REFUSED_MARKER}the training split is empty"
     trainer.write_model = False
 
     result = run_tune(request_for())
@@ -845,9 +846,11 @@ def test_a_failed_run_that_reported_no_metrics_exits_failed_without_a_masking_ch
     """A run that failed with nothing written has nothing to mask: the check is left
     out, not recorded as could-not-check about a checkpoint that does not exist."""
     trainer.returncode = 1
-    trainer.stderr = "ValueError: row on source line ? is 21 tokens, over max_seq_length 8"
+    trainer.stderr = f"{RUN_REFUSED_MARKER}row on source line ? is 21 tokens, over max_seq_length 8"
     trainer.write_model = False
     trainer.write_metrics = False
+    # Refused while building its examples: before the first checkpoint.
+    trainer.checkpoint_step = None
 
     result = run_tune(request_for())
 
@@ -857,47 +860,17 @@ def test_a_failed_run_that_reported_no_metrics_exits_failed_without_a_masking_ch
     assert result.outcome is Outcome.FAILED
 
 
-@pytest.mark.parametrize(
-    "stderr",
-    [
-        "OSError: We couldn't connect to 'https://huggingface.co' to load the files, and "
-        "couldn't find them in the cached files.",
-        "OSError: You are trying to access a gated repo.\nMake sure to have access to it",
-        "OSError: google/gemma-3-270m-it is a gated repository. Make sure to request access",
-        "ModuleNotFoundError: No module named 'peft'",
-    ],
-)
-@pytest.mark.parametrize("method", ["full", "lora"])
-def test_a_run_that_could_not_reach_the_hub_or_import_its_packages_is_could_not_check(
-    trainer, request_for, tmp_path, stderr, method
-):
-    """The training script fetches the base and imports its packages itself, so
-    these end it with exit 1 before any row is read. They say nothing about the
-    method or the data: could not check, as an accelerator failure is, and not
-    the failure a data error is."""
-    trainer.returncode = 1
-    trainer.stderr = stderr
-    trainer.write_model = False
-    trainer.write_adapter = False
-    trainer.write_metrics = False
-
-    result = run_tune(request_for(method=method, output_dir=tmp_path / method))
-
-    assert check_named(result, TRAINING_CHECK).outcome is Outcome.UNCHECKED
-    assert not [c for c in result.checks.checks if c.outcome is Outcome.FAILED]
-    assert result.outcome is Outcome.UNCHECKED
-
-
 def test_a_failed_lora_run_that_kept_its_adapter_still_says_the_mask_was_not_observed(
     trainer, request_for, tmp_path
 ):
     """The adapter is announced as an artifact, and `convert --for-base` takes one:
     whether its loss was masked is still a question, so the check stays."""
     trainer.returncode = 1
-    trainer.stderr = "ValueError: the merge failed"
+    trainer.stderr = f"{RUN_REFUSED_MARKER}the merge failed"
     trainer.write_model = False
     trainer.write_adapter = True
     trainer.write_metrics = False
+    trainer.checkpoint_step = None
 
     result = run_tune(request_for(method="lora", output_dir=tmp_path / "lora"))
 
@@ -906,11 +879,28 @@ def test_a_failed_lora_run_that_kept_its_adapter_still_says_the_mask_was_not_obs
     assert result.outcome is Outcome.FAILED
 
 
+def test_a_failed_run_that_left_a_checkpoint_still_says_the_mask_was_not_observed(
+    trainer, request_for
+):
+    """A later `--resume` continues the checkpoint: whether its loss was masked is
+    still a question, so the check stays."""
+    trainer.returncode = 1
+    trainer.stderr = f"{RUN_REFUSED_MARKER}an optimiser batch has no supervised shifted tokens"
+    trainer.write_model = False
+    trainer.write_metrics = False
+    trainer.checkpoint_step = 5
+
+    result = run_tune(request_for())
+
+    assert check_named(result, MASKING_CHECK).outcome is Outcome.UNCHECKED
+    assert result.outcome is Outcome.FAILED
+
+
 def test_a_failed_run_still_records_a_mask_it_observed(trainer, request_for):
     """Only an unobserved mask is left out of a failed run: a fraction the run did
     report is an observation, and is kept."""
     trainer.returncode = 1
-    trainer.stderr = "ValueError: something after the first step"
+    trainer.stderr = f"{RUN_REFUSED_MARKER}something after the first step"
     trainer.write_model = False
 
     result = run_tune(request_for())
@@ -1044,26 +1034,97 @@ def test_an_accelerator_failure_produces_the_same_report_for_either_method(
         # The one that decides the shape of `_GPU_FAILURE_RE`. A device-side
         # assert is the GPU face of an out-of-range index -- a token id past
         # the embedding table -- and the identical defect on the CPU raises
-        # `IndexError` and is a failed run. Matching the `CUDA error:` prefix
-        # would make the same data bug a verdict on a laptop and a shrug on a
-        # GPU box, with "says nothing about the method or the data" attached
-        # to the one case where it says exactly that.
+        # `IndexError`. Matching the `CUDA error:` prefix would call the same
+        # bug a machine failure on a GPU box and not on a laptop.
         "RuntimeError: CUDA error: device-side assert triggered",
         "RuntimeError: CUDA error: an illegal memory access was encountered",
+        # A file the script could not read or write, a Hub it could not reach,
+        # a package missing from its environment.
+        "PermissionError: [Errno 13] Permission denied: '/out/model/config.json'",
+        "OSError: We couldn't connect to 'https://huggingface.co' to load the files",
+        "ModuleNotFoundError: No module named 'peft'",
     ],
 )
-def test_an_ordinary_failure_is_still_a_failure(trainer, request_for, stderr):
-    """The other side of the branch. `_GPU_FAILURE_RE` widened to match
-    everything would make every training failure unreportable, which is the
-    opposite error and just as bad.
+@pytest.mark.parametrize("method", ["full", "lora"])
+def test_an_error_the_script_did_not_name_is_unperformed_and_not_a_machine_failure(
+    trainer, request_for, tmp_path, stderr, method
+):
+    """Only a fault the script names (`RUN_REFUSED_MARKER`) is a verdict on the run.
+
+    Anything else is not established to be about the method or the data, so it is
+    could-not-check -- but not by `_GPU_FAILURE_RE`, which widened to match it
+    would call every crash a machine failure. Nothing failed is recorded beside
+    it: a LoRA run with no adapter has no merge to have lost.
     """
     trainer.returncode = 1
     trainer.stderr = stderr
     trainer.write_model = False
+    trainer.write_adapter = False
+    trainer.write_metrics = False
 
-    result = run_tune(request_for())
+    result = run_tune(request_for(method=method, output_dir=tmp_path / method))
 
-    assert check_named(result, TRAINING_CHECK).outcome is Outcome.FAILED
+    check = check_named(result, TRAINING_CHECK)
+    assert check.outcome is Outcome.UNCHECKED
+    assert "machine failure" not in check.detail and "matched" not in check.observed
+    assert stderr[-30:] in check.detail
+    assert not [c for c in result.checks.checks if c.outcome is Outcome.FAILED]
+    assert result.outcome is Outcome.UNCHECKED
+
+
+def test_the_script_ends_a_refusal_of_its_run_on_the_marker_the_parent_reads(tmp_path):
+    """The script's own `RunRefused` reaches the parent as one marked line and exit 1."""
+    source = _TRAIN_SCRIPT.replace(
+        "def main() -> int:\n",
+        "def main() -> int:\n    raise RunRefused('the training split\\n  is empty')\n\n\n"
+        "def _replaced() -> int:\n",
+        1,
+    )
+    assert source != _TRAIN_SCRIPT
+    script = tmp_path / "train_script.py"
+    script.write_text(source, encoding="utf-8")
+
+    done = subprocess.run(
+        [sys.executable, str(script), str(tmp_path / "unused.json")],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert done.returncode == 1
+    assert done.stderr == f"{RUN_REFUSED_MARKER}the training split is empty\n"
+
+
+def test_every_error_the_script_raises_on_purpose_is_a_run_refusal():
+    """A bare `ValueError` raised by the script itself would read as unperformed.
+
+    Not the audio sources it shares with `verify`: the clip reader's errors are
+    re-raised as refusals where training reads a clip, and the audio tower's
+    checks are about the model's code path, which a run's data cannot fix.
+    """
+    from litetune.tune import AUDIO_ATTENTION_SOURCE, AUDIO_CLIP_SOURCE
+
+    own = _TRAIN_SCRIPT.replace(AUDIO_ATTENTION_SOURCE, "").replace(AUDIO_CLIP_SOURCE, "")
+    assert own != _TRAIN_SCRIPT
+    assert "raise ValueError(" not in own
+    assert own.count("raise RunRefused(") >= 20
+
+
+def test_a_fault_the_script_named_is_a_failed_run_without_a_merge_check(
+    trainer, request_for, tmp_path
+):
+    trainer.returncode = 1
+    trainer.stderr = f"Traceback ...\n{RUN_REFUSED_MARKER}the training split is empty\n"
+    trainer.write_model = False
+    trainer.write_adapter = False
+    trainer.write_metrics = False
+
+    result = run_tune(request_for(method="lora", output_dir=tmp_path / "lora"))
+
+    check = check_named(result, TRAINING_CHECK)
+    assert check.outcome is Outcome.FAILED
+    assert check.detail == "training exited 1: the training split is empty"
+    assert MERGE_CHECK not in [c.name for c in result.checks.checks]
     assert result.outcome is Outcome.FAILED
 
 
@@ -1667,6 +1728,7 @@ def test_the_recorded_mode_is_what_a_bundle_contract_takes(trainer, request_for)
 
 def test_a_report_is_written_for_a_failed_run(trainer, request_for):
     trainer.returncode = 1
+    trainer.stderr = f"{RUN_REFUSED_MARKER}the training split is empty"
     trainer.write_model = False
 
     result = run_tune(request_for())
@@ -3710,6 +3772,7 @@ def test_the_device_story_appears_on_an_accelerator_failure(trainer, request_for
 
 def test_the_device_story_appears_when_training_exits_nonzero(trainer, request_for):
     trainer.returncode = 1
+    trainer.stderr = f"{RUN_REFUSED_MARKER}the training split is empty"
     trainer.device = "cpu"
     seen: list = []
     events = EventStream(echo_json=False)
@@ -5684,7 +5747,7 @@ def test_a_cpu_retry_that_fails_too_reports_both_endings(trainer, request_for):
     _mps_trainer(trainer)
     trainer.attempts = [_OOM_ATTEMPT]
     trainer.returncode = 1
-    trainer.stderr = "ValueError: the CPU run failed on its own"
+    trainer.stderr = f"{RUN_REFUSED_MARKER}the CPU run failed on its own"
     trainer.write_model = False
     trainer.write_metrics = False
 
@@ -5695,7 +5758,7 @@ def test_a_cpu_retry_that_fails_too_reports_both_endings(trainer, request_for):
     assert [c.name for c in result.checks.checks].count(TRAINING_CHECK) == 1
     assert "the CPU run failed on its own" in check.detail
     assert "MPS backend out of memory" not in check.detail
-    assert result.stderr == "ValueError: the CPU run failed on its own"
+    assert result.stderr == f"{RUN_REFUSED_MARKER}the CPU run failed on its own"
     assert "MPS backend out of memory" in result.mps_out_of_memory.stderr_tail
     assert any(t.startswith("training on mps ran out of memory") for t in result.limitations)
     assert len(_training_calls(trainer)) == 2
@@ -7831,7 +7894,7 @@ def test_the_parent_reports_a_script_refusal_as_a_refusal(trainer, request_for):
     assert not [t for t in result.limitations if RESUME_FLAG in t]
 
 
-def test_the_marker_without_the_refusal_exit_code_is_a_training_failure(trainer, request_for):
+def test_the_marker_without_the_refusal_exit_code_is_not_a_refusal(trainer, request_for):
     from litetune.tune import REFUSED_MARKER
 
     trainer.returncode = 1
@@ -7839,7 +7902,9 @@ def test_the_marker_without_the_refusal_exit_code_is_a_training_failure(trainer,
 
     result = run_tune(request_for())
 
-    assert check_named(result, TRAINING_CHECK).outcome is Outcome.FAILED
+    # Not the checkpoint refusal, and not a fault the script named either.
+    assert RESUME_CHECK not in [c.name for c in result.checks.checks]
+    assert check_named(result, TRAINING_CHECK).outcome is Outcome.UNCHECKED
 
 
 # -- the parent's own reading of a checkpoint ---------------------------------

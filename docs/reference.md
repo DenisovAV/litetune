@@ -404,6 +404,11 @@ why there are five and not two.
 checks (`prepare`, `tune`, `convert`, `bundle --lora-file`) exits 1 when one check
 failed and another could not run: what was measured is the answer.
 
+`tune` reads a training run that exited non-zero as failed only when its
+training script named a fault of the run's data or settings (a row over
+`--max-seq-length`, an empty split, a schedule with no steps); any other ending
+is 4.
+
 **4 is not a failure of the model.** It means no answer could be obtained: a
 missing shared library, a malformed input, a killed process, an int4 GPTQ step
 `convert litertlm` could not finish (that recipe exports nothing; the others export
