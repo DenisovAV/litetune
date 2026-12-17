@@ -419,6 +419,27 @@ def _stop(result: VlaPrepareResult, events: EventStream, check: Check) -> VlaPre
     return result
 
 
+def _output_refusal(request: VlaPrepareRequest) -> str | None:
+    """Why `prepare.json` or `split.json` in --output-dir cannot be written, or None: a link,
+    or a file where a folder goes, on the way to either, or a file at either name that is not
+    an earlier one of this stage's (by its schema). Nothing there is touched."""
+    for path, schema in (
+        (request.output_dir / REPORT_NAME, VLA_PREPARE_SCHEMA),
+        (request.split_path, SPLIT_SCHEMA),
+    ):
+        below = owned.link_below(request.output_dir, path)
+        if below is not None:
+            return (
+                f"{below} is a link, or a file where a folder goes, and prepare writes nothing "
+                "through one; move it away or pass another --output-dir"
+            )
+        try:
+            owned.check_destination(path, owned.has_schema(schema))
+        except owned.NotOurs as exc:
+            return f"{exc}; move it away or pass another --output-dir"
+    return None
+
+
 def _write_report(result: VlaPrepareResult, events: EventStream) -> None:
     """`prepare.json`, whatever the outcome, when the output folder can be made."""
     path = result.request.output_dir / REPORT_NAME
@@ -462,6 +483,13 @@ def run_vla_prepare(
     result = VlaPrepareResult(request=request)
     env = request.env
 
+    refused_output = _output_refusal(request)
+    if refused_output is not None:
+        # Before anything is written, its report included: the folder is not this stage's to
+        # write into, as `prepare` refuses one (`claim_output_dir`).
+        _add(result, events, Check.unchecked(OUTPUT_CHECK, refused_output))
+        events.stage_finished(result.outcome.value, heldout=0)
+        return result
     if not looks_like_lerobot_dataset(request.data):
         return _stop(
             result,

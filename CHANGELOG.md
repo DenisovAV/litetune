@@ -6,7 +6,7 @@ Newest first. Full notes for each release are on
 ## Unreleased
 - `prepare` keeps a prompt given two different answers, each prompt's rows on one side, and lists the conflicts in the report and the summary with a limitation, where it used to fail the stage (#TBD).
 - Every stage takes an `--output-dir` that is a link by resolving it once and working under the folder it points at, and refuses a link below it, where `prepare` refused a linked root and `convert onnx` followed links unchecked (#TBD).
-- `prepare` of a LeRobot dataset and `convert` of an EmbeddingGemma 2 checkpoint write their reports and `split.json` only over an earlier one of their own and never through a link; a file of yours there is kept and said (#TBD).
+- `prepare` of a LeRobot dataset refuses, before writing anything, an `--output-dir` whose `prepare.json` or `split.json` is not an earlier one of its own or is a link, and `convert` of an EmbeddingGemma 2 checkpoint does the same for its `convert.json` (#TBD).
 - `convert litertlm --lora-slots`, `convert --for-base` and `bundle --lora-file` replace a base, an adapter or its `.json` only where the output folder's record lists it as theirs, and keep anything else at those names; GPTQ's work and reports go to a new folder of each run's own under `_litetune-int4-gptq` (#TBD).
 - `convert litertlm` refuses a `--base-model` whose family a checkpoint's own `config.json` cannot be (a `gemma3_text` checkpoint is Gemma 3 or FunctionGemma, at its size), and `verify` takes convert's recorded identity only on the same terms (#TBD).
 - `verify` says in a limitation why the identity convert was given could not identify a `gemma3_text` reference (#TBD).

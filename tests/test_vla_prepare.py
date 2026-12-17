@@ -27,6 +27,7 @@ from litetune.vla_dataset import VlaError, read_split
 from litetune.vla_prepare import (
     CODEBASE_VERSION,
     METADATA_SCRIPT,
+    OUTPUT_CHECK,
     SCRIPT_NAME,
     Episode,
     VlaPrepareError,
@@ -818,21 +819,31 @@ def test_meta_and_data_in_different_snapshots_stop_the_read(script, tmp_path):
         namespace["main"]({"repo_id": "lerobot/libero", "path": None, "ref": "v3.0"})
 
 
-def test_a_file_of_the_users_at_the_split_or_report_name_is_kept(run, tmp_path):
-    """Audit 2: prepare.json and split.json were written over whatever was at their names,
-    and prepare.json through a link."""
+@pytest.mark.parametrize("name", ["prepare.json", "split.json"])
+@pytest.mark.parametrize("kind", ["file", "folder", "link"])
+def test_what_is_at_the_report_or_split_name_refuses_before_anything_is_written(
+    run, tmp_path, name, kind
+):
+    """Audit 2, and Codex on 40871bc: a foreign or linked prepare.json was skipped with a note
+    and the run still passed. Now the run is refused before it writes anything."""
     out = tmp_path / "out"
     out.mkdir()
-    (out / "split.json").write_text("my notes\n", encoding="utf-8")
-    elsewhere = tmp_path / "elsewhere.json"
-    (out / "prepare.json").symlink_to(elsewhere)
+    victim = tmp_path / "victim.json"
+    victim.write_text("theirs", encoding="utf-8")
+    if kind == "file":
+        (out / name).write_text("my notes\n", encoding="utf-8")
+    elif kind == "folder":
+        (out / name).mkdir()
+    else:
+        (out / name).symlink_to(victim)
     result = run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=out))
 
     assert result.outcome is Outcome.UNCHECKED
-    assert "not one litetune wrote" in _last(result)
-    assert (out / "split.json").read_text(encoding="utf-8") == "my notes\n"
-    assert (out / "prepare.json").is_symlink() and not elsewhere.exists()
-    assert result.report_path is None
+    assert _checks(result)[OUTPUT_CHECK] == "could_not_check"
+    assert run.calls == []
+    assert sorted(p.name for p in out.iterdir()) == [name]
+    assert victim.read_text(encoding="utf-8") == "theirs"
+    assert result.report_path is None and result.split_path is None
 
 
 def test_a_second_run_replaces_its_own_split_and_report(run, tmp_path):
