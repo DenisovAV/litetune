@@ -493,7 +493,7 @@ def test_int4_writes_every_weight_site_as_matmulnbits_holding_the_grid(onnx_core
         w = weights[name] if layout == "nk" else weights[name].T
         q, scales, _ = s["on_grid"](np, gptq_core, np.ascontiguousarray(w), None)
         grid[name] = (q, scales, w.shape[1])
-    written = s["int4_graph"](np, model, grid, 32)
+    written = s["nbits_graph"](np, model, grid, 32, 4)
     record = s["half_initializers"](np, model, 1024, {f"{w}_int4_scales" for w in written})
     dst = tmp_path / "int4" / "model.onnx"
     dst.parent.mkdir()
@@ -510,7 +510,7 @@ def test_int4_writes_every_weight_site_as_matmulnbits_holding_the_grid(onnx_core
     assert sum(1 for n in names if n.startswith("m.a.weight_int4")) == 2
     assert record["kept_float32"] == ["big"] and "table_fp16" in names
     assert s["float_weights"](src, dst, "int4") == {"quantizable_weights": 3, "float_weights": []}
-    assert s["int4_held"](np, dst, written) == {"weights": 3, "equal": 3, "differ": []}
+    assert s["nbits_held"](np, dst, written, 4) == {"weights": 3, "equal": 3, "differ": []}
 
     # ONNX Runtime computes with exactly the grid's weights: the fp32 graph with each weight
     # replaced by its dequantized grid (and the table rounded to float16) gives the same output.
@@ -546,7 +546,7 @@ def test_a_changed_packed_weight_is_named_by_the_file_check(onnx_core, tmp_path)
         w = weights[name] if layout == "nk" else weights[name].T
         q, scales, _ = s["on_grid"](np, gptq_core, np.ascontiguousarray(w), None)
         grid[name] = (q, scales, w.shape[1])
-    written = s["int4_graph"](np, model, grid, 32)
+    written = s["nbits_graph"](np, model, grid, 32, 4)
     for t in model.graph.initializer:
         if t.name == "val_9_int4_scales":
             v = onnx.numpy_helper.to_array(t) * 2
@@ -554,7 +554,7 @@ def test_a_changed_packed_weight_is_named_by_the_file_check(onnx_core, tmp_path)
     dst = tmp_path / "int4" / "model.onnx"
     dst.parent.mkdir()
     s["save_external"](onnx, model, dst)
-    assert s["int4_held"](np, dst, written) == {"weights": 3, "equal": 2, "differ": ["val_9"]}
+    assert s["nbits_held"](np, dst, written, 4) == {"weights": 3, "equal": 2, "differ": ["val_9"]}
 
 
 def test_the_graph_weights_are_matched_to_their_torch_layers_by_value(onnx_core, tmp_path):
@@ -607,7 +607,7 @@ def test_the_int4_audit_finds_a_matmul_still_fed_a_constant_its_sites_do_not_kno
         w = weights[name] if layout == "nk" else weights[name].T
         q, scales, _ = s["on_grid"](np, gptq_core, np.ascontiguousarray(w), None)
         grid[name] = (q, scales, w.shape[1])
-    s["int4_graph"](np, model, grid, 32)
+    s["nbits_graph"](np, model, grid, 32, 4)
     # A weight read through a Cast and a Reshape: no site, and still a float weight.
     helper, numpy_helper = onnx.helper, onnx.numpy_helper
     model.graph.initializer.append(
@@ -632,3 +632,47 @@ def test_the_int4_audit_finds_a_matmul_still_fed_a_constant_its_sites_do_not_kno
     dst.parent.mkdir()
     s["save_external"](onnx, model, dst)
     assert s["float_weights"](src, dst, "int4")["float_weights"] == ["hidden"]
+
+
+def test_int8_is_symmetric_8_bit_per_row_and_block_and_packed_with_zero_point_128(core):
+    import numpy as np
+
+    s, _ = core
+    w = np.zeros((2, 40), dtype=np.float32)
+    w[0, 0], w[0, 1], w[1, 33] = 1.27, -0.635, 2.54
+    q, scales = s["rtn8"](np, w, 32)
+    assert q.shape == (2, 64) and scales.shape == (2, 2)
+    assert scales[0, 0] == pytest.approx(0.01) and scales[1, 1] == pytest.approx(0.02)
+    assert q[0, 0] == 127 and q[0, 1] == -64 and q[1, 33] == 127
+    assert (q[:, 40:] == 0).all() and scales[0, 1] == 0
+    packed, flat = s["pack_int8"](np, q, scales, 32)
+    assert packed.shape == (2, 2, 32) and packed[0, 0, 0] == 255 and packed[0, 0, 1] == 64
+    assert packed[0, 0, 2] == 128 and flat.shape == (4,)
+
+
+def test_int8_writes_every_weight_site_as_8_bit_matmulnbits(onnx_core, tmp_path):
+    import numpy as np
+
+    onnx = pytest.importorskip("onnx")
+    s, _ = onnx_core
+    src, weights = _graph(np, tmp_path)
+    dst = tmp_path / "int8" / "model.onnx"
+    dst.parent.mkdir()
+    record = s["int8"]({"block": 32, "half_min_elements": 1024}, None, np, None, src, dst)
+    written = record.pop("written")
+    assert record["weights"] == 3 and record["halved"]["kept_float32"] == ["big"]
+    out = onnx.load(str(dst), load_external_data=False)
+    nbits = [n for n in out.graph.node if n.op_type == "MatMulNBits"]
+    assert len(nbits) == 4
+    assert all(a.i == 8 for n in nbits for a in n.attribute if a.name == "bits")
+    assert s["float_weights"](src, dst, "int8") == {"quantizable_weights": 3, "float_weights": []}
+    assert s["nbits_held"](np, dst, written, 8) == {"weights": 3, "equal": 3, "differ": []}
+    # 8 bits in blocks of 32: the graph's output is the fp32 graph's to within the rounding of
+    # the weights and the float16 table.
+    ids = np.array([[0, 7, 31]], dtype=np.int64)
+    inline = tmp_path / "inline"
+    inline.mkdir()
+    onnx.save_model(onnx.load(str(src)), str(inline / "model.onnx"))
+    got, want = _run(dst, ids), _run(inline / "model.onnx", ids)
+    assert np.abs(got - want).max() <= 2e-2 * np.abs(want).max()
+    assert s["audit"](dst)["quant_ops_by_type"] == {"MatMulNBits": 4}

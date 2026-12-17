@@ -29,11 +29,18 @@ Recipes, each a rewrite of the fp32 export:
   in `convert litertlm` (`vla_litert.VLA_FP16`): every float32 initializer of at least
   `HALF_MIN_ELEMENTS` values is stored as float16 and read through a Cast to float32 under its
   own name, so every operator computes as in the fp32 graph. One float16 cannot hold stays
-  float32 and is named.
-- `int8`, `onnxruntime.quantization.quantize_dynamic` of it (weights QInt8, MatMul and Gemm,
-  external data). It quantizes only the MatMuls that read an initializer directly: the exporter
-  reads most linear weights through a Transpose (on `lerobot/smolvla_base`, 2026-12-08, 108 of
-  1765 MatMul and Gemm), and the rest stay float32 (`unquantized_limitation`).
+  float32 and is named. It halves the file, not a session's memory: onnxruntime 1.32.0's CPU
+  provider folds such a Cast into a float32 initializer when it loads the graph (a one-MatMul
+  graph saved with `optimized_model_filepath`, 2026-12-17).
+- `int8`, weight-only int8: every MatMul and Gemm that reads a constant weight becomes a
+  com.microsoft `MatMulNBits` of 8 bits, symmetric, blocks of `INT4_BLOCK` input columns, rounded
+  to nearest (`rtn8`), the other float32 initializers as `fp16` writes them; activations stay
+  float32. Up to 2026-12-17 `int8` was `onnxruntime.quantization.quantize_dynamic` (QInt8,
+  per-tensor weights, activations quantized per tensor at run time), which reached only the 108
+  MatMuls that read a weight directly, the language model's layers (the exporter reads the
+  others through a Transpose): on a LoRA-tuned `lerobot/smolvla_libero` it cost 0.17 of LIBERO
+  task success, resolved (0.785 to 0.615, 114 of 400 episodes discordant; LiteRT's int8 of the
+  same policy -0.0025, unresolved; lora_project measurements/2026-12-16-vla-tuned-libero).
 - `int4`, weight-only int4: every MatMul and Gemm that reads a constant weight (`weight_sites`,
   through a Transpose or not) becomes a com.microsoft `MatMulNBits`, 4 bits, symmetric, blocks
   of `INT4_BLOCK` input columns (a width 32 does not divide, SmolVLA's 720-wide action expert,
@@ -57,9 +64,10 @@ the result is recorded with no threshold: a numeric bar for "the same policy" is
 measure in task terms, not convert's to invent. What fails a recipe here is a graph whose
 inputs or output are not the interface, an output that is not finite, and a written file whose
 operators contradict the recipe: arXiv 2609.14146 found another tool's "int8" to be a
-byte-identical fp32 graph, so an int8 file without both INT8 weights and MatMulInteger nodes
-fails ("requested int8, wrote float"). Parity is measured over the first `action_dim` columns,
-the action the policy emits; the numbers over the whole padded output are kept beside them.
+byte-identical fp32 graph, so an int8 or int4 file in which a MatMul or Gemm still reads a
+float weight fails ("requested int8, wrote float"). Parity is measured over the first
+`action_dim` columns, the action the policy emits; the numbers over the whole padded output are
+kept beside them.
 
 Publishing is `onnx_convert`'s: each recipe is assembled in a staging folder under the output
 folder and moved to `<output>/<recipe>` in one rename that refuses an existing destination
@@ -145,6 +153,7 @@ AUDIT_CHECK: Final = "vla onnx dtype audit {recipe}"
 FOLDER_CHECK: Final = "vla onnx folder {recipe}"
 PUBLISH_CHECK: Final = "vla onnx publish {recipe}"
 INT4_CHECK: Final = "vla onnx int4 weights {recipe}"
+INT8_CHECK: Final = "vla onnx int8 weights {recipe}"
 
 NOT_VERIFIED: Final = (
     "convert checks that the graph is the policy's function on random inputs; what it costs in "
@@ -253,6 +262,8 @@ class VlaOnnxExport:
     dtype_audit: Mapping[str, Any] | None = None
     # int4: how its integers were made (`vla_litert.int4_record`); None for the other recipes.
     int4: dict[str, Any] | None = None
+    # int8: the script's account of its 8-bit weights; None for the other recipes.
+    int8: dict[str, Any] | None = None
     limitations: list[str] = field(default_factory=list)
 
     @property
@@ -274,6 +285,7 @@ class VlaOnnxExport:
             "parity": dict(self.parity) if self.parity is not None else None,
             "dtype_audit": dict(self.dtype_audit) if self.dtype_audit is not None else None,
             "int4_weights": dict(self.int4) if self.int4 is not None else None,
+            "int8_weights": dict(self.int8) if self.int8 is not None else None,
             "checks": self.checks.as_dict(),
             "limitations": list(self.limitations),
             "verified": False,
@@ -622,17 +634,6 @@ def _count(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def unquantized_limitation(recipe: str, audit: Any) -> str | None:
-    """The sentence naming the MatMul/Gemm nodes an int8 graph still holds, or None."""
-    left = audit.get("unquantized_matmul_gemm") if isinstance(audit, dict) else None
-    if recipe != "int8" or not _count(left) or left == 0:
-        return None
-    return (
-        f"{left} MatMul/Gemm node(s) in the int8 graph were not quantized by quantize_dynamic; "
-        "only the MatMulInteger nodes run on int8 weights"
-    )
-
-
 def _number(value: Any) -> TypeGuard[int | float]:
     return isinstance(value, int | float) and not isinstance(value, bool)
 
@@ -684,18 +685,13 @@ def parity_verdict(recipe: str, parity: Any, interface: Mapping[str, Any]) -> Ch
     )
 
 
-# Weights of the fp32 graph an int8 graph may keep in float: none. A weight quantize_dynamic is
-# shown not to take would be named here, with the reason.
-FLOAT_WEIGHTS_ALLOWED: tuple[str, ...] = ()
-
-
 def audit_verdict(recipe: str, audit: Any) -> Check:
-    """The written file's operators and weights against the recipe. int8 must hold INT8
-    initializers and MatMulInteger nodes, what `quantize_dynamic` writes for a QInt8 MatMul
-    (measured on smolvla_base, 2026-12-08: 216 INT8 initializers, 108 MatMulInteger), and every
-    weight of the fp32 graph a MatMul or Gemm reads must be one of them (`weight_coverage`), but
-    those `FLOAT_WEIGHTS_ALLOWED` names; a file without them is the failure arXiv 2609.14146 found
-    in another tool. fp32 with any quantization operator is the converse."""
+    """The written file's operators and weights against the recipe. int8 and int4 must hold
+    MatMulNBits nodes and no other quantization operator, and fp16 FLOAT16 initializers and none;
+    for all three every weight of the fp32 graph a MatMul or Gemm reads must be one the recipe
+    rewrote (`float_weights`). A file without them is the failure arXiv 2609.14146 found in
+    another tool's int8 ("requested int8, wrote float"). fp32 with any quantization operator is
+    the converse."""
     name = AUDIT_CHECK.format(recipe=recipe)
     if not isinstance(audit, dict):
         return Check.unchecked(name, "the script's answer has no dtype audit")
@@ -709,30 +705,6 @@ def audit_verdict(recipe: str, audit: Any) -> Check:
     ):
         return Check.unchecked(name, "the dtype audit does not say what the file holds")
     shown = ", ".join(f"{k} {v}" for k, v in sorted(by_dtype.items())) or "none"
-    int8_weights, matmul_integer = by_dtype.get("INT8", 0), by_type.get("MatMulInteger", 0)
-    if recipe == "int8" and not (int8_weights > 0 and matmul_integer > 0):
-        return Check.failed(
-            name,
-            f"requested int8, wrote float: {int8_weights} INT8 initializer(s) and "
-            f"{matmul_integer} MatMulInteger node(s) in the written graph, where int8 needs both "
-            f"(initializers: {shown}; {quant} quantization operator(s) in all)",
-            observed=dict(audit),
-        )
-    if recipe == "int8":
-        expected, left = audit.get("quantizable_weights"), audit.get("float_weights")
-        if not (_count(expected) and expected > 0 and isinstance(left, list)):
-            return Check.unchecked(
-                name, "the dtype audit does not say which of the fp32 graph's weights it quantized"
-            )
-        left = [w for w in left if w not in FLOAT_WEIGHTS_ALLOWED]
-        if left:
-            shown_left = ", ".join(map(str, left[:5])) + (" ..." if len(left) > 5 else "")
-            return Check.failed(
-                name,
-                f"requested int8, and {len(left)} of the fp32 graph's {expected} MatMul/Gemm "
-                f"weights are still float: {shown_left}",
-                observed=dict(audit),
-            )
     if recipe == "fp32" and quant > 0:
         return Check.failed(
             name,
@@ -747,14 +719,14 @@ def audit_verdict(recipe: str, audit: Any) -> Check:
             observed=dict(audit),
         )
     nbits = by_type.get("MatMulNBits", 0)
-    if recipe == "int4" and (nbits == 0 or quant != nbits):
+    if recipe in ("int4", "int8") and (nbits == 0 or quant != nbits):
         return Check.failed(
             name,
-            f"requested int4, wrote {nbits} MatMulNBits node(s) among {quant} quantization "
-            f"operator(s), where int4 is MatMulNBits alone (initializers: {shown})",
+            f"requested {recipe}, wrote {nbits} MatMulNBits node(s) among {quant} quantization "
+            f"operator(s), where {recipe} is MatMulNBits alone (initializers: {shown})",
             observed=dict(audit),
         )
-    if recipe in ("fp16", "int4"):
+    if recipe in ("fp16", "int4", "int8"):
         expected, left = audit.get("quantizable_weights"), audit.get("float_weights")
         if not (_count(expected) and expected > 0 and isinstance(left, list)):
             return Check.unchecked(
@@ -771,11 +743,9 @@ def audit_verdict(recipe: str, audit: Any) -> Check:
     return Check.passed(name, f"{quant} quantization operator(s); initializers: {shown}")
 
 
-def int4_verdict(recipe: str, record: Mapping[str, Any]) -> Check:
-    """The file must hold the packed integers and scales the script computed, every one (the
-    script's `file_check`); a file that does not fails. Rounded to nearest passes, saying why,
-    with the caveat that turns the check's line into `!`."""
-    name = INT4_CHECK.format(recipe=recipe)
+def _file_check(name: str, record: Mapping[str, Any]) -> Check | int:
+    """The script's `file_check` as a check when the file does not hold every packed weight as
+    written, or the count of weights it holds."""
     held = record.get("file_check")
     if not isinstance(held, dict):
         return Check.unchecked(
@@ -791,6 +761,30 @@ def int4_verdict(recipe: str, record: Mapping[str, Any]) -> Check:
             f"{MODEL_FILE} holds {equal} of the {weights} packed weights the script wrote"
             + (f"; differ or missing: {shown}" if differ else ""),
         )
+    return weights
+
+
+def int8_verdict(recipe: str, record: Mapping[str, Any]) -> Check:
+    """The file must hold the 8-bit weights the script wrote, every one (`_file_check`)."""
+    name = INT8_CHECK.format(recipe=recipe)
+    held = _file_check(name, record)
+    if isinstance(held, Check):
+        return held
+    return Check.passed(
+        name,
+        f"{held} weights in 8-bit MatMulNBits, rounded to nearest per row and block of "
+        f"{INT4_BLOCK}, the file holding each as written",
+    )
+
+
+def int4_verdict(recipe: str, record: Mapping[str, Any]) -> Check:
+    """The file must hold the packed integers and scales the script computed, every one
+    (`_file_check`); a file that does not fails. Rounded to nearest passes, saying why, with
+    the caveat that turns the check's line into `!`."""
+    name = INT4_CHECK.format(recipe=recipe)
+    weights = _file_check(name, record)
+    if isinstance(weights, Check):
+        return weights
     without = record.get("weights_without_layer")
     if not isinstance(without, list):
         return Check.unchecked(name, "the script's account does not list the unmatched weights")
@@ -1173,6 +1167,13 @@ def _finish_one(
             said = rounded_limitation(export.int4)
             if said:
                 export.limitations.append(said)
+        if recipe == "int8":
+            record = got.get("int8_weights")
+            export.int8 = dict(record) if isinstance(record, dict) else {}
+            held = int8_verdict(recipe, export.int8)
+            if held.outcome is not Outcome.PASSED:
+                _stop(export.checks, events, held)
+            _add(export.checks, events, held)
         assert result.interface is not None
         for check in (
             parity_verdict(recipe, export.parity, result.interface),
@@ -1181,9 +1182,6 @@ def _finish_one(
             if check.outcome is not Outcome.PASSED:
                 _stop(export.checks, events, check)
             _add(export.checks, events, check)
-        left = unquantized_limitation(recipe, export.dtype_audit)
-        if left:
-            export.limitations.append(left)
         # Exactly the policy's processor files (`vla_dataset.processor_files`), in their layout:
         # a declared artifact directory such as `tokenizer/` is what `make_pre_post_processors`
         # requires next to the configs (lerobot 0.7.0 processor/pipeline.py:1088-1092).
@@ -1217,7 +1215,9 @@ BUILT_HOW: Final[Mapping[str, str]] = {
     "fp32": "torch.onnx.export, dynamo, external data",
     "fp16": "the fp32 export with its float32 initializers of at least "
     f"{HALF_MIN_ELEMENTS} values in float16, each read through a Cast to float32, external data",
-    "int8": "quantize_dynamic of the fp32 export, QInt8 weights, MatMul and Gemm, external data",
+    "int8": "the fp32 export with every constant MatMul/Gemm weight in MatMulNBits (8 bits, "
+    f"symmetric, blocks of {INT4_BLOCK}, rounded to nearest) and its other large initializers in "
+    "float16, external data",
     "int4": "the fp32 export with every constant MatMul/Gemm weight in MatMulNBits (4 bits, "
     f"symmetric, blocks of {INT4_BLOCK}) and its other large initializers in float16, external "
     "data",
@@ -1319,22 +1319,17 @@ def folder_report(
         "source": result.source,
         "exporter": {
             "torch_onnx_export": {"dynamo": True, "opset_version": OPSET, "external_data": True},
-            "quantize_dynamic": (
-                {"weight_type": "QInt8", "op_types_to_quantize": ["MatMul", "Gemm"]}
-                if export.recipe == "int8"
-                else None
-            ),
             "matmul_nbits": (
                 {
                     "domain": "com.microsoft",
-                    "bits": 4,
+                    "bits": 4 if export.recipe == "int4" else 8,
                     "block_size": INT4_BLOCK,
                     "symmetric": True,
                     "zero_points": None,
                     "accuracy_level": None,
                     "scales": "float32",
                 }
-                if export.recipe == "int4"
+                if export.recipe in ("int4", "int8")
                 else None
             ),
             "float16": (
@@ -1344,15 +1339,16 @@ def folder_report(
                     "halved": (
                         got.get("halved")
                         if export.recipe == "fp16"
-                        else (export.int4 or {}).get("halved")
+                        else (export.int4 or export.int8 or {}).get("halved")
                     ),
                 }
-                if export.recipe in ("fp16", "int4")
+                if export.recipe in ("fp16", "int4", "int8")
                 else None
             ),
             "scrubbed": scrubbed,
         },
         "int4_weights": _no_local(export.int4, needles) if export.int4 is not None else None,
+        "int8_weights": export.int8,
         "parity": {
             "probe_inputs": parity.get("probe_inputs"),
             "seed": parity.get("seed"),
@@ -1646,13 +1642,6 @@ def scrub(path):
     return {"node_metadata_props": props, "doc_strings": docs}
 
 
-def quantize(src, dst):
-    from onnxruntime.quantization import QuantType, quantize_dynamic
-
-    quantize_dynamic(str(src), str(dst), op_types_to_quantize=["MatMul", "Gemm"],
-                     weight_type=QuantType.QInt8, use_external_data_format=True)
-
-
 def signature(items):
     return [{"name": i.name, "dtype": ORT_TYPES.get(i.type, i.type),
              "shape": [d if isinstance(d, int) else str(d) for d in i.shape]} for i in items]
@@ -1721,35 +1710,6 @@ def audit(path):
             "quant_ops": sum(quant.values()), "quant_ops_by_type": quant,
             "unquantized_matmul_gemm": ops.get("MatMul", 0) + ops.get("Gemm", 0),
             "nodes": sum(ops.values())}
-
-
-def weight_coverage(src, path):
-    """Each weight of the fp32 graph that quantize_dynamic can quantize -- a MatMul's or Gemm's
-    second input that is an initializer -- and whether the int8 graph holds it as an INT8
-    initializer a MatMulInteger reads: `<weight>_quantized`, or `<weight>_Transposed_quantized`
-    for a Gemm with transB (what onnxruntime 1.32.0 wrote for smolvla_base's state_proj,
-    2026-12-08), with no MatMul or Gemm still reading the float weight."""
-    import onnx
-
-    fp32 = onnx.load(str(src), load_external_data=False)
-    int8 = onnx.load(str(path), load_external_data=False)
-    initializers = {t.name for t in fp32.graph.initializer}
-    weights = sorted({n.input[1] for n in all_nodes(fp32)
-                      if n.op_type in ("MatMul", "Gemm") and len(n.input) > 1
-                      and n.input[1] in initializers})
-    written = {t.name: t.data_type for t in int8.graph.initializer}
-    readers = {}
-    for node in all_nodes(int8):
-        for name in node.input:
-            readers.setdefault(name, set()).add(node.op_type)
-    left = []
-    for weight in weights:
-        quantized = [q for q in (f"{weight}_quantized", f"{weight}_Transposed_quantized")
-                     if written.get(q) == onnx.TensorProto.INT8
-                     and "MatMulInteger" in readers.get(q, ())]
-        if not quantized or readers.get(weight, set()) & {"MatMul", "Gemm"}:
-            left.append(weight)
-    return {"quantizable_weights": len(weights), "float_weights": left}
 
 
 def attrs(node):
@@ -2026,11 +1986,12 @@ def int4_weights(spec, torch, np, policy, model):
                   "seconds": time.time() - started}
 
 
-def int4_graph(np, model, grid, block):
-    """Every weight site as com.microsoft MatMulNBits (bits 4, block `block`, no zero points,
-    accuracy_level left unset) reading one packed weight per graph weight; a Gemm's bias
-    becomes an Add after it. The Transposes and float weights nothing reads any more are
-    dropped. Returns {weight: digest of its packed integers and scales}."""
+def nbits_graph(np, model, grid, block, bits):
+    """Every weight site as com.microsoft MatMulNBits (`bits` 4 or 8, block `block`, no zero
+    points, accuracy_level left unset) reading one packed weight per graph weight,
+    `<weight>_int<bits>` and its scales; a Gemm's bias becomes an Add after it. The Transposes
+    and float weights nothing reads any more are dropped. Returns {weight: digest of its packed
+    integers and scales}."""
     from onnx import helper, numpy_helper
 
     taken = names_in(model)
@@ -2046,10 +2007,10 @@ def int4_graph(np, model, grid, block):
             continue
         q, s, k = grid[weight]
         n = q.shape[0]
-        b_name, s_name = f"{weight}_int4", f"{weight}_int4_scales"
+        b_name, s_name = f"{weight}_int{bits}", f"{weight}_int{bits}_scales"
         if weight not in written:
             fresh(taken, b_name, s_name)
-            b, flat = pack_int4(np, q, s, block)
+            b, flat = (pack_int4 if bits == 4 else pack_int8)(np, q, s, block)
             packed += [numpy_helper.from_array(b, b_name), numpy_helper.from_array(flat, s_name)]
             written[weight] = digest(np, b, flat)
         bias = node.input[2] if node.op_type == "Gemm" and len(node.input) > 2 else ""
@@ -2057,7 +2018,7 @@ def int4_graph(np, model, grid, block):
         if bias:
             fresh(taken, out)
         nodes.append(helper.make_node("MatMulNBits", [node.input[0], b_name, s_name], [out],
-                                      domain="com.microsoft", name=node.name, K=k, N=n, bits=4,
+                                      domain="com.microsoft", name=node.name, K=k, N=n, bits=bits,
                                       block_size=block))
         if bias:
             nodes.append(helper.make_node("Add", [out, bias], [node.output[0]],
@@ -2082,7 +2043,7 @@ def int4_graph(np, model, grid, block):
 
 
 def int4(spec, torch, np, policy, src, dst):
-    """The int4 graph: MatMulNBits weights (`int4_weights`, `int4_graph`), then every other
+    """The int4 graph: MatMulNBits weights (`int4_weights`, `nbits_graph`), then every other
     float32 initializer of at least `half_min_elements` values in float16 as fp16 does it."""
     import onnx
 
@@ -2090,7 +2051,7 @@ def int4(spec, torch, np, policy, src, dst):
     if spec["block"] != gptq_core().GROUP:
         raise ValueError(f"block {spec['block']} is not gptq_core's {gptq_core().GROUP}")
     grid, record = int4_weights(spec, torch, np, policy, model)
-    written = int4_graph(np, model, grid, spec["block"])
+    written = nbits_graph(np, model, grid, spec["block"], 4)
     skip = {f"{w}_int4_scales" for w in written}
     record["halved"] = half_initializers(np, model, spec["half_min_elements"], skip)
     save_external(onnx, model, dst)
@@ -2098,8 +2059,58 @@ def int4(spec, torch, np, policy, src, dst):
     return record
 
 
-def int4_held(np, path, written):
-    """The packed weights the written file holds, against the ones `int4_graph` wrote: each
+def rtn8(np, w, block):
+    """Symmetric 8-bit integers of `w` (N, K) rounded to nearest, one scale per row and block of
+    `block` input columns, max |w| / 127, K padded with zero columns to whole blocks. Returns
+    (integers (N, Kp) in [-127, 127], scales (N, Kp/block) float32)."""
+    n, k = w.shape
+    kp = -(-k // block) * block
+    padded = np.zeros((n, kp), dtype=np.float32)
+    padded[:, :k] = w
+    blocks = padded.reshape(n, kp // block, block)
+    scales = (np.abs(blocks).max(axis=2) / np.float32(127)).astype(np.float32)
+    safe = np.where(scales > 0, scales, np.float32(1))
+    q = np.clip(np.rint(blocks / safe[..., None]), -127, 127).astype(np.int16)
+    return q.reshape(n, kp), scales
+
+
+def pack_int8(np, q, scales, block):
+    """MatMulNBits' B and scales for 8-bit integers q (N, Kp) in [-127, 127]: each stored as
+    q + 128 (the default zero point, 2^(bits-1), with no zero_points input), one per byte; B is
+    (N, Kp/block, block) uint8 and scales (N*Kp/block,) float32, row-major."""
+    n, kp = q.shape
+    return (q.astype(np.int16) + 128).astype(np.uint8).reshape(n, kp // block, block), (
+        scales.astype(np.float32).reshape(-1))
+
+
+def int8(spec, torch, np, policy, src, dst):
+    """The int8 graph: every constant MatMul and Gemm weight as 8-bit MatMulNBits, rounded to
+    nearest (`rtn8`), then every other float32 initializer of at least `half_min_elements`
+    values in float16 as fp16 does it. Weights only: activations stay float32."""
+    import onnx
+    from onnx import numpy_helper
+
+    model = onnx.load(str(src))
+    inits = {t.name: t for t in model.graph.initializer}
+    grid = {}
+    for _, weight, layout, _ in weight_sites(model):
+        if weight in grid:
+            continue
+        values = numpy_helper.to_array(inits[weight]).astype(np.float32)
+        w = np.ascontiguousarray(values if layout == "nk" else values.T)
+        q, s = rtn8(np, w, spec["block"])
+        grid[weight] = (q, s, w.shape[1])
+    written = nbits_graph(np, model, grid, spec["block"], 8)
+    skip = {f"{w}_int8_scales" for w in written}
+    record = {"method": "round_to_nearest", "weights": len(written),
+              "halved": half_initializers(np, model, spec["half_min_elements"], skip)}
+    save_external(onnx, model, dst)
+    record["written"] = written
+    return record
+
+
+def nbits_held(np, path, written, bits):
+    """The packed weights the written file holds, against the ones `nbits_graph` wrote: each
     weight's MatMulNBits initializers read back from the file and digested. A weight missing or
     different is named."""
     import onnx
@@ -2113,7 +2124,7 @@ def int4_held(np, path, written):
             readers.setdefault(name, set()).add(node.op_type)
     equal, differ = 0, []
     for weight, wanted in sorted(written.items()):
-        b, s = inits.get(f"{weight}_int4"), inits.get(f"{weight}_int4_scales")
+        b, s = inits.get(f"{weight}_int{bits}"), inits.get(f"{weight}_int{bits}_scales")
         if (b is None or s is None or "MatMulNBits" not in readers.get(b.name, ())
                 or digest(np, numpy_helper.to_array(b), numpy_helper.to_array(s)) != wanted):
             differ.append(weight)
@@ -2125,8 +2136,8 @@ def int4_held(np, path, written):
 def float_weights(src, path, recipe):
     """The fp32 graph's constant MatMul and Gemm weights (`constant_weights`) the written graph
     still reads as float32: for fp16, each must be the output of a Cast of a FLOAT16
-    initializer; for int4, no MatMul or Gemm may read it any more, directly or through a
-    Transpose, and its packed initializer must be read by a MatMulNBits."""
+    initializer; for int4 and int8, no MatMul or Gemm may read it any more, directly or through
+    a Transpose, and its packed initializer must be read by a MatMulNBits."""
     import onnx
 
     fp32 = onnx.load(str(src), load_external_data=False)
@@ -2146,14 +2157,15 @@ def float_weights(src, path, recipe):
             ok = (cast is not None and cast.op_type == "Cast"
                   and dtypes.get(cast.input[0]) == onnx.TensorProto.FLOAT16)
         else:
-            ok = (weight not in still and dtypes.get(f"{weight}_int4") == onnx.TensorProto.UINT8
-                  and "MatMulNBits" in readers.get(f"{weight}_int4", ())
+            packed = f"{weight}_{recipe}"
+            ok = (weight not in still and dtypes.get(packed) == onnx.TensorProto.UINT8
+                  and "MatMulNBits" in readers.get(packed, ())
                   and not readers.get(weight, set()) & {"MatMul", "Gemm"})
         if not ok:
             left.append(weight)
-    if recipe == "int4":
+    if recipe in ("int4", "int8"):
         # Not only the sites `weight_sites` knows: any MatMul or Gemm still fed a constant,
-        # through Cast and shape-only operators, is a float weight int4 left behind.
+        # through Cast and shape-only operators, is a float weight the recipe left behind.
         for node, constant in constant_fed(out):
             if constant not in left:
                 left.append(constant)
@@ -2205,7 +2217,8 @@ def recipe_answer(spec, recipe, torch, np, policy, names, probes, refs, action_d
         out.mkdir(parents=True, exist_ok=True)
         path = out / "model.onnx"
         if recipe == "int8":
-            phase("quantize", lambda: quantize(src, path))
+            made["int8_weights"] = phase("quantize", lambda: int8(spec, torch, np, policy, src,
+                                                                  path))
         elif recipe == "fp16":
             made["halved"] = phase("quantize", lambda: half(np, src, path,
                                                            spec["half_min_elements"]))
@@ -2217,13 +2230,12 @@ def recipe_answer(spec, recipe, torch, np, policy, names, probes, refs, action_d
 
     def audited():
         found = audit(path)
-        if recipe == "int8":
-            found.update(weight_coverage(src, path))
-        elif recipe in ("fp16", "int4"):
+        if recipe != "fp32":
             found.update(float_weights(src, path, recipe))
-        if recipe == "int4":
-            written = made["int4_weights"].pop("written")
-            made["int4_weights"]["file_check"] = int4_held(np, path, written)
+        if recipe in ("int4", "int8"):
+            record = made[f"{recipe}_weights"]
+            written = record.pop("written")
+            record["file_check"] = nbits_held(np, path, written, int(recipe[3:]))
         return found
 
     found = phase("audit", audited)
