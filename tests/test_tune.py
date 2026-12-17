@@ -7362,21 +7362,71 @@ def test_a_finished_run_removes_its_checkpoint_and_nothing_else(trainer, request
 
 
 def test_a_checkpoint_that_cannot_be_removed_is_said(trainer, request_for, monkeypatch, caplog):
-    import shutil
+    from litetune import tune
 
-    def refuse(path, onerror=None):
-        onerror(None, str(path), (OSError, OSError("busy"), None))
+    def refuse(path):
+        raise OSError("busy")
 
-    monkeypatch.setattr(shutil, "rmtree", refuse)
+    monkeypatch.setitem(tune._CLEANUP, "remove_snapshot", refuse)
     with caplog.at_level("WARNING", logger="litetune.tune"):
         result = run_tune(request_for())
 
     assert result.ok
     (said,) = [text for text in result.limitations if "could not be removed" in text]
-    # Which file, and why, and what happens until it is gone.
-    assert f"{result.request.checkpoint_dir}: OSError: busy" in said
+    # Where, and why, and what happens until it is gone.
+    assert f"{result.request.checkpoint_dir} (OSError: busy)" in said
     assert "until it is gone, the next run into this directory is refused" in said
-    assert "left under" in caplog.text
+    assert "could not remove" in caplog.text
+
+
+def _foreign_entries(root: Path, tmp_path: Path) -> list[Path]:
+    """What a checkpoint directory may hold that no run wrote: a directory of
+    the user's, one under a snapshot's name with other files, and a link."""
+    (root / "notes").mkdir(parents=True, exist_ok=True)
+    (root / "notes" / "mine.txt").write_text("keep", encoding="utf-8")
+    (root / "step-00000099").mkdir()
+    (root / "step-00000099" / "results.csv").write_text("keep", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "weights.pt").write_bytes(b"x")
+    (root / "step-00000098").symlink_to(elsewhere, target_is_directory=True)
+    return [
+        root / "notes" / "mine.txt",
+        root / "step-00000099" / "results.csv",
+        elsewhere / "weights.pt",
+    ]
+
+
+def test_a_finished_run_removes_only_its_own_snapshots(trainer, request_for, tmp_path):
+    # A pointer and a manifest that match do not make the rest of the
+    # directory the run's: what it did not write stays, and is said.
+    trainer.returncode = -9
+    trainer.checkpoint_step = 3
+    stopped = run_tune(request_for())
+    root = stopped.request.checkpoint_dir
+    kept = _foreign_entries(root, tmp_path)
+    trainer.returncode = 0
+
+    resumed = run_tune(request_for(resume=True))
+
+    assert resumed.ok
+    assert all(path.exists() for path in kept)
+    assert not list(root.glob("step-0000000[0-9]"))
+    assert not (root / "LATEST").exists()
+    (said,) = [t for t in resumed.limitations if "left in place" in t]
+    assert str(root / "notes") in said and str(root / "step-00000098") in said
+
+
+def test_the_script_replaces_only_its_own_snapshots(request_for, stub_env, tmp_path):
+    request = request_for(method="lora", epochs=2)
+    kept = _foreign_entries(request.checkpoint_dir, tmp_path)
+
+    proc = run_real_script(request, stub_env, checkpoint_every=1)
+
+    assert proc.returncode == 0, proc.stderr
+    assert all(path.exists() for path in kept)
+    own = sorted(p.name for p in request.checkpoint_dir.glob("step-*") if p.name < "step-00000098")
+    assert own == ["step-00000010"]
 
 
 def test_an_existing_checkpoint_is_refused_without_resume(trainer, request_for):

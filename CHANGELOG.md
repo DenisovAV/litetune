@@ -6,7 +6,8 @@ Newest first. Full notes for each release are on
 ## Unreleased
 - `tune` stops at a training loss that is not finite before saving a model, on the embedding path too, refuses a NaN or infinite `--learning-rate` or `--epochs` before provisioning, and writes a NaN or infinite number into `tune.json` as a string; a VLA run whose last logged loss is not finite fails and its policy is not moved into place (#TBD).
 - `tune` refuses a split in which any prompt is rendered differently from the rest, or from `--prompt-mode`, naming the first row of each kind, and such a refusal exits 4 (#TBD).
-- Granite's `<|start_of_role|>` marks a prompt as rendered, so `tune` and `verify` no longer wrap a rendered Granite prompt in the template a second time; a turn marker counts only where a template puts one, so a prompt that mentions one stays bare text (#TBD).
+- Granite's `<|start_of_role|>` marks a prompt as rendered, so `tune` and `verify` no longer wrap a rendered Granite prompt in the template a second time; a turn marker counts only where it opens a turn as the template writes it, with a role and the separator, so prose or code that mentions one stays bare text (#TBD).
+- `tune` removes from its checkpoint directory only the snapshots and pointer it wrote, never through a link, and says what else it left there (#TBD).
 - `tune --epochs` rounds a part of an epoch up to whole optimiser steps, at least one, and records the steps it trained (#TBD).
 - `tune`'s masking check compares the masked positions with the prompt's tokens, so a long-generation split that masked its prompt passes (#TBD).
 - `tune` refuses an `--output-dir` holding another run's `model/`, `adapter/` or `metrics.json`, or a local base inside its `model/`, and leaves that run's `tune.json` as it was; `--resume` refuses a `model/` or `adapter/` that holds files rather than remove them (#TBD).

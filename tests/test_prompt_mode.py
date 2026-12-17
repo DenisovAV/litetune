@@ -32,6 +32,7 @@ from litetune.evaluate import HuggingFaceBackend, LiteRtLmBackend
 from litetune.prompt_mode import (
     RENDERING_SOURCE,
     TURN_MARKERS,
+    TURN_OPENINGS,
     PromptMode,
     PromptModeConflict,
     marker_share,
@@ -582,7 +583,21 @@ def test_an_unknown_recorded_mode_is_refused_naming_the_record_and_the_modes(raw
     assert all(mode.value in message for mode in PromptMode)
 
 
-@pytest.mark.parametrize("marker", TURN_MARKERS)
+# A turn each marker opens, as its template writes it (`TURN_OPENINGS`).
+_OPENED = {
+    "<start_of_turn>": "<start_of_turn>user\nhi",
+    "<|turn>": "<|turn>user\nhi",
+    "<|im_start|>": "<|im_start|>user\nhi",
+    "<|start_header_id|>": "<|start_header_id|>user<|end_header_id|>\n\nhi",
+    "<|start_of_role|>": "<|start_of_role|>user<|end_of_role|>hi",
+}
+
+
+def test_every_marker_but_the_picture_has_an_opening():
+    assert set(TURN_OPENINGS) == set(TURN_MARKERS) - {"<start_of_image>"} == set(_OPENED)
+
+
+@pytest.mark.parametrize("marker", sorted(_OPENED))
 def test_every_control_token_the_list_carries_marks_a_prompt_as_rendered(marker):
     """Each entry earns its place, or a family stops being recognised.
 
@@ -590,7 +605,7 @@ def test_every_control_token_the_list_carries_marks_a_prompt_as_rendered(marker)
     left the suite green while a Qwen split scored 0% rendered and trained
     double-wrapped.
     """
-    decision = resolve_prompt_mode([f"{marker}user\nhi"] * 10)
+    decision = resolve_prompt_mode([_OPENED[marker]] * 10)
 
     assert decision.mode is PromptMode.PRERENDERED
     assert decision.markers == (marker,)
@@ -1066,11 +1081,32 @@ def test_a_checkpoint_that_recorded_no_declarations_is_not_a_disagreement(tmp_pa
 
 
 @pytest.mark.parametrize("marker", TURN_MARKERS)
-def test_a_marker_mentioned_inside_bare_text_does_not_make_it_rendered(marker):
-    """Only a marker where a template puts one -- the start of the prompt or of a
-    line, after nothing but other special tokens -- says the prompt was rendered."""
-    mentioned = [f"what does {marker} mean, case {i}?" for i in range(10)]
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "what does {m} mean, case {i}?",
+        # At the start of a line, but no turn follows it.
+        "Explain this token:\n{m} marks the beginning of a message ({i}).",
+        "{m} is a special token, case {i}",
+        # At a line start with a word that is not a role after it.
+        "{m}moderator\nnote {i}",
+        "{m}User\nnote {i}",
+        # Code samples.
+        '```python\ntext = "{m}" + role + "\\n"  # {i}\n```',
+        "tokenizer.decode(ids)  # starts with {m}\n{m}{{role}}\n{i}",
+    ],
+)
+def test_a_marker_in_prose_or_code_does_not_make_it_rendered(marker, prose):
+    """Only a marker that opens a turn as a template writes it -- at the start of
+    the prompt or of a line, then a role and the template's separator -- says the
+    prompt was rendered."""
+    mentioned = [prose.format(m=marker, i=i) for i in range(10)]
 
+    assert all(rendered_markers(text) == () for text in mentioned), mentioned[0]
     assert resolve_prompt_mode(mentioned).mode is PromptMode.RUNTIME_RENDERED
-    assert rendered_markers(f"<bos>{marker}user\nhi") == (marker,)
-    assert rendered_markers(f"text\n<|eot_id|>{marker}user") == (marker,)
+
+
+@pytest.mark.parametrize("marker", sorted(_OPENED))
+def test_a_turn_after_other_special_tokens_is_rendered(marker):
+    assert rendered_markers("<bos>" + _OPENED[marker]) == (marker,)
+    assert rendered_markers("text\n<|eot_id|>" + _OPENED[marker]) == (marker,)

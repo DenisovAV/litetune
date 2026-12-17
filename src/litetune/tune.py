@@ -44,7 +44,6 @@ import logging
 import math
 import os
 import re
-import shutil
 import subprocess
 import time
 from collections.abc import Mapping, Sequence
@@ -1406,6 +1405,54 @@ def epoch_schedule(epochs, n_examples, batch_size):
     return schedule
 '''
 
+# What a run may delete from its checkpoint directory: the snapshots and the
+# pointer it wrote, and nothing else. Pasted into the training script, which
+# replaces one snapshot with the next, and run here (`_remove_checkpoint`), which
+# clears them when the run finishes. Uses `re` from its host.
+CHECKPOINT_CLEANUP_SOURCE = r'''
+
+OWN_SNAPSHOT_NAME = re.compile(r"step-\d{8}(?:\.partial)?")
+OWN_SNAPSHOT_FILES = ("weights.pt", "optimiser.pt", "rng.pt", "state.json", "manifest.json")
+OWN_POINTERS = ("LATEST", "LATEST.partial")
+
+
+def own_snapshot(path):
+    """Whether `path` is a snapshot a run wrote: a directory, not a link, named
+    step-N, holding nothing but a snapshot's files, none of them a link."""
+    if path.is_symlink() or not path.is_dir() or not OWN_SNAPSHOT_NAME.fullmatch(path.name):
+        return False
+    return all(
+        child.name in OWN_SNAPSHOT_FILES and child.is_file() and not child.is_symlink()
+        for child in path.iterdir()
+    )
+
+
+def remove_snapshot(path):
+    """Remove a snapshot `own_snapshot` vouched for, file by file, then the directory."""
+    for child in path.iterdir():
+        child.unlink()
+    path.rmdir()
+
+
+def remove_own_checkpoints(root, keep=None):
+    """Remove the snapshots and pointers a run wrote under `root`, but `keep` and,
+    with a `keep`, the pointers. Returns what was left in place, not the run's."""
+    left = []
+    for entry in sorted(root.iterdir()):
+        if keep is not None and entry.name in (keep, *OWN_POINTERS):
+            continue
+        if own_snapshot(entry):
+            remove_snapshot(entry)
+        elif entry.name in OWN_POINTERS and entry.is_file() and not entry.is_symlink():
+            entry.unlink()
+        else:
+            left.append(entry)
+    return left
+'''
+
+_CLEANUP: dict[str, Any] = {"re": re}
+exec(compile(CHECKPOINT_CLEANUP_SOURCE, "litetune checkpoint cleanup", "exec"), _CLEANUP)  # noqa: S102
+
 _SCHEDULE: dict[str, Any] = {}
 exec(compile(EPOCH_SCHEDULE_SOURCE, "litetune epoch schedule", "exec"), _SCHEDULE)  # noqa: S102
 
@@ -1464,6 +1511,7 @@ MPS_SAMPLE_POINTS = ("after forward", "after backward", "after optimiser step")
     # the parent reads as a refusal (`_script_refusal`).
     + f"\nREFUSED_MARKER = {REFUSED_MARKER!r}\nREFUSED_EXIT = {REFUSED_EXIT!r}\n"
     + f"CHECKPOINTS_STOPPED_MARKER = {CHECKPOINTS_STOPPED_MARKER!r}\n"
+    + CHECKPOINT_CLEANUP_SOURCE
     + RENDERING_SOURCE
     + devices.MPS_SCRIPT_SOURCE
     + PROGRESS_SCRIPT_SOURCE
@@ -1981,10 +2029,16 @@ def save_checkpoint(root, step, manifest, state, model, optimiser, torch, device
     name = snapshot_name(step)
     work = root / (name + PARTIAL_SUFFIX)
     pointer = root / (CHECKPOINT_POINTER + PARTIAL_SUFFIX)
+    made = False
     try:
-        if work.exists():
-            shutil.rmtree(work)
+        # Only what a run wrote is removed (`own_snapshot`); anything else under
+        # one of its names stops checkpointing rather than being deleted.
+        if os.path.lexists(work):
+            if not own_snapshot(work):
+                raise OSError("%s is not a snapshot this run wrote; left in place" % work)
+            remove_snapshot(work)
         work.mkdir()
+        made = True
         durable_write(
             work / "weights.pt", lambda handle: torch.save(trainable_weights(model), handle)
         )
@@ -2003,8 +2057,10 @@ def save_checkpoint(root, step, manifest, state, model, optimiser, torch, device
         )
         sync_directory(work)
         final = root / name
-        if final.exists():
-            shutil.rmtree(final)
+        if os.path.lexists(final):
+            if not own_snapshot(final):
+                raise OSError("%s is not a snapshot this run wrote; left in place" % final)
+            remove_snapshot(final)
         os.replace(work, final)
         sync_directory(root)
         durable_write(pointer, lambda handle: handle.write(name.encode("utf-8")))
@@ -2014,12 +2070,12 @@ def save_checkpoint(root, step, manifest, state, model, optimiser, torch, device
         # The disk filled, or the directory went away. What is half written
         # goes; the error is the caller's to report, and the snapshot the
         # pointer names, if any, is still whole.
-        shutil.rmtree(work, ignore_errors=True)
+        if made:
+            shutil.rmtree(work, ignore_errors=True)
         pointer.unlink(missing_ok=True)
         raise
-    for entry in root.iterdir():
-        if entry.is_dir() and entry.name != name:
-            shutil.rmtree(entry)
+    # The snapshots this one replaces; anything else in the directory stays.
+    remove_own_checkpoints(root, keep=name)
 
 
 SNAPSHOT_FILES = ("weights.pt", "optimiser.pt", "rng.pt", "state.json", "manifest.json")
@@ -4791,23 +4847,41 @@ def _point_at_checkpoint(result: TuneResult, events: EventStream) -> None:
 
 
 def _remove_checkpoint(result: TuneResult) -> None:
-    """Remove the finished run's checkpoint directory, and only it.
+    """Remove the finished run's snapshots and pointer, then the directory if that empties it.
 
-    `run_tune` refused to start over a directory that was not a checkpoint of
-    this run's own, so everything in it is the script's. A leak is said, not
-    hidden behind `ignore_errors`; it does not change the run's outcome.
+    Only what a run writes there goes (`own_snapshot`, `remove_own_checkpoints`),
+    never through a link: a matching checkpoint does not prove the rest of the
+    directory is the run's. What is left, or could not be removed, is said; it
+    does not change the run's outcome.
     """
     root = result.request.checkpoint_dir
-    if not root.exists():
+    if not os.path.lexists(root):
         return
-    leaked: list[tuple[str, str]] = []
-    shutil.rmtree(root, onerror=lambda _fn, path, exc: leaked.append((str(path), _exc_text(exc))))
-    if leaked:
-        logger.warning("%d file(s) left under %s after the run finished", len(leaked), root)
-        shown = "; ".join(f"{path}: {error}" for path, error in leaked[:3])
+    if root.is_symlink():
         result.limitation(
-            f"the finished run's checkpoint could not be removed from {root} ({shown}); remove "
-            f"it by hand: until it is gone, the next run into this directory is refused"
+            f"the finished run's checkpoint directory {root} is a link, so nothing was removed "
+            "through it; remove its snapshots by hand: until they are gone, the next run into "
+            "this directory is refused"
+        )
+        return
+    try:
+        left = _CLEANUP["remove_own_checkpoints"](root)
+        if not left:
+            root.rmdir()
+    except OSError as exc:
+        logger.exception("could not remove the finished run's checkpoint from %s", root)
+        result.limitation(
+            f"the finished run's checkpoint could not be removed from {root} "
+            f"({type(exc).__name__}: {exc}); remove it by hand: until it is gone, the next run "
+            "into this directory is refused"
+        )
+        return
+    if left:
+        logger.warning("%d entr(ies) under %s are not the run's and were left", len(left), root)
+        result.limitation(
+            f"the finished run's snapshots were removed from {root}, and "
+            f"{', '.join(str(p) for p in left)} left in place: litetune did not write them. "
+            "Until the directory is empty, the next run into it is refused"
         )
 
 
