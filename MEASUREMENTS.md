@@ -5986,9 +5986,28 @@ LeRobot's `get_action`; the chained numbers over the normalised chunk, mean |act
 the fp32 chain moved the actions by at most 1.9e-6. The head alone keeps a cosine of 0.9998 or
 more in every recipe; in `int8` and `int4` the vision tower and the language model, whose
 activations ONNX Runtime quantizes at run time, carry the difference, far more than the LiteRT
-int8 and int4 graphs do (chained 1.36 / 0.019 and 1.74 / 0.035 above). What that costs in
-LIBERO is verify's to measure; it has not been run yet. Per call on the CPU (fp32, median):
-vision 0.39 s, llm 0.32 s, head_prefix 0.18 s, head_step 0.10 s a step.
+int8 and int4 graphs do (chained 1.36 / 0.019 and 1.74 / 0.035 above). Per call on the CPU
+(fp32, median): vision 0.39 s, llm 0.32 s, head_prefix 0.18 s, head_step 0.10 s a step.
+
+The four folders were then measured by `verify --scorer action --limit 2 --backend cpu` on the
+same host, with the protocol of *Task success in LIBERO* above (libero_spatial, 100 episodes a
+side, the float reference in torch on the CPU in float32, run by fp32's verify and reused from the
+cache by the other three, ten processes of six threads a side, OSMesa), the candidates' five graphs
+in ONNX Runtime's CPU execution provider. Offline, the first 2 held-out episodes (18 chunks),
+mean / max |Δ| normalised:
+
+| candidate | task success | cost against the reference | offline |
+|---|---|---|---|
+| Float reference, torch on the CPU | 0.93 ±0.0500 | | |
+| fp32 | 0.96 ±0.0384 | −0.0300 ±0.0438 *(unresolved, 5 of 100 episodes discordant)* | 8.2e-7 / 2.8e-4 |
+| fp16 | 0.92 ±0.0532 | +0.0100 ±0.0438 *(unresolved, 5)* | 3.1e-5 / 2.6e-3 |
+| int8 | 0.87 ±0.0659 | +0.0600 ±0.0679 *(unresolved, 12)* | 0.037 / 2.03 |
+| int4 | 0.94 ±0.0465 | −0.0100 ±0.0588 *(unresolved, 9)* | 0.024 / 2.03 |
+
+The reference succeeded in 0.93 of its episodes, as the LiteRT run's CPU reference did. No recipe
+has a cost this protocol resolves; int8's 0.06 is the largest, with twelve discordant episodes.
+`verify` said `passed` for all four: no `--max-conversion-cost` was set. The fp32 verify, the
+reference included, took 2,491 s; int8 1,170 s, int4 1,110 s, fp16 1,320 s.
 
 ### Limitations carried by these numbers
 

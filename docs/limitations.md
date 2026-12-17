@@ -563,9 +563,9 @@ on the GPU and its first message failed.
   are, so it suits an embodiment the policy already has.
 - **GR00T's ONNX folder runs on ONNX Runtime's CPU execution provider only**, and its `int8` and
   `int4` move the chained actions far more than LiteRT's do (cosine 0.93 and 0.95 against the
-  float policy on the parity inputs, MEASUREMENTS.md *GR00T N1.7 as ONNX*). The policy's
-  tokenizer, `nvidia/Cosmos-Reason2-2B`, is fetched from the Hub rather than shipped in the
-  folder. The closed loop resolves it to one
+  float policy on the parity inputs). In LIBERO no recipe's cost resolved at 100 episodes a side;
+  int8's was the largest, 0.06 (MEASUREMENTS.md *GR00T N1.7 as ONNX*). The policy's tokenizer,
+  `nvidia/Cosmos-Reason2-2B`, is fetched from the Hub rather than shipped in the folder. The closed loop resolves it to one
   commit, builds both sides from that commit and keys the cached reference on it; the offline
   run and `convert` take whatever the Hub's `main` is at the time.
 
