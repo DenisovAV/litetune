@@ -5964,6 +5964,32 @@ fp32 and fp16's `vision`, `llm` and `head` give the same outputs as without it, 
 inputs; a float32 `embed` stops the process with it, so it runs without. Closed-loop task
 success has not been measured on the GPU.
 
+### GR00T N1.7 as ONNX
+
+The same checkpoint converted by `convert onnx` into five graphs per recipe (embed, vision, llm,
+head_prefix once per observation, head_step once per denoising step, the host running the four
+Euler steps), on 2026-12-17 on a 64-vCPU x86-64 host with 512 GB, by this branch's code; the whole
+command took 659 s for the four recipes (float export 115 s). Each graph in ONNX Runtime 1.32.0
+on the CPU execution provider (64 threads) against what it replaces on four seeded observations,
+and the five chained against LeRobot's `predict_action_chunk` with the same noise, max / mean |Δ|
+(`head_prefix` and `head_step` against their torch modules, the head with the host's loop against
+LeRobot's `get_action`; the chained numbers over the normalised chunk, mean |action| 0.208):
+
+| recipe | files | vision | llm | head_step | head | chained | chained cosine |
+|---|---|---|---|---|---|---|---|
+| fp32 | 11.31 GB | 2.1e-4 / 1.0e-6 | 2.9e-3 / 3.5e-6 | 2.5e-5 / 8.5e-8 | 6.4e-6 / 5.7e-8 | 3.9e-5 / 5.1e-7 | 1.0000000 |
+| fp16 | 5.66 GB | 4.3e-4 / 1.2e-6 | 3.9e-3 / 3.6e-6 | 2.0e-3 / 2.3e-5 | 3.1e-3 / 2.3e-5 | 3.1e-3 / 5.3e-5 | 0.9999998 |
+| int8 | 2.84 GB | 9.67 / 0.128 | 189 / 1.18 | 0.24 / 5.4e-3 | 1.38 / 4.5e-3 | 1.91 / 0.043 | 0.934 |
+| int4 | 1.95 GB | 6.29 / 0.105 | 178 / 0.744 | 0.40 / 0.013 | 0.52 / 0.013 | 1.63 / 0.037 | 0.948 |
+
+`embed` is exact in fp32 and within 3.0e-8 in fp16, 1.2e-3 with its 8-bit table. In robot units
+the fp32 chain moved the actions by at most 1.9e-6. The head alone keeps a cosine of 0.9998 or
+more in every recipe; in `int8` and `int4` the vision tower and the language model, whose
+activations ONNX Runtime quantizes at run time, carry the difference, far more than the LiteRT
+int8 and int4 graphs do (chained 1.36 / 0.019 and 1.74 / 0.035 above). What that costs in
+LIBERO is verify's to measure; it has not been run yet. Per call on the CPU (fp32, median):
+vision 0.39 s, llm 0.32 s, head_prefix 0.18 s, head_step 0.10 s a step.
+
 ### Limitations carried by these numbers
 
 - One policy, one suite, 100 episodes a side, one seed per episode; LIBERO's own task set, not

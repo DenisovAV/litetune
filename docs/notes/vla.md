@@ -492,9 +492,28 @@ block scales in float16, where they become 0. GR00T's int4 therefore also writes
 every fully connected weight with a block whose scale would round to 0 in float16 (read off the
 float graph's weights): one weight in the vision tower, none elsewhere. SmolVLA's int4 is unchanged.
 
-`convert onnx` refuses a GR00T policy and says what is missing: an ONNX exporter for the four graphs,
-their parity and recipes, and a verify runner that chains them; the head alone is 4.6 GB in float32,
-over protobuf's 2 GB, so it would need external data.
+`convert onnx` of a GR00T policy (`vla_groot_onnx`, 2026-12-17) follows NVIDIA's own N1.7 export
+(Isaac-GR00T `scripts/deployment/trt/export_onnx_n1d7.py`) in where it cuts, taking LeRobot's policy
+instead of an Isaac-GR00T checkpoint: five graphs split by call frequency. `embed`, `vision` and
+`llm` are the LiteRT path's modules (the same rewrites, exported with `torch.onnx.export(dynamo=True,
+opset_version=18)`); the action head is split into `head_prefix` (vlln, the VL self-attention with
+the key mask, the state encoder, and each of the 16 cross-attention blocks' keys and values over
+the VL features with its additive key bias, text or image tokens as AlternateVLDiT alternates
+them) and `head_step` (the action encoder, the DiT, the action decoder: one step's velocity). Where
+it departs from NVIDIA: the timestep embedding and AdaLN modulations stay in `head_step` (NVIDIA
+precomputes them for four steps), so the host chooses the step count; `embed` is a graph (NVIDIA
+keeps `embed_tokens` in PyTorch); everything is exported in float32 and quantized by ONNX Runtime's
+tools, fp32, fp16 (weights only), int8 (`quantize_dynamic`) and int4 (`MatMulNBits` block 32, int8
+for the weights it leaves), where NVIDIA's are bf16, fp8 and nvfp4 TensorRT engines. Every graph
+keeps its weights in `<graph>.onnx.data`. The head split against LeRobot's `get_action` on a random
+N1.7 head (4 DiT blocks) agrees to float rounding (`test_the_head_split_is_lerobots_action_head`);
+on `nvidia/gr00t17-lerobot-libero_spatial-640` the head with the host's loop moved the actions by
+2.0e-6 at most in torch, and the five graphs in ONNX Runtime matched `predict_action_chunk` within
+3.9e-5 (cosine 1.0000000; NVIDIA's bf16 TensorRT pipeline reports 0.999972). The rest is in
+MEASUREMENTS.md, *GR00T N1.7 as ONNX*. Two things the first runs found: `quantize_dynamic` writes a
+Gather's table uint8 behind a DequantizeLinear, not int8 behind a MatMulInteger, so the embed graph
+has its own audit rule; and onnx refuses to read external data with more than one hard link, so a
+published fp32 folder holds copies of the float files, not links.
 
 ### Verify
 

@@ -193,8 +193,11 @@ its action head was trained on.
   token embedding, the vision tower, the language model and the action head, each compared with
   LeRobot's own module and the four chained against the policy
   ([A VLA policy](formats.md#a-vla-policy-convert-litertlm-and-convert-onnx)).
-  **convert onnx** refuses a GR00T policy.
-- **verify** runs the four graphs in place of the policy's action call, offline
+  **convert onnx** writes five ONNX graphs per recipe, the same four recipes: the three before
+  the action head, then the head split into a part run once per observation and a part run once
+  per denoising step, the host running the steps
+  ([A VLA policy](formats.md#a-vla-policy-convert-litertlm-and-convert-onnx)).
+- **verify** runs the graphs in place of the policy's action call, offline
   and, on LIBERO, in its simulator ([Robot actions](tasks.md#robot-actions-a-vla-policy)).
 - **bundle** does not apply, and neither do LoRA files on a shared base or the NPU compile.
 
