@@ -558,8 +558,8 @@ on the GPU and its first message failed.
   loop has run its candidates on the CPU only, and `--backend npu` has not run a GR00T folder.
 - **One embodiment per file.** The action head is cut to the embodiment the policy was trained
   for (`libero_sim` on the LIBERO checkpoint); another robot needs a policy trained for it.
-- **`tune` has not run on GR00T.** It is wired with GR00T's own defaults and LoRA targets, from a
-  local policy directory; no run has been made. A LoRA run leaves the embodiment tables as they
+- **GR00T's `tune` has run once, LoRA, on the LIBERO checkpoint's own data.** `full` has not
+  run, and no run has trained a new embodiment. A LoRA run leaves the embodiment tables as they
   are, so it suits an embodiment the policy already has.
 - **GR00T's ONNX folder runs on ONNX Runtime's CPU execution provider only**, and its `int8` and
   `int4` move the chained actions far more than LiteRT's do (cosine 0.93 and 0.95 against the

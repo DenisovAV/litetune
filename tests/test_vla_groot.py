@@ -1788,7 +1788,9 @@ def test_the_embed_audit_reads_each_table_weight_by_weight():
 def test_the_changelog_says_what_the_limitations_say_of_groot_tune():
     root = Path(__file__).resolve().parent.parent
     limitations = (root / "docs" / "limitations.md").read_text(encoding="utf-8")
-    assert "**`tune` has not run on GR00T.**" in limitations
+    assert "**GR00T's `tune` has run once, LoRA, on the LIBERO checkpoint's own data.**" in (
+        limitations
+    )
     # The newest section that names GR00T N1.7: a later release need not mention it.
     sections = (root / "CHANGELOG.md").read_text(encoding="utf-8").split("\n## ")[1:]
     newest = next(s for s in sections if "GR00T N1.7" in s)

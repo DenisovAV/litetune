@@ -599,16 +599,26 @@ those files, passes all sixteen graphs.
 ### Tune
 
 `litetune tune --model <local GR00T policy dir> --data D/split.json` runs `lerobot-train` in
-`vla-groot` through GR00T's loader, with GrootConfig's defaults: batch 32, learning rate 1e-4,
-cosine to zero after a 5% warmup (`--policy.max_steps` is the run's steps), 10,000 steps
+`vla-groot` through GR00T's loader, with GrootConfig's defaults: batch 32, learning rate 1e-4 (for
+`--method lora` too), cosine to zero after a 5% warmup (`--policy.max_steps` is the run's steps), 10,000 steps
 (`GrootConfig.max_steps`). `full` trains what the policy's config sets (projector, DiT, vlln; language
 model and vision tower frozen). `--method lora` is LeRobot's PEFT with explicit targets, GrootPolicy
 having none: the attention projections (`to_q`, `to_k`, `to_v`, `to_out.0`) of the DiT's 32 blocks
 and the VL self-attention's 4. The embodiment tables (state encoder, action encoder and decoder) are
 `CategorySpecificLinear` parameters, not `nn.Linear`, so LoRA leaves them as they are: it suits an
 embodiment the policy already has, and a new robot needs `full`. A Hub id is refused for GR00T; the
-policy is trained from a local directory. Not run. NVIDIA trained this checkpoint at batch 640 for 20,000 steps
-(its train_config.json); what batch 32 needs in memory on one GPU is not measured.
+policy is trained from a local directory. NVIDIA trained this checkpoint at batch 640 for 20,000
+steps (its train_config.json).
+
+First run (2026-12-17, one A100 40 GB, `--method lora` from `nvidia/gr00t17-lerobot-libero_spatial-640`
+on its own LIBERO-Spatial split, 342 training episodes): 30.4M trainable parameters of 3.17B,
+19.4 GB of GPU memory at batch 32 by LeRobot's count, 1.5 steps a second, 10,000 steps in 6,661 s.
+The LoRA learning rate was then SmolVLA's, 1e-3: the loss went from 0.013 at step 200 to 1.24 by
+step 800 and to nan from about step 2,200, every adapter tensor non-finite, and `tune` reported a
+merge that changed nothing (a nan delta compared as no change). At 1e-4 the same run ended at a
+loss of 0.009 and merged into 144 of the policy's 1,031 tensors. So GR00T's LoRA rate is now
+GrootConfig's 1e-4, a nan last loss fails the training check, and a merge holding non-finite values
+fails the policy check.
 
 What the GPU machine needs, in order: the `vla-groot` environment on Linux x86-64 with CUDA (torch
 2.14.1's wheels), Hugging Face access to `nvidia/Cosmos-Reason2-2B` (gated) for the preprocessor's

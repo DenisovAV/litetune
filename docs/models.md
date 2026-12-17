@@ -188,7 +188,7 @@ its action head was trained on.
 
 - **prepare** splits a LeRobot dataset by episode, as for SmolVLA.
 - **tune** runs LeRobot's `lerobot-train` with GR00T's own defaults, full or LoRA on the action
-  head's attention; it has not been run yet.
+  head's attention; a LoRA run has been made on one A100 (40 GB).
 - **convert litertlm** writes four LiteRT graphs per recipe, fp32, fp16, int8 and int4: the
   token embedding, the vision tower, the language model and the action head, each compared with
   LeRobot's own module and the four chained against the policy

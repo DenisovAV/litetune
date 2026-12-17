@@ -6009,6 +6009,32 @@ has a cost this protocol resolves; int8's 0.06 is the largest, with twelve disco
 `verify` said `passed` for all four: no `--max-conversion-cost` was set. The fp32 verify, the
 reference included, took 2,491 s; int8 1,170 s, int4 1,110 s, fp16 1,320 s.
 
+### A GR00T N1.7 tuned by litetune
+
+`litetune tune --method lora` (litetune 0.12.2) from the same checkpoint on the same split, one
+NVIDIA A100 40 GB, litetune's defaults otherwise: 10,000 steps at batch 32, LoRA r 64 / α 64 on
+the attention projections of the DiT and the VL self-attention (30.4M trainable parameters of
+3.17B), 19.4 GB of GPU memory by LeRobot's count, 6,661 s of training. With the LoRA learning rate
+of that release, 1e-3, the loss rose from 0.013 at step 200 to 1.24 by step 800 and was nan from
+about step 2,200, and every adapter tensor was non-finite; `tune` stopped at its merge check and
+wrote no policy. At `--learning-rate 1e-4` (GrootConfig's rate, which this change makes GR00T's LoRA default) the
+loss ended at 0.009 and the merge changed 144 of the policy's 1,031 tensors. The checkpoint was
+already trained on every episode of this data, so this measures that the path runs, not what
+tuning adds.
+
+The tuned policy converted by `convert litertlm` (fp32 and int8, chained against
+`predict_action_chunk` max / mean |Δ| 7.3e-5 / 1.4e-6 and 1.43 / 0.019) and measured as above, on a
+64-vCPU x86-64 host with 512 GB, against the tuned float policy on the CPU:
+
+| candidate | task success | cost against the reference | offline, normalised |
+|---|---|---|---|
+| Tuned float reference, torch on the CPU | 0.92 ±0.0532 | | |
+| fp32 | 0.94 ±0.0465 | −0.0200 ±0.0392 *(unresolved, 4 of 100 episodes discordant)* | 5.8e-7 / 4.4e-6 |
+| int8 (`dynamic_wi8_flat16_afp32`) | 0.94 ±0.0465 | −0.0200 ±0.0277 *(unresolved, 2)* | 8.1e-3 / 0.128 |
+
+The tuned float policy succeeded in 0.92 of its episodes, the untuned one in 0.93 under the same
+protocol above: the tune left task success where it was, within the interval.
+
 ### Limitations carried by these numbers
 
 - One policy, one suite, 100 episodes a side, one seed per episode; LIBERO's own task set, not
