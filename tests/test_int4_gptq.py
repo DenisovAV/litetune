@@ -2575,3 +2575,21 @@ def test_prerendered_calibration_rows_are_the_prompt_as_given(gptq_script_module
         tok, rows, {"runtime_rendered": False, "tools": None, "call_probe": None}, 3
     )
     assert ids == [tok("<start> card declined", True)["input_ids"][:3]]
+
+
+def test_a_calibration_row_holding_a_line_separator_is_read_whole(tmp_path):
+    import time
+
+    from litetune.int4_gptq import GPTQ_SCRIPT
+
+    namespace = {"__name__": "gptq_under_test", "json": json, "Path": Path, "time": time}
+    exec(compile(GPTQ_SCRIPT, "gptq_script.py", "exec"), namespace)  # noqa: S102
+    path = tmp_path / "calibration.jsonl"
+    path.write_text(
+        json.dumps({"prompt": "a b", "completion": "c\u0085d"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    rows = namespace["rows_of"](path)
+
+    assert [(r["prompt"], r["completion"]) for r in rows] == [("a b", "c\u0085d")]

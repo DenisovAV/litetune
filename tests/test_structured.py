@@ -8,6 +8,7 @@ drives it, with only the model faked.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
@@ -25,7 +26,14 @@ from litetune import verify as verify_module
 from litetune.cli import main
 from litetune.evaluate import DataError, Generation, LiteRtLmBackend, _litertlm_script, load_split
 from litetune.metrics import ToolCall, read_row_target, score_structured
-from litetune.prepare import PrepareError, PrepareRequest, prepare, read_rows
+from litetune.prepare import (
+    NO_SCOREABILITY_FOR_SCHEMA,
+    SCOREABILITY_CHECK,
+    PrepareError,
+    PrepareRequest,
+    prepare,
+    read_rows,
+)
 from litetune.prompt_mode import PromptMode
 from litetune.structured import SchemaError, StructuredTarget
 from litetune.verify import BackendPair
@@ -273,6 +281,24 @@ def test_other_scorers_keep_their_manifest_shape():
 # ---------------------------------------------------------------------------
 
 
+def test_a_schema_split_that_passes_every_check_ends_passed(tmp_path):
+    """With lengths counted, a schema split's outcome is that of the checks that apply."""
+    from test_prepare import FakeTokenCounter
+
+    data = write_rows(tmp_path / "raw.jsonl", [row(i) for i in range(40)])
+    result = prepare(
+        PrepareRequest(
+            data=data, output_dir=tmp_path / "out", context_length=512, tokens=FakeTokenCounter()
+        )
+    )
+
+    record = result.as_dict()
+    assert record["outcome"] == "passed"
+    assert {"name": SCOREABILITY_CHECK, "reason": NO_SCOREABILITY_FOR_SCHEMA} in record["checks"][
+        "skipped"
+    ]
+
+
 def test_prepare_renders_the_target_and_carries_the_schema_into_the_split(tmp_path):
     data = write_rows(tmp_path / "raw.jsonl", [row(i) for i in range(40)])
     result = prepare(PrepareRequest(data=data, output_dir=tmp_path / "out", context_length=512))
@@ -284,8 +310,11 @@ def test_prepare_renders_the_target_and_carries_the_schema_into_the_split(tmp_pa
         "schema_sha256": structured.schema_digest(SCHEMA),
         "scorer": "json-schema",
     }
-    scoreability = [c for c in record["checks"]["checks"] if "score" in c["name"]][0]
-    assert "scored whole and field by field" in scoreability["detail"]
+    # The argument profile does not apply to a schema row: skipped, not unchecked.
+    assert not any(c["name"] == SCOREABILITY_CHECK for c in record["checks"]["checks"])
+    assert {"name": SCOREABILITY_CHECK, "reason": NO_SCOREABILITY_FOR_SCHEMA} in record["checks"][
+        "skipped"
+    ]
 
     first = json.loads((tmp_path / "out" / "heldout.jsonl").read_text().splitlines()[0])
     assert first["schema"] == SCHEMA
@@ -569,6 +598,83 @@ def test_a_resolved_constrained_cost_is_said_loudly_and_changes_no_status(
     assert manifest["status"] == "passed"
 
 
+def test_a_constrained_difference_against_a_reference_not_shown_to_be_the_source_is_no_cost(
+    tmp_path, capsys, write_split, backends
+):
+    """Codex 2026-12-17: the constrained run called its difference a conversion cost before
+    the twin check, so a reference that is not the candidate's source got one anyway."""
+    import hashlib
+
+    from litetune import litertlm_source
+    from litetune.metrics import COST_RESOLVED
+
+    model = tmp_path / "model.litertlm"
+    model.write_bytes(b"converted from another checkpoint")
+    litertlm_source.write(
+        model, hashlib.sha256(model.read_bytes()).hexdigest(), litertlm_source.describe("org/base")
+    )
+    rows = [row(i) for i in range(40)]
+    right = _answers(rows)
+    held = tuple(
+        ['{"name": "N' + str(i) + '", "kind": "pet"}' for i in range(10)] + list(right[10:])
+    )
+    candidate = _ConstrainableBackend(
+        model=model,
+        auto_provision=False,
+        declared_prompt_mode=PromptMode.RUNTIME_RENDERED,
+        free=tuple(right),
+        held=held,
+    )
+    backends(candidate, FakeBackend(texts=right, prompt_mode=PromptMode.RUNTIME_RENDERED))
+
+    _, manifest = _verify(tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered")
+
+    assert manifest["reference"]["twin"]["relation"] == "not_shown"
+    cost = manifest["structured_output"]["constrained"]["conversion_cost"]
+    assert cost["available"] is False and "value" not in cost
+    assert "not shown to be the checkpoint" in cost["reason"]
+    assert not [t for t in manifest["limitations"] if t.startswith(COST_RESOLVED)]
+    assert manifest["status"] == "unmeasured"
+
+
+def test_a_constrained_difference_against_the_untuned_base_is_no_cost(
+    tmp_path, capsys, write_split, backends
+):
+    """Codex 2026-12-17: with `--reference-role untuned_base` the constrained run still reported
+    a conversion cost, though the difference includes training."""
+    from litetune.metrics import COST_RESOLVED
+
+    rows = [row(i) for i in range(40)]
+    right = _answers(rows)
+    held = tuple(
+        ['{"name": "N' + str(i) + '", "kind": "pet"}' for i in range(10)] + list(right[10:])
+    )
+    candidate = _ConstrainableBackend(
+        model=tmp_path / "model.litertlm",
+        auto_provision=False,
+        declared_prompt_mode=PromptMode.RUNTIME_RENDERED,
+        free=tuple(right),
+        held=held,
+    )
+    base = FakeBackend(texts=_answers(rows, wrong=5), prompt_mode=PromptMode.RUNTIME_RENDERED)
+    backends(candidate, base)
+
+    _, manifest = _verify(
+        tmp_path,
+        capsys,
+        write_split(rows),
+        "--prompt-mode",
+        "runtime_rendered",
+        "--reference-role",
+        "untuned_base",
+    )
+
+    cost = manifest["structured_output"]["constrained"]["conversion_cost"]
+    assert cost["available"] is False and "value" not in cost
+    assert "untuned base" in cost["reason"]
+    assert not [t for t in manifest["limitations"] if t.startswith(COST_RESOLVED)]
+
+
 def test_a_prerendered_candidate_is_not_constrained(tmp_path, capsys, write_split, backends):
     rows = [row(i) for i in range(4)]
     seen: list[Any] = []
@@ -813,9 +919,11 @@ def test_a_schema_edited_after_verify_is_refused():
 
 
 def _bundle_argv(tmp_path: Path, manifest: dict[str, Any], *extra: str) -> list[str]:
+    model = tmp_path / "m.litertlm"
+    model.write_text("{}", encoding="utf-8")
+    measured = {"sha256": hashlib.sha256(model.read_bytes()).hexdigest()}
     path = tmp_path / "verify.json"
-    path.write_text(json.dumps(manifest), encoding="utf-8")
-    (tmp_path / "m.litertlm").write_text("{}", encoding="utf-8")
+    path.write_text(json.dumps({"model": measured, **manifest}), encoding="utf-8")
     return [
         "bundle",
         "--output-dir",
@@ -1444,10 +1552,12 @@ def test_a_repeated_key_in_a_schema_row_is_refused(tmp_path, write_split, reader
         read_rows(path) if reader == "prepare" else load_split(path)
 
 
-def test_a_repeated_key_outside_a_schema_row_reads_as_before(tmp_path):
+def test_a_repeated_key_outside_a_schema_row_is_refused_too(tmp_path):
+    """It read as the last value, and a row with two targets trained one (CLI audit, 13)."""
     path = tmp_path / "rows.jsonl"
     path.write_text('{"prompt": "p", "target": "a", "target": "b"}\n', encoding="utf-8")
-    assert read_rows(path)[0].target == "b"
+    with pytest.raises(PrepareError, match="the key 'target' is given twice"):
+        read_rows(path)
 
 
 def test_a_schema_field_that_is_not_a_json_schema_says_how_to_keep_it():

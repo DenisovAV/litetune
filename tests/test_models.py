@@ -323,6 +323,25 @@ def test_a_gemma4_export_without_the_override_is_refused_when_the_variant_is_unk
     assert "will not guess" in unchecked[0].detail
 
 
+def test_a_plan_with_a_failed_and_an_unresolved_flag_is_failed_and_still_unusable():
+    # Failed outranks could-not-check in the outcome, as in `CheckSet`; whether
+    # an export may be attempted is a separate question, and one unresolved
+    # required flag still answers it.
+    from dataclasses import replace
+
+    from litetune.checks import Check
+
+    plan = plan_export("google/gemma-4-it", (), ("dynamic_wi8_afp32",))
+    both = replace(plan, checks=(*plan.checks, Check.failed("a flag", "observed wrong")))
+    assert both.outcome is Outcome.FAILED
+    assert not both.usable
+    # A plan nothing was required of has nothing to refuse: passed, unlike an
+    # empty `CheckSet`, which has established nothing.
+    none = replace(plan, checks=())
+    assert none.outcome is Outcome.PASSED
+    assert none.usable
+
+
 def test_a_caller_supplied_override_satisfies_the_requirement():
     plan = plan_export("google/gemma-4-it", ("--jinja_chat_template_override=me/my-template",), ())
     assert plan.usable

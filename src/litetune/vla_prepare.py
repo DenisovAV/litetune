@@ -527,12 +527,16 @@ def run_vla_prepare(
             episodes, request.seed, request.heldout_fraction, request.heldout_size
         )
     except VlaError as exc:
+        # An episode listed twice: the table is malformed, the class of fault
+        # the metadata checks above read as could-not-check.
         return _stop(result, events, Check.unchecked(SPLIT_CHECK, str(exc)))
     if not split.heldout:
+        # Failed, not could-not-check, as text prepare's unsplittable rows are:
+        # the episode table was read, and what it holds is the answer.
         return _stop(
             result,
             events,
-            Check.unchecked(
+            Check.failed(
                 SPLIT_CHECK,
                 f"every one of the {len(split.tasks)} task(s) has a single episode, so no episode "
                 "can be held out without taking a task out of training",

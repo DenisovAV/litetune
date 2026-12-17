@@ -26,6 +26,7 @@ import contextvars
 import errno
 import json
 import logging
+import math
 import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -44,7 +45,7 @@ from litetune.bundle import (
     build_bundle,
     versions_from,
 )
-from litetune.checks import Outcome
+from litetune.checks import Outcome, worst
 from litetune.decision_verify import (
     DEFAULT_ENGINE_ROWS,
     DEFAULT_THREADS,
@@ -122,7 +123,7 @@ from litetune.lora_export import (
     convert_adapter,
     export_lora_base,
 )
-from litetune.manifest import RunStatus
+from litetune.manifest import RunStatus, worst_status
 from litetune.metrics import SCORERS, cost_warnings, warning_lines
 from litetune.npu_intel import INTEL_SOCS
 from litetune.onnx_convert import (
@@ -137,6 +138,8 @@ from litetune.onnx_convert import (
 from litetune.onnx_convert import (
     OnnxConvertError,
     OnnxExportRequest,
+    folder_digests,
+    is_onnx_folder,
     run_onnx_export,
 )
 from litetune.onnx_convert import recipe_problem as onnx_recipe_problem
@@ -153,6 +156,7 @@ from litetune.prompt_mode import PromptMode, parse_prompt_mode
 from litetune.recipes import ALIASES as RECIPE_ALIASES
 from litetune.recipes import DEFINED_RECIPES, readback_recipe
 from litetune.spec import DTYPES, SpecError, mutable_ref_refusal, weak_revision_limitations
+from litetune.storage import hash_file
 from litetune.towers import TOWER_SECTIONS, TowersError, add_towers, drop_towers
 from litetune.towers import summarise as summarise_towers
 from litetune.tune import (
@@ -168,6 +172,7 @@ from litetune.tune import (
 )
 from litetune.verify import BY_FLAG, EXIT_CODES, ReferenceRole, Status, VerifyRequest, run_verify
 from litetune.vla_dataset import VlaError, is_vla_policy, is_vla_split, looks_like_lerobot_dataset
+from litetune.vla_verify import OFFLINE_THREADS
 from litetune.vla_verify import SCORER as VLA_SCORER
 from litetune.vla_verify import summarise as summarise_vla_verify
 
@@ -276,6 +281,18 @@ def _positive(text: str) -> int:
         raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
     if value < 1:
         raise argparse.ArgumentTypeError(f"must be 1 or more, got {value}")
+    return value
+
+
+def _finite(text: str) -> float:
+    """A number that must be finite. `--max-conversion-cost inf` passed every run, exit 0,
+    and `-inf` failed every run: a gate that judged nothing. `nan` read as inconclusive."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(f"must be a finite number, got {text}")
     return value
 
 
@@ -496,7 +513,7 @@ def _add_verify(sub) -> None:
     )
     verify.add_argument(
         "--max-conversion-cost",
-        type=float,
+        type=_finite,
         help=(
             "fail if conversion costs more than this much exact match (VLA: task success). A "
             "threshold finer than "
@@ -652,7 +669,9 @@ def _add_verify(sub) -> None:
         default=None,
         help=(
             "decision and embedding checkpoints: the runtime's CPU threads (default "
-            f"{DEFAULT_THREADS}; a VLA export: every CPU of the machine). On a Mac whose CPU "
+            f"{DEFAULT_THREADS}; a VLA export: {OFFLINE_THREADS}, or every CPU where there are "
+            "fewer, for the offline comparison, and every CPU of the machine shared among the "
+            "closed loop's processes; given, it sets both). On a Mac whose CPU "
             "has SME2, or whose answer cannot be read, "
             "every LiteRT-LM CPU run uses one thread instead and the manifest says so; an "
             "embedding checkpoint's torch reference keeps this count"
@@ -720,7 +739,16 @@ def _add_prepare(sub) -> None:
         type=Path,
         help="raw JSONL dataset, or a LeRobot dataset (a directory or a Hub id), split by episode",
     )
-    prep.add_argument("--output-dir", required=True, type=Path, help="where the splits are written")
+    prep.add_argument(
+        "--output-dir",
+        required=True,
+        type=Path,
+        help=(
+            "where the splits are written. For JSONL rows: a new or empty folder, or one an "
+            "earlier prepare wrote, whose files it replaces only while they are the ones it "
+            "recorded; any other is refused"
+        ),
+    )
     prep.add_argument(
         "--context-length",
         type=int,
@@ -733,7 +761,14 @@ def _add_prepare(sub) -> None:
     )
     prep.add_argument("--seed", type=int, default=0, help="split seed (with the file's content)")
     prep.add_argument("--heldout-fraction", type=float, default=0.2)
-    prep.add_argument("--heldout-size", type=int, help="exact number of held-out rows")
+    prep.add_argument(
+        "--heldout-size",
+        type=int,
+        help=(
+            "number of held-out rows; rows kept on one side (a group, a repeated prompt, a "
+            "picture) can make it another, which the report says"
+        ),
+    )
     prep.add_argument(
         "--calibration-fraction",
         type=float,
@@ -754,9 +789,12 @@ def _add_prepare(sub) -> None:
     prep.add_argument(
         "--tokenizer",
         help=(
-            "HF id whose tokenizer measures example lengths. Without it no example is measured "
-            "against the context window and that check reports could_not_check. Refused for "
-            "image rows, which have no text"
+            "HF id whose tokenizer measures example lengths, as the sequence tune trains: the "
+            "prompt through its chat template, the completion and the ending tune appends. "
+            "Defaults to --base-model's for a language model, and another one beside "
+            "--base-model is refused. "
+            "Without either no example is measured against the context window and that check "
+            "reports could_not_check. Refused for image rows, which have no text"
         ),
     )
     prep.add_argument("--tokenizer-revision", help="revision of --tokenizer")
@@ -766,7 +804,8 @@ def _add_prepare(sub) -> None:
         help=(
             "tool declarations JSON, the same file bundle takes. A row whose target names a "
             "tool the declarations do not offer is rejected, rather than teaching a call the "
-            "prompt never offers, and so is one whose arguments contradict its declaration. "
+            "prompt never offers, and so is one whose arguments contradict its declaration; "
+            "so is a call in a completion the row gives, where the call format is known. "
             "Without it no row is checked against a tool list"
         ),
     )
@@ -798,8 +837,9 @@ def _add_prepare(sub) -> None:
             "the model this split is for, resolved the way convert and bundle resolve it. It "
             "decides how a tool-call target is spelled: litetune records that per family and "
             "refuses a family whose calls it has never measured, rather than rendering "
-            "FunctionGemma's format for everyone. Not --tokenizer, which is declared as a "
-            "tokenizer. Without it a tool-call target is rendered in FunctionGemma's format, "
+            "FunctionGemma's format for everyone. Its tokenizer measures the rows unless "
+            "--tokenizer names the same model, and tune's checks of calls and tool channels "
+            "run here. Without it a tool-call target is rendered in FunctionGemma's format, "
             "and the report says that format was assumed. "
             "A row that gives a schema is spelled one way for every family"
         ),
@@ -863,7 +903,12 @@ def _add_tune(sub) -> None:
     # The LLM-only flags below default to None, not to their values, so that the
     # embedding path can tell a flag that was given from one that was not and
     # refuse it rather than ignore it. `_tune` fills in `TuneRequest`'s defaults.
-    tune.add_argument("--method", choices=list(METHODS), help="default full")
+    tune.add_argument(
+        "--method",
+        choices=list(METHODS),
+        help="default full, which refuses --lora-rank, --lora-alpha, --lora-dropout and "
+        "--adapter-targets",
+    )
     tune.add_argument("--revision", help="pin the base checkpoint's revision")
     tune.add_argument(
         "--prompt-mode",
@@ -873,10 +918,11 @@ def _add_tune(sub) -> None:
             "for the rest of its life. prerendered: the prompt carries the declarations and every "
             "control token, and the serving runtime must not template it. runtime_rendered: the "
             "prompt is bare text and the runtime applies its own chat template. Without it tune "
-            "reads the training prompts: control tokens in at least 90%% of them mean prerendered, "
-            "in at most 10%% runtime_rendered, and a split in between is refused. A declared mode "
-            "the prompts contradict is refused too, because calling a model in the wrong one "
-            "produces a fluent wrong answer rather than an error"
+            "reads the training prompts: a turn opened as the chat template writes it (marker, "
+            "role, separator) in every prompt means prerendered, in none runtime_rendered, and "
+            "a split with both is refused, naming a row of each. A declared mode any prompt "
+            "contradicts is refused too unless --force-prompt-mode, because calling a model in "
+            "the wrong one produces a fluent wrong answer rather than an error"
         ),
     )
     tune.add_argument(
@@ -915,7 +961,10 @@ def _add_tune(sub) -> None:
         help="default is per method: 1e-5 for full, 2e-4 for lora (VLA: 1e-4 and 1e-3)",
     )
     tune.add_argument(
-        "--epochs", type=float, help="default 1 (VLA: 20,000 steps; GR00T N1.7: 10,000)"
+        "--epochs",
+        type=float,
+        help="default 1; a part of an epoch is rounded up to whole optimiser steps "
+        "(VLA: 20,000 steps; GR00T N1.7: 10,000)",
     )
     tune.add_argument("--batch-size", type=int, help="default 8 (VLA: 64; GR00T N1.7: 32)")
     tune.add_argument(
@@ -987,7 +1036,8 @@ def _add_tune(sub) -> None:
             "resolved to, revision, method, device, dtype, hyperparameters, prompt mode, "
             "declarations or decision, split, litetune version, training script) is refused, "
             "naming each difference. Without it a checkpoint there is refused, not overwritten. "
-            "LLM runs only"
+            "A run writes only into an --output-dir that is new, empty, or one an earlier tune "
+            "marked as its own, and replaces the outputs that tune recorded there. LLM runs only"
         ),
     )
     # None, resolved per path: the LLM and embedding paths take `TuneRequest.timeout_s`, the VLA
@@ -1077,7 +1127,9 @@ def _add_convert_onnx(formats) -> None:
             "<recipe>/; its genai_config.json opens the session on that provider. "
             "`litetune verify --model <folder>` measures it, with --backend gpu for a cuda-* or "
             "webgpu-* folder. A robot policy's directory (SmolVLA) is exported instead as one "
-            "ONNX graph per recipe, fp32 or int8, into <output-dir>/<recipe>/. "
+            "ONNX graph per recipe -- fp32, fp16 (float16 weights), int8 (ONNX Runtime's "
+            "dynamic quantization) or int4 (MatMulNBits, by GPTQ on the split a tune output "
+            "records) -- into <output-dir>/<recipe>/. "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )
@@ -1439,7 +1491,8 @@ def _add_bundle(sub) -> None:
         choices=[status.value for status in RunStatus],
         help=(
             "the run's status, carried in rather than decided here: bundling re-measures nothing. "
-            "Read from --verify-manifest when one is given, otherwise inconclusive"
+            "Read from --verify-manifest when one is given, otherwise inconclusive. Beside a "
+            "manifest it may repeat verify's status or record a worse one, not a better one"
         ),
     )
     bundle.add_argument(
@@ -1447,7 +1500,7 @@ def _add_bundle(sub) -> None:
         type=Path,
         help=(
             "a `litetune verify --json` manifest whose measurements and status "
-            "this bundle carries"
+            "this bundle carries; --model must be the file (or ONNX folder) it measured"
         ),
     )
     bundle.add_argument(
@@ -1958,12 +2011,25 @@ def _token_counter(args: argparse.Namespace) -> HuggingFaceTokenCounter | None:
     pinned revision: TRAIN's transformers predates the model
     (`envs.EMBED_TRAIN`). A split for that model counted with another
     tokenizer would measure rows the model never sees, and is refused.
+
+    For any other `--base-model` the same holds: `tune` trains with the base's
+    own tokenizer, so another `--tokenizer` is refused, and none given takes the
+    base's. EmbeddingGemma 2 is the exception to the default: its image rows
+    take no tokenizer (`prepare.IMAGE_FLAGS_FOR_TEXT`).
     """
     if args.base_model == EMBEDDING_MODEL and args.tokenizer not in (None, EMBEDDING_MODEL):
         raise PrepareError(
             f"--tokenizer {args.tokenizer}: a split for {EMBEDDING_MODEL} is measured with its "
             "own tokenizer; pass that one, or none"
         )
+    if args.base_model is not None and args.tokenizer not in (None, args.base_model):
+        raise PrepareError(
+            f"--tokenizer {args.tokenizer} and --base-model {args.base_model}: `tune` trains "
+            "with the base model's own tokenizer, so lengths counted with another one are not "
+            "the lengths it trains. Leave out --tokenizer to count with the base's"
+        )
+    if args.tokenizer is None and args.base_model not in (None, EMBEDDING_MODEL):
+        return HuggingFaceTokenCounter(model=args.base_model, revision=args.tokenizer_revision)
     if args.tokenizer is None:
         return None
     if args.tokenizer != EMBEDDING_MODEL:
@@ -2120,6 +2186,14 @@ _LLM_ONLY_TUNE_FLAGS = (
     ("adapter_targets", "--adapter-targets"),
 )
 
+# The flags above that configure a LoRA adapter, which `--method full` refuses.
+_LORA_ONLY_TUNE_FLAGS = (
+    ("lora_rank", "--lora-rank"),
+    ("lora_alpha", "--lora-alpha"),
+    ("lora_dropout", "--lora-dropout"),
+    ("adapter_targets", "--adapter-targets"),
+)
+
 # What `TuneRequest` takes for the flags above when they were not given.
 _TUNE_DEFAULTED = (
     "method",
@@ -2154,6 +2228,16 @@ def _tune(args: argparse.Namespace) -> int:
         raise TuneError(
             f"{', '.join(image_flags)}: read only with --model {EMBEDDING_MODEL} on an image split"
         )
+    if (args.method or "full") == "full":
+        # Refused by name rather than recorded and ignored, as the embedding
+        # path refuses the flags its recipe does not read: a recorded value
+        # reads as one that took effect, and a --resume without it is refused.
+        lora = [flag for name, flag in _LORA_ONLY_TUNE_FLAGS if getattr(args, name) is not None]
+        if lora:
+            raise TuneError(
+                f"{', '.join(lora)}: --method full trains every weight and builds no LoRA "
+                "adapter, which these flags configure; pass --method lora, or leave them out"
+            )
     events = _stream()
     given = {
         name: getattr(args, name) for name in _TUNE_DEFAULTED if getattr(args, name) is not None
@@ -2176,13 +2260,34 @@ def _tune(args: argparse.Namespace) -> int:
         **given,
     )
     result = run_tune(request, events=events)
-    report = write_report(result)
-    events.artifact(str(report), name="tune.json")
-    delivered = _report(result.as_dict(), lambda: summarise_tune(result), args.json)
+    unwritten: str | None = None
+    if result.run_id is not None and not result.refused_over_another_run:
+        # Refused the directory (`run_id` None), or stopped before training in
+        # one another run wrote into, the report is printed, not written there.
+        try:
+            report = write_report(result)
+            events.artifact(str(report), name="tune.json")
+        except (OSError, ValueError) as exc:
+            # The training's own outcome is still printed below; the report that
+            # could not be written is a fault of the harness, said beside it.
+            logger.exception("could not write tune.json into %s", request.output_dir)
+            unwritten = (
+                f"tune.json could not be written into {request.output_dir} "
+                f"({type(exc).__name__}: {exc}); this output is the run's only report"
+            )
+            result.limitation(unwritten)
+    # As `write_report` writes it: a NaN or infinite number as a string.
+    delivered = _report(
+        jsonfile.finite(result.as_dict()), lambda: summarise_tune(result), args.json
+    )
     if not delivered:
         # The report is the deliverable when `--json` is on, and a run whose
         # result could not be written has not been reported.
         return EXIT_CODES[Status.ERROR]
+    if unwritten is not None:
+        print(f"litetune: {unwritten}", file=sys.stderr)
+        # Could not check, unless training itself measured a failure (`worst`).
+        return OUTCOME_EXIT_CODES[worst((result.outcome, Outcome.UNCHECKED))]
     return OUTCOME_EXIT_CODES[result.outcome]
 
 
@@ -2306,9 +2411,13 @@ def _tune_embedding(args: argparse.Namespace) -> int:
         vision_tokens=args.vision_tokens,
     )
     result = run_embedding_tune(request, events=events)
-    report = write_embedding_report(result)
-    events.artifact(str(report), name="tune.json")
-    if not _report(result.as_dict(), lambda: summarise_embedding_tune(result), args.json):
+    if result.run_id is not None:
+        # Only into the directory the run claimed (`owned`).
+        report = write_embedding_report(result)
+        events.artifact(str(report), name="tune.json")
+    if not _report(
+        jsonfile.finite(result.as_dict()), lambda: summarise_embedding_tune(result), args.json
+    ):
         return EXIT_CODES[Status.ERROR]
     return OUTCOME_EXIT_CODES[result.outcome]
 
@@ -2346,9 +2455,13 @@ def _tune_vla(args: argparse.Namespace) -> int:
     )
     events = _stream()
     result = vla_tune.run_vla_tune(request, events)
-    report = vla_tune.write_report(result)
-    events.artifact(str(report), name="tune.json")
-    if not _report(result.as_dict(), lambda: vla_tune.summarise(result), args.json):
+    if result.run_id is not None:
+        # Only into the directory the run claimed (`owned`).
+        report = vla_tune.write_report(result)
+        events.artifact(str(report), name="tune.json")
+    if not _report(
+        jsonfile.finite(result.as_dict()), lambda: vla_tune.summarise(result), args.json
+    ):
         return EXIT_CODES[Status.ERROR]
     return OUTCOME_EXIT_CODES[result.outcome]
 
@@ -2599,8 +2712,9 @@ def _convert_lora(args: argparse.Namespace) -> int:
         ]
         lines += [f"    limitation: {text}" for text in r.get("limitations", ())]
     _report({"bases": records}, lambda: lines, args.json)
-    worst = max(outcomes, key=lambda o: OUTCOME_EXIT_CODES[o])
-    return OUTCOME_EXIT_CODES[worst]
+    # Not the highest exit code: that put "could not check" (4) above a recipe
+    # that was measured and failed (1).
+    return OUTCOME_EXIT_CODES[worst(outcomes)]
 
 
 def _convert_onnx(args: argparse.Namespace) -> int:
@@ -2636,6 +2750,25 @@ def _convert_vla_onnx(args: argparse.Namespace) -> int:
             f"{', '.join(given)}: {args.model} is a VLA policy, which records its own base; "
             "these flags apply to LLM checkpoints only"
         )
+    from litetune import vla_groot
+
+    if vla_groot.is_groot_policy(Path(args.model)):
+        # GR00T N1.7: five graphs, its own environment and report (`vla_groot_onnx`).
+        from litetune import vla_groot_onnx
+
+        grequest = vla_groot_onnx.GrootOnnxExportRequest(
+            model=args.model,
+            output_dir=args.output_dir,
+            recipes=tuple(args.recipe or ()),
+            timeout_s=(
+                args.timeout_s if args.timeout_s is not None else vla_groot_onnx.DEFAULT_TIMEOUT_S
+            ),
+            auto_provision=not args.no_provision,
+        )
+        grooted = vla_groot_onnx.run_groot_onnx_export(grequest, events=_stream())
+        if not _report(grooted.as_dict(), lambda: vla_groot_onnx.summarise(grooted), args.json):
+            return EXIT_CODES[Status.ERROR]
+        return OUTCOME_EXIT_CODES[grooted.outcome]
     request = vla_convert.VlaOnnxExportRequest(
         model=args.model,
         output_dir=args.output_dir,
@@ -3283,20 +3416,52 @@ def _bundle(args: argparse.Namespace) -> int:
             raise BundleInputError(
                 f"{args.verify_manifest} holds {type(manifest).__name__}, not a manifest object"
             )
+        # Before anything is written: the manifest's status and measurements are
+        # about the bytes verify hashed, and a bundle of other bytes carrying them
+        # would say a model passed that was never measured (audit 2026-12-17 #1).
+        mismatch = _measured_model_problem(Path(args.model), manifest)
+        if mismatch is not None:
+            raise BundleInputError(f"{args.verify_manifest}: {mismatch}")
+        if isinstance(manifest.get("lora"), dict):
+            # `verify --lora-file` records the base as `model`, so the digest above
+            # matches the base alone, while the status and measurements are of the
+            # base with the adapter.
+            raise BundleInputError(
+                f"{args.verify_manifest} measured {args.model} with a LoRA file; its status "
+                "and measurements are of the two together. Bundle it with --lora-file"
+            )
 
     # A status string this version does not know is a fact about the file, not
     # about the model, so it lands in `REFUSALS` and exits "could not check"
     # rather than as an anonymous ValueError from `main`'s catch-all.
     try:
-        status = (
-            RunStatus(args.status)
-            if args.status
-            else RunStatus(manifest["status"])
-            if manifest.get("status")
-            else RunStatus.INCONCLUSIVE
+        recorded_status = (
+            RunStatus(manifest["status"]) if manifest.get("status") else RunStatus.INCONCLUSIVE
         )
+        status = RunStatus(args.status) if args.status else recorded_status
     except ValueError as exc:
         raise BundleInputError(f"unrecognised run status: {exc}") from None
+    # `--status` carries a verdict in for a bundle with no manifest. Beside one it
+    # may repeat verify's status or record a worse one, never a better one: that
+    # turned a failed_harness verify into a passed bundle, exit 0 (audit
+    # 2026-12-17 #2). Worse means: anything instead of passed, or a harness fault
+    # (failed_harness, error) in `worst_status`'s order, which puts a measured
+    # failure (failed_gate, failed_smoke) above any harness fault. Not a move between a
+    # verdict about the model (failed_gate, failed_smoke) and "not established"
+    # (inconclusive, unmeasured), in either direction: each would claim something
+    # verify did not find.
+    if args.status and args.verify_manifest is not None:
+        worse = recorded_status is RunStatus.PASSED or (
+            status in (RunStatus.FAILED_HARNESS, RunStatus.ERROR)
+            and worst_status((status, recorded_status)) is status
+        )
+        if status is not recorded_status and not worse:
+            shown = manifest.get("status") or "no status (read as inconclusive)"
+            raise BundleInputError(
+                f"--status {status.value}: verify recorded {shown} in "
+                f"{args.verify_manifest}, and --status may repeat it or record a worse one, "
+                "not a better one; bundling re-measures nothing"
+            )
     # A stop token typed from memory and one taken from the run that produced
     # the model are different claims. Training records which terminator it
     # supervised; preferring it here means an empty declaration is a choice
@@ -3451,6 +3616,61 @@ def _bundle(args: argparse.Namespace) -> int:
     if not delivered:
         return EXIT_CODES[Status.ERROR]
     return EXIT_CODES[Status(result.status.value)]
+
+
+def _measured_model_problem(model: Path, manifest: dict[str, Any]) -> str | None:
+    """Why `model` cannot be shown to be what the verify manifest measured; None when it is.
+
+    A file is matched by the sha256 verify recorded (`verify._model_provenance`), an ONNX
+    folder by the digest of every file in it (`verify._onnx_provenance`, the same
+    `onnx_convert.folder_digests`). A manifest that records neither cannot be matched to any
+    file, so it is a refusal too: its status and measurements would travel with bytes nobody
+    showed it measured.
+    """
+    measured = _mapping(manifest.get("model"))
+    if measured.get("kind") == "onnx":
+        recorded_files = measured.get("files")
+        if not isinstance(recorded_files, dict) or not recorded_files:
+            return (
+                "the verify manifest records no file digests for the folder it measured, so "
+                f"{model} cannot be matched to it"
+            )
+        if not is_onnx_folder(model):
+            return f"verify measured an ONNX folder, and {model} is not one"
+        try:
+            files, _ = folder_digests(model)
+        except OSError as exc:
+            return f"the files of {model} could not be read to match them to the manifest: {exc}"
+        on_disk = files.as_dict()
+        if on_disk == recorded_files:
+            return None
+        differ = sorted(
+            name
+            for name in set(on_disk) | set(recorded_files)
+            if on_disk.get(name) != recorded_files.get(name)
+        )
+        return (
+            f"{model} is not the folder verify measured: {', '.join(differ[:5])}"
+            f"{' and others' if len(differ) > 5 else ''} differ(s) in name, size or sha256"
+        )
+    recorded = measured.get("sha256")
+    if not isinstance(recorded, str) or not recorded:
+        return (
+            "the verify manifest records no sha256 for the file it measured, so "
+            f"{model} cannot be matched to it"
+        )
+    if not model.is_file():
+        return f"verify measured a file (sha256 {recorded[:16]}), and {model} is not a file"
+    try:
+        digest = hash_file(model).split(":", 1)[-1]
+    except OSError as exc:
+        return f"{model} could not be read to match it to the manifest: {exc}"
+    if digest != recorded.split(":", 1)[-1]:
+        return (
+            f"{model} is not the file verify measured (sha256 {digest[:16]} against "
+            f"{recorded.split(':', 1)[-1][:16]})"
+        )
+    return None
 
 
 def _decision_payload(manifest: dict[str, Any]) -> dict[str, Any] | None:

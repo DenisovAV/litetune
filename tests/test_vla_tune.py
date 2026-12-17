@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -21,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import planting
 import pytest
 from conftest import mark_provisioned, probe_answer
 from vla_processors import PROCESSOR_FILES, write_processors
@@ -405,6 +407,25 @@ def test_learning_rates_default_per_method(split, tmp_path):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("loss", [float("nan"), float("inf")])
+def test_a_run_whose_last_loss_is_not_finite_fails(toolchain, split, tmp_path, loss):
+    toolchain.result_overrides = {"train_loss_last": loss}
+
+    result = run_vla_tune(_request(split, tmp_path))
+
+    training = _check(result, TRAINING_CHECK)
+    assert training.outcome is Outcome.FAILED
+    assert "not finite" in training.detail
+    assert not (tmp_path / "tuned" / "litetune.json").exists()
+    assert not (tmp_path / "tuned" / "policy").exists()
+
+    def refuse(name):
+        raise ValueError(f"{name} is not JSON")
+
+    report = write_report(result).read_text(encoding="utf-8")
+    json.loads(report, parse_constant=refuse)
+
+
 def test_a_full_run_writes_the_record_with_every_policy_file_digest(toolchain, split, tmp_path):
     result = run_vla_tune(_request(split, tmp_path))
     assert result.outcome is Outcome.PASSED, result.checks.as_dict()
@@ -615,6 +636,7 @@ def test_a_non_zero_exit_in_training_is_failed_with_the_stderr_tail(toolchain, s
     stale = tmp_path / "tuned" / "litetune.json"
     stale.parent.mkdir(parents=True)
     stale.write_text('{"direction": "vla"}', encoding="utf-8")
+    recorded(stale.parent)
     result = run_vla_tune(_request(split, tmp_path))
     check = _check(result, TRAINING_CHECK)
     assert check.outcome is Outcome.FAILED
@@ -770,6 +792,29 @@ def test_a_lora_merge_that_changed_nothing_is_a_failure(toolchain, split, tmp_pa
     assert _no_record(tmp_path) and _no_policy(tmp_path)
 
 
+def test_a_merge_with_non_finite_tensors_is_a_failure(toolchain, split, tmp_path):
+    toolchain.adapter_overrides = {
+        "merge": {
+            "compared": 812,
+            "changed_tensors": 0,
+            "max_abs_change": 0.0,
+            "nonfinite_tensors": 24,
+        }
+    }
+    result = run_vla_tune(_request(split, tmp_path, method="lora"))
+    check = _check(result, POLICY_CHECK)
+    assert check.outcome is Outcome.FAILED and "non-finite values in 24" in check.detail
+    assert _no_record(tmp_path) and _no_policy(tmp_path)
+
+
+def test_a_training_whose_last_loss_is_nan_is_a_failure(toolchain, split, tmp_path):
+    toolchain.result_overrides = {"train_loss_last": math.nan}
+    result = run_vla_tune(_request(split, tmp_path, method="lora"))
+    check = _check(result, TRAINING_CHECK)
+    assert check.outcome is Outcome.FAILED and "diverged" in check.detail
+    assert _no_record(tmp_path) and _no_policy(tmp_path)
+
+
 def test_exit_zero_without_a_result_is_a_failure(toolchain, split, tmp_path):
     toolchain.write_result = False
     result = run_vla_tune(_request(split, tmp_path))
@@ -922,14 +967,38 @@ def test_a_model_that_is_neither_a_directory_nor_a_hub_id_is_refused(toolchain, 
     _refused(toolchain, _request(split, tmp_path, model="./nowhere"), "neither")
 
 
-def test_an_existing_run_directory_is_refused(toolchain, split, tmp_path):
+def recorded(out: Path) -> Path:
+    """Record what is in `out` as an earlier tune's (`owned.MARKER`)."""
+    from litetune import owned
+    from litetune.vla_tune import WRITTEN_NAMES
+
+    owned.write_marker(out, "earlier-run")
+    owned.record_outputs(out, WRITTEN_NAMES)
+    return out
+
+
+def test_an_earlier_runs_recorded_run_directory_is_replaced(toolchain, split, tmp_path):
     (tmp_path / "tuned" / "lerobot").mkdir(parents=True)
-    _refused(toolchain, _request(split, tmp_path), "LeRobot's run directory")
+    (tmp_path / "tuned" / "lerobot" / "earlier.txt").write_text("earlier", encoding="utf-8")
+    recorded(tmp_path / "tuned")
+
+    result = run_vla_tune(_request(split, tmp_path))
+
+    assert toolchain.specs
+    assert not (tmp_path / "tuned" / "lerobot" / "earlier.txt").exists()
+    assert any("replaced the outputs an earlier run recorded" in t for t in result.limitations)
 
 
-def test_an_existing_policy_directory_is_refused(toolchain, split, tmp_path):
+def test_an_earlier_runs_recorded_policy_directory_is_replaced(toolchain, split, tmp_path):
     (tmp_path / "tuned" / "policy").mkdir(parents=True)
-    _refused(toolchain, _request(split, tmp_path), "the policy directory")
+    (tmp_path / "tuned" / "policy" / "earlier.txt").write_text("earlier", encoding="utf-8")
+    recorded(tmp_path / "tuned")
+
+    result = run_vla_tune(_request(split, tmp_path))
+
+    assert toolchain.specs
+    assert not (tmp_path / "tuned" / "policy" / "earlier.txt").exists()
+    assert any("replaced the outputs an earlier run recorded" in t for t in result.limitations)
 
 
 @pytest.mark.parametrize(
@@ -1155,6 +1224,17 @@ class _Tensor:
     def item(self) -> _Number:
         return self.values[0]
 
+    def isfinite(self) -> _Finite:
+        return _Finite(all(math.isfinite(v) for v in self.values))
+
+
+@dataclass
+class _Finite:
+    value: bool
+
+    def all(self) -> bool:
+        return self.value
+
 
 def test_the_merge_change_counts_tensors_the_merge_moved(script):
     before = {"q.weight": _Tensor((1.0, 2.0)), "v.weight": _Tensor((3.0,)), "x": _Tensor((0.0,))}
@@ -1163,9 +1243,18 @@ def test_the_merge_change_counts_tensors_the_merge_moved(script):
         "compared": 2,
         "changed_tensors": 1,
         "max_abs_change": 0.5,
+        "nonfinite_tensors": 0,
     }
     same = {"q.weight": _Tensor((1.0, 2.0))}
     assert script["merge_change"](same, dict(same))["changed_tensors"] == 0
+
+
+def test_the_merge_change_counts_a_nan_merge_as_non_finite_not_unchanged(script):
+    """A diverged adapter merges nan into the weights; nan - w compares as no change."""
+    before = {"q.weight": _Tensor((1.0, 2.0)), "v.weight": _Tensor((3.0,))}
+    after = {"q.weight": _Tensor((math.nan, 2.0)), "v.weight": _Tensor((3.5,))}
+    got = script["merge_change"](before, after)
+    assert got["nonfinite_tensors"] == 1 and got["changed_tensors"] == 1
 
 
 # -- check_dataset, against stand-ins for the two LeRobot names it imports ----
@@ -1290,3 +1379,66 @@ def test_a_changed_tasks_file_is_named(script, tmp_path, monkeypatch):
     _, problem = script["check_dataset"](_spec(digests, None))
     assert problem is not None and "task_source_sha256 (meta/tasks.parquet" in problem
     assert "info_sha256 (" not in problem
+
+
+_VLA_WRITTEN = (
+    "lerobot",
+    "policy",
+    ".policy.partial-12345",
+    "vla_train_script.py",
+    "vla_train_spec.json",
+    "vla_train_result.json",
+    "lerobot_train.log",
+    "litetune.json",
+    "tune.json",
+    ".litetune-tune-run",
+)
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+@pytest.mark.parametrize("kind", planting.KINDS)
+@pytest.mark.parametrize("name", _VLA_WRITTEN)
+def test_nothing_planted_in_the_output_directory_is_written_through_or_deleted(
+    toolchain, split, tmp_path, name, kind, claimed
+):
+    target = planting.outside(tmp_path)
+    before = planting.tree(target)
+    out = tmp_path / "tuned"
+    if claimed and name != planting.MARKER:
+        planting.mark(out)
+    planted = out / name
+    planting.plant(planted, kind, target)
+
+    with pytest.raises(VlaTuneError, match="training was not attempted"):
+        run_vla_tune(_request(split, tmp_path))
+
+    assert planting.tree(target) == before
+    assert planting.left_alone(planted, kind)
+    assert toolchain.calls == []
+
+
+def test_a_second_run_into_a_directory_the_first_recorded_is_let_in(toolchain, split, tmp_path):
+    toolchain.returncode = 1
+    toolchain.stderr = "Traceback: something"
+    first = run_vla_tune(_request(split, tmp_path))
+    assert (tmp_path / "tuned" / "vla_train_script.py").is_file()
+    marker = json.loads((tmp_path / "tuned" / planting.MARKER).read_text(encoding="utf-8"))
+    assert "vla_train_script.py" in marker["files"]
+
+    second = run_vla_tune(_request(split, tmp_path))
+
+    assert second.run_id == first.run_id
+
+
+def test_a_report_path_inside_an_unclaimed_directory_is_refused(split, tmp_path):
+    from litetune.checks import CheckSet
+    from litetune.vla_tune import VlaTuneResult
+    from litetune.vla_tune import write_report as write
+
+    out = tmp_path / "tuned"
+    out.mkdir()
+    result = VlaTuneResult(request=_request(split, tmp_path), checks=CheckSet(name="t"))
+
+    with pytest.raises(OSError, match="is not this run's"):
+        write(result, out / "report.json")
+    assert list(out.iterdir()) == []

@@ -42,10 +42,12 @@ from packaging.requirements import InvalidRequirement, Requirement
 from litetune import (
     envs,
     int4_gptq,
+    litertlm_source,
     llm_audio,
     llm_images,
     metrics,
     models,
+    owned,
     template_checks,
     wheels,
 )
@@ -716,6 +718,11 @@ class ExportRequest:
         object.__setattr__(self, "_externalize_source", source)
         object.__setattr__(self, "_externalized", externalized)
         object.__setattr__(self, "_int4", None)
+        # A repaired copy of the checkpoint the exporter reads instead (`repaired_checkpoint`),
+        # set by `run_export` for its sweep.
+        object.__setattr__(self, "_exporter_model", None)
+        # recipe -> the staging folder its export is written into, while it runs.
+        object.__setattr__(self, "_staging", {})
         object.__setattr__(self, "_plan", plan)
 
     @property
@@ -769,9 +776,12 @@ class ExportRequest:
         """One output directory per recipe, named as given: the sweep's artifacts must not collide.
 
         `__post_init__` keeps one name per resolved recipe, so two names for
-        one recipe never reach here together.
+        one recipe never reach here together. While a recipe exports, the exporter is given
+        the staging folder `_export_recipe` made for it instead (`_staging`); its files are
+        put in place afterwards (`_install_recipe`).
         """
-        return self.output_dir / recipe
+        staging = self._staging.get(recipe)  # type: ignore[attr-defined]
+        return staging if staging is not None else self.output_dir / recipe
 
     @property
     def merged_recipes(self) -> tuple[dict[str, str], ...]:
@@ -836,6 +846,11 @@ class ExportRequest:
             if self.gptq_applies(r)
         )
 
+    @property
+    def exporter_model(self) -> str:
+        """What the exporter and GPTQ load: the checkpoint, or its repaired copy."""
+        return self._exporter_model or self.model  # type: ignore[attr-defined]
+
     def int4_weights(self, events: EventStream | None = None) -> int4_gptq.Int4Weights:
         """The GPTQ step's outcome for this checkpoint, run once and shared by every recipe.
 
@@ -853,7 +868,7 @@ class ExportRequest:
         mode = record[0].get("prompt_mode") if record is not None else None
         weights = int4_gptq.run_gptq(
             self.env,
-            self.model,
+            self.exporter_model,
             source,
             self.output_dir / int4_gptq.WORK_DIR_NAME,
             rendering=int4_gptq.rendering_of(self.model, mode if isinstance(mode, str) else None),
@@ -922,7 +937,7 @@ class ExportRequest:
         return [
             "litert-torch",
             "export_hf",
-            f"--model={model if model is not None else self.model}",
+            f"--model={model if model is not None else self.exporter_model}",
             f"--output_dir={self.dir_for(recipe)}",
             f"--quantization_recipe={quantization or toolchain_argument(recipe)}",
             *flags,
@@ -1229,13 +1244,13 @@ def check_name(recipe: str) -> str:
     return f"export {recipe}"
 
 
-def repair_vocab_file(model_dir: Path) -> tuple[bool, str | None]:
-    """Point `vocab_file` at where the tokenizer actually is. Returns (ok, what happened).
+def vocab_file_repair(model_dir: Path) -> tuple[bool, str | None, dict[str, Any] | None]:
+    """Where `vocab_file` should point, for a checkpoint whose recorded path is not here.
+    Returns (ok, what happened, the repaired tokenizer_config.json or None). Writes nothing.
 
     `ok` is False only when a repair was needed and could not be made -- which
     matters, because the export that follows will then die with the very error
-    this exists to prevent. Returning one string for both "here is what I did"
-    and "here is what went wrong" left the caller unable to tell them apart.
+    this exists to prevent.
 
     `export_lib.export_tokenizer` reads `tokenizer.vocab_file` and opens it
     verbatim -- no resolution against the model directory. That field comes from
@@ -1252,38 +1267,57 @@ def repair_vocab_file(model_dir: Path) -> tuple[bool, str | None]:
     path that never existed here. Reproduced by exporting a checkpoint built on
     a Linux worker from a laptop.
 
-    So the path is repaired at use, not trusted from write: where the checkpoint
-    *is* is knowable here and was not knowable there.
+    The repair goes into a copy (`repaired_checkpoint`), never into the checkpoint: its
+    `tokenizer_config.json` may be a link into a Hub snapshot or another checkpoint, and an
+    edit made through it changes a file outside the folder convert was given.
     """
     config = model_dir / "tokenizer_config.json"
     beside = model_dir / "tokenizer.model"
     if not config.exists():
-        return True, None
+        return True, None, None
     try:
         data = json.loads(config.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        return False, f"could not read {config.name}: {exc}"
+        return False, f"could not read {config.name}: {exc}", None
     if not isinstance(data, dict):
-        return True, None
+        return True, None, None
 
     declared = data.get("vocab_file")
     if declared and Path(declared).exists():
-        return True, None
+        return True, None, None
     if not beside.exists():
         # Nothing to point at. Not an error: a BPE tokenizer has no such file,
         # and a stale field with no file is left for the exporter to skip.
-        return True, None
+        return True, None, None
 
     data["vocab_file"] = str(beside.resolve())
-    try:
-        config.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    except OSError as exc:
-        return False, f"could not rewrite {config.name}: {exc}"
-    return True, (
-        f"tokenizer_config.json in the checkpoint named a vocab_file that is not on this "
-        f"machine ({declared!r}); litetune rewrote it to point at {beside}. This modifies "
-        "the checkpoint directory, and the exporter reads that field verbatim"
+    return (
+        True,
+        f"tokenizer_config.json in the checkpoint names a vocab_file that is not on this "
+        f"machine ({declared!r}); the exporter is given a copy of the checkpoint's entries, "
+        f"linked, with tokenizer_config.json pointing at {beside}. The checkpoint is left as "
+        "it is",
+        data,
     )
+
+
+def repaired_checkpoint(model_dir: Path, config: dict[str, Any], work: Path) -> Path:
+    """A folder in `work` holding a link to every entry of `model_dir` but tokenizer_config.json,
+    which is `config` written as a file of its own. What the exporter is pointed at in the
+    checkpoint's place; nothing in `model_dir` is written. The caller removes it."""
+    shadow = Path(tempfile.mkdtemp(prefix=".litetune-checkpoint-", dir=work))
+    try:
+        for entry in model_dir.iterdir():
+            if entry.name == "tokenizer_config.json":
+                continue
+            os.symlink(entry.absolute(), shadow / entry.name, target_is_directory=entry.is_dir())
+        (shadow / "tokenizer_config.json").write_text(
+            json.dumps(config, indent=2), encoding="utf-8"
+        )
+    except BaseException:
+        shutil.rmtree(shadow, ignore_errors=True)
+        raise
+    return shadow
 
 
 # Runs inside envs.EXPORT, beside the exporter's own transformers, and reads the
@@ -2122,7 +2156,17 @@ def _compose_chat_template(
         partial.write_bytes(written)
     composed_sha256 = hashlib.sha256(written).hexdigest()
     final = request.composed_template_path(composed_sha256)
-    os.replace(partial, final)
+    # Content-addressed, so a regular file already at that name with these very bytes is
+    # this template, from an earlier run: ours to replace. Anything else there is not.
+    try:
+        owned.rename_owned(partial, final, lambda held: _sha256(held) == composed_sha256)
+    except owned.NotOurs as exc:
+        return Check.unchecked(
+            CHAT_TEMPLATE_CHECK,
+            f"the composed template was not put in place: {exc}. Nothing was exported with "
+            "it; move that away, or pass another --output-dir",
+            observed=observed | {"composed_sha256": composed_sha256},
+        ), None
     starts = renders.get("start_tokens") if isinstance(renders, dict) else None
     start = starts.get(choice.source) if isinstance(starts, dict) else None
     composed = ComposedTemplate(
@@ -3453,6 +3497,79 @@ def _no_template_to_render(reading: BundleTemplate | None) -> str | None:
     return None
 
 
+def _output_problem(request: ExportRequest) -> str | None:
+    """Why the output directory, or a recipe's folder in it, cannot be written; None when it
+    can. The root and every recipe folder are resolved, since a recipe folder linked into the
+    checkpoint would be written through; a recipe folder that is a link is refused wherever it
+    points, because what is written there is then not where the report says it is."""
+    model_dir = Path(request.model)
+    inside = (
+        f"is inside the checkpoint {request.model}: what convert writes there changes the "
+        "checkpoint it records as the source; pass an --output-dir outside it"
+    )
+    if model_dir.is_dir() and _inside(request.output_dir, model_dir):
+        return f"{request.output_dir} {inside}"
+    for recipe in request.recipes:
+        folder = request.output_dir / recipe
+        if folder.is_symlink():
+            return (
+                f"{folder} is a link, and convert does not write a recipe's files through "
+                "one; remove it or pass another --output-dir"
+            )
+        if model_dir.is_dir() and _inside(folder, model_dir):
+            return f"{folder} {inside}"
+    return None
+
+
+def _inside(path: Path, folder: Path) -> bool:
+    """Whether `path` is `folder` or lies under it, links and `..` resolved."""
+    try:
+        path.resolve().relative_to(folder.resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def _record_sources(result: ExportResult, request: ExportRequest, events: EventStream) -> None:
+    """`source.json` beside each exported `.litertlm`: its sha256 and the checkpoint it was
+    converted from (`litertlm_source`), which `verify` reads before it calls a difference
+    against a float reference a conversion cost. The checkpoint is digested once, after the
+    sweep, so the digest is of the files as they are
+    left. A record that could not be written is a limitation, not a failed recipe: the file is
+    the same file, and verify then says the relation was not established."""
+    exported = [e for e in result.succeeded if e.artifact is not None and e.artifact.is_file()]
+    if not exported:
+        return
+    source = litertlm_source.describe(request.model)
+    if source.get("problem"):
+        result.limitations.append(
+            f"{request.model}: {source['problem']}. The {litertlm_source.NAME} written beside "
+            "each file names the folder without a digest, so verify cannot show that a "
+            "reference is the checkpoint it was converted from"
+        )
+    for export in exported:
+        assert export.artifact is not None
+        try:
+            digest = export.sha256 or _sha256(export.artifact)
+            path = litertlm_source.write(export.artifact, digest, source)
+        except litertlm_source.NotOurs as exc:
+            result.limitations.append(
+                f"{litertlm_source.NAME} was not written beside {export.artifact}: {exc}. It was "
+                "left as it is; verify does not take it as this file's record and attributes no "
+                "conversion cost until it is moved away and convert is run again"
+            )
+            continue
+        except OSError as exc:
+            logger.exception("could not write %s beside %s", litertlm_source.NAME, export.artifact)
+            result.limitations.append(
+                f"{litertlm_source.NAME} could not be written beside {export.artifact} "
+                f"({type(exc).__name__}: {exc}); verify will not find what it was converted from"
+            )
+            continue
+        # A note, not an artifact event: the artifacts are the files that ship.
+        events.note(f"wrote {path}", recipe=export.recipe)
+
+
 def _check_conversations(result: ExportResult, request: ExportRequest, events: EventStream) -> None:
     """Fill in each produced bundle's `conversation`, and say which ones answer one message.
 
@@ -3501,6 +3618,20 @@ def _check_conversations(result: ExportResult, request: ExportRequest, events: E
 REFUSED_SUFFIX = ".refused"
 
 
+def _new_aside(artifact: Path) -> Path:
+    """A name beside `artifact` ending in `REFUSED_SUFFIX` that nothing holds yet: the plain
+    one, else one numbered. litetune keeps no record of the bundles it moved aside, so nothing
+    already at such a name -- an earlier refused bundle, a user's file, a link -- is replaced.
+    The rename goes through `os.replace` straight after the check; a name taken in between is
+    the one window this leaves."""
+    for n in range(1000):
+        middle = f".{n}" if n else ""
+        aside = artifact.with_name(f"{artifact.name}{middle}{REFUSED_SUFFIX}")
+        if not os.path.lexists(aside):
+            return aside
+    raise FileExistsError(f"every name for a refused bundle beside {artifact} is taken")
+
+
 def _set_aside(check: Check, artifact: Path) -> Check:
     """`check`, with its bundle renamed out of the place a usable one goes.
 
@@ -3508,8 +3639,8 @@ def _set_aside(check: Check, artifact: Path) -> Check:
     that globs for bundles, or by a person who sees the file and not the exit
     code. Renamed, not deleted: it is what diagnoses the refusal.
     """
-    aside = artifact.with_name(artifact.name + REFUSED_SUFFIX)
     try:
+        aside = _new_aside(artifact)
         os.replace(artifact, aside)
     except OSError as exc:
         logger.exception("could not move the refused bundle %s aside", artifact)
@@ -3625,7 +3756,125 @@ def _int4_said(weights: int4_gptq.Int4Weights) -> str:
     return f"int4 weights rounded to nearest, GPTQ skipped: {weights.reason}"
 
 
+# The record of every file `convert litertlm` put into its recipe folders, with its sha256
+# (`owned.OwnedRecord`, the record every stage keeps).
+CONVERT_MARKER = ".litetune-convert-run"
+
+
 def _export_recipe(
+    request: ExportRequest,
+    recipe: str,
+    composed: ComposedTemplate | None = None,
+    weights: int4_gptq.Int4Weights | None = None,
+) -> RecipeExport:
+    """Run one export into a staging folder of its own, then put its files in place.
+
+    The exporter writes whatever names it writes; into the recipe folder itself it would
+    overwrite, or write through, anything already there under those names. Staged first,
+    the files are moved in only where nothing is, or where `CONVERT_MARKER` records the file
+    there as this stage's own with those bytes (`_install_recipe`)."""
+    request.output_dir.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".litetune-staging-", dir=request.output_dir))
+    request._staging[recipe] = staging  # type: ignore[attr-defined]
+    try:
+        try:
+            done = _export_recipe_staged(request, recipe, composed, weights)
+        finally:
+            request._staging.pop(recipe, None)  # type: ignore[attr-defined]
+        return _install_recipe(request, recipe, staging, done)
+    finally:
+        # This run's own folder; what was not moved in is the run's own too.
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def _moved(value: Any, renames: Sequence[tuple[str, str]]) -> Any:
+    """`value` with every string's staged paths replaced by where they were put."""
+    if isinstance(value, str):
+        for old, new in renames:
+            value = value.replace(old, new)
+        return value
+    if isinstance(value, dict):
+        return {k: _moved(v, renames) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return type(value)(_moved(v, renames) for v in value)
+    return value
+
+
+def _install_recipe(
+    request: ExportRequest, recipe: str, staging: Path, done: RecipeExport
+) -> RecipeExport:
+    """Move what the export staged into the recipe folder, under `CONVERT_MARKER`.
+
+    Each target must be free, or a regular file the record names with its bytes (a convert
+    run here before, re-run in place). Anything else there -- a user's file, a link, a folder
+    -- refuses the recipe, could-not-check, and is kept; the staged files are discarded. A
+    refused bundle (`REFUSED_SUFFIX`) goes to a name nothing holds (`_new_aside`). Each new
+    digest is recorded as pending before its file is moved, so a run stopped part way can be
+    run again."""
+    final = request.output_dir / recipe
+    staged = sorted(p for p in staging.rglob("*") if p.is_file() and not p.is_symlink())
+    renames: list[tuple[str, str]] = []
+    places: list[tuple[Path, Path, str]] = []
+    foreign: list[str] = []
+    try:
+        ledger = owned.OwnedRecord.read(request.output_dir, CONVERT_MARKER)
+    except owned.RecordRefused as exc:
+        ledger = None
+        foreign.append(str(exc))
+    for path in staged:
+        rel = path.relative_to(staging).as_posix()
+        aside = rel.endswith(REFUSED_SUFFIX)
+        dest = _new_aside(final / rel[: -len(REFUSED_SUFFIX)]) if aside else final / rel
+        below = owned.link_below(request.output_dir, dest.parent)
+        if below is not None:
+            foreign.append(f"{below} (a link, or a file where a folder goes)")
+        elif not aside:
+            name = f"{recipe}/{rel}"
+            if os.path.lexists(dest) and (ledger is None or not ledger.owns(name)):
+                what = (
+                    "a link"
+                    if dest.is_symlink()
+                    else "a folder"
+                    if dest.is_dir()
+                    else "not one convert recorded"
+                )
+                foreign.append(f"{dest} ({what})")
+        places.append((path, dest, dest.relative_to(request.output_dir).as_posix()))
+        renames.append((str(path), str(dest)))
+    renames.append((str(staging), str(final)))
+    if foreign or ledger is None:
+        check = Check.unchecked(
+            done.check.name,
+            f"what the export wrote for {recipe} was not put in place: {', '.join(foreign[:5])}"
+            f"; {CONVERT_MARKER} does not record it as convert's own, and it was left as it is. "
+            "Move it away, or pass another --output-dir",
+            observed={"recipe": recipe, "in_the_way": foreign},
+        )
+        return replace(_moved_export(done, renames), check=check, artifact=None, sha256=None)
+    if places:
+        owned.make_owned_dir(request.output_dir, final)
+        ledger.expect({name: owned.sha256_of(path) for path, _, name in places})
+        for path, dest, _ in places:
+            # Again right before the move: no link and no file on the way to it.
+            owned.make_owned_dir(request.output_dir, dest.parent)
+            owned.check_owned(request.output_dir, dest)
+            os.replace(path, dest)
+        ledger.settle({name: owned.sha256_of(dest) for _, dest, name in places}, replace_all=False)
+    return _moved_export(done, renames)
+
+
+def _moved_export(done: RecipeExport, renames: Sequence[tuple[str, str]]) -> RecipeExport:
+    artifact = Path(_moved(str(done.artifact), renames)) if done.artifact is not None else None
+    check = Check(
+        done.check.name,
+        done.check.outcome,
+        _moved(done.check.detail, renames),
+        _moved(dict(done.check.observed), renames) if done.check.observed else done.check.observed,
+    )
+    return replace(done, artifact=artifact, check=check)
+
+
+def _export_recipe_staged(
     request: ExportRequest,
     recipe: str,
     composed: ComposedTemplate | None = None,
@@ -4227,6 +4476,28 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
             events.check(environment)
             return _nothing_attempted(result, request, environment.detail, events)
 
+    # An output directory inside a local checkpoint is refused, before anything is
+    # written there. The files written into it -- the bundles, and the
+    # `source.json` that records the checkpoint by the digest of all its files --
+    # change that checkpoint, so the record would be stale the moment it was
+    # written and verify could never show the reference is the source. Refused
+    # rather than left out of the digest: verify digests the reference folder as
+    # it finds it, and does not know which subfolder a convert once wrote.
+    nesting = _output_problem(request)
+    if nesting is not None:
+        nested = result.checks.add(
+            Check.unchecked(
+                "output directory",
+                nesting,
+                observed={"model": request.model, "output_dir": str(request.output_dir)},
+            )
+        )
+        events.check(nested)
+        result.limitations.append(f"none of {list(request.recipes)} was attempted: {nested.detail}")
+        result.not_attempted = tuple(request.recipes)
+        events.stage_finished(result.outcome.value, attempted=0)
+        return result
+
     # Two answers to "what is this", and no way to choose. Refused before any
     # work: exporting under either one produces a bundle whose family flags may
     # be wrong, and the check would say `passed` about it.
@@ -4367,8 +4638,9 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
     # Reported and not merely logged: a tool that edits what you handed it must
     # say so where you will see it.
     model_path = Path(request.model)
+    vocab_config: dict[str, Any] | None = None
     if model_path.is_dir():
-        ok, repaired = repair_vocab_file(model_path)
+        ok, repaired, vocab_config = vocab_file_repair(model_path)
         if repaired:
             events.note(repaired, model=request.model)
             result.limitations.append(repaired)
@@ -4456,6 +4728,12 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
         result.chat_template = composed
 
     # -- the sweep ---------------------------------------------------------
+    # The exporter and GPTQ read the repaired copy, made only now that a sweep runs.
+    shadow: Path | None = None
+    if vocab_config is not None:
+        request.output_dir.mkdir(parents=True, exist_ok=True)
+        shadow = repaired_checkpoint(model_path, vocab_config, request.output_dir)
+        object.__setattr__(request, "_exporter_model", str(shadow))
     try:
         for recipe in request.recipes:
             events.note(f"exporting {recipe} on cpu", recipe=recipe, model=request.model)
@@ -4491,6 +4769,10 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
         # The GPTQ checkpoint is a float copy of the model, removed however the sweep ends;
         # its report stays beside the recipes.
         int4_gptq.discard_checkpoint(request._int4)  # type: ignore[attr-defined]
+        if shadow is not None:
+            # Links and one file of this run's own; the links are removed, never followed.
+            shutil.rmtree(shadow, ignore_errors=True)
+            object.__setattr__(request, "_exporter_model", None)
 
     rounded = sorted(
         {
@@ -4503,6 +4785,7 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
         result.limitations.append(int4_gptq.rounded_limitation(reason))
 
     _check_conversations(result, request, events)
+    _record_sources(result, request, events)
 
     # A recipe whose definition could not be read never ran, and `not_attempted`
     # is where a reader looks for that. Without this it held only the recipes an

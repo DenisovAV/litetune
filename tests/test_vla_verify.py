@@ -1054,7 +1054,8 @@ def test_no_discordant_episode_does_not_prove_a_zero_cost(threshold, status) -> 
 
     same = [True] * 330 + [False] * 70
     cost = paired_difference(same, same)
-    assert cost.discordant == 0 and cost.ci95 == 0  # the shared helper, unchanged
+    # The shared helper gives the rule of three itself now (`metrics.paired_difference`).
+    assert cost.discordant == 0 and cost.ci95 == pytest.approx(3 / 400)
     got, check, entry = vla_verify.gate(cost, threshold)
     assert got is status
     assert entry["ci95"] == pytest.approx(3 / 400)
@@ -1068,7 +1069,7 @@ def test_with_discordant_episodes_the_gate_reads_the_paired_interval() -> None:
     b = [False] * 4 + [True] * 326 + [False] * 70
     cost = paired_difference(a, b)
     _, _, entry = vla_verify.gate(cost, 0.5)
-    assert entry["ci95"] == cost.ci95 and "ci95_rule" not in entry
+    assert entry["ci95"] == cost.ci95 and entry["ci95_rule"].startswith("McNemar")
 
 
 def test_both_sides_at_the_ceiling_are_gated_with_a_note(tmp_path: Path) -> None:
@@ -1882,26 +1883,63 @@ def test_each_side_gets_its_own_libero_config_and_the_manifest_records_it(
     }
 
 
-def test_without_threads_every_script_gets_every_cpu_and_the_manifest_says_so(
+def test_without_threads_the_closed_loop_gets_every_cpu_and_the_offline_run_four(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # The offline run is one process: it does not take every CPU the closed loop shares out.
     monkeypatch.setattr(vla_verify._os, "cpu_count", lambda: 13)
     offline = ok_offline()
     ref, cand = _closed_loop(0)
     sim = FakeEnv("vla-sim", sim_handler(ref, cand))
     result = run_vla_verify(request(make_tree(tmp_path), offline, sim, threads=None))
     (spec,) = offline.specs
-    assert spec["threads"] == 13
-    assert [s["threads"] for s in sim.specs if s["mode"] == "rollouts"] == [13, 13]
-    assert result.manifest["threads"] == {"count": 13, "from": "os.cpu_count()"}
+    assert spec["threads"] == vla_verify.OFFLINE_THREADS == 4
+    assert [s["threads"] for s in sim.specs] == [13, 13, 13]
+    assert result.manifest["threads"] == {
+        "offline": {"count": 4, "from": "default"},
+        "closed_loop": {"count": 13, "from": "os.cpu_count()"},
+    }
 
 
-def test_given_threads_are_kept_and_named_as_given(tmp_path: Path) -> None:
-    offline = ok_offline()
+@pytest.mark.parametrize(
+    ("given", "cpus", "offline", "closed_loop"),
+    [
+        (None, 128, (4, "default"), (128, "os.cpu_count()")),
+        (None, 5, (4, "default"), (5, "os.cpu_count()")),
+        (None, 4, (4, "os.cpu_count()"), (4, "os.cpu_count()")),
+        (None, 2, (2, "os.cpu_count()"), (2, "os.cpu_count()")),
+        (None, None, (1, "os.cpu_count()"), (1, "os.cpu_count()")),
+        (16, 128, (16, "--threads"), (16, "--threads")),
+        (1, 2, (1, "--threads"), (1, "--threads")),
+    ],
+)
+def test_run_threads_takes_the_given_count_else_four_offline_and_every_cpu_in_closed_loop(
+    given: int | None,
+    cpus: int | None,
+    offline: tuple[int, str],
+    closed_loop: tuple[int, str],
+) -> None:
+    assert vla_verify.run_threads(given, cpus) == (
+        {"count": offline[0], "from": offline[1]},
+        {"count": closed_loop[0], "from": closed_loop[1]},
+    )
+
+
+def test_given_threads_are_kept_on_both_halves_and_named_as_given(tmp_path: Path) -> None:
+    # The fake script reports the count it was given, as the real one does (`"threads"`).
+    offline = FakeEnv("vla", lambda spec: (0, offline_report(threads=spec["threads"])))
     ref, cand = _closed_loop(0)
     sim = FakeEnv("vla-sim", sim_handler(ref, cand))
     result = run_vla_verify(request(make_tree(tmp_path), offline, sim, threads=3))
-    assert result.manifest["threads"] == {"count": 3, "from": "--threads"}
+    (spec,) = offline.specs
+    assert spec["threads"] == 3
+    assert [s["threads"] for s in sim.specs] == [3, 3, 3]
+    assert result.manifest["threads"] == {
+        "offline": {"count": 3, "from": "--threads"},
+        "closed_loop": {"count": 3, "from": "--threads"},
+    }
+    # What the script ran each side with; ONNX Runtime's count is torch's.
+    assert result.manifest["offline"]["threads"] == {"reference": 3, "candidate": 3}
 
 
 # ---------------------------------------------------------------------------

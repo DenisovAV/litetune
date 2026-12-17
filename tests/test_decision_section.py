@@ -598,7 +598,13 @@ def test_the_cli_refuses_declarations_beside_a_decision_manifest(toy, tmp_path, 
     tools.write_text("[]")
 
     code = main(
-        _bundle_argv(tmp_path, model, _decision_manifest(tmp_path), "--declarations", str(tools))
+        _bundle_argv(
+            tmp_path,
+            model,
+            _decision_manifest(tmp_path, sha_of(model)),
+            "--declarations",
+            str(tools),
+        )
     )
 
     assert code == 4
@@ -610,7 +616,15 @@ def test_the_cli_still_requires_declarations_for_any_other_model(toy, tmp_path, 
 
     _, model = toy
     manifest = tmp_path / "plain.json"
-    manifest.write_text(json.dumps({"status": "passed", "scorer": {"name": "tool-call"}}))
+    manifest.write_text(
+        json.dumps(
+            {
+                "status": "passed",
+                "model": {"sha256": sha_of(model)},
+                "scorer": {"name": "tool-call"},
+            }
+        )
+    )
 
     code = main(_bundle_argv(tmp_path, model, manifest))
 
@@ -779,10 +793,12 @@ def test_the_cli_refuses_to_put_a_decision_into_a_file_verify_did_not_measure(
 
     code = main(_bundle_argv(tmp_path, model, _decision_manifest(tmp_path, "ab" * 32)))
 
-    out = capsys.readouterr().out
-    assert code == 4, out
-    assert "is not the file verify measured" in out
-    assert "use it with:" not in out
+    captured = capsys.readouterr()
+    assert code == 4, captured.out
+    # Refused before anything is written, as for every model (`bundle`'s digest check).
+    assert "is not the file verify measured" in captured.err
+    assert "use it with:" not in captured.out
+    assert not (tmp_path / "bundle").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -1127,11 +1143,11 @@ def test_the_cli_gives_a_manifest_with_no_model_digest_no_section(
 
     code = main(_bundle_argv(tmp_path, model, _decision_manifest(tmp_path)))
 
-    out = capsys.readouterr().out
-    assert code == 4, out
-    assert "records no sha256 for the file it measured" in out
-    assert "use it with:" not in out
-    assert not _has_section(tmp_path / "bundle" / model.name)
+    captured = capsys.readouterr()
+    assert code == 4, captured.out
+    assert "records no sha256 for the file it measured" in captured.err
+    assert "use it with:" not in captured.out
+    assert not (tmp_path / "bundle").exists()
 
 
 def test_the_cli_gives_a_failed_verify_no_section_and_prints_no_call(
@@ -1259,8 +1275,11 @@ def test_the_cli_refuses_a_status_that_overrides_a_failed_decision_verify(toy, t
 
     code = main(_bundle_argv(tmp_path, model, manifest, "--status", "passed"))
 
+    err = capsys.readouterr().err
     assert code == 4
-    assert "--status does not replace it" in capsys.readouterr().err
+    # Refused before the decision's own rule is reached: no bundle takes a better status than
+    # verify recorded (`test_cli.test_status_cannot_better_the_verify_manifest`).
+    assert "--status passed: verify recorded failed_gate" in err
     assert not (tmp_path / "bundle").exists()
 
 
@@ -1408,7 +1427,7 @@ def test_a_decision_manifest_with_no_section_is_refused_with_a_sentence(toy, tmp
             {
                 "schema": "litetune.verify/1",
                 "status": "failed_harness",
-                "model": {},
+                "model": {"sha256": sha_of(model)},
                 "scorer": {"name": SCORER},
                 "decision": {"decision": {"question": "Q?"}},
                 "limitations": [],

@@ -3,6 +3,59 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
+## 0.12.3 — 2026-12-17
+- Convert again any SmolVLA ONNX `int8` made by 0.12.2 or earlier: `convert onnx` int8 now quantizes every weight-reading MatMul (weight-only 8-bit `MatMulNBits` after folding the exporter's transposes), where it used to quantize only the language model's layers (#204).
+- Run `verify` again where a gate passed with no, one or two discordant rows: the paired interval is now at least 3/n and at most 1 (#204).
+- Run `verify` again for a manifest `bundle` now refuses: it must record the digest of the `--model` it measured, for every kind of model (#204).
+- Splits an earlier `prepare` wrote from a file that repeats a prompt can hold that prompt on both sides: prepare the file again and verify on the new held-out split (#204).
+- `prepare`, `tune`, `convert` and `bundle --lora-file` exit 1 (failed), not 4 (could not check), when one check failed and another could not run, across `--lora-slots` recipes too (#204).
+- `tune` of a language model reads a training run that exited non-zero as failed (exit 1) only when the training script named a fault of the run's data or settings, and any other as could not check (exit 4) unless another check measured a failure; when training did not finish, the merge check is left out without an adapter and is could not check with one, and the masking check is left out of a run the training script ended without an adapter, resumable checkpoint or supervised-token fraction (a killed run and an accelerator failure still record it as could not check); the embedding and robot-policy paths still read any non-zero exit as failed (#204).
+- `verify --reference-role untuned_base --max-conversion-cost` is refused before either model runs (exit 4): against an untuned base no conversion cost is attributed (#204).
+- `prepare` of a robot dataset that cannot be split into training and held-out episodes fails (exit 1) as text `prepare` does, rather than exiting 4 (#204).
+- `tune` stops at a training loss that is not finite before saving a model, on the embedding path too, an LLM run so stopped ending failed (exit 1), refuses a NaN or infinite `--learning-rate` or `--epochs` before provisioning, and writes a NaN or infinite number into `tune.json` as a string; a VLA run whose last logged loss is not finite fails and its policy is not moved into place (#204).
+- `tune` refuses a split in which any prompt is rendered differently from the rest, or from `--prompt-mode`, naming the first row of each kind, and such a refusal exits 4 (#204).
+- Granite's `<|start_of_role|>` marks a prompt as rendered, so `tune` and `verify` no longer wrap a rendered Granite prompt in the template a second time; a turn marker counts only where it opens a turn as the template writes it, with a role and the separator, so prose or code that mentions one stays bare text (#204).
+- `tune`, on the LLM, EmbeddingGemma 2 and robot-policy paths alike, writes only into a new or empty `--output-dir`, or one an earlier `tune` marked with `.litetune-tune-run`, which lists each file it wrote with its sha256, and refuses an entry the list does not vouch for; it writes and removes nothing through a symlink there, replaces files by renaming new ones into place, and removes from its checkpoint directory only the complete snapshots of its own run (#204).
+- `tune`, `verify` of a decision and GPTQ calibration read JSONL rows ending at a line feed only, so a row holding U+2028, U+2029 or U+0085 is read whole and a bare carriage return is not a row end (#204).
+- `tune --epochs` rounds a part of an epoch up to whole optimiser steps, at least one, and records the steps it trained (#204).
+- `tune`'s masking check compares the masked positions with the prompt's tokens, so a long-generation split that masked its prompt passes (#204).
+- `tune` refuses an `--output-dir` holding a `model/`, `adapter/` or `metrics.json` it did not record, or a local base inside its `model/`, and leaves that directory's `tune.json` as it was; a run again in its own directory replaces what it recorded there, and a `--resume` after the parent was killed accepts that run's own snapshots (#204).
+- `tune` from a local base whose family `convert` cannot name says so and how to fix it (#204).
+- `tune --method full` refuses `--lora-rank`, `--lora-alpha`, `--lora-dropout` and `--adapter-targets` (#204).
+- `tune` says "training completed" only on a run that trained, and refuses a prompt that is not a string, naming its line (#204).
+- `prepare` keeps rows that repeat a prompt, whitespace collapsed, on one side under any `group`, counts them in the report's `duplicates`, and fails a prompt given two different answers (#204).
+- `prepare` refuses a completion that disagrees with its row's target, an empty string target, and with `--declarations` a call in a completion to a tool not declared (#204).
+- `prepare` refuses a prompt that is empty or not text, a call `name` that is not a string, and a key given twice in any row, naming the line (#204).
+- `prepare` measures each text row as the sequence `tune` trains, through the chat template and with its ending, and fails a bare-prompt split whose tokenizer has no template; rows with a picture or clip are still their text plus the most the picture or clip becomes (#204).
+- `prepare` refuses a file mixing rendered and bare prompts, and with `--base-model` runs `tune`'s call and tool-channel checks, in `tune`'s words (#204).
+- `prepare` and `verify` read a string holding U+2028, U+2029 or U+0085: rows end at a line feed (#204).
+- `prepare` reports arguments that look invented rather than quoted as a limitation, not a failure, and counts a value as quoted only as whole words (#204).
+- `prepare --base-model` counts lengths with the base's tokenizer when no `--tokenizer` is given, and refuses a `--tokenizer` of another model (#204).
+- `prepare` refuses `--heldout-size 0` without a traceback, says when `--heldout-fraction` is rounded, and notes a training split smaller than one batch (#204).
+- `prepare` replaces or removes only files it recorded in `--output-dir` with their sha256 and that are unchanged, refuses anything else in the way and a folder holding `--data`, and moves its files into place from a staging folder, recording each first so a run stopped part way can run again, its report naming which are its own (#204).
+- `prepare` refuses a lone UTF-16 surrogate, naming the line, before any split is written (#204).
+- `prepare` names a single group as the reason a split failed, and says it assumed FunctionGemma's call format only when it rendered a call (#204).
+- `prepare` of a text or JSON-schema split no longer ends `could_not_check` (exit 4) for want of call arguments: the argument profile is listed as skipped there, calls with no arguments pass it, a partly labelled split still ends `could_not_check`, and a file that mixes calls and strings is refused, as `verify` refuses it (#204).
+- `bundle --status` beside a verify manifest may repeat its status, replace `passed` with any other, or record `failed_harness` or `error` where that ranks worse; anything else is refused, `inconclusive` or `unmeasured` to `failed_gate` or `failed_smoke` included (#204).
+- `bundle` refuses a `verify --lora-file` manifest without `--lora-file` (#204).
+- `convert litertlm` writes `source.json` beside each `.litertlm`; `verify` of a language model's answers leaves the cost unattributed against a reference that record does not show is its source (#204).
+- `verify --max-conversion-cost` refuses a value that is not a finite number (#204).
+- `convert litertlm` refuses an `--output-dir` inside the checkpoint it converts, or a recipe folder that is a link (#204).
+- A decision `verify`, and an embedding `verify` beside a `source.json`, refuse a candidate whose record shows another source (#204).
+- `bundle` replaces or removes only files its own `.litetune-bundle-run` records with those bytes, and refuses anything else at a name it writes (#204).
+- `convert litertlm` exports each recipe into a staging folder and moves its files in only over its own recorded ones (#204).
+- `bundle` refuses a `--model`, `--adapter` or `--declarations` inside `--output-dir`, and a rebuild stopped part way can run again in place (#204).
+- `bundle` whose writing fails part way replaces the previous `report.json` with one that says so (`failed_harness`, exit 4) and records what is on disk, so it can run again (#204).
+- `tune` prints its outcome when `tune.json` cannot be written, and exits 4 for that unless training failed (#204).
+- `convert litertlm` never edits the checkpoint: a stale `vocab_file` is repaired in a linked copy (#204).
+- `convert litertlm` keeps a file it did not write at a composed template's or refused bundle's name (#204).
+- `convert onnx` writes `fp16` and `int4` for a SmolVLA policy, int4 by GPTQ on the frames of a `tune` output's training split and rounded to nearest, saying so, without one (#204).
+- `convert onnx` exports a GR00T N1.7 policy as five graphs, the action head split into a part run once per observation and a part run once per denoising step, in fp32, fp16, int8 and int4, and `verify` runs the folder offline and in LIBERO (#204).
+- GR00T's `tune` has run for the first time: LoRA on the LIBERO checkpoint's own data, then `convert litertlm` and `verify` of the tuned policy in LIBERO (#204).
+- `tune --method lora` of a GR00T policy defaults to a learning rate of 1e-4, GrootConfig's; SmolVLA's 1e-3 made the first run diverge (#204).
+- `tune` of a VLA policy fails a merge that leaves non-finite values in the policy, instead of reporting a merge that changed nothing (#204).
+- `verify` of a robot policy runs its offline comparison on four threads unless `--threads` says otherwise, not on every CPU; the closed loop is unchanged (#204).
+
 ## 0.12.2 — 2026-12-17
 - A decision or embedding `verify` keeps `scorer.chosen_by` in its report, saying the reference's kind fixes the scorer, and names a refused `--scorer` as `asked` (#201).
 

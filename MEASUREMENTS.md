@@ -133,6 +133,7 @@ are `verify` numbers taken on 0.16.1, and the phone runs ran on the device.
 | 0.11.0 | `litert-lm==0.20.0`; an ONNX folder runs on `onnxruntime-genai==0.20.0`, `onnxruntime==1.32.0` and `numpy==2.4.6` | unchanged for `convert litertlm`; `convert onnx` builds in an environment of its own with those three plus `torch==2.15.0`, `transformers==5.26.0`, `onnx==1.23.2`, `onnx-ir==1.1.0` and `onnxscript==0.7.2`; a Gemma 4 checkpoint tuned on audio clips exports with the picture pins of 0.8.0 | unchanged; a Gemma 4 checkpoint tuned on audio clips trains in an environment of its own: the training pins with `torch==2.9.1` in place of 2.5.1, plus `torchvision==0.24.1` and `pillow==12.3.0` |
 | 0.11.1 – 0.11.2 | `litert-lm==0.20.0`; a `cpu-*` ONNX folder runs on the 0.11.0 pins, a `webgpu-*` folder on those plus `onnxruntime-ep-webgpu==0.6.0`, and a `cuda-*` folder on `onnxruntime-genai-cuda==0.20.0`, `onnxruntime-gpu==1.32.0`, `numpy==2.4.6` and the CUDA 13 libraries from PyPI at the versions `envs.ONNX_RUNTIME_CUDA` pins | unchanged | unchanged |
 | 0.12.0 – 0.12.2 | `litert-lm==0.20.0`; ONNX folders as in 0.11.1 | unchanged for a language model; a robot policy converts in environments of its own (`envs.VLA_LITERT_EXPORT`, `envs.VLA_GROOT`): `lerobot==0.7.0`, `torch==2.14.1`, `litert-torch==0.10.0`, `ai-edge-litert==2.3.0` | unchanged for a language model; a robot policy trains in `envs.VLA` (`lerobot[smolvla]==0.7.0`, `torch==2.15.0`) or `envs.VLA_GROOT`, and LIBERO runs in `envs.VLA_SIM` / `envs.VLA_GROOT_SIM` |
+| 0.12.3 | `litert-lm==0.20.0`; ONNX folders as in 0.11.1; a GR00T ONNX folder is checked offline in `envs.VLA_GROOT`, on `onnxruntime==1.32.0` | unchanged, except that `envs.VLA_GROOT` adds `onnx==1.23.2`, `onnx-ir==1.2.0`, `onnxscript==0.7.2` and `onnxruntime==1.32.0`, for `convert onnx` of a GR00T policy | unchanged |
 
 To reproduce a published number, install the release that took it: every section
 of this file that `verify` produced on litert-lm 0.16.1 was taken with
@@ -5784,6 +5785,34 @@ Per suite, successes out of 100 (reference / rounded / GPTQ): `libero_spatial` 7
   units: int4 rounded 0.126 / 2.04, int4 GPTQ 0.057 / 2.05.
 - GR00T's int4 is still rounded to nearest: GPTQ is not run for its graphs.
 
+### ONNX: fp16 and int4
+
+`convert onnx --recipe fp16 --recipe int4` of the same policy, 2026-12-17, verified in ONNX
+Runtime 1.32.0 on the CPU of a 128-vCPU x86-64 host, as above, against a float
+reference run there once and reused for every candidate (0.8200, the same value as above).
+`convert onnx` takes no `--calibration-data`, so for GPTQ the policy was given a `litetune.json`
+naming the split, the record a `tune` output carries; the same policy without it is the rounded
+int4.
+
+| candidate | file | task success | cost against the reference |
+|---|---|---|---|
+| Float reference, torch on the CPU | | 0.8200 ±0.0377 | |
+| fp16 | 815 MB | 0.8150 ±0.0381 | +0.0050 ±0.0277 *(unresolved, 32)* |
+| int4, rounded to nearest | 342 MB | 0.5125 ±0.0490 | +0.3075 ±0.0582 *(resolved, 141)* |
+| int4, GPTQ | 342 MB | 0.7725 ±0.0411 | +0.0475 ±0.0424 *(resolved, 75)* |
+
+Per suite, successes out of 100 (reference / fp16 / rounded / GPTQ): `libero_spatial` 79 / 76 /
+47 / 65, `libero_object` 92 / 90 / 67 / 90, `libero_goal` 86 / 88 / 45 / 81, `libero_10`
+71 / 72 / 46 / 73.
+
+- **int4 by GPTQ costs +0.0475, still resolved; rounded, +0.3075.** All 297 weights the graph's
+  1270 MatMul and Gemm nodes read are GPTQ's, each in 4-bit `MatMulNBits`; the Hessian-weighted
+  error of the rounded weights fell from 5595 to 1507. The GPTQ step took 1216 s and the whole
+  convert of fp16 and int4 1890 s.
+- **fp16 costs nothing that resolves.**
+- **Offline**, the first 2 held-out episodes (11 chunks), mean / max |Δ|: fp16 0.000068 /
+  0.00072, int4 rounded 0.115 / 2.03, int4 GPTQ 0.056 / 2.03.
+
 ### The same files on a Mac: CPU and Metal GPU
 
 Offline `verify` of `lerobot/smolvla_libero`'s files on an Apple M5 Pro against the float policy
@@ -5963,6 +5992,86 @@ SmolVLA int4 file hit, and with sharing it compiles clean and fully accelerated.
 fp32 and fp16's `vision`, `llm` and `head` give the same outputs as without it, on seeded random
 inputs; a float32 `embed` stops the process with it, so it runs without. Closed-loop task
 success has not been measured on the GPU.
+
+### GR00T N1.7 as ONNX
+
+The same checkpoint converted by `convert onnx` into five graphs per recipe (embed, vision, llm,
+head_prefix once per observation, head_step once per denoising step, the host running the four
+Euler steps), on 2026-12-17 on a 64-vCPU x86-64 host with 512 GB, by a development build of this change; the whole
+command took 659 s for the four recipes (float export 115 s). Each graph in ONNX Runtime 1.32.0
+on the CPU execution provider (64 threads) against what it replaces on four seeded observations,
+and the five chained against LeRobot's `predict_action_chunk` with the same noise, max / mean |Δ|
+(`head_prefix` and `head_step` against their torch modules, the head with the host's loop against
+LeRobot's `get_action`; the chained numbers over the normalised chunk, mean |action| 0.208):
+
+| recipe | files | vision | llm | head_step | head | chained | chained cosine |
+|---|---|---|---|---|---|---|---|
+| fp32 | 11.31 GB | 2.1e-4 / 1.0e-6 | 2.9e-3 / 3.5e-6 | 2.5e-5 / 8.5e-8 | 6.4e-6 / 5.7e-8 | 3.9e-5 / 5.1e-7 | 1.0000000 |
+| fp16 | 5.66 GB | 4.3e-4 / 1.2e-6 | 3.9e-3 / 3.6e-6 | 2.0e-3 / 2.3e-5 | 3.1e-3 / 2.3e-5 | 3.1e-3 / 5.3e-5 | 0.9999998 |
+| int8 | 3.15 GB | 1.41 / 9.4e-3 | 8.56 / 0.082 | 0.043 / 8.1e-4 | 0.094 / 8.4e-4 | 0.664 / 6.4e-3 | 0.995 |
+| int4 | 1.89 GB | 6.29 / 0.105 | 178 / 0.744 | 0.85 / 0.014 | 0.59 / 0.013 | 1.63 / 0.037 | 0.950 |
+
+`int8` and `int4` here are weight-only `MatMulNBits` (8 and 4 bits, blocks of 32, activations
+float32), converted again on the same host by a later build. The first build's `int8` was
+`quantize_dynamic`, which quantizes the activations at run time: vision 9.67 / 0.128, llm 189 /
+1.18, chained 1.91 / 0.043, cosine 0.934. Counted in the written graphs, both builds quantized every
+weight-reading MatMul (vision 105, llm 112, head_prefix 58, head_step 166 and its 35 Gemms); the
+export reads none through a Transpose, so the activations, not skipped weights, carried that
+error. `embed` is exact in fp32 and within 3.0e-8 in fp16, 1.2e-3 with its 8-bit table. In robot
+units the fp32 chain moved the actions by at most 1.9e-6. The weight-only int8 chain is closer to
+the float policy than the LiteRT int8 graphs are (chained 1.36 / 0.019 above); int4 is about as
+far as LiteRT's int4 (1.74 / 0.035), its error in the vision tower and the language model. Per
+call on the CPU (median, 64 threads): fp32 vision 0.39 s, llm 0.32 s, head_prefix 0.18 s,
+head_step 0.10 s a step; weight-only int8 vision 0.77 s, llm 0.56 s, head_prefix 1.16 s, head_step
+1.17 s a step, slower than fp32 on this CPU.
+
+The four folders were then measured by `verify --scorer action --limit 2 --backend cpu` on the
+same host, with the protocol of *Task success in LIBERO* above (libero_spatial, 100 episodes a
+side, the float reference in torch on the CPU in float32, run by fp32's verify and reused from the
+cache by the other three, ten processes of six threads a side, OSMesa), the candidates' five graphs
+in ONNX Runtime's CPU execution provider. Offline, the first 2 held-out episodes (18 chunks),
+mean / max |Δ| normalised:
+
+| candidate | task success | cost against the reference | offline |
+|---|---|---|---|
+| Float reference, torch on the CPU | 0.93 ±0.0500 | | |
+| fp32 | 0.96 ±0.0384 | −0.0300 ±0.0438 *(unresolved, 5 of 100 episodes discordant)* | 8.2e-7 / 2.8e-4 |
+| fp16 | 0.92 ±0.0532 | +0.0100 ±0.0438 *(unresolved, 5)* | 3.1e-5 / 2.6e-3 |
+| int8 | 0.94 ±0.0465 | −0.0100 ±0.0438 *(unresolved, 5)* | 6.6e-3 / 1.87 |
+| int4 | 0.93 ±0.0500 | 0.0000 ±0.0620 *(unresolved, 10)* | 0.024 / 2.03 |
+
+The reference succeeded in 0.93 of its episodes, as the LiteRT run's CPU reference did; int8 and
+int4 reused it from the cache. No recipe has a cost this protocol resolves. The first build's
+`quantize_dynamic` int8 succeeded in 0.87 (+0.0600 ±0.0679, unresolved, 12 discordant), and its
+int4 in 0.94 (−0.0100 ±0.0588, 9). `verify` said `passed` for every candidate: no
+`--max-conversion-cost` was set. The fp32 verify, the reference included, took 2,491 s; fp16
+1,320 s; the weight-only int8 2,250 s and int4 1,080 s.
+
+### A GR00T N1.7 tuned by litetune
+
+`litetune tune --method lora` (litetune 0.12.2) from the same checkpoint on the same split, one
+NVIDIA A100 40 GB, litetune's defaults otherwise: 10,000 steps at batch 32, LoRA r 64 / α 64 on
+the attention projections of the DiT and the VL self-attention (30.4M trainable parameters of
+3.17B), 19.4 GB of GPU memory by LeRobot's count, 6,661 s of training. With the LoRA learning rate
+of that release, 1e-3, the loss rose from 0.013 at step 200 to 1.24 by step 800 and was nan from
+about step 2,200, and every adapter tensor was non-finite; `tune` stopped at its merge check and
+wrote no policy. At `--learning-rate 1e-4` (GrootConfig's rate, which this change makes GR00T's LoRA default) the
+loss ended at 0.009 and the merge changed 144 of the policy's 1,031 tensors. The checkpoint was
+already trained on every episode of this data, so this measures that the path runs, not what
+tuning adds.
+
+The tuned policy converted by `convert litertlm` (fp32 and int8, chained against
+`predict_action_chunk` max / mean |Δ| 7.3e-5 / 1.4e-6 and 1.43 / 0.019) and measured as above, on a
+64-vCPU x86-64 host with 512 GB, against the tuned float policy on the CPU:
+
+| candidate | task success | cost against the reference | offline, normalised |
+|---|---|---|---|
+| Tuned float reference, torch on the CPU | 0.92 ±0.0532 | | |
+| fp32 | 0.94 ±0.0465 | −0.0200 ±0.0392 *(unresolved, 4 of 100 episodes discordant)* | 5.8e-7 / 4.4e-6 |
+| int8 (`dynamic_wi8_flat16_afp32`) | 0.94 ±0.0465 | −0.0200 ±0.0277 *(unresolved, 2)* | 8.1e-3 / 0.128 |
+
+The tuned float policy succeeded in 0.92 of its episodes, the untuned one in 0.93 under the same
+protocol above: the tune left task success where it was, within the interval.
 
 ### Limitations carried by these numbers
 

@@ -16,6 +16,7 @@ one thing in this tool that failed silently and cost nine times the base score.
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import re
@@ -25,6 +26,7 @@ import types
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
+import planting
 import pytest
 from conftest import (
     fake_sysctl,
@@ -38,10 +40,12 @@ from conftest import (
 
 from litetune import envs
 from litetune.checks import Outcome
-from litetune.cli import OUTCOME_EXIT_CODES
+from litetune.cli import OUTCOME_EXIT_CODES, main
 from litetune.declarations import read_declarations
 from litetune.events import EventStream
 from litetune.metrics import ToolCall
+from litetune.models import identify
+from litetune.owned import SCHEMA as OWNED_SCHEMA
 from litetune.prepare import read_rows, render_call
 from litetune.prompt_mode import PromptMode, PromptModeDecision
 from litetune.storage import hash_file
@@ -66,9 +70,14 @@ from litetune.tune import (
     MERGE_CHECK,
     MPS_DTYPE_SOURCE,
     MPS_MICRO_BATCH_SOURCE,
+    NON_FINITE_STOP,
+    NOT_VERIFIED,
+    OUTPUT_DIR_CHECK,
+    OWNER_MARKER,
     PROMPT_MODE_CHECK,
     RESUME_CHECK,
     RESUME_FLAG,
+    RUN_REFUSED_MARKER,
     TRAINING_CHECK,
     TrainingMetrics,
     TuneError,
@@ -110,9 +119,15 @@ class FakeTrainer:
     stdout: str = ""
     supervised_tokens: int = 24
     total_tokens: int = 350
+    # Positions whose label is the ignore index, as the script counts them
+    # from the labels; `None` is every prompt token, a correctly masked run.
+    masked_tokens: int | None = None
     epoch_losses: tuple[float, ...] = (1.45,)
-    write_model: bool = True
-    write_adapter: bool = True
+    # `None` is what the script does: it saves the model and the adapter as it
+    # finishes, so a run killed by a signal (a negative return code) leaves
+    # neither. A bool forces either way.
+    write_model: bool | None = None
+    write_adapter: bool | None = None
     write_metrics: bool = True
     drop_fraction: bool = False
     device: str | None = None
@@ -218,14 +233,18 @@ class FakeTrainer:
                 # As the script records it: taken by a CPU retry after mps ran
                 # out of memory.
                 cpu_after_mps_oom=config.get("mps_out_of_memory") is not None,
+                recorded=False,
             )
 
-        if self.write_model:
+        finished = self.returncode >= 0
+        if self.write_model if self.write_model is not None else finished:
             model_dir = Path(config["model_dir"])
             model_dir.mkdir(parents=True, exist_ok=True)
             (model_dir / "model.safetensors").write_bytes(b"\0" * 32)
             (model_dir / "config.json").write_text("{}", encoding="utf-8")
-        if self.write_adapter and config.get("adapter_dir"):
+        if (self.write_adapter if self.write_adapter is not None else finished) and config.get(
+            "adapter_dir"
+        ):
             adapter = Path(config["adapter_dir"])
             adapter.mkdir(parents=True, exist_ok=True)
             (adapter / "adapter_model.safetensors").write_bytes(b"\0" * 8)
@@ -241,7 +260,12 @@ class FakeTrainer:
                 "n_examples": 40,
                 "supervised_tokens": self.supervised_tokens,
                 "total_tokens": self.total_tokens,
-                "masked_tokens": self.total_tokens - self.supervised_tokens,
+                "masked_tokens": (
+                    self.total_tokens - self.supervised_tokens
+                    if self.masked_tokens is None
+                    else self.masked_tokens
+                ),
+                "prompt_tokens": self.total_tokens - self.supervised_tokens,
                 "supervised_token_fraction": fraction,
                 "trainable_parameters": 1234,
                 "base_parameters": 270_000_000,
@@ -261,6 +285,26 @@ class FakeTrainer:
         return subprocess.CompletedProcess(args, self.returncode, self.stdout, self.stderr)
 
 
+def claim(output_dir: Path, run_id: str = "test-run") -> Path:
+    """Mark `output_dir` as a directory an earlier tune wrote into (`OWNER_MARKER`)."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    marker = output_dir / OWNER_MARKER
+    if not marker.exists():
+        marker.write_text(
+            json.dumps({"schema": OWNED_SCHEMA, "run_id": run_id, "files": {}}), encoding="utf-8"
+        )
+    return output_dir
+
+
+def record(output_dir: Path) -> Path:
+    """Record what is now in `output_dir` as an earlier tune's (`OWNER_MARKER`)."""
+    from litetune import tune
+
+    claim(output_dir)
+    tune._record_outputs(output_dir)
+    return output_dir
+
+
 def leave_checkpoint(
     root: Path,
     step: int,
@@ -268,8 +312,14 @@ def leave_checkpoint(
     steps: int = 10,
     epoch_index: int | None = None,
     cpu_after_mps_oom: bool = False,
+    recorded: bool = True,
 ) -> Path:
-    """A checkpoint in the training script's layout: a snapshot, and `LATEST` naming it."""
+    """A checkpoint in the training script's layout: a snapshot, and `LATEST` naming it.
+
+    In a directory a run claimed, as only such a directory can hold one, and
+    recorded there, unless `recorded` is False: as the script leaves it, which
+    records nothing itself."""
+    claim(root.parent)
     snapshot = root / f"step-{step:08d}"
     snapshot.mkdir(parents=True, exist_ok=True)
     (snapshot / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -280,6 +330,8 @@ def leave_checkpoint(
     for name in ("weights.pt", "optimiser.pt", "rng.pt"):
         (snapshot / name).write_bytes(name.encode())
     (root / "LATEST").write_text(snapshot.name, encoding="utf-8")
+    if recorded:
+        record(root.parent)
     return snapshot
 
 
@@ -496,7 +548,7 @@ def test_a_run_that_masked_nothing_at_all_fails_even_below_the_threshold():
     )
     check = masking_check(metrics, "unused")
 
-    # 0.9 is below MASKING_NOT_APPLIED_ABOVE, but zero masked tokens is
+    # No prompt token count is reported here, but zero masked tokens is
     # conclusive on its own.
     assert check.outcome is Outcome.FAILED
 
@@ -523,14 +575,17 @@ def test_no_metrics_file_leaves_the_mask_unobserved(trainer, request_for):
 
 
 def test_a_stale_metrics_file_is_not_read_as_this_run(trainer, request_for):
-    request = request_for()
-    request.output_dir.mkdir(parents=True, exist_ok=True)
-    (request.output_dir / "metrics.json").write_text(
-        json.dumps({"supervised_token_fraction": 0.07}), encoding="utf-8"
-    )
+    # Another run's is refused before anything runs; a stopped attempt's stays
+    # beside the checkpoint a --resume continues.
+    trainer.returncode = -9
+    trainer.write_model = False
+    stopped = run_tune(request_for())
+    assert (stopped.request.output_dir / "metrics.json").is_file()
+    trainer.returncode = 0
+    trainer.write_model = True
     trainer.write_metrics = False
 
-    result = run_tune(request)
+    result = run_tune(request_for(resume=True))
 
     # A previous attempt's numbers read as this attempt's is the same failure as
     # an export inheriting a stale artifact.
@@ -827,7 +882,7 @@ def test_a_full_fine_tune_has_no_adapter_and_says_so(trainer, request_for):
 
 def test_a_non_zero_exit_is_recorded_not_raised(trainer, request_for):
     trainer.returncode = 1
-    trainer.stderr = "ValueError: the training split is empty"
+    trainer.stderr = f"Traceback\n{RUN_REFUSED_MARKER}the training split is empty"
     trainer.write_model = False
 
     result = run_tune(request_for())
@@ -837,6 +892,75 @@ def test_a_non_zero_exit_is_recorded_not_raised(trainer, request_for):
     assert "exited 1" in check.detail and "the training split is empty" in check.detail
     assert result.returncode == 1
     assert result.model_dir is None
+
+
+def test_a_failed_run_that_reported_no_metrics_exits_failed_without_a_masking_check(
+    trainer, request_for
+):
+    """A run that failed with nothing written has nothing to mask: the check is left
+    out, not recorded as could-not-check about a checkpoint that does not exist."""
+    trainer.returncode = 1
+    trainer.stderr = f"{RUN_REFUSED_MARKER}row on source line ? is 21 tokens, over max_seq_length 8"
+    trainer.write_model = False
+    trainer.write_metrics = False
+    # Refused while building its examples: before the first checkpoint.
+    trainer.checkpoint_step = None
+
+    result = run_tune(request_for())
+
+    assert check_named(result, TRAINING_CHECK).outcome is Outcome.FAILED
+    assert MASKING_CHECK not in [c.name for c in result.checks.checks]
+    assert not [c for c in result.checks.checks if c.outcome is Outcome.UNCHECKED]
+    assert result.outcome is Outcome.FAILED
+
+
+def test_a_failed_lora_run_that_kept_its_adapter_still_says_the_mask_was_not_observed(
+    trainer, request_for, tmp_path
+):
+    """The adapter is announced as an artifact, and `convert --for-base` takes one:
+    whether its loss was masked is still a question, so the check stays."""
+    trainer.returncode = 1
+    trainer.stderr = f"{RUN_REFUSED_MARKER}the merge failed"
+    trainer.write_model = False
+    trainer.write_adapter = True
+    trainer.write_metrics = False
+    trainer.checkpoint_step = None
+
+    result = run_tune(request_for(method="lora", output_dir=tmp_path / "lora"))
+
+    assert result.adapter_dir is not None
+    assert check_named(result, MASKING_CHECK).outcome is Outcome.UNCHECKED
+    assert result.outcome is Outcome.FAILED
+
+
+def test_a_failed_run_that_left_a_checkpoint_still_says_the_mask_was_not_observed(
+    trainer, request_for
+):
+    """A later `--resume` continues the checkpoint: whether its loss was masked is
+    still a question, so the check stays."""
+    trainer.returncode = 1
+    trainer.stderr = f"{RUN_REFUSED_MARKER}an optimiser batch has no supervised shifted tokens"
+    trainer.write_model = False
+    trainer.write_metrics = False
+    trainer.checkpoint_step = 5
+
+    result = run_tune(request_for())
+
+    assert check_named(result, MASKING_CHECK).outcome is Outcome.UNCHECKED
+    assert result.outcome is Outcome.FAILED
+
+
+def test_a_failed_run_still_records_a_mask_it_observed(trainer, request_for):
+    """Only an unobserved mask is left out of a failed run: a fraction the run did
+    report is an observation, and is kept."""
+    trainer.returncode = 1
+    trainer.stderr = f"{RUN_REFUSED_MARKER}something after the first step"
+    trainer.write_model = False
+
+    result = run_tune(request_for())
+
+    assert check_named(result, MASKING_CHECK).outcome is Outcome.PASSED
+    assert result.outcome is Outcome.FAILED
 
 
 # ---------------------------------------------------------------------------
@@ -964,26 +1088,243 @@ def test_an_accelerator_failure_produces_the_same_report_for_either_method(
         # The one that decides the shape of `_GPU_FAILURE_RE`. A device-side
         # assert is the GPU face of an out-of-range index -- a token id past
         # the embedding table -- and the identical defect on the CPU raises
-        # `IndexError` and is a failed run. Matching the `CUDA error:` prefix
-        # would make the same data bug a verdict on a laptop and a shrug on a
-        # GPU box, with "says nothing about the method or the data" attached
-        # to the one case where it says exactly that.
+        # `IndexError`. Matching the `CUDA error:` prefix would call the same
+        # bug a machine failure on a GPU box and not on a laptop.
         "RuntimeError: CUDA error: device-side assert triggered",
         "RuntimeError: CUDA error: an illegal memory access was encountered",
+        # A file the script could not read or write, a Hub it could not reach,
+        # a package missing from its environment.
+        "PermissionError: [Errno 13] Permission denied: '/out/model/config.json'",
+        "OSError: We couldn't connect to 'https://huggingface.co' to load the files",
+        "ModuleNotFoundError: No module named 'peft'",
     ],
 )
-def test_an_ordinary_failure_is_still_a_failure(trainer, request_for, stderr):
-    """The other side of the branch. `_GPU_FAILURE_RE` widened to match
-    everything would make every training failure unreportable, which is the
-    opposite error and just as bad.
+@pytest.mark.parametrize("method", ["full", "lora"])
+def test_an_error_the_script_did_not_name_is_unperformed_and_not_a_machine_failure(
+    trainer, request_for, tmp_path, stderr, method
+):
+    """Only a fault the script names (`RUN_REFUSED_MARKER`) is a verdict on the run.
+
+    Anything else is not established to be about the method or the data, so it is
+    could-not-check -- but not by `_GPU_FAILURE_RE`, which widened to match it
+    would call every crash a machine failure. Nothing failed is recorded beside
+    it: a LoRA run with no adapter has no merge to have lost.
     """
     trainer.returncode = 1
     trainer.stderr = stderr
     trainer.write_model = False
+    trainer.write_adapter = False
+    trainer.write_metrics = False
+
+    result = run_tune(request_for(method=method, output_dir=tmp_path / method))
+
+    check = check_named(result, TRAINING_CHECK)
+    assert check.outcome is Outcome.UNCHECKED
+    assert "machine failure" not in check.detail and "matched" not in check.observed
+    assert stderr[-30:] in check.detail
+    assert not [c for c in result.checks.checks if c.outcome is Outcome.FAILED]
+    assert result.outcome is Outcome.UNCHECKED
+
+
+def test_the_script_ends_a_refusal_of_its_run_on_the_marker_the_parent_reads(tmp_path):
+    """The script's own `RunRefused` reaches the parent as one marked line and exit 1."""
+    source = _TRAIN_SCRIPT.replace(
+        "def main() -> int:\n",
+        "def main() -> int:\n    raise RunRefused('the training split\\n  is empty')\n\n\n"
+        "def _replaced() -> int:\n",
+        1,
+    )
+    assert source != _TRAIN_SCRIPT
+    script = tmp_path / "train_script.py"
+    script.write_text(source, encoding="utf-8")
+
+    done = subprocess.run(
+        [sys.executable, str(script), str(tmp_path / "unused.json")],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert done.returncode == 1
+    assert done.stderr == f"{RUN_REFUSED_MARKER}the training split is empty\n"
+
+
+def test_every_error_the_script_raises_on_purpose_is_a_run_refusal():
+    """A bare `ValueError` raised by the script itself would read as unperformed.
+
+    Not the audio sources it shares with `verify`: the clip reader's errors are
+    re-raised as refusals where training reads a clip, and the audio tower's
+    checks are about the model's code path, which a run's data cannot fix.
+    """
+    from litetune.tune import AUDIO_ATTENTION_SOURCE, AUDIO_CLIP_SOURCE
+
+    own = _TRAIN_SCRIPT.replace(AUDIO_ATTENTION_SOURCE, "").replace(AUDIO_CLIP_SOURCE, "")
+    assert own != _TRAIN_SCRIPT
+    assert "raise ValueError(" not in own
+    assert own.count("raise RunRefused(") >= 20
+
+
+def test_a_lora_run_that_kept_its_adapter_and_then_failed_unnamed_records_no_failure(
+    trainer, request_for, tmp_path
+):
+    """The adapter is saved, then writing the merged model fails on the machine.
+
+    Training is could-not-check, and the empty model directory is not a merge
+    that failed: the merge was never established either way. The adapter it
+    kept is still reported.
+    """
+    trainer.returncode = 1
+    trainer.stderr = "PermissionError: [Errno 13] Permission denied: 'model/config.json'"
+    trainer.write_model = False
+    trainer.write_adapter = True
+    trainer.write_metrics = False
+    trainer.checkpoint_step = None
+
+    result = run_tune(request_for(method="lora", output_dir=tmp_path / "lora"))
+
+    assert check_named(result, TRAINING_CHECK).outcome is Outcome.UNCHECKED
+    merge = check_named(result, MERGE_CHECK)
+    assert merge.outcome is Outcome.UNCHECKED
+    assert "did not finish" in merge.detail
+    assert result.adapter_dir is not None
+    assert not [c for c in result.checks.checks if c.outcome is Outcome.FAILED]
+    assert result.outcome is Outcome.UNCHECKED
+
+
+def test_a_named_fault_whose_reason_reads_like_a_machine_failure_is_still_failed(
+    trainer, request_for
+):
+    """The machine-failure patterns are not read in the script's own reason."""
+    trainer.returncode = 1
+    trainer.stderr = (
+        f"{RUN_REFUSED_MARKER}the audio clip clips/No space left on device.wav hashes to "
+        "abc, not the def the split names; it changed after prepare wrote the split\n"
+    )
+    trainer.write_model = False
+    trainer.write_metrics = False
 
     result = run_tune(request_for())
 
-    assert check_named(result, TRAINING_CHECK).outcome is Outcome.FAILED
+    check = check_named(result, TRAINING_CHECK)
+    assert check.outcome is Outcome.FAILED, check.detail
+    assert result.outcome is Outcome.FAILED
+
+
+def test_a_checkpoint_the_run_trained_past_is_not_the_reason_it_stopped(trainer, request_for):
+    """A full disk at a checkpoint is logged and trained past; the run then stopped on its
+    own loss, which the script named."""
+    from litetune.tune import CHECKPOINTS_STOPPED_MARKER
+
+    trainer.returncode = 1
+    trainer.stderr = (
+        f"{CHECKPOINTS_STOPPED_MARKER}checkpoint not written at step 4: OSError: [Errno 28] "
+        "No space left on device\n"
+        f"{RUN_REFUSED_MARKER}the training loss is nan at step 9 of 10 (epoch 1): "
+        f"{NON_FINITE_STOP}\n"
+    )
+    trainer.write_model = False
+    trainer.write_metrics = False
+
+    result = run_tune(request_for())
+
+    check = check_named(result, TRAINING_CHECK)
+    assert check.outcome is Outcome.FAILED, check.detail
+    assert NON_FINITE_STOP in check.detail
+    assert OUTCOME_EXIT_CODES[result.outcome] == 1
+
+
+def test_a_machine_failure_beside_the_marker_is_still_read(trainer, request_for):
+    """Only the marker line is left out of the machine-failure scan."""
+    trainer.returncode = 1
+    trainer.stderr = (
+        "RuntimeError: CUDA out of memory. Tried to allocate 2.00 GiB\n"
+        f"{RUN_REFUSED_MARKER}something after it\n"
+    )
+    trainer.write_model = False
+    trainer.write_metrics = False
+
+    result = run_tune(request_for())
+
+    assert check_named(result, TRAINING_CHECK).outcome is Outcome.UNCHECKED
+
+
+def test_only_a_line_that_starts_with_the_marker_is_left_out_of_the_scan(trainer, request_for):
+    trainer.returncode = 1
+    trainer.stderr = f"RuntimeError: CUDA out of memory (logged after {RUN_REFUSED_MARKER}x)"
+    trainer.write_model = False
+    trainer.write_metrics = False
+
+    result = run_tune(request_for())
+
+    check = check_named(result, TRAINING_CHECK)
+    assert check.outcome is Outcome.UNCHECKED
+    assert check.observed["matched"] == "CUDA out of memory"
+
+
+def test_a_merge_is_never_passed_when_training_did_not_finish(trainer, request_for, tmp_path):
+    """A populated model directory may be a save that crashed part-way."""
+    trainer.returncode = 1
+    trainer.stderr = "RuntimeError: something while saving the merged model"
+    trainer.write_model = True
+    trainer.write_adapter = True
+
+    result = run_tune(request_for(method="lora", output_dir=tmp_path / "lora"))
+
+    merge = check_named(result, MERGE_CHECK)
+    assert merge.outcome is Outcome.UNCHECKED
+    assert "was not established" in merge.detail
+    assert result.adapter_dir is not None
+
+
+class _TemplateRaises:
+    """A tokenizer whose chat template raises what it is given."""
+
+    def __init__(self, exc):
+        self.exc = exc
+
+    def apply_chat_template(self, *args, **kwargs):
+        raise self.exc
+
+
+def test_a_template_that_cannot_render_a_call_refuses_the_run(script_namespace):
+    import jinja2
+
+    call_terminator = script_namespace["call_terminator"]
+    refused = script_namespace["RunRefused"]
+    probe = {"name": "f", "text": "call:f{}"}
+
+    for exc in (jinja2.exceptions.TemplateError("no tools here"), ValueError("no template")):
+        with pytest.raises(refused, match="could not render a tool call"):
+            call_terminator(_TemplateRaises(exc), True, probe)
+
+
+def test_any_other_error_from_the_template_is_not_a_refusal(script_namespace):
+    """Out of memory or a defect in the tokenizer says nothing about the run's data."""
+    call_terminator = script_namespace["call_terminator"]
+    refused = script_namespace["RunRefused"]
+    probe = {"name": "f", "text": "call:f{}"}
+
+    for exc in (MemoryError(), RuntimeError("tokenizer broke"), OSError("read failed")):
+        with pytest.raises(type(exc)) as raised:
+            call_terminator(_TemplateRaises(exc), True, probe)
+        assert not isinstance(raised.value, refused)
+
+
+def test_a_fault_the_script_named_is_a_failed_run_without_a_merge_check(
+    trainer, request_for, tmp_path
+):
+    trainer.returncode = 1
+    trainer.stderr = f"Traceback ...\n{RUN_REFUSED_MARKER}the training split is empty\n"
+    trainer.write_model = False
+    trainer.write_adapter = False
+    trainer.write_metrics = False
+
+    result = run_tune(request_for(method="lora", output_dir=tmp_path / "lora"))
+
+    check = check_named(result, TRAINING_CHECK)
+    assert check.outcome is Outcome.FAILED
+    assert check.detail == "training exited 1: the training split is empty"
+    assert MERGE_CHECK not in [c.name for c in result.checks.checks]
     assert result.outcome is Outcome.FAILED
 
 
@@ -1096,13 +1437,13 @@ def test_progress_records_reach_the_event_stream_before_the_epoch_losses(trainer
     events = EventStream(echo_json=False)
     events.subscribe(seen.append)
     # A previous attempt's record, which this run must not report as its own.
-    stale = request_for().output_dir / "progress.jsonl"
-    stale.parent.mkdir(parents=True)
+    stale = claim(request_for().output_dir) / "progress.jsonl"
     stale.write_text(
         '{"epoch": 9, "epochs": 9, "step": 1, "steps": 1, "loss": 0.0, "seconds": 1.0}\n',
         encoding="utf-8",
     )
 
+    record(request_for().output_dir)
     result = run_tune(request_for(epochs=2), events=events)
 
     assert result.ok
@@ -1132,13 +1473,14 @@ def test_progress_records_reach_the_event_stream_before_the_epoch_losses(trainer
 def test_a_stale_progress_file_that_cannot_be_removed_turns_progress_off(
     trainer, request_for, caplog
 ):
-    stale = request_for().output_dir / "progress.jsonl"
+    stale = claim(request_for().output_dir) / "progress.jsonl"
     stale.mkdir(parents=True)
     seen: list = []
     events = EventStream(echo_json=False)
     events.subscribe(seen.append)
 
     with caplog.at_level("WARNING", logger="litetune.progress"):
+        record(request_for().output_dir)
         result = run_tune(request_for(), events=events)
 
     assert result.ok
@@ -1587,6 +1929,7 @@ def test_the_recorded_mode_is_what_a_bundle_contract_takes(trainer, request_for)
 
 def test_a_report_is_written_for_a_failed_run(trainer, request_for):
     trainer.returncode = 1
+    trainer.stderr = f"{RUN_REFUSED_MARKER}the training split is empty"
     trainer.write_model = False
 
     result = run_tune(request_for())
@@ -1651,8 +1994,8 @@ def set_rng_state(state):
 
 # Kills between the steps of writing a checkpoint, which the script does with
 # `os.replace` and `open`: LITETUNE_STUB_CRASH_AT_REPLACE ends the process in
-# place of its n-th `os.replace`, LITETUNE_STUB_CRASH_AT_POINTER as it opens
-# the pointer file for the n-th time, before a byte of it is written.
+# place of its n-th `os.replace`, LITETUNE_STUB_CRASH_AT_POINTER as it makes
+# the pointer's new file for the n-th time, before a byte of it is written.
 _os_replace = os.replace
 _counts = {"replace": 0, "pointer": 0}
 
@@ -1667,21 +2010,23 @@ def _replace(src, dst):
 
 os.replace = _replace
 
-import builtins as _builtins
+import tempfile as _tempfile
 
-_open = _builtins.open
+_mkstemp = _tempfile.mkstemp
 
 
-def _opening(path, *args, **kwargs):
-    if str(path).endswith("LATEST.partial"):
+def _making(*args, **kwargs):
+    # The pointer is written into a new file in the checkpoint directory
+    # (`write_owned`), the only file made there that way.
+    if str(kwargs.get("dir", "")).endswith("checkpoint"):
         _counts["pointer"] += 1
         crash = os.environ.get("LITETUNE_STUB_CRASH_AT_POINTER")
         if crash and _counts["pointer"] == int(crash):
             os._exit(9)
-    return _open(path, *args, **kwargs)
+    return _mkstemp(*args, **kwargs)
 
 
-_builtins.open = _opening
+_tempfile.mkstemp = _making
 
 
 # What `backward` leaves for the next optimiser step: the gradient, as numbers.
@@ -1809,6 +2154,12 @@ class _Functional:
         # A loss that follows the batch and the draw, for tests that compare
         # two runs' losses; 1.45 everywhere else.
         varying = os.environ.get("LITETUNE_STUB_VARYING_LOSS")
+        # A fixed loss from the n-th forward on, for a run whose loss diverges.
+        fixed = os.environ.get("LITETUNE_STUB_LOSS")
+        if fixed is not None:
+            _counts["loss"] = _counts.get("loss", 0) + 1
+            if _counts["loss"] >= int(os.environ.get("LITETUNE_STUB_LOSS_FROM", "1")):
+                return _Loss(float(fixed), gradient)
         return _Loss(1 + (gradient % 97) / 100 if varying else 1.45, gradient)
 
 
@@ -2358,9 +2709,9 @@ def test_the_real_script_reports_fractional_epochs_as_requested(request_for, stu
     assert proc.returncode == 0, proc.stderr
 
     records = [ProgressRecord.parse(line) for line in progress.read_text().splitlines()]
-    # Five steps, then round(0.5 * 5) = 2 of the second epoch.
-    assert [(r.epoch, r.step) for r in records if r.epoch_end] == [(1, 5), (2, 7)]
-    assert describe(records[-1], None).startswith("epoch 2/1.5  step 7/7")
+    # Five steps, then 0.5 * 5 = 2.5 of the second epoch, rounded up to 3.
+    assert [(r.epoch, r.step) for r in records if r.epoch_end] == [(1, 5), (2, 8)]
+    assert describe(records[-1], None).startswith("epoch 2/1.5  step 8/8")
 
 
 def test_the_real_script_writes_every_step_with_the_epochs_mean_loss(request_for, stub_env):
@@ -3630,6 +3981,7 @@ def test_the_device_story_appears_on_an_accelerator_failure(trainer, request_for
 
 def test_the_device_story_appears_when_training_exits_nonzero(trainer, request_for):
     trainer.returncode = 1
+    trainer.stderr = f"{RUN_REFUSED_MARKER}the training split is empty"
     trainer.device = "cpu"
     seen: list = []
     events = EventStream(echo_json=False)
@@ -3743,10 +4095,11 @@ def test_a_mixed_split_with_no_declared_mode_is_refused_before_anything_runs(
     result = run_tune(request_for(prompt_mode=None, data=mixed_train_data))
 
     check = check_named(result, PROMPT_MODE_CHECK)
-    assert check.outcome is Outcome.FAILED
-    assert result.outcome is Outcome.FAILED
+    assert check.outcome is Outcome.UNCHECKED
+    assert result.outcome is Outcome.UNCHECKED
     assert "50% of 40 training prompts" in check.detail
-    assert "--prompt-mode" in check.detail
+    # The data is what to fix: a declared mode is refused on this split too.
+    assert "--prompt-mode" not in check.detail
     assert trainer.calls == []
     assert not result.request.output_dir.exists()
     assert result.prompt_mode is None
@@ -3762,7 +4115,7 @@ def test_prerendered_declared_on_bare_prompts_is_refused_before_anything_runs(
     result = run_tune(request_for(prompt_mode=PromptMode.PRERENDERED, data=bare_train_data))
 
     check = check_named(result, PROMPT_MODE_CHECK)
-    assert check.outcome is Outcome.FAILED
+    assert check.outcome is Outcome.UNCHECKED
     assert "prerendered was declared" in check.detail
     assert "bare text" in check.detail
     assert FORCE_PROMPT_MODE_FLAG in check.detail
@@ -3778,7 +4131,7 @@ def test_runtime_rendered_declared_on_rendered_prompts_is_refused_before_anythin
     result = run_tune(request_for(prompt_mode=PromptMode.RUNTIME_RENDERED))
 
     check = check_named(result, PROMPT_MODE_CHECK)
-    assert check.outcome is Outcome.FAILED
+    assert check.outcome is Outcome.UNCHECKED
     assert "runtime_rendered was declared" in check.detail
     assert "a second time" in check.detail
     assert trainer.calls == []
@@ -3811,14 +4164,6 @@ def test_a_declared_mode_the_prompts_agree_with_is_recorded_as_declared(trainer,
     assert "prompt_mode_decision" not in result.as_dict()["request"]
 
 
-def test_a_mixed_split_trains_in_the_declared_mode(trainer, request_for, mixed_train_data):
-    result = run_tune(request_for(prompt_mode=PromptMode.PRERENDERED, data=mixed_train_data))
-
-    assert result.outcome is Outcome.PASSED
-    assert result.prompt_mode_decision is not None
-    assert result.prompt_mode_decision.source == "declared"
-
-
 def test_forcing_a_mode_nobody_declared_is_refused(tmp_path, train_data):
     with pytest.raises(TuneError, match="--prompt-mode"):
         TuneRequest(model="m", data=train_data, output_dir=tmp_path, force_prompt_mode=True)
@@ -3833,7 +4178,7 @@ def test_training_rows_that_cannot_be_read_are_refused_before_anything_runs(
 
     result = run_tune(request_for(data=broken))
 
-    assert check_named(result, PROMPT_MODE_CHECK).outcome is Outcome.FAILED
+    assert check_named(result, PROMPT_MODE_CHECK).outcome is Outcome.UNCHECKED
     assert trainer.calls == []
 
 
@@ -5125,7 +5470,7 @@ def test_an_mps_run_at_critical_pressure_does_not_train(trainer, request_for, mo
 
 
 def test_two_runs_in_one_process_each_read_the_memory_they_start_with(
-    trainer, request_for, monkeypatch
+    trainer, request_for, monkeypatch, tmp_path
 ):
     """M7: the second run computes its own budget, and records it as
     litetune's, rather than inheriting the first run's variables as the
@@ -5135,7 +5480,7 @@ def test_two_runs_in_one_process_each_read_the_memory_they_start_with(
     _mps_trainer(trainer)
     first = run_tune(request_for())
     monkeypatch.setattr(devices, "read_sysctl", fake_sysctl(sysctl_available(10 * 1024**3)))
-    second = run_tune(request_for())
+    second = run_tune(request_for(output_dir=tmp_path / "second"))
 
     budgets = [r.as_dict()["mps_memory"]["computed_budget_bytes"] for r in (first, second)]
     assert budgets == [13 * 1024**3, 7 * 1024**3]
@@ -5570,12 +5915,11 @@ def test_the_cpu_retry_shows_its_own_progress_under_its_own_label(trainer, reque
 
 def test_what_the_mps_attempt_wrote_goes_and_what_was_there_stays(trainer, request_for, tmp_path):
     _mps_trainer(trainer)
-    model_dir = tmp_path / "tuned" / "model"
+    model_dir = claim(tmp_path / "tuned") / "model"
+    # Another run's files are refused before the run (`_outputs_refusal`), so
+    # an empty directory made ready for it is what can be there; files kept
+    # through the cleanup are `_remove_attempt_outputs`'s tests below.
     model_dir.mkdir(parents=True)
-    kept = model_dir / "notes.txt"
-    kept.write_text("mine", encoding="utf-8")
-    # A previous run's file the attempt overwrites is the attempt's afterwards.
-    (model_dir / "config.json").write_text('{"previous": "run"}', encoding="utf-8")
     # Out of memory in the merge: the adapter and part of the checkpoint are on disk.
     trainer.attempts = [{**_OOM_ATTEMPT, "write_model": True, "write_adapter": True}]
     # The CPU run fails before it writes anything.
@@ -5585,9 +5929,10 @@ def test_what_the_mps_attempt_wrote_goes_and_what_was_there_stays(trainer, reque
     trainer.write_adapter = False
     trainer.write_metrics = False
 
+    record(request_for().output_dir)
     result = run_tune(request_for(method="lora"))
 
-    assert kept.read_text(encoding="utf-8") == "mine"
+    assert model_dir.is_dir()
     assert not (model_dir / "model.safetensors").exists()
     assert not (model_dir / "config.json").exists()
     assert not (tmp_path / "tuned" / "adapter").exists()
@@ -5604,7 +5949,7 @@ def test_a_cpu_retry_that_fails_too_reports_both_endings(trainer, request_for):
     _mps_trainer(trainer)
     trainer.attempts = [_OOM_ATTEMPT]
     trainer.returncode = 1
-    trainer.stderr = "ValueError: the CPU run failed on its own"
+    trainer.stderr = f"{RUN_REFUSED_MARKER}the CPU run failed on its own"
     trainer.write_model = False
     trainer.write_metrics = False
 
@@ -5615,7 +5960,7 @@ def test_a_cpu_retry_that_fails_too_reports_both_endings(trainer, request_for):
     assert [c.name for c in result.checks.checks].count(TRAINING_CHECK) == 1
     assert "the CPU run failed on its own" in check.detail
     assert "MPS backend out of memory" not in check.detail
-    assert result.stderr == "ValueError: the CPU run failed on its own"
+    assert result.stderr == f"{RUN_REFUSED_MARKER}the CPU run failed on its own"
     assert "MPS backend out of memory" in result.mps_out_of_memory.stderr_tail
     assert any(t.startswith("training on mps ran out of memory") for t in result.limitations)
     assert len(_training_calls(trainer)) == 2
@@ -5743,35 +6088,33 @@ def test_a_cleanup_that_stops_part_way_names_what_it_removed(
     ), result.limitations
 
 
-def test_a_symlinked_output_directory_rules_out_the_retry(trainer, request_for, tmp_path):
+def test_a_symlinked_model_directory_is_refused_before_the_run(trainer, request_for, tmp_path):
+    # Empty, and still refused: a run writes nothing through a link, and an
+    # MPS out-of-memory retry could not tell what it wrote through one.
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    theirs = elsewhere / "theirs.bin"
-    theirs.write_bytes(b"x")
-    (tmp_path / "tuned").mkdir()
+    claim(tmp_path / "tuned")
     (tmp_path / "tuned" / "model").symlink_to(elsewhere, target_is_directory=True)
     _mps_trainer(trainer)
-    trainer.attempts = [_OOM_ATTEMPT]
 
     result = run_tune(request_for())
 
-    assert len(_training_calls(trainer)) == 1
-    assert result.mps_out_of_memory is None
-    assert theirs.read_bytes() == b"x"
-    assert check_named(result, TRAINING_CHECK).observed["matched"] == "MPS backend out of memory"
-    assert any(
-        "would not have been run again on the CPU" in t and "is a symlink" in t
-        for t in result.limitations
-    ), result.limitations
+    assert _training_calls(trainer) == []
+    assert check_named(result, OUTPUT_DIR_CHECK).outcome is Outcome.UNCHECKED
+    assert "symlink" in check_named(result, OUTPUT_DIR_CHECK).detail
+    assert list(elsewhere.iterdir()) == []
 
 
-def test_a_symlink_inside_the_adapter_directory_rules_out_the_retry(trainer, request_for, tmp_path):
-    """A write through it leaves the link's own listing unchanged, so the
+def test_a_symlink_inside_the_adapter_directory_is_refused_before_the_run(
+    trainer, request_for, tmp_path
+):
+    """A write through it leaves the link's own listing unchanged, so an MPS
     attempt's artifact could not be found to remove, and a retry would write
-    through the link again."""
+    through the link again. An adapter directory holding anything is another
+    run's (`_outputs_refusal`), so nothing runs and the link stays."""
     outside = tmp_path / "outside.safetensors"
     outside.write_bytes(b"before")
-    adapter = tmp_path / "tuned" / "adapter"
+    adapter = claim(tmp_path / "tuned") / "adapter"
     adapter.mkdir(parents=True)
     link = adapter / "adapter_model.safetensors"
     link.symlink_to(outside)
@@ -5780,16 +6123,10 @@ def test_a_symlink_inside_the_adapter_directory_rules_out_the_retry(trainer, req
 
     result = run_tune(request_for(method="lora"))
 
-    assert len(_training_calls(trainer)) == 1
-    assert result.mps_out_of_memory is None
+    assert _training_calls(trainer) == []
     assert os.path.islink(link)
-    assert check_named(result, TRAINING_CHECK).observed["matched"] == "MPS backend out of memory"
-    assert any(
-        "would not have been run again on the CPU" in t and f"{link} is a symlink" in t
-        for t in result.limitations
-    ), result.limitations
-    # Found before the run, not left for the cleanup after it to trip over.
-    assert not any("could not be removed first" in t for t in result.limitations)
+    assert outside.read_bytes() == b"before"
+    assert str(adapter) in check_named(result, OUTPUT_DIR_CHECK).detail
 
 
 def test_a_cpu_retry_that_times_out_keeps_nothing_of_the_mps_attempt(trainer, request_for):
@@ -7130,10 +7467,11 @@ def test_a_resumed_run_trains_the_weights_an_uninterrupted_run_trains(
         (2, 2, 6),
         # Every fifth step is an epoch's last: epoch ends only.
         (2, 5, 2),
-        # 2.5 epochs: five steps, five, then two of the third, which ends on
-        # its step limit rather than its last batch. Every step but the three
-        # epoch ends gets one, and each epoch end one more: 9 + 3.
-        (2.5, 1, 12),
+        # 2.5 epochs: five steps, five, then three of the third (2.5 rounded
+        # up), which ends on its step limit rather than its last batch. Every
+        # step but the three epoch ends gets one, and each epoch end one more:
+        # 10 + 3.
+        (2.5, 1, 13),
     ],
 )
 def test_checkpoints_are_taken_at_epoch_ends_and_every_few_steps(
@@ -7210,16 +7548,19 @@ def test_a_run_killed_while_writing_a_checkpoint_resumes_from_the_one_before(
     assert proc.returncode == 9, proc.stderr
     root = stopped.checkpoint_dir
     assert (root / "LATEST").read_text(encoding="utf-8") == "step-00000002"
-    assert (root / "step-00000004.partial" / "optimiser.pt").read_bytes() == b"half"
+    (partial,) = root.glob("step-00000004.partial-*")
+    assert (partial / "optimiser.pt").read_bytes() == b"half"
     assert read_checkpoint(root).step == 2
 
     resumed = replace(stopped, resume=True)
     proc = run_real_script(resumed, stub_env, extra_env=_VARYING_LOSS, checkpoint_every=2)
     assert proc.returncode == 0, proc.stderr
     assert trained_weights(resumed) == trained_weights(whole)
-    # The half-written snapshot went with the next checkpoint; the last one,
-    # the run's end, is what is left for `run_tune` to remove.
-    assert sorted(p.name for p in root.iterdir()) == ["LATEST", "step-00000010"]
+    # The half-written snapshot is incomplete, so never the run's to remove:
+    # it stays. Of the run's own, the last, the run's end, is left for
+    # `run_tune` to remove.
+    assert partial.is_dir()
+    assert sorted(p.name for p in root.iterdir() if p != partial) == ["LATEST", "step-00000010"]
 
 
 def test_the_checkpoint_holds_the_position_and_the_state_to_resume(request_for, stub_env, tmp_path):
@@ -7330,6 +7671,7 @@ def test_the_config_carries_the_checkpoint_and_its_manifest(trainer, request_for
 
 def test_a_finished_run_removes_its_checkpoint_and_nothing_else(trainer, request_for):
     request = request_for()
+    claim(request.output_dir)
     beside = request.output_dir / "checkpoint-notes.txt"
     kept = request.output_dir / "keep" / "file.txt"
     kept.parent.mkdir(parents=True)
@@ -7346,21 +7688,72 @@ def test_a_finished_run_removes_its_checkpoint_and_nothing_else(trainer, request
 
 
 def test_a_checkpoint_that_cannot_be_removed_is_said(trainer, request_for, monkeypatch, caplog):
-    import shutil
+    from litetune import tune
 
-    def refuse(path, onerror=None):
-        onerror(None, str(path), (OSError, OSError("busy"), None))
+    def refuse(path):
+        raise OSError("busy")
 
-    monkeypatch.setattr(shutil, "rmtree", refuse)
+    monkeypatch.setitem(tune._OWNED, "remove_snapshot", refuse)
     with caplog.at_level("WARNING", logger="litetune.tune"):
         result = run_tune(request_for())
 
     assert result.ok
     (said,) = [text for text in result.limitations if "could not be removed" in text]
-    # Which file, and why, and what happens until it is gone.
-    assert f"{result.request.checkpoint_dir}: OSError: busy" in said
+    # Where, and why, and what happens until it is gone.
+    assert f"{result.request.checkpoint_dir} (OSError: busy)" in said
     assert "until it is gone, the next run into this directory is refused" in said
-    assert "left under" in caplog.text
+    assert "could not remove" in caplog.text
+
+
+def _foreign_entries(root: Path, tmp_path: Path) -> list[Path]:
+    """What a checkpoint directory may hold that no run wrote: a directory of
+    the user's, one under a snapshot's name with other files, and a link."""
+    (root / "notes").mkdir(parents=True, exist_ok=True)
+    (root / "notes" / "mine.txt").write_text("keep", encoding="utf-8")
+    (root / "step-00000099").mkdir()
+    (root / "step-00000099" / "results.csv").write_text("keep", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "weights.pt").write_bytes(b"x")
+    (root / "step-00000098").symlink_to(elsewhere, target_is_directory=True)
+    return [
+        root / "notes" / "mine.txt",
+        root / "step-00000099" / "results.csv",
+        elsewhere / "weights.pt",
+    ]
+
+
+def test_a_resume_beside_entries_no_run_wrote_is_refused_and_leaves_them(
+    trainer, request_for, tmp_path
+):
+    # A pointer and a manifest that match do not make the rest of the
+    # directory the run's: what the record does not list refuses the resume.
+    trainer.returncode = -9
+    trainer.checkpoint_step = 3
+    stopped = run_tune(request_for())
+    root = stopped.request.checkpoint_dir
+    kept = _foreign_entries(root, tmp_path)
+    trainer.returncode = 0
+
+    resumed = run_tune(request_for(resume=True))
+
+    refused = check_named(resumed, OUTPUT_DIR_CHECK)
+    assert refused.outcome is Outcome.UNCHECKED
+    assert str(root / "notes") in refused.detail
+    assert all(path.exists() for path in kept)
+    assert (root / "LATEST").exists()
+
+
+def test_the_script_replaces_only_its_own_snapshots(request_for, stub_env, tmp_path):
+    request = request_for(method="lora", epochs=2)
+    kept = _foreign_entries(request.checkpoint_dir, tmp_path)
+
+    proc = run_real_script(request, stub_env, checkpoint_every=1)
+
+    assert proc.returncode == 0, proc.stderr
+    assert all(path.exists() for path in kept)
+    own = sorted(p.name for p in request.checkpoint_dir.glob("step-*") if p.name < "step-00000098")
+    assert own == ["step-00000010"]
 
 
 def test_an_existing_checkpoint_is_refused_without_resume(trainer, request_for):
@@ -7393,10 +7786,12 @@ def test_a_checkpoint_directory_without_a_pointer_is_refused_and_left_alone(
     trainer, request_for, partial
 ):
     request = request_for(resume=partial)
+    claim(request.output_dir)
     stray = request.checkpoint_dir / "step-00000002.partial" / "weights.pt"
     stray.parent.mkdir(parents=True)
     stray.write_bytes(b"half")
 
+    record(request.output_dir)
     result = run_tune(request)
 
     check = check_named(result, RESUME_CHECK)
@@ -7408,7 +7803,9 @@ def test_a_checkpoint_directory_without_a_pointer_is_refused_and_left_alone(
 
 def test_an_empty_checkpoint_directory_is_no_checkpoint(trainer, request_for):
     request = request_for()
+    claim(request.output_dir)
     request.checkpoint_dir.mkdir(parents=True)
+    record(request.output_dir)
     assert run_tune(request).ok
 
 
@@ -7417,6 +7814,7 @@ def test_an_unreadable_checkpoint_is_refused(trainer, request_for):
     snapshot = leave_checkpoint(request.checkpoint_dir, 3, {})
     (snapshot / "state.json").write_text("{", encoding="utf-8")
 
+    record(request.output_dir)
     result = run_tune(request)
 
     check = check_named(result, RESUME_CHECK)
@@ -7751,7 +8149,7 @@ def test_the_parent_reports_a_script_refusal_as_a_refusal(trainer, request_for):
     assert not [t for t in result.limitations if RESUME_FLAG in t]
 
 
-def test_the_marker_without_the_refusal_exit_code_is_a_training_failure(trainer, request_for):
+def test_the_marker_without_the_refusal_exit_code_is_not_a_refusal(trainer, request_for):
     from litetune.tune import REFUSED_MARKER
 
     trainer.returncode = 1
@@ -7759,7 +8157,9 @@ def test_the_marker_without_the_refusal_exit_code_is_a_training_failure(trainer,
 
     result = run_tune(request_for())
 
-    assert check_named(result, TRAINING_CHECK).outcome is Outcome.FAILED
+    # Not the checkpoint refusal, and not a fault the script named either.
+    assert RESUME_CHECK not in [c.name for c in result.checks.checks]
+    assert check_named(result, TRAINING_CHECK).outcome is Outcome.UNCHECKED
 
 
 # -- the parent's own reading of a checkpoint ---------------------------------
@@ -7770,6 +8170,7 @@ def test_a_snapshot_with_an_empty_file_is_refused_before_anything_runs(trainer, 
     snapshot = leave_checkpoint(request.checkpoint_dir, 3, {"spec": {}})
     (snapshot / "optimiser.pt").write_bytes(b"")
 
+    record(request.output_dir)
     result = run_tune(request)
 
     check = check_named(result, RESUME_CHECK)
@@ -7783,6 +8184,7 @@ def test_a_manifest_that_is_not_one_is_refused_not_a_crash(trainer, request_for,
     snapshot = leave_checkpoint(request.checkpoint_dir, 3, {})
     (snapshot / "manifest.json").write_text(manifest, encoding="utf-8")
 
+    record(request.output_dir)
     result = run_tune(request)
 
     assert "is not a checkpoint manifest" in check_named(result, RESUME_CHECK).detail
@@ -7797,6 +8199,7 @@ def test_a_pointer_that_leaves_the_directory_is_refused(trainer, request_for, na
     (request.checkpoint_dir / "a" / "b").mkdir(parents=True)
     (request.checkpoint_dir / "LATEST").write_text(name, encoding="utf-8")
 
+    record(request.output_dir)
     result = run_tune(request)
 
     assert "which is not a snapshot" in check_named(result, RESUME_CHECK).detail
@@ -8041,8 +8444,8 @@ def test_mps_memory_samples_continue_across_a_resume(request_for, stub_env, tmp_
         # snapshot is renamed into place and nothing names it.
         ({"LITETUNE_STUB_CRASH_AT_POINTER": "2"}, "step-00000004"),
         # Killed in place of the fourth rename, the second checkpoint's
-        # pointer: written in full, never moved over LATEST.
-        ({"LITETUNE_STUB_CRASH_AT_REPLACE": "4"}, "LATEST.partial"),
+        # pointer: written in full into a new file, never moved over LATEST.
+        ({"LITETUNE_STUB_CRASH_AT_REPLACE": "4"}, ".litetune-*"),
     ],
 )
 def test_a_kill_while_naming_a_checkpoint_leaves_the_one_before_named(
@@ -8059,7 +8462,7 @@ def test_a_kill_while_naming_a_checkpoint_leaves_the_one_before_named(
     assert proc.returncode == 9, proc.stderr
     root = stopped.checkpoint_dir
     assert (root / "LATEST").read_text(encoding="utf-8") == "step-00000002"
-    assert (root / left_over).exists()
+    assert list(root.glob(left_over))
     assert read_checkpoint(root).step == 2
 
     resumed = replace(stopped, resume=True)
@@ -8069,15 +8472,17 @@ def test_a_kill_while_naming_a_checkpoint_leaves_the_one_before_named(
     assert run_metrics(resumed)["epochs"] == run_metrics(whole)["epochs"]
     # And the resumed run kept its own checkpoints over what was left behind.
     assert run_metrics(resumed)["checkpoint_error"] is None
-    assert sorted(p.name for p in root.iterdir()) == ["LATEST", "step-00000010"]
+    # What the kill left is no snapshot of the run's, so it stays.
+    own = sorted(p.name for p in root.iterdir() if not p.name.startswith(".litetune-"))
+    assert own == ["LATEST", "step-00000010"]
 
 
 @pytest.mark.parametrize(
     ("every", "crash_at", "resumed_from"),
     [
         # 2.5 epochs of 40 rows in batches of 8: five steps, five, then
-        # round(0.5 * 5) = 2. Every step kept: killed in step 12, it resumes
-        # after 11, inside the half epoch.
+        # 0.5 * 5 = 2.5 rounded up to 3. Every step kept: killed in step 12, it
+        # resumes after 11, inside the half epoch.
         (1, 12, 11),
         # Every second: killed in step 7, it resumes after 6, in epoch 2.
         (2, 7, 6),
@@ -8090,7 +8495,7 @@ def test_a_fractional_run_resumes_to_the_same_weights(
     whole = request_for(output_dir=tmp_path / "whole", **common)
     proc = run_real_script(whole, stub_env, extra_env=_VARYING_LOSS, checkpoint_every=every)
     assert proc.returncode == 0, proc.stderr
-    assert [e["steps"] for e in run_metrics(whole)["epochs"]] == [5, 5, 2]
+    assert [e["steps"] for e in run_metrics(whole)["epochs"]] == [5, 5, 3]
 
     stopped = request_for(output_dir=tmp_path / "stopped", **common)
     stop_at(stopped, stub_env, crash_at, every)
@@ -8469,3 +8874,770 @@ def test_a_structured_split_with_pictures_is_refused(trainer, request_for, tmp_p
     )
     refused = [c for c in result.checks.checks if c.name == "structured-output rows"]
     assert refused and "'schema' and media" in refused[0].detail
+
+
+# ---------------------------------------------------------------------------
+# The CLI audit of 2026-12-17
+# ---------------------------------------------------------------------------
+
+
+def _strict_json(text: str):
+    """`json.loads` that refuses `NaN` and `Infinity`, which are not JSON (RFC 8259, 6)."""
+
+    def refuse(name):
+        raise ValueError(f"{name} is not JSON")
+
+    return json.loads(text, parse_constant=refuse)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), 0.0, -1.0])
+@pytest.mark.parametrize("name", ["learning_rate", "epochs"])
+def test_a_rate_or_epochs_that_is_not_a_finite_positive_number_is_refused(
+    tmp_path, train_data, name, value
+):
+    with pytest.raises(TuneError, match=name):
+        TuneRequest(
+            model="m",
+            data=train_data,
+            output_dir=tmp_path,
+            prompt_mode=PromptMode.PRERENDERED,
+            **{name: value},
+        )
+
+
+def test_a_loss_that_is_not_finite_stops_the_script_before_it_saves_a_model(request_for, stub_env):
+    request = request_for(epochs=2)
+    proc = run_real_script(
+        request, stub_env, extra_env={"LITETUNE_STUB_LOSS": "nan", "LITETUNE_STUB_LOSS_FROM": "3"}
+    )
+
+    assert proc.returncode != 0
+    assert NON_FINITE_STOP in proc.stderr
+    assert "step 3" in proc.stderr
+    assert not (request.model_dir / "config.json").exists()
+    assert not (request.output_dir / "metrics.json").exists()
+
+
+@pytest.mark.parametrize("loss", [float("nan"), float("inf")])
+def test_a_run_whose_metrics_carry_a_non_finite_loss_fails(trainer, request_for, loss):
+    trainer.epoch_losses = (1.2, loss)
+
+    result = run_tune(request_for())
+
+    training = check_named(result, TRAINING_CHECK)
+    assert training.outcome is Outcome.FAILED
+    assert "not finite" in training.detail
+    assert result.outcome is Outcome.FAILED
+    assert result.model_dir is None
+    assert NOT_VERIFIED not in result.limitations
+
+
+def test_the_report_is_json_even_when_a_number_in_it_is_not_finite(trainer, request_for):
+    trainer.epoch_losses = (float("nan"),)
+    result = run_tune(request_for())
+
+    report = _strict_json(write_report(result).read_text(encoding="utf-8"))
+
+    assert report["metrics"]["epochs"][0]["loss"] == "nan"
+    assert report["metrics"]["final_loss"] == "nan"
+
+
+def test_a_split_that_mixes_conventions_is_refused_with_a_declared_mode_too(
+    trainer, request_for, mixed_train_data, monkeypatch
+):
+    _refuse_provisioning(monkeypatch)
+    for mode in PromptMode:
+        result = run_tune(request_for(prompt_mode=mode, data=mixed_train_data))
+
+        check = check_named(result, PROMPT_MODE_CHECK)
+        assert check.outcome is Outcome.UNCHECKED
+        assert f"{mode.value} was declared" in check.detail
+        # How to fix the data: which rows are which, by line.
+        assert f"{mixed_train_data}:2" in check.detail
+        assert f"{mixed_train_data}:1" in check.detail
+        assert FORCE_PROMPT_MODE_FLAG in check.detail
+    assert trainer.calls == []
+
+
+def test_a_mixed_split_trains_in_a_forced_mode_and_says_it_was_overridden(
+    trainer, request_for, mixed_train_data
+):
+    result = run_tune(
+        request_for(
+            prompt_mode=PromptMode.PRERENDERED, force_prompt_mode=True, data=mixed_train_data
+        )
+    )
+
+    assert result.outcome is Outcome.PASSED
+    assert result.prompt_mode_decision is not None
+    assert result.prompt_mode_decision.source == "overridden"
+
+
+def test_an_undeclared_mixed_split_is_told_to_fix_the_data_not_to_pick_a_mode(
+    trainer, request_for, mixed_train_data
+):
+    result = run_tune(request_for(prompt_mode=None, data=mixed_train_data))
+
+    check = check_named(result, PROMPT_MODE_CHECK)
+    assert check.outcome is Outcome.UNCHECKED
+    assert "--prompt-mode" not in check.detail
+    assert f"{mixed_train_data}:2" in check.detail
+    assert f"{mixed_train_data}:1" in check.detail
+
+
+@pytest.mark.parametrize(
+    ("epochs", "n", "batch", "schedule"),
+    [
+        # 1.5 epochs of one step each: the half epoch is one step, not none.
+        (1.5, 4, 4, [(1, 1.0, 1), (2, 0.5, 1)]),
+        (0.1, 4, 4, [(1, 0.1, 1)]),
+        # 1.1 - 1 is 0.10000000000000009 in floating point: one step of ten, not two.
+        (1.1, 10, 1, [(1, 1.0, 10), (2, 0.1, 1)]),
+        # However small the part, it is a step.
+        (1e-12, 4, 4, [(1, 1e-12, 1)]),
+        (2.5, 40, 8, [(1, 1.0, 5), (2, 1.0, 5), (3, 0.5, 3)]),
+        (2.0, 40, 8, [(1, 1.0, 5), (2, 1.0, 5)]),
+    ],
+)
+def test_a_part_of_an_epoch_is_rounded_up_to_whole_steps(
+    script_namespace, epochs, n, batch, schedule
+):
+    planned = script_namespace["epoch_schedule"](epochs, n, batch)
+    assert [(number, steps) for number, _, steps in planned] == [
+        (number, steps) for number, _, steps in schedule
+    ]
+    assert [portion for _, portion, _ in planned] == pytest.approx(
+        [portion for _, portion, _ in schedule]
+    )
+
+
+def test_the_steps_a_fractional_run_trained_are_recorded(request_for, stub_env):
+    request = request_for(epochs=1.5, batch_size=40)
+    proc = run_real_script(request, stub_env)
+    assert proc.returncode == 0, proc.stderr
+
+    metrics = run_metrics(request)
+    assert [e["steps"] for e in metrics["epochs"]] == [1, 1]
+    assert metrics["steps_trained"] == 2
+    assert metrics["epochs_trained"] == 2.0
+
+
+def test_a_fraction_rounded_up_to_whole_steps_is_said_before_the_run(trainer, request_for):
+    result = run_tune(request_for(epochs=1.5, batch_size=40))
+
+    (said,) = [text for text in result.limitations if "rounded up" in text]
+    assert "2 optimiser step(s)" in said
+    assert "--epochs 1.5" in said
+    training = check_named(result, TRAINING_CHECK)
+    assert training.observed["steps_planned"] == 2
+
+
+def test_a_long_generation_corpus_that_masked_its_prompt_passes(trainer, request_for):
+    # The audit's corpus: 1448 of 1508 tokens are the completions, and every
+    # one of the 60 prompt tokens was masked.
+    trainer.supervised_tokens = 1448
+    trainer.total_tokens = 1508
+
+    result = run_tune(request_for())
+
+    mask = check_named(result, MASKING_CHECK)
+    assert mask.outcome is Outcome.PASSED
+    assert mask.observed["prompt_tokens"] == 60
+    assert mask.observed["masked_tokens"] == 60
+
+
+@pytest.mark.parametrize("masked", [0, 100, 325])
+def test_a_prompt_masked_only_in_part_fails(trainer, request_for, masked):
+    # The tool-call shape the threshold was written for: ~330 prompt tokens,
+    # ~24 completion tokens. Unmasked, or masked in part, it fails.
+    trainer.masked_tokens = masked
+
+    result = run_tune(request_for())
+
+    mask = check_named(result, MASKING_CHECK)
+    assert mask.outcome is Outcome.FAILED
+    assert f"{masked} of 326 prompt tokens" in mask.detail
+    assert "0.0625" in mask.detail and "0.5625" in mask.detail
+
+
+def test_the_script_counts_the_masked_tokens_from_the_labels(request_for, stub_env, tmp_path):
+    request = request_for()
+    proc = run_real_script(request, stub_env)
+    assert proc.returncode == 0, proc.stderr
+
+    metrics = run_metrics(request)
+    assert metrics["prompt_tokens"] == metrics["total_tokens"] - metrics["supervised_tokens"]
+    assert metrics["masked_tokens"] == metrics["prompt_tokens"]
+
+    # The measured failure: labels that are the input ids. The counts the
+    # script reports catch it, and the check fails the run.
+    masking = "labels = [IGNORE_INDEX] * len(prompt_ids) + list(completion_ids)"
+    assert _TRAIN_SCRIPT.count(masking) == 1
+    unmasked = request_for(output_dir=tmp_path / "unmasked")
+    proc = run_real_script(
+        unmasked, stub_env, script_source=_TRAIN_SCRIPT.replace(masking, "labels = list(input_ids)")
+    )
+    assert proc.returncode == 0, proc.stderr
+    metrics = run_metrics(unmasked)
+    assert metrics["masked_tokens"] == 0 < metrics["prompt_tokens"]
+    check = masking_check(TrainingMetrics.from_dict(metrics), "unused")
+    assert check.outcome is Outcome.FAILED
+
+
+@pytest.mark.parametrize("left", ["model", "adapter", "metrics.json"])
+def test_an_output_dir_holding_another_runs_outputs_is_refused(
+    trainer, request_for, monkeypatch, left
+):
+    _refuse_provisioning(monkeypatch)
+    request = request_for(method="lora")
+    claim(request.output_dir)
+    target = request.output_dir / left
+    if left.endswith(".json"):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("{}", encoding="utf-8")
+    else:
+        target.mkdir(parents=True)
+        (target / "config.json").write_text("{}", encoding="utf-8")
+
+    result = run_tune(request)
+
+    # Not attempted, which says nothing about the model: could not check.
+    assert result.outcome is Outcome.UNCHECKED
+    refused = check_named(result, OUTPUT_DIR_CHECK)
+    assert str(target) in refused.detail
+    assert "--output-dir" in refused.detail
+    assert trainer.calls == []
+    assert (target if left.endswith(".json") else target / "config.json").read_text() == "{}"
+
+
+def test_a_resume_replaces_a_model_the_record_vouches_for(trainer, request_for):
+    # The stopped attempt left files in model/ (forced here: the script saves
+    # only as it finishes), and its parent recorded them as it ended.
+    trainer.returncode = -9
+    trainer.write_model = True
+    trainer.checkpoint_step = 3
+    stopped = run_tune(request_for())
+    assert stopped.outcome is Outcome.UNCHECKED
+    assert (stopped.request.model_dir / "config.json").is_file()
+    trainer.returncode = 0
+
+    resumed = run_tune(request_for(resume=True))
+
+    assert resumed.ok
+    assert any("replaced the outputs an earlier run recorded" in t for t in resumed.limitations)
+
+
+def test_a_local_base_whose_family_cannot_be_told_says_how_to_record_it(
+    trainer, request_for, tmp_path
+):
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "config.json").write_text(
+        json.dumps({"model_type": "gemma3_text", "architectures": ["Gemma3ForCausalLM"]}),
+        encoding="utf-8",
+    )
+
+    result = run_tune(request_for(model=str(base)))
+
+    (said,) = [text for text in result.limitations if "--base-model" in text]
+    assert "convert" in said
+    assert str(base) in said
+    # What convert will see: the run's record names the directory, and its
+    # config the shared model type.
+    model = result.request.model_dir
+    (model / "litetune.json").write_text(json.dumps({"base_model": str(base)}), encoding="utf-8")
+    (model / "config.json").write_text((base / "config.json").read_text(), encoding="utf-8")
+    assert identify(str(model)).config_only
+
+    # A directory whose path names the model is one convert can name too.
+    named_base = tmp_path / "gemma-3-270m-it"
+    named_base.mkdir()
+    (named_base / "config.json").write_text((base / "config.json").read_text(), encoding="utf-8")
+    named = run_tune(request_for(model=str(named_base), output_dir=tmp_path / "named"))
+    assert not [text for text in named.limitations if "--base-model" in text]
+
+
+def test_a_run_that_trained_nothing_does_not_say_training_completed(trainer, request_for, tmp_path):
+    result = run_tune(request_for(data=tmp_path / "missing.jsonl"))
+
+    assert NOT_VERIFIED not in result.limitations
+    assert result.as_dict()["unverified_reason"] != NOT_VERIFIED
+    assert "training completed" not in json.dumps(result.as_dict())
+
+
+def test_a_run_that_trained_still_says_it_was_not_verified(trainer, request_for):
+    result = run_tune(request_for())
+
+    assert result.ok
+    assert NOT_VERIFIED in result.limitations
+    assert result.as_dict()["unverified_reason"] == NOT_VERIFIED
+
+
+@pytest.mark.parametrize("prompt", [12345, None, ["a"], {"text": "a"}])
+def test_a_prompt_that_is_not_text_is_refused_naming_its_line(
+    trainer, request_for, tmp_path, monkeypatch, prompt
+):
+    _refuse_provisioning(monkeypatch)
+    data = tmp_path / "rows.jsonl"
+    data.write_text(
+        json.dumps({"prompt": "plain text", "completion": "a"})
+        + "\n"
+        + json.dumps({"prompt": prompt, "completion": "b"})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = run_tune(request_for(data=data, prompt_mode=None))
+
+    refused = check_named(result, PROMPT_MODE_CHECK)
+    # A request litetune refused to run: could not check, exit 4.
+    assert refused.outcome is Outcome.UNCHECKED
+    assert f"{data}:2" in refused.detail
+    assert "not a string" in refused.detail
+    assert trainer.calls == []
+
+
+def test_a_run_stopped_by_a_loss_that_is_not_finite_is_not_told_to_resume(trainer, request_for):
+    trainer.returncode = 1
+    trainer.stderr = (
+        f"ValueError: the training loss is nan at step 4 of 5 (epoch 1): {NON_FINITE_STOP}"
+    )
+    trainer.write_model = False
+    trainer.write_metrics = False
+    trainer.checkpoint_step = 3
+
+    result = run_tune(request_for())
+
+    (said,) = [t for t in result.limitations if "is kept in" in t]
+    assert "lower --learning-rate" in said
+    assert "to continue from it" not in said
+
+
+@pytest.mark.parametrize("filled", [False, True])
+def test_a_linked_model_directory_is_refused_and_nothing_is_removed_through_it(
+    trainer, request_for, tmp_path, filled
+):
+    elsewhere = tmp_path / "other-disk"
+    elsewhere.mkdir()
+    if filled:
+        (elsewhere / "theirs.bin").write_bytes(b"x")
+    claim(tmp_path / "tuned")
+    link = tmp_path / "tuned" / "model"
+    link.symlink_to(elsewhere, target_is_directory=True)
+    trainer.returncode = -9
+    trainer.checkpoint_step = 3
+
+    for resume in (False, True):
+        result = run_tune(request_for(resume=resume))
+        assert result.outcome is Outcome.UNCHECKED
+        assert link.is_symlink()
+        assert sorted(p.name for p in elsewhere.iterdir()) == (["theirs.bin"] if filled else [])
+    assert _training_calls(trainer) == []
+
+
+def _rows_file(path: Path, prompts: list[str]) -> Path:
+    path.write_text(
+        "".join(json.dumps({"prompt": p, "completion": "x"}) + "\n" for p in prompts),
+        encoding="utf-8",
+    )
+    return path
+
+
+@pytest.mark.parametrize("declared", [None, PromptMode.RUNTIME_RENDERED])
+def test_one_rendered_prompt_among_nine_bare_ones_is_refused(
+    trainer, request_for, tmp_path, monkeypatch, declared
+):
+    # 10% rendered: inside verify's bare band, and still twice-wrapped in training.
+    _refuse_provisioning(monkeypatch)
+    data = _rows_file(tmp_path / "rows.jsonl", [f"plain {i}" for i in range(9)] + [_rendered("x")])
+
+    result = run_tune(request_for(data=data, prompt_mode=declared))
+
+    check = check_named(result, PROMPT_MODE_CHECK)
+    assert check.outcome is Outcome.UNCHECKED
+    assert f"{data}:10" in check.detail
+    assert f"{data}:1." in check.detail
+    assert trainer.calls == []
+
+
+def test_one_bare_prompt_among_nineteen_rendered_ones_is_refused(
+    trainer, request_for, tmp_path, monkeypatch
+):
+    _refuse_provisioning(monkeypatch)
+    data = _rows_file(tmp_path / "rows.jsonl", [_rendered(f"x{i}") for i in range(19)] + ["bare"])
+
+    result = run_tune(request_for(data=data, prompt_mode=None))
+
+    assert check_named(result, PROMPT_MODE_CHECK).outcome is Outcome.UNCHECKED
+    assert f"{data}:20" in check_named(result, PROMPT_MODE_CHECK).detail
+
+
+def test_a_bare_prompt_that_mentions_a_turn_marker_trains_runtime_rendered(
+    trainer, request_for, tmp_path
+):
+    data = _rows_file(
+        tmp_path / "rows.jsonl",
+        [f"what does <|start_of_role|> mean in row {i}" for i in range(4)],
+    )
+
+    result = run_tune(request_for(data=data, prompt_mode=None))
+
+    assert result.prompt_mode is PromptMode.RUNTIME_RENDERED
+
+
+def test_a_run_stopped_by_its_loss_ends_failed_not_could_not_check(trainer, request_for):
+    trainer.returncode = 1
+    trainer.stderr = (
+        f"{RUN_REFUSED_MARKER}the training loss is nan at step 2 of 5 (epoch 1): {NON_FINITE_STOP}"
+    )
+    trainer.write_metrics = False
+    # Stopped at step 2, before the first snapshot: no checkpoint to resume, so
+    # the masking question has nothing to be about (a kept checkpoint keeps it).
+    trainer.checkpoint_step = None
+
+    result = run_tune(request_for())
+
+    assert result.outcome is Outcome.FAILED
+    assert OUTCOME_EXIT_CODES[result.outcome] == 1
+    assert MASKING_CHECK not in [c.name for c in result.checks.checks]
+
+
+@pytest.mark.parametrize("where", ["model", "model/base", "adapter"])
+def test_a_base_inside_the_output_directory_is_refused_without_asking_to_remove_it(
+    trainer, request_for, tmp_path, monkeypatch, where
+):
+    _refuse_provisioning(monkeypatch)
+    out = tmp_path / "out"
+    base = out / where
+    base.mkdir(parents=True)
+    (base / "config.json").write_text("{}", encoding="utf-8")
+
+    result = run_tune(request_for(model=str(base), output_dir=out))
+
+    refused = check_named(result, OUTPUT_DIR_CHECK)
+    assert refused.outcome is Outcome.UNCHECKED
+    assert "write over the base" in refused.detail
+    assert "move them" not in refused.detail and "remove" not in refused.detail
+    assert (base / "config.json").read_text() == "{}"
+    assert trainer.calls == []
+
+
+# Every name a run writes under its output directory.
+_WRITTEN = (
+    "model",
+    "adapter",
+    "checkpoint",
+    "checkpoint/LATEST",
+    "checkpoint/step-00000005",
+    "train_script.py",
+    "train_config.json",
+    "progress.jsonl",
+    "metrics.json",
+    "tune.json",
+    OWNER_MARKER,
+)
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+@pytest.mark.parametrize("kind", planting.KINDS)
+@pytest.mark.parametrize("name", _WRITTEN)
+def test_nothing_planted_in_the_output_directory_is_written_through_or_deleted(
+    trainer, request_for, tmp_path, name, kind, claimed
+):
+    outside = tmp_path / "outside"
+    (outside / "dir").mkdir(parents=True)
+    (outside / "file.txt").write_text("outside", encoding="utf-8")
+    (outside / "dir" / "inside.txt").write_text("outside", encoding="utf-8")
+    before = planting.tree(outside)
+    out = tmp_path / "tuned"
+    if claimed and name != OWNER_MARKER:
+        claim(out)
+    planting.plant(out / name, kind, outside)
+    planted = out / name
+    request = request_for(output_dir=out)
+
+    code = main(
+        [
+            "tune",
+            "--model",
+            request.model,
+            "--data",
+            str(request.data),
+            "--output-dir",
+            str(out),
+            "--prompt-mode",
+            "prerendered",
+        ]
+    )
+
+    assert planting.tree(outside) == before
+    assert os.path.lexists(planted), "a planted entry was deleted"
+    if kind.startswith("link"):
+        assert planted.is_symlink()
+    if kind == "dir":
+        assert (planted / "theirs.txt").read_text(encoding="utf-8") == "theirs"
+    # Not litetune's directory, or an entry its record does not list: nothing
+    # runs, and nothing is written into it.
+    assert code == 4
+    assert trainer.configs == []
+    if not claimed:
+        assert not (out / OWNER_MARKER).exists() or name == OWNER_MARKER
+
+
+def test_the_script_reads_a_row_holding_a_line_separator_whole(request_for, stub_env, tmp_path):
+    # JSON allows U+2028, U+2029 and U+0085 raw inside a string, and a row ends
+    # at a line feed only: splitlines() cut such a row in two after the
+    # environment was provisioned.
+    data = tmp_path / "separators.jsonl"
+    data.write_text(
+        "".join(
+            json.dumps({"prompt": _rendered(f"x{sep}y {i}"), "completion": "z"}, ensure_ascii=False)
+            + "\n"
+            for i, sep in enumerate((" ", " ", "\u0085"))
+        ),
+        encoding="utf-8",
+    )
+    request = request_for(data=data)
+
+    proc = run_real_script(request, stub_env)
+
+    assert proc.returncode == 0, proc.stderr
+    assert run_metrics(request)["n_examples"] == 3
+
+
+def test_the_script_does_not_end_a_row_at_a_bare_carriage_return(request_for, stub_env, tmp_path):
+    row = json.dumps({"prompt": _rendered("x"), "completion": "z"})
+    data = tmp_path / "cr.jsonl"
+    data.write_bytes((row + "\r" + row + "\n").encode("utf-8"))
+
+    proc = run_real_script(request_for(data=data), stub_env)
+
+    assert proc.returncode != 0
+    assert "JSONDecodeError" in proc.stderr
+
+
+def test_a_marker_that_is_a_link_is_not_litetunes(trainer, request_for, tmp_path):
+    real = tmp_path / "real-marker"
+    real.write_text(json.dumps({"run_id": "x"}), encoding="utf-8")
+    out = tmp_path / "tuned"
+    out.mkdir()
+    (out / OWNER_MARKER).symlink_to(real)
+
+    result = run_tune(request_for(output_dir=out))
+
+    assert "is not a file litetune wrote" in check_named(result, OUTPUT_DIR_CHECK).detail
+    assert trainer.calls == []
+
+
+def test_a_resume_into_a_directory_litetune_did_not_mark_is_refused_as_such(
+    trainer, request_for, tmp_path
+):
+    out = tmp_path / "tuned"
+    (out / "checkpoint").mkdir(parents=True)
+
+    result = run_tune(request_for(output_dir=out, resume=True))
+
+    assert "continues a run in the output directory it claimed" in (
+        check_named(result, OUTPUT_DIR_CHECK).detail
+    )
+
+
+def test_a_refused_directory_gets_no_report_and_the_refusal_is_printed(
+    trainer, request_for, tmp_path, capsys
+):
+    out = tmp_path / "tuned"
+    out.mkdir()
+    (out / "notes.txt").write_text("theirs", encoding="utf-8")
+    request = request_for(output_dir=out)
+
+    code = main(
+        [
+            "tune",
+            "--model",
+            request.model,
+            "--data",
+            str(request.data),
+            "--output-dir",
+            str(out),
+            "--prompt-mode",
+            "prerendered",
+        ]
+    )
+
+    assert code == 4
+    assert sorted(p.name for p in out.iterdir()) == ["notes.txt"]
+    assert "output directory" in capsys.readouterr().out
+    result = run_tune(request)
+    with pytest.raises(OSError, match="is not this run's"):
+        write_report(result)
+
+
+def test_a_recorded_file_that_changed_since_is_refused(trainer, request_for, tmp_path):
+    out = tmp_path / "tuned"
+    first = run_tune(request_for(output_dir=out, data=tmp_path / "missing.jsonl"))
+    assert first.run_id is not None
+    write_report(first)
+    report = out / "tune.json"
+    recorded = json.loads((out / OWNER_MARKER).read_text())["files"]["tune.json"]
+    assert recorded == hashlib.sha256(report.read_bytes()).hexdigest()
+
+    # Unchanged: a later run may write over it.
+    assert run_tune(request_for(output_dir=out)).ok
+    write_report(run_tune(request_for(output_dir=tmp_path / "other")))
+    (out / "train_config.json").write_text("{}", encoding="utf-8")
+    second = run_tune(request_for(output_dir=out, resume=True))
+
+    refused = check_named(second, OUTPUT_DIR_CHECK)
+    assert str(out / "train_config.json") in refused.detail
+    assert (out / "train_config.json").read_text() == "{}"
+
+
+def test_a_recorded_file_replaced_by_a_link_to_the_same_bytes_is_refused(
+    trainer, request_for, tmp_path
+):
+    out = tmp_path / "tuned"
+    write_report(run_tune(request_for(output_dir=out, data=tmp_path / "missing.jsonl")))
+    copy = tmp_path / "same.json"
+    copy.write_bytes((out / "tune.json").read_bytes())
+    (out / "tune.json").unlink()
+    (out / "tune.json").symlink_to(copy)
+
+    result = run_tune(request_for(output_dir=out))
+
+    assert str(out / "tune.json") in check_named(result, OUTPUT_DIR_CHECK).detail
+
+
+def test_an_empty_directory_the_record_does_not_list_is_refused(trainer, request_for, tmp_path):
+    out = tmp_path / "tuned"
+    write_report(run_tune(request_for(output_dir=out, data=tmp_path / "missing.jsonl")))
+    (out / "checkpoint").mkdir()
+
+    result = run_tune(request_for(output_dir=out))
+
+    assert str(out / "checkpoint") in check_named(result, OUTPUT_DIR_CHECK).detail
+    assert (out / "checkpoint").is_dir()
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "../outside/file.txt",
+        "/etc/hosts",
+        "model/../../x",
+        "./tune.json",
+        "model//x",
+        "model/./x",
+        "elsewhere.txt",
+        "",
+        ".litetune-tune-run",
+        "model\\x",
+    ],
+)
+def test_a_record_with_a_key_no_run_could_write_is_unreadable_and_refuses_the_run(
+    trainer, request_for, tmp_path, key
+):
+    out = tmp_path / "tuned"
+    out.mkdir()
+    (out / OWNER_MARKER).write_text(
+        json.dumps({"run_id": "x", "dirs": [], "files": {key: "sha256:0"}}), encoding="utf-8"
+    )
+
+    result = run_tune(request_for(output_dir=out))
+
+    assert "could not be read" in check_named(result, OUTPUT_DIR_CHECK).detail
+    assert trainer.calls == []
+
+
+class _ParentKilled(BaseException):
+    """The parent process ending while its script trains: a kill, a power cut."""
+
+
+def test_a_run_whose_parent_was_killed_after_a_snapshot_resumes(trainer, request_for, monkeypatch):
+    def kill_the_parent_after_a_snapshot(stage, args, timeout=3600, **kwargs):
+        if FakeTrainer.is_probe(args):
+            return trainer.probe_result(args)
+        trainer._train(args)
+        raise _ParentKilled
+
+    # The script writes its metrics as it finishes, so a run stopped mid-way has none.
+    trainer.returncode = -9
+    trainer.write_metrics = False
+    trainer.checkpoint_step = 3
+    monkeypatch.setattr(envs.StageEnv, "run", kill_the_parent_after_a_snapshot)
+    with pytest.raises(_ParentKilled):
+        run_tune(request_for())
+    request = request_for()
+    marker = json.loads((request.output_dir / OWNER_MARKER).read_text(encoding="utf-8"))
+    assert not any(
+        key.startswith("checkpoint") for key in [*marker["files"], *marker.get("dirs", [])]
+    )
+    monkeypatch.setattr(envs.StageEnv, "run", trainer)
+    trainer.returncode = 0
+    trainer.write_metrics = True
+
+    resumed = run_tune(request_for(resume=True))
+
+    assert resumed.ok, [c.detail for c in resumed.checks.checks if c.outcome is not Outcome.PASSED]
+    assert check_named(resumed, RESUME_CHECK).outcome is Outcome.PASSED
+
+
+def test_a_completed_run_is_run_again_in_its_own_directory(trainer, request_for):
+    first = run_tune(request_for())
+    assert first.ok
+    write_report(first)
+
+    again = run_tune(request_for())
+
+    assert again.ok
+    assert again.run_id == first.run_id
+    assert any("replaced the outputs an earlier run recorded" in t for t in again.limitations)
+
+
+def test_a_report_path_is_written_through_owned_wherever_it_points(trainer, request_for, tmp_path):
+    out = tmp_path / "tuned"
+    out.mkdir()
+    (out / "notes.txt").write_text("theirs", encoding="utf-8")
+    refused = run_tune(request_for(output_dir=out))
+    assert refused.run_id is None
+
+    # Inside an output directory the run did not claim: not written there.
+    with pytest.raises(OSError, match="is not this run's"):
+        write_report(refused, out / "elsewhere.json")
+    assert sorted(p.name for p in out.iterdir()) == ["notes.txt"]
+
+    # Outside it: never through a link at the path.
+    target = tmp_path / "theirs.json"
+    target.write_text("theirs", encoding="utf-8")
+    (tmp_path / "report.json").symlink_to(target)
+    with pytest.raises(OSError, match="symlink"):
+        write_report(refused, tmp_path / "report.json")
+    assert target.read_text(encoding="utf-8") == "theirs"
+
+    written = write_report(refused, tmp_path / "reports" / "tune.json")
+    assert json.loads(written.read_text(encoding="utf-8"))["run_id"] is None
+
+
+def test_a_resume_after_a_killed_parent_still_refuses_a_snapshot_not_of_its_run(
+    trainer, request_for, monkeypatch
+):
+    def kill_the_parent_after_a_snapshot(stage, args, timeout=3600, **kwargs):
+        if FakeTrainer.is_probe(args):
+            return trainer.probe_result(args)
+        trainer._train(args)
+        raise _ParentKilled
+
+    trainer.returncode = -9
+    trainer.write_metrics = False
+    trainer.checkpoint_step = 3
+    monkeypatch.setattr(envs.StageEnv, "run", kill_the_parent_after_a_snapshot)
+    with pytest.raises(_ParentKilled):
+        run_tune(request_for())
+    # Empty: named as a snapshot, and no snapshot of this run.
+    foreign = request_for().checkpoint_dir / "step-00000099"
+    foreign.mkdir()
+    monkeypatch.setattr(envs.StageEnv, "run", trainer)
+
+    resumed = run_tune(request_for(resume=True))
+
+    assert str(foreign) in check_named(resumed, OUTPUT_DIR_CHECK).detail
+    assert foreign.is_dir()

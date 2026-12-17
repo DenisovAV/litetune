@@ -256,7 +256,9 @@ def load_split(
     """
     text = path.read_text(encoding="utf-8")
     examples: list[Example] = []
-    for lineno, line in enumerate(text.splitlines(), start=1):
+    # Rows end at `\n` alone, as `prepare` reads them: `str.splitlines()` also
+    # ends one at U+2028, U+2029 and U+0085, which JSON allows raw in a string.
+    for lineno, line in enumerate(text.split("\n"), start=1):
         if not line.strip():
             continue
         try:

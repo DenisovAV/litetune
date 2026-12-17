@@ -75,8 +75,8 @@ reused in silence. Either way the run records what it got: `device` and
 
 ### Python versions
 
-Python 3.13 runs `bundle`, and `prepare` without `--tokenizer`, everywhere;
-`tune`, and `prepare --tokenizer`, on Linux x86_64 only; and `convert litertlm` and
+Python 3.13 runs `bundle`, and `prepare` without `--tokenizer` or `--base-model`, everywhere;
+`tune`, and `prepare` with either, on Linux x86_64 only; and `convert litertlm` and
 `verify` of a `.litertlm` nowhere. Each stage builds its environment from the interpreter you
 launched: `torch==2.5.1` publishes its one cp313 wheel for manylinux x86_64,
 and `numpy==2.0.2`, pinned for `convert litertlm` and `verify` of a `.litertlm`, publishes
@@ -109,7 +109,8 @@ section in the export environment. Measured on macOS:
 | `verify` of a `.litertlm` | the runtime (`litert-lm`, `numpy`) for the candidate, and `tune`'s environment for the float reference | **~740 MB** for the two |
 | `tune` | `torch`, `transformers`, `peft` | 588 MB |
 | `convert litertlm` | the `litert-torch` export toolchain | **1.6 GB** |
-| `prepare`, and `bundle` of any other model | nothing | — |
+| `prepare` with `--tokenizer`, or with `--base-model` of a language model, whose tokenizer it then counts with | `tune`'s environment | as for `tune` |
+| `prepare` without either, and `bundle` of any other model | nothing | — |
 | `bundle` of a decision model or a LoRA file | the export environment | as for `convert litertlm` |
 | `towers` | the runtime environment alone, the candidate's half of `verify`'s | part of `verify`'s |
 | `convert onnx` | onnxruntime-genai and the builder's toolchain (`torch`, `transformers`, `onnx`) | not measured |
@@ -199,6 +200,13 @@ twin, EmbeddingGemma 2's engines, text and tool generation, and the rendering
 check. The manifest records the threads used, the threads asked for and why,
 and says so in its limitations; what one thread changes in generated text was
 not measured. Off such a CPU nothing changes.
+
+A robot policy's `verify` uses the CPU in two ways. Its offline comparison is one process that
+runs torch's float policy and then the export on each chunk, and without `--threads` each of
+them gets four threads (fewer on a machine with fewer CPUs): given every CPU, the export's
+runtime ran that part slower, not faster. The closed loop shares every CPU of the machine among
+its simulator processes. `--threads` sets both counts. The manifest's `threads` records what
+each half was given, and `offline.threads` what each side of the offline comparison ran with.
 
 Which runtime and toolchain every release pinned, from 0.1.0 on, and which release
 to install to reproduce a published number, are in MEASUREMENTS.md under
@@ -361,7 +369,29 @@ checkpoint whose run differs in anything that decides training (model and what
 it resolved to, revision, method, device, dtype, hyperparameters, prompt mode,
 declarations or decision, split, litetune version, training script), and names
 each difference; without `--resume`, a checkpoint in the output directory is
-refused rather than overwritten. A finished run removes it. When a run on `mps`
+refused rather than overwritten. A run again into the same output directory
+replaces what the earlier run recorded there (below) -- its `model/`,
+`adapter/` and `metrics.json` -- and so does a `--resume`. A `--resume` after
+the parent process itself was killed also accepts the checkpoint snapshots of
+the same run that the record does not list yet: complete, no links, and naming
+the run in their manifest. A finished run removes its own snapshots from the
+checkpoint directory, and the directory if that empties it.
+
+`tune` writes only into an `--output-dir` that is new or empty, or one an earlier
+`tune` wrote into, which it marks with a `.litetune-tune-run` file naming a run
+id and listing every directory and file it wrote, each file with its sha256.
+Anything else is refused before anything runs, exit 4, naming what is there: a
+file or directory the list does not hold, a file changed since, or a symlink. A
+`--resume` needs the mark and a checkpoint of the same run id. It writes
+and removes nothing through a symlink under the output directory: a link under a
+name it writes is refused, and every file it writes is a new one renamed into
+place. This holds on every `tune` path: the LLM one, EmbeddingGemma 2 and the
+robot policies. It guards against mistakes and unrelated files -- the wrong
+`--output-dir`, a reused directory, a file or link put beside a run's outputs.
+It does not guard against another process writing into the directory while a
+run goes, nor against a record edited by hand: each write and removal is
+checked again right before it is made, and nothing closes the gap between the
+two. When a run on `mps`
 runs out of memory and starts again on the CPU, the checkpoints the `mps`
 attempt wrote go with the rest of what it wrote; a checkpoint the CPU run then
 leaves is continued with `LITETUNE_DEVICE=cpu` and `--resume`, in the dtype and
@@ -378,7 +408,7 @@ EmbeddingGemma 2 runs keep no checkpoint and refuse `--resume`.
 
 | Flag | Why it matters |
 |---|---|
-| `--prompt-mode` | Optional, never defaulted. `prerendered` means the prompt already carries its control tokens — your app renders the tool declarations into it — and the runtime must not template it again; `runtime_rendered` means the prompt is bare text and the runtime applies the model's chat template. Without the flag `tune` reads the mode off the training prompts (control tokens in at least 90% of them: `prerendered`; in at most 10%: `runtime_rendered`) and refuses a split in between. A declared mode the prompts contradict is refused unless you add `--force-prompt-mode`. `tune` records the mode beside the checkpoint; `verify` reads it through `--reference` and `bundle` through `--train-metrics`, and each refuses a different value — the wrong mode produces a fluent wrong answer, not an error. |
+| `--prompt-mode` | Optional, never defaulted. `prerendered` means the prompt already carries its control tokens — your app renders the tool declarations into it — and the runtime must not template it again; `runtime_rendered` means the prompt is bare text and the runtime applies the model's chat template. Without the flag `tune` reads the mode off the training prompts (a turn opened as the model's chat template writes it — the marker at the start of the prompt or of a line, then a role and the template's separator, such as `<|im_start|>user` and a newline — in every prompt: `prerendered`; in none: `runtime_rendered`) and refuses a split with both, naming a row of each. A declared mode that any prompt contradicts is refused unless you add `--force-prompt-mode`. `verify`, which measures rather than trains, still reads a split by its share: at least 90% `prerendered`, at most 10% `runtime_rendered`. `tune` records the mode beside the checkpoint; `verify` reads it through `--reference` and `bundle` through `--train-metrics`, and each refuses a different value — the wrong mode produces a fluent wrong answer, not an error. |
 | `--adapter` | For a LoRA run, pass `<tune output>/adapter`, from outside `--output-dir`. Without it the bundle carries only the merged weights. |
 | `--dtype` | Training precision for `tune`. Default `bfloat16`, except on `mps`, where it is `float32`, the dtype the float reference loads at; pass `--dtype bfloat16` to train in it there. Only the float32 default has had a guarded MPS training run, reported in #63, and neither dtype has an MPS model-quality result. The report's `request` records what you passed (`dtype_declared`), what the run trained in (`dtype`) and why (`dtype_source`); a run that stopped before its device was known, or was refused on `mps`, records `dtype: null` and an `undecided` source. On the one CPU measured, bfloat16 matmuls ran single-threaded, and `--dtype float32` trains on every core instead of one. It is not a mismatch with the rest of the pipeline — export passes no dtype at all, and the float reference always loads at float32 whatever this flag says. What it changes is comparability with a particular published run: [MEASUREMENTS.md](../MEASUREMENTS.md) records the banking77 runs' dtype — bfloat16, trained on a GPU where this flag's reason does not apply — and says nothing about the headline table's, so the report records yours. |
 | `--micro-batch-size` | Examples in one training forward. `--batch-size` remains the optimiser batch: losses are weighted by their number of supervised tokens, gradients accumulate across its microbatches, and the optimiser still steps once per effective batch. The default is 1 on MPS to bound unified-memory use and the full `--batch-size` on CPU and CUDA, preserving their previous path. |
@@ -400,6 +430,15 @@ why there are five and not two.
 | **3** | nothing established: no labelled data, a difference that cannot be attributed, or for a robot policy no task-success result (no closed loop on this host or dataset, or a reference at the floor) | — | carried in |
 | **4** | could not check — a harness fault (a float twin that disagrees with the reference among them; a constrained run with a reply that is not a JSON value the schema accepts, since LiteRT-LM 0.20 reports no finish reason and a reply cut short cannot be told apart from one the constraint did not hold), a bad command line, or a refused request | same | same |
 
+**A failure outranks a check that could not run.** Every stage that reports
+checks (`prepare`, `tune`, `convert`, `bundle --lora-file`) exits 1 when one check
+failed and another could not run: what was measured is the answer.
+
+`tune` reads a training run that exited non-zero as failed only when its
+training script named a fault of the run's data or settings (a row over
+`--max-seq-length`, an empty split, a schedule with no steps); any other ending
+is 4, unless another check measured a failure (a loss that was not masked, say).
+
 **4 is not a failure of the model.** It means no answer could be obtained: a
 missing shared library, a malformed input, a killed process, an int4 GPTQ step
 `convert litertlm` could not finish (that recipe exports nothing; the others export
@@ -409,7 +448,12 @@ measurement, and a typo should not produce one.
 
 `bundle` carries a verdict rather than producing one, so it returns whatever
 `--status` or `--verify-manifest` gave it, or 4 when it could not assemble the
-bundle. With neither it returns 2: bundling re-measures nothing.
+bundle. With neither it returns 2: bundling re-measures nothing. Beside a manifest,
+`--status` may repeat verify's status or record a worse one, never a better one, and
+`bundle` refuses, with 4 and before writing anything, a `--model` that is not the file
+(or ONNX folder) the manifest measured, a manifest that records no digest of it, or an
+`--output-dir` holding, at a name it writes, anything its own record does not name with those
+bytes.
 
 `towers` measures nothing either: it exits 0 when it wrote the new bundle and 4
 when it refused or could not, or when it wrote the bundle but could not deliver

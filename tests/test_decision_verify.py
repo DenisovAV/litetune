@@ -1760,8 +1760,12 @@ def test_run_verify_measures_a_decision_checkpoint_by_option_scoring(split, tmp_
     assert "text 0 about" not in json.dumps(manifest)
 
 
-def _verify_decision_through_run_verify(s, tmp_path, monkeypatch, **kwargs):
-    from litetune import envs
+def _verify_decision_through_run_verify(s, tmp_path, monkeypatch, source=None, **kwargs):
+    """`source`: None writes no source.json beside the file; "checkpoint" one naming the
+    reference folder; any other string one naming that Hub id."""
+    import hashlib
+
+    from litetune import envs, litertlm_source
     from litetune.verify import VerifyRequest, run_verify
 
     checkpoint = tmp_path / "checkpoint"
@@ -1770,6 +1774,11 @@ def _verify_decision_through_run_verify(s, tmp_path, monkeypatch, **kwargs):
     (checkpoint / "config.json").write_text('{"model_type": "gemma3_text"}', encoding="utf-8")
     model = tmp_path / "model.litertlm"
     model.write_bytes(b"bundle")
+    if source is not None:
+        named = str(checkpoint) if source == "checkpoint" else source
+        litertlm_source.write(
+            model, hashlib.sha256(b"bundle").hexdigest(), litertlm_source.describe(named)
+        )
     fake = FakeScoringEnv("any")
     monkeypatch.setattr(
         envs.StageEnv, "run", lambda self, argv, timeout=None, env=None: fake.run(argv, timeout)
@@ -4552,3 +4561,63 @@ def test_a_refused_scorer_on_a_decision_run_stays_on_record(split, tmp_path, mon
     assert result.status.value == "failed_harness"
     scorer = result.manifest["scorer"]
     assert (scorer["chosen_by"], scorer["asked"]) == (BY_KIND, "exact-text")
+
+
+def test_a_row_holding_a_line_separator_in_its_state_is_one_row(tmp_path):
+    # JSON allows U+2028, U+2029 and U+0085 raw inside a string; a row ends at
+    # a line feed only.
+    from litetune.decision_verify import read_decision_rows
+    from litetune.decisions import Decision, Option
+
+    decision = Decision("choice", "Which emotion?", tuple(Option(o) for o in OPTIONS), "none")
+    path = tmp_path / "heldout.jsonl"
+    states = ["a b", "c d", "e\u0085f"]
+    path.write_text(
+        "".join(
+            json.dumps({"prompt": decision.render(s), "target": "none"}, ensure_ascii=False) + "\n"
+            for s in states
+        ),
+        encoding="utf-8",
+    )
+
+    rows = read_decision_rows(path, decision)
+
+    assert rows.prompts == tuple(decision.render(s) for s in states)
+
+
+def test_a_bare_carriage_return_between_rows_is_named(tmp_path):
+    from litetune.decision_verify import DecisionRowsError, read_decision_rows
+    from litetune.decisions import Decision, Option
+
+    decision = Decision("choice", "Which emotion?", tuple(Option(o) for o in OPTIONS), "none")
+    path = tmp_path / "heldout.jsonl"
+    row = json.dumps({"prompt": decision.render("a"), "target": "none"})
+    path.write_bytes((row + "\r" + row + "\n").encode("utf-8"))
+
+    with pytest.raises(DecisionRowsError, match="carriage return"):
+        read_decision_rows(path, decision)
+
+
+def test_a_decision_file_converted_from_another_checkpoint_is_refused(split, tmp_path, monkeypatch):
+    """Codex 2026-12-17: the decision route returned before the twin check, so a file converted
+    from checkpoint A was judged against decision checkpoint B."""
+    from litetune.verify import Status
+
+    result = _verify_decision_through_run_verify(
+        split(), tmp_path, monkeypatch, source="org/another-checkpoint", engine_rows=7
+    )
+
+    assert result.status is Status.FAILED_HARNESS
+    assert result.manifest["reference"]["twin"]["relation"] == "not_shown"
+    refused = [c for c in result.manifest["checks"] if c["name"] == "candidate's source"]
+    assert refused and refused[0]["outcome"] == "failed"
+
+
+def test_a_decision_file_converted_from_its_reference_is_measured(split, tmp_path, monkeypatch):
+    result = _verify_decision_through_run_verify(
+        split(), tmp_path, monkeypatch, source="checkpoint", engine_rows=7
+    )
+
+    assert result.manifest["reference"]["twin"]["relation"] == "same"
+    assert "candidate's source" not in json.dumps(result.manifest["checks"])
+    assert result.status.value == "passed", result.manifest["checks"]

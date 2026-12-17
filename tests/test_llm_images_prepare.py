@@ -326,3 +326,29 @@ def test_a_malformed_split_is_refused_even_when_a_row_is_over_length(tmp_path, c
     with pytest.raises(PrepareError, match=said):
         prepare(_request(tmp_path, rows, tokens=_Counter(), context_length=200, images=inspector))
     assert inspector.calls == []
+
+
+def test_a_tokenizer_that_cannot_run_on_picture_rows_is_could_not_check(tmp_path):
+    """Codex P1: the media rows were counted outside the length check's guard."""
+    from litetune.prepare import TokenCountUnavailable
+
+    class Down:
+        name = "down"
+        calls = 0
+
+        def describe(self):
+            return {"counter": "down"}
+
+        def count(self, texts):
+            Down.calls += 1
+            raise TokenCountUnavailable("environment 'train' unavailable: offline")
+
+    result = prepare(_request(tmp_path, tokens=Down()))
+
+    # Asked once: the failure is the one the length check reports.
+    assert Down.calls == 1
+
+    check = next(c for c in result.checks.checks if c.name == LENGTH_CHECK)
+    assert check.outcome is Outcome.UNCHECKED
+    assert "offline" in check.detail
+    assert result.report_path is not None

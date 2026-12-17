@@ -32,6 +32,7 @@ from litetune.vla_convert import (
     VlaConvertError,
     VlaOnnxExportRequest,
     audit_verdict,
+    export_script,
     interface_block,
     parity_verdict,
     run_vla_onnx_export,
@@ -122,16 +123,33 @@ def _parity(interface: dict[str, Any], **over: Any) -> dict[str, Any]:
     return block
 
 
+def _fold(**over: Any) -> dict[str, Any]:
+    """What int8's fold answers (the script's `int8`)."""
+    parity = {"probe_inputs": 4, "max_abs": 0.0, "finite": True, "tolerance": 1e-4, "within": True}
+    return {"transposes_folded": 189, "parity": {**parity, **over}}
+
+
 def _audit(recipe: str) -> dict[str, Any]:
     if recipe == "int8":
+        # What the script wrote for lerobot/smolvla_libero's int8 (2026-12-17).
         return {
-            "initializers_by_dtype": {"FLOAT": 40, "INT8": 200},
-            "quant_ops": 400,
-            "quant_ops_by_type": {"DynamicQuantizeLinear": 200, "MatMulInteger": 200},
-            "unquantized_matmul_gemm": 37,
-            "nodes": 9000,
-            "quantizable_weights": 108,
-            "float_weights": [],
+            "initializers_by_dtype": {"BOOL": 14, "FLOAT": 755, "INT64": 32, "UINT8": 296},
+            "quant_ops": 1269,
+            "quant_ops_by_type": {"MatMulNBits": 1269},
+            "unquantized_matmul_gemm": 399,
+            "nodes": 12322,
+            "eligible_matmuls": 1269,
+            "matmul_nbits": 1269,
+            "matmul_nbits_by_bits": {"8": 1269},
+            "matmul_nbits_by_block": {"32": 1269},
+            "float_weights_by_op": {
+                "Conv": ["m.vision.patch_embedding.weight"],
+                "Gather": ["m.text.embed_tokens.weight", "m.vision.position_embedding.weight"],
+                "Gemm": ["m.state_proj.weight"],
+            },
+            "subgraphs": 0,
+            "float_matmuls": [],
+            "constant_gemms": ["m.state_proj.weight"],
         }
     return {
         "initializers_by_dtype": {"FLOAT": 600, "INT64": 30},
@@ -166,7 +184,9 @@ class FakeRun:
     ) -> subprocess.CompletedProcess:
         self.calls.append({"argv": list(args), "timeout": timeout, "env": env})
         assert args[0] == "python" and Path(args[1]).name == SCRIPT_NAME, args
-        assert Path(args[1]).read_text(encoding="utf-8") == _EXPORT_SCRIPT
+        assert Path(args[1]).read_text(encoding="utf-8") == export_script()
+        # The GPTQ arithmetic the script imports from beside it.
+        assert (Path(args[1]).parent / "gptq_core.py").is_file()
         if self.raises is not None:
             raise self.raises
         spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
@@ -195,6 +215,7 @@ class FakeRun:
                 "ok": True,
                 "parity": _parity(interface, **self.parity_over.get(recipe, {})),
                 "dtype_audit": {**_audit(recipe), **self.audit_over.get(recipe, {})},
+                **({"fold": _fold()} if recipe == "int8" else {}),
                 "seconds": 12.5,
             }
         return {
@@ -274,7 +295,11 @@ def _sha(path: Path) -> str:
 
 @pytest.mark.parametrize(
     "recipes, said",
-    [((), "needs --recipe"), (("int4",), "not one of them"), (("fp16",), "for a VLA policy")],
+    [
+        ((), "needs --recipe"),
+        (("int2",), "not one of them"),
+        (("dynamic_wi8_afp32",), "for a VLA policy"),
+    ],
 )
 def test_a_recipe_it_does_not_build_is_refused_before_anything(tmp_path, recipes, said):
     with pytest.raises(VlaConvertError, match=said):
@@ -350,27 +375,37 @@ def test_each_recipe_is_checked_and_published_with_its_report(run, provisions, t
         assert report["parity"]["max_abs"] == 5.7e-6 and report["parity"]["probe_inputs"] == 4
         assert report["parity"]["action_dims"] == 6
         assert report["parity"]["padded"]["max_abs"] == 9e-6
-        unquantized = [t for t in report["limitations"] if "were not quantized" in t]
+        unquantized = [t for t in report["limitations"] if "left unquantized" in t]
         assert unquantized == (
             [
-                "37 MatMul/Gemm node(s) in the int8 graph were not quantized by quantize_dynamic; "
-                "only the MatMulInteger nodes run on int8 weights"
+                "weight initializers left unquantized, in float32, in the int8 graph (Conv: "
+                "m.vision.patch_embedding.weight; Gather: m.text.embed_tokens.weight, "
+                "m.vision.position_embedding.weight; Gemm: m.state_proj.weight); ONNX Runtime's "
+                "MatMulNBitsQuantizer quantizes MatMul only"
             ]
             if recipe == "int8"
             else []
         )
         assert report["dtype_audit"] == _audit(recipe)
+        names = [c["name"] for c in report["checks"]]
         assert report["versions"]["lerobot"] == "0.7.0"
         assert report["seconds"]["export_fp32"] == 243.0 and report["seconds"]["recipe"] == 12.5
-        assert (report["exporter"]["quantize_dynamic"] is not None) == (recipe == "int8")
+        assert "quantize_dynamic" not in report["exporter"]
+        nbits = report["exporter"]["matmul_nbits"]
+        if recipe == "int8":
+            assert nbits["bits"] == 8 and nbits["block_size"] == 32
+            assert nbits["symmetric"] is True and nbits["accuracy_level"] is None
+            assert nbits["fold"] == _fold()
+            assert "vla onnx fold int8" in names
+        else:
+            assert nbits is None and "vla onnx fold fp32" not in names
         assert report["exporter"]["scrubbed"] == {"node_metadata_props": 10, "doc_strings": 0}
         assert str(tmp_path) not in text
-        names = [c["name"] for c in report["checks"]]
         assert f"vla onnx dtype audit {recipe}" in names
         assert f"vla onnx publish {recipe}" not in names
     assert all(e.published for e in result.exports)
     assert _checks(result)["vla onnx publish int8"] == "passed"
-    assert result.as_dict()["exports"][1]["dtype_audit"]["quant_ops"] == 400
+    assert result.as_dict()["exports"][1]["dtype_audit"]["quant_ops"] == 1269
     assert any("int8" in line and "bytes" in line for line in summarise(result))
 
 
@@ -391,85 +426,6 @@ def test_a_bare_lerobot_policy_directory_is_exported_with_no_record(run, tmp_pat
 # ---------------------------------------------------------------------------
 # Checks that fail a recipe
 # ---------------------------------------------------------------------------
-
-
-def test_int8_with_no_quantization_operator_fails_and_is_not_published(run, tmp_path):
-    run.audit_over["int8"] = {
-        "quant_ops": 0,
-        "quant_ops_by_type": {},
-        "initializers_by_dtype": {"FLOAT": 600},
-    }
-    result = run_vla_onnx_export(
-        _request(_tune_output(tmp_path), tmp_path, recipes=("fp32", "int8"))
-    )
-
-    assert result.outcome is Outcome.FAILED
-    assert _checks(result)["vla onnx dtype audit int8"] == "failed"
-    assert "requested int8, wrote float" in _detail(result, "vla onnx dtype audit int8")
-    assert _published(tmp_path) == ["fp32"]
-    assert "vla onnx publish int8" not in _checks(result)
-
-
-@pytest.mark.parametrize(
-    "audit, said",
-    [
-        # Activation quantization alone: int8 weights but no integer matmul.
-        (
-            {
-                "quant_ops": 62,
-                "quant_ops_by_type": {"DynamicQuantizeLinear": 62},
-                "initializers_by_dtype": {"FLOAT": 755, "INT8": 216},
-            },
-            "0 MatMulInteger",
-        ),
-        # Integer matmuls over weights that are still float.
-        (
-            {
-                "quant_ops": 108,
-                "quant_ops_by_type": {"MatMulInteger": 108},
-                "initializers_by_dtype": {"FLOAT": 755},
-            },
-            "0 INT8 initializer",
-        ),
-    ],
-)
-def test_int8_needs_both_int8_weights_and_integer_matmuls(run, tmp_path, audit, said):
-    run.audit_over["int8"] = audit
-    result = run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int8",)))
-    assert _checks(result)["vla onnx dtype audit int8"] == "failed"
-    detail = _detail(result, "vla onnx dtype audit int8")
-    assert "requested int8, wrote float" in detail and said in detail
-    assert _published(tmp_path) == []
-
-
-def test_every_weight_of_the_fp32_graph_must_be_quantized_in_int8(run, tmp_path):
-    # One weight left float is enough: one MatMulInteger and one INT8 initializer are not.
-    run.audit_over["int8"] = {"float_weights": ["m.state_proj.weight"]}
-    result = run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int8",)))
-    assert _checks(result)["vla onnx dtype audit int8"] == "failed"
-    detail = _detail(result, "vla onnx dtype audit int8")
-    assert "1 of the fp32 graph's 108 MatMul/Gemm weights are still float" in detail
-    assert "m.state_proj.weight" in detail
-    assert _published(tmp_path) == []
-
-
-@pytest.mark.parametrize(
-    "over", [{"float_weights": None}, {"quantizable_weights": 0}, {"quantizable_weights": None}]
-)
-def test_an_int8_audit_without_the_weight_comparison_is_could_not_check(run, tmp_path, over):
-    run.audit_over["int8"] = over
-    result = run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int8",)))
-    assert _checks(result)["vla onnx dtype audit int8"] == "could_not_check"
-    assert _published(tmp_path) == []
-
-
-def test_the_export_script_compares_int8_with_the_fp32_graph():
-    from litetune.vla_convert import _EXPORT_SCRIPT
-
-    assert 'weight_coverage(src, path) if recipe == "int8"' in _EXPORT_SCRIPT
-    body = _EXPORT_SCRIPT[_EXPORT_SCRIPT.index("def weight_coverage(src, path):") :]
-    body = body[: body.index("\ndef ")]
-    assert "_Transposed_quantized" in body and '"MatMulInteger" in readers' in body
 
 
 def test_fp32_with_quantization_operators_fails(run, tmp_path):
@@ -585,7 +541,7 @@ def test_a_destination_made_while_the_script_ran_is_not_replaced(run, tmp_path):
         ),
         ({"returncode": 1}, "could_not_check", "exited 1"),
         ({"writes_answer": False}, "could_not_check", "no readable answer"),
-        ({"raises": subprocess.TimeoutExpired("python", 5)}, "could_not_check", "within 3600s"),
+        ({"raises": subprocess.TimeoutExpired("python", 5)}, "could_not_check", "within 10800s"),
         ({"raises": FileNotFoundError("python")}, "could_not_check", "could not be started"),
         ({"answer": [1, 2]}, "could_not_check", "not an object"),
         ({"answer": {"ok": True, "interface": {}}}, "could_not_check", "camera keys"),
@@ -777,12 +733,12 @@ def test_the_image_inputs_are_shaped_height_then_width():
 
 
 def test_the_export_script_reads_no_undefined_global():
-    assert _undefined_globals(_EXPORT_SCRIPT, SCRIPT_NAME) == set()
+    assert _undefined_globals(export_script(), SCRIPT_NAME) == set()
 
 
 def test_the_export_script_answers_when_it_stops_before_the_policy(tmp_path):
     script = tmp_path / SCRIPT_NAME
-    script.write_text(_EXPORT_SCRIPT, encoding="utf-8")
+    script.write_text(export_script(), encoding="utf-8")
     answer = tmp_path / "answer.json"
     spec = tmp_path / "spec.json"
     spec.write_text(
@@ -836,7 +792,7 @@ class _Attribute:
         return name == "g"
 
 
-def test_the_script_audit_counts_what_quantize_dynamic_left_in_float(monkeypatch):
+def test_the_script_audit_counts_the_matmul_and_gemm_weights_left_in_float(monkeypatch):
     namespace: dict[str, Any] = {"__name__": "vla_onnx_export"}
     exec(compile(_EXPORT_SCRIPT, SCRIPT_NAME, "exec"), namespace)
     names = {1: "FLOAT", 3: "INT8"}

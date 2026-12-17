@@ -281,7 +281,7 @@ def test_the_decision_flags_default_to_two_hundred_rows_and_threads_left_to_the_
 
     assert (request.calibration, request.float_twin) == (None, None)
     # Not given: each path resolves it (decision and embedding: DEFAULT_THREADS, 4; a VLA
-    # export: every CPU of the machine).
+    # export: four offline, every CPU of the machine in closed loop).
     assert (request.engine_rows, request.threads) == (200, None)
 
 
@@ -1345,6 +1345,85 @@ def test_tune_refuses_to_force_a_prompt_mode_nobody_declared(monkeypatch, tmp_pa
     assert "--prompt-mode" in captured.out + captured.err
 
 
+@pytest.mark.parametrize(
+    ("given", "named"),
+    [
+        (["--lora-rank", "8"], "--lora-rank"),
+        (["--method", "full", "--lora-alpha", "16"], "--lora-alpha"),
+        (["--method", "full", "--lora-dropout", "0.1", "--lora-rank", "4"], "--lora-dropout"),
+        (["--adapter-targets", "attention"], "--adapter-targets"),
+    ],
+)
+def test_tune_refuses_lora_flags_on_a_full_fine_tune(monkeypatch, tmp_path, capsys, given, named):
+    # A flag that changed nothing reads as one that took effect, and the
+    # recorded value then blocks a --resume that leaves it out.
+    from litetune import cli
+
+    def never(request, events=None):
+        raise AssertionError("run_tune must not be reached")
+
+    monkeypatch.setattr(cli, "run_tune", never)
+    code = main(
+        [
+            "tune",
+            "--model",
+            "m",
+            "--data",
+            str(tmp_path / "d.jsonl"),
+            "--output-dir",
+            str(tmp_path / "run"),
+            *given,
+        ]
+    )
+    captured = capsys.readouterr()
+    said = captured.out + captured.err
+    assert code == 4
+    assert named in said
+    assert "--method full" in said
+
+
+def test_tune_into_another_runs_directory_keeps_that_runs_report(tmp_path, capsys):
+    out = tmp_path / "run"
+    (out / "model").mkdir(parents=True)
+    (out / "model" / "config.json").write_text("{}", encoding="utf-8")
+    (out / "tune.json").write_text('{"outcome": "passed"}', encoding="utf-8")
+
+    # The split is missing too: the directory is refused first, before any
+    # report of this run could sit beside the other run's model.
+    code = main(
+        [
+            "tune",
+            "--model",
+            "m",
+            "--data",
+            str(tmp_path / "missing.jsonl"),
+            "--output-dir",
+            str(out),
+        ]
+    )
+
+    assert code == 4
+    assert (out / "tune.json").read_text(encoding="utf-8") == '{"outcome": "passed"}'
+    captured = capsys.readouterr()
+    assert "output directory" in captured.out + captured.err
+
+
+def test_tune_resume_into_a_finished_run_keeps_that_runs_report(tmp_path, capsys):
+    out = tmp_path / "run"
+    (out / "model").mkdir(parents=True)
+    (out / "model" / "config.json").write_text("{}", encoding="utf-8")
+    (out / "metrics.json").write_text("{}", encoding="utf-8")
+    (out / "tune.json").write_text('{"outcome": "passed"}', encoding="utf-8")
+    data = tmp_path / "d.jsonl"
+    data.write_text('{"prompt": "a", "completion": "b"}\n', encoding="utf-8")
+
+    # A finished run removed its checkpoint, so --resume is refused for that.
+    code = main(["tune", "--model", "m", "--data", str(data), "--output-dir", str(out), "--resume"])
+
+    assert code != 0
+    assert (out / "tune.json").read_text(encoding="utf-8") == '{"outcome": "passed"}'
+
+
 def test_tune_refuses_an_unknown_method(tmp_path):
     with pytest.raises(SystemExit):
         build_parser().parse_args(
@@ -1403,6 +1482,8 @@ def test_prepare_writes_a_content_keyed_split(tmp_path, capsys):
     assert "12 rows" in captured.out
     # No tokenizer was supplied, so no example was measured against the context
     # window: that check did not run, and the stage says so rather than passing.
+    # This dataset's arguments are reported as a limitation, not a failed check,
+    # so nothing failed: exit 4.
     assert code == 4
     assert "token lengths: not measured" in captured.out
 
@@ -1838,6 +1919,7 @@ def test_bundle_carries_a_verify_manifest_into_the_report(tmp_path, deliverable,
         json.dumps(
             {
                 "status": "passed",
+                "model": _measured(model),
                 "reference": {"role": "float_twin"},
                 "measurements": {
                     "candidate": {"label": "candidate"},
@@ -1861,6 +1943,198 @@ def test_bundle_carries_a_verify_manifest_into_the_report(tmp_path, deliverable,
     assert "measured on the cpu backend" in report["limitations"]
 
 
+def _measured(model: Path) -> dict:
+    """The `model` entry verify writes for `model`: its path and sha256."""
+    return {
+        "path": str(model),
+        "exists": True,
+        "sha256": hashlib.sha256(model.read_bytes()).hexdigest(),
+    }
+
+
+def _manifest_file(tmp_path: Path, **fields) -> Path:
+    path = tmp_path / "verify.json"
+    path.write_text(json.dumps(fields), encoding="utf-8")
+    return path
+
+
+def test_bundle_refuses_a_manifest_that_measured_another_file(tmp_path, deliverable, capsys):
+    """Audit 2026-12-17 #1: the digest was compared for decision models only, so a passing
+    verify of one file was carried into the bundle of another, exit 0."""
+    from litetune import cli
+
+    model, declarations = deliverable
+    other = tmp_path / "other.litertlm"
+    other.write_bytes(b"the file verify measured")
+    manifest = _manifest_file(tmp_path, status="passed", model=_measured(other))
+
+    code = main(_bundle_argv(tmp_path, model, declarations, "--verify-manifest", str(manifest)))
+
+    err = capsys.readouterr().err
+    assert code == cli.EXIT_CODES[cli.Status.ERROR]
+    assert "is not the file verify measured" in err
+    assert not (tmp_path / "bundle").exists()
+
+
+def test_bundle_refuses_a_manifest_that_records_no_digest(tmp_path, deliverable, capsys):
+    from litetune import cli
+
+    model, declarations = deliverable
+    manifest = _manifest_file(tmp_path, status="passed", model={"path": str(model)})
+
+    code = main(_bundle_argv(tmp_path, model, declarations, "--verify-manifest", str(manifest)))
+
+    err = capsys.readouterr().err
+    assert code == cli.EXIT_CODES[cli.Status.ERROR]
+    assert "records no sha256 for the file it measured" in err
+    assert not (tmp_path / "bundle").exists()
+
+
+def test_bundle_checks_an_onnx_folder_against_the_files_verify_measured(tmp_path, capsys):
+    from litetune import cli
+
+    folder = tmp_path / "onnx"
+    folder.mkdir()
+    (folder / onnx_convert.GENAI_CONFIG).write_text("{}", encoding="utf-8")
+    (folder / "model.onnx").write_bytes(b"graph")
+    declarations = tmp_path / "tools.json"
+    declarations.write_text("[]", encoding="utf-8")
+    files, _ = onnx_convert.folder_digests(folder)
+    measured = {"path": str(folder), "exists": True, "kind": "onnx", "files": files.as_dict()}
+    manifest = _manifest_file(tmp_path, status="passed", model=measured)
+    argv = _bundle_argv(tmp_path, folder, declarations, "--verify-manifest", str(manifest))
+
+    assert main(argv) == 0
+    capsys.readouterr()
+
+    (folder / "model.onnx").write_bytes(b"another graph")
+    argv[argv.index("--output-dir") + 1] = str(tmp_path / "again")
+    code = main(argv)
+
+    err = capsys.readouterr().err
+    assert code == cli.EXIT_CODES[cli.Status.ERROR]
+    assert "is not the folder verify measured" in err
+    assert "model.onnx" in err
+    assert not (tmp_path / "again").exists()
+
+
+@pytest.mark.parametrize(
+    ("recorded", "given"),
+    [
+        ("failed_harness", "passed"),
+        ("failed_gate", "passed"),
+        ("inconclusive", "passed"),
+        ("unmeasured", "passed"),
+        ("failed_harness", "failed_gate"),
+        ("error", "failed_harness"),
+        # A verdict cannot be relabelled as no verdict, nor no verdict as one; a
+        # harness fault does not take back a measured failure (`worst_status`).
+        ("failed_gate", "failed_harness"),
+        ("failed_gate", "inconclusive"),
+        ("failed_smoke", "unmeasured"),
+        ("inconclusive", "failed_gate"),
+    ],
+)
+def test_status_cannot_better_the_verify_manifest(tmp_path, deliverable, capsys, recorded, given):
+    """Audit 2026-12-17 #2: `--status passed` replaced a failed_harness manifest, exit 0."""
+    from litetune import cli
+
+    model, declarations = deliverable
+    manifest = _manifest_file(tmp_path, status=recorded, model=_measured(model))
+
+    code = main(
+        _bundle_argv(
+            tmp_path, model, declarations, "--verify-manifest", str(manifest), "--status", given
+        )
+    )
+
+    err = capsys.readouterr().err
+    assert code == cli.EXIT_CODES[cli.Status.ERROR]
+    assert f"--status {given}" in err
+    assert f"verify recorded {recorded}" in err
+    assert not (tmp_path / "bundle").exists()
+
+
+def test_status_cannot_stand_in_for_a_manifest_that_records_none(tmp_path, deliverable, capsys):
+    from litetune import cli
+
+    model, declarations = deliverable
+    manifest = _manifest_file(tmp_path, model=_measured(model))
+
+    code = main(
+        _bundle_argv(
+            tmp_path, model, declarations, "--verify-manifest", str(manifest), "--status", "passed"
+        )
+    )
+
+    err = capsys.readouterr().err
+    assert code == cli.EXIT_CODES[cli.Status.ERROR]
+    assert "--status passed" in err
+    assert not (tmp_path / "bundle").exists()
+
+
+@pytest.mark.parametrize(
+    ("recorded", "given"),
+    [
+        ("passed", "passed"),
+        ("passed", "failed_gate"),
+        ("passed", "inconclusive"),
+        ("inconclusive", "failed_harness"),
+        ("unmeasured", "error"),
+    ],
+)
+def test_status_may_repeat_or_worsen_the_verify_manifest(
+    tmp_path, deliverable, capsys, recorded, given
+):
+    from litetune import cli
+
+    model, declarations = deliverable
+    manifest = _manifest_file(tmp_path, status=recorded, model=_measured(model))
+
+    code = main(
+        _bundle_argv(
+            tmp_path,
+            model,
+            declarations,
+            "--verify-manifest",
+            str(manifest),
+            "--status",
+            given,
+            "--json",
+        )
+    )
+
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == given
+    assert code == cli.EXIT_CODES[cli.Status(given)]
+
+
+def test_a_lora_file_manifest_is_not_bundled_without_its_file(tmp_path, deliverable, capsys):
+    """verify --lora-file records the base as `model`; its measurements are of base and adapter
+    together, and a bundle of the base alone must not carry them."""
+    from litetune import cli
+
+    model, declarations = deliverable
+    manifest = _manifest_file(
+        tmp_path, status="passed", model=_measured(model), lora={"file": {"sha256": "ab" * 32}}
+    )
+
+    code = main(_bundle_argv(tmp_path, model, declarations, "--verify-manifest", str(manifest)))
+
+    err = capsys.readouterr().err
+    assert code == cli.EXIT_CODES[cli.Status.ERROR]
+    assert "--lora-file" in err
+    assert not (tmp_path / "bundle").exists()
+
+
+def test_status_without_a_manifest_is_carried_as_given(tmp_path, deliverable, capsys):
+    model, declarations = deliverable
+    code = main(_bundle_argv(tmp_path, model, declarations, "--status", "passed", "--json"))
+
+    assert code == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "passed"
+
+
 def _as_powershell_writes_it(path: Path, payload: dict) -> Path:
     """`verify --json > manifest.json` in Windows PowerShell 5.1: UTF-16LE, with a mark."""
     path.write_bytes(codecs.BOM_UTF16_LE + json.dumps(payload).encode("utf-16-le"))
@@ -1871,7 +2145,9 @@ def test_a_manifest_windows_powershell_wrote_is_read(tmp_path, deliverable, caps
     """Read as UTF-8 it raised `UnicodeDecodeError`, which the reader did not
     catch, so `bundle` ended in "could not complete the run" naming no file."""
     model, declarations = deliverable
-    manifest = _as_powershell_writes_it(tmp_path / "verify.json", {"status": "passed"})
+    manifest = _as_powershell_writes_it(
+        tmp_path / "verify.json", {"status": "passed", "model": _measured(model)}
+    )
 
     code = main(
         _bundle_argv(tmp_path, model, declarations, "--verify-manifest", str(manifest), "--json")
@@ -2069,6 +2345,39 @@ def test_a_count_below_one_is_refused_not_rounded(flag, value):
         build_parser().parse_args(
             ["verify", "--model", "m", "--reference", "r", "--data", "d", flag, value]
         )
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", "1e400", "abc"])
+def test_a_threshold_that_is_not_a_finite_number_is_refused(value, capsys):
+    """`--max-conversion-cost inf` passed every run (exit 0) and `-inf` failed every run: a
+    gate that judges nothing. `nan` read as inconclusive. Found 2026-12-17 by a real run."""
+    from litetune.cli import build_parser
+
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(
+            [
+                "verify",
+                "--model",
+                "m",
+                "--reference",
+                "r",
+                "--data",
+                "d",
+                f"--max-conversion-cost={value}",
+            ]
+        )
+    assert "--max-conversion-cost" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["0", "0.05", "-0.5", "1"])
+def test_a_finite_threshold_is_taken_as_given(value):
+    from litetune.cli import build_parser
+
+    args = build_parser().parse_args(
+        ["verify", "--model", "m", "--reference", "r", "--data", "d"]
+        + [f"--max-conversion-cost={value}"]
+    )
+    assert args.max_conversion_cost == float(value)
 
 
 def test_a_rendering_fault_cannot_change_the_verdict(capsys):
@@ -3168,3 +3477,48 @@ def test_the_decision_summary_puts_a_resolved_cost_under_the_status():
     lines = summarise_decision({"status": "passed", "limitations": ["a note", loud]})
     assert lines[:2] == ["status: passed", f"  ⚠ {loud}"]
     assert "  note: a note" in lines and f"  note: {loud}" not in lines
+
+
+@pytest.mark.parametrize(("trained", "expected"), [("passed", 4), ("failed", 1)])
+def test_a_tune_report_that_cannot_be_written_still_shows_the_training_outcome(
+    monkeypatch, tmp_path, capsys, trained, expected
+):
+    """Codex 2026-12-17: writing tune.json failed after training, and the result was never
+    printed. The outcome is printed; the unwritten report is could-not-check beside it, and a
+    run that failed still exits 1."""
+    import json as json_module
+
+    from litetune import cli
+    from litetune.checks import Check, CheckSet
+    from litetune.tune import TuneResult
+
+    def fake_run_tune(request, events=None):
+        checks = CheckSet(name="train")
+        made = Check.passed if trained == "passed" else Check.failed
+        checks.add(made("training run", "faked"))
+        return TuneResult(request=request, checks=checks, run_id="r")
+
+    def no_space(result, path=None):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(cli, "run_tune", fake_run_tune)
+    monkeypatch.setattr(cli, "write_report", no_space)
+    code = main(
+        [
+            "tune",
+            "--model",
+            "m",
+            "--data",
+            str(tmp_path / "d.jsonl"),
+            "--output-dir",
+            str(tmp_path / "run"),
+            "--json",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    report = json_module.loads(captured.out)
+    assert report["outcome"] == trained
+    assert any("tune.json could not be written" in text for text in report["limitations"])
+    assert "No space left on device" in captured.err
+    assert code == expected

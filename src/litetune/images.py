@@ -25,7 +25,6 @@ import hashlib
 import json
 import logging
 import re
-import secrets
 import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -291,7 +290,7 @@ class ImageCopyError(ValueError):
     """An image could not be copied into the split as the bytes that were checked."""
 
 
-def _copy_checked(source: Path, dest: Path, sha256: str) -> None:
+def copy_checked(source: Path, dest: Path, sha256: str) -> None:
     """Copy `source` to `dest`, refusing bytes that are not the ones that were checked."""
     digest = hashlib.sha256()
     try:
@@ -310,134 +309,3 @@ def _copy_checked(source: Path, dest: Path, sha256: str) -> None:
             f"{source} changed after it was checked: its bytes now hash to {digest.hexdigest()}, "
             f"not {sha256}. Run prepare again once nothing is writing to it"
         )
-
-
-def _remove_flat(directory: Path) -> None:
-    """Remove a directory this module wrote: files only, never a tree."""
-    for entry in directory.iterdir():
-        entry.unlink()
-    directory.rmdir()
-
-
-def _staging(directory: str) -> re.Pattern[str]:
-    """The names `write_images` gives its staging directories beside `directory`."""
-    return re.compile(rf"\.{re.escape(directory)}-[0-9a-f]{{16}}")
-
-
-def _retired(directory: str) -> re.Pattern[str]:
-    """The names `write_images` gives a replaced `directory` while it moves the new one in."""
-    return re.compile(rf"\.{re.escape(directory)}-old-[0-9a-f]{{16}}")
-
-
-def _remove_leftovers(output_dir: Path, directory: str = IMAGES_DIR) -> None:
-    """Remove the scratch directories an earlier `write_images` left when it was stopped.
-
-    A staging directory holds files; a retired one holds `<directory>/` with files.
-    One holding anything else was not written here, and is refused by name.
-    """
-    staging, retired = _staging(directory), _retired(directory)
-    for entry in sorted(output_dir.iterdir()):
-        if not entry.is_dir() or entry.is_symlink():
-            continue
-        try:
-            if staging.fullmatch(entry.name):
-                _remove_flat(entry)
-            elif retired.fullmatch(entry.name):
-                inner = entry / directory
-                if inner.is_dir() and not inner.is_symlink():
-                    _remove_flat(inner)
-                entry.rmdir()
-            else:
-                continue
-        except OSError as exc:
-            logger.exception("could not remove %s, left by an earlier prepare", entry)
-            raise ImageCopyError(
-                f"{entry} looks like a directory an earlier prepare left when it was stopped, and "
-                f"could not be removed ({type(exc).__name__}: {exc}); move it away"
-            ) from exc
-        logger.warning("removed %s, left by an earlier prepare that was stopped", entry)
-
-
-def _fresh_dir(parent: Path, prefix: str) -> Path:
-    """A new directory under `parent`, made with the umask's mode.
-
-    Not `tempfile.mkdtemp`: its 0700 would become the split's `images` mode on
-    the rename, and a split is read by whoever trains on it.
-    """
-    for _ in range(100):
-        candidate = parent / f"{prefix}{secrets.token_hex(8)}"
-        try:
-            candidate.mkdir()
-        except FileExistsError:
-            continue
-        return candidate
-    raise FileExistsError(f"no free name for a {prefix}* directory in {parent}")
-
-
-def write_images(
-    output_dir: Path, sources: Mapping[str, Path], directory: str = IMAGES_DIR
-) -> Path:
-    """`output_dir/<directory>`, `images` unless named, holding exactly `sources`.
-
-    Each `<name>` holds the bytes of its path.
-
-    `sources` maps a file name (`<sha256>.<ext>`) to the file it is copied from.
-    The directory is built beside its final place and renamed into it, so a copy
-    that fails part way leaves the split's previous images, or none, and never
-    a half of them. A previous `images` directory is replaced, not merged: its
-    files may belong to rows this split no longer has.
-
-    Replacing takes two renames, the old directory aside and the new one in, and
-    between them there is no `images`; a run stopped there leaves the old one in
-    a `.<directory>-old-*` directory. The next run removes such leftovers, and any
-    staging directory a stopped copy left, before it writes (`_remove_leftovers`).
-    Raises `ImageCopyError` for every failure it can name.
-    """
-    target = output_dir / directory
-    if target.is_symlink() or (target.exists() and not target.is_dir()):
-        raise ImageCopyError(f"{target} exists and is not a directory; move it away")
-    if target.is_dir():
-        foreign = [e.name for e in target.iterdir() if e.is_dir() or e.is_symlink()]
-        if foreign:
-            raise ImageCopyError(
-                f"{target} holds {', '.join(sorted(foreign)[:5])}, which prepare did not write "
-                "(it writes files only); move it away"
-            )
-    output_dir.mkdir(parents=True, exist_ok=True)
-    _remove_leftovers(output_dir, directory)
-    staging = _fresh_dir(output_dir, f".{directory}-")
-    try:
-        for name, source in sorted(sources.items()):
-            _copy_checked(source, staging / name, name.split(".", 1)[0])
-    except BaseException:
-        _remove_flat(staging)
-        raise
-    retired: Path | None = None
-    if target.is_dir():
-        retired = _fresh_dir(output_dir, f".{directory}-old-") / directory
-        target.rename(retired)
-    try:
-        staging.rename(target)
-    except OSError as exc:
-        logger.exception("could not move %s into place as %s", staging, target)
-        if retired is not None:
-            try:
-                retired.rename(target)
-                retired.parent.rmdir()
-            except OSError as restore:
-                logger.exception("could not move %s back to %s", retired, target)
-                raise ImageCopyError(
-                    f"the new images could not be moved into place as {target} ({exc}), and the "
-                    f"previous ones could not be moved back from {retired} ({restore}); they are "
-                    f"there, and the new ones in {staging}"
-                ) from restore
-        _remove_flat(staging)
-        raise ImageCopyError(
-            f"the new images could not be moved into place as {target}: "
-            f"{type(exc).__name__}: {exc}"
-            + ("; the previous images are back in place" if retired is not None else "")
-        ) from exc
-    if retired is not None:
-        _remove_flat(retired)
-        retired.parent.rmdir()
-    return target

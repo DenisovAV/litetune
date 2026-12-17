@@ -32,11 +32,13 @@ from litetune.evaluate import HuggingFaceBackend, LiteRtLmBackend
 from litetune.prompt_mode import (
     RENDERING_SOURCE,
     TURN_MARKERS,
+    TURN_OPENINGS,
     PromptMode,
     PromptModeConflict,
     marker_share,
     parse_prompt_mode,
     prompt_evidence,
+    rendered_markers,
     resolve_prompt_mode,
 )
 from litetune.storage import hash_file
@@ -581,7 +583,21 @@ def test_an_unknown_recorded_mode_is_refused_naming_the_record_and_the_modes(raw
     assert all(mode.value in message for mode in PromptMode)
 
 
-@pytest.mark.parametrize("marker", TURN_MARKERS)
+# A turn each marker opens, as its template writes it (`TURN_OPENINGS`).
+_OPENED = {
+    "<start_of_turn>": "<start_of_turn>user\nhi",
+    "<|turn>": "<|turn>user\nhi",
+    "<|im_start|>": "<|im_start|>user\nhi",
+    "<|start_header_id|>": "<|start_header_id|>user<|end_header_id|>\n\nhi",
+    "<|start_of_role|>": "<|start_of_role|>user<|end_of_role|>hi",
+}
+
+
+def test_every_marker_but_the_picture_has_an_opening():
+    assert set(TURN_OPENINGS) == set(TURN_MARKERS) - {"<start_of_image>"} == set(_OPENED)
+
+
+@pytest.mark.parametrize("marker", sorted(_OPENED))
 def test_every_control_token_the_list_carries_marks_a_prompt_as_rendered(marker):
     """Each entry earns its place, or a family stops being recognised.
 
@@ -589,10 +605,106 @@ def test_every_control_token_the_list_carries_marks_a_prompt_as_rendered(marker)
     left the suite green while a Qwen split scored 0% rendered and trained
     double-wrapped.
     """
-    decision = resolve_prompt_mode([f"{marker}user\nhi"] * 10)
+    decision = resolve_prompt_mode([_OPENED[marker]] * 10)
 
     assert decision.mode is PromptMode.PRERENDERED
     assert decision.markers == (marker,)
+
+
+_FIXTURES = Path(__file__).parent / "fixtures"
+
+# Each family `models.RULES` holds, and the chat template its checkpoint ships:
+# the template `tune` renders a runtime_rendered prompt with. FunctionGemma's is
+# the template its bundle carries (`models.functiongemma_template`), which opens
+# the user turn as the checkpoint's does; Nemotron 3.5 Bolt's is not committed,
+# so its renderings stand in for it.
+_FAMILY_TEMPLATES = {
+    "gemma-4-e2b": "gemma-4-e2b-it-3e22461.chat_template.jinja",
+    "gemma-4-e4b": "gemma-4-e2b-it-3e22461.chat_template.jinja",
+    "gemma-4": "gemma-4-e2b-it-3e22461.chat_template.jinja",
+    "nemotron-3.5-bolt-e2b": "nemotron-3.5-bolt-a72c56a.renderings.json",
+    "nemotron-3.5-bolt-e4b": "nemotron-3.5-bolt-a72c56a.renderings.json",
+    "functiongemma": None,
+    "gemma-3-text": "gemma-3-270m-it-ac82b4e.chat_template.jinja",
+    "gemma3-text-unidentified": "gemma-3-270m-it-ac82b4e.chat_template.jinja",
+    "qwen-3.5": "qwen3.5-0.8b-2fc0636.chat_template.jinja",
+    "qwen-3": "qwen3-0.6b-c1899de.chat_template.jinja",
+    "qwen-2.5": "qwen2.5-0.5b-instruct-7ae5576.chat_template.jinja",
+    "granite-4.1": "granite-4.1-3b-c065040.chat_template.jinja",
+    "minicpm5": "minicpm5-1b-87179e5.chat_template.jinja",
+    "lfm2.5": "lfm2.5-350m-9921cd4.chat_template.jinja",
+    "lfm2": "lfm2-700m-86f49fc.chat_template.jinja",
+    "lfm2.5-2.6b": "lfm2.5-2.6b-7141b56.chat_template.jinja",
+}
+
+
+def _rendered_by(family: str, prompt: str, messages: list | None = None) -> str:
+    """`prompt` as the user turn of `family`'s own template, as transformers 5 renders it."""
+    import jinja2
+    import jinja2.ext
+    import jinja2.sandbox
+
+    from litetune import models
+
+    name = _FAMILY_TEMPLATES[family]
+    if name is not None and name.endswith(".json"):
+        cases = json.loads((_FIXTURES / name).read_text(encoding="utf-8"))["cases"]
+        return next(c["rendered"] for c in cases if c["name"].startswith("training prompt"))
+    path = Path(models.functiongemma_template()) if name is None else _FIXTURES / name
+
+    class Generation(jinja2.ext.Extension):
+        # transformers 5.16.1's `AssistantTracker` with no tracker active, as
+        # `apply_chat_template` renders a prompt: the body, as it is. LFM2.5's
+        # templates wrap an assistant turn in one (as in conftest's fake).
+        tags = {"generation"}
+
+        def parse(self, parser):
+            lineno = next(parser.stream).lineno
+            body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+            call = self.call_method("_body")
+            return jinja2.nodes.CallBlock(call, [], [], body).set_lineno(lineno)
+
+        def _body(self, caller):
+            return caller()
+
+    env = jinja2.sandbox.ImmutableSandboxedEnvironment(
+        trim_blocks=True, lstrip_blocks=True, extensions=[jinja2.ext.loopcontrols, Generation]
+    )
+
+    def raise_exception(message):
+        raise jinja2.exceptions.TemplateError(message)
+
+    env.globals["raise_exception"] = raise_exception
+    env.globals["strftime_now"] = lambda fmt: "17 Dec 2026"
+    return env.from_string(path.read_text(encoding="utf-8")).render(
+        messages=messages or [{"role": "user", "content": prompt}],
+        add_generation_prompt=True,
+        bos_token="",
+        eos_token="",
+    )
+
+
+def test_every_family_has_its_template_here():
+    from litetune import models
+
+    assert {rules.family for rules in models.RULES} == set(_FAMILY_TEMPLATES)
+
+
+@pytest.mark.parametrize("family", sorted(_FAMILY_TEMPLATES))
+def test_a_prompt_rendered_by_each_familys_own_template_reads_as_rendered(family):
+    """A family whose turn opens with a token `TURN_MARKERS` lacks reads as bare text.
+
+    `tune` then renders the template around a prompt that already carries it,
+    and `verify` measures it twice-wrapped: Granite's `<|start_of_role|>` was
+    such a token.
+    """
+    rendered = _rendered_by(family, BARE)
+
+    if not _FAMILY_TEMPLATES[family] or not _FAMILY_TEMPLATES[family].endswith(".json"):
+        assert BARE in rendered
+    evidence = prompt_evidence([rendered] * 10)
+    assert evidence.mode is PromptMode.PRERENDERED, rendered
+    assert prompt_evidence([BARE] * 10).mode is PromptMode.RUNTIME_RENDERED
 
 
 def test_the_markers_reach_the_record_a_reader_contradicts_it_with():
@@ -966,3 +1078,81 @@ def test_a_checkpoint_that_recorded_no_declarations_is_not_a_disagreement(tmp_pa
 
     assert result.status is not Status.FAILED_HARNESS
     assert candidate.prompts_seen != []
+
+
+@pytest.mark.parametrize("marker", TURN_MARKERS)
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "what does {m} mean, case {i}?",
+        # At the start of a line, but no turn follows it.
+        "Explain this token:\n{m} marks the beginning of a message ({i}).",
+        "{m} is a special token, case {i}",
+        "{m}user said hello, case {i}",
+        # At a line start with a word that is not a role after it.
+        "{m}moderator\nnote {i}",
+        "{m}User\nnote {i}",
+        # Code samples.
+        '```python\ntext = "{m}" + role + "\\n"  # {i}\n```',
+        "tokenizer.decode(ids)  # starts with {m}\n{m}{{role}}\n{i}",
+    ],
+)
+def test_a_marker_in_prose_or_code_does_not_make_it_rendered(marker, prose):
+    """Only a marker that opens a turn as a template writes it -- at the start of
+    the prompt or of a line, then a role and the template's separator -- says the
+    prompt was rendered."""
+    mentioned = [prose.format(m=marker, i=i) for i in range(10)]
+
+    assert all(rendered_markers(text) == () for text in mentioned), mentioned[0]
+    assert resolve_prompt_mode(mentioned).mode is PromptMode.RUNTIME_RENDERED
+
+
+@pytest.mark.parametrize("marker", sorted(_OPENED))
+def test_a_turn_after_other_special_tokens_is_rendered(marker):
+    assert rendered_markers("<bos>" + _OPENED[marker]) == (marker,)
+    assert rendered_markers("text\n<|eot_id|>" + _OPENED[marker]) == (marker,)
+
+
+@pytest.mark.parametrize("marker", sorted(_OPENED))
+def test_a_whole_opening_in_the_middle_of_a_line_is_not_a_rendered_turn(marker):
+    quoted = [f"In this format, {_OPENED[marker]} opens a turn ({i})" for i in range(10)]
+
+    assert all(rendered_markers(text) == () for text in quoted)
+
+
+# Turns each family's template writes with a role other than user, system and
+# the assistant's, from a conversation rendered by that template.
+@pytest.mark.parametrize(
+    ("family", "messages", "opening"),
+    [
+        (
+            "functiongemma",
+            [{"role": "developer", "content": "d"}, {"role": "user", "content": "u"}],
+            "<start_of_turn>developer\n",
+        ),
+        (
+            "lfm2",
+            [
+                {"role": "user", "content": "u"},
+                {"role": "assistant", "content": "a"},
+                {"role": "tool", "content": "t"},
+            ],
+            "<|im_start|>tool\n",
+        ),
+        (
+            "gemma-4",
+            [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
+            "<|turn>system\n",
+        ),
+        (
+            "granite-4.1",
+            [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
+            "<|start_of_role|>system<|end_of_role|>",
+        ),
+    ],
+)
+def test_every_role_a_template_writes_opens_a_rendered_turn(family, messages, opening):
+    rendered = _rendered_by(family, "", messages)
+    assert opening in rendered, rendered
+    # That opening on its own reads as a rendered turn.
+    assert rendered_markers(opening + "x"), opening

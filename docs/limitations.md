@@ -304,8 +304,8 @@
   against 0.0583 rounded to nearest
   ([MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-e2b)). It has
   no time limit unless `--timeout-s` is given; a step that runs out of it, or does not finish
-  for any other reason, exports nothing for the recipe and the run ends `could_not_check`,
-  where it used to round to nearest. It runs on the CPU only.
+  for any other reason, exports nothing for the recipe and the run ends `could_not_check`
+  (`failed` when another recipe failed), where it used to round to nearest. It runs on the CPU only.
 - **A LoRA file on an int4 base still costs more than on int8.** GPTQ lowered the cost of the
   int4 base on most pairs measured, but on banking77 a file on it kept a resolved cost on
   gemma-3-270m-it, gemma-3-1b-it and LFM2.5-350M (0.03 to 0.14 exact match), where on the int8
@@ -517,7 +517,9 @@ on the GPU and its first message failed.
   ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-by-gptq-against-the-same-reference)). fp32,
   fp16 and int8 cost nothing that resolves there. GPTQ calibrates on frames of the split's
   training episodes: `--calibration-data`, or the split `tune` recorded; a policy with neither is
-  rounded to nearest and the report says so, with `!` in place of ✓. GR00T's int4 is
+  rounded to nearest and the report says so, with `!` in place of ✓. `convert onnx` takes no
+  `--calibration-data`, so its `int4` is computed by GPTQ only for a `tune` output whose split is
+  on the machine; a Hub policy converted as it is gets rounded int4, with `!`. GR00T's int4 is
   rounded to nearest, and says so the same way. `verify`
   prints a resolved cost under the status and, without `--max-conversion-cost`, still says
   `passed`.
@@ -528,8 +530,18 @@ on the GPU and its first message failed.
 - **One policy measured, converted rather than tuned here.** The numbers are
   `lerobot/smolvla_libero`'s, which LeRobot trained on all of `lerobot/libero`, the held-out
   episodes included. `tune` has run once, LoRA and merged, as a check of the pipeline, from
-  `lerobot/smolvla_libero`; a policy `tune` wrote has run in LIBERO only as a float policy,
-  outside `verify`, and no converted file of one has a closed-loop cost.
+  `lerobot/smolvla_libero`. A policy `tune` wrote from it has closed-loop numbers for its ONNX
+  folders, on the CPU only (below).
+- **10 episodes per task, and what that resolves.** The closed loop runs 10 episodes per task,
+  as LeRobot's LIBERO protocol does: 400 per side when the dataset covers all four suites of 10
+  tasks, fewer when it covers fewer. The LIBERO evaluation scripts of openpi
+  (`examples/libero/main.py`) and OpenVLA (`experiments/robot/libero/run_libero_eval.py`)
+  default to 50 per task (`num_trials_per_task`, read on their `main` branches 2026-12-17). The
+  interval on the success drop is paired, ±1.96·√(discordant)/n over n episodes a side: its
+  width depends on how many episodes the two sides disagree on, not on the success rate. At 20
+  discordant episodes of 400 it is ±0.0219, so a measured drop smaller than 0.0219 either way
+  does not resolve; at 50 per task and the same share of discordant episodes (100 of 2,000) it
+  would be ±0.0098.
 - **The reference runs on the candidate's device class.** A candidate on the CPU (or an NPU) is
   compared with the float policy on the CPU, one on the GPU with the float policy on CUDA, and a
   cached reference from the other class is not reused. On SmolVLA the float policy succeeded in
@@ -540,8 +552,20 @@ on the GPU and its first message failed.
   Mac's GPU offline only. `--backend npu` on a Mac was
   refused by the runtime for an int8 file of the LLM path's recipe; the VLA recipes' files were
   not tried there. An ONNX folder runs on ONNX Runtime's CPU execution provider
-  only, and no ONNX folder has finished a closed loop: both runs tried ended when the reference
-  side ran out of its 24-hour budget.
+  only. In LIBERO, against the same CPU reference, the ONNX `fp16` file cost nothing that
+  resolves (+0.0050 ±0.0277) and the ONNX `int4` by GPTQ cost +0.0475 ±0.0424, which resolves;
+  rounded to nearest, the ONNX `int4` cost +0.3075
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#onnx-fp16-and-int4)).
+- **ONNX int8 is smaller, not faster.** On a LoRA tune of `lerobot/smolvla_libero`, the closed loop
+  ran on the CPU against the float policy (0.785 of 400 LIBERO episodes):
+  - ONNX fp32 succeeded in 0.79;
+  - ONNX int8 succeeded in 0.7875 (a paired difference of -0.0025 ± 0.026, which does not
+    resolve);
+  - the int8 `quantize_dynamic` wrote in 0.12.2 and earlier succeeded in 0.615. Convert those again.
+
+  int8's weights are 0.64 GB against fp32's 1.63 GB. On ONNX Runtime's CPU provider with 4
+  threads, one action chunk takes longer than fp32: 3.70 s against 2.50 s on an Intel Xeon, and
+  2.29 s against 1.31 s on an M5 Pro Mac.
 
 ## GR00T N1.7
 
@@ -558,11 +582,14 @@ on the GPU and its first message failed.
   loop has run its candidates on the CPU only, and `--backend npu` has not run a GR00T folder.
 - **One embodiment per file.** The action head is cut to the embodiment the policy was trained
   for (`libero_sim` on the LIBERO checkpoint); another robot needs a policy trained for it.
-- **`tune` has not run on GR00T.** It is wired with GR00T's own defaults and LoRA targets, from a
-  local policy directory; no run has been made. A LoRA run leaves the embodiment tables as they
+- **GR00T's `tune` has run once, LoRA, on the LIBERO checkpoint's own data.** `full` has not
+  run, and no run has trained a new embodiment. A LoRA run leaves the embodiment tables as they
   are, so it suits an embodiment the policy already has.
-- **`convert onnx` refuses GR00T**, and the policy's tokenizer, `nvidia/Cosmos-Reason2-2B`, is
-  fetched from the Hub rather than shipped in the folder. The closed loop resolves it to one
+- **GR00T's ONNX folder runs on ONNX Runtime's CPU execution provider only.** Its `int4` moves the
+  chained actions as far as LiteRT's int4 does (cosine 0.95 against the float policy on the parity
+  inputs), and its weight-only `int8` ran slower than `fp32` on the one CPU measured. In LIBERO no
+  recipe's cost resolved at 100 episodes a side (MEASUREMENTS.md *GR00T N1.7 as ONNX*). The policy's tokenizer,
+  `nvidia/Cosmos-Reason2-2B`, is fetched from the Hub rather than shipped in the folder. The closed loop resolves it to one
   commit, builds both sides from that commit and keys the cached reference on it; the offline
   run and `convert` take whatever the Hub's `main` is at the time.
 

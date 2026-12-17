@@ -21,7 +21,17 @@ In reading order:
 The primary output, and the one both the README's classifier and the tool-calling
 example ([below](#a-tool-calling-model-and-the-bundle-step)) make: one `.litertlm` per
 recipe, under `<output-dir>/<recipe>/`, its path printed in `convert litertlm`'s
-summary. LiteRT-LM loads it natively on Android, iOS, macOS, Linux and Windows, on
+summary. The exporter writes into a staging folder; its files are moved into
+`<output-dir>/<recipe>/` only where nothing is, or where `.litetune-convert-run` records the
+file there as convert's own with those bytes, so re-running convert in place works and a file of
+yours, a folder or a link at one of those names refuses that recipe and is kept. Beside the `.litertlm`, `source.json` names the file's sha256 and the checkpoint it was
+converted from, which `verify` reads before it calls a difference a conversion cost
+([What verify checks](verify.md)); `bundle` does not ship it. An `--output-dir` inside a
+local checkpoint, or a recipe folder in it that is a link, is refused: what convert writes there
+would change the checkpoint it records. A `source.json` already there that is not convert's record
+of the file of that name is kept, and the report says so. A checkpoint whose `tokenizer_config.json`
+names a `vocab_file` that is not on this machine is not edited: the exporter is given a copy of
+the checkpoint's entries, linked, with that file pointing at the `tokenizer.model` beside it. LiteRT-LM loads it natively on Android, iOS, macOS, Linux and Windows, on
 the CPU or the GPU; which APIs and apps load it is under
 [Load it in your app](apps.md#load-it-in-your-app). A file compiled for an NPU is a
 different one: [NPU targets](#npu-targets).
@@ -213,7 +223,7 @@ crashes, runs out of memory or disk, cannot reach the network or a package it ne
 leaves no readable report -- exports nothing for the recipe, rather than a rounded bundle in
 its place; so does an export of GPTQ's weights that is killed or runs out of memory or disk,
 which is not a refusal. The recipe's check is `could_not_check`, so is the run (exit code
-4), and `exports[].int4.method` is `gptq_unfinished`, with the reason. The other recipes are
+4) unless another recipe failed (exit code 1), and `exports[].int4.method` is `gptq_unfinished`, with the reason. The other recipes are
 exported as usual.
 
 For a Qwen 3.5 checkpoint `convert litertlm` refuses `dynamic_wi4b32_afp32` and
@@ -283,8 +293,8 @@ renders the tools instead, see
 
 ```bash
 # 1. Validate and split the data. Seconds.
-#    Without --tokenizer it cannot measure token lengths, so it splits the file
-#    and exits 4 — "could not check" — rather than implying the rows all fit.
+#    Without --tokenizer (or --base-model) it cannot measure token lengths, so it
+#    splits the file and exits 4 — "could not check" — rather than implying the rows all fit.
 litetune prepare --data raw.jsonl --output-dir data --context-length 1024 \
                  --tokenizer google/functiongemma-270m-it
 
@@ -330,6 +340,14 @@ litetune bundle --output-dir bundle \
   `develop` and the like, or `refs/heads/…`) are refused, and a revision that is
   not a full commit sha is recorded as a weaker pin; see `--base-model-revision`
   under [Other flags](reference.md#other-flags-that-decide-something).
+- `bundle` records every file it writes, with its sha256, in `.litetune-bundle-run` in
+  `--output-dir`. A rebuild there replaces or removes only files that record names with those
+  bytes; a link, a folder, an edited file, or anything else at a name it writes is refused before
+  anything is written, naming the paths. Files beside the bundle that it does not write are left
+  alone. A folder from a bundle made before the record existed is refused at the names it holds:
+  rebuild into a new folder. A run stopped part way records what it was putting in place, so it
+  can be run again in the same folder. A `--model`, `--adapter` or `--declarations` inside
+  `--output-dir` is refused: bundle into another folder.
 
 ## An ONNX folder for onnxruntime-genai: `convert onnx`
 
@@ -1069,7 +1087,40 @@ runs for SmolVLA only. On the GPU, `verify` turns constant tensor sharing on for
 graph that holds no float embedding table: `vision`, `llm` and `head` always (they hold no table,
 and in `int4` they hold the blockwise weights the Metal delegate builds correctly only with it),
 `embed` in `int8` and `int4`.
-`convert onnx` refuses a GR00T policy: it has no exporter for the four graphs.
+
+`convert onnx` of a GR00T policy writes five ONNX graphs per recipe, split by how often a runtime
+calls them, as NVIDIA's own N1.7 export splits the policy: `embed.onnx`, `vision.onnx` and
+`llm.onnx` (the same three as the LiteRT folder, ids int64), then `head_prefix.onnx`, once per
+observation (the vlln, the VL self-attention, the state encoder, and every cross-attention
+block's keys and values over the VL features, computed once), and `head_step.onnx`, once per
+denoising step (the action encoder at the step's timestep bucket, the DiT reading those keys and
+values, the action decoder: the chunk's velocity). The host runs LeRobot's Euler loop over
+`head_step`, so the step count is the host's: `convert.json`'s `interface.host.denoising` writes
+the loop, and `num_inference_timesteps` (4) is the one the policy was trained with. Each graph
+keeps its weights in `<graph>.onnx.data` beside it. It runs in `vla-groot`, which carries onnx,
+onnxscript and ONNX Runtime at the `vla` environment's versions. The recipes, each made per graph
+by ONNX Runtime's tools from the float32 export:
+
+| `--recipe` | what it does |
+|---|---|
+| `fp32` | the float32 export |
+| `fp16` | float16 weights for every MatMul and Gemm and the embedding table, read through a Cast to float32; float32 compute |
+| `int8` | weight-only `MatMulNBits`, 8 bits, symmetric in blocks of 32, for every MatMul and Gemm weight; activations stay float32; the embedding table 8-bit |
+| `int4` | the same at 4 bits; the table 8-bit |
+
+Before `int8` and `int4` quantize, each graph's Transposes of initializers are folded into constant
+weights and its constant Gemms (the timestep and AdaLN linears of `head_step`) are made MatMuls,
+since ONNX Runtime's weight quantizer takes a MatMul whose weight is an initializer; the folded graph
+is checked against the float graph first. The audit fails a recipe in which a MatMul or Gemm still
+reads a constant weight in float, directly or through a Transpose.
+
+`convert.json` records each graph's audit (which weights each recipe wrote, and none left float
+where the recipe covers it, or the recipe is not published), each graph against LeRobot's module
+or its torch rewrite, the head with the host's loop against `get_action`, and the five chained
+against `predict_action_chunk` with the same noise, by max and mean |Δ| and by cosine. `verify`
+runs such a folder on ONNX Runtime's CPU execution provider, offline and in LIBERO, as it runs the
+LiteRT folder. The numbers for `nvidia/gr00t17-lerobot-libero_spatial-640` are in
+MEASUREMENTS.md, *GR00T N1.7 as ONNX*.
 
 #### int4 by GPTQ for a VLA policy
 
@@ -1104,15 +1155,54 @@ split by name and digest, the frames and episodes, the layers GPTQ computed and 
 rounded, the norms folded, the weights off the grid, and how the file compared.
 
 ```bash
-litetune convert onnx --model policy --output-dir onnx --recipe fp32 --recipe int8
+litetune convert onnx --model tuned --output-dir onnx \
+                 --recipe fp32 --recipe fp16 --recipe int8 --recipe int4
 ```
 
 `convert onnx` exports the same sampler as one ONNX graph per recipe into `<output-dir>/<recipe>/`
-(`model.onnx` and its `model.onnx.data`, the processor files and `convert.json`): `fp32`, and
-`int8`, ONNX Runtime's dynamic quantization of it, which must contain INT8 weights and
-`MatMulInteger` nodes, so an engine that runs the int8 graph needs that operator. It runs in the
-`vla` environment (Python 3.12 or 3.13, run on 3.12), and `verify` runs such a folder on ONNX
-Runtime's CPU execution provider only.
+(`model.onnx` and its `model.onnx.data`, the processor files and `convert.json`). Every recipe is
+made from the fp32 export:
+
+| `--recipe` | what the graph holds | an engine that runs it needs |
+|---|---|---|
+| `fp32` | the export as it is | standard ONNX operators (opset 18) |
+| `fp16` | every float32 initializer of at least 1024 values stored as float16 and read through a `Cast` to float32: float16 weights, float32 activations, the meaning `fp16` has in `convert litertlm`. It halves the file; ONNX Runtime 1.32.0's CPU provider folds each such `Cast` when it loads the graph, so the session holds those weights in float32 | `Cast` from float16 |
+| `int8` | every `MatMul` that reads a weight as `com.microsoft::MatMulNBits`: 8 bits, symmetric, blocks of 32, activations in float32, after each `Transpose` of a weight is folded into the weight; the weights other operators read (a `Gemm`, a `Gather`, a `Conv`) stay float32 and the report names them | ONNX Runtime's `MatMulNBits` contrib operator |
+| `int4` | every MatMul and Gemm that reads a constant weight as `com.microsoft::MatMulNBits`: 4 bits, symmetric (no zero points), blocks of 32 input columns, one float32 scale per row and block, `accuracy_level` unset; SmolVLA's 720-wide action expert padded to whole blocks; each weight packed once for every flow-matching step that reads it. The other float32 initializers as `fp16` writes them | ONNX Runtime's `MatMulNBits` contrib operator |
+
+The `int4` integers are computed by GPTQ with the frames `convert litertlm` uses
+([above](#int4-by-gptq-for-a-vla-policy)): 256 frames of the training episodes of the split a
+`tune` output records in its `litetune.json`. The graph's weights are the policy's own linear
+layers, each found by its value, so GPTQ's integers go into the file as they are; the
+written file is read back and must hold every packed weight as written, or nothing is published.
+`convert onnx` takes no `--calibration-data`: a policy that is not a `tune` output (a Hub
+policy downloaded as it is) has no split, its `int4` is rounded to nearest, and the int4 check's
+line reads `!` with the reason, as on the LiteRT path. In LIBERO, on `lerobot/smolvla_libero`,
+`fp16` cost nothing that resolves and `int4` by GPTQ +0.0475, which resolves; rounded, `int4`
+cost +0.3075 ([SmolVLA](limitations.md#smolvla)). It runs in the `vla` environment (Python
+3.12 or 3.13, run on 3.12), and `verify` runs such a folder on ONNX Runtime's CPU execution
+provider only.
+
+For `int8`, the exporter reads most linear weights through a `Transpose`,
+which ONNX Runtime's quantizers skip, so `int8` first folds each `Transpose` of a weight into the
+weight, and publishes nothing unless the folded graph gives the fp32 graph's actions on the
+parity inputs within 1e-4. ONNX Runtime's `MatMulNBitsQuantizer` then writes every `MatMul` that
+reads a weight as a com.microsoft `MatMulNBits`: 8 bits, symmetric, blocks of 32, activations in
+float32. A folder where any such `MatMul` is not an 8-bit `MatMulNBits` is not published, and an
+engine that runs the int8 graph needs that operator. The check counts the `MatMul`s of the main
+graph only, so int8 of a graph that holds subgraphs (an `If`, `Loop` or `Scan` body) or local
+functions ends `could_not_check` and is not published; SmolVLA's export holds none. The quantizer
+takes `MatMul` only, so the weight initializers other operators read are left unquantized in
+float32, and the report names them by operator: on
+`lerobot/smolvla_libero`, the state projection's `Gemm`, the token and position embedding tables
+a `Gather` reads, and the vision patch embedding's `Conv`.
+
+What int8 buys is size, not speed. On a LoRA tune of `lerobot/smolvla_libero` its weights file is
+0.64 GB against fp32's 1.63 GB. In LIBERO on the CPU it succeeded in 0.7875 of 400 episodes, with
+fp32 at 0.785. On ONNX Runtime's CPU provider with 4 threads it is slower than fp32, because
+`MatMulNBits` with `accuracy_level` unset turns the weights back into float32 inside every call.
+One action chunk took 3.70 s against fp32's 2.50 s on a 128-vCPU Intel Xeon. On an M5
+Pro Mac it took 2.29 s against 1.31 s.
 
 An app that runs `model.tflite`, or the ONNX folder's `model.onnx`, whose `convert.json` carries
 the same `interface` block, does what LeRobot's processors do around it, as `convert.json`'s

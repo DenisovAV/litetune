@@ -102,6 +102,8 @@ from litetune.vla_groot import (
     libero_rename_map,
 )
 from litetune.vla_groot import OFFLINE_SCRIPT as GROOT_OFFLINE_SCRIPT
+from litetune.vla_groot_onnx import data_files as groot_onnx_files
+from litetune.vla_groot_onnx import groot_onnx_graphs
 from litetune.vla_litert import EMBEDDING_TABLES_SOURCE
 from litetune.vla_tune import POLICY_DIR_NAME
 
@@ -114,7 +116,13 @@ SCORER_MEANS = (
     "per-episode LIBERO success paired by start state, gated on the drop in success"
 )
 
-DEFAULT_THREADS = 4
+# The offline run's torch and its export's runtime, each, without --threads (`run_threads`); the
+# same count as the LLM path's DEFAULT_THREADS. Measured on a Mac whose os.cpu_count() is 18
+# (the ONNX fp32 file of lerobot/smolvla_libero, 11 chunks of two held-out episodes, two runs
+# each, 2026-12-17), seconds per chunk, torch / ONNX Runtime: 1 thread 1.20 / 1.17, 2 threads
+# 0.96 / 0.92, 4 threads 0.85 / 0.85, 8 threads 0.98 / 0.88, all 18 1.21 / 2.68 (the quieter
+# of the two runs; in the other all 18 gave ONNX Runtime 4.68 against 1.16 at 4).
+OFFLINE_THREADS = 4
 # Bounds on a stage run, not measurements of one: a run past them is reported as a timeout.
 OFFLINE_TIMEOUT_S = 4 * 3600
 LISTING_TIMEOUT_S = 3600
@@ -255,9 +263,13 @@ class VlaVerifyRequest:
     data: Path
     limit: int | None = None
     max_conversion_cost: float | None = None
-    # None: every CPU this machine reports (`os.cpu_count()`), for torch and ONNX Runtime alike.
-    # A fixed 4 left 12 of 16 vCPUs idle and doubled the closed loop's ONNX side on a 16-vCPU
-    # machine (2026-12-08: ~32% CPU for 20 h; the cross-check on all cores took 82.7 s/episode).
+    # None: the closed loop shares every CPU this machine reports (`os.cpu_count()`) among its
+    # child processes, and the offline run, one process, takes OFFLINE_THREADS (`run_threads`).
+    # A fixed 4 for the closed loop left 12 of 16 vCPUs idle and doubled its ONNX side on a
+    # 16-vCPU machine (2026-12-08: ~32% CPU for 20 h; the cross-check on all cores took 82.7
+    # s/episode). Every CPU for the offline run made it slower (OFFLINE_THREADS); on two cloud
+    # machines, not one, the same 693 chunks of ONNX fp32 took 13,192 s at 128 threads on 128
+    # vCPUs (2026-12-16) and 4,698 s at 4 threads on 16 vCPUs (2026-12-08).
     threads: int | None = None
     timeout_s: int | None = None
     auto_provision: bool = True
@@ -1108,9 +1120,10 @@ def subset_sums(sizes):
 
 def serve_candidate(spec, served):
     """Replace VLAFlowMatching.sample_actions with the export (`open_candidate`); its width. A
-    GR00T folder replaces GR00TN17.get_action with its four graphs (`groot_serve`)."""
+    GR00T folder replaces GR00TN17.get_action with its graphs (`groot_serve`), in LiteRT or in
+    ONNX Runtime as its runtime says (`groot_candidate`)."""
     if spec.get("groot"):
-        candidate = GrootCandidate(spec["groot"], spec["threads"])
+        candidate = groot_candidate(spec["groot"], spec["threads"])
         served["runtime"] = candidate.runtime
         groot_serve(candidate, served)
         return candidate.width
@@ -2798,9 +2811,15 @@ GROOT_GRAPH_FACTOR = 2.4
 def groot_memory(policy: Path, folder: Path) -> dict[str, int]:
     """What one GR00T closed-loop child needs (`memory_children`): the float32 policy at
     `GROOT_POLICY_FACTOR` times its weights file, on the GPU for the reference and in RAM for
-    both sides, and for the candidate its graphs at `GROOT_GRAPH_FACTOR` times their files."""
+    both sides, and for the candidate its graphs at `GROOT_GRAPH_FACTOR` times their files: the
+    LiteRT `.tflite` files, or an ONNX folder's graphs and their `.onnx.data` weights (the factor
+    was measured on LiteRT; ONNX Runtime's own peak is not measured)."""
     weights = (policy / POLICY_WEIGHTS).stat().st_size
-    graphs = sum(p.stat().st_size for p in folder.glob("*.tflite"))
+    graphs = sum(
+        p.stat().st_size
+        for pattern in ("*.tflite", "*.onnx", "*.onnx.data")
+        for p in folder.glob(pattern)
+    )
     held = int(weights * GROOT_POLICY_FACTOR)
     return {"gpu": held, "ram": held + int(graphs * GROOT_GRAPH_FACTOR)}
 
@@ -2981,12 +3000,10 @@ def gate(cost: Difference, threshold: float | None) -> tuple[Status, Check | Non
     `verify._gate` does for a measured cost. Returns the status, the check (None without a
     threshold) and the manifest's gate entry.
 
-    With no discordant episode `metrics.paired_difference` gives 0 ± 0, and a zero-width interval
-    would pass `--max-conversion-cost 0` on 400 episodes as if they proved no cost at all. Here
-    the half-width is then the rule of three instead, 3/n: the 95 % upper bound on the share of
-    discordant pairs when none of n was seen (Hanley and Lippman-Hand, JAMA 1983), which bounds
-    the difference. Only the gate reads it; the reported success drop stays the shared one,
-    which the LLM, decision and embedding paths also use.
+    With no discordant episode the interval is not zero-wide, so 400 agreeing episodes do not
+    pass `--max-conversion-cost 0` as if they proved no cost at all: `metrics.paired_difference`
+    never gives a half-width below the rule of three, 3/n, which this gate once applied on its
+    own and the LLM, decision and embedding paths now share.
     """
     if threshold is None:
         return (
@@ -2995,12 +3012,10 @@ def gate(cost: Difference, threshold: float | None) -> tuple[Status, Check | Non
             {"name": "conversion_cost", "outcome": Outcome.UNCHECKED.value, "detail": NO_THRESHOLD},
         )
     half = cost.ci95
-    if cost.discordant == 0 and cost.n_a:
-        half = 3 / cost.n_a
     low, high = cost.value - half, cost.value + half
     observed: dict[str, Any] = {"threshold": threshold, "value": cost.value, "ci95": half}
-    if half != cost.ci95:
-        observed["ci95_rule"] = "rule of three: no discordant episode, 3/n"
+    if cost.ci95_rule is not None:
+        observed["ci95_rule"] = cost.ci95_rule
     shown = f"success drop {cost.value:+.4f} ±{half:.4f}"
     if low > threshold:
         status, check = (
@@ -3577,6 +3592,24 @@ def _mapping(value: object) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def run_threads(given: int | None, cpus: int | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The CPU threads of the offline run and of the closed loop: ({count, from}, {count, from}).
+
+    `--threads` sets both. Without it the closed loop gets every CPU (`cpus`, `os.cpu_count()`),
+    which it shares among its child processes, and the offline run, one process, gets
+    OFFLINE_THREADS, or every CPU where there are fewer.
+    """
+    if given is not None:
+        return {"count": given, "from": "--threads"}, {"count": given, "from": "--threads"}
+    every = cpus or 1
+    offline = (
+        {"count": OFFLINE_THREADS, "from": "default"}
+        if every > OFFLINE_THREADS
+        else {"count": every, "from": "os.cpu_count()"}
+    )
+    return offline, {"count": every, "from": "os.cpu_count()"}
+
+
 def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None) -> VlaVerifyResult:
     """Verify one VLA ONNX folder against its reference policy. Returns a status and a manifest.
 
@@ -3585,9 +3618,8 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
     """
     events = events or EventStream(echo_json=False)
     state = _State(events=events)
-    threads_from = "--threads" if request.threads is not None else "os.cpu_count()"
-    if request.threads is None:
-        request = replace(request, threads=_os.cpu_count() or 1)
+    offline_threads, closed_loop_threads = run_threads(request.threads, _os.cpu_count())
+    request = replace(request, threads=closed_loop_threads["count"])
     manifest: dict[str, Any] = {
         "schema": MANIFEST_SCHEMA,
         "tool_version": __version__,
@@ -3602,7 +3634,9 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
         "gates": [],
         "versions": {"litetune": __version__},
         "limitations": state.limitations,
-        "threads": {"count": request.threads, "from": threads_from},
+        # What each half was given: the offline run is one process, the closed loop's count is
+        # shared among its children (`threads_per_child`, in closed_loop.devices).
+        "threads": {"offline": offline_threads, "closed_loop": closed_loop_threads},
     }
 
     def finish(status: Status) -> VlaVerifyResult:
@@ -3653,14 +3687,19 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
     convert = _json_object(model / CONVERT_RECORD_NAME) or {}
     interface = _mapping(convert.get("interface"))
     candidate: dict[str, Any] = {"onnx": str(model / ONNX_NAME)}
-    # A GR00T N1.7 folder: four graphs chained by the host (`vla_groot`).
-    groot = litert and convert.get("policy") == "groot"
+    # A GR00T N1.7 folder: four LiteRT graphs (`vla_groot`) or five ONNX graphs
+    # (`vla_groot_onnx`) chained by the host.
+    groot = convert.get("policy") == "groot"
     if groot:
-        graphs = groot_graphs(model, interface, request.backend)
+        graphs = (
+            groot_graphs(model, interface, request.backend)
+            if litert
+            else groot_onnx_graphs(model, interface, request.backend)
+        )
         if isinstance(graphs, str):
             return refuse(MODEL_CHECK, f"{model}: {graphs}")
         candidate = {"groot": graphs}
-        manifest["model"]["kind"] = "vla-litert-groot"
+        manifest["model"]["kind"] = "vla-litert-groot" if litert else "vla-onnx-groot"
     elif litert:
         graph = litert_graph(model, interface, request.backend)
         if isinstance(graph, str):
@@ -3682,8 +3721,17 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
     )
     if groot:
         names = sorted(Path(path).name for path in candidate["groot"]["paths"].values())
-        found = (files_problem(model, convert.get("files"), name) for name in names)
-        problem = next((p for p in found if p is not None), None)
+        if not litert:
+            names = sorted(groot_onnx_files(convert))
+        recorded = convert.get("files")
+        unlisted = [n for n in names if not isinstance(recorded, dict) or n not in recorded]
+        if not names:
+            problem: str | None = f"its {CONVERT_RECORD_NAME} names no graph files"
+        elif unlisted:
+            problem = f"its {CONVERT_RECORD_NAME} does not list {unlisted[0]}"
+        else:
+            # Every recorded file hashed once, the graphs among them.
+            problem = files_problem(model, recorded, names[0])
     else:
         problem = files_problem(model, convert.get("files"), LITERT_NAME if litert else ONNX_NAME)
     if problem is not None:
@@ -3806,7 +3854,7 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
     offline_candidate = dict(candidate)
     if litert and request.backend == "cpu":
         # As convert's parity runs: one thread on a CPU with SME2 or where that is unknown.
-        cpu = cpu_devices.runtime_cpu_threads(request.threads)
+        cpu = cpu_devices.runtime_cpu_threads(offline_threads["count"])
         key = "groot" if groot else "litert"
         offline_candidate[key] = {**candidate[key], "threads": cpu.used}
         said = cpu.limitation("the offline run's export")
@@ -3823,7 +3871,7 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
                 "episodes": episodes,
                 "tasks": tasks,
                 "seed": split.seed,
-                "threads": request.threads,
+                "threads": offline_threads["count"],
             },
             Path(tmp),
             "vla_offline",
@@ -3908,7 +3956,18 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
         "noise": "one tensor per sample, seeded by sha256('{seed}:{episode}:{frame}'), both sides",
         "device": report.get("device"),
         "dtype": report.get("dtype"),
-        "threads": report.get("threads"),
+        # The script's: torch's set_num_threads for the reference; for the candidate LiteRT's
+        # count as its runtime record gives it (one on a CPU with SME2), else ONNX Runtime's
+        # intra_op_num_threads, which the script sets to torch's. None for a candidate on the
+        # GPU or the NPU, where no CPU thread count governs the graph.
+        "threads": {
+            "reference": report.get("threads"),
+            "candidate": (
+                runtime.get("threads", report.get("threads"))
+                if runtime.get("accelerator", "cpu") == "cpu"
+                else None
+            ),
+        },
         "metadata_root": report.get("metadata_root"),
         "dataset": report.get("dataset"),
         "export_width": report.get("width"),
@@ -4451,7 +4510,14 @@ def _closed_loop(
         )
     )
     runtime = _mapping(sides["candidate"].report.get("runtime"))
-    if "litert" in candidate or "groot" in candidate:
+    onnx_groot = "groot" in candidate and candidate["groot"].get("runtime") == "onnx"
+    if onnx_groot and runtime.get("name") != "onnxruntime":
+        return failed(
+            ACCELERATOR_CHECK,
+            f"closed loop: the script does not say ONNX Runtime served the export (runtime "
+            f"{dict(runtime)!r})",
+        )
+    if ("litert" in candidate or "groot" in candidate) and not onnx_groot:
         ran = runtime_problem(runtime, request.backend)
         if ran is not None:
             return failed(ACCELERATOR_CHECK, f"closed loop: {ran}")
@@ -4602,7 +4668,11 @@ def summarise(manifest: dict[str, Any]) -> list[str]:
     """A VLA verification: offline |Δ|, closed-loop success on each side, the gate."""
     lines = [f"status: {manifest.get('status')}", *warning_lines(manifest.get("limitations"))]
     model = _mapping(manifest.get("model"))
-    policy = "GR00T N1.7 LiteRT" if model.get("kind") == "vla-litert-groot" else "SmolVLA ONNX"
+    policy = {
+        "vla-litert-groot": "GR00T N1.7 LiteRT",
+        "vla-onnx-groot": "GR00T N1.7 ONNX",
+        "vla-litert": "SmolVLA LiteRT",
+    }.get(str(model.get("kind")), "SmolVLA ONNX")
     lines.append(f"  {policy}, recipe {model.get('recipe') or 'unknown'}")
     offline = _mapping(manifest.get("offline"))
     if offline.get("status") == "measured":

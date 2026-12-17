@@ -163,6 +163,17 @@ def _events():
 # ---------------------------------------------------------------------------
 
 
+def test_without_threads_litert_offline_gets_the_offline_count_not_every_cpu(tmp_path, monkeypatch):
+    monkeypatch.setattr(devices, "host_sme2", lambda: False)
+    monkeypatch.setattr(vla_verify._os, "cpu_count", lambda: 13)
+    offline = litert_offline()
+    sim = litert_sim()
+    run_vla_verify(request(litert_tree(tmp_path), offline, sim, threads=None))
+    (spec,) = offline.specs
+    assert spec["threads"] == spec["litert"]["threads"] == vla_verify.OFFLINE_THREADS
+    assert [s["threads"] for s in sim.specs] == [13, 13, 13]
+
+
 def test_the_offline_run_serves_the_litert_graph_on_the_cpu(tmp_path, monkeypatch):
     monkeypatch.setattr(devices, "host_sme2", lambda: True)
     offline = litert_offline()
@@ -174,6 +185,8 @@ def test_the_offline_run_serves_the_litert_graph_on_the_cpu(tmp_path, monkeypatc
     # One thread on a CPU with SME2, as convert's parity runs; the limitation says so.
     assert litert["threads"] == 1
     assert any("one thread (8 asked for)" in t for t in result.manifest["limitations"])
+    # The manifest names each side's count: torch's from the report, LiteRT's from its runtime.
+    assert result.manifest["offline"]["threads"] == {"reference": 4, "candidate": 1}
     assert [(e["name"], e["role"]) for e in litert["inputs"]][3:5] == [
         ("args_3", "lang_tokens"),
         ("args_4", "lang_mask"),
@@ -198,6 +211,8 @@ def test_the_gpu_is_asked_for_alone_and_every_op_must_have_run_there(tmp_path):
     (spec,) = offline.specs
     assert spec["litert"]["accelerator"] == "gpu" and spec["litert"]["threads"] is None
     assert outcomes(result.manifest)[ACCELERATOR_CHECK] == "passed"
+    # No CPU count governs a graph on the GPU; the reference's is torch's.
+    assert result.manifest["offline"]["threads"] == {"reference": 4, "candidate": None}
 
 
 @pytest.mark.parametrize(

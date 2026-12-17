@@ -39,7 +39,7 @@ other than runtime-rendered ones: none of them is served by this folder the way 
 
 **What reaches the folder.** The builder re-saves the tokenizer with `AutoTokenizer.
 save_pretrained`, and the `vocab_file` a tuned checkpoint's tokenizer_config.json can carry (a
-tuned gemma-3-270m-it did; `export.repair_vocab_file` says why `tune` writes it) survived that
+tuned gemma-3-270m-it did; `export.vocab_file_repair` says why `tune` writes it) survived that
 as an absolute path (2026-12-06): it is removed (`scrub_vocab_file`), and every published file,
 the report included, is searched for the local paths this run knows (`local_paths`). The
 builder writes a `search` block into genai_config.json; it stays, since that is what an app

@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import planting
 import pytest
 from conftest import machine, mark_provisioned, probe_answer, progress_records, write_progress
 
@@ -416,6 +417,7 @@ def test_a_stale_metrics_file_is_not_read_as_this_run(toolchain, split, tmp_path
     out.mkdir()
     (out / "embed_metrics.json").write_text(json.dumps({"steps_done": 99}))
     toolchain.write_metrics = False
+    recorded(tmp_path / "tuned")
     result = run_embedding_tune(_request(split, tmp_path))
     assert result.outcome is Outcome.FAILED
 
@@ -607,6 +609,16 @@ def _argv(split: Split, tmp_path: Path, *extra: str, model: str = EMBEDDING_MODE
     ]
 
 
+def recorded(out: Path) -> Path:
+    """Record what is in `out` as an earlier tune's (`owned.MARKER`)."""
+    from litetune import owned
+    from litetune.embedding_tune import WRITTEN_NAMES
+
+    owned.write_marker(out, "earlier-run")
+    owned.record_outputs(out, WRITTEN_NAMES)
+    return out
+
+
 @pytest.fixture
 def dispatched(monkeypatch):
     """Which of the two stages `litetune tune` called, and with what."""
@@ -621,7 +633,8 @@ def dispatched(monkeypatch):
         seen["embedding"] = request
         checks = CheckSet(name="train")
         checks.add(Check.passed("training run", "faked"))
-        return EmbeddingTuneResult(request=request, checks=checks)
+        # As a run that claimed its output directory (`owned.claim`).
+        return EmbeddingTuneResult(request=request, checks=checks, run_id="faked")
 
     def fake_llm(request, events=None):
         seen["llm"] = request
@@ -783,6 +796,22 @@ def test_the_schedule_is_train_s5s(script):
     assert [factor(s, warm, steps) for s in range(3)] == [0.5, 1.0, 1.0]
     assert factor(25, warm, steps) == pytest.approx(1 / 24)
     assert factor(26, warm, steps) == 0.0
+
+
+@pytest.mark.parametrize("loss", [float("nan"), float("inf"), float("-inf")])
+def test_the_script_stops_on_a_loss_that_is_not_finite(script, loss):
+    with pytest.raises(ValueError, match="not finite"):
+        script["finite_loss"](loss, 2, 7)
+    assert script["finite_loss"](1.25, 2, 7) == 1.25
+
+
+def test_every_embedding_training_loop_checks_its_loss():
+    from litetune.embedding_tune import _EMBED_IMAGE_MULTITASK_SCRIPT, _EMBED_IMAGE_SCRIPT
+
+    for source in (_EMBED_TRAIN_SCRIPT, _EMBED_IMAGE_SCRIPT, _EMBED_IMAGE_MULTITASK_SCRIPT):
+        loop = source.rsplit("\ndef main():", 1)[1]
+        assert loop.count("loss.backward()") == 1
+        assert "finite_loss(" in loop.split("loss.backward()", 1)[0]
 
 
 def test_the_script_batches_every_row_once_an_epoch(script):
@@ -964,6 +993,7 @@ def test_a_stale_complete_metrics_file_is_not_read_as_this_run(toolchain, split,
     }
     (out / "embed_metrics.json").write_text(json.dumps(stale))
     toolchain.write_metrics = False
+    recorded(tmp_path / "tuned")
     result = run_embedding_tune(_request(split, tmp_path))
     assert result.outcome is Outcome.FAILED
     assert result.record is None
@@ -996,6 +1026,7 @@ def test_a_text_run_reports_progress_while_it_trains(toolchain, split, tmp_path,
         encoding="utf-8",
     )
 
+    recorded(tmp_path / "tuned")
     with caplog.at_level("WARNING", logger="litetune.progress"):
         result = run_embedding_tune(_request(split, tmp_path), events=events)
 
@@ -1032,6 +1063,7 @@ def test_a_stale_progress_file_that_cannot_be_removed_turns_progress_off(
     events = EventStream(echo_json=False)
     events.subscribe(seen.append)
 
+    recorded(tmp_path / "tuned")
     with caplog.at_level("WARNING", logger="litetune.progress"):
         result = run_embedding_tune(_request(split, tmp_path), events=events)
 
@@ -1091,3 +1123,66 @@ def test_a_row_whose_prompt_is_the_bare_question_has_no_state_and_is_refused(
     )
     with pytest.raises(EmbeddingTuneError, match=r"train\.jsonl:1.*not a state"):
         run_embedding_tune(_request(split, tmp_path))
+
+
+_EMBED_WRITTEN = (
+    "model",
+    "embed_image_inputs",
+    "embed_train_script.py",
+    "embed_train_spec.json",
+    "embed_metrics.json",
+    "embed_train_rows.jsonl",
+    "progress.jsonl",
+    "tune.json",
+    ".litetune-tune-run",
+)
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+@pytest.mark.parametrize("kind", planting.KINDS)
+@pytest.mark.parametrize("name", _EMBED_WRITTEN)
+def test_nothing_planted_in_the_output_directory_is_written_through_or_deleted(
+    toolchain, split, tmp_path, name, kind, claimed
+):
+    target = planting.outside(tmp_path)
+    before = planting.tree(target)
+    out = tmp_path / "tuned"
+    if claimed and name != planting.MARKER:
+        planting.mark(out)
+    planted = out / name
+    planting.plant(planted, kind, target)
+
+    with pytest.raises(EmbeddingTuneError, match="training was not attempted"):
+        run_embedding_tune(_request(split, tmp_path))
+
+    assert planting.tree(target) == before
+    assert planting.left_alone(planted, kind)
+    assert toolchain.calls == []
+
+
+def test_a_rerun_replaces_the_model_an_earlier_run_recorded(toolchain, split, tmp_path):
+    out = tmp_path / "tuned"
+    (out / "model").mkdir(parents=True)
+    (out / "model" / "earlier.bin").write_bytes(b"earlier")
+    recorded(out)
+
+    result = run_embedding_tune(_request(split, tmp_path))
+
+    assert not (out / "model" / "earlier.bin").exists()
+    assert any("replaced the outputs an earlier run recorded" in t for t in result.limitations)
+
+
+def test_a_report_path_inside_an_unclaimed_directory_is_refused(split, tmp_path):
+    from litetune.checks import CheckSet
+    from litetune.embedding_tune import EmbeddingTuneResult
+    from litetune.embedding_tune import write_report as write
+
+    out = tmp_path / "unclaimed"
+    out.mkdir()
+    result = EmbeddingTuneResult(
+        request=_request(split, tmp_path, output_dir=out), checks=CheckSet(name="t")
+    )
+
+    with pytest.raises(OSError, match="is not this run's"):
+        write(result, out / "report.json")
+    assert list(out.iterdir()) == []
