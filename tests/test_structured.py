@@ -25,7 +25,14 @@ from litetune import verify as verify_module
 from litetune.cli import main
 from litetune.evaluate import DataError, Generation, LiteRtLmBackend, _litertlm_script, load_split
 from litetune.metrics import ToolCall, read_row_target, score_structured
-from litetune.prepare import PrepareError, PrepareRequest, prepare, read_rows
+from litetune.prepare import (
+    NO_SCOREABILITY_FOR_SCHEMA,
+    SCOREABILITY_CHECK,
+    PrepareError,
+    PrepareRequest,
+    prepare,
+    read_rows,
+)
 from litetune.prompt_mode import PromptMode
 from litetune.structured import SchemaError, StructuredTarget
 from litetune.verify import BackendPair
@@ -284,8 +291,12 @@ def test_prepare_renders_the_target_and_carries_the_schema_into_the_split(tmp_pa
         "schema_sha256": structured.schema_digest(SCHEMA),
         "scorer": "json-schema",
     }
-    scoreability = [c for c in record["checks"]["checks"] if "score" in c["name"]][0]
-    assert "scored whole and field by field" in scoreability["detail"]
+    # The argument profile does not apply to a schema row: skipped, not unchecked.
+    assert not any(c["name"] == SCOREABILITY_CHECK for c in record["checks"]["checks"])
+    assert {"name": SCOREABILITY_CHECK, "reason": NO_SCOREABILITY_FOR_SCHEMA} in record["checks"][
+        "skipped"
+    ]
+    assert "json-schema" in NO_SCOREABILITY_FOR_SCHEMA
 
     first = json.loads((tmp_path / "out" / "heldout.jsonl").read_text().splitlines()[0])
     assert first["schema"] == SCHEMA

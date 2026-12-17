@@ -3,6 +3,9 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
+## Unreleased
+- `prepare` of a text or JSON-schema split no longer ends `could_not_check` (exit 4) because the tool-call argument profile does not apply to it: the report lists that check as skipped, and the split ends `passed` when the rest pass (#TBD).
+
 ## 0.12.2 — 2026-12-17
 - A decision or embedding `verify` keeps `scorer.chosen_by` in its report, saying the reference's kind fixes the scorer, and names a refused `--scorer` as `asked` (#201).
 

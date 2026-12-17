@@ -29,6 +29,7 @@ from litetune.prepare import (
     HIGH_CARDINALITY_SHARE,
     LENGTH_CHECK,
     MIN_HELDOUT_EXAMPLES,
+    NO_SCOREABILITY_FOR_STRINGS,
     SCOREABILITY_CHECK,
     SPLIT_CHECK,
     LengthStats,
@@ -562,6 +563,26 @@ def test_profiles_are_per_tool_not_per_argument_name():
     assert {(p.tool, p.argument) for p in profiles} == {("reserve", "name"), ("dial", "name")}
 
 
+def test_a_text_split_that_passes_every_check_ends_passed(write_jsonl, request_for):
+    """String targets have no arguments to profile; that must not read as a failure.
+
+    With a token counter every other check can run, so the split's outcome is the
+    outcome of those checks alone: `passed`, and `prepare` exits 0.
+    """
+    records = [
+        {"prompt": f"classify: item {i}", "target": "red" if i % 2 else "blue"} for i in range(40)
+    ]
+
+    result = prepare(request_for(write_jsonl(records)))
+
+    assert result.outcome is Outcome.PASSED
+    assert not any(c.outcome is Outcome.UNCHECKED for c in result.checks.checks)
+    assert any(s.name == SCOREABILITY_CHECK for s in result.skipped)
+    assert result.as_dict()["checks"]["skipped"] == [
+        {"name": SCOREABILITY_CHECK, "reason": NO_SCOREABILITY_FOR_STRINGS}
+    ]
+
+
 def test_unlabelled_rows_leave_scoreability_unchecked(write_jsonl, request_for):
     records = [{"prompt": f"do thing {i}", "completion": f"done {i}"} for i in range(40)]
 
@@ -570,6 +591,10 @@ def test_unlabelled_rows_leave_scoreability_unchecked(write_jsonl, request_for):
     check = next(c for c in result.checks.checks if c.name == SCOREABILITY_CHECK)
     assert check.outcome is Outcome.UNCHECKED
     assert result.arguments == ()
+    # No row says what a right answer is: nothing can tell whether scoring would
+    # measure anything, so the split is genuinely could-not-check.
+    assert result.outcome is Outcome.UNCHECKED
+    assert not any(s.name == SCOREABILITY_CHECK for s in result.skipped)
 
 
 # ---------------------------------------------------------------------------
@@ -1203,9 +1228,12 @@ def test_prepare_splits_a_text_task_and_says_the_profile_does_not_apply(tmp_path
     assert (tmp_path / "out" / "train.jsonl").exists()
     assert (tmp_path / "out" / "heldout.jsonl").exists()
 
-    profile = [c for c in result.checks.checks if c.name == SCOREABILITY_CHECK][0]
-    assert "every target is a string" in (profile.detail or "")
-    assert profile.observed["labelled"] == 40
+    # The argument profile does not apply to string targets: it is recorded as
+    # skipped, not as a check that could not run.
+    assert not any(c.name == SCOREABILITY_CHECK for c in result.checks.checks)
+    assert [s.reason for s in result.skipped if s.name == SCOREABILITY_CHECK] == [
+        NO_SCOREABILITY_FOR_STRINGS
+    ]
 
     # And the completion was rendered from the string, not from a wire format.
     first = json.loads((tmp_path / "out" / "train.jsonl").read_text().splitlines()[0])

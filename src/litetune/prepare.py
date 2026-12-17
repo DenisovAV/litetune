@@ -396,6 +396,21 @@ NO_SCOREABILITY_FOR_DECISIONS = (
     "an argument, so there are no arguments to profile"
 )
 
+# The argument profile reads call arguments. A string target has none: `verify`
+# scores it by exact-text, the whole answer as one unit, so per-argument
+# cardinality does not apply. Recorded as skipped -- out of scope -- rather than
+# as a check that could not run, which would end every text split
+# `could_not_check` (exit 4) however sound it is.
+NO_SCOREABILITY_FOR_STRINGS = (
+    "every target is a string: verify scores it by exact-text, the whole answer as one unit, "
+    "so there are no call arguments to profile"
+)
+
+NO_SCOREABILITY_FOR_SCHEMA = (
+    "every target is a JSON value its row's schema describes: verify scores it by json-schema, "
+    "whole and field by field, so there are no call arguments to profile"
+)
+
 
 def _identity(base_model: str | None, wire: WireFormat | None) -> dict[str, Any] | None:
     """What the model was resolved to, and from where. `None` when none was named."""
@@ -3302,24 +3317,21 @@ def _check_scoreability(result: PrepareResult, rows: Sequence[Row], events: Even
         # to warn about. Absent targets are a split nobody can score at all.
         labelled = sum(1 for row in rows if row.target is not None)
         if labelled:
-            detail = (
-                "every target is a JSON value its row's schema describes, scored whole and field "
-                "by field by `json-schema`, so there are no call arguments to profile"
-                if result.structured_output is not None
-                else "every target is a string, so there are no arguments to profile. Scored "
-                "by exact-text, as `verify` scores string targets, the whole answer is the "
-                "unit and per-argument "
-                "cardinality does not apply; this check has nothing to say about such a "
-                "split, which is not the same as saying the split is fine"
+            # The profile does not apply: skipped, not unchecked (see
+            # NO_SCOREABILITY_FOR_STRINGS).
+            result.skipped.append(
+                SkippedCheck(
+                    SCOREABILITY_CHECK,
+                    NO_SCOREABILITY_FOR_SCHEMA
+                    if result.structured_output is not None
+                    else NO_SCOREABILITY_FOR_STRINGS,
+                )
             )
-        else:
-            detail = (
-                "no row carries a 'target', so there are no arguments to profile and "
-                "nothing here can say whether exact match would measure anything"
-            )
+            return
         scoreability = Check.unchecked(
             SCOREABILITY_CHECK,
-            detail,
+            "no row carries a 'target', so there are no arguments to profile and "
+            "nothing here can say whether exact match would measure anything",
             observed={"rows": len(rows), "labelled": labelled},
         )
     elif len(unscoreable) == len(result.arguments):
