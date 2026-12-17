@@ -188,7 +188,9 @@ written, replaced or removed through it. A stage replaces or removes a file ther
 record in that folder (`.litetune-prepare-run`, `.litetune-tune-run`, `.litetune-convert-run`,
 `.litetune-bundle-run`) lists the file with the bytes it wrote, or, for a report of its own,
 when the file names the stage's schema; any other file, folder or link at a name the stage
-writes is kept, and the stage says so.
+writes is kept, and the stage says so. A folder a stage works in -- GPTQ's checkpoint and
+reports under `_litetune-int4-gptq`, an adapter being written -- is a new one of the run's own,
+so an earlier run's is never reused or removed.
 
 ## Which runtime each version measures on
 
