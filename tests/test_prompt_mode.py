@@ -638,7 +638,7 @@ _FAMILY_TEMPLATES = {
 }
 
 
-def _rendered_by(family: str, prompt: str) -> str:
+def _rendered_by(family: str, prompt: str, messages: list | None = None) -> str:
     """`prompt` as the user turn of `family`'s own template, as transformers 5 renders it."""
     import jinja2
     import jinja2.ext
@@ -677,7 +677,7 @@ def _rendered_by(family: str, prompt: str) -> str:
     env.globals["raise_exception"] = raise_exception
     env.globals["strftime_now"] = lambda fmt: "17 Dec 2026"
     return env.from_string(path.read_text(encoding="utf-8")).render(
-        messages=[{"role": "user", "content": prompt}],
+        messages=messages or [{"role": "user", "content": prompt}],
         add_generation_prompt=True,
         bos_token="",
         eos_token="",
@@ -1088,6 +1088,7 @@ def test_a_checkpoint_that_recorded_no_declarations_is_not_a_disagreement(tmp_pa
         # At the start of a line, but no turn follows it.
         "Explain this token:\n{m} marks the beginning of a message ({i}).",
         "{m} is a special token, case {i}",
+        "{m}user said hello, case {i}",
         # At a line start with a word that is not a role after it.
         "{m}moderator\nnote {i}",
         "{m}User\nnote {i}",
@@ -1110,3 +1111,49 @@ def test_a_marker_in_prose_or_code_does_not_make_it_rendered(marker, prose):
 def test_a_turn_after_other_special_tokens_is_rendered(marker):
     assert rendered_markers("<bos>" + _OPENED[marker]) == (marker,)
     assert rendered_markers("text\n<|eot_id|>" + _OPENED[marker]) == (marker,)
+
+
+@pytest.mark.parametrize("marker", sorted(_OPENED))
+def test_a_whole_opening_in_the_middle_of_a_line_is_not_a_rendered_turn(marker):
+    quoted = [f"In this format, {_OPENED[marker]} opens a turn ({i})" for i in range(10)]
+
+    assert all(rendered_markers(text) == () for text in quoted)
+
+
+# Turns each family's template writes with a role other than user, system and
+# the assistant's, from a conversation rendered by that template.
+@pytest.mark.parametrize(
+    ("family", "messages", "opening"),
+    [
+        (
+            "functiongemma",
+            [{"role": "developer", "content": "d"}, {"role": "user", "content": "u"}],
+            "<start_of_turn>developer\n",
+        ),
+        (
+            "lfm2",
+            [
+                {"role": "user", "content": "u"},
+                {"role": "assistant", "content": "a"},
+                {"role": "tool", "content": "t"},
+            ],
+            "<|im_start|>tool\n",
+        ),
+        (
+            "gemma-4",
+            [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
+            "<|turn>system\n",
+        ),
+        (
+            "granite-4.1",
+            [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
+            "<|start_of_role|>system<|end_of_role|>",
+        ),
+    ],
+)
+def test_every_role_a_template_writes_opens_a_rendered_turn(family, messages, opening):
+    rendered = _rendered_by(family, "", messages)
+    assert opening in rendered, rendered
+    # Each turn of it on its own reads as rendered.
+    turn = opening + rendered.split(opening, 1)[1]
+    assert rendered_markers(turn), turn

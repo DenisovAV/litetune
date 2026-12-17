@@ -111,8 +111,9 @@ class PromptModeDecision:
 # What follows each marker where a template opens a turn: the role, then the
 # template's separator. Read from the templates the tests render:
 # - `<start_of_turn>`: `'<start_of_turn>' + role + '\n'`, the role `model` for an
-#   assistant and the message's own otherwise -- `user`, and a `system` after the
-#   first message (gemma-3-270m-it-ac82b4e); FunctionGemma's adds `developer`
+#   assistant and the message's own otherwise; Gemma 3 folds a first system
+#   message into the user turn and refuses roles that do not alternate
+#   (gemma-3-270m-it-ac82b4e), and FunctionGemma's writes `developer`
 #   (src/litetune/templates/functiongemma.jinja).
 # - `<|turn>`: `'<|turn>' + role + '\n'`, `model` for an assistant and the
 #   message's own role otherwise, tool messages excepted (gemma-4-e2b-it-3e22461).
@@ -127,7 +128,7 @@ class PromptModeDecision:
 # `<start_of_image>` opens no turn: it stands inside a user turn, which its own
 # marker shows, so alone it is no evidence.
 TURN_OPENINGS: dict[str, re.Pattern[str]] = {
-    "<start_of_turn>": re.compile(r"(?:user|model|system|developer)\n"),
+    "<start_of_turn>": re.compile(r"(?:user|model|developer)\n"),
     "<|turn>": re.compile(r"(?:system|user|model|developer)\n"),
     "<|im_start|>": re.compile(r"(?:system|user|assistant|tool)\n"),
     "<|start_of_role|>": re.compile(r"(?:system|user|assistant)<\|end_of_role\|>"),
