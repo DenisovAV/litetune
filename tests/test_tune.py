@@ -9301,3 +9301,29 @@ def test_a_recorded_file_that_changed_since_is_refused(trainer, request_for, tmp
     refused = check_named(second, OUTPUT_DIR_CHECK)
     assert str(out / "train_config.json") in refused.detail
     assert (out / "train_config.json").read_text() == "{}"
+
+
+def test_a_recorded_file_replaced_by_a_link_to_the_same_bytes_is_refused(
+    trainer, request_for, tmp_path
+):
+    out = tmp_path / "tuned"
+    write_report(run_tune(request_for(output_dir=out, data=tmp_path / "missing.jsonl")))
+    copy = tmp_path / "same.json"
+    copy.write_bytes((out / "tune.json").read_bytes())
+    (out / "tune.json").unlink()
+    (out / "tune.json").symlink_to(copy)
+
+    result = run_tune(request_for(output_dir=out))
+
+    assert str(out / "tune.json") in check_named(result, OUTPUT_DIR_CHECK).detail
+
+
+def test_an_empty_directory_the_record_does_not_list_is_refused(trainer, request_for, tmp_path):
+    out = tmp_path / "tuned"
+    write_report(run_tune(request_for(output_dir=out, data=tmp_path / "missing.jsonl")))
+    (out / "checkpoint").mkdir()
+
+    result = run_tune(request_for(output_dir=out))
+
+    assert str(out / "checkpoint") in check_named(result, OUTPUT_DIR_CHECK).detail
+    assert (out / "checkpoint").is_dir()
