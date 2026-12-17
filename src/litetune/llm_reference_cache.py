@@ -449,7 +449,8 @@ def store_reference(
             if not _ours(path):
                 return None, (
                     f"{path} holds a file that is not a {CACHE_SCHEMA} entry; it is not "
-                    "litetune's to replace, so it is left as it is and this run is not cached"
+                    "litetune's to replace, so it is left as it is and this run is not cached. "
+                    "Move it away, or delete it if it is a cache entry cut short, to cache again"
                 )
             aside = path.with_name(f".{path.name}.{uuid.uuid4().hex}.refused")
             try:

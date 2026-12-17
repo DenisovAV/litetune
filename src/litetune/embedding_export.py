@@ -140,6 +140,7 @@ ENV_CHECK = "export environment"
 BASE_FILE_CHECK = "Google's file"
 BASE_CHECKPOINT_CHECK = "base checkpoint"
 GRAFT_CHECK = "graft"
+REPORT_CHECK = "convert.json"
 VISION_FILE_CHECK = "Google's text-vision file"
 FROZEN_CHECK = "frozen tensors are the base's"
 SPLICE_CHECK = "splice"
@@ -584,6 +585,18 @@ class EmbeddingExportResult:
 
 
 def _refuse_request(request: EmbeddingExportRequest, record: EmbeddingRecord) -> None:
+    # Before any write: the weights folder is written through, and its report replaced, only
+    # where no link is on the way and the report there is an earlier one of this stage's.
+    below = owned.link_below(request.output_dir, request.report_path)
+    if below is not None:
+        raise EmbeddingExportError(
+            f"{below} is a link, or a file where a folder goes, and convert writes nothing "
+            "through one; move it away or pass another --output-dir"
+        )
+    try:
+        owned.check_destination(request.report_path, owned.has_schema(EMBEDDING_CONVERT_SCHEMA))
+    except owned.NotOurs as exc:
+        raise EmbeddingExportError(f"{exc}; move it away or pass another --output-dir") from exc
     # An Intel LNL image file compiles both encoders (Google publishes no LNL text-vision
     # file); every other SoC splices into Google's file for it.
     unpinned = [soc for soc in request.npu if soc not in VISION_NPU_FILES and soc not in INTEL_SOCS]
@@ -684,7 +697,9 @@ def run_embedding_export(
             )
             events.artifact(str(request.report_path), name=REPORT_NAME)
         except (owned.NotOurs, owned.OwnedPathError) as exc:
-            events.note(f"{REPORT_NAME} was not written: {exc}")
+            # Checked before the run (`_refuse_request`); something put there since. The
+            # run is not passed without the report `verify` reads.
+            _add(result, events, Check.unchecked(REPORT_CHECK, f"not written: {exc}"))
         events.stage_finished(result.outcome.value, direction="embedding")
     return result
 

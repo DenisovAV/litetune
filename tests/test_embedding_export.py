@@ -930,19 +930,42 @@ def test_the_summary_names_the_440m_file_and_the_vision_tokens(hub, grafter, spl
 
 
 def test_a_file_of_the_users_at_the_report_name_is_kept(hub, grafter, tmp_path):
-    """Audit 2: convert.json was written over whatever was at its name, and through a link."""
+    """Audit 2: convert.json was written over whatever was at its name, and through a link.
+    Both are refused before anything is written."""
     model = _checkpoint(tmp_path)
     folder = tmp_path / "out" / DEFAULT_WEIGHTS
     folder.mkdir(parents=True)
     (folder / REPORT_NAME).write_text("my notes\n", encoding="utf-8")
-    hub.fail = True
-    _run(tmp_path, model=model)
+    with pytest.raises(EmbeddingExportError, match="not one litetune wrote"):
+        _run(tmp_path, model=model)
     assert (folder / REPORT_NAME).read_text(encoding="utf-8") == "my notes\n"
     (folder / REPORT_NAME).unlink()
     elsewhere = tmp_path / "elsewhere.json"
     (folder / REPORT_NAME).symlink_to(elsewhere)
-    _run(tmp_path, model=model)
+    with pytest.raises(EmbeddingExportError, match="is a link"):
+        _run(tmp_path, model=model)
     assert (folder / REPORT_NAME).is_symlink() and not elsewhere.exists()
+    assert grafter.calls == []
+
+
+def test_a_linked_weights_folder_is_refused_before_anything_is_written(hub, grafter, tmp_path):
+    model = _checkpoint(tmp_path)
+    (tmp_path / "out").mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "out" / DEFAULT_WEIGHTS).symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(EmbeddingExportError, match="is a link"):
+        _run(tmp_path, model=model)
+    assert list((tmp_path / "elsewhere").iterdir()) == []
+
+
+def test_a_report_that_cannot_be_written_is_not_a_pass(hub, grafter, tmp_path, monkeypatch):
+    def refused(*_args, **_kwargs):
+        raise embedding_export.owned.NotOurs("something appeared at convert.json")
+
+    monkeypatch.setattr(embedding_export.owned, "write_owned_file", refused)
+    result = _run(tmp_path)
+    assert result.outcome is Outcome.UNCHECKED
+    assert result.checks.checks[-1].name == embedding_export.REPORT_CHECK
 
 
 def test_its_own_earlier_report_is_replaced(hub, grafter, tmp_path):
