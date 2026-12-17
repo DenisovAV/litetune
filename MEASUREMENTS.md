@@ -3760,12 +3760,20 @@ All six stages exited 0. `tune` took 2,347 s.
   draw's upper bound is under 0.01.
 - The held-out split shares 3 of its 2,617 prompts with the training rows, as
   `prepare` split rows one by one before 0.12.3 (each differs from its training
-  copy only in whitespace, and has the same label). Dropping them moves each
-  accuracy here by at most 0.0011 and each paired cost by at most 0.0012. Every
-  draw's upper bound stays under 0.01 even in the worst case, so both gates still
-  pass; per-row results were not kept, and if the dropped rows were among the
-  discordant ones, two of the three int4 draws that resolve would not. The
-  sections below that use these 2,617 rows carry the same 3.
+  copy only in whitespace, and has the same label). Both files were verified
+  again without them (2,614 rows) under this run's litetune 0.6.0 and under
+  0.12.3: in every draw of both files the reference and the file answered all
+  three right, so no draw's discordant count, net difference or resolved flag
+  changes, and each accuracy moves by at most 0.0001. That re-run, on a 64-vCPU
+  Intel Xeon @ 2.80GHz, did not reproduce this run's files' answers on the same
+  2,617 rows, though it reproduced the reference's draw for draw: the int4 cost
+  there was +0.0031 ±0.0041, +0.0053 ±0.0040, +0.0038 ±0.0040, +0.0046 ±0.0035 and
+  +0.0019 ±0.0039, so two of the five draws resolve, not three, and the int8
+  cost 0 to -0.0011, none resolved. litetune 0.6.0 (LiteRT-LM 0.18.0) and 0.12.3
+  (0.20.0) gave the same numbers there, draw for draw; which property of the
+  machine moves the files' answers was not isolated. Every draw's upper bound
+  stayed under 0.01, so both gates pass on both machines. The sections below
+  that use these 2,617 rows carry the same 3.
 - The files' gain over Google's at k=10 was +0.0177 (int8) and +0.0138
   (int4), the float32 fine-tune's +0.0175. With a linear layer on every training row Google's file scored
   higher than the fine-tune, 0.9534 against 0.9389.
