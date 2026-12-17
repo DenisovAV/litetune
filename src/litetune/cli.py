@@ -880,9 +880,9 @@ def _add_tune(sub) -> None:
             "prompt is bare text and the runtime applies its own chat template. Without it tune "
             "reads the training prompts: a turn opened as the chat template writes it (marker, "
             "role, separator) in every prompt means prerendered, in none runtime_rendered, and "
-            "a split with both is refused, naming a row of each. A declared mode any prompt contradicts is refused "
-            "too unless --force-prompt-mode, because calling a model in the wrong one produces a "
-            "fluent wrong answer rather than an error"
+            "a split with both is refused, naming a row of each. A declared mode any prompt "
+            "contradicts is refused too unless --force-prompt-mode, because calling a model in "
+            "the wrong one produces a fluent wrong answer rather than an error"
         ),
     )
     tune.add_argument(
