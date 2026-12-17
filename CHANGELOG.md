@@ -5,7 +5,7 @@ Newest first. Full notes for each release are on
 
 ## Unreleased
 - `prepare`, `tune`, `convert` and `bundle --lora-file` exit 1 (failed), not 4 (could not check), when one check failed and another could not run, across `--lora-slots` recipes too (#TBD).
-- `tune` reads a training run that exited non-zero as failed (exit 1) only when the training script named a fault of the run's data or settings, and any other as could not check (exit 4); a run that stopped with no adapter has no merge check, and one that left no adapter, resumable checkpoint or supervised-token fraction has no masking check (#TBD).
+- `tune` reads a training run that exited non-zero as failed (exit 1) only when the training script named a fault of the run's data or settings, and any other as could not check (exit 4); when training did not finish, the merge check is left out without an adapter and is could not check with an adapter but no merged model, and the masking check is left out of a run the training script ended without an adapter, resumable checkpoint or supervised-token fraction (a killed run and an accelerator failure still record it as could not check) (#TBD).
 - `verify --reference-role untuned_base --max-conversion-cost` is refused before either model runs (exit 4): against an untuned base no conversion cost is attributed (#TBD).
 - `prepare` of a robot dataset that cannot be split into training and held-out episodes fails (exit 1) as text `prepare` does, rather than exiting 4 (#TBD).
 

@@ -1110,6 +1110,128 @@ def test_every_error_the_script_raises_on_purpose_is_a_run_refusal():
     assert own.count("raise RunRefused(") >= 20
 
 
+def test_a_lora_run_that_kept_its_adapter_and_then_failed_unnamed_records_no_failure(
+    trainer, request_for, tmp_path
+):
+    """The adapter is saved, then writing the merged model fails on the machine.
+
+    Training is could-not-check, and the empty model directory is not a merge
+    that failed: the merge was never established either way. The adapter it
+    kept is still reported.
+    """
+    trainer.returncode = 1
+    trainer.stderr = "PermissionError: [Errno 13] Permission denied: 'model/config.json'"
+    trainer.write_model = False
+    trainer.write_adapter = True
+    trainer.write_metrics = False
+    trainer.checkpoint_step = None
+
+    result = run_tune(request_for(method="lora", output_dir=tmp_path / "lora"))
+
+    assert check_named(result, TRAINING_CHECK).outcome is Outcome.UNCHECKED
+    merge = check_named(result, MERGE_CHECK)
+    assert merge.outcome is Outcome.UNCHECKED
+    assert "did not finish" in merge.detail
+    assert result.adapter_dir is not None
+    assert not [c for c in result.checks.checks if c.outcome is Outcome.FAILED]
+    assert result.outcome is Outcome.UNCHECKED
+
+
+def test_a_named_fault_whose_reason_reads_like_a_machine_failure_is_still_failed(
+    trainer, request_for
+):
+    """The machine-failure patterns are not read in the script's own reason."""
+    trainer.returncode = 1
+    trainer.stderr = (
+        f"{RUN_REFUSED_MARKER}the audio clip clips/No space left on device.wav hashes to "
+        "abc, not the def the split names; it changed after prepare wrote the split\n"
+    )
+    trainer.write_model = False
+    trainer.write_metrics = False
+
+    result = run_tune(request_for())
+
+    check = check_named(result, TRAINING_CHECK)
+    assert check.outcome is Outcome.FAILED, check.detail
+    assert result.outcome is Outcome.FAILED
+
+
+def test_a_machine_failure_beside_the_marker_is_still_read(trainer, request_for):
+    """Only the marker line is left out of the machine-failure scan."""
+    trainer.returncode = 1
+    trainer.stderr = (
+        "RuntimeError: CUDA out of memory. Tried to allocate 2.00 GiB\n"
+        f"{RUN_REFUSED_MARKER}something after it\n"
+    )
+    trainer.write_model = False
+    trainer.write_metrics = False
+
+    result = run_tune(request_for())
+
+    assert check_named(result, TRAINING_CHECK).outcome is Outcome.UNCHECKED
+
+
+def test_only_a_line_that_starts_with_the_marker_is_left_out_of_the_scan(trainer, request_for):
+    trainer.returncode = 1
+    trainer.stderr = f"RuntimeError: CUDA out of memory (logged after {RUN_REFUSED_MARKER}x)"
+    trainer.write_model = False
+    trainer.write_metrics = False
+
+    result = run_tune(request_for())
+
+    check = check_named(result, TRAINING_CHECK)
+    assert check.outcome is Outcome.UNCHECKED
+    assert check.observed["matched"] == "CUDA out of memory"
+
+
+def test_a_merge_that_was_written_before_training_failed_is_still_passed(
+    trainer, request_for, tmp_path
+):
+    """Unfinished training leaves the merge unestablished only where nothing was merged."""
+    trainer.returncode = 1
+    trainer.stderr = f"{RUN_REFUSED_MARKER}something after the merge"
+    trainer.write_model = True
+    trainer.write_adapter = True
+
+    result = run_tune(request_for(method="lora", output_dir=tmp_path / "lora"))
+
+    assert check_named(result, MERGE_CHECK).outcome is Outcome.PASSED
+
+
+class _TemplateRaises:
+    """A tokenizer whose chat template raises what it is given."""
+
+    def __init__(self, exc):
+        self.exc = exc
+
+    def apply_chat_template(self, *args, **kwargs):
+        raise self.exc
+
+
+def test_a_template_that_cannot_render_a_call_refuses_the_run(script_namespace):
+    import jinja2
+
+    call_terminator = script_namespace["call_terminator"]
+    refused = script_namespace["RunRefused"]
+    probe = {"name": "f", "text": "call:f{}"}
+
+    for exc in (jinja2.exceptions.TemplateError("no tools here"), ValueError("no template")):
+        with pytest.raises(refused, match="could not render a tool call"):
+            call_terminator(_TemplateRaises(exc), True, probe)
+
+
+def test_any_other_error_from_the_template_is_not_a_refusal(script_namespace):
+    """Out of memory or a defect in the tokenizer says nothing about the run's data."""
+    call_terminator = script_namespace["call_terminator"]
+    refused = script_namespace["RunRefused"]
+    probe = {"name": "f", "text": "call:f{}"}
+
+    for exc in (MemoryError(), RuntimeError("tokenizer broke"), OSError("read failed")):
+        with pytest.raises(type(exc)) as raised:
+            call_terminator(_TemplateRaises(exc), True, probe)
+        assert not isinstance(raised.value, refused)
+
+
 def test_a_fault_the_script_named_is_a_failed_run_without_a_merge_check(
     trainer, request_for, tmp_path
 ):

@@ -1293,6 +1293,8 @@ def call_terminator(tok, runtime_rendered, probe):
     """
     if not runtime_rendered or not probe:
         return None
+    import jinja2
+
     try:
         rendered = tok.apply_chat_template(
             [{"role": "user", "content": "x"},
@@ -1300,7 +1302,11 @@ def call_terminator(tok, runtime_rendered, probe):
                  {"type": "function", "function": {"name": probe["name"], "arguments": {}}}]}],
             tokenize=False, add_generation_prompt=False,
         )
-    except Exception as exc:  # noqa: BLE001 - reported, and training stops
+    except (jinja2.exceptions.TemplateError, ValueError) as exc:
+        # What a template refuses with: its own `raise_exception` raises a jinja2
+        # TemplateError, and transformers raises ValueError for a tokenizer with
+        # no chat template. Anything else -- out of memory, a defect in the
+        # tokenizer -- is not about the template, and is not a refusal.
         raise RunRefused(
             "the chat template could not render a tool call, so there is no ending to train a "
             f"call with: {type(exc).__name__}: {exc}"[:400]
@@ -4479,6 +4485,11 @@ def _script_refusal(stderr: str) -> str | None:
     return _marked(stderr, REFUSED_MARKER)
 
 
+def _unmarked(stderr: str, marker: str) -> str:
+    """`stderr` without the lines that start with `marker`."""
+    return "\n".join(line for line in (stderr or "").splitlines() if not line.startswith(marker))
+
+
 def _run_refusal(stderr: str) -> str | None:
     """The fault of the run's data or settings the script stopped on (`RUN_REFUSED_MARKER`)."""
     return _marked(stderr, RUN_REFUSED_MARKER)
@@ -5595,7 +5606,13 @@ def _train(
         events.stage_finished(result.outcome.value, attempted=True)
         return None
 
-    gpu_failure = _GPU_FAILURE_RE.search(result.stderr or "") if proc.returncode != 0 else None
+    # Not in the script's own reason for a refusal: a clip named "No space left
+    # on device.wav" is the run's fault, not the machine's.
+    gpu_failure = (
+        _GPU_FAILURE_RE.search(_unmarked(result.stderr, RUN_REFUSED_MARKER))
+        if proc.returncode != 0
+        else None
+    )
     if gpu_failure is not None:
         # The machine, not the run. An out-of-memory allocation on the GPU or
         # the host, a device that disappeared between the probe and the run, a
@@ -5784,7 +5801,9 @@ def _train(
     # LoRA run's merge check would record the delta as lost, and a full
     # fine-tune's would pass a merge nobody reached.
     if training.outcome is Outcome.PASSED or adapter_left:
-        result.checks.add(_merge_check(request, result, events))
+        result.checks.add(
+            _merge_check(request, result, events, finished=training.outcome is Outcome.PASSED)
+        )
     if request.trains_pictures and result.model_dir is not None:
         frozen = result.checks.add(_frozen_check(result.metrics))
         events.check(frozen)
@@ -5809,7 +5828,9 @@ def _train(
     return None
 
 
-def _merge_check(request: TuneRequest, result: TuneResult, events: EventStream) -> Check:
+def _merge_check(
+    request: TuneRequest, result: TuneResult, events: EventStream, *, finished: bool
+) -> Check:
     """For LoRA: the adapter is kept and the merged checkpoint is a separate thing.
 
     `convert` cannot take an adapter, so the merge has to happen before export.
@@ -5835,6 +5856,15 @@ def _merge_check(request: TuneRequest, result: TuneResult, events: EventStream) 
         )
     result.adapter_dir = adapter
     events.artifact(str(adapter), name="adapter", verified=False)
+    if not _directory_is_populated(request.model_dir) and not finished:
+        # Training stopped after keeping the adapter: the merge was never
+        # reached, or did not finish, and why is the training check's to say.
+        return Check.unchecked(
+            MERGE_CHECK,
+            f"the adapter was written to {adapter}, and training did not finish, so whether it "
+            f"merges into {request.model_dir} was not established",
+            observed={"adapter_dir": str(adapter), "model_dir": str(request.model_dir)},
+        )
     if not _directory_is_populated(request.model_dir):
         return Check.failed(
             MERGE_CHECK,
