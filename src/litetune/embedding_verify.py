@@ -1669,7 +1669,7 @@ def gate(costs: Sequence[Difference], threshold: float) -> tuple[str, Check]:
     short = (
         f": with no row on which the two sides disagree the interval is still 3/n wide (the "
         f"rule of three), so a gate of {threshold:.4f} needs at least {need} held-out rows to "
-        f"pass, and this split has {rows}"
+        f"pass a file that costs nothing, and this split has {rows}"
         if need is not None and rows < need
         else ""
     )

@@ -1908,3 +1908,10 @@ def test_a_bundle_without_tools_does_not_explain_its_prompt_mode_by_tool_declara
     assert "declares no tools" in bare.as_dict()["prompt_mode_meaning"]
     tools = a_contract(prompt_mode=runtime, declarations_sha256="sha256:" + "0" * 64)
     assert "renders the tool declarations" in tools.as_dict()["prompt_mode_meaning"]
+
+
+def test_a_structured_output_bundle_explains_its_prompt_mode_by_its_schema():
+    contract = a_contract(prompt_mode=PromptMode.RUNTIME_RENDERED)
+    object.__setattr__(contract, "structured_output", {"schema": {}})
+    meaning = contract.prompt_mode_meaning()
+    assert "JSON value the schema describes" in meaning and "no tools are declared" in meaning

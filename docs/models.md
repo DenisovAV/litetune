@@ -148,8 +148,8 @@ The rows and `questions.json` are the ones in
   passes when every draw's upper 95 % bound is within `--max-conversion-cost`
   (0.01), fails when any draw's lower bound is above it, and is inconclusive
   otherwise. The bound is never closer than 3/n (the rule of three), so the
-  default gate can pass only on at least 300 held-out rows; `prepare` says so
-  when its held-out split is smaller. With the `convert.json` that `convert litertlm` wrote beside the file, it
+  default gate passes a file that costs nothing only on at least 300 held-out
+  rows; `prepare` says so when its held-out split is smaller. With the `convert.json` that `convert litertlm` wrote beside the file, it
   refuses a file grafted from another checkpoint; without it, it says the
   file is not tied to the reference.
 - **bundle** does not apply: the path ends at `verify`, and the app loads

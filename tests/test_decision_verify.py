@@ -4759,3 +4759,50 @@ def test_an_option_the_reference_never_answers_rightly_is_named(split, tmp_path)
     assert "none_of_these" not in per_option
     (said,) = [t for t in fields["limitations"] if "never chose" in t]
     assert "'fear'" in said and "'joy'" not in said
+
+
+def test_one_calibration_row_trained_on_is_enough_to_refuse_and_rows_are_counted(split, tmp_path):
+    s = split()
+    first = s["calibration"].read_text(encoding="utf-8").splitlines()[0]
+    row = json.loads(first)
+    # The same prompt with its whitespace changed, as `prepare` keys rows.
+    row["prompt"] = row["prompt"].replace(" ", "  ", 1)
+    train = tmp_path / "one.jsonl"
+    train.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    calib = tmp_path / "calibration_twice.jsonl"
+    calib.write_text(s["calibration"].read_text(encoding="utf-8") + first + "\n", "utf-8")
+    model = _tune_report(tmp_path, train)
+
+    status, fields = run(job_for(s, tmp_path, reference=str(model), calibration=calib), s["record"])
+
+    assert status == "failed_harness"
+    refused = failed(fields, CALIBRATION_CHECK)
+    assert refused["observed"]["overlap"] == 2 and refused["detail"].startswith("2 of the")
+
+
+@pytest.mark.parametrize(
+    ("report", "said"),
+    [([1, 2], "is not a JSON object"), ({"request": {"data": "rel/train.jsonl"}}, "relative path")],
+)
+def test_a_tune_report_that_cannot_name_the_rows_says_why(split, tmp_path, report, said):
+    s = split()
+    model = tmp_path / "tuned" / "model"
+    model.mkdir(parents=True)
+    (model.parent / "tune.json").write_text(json.dumps(report), encoding="utf-8")
+
+    status, fields = run(job_for(s, tmp_path, reference=str(model)), s["record"])
+
+    assert status != "failed_harness"
+    assert any("was not checked" in t and said in t for t in fields["limitations"])
+
+
+def test_options_no_heldout_row_targets_are_named():
+    from litetune.decision_verify import unseen_options
+
+    counts = {"a": {"rows": 0, "correct": 0}, "b": {"rows": 0, "correct": 0}}
+    said = unseen_options(counts, 10)
+    assert said is not None and "'a', 'b' are the target of no held-out row" in said
+    one = unseen_options({"a": {"rows": 0, "correct": 0}, "c": {"rows": 3, "correct": 1}}, 10)
+    assert one is not None and "'a' is the target of no held-out row" in one
+    assert "never chose" not in one
+    assert unseen_options({"c": {"rows": 3, "correct": 1}}, 10) is None

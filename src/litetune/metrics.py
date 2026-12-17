@@ -37,12 +37,15 @@ RULE_OF_THREE = 3.0
 
 
 def rows_to_resolve(threshold: float) -> int | None:
-    """The fewest paired rows on which a cost gate at `threshold` can pass at all.
+    """The fewest paired rows on which a cost gate at `threshold` can pass a candidate that
+    costs nothing.
 
     `paired_difference` never gives a half-width below `RULE_OF_THREE / n`, so
-    even with no discordant row the interval reaches `3/n`, and a gate that passes
-    an interval at or under `threshold` needs `3/n <= threshold`: 300 rows for
-    0.01. `None` for a threshold no interval can be at or under.
+    with a difference of zero, or above it, the interval's upper end is at least
+    `3/n`, and a gate that passes an upper end at or under `threshold` needs
+    `3/n <= threshold`: 300 rows for 0.01. A candidate measurably better than
+    its reference can pass on fewer. `None` for a threshold no interval can be at
+    or under.
     """
     if not threshold > 0:
         return None

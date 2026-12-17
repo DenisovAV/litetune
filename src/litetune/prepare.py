@@ -387,10 +387,10 @@ EMBEDDING_THIN_OPTIONS = (
 # the rule of three, 3/n (`metrics.paired_difference`).
 EMBEDDING_GATE_ROWS = (
     "the held-out split has {n} rows, and `verify`'s default conversion-cost gate, {gate}, "
-    "needs at least {need} to pass: with no row on which the two sides disagree, the interval "
-    "on the cost is still 3/n wide (the rule of three), so on {n} rows the gate ends "
-    "inconclusive however close the bundle is. Give prepare more rows or a larger "
-    "--heldout-fraction or --heldout-size"
+    "needs at least {need} to pass a bundle that costs nothing: with no row on which the two "
+    "sides disagree, the interval on the cost is still 3/n wide (the rule of three), so on {n} "
+    "rows a bundle as good as the fine-tune, and no better, ends inconclusive. Give prepare "
+    "more rows or a larger --heldout-fraction or --heldout-size"
 )
 EMBEDDING_CALIBRATION_UNUSED = (
     "the calibration split is written as for every decision, and the embedding path does not "

@@ -438,6 +438,7 @@ def test_a_bottom_temperature_is_not_a_refusal_under_the_reject_target():
     assert fit.rule == C.C2
     assert fit.temperature == C.FALLBACK_TEMPERATURE
     assert fit.temperature_note is not None and "no temperature fits best" in fit.temperature_note
+    assert "every target scores above every other option" in fit.temperature_note
     assert fit.abstain_below == 0.0
 
 
@@ -453,7 +454,7 @@ def test_the_bottom_temperature_message_does_not_ask_for_more_rows():
     with pytest.raises(C.TemperatureAtFloor) as raised:
         C.fit_temperature(rows, targets)
     assert "more calibration rows" not in str(raised.value)
-    assert "no best temperature" in str(raised.value)
+    assert "no best temperature to fit" in str(raised.value)
 
 
 def test_other_temperatures_the_rows_cannot_give_are_still_refused_under_the_reject_target():
@@ -512,3 +513,41 @@ def test_a_bottom_row_that_stops_the_sequence_keeps_the_threshold_above_it():
     c = C.threshold_certified(top, correct, [False] * 100)
     assert not c.every_row and c.threshold == top[98]
     assert (c.answered, c.errors) == (99, 1)
+
+
+def test_a_certification_that_stops_short_does_not_say_it_answers_every_row():
+    top = _descending(100)
+    c = C.threshold_certified(top, [True] * 98 + [False] * 2, [False] * 100)
+    fit = C.Fit(1.0, C.C1, c.threshold, 100, 0, 0.1, 0.1, 30, c)
+    assert fit.as_dict()["certification"]["answers_every_row"] is False
+
+
+def test_the_reject_target_after_the_fallback_is_read_off_the_out_of_scope_rows_at_1():
+    rows, targets = _separated(40, width=4)
+    # Ten out-of-scope rows answered with falling confidence; at most one may answer.
+    outside = [[-0.1 * i, -3.0, -3.0, -6.0] for i in range(10)]
+    fit = C.fit("choice", rows + outside, targets + [3] * 10, none_index=3)
+    assert fit.temperature == 1.0
+    top = sorted(max(C.softmax(r, 1.0)) for r in outside)
+    assert fit.abstain_below == top[-1] and 0.0 < fit.abstain_below < 1.0
+
+
+def test_a_floor_with_a_target_that_does_not_win_says_so():
+    # A target that loses narrowly, among many that win: the best temperature
+    # lies below the grid, and the note does not claim every target wins.
+    rows = [[0.1, 0.0]] * 100 + [[0.0, 0.001]]
+    with pytest.raises(C.TemperatureAtFloor):
+        C.fit_temperature(rows, [0] * 101)
+    fit = C.fit("noul", rows, [0] * 101, none_index=None)
+    assert fit.temperature == 1.0
+    assert fit.temperature_note is not None
+    assert "1 of them score another option at or above their target" in fit.temperature_note
+    assert "every target scores above" not in fit.temperature_note
+
+
+def test_a_temperature_that_cannot_be_fitted_is_said_even_when_nothing_could_be_certified():
+    # Ten rows: too few to certify, and scored alike, so no temperature either.
+    with pytest.raises(C.NoCertifiedThreshold) as raised:
+        C.fit("choice", [[0.0, 0.0, 0.0]] * 10, [0] * 10, none_index=None)
+    note = raised.value.fit.temperature_note
+    assert note is not None and "could not be fitted" in note

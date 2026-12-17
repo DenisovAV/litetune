@@ -77,7 +77,7 @@ from litetune.evaluate import (
     with_adapters,
 )
 from litetune.events import EventStream
-from litetune.metrics import paired_difference, resolved_cost_limitation
+from litetune.metrics import collapse_whitespace, paired_difference, resolved_cost_limitation
 from litetune.prepare import DECISION_FAMILY, DECISION_MEASURED_ONCE
 from litetune.storage import hash_file
 
@@ -752,8 +752,8 @@ def unseen_options(counts: Mapping[str, Mapping[str, int]], heldout_rows: int) -
     """A limitation naming the options the reference never chose rightly on held-out rows.
 
     Accuracy over every row can be high while an option with few rows is never
-    answered rightly, and the gates still pass (audit 2026-12-17). No rule says
-    how many rows an option needs, so this is reported, not refused.
+    answered rightly, and no gate reads options one by one. No rule says how
+    many rows an option needs, so this is reported, not refused.
     """
     absent = [o for o, c in counts.items() if c["rows"] == 0]
     missed = [f"{o!r} ({c['rows']})" for o, c in counts.items() if c["rows"] and not c["correct"]]
@@ -766,7 +766,10 @@ def unseen_options(counts: Mapping[str, Mapping[str, int]], heldout_rows: int) -
             "is (their count in brackets)"
         )
     if absent:
-        said.append(f"{', '.join(repr(o) for o in absent)} is the target of no held-out row")
+        said.append(
+            f"{', '.join(repr(o) for o in absent)} "
+            f"{'is' if len(absent) == 1 else 'are'} the target of no held-out row"
+        )
     return (
         f"{' and '.join(said)}, so of the {heldout_rows} held-out rows none shows the model "
         "answering that option rightly; accuracy, agreement and the abstain rule are measured "
@@ -1093,7 +1096,9 @@ def verify_decision(
             f"checked: {trained}"
         )
     else:
-        overlap = len(set(calib.prompts) & set(trained.prompts))
+        seen = {collapse_whitespace(p) for p in trained.prompts}
+        # By row, as `prepare` keys a split: the prompt with its whitespace collapsed.
+        overlap = sum(collapse_whitespace(p) in seen for p in calib.prompts)
         if overlap:
             return refuse(
                 CALIBRATION_CHECK,
@@ -1749,29 +1754,39 @@ def training_rows(reference: str, decision: Decision) -> DecisionRows | str:
 
     `tune` writes its report, `tune.json`, into its --output-dir, and the
     checkpoint into `model/` there; the report's `request.data` is the training
-    file, made absolute (`TuneRequest.as_dict`). The rows are compared by
-    content, so a copy of the training file under another name is caught too.
+    file, absolute since litetune 0.12 (`TuneRequest.as_dict`). Rows are compared
+    as `prepare` keys a split, by the prompt with its whitespace collapsed, so a
+    copy of the training file under another name is caught too. The file is read
+    as it is now: the report records its path, not its digest.
     """
     model = Path(reference)
     if not model.is_dir():
         return f"the reference {reference} is not a local folder, so no tune run names its data"
-    report = model.parent / "tune.json"
+    report = model.resolve().parent / "tune.json"
     try:
         loaded = json.loads(report.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return (
-            f"{report} is missing: `tune` writes it beside the checkpoint's folder, and it "
-            "names the training data"
+            f"{report} is missing: `tune` writes it into its --output-dir, beside the `model/` "
+            "folder --reference names, and it names the training data"
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return f"{report} could not be read: {type(exc).__name__}: {exc}"
-    request = loaded.get("request") if isinstance(loaded, dict) else None
+    if not isinstance(loaded, dict):
+        return f"{report} is not a JSON object"
+    request = loaded.get("request")
     data = request.get("data") if isinstance(request, dict) else None
     if not isinstance(data, str) or not data:
         return f"{report} names no training data (request.data)"
+    if not Path(data).is_absolute():
+        # Written by a `tune` before 0.12, relative to wherever it ran.
+        return (
+            f"{report} names its training data by a relative path, {data}, and the directory "
+            "tune ran in is not recorded"
+        )
     try:
         return read_decision_rows(Path(data), decision)
-    except DecisionRowsError as exc:
+    except (DecisionRowsError, ValueError) as exc:
         return f"the training data {report} names could not be read as the decision's rows: {exc}"
 
 

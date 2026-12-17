@@ -9,7 +9,7 @@ Newest first. Full notes for each release are on
 - `verify` of a decision refuses calibration rows the checkpoint was trained on, compared by content with the training file its `tune.json` names, and says so when that file cannot be read (#TBD).
 - `verify` of a decision names any option the reference never answered rightly on the held-out rows (#TBD).
 - `verify` and its summary print a decision's threshold with the digits that tell it from 1 (#TBD).
-- `prepare` for EmbeddingGemma 2 says when its held-out split is too small for `verify`'s default conversion-cost gate to pass, and that gate, inconclusive, names the rows it needs (#TBD).
+- `prepare` for EmbeddingGemma 2 says when its held-out split is too small for `verify`'s default conversion-cost gate to pass a file that costs nothing, and that gate, inconclusive, names the rows it needs (#TBD).
 - A decision or structured-output bundle's `contract.json` explains its prompt mode without tool declarations (#TBD).
 
 ## 0.12.3 — 2026-12-17

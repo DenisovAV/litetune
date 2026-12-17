@@ -22,7 +22,9 @@ towards 0 as the temperature does, so the mean NLL has no minimum at any
 positive temperature, and more rows from the same model do not give it one.
 The fit then takes temperature 1 (`FALLBACK_TEMPERATURE`), the scale the
 scores already have, for every kind of question and under both rules, and
-says so. The floor temperature itself, or the bottom of a longer grid, would
+says so; when some target does not score above every other option, the note
+says that instead, and temperature 1 is taken all the same, a value that reads
+no label. The floor temperature itself, or the bottom of a longer grid, would
 not do: there the top probabilities saturate at 1.0 in floating point, and
 neither rule can order rows that all read 1.0.
 
@@ -79,10 +81,10 @@ next member of the fixed sequence it is covered by the same Learn then Test
 argument. What it certifies is the error of answering every such row, which is
 the quantity that test bounds. Stopping at the lowest observed value certifies
 nothing more, and on new rows it refuses every correct answer a little less
-confident than the least confident certification row. On an error-free
-gemma-3-270m decision at temperature 1 that threshold was 0.99995, and the
-int4 bundle's answers, abstentions included, agreed with the reference's on
-0.79 of 200 rows where their top options agreed on 0.995 (audit 2026-12-17).
+confident than the least confident certification row: with an error-free
+model at temperature 1 that row's top probability is just under 1, and a
+runtime that keeps every top option but is a little less sure abstains where
+the reference answers.
 
 Noul and Score never abstain: Jev has no abstention for them.
 """
@@ -198,6 +200,11 @@ def mean_nll(rows: Sequence[Sequence[float]], targets: Sequence[int], temperatur
     return math.fsum(losses) / len(losses)
 
 
+def _separates(row: Sequence[float], target: int) -> bool:
+    """Whether the target scores above every other option of the row."""
+    return all(x < row[target] for i, x in enumerate(row) if i != target)
+
+
 def fit_temperature(rows: Sequence[Sequence[float]], targets: Sequence[int]) -> float:
     """The temperature with the lowest mean NLL: a log grid, then a ternary refinement.
 
@@ -216,9 +223,10 @@ def fit_temperature(rows: Sequence[Sequence[float]], targets: Sequence[int]) -> 
         )
     if best == 0:
         raise TemperatureAtFloor(
-            f"the best of the grid's {T_POINTS} temperatures is its bottom, {T_LOW}: the "
-            f"targets of these {len(rows)} in-scope calibration rows win by margins that keep "
-            "the NLL falling as the temperature does, so there is no best temperature to fit"
+            f"the best of the grid's {T_POINTS} temperatures is its bottom, {T_LOW}: the NLL of "
+            f"these {len(rows)} in-scope calibration rows is lowest at or below it. Where every "
+            "target scores above every other option, it keeps falling as the temperature does, "
+            "and there is no best temperature to fit"
         )
     if best == T_POINTS - 1:
         raise CalibrationError(
@@ -483,20 +491,36 @@ def fit(
         temperature = fit_temperature(rows, wanted)
     except TemperatureAtFloor:
         # Under every rule: a model that separates its options on every row is
-        # not a fault (module docstring, "The temperature").
+        # not a fault (module docstring, "The temperature"). The value is chosen
+        # without any label either way, so it is taken whatever made the floor
+        # the best; the note says which it was.
         temperature = FALLBACK_TEMPERATURE
+        unseparated = sum(not _separates(row, t) for row, t in zip(rows, wanted, strict=True))
+        why = (
+            "every target scores above every other option, so the NLL keeps falling as the "
+            "temperature does, no temperature fits best, and more rows like them would not give "
+            "one"
+            if not unseparated
+            else f"{unseparated} of them score another option at or above their target, so "
+            "the best temperature, if there is one, lies below the grid"
+        )
         temperature_note = (
             f"the NLL of the {len(rows)} in-scope rows the temperature is fitted on is lowest at "
-            f"the bottom of the grid, {T_LOW}: their targets win by margins that keep it falling "
-            "as the temperature does, so no temperature fits best, and more rows like them would "
-            f"not give one. The scores' own scale, temperature {FALLBACK_TEMPERATURE:g}, is used "
-            "instead"
+            f"the bottom of the grid, {T_LOW}: {why}. The scores' own scale, temperature "
+            f"{FALLBACK_TEMPERATURE:g}, is used instead"
         )
     except CalibrationError as exc:
         if rule != C1:
             raise
         temperature = FALLBACK_TEMPERATURE
         refusal = str(exc)
+        if not can_certify:
+            # Nothing would be certified anyway; the temperature the checks then
+            # use is still not one fitted, and is said to be so.
+            temperature_note = (
+                f"the temperature could not be fitted on the {len(rows)} in-scope rows ({exc}); "
+                f"temperature {FALLBACK_TEMPERATURE:g} is used for the checks that follow"
+            )
     nll, nll_at_1 = mean_nll(rows, wanted, temperature), mean_nll(rows, wanted, 1.0)
     threshold: float | None = None
     certified: Certification | None = None
