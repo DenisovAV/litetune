@@ -58,8 +58,9 @@ def test_a_tuned_folder_is_not_the_source_of_a_file_converted_from_the_base(tmp_
 
 
 def test_a_vocab_file_path_rewritten_on_another_machine_is_the_same_checkpoint(tmp_path):
-    """`convert` rewrites tokenizer_config.json's `vocab_file` to this machine's path
-    (`export.repair_vocab_file`); the copy verify reads may still name the training host's."""
+    """`convert` points tokenizer_config.json's `vocab_file` at this machine's path
+    (`export.vocab_file_repair`, in a copy); the copy verify reads may still name the training
+    host's."""
     base = _checkpoint(tmp_path / "base", b"base weights")
     (base / "tokenizer.model").write_bytes(b"sentencepiece")
     # The training host's path, absent here: the file beside it is what the exporter reads.

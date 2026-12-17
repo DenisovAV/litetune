@@ -47,6 +47,7 @@ from litetune import (
     llm_images,
     metrics,
     models,
+    owned_write,
     template_checks,
     wheels,
 )
@@ -717,6 +718,9 @@ class ExportRequest:
         object.__setattr__(self, "_externalize_source", source)
         object.__setattr__(self, "_externalized", externalized)
         object.__setattr__(self, "_int4", None)
+        # A repaired copy of the checkpoint the exporter reads instead (`repaired_checkpoint`),
+        # set by `run_export` for its sweep.
+        object.__setattr__(self, "_exporter_model", None)
         object.__setattr__(self, "_plan", plan)
 
     @property
@@ -837,6 +841,11 @@ class ExportRequest:
             if self.gptq_applies(r)
         )
 
+    @property
+    def exporter_model(self) -> str:
+        """What the exporter and GPTQ load: the checkpoint, or its repaired copy."""
+        return self._exporter_model or self.model  # type: ignore[attr-defined]
+
     def int4_weights(self, events: EventStream | None = None) -> int4_gptq.Int4Weights:
         """The GPTQ step's outcome for this checkpoint, run once and shared by every recipe.
 
@@ -854,7 +863,7 @@ class ExportRequest:
         mode = record[0].get("prompt_mode") if record is not None else None
         weights = int4_gptq.run_gptq(
             self.env,
-            self.model,
+            self.exporter_model,
             source,
             self.output_dir / int4_gptq.WORK_DIR_NAME,
             rendering=int4_gptq.rendering_of(self.model, mode if isinstance(mode, str) else None),
@@ -923,7 +932,7 @@ class ExportRequest:
         return [
             "litert-torch",
             "export_hf",
-            f"--model={model if model is not None else self.model}",
+            f"--model={model if model is not None else self.exporter_model}",
             f"--output_dir={self.dir_for(recipe)}",
             f"--quantization_recipe={quantization or toolchain_argument(recipe)}",
             *flags,
@@ -1230,13 +1239,13 @@ def check_name(recipe: str) -> str:
     return f"export {recipe}"
 
 
-def repair_vocab_file(model_dir: Path) -> tuple[bool, str | None]:
-    """Point `vocab_file` at where the tokenizer actually is. Returns (ok, what happened).
+def vocab_file_repair(model_dir: Path) -> tuple[bool, str | None, dict[str, Any] | None]:
+    """Where `vocab_file` should point, for a checkpoint whose recorded path is not here.
+    Returns (ok, what happened, the repaired tokenizer_config.json or None). Writes nothing.
 
     `ok` is False only when a repair was needed and could not be made -- which
     matters, because the export that follows will then die with the very error
-    this exists to prevent. Returning one string for both "here is what I did"
-    and "here is what went wrong" left the caller unable to tell them apart.
+    this exists to prevent.
 
     `export_lib.export_tokenizer` reads `tokenizer.vocab_file` and opens it
     verbatim -- no resolution against the model directory. That field comes from
@@ -1253,38 +1262,57 @@ def repair_vocab_file(model_dir: Path) -> tuple[bool, str | None]:
     path that never existed here. Reproduced by exporting a checkpoint built on
     a Linux worker from a laptop.
 
-    So the path is repaired at use, not trusted from write: where the checkpoint
-    *is* is knowable here and was not knowable there.
+    The repair goes into a copy (`repaired_checkpoint`), never into the checkpoint: its
+    `tokenizer_config.json` may be a link into a Hub snapshot or another checkpoint, and an
+    edit made through it changes a file outside the folder convert was given.
     """
     config = model_dir / "tokenizer_config.json"
     beside = model_dir / "tokenizer.model"
     if not config.exists():
-        return True, None
+        return True, None, None
     try:
         data = json.loads(config.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        return False, f"could not read {config.name}: {exc}"
+        return False, f"could not read {config.name}: {exc}", None
     if not isinstance(data, dict):
-        return True, None
+        return True, None, None
 
     declared = data.get("vocab_file")
     if declared and Path(declared).exists():
-        return True, None
+        return True, None, None
     if not beside.exists():
         # Nothing to point at. Not an error: a BPE tokenizer has no such file,
         # and a stale field with no file is left for the exporter to skip.
-        return True, None
+        return True, None, None
 
     data["vocab_file"] = str(beside.resolve())
-    try:
-        config.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    except OSError as exc:
-        return False, f"could not rewrite {config.name}: {exc}"
-    return True, (
-        f"tokenizer_config.json in the checkpoint named a vocab_file that is not on this "
-        f"machine ({declared!r}); litetune rewrote it to point at {beside}. This modifies "
-        "the checkpoint directory, and the exporter reads that field verbatim"
+    return (
+        True,
+        f"tokenizer_config.json in the checkpoint names a vocab_file that is not on this "
+        f"machine ({declared!r}); the exporter is given a copy of the checkpoint's entries, "
+        f"linked, with tokenizer_config.json pointing at {beside}. The checkpoint is left as "
+        "it is",
+        data,
     )
+
+
+def repaired_checkpoint(model_dir: Path, config: dict[str, Any], work: Path) -> Path:
+    """A folder in `work` holding a link to every entry of `model_dir` but tokenizer_config.json,
+    which is `config` written as a file of its own. What the exporter is pointed at in the
+    checkpoint's place; nothing in `model_dir` is written. The caller removes it."""
+    shadow = Path(tempfile.mkdtemp(prefix=".litetune-checkpoint-", dir=work))
+    try:
+        for entry in model_dir.iterdir():
+            if entry.name == "tokenizer_config.json":
+                continue
+            os.symlink(entry.absolute(), shadow / entry.name, target_is_directory=entry.is_dir())
+        (shadow / "tokenizer_config.json").write_text(
+            json.dumps(config, indent=2), encoding="utf-8"
+        )
+    except BaseException:
+        shutil.rmtree(shadow, ignore_errors=True)
+        raise
+    return shadow
 
 
 # Runs inside envs.EXPORT, beside the exporter's own transformers, and reads the
@@ -2123,7 +2151,17 @@ def _compose_chat_template(
         partial.write_bytes(written)
     composed_sha256 = hashlib.sha256(written).hexdigest()
     final = request.composed_template_path(composed_sha256)
-    os.replace(partial, final)
+    # Content-addressed, so a regular file already at that name with these very bytes is
+    # this template, from an earlier run: ours to replace. Anything else there is not.
+    try:
+        owned_write.rename_owned(partial, final, lambda held: _sha256(held) == composed_sha256)
+    except owned_write.NotOurs as exc:
+        return Check.unchecked(
+            CHAT_TEMPLATE_CHECK,
+            f"the composed template was not put in place: {exc}. Nothing was exported with "
+            "it; move that away, or pass another --output-dir",
+            observed=observed | {"composed_sha256": composed_sha256},
+        ), None
     starts = renders.get("start_tokens") if isinstance(renders, dict) else None
     start = starts.get(choice.source) if isinstance(starts, dict) else None
     composed = ComposedTemplate(
@@ -3491,7 +3529,7 @@ def _record_sources(result: ExportResult, request: ExportRequest, events: EventS
     """`source.json` beside each exported `.litertlm`: its sha256 and the checkpoint it was
     converted from (`litertlm_source`), which `verify` reads before it calls a difference
     against a float reference a conversion cost. The checkpoint is digested once, after the
-    sweep and after `repair_vocab_file` edited it, so the digest is of the files as they are
+    sweep, so the digest is of the files as they are
     left. A record that could not be written is a limitation, not a failed recipe: the file is
     the same file, and verify then says the relation was not established."""
     exported = [e for e in result.succeeded if e.artifact is not None and e.artifact.is_file()]
@@ -3575,6 +3613,20 @@ def _check_conversations(result: ExportResult, request: ExportRequest, events: E
 REFUSED_SUFFIX = ".refused"
 
 
+def _new_aside(artifact: Path) -> Path:
+    """A name beside `artifact` ending in `REFUSED_SUFFIX` that nothing holds yet: the plain
+    one, else one numbered. litetune keeps no record of the bundles it moved aside, so nothing
+    already at such a name -- an earlier refused bundle, a user's file, a link -- is replaced.
+    The rename goes through `os.replace` straight after the check; a name taken in between is
+    the one window this leaves."""
+    for n in range(1000):
+        middle = f".{n}" if n else ""
+        aside = artifact.with_name(f"{artifact.name}{middle}{REFUSED_SUFFIX}")
+        if not os.path.lexists(aside):
+            return aside
+    raise FileExistsError(f"every name for a refused bundle beside {artifact} is taken")
+
+
 def _set_aside(check: Check, artifact: Path) -> Check:
     """`check`, with its bundle renamed out of the place a usable one goes.
 
@@ -3582,8 +3634,8 @@ def _set_aside(check: Check, artifact: Path) -> Check:
     that globs for bundles, or by a person who sees the file and not the exit
     code. Renamed, not deleted: it is what diagnoses the refusal.
     """
-    aside = artifact.with_name(artifact.name + REFUSED_SUFFIX)
     try:
+        aside = _new_aside(artifact)
         os.replace(artifact, aside)
     except OSError as exc:
         logger.exception("could not move the refused bundle %s aside", artifact)
@@ -4463,8 +4515,9 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
     # Reported and not merely logged: a tool that edits what you handed it must
     # say so where you will see it.
     model_path = Path(request.model)
+    vocab_config: dict[str, Any] | None = None
     if model_path.is_dir():
-        ok, repaired = repair_vocab_file(model_path)
+        ok, repaired, vocab_config = vocab_file_repair(model_path)
         if repaired:
             events.note(repaired, model=request.model)
             result.limitations.append(repaired)
@@ -4552,6 +4605,12 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
         result.chat_template = composed
 
     # -- the sweep ---------------------------------------------------------
+    # The exporter and GPTQ read the repaired copy, made only now that a sweep runs.
+    shadow: Path | None = None
+    if vocab_config is not None:
+        request.output_dir.mkdir(parents=True, exist_ok=True)
+        shadow = repaired_checkpoint(model_path, vocab_config, request.output_dir)
+        object.__setattr__(request, "_exporter_model", str(shadow))
     try:
         for recipe in request.recipes:
             events.note(f"exporting {recipe} on cpu", recipe=recipe, model=request.model)
@@ -4587,6 +4646,10 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
         # The GPTQ checkpoint is a float copy of the model, removed however the sweep ends;
         # its report stays beside the recipes.
         int4_gptq.discard_checkpoint(request._int4)  # type: ignore[attr-defined]
+        if shadow is not None:
+            # Links and one file of this run's own; the links are removed, never followed.
+            shutil.rmtree(shadow, ignore_errors=True)
+            object.__setattr__(request, "_exporter_model", None)
 
     rounded = sorted(
         {

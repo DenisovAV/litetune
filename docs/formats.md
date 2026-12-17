@@ -26,7 +26,9 @@ converted from, which `verify` reads before it calls a difference a conversion c
 ([What verify checks](verify.md)); `bundle` does not ship it. An `--output-dir` inside a
 local checkpoint, or a recipe folder in it that is a link, is refused: what convert writes there
 would change the checkpoint it records. A `source.json` already there that is not convert's record
-of the file of that name is kept, and the report says so. LiteRT-LM loads it natively on Android, iOS, macOS, Linux and Windows, on
+of the file of that name is kept, and the report says so. A checkpoint whose `tokenizer_config.json`
+names a `vocab_file` that is not on this machine is not edited: the exporter is given a copy of
+the checkpoint's entries, linked, with that file pointing at the `tokenizer.model` beside it. LiteRT-LM loads it natively on Android, iOS, macOS, Linux and Windows, on
 the CPU or the GPU; which APIs and apps load it is under
 [Load it in your app](apps.md#load-it-in-your-app). A file compiled for an NPU is a
 different one: [NPU targets](#npu-targets).
@@ -335,6 +337,12 @@ litetune bundle --output-dir bundle \
   `develop` and the like, or `refs/heads/…`) are refused, and a revision that is
   not a full commit sha is recorded as a weaker pin; see `--base-model-revision`
   under [Other flags](reference.md#other-flags-that-decide-something).
+- `bundle` records every file it writes, with its sha256, in `.litetune-bundle-run` in
+  `--output-dir`. A rebuild there replaces or removes only files that record names with those
+  bytes; a link, a folder, an edited file, or anything else at a name it writes is refused before
+  anything is written, naming the paths. Files beside the bundle that it does not write are left
+  alone. A folder from a bundle made before the record existed is refused at the names it holds:
+  rebuild into a new folder.
 
 ## An ONNX folder for onnxruntime-genai: `convert onnx`
 

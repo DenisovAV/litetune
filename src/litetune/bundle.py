@@ -37,6 +37,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -44,7 +45,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from litetune import envs, jsonfile, structured, wheels
+from litetune import envs, jsonfile, owned_write, structured, wheels
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.decision_section import (
     SECTION_NAME,
@@ -622,16 +623,14 @@ def _replace_directory(source: Path, destination: Path, what: str) -> Path:
     # The pid in the names is not decoration: a fixed staging path is shared
     # state, and a second writer starting mid-copy would remove the first one's
     # tree.
+    # Folders of this run's own (`mkdtemp`), so nothing another run or a user left at a
+    # fixed scratch name is cleared or written through.
     parent = destination.parent
-    staging = parent / f".{destination.name}.incoming.{os.getpid()}"
-    previous = parent / f".{destination.name}.previous.{os.getpid()}"
+    incoming = Path(tempfile.mkdtemp(prefix=f".{destination.name}.incoming.", dir=parent))
+    aside = Path(tempfile.mkdtemp(prefix=f".{destination.name}.previous.", dir=parent))
+    staging = incoming / "tree"
+    previous = aside / "tree"
     try:
-        # Both scratch paths, not just one: a `previous` left by an earlier run
-        # -- same process, or a reused pid -- makes the rename below fail with
-        # "Directory not empty" two runs after the event that caused it, naming
-        # an internal path and nothing actionable.
-        _clear(staging)
-        _clear(previous)
         shutil.copytree(source, staging)
         moved_aside = False
         if destination.exists():
@@ -659,8 +658,9 @@ def _replace_directory(source: Path, destination: Path, what: str) -> Path:
         # the operator to recover by hand.
         if moved_aside:
             _clear(previous)
+        _clear(aside)
     finally:
-        _clear(staging)
+        _clear(incoming)
     return destination
 
 
@@ -672,9 +672,7 @@ def _copy_model(source: Path, output_dir: Path) -> Path:
     is the location-versus-content confusion `storage.py` exists to prevent.
     """
     if source.is_dir():
-        destination = _replace_directory(source, output_dir / MODEL_DIR_NAME, "model")
-        _clear_previous_model(output_dir, keep=destination)
-        return destination
+        return _replace_directory(source, output_dir / MODEL_DIR_NAME, "model")
     # A single-file artifact keeps its own name, so rebuilding a bundle with a
     # differently-named model left the previous one beside the new one -- in the
     # directory, absent from `report.json`'s member list. The directory branch
@@ -686,7 +684,6 @@ def _copy_model(source: Path, output_dir: Path) -> Path:
     # partway -- a full disk, a source that vanished -- left the bundle without
     # the old artifact and without the new one.
     _copy_member(source, destination)
-    _clear_previous_model(output_dir, keep=destination)
     return destination
 
 
@@ -730,76 +727,195 @@ def _copy_member(source: Path, destination: Path) -> None:
     _replace_member(destination, lambda staging: shutil.copyfile(source, staging))
 
 
-def _clear_previous_model(output_dir: Path, keep: Path) -> None:
-    """Remove whatever the last build recorded as its model, except `keep`.
+# ---------------------------------------------------------------------------
+# What in --output-dir is the bundle's own
+# ---------------------------------------------------------------------------
 
-    Both shapes, not one. "Replace, never merge" held for file->file only: a
-    directory rebuilt as a file left the old `model/` behind, and a file
-    rebuilt as a directory left the old `.litertlm` beside it -- present in the
-    bundle, absent from `report.json`'s member list, in the module whose thesis
-    is that its members travel together and are identified by content.
-
-    Top-level names, because a directory member is recorded as `model/<file>`
-    and clearing those one at a time would leave an empty `model/`.
-    """
-    root = output_dir.resolve()
-    kept = keep.resolve()
-    for recorded in _previously_recorded_model(output_dir):
-        top = recorded
-        while top.parent != root:
-            top = top.parent
-        if top != kept:
-            _clear(top)
+# The record of every file the last bundle in a folder wrote, with its sha256. The same
+# manifest shape `prepare` and `tune` keep (`litetune.owned-folder/1`); a later change gives
+# the three one implementation.
+OWNED_MARKER = ".litetune-bundle-run"
+OWNED_SCHEMA = "litetune.owned-folder/1"
 
 
-def _previously_recorded_model(output_dir: Path) -> list[Path]:
-    """The model member the last build in this directory wrote, if any.
-
-    Read from the bundle's own report rather than guessed from the extension: a
-    bundle names its members, and a rebuild that removed files by pattern would
-    be deleting things it had not established were its own.
-
-    But a report on disk is the *least* trustworthy input in this module -- this
-    function did not write it, and `report.json` is not an exotic filename to
-    find in a directory someone points `--output-dir` at. The first version
-    joined member names to `output_dir` and deleted the result, so `../x` left
-    the bundle entirely and took a file litetune had never written. Every path
-    is therefore resolved and required to be inside the directory, exactly as
-    `_copy_model` requires of `--model`.
-    """
-    report = output_dir / REPORT_NAME
-    if not report.is_file():
-        return []
+def _lstat_mode(path: Path) -> int | None:
     try:
-        recorded = json.loads(report.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        # Not "no previous model": that is the stale-artifact bug this exists to
-        # fix, returning silently. Say what could not be read.
-        logger.warning(
-            "could not read %s to find the previous model (%s); a stale artifact may remain",
-            report,
-            exc,
-        )
-        return []
-    members = recorded.get("members")
-    if not isinstance(members, list):
-        return []
+        return path.lstat().st_mode
+    except FileNotFoundError:
+        return None
 
-    root = output_dir.resolve()
-    own = {CONTRACT_NAME, MANIFEST_NAME, REPORT_NAME, DECLARATIONS_NAME}
-    inside: list[Path] = []
-    for member in members:
-        if not isinstance(member, dict):
+
+def _plain_relative(name: str) -> bool:
+    """A relative posix path with no `.`, `..` or empty part: one that stays in the folder."""
+    parts = name.split("/")
+    return bool(name) and not name.startswith("/") and all(p not in ("", ".", "..") for p in parts)
+
+
+def _sha256_hex(path: Path) -> str:
+    return hash_file(path).split(":", 1)[-1]
+
+
+def _owned_previous(output_dir: Path) -> dict[str, str]:
+    """The files the last bundle in `output_dir` recorded as its own, by relative path.
+
+    Read from `OWNED_MARKER` alone. `report.json` is never trusted for this: a report naming
+    `notes/draft.txt` used to remove `notes/` whole. A folder with no marker has no previous
+    bundle, and nothing in it is removed. A marker that is not a regular file, or does not
+    read as this schema with plain relative paths, is a refusal."""
+    marker = output_dir / OWNED_MARKER
+    mode = _lstat_mode(marker)
+    if mode is None:
+        return {}
+    if not stat.S_ISREG(mode):
+        raise BundleError(f"{marker} is not a regular file; move it away")
+    try:
+        recorded = json.loads(marker.read_text(encoding="utf-8"))
+        files = recorded["files"]
+        if recorded.get("schema") != OWNED_SCHEMA or not isinstance(files, dict):
+            raise ValueError("not a manifest of this schema")
+        previous = {str(k): str(v) for k, v in files.items()}
+    except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+        raise BundleError(
+            f"{marker} cannot be read as a bundle's record ({exc}); move it away"
+        ) from exc
+    odd = [name for name in previous if not _plain_relative(name)]
+    if odd:
+        raise BundleError(
+            f"{marker} records {', '.join(sorted(odd)[:5])}, which is not a plain path inside "
+            "the folder; move it away"
+        )
+    return previous
+
+
+def _planned_names(request: BundleRequest) -> list[str]:
+    """Every name, relative to --output-dir, this bundle writes."""
+    names = [CONTRACT_NAME, MANIFEST_NAME, REPORT_NAME]
+    if request.declarations is not None:
+        names.append(DECLARATIONS_NAME)
+    for source, folder in ((request.model, MODEL_DIR_NAME), (request.adapter, ADAPTER_DIR_NAME)):
+        if source is None or not source.exists():
             continue
-        name = member.get("name")
-        if not isinstance(name, str) or name in own:
+        if source.is_dir():
+            names += [
+                f"{folder}/{path.relative_to(source).as_posix()}"
+                for path in sorted(source.rglob("*"))
+                if path.is_file()
+            ]
+        else:
+            names.append(source.name)
+    return names
+
+
+def _foreign(output_dir: Path, previous: dict[str, str], names: list[str]) -> list[str]:
+    """Each name among `names` and `previous` at which something not this bundle's is found,
+    with what it is. Ours means: a regular file, not a link, reached through real folders,
+    recorded in `previous` with the bytes on disk. A folder the bundle replaces whole
+    (`model/`, `adapter/`) must hold nothing else, since replacing it removes what it holds."""
+
+    def owned(name: str) -> bool:
+        path = output_dir / name
+        mode = _lstat_mode(path)
+        return (
+            name in previous
+            and mode is not None
+            and stat.S_ISREG(mode)
+            and _sha256_hex(path) == previous[name]
+        )
+
+    found: list[str] = []
+    for name in sorted(set(names) | set(previous)):
+        parts = name.split("/")
+        blocked = False
+        for depth in range(1, len(parts)):
+            ancestor = "/".join(parts[:depth])
+            mode = _lstat_mode(output_dir / ancestor)
+            if mode is None or stat.S_ISDIR(mode):
+                continue
+            if not owned(ancestor):
+                found.append(f"{ancestor} ({'a link' if stat.S_ISLNK(mode) else 'not a folder'})")
+            blocked = True
+            break
+        if blocked:
             continue
-        candidate = (output_dir / name).resolve()
-        if root not in candidate.parents:
-            logger.warning("%s names a member outside the bundle (%s); ignoring it", report, name)
+        path = output_dir / name
+        mode = _lstat_mode(path)
+        if mode is None or owned(name):
             continue
-        inside.append(candidate)
-    return inside
+        what = (
+            "a link"
+            if stat.S_ISLNK(mode)
+            else "a folder"
+            if stat.S_ISDIR(mode)
+            else "not one this bundle recorded"
+            if name not in previous
+            else "changed since this bundle wrote it"
+        )
+        found.append(f"{name} ({what})")
+    for folder in (MODEL_DIR_NAME, ADAPTER_DIR_NAME):
+        root = output_dir / folder
+        mode = _lstat_mode(root)
+        if mode is None or not stat.S_ISDIR(mode):
+            continue
+        for path in sorted(root.rglob("*")):
+            name = path.relative_to(output_dir).as_posix()
+            kind = _lstat_mode(path)
+            if kind is not None and stat.S_ISDIR(kind):
+                continue
+            if not owned(name):
+                found.append(f"{name} ({'a link' if path.is_symlink() else 'not this bundle'})")
+    return sorted(set(found))
+
+
+def _claim_output(request: BundleRequest) -> dict[str, str]:
+    """The previous bundle's files in --output-dir, after refusing a folder in which this one
+    would replace or remove anything that is not its own. Nothing is written before this."""
+    root = request.output_dir
+    mode = _lstat_mode(root)
+    if mode is not None and not stat.S_ISDIR(mode):
+        raise BundleError(f"{root} exists and is not a folder; name a new or existing folder")
+    if mode is None:
+        return {}
+    previous = _owned_previous(root)
+    found = _foreign(root, previous, _planned_names(request))
+    if found:
+        more = f" and {len(found) - 5} more" if len(found) > 5 else ""
+        raise BundleError(
+            f"{root} holds {', '.join(found[:5])}{more} where this bundle would write or remove a "
+            f"file of its own, and {OWNED_MARKER} does not record them as a bundle's. Move them "
+            "away, or name another --output-dir"
+        )
+    return previous
+
+
+def _remove_previous(output_dir: Path, previous: dict[str, str], kept: set[str]) -> list[str]:
+    """Remove the previous bundle's files this one did not write again, while each is still a
+    regular file with its recorded bytes, then the folders that leaves empty. Returns what
+    was left because it no longer was."""
+    left: list[str] = []
+    for name in sorted(set(previous) - kept):
+        path = output_dir / name
+        mode = _lstat_mode(path)
+        if mode is None:
+            continue
+        if stat.S_ISREG(mode) and _sha256_hex(path) == previous[name]:
+            path.unlink()
+            parent = path.parent
+            while parent != output_dir and parent.is_dir() and not parent.is_symlink():
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+        else:
+            left.append(name)
+    return left
+
+
+def _record_owned(output_dir: Path, members: list[Member]) -> None:
+    """`OWNED_MARKER`: every member this bundle wrote, with its sha256."""
+    files = {m.name: m.content_sha256.split(":", 1)[-1] for m in members}
+    text = json.dumps({"schema": OWNED_SCHEMA, "files": dict(sorted(files.items()))}, indent=1)
+    owned_write.write_owned_file(output_dir / OWNED_MARKER, text, lambda _held: True)
 
 
 def _directory_members(name: str, directory: Path) -> list[Member]:
@@ -897,6 +1013,9 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
     for text in request.limitations:
         result.limitation(text)
 
+    # Before anything is written: a folder holding, where this bundle writes or removes,
+    # anything its own record does not name with those bytes is refused, naming the paths.
+    previous = _claim_output(request)
     request.output_dir.mkdir(parents=True, exist_ok=True)
 
     # -- the model ---------------------------------------------------------
@@ -1114,6 +1233,17 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
     result.members.append(_member(MANIFEST_NAME, manifest_path))
     events.artifact(str(manifest_path), name=MANIFEST_NAME)
 
+    # The previous bundle's files this one did not write again: removed while they are its
+    # own, never by a name `report.json` gives.
+    left = _remove_previous(
+        request.output_dir, previous, {m.name for m in result.members} | {REPORT_NAME}
+    )
+    if left:
+        result.limitation(
+            f"{', '.join(left[:5])} from the previous bundle in this folder changed since it was "
+            "written, and was left in place"
+        )
+
     report_path = request.output_dir / REPORT_NAME
     _write_member(report_path, json.dumps(_sorted_keys(result.as_dict()), indent=2, default=str))
     result.report_path = report_path
@@ -1121,6 +1251,7 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
     # result so the caller can still identify it.
     result.members.append(_member(REPORT_NAME, report_path))
     events.artifact(str(report_path), name=REPORT_NAME)
+    _record_owned(request.output_dir, result.members)
 
     events.stage_finished(
         result.status.value,

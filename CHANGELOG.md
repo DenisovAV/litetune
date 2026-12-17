@@ -12,6 +12,9 @@ Newest first. Full notes for each release are on
 - `verify --max-conversion-cost` refuses a value that is not a finite number (#TBD).
 - `convert litertlm` refuses an `--output-dir` inside the checkpoint it converts, or a recipe folder that is a link (#TBD).
 - A decision `verify`, and an embedding `verify` beside a `source.json`, refuse a candidate whose record shows another source (#TBD).
+- `bundle` replaces or removes only files its own `.litetune-bundle-run` records with those bytes, and refuses anything else at a name it writes (#TBD).
+- `convert litertlm` never edits the checkpoint: a stale `vocab_file` is repaired in a linked copy (#TBD).
+- `convert litertlm` keeps a file it did not write at a composed template's or refused bundle's name (#TBD).
 
 ## 0.12.2 — 2026-12-17
 - A decision or embedding `verify` keeps `scorer.chosen_by` in its report, saying the reference's kind fixes the scorer, and names a refused `--scorer` as `asked` (#201).

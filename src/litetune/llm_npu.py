@@ -667,8 +667,9 @@ def run_llm_npu_export(
         ExportRequest,
         compose_chat_template,
         installed_version,
-        repair_vocab_file,
+        repaired_checkpoint,
         resolve_toolchain,
+        vocab_file_repair,
     )
 
     envs.forget_reported_drops()
@@ -799,8 +800,9 @@ def run_llm_npu_export(
     # As run_export does before its sweep: a stale `vocab_file` kills stage 1 after the
     # model has loaded, and the toolchain's transformers must be one this family supports.
     model_path = Path(request.model)
+    vocab_config: dict[str, Any] | None = None
     if model_path.is_dir():
-        ok, repaired = repair_vocab_file(model_path)
+        ok, repaired, vocab_config = vocab_file_repair(model_path)
         if repaired:
             events.note(repaired, model=request.model)
             result.limitations.append(repaired)
@@ -844,8 +846,17 @@ def run_llm_npu_export(
             prefix=".litetune-npu-llm-", dir=request.output_dir
         ) as tmp:
             work = Path(tmp)
+            # The repaired copy lives in this run's work folder, and goes with it; the
+            # checkpoint itself is never written (`export.vocab_file_repair`).
+            exporter_model = (
+                str(repaired_checkpoint(model_path, vocab_config, work))
+                if vocab_config is not None
+                else request.model
+            )
             try:
-                result.answer = _compile(request, result, rows, mode, template, work)
+                result.answer = _compile(
+                    request, result, rows, mode, template, work, exporter_model
+                )
             except LlmNpuError as exc:
                 check = (Check.unchecked if exc.cause in RUN_CAUSES else Check.failed)(
                     NPU_COMPILE_CHECK, f"{exc.cause}: {exc}"
@@ -914,6 +925,7 @@ def _compile(
     mode: str,
     template: Path | None,
     work: Path,
+    exporter_model: str | None = None,
 ) -> dict[str, Any]:
     script, spec, answer = work / "npu_llm.py", work / "spec.json", work / "answer.json"
     data = work / "rows.jsonl"
@@ -922,7 +934,7 @@ def _compile(
     spec.write_text(
         json.dumps(
             {
-                "model": request.model,
+                "model": exporter_model or request.model,
                 "flags": result.exporter_flags,
                 "chat_template": str(template) if template else None,
                 "socs": list(request.socs),

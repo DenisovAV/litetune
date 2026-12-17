@@ -173,6 +173,8 @@ class FakeToolchain:
     # re-serialized it without a field its proto lacks would.
     repack_pack_drops_binary: bool = False
     bundle_header_end: int | None = None  # what the exporter fake writes at byte 24
+    # tokenizer_config.json as the exporter's --model folder held it, export by export.
+    exporter_configs: list = field(default_factory=list)
     # What the exporter embeds as the bundle's template, and how a test changes it.
     embedded: dict[str, str | None] = field(default_factory=dict)
     template_embedded: Callable[[str | None], str | None] | None = None
@@ -213,6 +215,9 @@ class FakeToolchain:
             raise run.raises
         out_dir = Path(flags["output_dir"])
         out_dir.mkdir(parents=True, exist_ok=True)
+        config = Path(flags["model"]) / "tokenizer_config.json"
+        if config.is_file():
+            self.exporter_configs.append(json.loads(config.read_text(encoding="utf-8")))
         template = None
         override = flags.get("jinja_chat_template_override")
         if override and os.path.exists(override):
@@ -1456,7 +1461,7 @@ def test_a_zero_byte_artifact_is_not_compared(toolchain, request_for):
     assert "zero-byte" in result.comparison.reason
 
 
-def test_a_tokenizer_path_from_another_machine_is_repaired(tmp_path):
+def test_a_tokenizer_path_from_another_machine_is_repaired_in_a_copy(tmp_path):
     """`tune` writes an absolute `vocab_file`; the checkpoint then moves.
 
     `export_lib.export_tokenizer` reads `tokenizer.vocab_file` and opens it
@@ -1465,32 +1470,36 @@ def test_a_tokenizer_path_from_another_machine_is_repaired(tmp_path):
     `FileNotFoundError: /tmp/merged/tokenizer.model` -- a path that never
     existed here -- after the model has finished loading.
 
-    Reproduced exactly that way: a checkpoint built on a Linux worker, exported
-    from a laptop. The path is a property of where the checkpoint is now, which
-    is knowable here and was not knowable there.
+    The repair is a copy the exporter reads; the checkpoint's own file is not written
+    (Codex 2026-12-17: it could be a link into a Hub snapshot).
     """
-    from litetune.export import repair_vocab_file
+    from litetune.export import repaired_checkpoint, vocab_file_repair
 
     model = tmp_path / "merged"
     model.mkdir()
     (model / "tokenizer.model").write_bytes(b"sp")
     config = model / "tokenizer_config.json"
-    config.write_text(
-        json.dumps({"vocab_file": "/tmp/merged/tokenizer.model", "model_max_length": 8192}),
-        encoding="utf-8",
-    )
+    original = json.dumps({"vocab_file": "/tmp/merged/tokenizer.model", "model_max_length": 8192})
+    config.write_text(original, encoding="utf-8")
 
-    ok, note = repair_vocab_file(model)
+    ok, note, repaired = vocab_file_repair(model)
 
-    assert ok
+    assert ok and repaired is not None
     assert note and "/tmp/merged/tokenizer.model" in note
-    written = json.loads(config.read_text(encoding="utf-8"))
-    assert written["vocab_file"] == str((model / "tokenizer.model").resolve())
-    assert written["model_max_length"] == 8192, "the rest of the config must survive"
+    assert config.read_text(encoding="utf-8") == original, "the checkpoint is not written"
+    assert repaired["vocab_file"] == str((model / "tokenizer.model").resolve())
+    assert repaired["model_max_length"] == 8192, "the rest of the config must survive"
+    work = tmp_path / "work"
+    work.mkdir()
+    shadow = repaired_checkpoint(model, repaired, work)
+    assert (shadow / "tokenizer.model").is_symlink()
+    assert (shadow / "tokenizer.model").read_bytes() == b"sp"
+    assert json.loads((shadow / "tokenizer_config.json").read_text(encoding="utf-8")) == repaired
+    assert not (shadow / "tokenizer_config.json").is_symlink()
 
 
 def test_a_vocab_file_that_resolves_is_left_alone(tmp_path):
-    from litetune.export import repair_vocab_file
+    from litetune.export import vocab_file_repair
 
     model = tmp_path / "merged"
     model.mkdir()
@@ -1499,13 +1508,13 @@ def test_a_vocab_file_that_resolves_is_left_alone(tmp_path):
     config = model / "tokenizer_config.json"
     config.write_text(json.dumps({"vocab_file": str(real)}), encoding="utf-8")
 
-    assert repair_vocab_file(model) == (True, None)
+    assert vocab_file_repair(model) == (True, None, None)
     assert json.loads(config.read_text(encoding="utf-8"))["vocab_file"] == str(real)
 
 
 def test_a_bpe_checkpoint_needs_no_repair_and_is_not_an_error(tmp_path):
     """Qwen's tokenizer is BPE: there is no `tokenizer.model` to point at."""
-    from litetune.export import repair_vocab_file
+    from litetune.export import vocab_file_repair
 
     model = tmp_path / "merged"
     model.mkdir()
@@ -1513,7 +1522,7 @@ def test_a_bpe_checkpoint_needs_no_repair_and_is_not_an_error(tmp_path):
         json.dumps({"vocab_file": "/tmp/gone/tokenizer.model"}), encoding="utf-8"
     )
 
-    assert repair_vocab_file(model) == (True, None)
+    assert vocab_file_repair(model) == (True, None, None)
 
 
 def _stale_vocab_checkpoint(tmp_path) -> Path:
@@ -1575,11 +1584,11 @@ def test_convert_refused_on_this_machine_writes_nothing_into_the_checkpoint(
 
     monkeypatch.setattr(envs.wheels, "current_host", lambda: machine("linux_x86_64", (3, 12)))
     _convert_checkpoint(model, tmp_path)
-    config = json.loads((model / "tokenizer_config.json").read_text(encoding="utf-8"))
     assert provisioned == [1]
-    assert config["vocab_file"] == str(
+    assert _files_of(model) == before, "where the environment stands, still nothing is written"
+    assert toolchain.exporter_configs[-1]["vocab_file"] == str(
         (model / "tokenizer.model").resolve()
-    ), "where the environment stands, the same checkpoint is repaired"
+    ), "and the exporter reads the repaired copy"
 
 
 def _pip_fails(monkeypatch) -> None:
@@ -1690,35 +1699,42 @@ def test_a_ready_export_environment_is_used_on_any_machine(toolchain, request_fo
     assert toolchain.exports, "the recipe ran"
 
 
-def test_run_export_repairs_the_path_and_says_so(toolchain, request_for, tmp_path, monkeypatch):
-    """The call site, not just the function.
-
-    Three tests can prove `repair_vocab_file` works and none of them notice if
-    nobody calls it -- and the call is what disappears in a refactor. This one
-    drives `run_export` and asserts both that the repair happened and that the
-    run said so: it edits the directory the caller handed in, and a tool that
-    modifies your input must report it where you will read it.
-    """
+@pytest.mark.parametrize("config_is", ["a file", "a link into a snapshot"])
+def test_run_export_repairs_the_path_in_a_copy_and_says_so(
+    toolchain, request_for, tmp_path, config_is
+):
+    """The call site, not just the function. The exporter reads a repaired copy, the run
+    says so, and the checkpoint -- a link into a Hub snapshot included (Codex 2026-12-17:
+    the edit went through the link) -- is not written."""
     from litetune.export import run_export
 
     model = tmp_path / "merged"
     model.mkdir()
     (model / "tokenizer.model").write_bytes(b"sp")
-    config = model / "tokenizer_config.json"
-    config.write_text(
-        json.dumps({"vocab_file": "/tmp/elsewhere/tokenizer.model"}), encoding="utf-8"
-    )
+    original = json.dumps({"vocab_file": "/tmp/elsewhere/tokenizer.model"})
+    if config_is == "a file":
+        config = model / "tokenizer_config.json"
+        config.write_text(original, encoding="utf-8")
+    else:
+        config = tmp_path / "snapshot" / "tokenizer_config.json"
+        config.parent.mkdir()
+        config.write_text(original, encoding="utf-8")
+        (model / "tokenizer_config.json").symlink_to(config)
 
     request = request_for(("weight_only_wi8_afp32",))
     object.__setattr__(request, "model", str(model))
     result = run_export(request)
 
-    assert json.loads(config.read_text(encoding="utf-8"))["vocab_file"] == str(
-        (model / "tokenizer.model").resolve()
-    )
+    assert config.read_text(encoding="utf-8") == original
+    assert sorted(p.name for p in model.iterdir()) == ["tokenizer.model", "tokenizer_config.json"]
+    assert toolchain.exporter_configs == [
+        {"vocab_file": str((model / "tokenizer.model").resolve())}
+    ]
+    exported = [c for c in toolchain.exports if "--model=" + str(model) in c.argv]
+    assert not exported, "the exporter is pointed at the copy, not the checkpoint"
+    assert not list(request.output_dir.glob(".litetune-checkpoint-*")), "the copy is removed"
     repaired = [line for line in result.limitations if "vocab_file" in line]
-    assert repaired, "a rewrite of the caller's own directory must reach the report"
-    assert "/tmp/elsewhere/tokenizer.model" in repaired[0]
+    assert repaired and "/tmp/elsewhere/tokenizer.model" in repaired[0]
 
 
 def _checkpoint(tmp_path, *, model_type="gemma3_text", recorded=None):
@@ -4913,3 +4929,96 @@ def test_a_qwen35_bundle_whose_stop_token_was_not_written_is_refused(
 
     assert export_.check.outcome is Outcome.FAILED
     assert "does not name <|im_end|> as a stop token" in export_.check.detail
+
+
+# ---------------------------------------------------------------------------
+# What convert writes or renames never replaces or follows what it did not write
+# ---------------------------------------------------------------------------
+
+
+def _plant(path: Path, kind: str, victim: Path) -> None:
+    """A file, a folder, or a link to `victim`, at `path`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "file":
+        path.write_text("someone's", encoding="utf-8")
+    elif kind == "folder":
+        path.mkdir()
+        (path / "inside.txt").write_text("someone's", encoding="utf-8")
+    else:
+        path.symlink_to(victim)
+
+
+def _untouched(path: Path, kind: str, victim: Path) -> None:
+    assert victim.read_text(encoding="utf-8") == "keep me"
+    if kind == "file":
+        assert path.read_text(encoding="utf-8") == "someone's"
+    elif kind == "folder":
+        assert (path / "inside.txt").read_text(encoding="utf-8") == "someone's"
+    else:
+        assert path.is_symlink() and path.resolve() == victim.resolve()
+
+
+@pytest.mark.parametrize("kind", ["file", "folder", "link"])
+def test_a_composed_template_name_held_by_something_else_is_not_replaced(
+    toolchain, qwen_request, tmp_path, kind
+):
+    """Codex 2026-12-17: the content-addressed template was renamed over whatever held its
+    name."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me", encoding="utf-8")
+    first = run_export(qwen_request(recipes=("dynamic_wi8_afp32",)))
+    assert first.chat_template is not None
+    path = first.chat_template.path
+    path.unlink()
+    _plant(path, kind, victim)
+
+    again = run_export(qwen_request(recipes=("dynamic_wi8_afp32",)))
+
+    _untouched(path, kind, victim)
+    assert again.chat_template is None
+    assert again.outcome is not Outcome.PASSED
+    assert "not one litetune wrote" in _chat_template_check(again).detail or "link" in (
+        _chat_template_check(again).detail
+    )
+
+
+def test_the_same_composed_template_again_is_ours_to_replace(toolchain, qwen_request):
+    first = run_export(qwen_request(recipes=("dynamic_wi8_afp32",)))
+    again = run_export(qwen_request(recipes=("dynamic_wi8_afp32",)))
+    assert again.outcome is Outcome.PASSED
+    assert again.chat_template is not None and first.chat_template is not None
+    assert again.chat_template.path == first.chat_template.path
+
+
+@pytest.mark.parametrize("kind", ["file", "folder", "link"])
+def test_a_refused_bundle_is_moved_aside_without_replacing_what_is_there(
+    toolchain, qwen_request, tmp_path, kind
+):
+    """Codex 2026-12-17: `model.litertlm.refused` was replaced whatever it was."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me", encoding="utf-8")
+    held = tmp_path / "out" / "dynamic_wi8_afp32" / "model.litertlm.refused"
+    _plant(held, kind, victim)
+    toolchain.template_embedded = lambda text: None
+
+    (export,) = run_export(qwen_request(recipes=("dynamic_wi8_afp32",))).exports
+
+    _untouched(held, kind, victim)
+    moved = Path(export.check.observed["refused_bundle"])
+    assert moved != held and moved.is_file() and moved.name.endswith(".refused")
+    assert not (tmp_path / "out" / "dynamic_wi8_afp32" / "model.litertlm").exists()
+
+
+@pytest.mark.parametrize("kind", ["folder", "link"])
+def test_a_source_json_name_held_by_a_folder_or_link_is_kept_and_said(
+    toolchain, request_for, tmp_path, kind
+):
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me", encoding="utf-8")
+    held = request_for(("weight_only_wi8_afp32",)).output_dir / "weight_only_wi8_afp32"
+    _plant(held / "source.json", kind, victim)
+
+    result = run_export(request_for(("weight_only_wi8_afp32",)))
+
+    _untouched(held / "source.json", kind, victim)
+    assert any("source.json was not written" in t for t in result.limitations)

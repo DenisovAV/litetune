@@ -22,14 +22,14 @@ import hashlib
 import json
 import logging
 import os
-import tempfile
-from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
 from litetune import llm_reference_cache
+from litetune.owned_write import NotOurs as NotOurs  # re-exported for convert's report
+from litetune.owned_write import write_owned_file
 from litetune.storage import hash_file
 
 logger = logging.getLogger(__name__)
@@ -44,7 +44,7 @@ TOKENIZER_CONFIG = "tokenizer_config.json"
 
 def vocab_file_read(model: Path, declared: str) -> Path:
     """The file the exporter reads for a checkpoint whose tokenizer_config.json names
-    `declared`: `export.repair_vocab_file` keeps the path when it exists and otherwise points it
+    `declared`: `export.vocab_file_repair` keeps the path when it exists and otherwise points it
     at the `tokenizer.model` beside the config, and `export_tokenizer` opens what is named
     verbatim. Raises `FileNotFoundError` when neither is there."""
     named = Path(declared)
@@ -65,11 +65,11 @@ def checkpoint_files(model: str) -> dict[str, str]:
 
     `tokenizer_config.json` is digested without its `vocab_file`, and with the bytes of the
     file that path makes the exporter read (`vocab_file_read`) in its place. `tune` writes an
-    absolute path there and `convert` rewrites it to this machine's when the recorded one does
-    not exist (`export.repair_vocab_file`), so the same checkpoint on two machines differs in
-    that string; and two checkpoints naming different files outside themselves must not hash
-    alike because the names end the same. A file that is not a JSON object is digested as it
-    is.
+    absolute path there and `convert` hands the exporter a copy pointing at this machine's
+    when the recorded one does not exist (`export.vocab_file_repair`), so the same checkpoint
+    on two machines differs in that string; and two checkpoints naming different files outside
+    themselves must not hash alike because the names end the same. A file that is not a JSON
+    object is digested as it is.
 
     Raises `llm_reference_cache.NotCacheable` for a folder those digests cannot be taken of
     (an adapter folder, one too deep or too large to walk) and `OSError` for one that cannot
@@ -125,34 +125,6 @@ def describe(model: str) -> dict[str, Any]:
         "checkpoint_files": files,
         "problem": None,
     }
-
-
-class NotOurs(Exception):
-    """A file is at the path a record would be written to, and it cannot be shown to be one
-    litetune wrote for this very artifact, so it is left as it is."""
-
-
-def write_owned_file(path: Path, text: str, owned: Callable[[Path], bool]) -> None:
-    """Write `text` to `path` through a new temporary file in the same folder and a rename.
-
-    Never through a link: a link at `path` is refused, and the temporary file is created new
-    (`tempfile.mkstemp`: O_CREAT | O_EXCL, so nothing planted at its name is opened), and
-    `os.replace` renames it over `path` rather than writing into what `path` points at. A
-    file already at `path` is replaced only when `owned(path)` says it is ours; otherwise
-    `NotOurs` is raised and the file is kept. Raises `OSError` for a write that fails, which
-    leaves no temporary file behind."""
-    if path.is_symlink():
-        raise NotOurs(f"{path} is a link, and a record is never written through one")
-    if os.path.lexists(path) and not owned(path):
-        raise NotOurs(f"{path} is already there and is not one litetune wrote for this file")
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.replace(temporary, path)
-    except BaseException:
-        Path(temporary).unlink(missing_ok=True)
-        raise
 
 
 def write(artifact: Path, artifact_sha256: str, source: dict[str, Any]) -> Path:

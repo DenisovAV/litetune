@@ -609,6 +609,44 @@ def test_a_constrained_difference_against_a_reference_not_shown_to_be_the_source
     assert manifest["status"] == "unmeasured"
 
 
+def test_a_constrained_difference_against_the_untuned_base_is_no_cost(
+    tmp_path, capsys, write_split, backends
+):
+    """Codex 2026-12-17: with `--reference-role untuned_base` the constrained run still reported
+    a conversion cost, though the difference includes training."""
+    from litetune.metrics import COST_RESOLVED
+
+    rows = [row(i) for i in range(40)]
+    right = _answers(rows)
+    held = tuple(
+        ['{"name": "N' + str(i) + '", "kind": "pet"}' for i in range(10)] + list(right[10:])
+    )
+    candidate = _ConstrainableBackend(
+        model=tmp_path / "model.litertlm",
+        auto_provision=False,
+        declared_prompt_mode=PromptMode.RUNTIME_RENDERED,
+        free=tuple(right),
+        held=held,
+    )
+    base = FakeBackend(texts=_answers(rows, wrong=5), prompt_mode=PromptMode.RUNTIME_RENDERED)
+    backends(candidate, base)
+
+    _, manifest = _verify(
+        tmp_path,
+        capsys,
+        write_split(rows),
+        "--prompt-mode",
+        "runtime_rendered",
+        "--reference-role",
+        "untuned_base",
+    )
+
+    cost = manifest["structured_output"]["constrained"]["conversion_cost"]
+    assert cost["available"] is False and "value" not in cost
+    assert "untuned base" in cost["reason"]
+    assert not [t for t in manifest["limitations"] if t.startswith(COST_RESOLVED)]
+
+
 def test_a_prerendered_candidate_is_not_constrained(tmp_path, capsys, write_split, backends):
     rows = [row(i) for i in range(4)]
     seen: list[Any] = []

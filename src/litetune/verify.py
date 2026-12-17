@@ -3477,14 +3477,11 @@ def run_verify(
             request.thresholds,
             events,
         )
-        if (
-            twin is not None
-            and twin.relation is litertlm_source.Relation.NOT_SHOWN
-            and "conversion_cost" in outcome.record
-        ):
+        unattributed = _constrained_unattributed(request, twin)
+        if unattributed is not None and "conversion_cost" in outcome.record:
             # The constrained difference is against the same reference, and it is
             # no more a conversion cost than the unconstrained one (`_attribute`).
-            outcome.record["conversion_cost"] = Unavailable(_not_twin(twin)).as_dict()
+            outcome.record["conversion_cost"] = Unavailable(unattributed).as_dict()
             outcome = replace(outcome, cost=None)
         run.manifest["structured_output"]["constrained"] = outcome.record
         if outcome.held is not None:
@@ -3948,12 +3945,26 @@ def _attribute(
         )
         return cost, gain
 
-    confounded = (
-        "the reference is the untuned base, so the difference between it and the converted "
-        "model confounds training with conversion; measure the float twin of the model under "
-        "test to separate them"
-    )
-    return Unavailable(confounded), Unavailable(confounded)
+    return Unavailable(CONFOUNDED), Unavailable(CONFOUNDED)
+
+
+CONFOUNDED = (
+    "the reference is the untuned base, so the difference between it and the converted "
+    "model confounds training with conversion; measure the float twin of the model under "
+    "test to separate them"
+)
+
+
+def _constrained_unattributed(
+    request: VerifyRequest, twin: litertlm_source.TwinCheck | None
+) -> str | None:
+    """Why the constrained run's difference against the reference is not a conversion cost,
+    for the reasons `_attribute` gives for the unconstrained one; None when it is one."""
+    if request.reference_role is not ReferenceRole.FLOAT_TWIN:
+        return CONFOUNDED
+    if twin is not None and twin.relation is litertlm_source.Relation.NOT_SHOWN:
+        return _not_twin(twin)
+    return None
 
 
 def _emit_metrics(
