@@ -33,6 +33,7 @@ recorded. How a prompt becomes tokenizer input is `RENDERING_SOURCE`.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -49,10 +50,11 @@ class PromptMode(str, Enum):
     RUNTIME_RENDERED = "runtime_rendered"
 
 
-# Control tokens that only appear in a prompt somebody already rendered. Bare
-# user text does not contain them. Each family `models.RULES` holds opens a turn
-# with one of them; Granite 4.1's is `<|start_of_role|>`
-# (tests/fixtures/granite-4.1-3b-c065040.chat_template.jinja).
+# Control tokens a chat template opens a turn with. Each family `models.RULES`
+# holds opens its turns with one of them; Granite 4.1's is `<|start_of_role|>`
+# (tests/fixtures/granite-4.1-3b-c065040.chat_template.jinja). A prompt counts as
+# rendered only where one stands where a template puts it (`rendered_markers`):
+# text that merely mentions one is bare text.
 TURN_MARKERS = (
     "<start_of_turn>",
     "<|turn>",
@@ -106,6 +108,30 @@ class PromptModeDecision:
         }
 
 
+# What may stand on a line before a turn marker a template wrote: nothing, white
+# space, or other special tokens -- a BOS (`<bos>`, `<|startoftext|>`) or the
+# token that closed the turn before (Llama 3's `<|eot_id|>`).
+_BEFORE_A_MARKER = re.compile(r"(?:\s|<[^<>\s]{1,40}>)*")
+
+
+def rendered_markers(prompt: str) -> tuple[str, ...]:
+    """The turn markers in `prompt` that stand where a chat template puts one.
+
+    At the start of the prompt or of a line, after nothing but white space and
+    other special tokens. `say <|start_of_role|> in a sentence` carries none.
+    """
+    found: list[str] = []
+    for marker in TURN_MARKERS:
+        start = prompt.find(marker)
+        while start != -1:
+            line_start = prompt.rfind("\n", 0, start) + 1
+            if _BEFORE_A_MARKER.fullmatch(prompt, line_start, start):
+                found.append(marker)
+                break
+            start = prompt.find(marker, start + 1)
+    return tuple(found)
+
+
 def marker_share(prompts: Sequence[str]) -> tuple[float, tuple[str, ...]]:
     """Share of prompts already carrying a control token, and which ones were seen."""
     if not prompts:
@@ -113,7 +139,7 @@ def marker_share(prompts: Sequence[str]) -> tuple[float, tuple[str, ...]]:
     seen: list[str] = []
     hits = 0
     for prompt in prompts:
-        found = [marker for marker in TURN_MARKERS if marker in prompt]
+        found = rendered_markers(prompt)
         if found:
             hits += 1
             seen.extend(m for m in found if m not in seen)

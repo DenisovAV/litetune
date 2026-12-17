@@ -118,8 +118,11 @@ class FakeTrainer:
     # from the labels; `None` is every prompt token, a correctly masked run.
     masked_tokens: int | None = None
     epoch_losses: tuple[float, ...] = (1.45,)
-    write_model: bool = True
-    write_adapter: bool = True
+    # `None` is what the script does: it saves the model and the adapter as it
+    # finishes, so a run killed by a signal (a negative return code) leaves
+    # neither. A bool forces either way.
+    write_model: bool | None = None
+    write_adapter: bool | None = None
     write_metrics: bool = True
     drop_fraction: bool = False
     device: str | None = None
@@ -227,12 +230,15 @@ class FakeTrainer:
                 cpu_after_mps_oom=config.get("mps_out_of_memory") is not None,
             )
 
-        if self.write_model:
+        finished = self.returncode >= 0
+        if self.write_model if self.write_model is not None else finished:
             model_dir = Path(config["model_dir"])
             model_dir.mkdir(parents=True, exist_ok=True)
             (model_dir / "model.safetensors").write_bytes(b"\0" * 32)
             (model_dir / "config.json").write_text("{}", encoding="utf-8")
-        if self.write_adapter and config.get("adapter_dir"):
+        if (self.write_adapter if self.write_adapter is not None else finished) and config.get(
+            "adapter_dir"
+        ):
             adapter = Path(config["adapter_dir"])
             adapter.mkdir(parents=True, exist_ok=True)
             (adapter / "adapter_model.safetensors").write_bytes(b"\0" * 8)
@@ -3764,8 +3770,8 @@ def test_a_mixed_split_with_no_declared_mode_is_refused_before_anything_runs(
     result = run_tune(request_for(prompt_mode=None, data=mixed_train_data))
 
     check = check_named(result, PROMPT_MODE_CHECK)
-    assert check.outcome is Outcome.FAILED
-    assert result.outcome is Outcome.FAILED
+    assert check.outcome is Outcome.UNCHECKED
+    assert result.outcome is Outcome.UNCHECKED
     assert "50% of 40 training prompts" in check.detail
     # The data is what to fix: a declared mode is refused on this split too.
     assert "--prompt-mode" not in check.detail
@@ -3784,7 +3790,7 @@ def test_prerendered_declared_on_bare_prompts_is_refused_before_anything_runs(
     result = run_tune(request_for(prompt_mode=PromptMode.PRERENDERED, data=bare_train_data))
 
     check = check_named(result, PROMPT_MODE_CHECK)
-    assert check.outcome is Outcome.FAILED
+    assert check.outcome is Outcome.UNCHECKED
     assert "prerendered was declared" in check.detail
     assert "bare text" in check.detail
     assert FORCE_PROMPT_MODE_FLAG in check.detail
@@ -3800,7 +3806,7 @@ def test_runtime_rendered_declared_on_rendered_prompts_is_refused_before_anythin
     result = run_tune(request_for(prompt_mode=PromptMode.RUNTIME_RENDERED))
 
     check = check_named(result, PROMPT_MODE_CHECK)
-    assert check.outcome is Outcome.FAILED
+    assert check.outcome is Outcome.UNCHECKED
     assert "runtime_rendered was declared" in check.detail
     assert "a second time" in check.detail
     assert trainer.calls == []
@@ -3847,7 +3853,7 @@ def test_training_rows_that_cannot_be_read_are_refused_before_anything_runs(
 
     result = run_tune(request_for(data=broken))
 
-    assert check_named(result, PROMPT_MODE_CHECK).outcome is Outcome.FAILED
+    assert check_named(result, PROMPT_MODE_CHECK).outcome is Outcome.UNCHECKED
     assert trainer.calls == []
 
 
@@ -8555,7 +8561,7 @@ def test_a_split_that_mixes_conventions_is_refused_with_a_declared_mode_too(
         result = run_tune(request_for(prompt_mode=mode, data=mixed_train_data))
 
         check = check_named(result, PROMPT_MODE_CHECK)
-        assert check.outcome is Outcome.FAILED
+        assert check.outcome is Outcome.UNCHECKED
         assert f"{mode.value} was declared" in check.detail
         # How to fix the data: which rows are which, by line.
         assert f"{mixed_train_data}:2" in check.detail
@@ -8584,7 +8590,7 @@ def test_an_undeclared_mixed_split_is_told_to_fix_the_data_not_to_pick_a_mode(
     result = run_tune(request_for(prompt_mode=None, data=mixed_train_data))
 
     check = check_named(result, PROMPT_MODE_CHECK)
-    assert check.outcome is Outcome.FAILED
+    assert check.outcome is Outcome.UNCHECKED
     assert "--prompt-mode" not in check.detail
     assert f"{mixed_train_data}:2" in check.detail
     assert f"{mixed_train_data}:1" in check.detail
@@ -8714,23 +8720,28 @@ def test_an_output_dir_holding_another_runs_outputs_is_refused(
     assert (target if left.endswith(".json") else target / "config.json").read_text() == "{}"
 
 
-def test_a_resume_that_fails_leaves_no_model_from_the_attempt_before(trainer, request_for):
-    # The stopped attempt wrote its model and was killed before its metrics.
+def test_a_resume_refuses_a_model_it_cannot_prove_the_stopped_attempt_wrote(
+    trainer, request_for, monkeypatch
+):
+    # The stopped attempt left files in model/ (forced here: the script saves
+    # only as it finishes). Nothing says they are its, so nothing is removed.
     trainer.returncode = -9
-    trainer.write_metrics = False
+    trainer.write_model = True
     trainer.checkpoint_step = 3
     stopped = run_tune(request_for())
     assert stopped.outcome is Outcome.UNCHECKED
-    assert (stopped.request.model_dir / "config.json").is_file()
+    left = stopped.request.model_dir / "config.json"
+    assert left.is_file()
+    before = len(_training_calls(trainer))
 
-    trainer.returncode = 1
-    trainer.stderr = "ValueError: something"
-    trainer.write_model = False
     resumed = run_tune(request_for(resume=True))
 
-    assert resumed.outcome is not Outcome.PASSED
-    assert resumed.model_dir is None
-    assert not any(resumed.request.model_dir.iterdir())
+    refused = check_named(resumed, OUTPUT_DIR_CHECK)
+    assert refused.outcome is Outcome.UNCHECKED
+    assert str(stopped.request.model_dir) in refused.detail
+    assert "does not remove" in refused.detail
+    assert left.is_file()
+    assert len(_training_calls(trainer)) == before
 
 
 def test_a_local_base_whose_family_cannot_be_told_says_how_to_record_it(
@@ -8795,9 +8806,11 @@ def test_a_prompt_that_is_not_text_is_refused_naming_its_line(
 
     result = run_tune(request_for(data=data, prompt_mode=None))
 
-    refused = [c for c in result.checks.checks if c.outcome is Outcome.FAILED]
-    assert refused and f"{data}:2" in refused[0].detail
-    assert "not a string" in refused[0].detail
+    refused = check_named(result, PROMPT_MODE_CHECK)
+    # A request litetune refused to run: could not check, exit 4.
+    assert refused.outcome is Outcome.UNCHECKED
+    assert f"{data}:2" in refused.detail
+    assert "not a string" in refused.detail
     assert trainer.calls == []
 
 
@@ -8817,25 +8830,113 @@ def test_a_run_stopped_by_a_loss_that_is_not_finite_is_not_told_to_resume(traine
     assert "to continue from it" not in said
 
 
-def test_a_resume_empties_a_linked_model_directory_and_keeps_the_link(
-    trainer, request_for, tmp_path
+@pytest.mark.parametrize("filled", [False, True])
+def test_a_resume_never_removes_through_a_linked_model_directory(
+    trainer, request_for, tmp_path, filled
 ):
     elsewhere = tmp_path / "other-disk"
     elsewhere.mkdir()
+    if filled:
+        (elsewhere / "theirs.bin").write_bytes(b"x")
     (tmp_path / "tuned").mkdir()
     link = tmp_path / "tuned" / "model"
     link.symlink_to(elsewhere, target_is_directory=True)
+    (tmp_path / "tuned" / CHECKPOINT_DIR_NAME).mkdir()
     trainer.returncode = -9
-    trainer.write_metrics = False
     trainer.checkpoint_step = 3
-    run_tune(request_for())
-    assert (elsewhere / "config.json").is_file()
-
-    trainer.returncode = 1
-    trainer.stderr = "ValueError: something"
-    trainer.write_model = False
+    # The stopped attempt: refused outright when the link holds anything.
+    stopped = run_tune(request_for())
+    if filled:
+        assert check_named(stopped, OUTPUT_DIR_CHECK).outcome is Outcome.UNCHECKED
+        assert (elsewhere / "theirs.bin").read_bytes() == b"x"
+        assert link.is_symlink()
+        return
+    trainer.returncode = 0
     resumed = run_tune(request_for(resume=True))
 
+    assert resumed.ok
     assert link.is_symlink()
-    assert list(elsewhere.iterdir()) == []
-    assert any(str(link / "config.json") in t for t in resumed.limitations)
+    assert (elsewhere / "config.json").is_file()
+
+
+def _rows_file(path: Path, prompts: list[str]) -> Path:
+    path.write_text(
+        "".join(json.dumps({"prompt": p, "completion": "x"}) + "\n" for p in prompts),
+        encoding="utf-8",
+    )
+    return path
+
+
+@pytest.mark.parametrize("declared", [None, PromptMode.RUNTIME_RENDERED])
+def test_one_rendered_prompt_among_nine_bare_ones_is_refused(
+    trainer, request_for, tmp_path, monkeypatch, declared
+):
+    # 10% rendered: inside verify's bare band, and still twice-wrapped in training.
+    _refuse_provisioning(monkeypatch)
+    data = _rows_file(tmp_path / "rows.jsonl", [f"plain {i}" for i in range(9)] + [_rendered("x")])
+
+    result = run_tune(request_for(data=data, prompt_mode=declared))
+
+    check = check_named(result, PROMPT_MODE_CHECK)
+    assert check.outcome is Outcome.UNCHECKED
+    assert f"{data}:10" in check.detail
+    assert f"{data}:1." in check.detail
+    assert trainer.calls == []
+
+
+def test_one_bare_prompt_among_nineteen_rendered_ones_is_refused(
+    trainer, request_for, tmp_path, monkeypatch
+):
+    _refuse_provisioning(monkeypatch)
+    data = _rows_file(tmp_path / "rows.jsonl", [_rendered(f"x{i}") for i in range(19)] + ["bare"])
+
+    result = run_tune(request_for(data=data, prompt_mode=None))
+
+    assert check_named(result, PROMPT_MODE_CHECK).outcome is Outcome.UNCHECKED
+    assert f"{data}:20" in check_named(result, PROMPT_MODE_CHECK).detail
+
+
+def test_a_bare_prompt_that_mentions_a_turn_marker_trains_runtime_rendered(
+    trainer, request_for, tmp_path
+):
+    data = _rows_file(
+        tmp_path / "rows.jsonl",
+        [f"what does <|start_of_role|> mean in row {i}" for i in range(4)],
+    )
+
+    result = run_tune(request_for(data=data, prompt_mode=None))
+
+    assert result.prompt_mode is PromptMode.RUNTIME_RENDERED
+
+
+def test_a_run_stopped_by_its_loss_ends_failed_not_could_not_check(trainer, request_for):
+    trainer.returncode = 1
+    trainer.stderr = (
+        f"ValueError: the training loss is nan at step 2 of 5 (epoch 1): {NON_FINITE_STOP}"
+    )
+    trainer.write_metrics = False
+
+    result = run_tune(request_for())
+
+    assert result.outcome is Outcome.FAILED
+    assert OUTCOME_EXIT_CODES[result.outcome] == 1
+    assert MASKING_CHECK not in [c.name for c in result.checks.checks]
+
+
+def test_a_base_inside_the_output_directory_is_refused_without_asking_to_remove_it(
+    trainer, request_for, tmp_path, monkeypatch
+):
+    _refuse_provisioning(monkeypatch)
+    out = tmp_path / "out"
+    base = out / "model"
+    base.mkdir(parents=True)
+    (base / "config.json").write_text("{}", encoding="utf-8")
+
+    result = run_tune(request_for(model=str(base), output_dir=out))
+
+    refused = check_named(result, OUTPUT_DIR_CHECK)
+    assert refused.outcome is Outcome.UNCHECKED
+    assert "write over the base" in refused.detail
+    assert "move them" not in refused.detail and "remove" not in refused.detail
+    assert (base / "config.json").read_text() == "{}"
+    assert trainer.calls == []

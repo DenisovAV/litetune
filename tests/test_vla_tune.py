@@ -415,6 +415,7 @@ def test_a_run_whose_last_loss_is_not_finite_fails(toolchain, split, tmp_path, l
     assert training.outcome is Outcome.FAILED
     assert "not finite" in training.detail
     assert not (tmp_path / "tuned" / "litetune.json").exists()
+    assert not (tmp_path / "tuned" / "policy").exists()
 
     def refuse(name):
         raise ValueError(f"{name} is not JSON")

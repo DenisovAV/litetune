@@ -37,6 +37,7 @@ from litetune.prompt_mode import (
     marker_share,
     parse_prompt_mode,
     prompt_evidence,
+    rendered_markers,
     resolve_prompt_mode,
 )
 from litetune.storage import hash_file
@@ -1062,3 +1063,14 @@ def test_a_checkpoint_that_recorded_no_declarations_is_not_a_disagreement(tmp_pa
 
     assert result.status is not Status.FAILED_HARNESS
     assert candidate.prompts_seen != []
+
+
+@pytest.mark.parametrize("marker", TURN_MARKERS)
+def test_a_marker_mentioned_inside_bare_text_does_not_make_it_rendered(marker):
+    """Only a marker where a template puts one -- the start of the prompt or of a
+    line, after nothing but other special tokens -- says the prompt was rendered."""
+    mentioned = [f"what does {marker} mean, case {i}?" for i in range(10)]
+
+    assert resolve_prompt_mode(mentioned).mode is PromptMode.RUNTIME_RENDERED
+    assert rendered_markers(f"<bos>{marker}user\nhi") == (marker,)
+    assert rendered_markers(f"text\n<|eot_id|>{marker}user") == (marker,)

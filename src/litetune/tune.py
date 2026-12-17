@@ -126,10 +126,10 @@ from litetune.progress import (
 )
 from litetune.prompt_mode import (
     RENDERING_SOURCE,
-    TURN_MARKERS,
     PromptMode,
     PromptModeDecision,
     prompt_evidence,
+    rendered_markers,
 )
 from litetune.storage import hash_file
 
@@ -3110,8 +3110,8 @@ def _mixed_split_fix(prompts: Sequence[str], where: Sequence[str] | None) -> str
     counted from one.
     """
     names = list(where) if where is not None else [f"row {i}" for i in range(1, len(prompts) + 1)]
-    rendered = [names[i] for i, p in enumerate(prompts) if any(m in p for m in TURN_MARKERS)]
-    bare = [names[i] for i, p in enumerate(prompts) if not any(m in p for m in TURN_MARKERS)]
+    rendered = [names[i] for i, p in enumerate(prompts) if rendered_markers(p)]
+    bare = [names[i] for i, p in enumerate(prompts) if not rendered_markers(p)]
     return (
         f"{len(rendered)} prompt(s) carry control tokens, the first at {rendered[0]}, and "
         f"{len(bare)} do not, the first at {bare[0]}. Render every prompt the same way: take the "
@@ -3132,11 +3132,13 @@ def decide_prompt_mode(
     `verify` measures a split whose prompts disagree with each other verbatim,
     because something has to run and a measurement costs minutes. Here a wrong
     guess costs a training run and leaves a checkpoint that expects a prompt no
-    caller sends, so a mixed split is refused, declared or not, and so is a
-    declared mode the prompts contradict -- unless `force` says the
-    contradiction is deliberate. Under one mode a mixed split's other rows
-    train wrong: runtime_rendered wraps the rendered ones in the template a
-    second time. The check reads control tokens in the prompts; it cannot see
+    caller sends, so a split is refused when any of its rows contradicts the
+    mode it would train in, declared or inferred, however few -- `verify`'s 10%
+    and 90% bounds are a measurement's, not a training run's -- and so is a
+    declared mode the prompts contradict, unless `force` says the contradiction
+    is deliberate. Under one mode a mixed split's other rows train wrong:
+    runtime_rendered wraps the rendered ones in the template a second time. The
+    check reads turn markers in the prompts (`rendered_markers`); it cannot see
     how an application will call the model, which is what `force` is for.
     `where` names each prompt's row in a refusal (`path:line`).
     """
@@ -3146,6 +3148,12 @@ def decide_prompt_mode(
         f"{evidence.share:.0%} of {evidence.count} training prompts contain control tokens "
         f"({found})"
     )
+
+    # Row by row, not by share: one rendered prompt among nine bare ones trains
+    # twice-wrapped under runtime_rendered all the same.
+    rendered_rows = sum(1 for prompt in prompts if rendered_markers(prompt))
+    mixed_split = 0 < rendered_rows < len(prompts)
+    unanimous = PromptMode.PRERENDERED if rendered_rows else PromptMode.RUNTIME_RENDERED
 
     def decided(mode: PromptMode, source: str, reason: str) -> PromptModeDecision:
         return PromptModeDecision(
@@ -3163,21 +3171,21 @@ def decide_prompt_mode(
             )
         return decided(declared, "declared", "there are no prompts to check it against")
     if declared is None:
-        if evidence.mode is None:
+        if mixed_split:
             raise TuneError(
                 f"{observed}: the split mixes rendered prompts and bare text, so no single prompt "
                 "mode fits it and litetune will not guess one for a training run. "
                 f"{_mixed_split_fix(prompts, where)}"
             )
-        if evidence.mode is PromptMode.PRERENDERED:
+        if unanimous is PromptMode.PRERENDERED:
             reason = "they were rendered before training, so the runtime must not template them"
         else:
             reason = (
                 "they are bare text, so training renders the model's chat template around them "
                 "the way the runtime will"
             )
-        return decided(evidence.mode, "inferred", f"{reason}. No mode was declared")
-    if evidence.mode is None:
+        return decided(unanimous, "inferred", f"{reason}. No mode was declared")
+    if mixed_split:
         if declared is PromptMode.RUNTIME_RENDERED:
             mixed = "training under the chat template would wrap the rendered ones a second time"
         else:
@@ -3197,7 +3205,7 @@ def decide_prompt_mode(
             f"the split mixes both conventions and {mixed}; {FORCE_PROMPT_MODE_FLAG} kept the "
             "declared mode",
         )
-    if evidence.mode is declared:
+    if unanimous is declared:
         return decided(declared, "declared", "the prompts agree with the declared mode")
     if declared is PromptMode.PRERENDERED:
         conflict = (
@@ -4581,7 +4589,21 @@ def _outputs_refusal(request: TuneRequest) -> Check | None:
 
     An empty `model/` or `adapter/` -- a directory made ready for the run, or a
     link to one on another disk -- holds no run's output and is not refused.
+    On a `--resume` a `metrics.json` is the stopped attempt's and is replaced,
+    but a `model/` or `adapter/` that holds anything is refused too: nothing
+    proves the stopped attempt wrote it, and litetune removes nothing it cannot
+    prove is its own. Nothing here deletes or follows a link into a deletion.
     """
+    names = ("model", "adapter") if request.resume else RUN_OUTPUTS
+    inside = _base_inside_outputs(request)
+    if inside is not None:
+        return Check.unchecked(
+            OUTPUT_DIR_CHECK,
+            f"training was not attempted: --model {request.model} is inside {inside}, where this "
+            "run writes its own outputs, so training would write over the base it trains from. "
+            "Pass another --output-dir, or train from a copy of the base kept elsewhere",
+            observed={"output_dir": str(request.output_dir), "model": request.model},
+        )
 
     def holds(path: Path) -> bool:
         if path.is_dir():
@@ -4589,9 +4611,7 @@ def _outputs_refusal(request: TuneRequest) -> Check | None:
         return path.exists() or path.is_symlink()
 
     try:
-        left = [
-            request.output_dir / name for name in RUN_OUTPUTS if holds(request.output_dir / name)
-        ]
+        left = [request.output_dir / name for name in names if holds(request.output_dir / name)]
     except OSError as exc:
         return Check.unchecked(
             OUTPUT_DIR_CHECK,
@@ -4601,38 +4621,40 @@ def _outputs_refusal(request: TuneRequest) -> Check | None:
         )
     if not left:
         return None
+    if request.resume:
+        said = (
+            f"training was not attempted: {', '.join(str(p) for p in left)} hold files, which a "
+            "run writes only as it finishes, so litetune cannot tell they are the stopped "
+            "attempt's and does not remove them. A resumed run that failed would leave them "
+            f"under its report. Move them out of {request.output_dir}, then run the same command "
+            f"with {RESUME_FLAG} again"
+        )
+    else:
+        said = (
+            f"training was not attempted: {', '.join(str(p) for p in left)} already in "
+            f"{request.output_dir}, from another run. This run would write its own beside them, "
+            "and a run that failed would leave them there under its report, read as its own. "
+            "Pass another --output-dir, or move them out; a run that stopped is continued with "
+            f"{RESUME_FLAG}"
+        )
     return Check.unchecked(
         OUTPUT_DIR_CHECK,
-        f"training was not attempted: {', '.join(str(p) for p in left)} already in "
-        f"{request.output_dir}, from another run. This run would write its own beside them, and "
-        "a run that failed would leave them there under its report, read as its own. Pass "
-        "another --output-dir, or remove them; a run that stopped is continued with "
-        f"{RESUME_FLAG}",
+        said,
         observed={"output_dir": str(request.output_dir), "present": [str(p) for p in left]},
     )
 
 
-def _remove_stopped_outputs(request: TuneRequest, removed: list[Path]) -> None:
-    """Empty the model and adapter a stopped attempt of this run left, before it is resumed.
-
-    The resumed run writes both again when it finishes; left in place, a
-    resume that failed would leave the stopped attempt's model under its
-    report. What is in them goes; the directories themselves stay, so a
-    `model/` that links to another disk still does. Each path is appended to
-    `removed` as it goes, so an `OSError` part-way leaves what went before it.
-    """
+def _base_inside_outputs(request: TuneRequest) -> Path | None:
+    """The run's `model/` or `adapter/` when the local base `--model` names is inside it."""
+    base = Path(request.model)
+    if not base.exists():
+        return None
+    resolved = base.resolve()
     for name in ("model", "adapter"):
-        path = request.output_dir / name
-        if path.is_dir():
-            for child in sorted(path.iterdir()):
-                if child.is_dir() and not child.is_symlink():
-                    shutil.rmtree(child)
-                else:
-                    child.unlink()
-                removed.append(child)
-        elif path.exists() or path.is_symlink():
-            path.unlink()
-            removed.append(path)
+        target = (request.output_dir / name).resolve()
+        if resolved == target or target in resolved.parents:
+            return request.output_dir / name
+    return None
 
 
 # JSON's names for what a prompt that is not a string was.
@@ -4848,8 +4870,8 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
         return _refused(result, events, checkpoint_refusal)
     # Before the split is read, so no ending of this run, a refusal included,
     # sits beside another run's model, adapter or metrics, which would read as
-    # this run's outputs. A `--resume` continues the run that left them (`_train`).
-    if not request.resume and (outputs_refusal := _outputs_refusal(request)) is not None:
+    # this run's outputs.
+    if (outputs_refusal := _outputs_refusal(request)) is not None:
         return _refused(result, events, outputs_refusal)
 
     # -- is there a split, and which convention does it train? -------------
@@ -4882,12 +4904,14 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
             where=[f"{request.data}:{row.lineno}" for row in rows],
         )
     except (TuneError, PrepareError, OSError) as exc:
+        # Unchecked, as the output directory's refusal is: litetune refused to
+        # run this request, which `--help` gives exit 4, could not check.
         return _refused(
             result,
             events,
-            Check.failed(
+            Check.unchecked(
                 PROMPT_MODE_CHECK,
-                str(exc),
+                f"training was not attempted: {exc}",
                 observed={
                     "declared": (
                         request.prompt_mode.value if request.prompt_mode is not None else None
@@ -5673,38 +5697,6 @@ def _train(
         if resumed.outcome is not Outcome.PASSED:
             events.stage_finished(result.outcome.value, attempted=False)
             return None
-        # The checkpoint is this run's, so a model or adapter beside it is what
-        # a stopped attempt of this run wrote; it is written again at the end.
-        stopped_outputs: list[Path] = []
-        try:
-            _remove_stopped_outputs(request, stopped_outputs)
-        except OSError as exc:
-            logger.exception("could not remove what the stopped attempt wrote")
-            already = (
-                f"; removed before that: {', '.join(str(p) for p in stopped_outputs)}"
-                if stopped_outputs
-                else "; nothing was removed"
-            )
-            _refused(
-                result,
-                events,
-                Check.unchecked(
-                    RESUME_CHECK,
-                    "training was not attempted: the model or adapter the stopped attempt left in "
-                    f"{request.output_dir} could not be removed before resuming "
-                    f"({type(exc).__name__}: {exc}){already}. Remove them and resume again",
-                    observed={
-                        "output_dir": str(request.output_dir),
-                        "removed": [str(p) for p in stopped_outputs],
-                    },
-                ),
-            )
-            return None
-        if stopped_outputs:
-            result.limitation(
-                f"removed {', '.join(str(p) for p in stopped_outputs)}, which the stopped "
-                "attempt of this run wrote, before resuming it: the resumed run writes its own"
-            )
 
     workspace.mkdir(parents=True, exist_ok=True)
     script = workspace / "train_script.py"
@@ -6093,15 +6085,23 @@ def _train(
         events.artifact(str(result.model_dir), name="model", verified=False)
 
     # -- was the loss actually masked? -------------------------------------
-    mask = masking_check(
-        result.metrics,
-        f"the run reported no supervised-token fraction ({metrics_error or 'field absent'}), so "
-        "whether the prompt was masked out of the loss is unknown. An unmasked run is the one "
-        "that scored 0.0625 against a 0.5625 base",
+    # Not asked of a run whose training failed: it has no model to be wrong
+    # about, and an unobserved mask beside the failure would turn the run's
+    # ending from failed into could not check.
+    mask = (
+        None
+        if training.outcome is Outcome.FAILED
+        else masking_check(
+            result.metrics,
+            f"the run reported no supervised-token fraction ({metrics_error or 'field absent'}), "
+            "so whether the prompt was masked out of the loss is unknown. An unmasked run is the "
+            "one that scored 0.0625 against a 0.5625 base",
+        )
     )
-    result.checks.add(mask)
-    events.check(mask)
-    if mask.outcome is Outcome.FAILED:
+    if mask is not None:
+        result.checks.add(mask)
+        events.check(mask)
+    if mask is not None and mask.outcome is Outcome.FAILED:
         result.limitation(
             "the loss was not masked to the completion; this checkpoint is expected to be worse "
             "than the model it started from, and its training loss will not show it"
