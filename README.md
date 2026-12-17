@@ -2,11 +2,35 @@
 
 [litetune.dev](https://litetune.dev) · [Measurements](https://litetune.dev/measurements) · [Models](https://litetune.dev/models)
 
-**litetune is an open-source command-line tool that fine-tunes small language
-models such as Gemma and Qwen (full or LoRA) for on-device use, converts them to
-`.litertlm` for LiteRT-LM on native devices — a whole model or a small LoRA file on
-a shared base — or to folders onnxruntime-genai loads, and checks the converted
-model against the float model it came from, on CPU, GPU and NPU. A SmolVLA or GR00T N1.7 robot policy goes the same way, to LiteRT (SmolVLA also to ONNX), checked on its actions and on the tasks it completes in a simulator.**
+**litetune is an open-source command-line tool that fine-tunes a small model on your data,
+converts it for on-device runtimes, and checks the converted file against the model it came
+from, on CPU, GPU and NPU.**
+
+Converting and quantizing a model for a phone, a laptop, a board or a robot can quietly cost
+accuracy. litetune runs the exact file you ship on held-out data and reports what the
+conversion cost, with an interval, before you ship it.
+
+| | |
+|---|---|
+| **In** | your rows as JSONL (`prompt` and `target`), or a LeRobot dataset for a robot policy, and a Hugging Face checkpoint |
+| **Out** | a `.litertlm` for LiteRT-LM (a whole model, or a LoRA file on a shared base) or a folder for ONNX Runtime GenAI; a robot policy to LiteRT or ONNX; the tuned Hugging Face checkpoint stays in `tuned/model` |
+| **Checked on** | CPU, GPU and NPU, against the float model it came from |
+| **Tasks** | text answers, JSON by a schema, tool calls through the runtime, decisions among options, pictures and audio (Gemma 4 E2B), robot actions |
+| **Models** | Gemma 3 and 4, FunctionGemma, EmbeddingGemma 2, Qwen 2.5, 3 and 3.5, LFM2 and LFM2.5, MiniCPM5, Granite 4.1, Nemotron 3.5 Bolt; robot policies SmolVLA and GR00T N1.7 ([full list][models]) |
+| **Install** | `pip install litetune` or `brew install DenisovAV/tap/litetune` ([platforms](#install)) |
+| **License** | Apache-2.0 |
+
+```bash
+litetune prepare --data rows.jsonl --output-dir data --tokenizer google/gemma-3-270m-it --context-length 512
+litetune tune --model google/gemma-3-270m-it --data data/train.jsonl --output-dir tuned --method lora
+litetune convert litertlm --model tuned/model --output-dir artifacts --recipe int8
+litetune verify --model artifacts/int8/model.litertlm --reference tuned/model --data data/heldout.jsonl
+```
+
+**Use it when** you need a small model that runs locally on your task, and a measured answer to
+"does the converted file still answer like the original?". **It is not for** training a large
+model from scratch, serving a model on a server, or runtimes other than LiteRT, LiteRT-LM and
+ONNX Runtime GenAI (no GGUF, no Core ML).
 
 ![Terminal recording: litetune prepare, tune, convert and verify on google/gemma-3-270m-it, ending with the converted model checked against the float model](https://raw.githubusercontent.com/DenisovAV/litetune/main/website/web/images/litetune-0.9.1-demo.gif)
 

@@ -59,13 +59,13 @@ const List<String> kKeywords = [
 /// different things. The README's first line and `description` in
 /// pyproject.toml, which PyPI shows, say the same in their own words.
 const String kSummary =
-    'litetune is an open-source command-line tool that fine-tunes small '
-    'language models for on-device use, converts them for LiteRT-LM — a whole '
-    'model or a small LoRA file on a shared base — or for ONNX Runtime GenAI, '
-    'and checks the converted model against the float model it came from, on '
-    'CPU, GPU and NPU. A SmolVLA or GR00T N1.7 robot policy goes the same '
-    'way, to LiteRT (SmolVLA also to ONNX), checked on its actions and on the '
-    'tasks it completes in a simulator.';
+    'litetune is an open-source command-line tool that fine-tunes a small '
+    'model on your data, converts it for on-device runtimes — LiteRT-LM, as a '
+    'whole model or a small LoRA file on a shared base, or ONNX Runtime GenAI — '
+    'and checks the converted file against the model it came from, on CPU, GPU '
+    'and NPU. A SmolVLA or GR00T N1.7 robot policy goes the same way, to LiteRT '
+    '(SmolVLA also to ONNX), checked on its actions and on the tasks it '
+    'completes in a simulator.';
 
 /// Each page's `<title>` and meta description. Public because `/llms.txt`
 /// describes the pages with the same words.
