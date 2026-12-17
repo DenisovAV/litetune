@@ -74,6 +74,7 @@ from litetune import envs, models
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
+from litetune.owned import output_root
 from litetune.prompt_mode import RENDERING_SOURCE, PromptMode
 
 if TYPE_CHECKING:
@@ -596,7 +597,7 @@ class OnnxExportRequest:
         if self.timeout_s <= 0:
             raise OnnxConvertError(f"--timeout-s must be positive, not {self.timeout_s}")
         object.__setattr__(self, "recipes", tuple(cleaned))
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "output_dir", output_root(self.output_dir))
 
     @property
     def variants(self) -> tuple[tuple[str, str], ...]:
@@ -1075,15 +1076,6 @@ def run_onnx_export(
         return _refuse(result, events, refused)
     mode = (record or {}).get("prompt_mode")
     result.prompt_mode = PromptMode(mode) if mode is not None else None
-    if request.output_dir.is_symlink():
-        # As `prepare` refuses one: every folder is published through the root, so a link
-        # there puts them wherever it points, which is not where the report says they are.
-        return _refuse(
-            result,
-            events,
-            f"{request.output_dir} is a link, and convert writes nothing through one; pass the "
-            "folder it points at, or another --output-dir",
-        )
     for provider, recipe in request.variants:
         target = request.dir_for(provider, recipe)
         if target.exists() or target.is_symlink():

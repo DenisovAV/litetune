@@ -178,6 +178,18 @@ with OSMesa, the software renderer, without trying EGL. A key that matches no fi
 before the reference side starts ("no cached reference for this key"), so a machine meant to
 reuse a reference can be stopped before it runs one.
 
+### What a stage writes into `--output-dir`
+
+Every stage writes only into the folder its `--output-dir` names. That folder may itself be a
+link, to keep outputs on another disk: the link is resolved once, when the stage starts, and
+the stage works under the folder it points at, which its report names. Anything below that
+folder that is a link, or a file where a folder goes, is refused and left as it is; nothing is
+written, replaced or removed through it. A stage replaces or removes a file there only when its
+record in that folder (`.litetune-prepare-run`, `.litetune-tune-run`, `.litetune-convert-run`,
+`.litetune-bundle-run`) lists the file with the bytes it wrote, or, for a report of its own,
+when the file names the stage's schema; any other file, folder or link at a name the stage
+writes is kept, and the stage says so.
+
 ## Which runtime each version measures on
 
 A number from `verify` belongs to the runtime *and* the CPU that produced it --

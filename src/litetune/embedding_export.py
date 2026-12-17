@@ -110,6 +110,7 @@ from litetune.npu_intel import DEVICE_RUNS as INTEL_DEVICE_RUNS
 from litetune.npu_intel import IMAGE_DEVICE_RUNS as INTEL_IMAGE_DEVICE_RUNS
 from litetune.npu_intel import INTEL_SOCS, compile_for_intel
 from litetune.npu_intel import host_problem as intel_host_problem
+from litetune.owned import output_root
 from litetune.storage import hash_file
 
 logger = logging.getLogger(__name__)
@@ -418,7 +419,7 @@ class EmbeddingExportRequest:
         if problem is not None:
             raise EmbeddingExportError(problem)
         object.__setattr__(self, "model", Path(self.model))
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "output_dir", output_root(self.output_dir))
         if self.base_litertlm is not None:
             object.__setattr__(self, "base_litertlm", Path(self.base_litertlm))
         if self.base_litertlm_440m is not None:

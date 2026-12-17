@@ -1895,3 +1895,12 @@ def test_a_failed_rebuild_that_cannot_write_its_report_removes_the_previous_one(
     record = json.loads((out / ".litetune-bundle-run").read_text(encoding="utf-8"))
     assert "report.json" not in record["files"] and "pending" not in record
     assert build_bundle(request_for(output_dir=out)).complete
+
+
+def test_a_linked_output_root_is_written_under_the_folder_it_points_at(request_for, tmp_path):
+    disk = tmp_path / "other-disk"
+    disk.mkdir()
+    (tmp_path / "bundle").symlink_to(disk, target_is_directory=True)
+    result = build_bundle(request_for())
+    assert result.request.output_dir == disk.resolve()
+    assert (disk / "model.litertlm").is_file()

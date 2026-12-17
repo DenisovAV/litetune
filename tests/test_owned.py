@@ -266,13 +266,24 @@ def _owned(root: Path, files: dict[str, bytes]) -> OwnedFolder:
     return OwnedFolder.claim(root, MARKER, files=FILES, folders=("pics",))
 
 
-def test_a_symlinked_folder_is_refused(tmp_path):
+def test_a_symlinked_folder_is_claimed_as_the_folder_it_points_at(tmp_path):
+    """Owner, 2026-12-17: the output root may be a link; it is resolved once."""
     real = tmp_path / "real"
     real.mkdir()
     (tmp_path / "link").symlink_to(real)
 
-    with pytest.raises(RecordRefused, match="is not a folder"):
-        OwnedFolder.claim(tmp_path / "link", MARKER)
+    assert OwnedFolder.claim(tmp_path / "link", MARKER).root == real.resolve()
+
+
+def test_output_root_resolves_only_a_link(tmp_path):
+    from litetune.owned import output_root
+
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real)
+    assert output_root(tmp_path / "link") == real.resolve()
+    assert output_root(real) == real
+    assert output_root(tmp_path / "absent") == tmp_path / "absent"
 
 
 def test_a_folder_holding_anything_and_no_record_is_refused(tmp_path):

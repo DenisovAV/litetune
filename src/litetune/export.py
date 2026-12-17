@@ -54,6 +54,7 @@ from litetune import (
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.events import EventStream
 from litetune.exits import read_returncode
+from litetune.owned import output_root
 from litetune.prompt_mode import PromptMode
 from litetune.recipes import (
     DEFINED_RECIPES,
@@ -552,7 +553,7 @@ class ExportRequest:
             )
         object.__setattr__(self, "recipes", tuple(cleaned))
         object.__setattr__(self, "_merged_recipes", tuple(merged))
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "output_dir", output_root(self.output_dir))
 
         requested = list(self.extra_flags)
         # A checkpoint that records a decision gets the exporter's 128-token

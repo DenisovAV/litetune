@@ -976,3 +976,12 @@ def test_its_own_earlier_report_is_replaced(hub, grafter, tmp_path):
     hub.fail = False
     result = _run(tmp_path, model=model)
     assert result.request.report_path.read_bytes() != first
+
+
+def test_a_linked_output_root_is_written_under_the_folder_it_points_at(hub, grafter, tmp_path):
+    disk = tmp_path / "other-disk"
+    disk.mkdir()
+    (tmp_path / "out").symlink_to(disk, target_is_directory=True)
+    result = _run(tmp_path)
+    assert result.ok
+    assert (disk / DEFAULT_WEIGHTS / REPORT_NAME).is_file()

@@ -3652,3 +3652,26 @@ def test_a_record_that_fails_after_the_report_ends_with_a_report_that_says_so(
     report = json.loads((out / "prepare.json").read_text(encoding="utf-8"))
     assert report["outcome"] == "error"
     assert prepare(request_for(other)).train is not None
+
+
+def test_a_linked_output_root_is_written_under_the_folder_it_points_at(
+    write_jsonl, request_for, tmp_path
+):
+    """Owner, 2026-12-17: --output-dir may be a link; resolved once, links below refused."""
+    disk = tmp_path / "other-disk"
+    disk.mkdir()
+    (tmp_path / "prepared").symlink_to(disk, target_is_directory=True)
+    result = prepare(request_for(write_jsonl(rows(30))))
+    assert result.outcome is Outcome.PASSED
+    assert result.request.output_dir == disk.resolve()
+    assert (disk / "train.jsonl").is_file() and (disk / "heldout.jsonl").is_file()
+
+
+def test_a_link_below_the_output_root_is_still_refused(write_jsonl, request_for, tmp_path):
+    out = tmp_path / "prepared"
+    out.mkdir()
+    elsewhere = tmp_path / "elsewhere.jsonl"
+    (out / "train.jsonl").symlink_to(elsewhere)
+    with pytest.raises(PrepareError, match="train.jsonl"):
+        prepare(request_for(write_jsonl(rows(30))))
+    assert not elsewhere.exists()

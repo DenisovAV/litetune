@@ -74,6 +74,7 @@ from litetune import decision_section, envs, export, int4_gptq, llm_images, lora
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
+from litetune.owned import output_root
 from litetune.recipes import readback_recipe
 from litetune.storage import hash_file
 
@@ -965,7 +966,7 @@ class LoraBaseRequest:
                 f"counterpart for ({sorted(LEGACY_RECIPES)}) nor one `export_hf` takes "
                 f"({sorted(export_hf_recipes())})"
             )
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "output_dir", output_root(self.output_dir))
 
 
 def _exporter_of(model: str) -> str | None:

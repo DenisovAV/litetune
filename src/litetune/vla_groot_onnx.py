@@ -71,6 +71,7 @@ from litetune.onnx_convert import (
     rename_no_replace,
     shareable_name,
 )
+from litetune.owned import output_root
 from litetune.vla_convert import (
     FOLD_TRANSPOSES_SOURCE,
     PolicySource,
@@ -228,7 +229,7 @@ class GrootOnnxExportRequest:
         if self.timeout_s <= 0:
             raise GrootOnnxConvertError(f"--timeout-s must be positive, not {self.timeout_s}")
         object.__setattr__(self, "recipes", tuple(cleaned))
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "output_dir", output_root(self.output_dir))
 
     @property
     def stage_env(self) -> envs.StageEnv:

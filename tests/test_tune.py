@@ -9641,3 +9641,17 @@ def test_a_resume_after_a_killed_parent_still_refuses_a_snapshot_not_of_its_run(
 
     assert str(foreign) in check_named(resumed, OUTPUT_DIR_CHECK).detail
     assert foreign.is_dir()
+
+
+def test_a_linked_output_root_is_written_under_the_folder_it_points_at(
+    trainer, request_for, tmp_path
+):
+    """Owner, 2026-12-17: --output-dir may be a link (an output folder on another disk); it
+    is resolved once, and links below it stay refused."""
+    disk = tmp_path / "other-disk"
+    disk.mkdir()
+    (tmp_path / "tuned").symlink_to(disk, target_is_directory=True)
+    result = run_tune(request_for())
+    assert result.ok
+    assert result.request.output_dir == disk.resolve()
+    assert (disk / "model").is_dir() and (tmp_path / "tuned").is_symlink()

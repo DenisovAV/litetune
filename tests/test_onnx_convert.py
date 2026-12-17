@@ -915,14 +915,27 @@ def test_an_existing_folder_is_not_written_over(run, tmp_path):
     assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["cuda-int8"]
 
 
-def test_a_linked_output_folder_is_refused_and_nothing_written_through_it(run, tmp_path):
-    """Audit 2: --output-dir a link to another folder published every recipe there."""
+def test_a_linked_output_root_is_written_under_the_folder_it_points_at(run, tmp_path):
+    """Owner, 2026-12-17: --output-dir may be a link (audit 2 had it published through one
+    unchecked); it is resolved once, and a link below it is refused."""
     model = _checkpoint(tmp_path, _record())
     (tmp_path / "actual").mkdir()
     (tmp_path / "out").symlink_to(tmp_path / "actual")
+    request = _request(model, tmp_path)
+    assert request.output_dir == (tmp_path / "actual").resolve()
+    result = run_onnx_export(request)
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    assert sorted(p.name for p in (tmp_path / "actual").iterdir()) == ["cpu-fp32", "webgpu-fp32"]
+
+
+def test_a_link_at_a_recipe_folder_is_refused(run, tmp_path):
+    model = _checkpoint(tmp_path, _record())
+    (tmp_path / "out").mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "out" / "cpu-fp32").symlink_to(tmp_path / "elsewhere")
     result = run_onnx_export(_request(model, tmp_path))
-    _refused(run, result, "is a link, and convert writes nothing through one")
-    assert list((tmp_path / "actual").iterdir()) == []
+    _refused(run, result, "already exists")
+    assert list((tmp_path / "elsewhere").iterdir()) == []
 
 
 def test_a_folder_that_appears_during_the_build_is_left_alone(run, tmp_path):

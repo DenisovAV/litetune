@@ -842,3 +842,12 @@ def test_a_second_run_replaces_its_own_split_and_report(run, tmp_path):
     assert result.outcome is Outcome.PASSED, result.checks.as_dict()
     assert json.loads((out / "split.json").read_text(encoding="utf-8"))["seed"] == 2
     assert json.loads((out / "prepare.json").read_text(encoding="utf-8"))["outcome"] == "passed"
+
+
+def test_a_linked_output_root_is_written_under_the_folder_it_points_at(run, tmp_path):
+    disk = tmp_path / "other-disk"
+    disk.mkdir()
+    (tmp_path / "out").symlink_to(disk, target_is_directory=True)
+    result = run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=tmp_path / "out"))
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert (disk / "split.json").is_file() and (disk / "prepare.json").is_file()

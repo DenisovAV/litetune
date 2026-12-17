@@ -5140,3 +5140,18 @@ def test_a_recipe_stopped_part_way_keeps_its_files_after_another_recipe_settles(
     again = run_export(request_for(("weight_only_wi8_afp32",)))
 
     assert again.outcome is Outcome.PASSED, [e.check.detail for e in again.exports]
+
+
+def test_a_linked_output_root_is_written_under_the_folder_it_points_at(toolchain, tmp_path):
+    disk = tmp_path / "other-disk"
+    disk.mkdir()
+    (tmp_path / "out").symlink_to(disk, target_is_directory=True)
+    request = ExportRequest(
+        model="google/functiongemma-270m-it",
+        output_dir=tmp_path / "out",
+        recipes=("weight_only_wi8_afp32",),
+    )
+    assert request.output_dir == disk.resolve()
+    result = run_export(request)
+    assert len(result.succeeded) == 1
+    assert result.succeeded[0].artifact.parent == disk.resolve() / "weight_only_wi8_afp32"

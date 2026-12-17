@@ -140,7 +140,7 @@ from litetune.models import (
     renders_declarations_for,
     wire_format_for,
 )
-from litetune.owned import InstallError, NotOurs, OwnedFolder, RecordRefused
+from litetune.owned import InstallError, NotOurs, OwnedFolder, RecordRefused, output_root
 from litetune.prompt_mode import PromptMode, prompt_evidence
 from litetune.spec import DEFAULT_MIN_HELDOUT_EXAMPLES
 from litetune.storage import hash_file
@@ -3603,7 +3603,7 @@ class PrepareRequest:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "data", Path(self.data))
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "output_dir", output_root(self.output_dir))
         if self.context_length is not None and self.context_length < 1:
             raise PrepareError(f"context_length must be at least 1, got {self.context_length}")
         if not 0.0 < self.heldout_fraction < 1.0:

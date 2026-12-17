@@ -34,6 +34,7 @@ from litetune import envs, owned
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
+from litetune.owned import output_root
 from litetune.prepare import DEFAULT_HELDOUT_FRACTION, MIN_HELDOUT_EXAMPLES
 from litetune.vla_dataset import (
     DIGEST_SOURCE,
@@ -98,7 +99,7 @@ class VlaPrepareRequest:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "data", str(self.data))
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "output_dir", output_root(self.output_dir))
         if not isinstance(self.seed, int) or isinstance(self.seed, bool):
             raise VlaPrepareError(f"--seed must be a whole number, not {self.seed!r}")
         if not 0.0 < self.heldout_fraction < 1.0:
