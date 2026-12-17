@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 from collections.abc import Callable
@@ -37,7 +38,7 @@ from litetune import lora
 from litetune.checks import Outcome
 from litetune.lora_export import (
     ADAPTER_CHECK,
-    EXPORT_CHECK,
+    ADAPTER_RECORD,
     READ_SECTION_SCRIPT,
     SECTION_CHECK,
     SLOTS_CHECK,
@@ -110,15 +111,26 @@ def convert(
     base_artifact.write_bytes(b"a slotted base")
     env = ConvertEnv({base_artifact: [make_base()] if sections is None else sections})
     out = tmp_path / "adapters"
-    result = convert_adapter(
-        adapter_dir,
-        base_artifact,
-        out,
-        task=task,
-        env=env,  # type: ignore[arg-type]
-        auto_provision=False,
-    )
+    try:
+        result: Any = convert_adapter(
+            adapter_dir,
+            base_artifact,
+            out,
+            task=task,
+            env=env,  # type: ignore[arg-type]
+            auto_provision=False,
+        )
+    except lora.LoraError as exc:
+        # A refusal: `convert` exits 4 on it, before anything is written.
+        result = exc
     return result, out, env
+
+
+def refused(result: AdapterResult | lora.LoraError, out: Path) -> str:
+    """A refusal of the input (`LoraError`, exit 4), once nothing is left in `out`."""
+    assert isinstance(result, lora.LoraError), result
+    assert not out.exists() or sorted(p.name for p in out.iterdir()) == []
+    return str(result)
 
 
 def refusal(result: AdapterResult, out: Path) -> str:
@@ -162,7 +174,7 @@ def test_a_seven_projection_adapter_for_an_attention_only_base_says_what_to_do(t
 
     result, out, _ = convert(tmp_path, adapter_dir)
 
-    detail = refusal(result, out)
+    detail = refused(result, out)
     assert "the base has attention slots only" in detail
     assert "convert litertlm --lora-slots" in detail
     assert "--adapter-targets attention" in detail
@@ -176,7 +188,7 @@ def test_a_seven_projection_adapter_for_a_gemma_4_base_is_told_to_train_attentio
 
     result, out, _ = convert(tmp_path, adapter_dir, sections=[base])
 
-    detail = refusal(result, out)
+    detail = refused(result, out)
     assert "this family's base takes attention slots only" in detail
     assert "Export the base again" not in detail
 
@@ -189,7 +201,7 @@ def test_the_family_comes_from_the_base_section_before_the_model_id(tmp_path):
 
     result, out, _ = convert(tmp_path, adapter_dir, sections=[base])
 
-    detail = refusal(result, out)
+    detail = refused(result, out)
     assert "this family's base takes attention slots only" in detail
 
 
@@ -262,7 +274,7 @@ def test_an_adapter_trained_on_another_model_is_refused(tmp_path, trained_on):
 
     result, out, env = convert(tmp_path, adapter_dir)
 
-    detail = refusal(result, out)
+    detail = refused(result, out)
     assert f"the adapter was trained on {trained_on}" in detail
     assert "exported from google/gemma-3-270m" in detail
     assert len(env.calls) == 0  # the adapter script never ran
@@ -273,7 +285,7 @@ def test_an_adapter_that_names_no_base_model_is_refused(tmp_path):
 
     result, out, _ = convert(tmp_path, adapter_dir)
 
-    assert "names no base_model_name_or_path" in refusal(result, out)
+    assert "names no base_model_name_or_path" in refused(result, out)
 
 
 def test_an_adapter_of_a_merged_delivery_run_is_refused(tmp_path):
@@ -281,7 +293,7 @@ def test_an_adapter_of_a_merged_delivery_run_is_refused(tmp_path):
 
     result, out, _ = convert(tmp_path, adapter_dir)
 
-    assert "records delivery 'merged'" in refusal(result, out)
+    assert "records delivery 'merged'" in refused(result, out)
 
 
 @pytest.mark.parametrize(
@@ -296,7 +308,7 @@ def test_an_adapter_trained_on_another_revision_is_refused(tmp_path, revision, s
 
     result, out, _ = convert(tmp_path, adapter_dir)
 
-    assert said in refusal(result, out)
+    assert said in refused(result, out)
 
 
 def test_an_adapter_the_tune_run_did_not_merge_is_refused(tmp_path):
@@ -304,7 +316,7 @@ def test_an_adapter_the_tune_run_did_not_merge_is_refused(tmp_path):
 
     result, out, _ = convert(tmp_path, adapter_dir)
 
-    assert "merged sha256:" + "0" * 64 in refusal(result, out)
+    assert "merged sha256:" + "0" * 64 in refused(result, out)
 
 
 def test_a_tune_record_that_names_no_adapter_digest_is_refused(tmp_path):
@@ -312,15 +324,114 @@ def test_a_tune_record_that_names_no_adapter_digest_is_refused(tmp_path):
 
     result, out, _ = convert(tmp_path, adapter_dir)
 
-    assert "names no adapter_sha256" in refusal(result, out)
+    assert "names no adapter_sha256" in refused(result, out)
 
 
-def test_an_adapter_without_its_tune_record_is_checked_on_its_config_alone(tmp_path):
+def test_an_adapter_without_any_tune_record_is_refused(tmp_path):
+    """Moved away from `model/` and carrying no record of its own: the revision and the
+    delivery cannot be checked, and an adapter of another revision would be written."""
     adapter_dir = tuned(tmp_path, with_record=False)
+
+    result, out, env = convert(tmp_path, adapter_dir)
+
+    detail = refused(result, out)
+    assert "no record of the tune run" in detail
+    assert env.calls == []
+
+
+def _carry_record(adapter_dir: Path, **record: Any) -> None:
+    """The record `tune` writes into the adapter directory itself."""
+    full = {
+        "base_model": "google/gemma-3-270m",
+        "base_model_revision": "abc123",
+        "delivery": "adapter",
+        "adapter_sha256": hash_file(adapter_dir / "adapter_model.safetensors"),
+        **record,
+    }
+    (adapter_dir / ADAPTER_RECORD).write_text(json.dumps(full), encoding="utf-8")
+
+
+def test_a_moved_adapter_is_checked_on_the_record_it_carries(tmp_path):
+    adapter_dir = tuned(tmp_path, with_record=False)
+    _carry_record(adapter_dir)
+    moved = tmp_path / "elsewhere" / "intent"
+    moved.parent.mkdir()
+    adapter_dir.rename(moved)
+
+    result, _, _ = convert(tmp_path, moved)
+
+    assert not isinstance(result, lora.LoraError), result
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+
+
+@pytest.mark.parametrize(
+    ("record", "said"),
+    [
+        ({"base_model_revision": "def456"}, "trained on revision def456"),
+        ({"delivery": "merged"}, "records delivery 'merged'"),
+        ({"adapter_sha256": "sha256:" + "0" * 64}, "merged sha256:" + "0" * 64),
+    ],
+)
+def test_the_record_an_adapter_carries_is_held_to_the_base(tmp_path, record, said):
+    adapter_dir = tuned(tmp_path, with_record=False)
+    _carry_record(adapter_dir, **record)
+
+    result, out, _ = convert(tmp_path, adapter_dir)
+
+    assert said in refused(result, out)
+
+
+def test_the_record_an_adapter_carries_comes_before_the_one_beside_it(tmp_path):
+    adapter_dir = tuned(tmp_path, record={"base_model_revision": "def456"})
+    _carry_record(adapter_dir)
 
     result, _, _ = convert(tmp_path, adapter_dir)
 
+    assert not isinstance(result, lora.LoraError), result
     assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+
+
+def test_a_tune_run_s_directory_is_refused_naming_its_adapter(tmp_path):
+    adapter_dir = tuned(tmp_path)
+
+    result, out, env = convert(tmp_path, adapter_dir.parent)
+
+    detail = refused(result, out)
+    assert f"--model {adapter_dir}" in detail
+    assert env.calls == []
+
+
+def test_a_tune_run_s_merged_model_is_refused_naming_its_adapter(tmp_path):
+    adapter_dir = tuned(tmp_path)
+
+    result, out, _ = convert(tmp_path, adapter_dir.parent / "model")
+
+    assert f"--model {adapter_dir}" in refused(result, out)
+
+
+def test_an_adapter_trained_from_a_cache_snapshot_matches_a_base_of_its_hub_id(tmp_path):
+    sha = "3" * 40
+    snapshot = f"/cache/hub/models--google--gemma-3-270m/snapshots/{sha}"
+    adapter_dir = tuned(
+        tmp_path,
+        config={"base_model_name_or_path": snapshot},
+        record={"base_model": snapshot, "base_model_revision": sha},
+    )
+
+    result, _, _ = convert(tmp_path, adapter_dir, sections=[make_base(revision=sha)])
+
+    assert not isinstance(result, lora.LoraError), result
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+
+
+def test_a_revision_mismatch_says_to_export_from_the_adapter_s_snapshot(tmp_path):
+    adapter_dir = tuned(tmp_path, record={"base_model_revision": "def456"})
+
+    result, out, _ = convert(tmp_path, adapter_dir)
+
+    detail = refused(result, out)
+    assert "models--google--gemma-3-270m/snapshots/def456" in detail
+    assert "convert litertlm --lora-slots" in detail
 
 
 def test_a_base_without_the_section_is_refused_before_anything_is_written(tmp_path):
@@ -328,7 +439,7 @@ def test_a_base_without_the_section_is_refused_before_anything_is_written(tmp_pa
 
     result, out, env = convert(tmp_path, adapter_dir, sections=[])
 
-    assert "carries no litetune.lora_base section" in refusal(result, out)
+    assert "carries no litetune.lora_base section" in refused(result, out)
     assert env.calls == []
 
 
@@ -542,15 +653,55 @@ def tune_output(tmp_path: Path) -> Path:
 
 
 def test_slots_on_a_tuned_checkpoint_are_refused(tmp_path):
+    """A user's mistake, refused before anything runs (`convert` exits 4 on it)."""
     env = BaseEnv()
 
-    result = export(tmp_path, env, model=str(tune_output(tmp_path)))
+    with pytest.raises(lora.LoraError) as refused_:
+        export(tmp_path, env, model=str(tune_output(tmp_path)))
 
-    outcome, detail = outcome_of(result, EXPORT_CHECK)
-    assert outcome is Outcome.FAILED
+    detail = str(refused_.value)
     assert "is a checkpoint `tune` wrote" in detail
     assert f"export it from {MODEL}" in detail
+    assert f"models--google--gemma-3-270m-it{os.sep}snapshots{os.sep}abc123" in detail
     assert env.calls == []
+
+
+def _hub_snapshot(tmp_path: Path, repo: str = MODEL, commit: str = "c" * 40) -> Path:
+    path = tmp_path / "hub" / ("models--" + repo.replace("/", "--")) / "snapshots" / commit
+    path.mkdir(parents=True)
+    return path
+
+
+def test_a_cache_snapshot_directory_exports_its_hub_id_at_its_commit(tmp_path):
+    """`convert` has no revision flag: a snapshot directory pins one."""
+    env = BaseEnv()
+    snapshot = _hub_snapshot(tmp_path)
+
+    result = export(tmp_path, env, model=str(snapshot), mlp=False)
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert env.specs["base.py"]["checkpoint"] == str(snapshot)
+    assert env.specs["base.py"]["revision"] == "c" * 40
+    assert result.record["base_model"] == MODEL
+    # The commit the base was exported from, not the one the fake's report names.
+    assert result.record["base_model_revision"] == "c" * 40
+    assert result.payload is not None and result.payload["base_model_revision"] == "c" * 40
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        ("models--google--gemma-3-270m-it", "snapshots", "abc123"),  # not a commit
+        ("google--gemma-3-270m-it", "snapshots", "c" * 40),  # not the cache's folder
+        ("models--google--gemma-3-270m-it", "refs", "c" * 40),
+    ],
+)
+def test_a_directory_that_is_no_snapshot_and_no_checkpoint_is_refused(tmp_path, parts):
+    model = tmp_path.joinpath(*parts)
+    model.mkdir(parents=True)
+
+    with pytest.raises(lora.LoraError, match="not a Hugging Face cache snapshot"):
+        export(tmp_path, BaseEnv(), model=str(model))
 
 
 def test_a_base_gets_mlp_slots_when_none_are_asked_for(tmp_path):

@@ -3057,6 +3057,61 @@ def hint_for(model: str) -> ModelHint:
     )
 
 
+# A Hugging Face cache snapshot directory: `<cache>/models--<org>--<name>/snapshots/<commit>`,
+# the layout `huggingface_hub` writes, the folder named after the repository with `/` spelled
+# `--` and the snapshot after the full commit it holds.
+_HUB_CACHE_REPO = re.compile(r"models--(?P<repo>.+)")
+_HUB_COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+def hub_snapshot(model: str | os.PathLike[str]) -> tuple[str, str] | None:
+    """The Hub id and commit a Hugging Face cache snapshot directory holds, or `None`.
+
+    Read from the path alone, as `huggingface_hub` names it: a directory named by a full
+    commit, under `snapshots`, under `models--<org>--<name>`. Any other path -- a directory
+    of one's own, a Hub id -- is `None`: it names no commit.
+    """
+    path = Path(os.path.abspath(os.fspath(model)))
+    if not _HUB_COMMIT.fullmatch(path.name) or path.parent.name != "snapshots":
+        return None
+    repo = _HUB_CACHE_REPO.fullmatch(path.parent.parent.name)
+    if repo is None:
+        return None
+    parts = repo.group("repo").split("--")
+    if not 1 <= len(parts) <= 2 or not all(parts):
+        return None
+    return "/".join(parts), path.name
+
+
+def canonical_model_id(model: str) -> str:
+    """`model`, or the Hub id a cache snapshot directory holds (`hub_snapshot`).
+
+    So that a model trained from `.../models--google--gemma-3-270m/snapshots/<commit>` and one
+    exported from `google/gemma-3-270m` are recognised as the same model.
+    """
+    found = hub_snapshot(model) if model else None
+    return found[0] if found is not None else model
+
+
+def hub_snapshot_path(repo: str, commit: str) -> str:
+    """Where `huggingface_hub` keeps `repo` at `commit` on this machine, as its cache names it.
+
+    `HF_HUB_CACHE` (or its older name `HUGGINGFACE_HUB_CACHE`), else `HF_HOME/hub`, else
+    `huggingface/hub` under `XDG_CACHE_HOME` or `~/.cache` (the variables
+    `huggingface_hub.constants` reads). The path need not exist.
+    """
+    home = os.environ.get("HF_HOME") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"),
+        "huggingface",
+    )
+    cache = (
+        os.environ.get("HF_HUB_CACHE")
+        or os.environ.get("HUGGINGFACE_HUB_CACHE")
+        or os.path.join(home, "hub")
+    )
+    return os.path.join(cache, "models--" + repo.replace("/", "--"), "snapshots", commit)
+
+
 def identify(model: str) -> ModelRules | None:
     """The rules for this model, or None when litetune knows of none.
 

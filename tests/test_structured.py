@@ -718,13 +718,16 @@ def test_a_failed_constrained_generation_is_reported_not_scored(
     code, manifest = _verify(
         tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered"
     )
-    # The run applies here and did not run: the verdict is the harness's.
-    assert manifest["status"] == "failed_harness" and code == 4
+    # The run applies here and did not run: reported beside the unconstrained measurement,
+    # whose status stands (audit 2).
+    assert manifest["status"] == "passed" and code == 0
     constrained = manifest["structured_output"]["constrained"]
     assert constrained["available"] is False and constrained["applicable"] is True
     assert constrained["reason"].startswith("the constrained run failed: exit status")
     failed = [c for c in manifest["checks"] if c["name"] == "constrained run held the schema"]
-    assert failed and failed[0]["outcome"] == "failed"
+    assert failed and failed[0]["outcome"] == "could_not_check"
+    assert manifest["quality"]["candidate"]["exact_match"]["value"] == 1.0
+    assert any(t.startswith("the constrained run did not hold") for t in manifest["limitations"])
 
 
 def test_a_prerendered_backend_will_not_send_a_schema(tmp_path):
@@ -1432,10 +1435,23 @@ def test_agreement_compares_json_values_for_schema_rows(tmp_path, capsys, write_
 # The reason verify gives for any constrained reply the schema does not accept,
 # up to the first such reply; `k` of the 4 rows `_run_constrained` writes.
 NOT_ACCEPTED = (
-    "{k} of 4 constrained replies are not a JSON value the schema accepts, and LiteRT-LM 0.20 "
-    "reports no finish reason, so a reply cut short cannot be told apart from one the "
-    "constraint did not hold; the first: "
+    "{k} of 4 constrained replies are not a JSON value the schema accepts (unterminated JSON "
+    "included: LiteRT-LM 0.20 reports no finish reason, so a reply cut short cannot be told "
+    "apart from one the constraint did not hold); the first: "
 )
+
+
+def _observed(manifest: dict, k: int) -> dict:
+    """The constrained record of a run whose replies did not all hold: measured, k scored wrong,
+    the status the unconstrained measurement's, and a failed check that did not decide it."""
+    assert manifest["status"] == "passed"
+    constrained = manifest["structured_output"]["constrained"]
+    assert constrained["available"] is True and constrained["applicable"] is True
+    assert constrained["not_accepted"] == {"count": k, "of": 4}
+    assert constrained["candidate"]["schema_valid"]["value"] == (4 - k) / 4
+    failed = [c for c in manifest["checks"] if c["name"] == "constrained run held the schema"]
+    assert failed and failed[0]["outcome"] == "failed"
+    return constrained
 
 
 def _runtime_candidate(tmp_path, free, held, cls=None):
@@ -1456,25 +1472,24 @@ def _run_constrained(tmp_path, capsys, write_split, backends, held, cls=None):
     return _verify(tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered")
 
 
-def test_a_constrained_reply_the_schema_rejects_fails_the_harness(
+def test_a_constrained_reply_the_schema_rejects_is_observed(
     tmp_path, capsys, write_split, backends
 ):
     code, manifest = _run_constrained(
         tmp_path, capsys, write_split, backends, lambda right: ['{"name": "x"}', *right[1:]]
     )
-    assert manifest["status"] == "failed_harness" and code == 4
-    reason = manifest["structured_output"]["constrained"]["reason"]
+    assert code == 0
+    reason = _observed(manifest, 1)["held"]
     assert reason.startswith(NOT_ACCEPTED.format(k=1))
     assert '\'{"name": "x"}\'' in reason
 
 
-def test_an_empty_constrained_reply_fails_the_harness(tmp_path, capsys, write_split, backends):
+def test_an_empty_constrained_reply_is_observed(tmp_path, capsys, write_split, backends):
     code, manifest = _run_constrained(
         tmp_path, capsys, write_split, backends, lambda right: ["", *right[1:]]
     )
-    assert manifest["status"] == "failed_harness" and code == 4
-    reason = manifest["structured_output"]["constrained"]["reason"]
-    assert reason.startswith(NOT_ACCEPTED.format(k=1))
+    assert code == 0
+    assert _observed(manifest, 1)["held"].startswith(NOT_ACCEPTED.format(k=1))
 
 
 def test_an_exception_in_the_constrained_run_keeps_its_traceback(
@@ -1490,7 +1505,7 @@ def test_an_exception_in_the_constrained_run_keeps_its_traceback(
     code, manifest = _run_constrained(
         tmp_path, capsys, write_split, backends, lambda right: right, cls=_Raising
     )
-    assert manifest["status"] == "failed_harness" and code == 4
+    assert manifest["status"] == "passed" and code == 0
     constrained = manifest["structured_output"]["constrained"]
     assert constrained["reason"] == ("the constrained run did not complete: KeyError: 'llguidance'")
     assert "KeyError" in constrained["traceback"] and "generate" in constrained["traceback"]
@@ -1682,19 +1697,19 @@ _RUNAWAY = '{"name": "N0", "tags": [' + ", ".join(['"again"'] * 400)
     ],
     ids=["rejected", "not-json", "unfinished-short", "unfinished-long", "empty"],
 )
-def test_a_non_conforming_reply_of_any_length_fails_the_harness(
+def test_a_non_conforming_reply_of_any_length_is_observed(
     tmp_path, capsys, write_split, backends, bad
 ):
-    """Nothing tells how a reply stopped, so none is the model's: the harness's, exit 4."""
+    """Nothing tells how a reply stopped, and either way it is what an application is handed:
+    unterminated JSON under a schema constraint is an observed reply, scored as wrong (audit 2)."""
     code, manifest = _run_constrained(
         tmp_path, capsys, write_split, backends, lambda right: [bad, *right[1:]]
     )
-    assert manifest["status"] == "failed_harness" and code == 4
-    constrained = manifest["structured_output"]["constrained"]
-    assert constrained["available"] is False and constrained["applicable"] is True
-    assert constrained["reason"] == NOT_ACCEPTED.format(k=1) + repr(bad[:200])
-    failed = [c for c in manifest["checks"] if c["name"] == "constrained run held the schema"]
-    assert failed and failed[0]["outcome"] == "failed"
+    assert code == 0
+    constrained = _observed(manifest, 1)
+    # A runaway or an empty reply fails liveness too, which the same record says.
+    assert constrained["held"].startswith(NOT_ACCEPTED.format(k=1) + repr(bad[:200]))
+    assert constrained["candidate"]["exact_match"]["value"] == 0.75
 
 
 def test_the_reason_counts_every_rejected_reply_and_quotes_the_first(
@@ -1707,22 +1722,21 @@ def test_the_reason_counts_every_rejected_reply_and_quotes_the_first(
         backends,
         lambda right: [right[0], "not json", _RUNAWAY, right[3]],
     )
-    assert manifest["status"] == "failed_harness" and code == 4
-    reason = manifest["structured_output"]["constrained"]["reason"]
-    assert reason == NOT_ACCEPTED.format(k=2) + repr("not json")
+    assert code == 0
+    assert _observed(manifest, 2)["held"].startswith(NOT_ACCEPTED.format(k=2) + repr("not json"))
 
 
-def test_a_rejected_reply_beside_a_conforming_one_that_fails_liveness_is_the_harness_s(
+def test_a_rejected_reply_beside_one_that_fails_liveness_reports_both(
     tmp_path, capsys, write_split, backends
 ):
-    """The rejected reply decides: its run is not known to have been constrained."""
     looping = json.dumps({"name": " ".join(["N0"] * 60), "kind": "person", "age": 0})
     code, manifest = _run_constrained(
         tmp_path, capsys, write_split, backends, lambda right: [looping, "", *right[2:]]
     )
-    assert manifest["status"] == "failed_harness" and code == 4
-    reason = manifest["structured_output"]["constrained"]["reason"]
-    assert reason == NOT_ACCEPTED.format(k=1) + repr("")
+    assert code == 0
+    held = _observed(manifest, 1)["held"]
+    assert held.startswith(NOT_ACCEPTED.format(k=1) + repr(""))
+    assert "; the constrained replies failed liveness: " in held
 
 
 def test_conforming_replies_that_repeat_are_the_model_s_failure(
@@ -1732,8 +1746,9 @@ def test_conforming_replies_that_repeat_are_the_model_s_failure(
     code, manifest = _run_constrained(
         tmp_path, capsys, write_split, backends, lambda right: [looping, *right[1:]]
     )
-    assert manifest["status"] == "failed_smoke" and code == 1
-    reason = manifest["structured_output"]["constrained"]["reason"]
+    # The model's, reported beside the unconstrained measurement; not the status.
+    assert manifest["status"] == "passed" and code == 0
+    reason = manifest["structured_output"]["constrained"]["held"]
     assert reason.startswith("the constrained replies failed liveness: no degenerate repetition")
     assert "finish reason" not in reason
 
@@ -1793,14 +1808,14 @@ def test_a_constrained_run_that_did_not_end_cleanly_fails_the_harness(
     code, manifest = _run_constrained(
         tmp_path, capsys, write_split, backends, lambda right: list(right), cls=_Unfinished
     )
-    assert manifest["status"] == "failed_harness" and code == 4
+    assert manifest["status"] == "passed" and code == 0
     constrained = manifest["structured_output"]["constrained"]
     assert constrained["available"] is False and constrained["applicable"] is True
     assert constrained["reason"].startswith(
         f"the constrained run did not complete: 4 of 4 replies came from a process that {said}"
     )
     failed = [c for c in manifest["checks"] if c["name"] == "constrained run held the schema"]
-    assert failed and failed[0]["outcome"] == "failed"
+    assert failed and failed[0]["outcome"] == "could_not_check"
 
 
 @pytest.mark.parametrize(
@@ -1819,10 +1834,10 @@ def test_conforming_replies_that_fail_liveness_are_the_model_s_failure(
     code, manifest = _run_constrained(
         tmp_path, capsys, write_split, backends, lambda right: [reply, *right[1:]]
     )
-    assert manifest["status"] == "failed_smoke" and code == 1
+    assert manifest["status"] == "passed" and code == 0
     constrained = manifest["structured_output"]["constrained"]
-    assert constrained["available"] is False
-    assert constrained["reason"].startswith(f"the constrained replies failed liveness: {check}")
+    assert constrained["available"] is True
+    assert constrained["held"].startswith(f"the constrained replies failed liveness: {check}")
     assert not any(
         c["name"] == "constrained run held the schema" and c["outcome"] == "passed"
         for c in manifest["checks"]
@@ -1846,7 +1861,7 @@ def test_the_rows_file_carries_the_constrained_replies_of_a_failed_run(
         "--dump-rows",
         str(dump),
     )
-    assert code == 4
+    assert code == 0
     body = [json.loads(x) for x in dump.read_text().splitlines()]
     body = [r for r in body if "index" in r]
     assert body[0]["constrained"]["text"] == '{"name": "N0"}'

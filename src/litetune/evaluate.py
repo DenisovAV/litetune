@@ -1128,11 +1128,13 @@ class LiteRtLmBackend:
 
         with tempfile.TemporaryDirectory(prefix="litetune-litertlm-") as tmp:
             work = Path(tmp)
-            cache_dir = ""
-            if self.backend_flag == "gpu":
-                cache = work / "cache-candidate"
-                cache.mkdir()
-                cache_dir = str(cache)
+            # A cache of this run's own, removed with it, on either backend: the GPU's
+            # because one built elsewhere changes answers (MEASUREMENTS.md#a-gpu-cache-
+            # built-on-a-software-adapter); the CPU's because the runtime's default writes
+            # one of about 1 GB beside --model, a file verify cannot prove it may leave there.
+            cache = work / "cache-candidate"
+            cache.mkdir()
+            cache_dir = str(cache)
             script = work / "generate.py"
             script.write_text(_LITERTLM_GENERATE_SCRIPT, encoding="utf-8")
             results = work / "generations.jsonl"
@@ -3314,18 +3316,15 @@ def main(spec_path):
         write_report(None)
 
     with Path(spec["out"]).open("w", encoding="utf-8") as out:
-        # `cache_dir=""` is what the CLI passes on its default `--cache`, and
-        # remains what the parent sends for a CPU run:
-        # `cache_dir_value_from_cache_mode` (common.py) maps both `None` and
-        # "disk" to the empty string, and `Engine.__init__` reaches
-        # `litert_lm_engine_settings_set_cache_dir` only when `cache_dir is not
-        # None` (engine.py:149-151 at v0.17.1 and v0.18.0). Leaving it out would not be the
-        # CLI's behaviour but a fourth state beside disk, memory and none.
-        # Which of the three that fourth state resolves to is decided in the
-        # C++ the binding calls, not in anything readable from here.
-        # A GPU run differs: MEASUREMENTS.md#a-gpu-cache-built-on-a-software-adapter
-        # records a default cache written on llvmpipe being read on NVIDIA and
-        # changing the answer, so its parent creates a cache private to this run.
+        # The parent sends a cache directory private to this run on either backend
+        # (`LiteRtLmBackend.generate`). `cache_dir=""` is what the CLI passes on its
+        # default `--cache` (`cache_dir_value_from_cache_mode`, common.py, maps both
+        # `None` and "disk" to it), and `Engine.__init__` reaches
+        # `litert_lm_engine_settings_set_cache_dir` only when `cache_dir is not None`
+        # (engine.py:149-151 at v0.17.1 and v0.18.0); on the CPU that default left a
+        # cache of about 1 GB beside the model. A GPU cache is private for another
+        # reason: MEASUREMENTS.md#a-gpu-cache-built-on-a-software-adapter records a
+        # default cache written on llvmpipe being read on NVIDIA and changing the answer.
         if spec.get("engine_per_prompt"):
             # An Engine per prompt, each closed before the next opens: for a
             # model whose state a session on a shared Engine does not reset

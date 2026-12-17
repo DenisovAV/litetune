@@ -502,7 +502,11 @@ class GptqBaseEnv(BaseEnv):
         self.gptq_spec: dict = {}
         self.checkpoint_seen_by_base: list[bool] = []
         self.gptq_raises: BaseException | None = None
-        self.readback_stderr = "Traceback\nValueError: readback refused a weight"
+        # The script names a refusal of the readback (`BASE_REFUSED_MARKER`).
+        self.readback_stderr = (
+            "litetune-base-refused: the readback rules refused the model: "
+            "ValueError: readback refused a weight"
+        )
         self.readback_returncode = 1
         # The time limit each GPTQ step and each comparison was given, in order.
         self.limits: dict[str, list] = {"litetune_gptq.py": [], "litetune_int4_compare.py": []}
@@ -1560,3 +1564,41 @@ def test_a_table_read_alike_by_both_but_laid_out_otherwise_fails(tmp_path, looku
     assert not int4_gptq.judge(report).passed
     (bad,) = report["not_int4_block32"]
     assert bad["tensor"] == "arith.constant27"
+
+
+@pytest.mark.parametrize(
+    "code, stderr, outcome",
+    [
+        # Killed: the out-of-memory killer says nothing at all.
+        (-9, "", Outcome.UNCHECKED),
+        # Out of memory, in the script's own words.
+        (
+            1,
+            "Traceback\nRuntimeError: DefaultCPUAllocator: can't allocate memory",
+            Outcome.UNCHECKED,
+        ),
+        # A crash the script did not name: not performed, rather than a verdict.
+        (1, "Traceback\nImportError: no module named litert_torch", Outcome.UNCHECKED),
+        # The script's own refusal of this checkpoint.
+        (1, "litetune-base-refused: Gemma 3 with 7 layers", Outcome.FAILED),
+        # Marked, but killed, or out of memory in its own words: the machine's still.
+        (-9, "litetune-base-refused: Gemma 3 with 7 layers", Outcome.UNCHECKED),
+        (
+            1,
+            "litetune-base-refused: the readback rules refused the model: RuntimeError: "
+            "DefaultCPUAllocator: can't allocate memory",
+            Outcome.UNCHECKED,
+        ),
+    ],
+)
+def test_a_base_export_that_ends_on_the_machine_is_unchecked_and_a_refusal_failed(
+    tmp_path, code, stderr, outcome
+):
+    env = GptqBaseEnv(tmp_path)
+    env.base_always_fails = True
+    env.readback_returncode, env.readback_stderr = code, stderr
+
+    result = gptq_export(tmp_path, env, recipe="dynamic_wi8_afp32")
+
+    assert result.checks.outcome is outcome, result.checks.as_dict()
+    assert result.artifact is None

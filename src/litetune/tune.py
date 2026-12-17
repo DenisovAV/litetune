@@ -92,6 +92,7 @@ from litetune.llm_images import (
     is_image_model,
     split_media,
 )
+from litetune.lora import ADAPTER_RECORD
 from litetune.metrics import (
     START_CALL,
     ToolCall,
@@ -649,6 +650,8 @@ def _refuse_adapter_delivery(
             f"{', '.join(_trained_on(models.lora_audio_base_families(), AUDIO_FAMILY))}; "
             "train audio clips with --delivery merged"
         )
+    elif (revision_refusal := _adapter_revision_refusal(request)) is not None:
+        reason = revision_refusal
     elif rules is None or rules.lora_slots_exporter is None:
         family = rules.family if rules is not None else "no family litetune has a rule for"
         reason = (
@@ -681,6 +684,36 @@ def _refuse_adapter_delivery(
     else:
         return None
     return Check.failed(DELIVERY_CHECK, reason, observed=observed)
+
+
+def _adapter_revision_refusal(request: TuneRequest) -> str | None:
+    """Why an adapter trained from `request.model` would record no revision, or `None`.
+
+    `convert litertlm --for-base` writes an adapter only for a base exported at the revision
+    it was trained on, so the run records the one it loaded (the training script refuses one
+    that resolved to none). A Hub id resolves to a commit, and a Hugging Face cache snapshot
+    directory is one (`models.hub_snapshot`); any other directory names none, and transformers
+    does not read `--revision` for a directory, so a recorded one would not be what was loaded.
+    """
+    if not Path(request.model).is_dir():
+        return None
+    snapshot = models.hub_snapshot(request.model)
+    if snapshot is None:
+        return (
+            f"{request.model} is a local directory, which names no revision of its base "
+            "(transformers loads a directory as it is and reads no --revision for it), and "
+            "convert litertlm --for-base writes an adapter only for a base exported at the "
+            "revision it was trained on. Train from the Hub id, with --revision to pin it, or "
+            "from its Hugging Face cache snapshot directory (.../models--<org>--<name>/"
+            "snapshots/<commit>); or train with --delivery merged"
+        )
+    if request.revision is not None and request.revision != snapshot[1]:
+        return (
+            f"{request.model} is the snapshot of {snapshot[0]} at {snapshot[1]}, and --revision "
+            f"{request.revision} was given: leave out --revision, or train from that revision's "
+            "snapshot directory"
+        )
+    return None
 
 
 def _frozen_check(metrics: TrainingMetrics | None, audio: bool = False) -> Check:
@@ -1492,6 +1525,7 @@ MPS_SAMPLE_POINTS = ("after forward", "after backward", "after optimiser step")
     + f"\nREFUSED_MARKER = {REFUSED_MARKER!r}\nREFUSED_EXIT = {REFUSED_EXIT!r}\n"
     + f"CHECKPOINTS_STOPPED_MARKER = {CHECKPOINTS_STOPPED_MARKER!r}\n"
     + f"RUN_REFUSED_MARKER = {RUN_REFUSED_MARKER!r}\n"
+    + f"ADAPTER_RECORD = {ADAPTER_RECORD!r}\n"
     + OWNED_PATHS_SOURCE
     + RENDERING_SOURCE
     + devices.MPS_SCRIPT_SOURCE
@@ -2446,6 +2480,17 @@ def main() -> int:
         **from_kwargs
     )
     model.config.use_cache = False
+    # The revision the base was loaded at, which the records name: the commit transformers
+    # resolved a Hub id or a cache snapshot directory to, else the one asked for. An adapter
+    # is written only for a base exported at the revision it was trained on, so one that
+    # resolved to none is refused before anything trains.
+    resolved_revision = getattr(model.config, "_commit_hash", None) or spec.get("revision")
+    if spec.get("delivery") == "adapter" and not resolved_revision:
+        raise RunRefused(
+            "%s loaded at no revision transformers could name, and an adapter is written only "
+            "for a base exported at the revision it was trained on: train from the Hub id or "
+            "its Hugging Face cache snapshot directory" % spec["model"]
+        )
     # What the base resolved to, which a checkpoint records and a resume compares.
     # Everything this run writes, which a local base's digest leaves out: the
     # checkpoint, the model and adapter, the metrics and progress files, this
@@ -2938,7 +2983,7 @@ def main() -> int:
         json.dumps(
             {
                 "base_model": spec["model"],
-                "base_model_revision": spec.get("revision"),
+                "base_model_revision": resolved_revision,
                 "prompt_mode": spec["prompt_mode"],
                 "prompt_mode_decision": spec.get("prompt_mode_decision"),
                 "declarations_sha256": spec.get("declarations_sha256"),
@@ -2977,6 +3022,24 @@ def main() -> int:
         ).encode("utf-8"),
     )
 
+    if adapter_sha256 is not None:
+        # The record the adapter carries, so that it says what it was trained on wherever it
+        # is moved: `convert litertlm --for-base` reads it before `model/litetune.json`.
+        write_owned(
+            Path(model_dir).parent,
+            Path(adapter_dir) / ADAPTER_RECORD,
+            json.dumps(
+                {
+                    "base_model": spec["model"],
+                    "base_model_revision": resolved_revision,
+                    "delivery": "adapter",
+                    "merge_dtype": merge_dtype,
+                    "adapter_sha256": adapter_sha256,
+                },
+                indent=2,
+            ).encode("utf-8"),
+        )
+
     write_owned(
         Path(spec["metrics_out"]).parent,
         Path(spec["metrics_out"]),
@@ -2990,7 +3053,7 @@ def main() -> int:
                 # Gemma 3 declare the same `model_type` and need different
                 # overrides.
                 "base_model": spec["model"],
-                "base_model_revision": spec.get("revision"),
+                "base_model_revision": resolved_revision,
                 "method": spec["method"],
                 "learning_rate": spec["learning_rate"],
                 # `batch_size` is the optimiser batch. On MPS it is split into

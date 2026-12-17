@@ -170,6 +170,12 @@ HF_PATCHED_SOURCES = {
 }
 
 
+# What `BASE_SCRIPT` prints, at the start of a line on stderr, when it refuses the
+# checkpoint or the readback refuses its weights (as `tune.RUN_REFUSED_MARKER`): the one
+# non-zero exit read as a failed export. Any other -- a crash, a kill, memory or disk
+# running out -- is a fact about the run, not the model, and is read as unperformed.
+BASE_REFUSED_MARKER = "litetune-base-refused: "
+
 BASE_SCRIPT = r'''
 """Export a checkpoint through litert-torch's converter. Spec: argv[1]; result: argv[2]."""
 import glob
@@ -490,7 +496,13 @@ def main(spec):
     tflite = tflite if os.path.isfile(tflite) else glob.glob(str(work / "*.tflite"))[0]
     tied_scopes = None
     if spec.get("readback"):
-        tflite, tied_scopes = readback(tflite, spec["readback"], work)
+        try:
+            tflite, tied_scopes = readback(tflite, spec["readback"], work)
+        except (MemoryError, OSError):
+            # The machine's, not the readback rules' refusal of these weights.
+            raise
+        except Exception as exc:
+            raise SystemExit(f"the readback rules refused the model: {type(exc).__name__}: {exc}")
     sigs = signatures(tflite)
     weights = hashlib.sha256()
     with open(tflite, "rb") as fh:
@@ -557,8 +569,17 @@ def main(spec):
 
 if __name__ == "__main__":
     spec = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-    Path(sys.argv[2]).write_text(json.dumps(main(spec)), encoding="utf-8")
-'''
+    try:
+        report = main(spec)
+    except SystemExit as exc:
+        # This script's own refusals are `SystemExit(<reason>)`; the parent reads the
+        # marked line as one, and any other ending (a crash, a kill) as unperformed.
+        if isinstance(exc.code, str):
+            print(REFUSED_MARKER + " ".join(exc.code.split()), file=sys.stderr, flush=True)
+            sys.exit(1)
+        raise
+    Path(sys.argv[2]).write_text(json.dumps(report), encoding="utf-8")
+'''.replace("REFUSED_MARKER + ", repr(BASE_REFUSED_MARKER) + " + ")
 
 READ_SECTION_SCRIPT = r'''
 """Print the payloads of every GenericBinaryData section named argv[2] in argv[1], as JSON."""
@@ -1007,8 +1028,15 @@ class LoraBaseResult:
     limitations: list[str] = field(default_factory=list)
 
 
-def _identity(model: str) -> tuple[str, str | None, Path | None]:
-    """The base model id, its revision, and a local checkpoint when `model` is a directory."""
+def _identity(model: str) -> tuple[str, str | None, Path | None, bool]:
+    """The base model id, its revision, a local directory when `model` is one, and whether
+    that directory is a checkpoint `tune` wrote.
+
+    A directory is a tuned checkpoint (its litetune.json names the base), or a Hugging Face
+    cache snapshot directory (`.../models--<org>--<name>/snapshots/<commit>`), whose Hub id
+    and revision its path names (`models.hub_snapshot`): the way to export a base at a
+    revision of one's choosing, `convert` having no revision flag. Any other is refused.
+    """
     path = Path(model)
     if path.is_dir():
         record_path = path / "litetune.json"
@@ -1016,14 +1044,20 @@ def _identity(model: str) -> tuple[str, str | None, Path | None]:
             record = json.loads(record_path.read_text("utf-8")) if record_path.is_file() else {}
         except (OSError, ValueError) as exc:
             raise lora.LoraError(f"{record_path} cannot be read: {exc}") from exc
+        if not isinstance(record, dict):
+            raise lora.LoraError(f"{record_path} holds {type(record).__name__}, not a record")
         base = record.get("base_model")
-        if not base:
-            raise lora.LoraError(
-                f"{model} is a directory without a litetune.json naming its base model; "
-                "pass the Hub id, or a checkpoint `tune` wrote"
-            )
-        return str(base), record.get("base_model_revision"), path
-    return model, None, None
+        if base:
+            return str(base), record.get("base_model_revision"), path, True
+        snapshot = models.hub_snapshot(path)
+        if snapshot is not None and not record_path.is_file():
+            return snapshot[0], snapshot[1], path, False
+        raise lora.LoraError(
+            f"{model} is a directory without a litetune.json naming its base model, and not a "
+            "Hugging Face cache snapshot directory (.../models--<org>--<name>/snapshots/"
+            "<commit>); pass the Hub id, its snapshot directory, or a checkpoint `tune` wrote"
+        )
+    return model, None, None, False
 
 
 def default_mlp_slots(rules: models.ModelRules, rank: int) -> bool:
@@ -1044,23 +1078,29 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
     events = events or EventStream()
     checks = CheckSet(name=f"lora-base:{request.model}")
     result = LoraBaseResult(request=request, checks=checks)
-    base_model, recorded_revision, local = _identity(request.model)
-    revision = request.revision or recorded_revision
-    if local is not None and request.rank:
-        # `_identity` accepts a directory only with the litetune.json `tune`
-        # writes, so this is a tuned checkpoint. Its weights already hold one
-        # task's adapter, and every adapter written for the base would add to it.
-        checks.add(
-            Check.failed(
-                EXPORT_CHECK,
-                f"{request.model} is a checkpoint `tune` wrote (its litetune.json names "
-                f"{base_model}): a base with LoRA slots must be the model the adapters were "
-                f"trained on, so export it from {base_model}. A tuned checkpoint exports with "
-                "--lora-slots 0, as the merged model a base plus adapter is compared with",
-                observed={"model": request.model, "base_model": base_model},
-            )
+    base_model, recorded_revision, local, tuned = _identity(request.model)
+    if request.revision and recorded_revision and request.revision != recorded_revision:
+        raise lora.LoraError(
+            f"{request.model} holds revision {recorded_revision}, and revision "
+            f"{request.revision} was asked for"
         )
-        return result
+    revision = request.revision or recorded_revision
+    if tuned and request.rank:
+        # A tuned checkpoint's weights already hold one task's adapter, and every
+        # adapter written for the base would add to it: a refusal, before anything runs.
+        raise lora.LoraError(
+            f"{request.model} is a checkpoint `tune` wrote (its litetune.json names "
+            f"{base_model}): a base with LoRA slots must be the model the adapters were "
+            f"trained on, so export it from {base_model}"
+            + (
+                f" (at the tune run's revision: --model "
+                f"{models.hub_snapshot_path(models.canonical_model_id(base_model), str(revision))})"
+                if revision
+                else ""
+            )
+            + ". A tuned checkpoint exports with --lora-slots 0, as the merged model a base "
+            "plus adapter is compared with"
+        )
     rules = models.identify(base_model)
     if rules is None or rules.lora_slots_exporter is None:
         family = rules.family if rules is not None else "no family litetune has a rule for"
@@ -1343,12 +1383,11 @@ def _through_builder(
                     checks.add(replace(check, observed=observed))
                 return None
             # The readback refused (a weight off the grid, an op GPTQ did not reach): the
-            # recipe rounded to nearest, with the converter's own words for why.
-            said = str((failed.observed or {}).get("stderr") or "").strip().splitlines()
+            # recipe rounded to nearest, with the converter's own words for why, which the
+            # failed check carries (`BASE_REFUSED_MARKER`).
             fallback = int4_gptq.rounded(
-                f"the export of GPTQ's weights failed ({failed.detail}: "
-                f"{said[-1] if said else 'no stderr'}), so the base was exported again rounded "
-                "to nearest",
+                f"the export of GPTQ's weights failed ({failed.detail}), so the base was "
+                "exported again rounded to nearest",
                 weights.calibration,
             )
             exported = _run_base_script(
@@ -1481,14 +1520,33 @@ def _run_base_script(
             return None
         if proc.returncode != 0 or not result_path.is_file():
             artifact.unlink(missing_ok=True)
-            tail = (proc.stderr or "").strip()[-STDERR_TAIL_CHARS:]
-            checks.add(
-                Check.failed(
-                    EXPORT_CHECK,
-                    f"the converter exited {proc.returncode}",
-                    observed={"stderr": tail, "returncode": proc.returncode},
+            stderr = proc.stderr or ""
+            tail = stderr.strip()[-STDERR_TAIL_CHARS:]
+            observed = {"stderr": tail, "returncode": proc.returncode}
+            refused = _base_refusal(stderr)
+            reading = read_returncode(proc.returncode)
+            if refused is not None and reading.conclusive and not int4_gptq.exhausted(stderr):
+                checks.add(Check.failed(EXPORT_CHECK, refused, observed=observed))
+            elif proc.returncode == 0:
+                checks.add(
+                    Check.unchecked(
+                        EXPORT_CHECK,
+                        "the converter exited 0 and wrote no result",
+                        observed=observed,
+                    )
                 )
-            )
+            else:
+                # Killed, out of memory or disk, or a crash the script did not name: what
+                # this run of it established about the base is nothing (as the GPTQ step's
+                # export above, `int4_gptq.RESOURCE_MARKERS`).
+                checks.add(
+                    Check.unchecked(
+                        EXPORT_CHECK,
+                        f"the converter {reading.describe('the base')}"
+                        + ("" if reading.killed else ", without refusing the checkpoint"),
+                        observed=observed,
+                    )
+                )
             return None
         report = json.loads(result_path.read_text("utf-8"))
     if readback is not None:
@@ -1509,6 +1567,14 @@ def _run_base_script(
             ),
         },
     )
+
+
+def _base_refusal(stderr: str) -> str | None:
+    """The reason `BASE_SCRIPT` refused on (`BASE_REFUSED_MARKER`), or `None`."""
+    for line in reversed(stderr.splitlines()):
+        if line.startswith(BASE_REFUSED_MARKER):
+            return line[len(BASE_REFUSED_MARKER) :].strip() or "refused, with no reason given"
+    return None
 
 
 def base_media_flags(audio: bool) -> tuple[str, ...]:
@@ -1608,7 +1674,9 @@ def _through_export_hf(
             "self_calibration": True,
             "gptq_timeout_s": request.gptq_timeout_s,
         }
-        if local is None:
+        if local is None or models.hub_snapshot(local) is not None:
+            # A Hub id, or a cache snapshot directory, whose path names no family the
+            # way a tuned checkpoint's record does.
             common["base_model"] = base_model
         try:
             if request.rank:
@@ -2032,51 +2100,99 @@ def safetensors_keys(path: Path) -> list[str]:
 
 
 TUNE_RECORD = Path("model") / "litetune.json"
+ADAPTER_RECORD = lora.ADAPTER_RECORD
+
+
+def adapter_record(adapter_dir: Path) -> tuple[dict[str, Any], Path]:
+    """The tune run's record of the adapter in `adapter_dir`, and where it was read.
+
+    The record the adapter carries (`ADAPTER_RECORD`), else the tune run's `model/litetune.json`
+    beside it (a run of an earlier litetune). Raises `LoraError` -- a refusal, before anything
+    runs -- for a directory that is not an adapter (naming the one that is, where it is the tune
+    run's output or its merged model), for an adapter with no record, and for a record that is
+    not one. Refused rather than checked on the adapter's config alone: the revision and the
+    delivery are what keep an adapter off a base it was not trained on, and only the record
+    says them.
+    """
+    adapter_dir = Path(adapter_dir)
+    if not (adapter_dir / "adapter_config.json").is_file():
+        for candidate in (adapter_dir / "adapter", adapter_dir.parent / "adapter"):
+            if (candidate / "adapter_config.json").is_file():
+                raise lora.LoraError(
+                    f"{adapter_dir} is not an adapter: --for-base reads the adapter/ directory "
+                    f"`tune --delivery adapter` writes; pass --model {candidate}"
+                )
+        raise lora.LoraError(
+            f"{adapter_dir} holds no adapter_config.json: --for-base reads the adapter/ "
+            "directory `tune --delivery adapter` writes"
+        )
+    for path in (adapter_dir / ADAPTER_RECORD, adapter_dir.parent / TUNE_RECORD):
+        if not path.is_file():
+            continue
+        try:
+            record = json.loads(path.read_text("utf-8"))
+        except (OSError, ValueError) as exc:
+            raise lora.LoraError(f"{path} cannot be read: {exc}") from exc
+        if not isinstance(record, dict):
+            raise lora.LoraError(f"{path} holds {type(record).__name__}, not a tune run's record")
+        return record, path
+    raise lora.LoraError(
+        f"{adapter_dir} carries no record of the tune run that trained it ({ADAPTER_RECORD} in "
+        f"it, or {TUNE_RECORD} beside it), so its revision and delivery cannot be checked "
+        "against the base: pass the adapter/ directory a `tune --delivery adapter` run wrote, "
+        "as it left it"
+    )
 
 
 def adapter_identity_problems(
-    adapter_dir: Path, peft: lora.PeftAdapter, base: dict[str, Any], source_sha256: str
+    adapter_dir: Path,
+    peft: lora.PeftAdapter,
+    base: dict[str, Any],
+    source_sha256: str,
+    record: Mapping[str, Any] | None = None,
+    record_path: Path | None = None,
 ) -> list[str]:
     """Why the adapter in `adapter_dir` was not trained for the model `base` was exported from.
 
-    The adapter's own `adapter_config.json` must name the base's model id
-    exactly. When the tune run's record is beside the adapter (`tune` writes
-    `<output>/adapter` and `<output>/model/litetune.json`), it must also name
-    the base's revision, record delivery `adapter`, and, when it records the
-    adapter's digest, name this file's.
+    The adapter's own `adapter_config.json` must name the base's model id (a Hugging Face
+    cache snapshot directory counting as the Hub id it holds, `models.canonical_model_id`).
+    The tune run's record (`adapter_record`, read here when not given) must name the base's
+    revision, record delivery `adapter`, and name this file's digest.
     """
+    if record is None:
+        record, record_path = adapter_record(adapter_dir)
     problems = []
+    named = base.get("base_model")
     if not peft.base_model:
         problems.append(
             "adapter_config.json names no base_model_name_or_path, so the model the adapter "
             "was trained on is unknown"
         )
-    elif peft.base_model != base.get("base_model"):
+    elif models.canonical_model_id(peft.base_model) != models.canonical_model_id(str(named)):
         problems.append(
-            f"the adapter was trained on {peft.base_model}, the base was exported from "
-            f"{base.get('base_model')}"
+            f"the adapter was trained on {peft.base_model}, the base was exported from {named}"
         )
-    record_path = adapter_dir.parent / TUNE_RECORD
-    if not record_path.is_file():
-        return problems
-    record = json.loads(record_path.read_text("utf-8"))
     if record.get("delivery") != "adapter":
         problems.append(
             f"{record_path} records delivery {record.get('delivery', 'merged')!r}: its "
             "reference merged the adapter as trained, not in float32 on the base; tune with "
-            "--delivery adapter"
+            "--delivery adapter, or convert the merged checkpoint with convert litertlm"
         )
     revision, base_revision = record.get("base_model_revision"), base.get("base_model_revision")
+    repo = models.canonical_model_id(str(named))
     if revision is None or base_revision is None:
         problems.append(
             f"the revision is unknown on one side (tune run {revision}, base {base_revision}): "
-            "an adapter is written only for the revision it was trained on; tune with "
-            "--revision set to the base's"
+            "an adapter is written only for the revision it was trained on; tune again, which "
+            "records the revision it loaded"
         )
     elif revision != base_revision:
         problems.append(
             f"the tune run trained on revision {revision}, the base was exported from "
-            f"{base_revision}"
+            f"{base_revision}: export a base at the adapter's revision with convert litertlm "
+            f"--lora-slots --model {models.hub_snapshot_path(repo, str(revision))} (the "
+            "Hugging Face cache snapshot directory of that revision), or tune again from the "
+            "base's"
         )
     recorded = record.get("adapter_sha256")
     if recorded is None:
@@ -2122,15 +2238,29 @@ def convert_adapter(
     checks = CheckSet(name=f"lora-adapter:{adapter_dir}")
     result = AdapterResult(checks=checks)
     adapter_dir, output_dir = Path(adapter_dir), Path(output_dir)
+    # Refusals of the input -- `LoraError`, which `convert` exits 4 on -- come before anything
+    # runs: the wrong directory, an adapter with no record, a merged delivery.
+    record, record_path = adapter_record(adapter_dir)
+    if record.get("delivery") != "adapter":
+        raise lora.LoraError(
+            f"{record_path} records delivery {record.get('delivery', 'merged')!r}: the adapter "
+            "of a merged run is not written for a base with LoRA slots, as its reference merged "
+            "it as trained. Convert the merged checkpoint with convert litertlm --model "
+            f"{adapter_dir.parent / 'model'}, or tune again with --delivery adapter"
+        )
     try:
         if auto_provision:
             env.provision(events=events)
         base = read_base_section(base_artifact, env=env)
-        if base is None:
-            raise lora.LoraError(
-                f"{base_artifact} carries no {lora.BASE_SECTION_NAME} section: it was not exported "
-                "with LoRA slots by litetune (`convert litertlm --lora-slots`)"
-            )
+    except (lora.LoraError, OSError) as exc:
+        checks.add(Check.failed(ADAPTER_CHECK, str(exc)))
+        return result
+    if base is None:
+        raise lora.LoraError(
+            f"{base_artifact} carries no {lora.BASE_SECTION_NAME} section: it was not exported "
+            "with LoRA slots by litetune (`convert litertlm --lora-slots`)"
+        )
+    try:
         config = json.loads((adapter_dir / "adapter_config.json").read_text("utf-8"))
         # The family the section names, as exported; the model id is the fallback.
         family_rules = next(
@@ -2145,7 +2275,9 @@ def convert_adapter(
         )
         weights = adapter_dir / "adapter_model.safetensors"
         source_sha256 = hash_file(weights)
-        if problems := adapter_identity_problems(adapter_dir, peft, base, source_sha256):
+        if problems := adapter_identity_problems(
+            adapter_dir, peft, base, source_sha256, record, record_path
+        ):
             raise lora.LoraError("; ".join(problems))
         geometry = lora.AttentionGeometry.from_dict(base["geometry"])
         keys = lora.peft_keys(
@@ -2160,7 +2292,10 @@ def convert_adapter(
                 else "o_proj"
             ),
         )
-    except (lora.LoraError, OSError, ValueError, KeyError) as exc:
+    except lora.LoraError:
+        # The adapter does not fit the base, or was not trained for it: a refusal.
+        raise
+    except (OSError, ValueError, KeyError) as exc:
         checks.add(Check.failed(ADAPTER_CHECK, str(exc)))
         return result
     name = file_stem(task or adapter_dir.parent.name)
@@ -2217,7 +2352,35 @@ def convert_adapter(
     return result
 
 
-BUNDLE_CHECK = "adapter bundled with its verified decision"
+BUNDLE_CHECK = "adapter bundled"
+# Named by the task the manifest measured: a decision's copy carries the decision
+# when verify's status allows it, a generative one how verify generated.
+DECISION_BUNDLE_CHECK = "adapter bundled with its decision"
+GENERATION_BUNDLE_CHECK = "adapter bundled with how verify generated"
+
+
+def bundle_check_name(manifest: Mapping[str, Any]) -> str:
+    """The bundle check's name for what `manifest` measured: a decision, answers, or neither."""
+    if isinstance(manifest.get("decision"), dict):
+        return DECISION_BUNDLE_CHECK
+    harness = manifest.get("harness")
+    if isinstance(harness, dict) and harness.get("prompt_mode") is not None:
+        return GENERATION_BUNDLE_CHECK
+    return BUNDLE_CHECK
+
+
+def _bundled_outcome(status: str) -> Outcome:
+    """A written copy's check, as verify's status reads: only a passed verify passes it.
+
+    The copy is made either way, carrying the status; a failed gate or smoke test is a
+    measured failure, and anything else -- inconclusive, unmeasured, a harness fault --
+    established nothing, so the check could not be passed by bundling alone.
+    """
+    if status == "passed":
+        return Outcome.PASSED
+    if status in ("failed_gate", "failed_smoke"):
+        return Outcome.FAILED
+    return Outcome.UNCHECKED
 
 
 def file_stem(task: object) -> str:
@@ -2303,6 +2466,7 @@ def bundle_adapter(
     events = events or EventStream()
     checks = CheckSet(name=f"lora-bundle:{lora_file}")
     result = AdapterResult(checks=checks)
+    check_name = bundle_check_name(manifest)
     status = str(manifest.get("status"))
     measured = manifest.get("lora") if isinstance(manifest.get("lora"), dict) else None
     model: dict[str, Any] = manifest["model"] if isinstance(manifest.get("model"), dict) else {}
@@ -2350,7 +2514,7 @@ def bundle_adapter(
         except structured.SchemaError as exc:
             problems.append(str(exc))
     if problems:
-        checks.add(Check.failed(BUNDLE_CHECK, "; ".join(problems)))
+        checks.add(Check.failed(check_name, "; ".join(problems)))
         return result, status
     assert measured is not None
     adapter = lora.read_adapter(Path(lora_file))
@@ -2358,7 +2522,7 @@ def bundle_adapter(
     # The copy's metadata is rebuilt from `base`, so checking the copy alone
     # can never catch a file keyed to another lineage: check the measured file.
     if mismatched := lora.check_adapter_file(adapter, base):
-        checks.add(Check.failed(BUNDLE_CHECK, "; ".join(mismatched[:5])))
+        checks.add(Check.failed(check_name, "; ".join(mismatched[:5])))
         return result, status
     source = adapter.metadata or {}
     rank_trained, alpha, targets = (source.get(k) for k in ("rank_trained", "alpha", "targets"))
@@ -2366,7 +2530,7 @@ def bundle_adapter(
         absent = [k for k in ("rank_trained", "alpha", "targets") if source.get(k) is None]
         checks.add(
             Check.failed(
-                BUNDLE_CHECK,
+                check_name,
                 f"the measured file's metadata records no {', '.join(absent)}, which the copy "
                 "carries over",
             )
@@ -2399,7 +2563,7 @@ def bundle_adapter(
     if len(text.encode("utf-8")) > lora.ADAPTER_METADATA_MAX:
         checks.add(
             Check.failed(
-                BUNDLE_CHECK,
+                check_name,
                 f"the copy's metadata would be {len(text.encode('utf-8'))} bytes, over "
                 f"{lora.ADAPTER_METADATA_MAX}",
             )
@@ -2424,7 +2588,7 @@ def bundle_adapter(
     try:
         written = lora_adapter.write_adapter(spec, env=env, auto_provision=False, events=events)
         if not written.written:
-            checks.add(Check.failed(BUNDLE_CHECK, written.reason or "not written"))
+            checks.add(Check.failed(check_name, written.reason or "not written"))
             return result, status
         before = tensors_sha256(Path(lora_file), adapter)
         copy = lora.read_adapter(staging)
@@ -2433,14 +2597,14 @@ def bundle_adapter(
         if before != after:
             problems.append("the bundled copy's tensors are not the measured file's")
         if problems:
-            checks.add(Check.failed(BUNDLE_CHECK, "; ".join(problems[:5])))
+            checks.add(Check.failed(check_name, "; ".join(problems[:5])))
             return result, status
         # From the file's own metadata, which is data: never a path.
         task = file_stem(source.get("task"))
         final = output_dir / f"{task}.{written.report['sha256'][:8]}.lora.tflite"
         staging.replace(final)
     except lora.LoraError as exc:
-        checks.add(Check.failed(BUNDLE_CHECK, str(exc)))
+        checks.add(Check.failed(check_name, str(exc)))
         return result, status
     finally:
         # A copy that failed its own read-back is not left beside the deliverables.
@@ -2459,18 +2623,20 @@ def bundle_adapter(
     }
     final.with_suffix(".json").write_text(json.dumps(result.record, indent=2), encoding="utf-8")
     checks.add(
-        Check.passed(
-            BUNDLE_CHECK,
-            f"{final.name}: the measured tensors, "
+        Check(
+            name=check_name,
+            outcome=_bundled_outcome(status),
+            detail=f"{final.name}: the measured tensors, "
             + (
                 "with the decision and its calibration"
                 if with_decision
                 else (
-                    f"with how verify generated and what it found (status {status})"
+                    "with how verify generated and what it found"
                     if generation is not None
-                    else f"without a decision (verify's status is {status})"
+                    else "without a decision"
                 )
-            ),
+            )
+            + f"; verify's status is {status}",
         )
     )
     # A generative copy is announced as a merged bundle is, unverified: its verify

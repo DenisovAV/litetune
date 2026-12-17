@@ -1073,6 +1073,58 @@ def test_the_probe_reads_each_rows_completion_and_the_limit(tmp_path, monkeypatc
     assert _lora_probe_rows(data, 2) == (["p0", "p1"], ["written 0", "written 1"])
 
 
+def test_a_row_without_a_completion_is_probed_with_its_target_rendered_as_prepare_renders_it(
+    tmp_path,
+):
+    """A held-out split of prompts and targets (audit 2): a call in the family's spelling, a
+    schema row's JSON, as `prepare` writes each as a completion."""
+    from litetune.metrics import ToolCall
+    from litetune.models import wire_format_for
+    from litetune.prepare import render_call
+    from litetune.structured import render
+    from litetune.verify import _lora_probe_rows
+
+    schema = {
+        "type": "object",
+        "properties": {"name": {"type": "string"}},
+        "required": ["name"],
+        "additionalProperties": False,
+    }
+    rows = [
+        {"prompt": "wake me at 7", "target": {"name": "set_alarm", "args": {"hour": 7}}},
+        {"prompt": "who", "schema": schema, "target": {"name": "Ada"}},
+        {"prompt": "bare", "target": "text"},
+        {"prompt": "unlabelled"},
+    ]
+    data = tmp_path / "rows.jsonl"
+    data.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    wire = wire_format_for("google/functiongemma-270m-it")
+
+    prompts, targets = _lora_probe_rows(data, None, wire)
+
+    assert prompts == [r["prompt"] for r in rows]
+    assert targets == [
+        render_call(ToolCall("set_alarm", {"hour": 7}), wire.name),
+        render({"name": "Ada"}, schema),
+        "text",
+        None,
+    ]
+    # A family whose spelling is not known writes no call, rather than FunctionGemma's.
+    from litetune.models import WireFormat
+
+    unknown = WireFormat(family="gemma-3-text", name=None, reason="no format recorded")
+    _, unknown_targets = _lora_probe_rows(data, None, unknown)
+    assert unknown_targets == [None, render({"name": "Ada"}, schema), "text", None]
+    # Nor where no family is named at all: FunctionGemma's is `prepare`'s default only for
+    # a split prepared without a model.
+    assert _lora_probe_rows(data, 1)[1] == [None]
+    # Qwen's spelling for Qwen's calls.
+    qwen = wire_format_for("Qwen/Qwen3-0.6B")
+    _, qwen_targets = _lora_probe_rows(data, 1, qwen)
+    assert qwen_targets == [render_call(ToolCall("set_alarm", {"hour": 7}), qwen.name)]
+    assert qwen_targets != targets[:1]
+
+
 def test_a_reference_without_a_training_record_is_refused_with_that_reason(tmp_path, monkeypatch):
     from litetune import verify as verify_module
 
@@ -1562,3 +1614,81 @@ def test_a_decision_keeps_its_twin_tolerance_on_a_family_with_a_tool_path_one(
     (job,) = captured_job
     assert job.twin_tolerance == TWIN_TOLERANCE
     assert job.twin_tolerance_reason == ""
+
+
+def _for_base(model: Path, tmp_path: Path) -> list[str]:
+    return [
+        "convert",
+        "litertlm",
+        "--model",
+        str(model),
+        "--for-base",
+        str(tmp_path / "b.litertlm"),
+        "--output-dir",
+        str(tmp_path / "out"),
+        "--no-provision",
+    ]
+
+
+@pytest.mark.parametrize("given", ["run", "model"])
+def test_for_base_given_the_run_or_its_model_is_refused_naming_the_adapter(tmp_path, capsys, given):
+    """A user mistake, refused before anything runs: exit 4, not a failed check's 1."""
+    run = tmp_path / "tuned"
+    (run / "adapter").mkdir(parents=True)
+    (run / "adapter" / "adapter_config.json").write_text("{}", encoding="utf-8")
+    (run / "model").mkdir()
+    (run / "model" / "litetune.json").write_text("{}", encoding="utf-8")
+
+    code = main(_for_base(run if given == "run" else run / "model", tmp_path))
+
+    assert code == 4
+    err = capsys.readouterr().err
+    assert "litetune convert did not run" in err
+    assert f"pass --model {run / 'adapter'}" in err
+
+
+def test_for_base_given_a_merged_delivery_s_adapter_is_refused(tmp_path, capsys):
+    run = tmp_path / "tuned"
+    (run / "adapter").mkdir(parents=True)
+    (run / "adapter" / "adapter_config.json").write_text("{}", encoding="utf-8")
+    (run / "model").mkdir()
+    (run / "model" / "litetune.json").write_text(
+        json.dumps({"base_model": "google/gemma-3-270m", "delivery": "merged"}), encoding="utf-8"
+    )
+
+    code = main(_for_base(run / "adapter", tmp_path))
+
+    assert code == 4
+    err = capsys.readouterr().err
+    assert "records delivery 'merged'" in err
+    assert f"convert litertlm --model {run / 'model'}" in err
+
+
+def test_lora_slots_given_a_tuned_checkpoint_is_refused_naming_its_base(tmp_path, capsys):
+    model = tmp_path / "tuned" / "model"
+    model.mkdir(parents=True)
+    (model / "litetune.json").write_text(
+        json.dumps({"base_model": "google/gemma-3-270m-it", "base_model_revision": "a" * 40}),
+        encoding="utf-8",
+    )
+
+    code = main(
+        [
+            "convert",
+            "litertlm",
+            "--model",
+            str(model),
+            "--lora-slots",
+            "16",
+            "--recipe",
+            "dynamic_wi8_afp32",
+            "--output-dir",
+            str(tmp_path / "bases"),
+            "--no-provision",
+        ]
+    )
+
+    assert code == 4
+    err = capsys.readouterr().err
+    assert "litetune convert did not run" in err
+    assert "export it from google/gemma-3-270m-it" in err

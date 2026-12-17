@@ -1331,7 +1331,7 @@ def refuse_undeclared_tools(
     return digest
 
 
-def _completion_for(
+def completion_for(
     target: ToolCall | str | StructuredTarget | None, wire_format: WireFormat | None
 ) -> Any:
     """The text to supervise for this target, or a refusal naming why there is none.
@@ -1624,7 +1624,7 @@ def _rows_from(
             # A string target is already the text to supervise; a call has to be
             # rendered into the wire format the model is trained to emit.
             try:
-                completion = _completion_for(target, wire_format)
+                completion = completion_for(target, wire_format)
             except ValueError as exc:
                 raise PrepareError(f"{path}:{lineno}: {exc}") from exc
         if not isinstance(completion, str) or not completion.strip():

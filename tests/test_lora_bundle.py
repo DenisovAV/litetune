@@ -22,7 +22,14 @@ from litetune import lora, lora_export
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.cli import main
 from litetune.lora_adapter import AdapterWrite, write_adapter
-from litetune.lora_export import BUNDLE_CHECK, AdapterResult, bundle_adapter, tensors_sha256
+from litetune.lora_export import (
+    BUNDLE_CHECK,
+    DECISION_BUNDLE_CHECK,
+    GENERATION_BUNDLE_CHECK,
+    AdapterResult,
+    bundle_adapter,
+    tensors_sha256,
+)
 from litetune.storage import hash_file
 
 DECISION_PAYLOAD: dict[str, Any] = {
@@ -176,7 +183,9 @@ def test_a_passed_or_inconclusive_verify_writes_the_decision(tmp_path, status):
     result, returned = bundle(base_artifact, lora_file, manifest, out)
 
     assert returned == status
-    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert result.checks.outcome is (
+        Outcome.PASSED if status == "passed" else Outcome.UNCHECKED
+    ), result.checks.as_dict()
     assert result.artifact is not None
     final = result.artifact
     # Content-addressed: the task, then the copy's own digest.
@@ -217,7 +226,8 @@ def test_a_failed_gate_writes_the_copy_without_the_decision(tmp_path):
     result, returned = bundle(base_artifact, lora_file, manifest, tmp_path / "out")
 
     assert returned == "failed_gate"
-    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    # Written, and the check reads as verify did: a failed gate.
+    assert result.checks.outcome is Outcome.FAILED, result.checks.as_dict()
     assert result.artifact is not None
     copy = lora.read_adapter(result.artifact)
     assert copy.metadata is not None
@@ -225,7 +235,7 @@ def test_a_failed_gate_writes_the_copy_without_the_decision(tmp_path):
     assert copy.metadata["verified_against"]["status"] == "failed_gate"
     assert lora.check_adapter_file(copy, manifest["lora"]["base"]) == []
     assert result.record["decision_written"] is False
-    assert "without a decision (verify's status is failed_gate)" in (result.checks.checks[0].detail)
+    assert "without a decision; verify's status is failed_gate" in (result.checks.checks[0].detail)
 
 
 @pytest.mark.parametrize("payload", [None, {}])
@@ -349,7 +359,7 @@ def refused(result: AdapterResult, tmp_out: Path) -> str:
     assert result.artifact is None
     assert not tmp_out.exists() or list(tmp_out.iterdir()) == []
     (check,) = result.checks.checks
-    assert check.name == BUNDLE_CHECK
+    assert check.name in (BUNDLE_CHECK, DECISION_BUNDLE_CHECK, GENERATION_BUNDLE_CHECK)
     return check.detail
 
 
@@ -673,7 +683,7 @@ def test_a_generative_manifest_writes_how_verify_generated(tmp_path, status):
     result, returned = bundle(base_artifact, lora_file, manifest, tmp_path / "out")
 
     assert returned == status
-    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert result.checks.checks[0].name == GENERATION_BUNDLE_CHECK
     assert result.artifact is not None
     copy = lora.read_adapter(result.artifact)
     assert copy.metadata is not None
@@ -689,7 +699,7 @@ def test_a_generative_manifest_writes_how_verify_generated(tmp_path, status):
     assert lora.check_adapter_file(copy, manifest["lora"]["base"]) == []
     assert result.record["decision_written"] is False
     assert result.record["generation_written"] is True
-    assert f"with how verify generated and what it found (status {status})" in (
+    assert f"with how verify generated and what it found; verify's status is {status}" in (
         result.checks.checks[0].detail
     )
 
@@ -764,3 +774,81 @@ def test_a_generative_copy_is_announced_unverified_as_a_merged_bundle_is(
     )
 
     assert [a["verified"] for a in announced] == [verified]
+
+
+# ---------------------------------------------------------------------------
+# audit 2: what the check says, and a manifest that is not an object
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("content", ["[]", "3", '"passed"', "null"])
+def test_a_manifest_that_is_not_an_object_is_refused_not_a_crash(
+    tmp_path, monkeypatch, capsys, content
+):
+    monkeypatch.setattr("litetune.cli.bundle_adapter", _must_not_run)
+    manifest = tmp_path / "verify.json"
+    manifest.write_text(content, encoding="utf-8")
+
+    code = main(bundle_argv(tmp_path, manifest=manifest))
+
+    assert code == 4
+    err = capsys.readouterr().err
+    assert "litetune bundle did not run" in err
+    assert "not a manifest object" in err
+    assert "could not complete the run" not in err
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome"),
+    [
+        ("passed", Outcome.PASSED),
+        ("failed_gate", Outcome.FAILED),
+        ("failed_smoke", Outcome.FAILED),
+        ("inconclusive", Outcome.UNCHECKED),
+        ("unmeasured", Outcome.UNCHECKED),
+        ("failed_harness", Outcome.UNCHECKED),
+    ],
+)
+def test_the_bundle_check_follows_the_manifest_s_status(tmp_path, status, outcome):
+    lora_file, base_artifact, manifest = measured(tmp_path, status)
+
+    result, _ = bundle(base_artifact, lora_file, manifest, tmp_path / "out")
+
+    assert result.artifact is not None
+    (check,) = result.checks.checks
+    assert check.outcome is outcome, check
+    assert f"verify's status is {status}" in check.detail
+
+
+def test_a_generative_copy_is_not_named_a_verified_decision(tmp_path):
+    lora_file, base_artifact, manifest = measured(tmp_path, "failed_harness")
+    manifest = generative(manifest)
+
+    result, _ = bundle(base_artifact, lora_file, manifest, tmp_path / "out")
+
+    (check,) = result.checks.checks
+    assert "decision" not in check.name
+    assert check.outcome is Outcome.UNCHECKED
+    assert not check.detail.startswith("passed")
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [("failed_harness", 4), ("failed_gate", 1), ("inconclusive", 2)],
+)
+def test_a_copy_of_a_non_passing_manifest_never_prints_passed(
+    tmp_path, monkeypatch, capsys, status, code
+):
+    lora_file, base_artifact, manifest = measured(tmp_path, status)
+    monkeypatch.setattr(
+        "litetune.cli.bundle_adapter",
+        functools.partial(lora_export.bundle_adapter, env=ProvisionedHostEnv()),
+    )
+    argv = bundle_argv(tmp_path, manifest=write_manifest(tmp_path, manifest))
+    argv.remove("--json")
+    argv[argv.index("--lora-file") + 1] = str(lora_file)
+    argv[argv.index("--model") + 1] = str(base_artifact)
+
+    assert main(argv) == code
+    out = capsys.readouterr().out
+    assert "passed:" not in out

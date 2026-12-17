@@ -2162,8 +2162,9 @@ def verify_lora_generation(
             [
                 Check.failed(
                     LORA_FUNCTION_CHECK,
-                    "no held-out row carries a prompt and its expected completion as text "
-                    "(`completion`, or a `target` that is text), which the probe scores",
+                    "no held-out row carries a prompt and its expected completion: a "
+                    "`completion`, or a `target` `prepare` writes as one (text, a call in the "
+                    "family's spelling, a schema row's JSON), which the probe scores",
                 )
             ],
             fields,

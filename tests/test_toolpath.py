@@ -2138,15 +2138,28 @@ def test_the_backend_reaches_the_runtime_in_both_modes(tmp_path, monkeypatch):
     assert backend.describe()["backend"] == "gpu"
 
 
-def test_a_cpu_tool_path_run_hands_the_script_no_cache_directory(tmp_path, monkeypatch):
+def test_a_cpu_tool_path_run_hands_the_script_a_cache_directory_of_its_own(tmp_path, monkeypatch):
+    """Not the runtime's default, a cache of about 1 GB beside --model (audit 2)."""
     monkeypatch.setattr(sys, "platform", "darwin")
     rows_ = labelled_rows(8)
-    env = CannedEnv(by_mode={"constrained": _rows(rows_, 8), "unconstrained": _rows(rows_, 8)})
+    existed: list[bool] = []
+
+    class Recording(CannedEnv):
+        def run(self, argv, timeout=None):
+            spec = json.loads(Path(argv[2]).read_text(encoding="utf-8"))
+            existed.append(Path(spec["cache_dir"]).is_dir())
+            return super().run(argv, timeout=timeout)
+
+    env = Recording(by_mode={"constrained": _rows(rows_, 8), "unconstrained": _rows(rows_, 8)})
     backend = ToolPathBackend(model=tmp_path / "m.litertlm", declarations=DECLS, env=env)
 
     backend.generate([r["prompt"] for r in rows_])
 
-    assert [spec["cache_dir"] for spec in env.specs] == [None, None]
+    assert existed == [True, True]
+    for spec in env.specs:
+        cache = Path(spec["cache_dir"])
+        assert cache.name == "cache-toolpath" and cache.parent == Path(spec["out"]).parent
+        assert not cache.exists()
 
 
 def _reading(client="pid 4242, python3.12", gpu_time=None):

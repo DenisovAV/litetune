@@ -574,8 +574,8 @@ def main():
     rows = []
 
     def make():
-        # A GPU run's own cache directory (MEASUREMENTS.md#a-gpu-cache-built-on-a-software-
-        # adapter); on the CPU no cache_dir at all, as this path has always asked.
+        # The run's own cache directory, which the parent creates on either backend
+        # (`ToolPathBackend.generate`); none named leaves the runtime its default.
         cache = {"cache_dir": spec["cache_dir"]} if spec.get("cache_dir") is not None else {}
         return litert_lm.Engine(spec["model"], **cache, **engine_kwargs(spec))
 
@@ -837,11 +837,12 @@ class ToolPathProbe:
             self.env.provision(events=events)
         with tempfile.TemporaryDirectory(prefix="litetune-toolpath-") as tmp:
             work = Path(tmp)
-            cache_dir: str | None = None
-            if self.backend_flag == "gpu":
-                cache = work / "cache-toolpath"
-                cache.mkdir()
-                cache_dir = str(cache)
+            # A cache of this run's own on either backend, removed with it: the GPU's as
+            # `LiteRtLmBackend.generate` keeps one, and the CPU's because the runtime's
+            # default writes one of about 1 GB beside --model.
+            cache = work / "cache-toolpath"
+            cache.mkdir()
+            cache_dir: str | None = str(cache)
             script = work / "toolpath.py"
             script.write_text(_TOOL_PATH_SCRIPT, encoding="utf-8")
             out = work / "rows.json"
