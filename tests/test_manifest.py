@@ -40,18 +40,23 @@ def test_a_run_of_passes_passed():
     assert worst_status([RunStatus.PASSED, RunStatus.PASSED]) is RunStatus.PASSED
 
 
-def test_could_not_tell_dominates_a_verdict():
-    # Same rule as checks.CheckSet: a caller promised an answer and denied one
-    # is worse off than a caller given a clear no.
-    assert worst_status([RunStatus.FAILED_GATE, RunStatus.INCONCLUSIVE]) is RunStatus.INCONCLUSIVE
+def test_a_verdict_of_no_dominates_could_not_tell():
+    # Same rule as checks.worst: a stage that measured a failure has answered,
+    # and another stage that could not tell does not take that answer back.
+    assert worst_status([RunStatus.FAILED_GATE, RunStatus.INCONCLUSIVE]) is RunStatus.FAILED_GATE
     assert (
-        worst_status([RunStatus.FAILED_SMOKE, RunStatus.FAILED_HARNESS]) is RunStatus.FAILED_HARNESS
+        worst_status([RunStatus.FAILED_SMOKE, RunStatus.FAILED_HARNESS]) is RunStatus.FAILED_SMOKE
     )
+    assert worst_status([RunStatus.FAILED_GATE, RunStatus.ERROR]) is RunStatus.FAILED_GATE
+
+
+def test_could_not_tell_dominates_a_pass():
     assert worst_status([RunStatus.PASSED, RunStatus.UNMEASURED]) is RunStatus.UNMEASURED
+    assert worst_status([RunStatus.PASSED, RunStatus.ERROR]) is RunStatus.ERROR
 
 
-def test_an_error_dominates_everything():
-    assert worst_status(list(RunStatus)) is RunStatus.ERROR
+def test_a_failed_smoke_check_dominates_everything():
+    assert worst_status(list(RunStatus)) is RunStatus.FAILED_SMOKE
 
 
 def test_a_manifest_with_no_stages_has_established_nothing():

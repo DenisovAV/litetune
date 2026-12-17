@@ -1126,6 +1126,15 @@ _GPU_FAILURE_RE = re.compile(
     # A full disk (ENOSPC, worded by strerror), while saving the model or
     # anything else the script writes: the machine, not the method or data.
     r"|No space left on device"
+    # The training script fetches the base and imports its packages itself, so a
+    # Hub it cannot reach, a gated repository without access, and a package
+    # missing from the environment end it here, before any row is read. Worded
+    # as transformers 5.16.1 raises them (`utils/hub.py`, the train environment's
+    # pin) and as Python names a missing module.
+    r"|We couldn't connect to '"
+    r"|You are trying to access a gated repo"
+    r"|is a gated repository"
+    r"|ModuleNotFoundError: "
     r"|" + "|".join(_MPS_DEVICE_FACTS) + ")",
     re.IGNORECASE,
 )
@@ -5717,8 +5726,17 @@ def _train(
         "whether the prompt was masked out of the loss is unknown. An unmasked run is the one "
         "that scored 0.0625 against a 0.5625 base",
     )
-    result.checks.add(mask)
-    events.check(mask)
+    # A run that failed with no checkpoint and no adapter left nothing for a mask
+    # to be a fact about, so a mask it did not report is left out rather than
+    # recorded as could-not-check about a checkpoint that does not exist (and,
+    # before failed outranked could-not-check, that record made every failed
+    # training run exit 4). A fraction it did report is an observation, and is
+    # kept; so is the question, for an adapter a failed LoRA run left behind,
+    # which `_merge_check` announces as an artifact.
+    adapter_left = request.adapter_dir is not None and _directory_is_populated(request.adapter_dir)
+    if training.outcome is Outcome.PASSED or mask.outcome is not Outcome.UNCHECKED or adapter_left:
+        result.checks.add(mask)
+        events.check(mask)
     if mask.outcome is Outcome.FAILED:
         result.limitation(
             "the loss was not masked to the completion; this checkpoint is expected to be worse "

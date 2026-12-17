@@ -304,8 +304,8 @@
   against 0.0583 rounded to nearest
   ([MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-e2b)). It has
   no time limit unless `--timeout-s` is given; a step that runs out of it, or does not finish
-  for any other reason, exports nothing for the recipe and the run ends `could_not_check`,
-  where it used to round to nearest. It runs on the CPU only.
+  for any other reason, exports nothing for the recipe and the run ends `could_not_check`
+  (`failed` when another recipe failed), where it used to round to nearest. It runs on the CPU only.
 - **A LoRA file on an int4 base still costs more than on int8.** GPTQ lowered the cost of the
   int4 base on most pairs measured, but on banking77 a file on it kept a resolved cost on
   gemma-3-270m-it, gemma-3-1b-it and LFM2.5-350M (0.03 to 0.14 exact match), where on the int8

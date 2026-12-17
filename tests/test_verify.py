@@ -421,26 +421,32 @@ def test_against_an_untuned_base_neither_quantity_is_attributed(write_split):
         assert "confounds" in result.manifest["attribution"][name]["reason"]
 
 
-def test_a_threshold_does_not_change_whether_anything_was_established(write_split):
-    """The same run, with and without a gate, must agree on that question.
-
-    It did not: without `--max-conversion-cost` it exited 0, with one it exited
-    4. A gate judges a measured quantity; it cannot decide whether one exists.
-    """
+def test_a_conversion_cost_threshold_against_an_untuned_base_is_refused_before_anything_runs(
+    write_split,
+):
+    """No run against an untuned base can apply the threshold: the difference it
+    gates confounds training with conversion. Measuring both models first, and
+    only then reporting that, spent the whole run on an answer known up front."""
     rows = labelled_rows(16)
-    backends = dict(
-        candidate=FakeBackend(texts=correct_texts(rows)),
-        reference=FakeBackend(model="org/base", texts=[call_text("something_else", x="1")]),
+    candidate = FakeBackend(texts=correct_texts(rows))
+    reference = FakeBackend(model="org/base", texts=[call_text("something_else", x="1")])
+
+    result = verify(
+        write_split,
+        rows,
+        candidate=candidate,
+        reference=reference,
         reference_role=ReferenceRole.UNTUNED_BASE,
+        max_conversion_cost=0.5,
     )
 
-    without = verify(write_split, rows, **backends)
-    with_gate = verify(write_split, rows, **backends, max_conversion_cost=0.5)
-
-    assert without.status is Status.UNMEASURED
-    assert with_gate.status is Status.FAILED_HARNESS
-    # Different statuses, but neither claims the model passed anything.
-    assert Status.PASSED not in {without.status, with_gate.status}
+    assert result.status is Status.FAILED_HARNESS
+    assert result.exit_code == 4
+    assert candidate.prompts_seen == [] and reference.prompts_seen == []
+    refused = [c for c in result.manifest["checks"] if c["name"] == "request"]
+    assert len(refused) == 1 and refused[0]["outcome"] == "failed"
+    assert "--max-conversion-cost" in refused[0]["detail"]
+    assert "confounds training with conversion" in refused[0]["detail"]
 
 
 def test_a_candidate_indistinguishable_from_its_base_fails_divergence(write_split):

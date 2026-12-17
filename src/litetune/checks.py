@@ -23,7 +23,7 @@ rather than letting it read as a verdict.
 from __future__ import annotations
 
 import traceback
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
@@ -83,13 +83,33 @@ class Check:
         return shown
 
 
+def worst(outcomes: Iterable[Outcome]) -> Outcome:
+    """The outcome of several results taken together.
+
+    FAILED first: a failure that was observed is an answer about the thing
+    checked, and another check that could not run does not take it back. Read
+    the other way round, a stage that had measured a failure exited "could not
+    check", which says "run it again" where the answer is "fix it". UNCHECKED
+    next, never collapsed into FAILED or PASSED: without a failure, a set with
+    an item that did not run has not given the answer it was asked for. And
+    nothing at all is UNCHECKED, not PASSED: no observation was made.
+    """
+    seen = set(outcomes)
+    if Outcome.FAILED in seen:
+        return Outcome.FAILED
+    if Outcome.UNCHECKED in seen or not seen:
+        return Outcome.UNCHECKED
+    return Outcome.PASSED
+
+
 @dataclass
 class CheckSet:
-    """An ordered set of checks with an honest aggregate.
+    """An ordered set of checks with an honest aggregate (`worst`).
 
-    The aggregate deliberately does not collapse UNCHECKED into FAILED. A set
-    containing an unchecked item is `could not check` as a whole, because the
-    caller was promised an answer about the model and did not get one.
+    The aggregate deliberately does not collapse UNCHECKED into FAILED or
+    PASSED. A set with a failed item is failed as a whole; otherwise one with an
+    unchecked item is `could not check`, because the caller was promised an
+    answer about the model and did not get one.
     """
 
     name: str
@@ -101,15 +121,10 @@ class CheckSet:
 
     @property
     def outcome(self) -> Outcome:
-        if any(c.outcome is Outcome.UNCHECKED for c in self.checks):
-            return Outcome.UNCHECKED
-        if any(c.outcome is Outcome.FAILED for c in self.checks):
-            return Outcome.FAILED
-        if not self.checks:
-            # An empty set has established nothing. Reporting PASSED here is the
-            # exact mistake this module exists to prevent.
-            return Outcome.UNCHECKED
-        return Outcome.PASSED
+        # An empty set has established nothing: `worst` reads it as UNCHECKED.
+        # Reporting PASSED there is the exact mistake this module exists to
+        # prevent.
+        return worst(c.outcome for c in self.checks)
 
     @property
     def first_failure(self) -> Check | None:

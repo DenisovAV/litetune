@@ -839,6 +839,86 @@ def test_a_non_zero_exit_is_recorded_not_raised(trainer, request_for):
     assert result.model_dir is None
 
 
+def test_a_failed_run_that_reported_no_metrics_exits_failed_without_a_masking_check(
+    trainer, request_for
+):
+    """A run that failed with nothing written has nothing to mask: the check is left
+    out, not recorded as could-not-check about a checkpoint that does not exist."""
+    trainer.returncode = 1
+    trainer.stderr = "ValueError: row on source line ? is 21 tokens, over max_seq_length 8"
+    trainer.write_model = False
+    trainer.write_metrics = False
+
+    result = run_tune(request_for())
+
+    assert check_named(result, TRAINING_CHECK).outcome is Outcome.FAILED
+    assert MASKING_CHECK not in [c.name for c in result.checks.checks]
+    assert not [c for c in result.checks.checks if c.outcome is Outcome.UNCHECKED]
+    assert result.outcome is Outcome.FAILED
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "OSError: We couldn't connect to 'https://huggingface.co' to load the files, and "
+        "couldn't find them in the cached files.",
+        "OSError: You are trying to access a gated repo.\nMake sure to have access to it",
+        "OSError: google/gemma-3-270m-it is a gated repository. Make sure to request access",
+        "ModuleNotFoundError: No module named 'peft'",
+    ],
+)
+@pytest.mark.parametrize("method", ["full", "lora"])
+def test_a_run_that_could_not_reach_the_hub_or_import_its_packages_is_could_not_check(
+    trainer, request_for, tmp_path, stderr, method
+):
+    """The training script fetches the base and imports its packages itself, so
+    these end it with exit 1 before any row is read. They say nothing about the
+    method or the data: could not check, as an accelerator failure is, and not
+    the failure a data error is."""
+    trainer.returncode = 1
+    trainer.stderr = stderr
+    trainer.write_model = False
+    trainer.write_adapter = False
+    trainer.write_metrics = False
+
+    result = run_tune(request_for(method=method, output_dir=tmp_path / method))
+
+    assert check_named(result, TRAINING_CHECK).outcome is Outcome.UNCHECKED
+    assert not [c for c in result.checks.checks if c.outcome is Outcome.FAILED]
+    assert result.outcome is Outcome.UNCHECKED
+
+
+def test_a_failed_lora_run_that_kept_its_adapter_still_says_the_mask_was_not_observed(
+    trainer, request_for, tmp_path
+):
+    """The adapter is announced as an artifact, and `convert --for-base` takes one:
+    whether its loss was masked is still a question, so the check stays."""
+    trainer.returncode = 1
+    trainer.stderr = "ValueError: the merge failed"
+    trainer.write_model = False
+    trainer.write_adapter = True
+    trainer.write_metrics = False
+
+    result = run_tune(request_for(method="lora", output_dir=tmp_path / "lora"))
+
+    assert result.adapter_dir is not None
+    assert check_named(result, MASKING_CHECK).outcome is Outcome.UNCHECKED
+    assert result.outcome is Outcome.FAILED
+
+
+def test_a_failed_run_still_records_a_mask_it_observed(trainer, request_for):
+    """Only an unobserved mask is left out of a failed run: a fraction the run did
+    report is an observation, and is kept."""
+    trainer.returncode = 1
+    trainer.stderr = "ValueError: something after the first step"
+    trainer.write_model = False
+
+    result = run_tune(request_for())
+
+    assert check_named(result, MASKING_CHECK).outcome is Outcome.PASSED
+    assert result.outcome is Outcome.FAILED
+
+
 # ---------------------------------------------------------------------------
 # ... but an accelerator or host-capacity failure is not a verdict about the run
 # ---------------------------------------------------------------------------

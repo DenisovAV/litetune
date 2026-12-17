@@ -15,10 +15,11 @@ found one. Collapsing those into "miss" would be harmless; collapsing them into
 "hit" would silently reuse an artifact nobody could identify.
 
 **An aggregate that could not be established is not a pass.** Statuses that mean
+"we told you no" -- `failed_smoke`, `failed_gate` -- dominate statuses that mean
 "we could not tell" -- `error`, `failed_harness`, `inconclusive`, `unmeasured` --
-dominate statuses that mean "we told you no", which dominate `passed`, exactly
-as `checks.CheckSet.outcome` treats UNCHECKED. A manifest with no stages in it
-has established nothing and says so.
+which dominate `passed`, exactly as `checks.worst` ranks FAILED and UNCHECKED: a
+measured failure is an answer, and a stage that could not tell does not take it
+back. A manifest with no stages in it has established nothing and says so.
 """
 
 from __future__ import annotations
@@ -69,16 +70,15 @@ class RunStatus(str, Enum):
         return self in (RunStatus.PASSED, RunStatus.FAILED_SMOKE, RunStatus.FAILED_GATE)
 
 
-# Worst first. The "could not tell" family leads, mirroring checks.CheckSet:
-# a caller promised an answer and denied one has a worse result than a caller
-# given a clear no.
+# Worst first. A verdict of "no" leads, then the "could not tell" family, then a
+# pass, mirroring `checks.worst`.
 _STATUS_PRECEDENCE: tuple[RunStatus, ...] = (
+    RunStatus.FAILED_SMOKE,
+    RunStatus.FAILED_GATE,
     RunStatus.ERROR,
     RunStatus.FAILED_HARNESS,
     RunStatus.INCONCLUSIVE,
     RunStatus.UNMEASURED,
-    RunStatus.FAILED_SMOKE,
-    RunStatus.FAILED_GATE,
     RunStatus.PASSED,
 )
 

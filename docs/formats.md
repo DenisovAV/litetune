@@ -213,7 +213,7 @@ crashes, runs out of memory or disk, cannot reach the network or a package it ne
 leaves no readable report -- exports nothing for the recipe, rather than a rounded bundle in
 its place; so does an export of GPTQ's weights that is killed or runs out of memory or disk,
 which is not a refusal. The recipe's check is `could_not_check`, so is the run (exit code
-4), and `exports[].int4.method` is `gptq_unfinished`, with the reason. The other recipes are
+4) unless another recipe failed (exit code 1), and `exports[].int4.method` is `gptq_unfinished`, with the reason. The other recipes are
 exported as usual.
 
 For a Qwen 3.5 checkpoint `convert litertlm` refuses `dynamic_wi4b32_afp32` and

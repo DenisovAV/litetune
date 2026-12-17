@@ -50,7 +50,7 @@ from pathlib import Path
 from typing import Any
 
 from litetune import wheels
-from litetune.checks import Check, Outcome
+from litetune.checks import Check, Outcome, worst
 
 logger = logging.getLogger(__name__)
 
@@ -3253,16 +3253,18 @@ class ExportPlan:
 
     @property
     def outcome(self) -> Outcome:
-        if any(c.outcome is Outcome.UNCHECKED for c in self.checks):
-            return Outcome.UNCHECKED
-        if any(c.outcome is Outcome.FAILED for c in self.checks):
-            return Outcome.FAILED
-        return Outcome.PASSED
+        # Ranked as `checks.worst` ranks them, failed above could-not-check, except
+        # that a plan with no checks is a plan nothing was required of: passed.
+        return worst(c.outcome for c in self.checks) if self.checks else Outcome.PASSED
 
     @property
     def usable(self) -> bool:
-        """Whether an export built on this plan may be attempted at all."""
-        return self.outcome is not Outcome.UNCHECKED
+        """Whether an export built on this plan may be attempted at all.
+
+        Not read off `outcome`: one required flag litetune could not resolve
+        refuses the export whatever else the plan holds, a failed check included.
+        """
+        return not any(c.outcome is Outcome.UNCHECKED for c in self.checks)
 
     def as_dict(self) -> dict[str, Any]:
         return {

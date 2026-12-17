@@ -204,6 +204,15 @@ EXIT_CODES: dict[Status, int] = {
 }
 
 
+# Why nothing is attributed against an untuned base (`_attribute`), and why a
+# threshold on conversion cost is refused with one (`run_verify`).
+CONFOUNDED = (
+    "the reference is the untuned base, so the difference between it and the converted "
+    "model confounds training with conversion; measure the float twin of the model under "
+    "test to separate them"
+)
+
+
 class ReferenceRole(str, Enum):
     """What the reference model is, which decides what can be attributed.
 
@@ -2346,6 +2355,26 @@ def run_verify(
             run.record(Check.failed("request", NPU_DECISION_REFUSAL))
             return run.finish(Status.FAILED_HARNESS)
         return _verify_decision(request, decision_record, unreadable, run, events)
+    # -- a threshold no run against this reference can apply ---------------------
+    # Refused before any model runs: against an untuned base the conversion cost
+    # is never attributed (`_attribute`), so the gate could only ever say it
+    # could not be applied, after both models had been measured. After the
+    # decision and embedding routes, which refuse the role itself, as a VLA
+    # policy does (`vla_verify`).
+    if (
+        request.reference_role is ReferenceRole.UNTUNED_BASE
+        and request.max_conversion_cost is not None
+    ):
+        run.record(
+            Check.failed(
+                "request",
+                f"--max-conversion-cost {request.max_conversion_cost} cannot be applied with "
+                f"--reference-role {ReferenceRole.UNTUNED_BASE.value}: {CONFOUNDED}. Refused "
+                "before running either model",
+            )
+        )
+        return run.finish(Status.FAILED_HARNESS)
+
     if request.lora_file is not None and request.backend == "npu":
         run.record(
             Check.failed(
@@ -3858,12 +3887,7 @@ def _attribute(
         )
         return cost, gain
 
-    confounded = (
-        "the reference is the untuned base, so the difference between it and the converted "
-        "model confounds training with conversion; measure the float twin of the model under "
-        "test to separate them"
-    )
-    return Unavailable(confounded), Unavailable(confounded)
+    return Unavailable(CONFOUNDED), Unavailable(CONFOUNDED)
 
 
 def _emit_metrics(
