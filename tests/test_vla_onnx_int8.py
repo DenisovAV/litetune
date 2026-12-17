@@ -1,0 +1,505 @@
+"""`convert onnx --recipe int8` for a VLA policy: every Transpose of an initializer folded into a
+constant weight, the folded graph checked against the fp32 graph, then every MatMul with a
+constant weight in 8-bit `MatMulNBits` (`vla_convert.INT8_NBITS`). The host side is driven
+against `test_vla_convert.FakeRun`; the script's functions are run with stand-ins for `onnx` and
+`onnxruntime`, as test_vla_convert runs its audit and parity.
+"""
+
+from __future__ import annotations
+
+import sys
+from dataclasses import dataclass, field
+from typing import Any
+
+import pytest
+import test_vla_convert as base
+from test_vla_convert import (
+    _audit,
+    _checks,
+    _detail,
+    _fold,
+    _parity,
+    _published,
+    _raw_interface,
+    _request,
+    _tune_output,
+)
+
+from litetune.checks import Outcome
+from litetune.vla_convert import (
+    _EXPORT_SCRIPT,
+    FOLD_TOLERANCE,
+    INT8_NBITS,
+    SCRIPT_NAME,
+    audit_verdict,
+    fold_verdict,
+    interface_block,
+    run_vla_onnx_export,
+    unquantized_limitation,
+)
+
+# The base module's fixtures, by name.
+run = base.run
+provisions = base.provisions
+_home_elsewhere = base._home_elsewhere
+
+AUDIT = "vla onnx dtype audit int8"
+FOLD = "vla onnx fold int8"
+
+
+def _script() -> dict[str, Any]:
+    namespace: dict[str, Any] = {"__name__": "vla_onnx_export"}
+    exec(compile(_EXPORT_SCRIPT, SCRIPT_NAME, "exec"), namespace)
+    return namespace
+
+
+def _int8(**over: Any) -> dict[str, Any]:
+    return {**_audit("int8"), **over}
+
+
+# ---------------------------------------------------------------------------
+# The audit: every MatMul with a constant weight is an 8-bit MatMulNBits
+# ---------------------------------------------------------------------------
+
+
+def test_the_int8_audit_passes_what_the_recipe_writes_and_records_the_counts():
+    check = audit_verdict("int8", _int8())
+    assert check.outcome is Outcome.PASSED
+    assert "1269 8-bit MatMulNBits for the fp32 graph's 1269 MatMuls" in check.detail
+
+
+@pytest.mark.parametrize(
+    "over, said",
+    [
+        # What quantize_dynamic wrote: integer matmuls over 108 weights, the rest float.
+        (
+            {
+                "quant_ops": 324,
+                "quant_ops_by_type": {"DynamicQuantizeLinear": 216, "MatMulInteger": 108},
+                "matmul_nbits": 0,
+                "matmul_nbits_by_bits": {},
+                "float_matmuls": ["m.vlm.layers.0.q_proj.weight"],
+            },
+            "requested int8, wrote float: 0 MatMulNBits",
+        ),
+        # MatMulNBits beside another quantization operator.
+        (
+            {"quant_ops": 1270, "quant_ops_by_type": {"MatMulNBits": 1269, "MatMulInteger": 1}},
+            "MatMulInteger 1",
+        ),
+        # One MatMul still reading a constant weight through a Transpose.
+        (
+            {"float_matmuls": ["m.action_out_proj.weight"]},
+            "still read 1 constant weight(s) in float: m.action_out_proj.weight",
+        ),
+        # Fewer MatMulNBits than MatMuls with a constant weight.
+        (
+            {
+                "quant_ops": 108,
+                "quant_ops_by_type": {"MatMulNBits": 108},
+                "matmul_nbits": 108,
+                "matmul_nbits_by_bits": {"8": 108},
+            },
+            "108 MatMulNBits node(s)",
+        ),
+        # The right count at the wrong width.
+        ({"matmul_nbits_by_bits": {"4": 1269}}, "each must be one 8-bit MatMulNBits"),
+    ],
+)
+def test_the_int8_audit_fails_unless_every_eligible_matmul_is_8_bit(run, tmp_path, over, said):
+    run.audit_over["int8"] = over
+    result = run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int8",)))
+    assert _checks(result)[AUDIT] == "failed"
+    assert said in _detail(result, AUDIT)
+    assert _published(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"eligible_matmuls": None},
+        {"eligible_matmuls": 0},
+        {"matmul_nbits": None},
+        {"float_matmuls": None},
+        {"matmul_nbits_by_bits": None},
+    ],
+)
+def test_an_int8_audit_that_does_not_compare_with_the_fp32_graph_is_could_not_check(
+    run, tmp_path, over
+):
+    run.audit_over["int8"] = over
+    result = run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int8",)))
+    assert _checks(result)[AUDIT] == "could_not_check"
+    assert _published(tmp_path) == []
+
+
+def test_the_gemm_left_in_float_is_named_as_a_limitation():
+    said = unquantized_limitation("int8", _int8())
+    assert said is not None and "m.state_proj.weight" in said and "MatMul only" in said
+    assert unquantized_limitation("int8", _int8(constant_gemms=[])) is None
+    assert unquantized_limitation("fp32", _int8()) is None
+
+
+# ---------------------------------------------------------------------------
+# The fold, as the host reads it
+# ---------------------------------------------------------------------------
+
+
+def test_the_fold_is_a_check_of_its_own_before_the_audit(run, tmp_path):
+    result = run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int8",)))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    names = [c.name for c in result.exports[0].checks.checks]
+    assert names.index(FOLD) < names.index(AUDIT)
+    assert "189 Transpose(s) of initializers folded" in _detail(result, FOLD)
+    assert run.spec["int8"] == dict(INT8_NBITS) and run.spec["fold_tolerance"] == FOLD_TOLERANCE
+    assert INT8_NBITS == {"bits": 8, "block_size": 32, "symmetric": True, "accuracy_level": None}
+
+
+@pytest.mark.parametrize(
+    "fold, outcome",
+    [
+        (_fold(max_abs=FOLD_TOLERANCE * 2, within=True), Outcome.FAILED),
+        (_fold(within=False), Outcome.FAILED),
+        (_fold(max_abs=float("nan")), Outcome.FAILED),
+        (None, Outcome.UNCHECKED),
+        ({"transposes_folded": 189}, Outcome.UNCHECKED),
+        (_fold(probe_inputs=0), Outcome.UNCHECKED),
+    ],
+)
+def test_a_fold_that_changed_the_graph_or_does_not_say_is_not_passed(fold, outcome):
+    assert fold_verdict("int8", fold).outcome is outcome
+
+
+def test_an_int8_answer_without_its_fold_is_not_published(run, tmp_path):
+    run.recipe_answer["int8"] = {
+        "ok": True,
+        "parity": _parity(interface_block(_raw_interface())),
+        "dtype_audit": _audit("int8"),
+        "seconds": 1.0,
+    }
+    result = run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int8",)))
+    assert _checks(result)[FOLD] == "could_not_check"
+    assert _published(tmp_path) == []
+
+
+# ---------------------------------------------------------------------------
+# The script: fold, then MatMulNBits
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _Attr:
+    name: str
+    ints: list[int] = field(default_factory=list)
+    i: int = 0
+    graphs: list[Any] = field(default_factory=list)
+
+    def HasField(self, name: str) -> bool:  # noqa: N802 -- protobuf's spelling
+        return False
+
+
+@dataclass
+class _Node:
+    op_type: str
+    input: list[str]
+    output: list[str]
+    name: str = ""
+    attribute: list[_Attr] = field(default_factory=list)
+
+
+@dataclass
+class _Tensor:
+    name: str
+    values: Any = None
+    data_type: int = 1
+
+
+@dataclass
+class _Value:
+    name: str
+
+
+class _Repeated(list):
+    """A protobuf repeated field: `del field[:]` and `extend` are what the script uses."""
+
+
+@dataclass
+class _GraphProto:
+    node: _Repeated
+    initializer: _Repeated
+    input: list[_Value] = field(default_factory=list)
+    output: list[_Value] = field(default_factory=list)
+
+
+@dataclass
+class _Model:
+    graph: _GraphProto
+    functions: list[Any] = field(default_factory=list)
+
+
+def _model(nodes: list[_Node], inits: list[_Tensor], outputs: tuple[str, ...] = ("y",)) -> _Model:
+    return _Model(
+        _GraphProto(
+            node=_Repeated(nodes),
+            initializer=_Repeated(inits),
+            input=[_Value("x")],
+            output=[_Value(o) for o in outputs],
+        )
+    )
+
+
+def _fake_onnx(monkeypatch, np, model: Any = None) -> Any:
+    helper: Any = type(sys)("onnx.numpy_helper")
+    helper.to_array = lambda t: t.values
+    helper.from_array = lambda a, name: _Tensor(name, a)
+    fake: Any = type(sys)("onnx")
+    fake.numpy_helper = helper
+    fake.load = lambda path, load_external_data=True: model
+    monkeypatch.setitem(sys.modules, "onnx", fake)
+    monkeypatch.setitem(sys.modules, "onnx.numpy_helper", helper)
+    return fake
+
+
+def test_the_fold_turns_each_transpose_of_an_initializer_into_a_constant_weight(monkeypatch):
+    np = pytest.importorskip("numpy")
+    w = np.arange(6, dtype=np.float32).reshape(2, 3)
+    shared = np.ones((3, 2), dtype=np.float32)
+    model = _model(
+        [
+            _Node("Transpose", ["w"], ["w_t"], attribute=[_Attr("perm", [1, 0])]),
+            _Node("MatMul", ["x", "w_t"], ["h"]),
+            # A Transpose with no perm reverses the axes.
+            _Node("Transpose", ["shared"], ["shared_t"]),
+            _Node("MatMul", ["h", "shared_t"], ["h2"]),
+            # `shared` is also read directly, so it stays.
+            _Node("Add", ["h2", "shared"], ["h3"]),
+            # A Transpose of an activation is not a constant.
+            _Node("Transpose", ["h3"], ["y"]),
+        ],
+        [_Tensor("w", w), _Tensor("shared", shared)],
+    )
+    _fake_onnx(monkeypatch, np)
+    script = _script()
+
+    assert script["fold_constant_transposes"](np, model) == 2
+
+    ops = [n.op_type for n in model.graph.node]
+    assert ops == ["MatMul", "MatMul", "Add", "Transpose"]
+    inits = {t.name: t.values for t in model.graph.initializer}
+    assert set(inits) == {"shared", "w_t", "shared_t"}
+    assert np.array_equal(inits["w_t"], w.T) and inits["w_t"].flags["C_CONTIGUOUS"]
+    assert np.array_equal(inits["shared_t"], shared.T)
+    # The audit's view of the folded graph: both MatMuls read a constant weight directly.
+    assert script["constant_weight_reads"](model, "MatMul") == [("", "w_t"), ("", "shared_t")]
+
+
+def test_a_transpose_whose_output_is_a_graph_output_is_not_folded(monkeypatch):
+    np = pytest.importorskip("numpy")
+    model = _model(
+        [_Node("Transpose", ["w"], ["y"], attribute=[_Attr("perm", [1, 0])])],
+        [_Tensor("w", np.ones((2, 3), dtype=np.float32))],
+    )
+    _fake_onnx(monkeypatch, np)
+    assert _script()["fold_constant_transposes"](np, model) == 0
+    assert [n.op_type for n in model.graph.node] == ["Transpose"]
+    assert [t.name for t in model.graph.initializer] == ["w"]
+
+
+def test_the_audit_counts_matmuls_that_read_a_weight_through_a_transpose_as_eligible(monkeypatch):
+    np = pytest.importorskip("numpy")
+    fp32 = _model(
+        [
+            _Node("Transpose", ["w1"], ["w1_t"], name="t1", attribute=[_Attr("perm", [1, 0])]),
+            _Node("MatMul", ["x", "w1_t"], ["a"], name="mm1"),
+            _Node("MatMul", ["a", "w2"], ["b"], name="mm2"),
+            _Node("MatMul", ["b", "a"], ["c"], name="attention"),
+            _Node("Gemm", ["c", "w3"], ["y"], name="gemm"),
+        ],
+        [_Tensor("w1"), _Tensor("w2"), _Tensor("w3")],
+    )
+    # quantize_dynamic's graph: it took mm2, and skipped mm1 behind its Transpose.
+    written = _model(
+        [
+            _Node("Transpose", ["w1"], ["w1_t"], name="t1", attribute=[_Attr("perm", [1, 0])]),
+            _Node("MatMul", ["x", "w1_t"], ["a"], name="mm1"),
+            _Node(
+                "MatMulNBits",
+                ["a", "w2_q", "w2_s"],
+                ["b"],
+                name="mm2",
+                attribute=[_Attr("bits", i=8)],
+            ),
+            _Node("MatMul", ["b", "a"], ["c"], name="attention"),
+            _Node("Gemm", ["c", "w3"], ["y"], name="gemm"),
+        ],
+        [_Tensor("w1"), _Tensor("w2_q"), _Tensor("w2_s"), _Tensor("w3")],
+    )
+    fake = _fake_onnx(monkeypatch, np)
+    fake.load = lambda path, load_external_data: fp32 if path == "fp32.onnx" else written
+
+    got = _script()["nbits_coverage"]("fp32.onnx", "int8.onnx")
+
+    assert got == {
+        "eligible_matmuls": 2,
+        "matmul_nbits": 1,
+        "matmul_nbits_by_bits": {"8": 1},
+        "float_matmuls": ["w1"],
+        "constant_gemms": ["w3"],
+    }
+    assert (
+        audit_verdict(
+            "int8",
+            {
+                "initializers_by_dtype": {"FLOAT": 3, "UINT8": 1},
+                "quant_ops": 1,
+                "quant_ops_by_type": {"MatMulNBits": 1},
+                **got,
+            },
+        ).outcome
+        is Outcome.FAILED
+    )
+
+
+class _Quantizer:
+    """Stands in for onnxruntime's MatMulNBitsQuantizer, recording what it was given."""
+
+    calls: list[Any] = []
+
+    def __init__(self, model: Any, algo_config: Any = None, **kw: Any) -> None:
+        self.calls.append(("quantizer", model, algo_config, kw))
+        self.model = self
+
+    def process(self) -> None:
+        self.calls.append(("process",))
+
+    def save_model_to_file(self, path: str, use_external_data_format: bool = False) -> None:
+        self.calls.append(("save", path, use_external_data_format))
+
+
+class _Config:
+    def __init__(self, **kw: Any) -> None:
+        self.kw = kw
+
+
+def _fake_quantizer(monkeypatch) -> list[Any]:
+    calls: list[Any] = []
+    _Quantizer.calls = calls
+    module: Any = type(sys)("onnxruntime.quantization.matmul_nbits_quantizer")
+    module.MatMulNBitsQuantizer = _Quantizer
+    module.DefaultWeightOnlyQuantConfig = _Config
+    for name in ("onnxruntime", "onnxruntime.quantization"):
+        monkeypatch.setitem(sys.modules, name, type(sys)(name))
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    return calls
+
+
+def _run_int8(monkeypatch, tmp_path, fold_parity: dict[str, Any]) -> tuple[Any, list[Any]]:
+    np = pytest.importorskip("numpy")
+    calls = _fake_quantizer(monkeypatch)
+    fake = _fake_onnx(monkeypatch, np)
+
+    def load(path: Any, load_external_data: bool = True) -> Any:
+        calls.append(("load", str(path)))
+        return path
+
+    def fold(np: Any, model: Any) -> int:
+        calls.append(("fold", model))
+        return 189
+
+    def save(onnx: Any, model: Any, path: Any) -> None:
+        calls.append(("save_folded", str(path)))
+
+    fake.load = load
+    script = _script()
+    script["fold_constant_transposes"] = fold
+    script["save_external"] = save
+
+    def parity(np, src, folded, names, probes, tolerance):
+        calls.append(("fold_parity", str(src), str(folded), tolerance))
+        return {**fold_parity, "tolerance": tolerance}
+
+    script["fold_parity"] = parity
+    spec = {"int8": dict(INT8_NBITS), "fold_tolerance": FOLD_TOLERANCE}
+    dst = tmp_path / "int8" / "model.onnx"
+    dst.parent.mkdir()
+
+    def go() -> Any:
+        return script["int8"](np, spec, tmp_path / "fp32" / "model.onnx", dst, ["x"], [()])
+
+    return go, calls
+
+
+def test_int8_folds_and_checks_the_fold_before_it_quantizes(monkeypatch, tmp_path):
+    go, calls = _run_int8(
+        monkeypatch, tmp_path, {"probe_inputs": 1, "max_abs": 0.0, "within": True}
+    )
+    got = go()
+
+    steps = [c[0] for c in calls]
+    assert steps == [
+        "load",
+        "fold",
+        "save_folded",
+        "fold_parity",
+        "load",
+        "quantizer",
+        "process",
+        "save",
+    ]
+    folded = str(tmp_path / "int8-folded" / "model.onnx")
+    assert calls[0][1] == str(tmp_path / "fp32" / "model.onnx")
+    assert calls[2][1] == folded and calls[3][2] == folded
+    # The quantizer reads the folded graph, the one the fold check ran on.
+    assert calls[4][1] == folded and calls[5][1] == folded
+    assert calls[7][1:] == (str(tmp_path / "int8" / "model.onnx"), True)
+    assert got == {
+        "transposes_folded": 189,
+        "parity": {"probe_inputs": 1, "max_abs": 0.0, "within": True, "tolerance": FOLD_TOLERANCE},
+    }
+
+
+def test_int8_asks_the_quantizer_for_8_bit_symmetric_blocks_of_32(monkeypatch, tmp_path):
+    go, calls = _run_int8(
+        monkeypatch, tmp_path, {"probe_inputs": 1, "max_abs": 0.0, "within": True}
+    )
+    go()
+    (config,) = [c[2] for c in calls if c[0] == "quantizer"]
+    assert isinstance(config, _Config)
+    assert config.kw == {"block_size": 32, "is_symmetric": True, "accuracy_level": None, "bits": 8}
+
+
+def test_int8_stops_before_quantizing_when_the_fold_changed_the_graph(monkeypatch, tmp_path):
+    go, calls = _run_int8(
+        monkeypatch, tmp_path, {"probe_inputs": 1, "max_abs": 0.5, "within": False}
+    )
+    with pytest.raises(ValueError, match="changed the fp32 graph's actions by up to 0.5"):
+        go()
+    assert "quantizer" not in [c[0] for c in calls]
+
+
+def test_the_fold_parity_compares_the_two_graphs_in_onnx_runtime(monkeypatch):
+    np = pytest.importorskip("numpy")
+    outputs = {"fp32.onnx": np.zeros((1, 2, 3)), "folded.onnx": np.full((1, 2, 3), 2e-5)}
+
+    class Session:
+        def __init__(self, path: str, providers: list[str]) -> None:
+            assert providers == ["CPUExecutionProvider"]
+            self.path = path
+
+        def run(self, names: list[str], feeds: dict[str, Any]) -> list[Any]:
+            assert names == ["actions"] and list(feeds) == ["x"]
+            return [outputs[self.path]]
+
+    fake = type(sys)("onnxruntime")
+    fake.InferenceSession = Session
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake)
+
+    class Probe:
+        def numpy(self) -> Any:
+            return np.zeros(1)
+
+    fold_parity = _script()["fold_parity"]
+    got = fold_parity(np, "fp32.onnx", "folded.onnx", ["x"], [(Probe(),)], 1e-4)
+    assert got["within"] is True and got["max_abs"] == pytest.approx(2e-5)
+    got = fold_parity(np, "fp32.onnx", "folded.onnx", ["x"], [(Probe(),)], 1e-5)
+    assert got["within"] is False
