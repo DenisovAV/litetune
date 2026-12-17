@@ -21,7 +21,17 @@ In reading order:
 The primary output, and the one both the README's classifier and the tool-calling
 example ([below](#a-tool-calling-model-and-the-bundle-step)) make: one `.litertlm` per
 recipe, under `<output-dir>/<recipe>/`, its path printed in `convert litertlm`'s
-summary. LiteRT-LM loads it natively on Android, iOS, macOS, Linux and Windows, on
+summary. The exporter writes into a staging folder; its files are moved into
+`<output-dir>/<recipe>/` only where nothing is, or where `.litetune-convert-run` records the
+file there as convert's own with those bytes, so re-running convert in place works and a file of
+yours, a folder or a link at one of those names refuses that recipe and is kept. Beside the `.litertlm`, `source.json` names the file's sha256 and the checkpoint it was
+converted from, which `verify` reads before it calls a difference a conversion cost
+([What verify checks](verify.md)); `bundle` does not ship it. An `--output-dir` inside a
+local checkpoint, or a recipe folder in it that is a link, is refused: what convert writes there
+would change the checkpoint it records. A `source.json` already there that is not convert's record
+of the file of that name is kept, and the report says so. A checkpoint whose `tokenizer_config.json`
+names a `vocab_file` that is not on this machine is not edited: the exporter is given a copy of
+the checkpoint's entries, linked, with that file pointing at the `tokenizer.model` beside it. LiteRT-LM loads it natively on Android, iOS, macOS, Linux and Windows, on
 the CPU or the GPU; which APIs and apps load it is under
 [Load it in your app](apps.md#load-it-in-your-app). A file compiled for an NPU is a
 different one: [NPU targets](#npu-targets).
@@ -330,6 +340,14 @@ litetune bundle --output-dir bundle \
   `develop` and the like, or `refs/heads/…`) are refused, and a revision that is
   not a full commit sha is recorded as a weaker pin; see `--base-model-revision`
   under [Other flags](reference.md#other-flags-that-decide-something).
+- `bundle` records every file it writes, with its sha256, in `.litetune-bundle-run` in
+  `--output-dir`. A rebuild there replaces or removes only files that record names with those
+  bytes; a link, a folder, an edited file, or anything else at a name it writes is refused before
+  anything is written, naming the paths. Files beside the bundle that it does not write are left
+  alone. A folder from a bundle made before the record existed is refused at the names it holds:
+  rebuild into a new folder. A run stopped part way records what it was putting in place, so it
+  can be run again in the same folder. A `--model`, `--adapter` or `--declarations` inside
+  `--output-dir` is refused: bundle into another folder.
 
 ## An ONNX folder for onnxruntime-genai: `convert onnx`
 

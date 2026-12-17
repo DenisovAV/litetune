@@ -12,6 +12,7 @@ import pytest
 
 from litetune.metrics import (
     TERMINATORS,
+    Z95,
     Proportion,
     QualityMetrics,
     ToolCall,
@@ -507,12 +508,61 @@ def test_paired_difference_resolves_what_the_unpaired_one_cannot():
     assert paired.ci95 < unpaired.ci95
 
 
-def test_paired_difference_of_identical_outcomes_is_exactly_zero():
+def test_paired_difference_of_identical_outcomes_is_zero_with_an_interval():
     d = paired_difference([True, False, True], [True, False, True])
     assert d.value == 0.0
     assert d.discordant == 0
     assert not d.resolved
     assert "agreed on all 3" in d.detail
+
+
+@pytest.mark.parametrize("n", [1, 3, 64, 400])
+def test_no_discordant_pair_is_not_a_zero_width_interval(n):
+    """Audit 2026-12-17 #3: one agreeing row gave 0.0000 ±0.0000, and a threshold of 0 passed.
+    No discordant pair in n bounds the discordant rate by the rule of three, 3/n."""
+    same = [True] * n
+    d = paired_difference(same, same)
+    assert d.ci95 == pytest.approx(min(3 / n, 1.0))
+    assert d.as_dict()["ci95_rule"].startswith("rule of three")
+
+
+@pytest.mark.parametrize(
+    ("a", "b"),
+    [([True], [True]), ([True], [False]), ([True] * 3, [False] * 3), ([True] * 2, [True] * 2)],
+)
+def test_the_paired_interval_is_never_wider_than_one(a, b):
+    # No difference of two proportions exceeds 1; a 3.0 at n=1 made a threshold of 2 unresolvable.
+    d = paired_difference(a, b)
+    assert d.ci95 == 1.0
+    assert "capped at 1" in d.as_dict()["ci95_rule"]
+
+
+@pytest.mark.parametrize("discordant", [1, 2])
+def test_one_or_two_discordant_pairs_are_no_narrower_than_none(discordant):
+    n = 100
+    a = [True] * n
+    b = [False] * discordant + [True] * (n - discordant)
+    d = paired_difference(a, b)
+    assert d.ci95 == pytest.approx(3 / n)
+    assert not d.resolved
+
+
+def test_three_or_more_discordant_pairs_keep_the_mcnemar_width():
+    # Unchanged where the published numbers were taken: the n=640, 19-discordant pair above.
+    n = 640
+    d = paired_difference([i < 557 for i in range(n)], [i < 538 for i in range(n)])
+    assert d.ci95 == pytest.approx(Z95 * math.sqrt(19) / n)
+    assert d.as_dict()["ci95_rule"].startswith("McNemar")
+    three = paired_difference([True] * 100, [False] * 3 + [True] * 97)
+    assert three.ci95 == pytest.approx(Z95 * math.sqrt(3) / 100)
+
+
+def test_the_paired_interval_never_narrows_as_discordant_pairs_grow():
+    for n in (1, 2, 5, 30, 300):
+        widths = [
+            paired_difference([True] * n, [False] * k + [True] * (n - k)).ci95 for k in range(n + 1)
+        ]
+        assert all(x <= y for x, y in zip(widths, widths[1:], strict=False)), n
 
 
 # -- task metrics -----------------------------------------------------------

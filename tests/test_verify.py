@@ -500,6 +500,32 @@ def test_a_threshold_finer_than_the_interval_is_inconclusive(write_split):
     assert result.manifest["gates"][0]["outcome"] == "could_not_check"
 
 
+@pytest.mark.parametrize(
+    ("n", "threshold", "status"),
+    [
+        (1, 0.0, Status.INCONCLUSIVE),
+        (1, 0.5, Status.INCONCLUSIVE),
+        (1, 1.0, Status.PASSED),
+        (400, 0.0, Status.INCONCLUSIVE),
+        (400, 0.0075, Status.PASSED),
+    ],
+)
+def test_agreement_on_every_row_does_not_prove_a_zero_cost(write_split, n, threshold, status):
+    """Audit 2026-12-17 #3: one agreeing row reported 0.0000 ±0.0000, and
+    `--max-conversion-cost 0` passed, exit 0."""
+    rows = labelled_rows(n)
+    result = verify(
+        write_split,
+        rows,
+        candidate=FakeBackend(texts=correct_texts(rows)),
+        reference=FakeBackend(model="org/reference", texts=correct_texts(rows)),
+        max_conversion_cost=threshold,
+    )
+    assert result.status is status
+    gate = result.manifest["gates"][0]
+    assert gate["ci95"] == pytest.approx(min(3 / n, 1.0))
+
+
 def test_a_cost_within_the_threshold_passes(write_split):
     rows = labelled_rows(400)
     result = verify(
@@ -1537,12 +1563,15 @@ def test_a_reference_that_sometimes_runs_to_the_token_bound_is_still_scored(writ
         for check in result.manifest["checks"]
         if check["name"] == "reference terminator recognised"
     ]
-    # 5 limitations: the inferred prompt mode, the rendering check the supplied
+    # 6 limitations: the inferred prompt mode, the rendering check the supplied
     # backends could not run, the candidate backend's supplied-vs-resolved mode
-    # mismatch, the CPU-vs-GPU note, and the unresolved-difference note from the
-    # paired comparison. Any sixth -- regardless of wording -- would be a
+    # mismatch, the CPU-vs-GPU note, the candidate that records no source (no
+    # source.json beside it), and the unresolved-difference note from the
+    # paired comparison. Any seventh -- regardless of wording -- would be a
     # sub-threshold terminator note that must not exist.
-    assert len(result.manifest["limitations"]) == 5, result.manifest["limitations"]
+    assert len(result.manifest["limitations"]) == 6, result.manifest["limitations"]
+    limitations = result.manifest["limitations"]
+    assert any("not shown to be the candidate's source" in t for t in limitations)
 
 
 def test_a_reference_just_over_the_unterminated_share_threshold_is_refused(write_split):
@@ -1993,7 +2022,7 @@ def test_attribute_floors_a_float_twin_reference_exactly_at_near_zero():
     reference = _quality_at(NEAR_ZERO, correct=(False,) * 100)
     candidate = _quality_at(0.6, correct=(True,) * 60 + (False,) * 40)
 
-    cost, gain = _attribute(request, candidate, reference)
+    cost, gain = _attribute(request, candidate, reference, None)
 
     assert isinstance(cost, Unavailable)
     assert isinstance(gain, Unavailable)
@@ -2010,7 +2039,7 @@ def test_attribute_resolves_a_float_twin_reference_one_cent_above_near_zero():
     reference = _quality_at(just_above, correct=(True,) * 6 + (False,) * 94)
     candidate = _quality_at(0.6, correct=(True,) * 60 + (False,) * 40)
 
-    cost, gain = _attribute(request, candidate, reference)
+    cost, gain = _attribute(request, candidate, reference, None)
 
     # Paired over the aligned booleans above: candidate is right on 0-59 and
     # wrong on 60-99; reference is right on 0-5 and wrong on 6-99. The only

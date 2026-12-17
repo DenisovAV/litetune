@@ -44,6 +44,7 @@ from typing import Any
 from litetune import (
     devices,
     envs,
+    litertlm_source,
     llm_audio,
     llm_images,
     llm_npu,
@@ -2335,6 +2336,10 @@ def run_verify(
     embedding_record = _embedding_record(request.reference)
     if embedding_record is not None:
         _scored_by_kind(run, request)
+        # An embedding convert writes no source.json: its convert.json ties the
+        # file to the checkpoint (`embedding_verify`). One that is there is read.
+        if _not_its_source(run, request, only_if_recorded=True):
+            return run.finish(Status.FAILED_HARNESS)
         return _verify_embedding(request, embedding_record, run, events)
     # -- can the rows file be written where it was asked for? -------------------
     # Before anything runs: a path that exists, or a directory that does not,
@@ -2353,6 +2358,8 @@ def run_verify(
         _scored_by_kind(run, request)
         if request.backend == "npu":
             run.record(Check.failed("request", NPU_DECISION_REFUSAL))
+            return run.finish(Status.FAILED_HARNESS)
+        if _not_its_source(run, request, only_if_recorded=False):
             return run.finish(Status.FAILED_HARNESS)
         return _verify_decision(request, decision_record, unreadable, run, events)
     # -- a threshold no run against this reference can apply ---------------------
@@ -3481,6 +3488,9 @@ def run_verify(
         ),
     }
     _emit_metrics(events, candidate_metrics, reference_metrics)
+    # Before the constrained run too, which reports a cost of its own against
+    # the same reference.
+    twin = _twin(run, request)
     if contract is not None:
         # Before the rows file, which carries each constrained reply beside the
         # unconstrained one.
@@ -3496,6 +3506,12 @@ def run_verify(
             request.thresholds,
             events,
         )
+        unattributed = _constrained_unattributed(request, twin)
+        if unattributed is not None and "conversion_cost" in outcome.record:
+            # The constrained difference is against the same reference, and it is
+            # no more a conversion cost than the unconstrained one (`_attribute`).
+            outcome.record["conversion_cost"] = Unavailable(unattributed).as_dict()
+            outcome = replace(outcome, cost=None)
         run.manifest["structured_output"]["constrained"] = outcome.record
         if outcome.held is not None:
             unconstrained_rows = rows_for
@@ -3534,7 +3550,7 @@ def run_verify(
             "candidate's absolute quality"
         )
 
-    cost, gain = _attribute(request, candidate_metrics, reference_metrics)
+    cost, gain = _attribute(request, candidate_metrics, reference_metrics, twin)
     run.manifest["attribution"] = {
         "conversion_cost": cost.as_dict(),
         "training_gain": gain.as_dict(),
@@ -3848,18 +3864,89 @@ def _unattributable(reason: str) -> dict[str, Any]:
     }
 
 
+def _twin(run: _Run, request: VerifyRequest) -> litertlm_source.TwinCheck | None:
+    """Whether a `float_twin` reference is the checkpoint the candidate was converted from,
+    recorded under the manifest's `reference`; None for any other role, and with `--lora-file`.
+
+    A candidate with no record of its source is measured as before, with a limitation that
+    says the relation was taken from the role and not checked. With `--lora-file` the
+    candidate is the base and the adapter together, and the base's `source.json` names the
+    checkpoint the base was converted from, never the tuned one the adapter's twin is; the
+    record does not describe that pair, so it is not read.
+    """
+    if request.reference_role is not ReferenceRole.FLOAT_TWIN or request.lora_file is not None:
+        return None
+    sha = _mapping_of(run.manifest.get("model")).get("sha256")
+    twin = litertlm_source.twin_check(
+        Path(request.model), sha if isinstance(sha, str) else None, request.reference
+    )
+    run.manifest["reference"]["twin"] = twin.as_dict()
+    if twin.relation is litertlm_source.Relation.UNRECORDED:
+        run.limitation(f"the reference was not shown to be the candidate's source: {twin.detail}")
+    return twin
+
+
+SOURCE_CHECK = "candidate's source"
+
+
+def _not_its_source(run: _Run, request: VerifyRequest, *, only_if_recorded: bool) -> bool:
+    """For the decision and embedding routes, which compare against the reference before
+    anything is attributed: whether the candidate's `source.json` shows the reference is not
+    its source, or is there and cannot be read. Then the run is refused, recorded as a failed
+    check, because those routes gate on agreement with that reference, and an agreement with
+    another checkpoint says nothing about the conversion.
+
+    `only_if_recorded`: the twin check runs only when a `source.json` is beside the file (the
+    embedding route, whose converts write none)."""
+    if only_if_recorded and not os.path.lexists(
+        _resolved(Path(request.model)).parent / litertlm_source.NAME
+    ):
+        return False
+    twin = _twin(run, request)
+    if twin is None or twin.relation is not litertlm_source.Relation.NOT_SHOWN:
+        return False
+    run.record(Check.failed(SOURCE_CHECK, _not_twin(twin)))
+    return True
+
+
+def _resolved(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return path
+
+
+def _not_twin(twin: litertlm_source.TwinCheck) -> str:
+    return (
+        f"the reference is not shown to be the checkpoint the candidate was converted from: "
+        f"{twin.detail}. The difference between them is not a conversion cost"
+    )
+
+
+def _mapping_of(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
 def _attribute(
     request: VerifyRequest,
     candidate: QualityMetrics,
     reference: QualityMetrics,
+    twin: litertlm_source.TwinCheck | None,
 ) -> tuple[Difference | Unavailable, Difference | Unavailable]:
     """Split the observed difference into what conversion cost and what training gained.
 
     Standalone `verify` has two measurement points, not three, so exactly one of
     these can ever be a number. Deriving the other from the points that exist is
     the mistake this returns `Unavailable` to avoid.
+
+    `twin` is `_twin`'s finding. A reference the candidate's record shows is not its source
+    leaves the difference unattributed: it measures what training changed as well as what
+    conversion did (audit 2026-12-17 #4).
     """
     if request.reference_role is ReferenceRole.FLOAT_TWIN:
+        if twin is not None and twin.relation is litertlm_source.Relation.NOT_SHOWN:
+            not_twin = _not_twin(twin)
+            return Unavailable(not_twin), Unavailable(not_twin)
         if reference.exact_match.value <= NEAR_ZERO:
             # A conversion cost is how far the converted model fell below its own
             # float twin, and nothing falls below a baseline already on the floor.
@@ -3888,6 +3975,18 @@ def _attribute(
         return cost, gain
 
     return Unavailable(CONFOUNDED), Unavailable(CONFOUNDED)
+
+
+def _constrained_unattributed(
+    request: VerifyRequest, twin: litertlm_source.TwinCheck | None
+) -> str | None:
+    """Why the constrained run's difference against the reference is not a conversion cost,
+    for the reasons `_attribute` gives for the unconstrained one; None when it is one."""
+    if request.reference_role is not ReferenceRole.FLOAT_TWIN:
+        return CONFOUNDED
+    if twin is not None and twin.relation is litertlm_source.Relation.NOT_SHOWN:
+        return _not_twin(twin)
+    return None
 
 
 def _emit_metrics(
@@ -3942,7 +4041,11 @@ def _gate(run: _Run, request: VerifyRequest, cost: Difference | Unavailable) -> 
 
     threshold = request.max_conversion_cost
     low, high = cost.value - cost.ci95, cost.value + cost.ci95
-    observed = {"threshold": threshold, "value": cost.value, "ci95": cost.ci95}
+    observed: dict[str, Any] = {"threshold": threshold, "value": cost.value, "ci95": cost.ci95}
+    if cost.ci95_rule is not None:
+        # Which rule gave the width: McNemar's, or the rule of three when no pair,
+        # or one or two, were discordant (`metrics.paired_difference`).
+        observed["ci95_rule"] = cost.ci95_rule
     name = "conversion cost within threshold"
     # The comparison is between the *interval* and the threshold, not between
     # the interval's width and the threshold. Those differ, and the difference

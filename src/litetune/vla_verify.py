@@ -2981,12 +2981,10 @@ def gate(cost: Difference, threshold: float | None) -> tuple[Status, Check | Non
     `verify._gate` does for a measured cost. Returns the status, the check (None without a
     threshold) and the manifest's gate entry.
 
-    With no discordant episode `metrics.paired_difference` gives 0 ± 0, and a zero-width interval
-    would pass `--max-conversion-cost 0` on 400 episodes as if they proved no cost at all. Here
-    the half-width is then the rule of three instead, 3/n: the 95 % upper bound on the share of
-    discordant pairs when none of n was seen (Hanley and Lippman-Hand, JAMA 1983), which bounds
-    the difference. Only the gate reads it; the reported success drop stays the shared one,
-    which the LLM, decision and embedding paths also use.
+    With no discordant episode the interval is not zero-wide, so 400 agreeing episodes do not
+    pass `--max-conversion-cost 0` as if they proved no cost at all: `metrics.paired_difference`
+    never gives a half-width below the rule of three, 3/n, which this gate once applied on its
+    own and the LLM, decision and embedding paths now share.
     """
     if threshold is None:
         return (
@@ -2995,12 +2993,10 @@ def gate(cost: Difference, threshold: float | None) -> tuple[Status, Check | Non
             {"name": "conversion_cost", "outcome": Outcome.UNCHECKED.value, "detail": NO_THRESHOLD},
         )
     half = cost.ci95
-    if cost.discordant == 0 and cost.n_a:
-        half = 3 / cost.n_a
     low, high = cost.value - half, cost.value + half
     observed: dict[str, Any] = {"threshold": threshold, "value": cost.value, "ci95": half}
-    if half != cost.ci95:
-        observed["ci95_rule"] = "rule of three: no discordant episode, 3/n"
+    if cost.ci95_rule is not None:
+        observed["ci95_rule"] = cost.ci95_rule
     shown = f"success drop {cost.value:+.4f} ±{half:.4f}"
     if low > threshold:
         status, check = (

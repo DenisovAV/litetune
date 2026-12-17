@@ -1227,6 +1227,13 @@ def _write_split(path: Path, decision: Decision, per_label: int, stem: str = "me
     return path
 
 
+# 300 held-out rows: with no discordant row the paired interval is ±3/n (the rule of three,
+# `metrics.paired_difference`), and n = 300 is the smallest at which it clears the default
+# threshold of 0.01. Fewer agreeing rows do not show a cost that small.
+HELDOUT_PER_LABEL = 100
+HELDOUT_ROWS = HELDOUT_PER_LABEL * 3
+
+
 @dataclass
 class Setup:
     model: Path
@@ -1239,6 +1246,7 @@ def _setup(
     tmp_path: Path,
     *,
     train_per_label: int = 12,
+    heldout_per_label: int = HELDOUT_PER_LABEL,
     record: dict[str, Any] | None = None,
     bind_train: bool = False,
 ) -> Setup:
@@ -1246,7 +1254,7 @@ def _setup(
     split = tmp_path / "split"
     split.mkdir()
     train = _write_split(split / "train.jsonl", decision, train_per_label)
-    heldout = _write_split(split / "heldout.jsonl", decision, 6, stem="held")
+    heldout = _write_split(split / "heldout.jsonl", decision, heldout_per_label, stem="held")
     reference = tmp_path / "tuned" / "model"
     reference.mkdir(parents=True)
     (reference / "model.safetensors").write_bytes(b"tuned weights")
@@ -1256,7 +1264,7 @@ def _setup(
         "prompt_name": PROMPT_NAME,
         "prefix": DECIDER_PREFIX,
         "labels": tuple(sorted(OPTIONS)),
-        "rows": {"train": train_per_label * 3, "heldout": 18},
+        "rows": {"train": train_per_label * 3, "heldout": heldout_per_label * 3},
         "steps_done": 10,
         "steps_planned": 10,
         "seconds": 1.0,
@@ -1303,7 +1311,7 @@ def test_a_faithful_file_passes_and_the_manifest_says_what_was_measured(fake, tm
     gate_entry = m["gates"][0]
     assert gate_entry["outcome"] == "passed"
     assert gate_entry["threshold"] == DEFAULT_MAX_CONVERSION_COST
-    assert m["data"]["train"]["rows"] == 36 and m["data"]["heldout"]["rows"] == 18
+    assert m["data"]["train"]["rows"] == 36 and m["data"]["heldout"]["rows"] == HELDOUT_ROWS
     notes = " ".join(m["limitations"])
     assert "CPU backend" in notes and "GPU" in notes
     assert "not the application's own build of the runtime on a device's CPU" in notes
@@ -1342,7 +1350,7 @@ def test_the_reference_side_embeds_with_the_reference_checkpoint(fake, tmp_path)
 
 
 def test_both_sides_embed_the_states_train_then_heldout(fake, tmp_path):
-    _verify(_setup(tmp_path))
+    _verify(_setup(tmp_path, heldout_per_label=6))
     expected = [f"message {i} about {o}" for i in range(12) for o in OPTIONS] + [
         f"held {i} about {o}" for i in range(6) for o in OPTIONS
     ]
@@ -1389,7 +1397,16 @@ def test_an_explicit_threshold_is_used(fake, tmp_path):
 def test_a_large_cost_on_few_rows_against_a_loose_threshold_is_inconclusive(fake, tmp_path):
     # 18 held-out rows cannot place a cost near 0.67 on either side of 0.9.
     fake.candidate = "random"
-    assert _verify(_setup(tmp_path), max_conversion_cost=0.9).status is Status.INCONCLUSIVE
+    small = _setup(tmp_path, heldout_per_label=6)
+    assert _verify(small, max_conversion_cost=0.9).status is Status.INCONCLUSIVE
+
+
+def test_eighteen_agreeing_rows_do_not_pass_the_default_threshold(fake, tmp_path):
+    # Audit 2026-12-17 #3: 0 discordant of 18 read as 0 ±0 and passed 0.01. It is ±3/18.
+    result = _verify(_setup(tmp_path, heldout_per_label=6))
+    assert result.status is Status.INCONCLUSIVE
+    gate = next(c for c in result.manifest["checks"] if c["name"] == GATE_CHECK)
+    assert all(d["ci95"] == pytest.approx(3 / 18) for d in gate["observed"]["draws"])
 
 
 _UNSET: Any = object()
@@ -1673,7 +1690,7 @@ def test_unusable_vectors_on_a_side_are_a_harness_failure_of_that_side(fake, tmp
 
 def test_a_side_reporting_another_count_of_vectors_is_refused(fake, tmp_path):
     fake.rows_off = {"candidate"}
-    result = _verify(_setup(tmp_path))
+    result = _verify(_setup(tmp_path, heldout_per_label=6))
     assert result.status is Status.FAILED_HARNESS
     failed = [c for c in result.manifest["checks"] if c["outcome"] == "failed"]
     assert failed[0]["name"] == CANDIDATE_CHECK
@@ -1689,7 +1706,7 @@ def test_a_side_that_writes_no_vectors_file_is_refused_and_said(fake, tmp_path):
 
 def test_reference_rows_over_max_seq_length_are_refused(fake, tmp_path):
     fake.over_max_seq_length = 3
-    result = _verify(_setup(tmp_path))
+    result = _verify(_setup(tmp_path, heldout_per_label=6))
     assert result.status is Status.FAILED_HARNESS
     failed = [c for c in result.manifest["checks"] if c["outcome"] == "failed"]
     assert failed[0]["name"] == REFERENCE_CHECK
@@ -2617,7 +2634,7 @@ def _image_setup(
     split = tmp_path / "split"
     split.mkdir()
     train = _write_image_split(split / "train.jsonl", decision, 12, fake, "train")
-    heldout = _write_image_split(split / "heldout.jsonl", decision, 6, fake, "held")
+    heldout = _write_image_split(split / "heldout.jsonl", decision, HELDOUT_PER_LABEL, fake, "held")
     reference = tmp_path / "tuned" / "model"
     reference.mkdir(parents=True)
     (reference / "model.safetensors").write_bytes(b"tuned image weights")
@@ -2630,7 +2647,7 @@ def _image_setup(
         "prompt_name": PROMPT_NAME,
         "prefix": IMAGE_PREFIX,
         "labels": tuple(sorted(OPTIONS)),
-        "rows": {"train": 36, "heldout": 18},
+        "rows": {"train": 36, "heldout": HELDOUT_ROWS},
         "steps_done": 10,
         "steps_planned": 10,
         "seconds": 1.0,
@@ -2916,20 +2933,25 @@ def test_an_image_checkpoint_embeds_its_images_on_both_sides_and_passes(fake, tm
     assert (embedding["modality"], embedding["vision_tokens"]) == ("image", IMAGE_TOKENS)
     assert embedding["weights"] == "int8" and embedding["processor"] == str(s.reference)
     assert embedding["vision_threads"] is None and embedding["candidate_repeated"] is False
-    assert embedding["soft_tokens"] == {"compared": 54, "unrecorded": 0, "min": 63, "max": 63}
+    assert embedding["soft_tokens"] == {
+        "compared": 36 + HELDOUT_ROWS,
+        "unrecorded": 0,
+        "min": 63,
+        "max": 63,
+    }
     assert embedding["engines_side_by_side"] is False
     engine = m["measurements"]["candidate"]["engine"]
     assert engine["ms_per_image_median"] == 1.0 and "ms_per_text_median" not in engine
     assert m["scorer"]["means"] == embedding_verify.SCORER_MEANS_IMAGES
     assert m["gates"][0]["outcome"] == "passed"
-    assert _checks(m)[ROWS_CHECK]["detail"] == "36 training and 18 held-out images"
+    assert _checks(m)[ROWS_CHECK]["detail"] == f"36 training and {HELDOUT_ROWS} held-out images"
     notes = " ".join(m["limitations"])
     assert "each image given as its bytes (litert_lm.Content.ImageBytes)" in notes
     assert "at a budget of at most 70 vision tokens per image" in notes
     assert "the vision encoder was given the CPU backend" in notes
     assert "Nothing litetune reads shows which device" in notes
     assert "through transformers" in notes and "at most 70 soft tokens" in notes
-    assert "of each of 54 pictures the soft tokens `tune` recorded" in notes
+    assert f"of each of {36 + HELDOUT_ROWS} pictures the soft tokens `tune` recorded" in notes
     assert "image path calibrates the same way was not checked" in notes
     assert "as text, beside image examples" in notes
     assert "sentence-transformers" not in notes
@@ -2992,8 +3014,14 @@ def test_verify_reads_the_split_prepare_wrote(fake, tmp_path):
     record["soft_tokens"] = dict.fromkeys(pictures, 63)
     record["rows"] = {"train": prepared.train.n, "heldout": prepared.heldout.n}
     (s.reference / "litetune.json").write_text(json.dumps(record), encoding="utf-8")
+    # A threshold the rule of three clears on prepare's dozen held-out pictures (3/n).
     result = run_verify(
-        VerifyRequest(model=s.model, reference=str(s.reference), data=prepared.heldout.path)
+        VerifyRequest(
+            model=s.model,
+            reference=str(s.reference),
+            data=prepared.heldout.path,
+            max_conversion_cost=0.5,
+        )
     )
     assert result.status is Status.PASSED, result.manifest["checks"]
     paths = _image_paths(prepared.train.path) + _image_paths(prepared.heldout.path)
@@ -3033,7 +3061,7 @@ def test_pictures_tune_did_not_record_are_counted_and_said(fake, tmp_path):
     (s.reference / "litetune.json").write_text(json.dumps(record), encoding="utf-8")
     m = _verify(s).manifest
     assert m["embedding"]["soft_tokens"]["unrecorded"] == 4
-    assert m["embedding"]["soft_tokens"]["compared"] == 50
+    assert m["embedding"]["soft_tokens"]["compared"] == 36 + HELDOUT_ROWS - 4
     assert any(
         t.startswith("4 of the pictures here were not in the splits") for t in m["limitations"]
     )
@@ -4880,3 +4908,30 @@ def test_a_refused_scorer_on_an_embedding_run_stays_on_record(fake, tmp_path):
     assert result.status is Status.FAILED_HARNESS
     scorer = result.manifest["scorer"]
     assert (scorer["chosen_by"], scorer["asked"]) == (BY_KIND, "tool-call")
+
+
+def test_an_embedding_file_with_a_source_record_naming_another_checkpoint_is_refused(
+    fake, tmp_path
+):
+    """Codex 2026-12-17: the embedding route returned before the twin check. Embedding converts
+    write no source.json (their convert.json ties the file); one that is there is read."""
+    from litetune import litertlm_source
+
+    s = _setup(tmp_path, heldout_per_label=6)
+    litertlm_source.write(
+        s.model,
+        hashlib.sha256(s.model.read_bytes()).hexdigest(),
+        litertlm_source.describe("org/another-checkpoint"),
+    )
+
+    result = _verify(s)
+
+    assert result.status is Status.FAILED_HARNESS
+    assert result.manifest["reference"]["twin"]["relation"] == "not_shown"
+
+
+def test_an_embedding_file_without_a_source_record_says_nothing_of_one(fake, tmp_path):
+    result = _verify(_setup(tmp_path))
+    assert result.status is Status.PASSED
+    assert "twin" not in result.manifest["reference"]
+    assert not any("candidate's source" in t for t in result.manifest["limitations"])

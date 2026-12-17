@@ -33,18 +33,20 @@ needs at the point they find out something is wrong.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
 import shutil
+import stat
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from litetune import envs, jsonfile, structured, wheels
+from litetune import envs, jsonfile, owned_write, structured, wheels
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.decision_section import (
     SECTION_NAME,
@@ -622,17 +624,22 @@ def _replace_directory(source: Path, destination: Path, what: str) -> Path:
     # The pid in the names is not decoration: a fixed staging path is shared
     # state, and a second writer starting mid-copy would remove the first one's
     # tree.
+    # Folders of this run's own (`mkdtemp`), so nothing another run or a user left at a
+    # fixed scratch name is cleared or written through.
     parent = destination.parent
-    staging = parent / f".{destination.name}.incoming.{os.getpid()}"
-    previous = parent / f".{destination.name}.previous.{os.getpid()}"
+    incoming = Path(tempfile.mkdtemp(prefix=f".{destination.name}.incoming.", dir=parent))
+    aside = Path(tempfile.mkdtemp(prefix=f".{destination.name}.previous.", dir=parent))
+    staging = incoming / "tree"
+    previous = aside / "tree"
     try:
-        # Both scratch paths, not just one: a `previous` left by an earlier run
-        # -- same process, or a reused pid -- makes the rename below fail with
-        # "Directory not empty" two runs after the event that caused it, naming
-        # an internal path and nothing actionable.
-        _clear(staging)
-        _clear(previous)
         shutil.copytree(source, staging)
+        _expect(
+            {
+                destination / path.relative_to(staging): path
+                for path in staging.rglob("*")
+                if path.is_file()
+            }
+        )
         moved_aside = False
         if destination.exists():
             destination.rename(previous)
@@ -659,12 +666,15 @@ def _replace_directory(source: Path, destination: Path, what: str) -> Path:
         # the operator to recover by hand.
         if moved_aside:
             _clear(previous)
+        _clear(aside)
     finally:
-        _clear(staging)
+        _clear(incoming)
     return destination
 
 
-def _copy_model(source: Path, output_dir: Path) -> Path:
+def _copy_model(
+    source: Path, output_dir: Path, prepare: Callable[[Path], None] | None = None
+) -> Path:
     """Copy the artifact in, whether it is one `.litertlm` file or a checkpoint.
 
     The bundle owns its copy. A bundle that points at a path outside itself is
@@ -672,9 +682,7 @@ def _copy_model(source: Path, output_dir: Path) -> Path:
     is the location-versus-content confusion `storage.py` exists to prevent.
     """
     if source.is_dir():
-        destination = _replace_directory(source, output_dir / MODEL_DIR_NAME, "model")
-        _clear_previous_model(output_dir, keep=destination)
-        return destination
+        return _replace_directory(source, output_dir / MODEL_DIR_NAME, "model")
     # A single-file artifact keeps its own name, so rebuilding a bundle with a
     # differently-named model left the previous one beside the new one -- in the
     # directory, absent from `report.json`'s member list. The directory branch
@@ -684,9 +692,16 @@ def _copy_model(source: Path, output_dir: Path) -> Path:
     # Copy first, then remove: the same invariant the directory branch above
     # spells out. Removing the recorded model before the copy meant a failure
     # partway -- a full disk, a source that vanished -- left the bundle without
-    # the old artifact and without the new one.
-    _copy_member(source, destination)
-    _clear_previous_model(output_dir, keep=destination)
+    # the old artifact and without the new one. `prepare` changes the staged copy
+    # (a decision section) before it is put in place, so what is recorded as about
+    # to be there is what then is.
+
+    def write(staged: Path) -> None:
+        shutil.copyfile(source, staged)
+        if prepare is not None:
+            prepare(staged)
+
+    _replace_member(destination, write)
     return destination
 
 
@@ -698,7 +713,9 @@ def _replace_member(destination: Path, write: Any) -> None:
     `os.replace` swaps the directory entry and leaves whatever it pointed at
     alone. `write` fills the new file, created fresh beside the destination.
     """
-    handle, staging = tempfile.mkstemp(dir=destination.parent, prefix=f".{destination.name}.")
+    handle, staging = tempfile.mkstemp(
+        dir=destination.parent, prefix=f".{destination.name}.", suffix=destination.suffix
+    )
     os.close(handle)
     try:
         write(Path(staging))
@@ -707,6 +724,7 @@ def _replace_member(destination: Path, write: Any) -> None:
         mask = os.umask(0)
         os.umask(mask)
         os.chmod(staging, 0o666 & ~mask)
+        _expect({destination: Path(staging)})
         os.replace(staging, destination)
     except BaseException:
         Path(staging).unlink(missing_ok=True)
@@ -730,76 +748,185 @@ def _copy_member(source: Path, destination: Path) -> None:
     _replace_member(destination, lambda staging: shutil.copyfile(source, staging))
 
 
-def _clear_previous_model(output_dir: Path, keep: Path) -> None:
-    """Remove whatever the last build recorded as its model, except `keep`.
+# ---------------------------------------------------------------------------
+# What in --output-dir is the bundle's own
+# ---------------------------------------------------------------------------
 
-    Both shapes, not one. "Replace, never merge" held for file->file only: a
-    directory rebuilt as a file left the old `model/` behind, and a file
-    rebuilt as a directory left the old `.litertlm` beside it -- present in the
-    bundle, absent from `report.json`'s member list, in the module whose thesis
-    is that its members travel together and are identified by content.
+# The record of every file the last bundle in a folder wrote, with its sha256, and of the
+# files a bundle was putting in place when it stopped (`owned_write.OwnedRecord`). The
+# manifest shape `prepare` and `tune` keep; a later change gives the three one implementation.
+OWNED_MARKER = ".litetune-bundle-run"
 
-    Top-level names, because a directory member is recorded as `model/<file>`
-    and clearing those one at a time would leave an empty `model/`.
-    """
-    root = output_dir.resolve()
-    kept = keep.resolve()
-    for recorded in _previously_recorded_model(output_dir):
-        top = recorded
-        while top.parent != root:
-            top = top.parent
-        if top != kept:
-            _clear(top)
+# The record of the build under way, for the functions that put a member in place: each
+# records its new digest as pending first (`_expect`).
+_LEDGER: contextvars.ContextVar[tuple[owned_write.OwnedRecord, Path] | None] = (
+    contextvars.ContextVar("bundle_ledger", default=None)
+)
 
 
-def _previously_recorded_model(output_dir: Path) -> list[Path]:
-    """The model member the last build in this directory wrote, if any.
+def _expect(files: Mapping[Path, Path]) -> None:
+    """Record each staged file's digest as pending for the destination it is about to
+    replace, when a build is recording (`_LEDGER`)."""
+    active = _LEDGER.get()
+    if active is None:
+        return
+    ledger, root = active
+    ledger.expect(
+        {
+            destination.absolute().relative_to(root.absolute()).as_posix(): (
+                owned_write.sha256_hex(staged)
+            )
+            for destination, staged in files.items()
+        }
+    )
 
-    Read from the bundle's own report rather than guessed from the extension: a
-    bundle names its members, and a rebuild that removed files by pattern would
-    be deleting things it had not established were its own.
 
-    But a report on disk is the *least* trustworthy input in this module -- this
-    function did not write it, and `report.json` is not an exotic filename to
-    find in a directory someone points `--output-dir` at. The first version
-    joined member names to `output_dir` and deleted the result, so `../x` left
-    the bundle entirely and took a file litetune had never written. Every path
-    is therefore resolved and required to be inside the directory, exactly as
-    `_copy_model` requires of `--model`.
-    """
-    report = output_dir / REPORT_NAME
-    if not report.is_file():
-        return []
+def _lstat_mode(path: Path) -> int | None:
     try:
-        recorded = json.loads(report.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        # Not "no previous model": that is the stale-artifact bug this exists to
-        # fix, returning silently. Say what could not be read.
-        logger.warning(
-            "could not read %s to find the previous model (%s); a stale artifact may remain",
-            report,
-            exc,
-        )
-        return []
-    members = recorded.get("members")
-    if not isinstance(members, list):
-        return []
+        return path.lstat().st_mode
+    except FileNotFoundError:
+        return None
 
-    root = output_dir.resolve()
-    own = {CONTRACT_NAME, MANIFEST_NAME, REPORT_NAME, DECLARATIONS_NAME}
-    inside: list[Path] = []
-    for member in members:
-        if not isinstance(member, dict):
+
+def _planned_names(request: BundleRequest) -> list[str]:
+    """Every name, relative to --output-dir, this bundle writes."""
+    names = [CONTRACT_NAME, MANIFEST_NAME, REPORT_NAME]
+    if request.declarations is not None:
+        names.append(DECLARATIONS_NAME)
+    for source, folder in ((request.model, MODEL_DIR_NAME), (request.adapter, ADAPTER_DIR_NAME)):
+        if source is None or not source.exists():
             continue
-        name = member.get("name")
-        if not isinstance(name, str) or name in own:
+        if source.is_dir():
+            names += [
+                f"{folder}/{path.relative_to(source).as_posix()}"
+                for path in sorted(source.rglob("*"))
+                if path.is_file()
+            ]
+        else:
+            names.append(source.name)
+    return names
+
+
+def _foreign(output_dir: Path, ledger: owned_write.OwnedRecord, names: list[str]) -> list[str]:
+    """Each name among `names` and the record's at which something not this bundle's is found,
+    with what it is (`OwnedRecord.owns`). A folder the bundle replaces whole (`model/`,
+    `adapter/`) must hold nothing else, since replacing it removes what it holds."""
+    found: list[str] = []
+    for name in sorted(set(names) | ledger.names):
+        parts = name.split("/")
+        blocked = False
+        for depth in range(1, len(parts)):
+            ancestor = "/".join(parts[:depth])
+            mode = _lstat_mode(output_dir / ancestor)
+            if mode is None or stat.S_ISDIR(mode):
+                continue
+            if not ledger.owns(ancestor):
+                found.append(f"{ancestor} ({'a link' if stat.S_ISLNK(mode) else 'not a folder'})")
+            blocked = True
+            break
+        if blocked:
             continue
-        candidate = (output_dir / name).resolve()
-        if root not in candidate.parents:
-            logger.warning("%s names a member outside the bundle (%s); ignoring it", report, name)
+        mode = _lstat_mode(output_dir / name)
+        if mode is None or ledger.owns(name):
             continue
-        inside.append(candidate)
+        what = (
+            "a link"
+            if stat.S_ISLNK(mode)
+            else "a folder"
+            if stat.S_ISDIR(mode)
+            else "not one this bundle recorded"
+            if name not in ledger.names
+            else "changed since this bundle wrote it"
+        )
+        found.append(f"{name} ({what})")
+    for folder in (MODEL_DIR_NAME, ADAPTER_DIR_NAME):
+        root = output_dir / folder
+        mode = _lstat_mode(root)
+        if mode is None or not stat.S_ISDIR(mode):
+            continue
+        for path in sorted(root.rglob("*")):
+            name = path.relative_to(output_dir).as_posix()
+            kind = _lstat_mode(path)
+            if kind is not None and stat.S_ISDIR(kind):
+                continue
+            if not ledger.owns(name):
+                found.append(f"{name} ({'a link' if path.is_symlink() else 'not this bundle'})")
+    return sorted(set(found))
+
+
+def _inputs_inside(request: BundleRequest) -> list[str]:
+    """The inputs of this build that lie in --output-dir: the model, the adapter or the
+    declarations. A rebuild there replaces or removes the bundle's own files, and one of them
+    may be the very input it is reading."""
+    root = request.output_dir.resolve()
+    inside = []
+    for flag, source in (
+        ("--model", request.model),
+        ("--adapter", request.adapter),
+        ("--declarations", request.declarations),
+    ):
+        if source is None:
+            continue
+        resolved = source.resolve()
+        if resolved == root or root in resolved.parents:
+            inside.append(f"{flag} {source}")
     return inside
+
+
+def _claim_output(request: BundleRequest) -> owned_write.OwnedRecord:
+    """The previous bundle's record in --output-dir, after refusing a folder in which this one
+    would replace or remove anything that is not its own, or that holds one of its inputs.
+    Nothing is written before this."""
+    root = request.output_dir
+    mode = _lstat_mode(root)
+    if mode is not None and not stat.S_ISDIR(mode):
+        raise BundleError(f"{root} exists and is not a folder; name a new or existing folder")
+    inside = _inputs_inside(request)
+    if inside:
+        raise BundleError(
+            f"{', '.join(inside)} lie(s) inside --output-dir {root}, which a rebuild there could "
+            "replace or remove while reading it; bundle into another folder"
+        )
+    try:
+        ledger = owned_write.OwnedRecord(root, OWNED_MARKER)
+    except owned_write.RecordRefused as exc:
+        raise BundleError(str(exc)) from exc
+    if mode is None:
+        return ledger
+    found = _foreign(root, ledger, _planned_names(request))
+    if found:
+        more = f" and {len(found) - 5} more" if len(found) > 5 else ""
+        raise BundleError(
+            f"{root} holds {', '.join(found[:5])}{more} where this bundle would write or remove a "
+            f"file of its own, and {OWNED_MARKER} does not record them as a bundle's. Move them "
+            "away, or name another --output-dir"
+        )
+    return ledger
+
+
+def _remove_previous(
+    output_dir: Path, ledger: owned_write.OwnedRecord, kept: set[str]
+) -> list[str]:
+    """Remove the previous bundle's files this one did not write again, while each is still
+    its own (`OwnedRecord.owns`), then the folders that leaves empty. Returns what was left
+    because it no longer was."""
+    left: list[str] = []
+    for name in sorted(ledger.names - kept):
+        path = output_dir / name
+        if _lstat_mode(path) is None:
+            continue
+        if ledger.owns(name):
+            path.unlink()
+            parent = path.parent
+            while parent != output_dir and parent.is_dir() and not parent.is_symlink():
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+        else:
+            left.append(name)
+    return left
 
 
 def _directory_members(name: str, directory: Path) -> list[Member]:
@@ -897,11 +1024,27 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
     for text in request.limitations:
         result.limitation(text)
 
+    # Before anything is written: a folder holding, where this bundle writes or removes,
+    # anything its own record does not name with those bytes is refused, naming the paths.
+    ledger = _claim_output(request)
     request.output_dir.mkdir(parents=True, exist_ok=True)
+    recording = _LEDGER.set((ledger, request.output_dir))
+    try:
+        return _build(request, result, ledger, events)
+    finally:
+        _LEDGER.reset(recording)
 
+
+def _build(
+    request: BundleRequest,
+    result: BundleResult,
+    ledger: owned_write.OwnedRecord,
+    events: EventStream,
+) -> BundleResult:
     # -- the model ---------------------------------------------------------
     copied: Path | None = None
     model_check: Check
+    decided: dict[str, tuple[Check | None, Check | None]] = {}
     if not request.model.exists():
         model_check = Check.failed(
             "model included",
@@ -910,7 +1053,13 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
         )
     else:
         try:
-            copied = _copy_model(request.model, request.output_dir)
+            copied = _copy_model(
+                request.model,
+                request.output_dir,
+                prepare=_section_preparer(request, events, decided)
+                if request.decision is not None and request.model.is_file()
+                else None,
+            )
         except (OSError, shutil.Error) as exc:
             logger.exception("could not copy the model into %s", request.output_dir)
             model_check = Check.failed(
@@ -929,12 +1078,11 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
     section_check: Check | None = None
     withheld: Check | None = None
     if request.decision is not None:
-        section_check = _section_target(request, copied)
-        if section_check is None and copied is not None:
-            if request.status in SECTION_STATUSES:
-                section_check = _write_decision_section(request, copied, events)
-            else:
-                section_check, withheld = _withhold_decision_section(request, copied, events)
+        if "model" in decided:
+            # Decided on the staged copy, before it was put in place (`_section_preparer`).
+            section_check, withheld = decided["model"]
+        else:
+            section_check = _section_target(request, copied)
     if copied is not None:
         members = (
             _directory_members(MODEL_DIR_NAME, copied)
@@ -1114,6 +1262,17 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
     result.members.append(_member(MANIFEST_NAME, manifest_path))
     events.artifact(str(manifest_path), name=MANIFEST_NAME)
 
+    # The previous bundle's files this one did not write again: removed while they are its
+    # own, never by a name `report.json` gives.
+    left = _remove_previous(
+        request.output_dir, ledger, {m.name for m in result.members} | {REPORT_NAME}
+    )
+    if left:
+        result.limitation(
+            f"{', '.join(left[:5])} from the previous bundle in this folder changed since it was "
+            "written, and was left in place"
+        )
+
     report_path = request.output_dir / REPORT_NAME
     _write_member(report_path, json.dumps(_sorted_keys(result.as_dict()), indent=2, default=str))
     result.report_path = report_path
@@ -1121,6 +1280,9 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
     # result so the caller can still identify it.
     result.members.append(_member(REPORT_NAME, report_path))
     events.artifact(str(report_path), name=REPORT_NAME)
+    ledger.settle(
+        {m.name: m.content_sha256.split(":", 1)[-1] for m in result.members}, replace_all=True
+    )
 
     events.stage_finished(
         result.status.value,
@@ -1130,6 +1292,28 @@ def build_bundle(request: BundleRequest, events: EventStream | None = None) -> B
         verified=False,
     )
     return result
+
+
+def _section_preparer(
+    request: BundleRequest,
+    events: EventStream,
+    decided: dict[str, tuple[Check | None, Check | None]],
+) -> Callable[[Path], None]:
+    """What a decision model's staged copy gets before it is put in place: its section
+    written, or any earlier one taken out, by verify's status; the checks go into
+    `decided["model"]`."""
+
+    def prepare(staged: Path) -> None:
+        section_check = _section_target(request, staged)
+        withheld = None
+        if section_check is None:
+            if request.status in SECTION_STATUSES:
+                section_check = _write_decision_section(request, staged, events)
+            else:
+                section_check, withheld = _withhold_decision_section(request, staged, events)
+        decided["model"] = (section_check, withheld)
+
+    return prepare
 
 
 def _section_target(request: BundleRequest, copied: Path | None) -> Check | None:

@@ -6,6 +6,7 @@ disk, because what is under test is what travels with it.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -729,55 +730,53 @@ def test_a_rebuild_with_a_differently_named_model_leaves_no_stale_artifact(tmp_p
         )
 
     recorded = {m["name"] for m in json.loads((out / "report.json").read_text())["members"]}
-    on_disk = {p.name for p in out.iterdir()} - {"report.json"}
+    on_disk = {p.name for p in out.iterdir()} - {"report.json", ".litetune-bundle-run"}
 
     assert on_disk == recorded
     assert "model.litertlm" not in on_disk
 
 
-def test_a_recorded_member_cannot_delete_outside_the_bundle(tmp_path):
-    """`report.json` is the least trustworthy input in this module, not the most.
+def test_a_report_naming_a_member_deletes_nothing(tmp_path, request_for):
+    """Codex 2026-12-17: the cleanup removed whatever an existing `report.json` named, whole
+    top-level entry included (`notes/draft.txt` took `notes/`). A report is never trusted for
+    what to remove; only the bundle's own record is, and only for files with its bytes."""
+    out = tmp_path / "bundle"
+    (out / "notes").mkdir(parents=True)
+    (out / "notes" / "draft.txt").write_text("mine", encoding="utf-8")
+    victim = tmp_path / "victim.txt"
+    victim.write_text("important", encoding="utf-8")
+    (out / "report.json").write_text(
+        json.dumps({"members": [{"name": "../victim.txt"}, {"name": "notes/draft.txt"}]}),
+        encoding="utf-8",
+    )
 
-    The stale-artifact fix built paths by joining names read out of a report on
-    disk and handed them to `_clear`. Nothing resolved them, so `../victim.txt`
-    escaped `--output-dir` — and litetune deleted a file it had never written,
-    then exited with its documented status. `_copy_model` sixty lines above
-    refuses an overlapping `--model` for exactly this reason.
-    """
-    from litetune.bundle import _previously_recorded_model
+    with pytest.raises(BundleError, match="report.json"):
+        build_bundle(request_for(output_dir=out))
 
+    assert victim.read_text(encoding="utf-8") == "important"
+    assert (out / "notes" / "draft.txt").read_text(encoding="utf-8") == "mine"
+
+
+def test_a_record_that_is_not_one_is_refused(tmp_path, request_for):
+    out = tmp_path / "bundle"
+    out.mkdir()
+    (out / ".litetune-bundle-run").write_text("{not json", encoding="utf-8")
+
+    with pytest.raises(BundleError, match="cannot be read as a record"):
+        build_bundle(request_for(output_dir=out))
+
+
+def test_a_record_pointing_outside_the_folder_is_refused(tmp_path, request_for):
     out = tmp_path / "bundle"
     out.mkdir()
     victim = tmp_path / "victim.txt"
     victim.write_text("important", encoding="utf-8")
-    (out / "report.json").write_text(
-        json.dumps({"members": [{"name": "../victim.txt"}, {"name": "model.litertlm"}]}),
-        encoding="utf-8",
-    )
+    record = {"schema": "litetune.owned-folder/1", "files": {"../victim.txt": "0" * 64}}
+    (out / ".litetune-bundle-run").write_text(json.dumps(record), encoding="utf-8")
 
-    recorded = _previously_recorded_model(out)
-
-    assert all(out.resolve() in p.resolve().parents for p in recorded)
-    assert victim.exists()
-
-
-def test_an_unreadable_report_is_not_silently_read_as_no_previous_model(tmp_path, caplog):
-    """The fallback said "no previous model" for a report it could not parse.
-
-    That is the stale-artifact bug the function exists to fix, returning with no
-    record — in the module whose `_clear` docstring had just named a silent
-    swallow as the one place this package did that.
-    """
-    from litetune.bundle import _previously_recorded_model
-
-    out = tmp_path / "bundle"
-    out.mkdir()
-    (out / "report.json").write_text("{not json", encoding="utf-8")
-
-    with caplog.at_level("WARNING"):
-        assert _previously_recorded_model(out) == []
-
-    assert "report.json" in caplog.text
+    with pytest.raises(BundleError, match="not a plain path"):
+        build_bundle(request_for(output_dir=out))
+    assert victim.read_text(encoding="utf-8") == "important"
 
 
 @pytest.mark.parametrize(
@@ -823,7 +822,7 @@ def test_no_rebuild_shape_leaves_a_stale_model(tmp_path, first, second):
         m["name"].split("/")[0]
         for m in json.loads((out / "report.json").read_text(encoding="utf-8"))["members"]
     }
-    on_disk = {p.name for p in out.iterdir()} - {"report.json"}
+    on_disk = {p.name for p in out.iterdir()} - {"report.json", ".litetune-bundle-run"}
 
     assert on_disk == recorded, f"{first}->{second} left {sorted(on_disk - recorded)}"
 
@@ -928,7 +927,7 @@ def test_a_rebuild_without_an_adapter_removes_the_previous_one(tmp_path):
             m["name"].split("/")[0]
             for m in json.loads((out / "report.json").read_text(encoding="utf-8"))["members"]
         }
-        on_disk = {p.name for p in out.iterdir()} - {"report.json"}
+        on_disk = {p.name for p in out.iterdir()} - {"report.json", ".litetune-bundle-run"}
         assert on_disk == recorded, f"stale: {sorted(on_disk - recorded)}"
         return on_disk
 
@@ -1157,7 +1156,7 @@ def test_declarations_already_inside_the_output_dir_are_refused_not_rewritten(
     tmp_path, request_for
 ):
     """`--declarations out/declarations.json --output-dir out` rewrote the
-    user's own file with its normalised copy."""
+    user's own file with its normalised copy. Refused before anything is written."""
     out = tmp_path / "bundle"
     out.mkdir(exist_ok=True)
     source = _unsorted_declarations(tmp_path)
@@ -1165,15 +1164,14 @@ def test_declarations_already_inside_the_output_dir_are_refused_not_rewritten(
     inside.write_bytes(source.read_bytes())
     before = inside.read_bytes()
 
-    result = build_bundle(
-        request_for(
-            declarations=inside,
-            output_dir=out,
-            contract=a_contract(prompt_mode=PromptMode.RUNTIME_RENDERED),
+    with pytest.raises(BundleError, match="declarations.json"):
+        build_bundle(
+            request_for(
+                declarations=inside,
+                output_dir=out,
+                contract=a_contract(prompt_mode=PromptMode.RUNTIME_RENDERED),
+            )
         )
-    )
-
-    assert check_named(result, "declarations included").outcome is Outcome.FAILED
     assert inside.read_bytes() == before
 
 
@@ -1217,9 +1215,7 @@ def test_refused_declarations_give_the_contract_no_digest(tmp_path, request_for)
 
 
 def test_the_same_file_under_another_spelling_is_refused_not_rewritten(tmp_path, request_for):
-    """Found in review: the guard compared resolved paths, so on a
-    case-insensitive filesystem `out/Declarations.json` passed and was rewritten,
-    and so was a hard link to the user's file."""
+    """Found in review: a hard link to the user's file in --output-dir was rewritten."""
     out = tmp_path / "bundle"
     out.mkdir(exist_ok=True)
     source = _unsorted_declarations(tmp_path)
@@ -1227,15 +1223,14 @@ def test_the_same_file_under_another_spelling_is_refused_not_rewritten(tmp_path,
     os.link(source, linked)
     before = source.read_bytes()
 
-    result = build_bundle(
-        request_for(
-            declarations=source,
-            output_dir=out,
-            contract=a_contract(prompt_mode=PromptMode.RUNTIME_RENDERED),
+    with pytest.raises(BundleError, match="declarations.json"):
+        build_bundle(
+            request_for(
+                declarations=source,
+                output_dir=out,
+                contract=a_contract(prompt_mode=PromptMode.RUNTIME_RENDERED),
+            )
         )
-    )
-
-    assert check_named(result, "declarations included").outcome is Outcome.FAILED
     assert source.read_bytes() == before
 
 
@@ -1289,28 +1284,27 @@ def test_a_prerendered_bundle_compares_bytes_even_where_they_are_the_lists_text(
 
 
 @pytest.mark.parametrize("prompt_mode", list(PromptMode))
-def test_a_link_where_the_declarations_go_is_replaced_not_written_through(
+def test_a_link_where_the_declarations_go_is_refused_not_written_through(
     tmp_path, request_for, prompt_mode
 ):
     """Found in review: a link at `out/declarations.json` was followed, and the
-    bundle wrote outside --output-dir."""
+    bundle wrote outside --output-dir. Now it is refused, and left as it is."""
     out = tmp_path / "bundle"
     out.mkdir(exist_ok=True)
     elsewhere = tmp_path / "elsewhere.json"
     elsewhere.write_text("not yours", encoding="utf-8")
     (out / DECLARATIONS_NAME).symlink_to(elsewhere)
 
-    result = build_bundle(
-        request_for(
-            declarations=_unsorted_declarations(tmp_path),
-            output_dir=out,
-            contract=a_contract(prompt_mode=prompt_mode),
+    with pytest.raises(BundleError, match="a link"):
+        build_bundle(
+            request_for(
+                declarations=_unsorted_declarations(tmp_path),
+                output_dir=out,
+                contract=a_contract(prompt_mode=prompt_mode),
+            )
         )
-    )
-
-    assert check_named(result, "declarations included").outcome is Outcome.PASSED
     assert elsewhere.read_text(encoding="utf-8") == "not yours"
-    assert not (out / DECLARATIONS_NAME).is_symlink()
+    assert (out / DECLARATIONS_NAME).is_symlink()
 
 
 def test_a_directory_where_the_declarations_go_is_refused(tmp_path, request_for):
@@ -1318,17 +1312,15 @@ def test_a_directory_where_the_declarations_go_is_refused(tmp_path, request_for)
     out = tmp_path / "bundle"
     (out / DECLARATIONS_NAME).mkdir(parents=True)
 
-    result = build_bundle(
-        request_for(
-            declarations=_unsorted_declarations(tmp_path),
-            output_dir=out,
-            contract=a_contract(prompt_mode=PromptMode.RUNTIME_RENDERED),
+    with pytest.raises(BundleError, match="a folder"):
+        build_bundle(
+            request_for(
+                declarations=_unsorted_declarations(tmp_path),
+                output_dir=out,
+                contract=a_contract(prompt_mode=PromptMode.RUNTIME_RENDERED),
+            )
         )
-    )
-
-    check = check_named(result, "declarations included")
-    assert check.outcome is Outcome.FAILED
-    assert "is a directory" in check.detail
+    assert (out / DECLARATIONS_NAME).is_dir()
 
 
 def test_a_prerendered_contract_names_the_bytes_it_ships(tmp_path, request_for):
@@ -1454,7 +1446,7 @@ def test_no_member_is_written_through_a_link_already_at_its_path(
 ):
     """Found in review: the contract, manifest, report and model were written
     through a link planted in --output-dir, over a file outside it -- a bundle
-    received as an archive can carry such links."""
+    received as an archive can carry such links. Refused, before anything is written."""
     out = tmp_path / "bundle"
     out.mkdir(exist_ok=True)
     elsewhere = tmp_path / "elsewhere"
@@ -1465,17 +1457,23 @@ def test_no_member_is_written_through_a_link_already_at_its_path(
     else:
         os.link(elsewhere, at)
 
-    build_bundle(request_for(output_dir=out))
+    with pytest.raises(BundleError):
+        build_bundle(request_for(output_dir=out))
 
     assert elsewhere.read_text(encoding="utf-8") == "not yours"
-    assert not at.is_symlink()
-    assert at.stat().st_mode & 0o777 == 0o666 & ~_umask()
+    assert sorted(p.name for p in out.iterdir()) == [at.name]
 
 
 def _umask() -> int:
     mask = os.umask(0)
     os.umask(mask)
     return mask
+
+
+def test_members_get_the_mode_a_plain_write_gives(tmp_path, request_for):
+    build_bundle(request_for())
+    for name in (CONTRACT_NAME, MANIFEST_NAME, REPORT_NAME):
+        assert (tmp_path / "bundle" / name).stat().st_mode & 0o777 == 0o666 & ~_umask()
 
 
 def test_a_rewritten_contract_is_the_one_reported(tmp_path, request_for):
@@ -1541,23 +1539,21 @@ def test_a_runtime_rendered_contract_that_names_the_shipped_list_is_left_alone(
     assert not any("now names that list's digest" in text for text in result.limitations)
 
 
-def test_a_link_to_a_directory_where_the_declarations_go_is_replaced(tmp_path, request_for):
-    """A link is replaced whatever it points at; only a directory itself is refused."""
+def test_a_link_to_a_directory_where_the_declarations_go_is_refused(tmp_path, request_for):
     out = tmp_path / "bundle"
     out.mkdir(exist_ok=True)
     elsewhere = tmp_path / "a-directory"
     elsewhere.mkdir()
     (out / DECLARATIONS_NAME).symlink_to(elsewhere)
 
-    result = build_bundle(
-        request_for(
-            declarations=_unsorted_declarations(tmp_path),
-            output_dir=out,
-            contract=a_contract(prompt_mode=PromptMode.RUNTIME_RENDERED),
+    with pytest.raises(BundleError, match="a link"):
+        build_bundle(
+            request_for(
+                declarations=_unsorted_declarations(tmp_path),
+                output_dir=out,
+                contract=a_contract(prompt_mode=PromptMode.RUNTIME_RENDERED),
+            )
         )
-    )
-
-    assert check_named(result, "declarations included").outcome is Outcome.PASSED
     assert elsewhere.is_dir() and not any(elsewhere.iterdir())
 
 
@@ -1613,3 +1609,222 @@ def test_versions_are_read_without_markers_and_only_where_they_apply(monkeypatch
     monkeypatch.setattr(wheels, "marker_environment", lambda host=None: asked)
 
     assert versions_from(env) == {"a": "1", "b": "2.0"}
+
+
+# ---------------------------------------------------------------------------
+# Nothing at a name the bundle writes is replaced, removed or followed unless it is the
+# bundle's own (Codex 2026-12-17)
+# ---------------------------------------------------------------------------
+
+_PLANTED = "someone's"
+
+
+def _plant(path: Path, kind: str, victim: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "file":
+        path.write_text(_PLANTED, encoding="utf-8")
+    elif kind == "folder":
+        path.mkdir()
+        (path / "inside.txt").write_text(_PLANTED, encoding="utf-8")
+    else:
+        path.symlink_to(victim, target_is_directory=victim.is_dir())
+
+
+def _untouched(path: Path, kind: str, victim: Path) -> None:
+    assert (victim / "inside.txt" if victim.is_dir() else victim).read_text(
+        encoding="utf-8"
+    ) == "keep me"
+    if kind == "file":
+        assert path.read_text(encoding="utf-8") == _PLANTED
+    elif kind == "folder":
+        assert (path / "inside.txt").read_text(encoding="utf-8") == _PLANTED
+    else:
+        assert path.is_symlink()
+
+
+@pytest.mark.parametrize("kind", ["file", "folder", "link"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        CONTRACT_NAME,
+        MANIFEST_NAME,
+        REPORT_NAME,
+        DECLARATIONS_NAME,
+        "model.litertlm",
+        "model",
+        "adapter",
+        ".litetune-bundle-run",
+    ],
+)
+def test_nothing_planted_where_the_bundle_writes_is_touched(tmp_path, request_for, name, kind):
+    victim_dir = tmp_path / "victim-dir"
+    victim_dir.mkdir()
+    (victim_dir / "inside.txt").write_text("keep me", encoding="utf-8")
+    victim_file = tmp_path / "victim.txt"
+    victim_file.write_text("keep me", encoding="utf-8")
+    victim = victim_dir if name in ("model", "adapter") else victim_file
+    checkpoint = tmp_path / "ckpt"
+    checkpoint.mkdir()
+    (checkpoint / "weights.bin").write_bytes(b"w")
+    adapter = tmp_path / "lora"
+    adapter.mkdir()
+    (adapter / "adapter.bin").write_bytes(b"a")
+    overrides: dict = {}
+    if name == "model":
+        overrides["model"] = checkpoint
+    if name == "adapter":
+        overrides["adapter"] = adapter
+    out = tmp_path / "bundle"
+    _plant(out / name, kind, victim)
+
+    with pytest.raises(BundleError):
+        build_bundle(request_for(output_dir=out, **overrides))
+
+    _untouched(out / name, kind, victim)
+    assert sorted(p.name for p in out.iterdir()) == [name]
+
+
+def test_a_file_dropped_into_the_bundles_model_folder_is_not_removed(tmp_path, request_for):
+    checkpoint = tmp_path / "ckpt"
+    checkpoint.mkdir()
+    (checkpoint / "weights.bin").write_bytes(b"w")
+    out = tmp_path / "bundle"
+    build_bundle(request_for(output_dir=out, model=checkpoint))
+    (out / "model" / "notes.txt").write_text(_PLANTED, encoding="utf-8")
+
+    with pytest.raises(BundleError, match="model/notes.txt"):
+        build_bundle(request_for(output_dir=out, model=checkpoint))
+    assert (out / "model" / "notes.txt").read_text(encoding="utf-8") == _PLANTED
+
+
+def test_a_member_edited_since_the_bundle_wrote_it_is_not_replaced(tmp_path, request_for):
+    out = tmp_path / "bundle"
+    build_bundle(request_for(output_dir=out))
+    (out / CONTRACT_NAME).write_text("edited by hand", encoding="utf-8")
+
+    with pytest.raises(BundleError, match="changed since"):
+        build_bundle(request_for(output_dir=out))
+    assert (out / CONTRACT_NAME).read_text(encoding="utf-8") == "edited by hand"
+
+
+def test_a_rebuild_replaces_and_removes_only_its_own(tmp_path, request_for, model_file):
+    out = tmp_path / "bundle"
+    build_bundle(request_for(output_dir=out))
+    (out / "notes.txt").write_text(_PLANTED, encoding="utf-8")
+    renamed = tmp_path / "other" / "second.litertlm"
+    renamed.parent.mkdir()
+    renamed.write_bytes(b"\1" * 64)
+
+    build_bundle(request_for(output_dir=out, model=renamed))
+
+    assert not (out / model_file.name).exists(), "the previous model is the bundle's own"
+    assert (out / "second.litertlm").is_file()
+    assert (out / "notes.txt").read_text(encoding="utf-8") == _PLANTED, "beside it is not"
+    record = json.loads((out / ".litetune-bundle-run").read_text(encoding="utf-8"))
+    assert "notes.txt" not in record["files"] and "second.litertlm" in record["files"]
+
+
+def test_a_link_at_a_recorded_name_to_the_same_bytes_is_not_ours(tmp_path, request_for):
+    out = tmp_path / "bundle"
+    build_bundle(request_for(output_dir=out))
+    copy = tmp_path / "copy.json"
+    copy.write_bytes((out / CONTRACT_NAME).read_bytes())
+    (out / CONTRACT_NAME).unlink()
+    (out / CONTRACT_NAME).symlink_to(copy)
+
+    with pytest.raises(BundleError, match="a link"):
+        build_bundle(request_for(output_dir=out))
+    assert (out / CONTRACT_NAME).is_symlink()
+
+
+def test_a_record_of_another_schema_is_refused(tmp_path, request_for):
+    out = tmp_path / "bundle"
+    out.mkdir()
+    record = {"schema": "someone.else/1", "files": {}}
+    (out / ".litetune-bundle-run").write_text(json.dumps(record), encoding="utf-8")
+
+    with pytest.raises(BundleError, match="cannot be read as a record"):
+        build_bundle(request_for(output_dir=out))
+
+
+def test_a_previous_file_changed_after_the_check_is_left_not_removed(tmp_path):
+    from litetune.bundle import OWNED_MARKER, _remove_previous
+    from litetune.owned_write import OwnedRecord
+
+    out = tmp_path / "bundle"
+    out.mkdir()
+    (out / "old.litertlm").write_text("edited after the check", encoding="utf-8")
+    recorded = {"old.litertlm": hashlib.sha256(b"what was written").hexdigest()}
+    ledger = OwnedRecord(out, OWNED_MARKER)
+    ledger.settle(recorded, replace_all=True)
+
+    assert _remove_previous(out, ledger, set()) == ["old.litertlm"]
+    assert (out / "old.litertlm").read_text(encoding="utf-8") == "edited after the check"
+
+
+# Codex 2026-12-17: an input inside --output-dir, and a rebuild that stopped part way.
+
+
+@pytest.mark.parametrize("which", ["adapter", "declarations", "model folder", "model file"])
+def test_an_input_inside_the_output_folder_is_refused_and_kept(
+    tmp_path, request_for, model_file, which
+):
+    checkpoint = tmp_path / "ckpt"
+    checkpoint.mkdir()
+    (checkpoint / "weights.bin").write_bytes(b"w")
+    lora = tmp_path / "lora"
+    lora.mkdir()
+    (lora / "adapter.bin").write_bytes(b"a")
+    out = tmp_path / "bundle"
+    first = {"model": checkpoint} if which == "model folder" else {}
+    build_bundle(request_for(output_dir=out, adapter=lora, **first))
+    inside = {
+        "adapter": {"adapter": out / "adapter"},
+        "declarations": {"declarations": out / DECLARATIONS_NAME},
+        "model folder": {"model": out / "model"},
+        "model file": {"model": out / model_file.name},
+    }[which]
+    before = {p.relative_to(out).as_posix(): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+
+    with pytest.raises(BundleError, match="inside --output-dir"):
+        build_bundle(request_for(**{"output_dir": out, "adapter": lora, **first, **inside}))
+
+    after = {p.relative_to(out).as_posix(): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    assert after == before
+
+
+def test_a_rebuild_stopped_after_one_replacement_runs_again_in_place(
+    tmp_path, request_for, monkeypatch, model_file
+):
+    """The model is replaced with new bytes, then the run stops before the record names them."""
+    import litetune.bundle as bundle_module
+
+    out = tmp_path / "bundle"
+    build_bundle(request_for(output_dir=out, contract=a_contract(notes=("first",))))
+    model_file.write_bytes(b"\1" * 4096)
+    real = os.replace
+    calls = []
+
+    def stop_after_one(src, dst):
+        # The record's own writes go through too; members stop after the first.
+        if Path(dst).name != ".litetune-bundle-run":
+            calls.append(dst)
+            if len(calls) > 1:
+                raise OSError("power cut")
+        return real(src, dst)
+
+    monkeypatch.setattr(bundle_module.os, "replace", stop_after_one)
+    with pytest.raises(OSError, match="power cut"):
+        build_bundle(request_for(output_dir=out, contract=a_contract(notes=("second",))))
+    monkeypatch.setattr(bundle_module.os, "replace", real)
+    assert Path(calls[0]).name == model_file.name
+    assert (out / model_file.name).read_bytes() == b"\1" * 4096, "replaced, not yet recorded"
+
+    result = build_bundle(request_for(output_dir=out, contract=a_contract(notes=("second",))))
+
+    assert result.complete or result.members
+    contract = json.loads((out / CONTRACT_NAME).read_text(encoding="utf-8"))
+    assert "second" in contract["notes"]
+    assert (out / model_file.name).read_bytes() == b"\1" * 4096
+    record = json.loads((out / ".litetune-bundle-run").read_text(encoding="utf-8"))
+    assert "pending" not in record

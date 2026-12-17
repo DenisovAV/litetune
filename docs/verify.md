@@ -14,6 +14,31 @@ training gain and the conversion cost come back unavailable, because one number
 cannot separate two effects. A `--max-conversion-cost` with that role is refused
 before either model runs (exit 4): there is no cost for it to gate.
 
+`convert litertlm` writes `source.json` beside each `.litertlm`: the file's sha256 and the
+checkpoint it was converted from — a local folder by the digest of its files, a Hub id by
+name. Before `verify` calls the difference in a language model's answers (`exact-text`,
+`tool-call`, `json-schema`) a conversion cost it reads that record. A `--reference` that is
+another checkpoint, or one it cannot show is the same (a Hub id against a local folder, a folder
+retrained since), leaves the cost unavailable: the run is `unmeasured`, or `failed_harness`
+under `--max-conversion-cost`. So does a `source.json` that cannot be read or describes another
+file. A `.litertlm` with no `source.json` — from an earlier litetune, another tool, `--npu` or
+`--lora-slots` — and an ONNX folder are measured as before, and the manifest records under
+`limitations` that the reference was not shown to be their source. The finding is under
+`reference.twin` in the manifest. With `--lora-file` the record is not read: it names what the
+base was converted from, and the adapter's twin is the tuned checkpoint.
+
+A decision model's verify reads the record too, and an embedding file's when one is there
+(embedding converts write none: their convert.json ties the file to its checkpoint). On those
+paths a record that shows another checkpoint, or cannot be read, refuses the run with
+`failed_harness`, since they gate on agreement with the reference. Robot policies do not read
+it.
+
+The interval is McNemar's paired one, except that it is never narrower than 3/n: rows on which
+the two sides never disagreed bound the cost, they do not show it is zero (the rule of three),
+so 64 agreeing rows read as 0.0000 ±0.0469 and pass `--max-conversion-cost 0.05`, not
+`--max-conversion-cost 0`. It is never wider than 1. `--max-conversion-cost` takes a finite
+number.
+
 When the converted model scores worse than its float twin and the 95 % interval of
 that difference excludes zero, the summary says so on the line under the status,
 marked `⚠ conversion cost resolved: …`, with the metric, the value, the interval and

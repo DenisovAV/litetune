@@ -8,6 +8,7 @@ drives it, with only the model faked.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
@@ -597,6 +598,83 @@ def test_a_resolved_constrained_cost_is_said_loudly_and_changes_no_status(
     assert manifest["status"] == "passed"
 
 
+def test_a_constrained_difference_against_a_reference_not_shown_to_be_the_source_is_no_cost(
+    tmp_path, capsys, write_split, backends
+):
+    """Codex 2026-12-17: the constrained run called its difference a conversion cost before
+    the twin check, so a reference that is not the candidate's source got one anyway."""
+    import hashlib
+
+    from litetune import litertlm_source
+    from litetune.metrics import COST_RESOLVED
+
+    model = tmp_path / "model.litertlm"
+    model.write_bytes(b"converted from another checkpoint")
+    litertlm_source.write(
+        model, hashlib.sha256(model.read_bytes()).hexdigest(), litertlm_source.describe("org/base")
+    )
+    rows = [row(i) for i in range(40)]
+    right = _answers(rows)
+    held = tuple(
+        ['{"name": "N' + str(i) + '", "kind": "pet"}' for i in range(10)] + list(right[10:])
+    )
+    candidate = _ConstrainableBackend(
+        model=model,
+        auto_provision=False,
+        declared_prompt_mode=PromptMode.RUNTIME_RENDERED,
+        free=tuple(right),
+        held=held,
+    )
+    backends(candidate, FakeBackend(texts=right, prompt_mode=PromptMode.RUNTIME_RENDERED))
+
+    _, manifest = _verify(tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered")
+
+    assert manifest["reference"]["twin"]["relation"] == "not_shown"
+    cost = manifest["structured_output"]["constrained"]["conversion_cost"]
+    assert cost["available"] is False and "value" not in cost
+    assert "not shown to be the checkpoint" in cost["reason"]
+    assert not [t for t in manifest["limitations"] if t.startswith(COST_RESOLVED)]
+    assert manifest["status"] == "unmeasured"
+
+
+def test_a_constrained_difference_against_the_untuned_base_is_no_cost(
+    tmp_path, capsys, write_split, backends
+):
+    """Codex 2026-12-17: with `--reference-role untuned_base` the constrained run still reported
+    a conversion cost, though the difference includes training."""
+    from litetune.metrics import COST_RESOLVED
+
+    rows = [row(i) for i in range(40)]
+    right = _answers(rows)
+    held = tuple(
+        ['{"name": "N' + str(i) + '", "kind": "pet"}' for i in range(10)] + list(right[10:])
+    )
+    candidate = _ConstrainableBackend(
+        model=tmp_path / "model.litertlm",
+        auto_provision=False,
+        declared_prompt_mode=PromptMode.RUNTIME_RENDERED,
+        free=tuple(right),
+        held=held,
+    )
+    base = FakeBackend(texts=_answers(rows, wrong=5), prompt_mode=PromptMode.RUNTIME_RENDERED)
+    backends(candidate, base)
+
+    _, manifest = _verify(
+        tmp_path,
+        capsys,
+        write_split(rows),
+        "--prompt-mode",
+        "runtime_rendered",
+        "--reference-role",
+        "untuned_base",
+    )
+
+    cost = manifest["structured_output"]["constrained"]["conversion_cost"]
+    assert cost["available"] is False and "value" not in cost
+    assert "untuned base" in cost["reason"]
+    assert not [t for t in manifest["limitations"] if t.startswith(COST_RESOLVED)]
+
+
 def test_a_prerendered_candidate_is_not_constrained(tmp_path, capsys, write_split, backends):
     rows = [row(i) for i in range(4)]
     seen: list[Any] = []
@@ -841,9 +919,11 @@ def test_a_schema_edited_after_verify_is_refused():
 
 
 def _bundle_argv(tmp_path: Path, manifest: dict[str, Any], *extra: str) -> list[str]:
+    model = tmp_path / "m.litertlm"
+    model.write_text("{}", encoding="utf-8")
+    measured = {"sha256": hashlib.sha256(model.read_bytes()).hexdigest()}
     path = tmp_path / "verify.json"
-    path.write_text(json.dumps(manifest), encoding="utf-8")
-    (tmp_path / "m.litertlm").write_text("{}", encoding="utf-8")
+    path.write_text(json.dumps({"model": measured, **manifest}), encoding="utf-8")
     return [
         "bundle",
         "--output-dir",

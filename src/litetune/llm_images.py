@@ -493,8 +493,8 @@ def split_images(path: Path, limit: int | None = None) -> tuple[ImageRef, ...] |
 
 
 # The one key of `tokenizer_config.json` left out of its digest: `vocab_file`, a
-# path `tune` writes for the exporter and `export.repair_vocab_file` rewrites
-# when the checkpoint has moved. It names where the SentencePiece model is, not
+# path `tune` writes for the exporter and `export.vocab_file_repair` repairs, in a
+# copy, when the checkpoint has moved. It names where the SentencePiece model is, not
 # how the processor reads a picture or a text.
 UNHASHED_TOKENIZER_KEY = "vocab_file"
 

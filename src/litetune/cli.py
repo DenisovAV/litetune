@@ -26,6 +26,7 @@ import contextvars
 import errno
 import json
 import logging
+import math
 import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -122,7 +123,7 @@ from litetune.lora_export import (
     convert_adapter,
     export_lora_base,
 )
-from litetune.manifest import RunStatus
+from litetune.manifest import RunStatus, worst_status
 from litetune.metrics import SCORERS, cost_warnings, warning_lines
 from litetune.npu_intel import INTEL_SOCS
 from litetune.onnx_convert import (
@@ -137,6 +138,8 @@ from litetune.onnx_convert import (
 from litetune.onnx_convert import (
     OnnxConvertError,
     OnnxExportRequest,
+    folder_digests,
+    is_onnx_folder,
     run_onnx_export,
 )
 from litetune.onnx_convert import recipe_problem as onnx_recipe_problem
@@ -153,6 +156,7 @@ from litetune.prompt_mode import PromptMode, parse_prompt_mode
 from litetune.recipes import ALIASES as RECIPE_ALIASES
 from litetune.recipes import DEFINED_RECIPES, readback_recipe
 from litetune.spec import DTYPES, SpecError, mutable_ref_refusal, weak_revision_limitations
+from litetune.storage import hash_file
 from litetune.towers import TOWER_SECTIONS, TowersError, add_towers, drop_towers
 from litetune.towers import summarise as summarise_towers
 from litetune.tune import (
@@ -276,6 +280,18 @@ def _positive(text: str) -> int:
         raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
     if value < 1:
         raise argparse.ArgumentTypeError(f"must be 1 or more, got {value}")
+    return value
+
+
+def _finite(text: str) -> float:
+    """A number that must be finite. `--max-conversion-cost inf` passed every run, exit 0,
+    and `-inf` failed every run: a gate that judged nothing. `nan` read as inconclusive."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(f"must be a finite number, got {text}")
     return value
 
 
@@ -496,7 +512,7 @@ def _add_verify(sub) -> None:
     )
     verify.add_argument(
         "--max-conversion-cost",
-        type=float,
+        type=_finite,
         help=(
             "fail if conversion costs more than this much exact match (VLA: task success). A "
             "threshold finer than "
@@ -1470,7 +1486,8 @@ def _add_bundle(sub) -> None:
         choices=[status.value for status in RunStatus],
         help=(
             "the run's status, carried in rather than decided here: bundling re-measures nothing. "
-            "Read from --verify-manifest when one is given, otherwise inconclusive"
+            "Read from --verify-manifest when one is given, otherwise inconclusive. Beside a "
+            "manifest it may repeat verify's status or record a worse one, not a better one"
         ),
     )
     bundle.add_argument(
@@ -1478,7 +1495,7 @@ def _add_bundle(sub) -> None:
         type=Path,
         help=(
             "a `litetune verify --json` manifest whose measurements and status "
-            "this bundle carries"
+            "this bundle carries; --model must be the file (or ONNX folder) it measured"
         ),
     )
     bundle.add_argument(
@@ -3360,20 +3377,52 @@ def _bundle(args: argparse.Namespace) -> int:
             raise BundleInputError(
                 f"{args.verify_manifest} holds {type(manifest).__name__}, not a manifest object"
             )
+        # Before anything is written: the manifest's status and measurements are
+        # about the bytes verify hashed, and a bundle of other bytes carrying them
+        # would say a model passed that was never measured (audit 2026-12-17 #1).
+        mismatch = _measured_model_problem(Path(args.model), manifest)
+        if mismatch is not None:
+            raise BundleInputError(f"{args.verify_manifest}: {mismatch}")
+        if isinstance(manifest.get("lora"), dict):
+            # `verify --lora-file` records the base as `model`, so the digest above
+            # matches the base alone, while the status and measurements are of the
+            # base with the adapter.
+            raise BundleInputError(
+                f"{args.verify_manifest} measured {args.model} with a LoRA file; its status "
+                "and measurements are of the two together. Bundle it with --lora-file"
+            )
 
     # A status string this version does not know is a fact about the file, not
     # about the model, so it lands in `REFUSALS` and exits "could not check"
     # rather than as an anonymous ValueError from `main`'s catch-all.
     try:
-        status = (
-            RunStatus(args.status)
-            if args.status
-            else RunStatus(manifest["status"])
-            if manifest.get("status")
-            else RunStatus.INCONCLUSIVE
+        recorded_status = (
+            RunStatus(manifest["status"]) if manifest.get("status") else RunStatus.INCONCLUSIVE
         )
+        status = RunStatus(args.status) if args.status else recorded_status
     except ValueError as exc:
         raise BundleInputError(f"unrecognised run status: {exc}") from None
+    # `--status` carries a verdict in for a bundle with no manifest. Beside one it
+    # may repeat verify's status or record a worse one, never a better one: that
+    # turned a failed_harness verify into a passed bundle, exit 0 (audit
+    # 2026-12-17 #2). Worse means: anything instead of passed, or a harness fault
+    # (failed_harness, error) in `worst_status`'s order, which puts a measured
+    # failure (failed_gate, failed_smoke) above any harness fault. Not a move between a
+    # verdict about the model (failed_gate, failed_smoke) and "not established"
+    # (inconclusive, unmeasured), in either direction: each would claim something
+    # verify did not find.
+    if args.status and args.verify_manifest is not None:
+        worse = recorded_status is RunStatus.PASSED or (
+            status in (RunStatus.FAILED_HARNESS, RunStatus.ERROR)
+            and worst_status((status, recorded_status)) is status
+        )
+        if status is not recorded_status and not worse:
+            shown = manifest.get("status") or "no status (read as inconclusive)"
+            raise BundleInputError(
+                f"--status {status.value}: verify recorded {shown} in "
+                f"{args.verify_manifest}, and --status may repeat it or record a worse one, "
+                "not a better one; bundling re-measures nothing"
+            )
     # A stop token typed from memory and one taken from the run that produced
     # the model are different claims. Training records which terminator it
     # supervised; preferring it here means an empty declaration is a choice
@@ -3528,6 +3577,61 @@ def _bundle(args: argparse.Namespace) -> int:
     if not delivered:
         return EXIT_CODES[Status.ERROR]
     return EXIT_CODES[Status(result.status.value)]
+
+
+def _measured_model_problem(model: Path, manifest: dict[str, Any]) -> str | None:
+    """Why `model` cannot be shown to be what the verify manifest measured; None when it is.
+
+    A file is matched by the sha256 verify recorded (`verify._model_provenance`), an ONNX
+    folder by the digest of every file in it (`verify._onnx_provenance`, the same
+    `onnx_convert.folder_digests`). A manifest that records neither cannot be matched to any
+    file, so it is a refusal too: its status and measurements would travel with bytes nobody
+    showed it measured.
+    """
+    measured = _mapping(manifest.get("model"))
+    if measured.get("kind") == "onnx":
+        recorded_files = measured.get("files")
+        if not isinstance(recorded_files, dict) or not recorded_files:
+            return (
+                "the verify manifest records no file digests for the folder it measured, so "
+                f"{model} cannot be matched to it"
+            )
+        if not is_onnx_folder(model):
+            return f"verify measured an ONNX folder, and {model} is not one"
+        try:
+            files, _ = folder_digests(model)
+        except OSError as exc:
+            return f"the files of {model} could not be read to match them to the manifest: {exc}"
+        on_disk = files.as_dict()
+        if on_disk == recorded_files:
+            return None
+        differ = sorted(
+            name
+            for name in set(on_disk) | set(recorded_files)
+            if on_disk.get(name) != recorded_files.get(name)
+        )
+        return (
+            f"{model} is not the folder verify measured: {', '.join(differ[:5])}"
+            f"{' and others' if len(differ) > 5 else ''} differ(s) in name, size or sha256"
+        )
+    recorded = measured.get("sha256")
+    if not isinstance(recorded, str) or not recorded:
+        return (
+            "the verify manifest records no sha256 for the file it measured, so "
+            f"{model} cannot be matched to it"
+        )
+    if not model.is_file():
+        return f"verify measured a file (sha256 {recorded[:16]}), and {model} is not a file"
+    try:
+        digest = hash_file(model).split(":", 1)[-1]
+    except OSError as exc:
+        return f"{model} could not be read to match it to the manifest: {exc}"
+    if digest != recorded.split(":", 1)[-1]:
+        return (
+            f"{model} is not the file verify measured (sha256 {digest[:16]} against "
+            f"{recorded.split(':', 1)[-1][:16]})"
+        )
+    return None
 
 
 def _decision_payload(manifest: dict[str, Any]) -> dict[str, Any] | None:

@@ -33,6 +33,19 @@ Newest first. Full notes for each release are on
 - `prepare` refuses a lone UTF-16 surrogate, naming the line, before any split is written (#TBD).
 - `prepare` names a single group as the reason a split failed, and says it assumed FunctionGemma's call format only when it rendered a call (#TBD).
 - `prepare` of a text or JSON-schema split no longer ends `could_not_check` (exit 4) for want of call arguments: the argument profile is listed as skipped there, calls with no arguments pass it, a partly labelled split still ends `could_not_check`, and a file that mixes calls and strings is refused, as `verify` refuses it (#TBD).
+- Run `verify` again where a gate passed with no, one or two discordant rows: the paired interval is now at least 3/n and at most 1 (#TBD).
+- Run `verify` again for a manifest `bundle` now refuses: it must record the digest of the `--model` it measured, for every kind of model (#TBD).
+- `bundle --status` beside a verify manifest may repeat its status or record a worse one, never a better one (#TBD).
+- `bundle` refuses a `verify --lora-file` manifest without `--lora-file` (#TBD).
+- `convert litertlm` writes `source.json` beside each `.litertlm`; `verify` of a language model's answers leaves the cost unattributed against a reference that record does not show is its source (#TBD).
+- `verify --max-conversion-cost` refuses a value that is not a finite number (#TBD).
+- `convert litertlm` refuses an `--output-dir` inside the checkpoint it converts, or a recipe folder that is a link (#TBD).
+- A decision `verify`, and an embedding `verify` beside a `source.json`, refuse a candidate whose record shows another source (#TBD).
+- `bundle` replaces or removes only files its own `.litetune-bundle-run` records with those bytes, and refuses anything else at a name it writes (#TBD).
+- `convert litertlm` exports each recipe into a staging folder and moves its files in only over its own recorded ones (#TBD).
+- `bundle` refuses a `--model`, `--adapter` or `--declarations` inside `--output-dir`, and a rebuild stopped part way can run again in place (#TBD).
+- `convert litertlm` never edits the checkpoint: a stale `vocab_file` is repaired in a linked copy (#TBD).
+- `convert litertlm` keeps a file it did not write at a composed template's or refused bundle's name (#TBD).
 
 ## 0.12.2 — 2026-12-17
 - A decision or embedding `verify` keeps `scorer.chosen_by` in its report, saying the reference's kind fixes the scorer, and names a refused `--scorer` as `asked` (#201).

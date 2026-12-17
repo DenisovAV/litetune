@@ -173,6 +173,8 @@ class FakeToolchain:
     # re-serialized it without a field its proto lacks would.
     repack_pack_drops_binary: bool = False
     bundle_header_end: int | None = None  # what the exporter fake writes at byte 24
+    # tokenizer_config.json as the exporter's --model folder held it, export by export.
+    exporter_configs: list = field(default_factory=list)
     # What the exporter embeds as the bundle's template, and how a test changes it.
     embedded: dict[str, str | None] = field(default_factory=dict)
     template_embedded: Callable[[str | None], str | None] | None = None
@@ -213,6 +215,9 @@ class FakeToolchain:
             raise run.raises
         out_dir = Path(flags["output_dir"])
         out_dir.mkdir(parents=True, exist_ok=True)
+        config = Path(flags["model"]) / "tokenizer_config.json"
+        if config.is_file():
+            self.exporter_configs.append(json.loads(config.read_text(encoding="utf-8")))
         template = None
         override = flags.get("jinja_chat_template_override")
         if override and os.path.exists(override):
@@ -1017,6 +1022,128 @@ def test_artifact_is_identified_by_content(toolchain, request_for):
     assert export.sha256 == hashlib.sha256(export.artifact.read_bytes()).hexdigest()
 
 
+def test_each_artifact_records_what_it_was_converted_from(toolchain, request_for):
+    """Audit 2026-12-17 #4: verify reads this before it calls a difference a conversion cost."""
+    from litetune import litertlm_source
+
+    result = run_export(request_for(("weight_only_wi8_afp32", "dynamic_wi8_afp32")))
+
+    assert len(result.succeeded) == 2
+    for export in result.succeeded:
+        assert export.artifact is not None
+        record = json.loads((export.artifact.parent / "source.json").read_text(encoding="utf-8"))
+        assert record["sha256"] == export.sha256
+        assert record["source"] == {
+            "model": "google/functiongemma-270m-it",
+            "kind": "hub",
+            "checkpoint_sha256": None,
+            "problem": None,
+        }
+        check = litertlm_source.twin_check(
+            export.artifact, export.sha256, "google/functiongemma-270m-it"
+        )
+        assert check.relation is litertlm_source.Relation.SAME
+
+
+def test_a_local_checkpoint_is_recorded_by_the_digest_of_its_files(toolchain, tmp_path):
+    from litetune import litertlm_source
+
+    checkpoint = tmp_path / "tuned" / "model"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "config.json").write_text("{}", encoding="utf-8")
+    (checkpoint / "model.safetensors").write_bytes(b"weights")
+    request = ExportRequest(
+        model=str(checkpoint),
+        base_model="google/functiongemma-270m-it",
+        output_dir=tmp_path / "out",
+        recipes=("weight_only_wi8_afp32",),
+    )
+
+    exported = run_export(request).succeeded
+
+    assert len(exported) == 1 and exported[0].artifact is not None
+    record = json.loads((exported[0].artifact.parent / "source.json").read_text(encoding="utf-8"))
+    assert record["source"]["kind"] == "local"
+    assert record["source"]["checkpoint_sha256"] == litertlm_source.checkpoint_sha256(
+        str(checkpoint)
+    )
+
+
+@pytest.mark.parametrize("inside", ["litertlm", "."])
+def test_an_output_dir_inside_the_checkpoint_is_refused_before_any_export(
+    toolchain, tmp_path, inside
+):
+    """Codex 2026-12-17: source.json written inside the checkpoint changed the digest it had
+    just recorded, so every such record was stale at once."""
+    checkpoint = tmp_path / "tuned" / "model"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "config.json").write_text("{}", encoding="utf-8")
+    (checkpoint / "model.safetensors").write_bytes(b"weights")
+    request = ExportRequest(
+        model=str(checkpoint),
+        base_model="google/functiongemma-270m-it",
+        output_dir=checkpoint / inside,
+        recipes=("weight_only_wi8_afp32",),
+    )
+
+    result = run_export(request)
+
+    assert not result.exports
+    assert result.not_attempted == ("weight_only_wi8_afp32",)
+    refusal = next(c for c in result.checks.checks if c.name == "output directory")
+    assert "inside the checkpoint" in refusal.detail
+    assert any("inside the checkpoint" in t for t in result.limitations)
+    assert sorted(p.name for p in checkpoint.iterdir()) == ["config.json", "model.safetensors"]
+
+
+@pytest.mark.parametrize("target", ["inside", "elsewhere"])
+def test_a_recipe_dir_that_is_a_link_is_refused_before_any_export(toolchain, tmp_path, target):
+    """Codex 2026-12-17: only the output root was resolved, so a recipe folder linked into the
+    checkpoint was written through."""
+    checkpoint = tmp_path / "tuned" / "model"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "config.json").write_text("{}", encoding="utf-8")
+    (checkpoint / "model.safetensors").write_bytes(b"weights")
+    pointed = checkpoint / "sub" if target == "inside" else tmp_path / "elsewhere"
+    pointed.mkdir()
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "weight_only_wi8_afp32").symlink_to(pointed, target_is_directory=True)
+    request = ExportRequest(
+        model=str(checkpoint),
+        base_model="google/functiongemma-270m-it",
+        output_dir=out,
+        recipes=("weight_only_wi8_afp32",),
+    )
+
+    result = run_export(request)
+
+    assert not result.exports
+    refusal = next(c for c in result.checks.checks if c.name == "output directory")
+    assert "is a link" in refusal.detail
+    assert list(pointed.iterdir()) == []
+
+
+def test_a_source_json_convert_did_not_write_is_kept_and_said(toolchain, request_for):
+    """Codex 2026-12-17: the record replaced whatever was at its path."""
+    out = request_for(("weight_only_wi8_afp32",)).output_dir / "weight_only_wi8_afp32"
+    out.mkdir(parents=True)
+    (out / "source.json").write_text('{"mine": true}', encoding="utf-8")
+
+    result = run_export(request_for(("weight_only_wi8_afp32",)))
+
+    assert (out / "source.json").read_text(encoding="utf-8") == '{"mine": true}'
+    assert any("source.json" in t and "not written" in t for t in result.limitations)
+
+
+def test_a_failed_recipe_gets_no_source_record(toolchain, request_for):
+    toolchain.default = RecipeRun(returncode=2, stderr="boom", writes=())
+    result = run_export(request_for(("weight_only_wi8_afp32",)))
+
+    assert not result.succeeded
+    assert not (result.request.output_dir / "weight_only_wi8_afp32" / "source.json").exists()
+
+
 # ---------------------------------------------------------------------------
 # Failures are data
 # ---------------------------------------------------------------------------
@@ -1334,7 +1461,7 @@ def test_a_zero_byte_artifact_is_not_compared(toolchain, request_for):
     assert "zero-byte" in result.comparison.reason
 
 
-def test_a_tokenizer_path_from_another_machine_is_repaired(tmp_path):
+def test_a_tokenizer_path_from_another_machine_is_repaired_in_a_copy(tmp_path):
     """`tune` writes an absolute `vocab_file`; the checkpoint then moves.
 
     `export_lib.export_tokenizer` reads `tokenizer.vocab_file` and opens it
@@ -1343,32 +1470,36 @@ def test_a_tokenizer_path_from_another_machine_is_repaired(tmp_path):
     `FileNotFoundError: /tmp/merged/tokenizer.model` -- a path that never
     existed here -- after the model has finished loading.
 
-    Reproduced exactly that way: a checkpoint built on a Linux worker, exported
-    from a laptop. The path is a property of where the checkpoint is now, which
-    is knowable here and was not knowable there.
+    The repair is a copy the exporter reads; the checkpoint's own file is not written
+    (Codex 2026-12-17: it could be a link into a Hub snapshot).
     """
-    from litetune.export import repair_vocab_file
+    from litetune.export import repaired_checkpoint, vocab_file_repair
 
     model = tmp_path / "merged"
     model.mkdir()
     (model / "tokenizer.model").write_bytes(b"sp")
     config = model / "tokenizer_config.json"
-    config.write_text(
-        json.dumps({"vocab_file": "/tmp/merged/tokenizer.model", "model_max_length": 8192}),
-        encoding="utf-8",
-    )
+    original = json.dumps({"vocab_file": "/tmp/merged/tokenizer.model", "model_max_length": 8192})
+    config.write_text(original, encoding="utf-8")
 
-    ok, note = repair_vocab_file(model)
+    ok, note, repaired = vocab_file_repair(model)
 
-    assert ok
+    assert ok and repaired is not None
     assert note and "/tmp/merged/tokenizer.model" in note
-    written = json.loads(config.read_text(encoding="utf-8"))
-    assert written["vocab_file"] == str((model / "tokenizer.model").resolve())
-    assert written["model_max_length"] == 8192, "the rest of the config must survive"
+    assert config.read_text(encoding="utf-8") == original, "the checkpoint is not written"
+    assert repaired["vocab_file"] == str((model / "tokenizer.model").resolve())
+    assert repaired["model_max_length"] == 8192, "the rest of the config must survive"
+    work = tmp_path / "work"
+    work.mkdir()
+    shadow = repaired_checkpoint(model, repaired, work)
+    assert (shadow / "tokenizer.model").is_symlink()
+    assert (shadow / "tokenizer.model").read_bytes() == b"sp"
+    assert json.loads((shadow / "tokenizer_config.json").read_text(encoding="utf-8")) == repaired
+    assert not (shadow / "tokenizer_config.json").is_symlink()
 
 
 def test_a_vocab_file_that_resolves_is_left_alone(tmp_path):
-    from litetune.export import repair_vocab_file
+    from litetune.export import vocab_file_repair
 
     model = tmp_path / "merged"
     model.mkdir()
@@ -1377,13 +1508,13 @@ def test_a_vocab_file_that_resolves_is_left_alone(tmp_path):
     config = model / "tokenizer_config.json"
     config.write_text(json.dumps({"vocab_file": str(real)}), encoding="utf-8")
 
-    assert repair_vocab_file(model) == (True, None)
+    assert vocab_file_repair(model) == (True, None, None)
     assert json.loads(config.read_text(encoding="utf-8"))["vocab_file"] == str(real)
 
 
 def test_a_bpe_checkpoint_needs_no_repair_and_is_not_an_error(tmp_path):
     """Qwen's tokenizer is BPE: there is no `tokenizer.model` to point at."""
-    from litetune.export import repair_vocab_file
+    from litetune.export import vocab_file_repair
 
     model = tmp_path / "merged"
     model.mkdir()
@@ -1391,7 +1522,7 @@ def test_a_bpe_checkpoint_needs_no_repair_and_is_not_an_error(tmp_path):
         json.dumps({"vocab_file": "/tmp/gone/tokenizer.model"}), encoding="utf-8"
     )
 
-    assert repair_vocab_file(model) == (True, None)
+    assert vocab_file_repair(model) == (True, None, None)
 
 
 def _stale_vocab_checkpoint(tmp_path) -> Path:
@@ -1453,11 +1584,11 @@ def test_convert_refused_on_this_machine_writes_nothing_into_the_checkpoint(
 
     monkeypatch.setattr(envs.wheels, "current_host", lambda: machine("linux_x86_64", (3, 12)))
     _convert_checkpoint(model, tmp_path)
-    config = json.loads((model / "tokenizer_config.json").read_text(encoding="utf-8"))
     assert provisioned == [1]
-    assert config["vocab_file"] == str(
+    assert _files_of(model) == before, "where the environment stands, still nothing is written"
+    assert toolchain.exporter_configs[-1]["vocab_file"] == str(
         (model / "tokenizer.model").resolve()
-    ), "where the environment stands, the same checkpoint is repaired"
+    ), "and the exporter reads the repaired copy"
 
 
 def _pip_fails(monkeypatch) -> None:
@@ -1568,35 +1699,42 @@ def test_a_ready_export_environment_is_used_on_any_machine(toolchain, request_fo
     assert toolchain.exports, "the recipe ran"
 
 
-def test_run_export_repairs_the_path_and_says_so(toolchain, request_for, tmp_path, monkeypatch):
-    """The call site, not just the function.
-
-    Three tests can prove `repair_vocab_file` works and none of them notice if
-    nobody calls it -- and the call is what disappears in a refactor. This one
-    drives `run_export` and asserts both that the repair happened and that the
-    run said so: it edits the directory the caller handed in, and a tool that
-    modifies your input must report it where you will read it.
-    """
+@pytest.mark.parametrize("config_is", ["a file", "a link into a snapshot"])
+def test_run_export_repairs_the_path_in_a_copy_and_says_so(
+    toolchain, request_for, tmp_path, config_is
+):
+    """The call site, not just the function. The exporter reads a repaired copy, the run
+    says so, and the checkpoint -- a link into a Hub snapshot included (Codex 2026-12-17:
+    the edit went through the link) -- is not written."""
     from litetune.export import run_export
 
     model = tmp_path / "merged"
     model.mkdir()
     (model / "tokenizer.model").write_bytes(b"sp")
-    config = model / "tokenizer_config.json"
-    config.write_text(
-        json.dumps({"vocab_file": "/tmp/elsewhere/tokenizer.model"}), encoding="utf-8"
-    )
+    original = json.dumps({"vocab_file": "/tmp/elsewhere/tokenizer.model"})
+    if config_is == "a file":
+        config = model / "tokenizer_config.json"
+        config.write_text(original, encoding="utf-8")
+    else:
+        config = tmp_path / "snapshot" / "tokenizer_config.json"
+        config.parent.mkdir()
+        config.write_text(original, encoding="utf-8")
+        (model / "tokenizer_config.json").symlink_to(config)
 
     request = request_for(("weight_only_wi8_afp32",))
     object.__setattr__(request, "model", str(model))
     result = run_export(request)
 
-    assert json.loads(config.read_text(encoding="utf-8"))["vocab_file"] == str(
-        (model / "tokenizer.model").resolve()
-    )
+    assert config.read_text(encoding="utf-8") == original
+    assert sorted(p.name for p in model.iterdir()) == ["tokenizer.model", "tokenizer_config.json"]
+    assert toolchain.exporter_configs == [
+        {"vocab_file": str((model / "tokenizer.model").resolve())}
+    ]
+    exported = [c for c in toolchain.exports if "--model=" + str(model) in c.argv]
+    assert not exported, "the exporter is pointed at the copy, not the checkpoint"
+    assert not list(request.output_dir.glob(".litetune-checkpoint-*")), "the copy is removed"
     repaired = [line for line in result.limitations if "vocab_file" in line]
-    assert repaired, "a rewrite of the caller's own directory must reach the report"
-    assert "/tmp/elsewhere/tokenizer.model" in repaired[0]
+    assert repaired and "/tmp/elsewhere/tokenizer.model" in repaired[0]
 
 
 def _checkpoint(tmp_path, *, model_type="gemma3_text", recorded=None):
@@ -1991,7 +2129,12 @@ def test_a_work_dir_that_cannot_be_created_is_a_note_not_an_unchecked_export(
 
     from litetune.export import run_export
 
+    real = tempfile.mkdtemp
+
     def refuse(*args, **kwargs):
+        # The recipe's own staging folder is made; the repack's work dir is not.
+        if str(kwargs.get("prefix", "")).startswith(".litetune-staging-"):
+            return real(*args, **kwargs)
         raise PermissionError("no")
 
     monkeypatch.setattr(tempfile, "mkdtemp", refuse)
@@ -2335,13 +2478,17 @@ def test_the_report_carries_the_owned_recipe_and_its_rules(toolchain, request_fo
     preset = next(e for e in result.exports if e.recipe == "dynamic_wi8_afp32").as_dict()
     assert preset["recipe_source"] == "toolchain"
     assert preset["recipe_definition"] is None
-    # What ran is the file, under the recipe's own directory.
+    # What ran is the file; the exporter wrote into a staging folder, and the bundle was put
+    # in the recipe's own directory.
     (owned_call,) = [
         c.argv for c in toolchain.exports if any(a.endswith(f"{OWNED}.json") for a in c.argv)
     ]
     assert any(
-        Path(a.partition("=")[2]).name == OWNED for a in owned_call if a.startswith("--output_dir=")
+        Path(a.partition("=")[2]).name.startswith(".litetune-staging-")
+        for a in owned_call
+        if a.startswith("--output_dir=")
     )
+    assert owned.artifact is not None and owned.artifact.parent.name == OWNED
 
 
 def test_an_owned_recipe_is_not_flagged_as_passed_through(toolchain, request_for):
@@ -4791,3 +4938,144 @@ def test_a_qwen35_bundle_whose_stop_token_was_not_written_is_refused(
 
     assert export_.check.outcome is Outcome.FAILED
     assert "does not name <|im_end|> as a stop token" in export_.check.detail
+
+
+# ---------------------------------------------------------------------------
+# What convert writes or renames never replaces or follows what it did not write
+# ---------------------------------------------------------------------------
+
+
+def _plant(path: Path, kind: str, victim: Path) -> None:
+    """A file, a folder, or a link to `victim`, at `path`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "file":
+        path.write_text("someone's", encoding="utf-8")
+    elif kind == "folder":
+        path.mkdir()
+        (path / "inside.txt").write_text("someone's", encoding="utf-8")
+    else:
+        path.symlink_to(victim)
+
+
+def _untouched(path: Path, kind: str, victim: Path) -> None:
+    assert victim.read_text(encoding="utf-8") == "keep me"
+    if kind == "file":
+        assert path.read_text(encoding="utf-8") == "someone's"
+    elif kind == "folder":
+        assert (path / "inside.txt").read_text(encoding="utf-8") == "someone's"
+    else:
+        assert path.is_symlink() and path.resolve() == victim.resolve()
+
+
+@pytest.mark.parametrize("kind", ["file", "folder", "link"])
+def test_a_composed_template_name_held_by_something_else_is_not_replaced(
+    toolchain, qwen_request, tmp_path, kind
+):
+    """Codex 2026-12-17: the content-addressed template was renamed over whatever held its
+    name."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me", encoding="utf-8")
+    first = run_export(qwen_request(recipes=("dynamic_wi8_afp32",)))
+    assert first.chat_template is not None
+    path = first.chat_template.path
+    path.unlink()
+    _plant(path, kind, victim)
+
+    again = run_export(qwen_request(recipes=("dynamic_wi8_afp32",)))
+
+    _untouched(path, kind, victim)
+    assert again.chat_template is None
+    assert again.outcome is not Outcome.PASSED
+    assert "not one litetune wrote" in _chat_template_check(again).detail or "link" in (
+        _chat_template_check(again).detail
+    )
+
+
+def test_the_same_composed_template_again_is_ours_to_replace(toolchain, qwen_request):
+    first = run_export(qwen_request(recipes=("dynamic_wi8_afp32",)))
+    again = run_export(qwen_request(recipes=("dynamic_wi8_afp32",)))
+    assert again.outcome is Outcome.PASSED
+    assert again.chat_template is not None and first.chat_template is not None
+    assert again.chat_template.path == first.chat_template.path
+
+
+@pytest.mark.parametrize("kind", ["file", "folder", "link"])
+def test_a_refused_bundle_is_moved_aside_without_replacing_what_is_there(
+    toolchain, qwen_request, tmp_path, kind
+):
+    """Codex 2026-12-17: `model.litertlm.refused` was replaced whatever it was."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me", encoding="utf-8")
+    held = tmp_path / "out" / "dynamic_wi8_afp32" / "model.litertlm.refused"
+    _plant(held, kind, victim)
+    toolchain.template_embedded = lambda text: None
+
+    (export,) = run_export(qwen_request(recipes=("dynamic_wi8_afp32",))).exports
+
+    _untouched(held, kind, victim)
+    moved = Path(export.check.observed["refused_bundle"])
+    assert moved != held and moved.is_file() and moved.name.endswith(".refused")
+    assert not (tmp_path / "out" / "dynamic_wi8_afp32" / "model.litertlm").exists()
+
+
+@pytest.mark.parametrize("kind", ["folder", "link"])
+def test_a_source_json_name_held_by_a_folder_or_link_is_kept_and_said(
+    toolchain, request_for, tmp_path, kind
+):
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me", encoding="utf-8")
+    held = request_for(("weight_only_wi8_afp32",)).output_dir / "weight_only_wi8_afp32"
+    _plant(held / "source.json", kind, victim)
+
+    result = run_export(request_for(("weight_only_wi8_afp32",)))
+
+    _untouched(held / "source.json", kind, victim)
+    assert any("source.json was not written" in t for t in result.limitations)
+
+
+@pytest.mark.parametrize("kind", ["file", "folder", "link"])
+def test_an_exporter_output_name_held_by_something_else_is_kept(
+    toolchain, request_for, tmp_path, kind
+):
+    """Codex 2026-12-17: the exporter wrote straight into the recipe folder, over a user's file
+    or through a link at the name it writes."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me", encoding="utf-8")
+    held = request_for(("weight_only_wi8_afp32",)).output_dir / "weight_only_wi8_afp32"
+    _plant(held / "model.litertlm", kind, victim)
+
+    result = run_export(request_for(("weight_only_wi8_afp32",)))
+
+    _untouched(held / "model.litertlm", kind, victim)
+    (export,) = result.exports
+    assert export.check.outcome is Outcome.UNCHECKED
+    assert ".litetune-convert-run does not record it" in export.check.detail
+    assert export.artifact is None
+    assert not list(held.parent.glob(".litetune-staging-*")), "the staging folder is removed"
+
+
+def test_re_converting_in_place_replaces_convert_s_own_files(toolchain, request_for):
+    first = run_export(request_for(("weight_only_wi8_afp32",)))
+    again = run_export(request_for(("weight_only_wi8_afp32",)))
+
+    assert first.outcome is Outcome.PASSED and again.outcome is Outcome.PASSED
+    (export,) = again.exports
+    assert export.artifact == first.exports[0].artifact
+    assert export.artifact is not None and export.artifact.is_file()
+    record = json.loads(
+        (export.artifact.parent.parent / ".litetune-convert-run").read_text(encoding="utf-8")
+    )
+    assert "weight_only_wi8_afp32/model.litertlm" in record["files"]
+    assert "pending" not in record
+
+
+def test_a_bundle_convert_did_not_record_is_not_replaced(toolchain, request_for):
+    """A `model.litertlm` from before the record, or from anything else, is not convert's."""
+    held = request_for(("weight_only_wi8_afp32",)).output_dir / "weight_only_wi8_afp32"
+    held.mkdir(parents=True)
+    (held / "model.litertlm").write_bytes(b"an earlier export, unrecorded")
+
+    (export,) = run_export(request_for(("weight_only_wi8_afp32",))).exports
+
+    assert export.check.outcome is Outcome.UNCHECKED
+    assert (held / "model.litertlm").read_bytes() == b"an earlier export, unrecorded"
