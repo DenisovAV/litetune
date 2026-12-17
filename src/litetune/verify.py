@@ -2327,6 +2327,10 @@ def run_verify(
     embedding_record = _embedding_record(request.reference)
     if embedding_record is not None:
         _scored_by_kind(run, request)
+        # An embedding convert writes no source.json: its convert.json ties the
+        # file to the checkpoint (`embedding_verify`). One that is there is read.
+        if _not_its_source(run, request, only_if_recorded=True):
+            return run.finish(Status.FAILED_HARNESS)
         return _verify_embedding(request, embedding_record, run, events)
     # -- can the rows file be written where it was asked for? -------------------
     # Before anything runs: a path that exists, or a directory that does not,
@@ -2345,6 +2349,8 @@ def run_verify(
         _scored_by_kind(run, request)
         if request.backend == "npu":
             run.record(Check.failed("request", NPU_DECISION_REFUSAL))
+            return run.finish(Status.FAILED_HARNESS)
+        if _not_its_source(run, request, only_if_recorded=False):
             return run.finish(Status.FAILED_HARNESS)
         return _verify_decision(request, decision_record, unreadable, run, events)
     if request.lora_file is not None and request.backend == "npu":
@@ -3852,6 +3858,36 @@ def _twin(run: _Run, request: VerifyRequest) -> litertlm_source.TwinCheck | None
     if twin.relation is litertlm_source.Relation.UNRECORDED:
         run.limitation(f"the reference was not shown to be the candidate's source: {twin.detail}")
     return twin
+
+
+SOURCE_CHECK = "candidate's source"
+
+
+def _not_its_source(run: _Run, request: VerifyRequest, *, only_if_recorded: bool) -> bool:
+    """For the decision and embedding routes, which compare against the reference before
+    anything is attributed: whether the candidate's `source.json` shows the reference is not
+    its source, or is there and cannot be read. Then the run is refused, recorded as a failed
+    check, because those routes gate on agreement with that reference, and an agreement with
+    another checkpoint says nothing about the conversion.
+
+    `only_if_recorded`: the twin check runs only when a `source.json` is beside the file (the
+    embedding route, whose converts write none)."""
+    if only_if_recorded and not os.path.lexists(
+        _resolved(Path(request.model)).parent / litertlm_source.NAME
+    ):
+        return False
+    twin = _twin(run, request)
+    if twin is None or twin.relation is not litertlm_source.Relation.NOT_SHOWN:
+        return False
+    run.record(Check.failed(SOURCE_CHECK, _not_twin(twin)))
+    return True
+
+
+def _resolved(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return path
 
 
 def _not_twin(twin: litertlm_source.TwinCheck) -> str:

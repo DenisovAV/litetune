@@ -147,15 +147,65 @@ def test_a_record_that_cannot_be_read_shows_nothing(tmp_path, content):
 
 
 def test_the_record_is_written_whole_or_not_at_all(tmp_path, monkeypatch):
+    import os
+
     model, sha = _candidate(tmp_path, "org/base", record=False)
 
-    def broken(self, *args, **kwargs):
+    def broken(*args, **kwargs):
         raise OSError("disk full")
 
-    monkeypatch.setattr(Path, "replace", broken)
+    monkeypatch.setattr(os, "replace", broken)
     with pytest.raises(OSError):
         litertlm_source.write(model, sha, litertlm_source.describe("org/base"))
     assert sorted(p.name for p in model.parent.iterdir()) == [model.name]
+
+
+def test_a_link_at_the_temporary_name_does_not_write_through(tmp_path):
+    """Codex 2026-12-17: a fixed `.source.json.partial` was opened with truncation, through a
+    link planted there."""
+    model, sha = _candidate(tmp_path, "org/base", record=False)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me", encoding="utf-8")
+    (model.parent / ".source.json.partial").symlink_to(victim)
+
+    litertlm_source.write(model, sha, litertlm_source.describe("org/base"))
+
+    assert victim.read_text(encoding="utf-8") == "keep me"
+    assert twin_check(model, sha, "org/base").relation is Relation.SAME
+
+
+def test_a_link_at_the_record_is_refused_and_not_followed(tmp_path):
+    model, sha = _candidate(tmp_path, "org/base", record=False)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me", encoding="utf-8")
+    (model.parent / litertlm_source.NAME).symlink_to(victim)
+
+    with pytest.raises(litertlm_source.NotOurs, match="link"):
+        litertlm_source.write(model, sha, litertlm_source.describe("org/base"))
+    assert victim.read_text(encoding="utf-8") == "keep me"
+    assert (model.parent / litertlm_source.NAME).is_symlink()
+
+
+@pytest.mark.parametrize(
+    "content",
+    ['{"mine": true}', "not json", json.dumps({"schema": "litetune.litertlm.source/1"})],
+)
+def test_a_record_litetune_did_not_write_for_this_file_is_not_replaced(tmp_path, content):
+    model, sha = _candidate(tmp_path, "org/base", record=False)
+    existing = model.parent / litertlm_source.NAME
+    existing.write_text(content, encoding="utf-8")
+
+    with pytest.raises(litertlm_source.NotOurs):
+        litertlm_source.write(model, sha, litertlm_source.describe("org/base"))
+    assert existing.read_text(encoding="utf-8") == content
+
+
+def test_its_own_record_for_this_file_is_replaced(tmp_path):
+    model, sha = _candidate(tmp_path, "org/base")
+
+    litertlm_source.write(model, sha, litertlm_source.describe("org/other"))
+
+    assert twin_check(model, sha, "org/other").relation is Relation.SAME
 
 
 def test_a_folder_that_could_not_be_digested_establishes_nothing(tmp_path):

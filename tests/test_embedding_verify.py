@@ -4908,3 +4908,30 @@ def test_a_refused_scorer_on_an_embedding_run_stays_on_record(fake, tmp_path):
     assert result.status is Status.FAILED_HARNESS
     scorer = result.manifest["scorer"]
     assert (scorer["chosen_by"], scorer["asked"]) == (BY_KIND, "tool-call")
+
+
+def test_an_embedding_file_with_a_source_record_naming_another_checkpoint_is_refused(
+    fake, tmp_path
+):
+    """Codex 2026-12-17: the embedding route returned before the twin check. Embedding converts
+    write no source.json (their convert.json ties the file); one that is there is read."""
+    from litetune import litertlm_source
+
+    s = _setup(tmp_path, heldout_per_label=6)
+    litertlm_source.write(
+        s.model,
+        hashlib.sha256(s.model.read_bytes()).hexdigest(),
+        litertlm_source.describe("org/another-checkpoint"),
+    )
+
+    result = _verify(s)
+
+    assert result.status is Status.FAILED_HARNESS
+    assert result.manifest["reference"]["twin"]["relation"] == "not_shown"
+
+
+def test_an_embedding_file_without_a_source_record_says_nothing_of_one(fake, tmp_path):
+    result = _verify(_setup(tmp_path))
+    assert result.status is Status.PASSED
+    assert "twin" not in result.manifest["reference"]
+    assert not any("candidate's source" in t for t in result.manifest["limitations"])

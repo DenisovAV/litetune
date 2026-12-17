@@ -24,7 +24,9 @@ recipe, under `<output-dir>/<recipe>/`, its path printed in `convert litertlm`'s
 summary. Beside it, `source.json` names the file's sha256 and the checkpoint it was
 converted from, which `verify` reads before it calls a difference a conversion cost
 ([What verify checks](verify.md)); `bundle` does not ship it. An `--output-dir` inside a
-local checkpoint is refused: what convert writes there would change the checkpoint it records. LiteRT-LM loads it natively on Android, iOS, macOS, Linux and Windows, on
+local checkpoint, or a recipe folder in it that is a link, is refused: what convert writes there
+would change the checkpoint it records. A `source.json` already there that convert did not write
+for this very file is kept, and the report says so. LiteRT-LM loads it natively on Android, iOS, macOS, Linux and Windows, on
 the CPU or the GPU; which APIs and apps load it is under
 [Load it in your app](apps.md#load-it-in-your-app). A file compiled for an NPU is a
 different one: [NPU targets](#npu-targets).

@@ -10,7 +10,8 @@ Newest first. Full notes for each release are on
 - `bundle` refuses a `verify --lora-file` manifest without `--lora-file` (#TBD).
 - `convert litertlm` writes `source.json` beside each `.litertlm`; `verify` of a language model's answers leaves the cost unattributed against a reference that record does not show is its source (#TBD).
 - `verify --max-conversion-cost` refuses a value that is not a finite number (#TBD).
-- `convert litertlm` refuses an `--output-dir` inside the checkpoint it converts (#TBD).
+- `convert litertlm` refuses an `--output-dir` inside the checkpoint it converts, or a recipe folder that is a link (#TBD).
+- A decision `verify`, and an embedding `verify` beside a `source.json`, refuse a candidate whose record shows another source (#TBD).
 
 ## 0.12.2 — 2026-12-17
 - A decision or embedding `verify` keeps `scorer.chosen_by` in its report, saying the reference's kind fixes the scorer, and names a refused `--scorer` as `asked` (#201).

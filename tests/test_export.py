@@ -1091,6 +1091,46 @@ def test_an_output_dir_inside_the_checkpoint_is_refused_before_any_export(
     assert sorted(p.name for p in checkpoint.iterdir()) == ["config.json", "model.safetensors"]
 
 
+@pytest.mark.parametrize("target", ["inside", "elsewhere"])
+def test_a_recipe_dir_that_is_a_link_is_refused_before_any_export(toolchain, tmp_path, target):
+    """Codex 2026-12-17: only the output root was resolved, so a recipe folder linked into the
+    checkpoint was written through."""
+    checkpoint = tmp_path / "tuned" / "model"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "config.json").write_text("{}", encoding="utf-8")
+    (checkpoint / "model.safetensors").write_bytes(b"weights")
+    pointed = checkpoint / "sub" if target == "inside" else tmp_path / "elsewhere"
+    pointed.mkdir()
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "weight_only_wi8_afp32").symlink_to(pointed, target_is_directory=True)
+    request = ExportRequest(
+        model=str(checkpoint),
+        base_model="google/functiongemma-270m-it",
+        output_dir=out,
+        recipes=("weight_only_wi8_afp32",),
+    )
+
+    result = run_export(request)
+
+    assert not result.exports
+    refusal = next(c for c in result.checks.checks if c.name == "output directory")
+    assert "is a link" in refusal.detail
+    assert list(pointed.iterdir()) == []
+
+
+def test_a_source_json_convert_did_not_write_is_kept_and_said(toolchain, request_for):
+    """Codex 2026-12-17: the record replaced whatever was at its path."""
+    out = request_for(("weight_only_wi8_afp32",)).output_dir / "weight_only_wi8_afp32"
+    out.mkdir(parents=True)
+    (out / "source.json").write_text('{"mine": true}', encoding="utf-8")
+
+    result = run_export(request_for(("weight_only_wi8_afp32",)))
+
+    assert (out / "source.json").read_text(encoding="utf-8") == '{"mine": true}'
+    assert any("source.json" in t and "not written" in t for t in result.limitations)
+
+
 def test_a_failed_recipe_gets_no_source_record(toolchain, request_for):
     toolchain.default = RecipeRun(returncode=2, stderr="boom", writes=())
     result = run_export(request_for(("weight_only_wi8_afp32",)))

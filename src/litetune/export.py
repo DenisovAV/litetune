@@ -3454,6 +3454,30 @@ def _no_template_to_render(reading: BundleTemplate | None) -> str | None:
     return None
 
 
+def _output_problem(request: ExportRequest) -> str | None:
+    """Why the output directory, or a recipe's folder in it, cannot be written; None when it
+    can. The root and every recipe folder are resolved, since a recipe folder linked into the
+    checkpoint would be written through; a recipe folder that is a link is refused wherever it
+    points, because what is written there is then not where the report says it is."""
+    model_dir = Path(request.model)
+    inside = (
+        f"is inside the checkpoint {request.model}: what convert writes there changes the "
+        "checkpoint it records as the source; pass an --output-dir outside it"
+    )
+    if model_dir.is_dir() and _inside(request.output_dir, model_dir):
+        return f"{request.output_dir} {inside}"
+    for recipe in request.recipes:
+        folder = request.output_dir / recipe
+        if folder.is_symlink():
+            return (
+                f"{folder} is a link, and convert does not write a recipe's files through "
+                "one; remove it or pass another --output-dir"
+            )
+        if model_dir.is_dir() and _inside(folder, model_dir):
+            return f"{folder} {inside}"
+    return None
+
+
 def _inside(path: Path, folder: Path) -> bool:
     """Whether `path` is `folder` or lies under it, links and `..` resolved."""
     try:
@@ -3485,6 +3509,13 @@ def _record_sources(result: ExportResult, request: ExportRequest, events: EventS
         try:
             digest = export.sha256 or _sha256(export.artifact)
             path = litertlm_source.write(export.artifact, digest, source)
+        except litertlm_source.NotOurs as exc:
+            result.limitations.append(
+                f"{litertlm_source.NAME} was not written beside {export.artifact}: {exc}. It was "
+                "left as it is; verify does not take it as this file's record and attributes no "
+                "conversion cost until it is moved away and convert is run again"
+            )
+            continue
         except OSError as exc:
             logger.exception("could not write %s beside %s", litertlm_source.NAME, export.artifact)
             result.limitations.append(
@@ -4277,14 +4308,12 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
     # written and verify could never show the reference is the source. Refused
     # rather than left out of the digest: verify digests the reference folder as
     # it finds it, and does not know which subfolder a convert once wrote.
-    model_dir = Path(request.model)
-    if model_dir.is_dir() and _inside(request.output_dir, model_dir):
+    nesting = _output_problem(request)
+    if nesting is not None:
         nested = result.checks.add(
             Check.unchecked(
                 "output directory",
-                f"{request.output_dir} is inside the checkpoint {request.model}: what convert "
-                "writes there changes the checkpoint it records as the source; pass an "
-                "--output-dir outside it",
+                nesting,
                 observed={"model": request.model, "output_dir": str(request.output_dir)},
             )
         )

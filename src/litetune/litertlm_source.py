@@ -22,6 +22,8 @@ import hashlib
 import json
 import logging
 import os
+import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -125,21 +127,56 @@ def describe(model: str) -> dict[str, Any]:
     }
 
 
+class NotOurs(Exception):
+    """A file is at the path a record would be written to, and it cannot be shown to be one
+    litetune wrote for this very artifact, so it is left as it is."""
+
+
+def write_owned_file(path: Path, text: str, owned: Callable[[Path], bool]) -> None:
+    """Write `text` to `path` through a new temporary file in the same folder and a rename.
+
+    Never through a link: a link at `path` is refused, and the temporary file is created new
+    (`tempfile.mkstemp`: O_CREAT | O_EXCL, so nothing planted at its name is opened), and
+    `os.replace` renames it over `path` rather than writing into what `path` points at. A
+    file already at `path` is replaced only when `owned(path)` says it is ours; otherwise
+    `NotOurs` is raised and the file is kept. Raises `OSError` for a write that fails, which
+    leaves no temporary file behind."""
+    if path.is_symlink():
+        raise NotOurs(f"{path} is a link, and a record is never written through one")
+    if os.path.lexists(path) and not owned(path):
+        raise NotOurs(f"{path} is already there and is not one litetune wrote for this file")
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
 def write(artifact: Path, artifact_sha256: str, source: dict[str, Any]) -> Path:
     """`source.json` beside `artifact`, naming its sha256 and the checkpoint it came from.
 
-    Written to a temporary name and renamed: a record cut short is one `twin_check` reads as
-    showing nothing, and the rename leaves either the whole record or none."""
+    Through `write_owned_file`: a record cut short is one `twin_check` reads as showing
+    nothing, and the rename leaves either the whole record or none. A `source.json` already
+    there is replaced only when it is this schema's record of this very file (the same sha256);
+    anything else raises `NotOurs` and is kept."""
     path = artifact.parent / NAME
     record = {"schema": SCHEMA, "artifact": artifact.name, "sha256": artifact_sha256}
-    partial = artifact.parent / f".{NAME}.partial"
-    try:
-        partial.write_text(
-            json.dumps(record | {"source": source}, indent=2) + "\n", encoding="utf-8"
+
+    def ours(existing: Path) -> bool:
+        try:
+            found = json.loads(existing.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return False
+        return (
+            isinstance(found, dict)
+            and found.get("schema") == SCHEMA
+            and found.get("sha256") == artifact_sha256
         )
-        partial.replace(path)
-    finally:
-        partial.unlink(missing_ok=True)
+
+    write_owned_file(path, json.dumps(record | {"source": source}, indent=2) + "\n", ours)
     return path
 
 
