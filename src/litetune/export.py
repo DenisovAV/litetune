@@ -700,6 +700,12 @@ class ExportRequest:
                 "line. litetune will not pick one"
             )
         )
+        if conflict is None and self.base_model and Path(self.model).is_dir():
+            # A checkpoint that records nothing: the flag is taken only where config.json
+            # allows it (audit 1 #8, audit 2): a gemma3_text checkpoint given another family.
+            mismatch = models.config_conflict(self.model, self.base_model)
+            if mismatch is not None:
+                conflict = f"--base-model {self.base_model!r}: {mismatch}"
         object.__setattr__(self, "_identity_conflict", conflict)
         plan = models.plan_export(identity, requested, self.recipes, litetune_flags=media_flags)
         flags = list(plan.flags)

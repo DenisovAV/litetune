@@ -1704,7 +1704,12 @@ def _model_rules(request: VerifyRequest) -> tuple[str, models.ModelRules | None]
             # convert identified it, by the name convert was given for this artifact.
             given, _ = _conversion_identity(request)
             named = models.identify(given) if given else None
-            if given and named is not None and not named.config_only:
+            if (
+                given
+                and named is not None
+                and not named.config_only
+                and models.config_conflict(request.reference, given) is None
+            ):
                 return given, named
         if rules is not None:
             return candidate, rules
@@ -1751,9 +1756,12 @@ def _unidentified_reference(request: VerifyRequest) -> str | None:
         return None
     given, why = _conversion_identity(request)
     named = models.identify(given) if given else None
-    if named is not None and not named.config_only:
+    conflict = models.config_conflict(request.reference, given) if given else None
+    if named is not None and not named.config_only and conflict is None:
         return None
-    if given:
+    if conflict is not None:
+        why = f"the identity convert was given cannot be this checkpoint: {conflict}"
+    elif given:
         why = f"the identity convert was given, {given!r}, names no family litetune has a rule for"
     return (
         f"the reference {request.reference} says only `gemma3_text` in its config.json, which "

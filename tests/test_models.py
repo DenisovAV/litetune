@@ -2255,3 +2255,45 @@ def test_a_family_with_no_reason_of_its_own_keeps_the_general_refusal():
     wire = models.wire_format_for("Qwen/Qwen3.5-0.8B")
     if wire.name is None:
         assert "Gemma 3" not in wire.reason
+
+
+@pytest.mark.parametrize(
+    ("config", "identity", "conflicts"),
+    [
+        (
+            {"model_type": "gemma3_text", "hidden_size": 640, "num_hidden_layers": 18},
+            "google/gemma-3-270m-it",
+            False,
+        ),
+        (
+            {"model_type": "gemma3_text", "hidden_size": 640, "num_hidden_layers": 18},
+            "google/functiongemma-270m-it",
+            False,
+        ),
+        (
+            {"model_type": "gemma3_text", "hidden_size": 640, "num_hidden_layers": 18},
+            "Qwen/Qwen3.5-0.8B",
+            True,
+        ),
+        (
+            {"model_type": "gemma3_text", "hidden_size": 640, "num_hidden_layers": 18},
+            "google/gemma-3-1b-it",
+            True,
+        ),
+        (
+            {"model_type": "gemma3_text", "hidden_size": 1152, "num_hidden_layers": 26},
+            "google/gemma-3-1b-it",
+            False,
+        ),
+        ({"model_type": "qwen3", "hidden_size": 1024}, "google/gemma-3-270m-it", True),
+        ({"model_type": "qwen3"}, "Qwen/Qwen3-0.6B", False),
+        ({}, "google/functiongemma-270m-it", False),
+        ({"model_type": "gemma3_text"}, "google/gemma-3-270m-it", False),
+    ],
+)
+def test_config_json_settles_only_what_it_can(tmp_path, config, identity, conflicts):
+    """Audit 2 (Codex): a gemma3_text checkpoint is Gemma 3 or FunctionGemma at its size."""
+    from litetune.models import config_conflict
+
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    assert (config_conflict(str(tmp_path), identity) is not None) is conflicts

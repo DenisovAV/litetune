@@ -2919,6 +2919,65 @@ def lora_audio_base_families() -> tuple[str, ...]:
     return tuple(r.family for r in RULES if r.lora_slots_exporter is not None and r.lora_base_audio)
 
 
+# The families a checkpoint whose config.json says `gemma3_text` can be, and the shape
+# (hidden_size, num_hidden_layers) of each size litetune names, from config.json of
+# google/gemma-3-270m-it and google/functiongemma-270m-it (both 640, 18, read from the Hub
+# cache 2026-12-17) and google/gemma-3-1b-it (1152, 26, `onnx_convert.SIZES`).
+GEMMA3_TEXT_FAMILIES = ("gemma-3-text", "functiongemma")
+GEMMA3_TEXT_SHAPES = (
+    (r"(?:functiongemma|gemma-?3)-270m", 640, 18),
+    (r"gemma-?3-1b", 1152, 26),
+)
+
+
+def config_conflict(model: str, identity: str) -> str | None:
+    """Why the local checkpoint `model` cannot be `identity`, by what its config.json says, or
+    None. Only what config.json can settle is compared: a `gemma3_text` checkpoint is Gemma 3
+    or FunctionGemma, at the size its shape is, and a Gemma 3 or FunctionGemma identity needs a
+    `gemma3_text` checkpoint. Any other pair is not compared; nor is a Hub id, a folder
+    whose config.json cannot be read, or a field config.json does not give."""
+    config_path = Path(model) / CONFIG_NAME
+    if not config_path.is_file():
+        return None
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(config, dict):
+        return None
+    rules = identify(identity)
+    family = rules.family if rules is not None else None
+    model_type = config.get("model_type")
+    if model_type is None:
+        return None  # a config.json that does not say its architecture settles nothing
+    if model_type != "gemma3_text":
+        if family in GEMMA3_TEXT_FAMILIES:
+            return (
+                f"{identity!r} is {family}, whose config.json says model_type 'gemma3_text', "
+                f"and the checkpoint's says {model_type!r}: it is not that model"
+            )
+        return None
+    if family not in GEMMA3_TEXT_FAMILIES:
+        return (
+            f"the checkpoint's config.json says model_type 'gemma3_text', which only "
+            f"{' and '.join(GEMMA3_TEXT_FAMILIES)} declare, and {identity!r} is "
+            f"{family or 'a model litetune has no rule for'}: it is not that model"
+        )
+    shape = (config.get("hidden_size"), config.get("num_hidden_layers"))
+    for pattern, hidden, layers in GEMMA3_TEXT_SHAPES:
+        if (
+            re.search(pattern, _normalise(identity))
+            and None not in shape
+            and shape != (hidden, layers)
+        ):
+            return (
+                f"{identity!r} has hidden_size {hidden} and {layers} layers, and the "
+                f"checkpoint's config.json says {shape[0]!r} and {shape[1]!r}: it is not that "
+                "model"
+            )
+    return None
+
+
 def same_family(a: str | None, b: str | None) -> bool:
     """Whether two identities resolve to the same rules. Unknown counts as same.
 

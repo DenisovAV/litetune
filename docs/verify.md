@@ -180,8 +180,10 @@ guessed at, because guessing wrong ships a bundle with no tool-call channel that
 passes every check. `verify` given such a checkpoint as `--reference` takes the identity
 convert was given: the `--base-model` in `source.json` beside a `.litertlm` that names this
 checkpoint as its source, or the identity in an ONNX folder's `convert.json`, whose size the
-checkpoint's `config.json` must match as it did for convert. Without either, its family is
-not compared.
+checkpoint's `config.json` must match as it did for convert. Either is taken only where
+`config.json` allows it: a `gemma3_text` checkpoint is Gemma 3 or FunctionGemma, at the size its
+shape is, and `convert litertlm` refuses any other `--base-model` for it. Without one, its
+family is not compared, and the manifest says why.
 
 **The prompt template has to be one the device can execute.** FunctionGemma's
 own template uses `macro` and `dictsort`; LiteRT-LM renders with MiniJinja,
