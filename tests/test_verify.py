@@ -494,6 +494,31 @@ def test_a_threshold_finer_than_the_interval_is_inconclusive(write_split):
     assert result.manifest["gates"][0]["outcome"] == "could_not_check"
 
 
+@pytest.mark.parametrize(
+    ("n", "threshold", "status"),
+    [
+        (1, 0.0, Status.INCONCLUSIVE),
+        (1, 0.5, Status.INCONCLUSIVE),
+        (400, 0.0, Status.INCONCLUSIVE),
+        (400, 0.0075, Status.PASSED),
+    ],
+)
+def test_agreement_on_every_row_does_not_prove_a_zero_cost(write_split, n, threshold, status):
+    """Audit 2026-12-17 #3: one agreeing row reported 0.0000 ±0.0000, and
+    `--max-conversion-cost 0` passed, exit 0."""
+    rows = labelled_rows(n)
+    result = verify(
+        write_split,
+        rows,
+        candidate=FakeBackend(texts=correct_texts(rows)),
+        reference=FakeBackend(model="org/reference", texts=correct_texts(rows)),
+        max_conversion_cost=threshold,
+    )
+    assert result.status is status
+    gate = result.manifest["gates"][0]
+    assert gate["ci95"] == pytest.approx(3 / n)
+
+
 def test_a_cost_within_the_threshold_passes(write_split):
     rows = labelled_rows(400)
     result = verify(

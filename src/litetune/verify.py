@@ -3918,7 +3918,12 @@ def _gate(run: _Run, request: VerifyRequest, cost: Difference | Unavailable) -> 
 
     threshold = request.max_conversion_cost
     low, high = cost.value - cost.ci95, cost.value + cost.ci95
-    observed = {"threshold": threshold, "value": cost.value, "ci95": cost.ci95}
+    observed: dict[str, Any] = {"threshold": threshold, "value": cost.value, "ci95": cost.ci95}
+    if cost.ci95_rule is not None:
+        # The rule of three when no pair, or one or two, were discordant: an
+        # agreeing sample bounds the cost, it does not make it zero
+        # (`metrics.paired_difference`).
+        observed["ci95_rule"] = cost.ci95_rule
     name = "conversion cost within threshold"
     # The comparison is between the *interval* and the threshold, not between
     # the interval's width and the threshold. Those differ, and the difference

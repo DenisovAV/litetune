@@ -30,6 +30,11 @@ from litetune.structured import StructuredTarget
 # 95% two-sided normal quantile.
 Z95 = 1.959963985
 
+# The rule of three's numerator: with none of n events seen, 3/n is a 95 % upper bound on the
+# rate (Hanley and Lippman-Hand, JAMA 1983;249:1743-1745). `paired_difference` floors its
+# half-width at it.
+RULE_OF_THREE = 3.0
+
 
 # ---------------------------------------------------------------------------
 # The wire format
@@ -1378,6 +1383,8 @@ class Difference:
     # Examples on which the two sides disagreed. Only the paired form knows it,
     # and it is what makes that form the sharper instrument.
     discordant: int | None = None
+    # Which rule gave `ci95`, for the paired form (`paired_difference`); None for the unpaired.
+    ci95_rule: str | None = None
 
     @property
     def available(self) -> bool:
@@ -1388,7 +1395,7 @@ class Difference:
         return abs(self.value) > self.ci95
 
     def as_dict(self) -> dict:
-        return {
+        shown = {
             "available": True,
             "value": round(self.value, 6),
             "ci95": round(self.ci95, 6),
@@ -1398,6 +1405,9 @@ class Difference:
             "discordant": self.discordant,
             "detail": self.detail,
         }
+        if self.ci95_rule is not None:
+            shown["ci95_rule"] = self.ci95_rule
+        return shown
 
 
 def _difference_detail(value: float, half: float, n: int) -> str:
@@ -1439,6 +1449,8 @@ def paired_difference(a: Sequence[bool], b: Sequence[bool]) -> Difference:
     interval is ±0.0329 and the paired one is ±0.0162, so the unpaired form
     reports the effect this tool exists to measure as unresolved and the paired
     one resolves it.
+
+    The half-width is never below `RULE_OF_THREE / n`; see the comment in the body.
     """
     if len(a) != len(b):
         raise ValueError(f"{len(a)} outcomes against {len(b)}: not the same examples")
@@ -1449,9 +1461,35 @@ def paired_difference(a: Sequence[bool], b: Sequence[bool]) -> Difference:
     b_only = sum(1 for x, y in zip(a, b, strict=True) if y and not x)
     discordant = a_only + b_only
     value = (a_only - b_only) / n
-    half = Z95 * math.sqrt(discordant) / n
+    # The McNemar width is zero when no pair is discordant, and one agreeing row
+    # then read as a cost of 0.0000 ±0.0000 that passed `--max-conversion-cost 0`
+    # (audit 2026-12-17 #3). The difference can be no larger than the share of
+    # discordant pairs, |a_only - b_only| <= discordant, and with none of n
+    # discordant the 95 % upper bound on that share is the rule of three, 3/n
+    # (Hanley and Lippman-Hand, "If nothing goes wrong, is everything all
+    # right?", JAMA 1983;249:1743-1745). It sits above the exact one-sided
+    # bound, 1 - 0.05^(1/n) <= ln(20)/n = 2.996/n, at every n. So the half-width
+    # is never below 3/n. With one or two discordant pairs the McNemar width
+    # (1.96/n and 2.77/n) is below it as well, and a sample that saw a
+    # disagreement must not read surer than one that saw none, so 3/n stands
+    # there too: that is a consequence of the floor, not a separate coverage
+    # result. From three on, 1.96*sqrt(3)/n = 3.39/n > 3/n and the McNemar
+    # width is reported as before.
+    mcnemar = Z95 * math.sqrt(discordant) / n
+    floor = RULE_OF_THREE / n
+    half = max(mcnemar, floor)
+    rule = (
+        "McNemar: 1.96*sqrt(discordant)/n"
+        if mcnemar >= floor
+        else "rule of three: 3/n, the 95 % upper bound on the share of discordant pairs when "
+        "none of n is discordant, which bounds the difference; the McNemar width at one or two "
+        "discordant pairs is narrower, and is not used"
+    )
     if discordant == 0:
-        detail = f"the two sides agreed on all {n} examples; the difference is exactly zero"
+        detail = (
+            f"the two sides agreed on all {n} examples: the observed difference is zero, and "
+            f"at n={n} that bounds it only to ±{half:.4f} (rule of three, 3/n)"
+        )
     else:
         detail = (
             f"{_difference_detail(value, half, n)} " f"({discordant} of {n} examples discordant)"
@@ -1464,6 +1502,7 @@ def paired_difference(a: Sequence[bool], b: Sequence[bool]) -> Difference:
         detail=detail,
         method="paired (McNemar)",
         discordant=discordant,
+        ci95_rule=rule,
     )
 
 

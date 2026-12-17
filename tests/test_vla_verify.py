@@ -1054,7 +1054,8 @@ def test_no_discordant_episode_does_not_prove_a_zero_cost(threshold, status) -> 
 
     same = [True] * 330 + [False] * 70
     cost = paired_difference(same, same)
-    assert cost.discordant == 0 and cost.ci95 == 0  # the shared helper, unchanged
+    # The shared helper gives the rule of three itself now (`metrics.paired_difference`).
+    assert cost.discordant == 0 and cost.ci95 == pytest.approx(3 / 400)
     got, check, entry = vla_verify.gate(cost, threshold)
     assert got is status
     assert entry["ci95"] == pytest.approx(3 / 400)
@@ -1068,7 +1069,7 @@ def test_with_discordant_episodes_the_gate_reads_the_paired_interval() -> None:
     b = [False] * 4 + [True] * 326 + [False] * 70
     cost = paired_difference(a, b)
     _, _, entry = vla_verify.gate(cost, 0.5)
-    assert entry["ci95"] == cost.ci95 and "ci95_rule" not in entry
+    assert entry["ci95"] == cost.ci95 and entry["ci95_rule"].startswith("McNemar")
 
 
 def test_both_sides_at_the_ceiling_are_gated_with_a_note(tmp_path: Path) -> None:
