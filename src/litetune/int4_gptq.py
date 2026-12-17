@@ -959,7 +959,9 @@ class Stop(Exception):
 def rows_of(path):
     "The rows training reads: a prompt and a completion, both text."
     rows = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
+    # On `\n` alone: splitlines() also cuts at U+2028, U+2029 and U+0085,
+    # which a row may hold inside a string, and the cut row was passed over.
+    for line in Path(path).read_bytes().decode("utf-8").split("\n"):
         if not line.strip():
             continue
         try:

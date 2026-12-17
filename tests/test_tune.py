@@ -38,7 +38,7 @@ from conftest import (
 
 from litetune import envs
 from litetune.checks import Outcome
-from litetune.cli import OUTCOME_EXIT_CODES
+from litetune.cli import OUTCOME_EXIT_CODES, main
 from litetune.declarations import read_declarations
 from litetune.events import EventStream
 from litetune.metrics import ToolCall
@@ -70,6 +70,7 @@ from litetune.tune import (
     NON_FINITE_STOP,
     NOT_VERIFIED,
     OUTPUT_DIR_CHECK,
+    OWNER_MARKER,
     PROMPT_MODE_CHECK,
     RESUME_CHECK,
     RESUME_FLAG,
@@ -279,6 +280,15 @@ class FakeTrainer:
         return subprocess.CompletedProcess(args, self.returncode, self.stdout, self.stderr)
 
 
+def claim(output_dir: Path, run_id: str = "test-run") -> Path:
+    """Mark `output_dir` as a directory an earlier tune wrote into (`OWNER_MARKER`)."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    marker = output_dir / OWNER_MARKER
+    if not marker.exists():
+        marker.write_text(json.dumps({"run_id": run_id}), encoding="utf-8")
+    return output_dir
+
+
 def leave_checkpoint(
     root: Path,
     step: int,
@@ -287,7 +297,10 @@ def leave_checkpoint(
     epoch_index: int | None = None,
     cpu_after_mps_oom: bool = False,
 ) -> Path:
-    """A checkpoint in the training script's layout: a snapshot, and `LATEST` naming it."""
+    """A checkpoint in the training script's layout: a snapshot, and `LATEST` naming it.
+
+    In a directory a run claimed, as only such a directory can hold one."""
+    claim(root.parent)
     snapshot = root / f"step-{step:08d}"
     snapshot.mkdir(parents=True, exist_ok=True)
     (snapshot / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -1117,8 +1130,7 @@ def test_progress_records_reach_the_event_stream_before_the_epoch_losses(trainer
     events = EventStream(echo_json=False)
     events.subscribe(seen.append)
     # A previous attempt's record, which this run must not report as its own.
-    stale = request_for().output_dir / "progress.jsonl"
-    stale.parent.mkdir(parents=True)
+    stale = claim(request_for().output_dir) / "progress.jsonl"
     stale.write_text(
         '{"epoch": 9, "epochs": 9, "step": 1, "steps": 1, "loss": 0.0, "seconds": 1.0}\n',
         encoding="utf-8",
@@ -1153,7 +1165,7 @@ def test_progress_records_reach_the_event_stream_before_the_epoch_losses(trainer
 def test_a_stale_progress_file_that_cannot_be_removed_turns_progress_off(
     trainer, request_for, caplog
 ):
-    stale = request_for().output_dir / "progress.jsonl"
+    stale = claim(request_for().output_dir) / "progress.jsonl"
     stale.mkdir(parents=True)
     seen: list = []
     events = EventStream(echo_json=False)
@@ -1672,8 +1684,8 @@ def set_rng_state(state):
 
 # Kills between the steps of writing a checkpoint, which the script does with
 # `os.replace` and `open`: LITETUNE_STUB_CRASH_AT_REPLACE ends the process in
-# place of its n-th `os.replace`, LITETUNE_STUB_CRASH_AT_POINTER as it opens
-# the pointer file for the n-th time, before a byte of it is written.
+# place of its n-th `os.replace`, LITETUNE_STUB_CRASH_AT_POINTER as it makes
+# the pointer's new file for the n-th time, before a byte of it is written.
 _os_replace = os.replace
 _counts = {"replace": 0, "pointer": 0}
 
@@ -1688,21 +1700,23 @@ def _replace(src, dst):
 
 os.replace = _replace
 
-import builtins as _builtins
+import tempfile as _tempfile
 
-_open = _builtins.open
+_mkstemp = _tempfile.mkstemp
 
 
-def _opening(path, *args, **kwargs):
-    if str(path).endswith("LATEST.partial"):
+def _making(*args, **kwargs):
+    # The pointer is written into a new file in the checkpoint directory
+    # (`write_owned`), the only file made there that way.
+    if str(kwargs.get("dir", "")).endswith("checkpoint"):
         _counts["pointer"] += 1
         crash = os.environ.get("LITETUNE_STUB_CRASH_AT_POINTER")
         if crash and _counts["pointer"] == int(crash):
             os._exit(9)
-    return _open(path, *args, **kwargs)
+    return _mkstemp(*args, **kwargs)
 
 
-_builtins.open = _opening
+_tempfile.mkstemp = _making
 
 
 # What `backward` leaves for the next optimiser step: the gradient, as numbers.
@@ -5590,7 +5604,7 @@ def test_the_cpu_retry_shows_its_own_progress_under_its_own_label(trainer, reque
 
 def test_what_the_mps_attempt_wrote_goes_and_what_was_there_stays(trainer, request_for, tmp_path):
     _mps_trainer(trainer)
-    model_dir = tmp_path / "tuned" / "model"
+    model_dir = claim(tmp_path / "tuned") / "model"
     # Another run's files are refused before the run (`_outputs_refusal`), so
     # an empty directory made ready for it is what can be there; files kept
     # through the cleanup are `_remove_attempt_outputs`'s tests below.
@@ -5762,25 +5776,21 @@ def test_a_cleanup_that_stops_part_way_names_what_it_removed(
     ), result.limitations
 
 
-def test_a_symlinked_output_directory_rules_out_the_retry(trainer, request_for, tmp_path):
-    # Empty: a link that holds another run's model is refused before the run.
+def test_a_symlinked_model_directory_is_refused_before_the_run(trainer, request_for, tmp_path):
+    # Empty, and still refused: a run writes nothing through a link, and an
+    # MPS out-of-memory retry could not tell what it wrote through one.
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    (tmp_path / "tuned").mkdir()
+    claim(tmp_path / "tuned")
     (tmp_path / "tuned" / "model").symlink_to(elsewhere, target_is_directory=True)
     _mps_trainer(trainer)
-    trainer.attempts = [_OOM_ATTEMPT]
 
     result = run_tune(request_for())
 
-    assert len(_training_calls(trainer)) == 1
-    assert result.mps_out_of_memory is None
-    assert (tmp_path / "tuned" / "model").is_symlink()
-    assert check_named(result, TRAINING_CHECK).observed["matched"] == "MPS backend out of memory"
-    assert any(
-        "would not have been run again on the CPU" in t and "is a symlink" in t
-        for t in result.limitations
-    ), result.limitations
+    assert _training_calls(trainer) == []
+    assert check_named(result, OUTPUT_DIR_CHECK).outcome is Outcome.UNCHECKED
+    assert "is a symlink" in check_named(result, OUTPUT_DIR_CHECK).detail
+    assert list(elsewhere.iterdir()) == []
 
 
 def test_a_symlink_inside_the_adapter_directory_is_refused_before_the_run(
@@ -5792,7 +5802,7 @@ def test_a_symlink_inside_the_adapter_directory_is_refused_before_the_run(
     run's (`_outputs_refusal`), so nothing runs and the link stays."""
     outside = tmp_path / "outside.safetensors"
     outside.write_bytes(b"before")
-    adapter = tmp_path / "tuned" / "adapter"
+    adapter = claim(tmp_path / "tuned") / "adapter"
     adapter.mkdir(parents=True)
     link = adapter / "adapter_model.safetensors"
     link.symlink_to(outside)
@@ -7226,16 +7236,19 @@ def test_a_run_killed_while_writing_a_checkpoint_resumes_from_the_one_before(
     assert proc.returncode == 9, proc.stderr
     root = stopped.checkpoint_dir
     assert (root / "LATEST").read_text(encoding="utf-8") == "step-00000002"
-    assert (root / "step-00000004.partial" / "optimiser.pt").read_bytes() == b"half"
+    (partial,) = root.glob("step-00000004.partial-*")
+    assert (partial / "optimiser.pt").read_bytes() == b"half"
     assert read_checkpoint(root).step == 2
 
     resumed = replace(stopped, resume=True)
     proc = run_real_script(resumed, stub_env, extra_env=_VARYING_LOSS, checkpoint_every=2)
     assert proc.returncode == 0, proc.stderr
     assert trained_weights(resumed) == trained_weights(whole)
-    # The half-written snapshot went with the next checkpoint; the last one,
-    # the run's end, is what is left for `run_tune` to remove.
-    assert sorted(p.name for p in root.iterdir()) == ["LATEST", "step-00000010"]
+    # The half-written snapshot is incomplete, so never the run's to remove:
+    # it stays. Of the run's own, the last, the run's end, is left for
+    # `run_tune` to remove.
+    assert partial.is_dir()
+    assert sorted(p.name for p in root.iterdir() if p != partial) == ["LATEST", "step-00000010"]
 
 
 def test_the_checkpoint_holds_the_position_and_the_state_to_resume(request_for, stub_env, tmp_path):
@@ -7346,6 +7359,7 @@ def test_the_config_carries_the_checkpoint_and_its_manifest(trainer, request_for
 
 def test_a_finished_run_removes_its_checkpoint_and_nothing_else(trainer, request_for):
     request = request_for()
+    claim(request.output_dir)
     beside = request.output_dir / "checkpoint-notes.txt"
     kept = request.output_dir / "keep" / "file.txt"
     kept.parent.mkdir(parents=True)
@@ -7367,7 +7381,7 @@ def test_a_checkpoint_that_cannot_be_removed_is_said(trainer, request_for, monke
     def refuse(path):
         raise OSError("busy")
 
-    monkeypatch.setitem(tune._CLEANUP, "remove_snapshot", refuse)
+    monkeypatch.setitem(tune._OWNED, "remove_snapshot", refuse)
     with caplog.at_level("WARNING", logger="litetune.tune"):
         result = run_tune(request_for())
 
@@ -7459,6 +7473,7 @@ def test_a_checkpoint_directory_without_a_pointer_is_refused_and_left_alone(
     trainer, request_for, partial
 ):
     request = request_for(resume=partial)
+    claim(request.output_dir)
     stray = request.checkpoint_dir / "step-00000002.partial" / "weights.pt"
     stray.parent.mkdir(parents=True)
     stray.write_bytes(b"half")
@@ -7474,6 +7489,7 @@ def test_a_checkpoint_directory_without_a_pointer_is_refused_and_left_alone(
 
 def test_an_empty_checkpoint_directory_is_no_checkpoint(trainer, request_for):
     request = request_for()
+    claim(request.output_dir)
     request.checkpoint_dir.mkdir(parents=True)
     assert run_tune(request).ok
 
@@ -8107,8 +8123,8 @@ def test_mps_memory_samples_continue_across_a_resume(request_for, stub_env, tmp_
         # snapshot is renamed into place and nothing names it.
         ({"LITETUNE_STUB_CRASH_AT_POINTER": "2"}, "step-00000004"),
         # Killed in place of the fourth rename, the second checkpoint's
-        # pointer: written in full, never moved over LATEST.
-        ({"LITETUNE_STUB_CRASH_AT_REPLACE": "4"}, "LATEST.partial"),
+        # pointer: written in full into a new file, never moved over LATEST.
+        ({"LITETUNE_STUB_CRASH_AT_REPLACE": "4"}, ".litetune-*"),
     ],
 )
 def test_a_kill_while_naming_a_checkpoint_leaves_the_one_before_named(
@@ -8125,7 +8141,7 @@ def test_a_kill_while_naming_a_checkpoint_leaves_the_one_before_named(
     assert proc.returncode == 9, proc.stderr
     root = stopped.checkpoint_dir
     assert (root / "LATEST").read_text(encoding="utf-8") == "step-00000002"
-    assert (root / left_over).exists()
+    assert list(root.glob(left_over))
     assert read_checkpoint(root).step == 2
 
     resumed = replace(stopped, resume=True)
@@ -8135,7 +8151,9 @@ def test_a_kill_while_naming_a_checkpoint_leaves_the_one_before_named(
     assert run_metrics(resumed)["epochs"] == run_metrics(whole)["epochs"]
     # And the resumed run kept its own checkpoints over what was left behind.
     assert run_metrics(resumed)["checkpoint_error"] is None
-    assert sorted(p.name for p in root.iterdir()) == ["LATEST", "step-00000010"]
+    # What the kill left is no snapshot of the run's, so it stays.
+    own = sorted(p.name for p in root.iterdir() if not p.name.startswith(".litetune-"))
+    assert own == ["LATEST", "step-00000010"]
 
 
 @pytest.mark.parametrize(
@@ -8751,9 +8769,10 @@ def test_an_output_dir_holding_another_runs_outputs_is_refused(
 ):
     _refuse_provisioning(monkeypatch)
     request = request_for(method="lora")
+    claim(request.output_dir)
     target = request.output_dir / left
     if left.endswith(".json"):
-        target.parent.mkdir(parents=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("{}", encoding="utf-8")
     else:
         target.mkdir(parents=True)
@@ -8881,32 +8900,25 @@ def test_a_run_stopped_by_a_loss_that_is_not_finite_is_not_told_to_resume(traine
 
 
 @pytest.mark.parametrize("filled", [False, True])
-def test_a_resume_never_removes_through_a_linked_model_directory(
+def test_a_linked_model_directory_is_refused_and_nothing_is_removed_through_it(
     trainer, request_for, tmp_path, filled
 ):
     elsewhere = tmp_path / "other-disk"
     elsewhere.mkdir()
     if filled:
         (elsewhere / "theirs.bin").write_bytes(b"x")
-    (tmp_path / "tuned").mkdir()
+    claim(tmp_path / "tuned")
     link = tmp_path / "tuned" / "model"
     link.symlink_to(elsewhere, target_is_directory=True)
-    (tmp_path / "tuned" / CHECKPOINT_DIR_NAME).mkdir()
     trainer.returncode = -9
     trainer.checkpoint_step = 3
-    # The stopped attempt: refused outright when the link holds anything.
-    stopped = run_tune(request_for())
-    if filled:
-        assert check_named(stopped, OUTPUT_DIR_CHECK).outcome is Outcome.UNCHECKED
-        assert (elsewhere / "theirs.bin").read_bytes() == b"x"
-        assert link.is_symlink()
-        return
-    trainer.returncode = 0
-    resumed = run_tune(request_for(resume=True))
 
-    assert resumed.ok
-    assert link.is_symlink()
-    assert (elsewhere / "config.json").is_file()
+    for resume in (False, True):
+        result = run_tune(request_for(resume=resume))
+        assert result.outcome is Outcome.UNCHECKED
+        assert link.is_symlink()
+        assert sorted(p.name for p in elsewhere.iterdir()) == (["theirs.bin"] if filled else [])
+    assert _training_calls(trainer) == []
 
 
 def _rows_file(path: Path, prompts: list[str]) -> Path:
@@ -8991,3 +9003,116 @@ def test_a_base_inside_the_output_directory_is_refused_without_asking_to_remove_
     assert "move them" not in refused.detail and "remove" not in refused.detail
     assert (base / "config.json").read_text() == "{}"
     assert trainer.calls == []
+
+
+# Every name a run writes under its output directory.
+_WRITTEN = (
+    "model",
+    "adapter",
+    "checkpoint",
+    "checkpoint/LATEST",
+    "checkpoint/step-00000005",
+    "train_script.py",
+    "train_config.json",
+    "progress.jsonl",
+    "metrics.json",
+    "tune.json",
+    OWNER_MARKER,
+)
+
+
+def _plant(path: Path, kind: str, outside: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "file":
+        path.write_text("theirs", encoding="utf-8")
+    elif kind == "dir":
+        path.mkdir()
+        (path / "theirs.txt").write_text("theirs", encoding="utf-8")
+    elif kind == "link to a file":
+        path.symlink_to(outside / "file.txt")
+    else:
+        path.symlink_to(outside / "dir", target_is_directory=True)
+
+
+def _tree(root: Path) -> dict:
+    return {
+        str(p.relative_to(root)): (p.read_bytes() if p.is_file() else None)
+        for p in sorted(root.rglob("*"))
+    }
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+@pytest.mark.parametrize("kind", ["file", "dir", "link to a file", "link to a directory"])
+@pytest.mark.parametrize("name", _WRITTEN)
+def test_nothing_planted_in_the_output_directory_is_written_through_or_deleted(
+    trainer, request_for, tmp_path, name, kind, claimed
+):
+    outside = tmp_path / "outside"
+    (outside / "dir").mkdir(parents=True)
+    (outside / "file.txt").write_text("outside", encoding="utf-8")
+    (outside / "dir" / "inside.txt").write_text("outside", encoding="utf-8")
+    before = _tree(outside)
+    out = tmp_path / "tuned"
+    if claimed and name != OWNER_MARKER:
+        claim(out)
+    _plant(out / name, kind, outside)
+    planted = out / name
+    request = request_for(output_dir=out)
+
+    code = main(
+        [
+            "tune",
+            "--model",
+            request.model,
+            "--data",
+            str(request.data),
+            "--output-dir",
+            str(out),
+            "--prompt-mode",
+            "prerendered",
+        ]
+    )
+
+    assert _tree(outside) == before
+    assert os.path.lexists(planted), "a planted entry was deleted"
+    if kind.startswith("link"):
+        assert planted.is_symlink()
+    if kind == "dir":
+        assert (planted / "theirs.txt").read_text(encoding="utf-8") == "theirs"
+    if not claimed:
+        # Not litetune's directory: nothing is written into it at all.
+        assert code == 4
+        assert not (out / OWNER_MARKER).exists() or name == OWNER_MARKER
+        assert trainer.configs == []
+
+
+def test_the_script_reads_a_row_holding_a_line_separator_whole(request_for, stub_env, tmp_path):
+    # JSON allows U+2028, U+2029 and U+0085 raw inside a string, and a row ends
+    # at a line feed only: splitlines() cut such a row in two after the
+    # environment was provisioned.
+    data = tmp_path / "separators.jsonl"
+    data.write_text(
+        "".join(
+            json.dumps({"prompt": _rendered(f"x{sep}y {i}"), "completion": "z"}, ensure_ascii=False)
+            + "\n"
+            for i, sep in enumerate((" ", " ", "\u0085"))
+        ),
+        encoding="utf-8",
+    )
+    request = request_for(data=data)
+
+    proc = run_real_script(request, stub_env)
+
+    assert proc.returncode == 0, proc.stderr
+    assert run_metrics(request)["n_examples"] == 3
+
+
+def test_the_script_does_not_end_a_row_at_a_bare_carriage_return(request_for, stub_env, tmp_path):
+    row = json.dumps({"prompt": _rendered("x"), "completion": "z"})
+    data = tmp_path / "cr.jsonl"
+    data.write_bytes((row + "\r" + row + "\n").encode("utf-8"))
+
+    proc = run_real_script(request_for(data=data), stub_env)
+
+    assert proc.returncode != 0
+    assert "JSONDecodeError" in proc.stderr

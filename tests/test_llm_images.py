@@ -217,3 +217,16 @@ def test_the_family_and_the_one_id():
 
     assert in_image_family("google/gemma-4-E2B") and not is_image_model("google/gemma-4-E2B")
     assert is_image_model("GOOGLE/gemma-4-e2b-IT")
+
+
+def test_a_text_row_holding_a_line_separator_is_read_whole(tmp_path):
+    # A row ends at a line feed only; JSON allows U+2028 raw inside a string.
+    from litetune.llm_images import split_media
+
+    path = tmp_path / "train.jsonl"
+    path.write_text(
+        json.dumps({"prompt": "a b", "completion": "c"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    assert split_media(path) is None

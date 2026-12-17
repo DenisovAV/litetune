@@ -996,7 +996,9 @@ def _add_tune(sub) -> None:
             "resolved to, revision, method, device, dtype, hyperparameters, prompt mode, "
             "declarations or decision, split, litetune version, training script) is refused, "
             "naming each difference. Without it a checkpoint there is refused, not overwritten, "
-            "and so is another run's model/, adapter/ or metrics.json. LLM runs only"
+            "and so is another run's model/, adapter/ or metrics.json. A run writes only into an "
+            "--output-dir that is new, empty, or one an earlier tune marked as its own. LLM "
+            "runs only"
         ),
     )
     # None, resolved per path: the LLM and embedding paths take `TuneRequest.timeout_s`, the VLA
@@ -2203,10 +2205,9 @@ def _tune(args: argparse.Namespace) -> int:
         **given,
     )
     result = run_tune(request, events=events)
-    if not result.refused_over_another_run:
-        # Stopped before training in a directory another run wrote into, the
-        # directory's tune.json is that run's record: this is printed, not
-        # written over it.
+    if result.run_id is not None and not result.refused_over_another_run:
+        # Refused the directory (`run_id` None), or stopped before training in
+        # one another run wrote into, the report is printed, not written there.
         report = write_report(result)
         events.artifact(str(report), name="tune.json")
     # As `write_report` writes it: a NaN or infinite number as a string.

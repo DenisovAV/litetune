@@ -364,7 +364,16 @@ each difference; without `--resume`, a checkpoint in the output directory is
 refused rather than overwritten, and so is another run's `model/`, `adapter/` or
 `metrics.json`. A `--resume` refuses a `model/` or `adapter/` that holds files,
 which litetune cannot tell are the stopped attempt's, rather than remove them.
-A finished run removes the checkpoint. When a run on `mps`
+A finished run removes its own snapshots from the checkpoint directory, and the
+directory if that empties it.
+
+`tune` writes only into an `--output-dir` that is new or empty, or one an earlier
+`tune` wrote into, which it marks with a `.litetune-tune-run` file naming a run
+id; anything else is refused before anything runs, exit 4, naming what is there,
+and a `--resume` needs the mark and a checkpoint of the same run id. It writes
+and removes nothing through a symlink under the output directory: a link under a
+name it writes is refused, and every file it writes is a new one renamed into
+place. When a run on `mps`
 runs out of memory and starts again on the CPU, the checkpoints the `mps`
 attempt wrote go with the rest of what it wrote; a checkpoint the CPU run then
 leaves is continued with `LITETUNE_DEVICE=cpu` and `--resume`, in the dtype and

@@ -46,7 +46,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from litetune import calibration, devices, envs
+from litetune import calibration, devices, envs, jsonfile
 from litetune import evaluate as _evaluate_lora
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.decision_scripts import ENGINE_SCRIPT, REFERENCE_SCRIPT
@@ -188,16 +188,16 @@ def read_decision_rows(path: Path, decision: Decision) -> DecisionRows:
     prompts: list[str] = []
     targets: list[int] = []
     try:
-        lines = Path(path).read_text(encoding="utf-8").splitlines()
+        lines = jsonfile.jsonl_lines(jsonfile.jsonl_text(path))
     except (OSError, UnicodeDecodeError) as exc:
         raise DecisionRowsError(f"{path} could not be read: {type(exc).__name__}: {exc}") from exc
-    for lineno, line in enumerate(lines, start=1):
-        if not line.strip():
-            continue
+    for lineno, line in lines:
         try:
             row = json.loads(line)
         except json.JSONDecodeError as exc:
-            raise DecisionRowsError(f"{path}:{lineno}: not valid JSON: {exc}") from exc
+            raise DecisionRowsError(
+                f"{path}:{lineno}: not valid JSON: {exc}{jsonfile.bare_return_hint(line)}"
+            ) from exc
         if not isinstance(row, dict):
             raise DecisionRowsError(f"{path}:{lineno}: expected an object with a 'prompt'")
         prompt, target = row.get("prompt"), row.get("target", row.get("completion"))

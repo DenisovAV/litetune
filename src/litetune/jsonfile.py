@@ -60,6 +60,37 @@ def decode(raw: bytes) -> str:
     return raw.decode("utf-8")
 
 
+def jsonl_text(path: Any) -> str:
+    """A JSONL file's text as UTF-8, its line endings as they are.
+
+    `Path.read_text` translates `\r` and `\r\n` to `\n` (universal newlines),
+    which ends a row at a bare carriage return; this does not.
+    """
+    with open(path, "rb") as handle:
+        return handle.read().decode("utf-8")
+
+
+def jsonl_lines(text: str) -> list[tuple[int, str]]:
+    """Each line of a JSONL text with its number, the blank ones left out.
+
+    A row ends at `\n` alone. `str.splitlines()` also ends one at U+2028,
+    U+2029, U+0085 and five more, which JSON allows raw inside a string, so it
+    cut a valid row in two. A `\r` before the `\n` is whitespace to the JSON
+    reader; one anywhere else makes the line invalid JSON (`bare_return_hint`).
+    """
+    return [(n, line) for n, line in enumerate(text.split("\n"), start=1) if line.strip()]
+
+
+def bare_return_hint(line: str) -> str:
+    """What to add to a line's JSON error when a carriage return, not a line feed, ends a row."""
+    if "\r" in line.rstrip("\r"):
+        return (
+            "; the line holds a carriage return, and rows end at a line feed: save the file "
+            "with LF or CRLF line endings"
+        )
+    return ""
+
+
 def finite(value: Any) -> Any:
     """`value` with every NaN or infinite float written as the string "nan", "inf" or "-inf".
 

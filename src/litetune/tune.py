@@ -45,7 +45,9 @@ import math
 import os
 import re
 import subprocess
+import tempfile
 import time
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -533,7 +535,7 @@ def _media_check_name(path: Path, media: tuple[str, ...]) -> str:
     if "audio" not in media:
         return IMAGES_CHECK
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = [line for _, line in jsonfile.jsonl_lines(jsonfile.jsonl_text(path))]
     except (OSError, UnicodeDecodeError):
         return IMAGES_CHECK
     for line in lines:
@@ -1173,6 +1175,9 @@ NOT_TRAINED = (
 
 # Where a run that would write over another run's outputs is refused.
 OUTPUT_DIR_CHECK = "output directory"
+# The file a run writes first into an output directory it claims, holding a run
+# id. A run writes only into a directory that is new, empty, or holds one.
+OWNER_MARKER = ".litetune-tune-run"
 # What a run writes into its output directory that a later reader takes as
 # this run's: the checkpoint `convert` is pointed at, the adapter, and the metrics.
 RUN_OUTPUTS = ("model", "adapter", "metrics.json")
@@ -1405,53 +1410,149 @@ def epoch_schedule(epochs, n_examples, batch_size):
     return schedule
 '''
 
+# How a run writes and deletes under its output directory, and what of it is its
+# own. Pasted into the training script and run here (`_OWNED`). Every file a run
+# creates, replaces or removes there goes through these: none follows a symlink
+# below the output directory, and none opens an existing path to write it -- a
+# new file beside it is written and renamed over it. Uses `os`, `re`, `json`,
+# `tempfile` and `Path` from its host.
+OWNED_PATHS_SOURCE = r'''
+
+class OwnedPathError(OSError):
+    """A path under the output directory a run may not write or remove through."""
+
+
+def link_below(root, path):
+    """The first symlink from just below `root` down to `path`, `path` included, or None."""
+    current = Path(root)
+    for part in Path(path).relative_to(root).parts:
+        current = current / part
+        if current.is_symlink():
+            return current
+    return None
+
+
+def check_owned(root, path):
+    link = link_below(root, path)
+    if link is not None:
+        raise OwnedPathError("%s is a symlink, and a run writes nothing through one" % link)
+
+
+def make_owned_dir(root, path):
+    """`path`, a directory under `root`, made if it is not there; never through a link."""
+    check_owned(root, path)
+    Path(path).mkdir(parents=True, exist_ok=True)
+    check_owned(root, path)
+
+
+def write_owned(root, path, data):
+    """Write the bytes `data` to `path` under `root`: into a new file beside it,
+    flushed, then renamed over it -- never by opening what is there."""
+    path = Path(path)
+    make_owned_dir(root, path.parent)
+    check_owned(root, path)
+    if os.path.lexists(path) and not path.is_file():
+        raise OwnedPathError("%s is not a file, and a run replaces only its own files" % path)
+    handle, temporary = tempfile.mkstemp(dir=str(path.parent), prefix=".litetune-")
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def unlink_owned(root, path):
+    """Remove the file at `path` under `root`, if there is one; never through a link."""
+    path = Path(path)
+    check_owned(root, path)
+    if not os.path.lexists(path):
+        return
+    if not path.is_file():
+        raise OwnedPathError("%s is not a file, and a run removes only its own files" % path)
+    path.unlink()
+
+
+def save_dir(root, path):
+    """`path` made ready to save a model into: under `root`, no link on the way,
+    and none in it -- a save writes into whatever a name there points at."""
+    make_owned_dir(root, path)
+    linked = [entry for entry in Path(path).iterdir() if entry.is_symlink()]
+    if linked:
+        raise OwnedPathError("%s is a symlink, and a run writes nothing through one" % linked[0])
+
+
 # What a run may delete from its checkpoint directory: the snapshots and the
-# pointer it wrote, and nothing else. Pasted into the training script, which
-# replaces one snapshot with the next, and run here (`_remove_checkpoint`), which
-# clears them when the run finishes. Uses `re` from its host.
-CHECKPOINT_CLEANUP_SOURCE = r'''
-
-OWN_SNAPSHOT_NAME = re.compile(r"step-\d{8}(?:\.partial)?")
+# pointer it wrote, and nothing else.
+OWN_SNAPSHOT_NAME = re.compile(r"step-\d{8}")
 OWN_SNAPSHOT_FILES = ("weights.pt", "optimiser.pt", "rng.pt", "state.json", "manifest.json")
-OWN_POINTERS = ("LATEST", "LATEST.partial")
+OWN_POINTER = "LATEST"
 
 
-def own_snapshot(path):
-    """Whether `path` is a snapshot a run wrote: a directory, not a link, named
-    step-N, holding nothing but a snapshot's files, none of them a link."""
+def snapshot_run_id(manifest):
+    spec = manifest.get("spec") if isinstance(manifest, dict) else None
+    return spec.get("run_id") if isinstance(spec, dict) else None
+
+
+def own_snapshot(path, run_id):
+    """Whether `path` is a snapshot this run wrote: a directory, not a link,
+    named step-N, holding exactly a snapshot's five files, none a link, and a
+    manifest naming `run_id`. An empty or incomplete one is not."""
     if path.is_symlink() or not path.is_dir() or not OWN_SNAPSHOT_NAME.fullmatch(path.name):
         return False
-    return all(
-        child.name in OWN_SNAPSHOT_FILES and child.is_file() and not child.is_symlink()
-        for child in path.iterdir()
-    )
+    children = list(path.iterdir())
+    if sorted(child.name for child in children) != sorted(OWN_SNAPSHOT_FILES):
+        return False
+    if any(child.is_symlink() or not child.is_file() for child in children):
+        return False
+    try:
+        manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return snapshot_run_id(manifest) == run_id
 
 
 def remove_snapshot(path):
     """Remove a snapshot `own_snapshot` vouched for, file by file, then the directory."""
-    for child in path.iterdir():
-        child.unlink()
+    for name in OWN_SNAPSHOT_FILES:
+        (path / name).unlink()
     path.rmdir()
 
 
-def remove_own_checkpoints(root, keep=None):
-    """Remove the snapshots and pointers a run wrote under `root`, but `keep` and,
-    with a `keep`, the pointers. Returns what was left in place, not the run's."""
+def own_pointer(path):
+    """Whether `path` is the pointer a run writes: a file, not a link, naming a step."""
+    if path.name != OWN_POINTER or path.is_symlink() or not path.is_file():
+        return False
+    try:
+        return bool(OWN_SNAPSHOT_NAME.fullmatch(path.read_text(encoding="utf-8").strip()))
+    except (OSError, ValueError):
+        return False
+
+
+def remove_own_checkpoints(root, run_id, keep=None):
+    """Remove the snapshots this run wrote under `root`, but `keep`, and with no
+    `keep` the pointer naming one. Returns what was left in place, not the run's."""
     left = []
     for entry in sorted(root.iterdir()):
-        if keep is not None and entry.name in (keep, *OWN_POINTERS):
+        if entry.name == keep or (keep is not None and entry.name == OWN_POINTER):
             continue
-        if own_snapshot(entry):
+        if own_snapshot(entry, run_id):
             remove_snapshot(entry)
-        elif entry.name in OWN_POINTERS and entry.is_file() and not entry.is_symlink():
+        elif keep is None and own_pointer(entry):
             entry.unlink()
         else:
             left.append(entry)
     return left
 '''
 
-_CLEANUP: dict[str, Any] = {"re": re}
-exec(compile(CHECKPOINT_CLEANUP_SOURCE, "litetune checkpoint cleanup", "exec"), _CLEANUP)  # noqa: S102
+_OWNED: dict[str, Any] = {"os": os, "re": re, "json": json, "tempfile": tempfile, "Path": Path}
+exec(compile(OWNED_PATHS_SOURCE, "litetune owned paths", "exec"), _OWNED)  # noqa: S102
 
 _SCHEDULE: dict[str, Any] = {}
 exec(compile(EPOCH_SCHEDULE_SOURCE, "litetune epoch schedule", "exec"), _SCHEDULE)  # noqa: S102
@@ -1483,6 +1584,7 @@ import random
 import re
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 # torch's own ignore index. Positions set to this contribute no gradient, and
@@ -1511,7 +1613,7 @@ MPS_SAMPLE_POINTS = ("after forward", "after backward", "after optimiser step")
     # the parent reads as a refusal (`_script_refusal`).
     + f"\nREFUSED_MARKER = {REFUSED_MARKER!r}\nREFUSED_EXIT = {REFUSED_EXIT!r}\n"
     + f"CHECKPOINTS_STOPPED_MARKER = {CHECKPOINTS_STOPPED_MARKER!r}\n"
-    + CHECKPOINT_CLEANUP_SOURCE
+    + OWNED_PATHS_SOURCE
     + RENDERING_SOURCE
     + devices.MPS_SCRIPT_SOURCE
     + PROGRESS_SCRIPT_SOURCE
@@ -2025,20 +2127,17 @@ def save_checkpoint(root, step, manifest, state, model, optimiser, torch, device
     it replaces are removed only after that: they are this run's own.
     """
     root = Path(root)
-    root.mkdir(parents=True, exist_ok=True)
+    # The checkpoint directory is the output directory's (`checkpoint_dir`),
+    # and nothing under it is written through a link.
+    owner = root.parent
+    run_id = snapshot_run_id(manifest)
+    make_owned_dir(owner, root)
     name = snapshot_name(step)
-    work = root / (name + PARTIAL_SUFFIX)
-    pointer = root / (CHECKPOINT_POINTER + PARTIAL_SUFFIX)
-    made = False
+    work = None
     try:
-        # Only what a run wrote is removed (`own_snapshot`); anything else under
-        # one of its names stops checkpointing rather than being deleted.
-        if os.path.lexists(work):
-            if not own_snapshot(work):
-                raise OSError("%s is not a snapshot this run wrote; left in place" % work)
-            remove_snapshot(work)
-        work.mkdir()
-        made = True
+        # A directory of a name no one else holds: a partial one left by a run
+        # killed while writing it is never this run's to remove.
+        work = Path(tempfile.mkdtemp(prefix=name + PARTIAL_SUFFIX + "-", dir=str(root)))
         durable_write(
             work / "weights.pt", lambda handle: torch.save(trainable_weights(model), handle)
         )
@@ -2058,24 +2157,25 @@ def save_checkpoint(root, step, manifest, state, model, optimiser, torch, device
         sync_directory(work)
         final = root / name
         if os.path.lexists(final):
-            if not own_snapshot(final):
+            # Only a snapshot this run wrote is removed (`own_snapshot`);
+            # anything else under its name stops checkpointing instead.
+            if not own_snapshot(final, run_id):
                 raise OSError("%s is not a snapshot this run wrote; left in place" % final)
             remove_snapshot(final)
         os.replace(work, final)
+        work = None
         sync_directory(root)
-        durable_write(pointer, lambda handle: handle.write(name.encode("utf-8")))
-        os.replace(pointer, root / CHECKPOINT_POINTER)
+        write_owned(owner, root / CHECKPOINT_POINTER, name.encode("utf-8"))
         sync_directory(root)
     except OSError:
-        # The disk filled, or the directory went away. What is half written
-        # goes; the error is the caller's to report, and the snapshot the
-        # pointer names, if any, is still whole.
-        if made:
+        # The disk filled, or the directory went away. What this call made and
+        # half wrote goes; the error is the caller's to report, and the
+        # snapshot the pointer names, if any, is still whole.
+        if work is not None:
             shutil.rmtree(work, ignore_errors=True)
-        pointer.unlink(missing_ok=True)
         raise
     # The snapshots this one replaces; anything else in the directory stays.
-    remove_own_checkpoints(root, keep=name)
+    remove_own_checkpoints(root, run_id, keep=name)
 
 
 SNAPSHOT_FILES = ("weights.pt", "optimiser.pt", "rng.pt", "state.json", "manifest.json")
@@ -2384,7 +2484,10 @@ def main() -> int:
 
     rows = [
         json.loads(line)
-        for line in Path(spec["data"]).read_text(encoding="utf-8").splitlines()
+        # On `\n` alone, as the parent reads them (`jsonfile.jsonl_lines`):
+        # splitlines() also cuts at U+2028, U+2029 and U+0085, which a row may
+        # hold inside a string, and read_text() at a bare `\r`.
+        for line in Path(spec["data"]).read_bytes().decode("utf-8").split("\n")
         if line.strip()
     ]
     if not rows:
@@ -2821,6 +2924,7 @@ def main() -> int:
         # merged checkpoint cannot be un-merged, and an adapter that lived only
         # in a temp directory is a rank-16 delta nobody can inspect, re-apply to
         # a different base, or ship on its own.
+        save_dir(Path(model_dir).parent, adapter_dir)
         model.save_pretrained(str(adapter_dir))
         if spec.get("delivery") == "adapter":
             # Which adapter this reference merges, by the digest of the file
@@ -2875,10 +2979,12 @@ def main() -> int:
                 ),
                 "missing": sorted(n for n in frozen_before if n not in frozen_after),
             }
+        save_dir(Path(model_dir).parent, model_dir)
         merged.save_pretrained(str(model_dir))
     else:
         frozen = None
         merge_dtype = None
+        save_dir(Path(model_dir).parent, model_dir)
         model.save_pretrained(str(model_dir))
     if audio:
         # Before `litetune.json`, so a checkpoint that would load otherwise
@@ -2895,7 +3001,7 @@ def main() -> int:
         # The template the pictures were trained on, byte for byte, where
         # `convert` hands it to the exporter; and the processor files `verify`'s
         # reference reads, by digest, after everything above has written them.
-        (Path(model_dir) / images["template_file"]).write_bytes(template_raw)
+        write_owned(Path(model_dir).parent, Path(model_dir) / images["template_file"], template_raw)
         image_record = {
             "vision_tokens": images["vision_tokens"],
             "template_repo": images["template_repo"],
@@ -2920,7 +3026,7 @@ def main() -> int:
         # `convert`, and what `llm_audio.record_problem` asks of the record --
         # the template, the processor files by digest, the frozen tensors, and
         # what the attention fix and the padding check saw on the tower.
-        (Path(model_dir) / audio["template_file"]).write_bytes(template_raw)
+        write_owned(Path(model_dir).parent, Path(model_dir) / audio["template_file"], template_raw)
         audio_checkpoint_record = {
             "max_audio_tokens": audio["max_audio_tokens"],
             "order": audio["order"],
@@ -2947,7 +3053,9 @@ def main() -> int:
     # longer carries one: transformers 5.x deletes `_name_or_path` on save. A
     # checkpoint that cannot say what it came from is exported without the flags
     # its family requires -- and the export succeeds, so nothing says otherwise.
-    (Path(model_dir) / "litetune.json").write_text(
+    write_owned(
+        Path(model_dir).parent,
+        Path(model_dir) / "litetune.json",
         json.dumps(
             {
                 "base_model": spec["model"],
@@ -2987,11 +3095,12 @@ def main() -> int:
                 ),
             },
             indent=2,
-        ),
-        encoding="utf-8",
+        ).encode("utf-8"),
     )
 
-    Path(spec["metrics_out"]).write_text(
+    write_owned(
+        Path(spec["metrics_out"]).parent,
+        Path(spec["metrics_out"]),
         json.dumps(
             {
                 # What this was trained from. Recorded because the checkpoint
@@ -3136,8 +3245,7 @@ def main() -> int:
                 ),
             },
             indent=2,
-        ),
-        encoding="utf-8",
+        ).encode("utf-8"),
     )
     return 0
 
@@ -4173,6 +4281,10 @@ class TuneResult:
     # The optimiser steps the schedule plans for this split (`epoch_schedule`),
     # planned before the environment. `None` when the run stopped before that.
     steps_planned: int | None = None
+    # The id in the output directory's `OWNER_MARKER`, read or written when
+    # the run claimed the directory. `None` when it was refused it: then
+    # nothing, the report included, is written there.
+    run_id: str | None = None
 
     @property
     def outcome(self) -> Outcome:
@@ -4275,6 +4387,7 @@ class TuneResult:
             "returncode": self.returncode,
             "seconds": round(self.seconds, 3) if self.seconds is not None else None,
             "steps_planned": self.steps_planned,
+            "run_id": self.run_id,
             "checks": self.checks.as_dict(),
             "stderr": self.stderr,
             "stdout_tail": self.stdout_tail,
@@ -4640,6 +4753,100 @@ def _checkpoint_refusal(request: TuneRequest) -> Check | None:
     return None
 
 
+# What a run writes at the top of its output directory.
+_WRITTEN_NAMES = (
+    "model",
+    "adapter",
+    CHECKPOINT_DIR_NAME,
+    "train_script.py",
+    "train_config.json",
+    PROGRESS_FILE_NAME,
+    "metrics.json",
+    "tune.json",
+)
+
+
+def _claim_output_dir(request: TuneRequest) -> tuple[str | None, Check | None]:
+    """The run id the output directory is this run's under, or the refusal.
+
+    A run writes only into a directory that is new or empty -- claimed by
+    writing `OWNER_MARKER` with a new id -- or that holds the marker an earlier
+    run wrote, whose id it takes. A directory holding anything else is not
+    litetune's to write into, and a `--resume` needs the marker as well. In a
+    claimed directory a symlink under a name a run writes is refused too.
+    """
+    out = request.output_dir
+    marker = out / OWNER_MARKER
+
+    def refused(said: str, **observed: Any) -> tuple[None, Check]:
+        return None, Check.unchecked(
+            OUTPUT_DIR_CHECK,
+            f"training was not attempted: {said}",
+            observed={"output_dir": str(out), **observed},
+        )
+
+    inside = _base_inside_outputs(request)
+    if inside is not None:
+        return refused(
+            f"--model {request.model} is inside {inside}, where this run writes its own "
+            "outputs, so training would write over the base it trains from. Pass another "
+            "--output-dir, or train from a copy of the base kept elsewhere",
+            model=request.model,
+        )
+    try:
+        if os.path.lexists(out) and not out.is_dir():
+            return refused(f"{out} is not a directory")
+        entries = sorted(out.iterdir()) if out.is_dir() else []
+        if os.path.lexists(marker):
+            if marker.is_symlink() or not marker.is_file():
+                return refused(f"{marker} is not a file litetune wrote")
+            try:
+                run_id = json.loads(marker.read_text(encoding="utf-8")).get("run_id")
+            except (ValueError, AttributeError):
+                run_id = None
+            if not isinstance(run_id, str) or not run_id:
+                return refused(f"{marker} names no run id; litetune did not write it")
+            linked = [out / name for name in _WRITTEN_NAMES if (out / name).is_symlink()]
+            if linked:
+                return refused(
+                    f"{', '.join(str(p) for p in linked)} is a symlink, and a run writes "
+                    "nothing through one. Move it out of the output directory",
+                    present=[str(p) for p in linked],
+                )
+            return run_id, None
+        if entries and request.resume:
+            return refused(
+                f"{RESUME_FLAG} continues a run in the output directory it claimed, and {out} "
+                f"holds no {OWNER_MARKER}"
+            )
+        if entries:
+            shown = ", ".join(entry.name for entry in entries[:5])
+            more = f" and {len(entries) - 5} more" if len(entries) > 5 else ""
+            return refused(
+                f"{out} holds {shown}{more} and no {OWNER_MARKER}: a run writes only into an "
+                "output directory that is new, empty, or one an earlier tune wrote into. Pass a "
+                "new or empty --output-dir",
+                present=[str(entry) for entry in entries],
+            )
+    except OSError as exc:
+        return refused(f"{out} could not be read ({type(exc).__name__}: {exc})")
+    # A new id; the marker is written with the run's first file
+    # (`_write_marker`), so a run refused before that leaves nothing.
+    return uuid.uuid4().hex, None
+
+
+def _write_marker(request: TuneRequest, run_id: str) -> None:
+    """Write `OWNER_MARKER` naming `run_id`, unless the directory already holds it."""
+    out = request.output_dir
+    marker = out / OWNER_MARKER
+    if os.path.lexists(marker):
+        return
+    _OWNED["make_owned_dir"](out, out)
+    _OWNED["write_owned"](
+        out, marker, json.dumps({"run_id": run_id, "written_by": "litetune tune"}).encode("utf-8")
+    )
+
+
 def _outputs_refusal(request: TuneRequest) -> Check | None:
     """Whether the output directory already holds what a run writes: `None` when it does not.
 
@@ -4865,7 +5072,7 @@ def _remove_checkpoint(result: TuneResult) -> None:
         )
         return
     try:
-        left = _CLEANUP["remove_own_checkpoints"](root)
+        left = _OWNED["remove_own_checkpoints"](root, result.run_id)
         if not left:
             root.rmdir()
     except OSError as exc:
@@ -4935,6 +5142,12 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
         )
 
     # -- is the output directory this run's? --------------------------------
+    # Claimed before anything is read or written: a directory litetune did not
+    # claim gets nothing from this run, not even its report.
+    run_id, claim_refusal = _claim_output_dir(request)
+    if claim_refusal is not None:
+        return _refused(result, events, claim_refusal)
+    result.run_id = run_id
     # A checkpoint left by a run that stopped is continued only when asked
     # for, and never overwritten; `--resume` with none to continue is refused.
     # Whether it is this run's to continue is decided once the device and
@@ -5748,6 +5961,10 @@ def _train(
     # -- is the checkpoint this run's to continue? ----------------------------
     # Before anything is written into the output directory: a refused resume
     # leaves the stopped run's files as they were.
+    # The output directory's owner (`_claim_output_dir`), in the manifest: a
+    # checkpoint of another directory's run is not this one's to resume, and
+    # the snapshots this run may remove are those naming it.
+    config["run_id"] = result.run_id
     try:
         manifest = checkpoint_manifest(config, hash_file(request.data))
     except OSError as exc:
@@ -5772,29 +5989,52 @@ def _train(
             events.stage_finished(result.outcome.value, attempted=False)
             return None
 
-    workspace.mkdir(parents=True, exist_ok=True)
     script = workspace / "train_script.py"
-    script.write_text(_TRAIN_SCRIPT, encoding="utf-8")
-    # A previous attempt's progress records removed, or None -- no progress
-    # for this run -- where they cannot be; never a reason not to train.
-    progress_out = fresh_progress_file(workspace / PROGRESS_FILE_NAME)
     config_path = workspace / "train_config.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                **config,
-                # Where the script appends progress while it trains
-                # (`litetune.progress`). It changes nothing the script trains
-                # or writes besides that file.
-                "progress_out": str(progress_out) if progress_out is not None else None,
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    # A previous attempt's metrics in place would be read as this attempt's, the
-    # same way `export` refuses to inherit a stale artifact by mtime.
-    metrics_out.unlink(missing_ok=True)
+    progress_path = workspace / PROGRESS_FILE_NAME
+    try:
+        _OWNED["make_owned_dir"](workspace, workspace)
+        if result.run_id is not None:
+            _write_marker(request, result.run_id)
+        _OWNED["write_owned"](workspace, script, _TRAIN_SCRIPT.encode("utf-8"))
+        # A previous attempt's progress records removed, or None -- no
+        # progress for this run -- where they cannot be; never a reason not to
+        # train. The script appends to it, so a link there means no progress.
+        progress_out = (
+            fresh_progress_file(progress_path)
+            if _OWNED["link_below"](workspace, progress_path) is None
+            else None
+        )
+        _OWNED["write_owned"](
+            workspace,
+            config_path,
+            json.dumps(
+                {
+                    **config,
+                    # Where the script appends progress while it trains
+                    # (`litetune.progress`). It changes nothing the script
+                    # trains or writes besides that file.
+                    "progress_out": str(progress_out) if progress_out is not None else None,
+                },
+                indent=2,
+            ).encode("utf-8"),
+        )
+        # A previous attempt's metrics in place would be read as this attempt's,
+        # the same way `export` refuses to inherit a stale artifact by mtime.
+        _OWNED["unlink_owned"](workspace, metrics_out)
+    except OSError as exc:
+        logger.exception("could not write the training run's files into %s", workspace)
+        _refused(
+            result,
+            events,
+            Check.unchecked(
+                OUTPUT_DIR_CHECK,
+                f"training was not attempted: the run's files could not be written into "
+                f"{workspace} ({type(exc).__name__}: {exc})",
+                observed={"output_dir": str(workspace)},
+            ),
+        )
+        return None
 
     events.note(
         f"training {request.method} on {request.data.name}",
@@ -6249,8 +6489,19 @@ def _merge_check(request: TuneRequest, result: TuneResult, events: EventStream) 
 
 def write_report(result: TuneResult, path: Path | None = None) -> Path:
     """Persist the training report. Written for a failed run too."""
-    target = path or result.request.output_dir / "tune.json"
-    target.parent.mkdir(parents=True, exist_ok=True)
     # A loss or a rate can be NaN or infinite, which `json.dumps` writes as no JSON.
-    target.write_text(jsonfile.dumps(result.as_dict(), indent=2, default=str), encoding="utf-8")
+    text = jsonfile.dumps(result.as_dict(), indent=2, default=str).encode("utf-8")
+    if path is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text)
+        return path
+    # Into the output directory only as the run that claimed it, and never
+    # through a link there (`_claim_output_dir`, `write_owned`).
+    if result.run_id is None:
+        raise _OWNED["OwnedPathError"](
+            f"{result.request.output_dir} is not this run's, so its report is not written there"
+        )
+    target = result.request.output_dir / "tune.json"
+    _write_marker(result.request, result.run_id)
+    _OWNED["write_owned"](result.request.output_dir, target, text)
     return target
