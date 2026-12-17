@@ -1115,8 +1115,11 @@ weight, and publishes nothing unless the folded graph gives the fp32 graph's act
 parity inputs within 1e-4. ONNX Runtime's `MatMulNBitsQuantizer` then writes every `MatMul` that
 reads a weight as a com.microsoft `MatMulNBits`: 8 bits, symmetric, blocks of 32, activations in
 float32. A folder where any such `MatMul` is not an 8-bit `MatMulNBits` is not published, and an
-engine that runs the int8 graph needs that operator. The quantizer takes `MatMul` only, so the
-weights other operators read stay float32, and the report counts them by operator: on
+engine that runs the int8 graph needs that operator. The check counts the `MatMul`s of the main
+graph only, so int8 of a graph that holds subgraphs (an `If`, `Loop` or `Scan` body) or local
+functions ends `could_not_check` and is not published; SmolVLA's export holds none. The quantizer
+takes `MatMul` only, so the weight initializers other operators read are left unquantized in
+float32, and the report names them by operator: on
 `lerobot/smolvla_libero`, the state projection's `Gemm`, the token and position embedding tables
 a `Gather` reads, and the vision patch embedding's `Conv`.
 

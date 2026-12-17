@@ -141,7 +141,12 @@ def _audit(recipe: str) -> dict[str, Any]:
             "matmul_nbits": 1269,
             "matmul_nbits_by_bits": {"8": 1269},
             "matmul_nbits_by_block": {"32": 1269},
-            "float_weights_by_op": {"Conv": 1, "Gather": 2, "Gemm": 1},
+            "float_weights_by_op": {
+                "Conv": ["m.vision.patch_embedding.weight"],
+                "Gather": ["m.text.embed_tokens.weight", "m.vision.position_embedding.weight"],
+                "Gemm": ["m.state_proj.weight"],
+            },
+            "subgraphs": 0,
             "float_matmuls": [],
             "constant_gemms": ["m.state_proj.weight"],
         }
@@ -363,11 +368,12 @@ def test_each_recipe_is_checked_and_published_with_its_report(run, provisions, t
         assert report["parity"]["max_abs"] == 5.7e-6 and report["parity"]["probe_inputs"] == 4
         assert report["parity"]["action_dims"] == 6
         assert report["parity"]["padded"]["max_abs"] == 9e-6
-        unquantized = [t for t in report["limitations"] if "stay float32" in t]
+        unquantized = [t for t in report["limitations"] if "left unquantized" in t]
         assert unquantized == (
             [
-                "weights that no MatMul reads stay float32 in the int8 graph: 1 read by Conv, 2 "
-                "read by Gather, 1 read by Gemm (Gemm: m.state_proj.weight); ONNX Runtime's "
+                "weight initializers left unquantized, in float32, in the int8 graph (Conv: "
+                "m.vision.patch_embedding.weight; Gather: m.text.embed_tokens.weight, "
+                "m.vision.position_embedding.weight; Gemm: m.state_proj.weight); ONNX Runtime's "
                 "MatMulNBitsQuantizer quantizes MatMul only"
             ]
             if recipe == "int8"

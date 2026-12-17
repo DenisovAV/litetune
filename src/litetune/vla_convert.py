@@ -600,20 +600,19 @@ def _count(value: Any) -> TypeGuard[int]:
 
 
 def unquantized_limitation(recipe: str, audit: Any) -> str | None:
-    """The sentence naming the weights an int8 graph keeps in float32, by the operator that
-    reads them (`float_weights_by_op`), or None. MatMulNBitsQuantizer takes MatMul only
-    (onnxruntime 1.32.0), so a Gemm's weight, an embedding table a Gather reads and a
-    convolution's weight stay float32."""
+    """The sentence naming the weight initializers an int8 graph leaves unquantized, in
+    float32, by the operator that reads them (`float_weights_by_op`, the script's
+    `WEIGHT_READERS`), or None. MatMulNBitsQuantizer takes MatMul only (onnxruntime 1.32.0)."""
     by_op = audit.get("float_weights_by_op") if isinstance(audit, dict) else None
-    if recipe != "int8" or not isinstance(by_op, dict) or not by_op:
+    if recipe != "int8" or not isinstance(by_op, dict) or not any(by_op.values()):
         return None
-    gemms = audit.get("constant_gemms")
-    named = (
-        f" (Gemm: {', '.join(map(str, gemms[:5]))})" if isinstance(gemms, list) and gemms else ""
+    shown = "; ".join(
+        f"{op}: {', '.join(map(str, names[:5]))}" + (" ..." if len(names) > 5 else "")
+        for op, names in sorted(by_op.items())
+        if isinstance(names, list) and names
     )
-    shown = ", ".join(f"{n} read by {op}" for op, n in sorted(by_op.items()))
     return (
-        f"weights that no MatMul reads stay float32 in the int8 graph: {shown}{named}; ONNX "
+        f"weight initializers left unquantized, in float32, in the int8 graph ({shown}); ONNX "
         "Runtime's MatMulNBitsQuantizer quantizes MatMul only"
     )
 
@@ -704,9 +703,18 @@ def _int8_verdict(name: str, audit: Mapping[str, Any], quant: int, shown: str) -
         and isinstance(by_block, dict)
         and isinstance(by_op, dict)
         and isinstance(audit.get("constant_gemms"), list)
+        and _count(audit.get("subgraphs"))
     ):
         return Check.unchecked(
             name, "the dtype audit does not say which of the fp32 graph's MatMuls it quantized"
+        )
+    if audit["subgraphs"]:
+        return Check.unchecked(
+            name,
+            f"the fp32 graph holds {audit['subgraphs']} subgraph(s) or local function(s), and the "
+            "int8 audit counts the MatMuls of the main graph only, so it cannot say every one "
+            "of them was quantized; int8 is not published for such a graph",
+            observed=dict(audit),
         )
     left = [w for w in left if w not in FLOAT_WEIGHTS_ALLOWED]
     if left:
@@ -813,12 +821,18 @@ def fold_verdict(recipe: str, fold: Any) -> Check:
 
 
 def _quantizer_notes(fold: Mapping[str, Any]) -> str:
-    """What the quantizer warned of or skipped (the script's `Notes`), for the fold's line."""
-    notes, total = fold.get("quantizer_notes"), fold.get("quantizer_notes_total")
-    if not isinstance(notes, list) or not notes:
+    """What the quantizer warned of or skipped (the script's `Notes`), for the fold's line: every
+    warning and error, then the skip lines it kept and how many more there were."""
+    warnings, skips = fold.get("quantizer_warnings"), fold.get("quantizer_skips")
+    said = [
+        *(warnings if isinstance(warnings, list) else []),
+        *(skips if isinstance(skips, list) else []),
+    ]
+    if not said:
         return ""
-    more = f" (of {total})" if _count(total) and total > len(notes) else ""
-    return f"; the quantizer said{more}: " + " | ".join(map(str, notes[:5]))
+    dropped = fold.get("quantizer_skips_dropped")
+    more = f" ({dropped} more skip line(s) not kept)" if _count(dropped) and dropped else ""
+    return "; the quantizer said: " + " | ".join(map(str, said)) + more
 
 
 def _phase_check(name: str, answer: Mapping[str, Any], what: str) -> Check:
@@ -1543,7 +1557,9 @@ def fold_constant_transposes(np, model):
             perm = [list(a.ints) for a in node.attribute if a.name == "perm"]
             values = numpy_helper.to_array(inits[node.input[0]])
             values = np.transpose(values, perm[0] if perm and perm[0] else None)
-            made.append(numpy_helper.from_array(np.ascontiguousarray(values), node.output[0]))
+            # A copy in C order that keeps the shape: np.ascontiguousarray makes a 0-d array 1-d.
+            made.append(numpy_helper.from_array(np.array(values, copy=True, order="C"),
+                                                node.output[0]))
         else:
             nodes.append(node)
     del graph.node[:]
@@ -1585,6 +1601,7 @@ def fold_parity(np, src, folded, names, probes, tolerance):
 # The line the quantizer logs for a MatMul whose second input is no initializer: on SmolVLA the
 # attention products of two activations, which have no weight to quantize. Counted, not kept.
 NO_WEIGHT = "doesn't have const weight"
+SKIPS_KEPT = 50
 
 
 class Notes(logging.Handler):
@@ -1594,15 +1611,18 @@ class Notes(logging.Handler):
 
     def __init__(self):
         super().__init__(logging.INFO)
-        self.kept = []
+        self.warnings = []
+        self.skips = []
         self.no_weight = 0
 
     def emit(self, record):
         message = record.getMessage()
-        if record.levelno < logging.WARNING and NO_WEIGHT in message:
+        if record.levelno >= logging.WARNING:
+            self.warnings.append(f"{record.levelname}: {message}")
+        elif NO_WEIGHT in message:
             self.no_weight += 1
-        elif record.levelno >= logging.WARNING or "Skip to quantize" in message:
-            self.kept.append(f"{record.levelname}: {message}"[:300])
+        elif "Skip to quantize" in message:
+            self.skips.append(f"{record.levelname}: {message}"[:300])
 
 
 def int8(np, spec, src, dst, names, probes):
@@ -1651,8 +1671,11 @@ def int8(np, spec, src, dst, names, probes):
     for name in (folded.name, f"{folded.name}.data"):
         (where / name).unlink(missing_ok=True)
     where.rmdir()
-    return {"transposes_folded": count, "parity": check, "quantizer_notes": notes.kept[:50],
-            "quantizer_notes_total": len(notes.kept),
+    # Every warning and error is kept; skip lines past SKIPS_KEPT are counted.
+    return {"transposes_folded": count, "parity": check,
+            "quantizer_warnings": notes.warnings,
+            "quantizer_skips": notes.skips[:SKIPS_KEPT],
+            "quantizer_skips_dropped": max(0, len(notes.skips) - SKIPS_KEPT),
             "matmuls_without_weight": notes.no_weight}
 
 
@@ -1745,6 +1768,16 @@ def constant_weight_reads(model, op_type):
     return found
 
 
+def subgraphs(model):
+    """How many subgraphs (an If's, Loop's or Scan's body) and local functions `model` holds:
+    `constant_weight_reads` walks the main graph only, so the int8 audit cannot vouch for them."""
+    count = len(model.functions)
+    for node in all_nodes(model):
+        for attr in node.attribute:
+            count += (1 if attr.HasField("g") else 0) + len(attr.graphs)
+    return count
+
+
 def nbits_coverage(src, path):
     """The int8 graph against the fp32 graph it was made from. `eligible_matmuls`: the fp32
     graph's MatMuls with a constant weight, read directly or through a Transpose
@@ -1778,7 +1811,8 @@ def nbits_coverage(src, path):
             "matmul_nbits": len(nbits),
             "matmul_nbits_by_bits": dict(sorted(by_bits.items())),
             "matmul_nbits_by_block": dict(sorted(by_block.items())),
-            "float_weights_by_op": {op: len(v) for op, v in sorted(others.items())},
+            "float_weights_by_op": {op: sorted(v) for op, v in sorted(others.items())},
+            "subgraphs": subgraphs(fp32),
             "float_matmuls": sorted({w for _, w in constant_weight_reads(written, "MatMul")}),
             "constant_gemms": sorted({w for _, w in constant_weight_reads(fp32, "Gemm")})}
 

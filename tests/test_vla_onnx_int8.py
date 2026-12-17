@@ -129,6 +129,7 @@ def test_the_int8_audit_fails_unless_every_eligible_matmul_is_8_bit(run, tmp_pat
         {"float_weights_by_op": None},
         # Without it a Gemm left float would go unnamed.
         {"constant_gemms": None},
+        {"subgraphs": None},
     ],
 )
 def test_an_int8_audit_that_does_not_compare_with_the_fp32_graph_is_could_not_check(
@@ -143,8 +144,20 @@ def test_an_int8_audit_that_does_not_compare_with_the_fp32_graph_is_could_not_ch
 def test_the_gemm_left_in_float_is_named_as_a_limitation():
     said = unquantized_limitation("int8", _int8())
     assert said is not None and "m.state_proj.weight" in said and "MatMul only" in said
-    assert "2 read by Gather" in said and "1 read by Conv" in said
+    assert "m.text.embed_tokens.weight" in said and "m.vision.patch_embedding.weight" in said
+    # The initializers left unquantized, not a claim about what reads them.
+    assert "no MatMul" not in said and "left unquantized" in said
     assert unquantized_limitation("int8", _int8(float_weights_by_op={})) is None
+    assert unquantized_limitation("int8", _int8(float_weights_by_op={"Gemm": []})) is None
+
+
+def test_int8_of_a_graph_with_subgraphs_or_functions_is_could_not_check(run, tmp_path):
+    # The audit counts the main graph's MatMuls only, so it cannot vouch for a subgraph's.
+    run.audit_over["int8"] = {"subgraphs": 2}
+    result = run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int8",)))
+    assert _checks(result)[AUDIT] == "could_not_check"
+    assert "2 subgraph(s) or local function(s)" in _detail(result, AUDIT)
+    assert _published(tmp_path) == []
     assert unquantized_limitation("fp32", _int8()) is None
 
 
@@ -359,7 +372,8 @@ def test_the_audit_counts_matmuls_that_read_a_weight_through_a_transpose_as_elig
         "matmul_nbits": 1,
         "matmul_nbits_by_bits": {"8": 1},
         "matmul_nbits_by_block": {"32": 1},
-        "float_weights_by_op": {"Gemm": 1},
+        "float_weights_by_op": {"Gemm": ["w3"]},
+        "subgraphs": 0,
         "float_matmuls": ["w1"],
         "constant_gemms": ["w3"],
     }
@@ -484,8 +498,9 @@ def test_int8_folds_and_checks_the_fold_before_it_quantizes(monkeypatch, tmp_pat
             "within": True,
             "tolerance": FOLD_TOLERANCE,
         },
-        "quantizer_notes": [],
-        "quantizer_notes_total": 0,
+        "quantizer_warnings": [],
+        "quantizer_skips": [],
+        "quantizer_skips_dropped": 0,
         "matmuls_without_weight": 0,
     }
     # The folded copy is gone once the int8 graph is written.
@@ -531,19 +546,73 @@ def test_int8_keeps_what_the_quantizer_warned_of_or_skipped(monkeypatch, tmp_pat
         log.info("MatMul doesn't have const weight. Skip to quantize")
         log.info("MatMul weight has fewer than 2 dimensions. Skip to quantize.")
         log.error("Unsupported operator Gemm for weight only quantization. Skip quantization.")
+        # Every warning is kept whole, however many; skip lines are capped and counted.
+        for i in range(60):
+            log.warning("warning %d " + "x" * 400, i)
+            log.info("MatMul weight has non-unit batch dims [%d]. Skip to quantize.", i)
 
     monkeypatch.setattr(_Quantizer, "process", process)
     got = go()
-    assert got["quantizer_notes"] == [
-        "INFO: MatMul weight has fewer than 2 dimensions. Skip to quantize.",
-        "ERROR: Unsupported operator Gemm for weight only quantization. Skip quantization.",
-    ]
-    assert got["quantizer_notes_total"] == 2 and got["matmuls_without_weight"] == 1
-    notes = _fold(**{})
-    notes.update(quantizer_notes=got["quantizer_notes"], quantizer_notes_total=2)
-    assert "the quantizer said: INFO: MatMul weight has fewer than 2 dimensions" in (
-        fold_verdict("int8", notes).detail
+    warnings = got["quantizer_warnings"]
+    assert warnings[0] == (
+        "ERROR: Unsupported operator Gemm for weight only quantization. Skip quantization."
     )
+    assert len(warnings) == 61 and len(warnings[-1]) > 400
+    assert got["quantizer_skips"][0] == (
+        "INFO: MatMul weight has fewer than 2 dimensions. Skip to quantize."
+    )
+    assert len(got["quantizer_skips"]) == 50 and got["quantizer_skips_dropped"] == 11
+    assert got["matmuls_without_weight"] == 1
+    fold = _fold(**{})
+    fold.update(
+        {k: got[k] for k in ("quantizer_warnings", "quantizer_skips", "quantizer_skips_dropped")}
+    )
+    detail = fold_verdict("int8", fold).detail
+    assert "the quantizer said: ERROR: Unsupported operator Gemm" in detail
+    assert "warning 59" in detail and "(11 more skip line(s) not kept)" in detail
+
+
+def test_the_fold_keeps_a_scalar_initializer_a_scalar(monkeypatch):
+    np = pytest.importorskip("numpy")
+    model = _model(
+        [
+            _Node("Transpose", ["s"], ["s_t"]),
+            _Node("Mul", ["x", "s_t"], ["y"]),
+        ],
+        [_Tensor("s", np.array(2.0, dtype=np.float32))],
+    )
+    _fake_onnx(monkeypatch, np)
+    assert _script()["fold_constant_transposes"](np, model) == 1
+    (folded,) = [t.values for t in model.graph.initializer if t.name == "s_t"]
+    assert folded.shape == () and float(folded) == 2.0
+
+
+def test_the_audit_counts_subgraphs_and_local_functions(monkeypatch):
+    np = pytest.importorskip("numpy")
+    body = _GraphProto(node=_Repeated([]), initializer=_Repeated([]))
+
+    @dataclass
+    class _Branch(_Attr):
+        g: Any = None
+
+        def HasField(self, name: str) -> bool:  # noqa: N802 -- protobuf's spelling
+            return name == "g" and self.g is not None
+
+    model = _model(
+        [
+            _Node(
+                "If",
+                ["c"],
+                ["y"],
+                attribute=[_Branch("then_branch", g=body), _Branch("else_branch", g=body)],
+            ),
+            _Node("Loop", ["n"], ["z"], attribute=[_Attr("body", graphs=[body])]),
+        ],
+        [],
+    )
+    model.functions = [body]
+    _fake_onnx(monkeypatch, np)
+    assert _script()["subgraphs"](model) == 4
 
 
 def test_the_fold_parity_compares_the_two_graphs_in_onnx_runtime(monkeypatch):
