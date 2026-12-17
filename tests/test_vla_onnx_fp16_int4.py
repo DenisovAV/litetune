@@ -147,6 +147,8 @@ def test_a_policy_that_is_not_a_tune_output_tells_the_script_why_there_is_no_spl
     run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int4",)))
     assert run.spec["calibration"] is None
     assert "records no split" in run.spec["calibration_reason"]
+    # convert onnx has no --calibration-data to name.
+    assert "--calibration-data" not in run.spec["calibration_reason"]
 
 
 # ---------------------------------------------------------------------------
@@ -185,7 +187,7 @@ def test_rounded_int4_passes_with_the_reason_as_a_caveat(run, tmp_path):
     check = next(c for c in result.exports[0].checks.checks if c.name.startswith("vla onnx int4"))
     assert check.outcome is Outcome.PASSED
     assert check.caveat == int4_gptq.rounded_caveat("no split to calibrate on")
-    assert any("rounded to nearest" in t for t in result.exports[0].limitations)
+    assert any("rounded to nearest" in t and "0.3725" in t for t in result.exports[0].limitations)
     assert _published(tmp_path) == ["int4"]
 
 
@@ -252,13 +254,39 @@ def test_an_audit_that_does_not_say_which_weights_it_held_is_could_not_check(rec
     assert audit_verdict(recipe, audit).outcome is Outcome.UNCHECKED
 
 
-def test_the_int4_verdict_names_weights_rounded_and_without_a_layer():
+def test_partly_rounded_int4_passes_with_the_count_as_a_caveat():
     check = int4_verdict(
         "int4", _int4_record(weights_rounded=["x"], weights_without_layer=["v", "w"])
     )
     assert check.outcome is Outcome.PASSED
     assert "1 rounded to nearest, never reached" in check.detail
-    assert "2 weight(s) no torch layer equals" in check.detail
+    assert "2 weight(s) no single torch layer equals" in check.detail
+    assert check.caveat == int4_gptq.rounded_caveat(
+        "3 of the 3 weights, which GPTQ had no input statistics for"
+    )
+    assert int4_verdict("int4", _int4_record()).caveat is None
+
+
+def test_a_partly_rounded_int4_says_so_in_its_report_and_summary(run, tmp_path):
+    _answering(run, _int4_record(weights_rounded=["x"]))
+    result = run_vla_onnx_export(_request(_tune_output(tmp_path), tmp_path, recipes=("int4",)))
+    assert _published(tmp_path) == ["int4"]
+    limitations = _report(tmp_path, "int4")["limitations"]
+    assert any("1 of the 3 weights" in t and "0.3725" in t for t in limitations)
+    assert any(line.startswith("  ! vla onnx int4 weights int4") for line in summarise(result))
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"weights_rounded": None},
+        {"frames": None},
+        {"episodes": "4"},
+        {"weights_without_layer": "w"},
+    ],
+)
+def test_a_gptq_account_missing_what_it_ran_on_is_could_not_check(over):
+    assert int4_verdict("int4", _int4_record(**over)).outcome is Outcome.UNCHECKED
 
 
 # ---------------------------------------------------------------------------
@@ -544,10 +572,13 @@ def test_the_graph_weights_are_matched_to_their_torch_layers_by_value(onnx_core,
             self.a = torch.nn.Linear(72, 48, bias=False)
             self.b = torch.nn.Linear(48, 40, bias=False)
             self.g = torch.nn.Linear(40, 40)
+            self.twin = torch.nn.Linear(40, 40, bias=False)
             with torch.no_grad():
                 self.a.weight.copy_(torch.from_numpy(weights["m.a.weight"]))
                 # The exporter's val_9 is (K, N): the layer holds its transpose.
                 self.b.weight.copy_(torch.from_numpy(weights["val_9"].T.copy()))
+                self.g.weight.copy_(torch.from_numpy(weights["m.g.weight"]))
+                self.twin.weight.copy_(torch.from_numpy(weights["m.g.weight"]))
 
     policy = type("Policy", (), {"model": Model()})()
     model = onnx.load(str(src))
@@ -556,7 +587,48 @@ def test_the_graph_weights_are_matched_to_their_torch_layers_by_value(onnx_core,
     assert {w: n for w, (n, _) in found.items()} == {
         "m.a.weight": "a",
         "val_9": "b",
-        # g's weight was left at its random init: no layer equals the graph's.
+        # Two layers hold the graph's weight: which one's inputs it sees is not known.
         "m.g.weight": None,
     }
     assert found["val_9"][1].shape == (40, 48)
+
+
+def test_the_int4_audit_finds_a_matmul_still_fed_a_constant_its_sites_do_not_know(
+    onnx_core, tmp_path
+):
+    import numpy as np
+
+    onnx = pytest.importorskip("onnx")
+    s, gptq_core = onnx_core
+    src, weights = _graph(np, tmp_path)
+    model = onnx.load(str(src))
+    grid = {}
+    for _, name, layout, _ in s["weight_sites"](model):
+        w = weights[name] if layout == "nk" else weights[name].T
+        q, scales, _ = s["on_grid"](np, gptq_core, np.ascontiguousarray(w), None)
+        grid[name] = (q, scales, w.shape[1])
+    s["int4_graph"](np, model, grid, 32)
+    # A weight read through a Cast and a Reshape: no site, and still a float weight.
+    helper, numpy_helper = onnx.helper, onnx.numpy_helper
+    model.graph.initializer.append(
+        numpy_helper.from_array(np.ones((40, 3), dtype=np.float16), "hidden")
+    )
+    model.graph.initializer.append(numpy_helper.from_array(np.array([40, 3]), "shape2"))
+    out = model.graph.output[0].name
+    nodes = list(model.graph.node)
+    last = nodes[-1]
+    last.output[0] = "pre"
+    nodes += [
+        helper.make_node("Cast", ["hidden"], ["hidden32"], to=onnx.TensorProto.FLOAT),
+        helper.make_node("Reshape", ["hidden32", "shape2"], ["hiddenr"]),
+        helper.make_node("Reshape", ["pre", "flat2"], ["pre2"]),
+        helper.make_node("MatMul", ["u", "hiddenr"], ["extra"]),
+        helper.make_node("Identity", ["pre"], [out]),
+    ]
+    model.graph.initializer.append(numpy_helper.from_array(np.array([-1, 3]), "flat2"))
+    del model.graph.node[:]
+    model.graph.node.extend(nodes)
+    dst = tmp_path / "int4" / "model.onnx"
+    dst.parent.mkdir()
+    s["save_external"](onnx, model, dst)
+    assert s["float_weights"](src, dst, "int4")["float_weights"] == ["hidden"]

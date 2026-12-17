@@ -628,10 +628,13 @@ def calibration_for(request: VlaLitertExportRequest) -> Calibration:
     return calibration_of(request.model, request.calibration_data)
 
 
-def calibration_of(model_name: str, given: Path | None) -> Calibration:
+def calibration_of(
+    model_name: str, given: Path | None, none_given: str = f"no {FROM_FLAG}, and "
+) -> Calibration:
     """`given` (`--calibration-data`) when there is one, else the split `tune` recorded beside
     the policy `model_name` names (its litetune.json's `split`, held to the digest recorded
-    there), else none, with why. `convert onnx` passes None: it takes no `--calibration-data`.
+    there), else none, with why, each reason starting with `none_given`. `convert onnx` passes
+    None and no prefix: it takes no `--calibration-data`.
 
     A split given by the flag that is not one raises `VlaError`: the caller named it. A recorded
     one that is gone or changed is no calibration, said plainly."""
@@ -651,7 +654,7 @@ def calibration_of(model_name: str, given: Path | None) -> Calibration:
         return Calibration(
             None,
             None,
-            f"no {FROM_FLAG}, and the policy is not a tune output (no {RECORD_NAME} recording "
+            f"{none_given}the policy is not a tune output (no {RECORD_NAME} recording "
             "the split it was trained on)",
         )
     recorded = record.get("split")
@@ -659,33 +662,31 @@ def calibration_of(model_name: str, given: Path | None) -> Calibration:
         recorded = {}
     path = recorded.get("path")
     if not isinstance(path, str) or not path:
-        return Calibration(None, None, f"no {FROM_FLAG}, and its {RECORD_NAME} records no split")
+        return Calibration(None, None, f"{none_given}its {RECORD_NAME} records no split")
     split_path = Path(path)
     if not split_path.is_file():
         return Calibration(
             None,
             None,
-            f"no {FROM_FLAG}, and the split its {RECORD_NAME} records ({split_path.name}) is not "
+            f"{none_given}the split its {RECORD_NAME} records ({split_path.name}) is not "
             "on this machine",
         )
     try:
         digest = _sha256(split_path)
     except OSError as exc:
-        return Calibration(
-            None, None, f"no {FROM_FLAG}, and the recorded split could not be read: {exc}"
-        )
+        return Calibration(None, None, f"{none_given}the recorded split could not be read: {exc}")
     if digest != recorded.get("sha256"):
         return Calibration(
             None,
             None,
-            f"no {FROM_FLAG}, and the split its {RECORD_NAME} records ({split_path.name}) hashes "
+            f"{none_given}the split its {RECORD_NAME} records ({split_path.name}) hashes "
             f"to {digest}, not to the {recorded.get('sha256')} tune trained on",
         )
     try:
         split = read_split(split_path)
     except VlaError as exc:
         return Calibration(
-            None, None, f"no {FROM_FLAG}, and the recorded split is not one: {exc}", path=split_path
+            None, None, f"{none_given}the recorded split is not one: {exc}", path=split_path
         )
     return Calibration(split, FROM_TUNE, f"the split {RECORD_NAME} records", digest, split_path)
 
