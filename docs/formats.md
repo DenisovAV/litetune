@@ -1115,9 +1115,11 @@ weight, and publishes nothing unless the folded graph gives the fp32 graph's act
 parity inputs within 1e-4. ONNX Runtime's `MatMulNBitsQuantizer` then writes every `MatMul` that
 reads a weight as a com.microsoft `MatMulNBits`: 8 bits, symmetric, blocks of 32, activations in
 float32. A folder where any such `MatMul` is not an 8-bit `MatMulNBits` is not published, and an
-engine that runs the int8 graph needs that operator. A `Gemm` keeps its float32 weight, since the
-quantizer takes `MatMul` only, and the report names it (on `lerobot/smolvla_libero`, one: the
-state projection). There the int8 weights file is 0.64 GB, fp32's 1.63 GB. It runs in the
+engine that runs the int8 graph needs that operator. The quantizer takes `MatMul` only, so the
+weights other operators read stay float32, and the report counts them by operator: on
+`lerobot/smolvla_libero`, the state projection's `Gemm`, the token and position embedding tables
+a `Gather` reads, and the vision patch embedding's `Conv`. There the int8 weights file is 0.64
+GB, fp32's 1.63 GB. It runs in the
 `vla` environment (Python 3.12 or 3.13, run on 3.12), and `verify` runs such a folder on ONNX
 Runtime's CPU execution provider only.
 

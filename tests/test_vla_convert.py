@@ -124,7 +124,7 @@ def _parity(interface: dict[str, Any], **over: Any) -> dict[str, Any]:
 
 def _fold(**over: Any) -> dict[str, Any]:
     """What int8's fold answers (the script's `int8`)."""
-    parity = {"probe_inputs": 4, "max_abs": 0.0, "tolerance": 1e-4, "within": True}
+    parity = {"probe_inputs": 4, "max_abs": 0.0, "finite": True, "tolerance": 1e-4, "within": True}
     return {"transposes_folded": 189, "parity": {**parity, **over}}
 
 
@@ -140,6 +140,8 @@ def _audit(recipe: str) -> dict[str, Any]:
             "eligible_matmuls": 1269,
             "matmul_nbits": 1269,
             "matmul_nbits_by_bits": {"8": 1269},
+            "matmul_nbits_by_block": {"32": 1269},
+            "float_weights_by_op": {"Conv": 1, "Gather": 2, "Gemm": 1},
             "float_matmuls": [],
             "constant_gemms": ["m.state_proj.weight"],
         }
@@ -364,8 +366,9 @@ def test_each_recipe_is_checked_and_published_with_its_report(run, provisions, t
         unquantized = [t for t in report["limitations"] if "stay float32" in t]
         assert unquantized == (
             [
-                "1 Gemm weight(s) stay float32 in the int8 graph (m.state_proj.weight): ONNX "
-                "Runtime's MatMulNBitsQuantizer quantizes MatMul only"
+                "weights that no MatMul reads stay float32 in the int8 graph: 1 read by Conv, 2 "
+                "read by Gather, 1 read by Gemm (Gemm: m.state_proj.weight); ONNX Runtime's "
+                "MatMulNBitsQuantizer quantizes MatMul only"
             ]
             if recipe == "int8"
             else []

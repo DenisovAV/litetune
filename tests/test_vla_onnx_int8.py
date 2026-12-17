@@ -7,6 +7,7 @@ against `test_vla_convert.FakeRun`; the script's functions are run with stand-in
 
 from __future__ import annotations
 
+import logging
 import sys
 from dataclasses import dataclass, field
 from typing import Any
@@ -102,8 +103,9 @@ def test_the_int8_audit_passes_what_the_recipe_writes_and_records_the_counts():
             },
             "108 MatMulNBits node(s)",
         ),
-        # The right count at the wrong width.
+        # The right count at the wrong width, or in the wrong blocks.
         ({"matmul_nbits_by_bits": {"4": 1269}}, "each must be one 8-bit MatMulNBits"),
+        ({"matmul_nbits_by_block": {"128": 1269}}, "in blocks of 32"),
     ],
 )
 def test_the_int8_audit_fails_unless_every_eligible_matmul_is_8_bit(run, tmp_path, over, said):
@@ -122,6 +124,10 @@ def test_the_int8_audit_fails_unless_every_eligible_matmul_is_8_bit(run, tmp_pat
         {"matmul_nbits": None},
         {"float_matmuls": None},
         {"matmul_nbits_by_bits": None},
+        {"matmul_nbits_by_block": None},
+        {"float_weights_by_op": None},
+        # Without it a Gemm left float would go unnamed.
+        {"constant_gemms": None},
     ],
 )
 def test_an_int8_audit_that_does_not_compare_with_the_fp32_graph_is_could_not_check(
@@ -136,7 +142,8 @@ def test_an_int8_audit_that_does_not_compare_with_the_fp32_graph_is_could_not_ch
 def test_the_gemm_left_in_float_is_named_as_a_limitation():
     said = unquantized_limitation("int8", _int8())
     assert said is not None and "m.state_proj.weight" in said and "MatMul only" in said
-    assert unquantized_limitation("int8", _int8(constant_gemms=[])) is None
+    assert "2 read by Gather" in said and "1 read by Conv" in said
+    assert unquantized_limitation("int8", _int8(float_weights_by_op={})) is None
     assert unquantized_limitation("fp32", _int8()) is None
 
 
@@ -161,6 +168,9 @@ def test_the_fold_is_a_check_of_its_own_before_the_audit(run, tmp_path):
         (_fold(max_abs=FOLD_TOLERANCE * 2, within=True), Outcome.FAILED),
         (_fold(within=False), Outcome.FAILED),
         (_fold(max_abs=float("nan")), Outcome.FAILED),
+        (_fold(finite=False, within=False), Outcome.FAILED),
+        (_fold(finite=None), Outcome.UNCHECKED),
+        (_fold(probe_inputs=1), Outcome.UNCHECKED),
         (None, Outcome.UNCHECKED),
         ({"transposes_folded": 189}, Outcome.UNCHECKED),
         (_fold(probe_inputs=0), Outcome.UNCHECKED),
@@ -212,6 +222,7 @@ class _Tensor:
     name: str
     values: Any = None
     data_type: int = 1
+    dims: tuple[int, ...] = ()
 
 
 @dataclass
@@ -255,6 +266,7 @@ def _fake_onnx(monkeypatch, np, model: Any = None) -> Any:
     fake: Any = type(sys)("onnx")
     fake.numpy_helper = helper
     fake.load = lambda path, load_external_data=True: model
+    fake.TensorProto = type("TensorProto", (), {"FLOAT": 1})
     monkeypatch.setitem(sys.modules, "onnx", fake)
     monkeypatch.setitem(sys.modules, "onnx.numpy_helper", helper)
     return fake
@@ -327,12 +339,12 @@ def test_the_audit_counts_matmuls_that_read_a_weight_through_a_transpose_as_elig
                 ["a", "w2_q", "w2_s"],
                 ["b"],
                 name="mm2",
-                attribute=[_Attr("bits", i=8)],
+                attribute=[_Attr("bits", i=8), _Attr("block_size", i=32)],
             ),
             _Node("MatMul", ["b", "a"], ["c"], name="attention"),
             _Node("Gemm", ["c", "w3"], ["y"], name="gemm"),
         ],
-        [_Tensor("w1"), _Tensor("w2_q"), _Tensor("w2_s"), _Tensor("w3")],
+        [_Tensor("w1"), _Tensor("w2_q"), _Tensor("w2_s"), _Tensor("w3", dims=(4, 4))],
     )
     fake = _fake_onnx(monkeypatch, np)
     fake.load = lambda path, load_external_data: fp32 if path == "fp32.onnx" else written
@@ -343,6 +355,8 @@ def test_the_audit_counts_matmuls_that_read_a_weight_through_a_transpose_as_elig
         "eligible_matmuls": 2,
         "matmul_nbits": 1,
         "matmul_nbits_by_bits": {"8": 1},
+        "matmul_nbits_by_block": {"32": 1},
+        "float_weights_by_op": {"Gemm": 1},
         "float_matmuls": ["w1"],
         "constant_gemms": ["w3"],
     }
@@ -396,6 +410,10 @@ def _fake_quantizer(monkeypatch) -> list[Any]:
 def _run_int8(monkeypatch, tmp_path, fold_parity: dict[str, Any]) -> tuple[Any, list[Any]]:
     np = pytest.importorskip("numpy")
     calls = _fake_quantizer(monkeypatch)
+    # The script takes over the quantizer module's logger (here, this module's); put it back.
+    log = logging.getLogger(_Quantizer.__module__)
+    for name in ("propagate", "handlers", "level"):
+        monkeypatch.setattr(log, name, getattr(log, name))
     fake = _fake_onnx(monkeypatch, np)
 
     def load(path: Any, load_external_data: bool = True) -> Any:
@@ -408,6 +426,8 @@ def _run_int8(monkeypatch, tmp_path, fold_parity: dict[str, Any]) -> tuple[Any, 
 
     def save(onnx: Any, model: Any, path: Any) -> None:
         calls.append(("save_folded", str(path)))
+        path.write_bytes(b"graph")
+        path.with_name(f"{path.name}.data").write_bytes(b"weights")
 
     fake.load = load
     script = _script()
@@ -431,7 +451,7 @@ def _run_int8(monkeypatch, tmp_path, fold_parity: dict[str, Any]) -> tuple[Any, 
 
 def test_int8_folds_and_checks_the_fold_before_it_quantizes(monkeypatch, tmp_path):
     go, calls = _run_int8(
-        monkeypatch, tmp_path, {"probe_inputs": 1, "max_abs": 0.0, "within": True}
+        monkeypatch, tmp_path, {"probe_inputs": 1, "max_abs": 0.0, "finite": True, "within": True}
     )
     got = go()
 
@@ -454,13 +474,24 @@ def test_int8_folds_and_checks_the_fold_before_it_quantizes(monkeypatch, tmp_pat
     assert calls[7][1:] == (str(tmp_path / "int8" / "model.onnx"), True)
     assert got == {
         "transposes_folded": 189,
-        "parity": {"probe_inputs": 1, "max_abs": 0.0, "within": True, "tolerance": FOLD_TOLERANCE},
+        "parity": {
+            "probe_inputs": 1,
+            "max_abs": 0.0,
+            "finite": True,
+            "within": True,
+            "tolerance": FOLD_TOLERANCE,
+        },
+        "quantizer_notes": [],
+        "quantizer_notes_total": 0,
+        "matmuls_without_weight": 0,
     }
+    # The folded copy is gone once the int8 graph is written.
+    assert not (tmp_path / "int8-folded").exists()
 
 
 def test_int8_asks_the_quantizer_for_8_bit_symmetric_blocks_of_32(monkeypatch, tmp_path):
     go, calls = _run_int8(
-        monkeypatch, tmp_path, {"probe_inputs": 1, "max_abs": 0.0, "within": True}
+        monkeypatch, tmp_path, {"probe_inputs": 1, "max_abs": 0.0, "finite": True, "within": True}
     )
     go()
     (config,) = [c[2] for c in calls if c[0] == "quantizer"]
@@ -470,11 +501,46 @@ def test_int8_asks_the_quantizer_for_8_bit_symmetric_blocks_of_32(monkeypatch, t
 
 def test_int8_stops_before_quantizing_when_the_fold_changed_the_graph(monkeypatch, tmp_path):
     go, calls = _run_int8(
-        monkeypatch, tmp_path, {"probe_inputs": 1, "max_abs": 0.5, "within": False}
+        monkeypatch, tmp_path, {"probe_inputs": 1, "max_abs": 0.5, "finite": True, "within": False}
     )
     with pytest.raises(ValueError, match="changed the fp32 graph's actions by up to 0.5"):
         go()
     assert "quantizer" not in [c[0] for c in calls]
+
+
+def test_int8_says_when_the_folded_graph_gave_values_that_are_not_finite(monkeypatch, tmp_path):
+    go, calls = _run_int8(
+        monkeypatch, tmp_path, {"probe_inputs": 1, "max_abs": 0.0, "finite": False, "within": False}
+    )
+    with pytest.raises(ValueError, match="not finite"):
+        go()
+    assert "quantizer" not in [c[0] for c in calls]
+
+
+def test_int8_keeps_what_the_quantizer_warned_of_or_skipped(monkeypatch, tmp_path):
+    go, calls = _run_int8(
+        monkeypatch, tmp_path, {"probe_inputs": 1, "max_abs": 0.0, "finite": True, "within": True}
+    )
+    log = logging.getLogger(_Quantizer.__module__)
+
+    def process(self: Any) -> None:
+        log.info("start to quantize node_MatMul_1 ...")
+        log.info("MatMul doesn't have const weight. Skip to quantize")
+        log.info("MatMul weight has fewer than 2 dimensions. Skip to quantize.")
+        log.error("Unsupported operator Gemm for weight only quantization. Skip quantization.")
+
+    monkeypatch.setattr(_Quantizer, "process", process)
+    got = go()
+    assert got["quantizer_notes"] == [
+        "INFO: MatMul weight has fewer than 2 dimensions. Skip to quantize.",
+        "ERROR: Unsupported operator Gemm for weight only quantization. Skip quantization.",
+    ]
+    assert got["quantizer_notes_total"] == 2 and got["matmuls_without_weight"] == 1
+    notes = _fold(**{})
+    notes.update(quantizer_notes=got["quantizer_notes"], quantizer_notes_total=2)
+    assert "the quantizer said: INFO: MatMul weight has fewer than 2 dimensions" in (
+        fold_verdict("int8", notes).detail
+    )
 
 
 def test_the_fold_parity_compares_the_two_graphs_in_onnx_runtime(monkeypatch):
@@ -503,3 +569,9 @@ def test_the_fold_parity_compares_the_two_graphs_in_onnx_runtime(monkeypatch):
     assert got["within"] is True and got["max_abs"] == pytest.approx(2e-5)
     got = fold_parity(np, "fp32.onnx", "folded.onnx", ["x"], [(Probe(),)], 1e-5)
     assert got["within"] is False
+    outputs["folded.onnx"] = np.full((1, 2, 3), np.nan)
+    got = fold_parity(np, "fp32.onnx", "folded.onnx", ["x"], [(Probe(),)], 1e-4)
+    assert got["finite"] is False and got["within"] is False
+    outputs["folded.onnx"] = np.zeros((1, 3, 3))
+    with pytest.raises(ValueError, match="the folded graph returned"):
+        fold_parity(np, "fp32.onnx", "folded.onnx", ["x"], [(Probe(),)], 1e-4)
