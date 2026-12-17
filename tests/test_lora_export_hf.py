@@ -949,7 +949,7 @@ def test_what_convert_did_not_record_at_a_base_name_is_kept_and_refuses(
 
     assert result.artifact is None
     detail = result.checks.checks[-1].detail
-    assert ("is a link" if kind == "link" else "does not record it as convert's own") in detail
+    assert ("is a link" if kind == "link" else "does not record it as this stage's own") in detail
     assert os.path.lexists(out / name) and victim.read_bytes() == b"theirs"
 
 
