@@ -61,9 +61,12 @@ def test_a_vocab_file_path_rewritten_on_another_machine_is_the_same_checkpoint(t
     """`convert` rewrites tokenizer_config.json's `vocab_file` to this machine's path
     (`export.repair_vocab_file`); the copy verify reads may still name the training host's."""
     base = _checkpoint(tmp_path / "base", b"base weights")
+    (base / "tokenizer.model").write_bytes(b"sentencepiece")
+    # The training host's path, absent here: the file beside it is what the exporter reads.
     config = {"vocab_file": "/train/host/model/tokenizer.model", "model_max_length": 8}
     (base / "tokenizer_config.json").write_text(json.dumps(config), encoding="utf-8")
     copy = _checkpoint(tmp_path / "copy", b"base weights")
+    (copy / "tokenizer.model").write_bytes(b"sentencepiece")
     moved = config | {"vocab_file": str(copy / "tokenizer.model")}
     (copy / "tokenizer_config.json").write_text(json.dumps(moved), encoding="utf-8")
     model, sha = _candidate(tmp_path, str(base))
@@ -261,3 +264,69 @@ def test_a_lora_file_run_is_not_twin_checked(tmp_path):
     assert "twin" not in run.manifest["reference"]
     without = VerifyRequest(model=model, reference=str(tuned), data=data)
     assert verify._twin(verify._Run(request=without, events=EventStream(echo_json=False)), without)
+
+
+def test_a_symlinked_candidate_reads_the_record_beside_the_file_it_points_at(tmp_path):
+    """Codex 2026-12-17: the record was looked for beside the link, so a record naming another
+    source read as absent and the cost was attributed."""
+    model, sha = _candidate(tmp_path, "org/base")
+    link = tmp_path / "elsewhere" / "candidate.litertlm"
+    link.parent.mkdir()
+    link.symlink_to(model)
+
+    check = twin_check(link, sha, "org/tuned")
+    assert check.relation is Relation.NOT_SHOWN
+    assert twin_check(link, sha, "org/base").relation is Relation.SAME
+
+
+@pytest.mark.parametrize("kind", ["dangling link", "folder"])
+def test_a_record_that_is_there_and_cannot_be_read_is_not_absent(tmp_path, kind):
+    model, sha = _candidate(tmp_path, "org/base", record=False)
+    record = model.parent / litertlm_source.NAME
+    if kind == "dangling link":
+        record.symlink_to(tmp_path / "gone.json")
+    else:
+        record.mkdir()
+
+    assert twin_check(model, sha, "org/base").relation is Relation.NOT_SHOWN
+
+
+def _with_vocab(path: Path, vocab: Path, sentencepiece: bytes) -> Path:
+    vocab.parent.mkdir(parents=True, exist_ok=True)
+    vocab.write_bytes(sentencepiece)
+    config = {"vocab_file": str(vocab), "model_max_length": 8}
+    (path / "tokenizer_config.json").write_text(json.dumps(config), encoding="utf-8")
+    return path
+
+
+def test_two_checkpoints_reading_different_external_vocabularies_are_not_one(tmp_path):
+    """Codex 2026-12-17: `vocab_file` by name alone made two checkpoints whose exporters read
+    different `tokenizer.model` files hash the same."""
+    base = _with_vocab(
+        _checkpoint(tmp_path / "base", b"w"), tmp_path / "a" / "tokenizer.model", b"sp one"
+    )
+    other = _with_vocab(
+        _checkpoint(tmp_path / "other", b"w"), tmp_path / "b" / "tokenizer.model", b"sp two"
+    )
+    model, sha = _candidate(tmp_path, str(base))
+
+    check = twin_check(model, sha, str(other))
+    assert check.relation is Relation.NOT_SHOWN
+    assert "tokenizer_config.json" in check.detail
+    # A copy naming the same external file, which the exporter reads, is the same checkpoint.
+    same = _checkpoint(tmp_path / "same", b"w")
+    config = {"vocab_file": str(tmp_path / "a" / "tokenizer.model"), "model_max_length": 8}
+    (same / "tokenizer_config.json").write_text(json.dumps(config), encoding="utf-8")
+    assert twin_check(model, sha, str(same)).relation is Relation.SAME
+
+
+def test_a_vocabulary_that_cannot_be_read_establishes_nothing(tmp_path):
+    base = _checkpoint(tmp_path / "base", b"w")
+    config = {"vocab_file": str(tmp_path / "nowhere" / "tokenizer.model")}
+    (base / "tokenizer_config.json").write_text(json.dumps(config), encoding="utf-8")
+    model, sha = _candidate(tmp_path, str(base))
+
+    record = json.loads((model.parent / litertlm_source.NAME).read_text(encoding="utf-8"))
+    assert record["source"]["checkpoint_sha256"] is None
+    assert "vocab_file" in record["source"]["problem"]
+    assert twin_check(model, sha, str(base)).relation is Relation.NOT_SHOWN

@@ -21,12 +21,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
 from litetune import llm_reference_cache
+from litetune.storage import hash_file
 
 logger = logging.getLogger(__name__)
 
@@ -38,18 +40,38 @@ ABSENT = "{name} has no " + NAME + " beside it"
 TOKENIZER_CONFIG = "tokenizer_config.json"
 
 
+def vocab_file_read(model: Path, declared: str) -> Path:
+    """The file the exporter reads for a checkpoint whose tokenizer_config.json names
+    `declared`: `export.repair_vocab_file` keeps the path when it exists and otherwise points it
+    at the `tokenizer.model` beside the config, and `export_tokenizer` opens what is named
+    verbatim. Raises `FileNotFoundError` when neither is there."""
+    named = Path(declared)
+    if named.is_file():
+        return named
+    beside = model / "tokenizer.model"
+    if beside.is_file():
+        return beside
+    raise FileNotFoundError(
+        f"{TOKENIZER_CONFIG} names vocab_file {declared!r}, which is not here, and there is no "
+        "tokenizer.model beside it, so the vocabulary the exporter reads cannot be identified"
+    )
+
+
 def checkpoint_files(model: str) -> dict[str, str]:
     """The digest of every file of a local checkpoint folder, by relative path
     (`llm_reference_cache.checkpoint_digests`), with one exception.
 
-    `tokenizer_config.json` is digested with its `vocab_file` cut to the file's name. `tune`
-    writes an absolute path there and `convert` rewrites it to this machine's when the recorded
-    one does not exist (`export.repair_vocab_file`), so the same weights on two machines differ
-    in that one string. A file that is not a JSON object is digested as it is.
+    `tokenizer_config.json` is digested without its `vocab_file`, and with the bytes of the
+    file that path makes the exporter read (`vocab_file_read`) in its place. `tune` writes an
+    absolute path there and `convert` rewrites it to this machine's when the recorded one does
+    not exist (`export.repair_vocab_file`), so the same checkpoint on two machines differs in
+    that string; and two checkpoints naming different files outside themselves must not hash
+    alike because the names end the same. A file that is not a JSON object is digested as it
+    is.
 
     Raises `llm_reference_cache.NotCacheable` for a folder those digests cannot be taken of
     (an adapter folder, one too deep or too large to walk) and `OSError` for one that cannot
-    be read."""
+    be read, a vocabulary the exporter would read included."""
     digests = llm_reference_cache.checkpoint_digests(model)
     if TOKENIZER_CONFIG in digests:
         try:
@@ -57,10 +79,13 @@ def checkpoint_files(model: str) -> dict[str, str]:
         except (UnicodeDecodeError, ValueError):
             data = None
         if isinstance(data, dict) and isinstance(data.get("vocab_file"), str):
-            data["vocab_file"] = Path(data["vocab_file"]).name
+            vocab = vocab_file_read(Path(model), data.pop("vocab_file"))
             text = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-            digests[TOKENIZER_CONFIG] = "vocab_file by name, sha256:" + (
-                hashlib.sha256(text.encode("utf-8")).hexdigest()
+            digests[TOKENIZER_CONFIG] = (
+                "without vocab_file, sha256:"
+                + hashlib.sha256(text.encode("utf-8")).hexdigest()
+                + "; the vocabulary it names, "
+                + hash_file(vocab)
             )
     return digests
 
@@ -123,7 +148,7 @@ def read(candidate: Path, candidate_sha256: str | None) -> tuple[dict[str, Any] 
     file; else None and why there is none to read. Only an absent record says nothing
     (`twin_check`); the reasons here for one that is present begin otherwise."""
     path = candidate.parent / NAME
-    if not path.is_file():
+    if not os.path.lexists(path):
         return None, ABSENT.format(name=candidate.name)
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
@@ -171,7 +196,12 @@ class TwinCheck:
 
 def twin_check(candidate: Path, candidate_sha256: str | None, reference: str) -> TwinCheck:
     """Whether `reference` is the checkpoint `candidate` was converted from, by the record
-    `convert litertlm` left beside it."""
+    `convert litertlm` left beside it: beside the file itself, a link resolved first, since
+    a link elsewhere has no record beside it and would read as one with none."""
+    try:
+        candidate = candidate.resolve()
+    except (OSError, RuntimeError):
+        logger.warning("could not resolve %s", candidate, exc_info=True)
     if candidate.is_dir():
         return TwinCheck(
             Relation.UNRECORDED,

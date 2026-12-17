@@ -1064,6 +1064,32 @@ def test_a_local_checkpoint_is_recorded_by_the_digest_of_its_files(toolchain, tm
     )
 
 
+@pytest.mark.parametrize("inside", ["litertlm", "."])
+def test_an_output_dir_inside_the_checkpoint_is_refused_before_any_export(
+    toolchain, tmp_path, inside
+):
+    """Codex 2026-12-17: source.json written inside the checkpoint changed the digest it had
+    just recorded, so every such record was stale at once."""
+    checkpoint = tmp_path / "tuned" / "model"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "config.json").write_text("{}", encoding="utf-8")
+    (checkpoint / "model.safetensors").write_bytes(b"weights")
+    request = ExportRequest(
+        model=str(checkpoint),
+        base_model="google/functiongemma-270m-it",
+        output_dir=checkpoint / inside,
+        recipes=("weight_only_wi8_afp32",),
+    )
+
+    result = run_export(request)
+
+    assert not result.exports
+    assert result.not_attempted == ("weight_only_wi8_afp32",)
+    refusal = next(c for c in result.checks.checks if c.name == "output directory")
+    assert "inside the checkpoint" in refusal.detail
+    assert sorted(p.name for p in checkpoint.iterdir()) == ["config.json", "model.safetensors"]
+
+
 def test_a_failed_recipe_gets_no_source_record(toolchain, request_for):
     toolchain.default = RecipeRun(returncode=2, stderr="boom", writes=())
     result = run_export(request_for(("weight_only_wi8_afp32",)))

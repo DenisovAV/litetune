@@ -3453,6 +3453,9 @@ def run_verify(
         ),
     }
     _emit_metrics(events, candidate_metrics, reference_metrics)
+    # Before the constrained run too, which reports a cost of its own against
+    # the same reference.
+    twin = _twin(run, request)
     if contract is not None:
         # Before the rows file, which carries each constrained reply beside the
         # unconstrained one.
@@ -3468,6 +3471,15 @@ def run_verify(
             request.thresholds,
             events,
         )
+        if (
+            twin is not None
+            and twin.relation is litertlm_source.Relation.NOT_SHOWN
+            and "conversion_cost" in outcome.record
+        ):
+            # The constrained difference is against the same reference, and it is
+            # no more a conversion cost than the unconstrained one (`_attribute`).
+            outcome.record["conversion_cost"] = Unavailable(_not_twin(twin)).as_dict()
+            outcome = replace(outcome, cost=None)
         run.manifest["structured_output"]["constrained"] = outcome.record
         if outcome.held is not None:
             unconstrained_rows = rows_for
@@ -3506,7 +3518,6 @@ def run_verify(
             "candidate's absolute quality"
         )
 
-    twin = _twin(run, request)
     cost, gain = _attribute(request, candidate_metrics, reference_metrics, twin)
     run.manifest["attribution"] = {
         "conversion_cost": cost.as_dict(),
@@ -3843,6 +3854,13 @@ def _twin(run: _Run, request: VerifyRequest) -> litertlm_source.TwinCheck | None
     return twin
 
 
+def _not_twin(twin: litertlm_source.TwinCheck) -> str:
+    return (
+        f"the reference is not shown to be the checkpoint the candidate was converted from: "
+        f"{twin.detail}. The difference between them is not a conversion cost"
+    )
+
+
 def _mapping_of(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
@@ -3865,10 +3883,7 @@ def _attribute(
     """
     if request.reference_role is ReferenceRole.FLOAT_TWIN:
         if twin is not None and twin.relation is litertlm_source.Relation.NOT_SHOWN:
-            not_twin = (
-                f"the reference is not shown to be the checkpoint the candidate was converted "
-                f"from: {twin.detail}. The difference between them is not a conversion cost"
-            )
+            not_twin = _not_twin(twin)
             return Unavailable(not_twin), Unavailable(not_twin)
         if reference.exact_match.value <= NEAR_ZERO:
             # A conversion cost is how far the converted model fell below its own

@@ -3454,6 +3454,15 @@ def _no_template_to_render(reading: BundleTemplate | None) -> str | None:
     return None
 
 
+def _inside(path: Path, folder: Path) -> bool:
+    """Whether `path` is `folder` or lies under it, links and `..` resolved."""
+    try:
+        path.resolve().relative_to(folder.resolve())
+    except ValueError:
+        return False
+    return True
+
+
 def _record_sources(result: ExportResult, request: ExportRequest, events: EventStream) -> None:
     """`source.json` beside each exported `.litertlm`: its sha256 and the checkpoint it was
     converted from (`litertlm_source`), which `verify` reads before it calls a difference
@@ -4260,6 +4269,28 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
             )
             events.check(environment)
             return _nothing_attempted(result, request, environment.detail, events)
+
+    # An output directory inside a local checkpoint is refused, before anything is
+    # written there. The files written into it -- the bundles, and the
+    # `source.json` that records the checkpoint by the digest of all its files --
+    # change that checkpoint, so the record would be stale the moment it was
+    # written and verify could never show the reference is the source. Refused
+    # rather than left out of the digest: verify digests the reference folder as
+    # it finds it, and does not know which subfolder a convert once wrote.
+    model_dir = Path(request.model)
+    if model_dir.is_dir() and _inside(request.output_dir, model_dir):
+        result.checks.add(
+            Check.unchecked(
+                "output directory",
+                f"{request.output_dir} is inside the checkpoint {request.model}: what convert "
+                "writes there changes the checkpoint it records as the source; pass an "
+                "--output-dir outside it",
+                observed={"model": request.model, "output_dir": str(request.output_dir)},
+            )
+        )
+        result.not_attempted = tuple(request.recipes)
+        events.stage_finished(result.outcome.value, attempted=0)
+        return result
 
     # Two answers to "what is this", and no way to choose. Refused before any
     # work: exporting under either one produces a bundle whose family flags may
