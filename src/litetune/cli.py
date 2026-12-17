@@ -1455,7 +1455,8 @@ def _add_bundle(sub) -> None:
         choices=[status.value for status in RunStatus],
         help=(
             "the run's status, carried in rather than decided here: bundling re-measures nothing. "
-            "Read from --verify-manifest when one is given, otherwise inconclusive"
+            "Read from --verify-manifest when one is given, otherwise inconclusive. Beside a "
+            "manifest it may repeat verify's status or record a worse one, not a better one"
         ),
     )
     bundle.add_argument(
@@ -1463,7 +1464,7 @@ def _add_bundle(sub) -> None:
         type=Path,
         help=(
             "a `litetune verify --json` manifest whose measurements and status "
-            "this bundle carries"
+            "this bundle carries; --model must be the file (or ONNX folder) it measured"
         ),
     )
     bundle.add_argument(
@@ -3529,12 +3530,12 @@ def _measured_model_problem(model: Path, manifest: dict[str, Any]) -> str | None
     if not model.is_file():
         return f"verify measured a file (sha256 {recorded[:16]}), and {model} is not a file"
     try:
-        on_disk = hash_file(model).split(":", 1)[-1]
+        digest = hash_file(model).split(":", 1)[-1]
     except OSError as exc:
         return f"{model} could not be read to match it to the manifest: {exc}"
-    if on_disk != recorded.split(":", 1)[-1]:
+    if digest != recorded.split(":", 1)[-1]:
         return (
-            f"{model} is not the file verify measured (sha256 {on_disk[:16]} against "
+            f"{model} is not the file verify measured (sha256 {digest[:16]} against "
             f"{recorded.split(':', 1)[-1][:16]})"
         )
     return None

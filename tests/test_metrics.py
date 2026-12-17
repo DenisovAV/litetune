@@ -527,7 +527,8 @@ def test_no_discordant_pair_is_not_a_zero_width_interval(n):
 
 
 @pytest.mark.parametrize(
-    ("a", "b"), [([True], [True]), ([True], [False]), ([True] * 3, [False] * 3), ([True] * 2, [True] * 2)]
+    ("a", "b"),
+    [([True], [True]), ([True], [False]), ([True] * 3, [False] * 3), ([True] * 2, [True] * 2)],
 )
 def test_the_paired_interval_is_never_wider_than_one(a, b):
     # No difference of two proportions exceeds 1; a 3.0 at n=1 made a threshold of 2 unresolvable.
@@ -559,8 +560,7 @@ def test_three_or_more_discordant_pairs_keep_the_mcnemar_width():
 def test_the_paired_interval_never_narrows_as_discordant_pairs_grow():
     for n in (1, 2, 5, 30, 300):
         widths = [
-            paired_difference([True] * n, [False] * k + [True] * (n - k)).ci95
-            for k in range(n + 1)
+            paired_difference([True] * n, [False] * k + [True] * (n - k)).ci95 for k in range(n + 1)
         ]
         assert all(x <= y for x, y in zip(widths, widths[1:], strict=False)), n
 

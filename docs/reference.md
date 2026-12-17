@@ -409,7 +409,10 @@ measurement, and a typo should not produce one.
 
 `bundle` carries a verdict rather than producing one, so it returns whatever
 `--status` or `--verify-manifest` gave it, or 4 when it could not assemble the
-bundle. With neither it returns 2: bundling re-measures nothing.
+bundle. With neither it returns 2: bundling re-measures nothing. Beside a manifest,
+`--status` may repeat verify's status or record a worse one, never a better one, and
+`bundle` refuses, with 4 and before writing anything, a `--model` that is not the file
+(or ONNX folder) the manifest measured, or a manifest that records no digest of it.
 
 `towers` measures nothing either: it exits 0 when it wrote the new bundle and 4
 when it refused or could not, or when it wrote the bundle but could not deliver

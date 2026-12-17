@@ -202,3 +202,25 @@ def test_an_untuned_base_reference_is_not_twin_checked(tmp_path):
     result = _verify(tmp_path, model, "org/other", reference_role=ReferenceRole.UNTUNED_BASE)
 
     assert "twin" not in result.manifest["reference"]
+
+
+def test_a_lora_file_run_is_not_twin_checked(tmp_path):
+    """The base's record names what the base was converted from; with `--lora-file` the twin is
+    the tuned checkpoint, which that record does not describe."""
+    from litetune import verify
+    from litetune.events import EventStream
+
+    base = _checkpoint(tmp_path / "base", b"base weights")
+    tuned = _checkpoint(tmp_path / "tuned", b"tuned weights")
+    model, _ = _candidate(tmp_path, str(base))
+    adapter = tmp_path / "task.lora.tflite"
+    adapter.write_bytes(b"adapter")
+    data = tmp_path / "heldout.jsonl"
+    data.write_text(json.dumps(labelled_rows(1)[0]) + "\n", encoding="utf-8")
+    request = VerifyRequest(model=model, reference=str(tuned), data=data, lora_file=adapter)
+    run = verify._Run(request=request, events=EventStream(echo_json=False))
+
+    assert verify._twin(run, request) is None
+    assert "twin" not in run.manifest["reference"]
+    without = VerifyRequest(model=model, reference=str(tuned), data=data)
+    assert verify._twin(verify._Run(request=without, events=EventStream(echo_json=False)), without)

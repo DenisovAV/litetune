@@ -3823,12 +3823,15 @@ def _unattributable(reason: str) -> dict[str, Any]:
 
 def _twin(run: _Run, request: VerifyRequest) -> litertlm_source.TwinCheck | None:
     """Whether a `float_twin` reference is the checkpoint the candidate was converted from,
-    recorded under the manifest's `reference`; None for any other role.
+    recorded under the manifest's `reference`; None for any other role, and with `--lora-file`.
 
     A candidate with no record of its source is measured as before, with a limitation that
-    says the relation was taken from the role and not checked.
+    says the relation was taken from the role and not checked. With `--lora-file` the
+    candidate is the base and the adapter together, and the base's `source.json` names the
+    checkpoint the base was converted from, never the tuned one the adapter's twin is; the
+    record does not describe that pair, so it is not read.
     """
-    if request.reference_role is not ReferenceRole.FLOAT_TWIN:
+    if request.reference_role is not ReferenceRole.FLOAT_TWIN or request.lora_file is not None:
         return None
     sha = _mapping_of(run.manifest.get("model")).get("sha256")
     twin = litertlm_source.twin_check(

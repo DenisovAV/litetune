@@ -3,6 +3,13 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
+## Unreleased
+- Run `verify` again where a gate passed with no, one or two discordant rows: the paired interval is now never narrower than 3/n (the rule of three) nor wider than 1, so one agreeing row no longer reads 0.0000 ±0.0000 and passes `--max-conversion-cost 0` (#TBD).
+- `bundle` refuses a `--verify-manifest` that measured another file or ONNX folder, or that records no digest of it, for every kind of model, not only decisions (#TBD).
+- `bundle --status` beside a verify manifest may repeat its status or record a worse one, never a better one (#TBD).
+- `convert litertlm` writes `source.json` beside each `.litertlm`, and `verify` leaves the cost unattributed against a reference that is not the checkpoint it names (#TBD).
+- `verify --max-conversion-cost` refuses a value that is not a finite number (#TBD).
+
 ## 0.12.2 — 2026-12-17
 - A decision or embedding `verify` keeps `scorer.chosen_by` in its report, saying the reference's kind fixes the scorer, and names a refused `--scorer` as `asked` (#201).
 

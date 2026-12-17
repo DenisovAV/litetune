@@ -2634,9 +2634,7 @@ def _image_setup(
     split = tmp_path / "split"
     split.mkdir()
     train = _write_image_split(split / "train.jsonl", decision, 12, fake, "train")
-    heldout = _write_image_split(
-        split / "heldout.jsonl", decision, HELDOUT_PER_LABEL, fake, "held"
-    )
+    heldout = _write_image_split(split / "heldout.jsonl", decision, HELDOUT_PER_LABEL, fake, "held")
     reference = tmp_path / "tuned" / "model"
     reference.mkdir(parents=True)
     (reference / "model.safetensors").write_bytes(b"tuned image weights")
