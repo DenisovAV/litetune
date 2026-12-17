@@ -1408,6 +1408,22 @@ def test_tune_into_another_runs_directory_keeps_that_runs_report(tmp_path, capsy
     assert "output directory" in captured.out + captured.err
 
 
+def test_tune_resume_into_a_finished_run_keeps_that_runs_report(tmp_path, capsys):
+    out = tmp_path / "run"
+    (out / "model").mkdir(parents=True)
+    (out / "model" / "config.json").write_text("{}", encoding="utf-8")
+    (out / "metrics.json").write_text("{}", encoding="utf-8")
+    (out / "tune.json").write_text('{"outcome": "passed"}', encoding="utf-8")
+    data = tmp_path / "d.jsonl"
+    data.write_text('{"prompt": "a", "completion": "b"}\n', encoding="utf-8")
+
+    # A finished run removed its checkpoint, so --resume is refused for that.
+    code = main(["tune", "--model", "m", "--data", str(data), "--output-dir", str(out), "--resume"])
+
+    assert code != 0
+    assert (out / "tune.json").read_text(encoding="utf-8") == '{"outcome": "passed"}'
+
+
 def test_tune_refuses_an_unknown_method(tmp_path):
     with pytest.raises(SystemExit):
         build_parser().parse_args(

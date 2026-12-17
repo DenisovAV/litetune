@@ -38,7 +38,8 @@ applies the model's own chat template, so it trains `runtime_rendered` — as do
 a tool call whose declarations the runtime renders, in
 [Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime). `tune`
 tells the two apart by the control tokens in the prompts, and refuses a file
-that mixes them, declared or not, naming the first row of each kind.
+that mixes them, naming the first row of each kind, unless you declare a mode
+with `--force-prompt-mode`.
 
 `prepare` splits one raw file into `train.jsonl` and `heldout.jsonl`; it refuses
 malformed JSON and rows with no `prompt`. Text rows need `--context-length`. Given

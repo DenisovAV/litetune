@@ -1161,10 +1161,14 @@ NOT_VERIFIED = (
     "worked, and passed every label-free check afterwards. Quality is established by "
     "`litetune verify` on held-out data, and by nothing else."
 )
+# What the training script says when a step's loss is not finite; the parent
+# reads it on stderr to advise against resuming into the same loss.
+NON_FINITE_STOP = "not finite, so training stopped and no model was saved"
+
 # `unverified_reason` of a run that left no checkpoint: NOT_VERIFIED says
 # training completed, which such a run did not.
 NOT_TRAINED = (
-    "this run produced no checkpoint, so there is nothing to verify; the checks say why it "
+    "this run produced no trained model, so there is nothing to verify; the checks say why it "
     "stopped"
 )
 
@@ -1381,8 +1385,9 @@ def epoch_schedule(epochs, n_examples, batch_size):
     records the spec's figure. So a part of an epoch is rounded up to whole
     optimiser steps, and is at least one: `--epochs 1.5` over one step an epoch
     is two steps, where rounding half to even made it one. The product is
-    rounded to nine places first, so 0.3 of ten steps -- 3.0000000000000004 in
-    floating point -- is three steps, not four. `portion` is the part asked for;
+    rounded to nine places first: `--epochs 1.3` over ten steps an epoch leaves
+    0.30000000000000004 of an epoch, 3.0000000000000004 steps, which is three
+    steps, not four. `portion` is the part asked for;
     the steps are what trains.
     """
     steps_per_epoch = -(-n_examples // batch_size)
@@ -2712,9 +2717,9 @@ def main() -> int:
                 # allocates its own -- that is the memory peak this split removes.
                 del out, logits, loss
             if not math.isfinite(batch_loss):
-                # Before the step and before anything is saved: weights updated
-                # from a loss that is not finite are not finite either, and a
-                # checkpoint of them would be converted and shipped like any other.
+                # Before the step and before anything is saved: a step taken from
+                # a loss that is not finite makes the weights not finite. This
+                # reads the loss only; gradients are not checked.
                 raise ValueError(
                     "the training loss is %s at step %d of %d (epoch %s): not finite, so "
                     "training stopped and no model was saved. A learning rate too high for "
@@ -3980,8 +3985,8 @@ def masking_check(metrics: TrainingMetrics | None, detail_if_missing: str) -> Ch
     return Check.passed(
         MASKING_CHECK,
         f"loss was computed on {fraction:.4f} of tokens ({metrics.supervised_tokens} of "
-        f"{metrics.total_tokens}); all {metrics.prompt_tokens} prompt tokens were masked, so the "
-        f"prompt contributed no gradient (~{EXPECTED_SUPERVISED_FRACTION} is typical of "
+        f"{metrics.total_tokens}); the labels mask {metrics.masked_tokens} positions for "
+        f"{metrics.prompt_tokens} prompt tokens (~{EXPECTED_SUPERVISED_FRACTION} is typical of "
         "tool-calling data, where the declarations are most of the prompt)",
         observed=observed,
     )
@@ -4115,12 +4120,18 @@ class TuneResult:
 
     @property
     def refused_over_another_run(self) -> bool:
-        """Whether the run was refused because its output directory holds another run's outputs.
+        """Whether this run stopped before training in a directory another run wrote into.
 
-        That run's `tune.json` is then its record, and this report is not
-        written over it.
+        Its outputs, its checkpoint or its `tune.json`: that report is then
+        its record, and this one, which trained nothing, is not written over it.
         """
-        return any(check.name == OUTPUT_DIR_CHECK for check in self.checks.checks)
+        if self.returncode is not None or self.seconds is not None:
+            return False
+        out = self.request.output_dir
+        return (out / "tune.json").is_file() and (
+            any(check.name == OUTPUT_DIR_CHECK for check in self.checks.checks)
+            or any((out / name).exists() for name in (*RUN_OUTPUTS, CHECKPOINT_DIR_NAME))
+        )
 
     @property
     def verified(self) -> bool:
@@ -4577,7 +4588,17 @@ def _outputs_refusal(request: TuneRequest) -> Check | None:
             return _directory_is_populated(path)
         return path.exists() or path.is_symlink()
 
-    left = [request.output_dir / name for name in RUN_OUTPUTS if holds(request.output_dir / name)]
+    try:
+        left = [
+            request.output_dir / name for name in RUN_OUTPUTS if holds(request.output_dir / name)
+        ]
+    except OSError as exc:
+        return Check.unchecked(
+            OUTPUT_DIR_CHECK,
+            f"training was not attempted: what {request.output_dir} holds could not be read "
+            f"({type(exc).__name__}: {exc})",
+            observed={"output_dir": str(request.output_dir)},
+        )
     if not left:
         return None
     return Check.unchecked(
@@ -4591,24 +4612,27 @@ def _outputs_refusal(request: TuneRequest) -> Check | None:
     )
 
 
-def _remove_stopped_outputs(request: TuneRequest) -> list[Path]:
-    """Remove the model and adapter a stopped attempt of this run left, before it is resumed.
+def _remove_stopped_outputs(request: TuneRequest, removed: list[Path]) -> None:
+    """Empty the model and adapter a stopped attempt of this run left, before it is resumed.
 
     The resumed run writes both again when it finishes; left in place, a
     resume that failed would leave the stopped attempt's model under its
-    report. A symlink is unlinked, not followed. Returns what was removed.
+    report. What is in them goes; the directories themselves stay, so a
+    `model/` that links to another disk still does. Each path is appended to
+    `removed` as it goes, so an `OSError` part-way leaves what went before it.
     """
-    removed: list[Path] = []
     for name in ("model", "adapter"):
         path = request.output_dir / name
-        if path.is_symlink() or path.is_file():
+        if path.is_dir():
+            for child in sorted(path.iterdir()):
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+                removed.append(child)
+        elif path.exists() or path.is_symlink():
             path.unlink()
-        elif path.is_dir():
-            shutil.rmtree(path)
-        else:
-            continue
-        removed.append(path)
-    return removed
+            removed.append(path)
 
 
 # JSON's names for what a prompt that is not a string was.
@@ -4726,10 +4750,20 @@ def _point_at_checkpoint(result: TuneResult, events: EventStream) -> None:
             f"{RESUME_FLAG} has nothing to continue"
         )
         return
-    text = (
-        f"a checkpoint at {saved.describe()} is kept in {result.request.checkpoint_dir}: run "
-        f"the same command with {RESUME_FLAG} to continue from it"
-    )
+    if NON_FINITE_STOP in (result.stderr or ""):
+        # A resume trains on at the same rate, and a run with another rate
+        # differs from the checkpoint's, which --resume refuses.
+        text = (
+            f"a checkpoint at {saved.describe()} is kept in {result.request.checkpoint_dir}, "
+            f"but the loss stopped being finite after it, and {RESUME_FLAG} continues with the "
+            f"same arguments. Remove {result.request.checkpoint_dir} to train again, with a "
+            "lower --learning-rate for one"
+        )
+    else:
+        text = (
+            f"a checkpoint at {saved.describe()} is kept in {result.request.checkpoint_dir}: run "
+            f"the same command with {RESUME_FLAG} to continue from it"
+        )
     result.limitation(text)
     events.note(text, checkpoint=str(saved.snapshot), step=saved.step)
 
@@ -5641,10 +5675,16 @@ def _train(
             return None
         # The checkpoint is this run's, so a model or adapter beside it is what
         # a stopped attempt of this run wrote; it is written again at the end.
+        stopped_outputs: list[Path] = []
         try:
-            stopped_outputs = _remove_stopped_outputs(request)
+            _remove_stopped_outputs(request, stopped_outputs)
         except OSError as exc:
             logger.exception("could not remove what the stopped attempt wrote")
+            already = (
+                f"; removed before that: {', '.join(str(p) for p in stopped_outputs)}"
+                if stopped_outputs
+                else "; nothing was removed"
+            )
             _refused(
                 result,
                 events,
@@ -5652,8 +5692,11 @@ def _train(
                     RESUME_CHECK,
                     "training was not attempted: the model or adapter the stopped attempt left in "
                     f"{request.output_dir} could not be removed before resuming "
-                    f"({type(exc).__name__}: {exc}); remove them and resume again",
-                    observed={"output_dir": str(request.output_dir)},
+                    f"({type(exc).__name__}: {exc}){already}. Remove them and resume again",
+                    observed={
+                        "output_dir": str(request.output_dir),
+                        "removed": [str(p) for p in stopped_outputs],
+                    },
                 ),
             )
             return None

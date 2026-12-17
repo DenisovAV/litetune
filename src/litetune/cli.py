@@ -879,9 +879,10 @@ def _add_tune(sub) -> None:
             "control token, and the serving runtime must not template it. runtime_rendered: the "
             "prompt is bare text and the runtime applies its own chat template. Without it tune "
             "reads the training prompts: control tokens in at least 90%% of them mean prerendered, "
-            "in at most 10%% runtime_rendered, and a split in between is refused, declared or not. "
-            "A declared mode the prompts contradict is refused too, because calling a model in "
-            "the wrong one produces a fluent wrong answer rather than an error"
+            "in at most 10%% runtime_rendered, and a split in between is refused. A declared mode "
+            "the prompts contradict, or a split in between, is refused too unless "
+            "--force-prompt-mode, because calling a model in the wrong one produces a fluent "
+            "wrong answer rather than an error"
         ),
     )
     tune.add_argument(
@@ -2203,8 +2204,9 @@ def _tune(args: argparse.Namespace) -> int:
     )
     result = run_tune(request, events=events)
     if not result.refused_over_another_run:
-        # Refused over another run's outputs, the directory's tune.json is that
-        # run's record: this refusal is printed, not written over it.
+        # Stopped before training in a directory another run wrote into, the
+        # directory's tune.json is that run's record: this is printed, not
+        # written over it.
         report = write_report(result)
         events.artifact(str(report), name="tune.json")
     # As `write_report` writes it: a NaN or infinite number as a string.

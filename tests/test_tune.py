@@ -67,6 +67,7 @@ from litetune.tune import (
     MERGE_CHECK,
     MPS_DTYPE_SOURCE,
     MPS_MICRO_BATCH_SOURCE,
+    NON_FINITE_STOP,
     NOT_VERIFIED,
     OUTPUT_DIR_CHECK,
     PROMPT_MODE_CHECK,
@@ -507,7 +508,7 @@ def test_a_run_that_masked_nothing_at_all_fails_even_below_the_threshold():
     )
     check = masking_check(metrics, "unused")
 
-    # 0.9 is below MASKING_NOT_APPLIED_ABOVE, but zero masked tokens is
+    # No prompt token count is reported here, but zero masked tokens is
     # conclusive on its own.
     assert check.outcome is Outcome.FAILED
 
@@ -8516,7 +8517,7 @@ def test_a_loss_that_is_not_finite_stops_the_script_before_it_saves_a_model(requ
     )
 
     assert proc.returncode != 0
-    assert "not finite" in proc.stderr
+    assert NON_FINITE_STOP in proc.stderr
     assert "step 3" in proc.stderr
     assert not (request.model_dir / "config.json").exists()
     assert not (request.output_dir / "metrics.json").exists()
@@ -8729,7 +8730,7 @@ def test_a_resume_that_fails_leaves_no_model_from_the_attempt_before(trainer, re
 
     assert resumed.outcome is not Outcome.PASSED
     assert resumed.model_dir is None
-    assert not resumed.request.model_dir.exists()
+    assert not any(resumed.request.model_dir.iterdir())
 
 
 def test_a_local_base_whose_family_cannot_be_told_says_how_to_record_it(
@@ -8798,3 +8799,43 @@ def test_a_prompt_that_is_not_text_is_refused_naming_its_line(
     assert refused and f"{data}:2" in refused[0].detail
     assert "not a string" in refused[0].detail
     assert trainer.calls == []
+
+
+def test_a_run_stopped_by_a_loss_that_is_not_finite_is_not_told_to_resume(trainer, request_for):
+    trainer.returncode = 1
+    trainer.stderr = (
+        f"ValueError: the training loss is nan at step 4 of 5 (epoch 1): {NON_FINITE_STOP}"
+    )
+    trainer.write_model = False
+    trainer.write_metrics = False
+    trainer.checkpoint_step = 3
+
+    result = run_tune(request_for())
+
+    (said,) = [t for t in result.limitations if "is kept in" in t]
+    assert "lower --learning-rate" in said
+    assert "to continue from it" not in said
+
+
+def test_a_resume_empties_a_linked_model_directory_and_keeps_the_link(
+    trainer, request_for, tmp_path
+):
+    elsewhere = tmp_path / "other-disk"
+    elsewhere.mkdir()
+    (tmp_path / "tuned").mkdir()
+    link = tmp_path / "tuned" / "model"
+    link.symlink_to(elsewhere, target_is_directory=True)
+    trainer.returncode = -9
+    trainer.write_metrics = False
+    trainer.checkpoint_step = 3
+    run_tune(request_for())
+    assert (elsewhere / "config.json").is_file()
+
+    trainer.returncode = 1
+    trainer.stderr = "ValueError: something"
+    trainer.write_model = False
+    resumed = run_tune(request_for(resume=True))
+
+    assert link.is_symlink()
+    assert list(elsewhere.iterdir()) == []
+    assert any(str(link / "config.json") in t for t in resumed.limitations)
