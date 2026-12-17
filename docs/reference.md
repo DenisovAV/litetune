@@ -369,8 +369,10 @@ directory if that empties it.
 
 `tune` writes only into an `--output-dir` that is new or empty, or one an earlier
 `tune` wrote into, which it marks with a `.litetune-tune-run` file naming a run
-id; anything else is refused before anything runs, exit 4, naming what is there,
-and a `--resume` needs the mark and a checkpoint of the same run id. It writes
+id and listing every directory and file it wrote, each file with its sha256.
+Anything else is refused before anything runs, exit 4, naming what is there: a
+file or directory the list does not hold, a file changed since, or a symlink. A
+`--resume` needs the mark and a checkpoint of the same run id. It writes
 and removes nothing through a symlink under the output directory: a link under a
 name it writes is refused, and every file it writes is a new one renamed into
 place. When a run on `mps`

@@ -4806,12 +4806,16 @@ def _claim_output_dir(request: TuneRequest) -> tuple[str | None, Check | None]:
                 run_id = None
             if not isinstance(run_id, str) or not run_id:
                 return refused(f"{marker} names no run id; litetune did not write it")
-            linked = [out / name for name in _WRITTEN_NAMES if (out / name).is_symlink()]
-            if linked:
+            unrecorded = _unrecorded_outputs(out, _read_marker(out))
+            if unrecorded:
+                shown = ", ".join(str(p) for p in unrecorded[:5])
+                more = f" and {len(unrecorded) - 5} more" if len(unrecorded) > 5 else ""
                 return refused(
-                    f"{', '.join(str(p) for p in linked)} is a symlink, and a run writes "
-                    "nothing through one. Move it out of the output directory",
-                    present=[str(p) for p in linked],
+                    f"{shown}{more} in {out} is not what an earlier tune wrote there, as "
+                    f"{OWNER_MARKER} records it -- another file, a changed one, or a symlink -- "
+                    "and a run overwrites or removes only what it recorded. Move it out of the "
+                    "output directory, or pass a new --output-dir",
+                    present=[str(p) for p in unrecorded],
                 )
             return run_id, None
         if entries and request.resume:
@@ -4838,13 +4842,80 @@ def _claim_output_dir(request: TuneRequest) -> tuple[str | None, Check | None]:
 def _write_marker(request: TuneRequest, run_id: str) -> None:
     """Write `OWNER_MARKER` naming `run_id`, unless the directory already holds it."""
     out = request.output_dir
-    marker = out / OWNER_MARKER
-    if os.path.lexists(marker):
+    if os.path.lexists(out / OWNER_MARKER):
         return
     _OWNED["make_owned_dir"](out, out)
-    _OWNED["write_owned"](
-        out, marker, json.dumps({"run_id": run_id, "written_by": "litetune tune"}).encode("utf-8")
-    )
+    _write_record(out, {"run_id": run_id, "written_by": "litetune tune", "dirs": [], "files": {}})
+
+
+# The owned-output record: `OWNER_MARKER` lists every directory and file a run
+# wrote under the names it writes (`_WRITTEN_NAMES`), each file with its sha256.
+# A run overwrites or removes only an entry that is recorded and unchanged.
+
+
+def _read_marker(out: Path) -> dict[str, Any]:
+    """The record in `OWNER_MARKER`; empty lists where it predates them."""
+    data = json.loads((out / OWNER_MARKER).read_text(encoding="utf-8"))
+    files = data.get("files")
+    dirs = data.get("dirs")
+    return {
+        **data,
+        "files": dict(files) if isinstance(files, dict) else {},
+        "dirs": list(dirs) if isinstance(dirs, list) else [],
+    }
+
+
+def _write_record(out: Path, record: Mapping[str, Any]) -> None:
+    _OWNED["write_owned"](out, out / OWNER_MARKER, json.dumps(record, indent=2).encode("utf-8"))
+
+
+def _written_entries(out: Path) -> list[Path]:
+    """Every entry under the names a run writes, links included, not followed."""
+    found: list[Path] = []
+    for name in _WRITTEN_NAMES:
+        top = out / name
+        if not os.path.lexists(top):
+            continue
+        found.append(top)
+        if top.is_dir() and not top.is_symlink():
+            for parent, dirnames, filenames in os.walk(top):
+                found.extend(Path(parent) / n for n in sorted([*dirnames, *filenames]))
+    return found
+
+
+def _unrecorded_outputs(out: Path, record: Mapping[str, Any]) -> list[Path]:
+    """The entries under the names a run writes that the record does not vouch for:
+    a symlink, a directory it does not list, a file it does not list or whose
+    sha256 differs, or anything that is neither."""
+    files, dirs = record["files"], set(record["dirs"])
+    left: list[Path] = []
+    for path in _written_entries(out):
+        rel = path.relative_to(out).as_posix()
+        if path.is_symlink():
+            left.append(path)
+        elif path.is_dir():
+            if rel not in dirs:
+                left.append(path)
+        elif not path.is_file() or files.get(rel) != hash_file(path):
+            left.append(path)
+    return left
+
+
+def _record_outputs(out: Path) -> None:
+    """Record in `OWNER_MARKER` what is under the names a run writes now: what this
+    run wrote, since it started only over entries the record vouched for."""
+    record = _read_marker(out)
+    files: dict[str, str] = {}
+    dirs: list[str] = []
+    for path in _written_entries(out):
+        rel = path.relative_to(out).as_posix()
+        if path.is_symlink():
+            continue
+        if path.is_dir():
+            dirs.append(rel)
+        elif path.is_file():
+            files[rel] = hash_file(path)
+    _write_record(out, {**record, "dirs": dirs, "files": files})
 
 
 def _outputs_refusal(request: TuneRequest) -> Check | None:
@@ -5099,7 +5170,28 @@ def _exc_text(info: object) -> str:
 
 
 def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneResult:
-    """Fine-tune inside `envs.TRAIN`. A non-zero exit is recorded, never raised."""
+    """Fine-tune inside `envs.TRAIN`. A non-zero exit is recorded, never raised.
+
+    Whatever the run wrote into its output directory is recorded in
+    `OWNER_MARKER` as it ends (`_record_outputs`), so the next run there
+    overwrites or removes only that.
+    """
+    result = _run_tune(request, events)
+    out = request.output_dir
+    if result.run_id is not None and os.path.isfile(out / OWNER_MARKER):
+        try:
+            _record_outputs(out)
+        except (OSError, ValueError) as exc:
+            logger.exception("could not record what the run wrote into %s", out)
+            result.limitation(
+                f"what this run wrote into {out} could not be recorded in {OWNER_MARKER} "
+                f"({type(exc).__name__}: {exc}); the next run there refuses what is unrecorded"
+            )
+    return result
+
+
+def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneResult:
+    """`run_tune`'s run, before what it wrote is recorded."""
     # This run's own record of which host variables it dropped, so a second
     # run in one process -- a notebook, a service -- says what the first
     # one did instead of inheriting its silence.
@@ -6504,4 +6596,5 @@ def write_report(result: TuneResult, path: Path | None = None) -> Path:
     target = result.request.output_dir / "tune.json"
     _write_marker(result.request, result.run_id)
     _OWNED["write_owned"](result.request.output_dir, target, text)
+    _record_outputs(result.request.output_dir)
     return target

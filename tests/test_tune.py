@@ -289,6 +289,15 @@ def claim(output_dir: Path, run_id: str = "test-run") -> Path:
     return output_dir
 
 
+def record(output_dir: Path) -> Path:
+    """Record what is now in `output_dir` as an earlier tune's (`OWNER_MARKER`)."""
+    from litetune import tune
+
+    claim(output_dir)
+    tune._record_outputs(output_dir)
+    return output_dir
+
+
 def leave_checkpoint(
     root: Path,
     step: int,
@@ -311,6 +320,7 @@ def leave_checkpoint(
     for name in ("weights.pt", "optimiser.pt", "rng.pt"):
         (snapshot / name).write_bytes(name.encode())
     (root / "LATEST").write_text(snapshot.name, encoding="utf-8")
+    record(root.parent)
     return snapshot
 
 
@@ -1136,6 +1146,7 @@ def test_progress_records_reach_the_event_stream_before_the_epoch_losses(trainer
         encoding="utf-8",
     )
 
+    record(request_for().output_dir)
     result = run_tune(request_for(epochs=2), events=events)
 
     assert result.ok
@@ -1172,6 +1183,7 @@ def test_a_stale_progress_file_that_cannot_be_removed_turns_progress_off(
     events.subscribe(seen.append)
 
     with caplog.at_level("WARNING", logger="litetune.progress"):
+        record(request_for().output_dir)
         result = run_tune(request_for(), events=events)
 
     assert result.ok
@@ -5618,6 +5630,7 @@ def test_what_the_mps_attempt_wrote_goes_and_what_was_there_stays(trainer, reque
     trainer.write_adapter = False
     trainer.write_metrics = False
 
+    record(request_for().output_dir)
     result = run_tune(request_for(method="lora"))
 
     assert model_dir.is_dir()
@@ -5789,7 +5802,7 @@ def test_a_symlinked_model_directory_is_refused_before_the_run(trainer, request_
 
     assert _training_calls(trainer) == []
     assert check_named(result, OUTPUT_DIR_CHECK).outcome is Outcome.UNCHECKED
-    assert "is a symlink" in check_named(result, OUTPUT_DIR_CHECK).detail
+    assert "symlink" in check_named(result, OUTPUT_DIR_CHECK).detail
     assert list(elsewhere.iterdir()) == []
 
 
@@ -7411,9 +7424,11 @@ def _foreign_entries(root: Path, tmp_path: Path) -> list[Path]:
     ]
 
 
-def test_a_finished_run_removes_only_its_own_snapshots(trainer, request_for, tmp_path):
+def test_a_resume_beside_entries_no_run_wrote_is_refused_and_leaves_them(
+    trainer, request_for, tmp_path
+):
     # A pointer and a manifest that match do not make the rest of the
-    # directory the run's: what it did not write stays, and is said.
+    # directory the run's: what the record does not list refuses the resume.
     trainer.returncode = -9
     trainer.checkpoint_step = 3
     stopped = run_tune(request_for())
@@ -7423,12 +7438,11 @@ def test_a_finished_run_removes_only_its_own_snapshots(trainer, request_for, tmp
 
     resumed = run_tune(request_for(resume=True))
 
-    assert resumed.ok
+    refused = check_named(resumed, OUTPUT_DIR_CHECK)
+    assert refused.outcome is Outcome.UNCHECKED
+    assert str(root / "notes") in refused.detail
     assert all(path.exists() for path in kept)
-    assert not list(root.glob("step-0000000[0-9]"))
-    assert not (root / "LATEST").exists()
-    (said,) = [t for t in resumed.limitations if "left in place" in t]
-    assert str(root / "notes") in said and str(root / "step-00000098") in said
+    assert (root / "LATEST").exists()
 
 
 def test_the_script_replaces_only_its_own_snapshots(request_for, stub_env, tmp_path):
@@ -7478,6 +7492,7 @@ def test_a_checkpoint_directory_without_a_pointer_is_refused_and_left_alone(
     stray.parent.mkdir(parents=True)
     stray.write_bytes(b"half")
 
+    record(request.output_dir)
     result = run_tune(request)
 
     check = check_named(result, RESUME_CHECK)
@@ -7491,6 +7506,7 @@ def test_an_empty_checkpoint_directory_is_no_checkpoint(trainer, request_for):
     request = request_for()
     claim(request.output_dir)
     request.checkpoint_dir.mkdir(parents=True)
+    record(request.output_dir)
     assert run_tune(request).ok
 
 
@@ -7499,6 +7515,7 @@ def test_an_unreadable_checkpoint_is_refused(trainer, request_for):
     snapshot = leave_checkpoint(request.checkpoint_dir, 3, {})
     (snapshot / "state.json").write_text("{", encoding="utf-8")
 
+    record(request.output_dir)
     result = run_tune(request)
 
     check = check_named(result, RESUME_CHECK)
@@ -7852,6 +7869,7 @@ def test_a_snapshot_with_an_empty_file_is_refused_before_anything_runs(trainer, 
     snapshot = leave_checkpoint(request.checkpoint_dir, 3, {"spec": {}})
     (snapshot / "optimiser.pt").write_bytes(b"")
 
+    record(request.output_dir)
     result = run_tune(request)
 
     check = check_named(result, RESUME_CHECK)
@@ -7865,6 +7883,7 @@ def test_a_manifest_that_is_not_one_is_refused_not_a_crash(trainer, request_for,
     snapshot = leave_checkpoint(request.checkpoint_dir, 3, {})
     (snapshot / "manifest.json").write_text(manifest, encoding="utf-8")
 
+    record(request.output_dir)
     result = run_tune(request)
 
     assert "is not a checkpoint manifest" in check_named(result, RESUME_CHECK).detail
@@ -7879,6 +7898,7 @@ def test_a_pointer_that_leaves_the_directory_is_refused(trainer, request_for, na
     (request.checkpoint_dir / "a" / "b").mkdir(parents=True)
     (request.checkpoint_dir / "LATEST").write_text(name, encoding="utf-8")
 
+    record(request.output_dir)
     result = run_tune(request)
 
     assert "which is not a snapshot" in check_named(result, RESUME_CHECK).detail
@@ -9079,11 +9099,12 @@ def test_nothing_planted_in_the_output_directory_is_written_through_or_deleted(
         assert planted.is_symlink()
     if kind == "dir":
         assert (planted / "theirs.txt").read_text(encoding="utf-8") == "theirs"
+    # Not litetune's directory, or an entry its record does not list: nothing
+    # runs, and nothing is written into it.
+    assert code == 4
+    assert trainer.configs == []
     if not claimed:
-        # Not litetune's directory: nothing is written into it at all.
-        assert code == 4
         assert not (out / OWNER_MARKER).exists() or name == OWNER_MARKER
-        assert trainer.configs == []
 
 
 def test_the_script_reads_a_row_holding_a_line_separator_whole(request_for, stub_env, tmp_path):
@@ -9261,3 +9282,22 @@ def test_a_refused_directory_gets_no_report_and_the_refusal_is_printed(
     result = run_tune(request)
     with pytest.raises(OSError, match="is not this run's"):
         write_report(result)
+
+
+def test_a_recorded_file_that_changed_since_is_refused(trainer, request_for, tmp_path):
+    out = tmp_path / "tuned"
+    first = run_tune(request_for(output_dir=out, data=tmp_path / "missing.jsonl"))
+    assert first.run_id is not None
+    write_report(first)
+    report = out / "tune.json"
+    assert json.loads((out / OWNER_MARKER).read_text())["files"]["tune.json"] == hash_file(report)
+
+    # Unchanged: a later run may write over it.
+    assert run_tune(request_for(output_dir=out)).ok
+    write_report(run_tune(request_for(output_dir=tmp_path / "other")))
+    (out / "train_config.json").write_text("{}", encoding="utf-8")
+    second = run_tune(request_for(output_dir=out, resume=True))
+
+    refused = check_named(second, OUTPUT_DIR_CHECK)
+    assert str(out / "train_config.json") in refused.detail
+    assert (out / "train_config.json").read_text() == "{}"
