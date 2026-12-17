@@ -39,7 +39,7 @@ from test_lora_export_hf import (
 from test_lora_export_hf import MODEL as QWEN
 from test_lora_orchestration import MODEL, BaseEnv, tune_output
 
-from litetune import export, gptq_core, int4_gptq
+from litetune import export, gptq_core, int4_gptq, owned
 from litetune.checks import Outcome
 from litetune.lora_export import EXPORT_CHECK, LoraBaseRequest, export_lora_base
 from litetune.recipes import readback_recipe
@@ -1232,11 +1232,25 @@ def test_the_gptq_reports_outlive_the_export_s_working_directory(tmp_path):
         "generated": {"file": str(made / "generated.jsonl")},
         "method": "gptq",
     }
-    kept = tmp_path / "bases" / int4_gptq.WORK_DIR_NAME / "Qwen3-0.6B.lora4"
-    out = _keep_int4_reports(int4, made, kept)
+    root = tmp_path / "bases"
+    earlier = root / int4_gptq.WORK_DIR_NAME / "none" / "Qwen3-0.6B.lora4"
+    earlier.mkdir(parents=True)
+    (earlier / "gptq.json").write_text("an earlier run's", encoding="utf-8")
+    made_dirs: list[Path] = []
+
+    def keep_in() -> Path:
+        made_dirs.append(
+            owned.fresh_dir(root, f"{int4_gptq.WORK_DIR_NAME}/none", "Qwen3-0.6B.lora4.")
+        )
+        return made_dirs[-1]
+
+    out = _keep_int4_reports(int4, made, keep_in)
+    (kept,) = made_dirs
     assert out["report"] == str(kept / "gptq.json")
     assert out["generated"]["file"] == str(kept / "generated.jsonl")
     assert sorted(p.name for p in kept.iterdir()) == ["generated.jsonl", "gptq.json"]
+    # Audit 2: an earlier folder at the name was removed whole; now it is left.
+    assert (earlier / "gptq.json").read_text(encoding="utf-8") == "an earlier run's"
 
 
 def test_a_base_with_encoders_calibrates_on_the_rows_it_was_given(tmp_path, monkeypatch):
@@ -1490,9 +1504,9 @@ def test_two_int4_recipes_of_one_base_keep_reports_of_their_own(tmp_path, monkey
     monkeypatch.setattr(lora_export, "_keep_int4_reports", keep)
     for recipe in (I4, "dynamic_wi4b32_emb8_afp32"):
         hf_export(tmp_path / recipe, monkeypatch, recipe=recipe, int4={"method": "gptq"})
-    first, second = calls
+    first, second = (make() for make in calls)
     assert first.parent.name == I4 and second.parent.name == "dynamic_wi4b32_emb8_afp32"
-    assert first.name == second.name
+    assert first.name.split(".lora")[0] == second.name.split(".lora")[0]
 
 
 # ---------------------------------------------------------------------------

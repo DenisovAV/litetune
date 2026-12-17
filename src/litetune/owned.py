@@ -218,6 +218,16 @@ def remove_own_checkpoints(root, run_id, keep=None):
 '''
 
 
+def fresh_dir(root: Path, parent: str, prefix: str) -> Path:
+    """A new folder of this run's own in `root / parent`, which is made if absent and never
+    through a link (`make_owned_dir`): created by `tempfile.mkdtemp`, so nothing an earlier
+    run or anyone else left there is reused, replaced or removed. What a run writes and
+    removes inside it is its own by construction, with no record to keep."""
+    where = Path(root) / parent
+    make_owned_dir(Path(root), where)
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=where))
+
+
 def output_root(path: Path | str) -> Path:
     """The folder a stage works under for an `--output-dir` of `path`, decided once, when the
     request is made: `path` itself, or, when `path` is a link -- an output folder kept on

@@ -871,7 +871,9 @@ class ExportRequest:
             self.env,
             self.exporter_model,
             source,
-            self.output_dir / int4_gptq.WORK_DIR_NAME,
+            # A folder of this run's own (`owned.fresh_dir`): the GPTQ step removes and
+            # replaces its checkpoint and reports there, and an earlier run's stay as they are.
+            owned.fresh_dir(self.output_dir, int4_gptq.WORK_DIR_NAME, "run."),
             rendering=int4_gptq.rendering_of(self.model, mode if isinstance(mode, str) else None),
             untie_head=self.unties_head,
             timeout=self.gptq_timeout_s,
@@ -4166,7 +4168,8 @@ def _export_recipe_staged(
             request.env,
             artifact,
             weights,
-            request.output_dir / int4_gptq.WORK_DIR_NAME,
+            # The GPTQ step's own folder (`ExportRequest.int4`), where its checkpoint is.
+            weights.checkpoint.parent if weights.checkpoint is not None else Path(),
             timeout=request.gptq_timeout_s,
             environ=_cpu_only_environ(),
             # What the export used, not what GPTQ wrote: the two agree only where the recipe
