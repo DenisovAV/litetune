@@ -70,7 +70,7 @@ from pathlib import Path, PurePath, PurePosixPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NoReturn, TypedDict
 
-from litetune import envs, models, owned
+from litetune import envs, models
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
@@ -1707,8 +1707,6 @@ def _publish(
     target = request.dir_for(export.execution_provider, export.recipe)
     (staging.out / REPORT_NAME).write_text(text, encoding="utf-8")
     try:
-        # Right before the move: no link below the output folder on the way to it.
-        owned.check_owned(request.output_dir, target)
         method = rename_no_replace(staging.out, target)
     except OSError as exc:
         logger.exception("publishing %s failed", target)

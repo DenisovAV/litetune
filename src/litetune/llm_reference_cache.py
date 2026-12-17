@@ -481,15 +481,26 @@ def store_reference(
     return path, None
 
 
+# How every entry this cache writes begins: `json.dumps` of a record whose first key is its schema.
+ENTRY_PREFIX = json.dumps({"schema": CACHE_SCHEMA})[:-1].encode("utf-8")
+
+
 def _ours(path: Path) -> bool:
     """Whether `path` is an entry of this cache, usable or not: a regular file, not a link,
-    holding a JSON object whose `schema` is `CACHE_SCHEMA`. Anything else at an entry's name
-    is not this cache's to rename or remove."""
+    holding a JSON object whose `schema` is `CACHE_SCHEMA` -- or an entry of its own cut short
+    where hard links are missing (`_publish`): empty, or beginning as every entry does
+    (`ENTRY_PREFIX`). Anything else at an entry's name is not this cache's to rename or remove."""
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):
             return False
-        record = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
+        data = path.read_bytes()
+    except OSError:
+        return False
+    if not data or data.startswith(ENTRY_PREFIX):
+        return True
+    try:
+        record = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
         return False
     return isinstance(record, dict) and record.get("schema") == CACHE_SCHEMA
 

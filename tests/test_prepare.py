@@ -2094,7 +2094,7 @@ def test_a_choice_split_too_small_to_certify_a_threshold_fails(
 
     _real_certification_minimum(monkeypatch)
     result = prepare(
-        request_for(write_jsonl(decision_rows(n_per_option=20)), questions=questions())
+        request_for(write_jsonl(decision_rows(n_per_option=60)), questions=questions())
     )
 
     check = _calibration_rows_check(result)
@@ -2108,6 +2108,18 @@ def test_a_choice_split_too_small_to_certify_a_threshold_fails(
     enough = int(check.detail.split("at least ")[1].split(" ")[0])
     assert len(certification_split(enough)[1]) == min_certifiable_rows()
     assert len(certification_split(enough - 1)[1]) < min_certifiable_rows()
+
+
+def test_a_choice_split_too_small_for_any_calibration_size_says_add_rows(
+    write_jsonl, request_for, questions, monkeypatch
+):
+    _real_certification_minimum(monkeypatch)
+    result = prepare(
+        request_for(write_jsonl(decision_rows(n_per_option=10)), questions=questions())
+    )
+    check = _calibration_rows_check(result)
+    assert check is not None and check.outcome is Outcome.FAILED
+    assert "add rows" in check.detail and "--calibration-size" not in check.detail
 
 
 def test_a_choice_split_large_enough_to_certify_passes(

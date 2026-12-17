@@ -93,7 +93,8 @@ completions or targets, is kept, its rows on one side like any repeated prompt; 
 lists each such prompt under `duplicates.conflicts`, by line, with every answer and how many
 rows give it, and the summary counts them. Training teaches the model toward every answer,
 and a held-out prompt given different answers caps every model's score on it; the limitation
-says how many held-out rows that is.
+says how many held-out rows that is. EmbeddingGemma 2's image rows are the exception: one
+picture under two labels is refused, naming both lines.
 
 A robot policy's data is not JSONL: `prepare --data` takes a LeRobot dataset, a directory
 holding `meta/info.json` or a Hub id such as `lerobot/libero`, and writes `split.json`. The

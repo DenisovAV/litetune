@@ -1389,3 +1389,23 @@ def test_links_that_multiply_paths_without_a_cycle_are_bounded_quickly(tmp_path)
     with pytest.raises(llm_reference_cache.NotCacheable, match="entries"):
         llm_reference_cache.checkpoint_digests(str(folder))
     assert time.monotonic() - started < 30
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"", json.dumps({"schema": llm_reference_cache.CACHE_SCHEMA, "key": "x"}).encode()[:40]],
+    ids=["empty", "cut short"],
+)
+def test_an_entry_of_its_own_cut_short_is_repaired(tmp_path, content):
+    """Without hard links an entry is written into its name (`_publish`): one cut short by a
+    killed run is the cache's own, and is replaced once it is old."""
+    fields = {"key": "cut short"}
+    root = tmp_path / "cache"
+    path = reference_cache_path(reference_key(fields), root)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(content)
+    _age(path)
+    written, why = store_reference(fields, ["new"], {}, [], root)
+    assert written == path, why
+    record, _ = load_reference(fields, 1, root)
+    assert record is not None and record["texts"] == ["new"]

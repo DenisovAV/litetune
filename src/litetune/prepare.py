@@ -3866,7 +3866,7 @@ def _options_check(profile: DecisionProfile) -> Check:
     )
 
 
-def _calibration_rows_check(profile: DecisionProfile) -> Check:
+def _calibration_rows_check(profile: DecisionProfile, available: int | None = None) -> Check:
     """Whether the calibration split holds what `verify`'s fit needs (`calibration.fit`).
 
     `verify` refuses a calibration file with no rows, and a fit with no in-scope
@@ -3874,7 +3874,7 @@ def _calibration_rows_check(profile: DecisionProfile) -> Check:
     to the error budget, whose threshold is certified on the in-scope rows
     `certification_split` leaves after the temperature's share; with fewer there
     than `min_certifiable_rows`, no threshold can be certified whatever the model
-    does, and `verify` fails.
+    does, and `verify` fails. `available` is the most calibration rows the split can hold.
     """
     counts = profile.calibration or {}
     total = sum(counts.values())
@@ -3904,13 +3904,19 @@ def _calibration_rows_check(profile: DecisionProfile) -> Check:
             enough = in_scope
             while len(certification_split(enough)[1]) < need:
                 enough += 1
+            more = (
+                f"Give the calibration split at least {enough} in-scope rows "
+                "(--calibration-size), or out-of-scope rows"
+                if available is None or enough <= available
+                else f"It needs at least {enough} in-scope rows, and the held-out split leaves "
+                f"at most {available} for it: add rows, or out-of-scope rows"
+            )
             return Check.failed(
                 CALIBRATION_ROWS_CHECK,
                 f"the calibration split holds {in_scope} in-scope row(s) and no out-of-scope "
                 "row, so `verify` certifies the abstain threshold under the error budget on "
                 f"the {certifying} of them the temperature is not fitted on, and no threshold "
-                f"can be certified on fewer than {need}. Give the calibration split at least "
-                f"{enough} in-scope rows (--calibration-size), or out-of-scope rows",
+                f"can be certified on fewer than {need}. {more}",
                 observed={**observed, "certifying": certifying, "needed": need},
             )
     return Check.passed(
@@ -5038,7 +5044,9 @@ def _prepare(
         events.check(options_check)
         if not embedding and options_check.outcome is not Outcome.FAILED:
             # The embedding path reads no calibration split (EMBEDDING_CALIBRATION_UNUSED).
-            calibration_check = result.checks.add(_calibration_rows_check(decision))
+            calibration_check = result.checks.add(
+                _calibration_rows_check(decision, max(len(rows) - heldout_n - 1, 0))
+            )
             events.check(calibration_check)
         if embedding:
             # Lazy: embedding_verify imports this module.
