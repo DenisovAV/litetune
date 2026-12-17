@@ -5,6 +5,7 @@ Newest first. Full notes for each release are on
 
 ## Unreleased
 - `prepare` keeps a prompt given two different answers, each prompt's rows on one side, and lists the conflicts in the report and the summary with a limitation, where it used to fail the stage (#TBD).
+- `convert onnx` refuses an `--output-dir` that is a link, where it published every folder wherever the link pointed (#TBD).
 - `verify` no longer renames or removes a file at a reference-cache entry's name that is not one of the cache's own entries, and the robot-policy reference cache no longer writes over a link there; the run is not cached and says why (#TBD).
 - `verify` identifies a local `gemma3_text` reference by the identity `convert` was given (an ONNX folder's `convert.json`, the `--base-model` now recorded in `source.json`), where it refused a checkpoint `convert onnx --base-model` accepted (#TBD).
 - `prepare` fails a decision split whose calibration rows `verify` cannot fit on, and a grouped split gives calibration a group whenever there are three (#TBD).

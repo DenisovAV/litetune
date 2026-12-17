@@ -70,7 +70,7 @@ from pathlib import Path, PurePath, PurePosixPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NoReturn, TypedDict
 
-from litetune import envs, models
+from litetune import envs, models, owned
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
@@ -1075,6 +1075,15 @@ def run_onnx_export(
         return _refuse(result, events, refused)
     mode = (record or {}).get("prompt_mode")
     result.prompt_mode = PromptMode(mode) if mode is not None else None
+    if request.output_dir.is_symlink():
+        # As `prepare` refuses one: every folder is published through the root, so a link
+        # there puts them wherever it points, which is not where the report says they are.
+        return _refuse(
+            result,
+            events,
+            f"{request.output_dir} is a link, and convert writes nothing through one; pass the "
+            "folder it points at, or another --output-dir",
+        )
     for provider, recipe in request.variants:
         target = request.dir_for(provider, recipe)
         if target.exists() or target.is_symlink():
@@ -1698,6 +1707,8 @@ def _publish(
     target = request.dir_for(export.execution_provider, export.recipe)
     (staging.out / REPORT_NAME).write_text(text, encoding="utf-8")
     try:
+        # Right before the move: no link below the output folder on the way to it.
+        owned.check_owned(request.output_dir, target)
         method = rename_no_replace(staging.out, target)
     except OSError as exc:
         logger.exception("publishing %s failed", target)

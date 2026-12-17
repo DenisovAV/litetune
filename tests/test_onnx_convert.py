@@ -915,6 +915,16 @@ def test_an_existing_folder_is_not_written_over(run, tmp_path):
     assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["cuda-int8"]
 
 
+def test_a_linked_output_folder_is_refused_and_nothing_written_through_it(run, tmp_path):
+    """Audit 2: --output-dir a link to another folder published every recipe there."""
+    model = _checkpoint(tmp_path, _record())
+    (tmp_path / "actual").mkdir()
+    (tmp_path / "out").symlink_to(tmp_path / "actual")
+    result = run_onnx_export(_request(model, tmp_path))
+    _refused(run, result, "is a link, and convert writes nothing through one")
+    assert list((tmp_path / "actual").iterdir()) == []
+
+
 def test_a_folder_that_appears_during_the_build_is_left_alone(run, tmp_path):
     run.on_build = lambda out: (tmp_path / "out" / "cpu-fp32").mkdir(exist_ok=True)
     result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))

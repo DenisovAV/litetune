@@ -364,7 +364,9 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   builder lays it out: `genai_config.json`, `model.onnx`,
   `model.onnx.data`, the tokenizer files and the chat template, plus a `convert.json` with
   every file's sha256. That folder is what `og.Model(folder)` loads, and the layout
-  flutter_edge_ai's ONNX package reads; no folder has been run in flutter_edge_ai.
+  flutter_edge_ai's ONNX package reads; no folder has been run in flutter_edge_ai. A folder
+  that already exists is not written over, and an `--output-dir` that is a link is refused
+  before anything is built.
 - **Built by** onnxruntime-genai 0.20.0's model builder, in an environment of its own
   (`onnx-export`: torch 2.15.0, transformers 5.26.0, onnxruntime 1.32.0); Python 3.11–3.14.
   Building needs no GPU.
