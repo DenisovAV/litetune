@@ -3,6 +3,9 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
+## Unreleased
+- A decision or embedding `verify` keeps `scorer.chosen_by` in its report, saying the reference's kind fixes the scorer, and names a refused `--scorer` as `asked` (#201).
+
 ## 0.12.1 — 2026-12-16
 - `verify` chooses its scorer from what it is given when `--scorer` is omitted: `tool-call` for call targets, `exact-text` for string targets, `json-schema` for rows with a schema, `action` for a robot policy; a file that mixes calls and strings, or a `--scorer` the rows contradict, is refused before anything is generated, and the report says how the scorer was chosen (#199).
 

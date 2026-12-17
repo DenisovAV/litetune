@@ -4858,3 +4858,25 @@ def test_what_a_run_that_failed_before_any_side_left_behind_is_a_limitation(
     assert _failed(result.manifest)[0]["detail"] == "the run stopped"
     notes = " ".join(result.manifest["limitations"])
     assert "could not remove everything it put on the phone: x is still there" in notes
+
+
+def test_an_embedding_run_records_that_its_reference_fixed_the_scorer(fake, tmp_path):
+    """The embedding verifier's own scorer record replaces the run's; how it was
+    chosen must survive that."""
+    from litetune.verify import BY_KIND
+
+    result = _verify(_setup(tmp_path))
+
+    assert result.status is Status.PASSED, result.manifest["checks"]
+    assert result.manifest["scorer"]["chosen_by"] == BY_KIND
+    assert "asked" not in result.manifest["scorer"]
+
+
+def test_a_refused_scorer_on_an_embedding_run_stays_on_record(fake, tmp_path):
+    from litetune.verify import BY_KIND
+
+    result = _verify(_setup(tmp_path), scorer="tool-call")
+
+    assert result.status is Status.FAILED_HARNESS
+    scorer = result.manifest["scorer"]
+    assert (scorer["chosen_by"], scorer["asked"]) == (BY_KIND, "tool-call")
