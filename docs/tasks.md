@@ -680,9 +680,9 @@ Before you start:
   `SmolVLAPolicy.from_pretrained` before `tune` finishes; `tuned/litetune.json` records the run
   and `tuned/tune.json` is the report. `convert` and `verify` take `tuned` itself.
 - **What `convert` takes.** A directory `tune` wrote, or a LeRobot policy directory: a Hub id is
-  not taken, and a policy file that is a symbolic link is refused, except in a Hugging Face cache
-  snapshot (`.../models--<org>--<name>/snapshots/<revision>`), whose files link into the same
-  cache, which `convert` takes as `tune` does
+  not taken, and a policy file that is a symbolic link is refused, except in a snapshot in this
+  machine's Hugging Face cache (`<cache>/models--<org>--<name>/snapshots/<commit>`), whose files
+  link into that repo's blobs, which `convert` takes as `tune` does
   ([A VLA policy](formats.md#a-vla-policy-convert-litertlm-and-convert-onnx)).
 
 `verify` scores a policy's export by `action`, which it chooses itself for a policy, and measures two things. Offline, the held-out episodes' frames go through

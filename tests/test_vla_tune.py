@@ -1595,7 +1595,7 @@ def test_when_the_hub_does_not_answer_the_cached_snapshot_is_used(script, fake_h
     fake_hub.online = False
     config, sha, problem, how = script["model_config"](_hub_spec())
     assert sha == BASE_SHA and problem is None
-    assert how.startswith("cache: the Hub did not answer (ConnectionError")
+    assert how.startswith("cache: asking the Hub failed (ConnectionError")
 
 
 def test_the_hub_s_answer_is_used_when_it_answers(script, fake_hub):
@@ -1616,3 +1616,4 @@ def test_the_record_keeps_where_the_base_revision_came_from(toolchain, split, tm
     record = json.loads((tmp_path / "tuned" / "litetune.json").read_text(encoding="utf-8"))
     assert record["base_revision"] == BASE_SHA
     assert record["base_revision_source"] == "cache: HF_HUB_OFFLINE is set"
+    assert any("huggingface_hub's cache" in t for t in result.limitations)

@@ -468,7 +468,16 @@ def _install(folder: OwnedFolder, name: str, text: str) -> None:
         folder.install([name])
         folder.record_files(folder.actual())
     finally:
+        _discard_staging(folder)
+
+
+def _discard_staging(folder: OwnedFolder) -> None:
+    """`folder.discard_staging()`, logged rather than raised, as text prepare does: a staging
+    folder left behind must not turn a file written and recorded into one reported unwritten."""
+    try:
         folder.discard_staging()
+    except OSError:
+        logger.exception("could not remove the staging folder in %s", folder.root)
 
 
 def _write_report(result: VlaPrepareResult, events: EventStream) -> None:
@@ -526,7 +535,7 @@ def run_vla_prepare(
     try:
         return _run(request, events, result)
     finally:
-        folder.discard_staging()
+        _discard_staging(folder)
 
 
 def _run(
@@ -810,6 +819,8 @@ def summarise(result: VlaPrepareResult) -> list[str]:
         lines.append(f"  {result.split_path}")
     else:
         lines.append("  no split was written")
+    if result.folder is not None and result.report_path is None:
+        lines.append(f"  {REPORT_NAME} could not be written into {result.folder.root}")
     for check in result.checks.checks:
         if check.outcome is not Outcome.PASSED:
             lines.append(f"  {check.outcome.value}: {check.name} — {check.detail}")

@@ -679,12 +679,12 @@ def model_config(spec):
     try:
         path = Path(hf_hub_download(spec["model"], "config.json", revision=spec["revision"],
                                     local_files_only=True))
-    except Exception:
+    except Exception as cached:
         if asked is not None:
-            raise asked from None
+            raise asked from cached
         raise
     how = ("cache: HF_HUB_OFFLINE is set" if asked is None else
-           f"cache: the Hub did not answer ({type(asked).__name__}: {asked})"[:600])
+           f"cache: asking the Hub failed ({type(asked).__name__}: {asked})"[:600])
     return json.loads(path.read_text(encoding="utf-8")), path.parent.name, None, how
 
 
@@ -864,11 +864,8 @@ def main():
     result.update(stage="train", argv=argv[3:])
     write(out, result)
     started = time.perf_counter()
-    # Resolved from the cache because the Hub did not answer: LeRobot reads the same snapshot.
-    child_env = (dict(os.environ, HF_HUB_OFFLINE="1")
-                 if how is not None and how.startswith("cache") else None)
     with open(spec["train_log"], "w", encoding="utf-8", errors="replace") as log:
-        proc = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, env=child_env)
+        proc = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT)
     result["train_seconds"] = time.perf_counter() - started
     text = Path(spec["train_log"]).read_text(encoding="utf-8", errors="replace")
     result["train_loss_last"], result["train_loss_line"] = last_loss(text)
@@ -1760,6 +1757,12 @@ def _run(
     result.checks.add(trained)
     events.check(trained)
     result.limitations.insert(0, NOT_VERIFIED)
+    source = script_result.get("base_revision_source")
+    if isinstance(source, str) and source.startswith("cache"):
+        result.limitation(
+            f"the base's revision {script_result.get('base_revision')} is the snapshot in "
+            f"huggingface_hub's cache, not one the Hub resolved now ({source})"
+        )
 
     problem = _policy_problem(request, script_result, partial)
     if problem is not None:

@@ -942,7 +942,14 @@ def test_a_hub_base_keeps_its_id_and_the_revision_tune_recorded(run, tmp_path):
         ("lerobot/smolvla_base", ("lerobot/smolvla_base", None)),
         ("/a/b/models--IPEC-COMMUNITY--x.y/snapshots/abc", ("IPEC-COMMUNITY/x.y", "abc")),
         ("/a/b/models--IPEC-COMMUNITY--x.y/snapshots/abc/", ("IPEC-COMMUNITY/x.y", "abc")),
-        ("/a/b/models--solo/snapshots/abc", ("abc", None)),
+        ("/a/b/models--gpt2/snapshots/abc", ("gpt2", "abc")),
+        ("/a/b/snapshots/abc/models--x", ("models--x", None)),
+        (r"C:\Users\me\models\gr00t-base", ("gr00t-base", None)),
+        (
+            r"C:\Users\me\.cache\huggingface\hub\models--nvidia--GR00T-N1.7-3B\snapshots\abc",
+            ("nvidia/GR00T-N1.7-3B", "abc"),
+        ),
+        ("C:/Users/me/gr00t-base", ("gr00t-base", None)),
         ("/a/b/snapshots/abc", ("abc", None)),
         ("/a/models--org--name/refs/main", ("main", None)),
         ("/a/gr00t-base", ("gr00t-base", None)),
@@ -952,7 +959,8 @@ def test_shareable_base_names_a_local_base_without_its_path(name, expected):
     assert vla_convert.shareable_base(name) == expected
 
 
-def test_a_hub_cache_snapshot_is_exported_as_tune_takes_it(run, tmp_path):
+def test_a_hub_cache_snapshot_is_exported_as_tune_takes_it(run, tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
     files = {
         "config.json": json.dumps(CONFIG).encode(),
         "model.safetensors": b"weights" * 64,
@@ -979,7 +987,8 @@ def test_a_refused_request_does_not_say_the_folder_is_not_a_policy(run, tmp_path
     assert "not a VLA policy" not in lines[1] and "(policy not read)" in lines[1]
 
 
-def test_a_snapshot_whose_blobs_are_in_the_cache_wide_store_is_exported(run, tmp_path):
+def test_a_snapshot_whose_blobs_are_in_the_cache_wide_store_is_exported(run, tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
     files = {
         "config.json": json.dumps(CONFIG).encode(),
         "model.safetensors": b"weights" * 64,

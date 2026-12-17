@@ -4113,6 +4113,14 @@ def _closed_loop(
         rename_map = camera_rename_map(interface.get("camera_keys"))
     except CameraNamesError as exc:
         manifest["closed_loop"] = {"status": "could_not_check", "reason": str(exc)}
+        manifest["gates"].append(
+            {
+                "name": "conversion_cost",
+                "outcome": Outcome.UNCHECKED.value,
+                "detail": f"nothing to gate: {exc}",
+            }
+        )
+        state.limitations.append(NO_CLOSED_LOOP.format(why=exc))
         state.add(Check.unchecked(CAMERA_CHECK, str(exc)))
         return finish(Status.FAILED_HARNESS)
     except ValueError as exc:

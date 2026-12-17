@@ -828,6 +828,8 @@ def test_a_policy_whose_cameras_cannot_be_matched_by_name_is_could_not_check(
     assert result.manifest["closed_loop"]["status"] == "could_not_check"
     assert "observation.images.top" in result.manifest["closed_loop"]["reason"]
     assert outcomes(result.manifest)[vla_verify.CAMERA_CHECK] == "could_not_check"
+    assert result.manifest["gates"][0]["outcome"] == "could_not_check"
+    assert any("observation.images.top" in t for t in result.manifest["limitations"])
     assert sim.specs == []
 
 

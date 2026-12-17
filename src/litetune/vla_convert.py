@@ -83,7 +83,7 @@ import subprocess
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path, PurePath
+from pathlib import Path, PurePath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Final, NoReturn, TypeGuard
 
 from litetune import envs, int4_gptq
@@ -519,7 +519,8 @@ def resolve_policy(
 
 # A snapshot folder of the Hugging Face Hub cache, `<cache>/models--<org>--<name>/snapshots/<rev>`
 # (`huggingface_hub`'s layout: the repo id with each `/` written `--`).
-_HUB_CACHE_DIR = re.compile(r"models--(?P<repo>[A-Za-z0-9][\w.-]*?--[\w.-]+)")
+_HUB_CACHE_DIR = re.compile(r"models--(?P<repo>[A-Za-z0-9][\w.-]*?(?:--[\w.-]+)?)")
+_WINDOWS_PATH = re.compile(r"^[A-Za-z]:|\\")
 
 
 def shareable_base(name: Any) -> tuple[str | None, str | None]:
@@ -530,11 +531,15 @@ def shareable_base(name: Any) -> tuple[str | None, str | None]:
     a local directory, so a report that copied it would name a path on the tuning machine."""
     if not isinstance(name, str) or not name:
         return None, None
-    parts = PurePath(name).parts
+    # A base tuned on Windows and converted elsewhere: read as a Windows path wherever this runs.
+    path = PureWindowsPath(name) if _WINDOWS_PATH.search(name) else PurePath(name)
+    parts = path.parts
     if len(parts) >= 3 and parts[-2] == "snapshots":
         found = _HUB_CACHE_DIR.fullmatch(parts[-3])
         if found is not None:
             return found["repo"].replace("--", "/"), parts[-1]
+    if isinstance(path, PureWindowsPath):
+        return path.name or name, None
     return shareable_name(name), None
 
 
@@ -2331,7 +2336,9 @@ def digest(np, *arrays):
 
 
 def gptq_failed(exc):
-    """A GPTQ step's exception as the reason int4 was rounded: its head, as int4_by_gptq has it."""
+    """A GPTQ step's exception as the reason int4 was rounded: its head, as int4_by_gptq has it.
+    The traceback goes to stderr, so the frame that raised it is not lost."""
+    traceback.print_exc(file=sys.stderr)
     return f"the GPTQ step failed: {type(exc).__name__}: {exc}"[:900]
 
 

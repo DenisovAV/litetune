@@ -24,6 +24,7 @@ from litetune.vla_dataset import (
     PROCESSOR_FILES_SOURCE,
     SPLIT_KIND,
     VlaError,
+    hub_cache_root,
     hub_dataset_id,
     is_vla_onnx_folder,
     is_vla_policy,
@@ -535,29 +536,72 @@ def test_a_single_file_artifact_and_a_windows_separator_are_read_as_posix(tmp_pa
     assert _source_processor_files(tmp_path) == expected
 
 
+@pytest.fixture
+def hub_cache(tmp_path, monkeypatch) -> Path:
+    """This machine's Hub cache for the test, where huggingface_hub would look for it."""
+    cache = tmp_path / "hub"
+    monkeypatch.setenv("HF_HUB_CACHE", str(cache))
+    return cache
+
+
+def test_the_hub_cache_root_is_read_as_huggingface_hub_reads_it(tmp_path, monkeypatch):
+    for name in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    assert hub_cache_root() == tmp_path / "home" / ".cache" / "huggingface" / "hub"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    assert hub_cache_root() == tmp_path / "xdg" / "huggingface" / "hub"
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    assert hub_cache_root() == tmp_path / "hf" / "hub"
+    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(tmp_path / "legacy"))
+    assert hub_cache_root() == tmp_path / "legacy"
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "cache"))
+    assert hub_cache_root() == tmp_path / "cache"
+
+
 @pytest.mark.parametrize("layout", [hub_snapshot, shared_blob_snapshot])
 def test_a_hub_cache_snapshot_s_links_into_its_blobs_are_taken_by_both_definitions(
-    tmp_path, layout
+    hub_cache, layout
 ):
-    snapshot = layout(tmp_path / "hub", PROCESSOR_FILES)
+    snapshot = layout(hub_cache, PROCESSOR_FILES)
     assert all((snapshot / name).is_symlink() for name in PROCESSOR_FILES)
     assert processor_files(snapshot) == sorted(PROCESSOR_FILES)
     assert _source_processor_files(snapshot) == sorted(PROCESSOR_FILES)
 
 
-@pytest.mark.parametrize("where", ["outside", "other_repo", "cache_root"])
-def test_a_hub_cache_snapshot_s_link_out_of_its_models_folder_is_refused(tmp_path, where):
-    snapshot = hub_snapshot(tmp_path / "hub", PROCESSOR_FILES)
+@pytest.mark.parametrize("layout", [hub_snapshot, shared_blob_snapshot])
+def test_a_snapshot_laid_out_like_the_cache_outside_the_cache_takes_no_link(
+    hub_cache, tmp_path, layout
+):
+    snapshot = layout(tmp_path / "elsewhere", PROCESSOR_FILES)
+    with pytest.raises(VlaError, match="symbolic link"):
+        processor_files(snapshot)
+    with pytest.raises(ValueError, match="symbolic link"):
+        _source_processor_files(snapshot)
+
+
+@pytest.mark.parametrize(
+    "where", ["outside", "other_repo", "cache_root", "repo_not_blobs", "shared_store_loose"]
+)
+def test_a_hub_cache_snapshot_s_link_out_of_its_repo_s_blobs_is_refused(hub_cache, tmp_path, where):
+    snapshot = hub_snapshot(hub_cache, PROCESSOR_FILES)
+    repo = snapshot.parent.parent
     if where == "outside":
         target = tmp_path / "secret.safetensors"
-        target.write_bytes(b"x")
     elif where == "cache_root":
-        # In the cache, and not in its blob store.
-        target = tmp_path / "hub" / "version.txt"
-        target.write_bytes(b"x")
+        # In the cache, and not in a blob store.
+        target = hub_cache / "version.txt"
+    elif where == "repo_not_blobs":
+        target = repo / "refs" / "main"
+    elif where == "shared_store_loose":
+        # A link straight into the cache-wide store: the repo's blobs/ is the only way in.
+        target = hub_cache / "blobs" / "ab" / ("ab" + "0" * 62)
     else:
-        other = hub_snapshot(tmp_path / "hub", {"stats.safetensors": b"x"}, repo="org/other")
+        other = hub_snapshot(hub_cache, {"stats.safetensors": b"x"}, repo="org/other")
         target = (other / "stats.safetensors").resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        target.write_bytes(b"x")
     state = snapshot / "policy_postprocessor_step_0_unnormalizer_processor.safetensors"
     state.unlink()
     state.symlink_to(target)
@@ -567,8 +611,30 @@ def test_a_hub_cache_snapshot_s_link_out_of_its_models_folder_is_refused(tmp_pat
         _source_processor_files(snapshot)
 
 
-def test_a_linked_folder_in_a_hub_cache_snapshot_is_refused(tmp_path):
-    snapshot = hub_snapshot(tmp_path / "hub", PROCESSOR_FILES)
+def test_a_repo_blob_linked_anywhere_but_the_shared_store_is_refused(hub_cache, tmp_path):
+    snapshot = hub_snapshot(hub_cache, PROCESSOR_FILES)
+    state = snapshot / "policy_postprocessor_step_0_unnormalizer_processor.safetensors"
+    blob = state.resolve()
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(blob.read_bytes())
+    blob.unlink()
+    blob.symlink_to(outside)
+    with pytest.raises(VlaError, match="symbolic link"):
+        processor_files(snapshot)
+    with pytest.raises(ValueError, match="symbolic link"):
+        _source_processor_files(snapshot)
+
+
+def test_a_snapshot_folder_not_named_by_a_commit_takes_no_link(hub_cache):
+    snapshot = hub_snapshot(hub_cache, PROCESSOR_FILES)
+    renamed = snapshot.parent / "main"
+    snapshot.rename(renamed)
+    with pytest.raises(VlaError, match="symbolic link"):
+        processor_files(renamed)
+
+
+def test_a_linked_folder_in_a_hub_cache_snapshot_is_refused(hub_cache):
+    snapshot = hub_snapshot(hub_cache, PROCESSOR_FILES)
     real = snapshot.parent / "tokenizer-real"
     (snapshot / "tokenizer").rename(real)
     (snapshot / "tokenizer").symlink_to(real)
