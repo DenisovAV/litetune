@@ -4,6 +4,9 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
+- Run `verify` again where a gate passed with no, one or two discordant rows: the paired interval is now at least 3/n and at most 1 (#TBD).
+- Run `verify` again for a manifest `bundle` now refuses: it must record the digest of the `--model` it measured, for every kind of model (#TBD).
+- Splits an earlier `prepare` wrote from a file that repeats a prompt can hold that prompt on both sides: prepare the file again and verify on the new held-out split (#TBD).
 - `prepare`, `tune`, `convert` and `bundle --lora-file` exit 1 (failed), not 4 (could not check), when one check failed and another could not run, across `--lora-slots` recipes too (#TBD).
 - `tune` reads a training run that exited non-zero as failed (exit 1) only when the training script named a fault of the run's data or settings, and any other as could not check (exit 4) unless another check measured a failure; when training did not finish, the merge check is left out without an adapter and is could not check with one, and the masking check is left out of a run the training script ended without an adapter, resumable checkpoint or supervised-token fraction (a killed run and an accelerator failure still record it as could not check) (#TBD).
 - `verify --reference-role untuned_base --max-conversion-cost` is refused before either model runs (exit 4): against an untuned base no conversion cost is attributed (#TBD).
@@ -19,7 +22,6 @@ Newest first. Full notes for each release are on
 - `tune` from a local base whose family `convert` cannot name says so and how to fix it (#TBD).
 - `tune --method full` refuses `--lora-rank`, `--lora-alpha`, `--lora-dropout` and `--adapter-targets` (#TBD).
 - `tune` says "training completed" only on a run that trained, and refuses a prompt that is not a string, naming its line (#TBD).
-- Splits an earlier `prepare` wrote from a file that repeats a prompt can hold that prompt on both sides: prepare the file again and verify on the new held-out split (#TBD).
 - `prepare` keeps rows that repeat a prompt, whitespace collapsed, on one side under any `group`, counts them in the report's `duplicates`, and fails a prompt given two different answers (#TBD).
 - `prepare` refuses a completion that disagrees with its row's target, an empty string target, and with `--declarations` a call in a completion to a tool not declared (#TBD).
 - `prepare` refuses a prompt that is empty or not text, a call `name` that is not a string, and a key given twice in any row, naming the line (#TBD).
@@ -33,8 +35,6 @@ Newest first. Full notes for each release are on
 - `prepare` refuses a lone UTF-16 surrogate, naming the line, before any split is written (#TBD).
 - `prepare` names a single group as the reason a split failed, and says it assumed FunctionGemma's call format only when it rendered a call (#TBD).
 - `prepare` of a text or JSON-schema split no longer ends `could_not_check` (exit 4) for want of call arguments: the argument profile is listed as skipped there, calls with no arguments pass it, a partly labelled split still ends `could_not_check`, and a file that mixes calls and strings is refused, as `verify` refuses it (#TBD).
-- Run `verify` again where a gate passed with no, one or two discordant rows: the paired interval is now at least 3/n and at most 1 (#TBD).
-- Run `verify` again for a manifest `bundle` now refuses: it must record the digest of the `--model` it measured, for every kind of model (#TBD).
 - `bundle --status` beside a verify manifest may repeat its status or record a worse one, never a better one (#TBD).
 - `bundle` refuses a `verify --lora-file` manifest without `--lora-file` (#TBD).
 - `convert litertlm` writes `source.json` beside each `.litertlm`; `verify` of a language model's answers leaves the cost unattributed against a reference that record does not show is its source (#TBD).
