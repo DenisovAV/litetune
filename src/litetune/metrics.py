@@ -49,11 +49,7 @@ def rows_to_resolve(threshold: float) -> int | None:
     """
     if not threshold > 0:
         return None
-    n = math.ceil(RULE_OF_THREE / threshold)
-    # Floating point: the half-width is computed as 3/n, so hold n to that.
-    while RULE_OF_THREE / n > threshold:
-        n += 1
-    return n
+    return math.ceil(RULE_OF_THREE / threshold)
 
 
 # ---------------------------------------------------------------------------
