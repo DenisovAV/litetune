@@ -8595,8 +8595,10 @@ def test_an_undeclared_mixed_split_is_told_to_fix_the_data_not_to_pick_a_mode(
         # 1.5 epochs of one step each: the half epoch is one step, not none.
         (1.5, 4, 4, [(1, 1.0, 1), (2, 0.5, 1)]),
         (0.1, 4, 4, [(1, 0.1, 1)]),
-        # 0.3 x 10 is 3.0000000000000004 in floating point, and three steps.
-        (0.3, 10, 1, [(1, 0.3, 3)]),
+        # 1.1 - 1 is 0.10000000000000009 in floating point: one step of ten, not two.
+        (1.1, 10, 1, [(1, 1.0, 10), (2, 0.1, 1)]),
+        # However small the part, it is a step.
+        (1e-12, 4, 4, [(1, 1e-12, 1)]),
         (2.5, 40, 8, [(1, 1.0, 5), (2, 1.0, 5), (3, 0.5, 3)]),
         (2.0, 40, 8, [(1, 1.0, 5), (2, 1.0, 5)]),
     ],
@@ -8604,7 +8606,13 @@ def test_an_undeclared_mixed_split_is_told_to_fix_the_data_not_to_pick_a_mode(
 def test_a_part_of_an_epoch_is_rounded_up_to_whole_steps(
     script_namespace, epochs, n, batch, schedule
 ):
-    assert script_namespace["epoch_schedule"](epochs, n, batch) == schedule
+    planned = script_namespace["epoch_schedule"](epochs, n, batch)
+    assert [(number, steps) for number, _, steps in planned] == [
+        (number, steps) for number, _, steps in schedule
+    ]
+    assert [portion for _, portion, _ in planned] == pytest.approx(
+        [portion for _, portion, _ in schedule]
+    )
 
 
 def test_the_steps_a_fractional_run_trained_are_recorded(request_for, stub_env):
@@ -8656,7 +8664,7 @@ def test_a_prompt_masked_only_in_part_fails(trainer, request_for, masked):
     assert "0.0625" in mask.detail and "0.5625" in mask.detail
 
 
-def test_the_script_counts_the_masked_tokens_from_the_labels(request_for, stub_env):
+def test_the_script_counts_the_masked_tokens_from_the_labels(request_for, stub_env, tmp_path):
     request = request_for()
     proc = run_real_script(request, stub_env)
     assert proc.returncode == 0, proc.stderr
@@ -8664,6 +8672,20 @@ def test_the_script_counts_the_masked_tokens_from_the_labels(request_for, stub_e
     metrics = run_metrics(request)
     assert metrics["prompt_tokens"] == metrics["total_tokens"] - metrics["supervised_tokens"]
     assert metrics["masked_tokens"] == metrics["prompt_tokens"]
+
+    # The measured failure: labels that are the input ids. The counts the
+    # script reports catch it, and the check fails the run.
+    masking = "labels = [IGNORE_INDEX] * len(prompt_ids) + list(completion_ids)"
+    assert _TRAIN_SCRIPT.count(masking) == 1
+    unmasked = request_for(output_dir=tmp_path / "unmasked")
+    proc = run_real_script(
+        unmasked, stub_env, script_source=_TRAIN_SCRIPT.replace(masking, "labels = list(input_ids)")
+    )
+    assert proc.returncode == 0, proc.stderr
+    metrics = run_metrics(unmasked)
+    assert metrics["masked_tokens"] == 0 < metrics["prompt_tokens"]
+    check = masking_check(TrainingMetrics.from_dict(metrics), "unused")
+    assert check.outcome is Outcome.FAILED
 
 
 @pytest.mark.parametrize("left", ["model", "adapter", "metrics.json"])
