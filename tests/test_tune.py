@@ -9414,3 +9414,44 @@ def test_a_report_path_is_written_through_owned_wherever_it_points(trainer, requ
 
     written = write_report(refused, tmp_path / "reports" / "tune.json")
     assert json.loads(written.read_text(encoding="utf-8"))["run_id"] is None
+
+
+def test_a_resume_after_a_killed_parent_still_refuses_a_snapshot_not_of_its_run(
+    trainer, request_for, monkeypatch
+):
+    def kill_the_parent_after_a_snapshot(stage, args, timeout=3600, **kwargs):
+        if FakeTrainer.is_probe(args):
+            return trainer.probe_result(args)
+        trainer._train(args)
+        raise _ParentKilled
+
+    trainer.returncode = -9
+    trainer.write_metrics = False
+    trainer.checkpoint_step = 3
+    monkeypatch.setattr(envs.StageEnv, "run", kill_the_parent_after_a_snapshot)
+    with pytest.raises(_ParentKilled):
+        run_tune(request_for())
+    foreign = request_for().checkpoint_dir / "step-00000099"
+    foreign.mkdir()
+    (foreign / "results.csv").write_text("theirs", encoding="utf-8")
+    monkeypatch.setattr(envs.StageEnv, "run", trainer)
+
+    resumed = run_tune(request_for(resume=True))
+
+    assert str(foreign) in check_named(resumed, OUTPUT_DIR_CHECK).detail
+    assert (foreign / "results.csv").read_text(encoding="utf-8") == "theirs"
+
+
+def test_removing_what_the_record_lists_stops_at_a_file_changed_since(tmp_path):
+    from litetune import owned
+
+    out = tmp_path / "tuned"
+    (out / "model").mkdir(parents=True)
+    (out / "model" / "a.bin").write_bytes(b"a")
+    owned.write_marker(out, "r")
+    owned.record_outputs(out, ("model",))
+    (out / "model" / "a.bin").write_bytes(b"changed")
+
+    with pytest.raises(owned.OwnedPathError, match="is not what"):
+        owned.remove_recorded(out, ("model",), ("model",))
+    assert (out / "model" / "a.bin").read_bytes() == b"changed"
