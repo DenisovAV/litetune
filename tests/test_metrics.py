@@ -1105,7 +1105,9 @@ def test_the_warnings_are_split_from_the_notes_and_marked():
     assert warning_lines(limitations) == [f"  ⚠ {COST_RESOLVED}: x"]
 
 
-@pytest.mark.parametrize(("threshold", "rows"), [(0.01, 300), (0.05, 60), (0.02, 150), (0.5, 6), (0.007, 429)])
+@pytest.mark.parametrize(
+    ("threshold", "rows"), [(0.01, 300), (0.05, 60), (0.02, 150), (0.5, 6), (0.007, 429)]
+)
 def test_the_rows_a_cost_gate_needs_are_where_the_rule_of_three_reaches_it(threshold, rows):
     from litetune.metrics import RULE_OF_THREE, paired_difference, rows_to_resolve
 
