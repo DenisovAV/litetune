@@ -283,8 +283,8 @@ renders the tools instead, see
 
 ```bash
 # 1. Validate and split the data. Seconds.
-#    Without --tokenizer it cannot measure token lengths, so it splits the file
-#    and exits 4 — "could not check" — rather than implying the rows all fit.
+#    Without --tokenizer (or --base-model) it cannot measure token lengths, so it
+#    splits the file and exits 4 — "could not check" — rather than implying the rows all fit.
 litetune prepare --data raw.jsonl --output-dir data --context-length 1024 \
                  --tokenizer google/functiongemma-270m-it
 

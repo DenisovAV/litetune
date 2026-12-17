@@ -29,6 +29,7 @@ from litetune.prepare import (
     HIGH_CARDINALITY_SHARE,
     LENGTH_CHECK,
     MIN_HELDOUT_EXAMPLES,
+    NO_SCOREABILITY_FOR_STRINGS,
     SCOREABILITY_CHECK,
     SPLIT_CHECK,
     LengthStats,
@@ -474,8 +475,8 @@ def test_a_high_cardinality_invented_argument_is_flagged(write_jsonl, request_fo
     assert flagged[0].unique_share >= HIGH_CARDINALITY_SHARE
     assert flagged[0].extractive.value == 0.0
     limitation = next(text for text in result.limitations if "send_message.message" in text)
-    assert "unscoreable by construction" in limitation
-    assert "0.00 for every model" in limitation
+    assert "A heuristic, not a measurement" in limitation
+    assert "read 0.00 for every model" in limitation
 
 
 def test_one_unscoreable_argument_among_several_is_a_limitation_not_a_refusal(
@@ -494,16 +495,16 @@ def test_one_unscoreable_argument_among_several_is_a_limitation_not_a_refusal(
     assert result.train is not None
 
 
-def test_a_dataset_where_nothing_is_scoreable_fails(write_jsonl, request_for):
-    # No argument left with any signal: exact match is not a blunt instrument
-    # here, it is no instrument at all, and it will read 0.00 for the tuned
-    # model, the base and every quantization recipe alike.
+def test_a_dataset_where_nothing_looks_scoreable_is_a_limitation(write_jsonl, request_for):
+    # The shape of the dataset that read 0.00 for every model. A shape, not a
+    # measurement, so the stage says it and does not fail on it (audit
+    # finding 29: a fixture of this shape scores 1.0 on its own right answers).
     result = prepare(request_for(write_jsonl(invented_message_rows(95))))
 
     check = next(c for c in result.checks.checks if c.name == SCOREABILITY_CHECK)
-    assert check.outcome is Outcome.FAILED
-    assert "cannot measure anything" in check.detail
-    assert result.outcome is Outcome.FAILED
+    assert check.outcome is Outcome.PASSED
+    assert "a heuristic, not a measurement" in check.detail
+    assert any("send_message.message" in text for text in result.limitations)
 
 
 def test_a_high_cardinality_quoted_argument_is_not_flagged(write_jsonl, request_for):
@@ -562,6 +563,78 @@ def test_profiles_are_per_tool_not_per_argument_name():
     assert {(p.tool, p.argument) for p in profiles} == {("reserve", "name"), ("dial", "name")}
 
 
+def test_a_text_split_that_passes_every_check_ends_passed(write_jsonl, request_for):
+    """String targets have no arguments to profile; that must not read as a failure.
+
+    With a token counter every other check can run, so the split's outcome is the
+    outcome of those checks alone: `passed`, and `prepare` exits 0.
+    """
+    records = [
+        {"prompt": f"classify: item {i}", "target": "red" if i % 2 else "blue"} for i in range(40)
+    ]
+
+    result = prepare(request_for(write_jsonl(records)))
+
+    assert result.outcome is Outcome.PASSED
+    assert not any(c.outcome is Outcome.UNCHECKED for c in result.checks.checks)
+    assert any(s.name == SCOREABILITY_CHECK for s in result.skipped)
+    assert result.as_dict()["checks"]["skipped"] == [
+        {"name": SCOREABILITY_CHECK, "reason": NO_SCOREABILITY_FOR_STRINGS}
+    ]
+
+
+def test_a_partly_labelled_split_leaves_scoreability_unchecked(write_jsonl, request_for):
+    """One string target among completion-only rows is not a text task to skip.
+
+    `verify` scores labelled rows alone; such a split's held-out half may hold none.
+    """
+    records = [{"prompt": "classify: item 0", "target": "red"}] + [
+        {"prompt": f"do thing {i}", "completion": f"done {i}"} for i in range(1, 40)
+    ]
+
+    result = prepare(request_for(write_jsonl(records)))
+
+    check = next(c for c in result.checks.checks if c.name == SCOREABILITY_CHECK)
+    assert check.outcome is Outcome.UNCHECKED
+    assert check.observed == {"rows": 40, "labelled": 1}
+    assert "only 1 of 40 rows carry a 'target'" in check.detail
+    assert not any(s.name == SCOREABILITY_CHECK for s in result.skipped)
+    assert result.outcome is Outcome.UNCHECKED
+
+
+def test_calls_without_arguments_are_profiled_and_pass(write_jsonl, request_for):
+    """A call with `args: {}` is scored by tool-call, not exact-text; nothing is skipped."""
+    records = [
+        {"prompt": f"turn the light off, please {i}", "target": {"name": "light_off", "args": {}}}
+        for i in range(40)
+    ]
+
+    result = prepare(request_for(write_jsonl(records)))
+
+    check = next(c for c in result.checks.checks if c.name == SCOREABILITY_CHECK)
+    assert check.outcome is Outcome.PASSED
+    assert check.detail.startswith("40 calls profiled, 0 arguments")
+    assert "tool-call" in check.detail
+    assert not any(s.name == SCOREABILITY_CHECK for s in result.skipped)
+    assert result.outcome is Outcome.PASSED
+
+
+@pytest.mark.parametrize("call_args", [{}, {"color": "swatch1"}])
+def test_a_file_that_mixes_calls_and_strings_is_refused(write_jsonl, request_for, call_args):
+    """Two tasks in one file: refused as `verify` refuses such held-out rows."""
+    records = [{"prompt": f"classify: item {i}", "target": "red"} for i in range(20)] + [
+        {"prompt": f"set colour swatch{i}", "target": {"name": "paint", "args": call_args}}
+        for i in range(20)
+    ]
+    path = write_jsonl(records)
+
+    with pytest.raises(
+        PrepareError,
+        match=r":21: the rows mix two tasks: of their targets, 20 are calls .* and 20 are strings",
+    ):
+        prepare(request_for(path))
+
+
 def test_unlabelled_rows_leave_scoreability_unchecked(write_jsonl, request_for):
     records = [{"prompt": f"do thing {i}", "completion": f"done {i}"} for i in range(40)]
 
@@ -570,6 +643,10 @@ def test_unlabelled_rows_leave_scoreability_unchecked(write_jsonl, request_for):
     check = next(c for c in result.checks.checks if c.name == SCOREABILITY_CHECK)
     assert check.outcome is Outcome.UNCHECKED
     assert result.arguments == ()
+    # No row says what a right answer is: nothing can tell whether scoring would
+    # measure anything, so the split is genuinely could-not-check.
+    assert result.outcome is Outcome.UNCHECKED
+    assert not any(s.name == SCOREABILITY_CHECK for s in result.skipped)
 
 
 # ---------------------------------------------------------------------------
@@ -628,19 +705,37 @@ def test_malformed_json_names_the_line(tmp_path, request_for):
     assert ":2:" in str(exc.value)
 
 
-def test_an_explicit_completion_wins_over_a_rendered_target(write_jsonl, request_for):
+def test_an_explicit_completion_that_is_not_its_target_is_refused(write_jsonl, request_for):
+    """It won once: `tune` trained the completion while `verify` scored the target."""
     records = [
         {
-            "prompt": "make it blue",
+            "prompt": f"make it blue {i}",
             "completion": "hand written answer",
             "target": {"name": "paint", "args": {"color": "blue"}},
         }
-    ] * 40
+        for i in range(40)
+    ]
+
+    with pytest.raises(PrepareError, match="does not name the target's tool 'paint'"):
+        prepare(request_for(write_jsonl(records)))
+
+
+def test_an_explicit_completion_that_calls_its_target_is_trained_as_written(
+    write_jsonl, request_for
+):
+    records = [
+        {
+            "prompt": f"make it blue {i}",
+            "completion": "call:paint{color:blue}",
+            "target": {"name": "paint", "args": {"color": "blue"}},
+        }
+        for i in range(40)
+    ]
 
     result = prepare(request_for(write_jsonl(records)))
 
     first = json.loads(result.train.path.read_text(encoding="utf-8").splitlines()[0])
-    assert first["completion"] == "hand written answer"
+    assert first["completion"] == "call:paint{color:blue}"
 
 
 def test_a_rendered_completion_parses_back_to_its_own_target():
@@ -935,12 +1030,20 @@ CALL_ROWS = [
 ]
 
 
+def numbered(records: Sequence[dict], times: int) -> list[dict]:
+    """`records` repeated `times` times, each prompt numbered: rows that repeat a
+    prompt are one example to the split, and forty copies of one cannot be split."""
+    return [
+        dict(record, prompt=f"{record['prompt']} {i}") for i in range(times) for record in records
+    ]
+
+
 def test_a_family_whose_calls_were_measured_is_rendered_in_its_own_format(
     tmp_path, write_jsonl, request_for
 ):
     result = prepare(
         request_for(
-            write_jsonl(CALL_ROWS * 40),
+            write_jsonl(numbered(CALL_ROWS, 40)),
             base_model=FUNCTIONGEMMA,
             declarations=_declarations(tmp_path, "set_colour"),
         )
@@ -964,7 +1067,7 @@ def test_a_family_with_no_measured_call_format_is_refused_by_row(write_jsonl, re
     gate exists to close.
     """
     with pytest.raises(PrepareError) as caught:
-        prepare(request_for(write_jsonl(CALL_ROWS * 40), base_model="Qwen/Qwen3.5-4B"))
+        prepare(request_for(write_jsonl(numbered(CALL_ROWS, 40)), base_model="Qwen/Qwen3.5-4B"))
 
     assert "qwen-3.5" in str(caught.value)
     assert "completion" in str(caught.value)
@@ -972,7 +1075,9 @@ def test_a_family_with_no_measured_call_format_is_refused_by_row(write_jsonl, re
 
 def test_a_model_litetune_has_no_entry_for_says_that_instead(write_jsonl, request_for):
     with pytest.raises(PrepareError) as caught:
-        prepare(request_for(write_jsonl(CALL_ROWS * 40), base_model="meta-llama/Llama-3.2-1B"))
+        prepare(
+            request_for(write_jsonl(numbered(CALL_ROWS, 40)), base_model="meta-llama/Llama-3.2-1B")
+        )
 
     assert "no entry for this model" in str(caught.value)
 
@@ -984,7 +1089,7 @@ def test_only_a_structured_target_reaches_the_refusal(write_jsonl, request_for):
     gate never fires on it -- whatever the model is, and whether or not litetune
     has an entry for it.
     """
-    rows = [{"prompt": "make it red", "completion": "call:set_colour{colour:red}"}] * 40
+    rows = numbered([{"prompt": "make it red", "completion": "call:set_colour{colour:red}"}], 40)
 
     for model in ("Qwen/Qwen3-0.6B", "meta-llama/Llama-3.2-1B", FUNCTIONGEMMA):
         result = prepare(request_for(write_jsonl(rows), base_model=model))
@@ -997,7 +1102,7 @@ def test_naming_no_model_renders_functiongemmas_format_and_says_it_assumed_it(
 ):
     """Every caller that predates the flag. Refusing them would refuse splits
     that work; saying nothing would leave the assumption invisible."""
-    result = prepare(request_for(write_jsonl(CALL_ROWS * 40)))
+    result = prepare(request_for(write_jsonl(numbered(CALL_ROWS, 40))))
 
     assert result.identity is None
     assert ASSUMED_WIRE_FORMAT in result.limitations
@@ -1036,7 +1141,7 @@ def test_the_family_resolves_from_a_checkpoint_the_way_convert_resolves_it(
 
     result = prepare(
         request_for(
-            write_jsonl(CALL_ROWS * 40),
+            write_jsonl(numbered(CALL_ROWS, 40)),
             base_model=str(checkpoint),
             declarations=_declarations(tmp_path, "set_colour"),
         )
@@ -1055,7 +1160,7 @@ def test_a_declaration_rendering_family_refuses_to_train_calls_without_them(
     skips them teaches an answer to a prompt no application sends, and the loss
     curve of such a run is indistinguishable from one that worked."""
     with pytest.raises(PrepareError) as caught:
-        prepare(request_for(write_jsonl(CALL_ROWS * 40), base_model=FUNCTIONGEMMA))
+        prepare(request_for(write_jsonl(numbered(CALL_ROWS, 40)), base_model=FUNCTIONGEMMA))
 
     message = str(caught.value)
     assert "--declarations" in message
@@ -1203,9 +1308,12 @@ def test_prepare_splits_a_text_task_and_says_the_profile_does_not_apply(tmp_path
     assert (tmp_path / "out" / "train.jsonl").exists()
     assert (tmp_path / "out" / "heldout.jsonl").exists()
 
-    profile = [c for c in result.checks.checks if c.name == SCOREABILITY_CHECK][0]
-    assert "every target is a string" in (profile.detail or "")
-    assert profile.observed["labelled"] == 40
+    # The argument profile does not apply to string targets: it is recorded as
+    # skipped, not as a check that could not run.
+    assert not any(c.name == SCOREABILITY_CHECK for c in result.checks.checks)
+    assert [s.reason for s in result.skipped if s.name == SCOREABILITY_CHECK] == [
+        NO_SCOREABILITY_FOR_STRINGS
+    ]
 
     # And the completion was rendered from the string, not from a wire format.
     first = json.loads((tmp_path / "out" / "train.jsonl").read_text().splitlines()[0])
@@ -1267,7 +1375,10 @@ def test_the_report_records_the_declarations_the_targets_were_checked_against(
         {"tokens": None},  # no lengths were measured, so none undercount
         # A counter that raised measured nothing either.
         {"tokens": FakeTokenCounter(raises=TokenCountUnavailable("environment unavailable"))},
-        {"base_model": "Qwen/Qwen3.5-4B"},  # no declaration turn is added for it
+        # No declaration turn is added for it. Rendered by the application:
+        # bare prompts with declarations are refused for it, as `tune` refuses
+        # them (`test_tunes_tool_channel_check_runs_in_prepare`).
+        {"base_model": "Qwen/Qwen3.5-4B"},
     ],
 )
 def test_the_length_note_is_said_only_where_it_is_true(tmp_path, write_jsonl, request_for, extra):
@@ -1280,7 +1391,13 @@ def test_the_length_note_is_said_only_where_it_is_true(tmp_path, write_jsonl, re
     ]
     params = {"base_model": FUNCTIONGEMMA, "declarations": declarations} | extra
     if params["base_model"] != FUNCTIONGEMMA:
-        rows_ = [{"prompt": r["prompt"], "completion": "red"} for r in rows_]
+        rows_ = [
+            {
+                "prompt": f"<|im_start|>user\n{r['prompt']}<|im_end|>\n<|im_start|>assistant\n",
+                "completion": "red",
+            }
+            for r in rows_
+        ]
 
     result = prepare(request_for(write_jsonl(rows_), **params))
 
@@ -2267,3 +2384,1042 @@ def test_the_counter_runs_the_script_for_special_tokens_and_for_counts(tmp_path)
 
     assert counter.first_special(["a <|vision_start|>", "b"]) == ["<|vision_start|>", None]
     assert counter.count(["one two", "three"]) == [2, 1]
+
+
+# ---------------------------------------------------------------------------
+# The 2026-12-17 CLI audit: findings 6, 7, 12, 13, 20-22, 24, 29, 33-36
+# ---------------------------------------------------------------------------
+
+
+def _split_prompts(result) -> tuple[list[str], list[str]]:
+    def read(split) -> list[str]:
+        return [
+            json.loads(line)["prompt"]
+            for line in split.path.read_text(encoding="utf-8").splitlines()
+        ]
+
+    return read(result.train), read(result.heldout)
+
+
+def _collapsed(text: str) -> str:
+    return " ".join(text.split())
+
+
+def test_identical_rows_are_kept_on_one_side_and_counted(write_jsonl, request_for):
+    """Finding 6: a row repeated ten times was in training and held out at once."""
+    records = [{"prompt": "what is item 0", "target": "label0"}] * 10
+    records += [{"prompt": f"what is item {i}", "target": f"label{i}"} for i in range(1, 31)]
+
+    result = prepare(request_for(write_jsonl(records)))
+
+    train, held = _split_prompts(result)
+    assert not {_collapsed(p) for p in train} & {_collapsed(p) for p in held}
+    report = json.loads(result.report_path.read_text(encoding="utf-8"))
+    assert report["duplicates"]["rows"] == 9
+    assert report["duplicates"]["groups"] == 1
+    assert report["duplicates"]["contradicting_groups"] == 0
+
+
+def test_whitespace_variants_are_one_row_for_the_split(write_jsonl, request_for):
+    """The exact-text scorer collapses whitespace, so these are one example to it."""
+    records = []
+    for i in range(20):
+        records += [
+            {"prompt": f"what is item {i}", "target": f"label{i}"},
+            {"prompt": f"what is item {i} ", "target": f" label{i}"},
+            {"prompt": f"what  is\titem {i}", "target": f"label{i}\n"},
+        ]
+
+    result = prepare(request_for(write_jsonl(records)))
+
+    train, held = _split_prompts(result)
+    assert not {_collapsed(p) for p in train} & {_collapsed(p) for p in held}
+    assert json.loads(result.report_path.read_text(encoding="utf-8"))["duplicates"]["rows"] == 40
+
+
+def test_identical_decision_rows_are_kept_on_one_side(write_jsonl, request_for, questions):
+    records = decision_rows(n_per_option=10)
+    records += [{"prompt": "text 0 about joy", "label": "joy"}] * 5
+
+    result = prepare(request_for(write_jsonl(records), questions=questions()))
+
+    sides = [
+        {json.loads(line)["prompt"] for line in split.path.read_text(encoding="utf-8").splitlines()}
+        for split in (result.train, result.calibration, result.heldout)
+    ]
+    assert not (sides[0] & sides[1] or sides[0] & sides[2] or sides[1] & sides[2])
+
+
+def test_identical_schema_rows_are_kept_on_one_side(write_jsonl, request_for):
+    schema = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+    records = [{"prompt": "weather in paris", "schema": schema, "target": {"city": "paris"}}] * 8
+    records += [
+        {"prompt": f"weather in city{i}", "schema": schema, "target": {"city": f"city{i}"}}
+        for i in range(32)
+    ]
+
+    result = prepare(request_for(write_jsonl(records)))
+
+    train, held = _split_prompts(result)
+    assert not set(train) & set(held)
+
+
+def test_identical_rows_under_different_groups_do_not_straddle():
+    rows = [Row(i + 1, f"p{i}", "c", f"c{i}", group=f"g{i}") for i in range(10)]
+    rows += [Row(11 + i, "same  prompt", "c", "same", group=f"other{i}") for i in range(10)]
+    groups = row_split_groups(rows, pictures=False)
+    for seed in range(12):
+        train, _, held, _ = split_grouped_by_key(rows, groups, seed, 5, 0)
+        assert not (
+            {_collapsed(r.prompt) for r in train} & {_collapsed(r.prompt) for r in held}
+        ), seed
+
+
+def test_one_prompt_with_two_answers_fails_with_counts_and_writes_no_split(
+    write_jsonl, request_for
+):
+    """Decided: a failed check, not a refusal. Every conflicting prompt is
+    counted and named in one run, and the other checks still report."""
+    records = [{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)]
+    records += [{"prompt": "q0 ", "target": "b0"}, {"prompt": "q1", "target": "b1"}]
+
+    result = prepare(request_for(write_jsonl(records)))
+
+    assert result.outcome is Outcome.FAILED
+    check = next(c for c in result.checks.checks if c.name == "one answer per prompt")
+    assert check.outcome is Outcome.FAILED
+    assert "2 prompt(s)" in check.detail and "lines 1, 31" in check.detail
+    assert result.train is None and result.heldout is None
+    report = json.loads(result.report_path.read_text(encoding="utf-8"))
+    assert report["duplicates"]["contradicting_groups"] == 2
+
+
+def test_contradicting_decision_labels_fail(write_jsonl, request_for, questions):
+    records = decision_rows(n_per_option=10)
+    records.append({"prompt": "text 0 about joy", "label": "anger"})
+
+    result = prepare(request_for(write_jsonl(records), questions=questions()))
+
+    assert result.outcome is Outcome.FAILED
+    assert result.train is None
+
+
+def test_a_file_with_duplicates_splits_the_same_way_twice(write_jsonl, request_for, tmp_path):
+    records = [{"prompt": f"q{i % 25}", "target": f"a{i % 25}"} for i in range(60)]
+    data = write_jsonl(records)
+
+    first = prepare(request_for(data, output_dir=tmp_path / "one"))
+    second = prepare(request_for(data, output_dir=tmp_path / "two"))
+
+    assert first.heldout.content_sha256 == second.heldout.content_sha256
+    assert first.train.content_sha256 == second.train.content_sha256
+
+
+@pytest.mark.parametrize(
+    "target, completion",
+    [("yes", "no"), ("SCORED", "TRAINED")],
+)
+def test_a_completion_that_is_not_its_string_target_is_refused(
+    write_jsonl, request_for, target, completion
+):
+    """Finding 7: tune trains the completion and verify scores the target."""
+    records = [{"prompt": f"q{i}", "target": target, "completion": completion} for i in range(20)]
+
+    with pytest.raises(PrepareError, match=r":1: .*'completion'.*'target'"):
+        prepare(request_for(write_jsonl(records)))
+
+
+def test_a_completion_equal_to_its_target_once_whitespace_is_collapsed_passes(
+    write_jsonl, request_for
+):
+    records = [
+        {"prompt": f"q{i}", "target": f"answer {i}", "completion": f" answer  {i}\n"}
+        for i in range(20)
+    ]
+
+    result = prepare(request_for(write_jsonl(records)))
+
+    assert result.train is not None
+
+
+def test_a_completion_that_does_not_name_its_call_is_refused(write_jsonl, request_for):
+    records = [
+        {
+            "prompt": f"set alarm {i}",
+            "completion": "sure, done",
+            "target": {"name": "set_alarm", "args": {"hour": str(i)}},
+        }
+        for i in range(20)
+    ]
+
+    with pytest.raises(PrepareError, match=r":1: .*'set_alarm'"):
+        prepare(request_for(write_jsonl(records)))
+
+
+def test_a_completion_calling_another_tool_is_refused_for_a_known_format(write_jsonl, request_for):
+    records = [
+        {
+            "prompt": f"set an alarm for {i}",
+            "target": {"name": "set_alarm", "args": {"hour": str(i)}},
+            "completion": "<start_function_call>call:other{}<end_function_call>",
+        }
+        for i in range(20)
+    ]
+
+    with pytest.raises(PrepareError, match=r":1: .*does not train its target's call"):
+        prepare(request_for(write_jsonl(records), base_model=FUNCTIONGEMMA))
+
+
+def test_the_declarations_check_reads_a_completion_only_rows_calls(
+    tmp_path, write_jsonl, request_for
+):
+    """Finding 7: tune trains the completion, so that is what is checked."""
+    records = [
+        {
+            "prompt": f"delete everything {i}",
+            "completion": "<start_function_call>call:delete_all{}<end_function_call>",
+        }
+        for i in range(20)
+    ]
+
+    with pytest.raises(PrepareError, match=r":1: .*'delete_all'.*does not declare"):
+        prepare(
+            request_for(write_jsonl(records), declarations=_declarations(tmp_path, "set_alarm"))
+        )
+
+
+@pytest.mark.parametrize("target", ["", "   ", "\n"])
+def test_an_empty_string_target_is_refused_even_with_a_completion(write_jsonl, request_for, target):
+    records = [{"prompt": f"q{i}", "target": target, "completion": "yes"} for i in range(20)]
+
+    with pytest.raises(PrepareError, match=r":1: .*empty"):
+        prepare(request_for(write_jsonl(records)))
+
+
+def test_an_empty_completion_beside_a_target_says_what_it_is(write_jsonl, request_for):
+    records = [{"prompt": f"q{i}", "target": "yes", "completion": ""} for i in range(20)]
+
+    with pytest.raises(PrepareError) as exc:
+        prepare(request_for(write_jsonl(records)))
+    assert "needs a 'completion' string or a 'target'" not in str(exc.value)
+    assert ":1: " in str(exc.value) and "'completion' is empty" in str(exc.value)
+
+
+@pytest.mark.parametrize("prompt", [None, 123, ["a", "b"], {"a": 1}, "", "   "])
+def test_a_prompt_that_is_not_text_is_refused_with_its_line(write_jsonl, request_for, prompt):
+    """Finding 12: str() turned these into "None", "123" and "['a', 'b']"."""
+    records = [{"prompt": f"q{i}", "target": f"a{i}"} for i in range(20)]
+    records[3]["prompt"] = prompt
+
+    with pytest.raises(PrepareError, match=r"data\.jsonl:4: .*prompt"):
+        prepare(request_for(write_jsonl(records)))
+
+
+@pytest.mark.parametrize("name", [None, 5, ["f"], True])
+def test_a_call_name_that_is_not_a_string_is_refused_with_its_line(write_jsonl, request_for, name):
+    records = rows(20)
+    records[2]["target"]["name"] = name
+
+    with pytest.raises(PrepareError, match=r"data\.jsonl:3: .*'name' must be a string"):
+        prepare(request_for(write_jsonl(records)))
+
+
+def test_a_repeated_key_is_refused_in_any_row(tmp_path, request_for):
+    """Finding 13: the last 'target' silently won."""
+    data = tmp_path / "data.jsonl"
+    lines = [json.dumps({"prompt": f"q{i}", "target": f"a{i}"}) for i in range(20)]
+    lines[4] = '{"prompt": "q4", "target": "A", "target": "B"}'
+    data.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    with pytest.raises(PrepareError, match=r"data\.jsonl:5: the key 'target' is given twice"):
+        prepare(request_for(data))
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\u0085"])
+def test_a_line_separator_inside_a_string_is_text(tmp_path, request_for, separator):
+    """Finding 24: JSONL lines end at \\n alone; splitlines() split inside strings."""
+    data = tmp_path / "data.jsonl"
+    data.write_text(
+        "".join(
+            json.dumps({"prompt": f"line{i}{separator}next", "target": f"a{i}"}, ensure_ascii=False)
+            + "\n"
+            for i in range(20)
+        ),
+        encoding="utf-8",
+    )
+
+    result = prepare(request_for(data))
+
+    train, held = _split_prompts(result)
+    assert all(separator in prompt for prompt in train + held)
+
+
+def test_load_split_reads_a_line_separator_inside_a_string(tmp_path):
+    from litetune.evaluate import load_split
+
+    data = tmp_path / "heldout.jsonl"
+    data.write_text(
+        json.dumps({"prompt": "a\u2028b\u0085c", "target": "x"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    split = load_split(data)
+
+    assert split.examples[0].prompt == "a\u2028b\u0085c"
+
+
+def test_a_bare_carriage_return_file_is_refused_with_a_hint(tmp_path, request_for):
+    data = tmp_path / "data.jsonl"
+    data.write_text(
+        "\r".join(json.dumps({"prompt": f"q{i}", "target": "a"}) for i in range(3)) + "\r",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(PrepareError, match=r"carriage return"):
+        prepare(request_for(data))
+
+
+@pytest.mark.parametrize("where", ["prompt", "other"])
+def test_a_lone_surrogate_is_refused_at_read_time_and_writes_no_split(tmp_path, request_for, where):
+    """Finding 35."""
+    data = tmp_path / "data.jsonl"
+    lines = [json.dumps({"prompt": f"q{i}", "target": f"a{i}"}) for i in range(20)]
+    lines[6] = (
+        '{"prompt": "q6\\ud800", "target": "a6"}'
+        if where == "prompt"
+        else '{"prompt": "q6", "target": "a6", "x": "\\udc00"}'
+    )
+    data.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    request = request_for(data)
+
+    with pytest.raises(PrepareError, match=r"data\.jsonl:7: .*surrogate"):
+        prepare(request)
+    assert not (request.output_dir / "train.jsonl").exists()
+
+
+def test_a_surrogate_pair_is_one_character_and_passes(tmp_path, request_for):
+    data = tmp_path / "data.jsonl"
+    data.write_text(
+        "".join(
+            json.dumps({"prompt": f"q{i} \U0001f600", "target": f"a{i}"}) + "\n" for i in range(20)
+        ),
+        encoding="utf-8",
+    )
+
+    assert prepare(request_for(data)).train is not None
+
+
+def test_a_split_of_rendered_and_bare_prompts_is_refused_with_tunes_words(write_jsonl, request_for):
+    """Finding 21: prepare passed it, and tune refused it on the GPU host."""
+    records = [{"prompt": f"q{i}", "target": f"a{i}"} for i in range(20)]
+    for i in range(0, 20, 2):
+        records[i]["prompt"] = f"<start_of_turn>user\nq{i}<end_of_turn>\n<start_of_turn>model\n"
+
+    with pytest.raises(PrepareError, match="mixes rendered prompts and bare text"):
+        prepare(request_for(write_jsonl(records)))
+
+
+def test_tunes_call_check_runs_in_prepare_for_a_named_model(write_jsonl, request_for):
+    """Finding 22: a completion-only call row, which tune refuses before training."""
+    records = [
+        {
+            "prompt": f"delete everything {i}",
+            "completion": "<start_function_call>call:delete_all{}<end_function_call>",
+        }
+        for i in range(20)
+    ]
+
+    with pytest.raises(PrepareError, match=r"the row's target is not a call"):
+        prepare(request_for(write_jsonl(records), base_model=FUNCTIONGEMMA))
+
+
+def test_tunes_tool_channel_check_runs_in_prepare(tmp_path, write_jsonl, request_for):
+    """Declarations for a family litetune records no tool channel for."""
+    records = [{"prompt": f"q{i}", "completion": f"a{i}", "target": f"a{i}"} for i in range(20)]
+
+    with pytest.raises(PrepareError, match="records no tool channel|cannot tell which model"):
+        prepare(
+            request_for(
+                write_jsonl(records),
+                base_model="meta-llama/Llama-3.2-1B",
+                declarations=_declarations(tmp_path, "set_alarm"),
+            )
+        )
+
+
+def test_all_unscoreable_arguments_are_a_limitation_not_a_failure(write_jsonl, request_for):
+    """Finding 29: a heuristic is not a measurement of every model."""
+    records = [
+        {
+            "prompt": f"please file ticket number {i}",
+            "target": {"name": "file", "args": {"c": f"k{i * 7}x"}},
+        }
+        for i in range(30)
+    ]
+
+    result = prepare(request_for(write_jsonl(records)))
+
+    check = next(c for c in result.checks.checks if c.name == SCOREABILITY_CHECK)
+    assert check.outcome is Outcome.PASSED
+    assert result.outcome is not Outcome.FAILED
+    assert result.unscoreable
+    assert any("file.c" in text for text in result.limitations)
+    assert not any("will read 0.00 for every model" in text for text in result.limitations)
+    assert "will read 0.00 for every model" not in check.detail
+
+
+def test_extractive_needs_a_word_boundary():
+    """Finding 36: '00' was 'quoted' from a ticket number full of digits."""
+    assert not is_extractive("00", "[ticket 291400776] please file this")
+    assert not is_extractive("art", "please start the party")
+    assert is_extractive("swatch1", "set the background to colour swatch1")
+    assert is_extractive("$5", "it costs $5 today")
+    assert is_extractive("Blue  Sky", "make it a blue sky.")
+
+
+def test_one_group_is_named_as_the_reason_the_split_failed(write_jsonl, request_for):
+    records = [dict(record, group="g") for record in rows(20)]
+
+    result = prepare(request_for(write_jsonl(records)))
+
+    check = next(c for c in result.checks.checks if c.name == SPLIT_CHECK)
+    assert check.outcome is Outcome.FAILED
+    assert "only one group" in check.detail
+
+
+def test_no_functiongemma_note_when_nothing_was_rendered(write_jsonl, request_for):
+    records = [
+        {
+            "prompt": f"make it colour{i}",
+            "target": {"name": "set_colour", "args": {"colour": f"colour{i}"}},
+            "completion": render_call(ToolCall("set_colour", {"colour": f"colour{i}"})),
+        }
+        for i in range(20)
+    ]
+
+    result = prepare(request_for(write_jsonl(records)))
+
+    assert result.train is not None
+    assert ASSUMED_WIRE_FORMAT not in result.limitations
+
+
+def test_a_heldout_size_of_zero_is_a_refusal_not_a_traceback(tmp_path, capsys):
+    from litetune.cli import main
+
+    data = tmp_path / "d.jsonl"
+    data.write_text(
+        "".join(json.dumps({"prompt": f"q{i}", "target": "a"}) + "\n" for i in range(10)),
+        encoding="utf-8",
+    )
+
+    code = main(
+        ["prepare", "--data", str(data), "--output-dir", str(tmp_path / "out"),
+         "--context-length", "64", "--heldout-size", "0"]
+    )  # fmt: skip
+
+    assert code == 4
+    assert "did not run" in capsys.readouterr().err
+
+
+def test_a_small_training_side_is_a_limitation(write_jsonl, request_for):
+    result = prepare(
+        request_for(write_jsonl([{"prompt": f"q{i}", "target": "a"} for i in range(4)]))
+    )
+
+    assert result.train is not None and result.train.n < 8
+    assert any("training split has" in text for text in result.limitations)
+
+
+def test_a_rounded_heldout_fraction_is_reported(write_jsonl, request_for):
+    data = write_jsonl([{"prompt": f"q{i}", "target": "a"} for i in range(3)])
+
+    result = prepare(request_for(data, heldout_fraction=0.1))
+
+    assert result.heldout.n == 1
+    assert any("--heldout-fraction 0.1" in text for text in result.limitations)
+
+
+def _prepare_args(*extra: str):
+    from litetune.cli import build_parser
+
+    return build_parser().parse_args(
+        ["prepare", "--data", "d.jsonl", "--output-dir", "out", "--context-length", "64", *extra]
+    )
+
+
+def test_a_tokenizer_of_another_model_than_the_base_is_refused():
+    """Finding 33: tune trains with the base's tokenizer."""
+    from litetune.cli import _token_counter
+
+    with pytest.raises(PrepareError, match="--tokenizer"):
+        _token_counter(
+            _prepare_args("--tokenizer", "google/gemma-3-270m-it", "--base-model", FUNCTIONGEMMA)
+        )
+
+
+def test_the_base_models_tokenizer_is_taken_when_none_is_named():
+    from litetune.cli import _token_counter
+
+    counter = _token_counter(_prepare_args("--base-model", FUNCTIONGEMMA))
+
+    assert counter is not None and counter.model == FUNCTIONGEMMA
+
+
+@dataclass
+class FakeSequenceCounter(FakeTokenCounter):
+    """A counter that also measures the sequence tune trains, as the real one does."""
+
+    template: bool = True
+    per_row_overhead: int = 8
+    jobs: list[dict] = field(default_factory=list)
+
+    def count_sequences(self, records, runtime_rendered, tools=None, call_probe=None):
+        self.jobs.append(
+            {"records": list(records), "runtime_rendered": runtime_rendered, "tools": tools}
+        )
+        if not self.template:
+            return {"template": False, "counts": None}
+        return {
+            "template": True,
+            "counts": [
+                [
+                    len(r["prompt"].split()) + self.per_row_overhead - 1,
+                    len(r["completion"].split()) + 1,
+                ]
+                for r in records
+            ],
+            "terminator": "chat_template",
+            "call_ending_note": None,
+        }
+
+
+def test_lengths_are_the_sequence_tune_trains(write_jsonl, request_for):
+    """Finding 20: 512 was reported where tune sees 520."""
+    records = [{"prompt": " ".join(["w"] * 500), "target": "a b c d e f g h i j"}]
+    records += [{"prompt": f"q{i}", "target": "a"} for i in range(30)]
+    counter = FakeSequenceCounter()
+
+    result = prepare(request_for(write_jsonl(records), context_length=512, tokens=counter))
+
+    check = next(c for c in result.checks.checks if c.name == LENGTH_CHECK)
+    assert check.outcome is Outcome.FAILED
+    assert "line 1 (518 tokens)" in check.detail
+    assert counter.jobs[0]["runtime_rendered"] is True
+    report = json.loads(result.report_path.read_text(encoding="utf-8"))
+    assert "chat template" in report["lengths"]["measures"]
+
+
+FAKE_TRANSFORMERS_WITH_TEMPLATE = """
+class _Tokenizer:
+    chat_template = "set"
+    eos_token_id = 1
+
+    def __call__(self, text, add_special_tokens=True):
+        ids = [7 for _ in text.split()]
+        return {"input_ids": ([2] if add_special_tokens else []) + ids}
+
+    def decode(self, ids):
+        return " ".join("<eot>" if i == 9 else "w" for i in ids)
+
+    def apply_chat_template(
+        self, messages, tools=None, tokenize=False, add_generation_prompt=False, **kw
+    ):
+        text = "<bos> <turn> user " + messages[0]["content"] + " <end> "
+        if tools:
+            names = " ".join(t["function"]["name"] for t in tools)
+            text = "<bos> <tools> " + names + " " + text[6:]
+        for message in messages[1:]:
+            text += "<turn> model " + message["content"] + " <end> "
+        if add_generation_prompt:
+            text += "<turn> model "
+        return text
+
+
+class AutoTokenizer:
+    @staticmethod
+    def from_pretrained(model, **kwargs):
+        return _Tokenizer()
+"""
+
+
+def test_the_counter_measures_rows_with_tunes_own_build_examples(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    from litetune.prepare import HuggingFaceTokenCounter
+
+    fake = tmp_path / "fake"
+    fake.mkdir()
+    (fake / "transformers.py").write_text(FAKE_TRANSFORMERS_WITH_TEMPLATE, encoding="utf-8")
+
+    class LocalEnv:
+        name = "local"
+        requirements = ()
+
+        def run(self, argv, timeout=None):
+            return subprocess.run(
+                [sys.executable, *argv[1:]],
+                env=dict(os.environ, PYTHONPATH=str(fake)),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+
+    counter = HuggingFaceTokenCounter(model="m", env=LocalEnv(), auto_provision=False)
+    records = [{"prompt": "one two three", "completion": "four five", "target": "four five"}]
+
+    rendered = counter.count_sequences(records, runtime_rendered=True)
+    bare = counter.count_sequences(records, runtime_rendered=False)
+    tools = counter.count_sequences(
+        records, runtime_rendered=True, tools=[{"function": {"name": "f"}}]
+    )
+
+    # "<bos> <turn> user one two three <end> <turn> model": 9 words, no added BOS.
+    # The completion's two words, then the terminator the template writes after
+    # an answer, "<end>": one word.
+    assert rendered["template"] is True
+    assert rendered["counts"] == [[9, 3]]
+    # Verbatim with the tokenizer's BOS, closed by its EOS.
+    assert bare["counts"] == [[4, 3]]
+    assert tools["counts"] == [[11, 3]]
+
+
+# -- review round 1 -----------------------------------------------------------
+
+
+def test_a_target_and_an_unlabelled_repeat_with_the_same_text_are_not_two_answers(
+    write_jsonl, request_for
+):
+    records = [{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)]
+    records.append({"prompt": "q0", "completion": "a0"})
+
+    result = prepare(request_for(write_jsonl(records)))
+
+    check = next(c for c in result.checks.checks if c.name == "one answer per prompt")
+    assert check.outcome is Outcome.PASSED
+
+
+def test_an_unreadable_call_block_in_a_completion_is_refused_against_declarations(
+    tmp_path, write_jsonl, request_for
+):
+    records = [
+        {
+            "prompt": f"q{i}",
+            "completion": "<start_function_call>call:evil{x:<escape>1<escape>}junk"
+            "<end_function_call>",
+        }
+        for i in range(20)
+    ]
+
+    with pytest.raises(PrepareError, match=r":1: the runtime would give no reply"):
+        prepare(request_for(write_jsonl(records), declarations=_declarations(tmp_path, "ok")))
+
+
+def test_no_chat_template_for_bare_prompts_fails_the_length_check(write_jsonl, request_for):
+    """`tune` renders a bare prompt through the template and cannot build these rows."""
+    records = [{"prompt": f"q{i}", "target": "a"} for i in range(30)]
+
+    result = prepare(
+        request_for(
+            write_jsonl(records), context_length=64, tokens=FakeSequenceCounter(template=False)
+        )
+    )
+
+    check = next(c for c in result.checks.checks if c.name == LENGTH_CHECK)
+    assert check.outcome is Outcome.FAILED
+    assert "no chat template" in check.detail
+    assert result.train is None
+
+
+def test_a_counter_that_does_not_render_is_a_limitation_with_the_margin(write_jsonl, request_for):
+    records = [{"prompt": f"q{i}", "target": "a"} for i in range(30)]
+
+    result = prepare(request_for(write_jsonl(records), context_length=64))
+
+    assert any(
+        "does not render the chat template" in t and "margin" in t for t in result.limitations
+    )
+
+
+def test_a_template_that_will_not_end_a_call_fails_the_length_check(write_jsonl, request_for):
+    class NoCallEnding(FakeSequenceCounter):
+        def count_sequences(self, records, runtime_rendered, tools=None, call_probe=None):
+            answer = super().count_sequences(records, runtime_rendered, tools, call_probe)
+            return answer | {"call_ending_note": "the chat template could not render a tool call"}
+
+    records = [{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)]
+
+    result = prepare(request_for(write_jsonl(records), tokens=NoCallEnding()))
+
+    check = next(c for c in result.checks.checks if c.name == LENGTH_CHECK)
+    assert check.outcome is Outcome.FAILED
+    assert "`tune` would refuse these rows" in check.detail
+
+
+def test_the_mixed_prompt_refusal_gives_advice_prepare_can_take(write_jsonl, request_for):
+    records = [{"prompt": f"q{i}", "target": f"a{i}"} for i in range(20)]
+    for i in range(0, 20, 2):
+        records[i]["prompt"] = f"<start_of_turn>user\nq{i}<end_of_turn>\n<start_of_turn>model\n"
+
+    with pytest.raises(PrepareError) as exc:
+        prepare(request_for(write_jsonl(records)))
+    assert "or pass --prompt-mode to decide" not in str(exc.value)
+    assert "takes no --prompt-mode" in str(exc.value)
+
+
+def test_the_mixed_prompt_refusal_names_the_first_row_of_each_kind(write_jsonl, request_for):
+    records = [{"prompt": f"q{i}", "target": f"a{i}"} for i in range(20)]
+    records[3]["prompt"] = "<start_of_turn>user\nq3<end_of_turn>\n<start_of_turn>model\n"
+    data = write_jsonl(records)
+
+    with pytest.raises(PrepareError) as exc:
+        prepare(request_for(data))
+    assert f"the first at {data}:4," in str(exc.value)
+    assert f"the first at {data}:1." in str(exc.value)
+
+
+def test_cjk_values_are_quoted_without_spaces():
+    assert is_extractive("北京", "我住在北京市")
+
+
+def test_an_empty_prompt_beside_a_picture_the_model_does_not_read_is_refused(
+    write_jsonl, request_for
+):
+    records = [{"prompt": f"q{i}", "image": "x.png", "completion": f"a{i}"} for i in range(20)]
+    records[2]["prompt"] = ""
+
+    with pytest.raises(PrepareError, match=r":3: the prompt is empty"):
+        prepare(request_for(write_jsonl(records), base_model="Qwen/Qwen2.5-0.5B-Instruct"))
+
+
+def test_a_failed_run_in_its_own_folder_says_the_earlier_split_is_not_its_own(
+    write_jsonl, request_for
+):
+    """Decided: an earlier run's files stay, and prepare.json says they are not this run's."""
+    good = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)], "good.jsonl")
+    assert prepare(request_for(good)).train is not None
+    bad = write_jsonl(
+        [{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)]
+        + [{"prompt": "q0", "target": "b"}],
+        "bad.jsonl",
+    )
+
+    second = prepare(request_for(bad))
+
+    assert second.train is None
+    report = json.loads(second.report_path.read_text(encoding="utf-8"))
+    assert report["split_written"] is False
+    assert set(report["files_from_an_earlier_run"]) == {"train.jsonl", "heldout.jsonl"}
+
+
+def test_a_refused_run_in_its_own_folder_writes_its_status(write_jsonl, request_for):
+    good = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)], "good.jsonl")
+    first = prepare(request_for(good))
+    bad = write_jsonl([{"prompt": None, "target": "a"}], "bad.jsonl")
+
+    with pytest.raises(PrepareError):
+        prepare(request_for(bad))
+
+    report = json.loads((first.request.output_dir / "prepare.json").read_text(encoding="utf-8"))
+    assert report["outcome"] == "refused"
+    assert "prompt" in report["reason"]
+    assert report["split_written"] is False
+    assert "train.jsonl" in report["files_from_an_earlier_run"]
+    assert (first.request.output_dir / "train.jsonl").is_file()
+
+
+def test_the_input_under_a_stage_name_in_the_output_folder_is_refused_and_kept(
+    write_jsonl, request_for
+):
+    """Codex P1: `--data DIR/train.jsonl --output-dir DIR` deleted the input. Here DIR is
+    prepare's own, so only the name stops it: preparing a split it wrote, in place."""
+    first = prepare(
+        request_for(write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)]))
+    )
+    data = first.train.path
+    before = data.read_bytes()
+
+    with pytest.raises(PrepareError, match="would overwrite --data"):
+        prepare(request_for(data, output_dir=first.request.output_dir))
+    assert data.read_bytes() == before
+
+
+def test_an_unowned_folder_holding_the_input_is_refused_and_kept(tmp_path, request_for):
+    out = tmp_path / "out"
+    out.mkdir()
+    data = out / "train.jsonl"
+    data.write_text(
+        "".join(json.dumps({"prompt": f"q{i}", "target": "a"}) + "\n" for i in range(20)),
+        encoding="utf-8",
+    )
+    before = data.read_bytes()
+
+    with pytest.raises(PrepareError, match="train.jsonl"):
+        prepare(request_for(data, output_dir=out))
+    assert data.read_bytes() == before
+
+
+def test_an_output_path_that_is_the_data_file_is_refused(tmp_path, write_jsonl, request_for):
+    data = write_jsonl([{"prompt": f"q{i}", "target": "a"} for i in range(20)])
+    before = data.read_bytes()
+
+    with pytest.raises(PrepareError, match="--output-dir"):
+        prepare(request_for(data, output_dir=data))
+    assert data.read_bytes() == before
+
+
+def test_the_input_inside_the_images_folder_prepare_replaces_is_refused(
+    tmp_path, write_jsonl, request_for
+):
+    data = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
+    out = prepare(request_for(data)).request.output_dir
+    inside = out / "images" / "rows.jsonl"
+    inside.parent.mkdir()
+    inside.write_bytes(data.read_bytes())
+
+    with pytest.raises(PrepareError, match="would overwrite --data"):
+        prepare(request_for(inside, output_dir=out))
+
+
+def test_a_folder_prepare_did_not_write_is_refused_before_reading(tmp_path, request_for):
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "heldout.jsonl").write_text("mine\n", encoding="utf-8")
+    (out / "notes.txt").write_text("mine\n", encoding="utf-8")
+
+    with pytest.raises(PrepareError, match="heldout.jsonl, notes.txt"):
+        # The data does not exist: the folder is refused before it is read.
+        prepare(request_for(tmp_path / "missing.jsonl", output_dir=out))
+    assert (out / "heldout.jsonl").read_text(encoding="utf-8") == "mine\n"
+
+
+def test_a_stage_file_that_is_a_symlink_is_refused_not_followed(tmp_path, write_jsonl, request_for):
+    data = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
+    first = prepare(request_for(data))
+    out = first.request.output_dir
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep\n", encoding="utf-8")
+    (out / "train.jsonl").unlink()
+    (out / "train.jsonl").symlink_to(victim)
+
+    with pytest.raises(PrepareError, match=r"train.jsonl \(a symbolic link\)"):
+        prepare(request_for(data))
+
+    assert victim.read_text(encoding="utf-8") == "keep\n"
+    assert (out / "train.jsonl").is_symlink()
+
+
+def test_a_split_file_someone_edited_is_refused_and_kept(write_jsonl, request_for):
+    """Codex pass 2: a name proves nothing; the recorded digest does."""
+    data = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
+    out = prepare(request_for(data)).request.output_dir
+    (out / "heldout.jsonl").write_text("hand-edited\n", encoding="utf-8")
+
+    with pytest.raises(PrepareError, match=r"heldout.jsonl \(changed since this stage wrote it\)"):
+        prepare(request_for(data))
+    assert (out / "heldout.jsonl").read_text(encoding="utf-8") == "hand-edited\n"
+
+
+def test_a_folder_where_a_split_file_should_be_is_refused(write_jsonl, request_for):
+    data = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
+    out = prepare(request_for(data)).request.output_dir
+    (out / "calibration.jsonl").mkdir()
+
+    with pytest.raises(PrepareError, match=r"calibration.jsonl \(a folder\)"):
+        prepare(request_for(data))
+
+
+def test_a_move_that_fails_part_way_says_which_files_are_this_runs(
+    write_jsonl, request_for, monkeypatch
+):
+    """Codex pass 2: `split_written: false` was written while train.jsonl was replaced."""
+    import os as os_module
+
+    from litetune import owned_folder
+
+    data = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
+    out = prepare(request_for(data)).request.output_dir
+    real = os_module.replace
+
+    def replace(source, target):
+        if str(target).endswith("heldout.jsonl"):
+            raise OSError(28, "No space left on device")
+        return real(source, target)
+
+    monkeypatch.setattr(owned_folder.os, "replace", replace)
+    other = write_jsonl([{"prompt": f"x{i}", "target": f"b{i}"} for i in range(30)], "o.jsonl")
+    with pytest.raises(PrepareError, match="not moved into place whole"):
+        prepare(request_for(other))
+    monkeypatch.undo()
+
+    report = json.loads((out / "prepare.json").read_text(encoding="utf-8"))
+    assert report["split_written"] == "partly"
+    assert report["installed"] == ["train.jsonl"]
+    assert report["not_installed"] == ["heldout.jsonl"]
+    # The folder is still prepare's: the next run, with nothing failing, goes through.
+    assert prepare(request_for(other)).train is not None
+
+
+def test_a_successful_run_drops_its_own_stale_files(tmp_path, write_jsonl, request_for, questions):
+    decision = prepare(
+        request_for(write_jsonl(decision_rows(n_per_option=10), "d.jsonl"), questions=questions())
+    )
+    out = decision.request.output_dir
+    assert (out / "calibration.jsonl").is_file()
+
+    text = prepare(
+        request_for(write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)]))
+    )
+
+    assert text.train is not None
+    assert not (out / "calibration.jsonl").exists() and not (out / "decision.json").exists()
+    report = json.loads(text.report_path.read_text(encoding="utf-8"))
+    assert set(report["removed_from_an_earlier_run"]) == {"calibration.jsonl", "decision.json"}
+
+
+def test_ordinary_fraction_rounding_is_reported(write_jsonl, request_for):
+    """Codex P2: 10 rows at 0.25 hold out 2, and nothing said so."""
+    data = write_jsonl([{"prompt": f"q{i}", "target": "a"} for i in range(10)])
+
+    result = prepare(request_for(data, heldout_fraction=0.25))
+
+    assert result.heldout.n == 2
+    assert any("--heldout-fraction 0.25 of 10 rows" in t for t in result.limitations)
+
+
+def test_an_exact_fraction_is_not_reported(write_jsonl, request_for):
+    data = write_jsonl([{"prompt": f"q{i}", "target": "a"} for i in range(40)])
+
+    result = prepare(request_for(data))
+
+    assert not any("--heldout-fraction" in t for t in result.limitations)
+
+
+def test_a_failure_after_the_split_is_in_place_leaves_an_honest_report_and_record(
+    tmp_path, write_jsonl, request_for, questions, monkeypatch
+):
+    """Codex pass 3: a failure after install left a success report, and a manifest that
+    refused the next run its own files."""
+    from litetune.owned_folder import OwnedFolder, sha256_of
+
+    out = prepare(
+        request_for(write_jsonl(decision_rows(n_per_option=10), "d.jsonl"), questions=questions())
+    ).request.output_dir
+    text = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
+
+    def broken(self, relatives):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(OwnedFolder, "remove_owned", broken)
+    with pytest.raises(OSError, match="Input/output error"):
+        prepare(request_for(text))
+    monkeypatch.undo()
+
+    report = json.loads((out / "prepare.json").read_text(encoding="utf-8"))
+    assert report["outcome"] == "error"
+    assert report["split_written"] is True
+    assert {"train.jsonl", "heldout.jsonl"} <= set(report["installed"])
+    recorded = json.loads((out / ".litetune-prepare-run").read_text(encoding="utf-8"))["files"]
+    assert recorded["train.jsonl"] == sha256_of(out / "train.jsonl")
+    assert recorded["prepare.json"] == sha256_of(out / "prepare.json")
+    # The leftovers the failed step did not remove are still recorded as the earlier run's.
+    assert recorded["calibration.jsonl"] == sha256_of(out / "calibration.jsonl")
+    assert prepare(request_for(text)).train is not None
+
+
+def test_a_manifest_naming_a_file_outside_the_folder_is_refused(tmp_path, write_jsonl, request_for):
+    """Codex pass 3: the stale-file removal deleted a file a manifest key pointed outside to."""
+    from litetune.owned_folder import sha256_of
+
+    data = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
+    out = prepare(request_for(data)).request.output_dir
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"keep")
+    manifest = out / ".litetune-prepare-run"
+    recorded = json.loads(manifest.read_text(encoding="utf-8"))
+    recorded["files"]["../outside.txt"] = sha256_of(outside)
+    manifest.write_text(json.dumps(recorded), encoding="utf-8")
+
+    with pytest.raises(PrepareError, match="not a file this stage writes"):
+        prepare(request_for(data))
+    assert outside.read_bytes() == b"keep"
+
+
+def test_the_split_is_recorded_before_the_report_is_written(write_jsonl, request_for, monkeypatch):
+    """The order `_install_split` keeps: whatever happens to the report, the manifest
+    already records the split this run moved into place."""
+    from litetune import prepare as prepare_module
+    from litetune.owned_folder import sha256_of
+
+    data = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
+    out = prepare(request_for(data)).request.output_dir
+    other = write_jsonl([{"prompt": f"x{i}", "target": f"b{i}"} for i in range(30)], "o.jsonl")
+
+    def no_report(folder, result):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(prepare_module, "_install_report", no_report)
+    monkeypatch.setattr(prepare_module, "_refusal_report", lambda request, exc, folder: None)
+    with pytest.raises(OSError):
+        prepare(request_for(other))
+
+    recorded = json.loads((out / ".litetune-prepare-run").read_text(encoding="utf-8"))["files"]
+    assert recorded["train.jsonl"] == sha256_of(out / "train.jsonl")
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ({"completion": "yes"}, {"completion": "no"}),
+        ({"target": "yes"}, {"completion": "no"}),
+    ],
+)
+def test_one_prompt_trained_toward_two_completions_fails(write_jsonl, request_for, first, second):
+    """Codex pass 4: completion-only answers were not compared, and both trained."""
+    records = [{"prompt": f"q{i}", "completion": f"a{i}"} for i in range(30)]
+    records += [{"prompt": "same", **first}, {"prompt": "same ", **second}]
+
+    result = prepare(request_for(write_jsonl(records)))
+
+    check = next(c for c in result.checks.checks if c.name == "one answer per prompt")
+    assert check.outcome is Outcome.FAILED
+    assert result.train is None
+
+
+def test_one_prompt_trained_toward_one_completion_passes(write_jsonl, request_for):
+    records = [{"prompt": f"q{i}", "completion": f"a{i}"} for i in range(30)]
+    records += [{"prompt": "same", "target": "yes"}, {"prompt": "same", "completion": " yes "}]
+
+    result = prepare(request_for(write_jsonl(records)))
+
+    check = next(c for c in result.checks.checks if c.name == "one answer per prompt")
+    assert check.outcome is Outcome.PASSED
+
+
+def test_a_record_that_fails_after_the_report_ends_with_a_report_that_says_so(
+    write_jsonl, request_for, monkeypatch
+):
+    """Codex pass 4: the error report could not replace the report this run had installed."""
+    from litetune.owned_folder import OwnedFolder
+
+    data = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)])
+    out = prepare(request_for(data)).request.output_dir
+    real = OwnedFolder.record
+    failed: list[bool] = []
+
+    def record(self, files):
+        if "prepare.json" in self.moved and not failed:
+            failed.append(True)
+            raise OSError(28, "No space left on device")
+        return real(self, files)
+
+    monkeypatch.setattr(OwnedFolder, "record", record)
+    other = write_jsonl([{"prompt": f"x{i}", "target": f"b{i}"} for i in range(30)], "o.jsonl")
+    with pytest.raises(OSError, match="No space left"):
+        prepare(request_for(other))
+    monkeypatch.undo()
+
+    report = json.loads((out / "prepare.json").read_text(encoding="utf-8"))
+    assert report["outcome"] == "error"
+    assert prepare(request_for(other)).train is not None

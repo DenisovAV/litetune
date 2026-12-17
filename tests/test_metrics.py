@@ -16,7 +16,6 @@ from litetune.metrics import (
     QualityMetrics,
     ToolCall,
     Unavailable,
-    _reproduces_target,
     agreement,
     carries_reasoning,
     difference,
@@ -24,6 +23,7 @@ from litetune.metrics import (
     parse_call,
     readable_name,
     reasoning_unclosed,
+    reproduces_target,
     runtime_calls,
     same_answer,
     score,
@@ -754,7 +754,7 @@ def test_a_terminator_followed_by_trailing_whitespace_still_comes_off():
 
     assert trim_terminator("label_3<end_of_turn>\n<eos>\n") == "label_3"
     assert terminators_trimmed("answer<eos>  \n") == 1
-    assert _reproduces_target("positive", "positive<eos>\n")
+    assert reproduces_target("positive", "positive<eos>\n")
 
 
 def test_exact_text_holds_a_target_to_its_own_markers_and_forgives_the_decoders():
@@ -839,7 +839,7 @@ def test_the_terminators_trimmed_docstring_reports_the_measured_count():
 def test_score_exact_texts_docstring_states_that_order_matters():
     """The rule is a subsequence, not a bag -- `<eos></s>` and `</s><eos>` are
     different endings -- so a docstring reading "wherever it sits" is wrong,
-    the same defect `_reproduces_target`'s own docstring was already free of.
+    the same defect `reproduces_target`'s own docstring was already free of.
     """
     from litetune.metrics import score_exact_text
 
@@ -857,12 +857,12 @@ def test_the_order_of_the_markers_a_target_ends_with_is_part_of_the_answer():
     a subsequence still forgives what the decoder inserts around the target's
     own markers, which is the reason any of this is forgiven at all.
     """
-    assert _reproduces_target("x<eos></s>", "x<eos></s>")
-    assert not _reproduces_target("x<eos></s>", "x</s><eos>")
+    assert reproduces_target("x<eos></s>", "x<eos></s>")
+    assert not reproduces_target("x<eos></s>", "x</s><eos>")
     # The forgiveness the subsequence keeps: the chat template's close sits in
     # front of the target's own marker rather than in place of it.
-    assert _reproduces_target("x<eos>", "x<end_of_turn>\n<eos>")
-    assert not _reproduces_target("x<eos><eos>", "x<eos>")
+    assert reproduces_target("x<eos>", "x<end_of_turn>\n<eos>")
+    assert not reproduces_target("x<eos><eos>", "x<eos>")
 
 
 @pytest.mark.parametrize("trailing_markers", ["", "<eos>", "<end_of_turn>\n<eos>"])
@@ -871,7 +871,7 @@ def test_a_bare_target_scores_the_same_as_the_rule_it_replaced(trailing_markers)
     figures unchanged "because these targets are bare labels carrying no
     marker, the case in which the two rules are the same function".
 
-    For a target with no marker of its own, `_reproduces_target`'s marker
+    For a target with no marker of its own, `reproduces_target`'s marker
     condition (`all(... for wanted in target_markers)`) is vacuously true no
     matter what the generation carries, so the whole function reduces to
     `same_answer` -- exactly what `comparable_form` (the trim-both-sides rule
@@ -887,21 +887,21 @@ def test_a_bare_target_scores_the_same_as_the_rule_it_replaced(trailing_markers)
     output = target + trailing_markers
 
     old_rule_agrees = comparable_form(target) == comparable_form(output)
-    assert _reproduces_target(target, output) is True
-    assert _reproduces_target(target, output) == old_rule_agrees
+    assert reproduces_target(target, output) is True
+    assert reproduces_target(target, output) == old_rule_agrees
 
 
 def test_a_marked_target_is_where_the_two_rules_can_disagree():
     """The equivalence above is tautological on its own: for a bare target,
     `comparable_form` strips every trailing marker off both sides before
     comparing, so `old_rule_agrees` is `True` for all three parametrisations
-    regardless of what `_reproduces_target` does, and the test could not fail
-    if `_reproduces_target` always returned `True`.
+    regardless of what `reproduces_target` does, and the test could not fail
+    if `reproduces_target` always returned `True`.
 
     Give the target its own marker and drop that marker from the generation
     entirely -- not merely reorder it -- and the two rules split:
     `comparable_form` still strips it from both sides and calls this the same
-    answer, while `_reproduces_target` requires the target's own marker to be
+    answer, while `reproduces_target` requires the target's own marker to be
     reproduced and does not. This is the case the test above never has an
     opportunity to exercise, and it is what makes that one non-tautological
     by comparison: an implementation that always agreed with `comparable_form`
@@ -913,7 +913,7 @@ def test_a_marked_target_is_where_the_two_rules_can_disagree():
     output = "label_3"
 
     assert comparable_form(target) == comparable_form(output)
-    assert _reproduces_target(target, output) is False
+    assert reproduces_target(target, output) is False
 
 
 def test_the_vocabulary_cannot_contain_an_empty_or_nested_marker():
@@ -922,7 +922,7 @@ def test_the_vocabulary_cannot_contain_an_empty_or_nested_marker():
     An empty entry would make the stripper loop forever: `out[:-0]` is `""`,
     so `out.endswith("")` is always true and the removal never terminates. A
     marker that is a suffix of another (say `"eos>"` alongside `"<eos>"`) would
-    make the reported core -- and therefore `_reproduces_target` -- depend on
+    make the reported core -- and therefore `reproduces_target` -- depend on
     which one `TERMINATORS` happens to try first, since the shorter one would
     strip first and leave the rest of the longer one behind as content.
     Neither is triggered here; both are just true of every entry, always.

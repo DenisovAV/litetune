@@ -1482,9 +1482,9 @@ def test_prepare_writes_a_content_keyed_split(tmp_path, capsys):
     assert "12 rows" in captured.out
     # No tokenizer was supplied, so no example was measured against the context
     # window: that check did not run, and the stage says so rather than passing.
-    # This dataset's one argument also fails "arguments are scoreable", and a
-    # failed check outranks one that could not run: exit 1, not 4.
-    assert code == 1
+    # This dataset's arguments are reported as a limitation, not a failed check,
+    # so nothing failed: exit 4.
+    assert code == 4
     assert "token lengths: not measured" in captured.out
 
 
@@ -1554,7 +1554,7 @@ def test_prepare_summary_survives_a_stdout_that_cannot_hold_its_arrow(
     written = read()
     assert "12 rows \\u2192 " in written
     assert "token lengths: not measured — " in written, "what cp1252 holds is kept as it is"
-    assert code == 1, "the outcome is the stage's: a failed check, beside lengths not measured"
+    assert code == 4, "the outcome is the stage's: no tokenizer, so nothing was measured"
     assert "could not complete the run" not in capsys.readouterr().err
 
 

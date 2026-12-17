@@ -155,8 +155,9 @@ def test_image_rows_are_split_with_their_images_copied_byte_for_byte(tmp_path):
     assert sorted(p.name for p in (split / "images").iterdir()) == sorted(
         f"{r['image_sha256']}.png" for r in records
     )
-    # Nothing left beside the split from the build.
+    # Nothing left beside the split from the build but the folder's marker.
     assert sorted(p.name for p in split.iterdir()) == [
+        ".litetune-prepare-run",
         "calibration.jsonl",
         "decision.json",
         "heldout.jsonl",
@@ -404,14 +405,28 @@ def test_the_thin_option_note_applies_to_image_rows(tmp_path):
     assert "'bird'" in note and "'cat'" not in note
 
 
-def test_a_second_run_replaces_the_images_it_does_not_use(tmp_path):
+def test_a_second_run_removes_only_the_pictures_it_wrote_and_no_longer_uses(tmp_path):
+    """Codex pass 2: replacing `images/` whole deleted `images/notes.txt` beside the pictures."""
     prepare(_request(tmp_path))
-    stale = tmp_path / "split" / "images" / ("0" * 64 + ".png")
-    stale.write_bytes(b"stale")
+    images = tmp_path / "split" / "images"
+    notes = images / "notes.txt"
+    notes.write_text("mine\n", encoding="utf-8")
+    fewer = [r for r in _image_rows(tmp_path) if not r["image"].endswith("-11.png")]
+
+    prepare(_request(tmp_path, data=_rows_file(tmp_path, fewer, "fewer.jsonl")))
+
+    assert notes.read_text(encoding="utf-8") == "mine\n"
+    assert len([p for p in images.iterdir() if p.suffix == ".png"]) == 33
+
+
+def test_a_picture_the_earlier_run_wrote_and_someone_changed_is_refused(tmp_path):
     prepare(_request(tmp_path))
-    assert not stale.exists()
-    assert len(list((tmp_path / "split" / "images").iterdir())) == 36
-    assert not [p for p in (tmp_path / "split").iterdir() if p.name.startswith(".images")]
+    picture = next((tmp_path / "split" / "images").iterdir())
+    picture.write_bytes(b"edited")
+
+    with pytest.raises(PrepareError, match="changed since this stage wrote it"):
+        prepare(_request(tmp_path))
+    assert picture.read_bytes() == b"edited"
 
 
 @pytest.mark.posix
@@ -646,113 +661,45 @@ def test_a_split_whose_options_check_fails_writes_no_images(tmp_path):
     assert (tmp_path / "split" / "prepare.json").is_file()
 
 
-# -- write_images on its own -----------------------------------------------------
+# -- what prepare leaves alone ----------------------------------------------------
 
 
-def _sources(tmp_path: Path, n: int = 3, tag: str = "") -> dict[str, Path]:
-    out = {}
-    for i in range(n):
-        source = tmp_path / "src" / f"{tag}{i}.png"
-        source.parent.mkdir(parents=True, exist_ok=True)
-        source.write_bytes(f"picture {tag}{i}".encode())
-        out[f"{hashlib.sha256(source.read_bytes()).hexdigest()}.png"] = source
-    return out
+def test_a_foreign_file_under_a_picture_name_this_run_writes_is_refused(tmp_path):
+    prepare(_request(tmp_path))
+    images = tmp_path / "split" / "images"
+    picture = next(images.iterdir())
+    manifest = tmp_path / "split" / ".litetune-prepare-run"
+    recorded = json.loads(manifest.read_text(encoding="utf-8"))
+    del recorded["files"][f"images/{picture.name}"]
+    manifest.write_text(json.dumps(recorded), encoding="utf-8")
+
+    with pytest.raises(PrepareError, match="not one this stage recorded"):
+        prepare(_request(tmp_path))
+    assert picture.is_file()
 
 
-@pytest.mark.parametrize("kind", ["dir", "symlink"])
-def test_write_images_refuses_an_images_dir_holding_what_it_did_not_write(tmp_path, kind):
-    from litetune.images import ImageCopyError, write_images
-
+def test_scratch_folders_prepare_did_not_create_are_left_alone(tmp_path):
+    """Only the staging folder a run created is removed (Codex pass 2)."""
+    prepare(_request(tmp_path))
     out = tmp_path / "split"
-    write_images(out, _sources(tmp_path))
-    foreign = out / "images" / "mine"
-    if kind == "dir":
-        foreign.mkdir()
-    else:
-        foreign.symlink_to(tmp_path)
-    with pytest.raises(ImageCopyError, match=r"holds mine, which prepare did not write"):
-        write_images(out, _sources(tmp_path, tag="b"))
-    assert foreign.exists() or foreign.is_symlink()
+    leftover = out / (".images-" + "a" * 16)
+    leftover.mkdir()
+    (leftover / "x.png").write_bytes(b"left")
 
+    prepare(_request(tmp_path))
 
-def test_a_final_rename_that_fails_puts_the_previous_images_back(tmp_path, monkeypatch):
-    from litetune.images import ImageCopyError, write_images
-
-    out = tmp_path / "split"
-    first = _sources(tmp_path)
-    write_images(out, first)
-    real = Path.rename
-
-    def rename(self, target):
-        if self.name.startswith(".images-") and Path(target).name == "images":
-            raise OSError(28, "No space left on device")
-        return real(self, target)
-
-    monkeypatch.setattr(Path, "rename", rename)
-    with pytest.raises(ImageCopyError, match="previous images are back in place") as raised:
-        write_images(out, _sources(tmp_path, tag="b"))
-    assert isinstance(raised.value.__cause__, OSError)
-    assert sorted(p.name for p in (out / "images").iterdir()) == sorted(first)
-    assert [p.name for p in out.iterdir()] == ["images"]
-
-
-def test_a_restore_that_fails_too_names_both_and_is_chained(tmp_path, monkeypatch):
-    from litetune.images import ImageCopyError, write_images
-
-    out = tmp_path / "split"
-    write_images(out, _sources(tmp_path))
-    real = Path.rename
-
-    def rename(self, target):
-        if Path(target).name == "images" and self.parent.name != "split":
-            raise OSError(13, "Permission denied: restore")
-        if self.name.startswith(".images-") and Path(target).name == "images":
-            raise OSError(28, "No space left on device")
-        return real(self, target)
-
-    monkeypatch.setattr(Path, "rename", rename)
-    with pytest.raises(ImageCopyError, match="could not be moved back") as raised:
-        write_images(out, _sources(tmp_path, tag="b"))
-    assert "restore" in str(raised.value.__cause__)
-    assert "No space left" in str(raised.value.__cause__.__context__)
-
-
-def test_leftovers_of_a_stopped_run_are_removed_before_writing(tmp_path):
-    from litetune.images import write_images
-
-    out = tmp_path / "split"
-    staging = out / (".images-" + "a" * 16)
-    retired = out / (".images-old-" + "b" * 16) / "images"
-    for directory in (staging, retired):
-        directory.mkdir(parents=True)
-        (directory / "x.png").write_bytes(b"left")
-    unrelated = out / ".images-mine"
-    unrelated.mkdir()
-    write_images(out, _sources(tmp_path))
-    assert sorted(p.name for p in out.iterdir()) == [".images-mine", "images"]
-
-
-def test_a_leftover_holding_a_tree_is_refused_not_removed(tmp_path):
-    from litetune.images import ImageCopyError, write_images
-
-    out = tmp_path / "split"
-    nested = out / (".images-" + "c" * 16) / "deeper"
-    nested.mkdir(parents=True)
-    with pytest.raises(ImageCopyError, match="earlier prepare left when it was stopped"):
-        write_images(out, _sources(tmp_path))
-    assert nested.is_dir()
+    assert (leftover / "x.png").read_bytes() == b"left"
+    assert not [p for p in out.iterdir() if p.name.startswith(".litetune-prepare-run-staging")]
 
 
 def test_a_source_that_cannot_be_read_is_an_image_copy_error_naming_it(tmp_path):
-    from litetune.images import ImageCopyError, write_images
+    from litetune.images import ImageCopyError, copy_checked
 
-    sources = _sources(tmp_path)
-    name, victim = next(iter(sorted(sources.items())))
-    victim.unlink()
+    victim = tmp_path / "gone.png"
     # A Windows path's backslashes are regex escapes: escape it.
     with pytest.raises(ImageCopyError, match=rf"{re.escape(str(victim))} could not be copied"):
-        write_images(tmp_path / "split", sources)
-    assert not (tmp_path / "split" / "images").exists()
+        copy_checked(victim, tmp_path / "out.png", "0" * 64)
+    assert not (tmp_path / "out.png").exists()
 
 
 # ---------------------------------------------------------------------------

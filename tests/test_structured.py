@@ -25,7 +25,14 @@ from litetune import verify as verify_module
 from litetune.cli import main
 from litetune.evaluate import DataError, Generation, LiteRtLmBackend, _litertlm_script, load_split
 from litetune.metrics import ToolCall, read_row_target, score_structured
-from litetune.prepare import PrepareError, PrepareRequest, prepare, read_rows
+from litetune.prepare import (
+    NO_SCOREABILITY_FOR_SCHEMA,
+    SCOREABILITY_CHECK,
+    PrepareError,
+    PrepareRequest,
+    prepare,
+    read_rows,
+)
 from litetune.prompt_mode import PromptMode
 from litetune.structured import SchemaError, StructuredTarget
 from litetune.verify import BackendPair
@@ -273,6 +280,24 @@ def test_other_scorers_keep_their_manifest_shape():
 # ---------------------------------------------------------------------------
 
 
+def test_a_schema_split_that_passes_every_check_ends_passed(tmp_path):
+    """With lengths counted, a schema split's outcome is that of the checks that apply."""
+    from test_prepare import FakeTokenCounter
+
+    data = write_rows(tmp_path / "raw.jsonl", [row(i) for i in range(40)])
+    result = prepare(
+        PrepareRequest(
+            data=data, output_dir=tmp_path / "out", context_length=512, tokens=FakeTokenCounter()
+        )
+    )
+
+    record = result.as_dict()
+    assert record["outcome"] == "passed"
+    assert {"name": SCOREABILITY_CHECK, "reason": NO_SCOREABILITY_FOR_SCHEMA} in record["checks"][
+        "skipped"
+    ]
+
+
 def test_prepare_renders_the_target_and_carries_the_schema_into_the_split(tmp_path):
     data = write_rows(tmp_path / "raw.jsonl", [row(i) for i in range(40)])
     result = prepare(PrepareRequest(data=data, output_dir=tmp_path / "out", context_length=512))
@@ -284,8 +309,11 @@ def test_prepare_renders_the_target_and_carries_the_schema_into_the_split(tmp_pa
         "schema_sha256": structured.schema_digest(SCHEMA),
         "scorer": "json-schema",
     }
-    scoreability = [c for c in record["checks"]["checks"] if "score" in c["name"]][0]
-    assert "scored whole and field by field" in scoreability["detail"]
+    # The argument profile does not apply to a schema row: skipped, not unchecked.
+    assert not any(c["name"] == SCOREABILITY_CHECK for c in record["checks"]["checks"])
+    assert {"name": SCOREABILITY_CHECK, "reason": NO_SCOREABILITY_FOR_SCHEMA} in record["checks"][
+        "skipped"
+    ]
 
     first = json.loads((tmp_path / "out" / "heldout.jsonl").read_text().splitlines()[0])
     assert first["schema"] == SCHEMA
@@ -1444,10 +1472,12 @@ def test_a_repeated_key_in_a_schema_row_is_refused(tmp_path, write_split, reader
         read_rows(path) if reader == "prepare" else load_split(path)
 
 
-def test_a_repeated_key_outside_a_schema_row_reads_as_before(tmp_path):
+def test_a_repeated_key_outside_a_schema_row_is_refused_too(tmp_path):
+    """It read as the last value, and a row with two targets trained one (CLI audit, 13)."""
     path = tmp_path / "rows.jsonl"
     path.write_text('{"prompt": "p", "target": "a", "target": "b"}\n', encoding="utf-8")
-    assert read_rows(path)[0].target == "b"
+    with pytest.raises(PrepareError, match="the key 'target' is given twice"):
+        read_rows(path)
 
 
 def test_a_schema_field_that_is_not_a_json_schema_says_how_to_keep_it():

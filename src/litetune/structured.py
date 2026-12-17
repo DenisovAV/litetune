@@ -430,9 +430,8 @@ def repeated_key(line: str) -> str | None:
 
     A row is read with Python's reader, which keeps the last of two values for
     one key; RFC 8259, 4 leaves that to the reader, so a schema or a target
-    with a repeated key could be another contract to another reader. Asked
-    only of a row that names a `schema` -- the caller decoded it -- so every
-    other row reads as before.
+    with a repeated key could be another contract to another reader. Asked of
+    every row `prepare` reads, and of a held-out row that names a `schema`.
     """
     try:
         json.loads(line, object_pairs_hook=_no_repeats)

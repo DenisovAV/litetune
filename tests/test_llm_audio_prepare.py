@@ -300,8 +300,7 @@ def test_a_clip_that_cannot_be_read_is_refused_naming_the_row(tmp_path, monkeypa
 
 
 def test_preparing_again_into_the_same_directory_replaces_the_clips(tmp_path):
-    """The audio directory is written as the images one is (`images.write_images`): a second
-    run leaves exactly its own clips, and removes what a stopped run left beside them."""
+    """A second run leaves exactly its own clips, and removes no folder it did not create."""
     prepare(_request(tmp_path))
     split = tmp_path / "split"
     first = sorted(p.name for p in (split / "audio").iterdir())
@@ -318,7 +317,13 @@ def test_preparing_again_into_the_same_directory_replaces_the_clips(tmp_path):
     prepare(_request(tmp_path, rows))
     second = sorted(p.name for p in (split / "audio").iterdir())
     assert second != first and len(second) == 30
-    assert sorted(p.name for p in split.iterdir() if p.name.startswith(".")) == []
+    # The manifest, and the two folders this run did not create, left alone.
+    hidden = sorted(p.name for p in split.iterdir() if p.name.startswith("."))
+    assert hidden == [
+        ".audio-0123456789abcdef",
+        ".audio-old-fedcba9876543210",
+        ".litetune-prepare-run",
+    ]
     for row in _records(split / "train.jsonl") + _records(split / "heldout.jsonl"):
         assert (split / row["audio"]).is_file()
 
@@ -486,3 +491,28 @@ def test_embeddinggemma_2_says_it_leaves_an_audio_out_without_naming_tune(tmp_pa
     assert [t for t in result.limitations if "carry an 'audio'" in t] == [said]
     written = list((tmp_path / "out").glob("*.jsonl"))
     assert written and all("audio" not in r for path in written for r in _records(path))
+
+
+def test_a_tokenizer_that_cannot_run_on_audio_rows_is_could_not_check(tmp_path):
+    """Codex P1: the audio rows were counted outside the length check's guard."""
+    from litetune.prepare import TokenCountUnavailable
+
+    class Down:
+        name = "down"
+        calls = 0
+
+        def describe(self):
+            return {"counter": "down"}
+
+        def count(self, texts):
+            Down.calls += 1
+            raise TokenCountUnavailable("environment 'train' unavailable: offline")
+
+    result = prepare(_request(tmp_path, tokens=Down()))
+
+    # Asked once: the failure is the one the length check reports.
+    assert Down.calls == 1
+
+    check = next(c for c in result.checks.checks if c.name == LENGTH_CHECK)
+    assert check.outcome is Outcome.UNCHECKED
+    assert "offline" in check.detail

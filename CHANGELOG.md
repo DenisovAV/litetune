@@ -19,6 +19,20 @@ Newest first. Full notes for each release are on
 - `tune` from a local base whose family `convert` cannot name says so and how to fix it (#TBD).
 - `tune --method full` refuses `--lora-rank`, `--lora-alpha`, `--lora-dropout` and `--adapter-targets` (#TBD).
 - `tune` says "training completed" only on a run that trained, and refuses a prompt that is not a string, naming its line (#TBD).
+- Splits an earlier `prepare` wrote from a file that repeats a prompt can hold that prompt on both sides: prepare the file again and verify on the new held-out split (#TBD).
+- `prepare` keeps rows that repeat a prompt, whitespace collapsed, on one side under any `group`, counts them in the report's `duplicates`, and fails a prompt given two different answers (#TBD).
+- `prepare` refuses a completion that disagrees with its row's target, an empty string target, and with `--declarations` a call in a completion to a tool not declared (#TBD).
+- `prepare` refuses a prompt that is empty or not text, a call `name` that is not a string, and a key given twice in any row, naming the line (#TBD).
+- `prepare` measures each text row as the sequence `tune` trains, through the chat template and with its ending, and fails a bare-prompt split whose tokenizer has no template; rows with a picture or clip are still their text plus the most the picture or clip becomes (#TBD).
+- `prepare` refuses a file mixing rendered and bare prompts, and with `--base-model` runs `tune`'s call and tool-channel checks, in `tune`'s words (#TBD).
+- `prepare` and `verify` read a string holding U+2028, U+2029 or U+0085: rows end at a line feed (#TBD).
+- `prepare` reports arguments that look invented rather than quoted as a limitation, not a failure, and counts a value as quoted only as whole words (#TBD).
+- `prepare --base-model` counts lengths with the base's tokenizer when no `--tokenizer` is given, and refuses a `--tokenizer` of another model (#TBD).
+- `prepare` refuses `--heldout-size 0` without a traceback, says when `--heldout-fraction` is rounded, and notes a training split smaller than one batch (#TBD).
+- `prepare` replaces or removes only files it recorded in `--output-dir` with their sha256 and that are unchanged, refuses anything else in the way and a folder holding `--data`, and moves its files into place from a staging folder, its report naming which are its own (#TBD).
+- `prepare` refuses a lone UTF-16 surrogate, naming the line, before any split is written (#TBD).
+- `prepare` names a single group as the reason a split failed, and says it assumed FunctionGemma's call format only when it rendered a call (#TBD).
+- `prepare` of a text or JSON-schema split no longer ends `could_not_check` (exit 4) for want of call arguments: the argument profile is listed as skipped there, calls with no arguments pass it, a partly labelled split still ends `could_not_check`, and a file that mixes calls and strings is refused, as `verify` refuses it (#TBD).
 
 ## 0.12.2 — 2026-12-17
 - A decision or embedding `verify` keeps `scorer.chosen_by` in its report, saying the reference's kind fixes the scorer, and names a refused `--scorer` as `asked` (#201).

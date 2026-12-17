@@ -34,7 +34,7 @@ Where each stage runs:
 
 | stage | Linux | macOS on Apple Silicon | Windows x64 | Python |
 |---|---|---|---|---|
-| `prepare`, `bundle` | yes | yes | yes | 3.10–3.13; `prepare --tokenizer` as `tune` |
+| `prepare`, `bundle` | yes | yes | yes | 3.10–3.13; `prepare --tokenizer` or `--base-model` as `tune` |
 | `tune` | yes | yes | yes, on the CPU unless [you ask for CUDA][reference/windows] | 3.10–3.12; 3.13 on Linux x86_64 only |
 | `convert litertlm` of a language model | x86_64 only | yes | no: [why, and two ways round it][reference/windows] | 3.10–3.12 |
 | `convert litertlm` of EmbeddingGemma 2 | yes | yes | yes; only `--npu PTL\|LNL` of a text checkpoint has been run there, and that compile needs Python 3.12 | 3.10–3.12 |
