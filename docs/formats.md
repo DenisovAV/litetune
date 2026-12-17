@@ -24,7 +24,7 @@ recipe, under `<output-dir>/<recipe>/`, its path printed in `convert litertlm`'s
 summary. The exporter writes into a staging folder; its files are moved into
 `<output-dir>/<recipe>/` only where nothing is, or where `.litetune-convert-run` records the
 file there as convert's own with those bytes, so re-running convert in place works and a file of
-yours, a folder or a link at one of those names refuses that recipe and is kept. Beside it, `source.json` names the file's sha256 and the checkpoint it was
+yours, a folder or a link at one of those names refuses that recipe and is kept. Beside the `.litertlm`, `source.json` names the file's sha256 and the checkpoint it was
 converted from, which `verify` reads before it calls a difference a conversion cost
 ([What verify checks](verify.md)); `bundle` does not ship it. An `--output-dir` inside a
 local checkpoint, or a recipe folder in it that is a link, is refused: what convert writes there
