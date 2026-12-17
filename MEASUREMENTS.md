@@ -28,6 +28,10 @@ what reproduced, what did not, and which published claims were withdrawn.
 Commands recorded before litetune 0.11.0 omit the format, which `convert` did not take
 then. From 0.11.0 on, write `litetune convert litertlm ...` to reproduce them.
 
+Every paired interval here follows litetune 0.12.3's rule, recomputed from its n and its
+discordant count: McNemar's, never narrower than the rule of three, 3/n, so a difference with
+two discordant rows or fewer reads ±3/n, not ±0.0000 ([docs/verify.md](docs/verify.md)).
+
 ## Which runtime a number was taken on
 
 Every litetune from 0.1.0a1 to 0.1.9 pins the same toolchain:
@@ -1157,7 +1161,7 @@ projections, lr 2e-4, 2 epochs, batch 8; each picture took 256 soft tokens.
 
 | split | float reference | `dynamic_wi8_afp32` bundle | cost of conversion (paired) |
 |---|---|---|---|
-| prepare's own split (865 / 300) | 0.8633 | 0.8667 | −0.0033 ±0.0065, 1 of 300 discordant, unresolved |
+| prepare's own split (865 / 300) | 0.8633 | 0.8667 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
 | the EmbeddingGemma 2 beans split (865 / 300) | 0.8800 | 0.8867 | −0.0067 ±0.0131, 4 of 300 discordant, unresolved |
 
 - On the second split, before tuning, the checkpoint answered 0.4833 of the held-out
@@ -1194,7 +1198,7 @@ seed 0 row is the run above (at the commit that added the stages).
 |---|---|---|---|
 | seed 0, `dynamic_wi8_afp32` (above) | 0.8800 | 0.8867 | −0.0067 ±0.0131, 4 of 300 discordant, unresolved |
 | seed 1, `dynamic_wi8_afp32` | 0.9600 | 0.9533 | +0.0067 ±0.0131, 4 of 300 discordant, unresolved |
-| seed 2, `dynamic_wi8_afp32` | 0.9500 | 0.9433 | +0.0067 ±0.0092, 2 of 300 discordant, unresolved |
+| seed 2, `dynamic_wi8_afp32` | 0.9500 | 0.9433 | +0.0067 ±0.0100, 2 of 300 discordant, unresolved |
 | seed 0, `dynamic_wi4b32_emb8_afp32` | 0.8800 | 0.7900 | +0.0900 ±0.0364, 31 of 300 discordant, resolved |
 
 - Three runs gave references of 0.8800, 0.9600 and 0.9500 on the same 300
@@ -1341,7 +1345,7 @@ one clip, bfloat16, the audio tower's attention mask fixed for transformers 5.16
 
 - Removing the quantisation did not remove the gap. The two bundles gave the same
   answer on 654 of 656 clips and were wrong on the same 58, the float32 bundle on one
-  more: `dynamic_wi8_afp32` against float32 is +0.0015 ±0.0030, unresolved.
+  more: `dynamic_wi8_afp32` against float32 is +0.0015 ±0.0046, unresolved.
 - The reference gave the same 656 replies in both runs.
 - What separates bundle and reference is the rest of the path: the export of the
   text model and of the audio encoder and adapter, and LiteRT-LM running them, with
@@ -1782,7 +1786,7 @@ Trained parameters 31,129,600 (granite), 11,206,656 (MiniCPM5), 6,389,760 and
 | Qwen3.5-0.8B, fine-tuned | **0.7800** ±0.0331 | 0.7767 ±0.0333 | 0.7917 ±0.0325 |
 | Cost of conversion | — | +0.0033 ±0.0113 *(unresolved, 12 discordant)* | **−0.0117** ±0.0098 *(resolved, 9 discordant)* |
 | Qwen3.5-2B, fine-tuned | **0.8000** ±0.0320 | 0.7833 ±0.0330 | 0.7967 ±0.0322 |
-| Cost of conversion | — | **+0.0167** ±0.0122 *(resolved, 14 discordant)* | +0.0033 ±0.0046 *(unresolved, 2 discordant)* |
+| Cost of conversion | — | **+0.0167** ±0.0122 *(resolved, 14 discordant)* | +0.0033 ±0.0050 *(unresolved, 2 discordant)* |
 
 On litert-lm 0.18.0. Sizes are 3,693,186,992 and 3,693,645,952 bytes for
 granite, 1,098,211,248 and 1,098,440,832 for MiniCPM5, 1,036,844,976 and
@@ -2085,7 +2089,7 @@ onnxruntime-genai 0.20.0 against the same float references and rows:
 | LFM2-700M | 0.7767 | 0.7717 | 0.7633 |
 | Cost of conversion | 0.0000 *(0 discordant)* | +0.0050 ±0.0057 *(unresolved, 3)* | +0.0133 ±0.0167 *(unresolved, 26)* |
 | LFM2.5-2.6B | 0.7950 | 0.7933 | 0.7767 |
-| Cost of conversion | 0.0000 *(0 discordant)* | +0.0017 ±0.0033 *(unresolved, 1)* | **+0.0183** ±0.0150 *(resolved, 21)* |
+| Cost of conversion | 0.0000 *(0 discordant)* | +0.0017 ±0.0050 *(unresolved, 1)* | **+0.0183** ±0.0150 *(resolved, 21)* |
 
 Folders of 956,407,382, 371,716,408 and 219,605,076 bytes (230M) and 3,007,602,989,
 986,496,987 and 565,575,470 (700M) and 10,840,506,669, 3,381,768,658 and
@@ -2156,7 +2160,7 @@ its own float reference on the T4 (CUDA):
 | | fp32 | fp16 | int8 | int4 |
 |---|---|---|---|---|
 | LFM2.5-230M on a T4 | 0.7300 | 0.7317 | 0.7317 | 0.7117 |
-| Cost of conversion | 0.0000 *(0 discordant)* | −0.0017 ±0.0033 *(unresolved, 1)* | −0.0017 ±0.0073 *(unresolved, 5)* | **+0.0183** ±0.0150 *(resolved, 21)* |
+| Cost of conversion | 0.0000 *(0 discordant)* | −0.0017 ±0.0050 *(unresolved, 1)* | −0.0017 ±0.0073 *(unresolved, 5)* | **+0.0183** ±0.0150 *(resolved, 21)* |
 
 The float reference scored 0.7300. The same int8 file on that VM's CPU scored 0.7283,
 +0.0017 ±0.0135 *(unresolved, 17 discordant)*. Each run used the exporter's default
@@ -2698,11 +2702,11 @@ bundles are built. Measured on the banking77 bundles above, 2026-12-13:
 
 | model | int8, section | int8, one table | one table against section, same rows | fp32, section | fp32, one table |
 |---|---|---|---|---|---|
-| gemma-3-270m-it | +0.0050 ±0.0170, 455,759,152 B | +0.0050 ±0.0170, 284,692,656 B | +0.0000 ±0.0000 *(0 and 0)* | 1,750,881,556 B | +0.0000 ±0.0000, 1,079,640,568 B |
-| gemma-3-1b-it | +0.0050 ±0.0170, 1,331,074,352 B | +0.0050 ±0.0170, 1,025,723,184 B | +0.0000 ±0.0000 *(0 and 0)* | 5,216,081,172 B | +0.0000 ±0.0000, 4,007,905,808 B |
-| Qwen3-0.6B | -0.0050 ±0.0098, 771,093,424 B | -0.0050 ±0.0098, 613,477,520 B | +0.0000 ±0.0000 *(0 and 0)* | 3,012,218,756 B | +0.0000 ±0.0000, 2,389,680,208 B |
-| Qwen2.5-0.5B-Instruct | +0.0017 ±0.0127, 647,394,224 B | +0.0017 ±0.0127, 509,294,608 B | +0.0000 ±0.0000 *(0 and 0)* | 2,525,089,668 B | +0.0000 ±0.0000, 1,980,401,008 B |
-| LFM2.5-350M | +0.0000 ±0.0113, 431,804,336 B | +0.0000 ±0.0113, 363,825,584 B | +0.0000 ±0.0000 *(0 and 0)* | 1,688,784,772 B | +0.0000 ±0.0000, 1,420,268,232 B |
+| gemma-3-270m-it | +0.0050 ±0.0170, 455,759,152 B | +0.0050 ±0.0170, 284,692,656 B | +0.0000 ±0.0050 *(0 and 0)* | 1,750,881,556 B | +0.0000 ±0.0050, 1,079,640,568 B |
+| gemma-3-1b-it | +0.0050 ±0.0170, 1,331,074,352 B | +0.0050 ±0.0170, 1,025,723,184 B | +0.0000 ±0.0050 *(0 and 0)* | 5,216,081,172 B | +0.0000 ±0.0050, 4,007,905,808 B |
+| Qwen3-0.6B | -0.0050 ±0.0098, 771,093,424 B | -0.0050 ±0.0098, 613,477,520 B | +0.0000 ±0.0050 *(0 and 0)* | 3,012,218,756 B | +0.0000 ±0.0050, 2,389,680,208 B |
+| Qwen2.5-0.5B-Instruct | +0.0017 ±0.0127, 647,394,224 B | +0.0017 ±0.0127, 509,294,608 B | +0.0000 ±0.0050 *(0 and 0)* | 2,525,089,668 B | +0.0000 ±0.0050, 1,980,401,008 B |
+| LFM2.5-350M | +0.0000 ±0.0113, 431,804,336 B | +0.0000 ±0.0113, 363,825,584 B | +0.0000 ±0.0050 *(0 and 0)* | 1,688,784,772 B | +0.0000 ±0.0050, 1,420,268,232 B |
 
 At int8 the two layouts gave the same reply on every row of every model checked here, and fp32
 with one table cost 0.0000 on all of them. They differ in where they run fast: on the Xeon's CPU
@@ -2867,8 +2871,8 @@ LiteRT-LM 0.20.0.
 | candidate | runtime | exact match | tool name | cost against its reference |
 |---|---|---|---|---|
 | Float reference, tuned | transformers, cuda | 0.9359 ±0.0190 | 1.0000 | |
-| `dynamic_wi8_afp32` | CPU, 12 vCPU | 0.9375 ±0.0188 | 1.0000 | −0.0016 ±0.0031 *(unresolved, 1 discordant)* |
-| `dynamic_wi8_afp32` | GPU (A100, Vulkan) | 0.9344 ±0.0192 | 1.0000 | +0.0016 ±0.0031 *(unresolved, 1 discordant)* |
+| `dynamic_wi8_afp32` | CPU, 12 vCPU | 0.9375 ±0.0188 | 1.0000 | −0.0016 ±0.0047 *(unresolved, 1 discordant)* |
+| `dynamic_wi8_afp32` | GPU (A100, Vulkan) | 0.9344 ±0.0192 | 1.0000 | +0.0016 ±0.0047 *(unresolved, 1 discordant)* |
 | float32 `.litertlm` (`none`) | CPU, 64 vCPU | 0.9359 ±0.0190 | 1.0000 | 0.0000 *(no discordant row)* |
 | `dynamic_wi4b32_afp32`, rounded to nearest | CPU, 64 vCPU | 0.9250 ±0.0204 | 1.0000 | **+0.0109** ±0.0102 *(resolved, 11 discordant)* |
 | Float reference, untuned base | transformers, CPU | 0.9344 ±0.0192 | | |
@@ -2898,12 +2902,12 @@ reply; every tool name was right, and every loss is in the arguments, `show_map`
   0.20.0 wheel builds its tool-call grammar from a SentencePiece one only, so
   `verify` reported the mode as not measured on every run.
 - **The CPU and the GPU agree.** The int8 bundle on the A100 and on the CPU
-  differ on 2 of 640 rows (+0.0031 ±0.0043, unresolved). The tuned float
+  differ on 2 of 640 rows (+0.0031 ±0.0047, unresolved). The tuned float
   reference gave the same text on all 640 rows in all four runs, twice on cuda
   and twice on a CPU.
 - **The float32 bundle is the model; four bits rounded to nearest cost a resolved 0.0109.** The
   float32 twin gave the reference's verdict on all 640 rows. Against it, the
-  int8 bundle differs by −0.0016 ±0.0031 (1 row discordant) and the int4 one,
+  int8 bundle differs by −0.0016 ±0.0047 (1 row discordant) and the int4 one,
   rounded to nearest, by +0.0109 ±0.0102, resolved (11 rows), every loss again in
   the arguments. The float32 twin's verify took 4 h 23 min on a 64-vCPU CPU,
   reference included.
@@ -2942,7 +2946,7 @@ run per row, 2026-12-15.
 | candidate | bytes | exact match | tool name | cost against its reference |
 |---|---|---|---|---|
 | Float reference, tuned | | 0.9391 ±0.0185 | | |
-| `dynamic_wi8_afp32` | 5,071,853,520 | 0.9375 ±0.0188 | 1.0000 | +0.0016 ±0.0031 *(unresolved, 1 discordant)* |
+| `dynamic_wi8_afp32` | 5,071,853,520 | 0.9375 ±0.0188 | 1.0000 | +0.0016 ±0.0047 *(unresolved, 1 discordant)* |
 | `weight_only_wf16_afp32` | 10,072,430,720 | *not measured: no result inside the CPU budget* | | |
 | float32 `.litertlm` (`none`) | 20,134,074,464 | 0.9391 ±0.0185 | 1.0000 | 0.0000 *(no discordant row)* |
 | `dynamic_wi4b32_afp32`, GPTQ | 2,840,467,600 | 0.9297 ±0.0198 | 1.0000 | **+0.0094** ±0.0075 *(resolved, 6 discordant)* |
@@ -2975,7 +2979,7 @@ float reference by +0.0031 ±0.0061 *(4 discordant each; Gemma 4's reference ran
 **Bolt E4B**, `nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16` at `45cdd367`, the same way (258 modules,
 34,881,536 parameters, final loss 0.0067, 31 minutes on one A100; the same call ending), at int8
 only: a bundle of 8,187,140,048 bytes scored 0.9391 ±0.0185 against its float reference's 0.9375
-±0.0188, a cost of −0.0016 ±0.0031 *(unresolved, 1 discordant)*, with identical token ids on all
+±0.0188, a cost of −0.0016 ±0.0047 *(unresolved, 1 discordant)*, with identical token ids on all
 640 prompts, one call in every reply and every tool name right.
 
 ## LFM2 and LFM2.5 through the runtime's tool path
@@ -2996,7 +3000,7 @@ token ids on all 640 prompts in every run.
 | Float reference | 0.9125 ±0.0219 | | 0.9297 ±0.0198 | |
 | fp32 | 0.9125 | 0.0000 *(no discordant row)* | 0.9297 | 0.0000 *(no discordant row)* |
 | fp16 | 0.9125 | 0.0000 *(no discordant row)* | 0.9297 | 0.0000 *(no discordant row)* |
-| int8 | 0.9109 | +0.0016 ±0.0081 *(7 discordant)* | 0.9313 | −0.0016 ±0.0031 *(1 discordant)* |
+| int8 | 0.9109 | +0.0016 ±0.0081 *(7 discordant)* | 0.9313 | −0.0016 ±0.0047 *(1 discordant)* |
 | int4 (GPTQ) | 0.8469 | **+0.0656** ±0.0225 *(resolved, 54 discordant)* | 0.9234 | +0.0063 ±0.0087 *(8 discordant)* |
 
 The tool name was right on 0.9906 to 0.9938 of the 350M's rows and on every row of
@@ -3043,7 +3047,7 @@ run per row, 2026-12-14, LiteRT-LM 0.20.0.
 | `weight_only_wf16_afp32` | 0.9234 ±0.0206 | 0.9984 | 0.0000 *(no discordant row)* |
 | float32 `.litertlm` (`none`) | 0.9234 ±0.0206 | 0.9984 | 0.0000 *(no discordant row)* |
 | Qwen2.5-0.5B-Instruct float reference, tuned | 0.9281 ±0.0200 | 0.9984 | |
-| `dynamic_wi8_afp32` | 0.9297 ±0.0198 | 0.9984 | −0.0016 ±0.0031 *(unresolved, 1 discordant)* |
+| `dynamic_wi8_afp32` | 0.9297 ±0.0198 | 0.9984 | −0.0016 ±0.0047 *(unresolved, 1 discordant)* |
 | `dynamic_wi4b32_afp32` (GPTQ) | 0.9141 ±0.0217 | 0.9953 | **+0.0141** ±0.0140 *(resolved, 21 discordant)* |
 | `weight_only_wf16_afp32` | 0.9281 ±0.0200 | 0.9984 | 0.0000 *(no discordant row)* |
 | float32 `.litertlm` (`none`) | 0.9281 ±0.0200 | 0.9984 | 0.0000 *(no discordant row)* |
@@ -5531,8 +5535,8 @@ verified on the first 20 held-out rows, the reference on the same CPU:
 | 20 rows | float reference | candidate | same text | cost |
 |---|---|---|---|---|
 | fp32, Windows | 0.80 | 0.80 | 20/20 | 0.0000 |
-| int8, Windows | 0.80 | 0.75 | 18/20 | +0.0500 ±0.0980 *(unresolved, 1 discordant)* |
-| int8, Mac | 0.80 | 0.80 | 18/20 | 0.0000 ±0.1388 *(unresolved)* |
+| int8, Windows | 0.80 | 0.75 | 18/20 | +0.0500 ±0.1500 *(unresolved, 1 discordant)* |
+| int8, Mac | 0.80 | 0.80 | 18/20 | 0.0000 ±0.1500 *(unresolved)* |
 
 The int8 folder answered one row differently on Windows than on the Mac; 20 rows resolve
 nothing either way, and neither recipe was run over 600 rows there. The two machines'
@@ -5595,10 +5599,10 @@ it generated.
 
 | | float reference | webgpu-fp32 | webgpu-fp16 | webgpu-int8 | webgpu-int4 |
 |---|---|---|---|---|---|
-| gemma-3-270m-it, fine-tuned | **0.6700** | 0.6700, 0.0000 ±0.0000 | 0.6700, 0.0000 ±0.0092 | 0.6750, −0.0050 ±0.0118 | 0.3233, 0.3467 ±0.0489 *(resolved)* |
+| gemma-3-270m-it, fine-tuned | **0.6700** | 0.6700, 0.0000 ±0.0050 | 0.6700, 0.0000 ±0.0092 | 0.6750, −0.0050 ±0.0118 | 0.3233, 0.3467 ±0.0489 *(resolved)* |
 | same text as the reference | — | 600/600 | 589/600 | 582/600 | 241/600 |
 | folder bytes | — | 1,173,032,289 | 603,401,800 | 530,397,195 | 308,831,576 |
-| Qwen2.5-0.5B-Instruct, fine-tuned | **0.7333** | 0.7333, 0.0000 ±0.0000 | 0.7350, −0.0017 ±0.0086 | 0.7333, 0.0000 ±0.0080 | 0.7083, 0.0250 ±0.0209 *(resolved)* |
+| Qwen2.5-0.5B-Instruct, fine-tuned | **0.7333** | 0.7333, 0.0000 ±0.0050 | 0.7350, −0.0017 ±0.0086 | 0.7333, 0.0000 ±0.0080 | 0.7083, 0.0250 ±0.0209 *(resolved)* |
 | same text as the reference | — | 600/600 | 590/600 | 593/600 | 536/600 |
 | folder bytes | — | 1,996,093,848 | 1,003,833,913 | 685,424,398 | 371,737,041 |
 
@@ -5622,9 +5626,9 @@ MiB.
 
 | | float reference | cuda-fp16 | cuda-int8 | cuda-int4 | webgpu-fp32 | webgpu-fp16 | webgpu-int8 | webgpu-int4 | cpu-int4 |
 |---|---|---|---|---|---|---|---|---|---|
-| gemma-3-270m-it | **0.6700** | 0.6683, 0.0017 ±0.0033 | 0.6717, −0.0017 ±0.0108 | 0.3217, 0.3483 ±0.0490 *(resolved)* | 0.6700, 0.0000 ±0.0000 | 0.6650, 0.0050 ±0.0073 | 0.6717, −0.0017 ±0.0108 | 0.3167, 0.3533 ±0.0493 *(resolved)* | 0.3067, 0.3633 ±0.0489 *(resolved)* |
+| gemma-3-270m-it | **0.6700** | 0.6683, 0.0017 ±0.0050 | 0.6717, −0.0017 ±0.0108 | 0.3217, 0.3483 ±0.0490 *(resolved)* | 0.6700, 0.0000 ±0.0050 | 0.6650, 0.0050 ±0.0073 | 0.6717, −0.0017 ±0.0108 | 0.3167, 0.3533 ±0.0493 *(resolved)* | 0.3067, 0.3633 ±0.0489 *(resolved)* |
 | same text | — | 599/600 | 586/600 | 240/600 | 600/600 | 595/600 | 586/600 | 239/600 | 237/600 |
-| Qwen2.5-0.5B-Instruct | **0.7333** | 0.7350, −0.0017 ±0.0033 | 0.7333, 0.0000 ±0.0080 | 0.7117, 0.0217 ±0.0199 *(resolved)* | 0.7333, 0.0000 ±0.0000 | 0.7333, 0.0000 ±0.0080 | 0.7317, 0.0017 ±0.0086 | 0.7133, 0.0200 ±0.0207 *(unresolved)* | 0.7033, 0.0300 ±0.0207 *(resolved)* |
+| Qwen2.5-0.5B-Instruct | **0.7333** | 0.7350, −0.0017 ±0.0050 | 0.7333, 0.0000 ±0.0080 | 0.7117, 0.0217 ±0.0199 *(resolved)* | 0.7333, 0.0000 ±0.0050 | 0.7333, 0.0000 ±0.0080 | 0.7317, 0.0017 ±0.0086 | 0.7133, 0.0200 ±0.0207 *(unresolved)* | 0.7033, 0.0300 ±0.0207 *(resolved)* |
 | same text | — | 599/600 | 592/600 | 537/600 | 600/600 | 592/600 | 592/600 | 537/600 | 539/600 |
 
 Folder bytes as on the Mac, for the folders both built: gemma-3-270m-it cuda-fp16 603,402,428,
@@ -5637,8 +5641,8 @@ and verified with the reference on the CPU (`LITETUNE_DEVICE=cpu`) on Linux x86-
 
 | | float reference | cpu-fp32 | cpu-int8 |
 |---|---|---|---|
-| gemma-3-270m-it | **0.6700** | 0.6700, 0.0000 ±0.0000 (600/600 same text) | 0.6683, 0.0017 ±0.0142 (576/600) |
-| Qwen2.5-0.5B-Instruct | **0.7333** | 0.7333, 0.0000 ±0.0000 (600/600) | 0.7383, −0.0050 ±0.0098 (591/600) |
+| gemma-3-270m-it | **0.6700** | 0.6700, 0.0000 ±0.0050 (600/600 same text) | 0.6683, 0.0017 ±0.0142 (576/600) |
+| Qwen2.5-0.5B-Instruct | **0.7333** | 0.7333, 0.0000 ±0.0050 (600/600) | 0.7383, −0.0050 ±0.0098 (591/600) |
 
 **Across these runs.** fp32 gave the reference's text on every row wherever it was verified: the
 CPU on Linux, and WebGPU on the Mac and on the T4. fp16 and int8 cost nothing this sample resolves on any
@@ -5671,8 +5675,8 @@ bundle, so on the GPU the fp16 weights are computed with fp32 activations.
 | | bytes | CPU | GPU |
 |---|---|---|---|
 | float reference | — | **0.6700** | **0.6700** |
-| `none` (fp32) | 1,750,881,556 | 0.6700, 0.0000 ±0.0000 (600/600 same text) | 0.6700, 0.0000 ±0.0000 (600/600) |
-| `weight_only_wf16_afp32` (fp16) | 879,416,800 | 0.6683, 0.0017 ±0.0033 (599/600) | 0.6683, 0.0017 ±0.0033 (599/600) |
+| `none` (fp32) | 1,750,881,556 | 0.6700, 0.0000 ±0.0050 (600/600 same text) | 0.6700, 0.0000 ±0.0050 (600/600) |
+| `weight_only_wf16_afp32` (fp16) | 879,416,800 | 0.6683, 0.0017 ±0.0050 (599/600) | 0.6683, 0.0017 ±0.0050 (599/600) |
 | `dynamic_wi8_afp32` (int8) | 455,759,152 | not run | 0.6683, 0.0017 ±0.0150 (571/600) |
 
 fp32 is the float model on both backends; fp16 costs nothing this sample resolves, at half the
@@ -6068,7 +6072,7 @@ The tuned policy converted by `convert litertlm` (fp32 and int8, chained against
 |---|---|---|---|
 | Tuned float reference, torch on the CPU | 0.92 ±0.0532 | | |
 | fp32 | 0.94 ±0.0465 | −0.0200 ±0.0392 *(unresolved, 4 of 100 episodes discordant)* | 5.8e-7 / 4.4e-6 |
-| int8 (`dynamic_wi8_flat16_afp32`) | 0.94 ±0.0465 | −0.0200 ±0.0277 *(unresolved, 2)* | 8.1e-3 / 0.128 |
+| int8 (`dynamic_wi8_flat16_afp32`) | 0.94 ±0.0465 | −0.0200 ±0.0300 *(unresolved, 2)* | 8.1e-3 / 0.128 |
 
 The tuned float policy succeeded in 0.92 of its episodes, the untuned one in 0.93 under the same
 protocol above: the tune left task success where it was, within the interval.
