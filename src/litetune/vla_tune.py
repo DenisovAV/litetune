@@ -495,8 +495,9 @@ def train_argv(
 
     The script adds the revision once it has resolved the Hub's `main` to a commit, or, when it
     read the base from huggingface_hub's cache, gives the cached snapshot folder as
-    `--policy.path` instead (`base_argv`); a local policy directory has none. `--policy.input_features=null` and `output_features=null` are
-    what LeRobot's PEFT example passes (`peft_training.mdx:22-23`); `make_policy` then takes the
+    `--policy.path` instead (`base_argv`); a local policy directory has none.
+    `--policy.input_features=null` and `output_features=null` are what LeRobot's PEFT example
+    passes (`peft_training.mdx:22-23`); `make_policy` then takes the
     features from the dataset (`lerobot/policies/factory.py:338-341`), which is why no camera
     rename map is passed. That is read from the code, not established by a run. `--policy.device`
     is left out when the device probe could not answer; LeRobot then picks one itself.
