@@ -11,7 +11,31 @@ import 'package:jaspr/dom.dart';
 /// ships in two themes and a literal would have to be written twice. The
 /// variables are declared once in [rootStyles]; components reference them
 /// through the [Color] getters below and never spell a hex.
+///
+/// One exception to the monochrome, at the owner's request (2026-12-18): a
+/// model card's family label, one hue per family ([familyColors]), so a list
+/// of twenty cards can be scanned by family. Each hue clears WCAG AA (4.5:1)
+/// against both the page and the card surface (`test/families_test.dart`).
 abstract final class Brand {
+  /// The page background as a literal, for what cannot read a custom
+  /// property: the `theme-color` meta tag and `web/site.webmanifest`.
+  static const darkBackgroundHex = '#0B0B0A';
+
+  /// The card surface as a literal, for the contrast test.
+  static const surfaceHex = '#141413';
+
+  /// Each family label's hue, by the label's CSS name.
+  static const familyColors = {
+    'gemma': '#8AB4F8',
+    'qwen': '#C9A0FF',
+    'lfm': '#5BD6C3',
+    'nemotron': '#A6D96A',
+    'granite': '#F2A65A',
+    'minicpm': '#F59C92',
+    'smolvla': '#F2D366',
+    'groot': '#F0A3D6',
+  };
+
   // Colours, as references to the custom properties declared in [rootStyles].
   static const bg = Color('var(--lt-bg)');
   static const surface = Color('var(--lt-surface)');
@@ -45,9 +69,11 @@ abstract final class Brand {
   /// browser to paint form controls and scrollbars to match.
   static List<StyleRule> get rootStyles => [
     css(':root').styles(
-      raw: const {
-        '--lt-bg': '#0B0B0A',
-        '--lt-surface': '#141413',
+      raw: {
+        '--lt-bg': darkBackgroundHex,
+        '--lt-surface': surfaceHex,
+        for (final MapEntry(key: name, value: hex) in familyColors.entries)
+          '--lt-family-$name': hex,
         '--lt-ink': '#F5F5F3',
         '--lt-body': '#C9C6BF',
         '--lt-muted': '#9A968E',

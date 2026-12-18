@@ -41,6 +41,26 @@
         ]
       },
       {
+        "comment": "The icons and the manifest keep fixed names, which browsers and the manifest ask for by name, so they cannot be renamed on a change the way og-image-2.png was. A day, not a year: this rule comes after the immutable one for **/*.png and overrides its Cache-Control for these three files.",
+        "source": "/@(apple-touch-icon.png|favicon-48x48.png|site.webmanifest)",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "public, max-age=86400"
+          }
+        ]
+      },
+      {
+        "comment": "The manifest's own media type, which browsers expect for a web app manifest.",
+        "source": "/site.webmanifest",
+        "headers": [
+          {
+            "key": "Content-Type",
+            "value": "application/manifest+json"
+          }
+        ]
+      },
+      {
         "source": "**/*.@(js|html)",
         "headers": [
           {

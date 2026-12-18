@@ -6,6 +6,7 @@ import 'package:jaspr/jaspr.dart';
 import 'models/embedding_models.dart';
 import 'models/llm_models.dart';
 import 'models/measured_cards.dart';
+import 'theme/brand.dart';
 import 'models/model_page.dart';
 import 'models/models_page.dart';
 
@@ -334,6 +335,32 @@ List<Component> fontLinks() => [
   ),
 ];
 
+/// The site's icons, every page's head: the SVG, a 48x48 PNG for search
+/// results, Apple's 180x180 touch icon, and the manifest that lists them.
+/// The PNGs are drawn from the SVG by `tool/icons.py`; the manifest's colours
+/// are `Brand`'s dark background, as `theme-color` is.
+List<Component> iconLinks() => [
+  for (final attributes in kIconLinks)
+    Component.element(tag: 'link', attributes: attributes),
+];
+
+/// The attributes of each icon link, in the order the head carries them.
+const List<Map<String, String>> kIconLinks = [
+  {'rel': 'icon', 'type': 'image/svg+xml', 'href': '/favicon.svg'},
+  {
+    'rel': 'icon',
+    'type': 'image/png',
+    'sizes': '48x48',
+    'href': '/favicon-48x48.png',
+  },
+  {
+    'rel': 'apple-touch-icon',
+    'sizes': '180x180',
+    'href': '/apple-touch-icon.png',
+  },
+  {'rel': 'manifest', 'href': '/site.webmanifest'},
+];
+
 /// Builds the `<head>` tags for a page: canonical, robots, Open Graph,
 /// Twitter Card and JSON-LD.
 ///
@@ -363,18 +390,11 @@ List<Component> seoHead({
       tag: 'link',
       attributes: {'rel': 'canonical', 'href': url},
     ),
-    Component.element(
-      tag: 'link',
-      attributes: const {
-        'rel': 'icon',
-        'type': 'image/svg+xml',
-        'href': '/favicon.svg',
-      },
-    ),
+    ...iconLinks(),
     meta('robots', 'index, follow'),
     // Matches the dark default in brand.dart, so the browser chrome does not
     // flash white before the stylesheet lands.
-    meta('theme-color', '#0B0B0A'),
+    meta('theme-color', Brand.darkBackgroundHex),
     meta('og:type', 'website', property: true),
     meta('og:site_name', 'litetune', property: true),
     meta('og:locale', 'en_US', property: true),
