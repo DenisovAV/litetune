@@ -564,9 +564,9 @@ on the GPU and its first message failed.
   - the int8 `quantize_dynamic` wrote in 0.12.2 and earlier succeeded in 0.615. Convert those again.
 
   int8's weights are 0.64 GB against fp32's 1.63 GB. On ONNX Runtime's CPU provider with 4
-  threads, one action chunk takes a little longer than fp32: 2.97 s against 2.56 s on an x86 CPU,
-  and, for `lerobot/smolvla_libero` itself, 1.01 s against 0.80 s on an M5 Pro Mac. 0.12.3's int8,
-  with `MatMulNBits`' `accuracy_level` unset, took 4.01 s and 1.14 s; converted again, it is
+  threads, one action chunk takes a little longer than fp32: 2.972 s against 2.563 s on an x86 CPU,
+  and, for `lerobot/smolvla_libero` itself, 1.005 s against 0.803 s on an M5 Pro Mac. 0.12.3's int8,
+  with `MatMulNBits`' `accuracy_level` unset, took 4.009 s and 1.142 s; converted again, it is
   faster.
 
 ## GR00T N1.7

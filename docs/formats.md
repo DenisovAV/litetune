@@ -1220,10 +1220,10 @@ a `Gather` reads, and the vision patch embedding's `Conv`.
 What int8 buys is size; on a CPU it is close to fp32's speed, not faster. On a LoRA tune of
 `lerobot/smolvla_libero` its weights file is 0.64 GB against fp32's 1.63 GB. In LIBERO on the CPU
 it succeeded in 0.7825 of 400 episodes, with the float policy at 0.785, a cost that does not
-resolve. On ONNX Runtime's CPU provider with 4 threads one action chunk took 2.97 s against
-fp32's 2.56 s on an x86 CPU; for `lerobot/smolvla_libero` itself on an M5 Pro Mac, 1.01 s against
-0.80 s. The int8 of 0.12.3 had `accuracy_level` unset, which turns the weights back into float32
-inside every call: 4.01 s on the same x86 CPU, 1.14 s on the Mac. Converting such a file again
+resolve. On ONNX Runtime's CPU provider with 4 threads one action chunk took 2.972 s against
+fp32's 2.563 s on an x86 CPU; for `lerobot/smolvla_libero` itself on an M5 Pro Mac, 1.005 s against
+0.803 s. The int8 of 0.12.3 had `accuracy_level` unset, which turns the weights back into float32
+inside every call: 4.009 s on the same x86 CPU, 1.142 s on the Mac. Converting such a file again
 makes it faster.
 
 An app that runs `model.tflite`, or the ONNX folder's `model.onnx`, whose `convert.json` carries
