@@ -70,7 +70,8 @@
         ]
       },
       {
-        "source": "/models/embeddings",
+        "comment": "Every page below /models (the tabs and a page per model), for the same reason: each renders MEASUREMENTS.md, which changes with a release.",
+        "source": "/models/**",
         "headers": [
           {
             "key": "Cache-Control",
