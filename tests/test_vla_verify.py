@@ -37,6 +37,7 @@ from litetune.vla_verify import (
     REFUSED_EXIT,
     SEED_SOURCE,
     TASKS_PER_SUITE,
+    CameraNamesError,
     VlaVerifyRequest,
     camera_rename_map,
     episode_interval,
@@ -742,12 +743,32 @@ def test_libero_is_recognised_by_repo_or_by_features(
                 "observation.images.image2": "observation.images.camera2",
             },
         ),
+        (
+            ["observation.images.camera2", "observation.images.camera1"],
+            {
+                "observation.images.image": "observation.images.camera1",
+                "observation.images.image2": "observation.images.camera2",
+            },
+        ),
         (["observation.images.image", "observation.images.image2"], {}),
         (["observation.images.image2", "observation.images.image"], {}),
-        (["observation.images.top"], {"observation.images.image": "observation.images.top"}),
+        # IPEC-COMMUNITY's names, in the order a policy tuned on that data lists them and in the
+        # other: the agent view is `image` and the wrist `wrist_image` either way.
+        (
+            ["observation.images.wrist_image", "observation.images.image"],
+            {"observation.images.image2": "observation.images.wrist_image"},
+        ),
+        (
+            ["observation.images.image", "observation.images.wrist_image"],
+            {"observation.images.image2": "observation.images.wrist_image"},
+        ),
+        (
+            ["observation.images.wrist_image"],
+            {"observation.images.image2": "observation.images.wrist_image"},
+        ),
     ],
 )
-def test_the_rename_map_puts_libero_s_cameras_on_the_policy_s_in_order(
+def test_the_rename_map_puts_libero_s_cameras_on_the_policy_s_by_name(
     keys: list[str], expected: dict[str, str]
 ) -> None:
     assert camera_rename_map(keys) == expected
@@ -757,6 +778,59 @@ def test_the_rename_map_puts_libero_s_cameras_on_the_policy_s_in_order(
 def test_a_policy_libero_cannot_feed_has_no_rename_map(keys: Any) -> None:
     with pytest.raises(ValueError):
         camera_rename_map(keys)
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        ["observation.images.top"],
+        ["observation.images.top", "observation.images.wrist"],
+        ["observation.images.image", "observation.images.top"],
+        # Two keys LIBERO's one camera would feed.
+        ["observation.images.image2", "observation.images.wrist_image"],
+        ["observation.images.image", "observation.images.camera1"],
+    ],
+)
+def test_camera_names_that_do_not_say_which_is_which_are_refused_not_taken_in_order(
+    keys: list[str],
+) -> None:
+    with pytest.raises(CameraNamesError):
+        camera_rename_map(keys)
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        ["observation.images.wrist_image", "observation.images.image"],
+        ["observation.images.image", "observation.images.wrist_image"],
+    ],
+)
+def test_an_ipec_named_policy_is_fed_the_agent_view_and_the_wrist_by_name(
+    tmp_path: Path, keys: list[str]
+) -> None:
+    sim = FakeEnv("vla-sim", sim_handler(*_closed_loop(0)))
+    result = run_vla_verify(request(make_tree(tmp_path, camera_keys=keys), ok_offline(), sim))
+    assert result.status is Status.PASSED, result.manifest["closed_loop"]
+    rollouts = [s for s in sim.specs if s["mode"] == "rollouts"]
+    assert rollouts and all(
+        s["rename_map"] == {"observation.images.image2": "observation.images.wrist_image"}
+        for s in rollouts
+    )
+
+
+def test_a_policy_whose_cameras_cannot_be_matched_by_name_is_could_not_check(
+    tmp_path: Path,
+) -> None:
+    sim = FakeEnv("vla-sim", sim_handler(*_closed_loop(0)))
+    tree = make_tree(tmp_path, camera_keys=["observation.images.top", "observation.images.wrist"])
+    result = run_vla_verify(request(tree, ok_offline(), sim))
+    assert result.status is Status.FAILED_HARNESS
+    assert result.manifest["closed_loop"]["status"] == "could_not_check"
+    assert "observation.images.top" in result.manifest["closed_loop"]["reason"]
+    assert outcomes(result.manifest)[vla_verify.CAMERA_CHECK] == "could_not_check"
+    assert result.manifest["gates"][0]["outcome"] == "could_not_check"
+    assert any("observation.images.top" in t for t in result.manifest["limitations"])
+    assert sim.specs == []
 
 
 # ---------------------------------------------------------------------------

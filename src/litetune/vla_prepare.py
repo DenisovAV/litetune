@@ -21,7 +21,6 @@ import hashlib
 import json
 import logging
 import math
-import os
 import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -30,11 +29,11 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Final, TypeGuard
 
-from litetune import envs, owned
+from litetune import envs
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
-from litetune.owned import output_root
+from litetune.owned import NotOurs, OwnedFolder, RecordRefused, output_root
 from litetune.prepare import DEFAULT_HELDOUT_FRACTION, MIN_HELDOUT_EXAMPLES
 from litetune.vla_dataset import (
     DIGEST_SOURCE,
@@ -53,6 +52,10 @@ VLA_PREPARE_SCHEMA: Final = "litetune.vla-prepare/1"
 SPLIT_NAME: Final = "split.json"
 REPORT_NAME: Final = "prepare.json"
 SCRIPT_NAME: Final = "litetune_vla_metadata.py"
+# The record of what prepare wrote in --output-dir (`owned.OwnedFolder`), the marker text prepare
+# keeps (`prepare.OWNER_MARKER`): only the files it lists, unchanged, are this stage's to replace.
+OWNER_MARKER: Final = ".litetune-prepare-run"
+STAGE_FILES: Final = (SPLIT_NAME, REPORT_NAME)
 
 # The dataset format LeRobot 0.7.0 reads (`CODEBASE_VERSION`,
 # lerobot/datasets/dataset_metadata.py:64). Given no revision, LeRobot asks for the Hub ref of
@@ -68,6 +71,7 @@ DEFAULT_TIMEOUT_S: Final = 1800
 REQUEST_CHECK: Final = "vla prepare request"
 ENV_CHECK: Final = "vla prepare environment"
 METADATA_CHECK: Final = "vla dataset metadata"
+FEATURES_CHECK: Final = "vla dataset has what tune trains on"
 SPLIT_CHECK: Final = "vla episode split"
 OUTPUT_CHECK: Final = "vla split written"
 
@@ -297,6 +301,40 @@ def check_info(info: Any) -> dict[str, Any]:
     return info
 
 
+# What every policy `tune` trains needs in meta/info.json's features (lerobot 0.7.0, both read off
+# the dataset's features by `dataset_to_policy_features`, utils/feature_utils.py:158-176):
+# - `action`, the target. Without it lerobot-train starts and stops at the first batch
+#   (`pad_vector` of a None action, policies/common/vla_utils.py:126).
+# - a camera, a feature of dtype image or video. SmolVLA stops at the first batch ("All image
+#   features are missing from the batch", modeling_smolvla.py:394-396); GR00T refuses one with
+#   none ("requires at least one visual input feature", groot/configuration_groot.py:466-471).
+# How wide the state and action may be is the policy's (`max_state_dim`, `max_action_dim` in its
+# config.json: 32 for SmolVLA, configuration_smolvla.py:41-42, and 132 for GR00T N1.7,
+# groot/configuration_groot.py:256-259), so `tune` checks it against the base it trains.
+CAMERA_DTYPES: Final = ("image", "video")
+
+
+def features_problem(features: Mapping[str, Any]) -> str | None:
+    """Why no policy `tune` trains can learn from a dataset with these features, or None."""
+    if "action" not in features:
+        return (
+            "meta/info.json lists no `action` feature, so there is nothing for a policy to learn "
+            f"to produce (features: {', '.join(sorted(features))})"
+        )
+    cameras = [
+        key
+        for key, feature in features.items()
+        if isinstance(feature, Mapping) and feature.get("dtype") in CAMERA_DTYPES
+    ]
+    if not cameras:
+        return (
+            "meta/info.json lists no camera (no feature of dtype "
+            f"{' or '.join(CAMERA_DTYPES)}), and every policy tune trains reads at least one "
+            f"(features: {', '.join(sorted(features))})"
+        )
+    return None
+
+
 def _task_source(answer: Mapping[str, Any]) -> str:
     source = answer.get("task_source")
     if source not in TASK_SOURCES:
@@ -371,6 +409,8 @@ class VlaPrepareResult:
     report_path: Path | None = None
     versions: dict[str, Any] | None = None
     limitations: list[str] = field(default_factory=list)
+    # --output-dir as this run claimed it; None when it is not this stage's to write into.
+    folder: OwnedFolder | None = field(default=None, repr=False, compare=False)
 
     @property
     def outcome(self) -> Outcome:
@@ -419,39 +459,49 @@ def _stop(result: VlaPrepareResult, events: EventStream, check: Check) -> VlaPre
     return result
 
 
-def _output_refusal(request: VlaPrepareRequest) -> str | None:
-    """Why `prepare.json` or `split.json` in --output-dir cannot be written, or None: a link,
-    a folder, or a file at either name that is not an earlier one of this stage's (by its
-    schema). Nothing there is touched."""
-    for path, schema in (
-        (request.output_dir / REPORT_NAME, VLA_PREPARE_SCHEMA),
-        (request.split_path, SPLIT_SCHEMA),
-    ):
-        # Both sit directly in the output folder: a link at either name is refused here.
-        try:
-            owned.check_destination(path, owned.has_schema(schema))
-        except owned.NotOurs as exc:
-            return f"{exc}; move it away or pass another --output-dir"
-    return None
+def _install(folder: OwnedFolder, name: str, text: str) -> None:
+    """`text` as `name` in the claimed folder: staged in a file of this run's own, moved over
+    the earlier run's file only when the folder's record says that file is this stage's
+    (`OwnedFolder.install`, never through a link), and recorded."""
+    try:
+        (folder.stage() / name).write_text(text, encoding="utf-8")
+        folder.install([name])
+        folder.record_files(folder.actual())
+    finally:
+        _discard_staging(folder)
+
+
+def _discard_staging(folder: OwnedFolder) -> None:
+    """`folder.discard_staging()`, logged rather than raised, as text prepare does: a staging
+    folder left behind must not turn a file written and recorded into one reported unwritten."""
+    try:
+        folder.discard_staging()
+    except OSError:
+        logger.exception("could not remove the staging folder in %s", folder.root)
 
 
 def _write_report(result: VlaPrepareResult, events: EventStream) -> None:
-    """`prepare.json`, whatever the outcome, when the output folder can be made."""
-    path = result.request.output_dir / REPORT_NAME
-    try:
-        result.request.output_dir.mkdir(parents=True, exist_ok=True)
-        # Never through a link, and over an earlier report of this stage only.
-        owned.write_owned_file(
-            path, json.dumps(result.as_dict(), indent=2), owned.has_schema(VLA_PREPARE_SCHEMA)
-        )
-    except owned.NotOurs as exc:
-        events.note(f"{REPORT_NAME} was not written: {exc}")
+    """`prepare.json`, whatever the outcome, when the output folder is this stage's."""
+    folder = result.folder
+    if folder is None:
         return
-    except OSError:
+    path = folder.root / REPORT_NAME
+    try:
+        _install(folder, REPORT_NAME, json.dumps(result.as_dict(), indent=2))
+    except (OSError, RecordRefused, NotOurs):
         logger.exception("could not write %s", path)
         return
     result.report_path = path
     events.artifact(str(path), name=REPORT_NAME)
+
+
+def claim_output_dir(output_dir: Path) -> OwnedFolder:
+    """`output_dir` as this stage's folder, or `RecordRefused`/`NotOurs` saying whose it is: one
+    that holds anything and no record of an earlier prepare, or a split.json or prepare.json
+    that is not the file that run wrote (a link, a folder, a changed file)."""
+    folder = OwnedFolder.claim(output_dir, OWNER_MARKER, files=STAGE_FILES)
+    folder.refuse_foreign([*STAGE_FILES, *folder.previous])
+    return folder
 
 
 def _local_version_problem(local: Path) -> str | None:
@@ -476,15 +526,22 @@ def run_vla_prepare(
     events = events or EventStream(echo_json=False)
     events.stage_started("prepare-vla", data=request.data, seed=request.seed)
     result = VlaPrepareResult(request=request)
-    env = request.env
+    try:
+        folder = claim_output_dir(request.output_dir)
+    except (RecordRefused, NotOurs, OSError) as exc:
+        # Not this stage's folder: nothing is written there, the report included.
+        return _stop(result, events, Check.unchecked(REQUEST_CHECK, f"--output-dir: {exc}"))
+    result.folder = folder
+    try:
+        return _run(request, events, result)
+    finally:
+        _discard_staging(folder)
 
-    refused_output = _output_refusal(request)
-    if refused_output is not None:
-        # Before anything is written, its report included: the folder is not this stage's to
-        # write into, as `prepare` refuses one (`claim_output_dir`).
-        _add(result, events, Check.unchecked(OUTPUT_CHECK, refused_output))
-        events.stage_finished(result.outcome.value, heldout=0)
-        return result
+
+def _run(
+    request: VlaPrepareRequest, events: EventStream, result: VlaPrepareResult
+) -> VlaPrepareResult:
+    env = request.env
     if not looks_like_lerobot_dataset(request.data):
         return _stop(
             result,
@@ -500,6 +557,13 @@ def run_vla_prepare(
         problem = _local_version_problem(local)
         if problem:
             return _stop(result, events, Check.unchecked(REQUEST_CHECK, problem))
+        # Read again here; `_local_version_problem` has just read it as a JSON object.
+        info = json.loads((local / "meta" / "info.json").read_text(encoding="utf-8"))
+        problem = features_problem(info["features"])
+        if problem:
+            # Failed, as text prepare's data that cannot be trained on is: the dataset was read,
+            # and what it holds is the answer.
+            return _stop(result, events, Check.failed(FEATURES_CHECK, problem))
     if not env.ready:
         refused = env.refusal()
         if refused:
@@ -536,6 +600,9 @@ def run_vla_prepare(
             raise VlaError(problem)
     except VlaError as exc:
         return _stop(result, events, Check.unchecked(METADATA_CHECK, str(exc)))
+    problem = features_problem(dataset["features"])
+    if problem:
+        return _stop(result, events, Check.failed(FEATURES_CHECK, problem))
     result.dataset = dataset
     where = (
         f"{dataset['repo_id']} at {dataset['revision']} ({dataset['revision_ref']})"
@@ -620,25 +687,14 @@ def run_vla_prepare(
 
 
 def _write_split(result: VlaPrepareResult, events: EventStream, record: Mapping[str, Any]) -> None:
-    """Write `split.json` whole or not at all, and read it back as `tune` will."""
+    """Write `split.json` whole or not at all (`_install`), and read it back as `tune` will."""
     path = result.request.split_path
     text = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
+    if result.folder is None:
+        raise RuntimeError("the split is written only into a folder this run claimed")
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # Over an earlier split of this stage only, and never a link at its name.
-        owned.check_destination(path, owned.has_schema(SPLIT_SCHEMA))
-        fd, staged = tempfile.mkstemp(prefix=".split-", suffix=".json", dir=path.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(text)
-            os.replace(staged, path)
-        except BaseException:
-            Path(staged).unlink(missing_ok=True)
-            raise
-    except owned.NotOurs as exc:
-        _add(result, events, Check.unchecked(OUTPUT_CHECK, f"{exc}; move it away"))
-        return
-    except OSError as exc:
+        _install(result.folder, SPLIT_NAME, text)
+    except (OSError, RecordRefused, NotOurs) as exc:
         logger.exception("could not write %s", path)
         _add(result, events, Check.unchecked(OUTPUT_CHECK, f"{path} could not be written: {exc}"))
         return
@@ -763,6 +819,8 @@ def summarise(result: VlaPrepareResult) -> list[str]:
         lines.append(f"  {result.split_path}")
     else:
         lines.append("  no split was written")
+    if result.folder is not None and result.report_path is None:
+        lines.append(f"  {REPORT_NAME} could not be written into {result.folder.root}")
     for check in result.checks.checks:
         if check.outcome is not Outcome.PASSED:
             lines.append(f"  {check.outcome.value}: {check.name} — {check.detail}")

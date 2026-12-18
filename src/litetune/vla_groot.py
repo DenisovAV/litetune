@@ -1461,32 +1461,6 @@ def _mapping_of(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
-# LeRobot's LIBERO environment names its two cameras (lerobot 0.7.0
-# `sim/integrations/libero.py:194-195`): agentview_image as image, the wrist camera as image2.
-LIBERO_CAMERAS: Final = ("observation.images.image", "observation.images.image2")
-
-
-def libero_rename_map(camera_keys: Any) -> dict[str, str]:
-    """LIBERO's cameras onto a GR00T policy's, for lerobot-eval's --rename_map: a policy key that
-    is LIBERO's keeps it, and LIBERO's other cameras take the policy's other keys in order. The
-    LIBERO checkpoint's keys are image and wrist_image (its config.json lists wrist_image first),
-    so its map is image2 -> wrist_image. `ValueError` for no cameras or more than LIBERO has."""
-    if (
-        not isinstance(camera_keys, list)
-        or not camera_keys
-        or not all(isinstance(k, str) for k in camera_keys)
-    ):
-        raise ValueError("the export's interface lists no camera keys")
-    if len(camera_keys) > len(LIBERO_CAMERAS):
-        raise ValueError(
-            f"the policy takes {len(camera_keys)} cameras ({', '.join(camera_keys)}); LIBERO "
-            f"gives {len(LIBERO_CAMERAS)}"
-        )
-    free_libero = [c for c in LIBERO_CAMERAS if c not in camera_keys]
-    free_policy = [k for k in camera_keys if k not in LIBERO_CAMERAS]
-    return dict(zip(free_libero, free_policy, strict=False))
-
-
 __all__ = [
     "DEFAULT_TIMEOUT_S",
     "GRAPHS",
@@ -1501,7 +1475,6 @@ __all__ = [
     "interface_block",
     "groot_graphs",
     "is_groot_policy",
-    "libero_rename_map",
     "run_groot_litert_export",
     "summarise",
 ]

@@ -56,3 +56,42 @@ def write_processors(policy_dir: Path) -> list[str]:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
     return sorted(PROCESSOR_FILES)
+
+
+SNAPSHOT_REVISION = "5e8d12a6e2975b0e5e5fce7c8caf47c371d257b6"
+
+
+def hub_snapshot(cache: Path, files: dict[str, bytes], repo: str = "lerobot/smolvla_base") -> Path:
+    """`files` laid out as huggingface_hub's cache holds a model: each file's bytes once in
+    `models--<org>--<name>/blobs/<sha256>`, and the snapshot folder
+    `models--<org>--<name>/snapshots/<revision>` holding each as a relative link to its blob.
+    Returns the snapshot folder."""
+    import hashlib
+    import os
+
+    repo_dir = cache / ("models--" + repo.replace("/", "--"))
+    snapshot = repo_dir / "snapshots" / SNAPSHOT_REVISION
+    (repo_dir / "blobs").mkdir(parents=True, exist_ok=True)
+    for name, data in files.items():
+        blob = repo_dir / "blobs" / hashlib.sha256(data).hexdigest()
+        blob.write_bytes(data)
+        link = snapshot / name
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(os.path.relpath(blob, link.parent))
+    return snapshot
+
+
+def shared_blob_snapshot(cache: Path, files: dict[str, bytes]) -> Path:
+    """`hub_snapshot`, with each blob moved on into huggingface_hub 2.6.0's cache-wide store
+    (`<cache>/blobs/<2 hex>/<hash>`, utils/_shared_blobs.py:14-19), the repo's `blobs/<etag>`
+    left as a relative link to it, as that version stores a Xet file."""
+    import os
+
+    snapshot = hub_snapshot(cache, files)
+    repo_blobs = snapshot.parent.parent / "blobs"
+    for blob in list(repo_blobs.iterdir()):
+        shared = cache / "blobs" / blob.name[:2] / blob.name
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        blob.rename(shared)
+        blob.symlink_to(os.path.relpath(shared, blob.parent))
+    return snapshot

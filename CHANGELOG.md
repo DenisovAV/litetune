@@ -6,7 +6,7 @@ Newest first. Full notes for each release are on
 ## Unreleased
 - `prepare` keeps a prompt given two different answers, each prompt's rows on one side, and lists the conflicts in the report and the summary with a limitation, where it used to fail the stage (#TBD).
 - Every stage takes an `--output-dir` that is a link by resolving it once and working under the folder it points at, and refuses a link below it, where `prepare` refused a linked root and `convert onnx` followed links unchecked (#TBD).
-- `prepare` of a LeRobot dataset refuses, before writing anything, an `--output-dir` whose `prepare.json` or `split.json` is not an earlier one of its own or is a link, and `convert` of an EmbeddingGemma 2 checkpoint does the same for its `convert.json` (#TBD).
+- `convert` of an EmbeddingGemma 2 checkpoint refuses, before writing anything, an `--output-dir` whose `convert.json` is not an earlier one of its own or is a link (#TBD).
 - `convert litertlm --lora-slots`, `convert --for-base` and `bundle --lora-file` replace a base, an adapter or its `.json` only where the output folder's record lists it as theirs, and keep anything else at those names; GPTQ's work and reports go to a new folder of each run's own under `_litetune-int4-gptq` (#TBD).
 - `convert litertlm` refuses a `--base-model` whose family a checkpoint's own `config.json` cannot be (a `gemma3_text` checkpoint is Gemma 3 or FunctionGemma, at its size; a local base is compared by its own `config.json` or record, never its folder's name), and `verify` takes convert's recorded identity only on the same terms (#TBD).
 - `verify` says in a limitation why the identity convert was given could not identify a `gemma3_text` reference (#TBD).
@@ -31,6 +31,14 @@ Newest first. Full notes for each release are on
 - `verify` and its summary print a decision's threshold with the digits that tell it from 1 (#TBD).
 - `prepare` for EmbeddingGemma 2 says when its held-out split is too small for `verify`'s default conversion-cost gate to pass a file that costs nothing, and that gate, inconclusive, names the rows it needs (#TBD).
 - A decision or structured-output bundle's `contract.json` explains its prompt mode without tool declarations (#TBD).
+- Run `verify` again for a SmolVLA policy whose camera keys are IPEC-COMMUNITY's (`wrist_image` before `image`): its closed loop fed the wrist camera as the agent view; LIBERO's cameras now go to the policy's by name, and names that say neither are could not check (#TBD).
+- `convert onnx` and `convert litertlm` publish a robot policy tuned from a local base, every GR00T tune output among them: `convert.json` names the base by its Hub id, cache snapshot repo id and revision, or folder name, never its path (#TBD).
+- `convert` takes a robot policy in a snapshot of this machine's Hugging Face cache, as `tune` does, and a refused request no longer reads "not a VLA policy" (#TBD).
+- `convert onnx` int4 of a robot policy is rounded to nearest with the reason, marked `!`, when its GPTQ calibration cannot run or raises, as `convert litertlm` does, and a stopped phase's reason keeps the error itself (#TBD).
+- `prepare` of a robot dataset with no `action` feature or no camera fails with the reason, and `tune` fails before training on a state or action wider than the base policy takes (#TBD).
+- `prepare` of a robot dataset writes only into a new or empty `--output-dir` or one it recorded in `.litetune-prepare-run`, never through a link, and `split.json` takes the folder's normal file mode; a folder an earlier version prepared is refused, so name a new one (#TBD).
+- `tune` of a robot policy from a Hub id reads the base from the cached snapshot with `HF_HUB_OFFLINE` set or the Hub unreachable, and records that snapshot's commit (#TBD).
+- `tune` of a robot policy records no `scheduler_decay_lr` for GR00T, which is not given one, and says "training completed" only on a run that trained (#TBD).
 
 ## 0.12.3 — 2026-12-17
 - Convert again any SmolVLA ONNX `int8` made by 0.12.2 or earlier: `convert onnx` int8 now quantizes every weight-reading MatMul (weight-only 8-bit `MatMulNBits` after folding the exporter's transposes), where it used to quantize only the language model's layers (#204).

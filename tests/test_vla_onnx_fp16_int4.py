@@ -632,3 +632,92 @@ def test_the_int4_audit_finds_a_matmul_still_fed_a_constant_its_sites_do_not_kno
     dst.parent.mkdir()
     s["save_external"](onnx, model, dst)
     assert s["float_weights"](src, dst, "int4")["float_weights"] == ["hidden"]
+
+
+# A GPTQ step that cannot run, or starts and raises, leaves int4 rounded and says why, as
+# convert litertlm's int4_by_gptq does (docs/formats.md, "int4 by GPTQ for a VLA policy").
+
+
+def _one_layer(s: dict[str, Any], np: Any) -> tuple[Any, Any]:
+    from types import SimpleNamespace
+
+    w = np.random.default_rng(0).standard_normal((8, 64)).astype(np.float32)
+    s["weight_sites"] = lambda model: [(None, "m.a.weight", "nk", None)]
+    s["layer_of"] = lambda np_, torch, policy, model, layouts: {"m.a.weight": ("a", w)}
+    policy = SimpleNamespace(model=SimpleNamespace(named_modules=lambda: [("a", object())]))
+    return w, policy
+
+
+DATASET_PROBLEM = (
+    "LeRobot loads the dataset from /data/custom-cal, and its info_sha256 (meta/info.json) is "
+    + "4b1e" * 16
+    + " where the split has "
+    + "03ae" * 16
+)
+
+
+def test_a_calibration_step_that_raises_leaves_int4_rounded_with_its_reason(core):
+    import numpy as np
+
+    s, gptq_core = core
+    w, policy = _one_layer(s, np)
+
+    def broken(torch, policy, cal):
+        raise ValueError(DATASET_PROBLEM)
+
+    s["calibration_batches"] = broken
+    spec = {"calibration": {"min_frames": 1, "seed": 0}}
+    grid, record = s["int4_weights"](spec, None, np, policy, None)
+    assert record["method"] == "round_to_nearest"
+    assert record["reason"] == f"the GPTQ step failed: ValueError: {DATASET_PROBLEM}"[:900]
+    q, scales, k = grid["m.a.weight"]
+    rq, rs, _ = s["on_grid"](np, gptq_core, w, None)
+    assert k == 64 and (q == rq).all() and (scales == rs).all()
+
+
+def test_gptq_that_raises_part_way_leaves_every_weight_rounded_with_its_reason(core):
+    import numpy as np
+
+    s, gptq_core = core
+    w, policy = _one_layer(s, np)
+    s["calibration_batches"] = lambda torch, policy, cal: ([0], list(range(10)), [])
+    s["input_hessians"] = lambda torch, np_, policy, targets, batches, seed: (
+        {"a": np.eye(64)},
+        10,
+        {"a": 10},
+    )
+    rounding = s["on_grid"]
+
+    def on_grid(np_, core_, w_, h):
+        if h is not None:
+            raise np.linalg.LinAlgError("Matrix is not positive definite")
+        return rounding(np_, core_, w_, h)
+
+    s["on_grid"] = on_grid
+    spec = {"calibration": {"min_frames": 1, "seed": 0}}
+    grid, record = s["int4_weights"](spec, None, np, policy, None)
+    assert record["method"] == "round_to_nearest"
+    assert record["reason"] == (
+        "the GPTQ step failed: LinAlgError: Matrix is not positive definite"
+    )
+    assert set(grid) == {"m.a.weight"}
+
+
+def test_a_long_reason_keeps_the_error_and_the_frame_that_raised_it():
+    from litetune.vla_convert import _phase_check
+
+    reason = f"ValueError: {DATASET_PROBLEM}\n" + "  File x.py, line 1\n" * 200 + "  raise X"
+    check = _phase_check("vla onnx build int4", {"phase": "quantize", "reason": reason}, "int4")
+    assert f"ValueError: {DATASET_PROBLEM}" in check.detail
+    assert check.detail.endswith("raise X")
+
+
+def test_a_rounded_int4_whose_reason_names_a_local_path_is_published_without_it(run, tmp_path):
+    model = _tune_output(tmp_path)
+    reason = f"the GPTQ step failed: ValueError: LeRobot loads the dataset from {model}"
+    _answering(run, _int4_record(method="round_to_nearest", reason=reason))
+    result = run_vla_onnx_export(_request(model, tmp_path, recipes=("int4",)))
+    assert result.outcome is Outcome.PASSED, _checks(result)
+    assert _published(tmp_path) == ["int4"]
+    text = (tmp_path / "out" / "int4" / REPORT_NAME).read_text(encoding="utf-8")
+    assert str(model) not in text

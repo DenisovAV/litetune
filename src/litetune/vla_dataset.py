@@ -299,7 +299,15 @@ def groot_graph_files(record: dict[str, Any]) -> list[str]:
 # absolute, or with a `..` component; and further, since a bare policy directory can come from the
 # Hub: any `:` (a Windows drive, `C:tok`, which is neither absolute nor `..`), and any listed file
 # that is, or is reached through, a symbolic link, or that resolves outside the policy, so that
-# nothing outside the policy directory is hashed or copied as part of it. Refusing every `:` is
+# nothing outside the policy directory is hashed or copied as part of it. One exception: a policy
+# directory that is a snapshot in this machine's Hugging Face Hub cache,
+# `<cache>/models--<org>--<name>/snapshots/<40-hex commit>` with `<cache>` the folder
+# huggingface_hub uses (`hub_cache_root`, read as huggingface_hub 2.6.0's `constants.py:159-183`
+# reads it), holds each file as a link into
+# that repo's `blobs/`, and huggingface_hub 2.6.0 links a Xet-stored blob there on into the
+# cache-wide store `<cache>/blobs/<2 hex>/<hash>` (`utils/_shared_blobs.py:14-19`). There a link is
+# taken when its own target is a regular file in the same repo's `blobs/`, or a link there to a
+# regular file in that store; any other link is refused as before. Refusing every `:` is
 # deliberate: such a name cannot be written on Windows at all, so a policy carrying one is not
 # portable, and the cost is a named refusal, never a file taken that should not be.
 # A config is a pipeline config as LeRobot's `_is_processor_config` (`:1572-1590`) has it: an
@@ -326,27 +334,98 @@ def _processor_relative(value: Any, where: str) -> PurePosixPath:
     return PurePosixPath(windows.as_posix())
 
 
+def hub_cache_root() -> Path:
+    """The folder huggingface_hub keeps its Hub cache in, read from the environment as
+    huggingface_hub 2.6.0 reads it (`constants.py:159-183`: HF_HUB_CACHE, else
+    HUGGINGFACE_HUB_CACHE, else HF_HOME/hub, HF_HOME defaulting to $XDG_CACHE_HOME/huggingface or
+    ~/.cache/huggingface). This process does not import huggingface_hub."""
+    home = os.path.expandvars(
+        os.path.expanduser(
+            os.getenv(
+                "HF_HOME",
+                os.path.join(
+                    os.getenv("XDG_CACHE_HOME", os.path.join(os.path.expanduser("~"), ".cache")),
+                    "huggingface",
+                ),
+            )
+        )
+    )
+    legacy = os.getenv("HUGGINGFACE_HUB_CACHE", os.path.join(home, "hub"))
+    return Path(os.path.expandvars(os.path.expanduser(os.getenv("HF_HUB_CACHE", legacy))))
+
+
+def _commit(name: str) -> bool:
+    return len(name) == 40 and all(c in "0123456789abcdef" for c in name)
+
+
+def hub_cache_repo(policy_dir: Path) -> Path | None:
+    """The `models--<org>--<name>` folder, resolved, when `policy_dir` is a snapshot in this
+    machine's Hub cache (`<hub_cache_root>/models--<org>--<name>/snapshots/<40-hex commit>`);
+    else None."""
+    real = policy_dir.resolve()
+    repo = real.parent.parent
+    if (
+        _commit(real.name)
+        and real.parent.name == "snapshots"
+        and repo.name.startswith("models--")
+        and repo.parent == hub_cache_root().resolve()
+    ):
+        return repo
+    return None
+
+
+def _hop(link: Path) -> Path:
+    """Where the link `link` points, one step, as an absolute normalised path."""
+    return Path(os.path.normpath(link.parent.resolve() / os.readlink(link)))
+
+
+def _cache_link(repo: Path | None, path: Path) -> bool:
+    """Whether `path` is a link a Hub cache snapshot of `repo` holds: its target a regular file in
+    `repo/blobs/`, or a link there to a regular file in the cache-wide store
+    `<cache>/blobs/<2 hex>/<hash>`."""
+    if repo is None or not path.is_symlink():
+        return False
+    blob = _hop(path)
+    if blob.parent != repo / "blobs":
+        return False
+    if blob.is_symlink():
+        shared = _hop(blob)
+        return (
+            shared.parent.parent == repo.parent / "blobs"
+            and shared.parent.name == shared.name[:2]
+            and not shared.is_symlink()
+            and shared.is_file()
+        )
+    return blob.is_file()
+
+
 def _inside(policy_dir: Path, relative: PurePosixPath, where: str) -> Path:
     """`policy_dir / relative`, refused when a component below `policy_dir` is a symbolic link
-    or the path resolves outside it."""
+    or the path resolves outside it. In a Hub cache snapshot (`hub_cache_repo`) a link into its
+    repo's blobs is taken (`_cache_link`)."""
+    cache = hub_cache_repo(policy_dir)
     current = policy_dir
     for part in relative.parts:
         current = current / part
-        if current.is_symlink():
+        if current.is_symlink() and not _cache_link(cache, current):
             raise VlaError(f"{where}: {relative} is or passes through a symbolic link; {_OUTSIDE}")
+    if _cache_link(cache, current):
+        return current
     if current.exists() and not current.resolve().is_relative_to(policy_dir.resolve()):
         raise VlaError(f"{where}: {relative} resolves outside the policy; {_OUTSIDE}")
     return current
 
 
 def _directory_files(policy_dir: Path, target: Path, where: str) -> list[str]:
-    """Every file under the artifact directory `target`; any link or non-regular entry refused."""
+    """Every file under the artifact directory `target`; any link (but a Hub cache snapshot's
+    file links, as `_inside` takes them) or non-regular entry refused."""
+    cache = hub_cache_repo(policy_dir)
     files: list[str] = []
     for dirpath, dirnames, filenames in os.walk(target):
         for name in (*dirnames, *filenames):
             entry = Path(dirpath) / name
             shown = entry.relative_to(policy_dir).as_posix()
-            if entry.is_symlink():
+            if entry.is_symlink() and not _cache_link(cache, entry):
                 raise VlaError(f"{where}: {shown} is a symbolic link; {_OUTSIDE}")
             if name in filenames and not entry.is_file():
                 raise VlaError(f"{where}: {shown} is not a regular file; {_OUTSIDE}")
@@ -428,26 +507,88 @@ def _processor_relative(value, where):
     return _ProcessorPosix(windows.as_posix())
 
 
+def _hub_cache_root():
+    expand = _processor_os.path
+    home = expand.expandvars(
+        expand.expanduser(
+            _processor_os.getenv(
+                "HF_HOME",
+                expand.join(
+                    _processor_os.getenv(
+                        "XDG_CACHE_HOME", expand.join(expand.expanduser("~"), ".cache")
+                    ),
+                    "huggingface",
+                ),
+            )
+        )
+    )
+    legacy = _processor_os.getenv("HUGGINGFACE_HUB_CACHE", expand.join(home, "hub"))
+    return _ProcessorPath(
+        expand.expandvars(expand.expanduser(_processor_os.getenv("HF_HUB_CACHE", legacy)))
+    )
+
+
+def _hub_cache_repo(policy_dir):
+    real = policy_dir.resolve()
+    repo = real.parent.parent
+    if (
+        len(real.name) == 40
+        and all(c in "0123456789abcdef" for c in real.name)
+        and real.parent.name == "snapshots"
+        and repo.name.startswith("models--")
+        and repo.parent == _hub_cache_root().resolve()
+    ):
+        return repo
+    return None
+
+
+def _hop(link):
+    return _ProcessorPath(
+        _processor_os.path.normpath(link.parent.resolve() / _processor_os.readlink(link))
+    )
+
+
+def _cache_link(repo, path):
+    if repo is None or not path.is_symlink():
+        return False
+    blob = _hop(path)
+    if blob.parent != repo / "blobs":
+        return False
+    if blob.is_symlink():
+        shared = _hop(blob)
+        return (
+            shared.parent.parent == repo.parent / "blobs"
+            and shared.parent.name == shared.name[:2]
+            and not shared.is_symlink()
+            and shared.is_file()
+        )
+    return blob.is_file()
+
+
 def _inside(policy_dir, relative, where):
+    cache = _hub_cache_repo(policy_dir)
     current = policy_dir
     for part in relative.parts:
         current = current / part
-        if current.is_symlink():
+        if current.is_symlink() and not _cache_link(cache, current):
             raise ValueError(
                 f"{where}: {relative} is or passes through a symbolic link; {_OUTSIDE}"
             )
+    if _cache_link(cache, current):
+        return current
     if current.exists() and not current.resolve().is_relative_to(policy_dir.resolve()):
         raise ValueError(f"{where}: {relative} resolves outside the policy; {_OUTSIDE}")
     return current
 
 
 def _directory_files(policy_dir, target, where):
+    cache = _hub_cache_repo(policy_dir)
     files = []
     for dirpath, dirnames, filenames in _processor_os.walk(target):
         for name in (*dirnames, *filenames):
             entry = _ProcessorPath(dirpath) / name
             shown = entry.relative_to(policy_dir).as_posix()
-            if entry.is_symlink():
+            if entry.is_symlink() and not _cache_link(cache, entry):
                 raise ValueError(f"{where}: {shown} is a symbolic link; {_OUTSIDE}")
             if name in filenames and not entry.is_file():
                 raise ValueError(f"{where}: {shown} is not a regular file; {_OUTSIDE}")

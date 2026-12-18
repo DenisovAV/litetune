@@ -1091,3 +1091,47 @@ def test_a_transpose_of_an_initializer_left_unquantized_fails_the_audit(tmp_path
     audit = ns["audit"](src, dst, "int8", "llm")
     assert "wt_t" in audit["float_weights"]
     assert audit_verdict("int8", "llm", audit).outcome is Outcome.FAILED
+
+
+@pytest.mark.parametrize(
+    ("base", "name", "revision"),
+    [
+        ("/litetune-test-home/models/gr00t17-libero", "gr00t17-libero", None),
+        (
+            "/litetune-test-home/.cache/huggingface/hub/models--nvidia--GR00T-N1.7-3B/snapshots/"
+            + "a" * 40,
+            "nvidia/GR00T-N1.7-3B",
+            "a" * 40,
+        ),
+    ],
+)
+def test_a_tune_output_whose_base_was_a_local_directory_is_published(
+    tmp_path, onnx_run, capsys, monkeypatch, base, name, revision
+):
+    # Every GR00T tune output: tune trains GR00T from a local directory, and records it as given.
+    monkeypatch.setenv("HOME", "/litetune-test-home")
+    tuned = tmp_path / "tuned"
+    policy_dir(tuned / "policy")
+    (tuned / "litetune.json").write_text(
+        json.dumps({"direction": "vla", "policy": "groot", "base_model": base}), encoding="utf-8"
+    )
+    code = cli.main(
+        [
+            "convert",
+            "onnx",
+            "--model",
+            str(tuned),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--recipe",
+            "fp32",
+            "--json",
+        ]  # fmt: skip
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert code == 0, report
+    text = (tmp_path / "out" / "fp32" / CONVERT_RECORD_NAME).read_text(encoding="utf-8")
+    record = json.loads(text)
+    assert record["source"]["base_model"] == name
+    assert record["source"]["base_revision"] == revision
+    assert "/litetune-test-home" not in text

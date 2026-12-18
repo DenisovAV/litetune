@@ -77,12 +77,13 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import subprocess
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Final, NoReturn, TypeGuard
 
 from litetune import envs, int4_gptq
@@ -517,19 +518,49 @@ def resolve_policy(
     return PolicySource(model, policy_dir, record, config, tuple(files)), None
 
 
+# A snapshot folder of the Hugging Face Hub cache, `<cache>/models--<org>--<name>/snapshots/<rev>`
+# (`huggingface_hub`'s layout: the repo id with each `/` written `--`).
+_HUB_CACHE_DIR = re.compile(r"models--(?P<repo>[A-Za-z0-9][\w.-]*?(?:--[\w.-]+)?)")
+_WINDOWS_PATH = re.compile(r"^[A-Za-z]:|\\")
+
+
+def shareable_base(name: Any) -> tuple[str | None, str | None]:
+    """`(name, revision)` of a policy or base as a published report may carry them: a Hub id as
+    it is, with no revision; a Hub cache snapshot folder as its repo id and the snapshot's
+    revision; any other local path by its last component (`shareable_name`), with no revision.
+    A tune output records its base as given (`vla_tune`'s `base_model`), and every GR00T base is
+    a local directory, so a report that copied it would name a path on the tuning machine."""
+    if not isinstance(name, str) or not name:
+        return None, None
+    # A base tuned on Windows and converted elsewhere: read as a Windows path wherever this runs.
+    path = PureWindowsPath(name) if _WINDOWS_PATH.search(name) else PurePath(name)
+    parts = path.parts
+    if len(parts) >= 3 and parts[-2] == "snapshots":
+        found = _HUB_CACHE_DIR.fullmatch(parts[-3])
+        if found is not None:
+            return found["repo"].replace("--", "/"), parts[-1]
+    if isinstance(path, PureWindowsPath):
+        return path.name or name, None
+    return shareable_name(name), None
+
+
 def _source_block(source: PolicySource) -> dict[str, Any]:
     """What the folder came from, by name and digest; no local path (the folder is shared)."""
 
     def digest(path: Path) -> str | None:
         return digest_and_search(path, ())[0].sha256 if path.is_file() else None
 
+    record = source.record or {}
+    base, snapshot = shareable_base(record.get("base_model"))
+    recorded = record.get("base_revision")
     return {
-        "model": shareable_name(str(source.root)),
+        "model": shareable_base(str(source.root.absolute()))[0],
         "kind": "tune output" if source.record is not None else "LeRobot policy directory",
         "litetune_json_sha256": digest(source.root / RECORD_NAME),
         "policy_config_sha256": digest(source.policy_dir / "config.json"),
         "policy_weights_sha256": digest(source.policy_dir / "model.safetensors"),
-        "base_model": (source.record or {}).get("base_model"),
+        "base_model": base,
+        "base_revision": recorded if isinstance(recorded, str) else snapshot,
     }
 
 
@@ -996,11 +1027,21 @@ ROUNDED_COST: Final = (
 )
 
 
+def _reason(text: Any, tail: int = 900) -> str:
+    """The script's reason, `<error>\\n<traceback>`, cut to its first line and the traceback's
+    end: the error itself leads, and the frame that raised it stays."""
+    text = str(text)
+    head, _, rest = text.partition("\n")
+    if len(text) <= len(head) + tail + 1:
+        return text
+    return f"{head[:600]}\n…{rest[-tail:]}"
+
+
 def _phase_check(name: str, answer: Mapping[str, Any], what: str) -> Check:
     """A stopped phase as a check: failed when the phase is about the policy or the graph,
     could-not-check when it is about the environment or the harness."""
     phase = answer.get("phase")
-    reason = str(answer.get("reason"))[-600:]
+    reason = _reason(answer.get("reason"))
     if phase in MODEL_PHASES:
         return Check.failed(name, f"{what} stopped at {phase}: {reason}")
     return Check.unchecked(name, f"{what} stopped at {phase!r}, not at the policy: {reason}")
@@ -1457,8 +1498,14 @@ def folder_report(
         "recipe": export.recipe,
         "verified": False,
         "outcome": so_far.outcome.value,
+        # A rounded int4's caveat carries its reason, which can name the split's dataset.
         "checks": [
-            c.as_dict() if not local(c.detail) else {**c.as_dict(), "detail": PATH_LEFT_OUT}
+            {
+                k: PATH_LEFT_OUT
+                if k in ("detail", "caveat") and isinstance(v, str) and local(v)
+                else v
+                for k, v in c.as_dict().items()
+            }
             for c in checks
         ],
         "checks_note": PUBLISH_WHERE,
@@ -1575,7 +1622,7 @@ def _publish(
 def summarise(result: VlaOnnxExportResult) -> list[str]:
     lines = [
         f"outcome: {result.outcome.value}",
-        f"  {result.request.model} ({result.policy or 'not a VLA policy'}): ONNX of "
+        f"  {result.request.model} ({result.policy or 'policy not read'}): ONNX of "
         f"sample_actions, {', '.join(result.request.recipes)}",
     ]
     if result.interface is not None:
@@ -2295,14 +2342,40 @@ def digest(np, *arrays):
     return h.hexdigest()
 
 
+def gptq_failed(exc):
+    """A GPTQ step's exception as the reason int4 was rounded: its head, as int4_by_gptq has it.
+    The traceback goes to stderr, so the frame that raised it is not lost."""
+    traceback.print_exc(file=sys.stderr)
+    return f"the GPTQ step failed: {type(exc).__name__}: {exc}"[:900]
+
+
+def place_on_grid(np, core, layers, hessians):
+    """Every weight on the int4 grid: by GPTQ where its layer has a Hessian, else rounded.
+    Returns (grid {weight: (q, s, K)}, the weights of a layer that were rounded, the summed
+    Hessian-weighted errors of GPTQ and of rounding over the GPTQ weights)."""
+    grid, rounded = {}, []
+    errors = {"gptq": 0.0, "round_to_nearest": 0.0}
+    for weight, (layer, w) in sorted(layers.items()):
+        h = hessians.get(layer) if layer else None
+        q, s, how = on_grid(np, core, w, h)
+        if how == "gptq":
+            k = w.shape[1]
+            rq, rs, _ = on_grid(np, core, w, None)
+            errors["gptq"] += core.weighted_error(w, core.dequantize(q, s)[:, :k], h)
+            errors["round_to_nearest"] += core.weighted_error(w, core.dequantize(rq, rs)[:, :k], h)
+        elif layer:
+            rounded.append(weight)
+        grid[weight] = (q, s, w.shape[1])
+    return grid, rounded, errors
+
+
 def int4_weights(spec, torch, np, policy, model):
     """The int4 integers and scales of every graph weight, and how they were made: GPTQ on the
     calibration frames when the spec has them (`calibration_batches`, `input_hessians`, shared
     with `convert litertlm`), else rounded to nearest, saying why: no split, too few frames, no
-    layer matched or reached. A weight no torch layer equals, or several do, is rounded to nearest
-    and named. A calibration step that raises is not caught here: it stops the recipe, which
-    publishes nothing, as `int4_gptq` does for a language model's GPTQ (a file rounded in its
-    place would be worse than the one the same command makes where GPTQ finishes). Returns
+    layer matched or reached, or a GPTQ step that raised (reading the frames, the Hessians, or
+    GPTQ itself), as `convert litertlm`'s `int4_by_gptq` does and docs/formats.md says. A weight
+    no torch layer equals, or several do, is rounded to nearest and named. Returns
     ({weight: (q, s, K)}, record)."""
     core = gptq_core()
     layouts = {}
@@ -2321,35 +2394,33 @@ def int4_weights(spec, torch, np, policy, model):
     elif not record["layers"]:
         reason = f"none of the graph's {len(layers)} weights equals a linear layer of the policy"
     else:
-        modules = dict(policy.model.named_modules())
-        targets = {n: modules[n] for n in record["layers"]}
-        episodes, rows, batches = calibration_batches(torch, policy, cal)
-        if len(rows) < cal["min_frames"]:
-            reason = (f"{len(rows)} frames in the {len(episodes)} training episodes drawn, "
-                      f"fewer than {cal['min_frames']}")
-        else:
-            hessians, frames, counts = input_hessians(torch, np, policy, targets, batches,
-                                                      cal["seed"])
-            reached = [n for n, c in counts.items() if c]
-            record.update({"episodes": len(episodes), "frames": frames,
-                           "rows": {"min": min(counts.values()), "max": max(counts.values())}})
-            if not reached:
-                reason = ("no calibration frame reached any of the "
-                          f"{len(targets)} layers GPTQ is for")
-                hessians = {}
-    grid, rounded = {}, []
-    errors = {"gptq": 0.0, "round_to_nearest": 0.0}
-    for weight, (layer, w) in sorted(layers.items()):
-        h = hessians.get(layer) if layer else None
-        q, s, how = on_grid(np, core, w, h)
-        if how == "gptq":
-            k = w.shape[1]
-            rq, rs, _ = on_grid(np, core, w, None)
-            errors["gptq"] += core.weighted_error(w, core.dequantize(q, s)[:, :k], h)
-            errors["round_to_nearest"] += core.weighted_error(w, core.dequantize(rq, rs)[:, :k], h)
-        elif layer:
-            rounded.append(weight)
-        grid[weight] = (q, s, w.shape[1])
+        try:
+            modules = dict(policy.model.named_modules())
+            targets = {n: modules[n] for n in record["layers"]}
+            episodes, rows, batches = calibration_batches(torch, policy, cal)
+            if len(rows) < cal["min_frames"]:
+                reason = (f"{len(rows)} frames in the {len(episodes)} training episodes drawn, "
+                          f"fewer than {cal['min_frames']}")
+            else:
+                hessians, frames, counts = input_hessians(torch, np, policy, targets, batches,
+                                                          cal["seed"])
+                reached = [n for n, c in counts.items() if c]
+                record.update({"episodes": len(episodes), "frames": frames,
+                               "rows": {"min": min(counts.values()),
+                                        "max": max(counts.values())}})
+                if not reached:
+                    reason = ("no calibration frame reached any of the "
+                              f"{len(targets)} layers GPTQ is for")
+                    hessians = {}
+        except Exception as exc:  # noqa: BLE001 -- as int4_by_gptq: round to nearest, said
+            hessians, reason = {}, gptq_failed(exc)
+    try:
+        grid, rounded, errors = place_on_grid(np, core, layers, hessians)
+    except Exception as exc:  # noqa: BLE001 -- GPTQ itself raised: round every weight, said
+        if not hessians:
+            raise
+        hessians, reason = {}, gptq_failed(exc)
+        grid, rounded, errors = place_on_grid(np, core, layers, hessians)
     gptq_count = len(grid) - len(rounded) - len(record["weights_without_layer"])
     if reason is None and not gptq_count:
         reason = "GPTQ computed none of the weights"

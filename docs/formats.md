@@ -1038,9 +1038,14 @@ runtime ([MEASUREMENTS.md](../MEASUREMENTS.md#towers-grafted-into-an-sm8850-npu-
 
 A SmolVLA policy ([Robot actions](tasks.md#robot-actions-a-vla-policy)) converts with the same
 two subcommands; `--model` being a policy directory is what selects this path. That is a
-directory `tune` wrote, or a LeRobot policy directory of plain files: litetune refuses a policy
-file that is a symbolic link, as a Hugging Face cache snapshot is, so download a Hub policy into
-a directory of its own first (`huggingface_hub.snapshot_download(repo, local_dir=...)`).
+directory `tune` wrote, or a LeRobot policy directory: litetune refuses a policy file that is a
+symbolic link, except in a snapshot in this machine's Hugging Face cache (the folder
+huggingface_hub uses, from `HF_HUB_CACHE` or `HF_HOME`:
+`<cache>/models--<org>--<name>/snapshots/<commit>`), whose files are links into that repo's
+`blobs/`, and from there into the cache's shared `blobs/` store; any other link is refused there
+too. `convert.json` names the
+policy and, for a `tune` output, its base by a Hub id, a cache snapshot's repo id and revision,
+or a folder's last name, never by its path.
 
 ```bash
 litetune convert litertlm --model policy --output-dir conv \
