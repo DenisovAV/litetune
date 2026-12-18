@@ -5876,6 +5876,16 @@ CPU, with the same LIBERO protocol against that policy's float reference, 400 ep
 the float policy succeeded in 0.7850 ±0.0403 and the level-4 file in 0.7825 ±0.0404, a cost of
 +0.0025 ±0.0264 *(unresolved, 29)*.
 
+The same policy's other files against the same float reference (0.7850 ±0.0403), with the same
+protocol, verified by litetune 0.12.0:
+
+| candidate | task success | cost | discordant | resolved |
+|---|---|---|---|---|
+| ONNX `fp32` | 0.7900 ±0.0399 | −0.0050 ±0.0219 | 20 | no |
+| ONNX `int8` as 0.12.3 writes it (`MatMulNBits`, level unset) | 0.7875 ±0.0401 | −0.0025 ±0.0264 | 29 | no |
+| ONNX `int8` as 0.12.2 and earlier wrote it (`quantize_dynamic`) | 0.6150 ±0.0477 | +0.1700 ±0.0523 | 114 | yes |
+| LiteRT `int8` | 0.7875 ±0.0401 | −0.0025 ±0.0290 | 35 | no |
+
 One `sample_actions` call, median of 20, at 4 threads on that x86 CPU: 2.972 s at level 4, 4.009 s
 with the level unset, 2.563 s for fp32. On an Apple M5 Pro at 4 threads, for
 `lerobot/smolvla_libero` itself with int8 made by the same fold and quantizer, the median of 40
