@@ -93,8 +93,8 @@ macOS needs nothing extra; Colab works out of the box.
 
 ## From your data to a shippable bundle
 
-Five commands, in order: the classifier below needs four of them, the tool-calling
-model all five. Each is separate because each fails differently, and a single
+Five commands, in order: the classifier below needs four of them, and a tool-calling
+model all five ([A tool-calling model, and the bundle step][formats/a-tool-calling-model-and-the-bundle-step]). Each is separate because each fails differently, and a single
 `run` would hide which one you are in.
 
 - **prepare** — validate the data and make a reproducible train/held-out split
@@ -109,7 +109,7 @@ model all five. Each is separate because each fails differently, and a single
 
 ### A classifier: text in, one label out
 
-The task of the recording above: a customer's message in, one of 77 intent labels
+The task is banking77's: a customer's message in, one of 77 intent labels
 out. Each line of `raw.jsonl` is one example, the message and its label:
 
 ```json

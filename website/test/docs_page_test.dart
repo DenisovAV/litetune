@@ -459,6 +459,21 @@ void main() {
       expect(html, contains('<h2 id="a-classifier-text-in-one-label-out"'));
     });
 
+    test('opens with how to install it, and only the quickstart does', () {
+      final html = pages[Quickstart.path]!;
+      expect(html, contains('<code>pip install litetune</code>'));
+      expect(html, contains('href="${DocsPage.installDetails}"'));
+      for (final entry in kDocs) {
+        expect(pages[entry.path], isNot(contains('class="docs-install"')));
+      }
+    });
+
+    test('points at nothing the page does not show', () {
+      final text = rendered.body.replaceAll(RegExp(r'<[^>]*>'), '');
+      expect(text, isNot(matches(RegExp(r'\b(above|previous)\b'))));
+      expect(text, isNot(contains('recording')));
+    });
+
     test('stops where the next section of the README starts', () {
       expect(rendered.body, contains('litetune convert onnx'));
       expect(rendered.body, isNot(contains('id="language-models"')));

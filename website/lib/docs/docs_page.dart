@@ -1,6 +1,7 @@
 import 'package:jaspr/dom.dart';
 import 'package:jaspr/jaspr.dart';
 
+import '../landing/sections/hero.dart';
 import '../landing/sections/nav_bar.dart';
 import '../landing/sections/site_footer.dart';
 import '../repo_markdown.dart';
@@ -27,7 +28,8 @@ class DocsPage extends StatelessComponent {
     super.key,
   }) : path = entry.path,
        source = entry.source,
-       rendered = render(entry, markdown);
+       rendered = render(entry, markdown),
+       installs = false;
 
   /// The quickstart, rendered from [readme], README.md as written.
   DocsPage.quickstart({
@@ -37,7 +39,8 @@ class DocsPage extends StatelessComponent {
     super.key,
   }) : path = Quickstart.path,
        source = Quickstart.source,
-       rendered = renderQuickstart(readme);
+       rendered = renderQuickstart(readme),
+       installs = true;
 
   /// The package version, shown in the nav bar.
   final String version;
@@ -50,6 +53,15 @@ class DocsPage extends StatelessComponent {
 
   /// The page's text.
   final RepoMarkdown rendered;
+
+  /// Whether a line on installing litetune leads the text: the quickstart
+  /// does, because README.md puts its `## Install` section before it and the
+  /// page shows the one section. The commands are the hero's
+  /// ([Hero.installCommands]); the details are on the reference page.
+  final bool installs;
+
+  /// The anchor of *Install in detail* in docs/reference.md.
+  static const installDetails = '/docs/reference#install-in-detail';
 
   /// Every docs page's title by name: each file's `# ` heading
   /// (`project.dart`'s `docsTitles`).
@@ -118,6 +130,17 @@ class DocsPage extends StatelessComponent {
             // a newline is how jaspr recognises parsed HTML and stops
             // indenting it, which otherwise rewrites every newline inside a
             // `<pre>`.
+            if (installs)
+              p(classes: 'docs-install', [
+                Component.text('First install it: '),
+                for (final (i, command) in Hero.installCommands.indexed) ...[
+                  if (i > 0) Component.text(' or '),
+                  code([Component.text(command)]),
+                ],
+                Component.text('. Which Python each stage needs: '),
+                a(href: installDetails, [Component.text('Install in detail')]),
+                Component.text('.'),
+              ]),
             div(classes: 'docs-body', [
               Component.text('\n'),
               RawText(rendered.body),
@@ -203,6 +226,22 @@ class DocsPage extends StatelessComponent {
     ),
     css('.docs-title code').styles(fontFamily: Brand.fontMono),
     ...repoMarkdownStyles('.docs-body'),
+    css('.docs-install').styles(
+      color: Brand.body,
+      lineHeight: 1.65.em,
+      margin: Margin.zero,
+      raw: const {'max-width': '80ch'},
+    ),
+    css('.docs-install code').styles(
+      fontFamily: Brand.fontMono,
+      fontSize: 0.85.em,
+      color: Brand.ink,
+      backgroundColor: Brand.surface,
+      padding: Padding.symmetric(horizontal: 0.3.rem, vertical: 0.1.rem),
+    ),
+    css(
+      '.docs-install a',
+    ).styles(color: Brand.ink, raw: const {'text-underline-offset': '3px'}),
     css('.docs-pager').styles(
       display: Display.flex,
       justifyContent: JustifyContent.spaceBetween,
