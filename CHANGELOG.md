@@ -13,6 +13,17 @@ Newest first. Full notes for each release are on
 - `verify` no longer renames or removes a file at a reference-cache entry's name that is not one of the cache's own entries, and the robot-policy reference cache no longer writes over a link there; the run is not cached and says why (#TBD).
 - `verify` identifies a local `gemma3_text` reference by the identity `convert` was given (an ONNX folder's `convert.json`, the `--base-model` now recorded in `source.json`), where it refused a checkpoint `convert onnx --base-model` accepted (#TBD).
 - `prepare` fails a decision split whose calibration rows `verify` cannot fit on, and a grouped split gives calibration a group whenever there are three (#TBD).
+- Train again any adapter `tune --delivery adapter` recorded without a revision: `tune` now records the revision it loaded (the commit a Hub id resolved to, or the one a Hugging Face cache snapshot directory names), refuses adapter delivery from a directory that names none, and writes `litetune-adapter.json` into the adapter directory (#TBD).
+- `convert litertlm --lora-slots` takes a Hugging Face cache snapshot directory as `--model` and exports its Hub id at that revision (#TBD).
+- `convert litertlm --for-base` reads the record the adapter carries, refuses an adapter with no record of its tune run, and names the snapshot directory to export the base from when the revisions differ (#TBD).
+- `convert litertlm --for-base` given a tune run's directory, its `model/`, a merged delivery's adapter or an adapter that does not fit the base, and `--lora-slots` given a tuned checkpoint, are refused before anything runs (exit 4), naming the input to pass (#TBD).
+- A base export that is killed, runs out of memory or crashes without refusing the checkpoint is could not check (exit 4), not failed (#TBD).
+- `verify` of rows that give a schema keeps the unconstrained measurement's status when the constrained run fails: the constrained check is reported beside it, and a reply the schema rejects under the constraint, unterminated JSON included, is recorded as observed and scored as wrong (#TBD).
+- `verify --lora-file` probes a held-out row without a `completion` with its target written as `prepare` writes it: a call in the family's spelling, a schema row's JSON (#TBD).
+- `verify` caches its LiteRT-LM CPU engines in one folder of its own under `LITETUNE_CACHE_DIR`, removed when the run ends, so nothing is written beside `--model` (#TBD).
+- `verify` caps the constrained run of rows that give a schema at an output-token limit taken from the data, so a reply that runs on inside a value stops there and is counted as not accepted (#TBD).
+- Scoring no longer trims a tool call's name: a Qwen or JSON call whose name carries surrounding whitespace is wrong, as it matches no declaration (#TBD).
+- `bundle --lora-file` names its check by the task, and the check follows the manifest's status rather than passing whenever the copy is written; a manifest that is not a JSON object is refused (exit 4) (#TBD).
 
 ## 0.12.3 — 2026-12-17
 - Convert again any SmolVLA ONNX `int8` made by 0.12.2 or earlier: `convert onnx` int8 now quantizes every weight-reading MatMul (weight-only 8-bit `MatMulNBits` after folding the exporter's transposes), where it used to quantize only the language model's layers (#204).

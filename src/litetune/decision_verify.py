@@ -65,6 +65,7 @@ from litetune.evaluate import (
     adapters_of,
     bundle_activation_error_of,
     bundle_activation_of,
+    cpu_cache_dir,
     gpu_evidence,
     gpu_observed,
     gpu_read_here,
@@ -554,7 +555,16 @@ def run_script(
         out, report = work / "scores.jsonl", work / "report.json"
         spec_path = work / "spec.json"
         spec_path.write_text(
-            json.dumps({**spec, "out": str(out), "report": str(report)}), encoding="utf-8"
+            json.dumps(
+                {
+                    # The verify run's cache folder for a CPU engine (`cpu_engine_cache`).
+                    "cpu_cache_dir": cpu_cache_dir(),
+                    **spec,
+                    "out": str(out),
+                    "report": str(report),
+                }
+            ),
+            encoding="utf-8",
         )
         proc = None
         timed_out: str | bytes | None = None
@@ -2162,8 +2172,9 @@ def verify_lora_generation(
             [
                 Check.failed(
                     LORA_FUNCTION_CHECK,
-                    "no held-out row carries a prompt and its expected completion as text "
-                    "(`completion`, or a `target` that is text), which the probe scores",
+                    "no held-out row carries a prompt and its expected completion: a "
+                    "`completion`, or a `target` `prepare` writes as one (text, a call in the "
+                    "family's spelling, a schema row's JSON), which the probe scores",
                 )
             ],
             fields,

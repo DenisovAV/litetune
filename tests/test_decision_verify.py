@@ -3729,6 +3729,48 @@ def test_the_engine_script_on_the_gpu_opens_its_engine_so_and_reads_the_kernel(t
     assert len(rows) == 1
 
 
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        ({"cpu_cache_dir": "/run/cache"}, "/run/cache"),
+        ({}, ":nocache"),
+        # The GPU writes no file cache, whatever folder the CPU was given.
+        ({"cpu_cache_dir": "/run/cache", "backend": "gpu"}, ":nocache"),
+    ],
+)
+def test_the_engine_script_on_the_cpu_caches_into_the_verify_run_s_folder(
+    tmp_path, given, expected
+):
+    """Never the runtime's default beside the model; with no folder, no file cache."""
+    kwargs_file = tmp_path / "engine-kwargs.jsonl"
+    recording = FAKE_LITERT_LM.replace(
+        "    def __init__(self, path, backend=None, cache_dir=None):\n        self.path = path\n",
+        "    def __init__(self, path, backend=None, cache_dir=None):\n        self.path = path\n"
+        "        with open(os.environ['FAKE_ENGINE_KW'], 'a') as fh:\n"
+        "            fh.write(json.dumps({'cache_dir': cache_dir}) + '\\n')\n",
+    )
+    if "import json" not in recording:
+        recording = "import json\n" + recording
+    gpu_stubs = (
+        "def engine_kwargs(spec):\n    return {'backend': 'GPU-STUB'}\n"
+        "def device_report():\n    return {}\n"
+    )
+    proc, _, _ = _run_engine_script(
+        tmp_path,
+        True,
+        ["text 1 about joy"],
+        OPTIONS,
+        fake_source=recording,
+        fake_env={"FAKE_ENGINE_KW": str(kwargs_file)},
+        script_tail=gpu_stubs if given.get("backend") == "gpu" else "",
+        **given,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    loads = [json.loads(line) for line in kwargs_file.read_text().splitlines()]
+    assert loads and all(x == {"cache_dir": expected} for x in loads)
+
+
 # ---------------------------------------------------------------------------
 # The reference on Apple's GPU
 
@@ -4624,3 +4666,23 @@ def test_a_decision_file_converted_from_its_reference_is_measured(split, tmp_pat
     assert result.manifest["reference"]["twin"]["relation"] == "same"
     assert "candidate's source" not in json.dumps(result.manifest["checks"])
     assert result.status.value == "passed", result.manifest["checks"]
+
+
+def test_a_decision_script_is_handed_the_verify_run_s_cache_folder(tmp_path, monkeypatch):
+    from litetune.evaluate import cpu_engine_cache
+
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "litetune-cache"))
+    seen: list[dict[str, Any]] = []
+
+    class Recording:
+        name = "runtime"
+
+        def run(self, argv, timeout=None, env=None):
+            seen.append(json.loads(Path(argv[2]).read_text(encoding="utf-8")))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+    run_script(Recording(), "pass", {}, timeout=5, auto_provision=False)
+    with cpu_engine_cache() as folder:
+        run_script(Recording(), "pass", {}, timeout=5, auto_provision=False)
+
+    assert [s["cpu_cache_dir"] for s in seen] == [":nocache", str(folder)]

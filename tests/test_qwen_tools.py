@@ -35,7 +35,13 @@ from litetune import models
 from litetune.checks import Outcome
 from litetune.declarations import DeclarationsError, read_declarations
 from litetune.export import ExportRequest
-from litetune.metrics import ToolCall, call_format, runtime_calls, text_after_the_calls
+from litetune.metrics import (
+    ToolCall,
+    call_format,
+    runtime_calls,
+    score_parsed,
+    text_after_the_calls,
+)
 from litetune.prepare import control_text_held, read_rows, render_call
 from litetune.prompt_mode import PromptMode
 from litetune.toolpath import ToolPathBackend
@@ -310,6 +316,22 @@ def test_a_json_block_is_read_as_the_runtimes_parser_reads_it(block, calls):
 )
 def test_a_json_block_the_runtime_refuses_refuses_the_reply(block):
     assert runtime_calls(f"x<tool_call>{block}</tool_call>", "qwen3") is None
+
+
+def test_a_json_call_name_keeps_its_whitespace_and_scores_wrong():
+    # The runtime hands an application the name as the block wrote it, and
+    # " set " matches no declaration: scoring must not trim it into "set".
+    calls = runtime_calls(
+        '<tool_call>{"name": " set ", "arguments": {"a": " x "}}</tool_call>', "qwen3"
+    )
+    assert calls is not None and [c.name for c in calls] == [" set "]
+    scored = score_parsed([ToolCall("set", {"a": "x"})], calls)
+    assert scored.exact_match.value == 0.0
+    # Argument values keep the documented trimming: the right name scores right.
+    calls = runtime_calls(
+        '<tool_call>{"name": "set", "arguments": {"a": " x "}}</tool_call>', "qwen3"
+    )
+    assert score_parsed([ToolCall("set", {"a": "x"})], calls or []).exact_match.value == 1.0
 
 
 def test_an_empty_block_is_skipped_and_an_integer_past_an_i64_is_a_double():

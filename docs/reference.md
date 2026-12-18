@@ -143,7 +143,10 @@ share one.
 - `LITETUNE_ENV_DIR`: the stage environments. Default `~/.cache/litetune/envs` (under
   `XDG_CACHE_HOME` when set).
 - `LITETUNE_CACHE_DIR`: what litetune measured and may reuse. Default `~/.cache/litetune` (under
-  `XDG_CACHE_HOME` when set). It holds two things. `llm-reference/` holds the float reference's
+  `XDG_CACHE_HOME` when set). It holds two things, and while a `verify` runs a third:
+  `engine-cache/` holds one folder per running `verify`, the cache of every LiteRT-LM engine
+  it opens on the CPU, removed when that `verify` ends (a run killed outright can leave its
+  folder; delete it). `llm-reference/` holds the float reference's
   generations of an LLM `verify`, one JSON file per key: a complete reference run is written
   there, and a later `verify` with the same key (the digest of every file of the reference
   folder and its subfolders, linked files by what they point at and names starting with a dot
@@ -441,10 +444,10 @@ why there are five and not two.
 | | `verify` | `prepare` / `tune` / `convert` | `bundle` |
 |---|---|---|---|
 | **0** | passed | passed | passed |
-| **1** | failed: the converted model failed its smoke check (for rows that give a schema, on the constrained run too: replies that all conform to the schema but fail a liveness check), cost more than the threshold you set, or failed a gate (a decision's agreement, abstain rule or certifiable abstain threshold; an embedding file's gate) | failed | failed |
+| **1** | failed: the converted model failed its smoke check, cost more than the threshold you set, or failed a gate (a decision's agreement, abstain rule or certifiable abstain threshold; an embedding file's gate) | failed | failed |
 | **2** | inconclusive: the measurement cannot tell | — | **the default** |
 | **3** | nothing established: no labelled data, a difference that cannot be attributed, or for a robot policy no task-success result (no closed loop on this host or dataset, or a reference at the floor) | — | carried in |
-| **4** | could not check — a harness fault (a float twin that disagrees with the reference among them; a constrained run with a reply that is not a JSON value the schema accepts, since LiteRT-LM 0.20 reports no finish reason and a reply cut short cannot be told apart from one the constraint did not hold), a bad command line, or a refused request | same | same |
+| **4** | could not check — a harness fault (a float twin that disagrees with the reference among them), a bad command line, or a refused request | same | same |
 
 **A failure outranks a check that could not run.** Every stage that reports
 checks (`prepare`, `tune`, `convert`, `bundle --lora-file`) exits 1 when one check

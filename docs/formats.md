@@ -503,7 +503,9 @@ larger variants, and Granite 4.1, have not been exported with slots.
 ```bash
 # Once per base model, recipe and rank: a base with LoRA inputs. Its revision
 # is the Hub commit it was exported from, `base_model_revision` in
-# bases/dynamic_wi8_afp32/<base>.json.
+# bases/dynamic_wi8_afp32/<base>.json. To export at a revision of your choosing,
+# pass its Hugging Face cache snapshot directory as --model
+# (~/.cache/huggingface/hub/models--google--gemma-3-270m-it/snapshots/<revision>).
 # The --recipe none export is the float twin verify needs for a base with MLP slots.
 litetune convert litertlm --model google/gemma-3-270m-it --lora-slots 16 \
                  --recipe dynamic_wi8_afp32 --recipe none --output-dir bases
@@ -575,9 +577,17 @@ the same form.
   audio clips, and convert each adapter for the new base.
 - **Matching.** The base carries a `litetune.lora_base` section and the adapter
   a `litetune.adapter` entry. `convert litertlm --for-base` refuses an adapter whose
-  base model, revision, rank, targets or layers do not fit the base (the
-  revision is read from the tune run's `model/litetune.json` beside the
-  adapter, and a run that recorded none is refused). `verify`
+  base model, revision, rank, targets or layers do not fit the base, exit 4. The
+  revision, the delivery and the adapter's digest are read from the record
+  `tune` writes into the adapter directory (`litetune-adapter.json`), or for a run
+  of an earlier litetune from its `model/litetune.json` beside the adapter; an
+  adapter with neither, or whose run recorded no revision, is refused. `tune`
+  records the revision it loaded: the commit a Hub id resolved to, or the one a
+  Hugging Face cache snapshot directory names. A directory of your own names
+  none, and `tune --delivery adapter` refuses it. Given the tune run's directory
+  or its `model/`, `--for-base` refuses and names the `adapter/` to pass; a
+  revision that differs from the base's names the snapshot directory to export
+  the base from. `verify`
   and `bundle` refuse a file whose lineage, slots, rank or source run differ
   (the source run: the PEFT adapter the reference merged), or whose
   calibration was measured on another build of the base. The runtime checks
@@ -602,7 +612,9 @@ the same form.
   token is prefilled with the file too; so for any task but a decision `verify`
   also requires `--float-twin`, and compares the float32 base with the file to
   the float32 reference token by token on the first four held-out rows' expected
-  completions, each cut to 240 characters, within 1e-3 nats (2e-3 on
+  completions (a row's `completion`, else its target as `prepare` writes it: a
+  call in the family's spelling, a schema row's JSON), each cut to 240 characters,
+  within 1e-3 nats (2e-3 on
   FunctionGemma's tool path, where the float32 export of a merged checkpoint is
   itself 1.07e-3 from PyTorch). Prompts are sent the way the runtime renders them
   (`runtime_rendered`), and only on the CPU.

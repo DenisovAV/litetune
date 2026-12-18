@@ -7355,6 +7355,67 @@ def test_the_adapter_reference_is_the_base_reloaded_in_float32_with_the_adapter(
     assert record["adapter_sha256"] == hash_file(adapter_file)
 
 
+def test_an_adapter_records_the_revision_it_was_trained_on_without_revision(request_for, stub_env):
+    """No --revision: the record names the commit the base resolved to (audit 2), in the
+    model's record and in the one the adapter carries, which `convert --for-base` reads."""
+    from litetune.lora_export import ADAPTER_RECORD
+
+    request = request_for(method="lora", delivery="adapter")
+    proc = run_real_script(request, stub_env, stub_modules=["model.layers.0.self_attn.q_proj"])
+    assert proc.returncode == 0, proc.stderr
+
+    record = json.loads((request.output_dir / "model" / "litetune.json").read_text("utf-8"))
+    assert record["base_model_revision"] == "c0ffee"
+    carried = json.loads((request.output_dir / "adapter" / ADAPTER_RECORD).read_text("utf-8"))
+    assert carried == {
+        "base_model": request.model,
+        "base_model_revision": "c0ffee",
+        "delivery": "adapter",
+        "merge_dtype": "float32",
+        "adapter_sha256": record["adapter_sha256"],
+    }
+    metrics = json.loads((request.output_dir / "metrics.json").read_text("utf-8"))
+    assert metrics["base_model_revision"] == "c0ffee"
+    # The float32 reference is merged onto the commit the records name, not `main` again.
+    loads = [e for e in stub_log(stub_env) if e["event"] == "load"]
+    assert loads[-1]["kwargs"]["dtype"] == "float32"
+    assert loads[-1]["kwargs"]["revision"] == "c0ffee"
+
+
+def test_an_adapter_whose_base_resolved_to_no_revision_is_refused(request_for, stub_env):
+    request = request_for(method="lora", delivery="adapter")
+    proc = run_real_script(
+        request,
+        stub_env,
+        stub_modules=["model.layers.0.self_attn.q_proj"],
+        extra_env={"LITETUNE_STUB_COMMIT": ""},
+    )
+
+    assert proc.returncode != 0
+    assert RUN_REFUSED_MARKER in proc.stderr and "no revision" in proc.stderr
+    assert not (request.output_dir / "adapter").exists()
+
+
+@pytest.mark.parametrize("revision", [None, "a" * 40])
+def test_adapter_delivery_from_a_directory_that_names_no_revision_is_refused_up_front(
+    trainer, request_for, tmp_path, revision
+):
+    """A local directory carries no Hub revision, and transformers ignores --revision for one:
+    the record would name none, or one the weights were not loaded at."""
+    local = tmp_path / "my-gemma"
+    local.mkdir()
+    (local / "config.json").write_text('{"model_type": "gemma3_text"}', encoding="utf-8")
+
+    result = run_tune(
+        request_for(model=str(local), method="lora", delivery="adapter", revision=revision)
+    )
+
+    check = check_named(result, "the adapter can be delivered at session level")
+    assert check.outcome is Outcome.FAILED
+    assert "names no revision" in check.detail and "snapshots" in check.detail
+    assert trainer.calls == []
+
+
 def test_a_merged_delivery_merges_the_trained_model_as_before(request_for, stub_env):
     request = request_for(method="lora")
     proc = run_real_script(request, stub_env, stub_modules=["model.layers.0.self_attn.q_proj"])

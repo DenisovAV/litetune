@@ -412,7 +412,10 @@ class ToolCall:
     raw: dict[str, Any] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "name", self.name.strip())
+        # The name as given: a parser that trims one (the `regex` reader, as
+        # `ParseRegexExpression` does) trims it itself, and a name the runtime
+        # hands back with whitespace matches no declaration, so it must not
+        # score as the declared name.
         original = {str(k): v for k, v in self.args.items()}
         object.__setattr__(self, "args", {k: _stringify(v) for k, v in original.items()})
         object.__setattr__(self, "raw", original)
@@ -451,7 +454,8 @@ class ToolCall:
                 "the target's 'name' must be a string, the tool's name; got "
                 f"{json.dumps(name, default=repr)}"
             )
-        return cls(name=name, args=args)
+        # A label is read as it always was, trimmed; only an emitted name keeps its spaces.
+        return cls(name=name.strip(), args=args)
 
     def as_dict(self) -> dict:
         """The call as a split records it: arguments with their types.

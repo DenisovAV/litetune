@@ -35,8 +35,8 @@ from litetune.prepare import (
     read_rows,
 )
 from litetune.prompt_mode import PromptMode
-from litetune.structured import SchemaError, StructuredTarget
-from litetune.verify import BackendPair
+from litetune.structured import SchemaError, StructuredTarget, render
+from litetune.verify import BackendPair, constrained_token_cap
 
 # An extracted record with a field called `name`: the shape `read_target` reads
 # as a tool call, and the reason a row has to say it is structured output.
@@ -718,13 +718,16 @@ def test_a_failed_constrained_generation_is_reported_not_scored(
     code, manifest = _verify(
         tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered"
     )
-    # The run applies here and did not run: the verdict is the harness's.
-    assert manifest["status"] == "failed_harness" and code == 4
+    # The run applies here and did not run: reported beside the unconstrained measurement,
+    # whose status stands (audit 2).
+    assert manifest["status"] == "passed" and code == 0
     constrained = manifest["structured_output"]["constrained"]
     assert constrained["available"] is False and constrained["applicable"] is True
     assert constrained["reason"].startswith("the constrained run failed: exit status")
     failed = [c for c in manifest["checks"] if c["name"] == "constrained run held the schema"]
-    assert failed and failed[0]["outcome"] == "failed"
+    assert failed and failed[0]["outcome"] == "could_not_check"
+    assert manifest["quality"]["candidate"]["exact_match"]["value"] == 1.0
+    assert any(t.startswith("the constrained run did not hold") for t in manifest["limitations"])
 
 
 def test_a_prerendered_backend_will_not_send_a_schema(tmp_path):
@@ -814,15 +817,27 @@ def test_the_driver_opens_the_provider_without_the_tool_grammar_flag(monkeypatch
     assert constrained.constrained_decoding_config == module.ConstrainedDecodingConfig(
         enable=True, provider="llg"
     )
-    # The response format and nothing else: no output-token cap, as the
-    # unconstrained send has none.
+    # The response format, and no cap the parent did not send.
     assert constrained.sent == [{"response_format": module.ResponseFormat(SCHEMA)}]
+    assert "max_output_tokens" not in constrained.kwargs
     # Every other row is sent as it always was.
     assert "constrained_decoding_config" not in free.kwargs
     assert free.sent == [{}]
     rows = [json.loads(line) for line in (tmp_path / "out.jsonl").read_text().splitlines()]
     # A row is its index and text: nothing claims a token count.
     assert rows == [{"index": 0, "text": '{"a": 1}'}, {"index": 1, "text": '{"a": 1}'}]
+
+
+def test_the_driver_caps_the_constrained_conversation_it_is_asked_to(monkeypatch, tmp_path):
+    _fake_constraining_litert_lm(monkeypatch)
+    script = _litertlm_script()
+    engine = _Engine()
+    out = (tmp_path / "out.jsonl").open("w", encoding="utf-8")
+    script["score_one"](engine, True, 0, "p", out, schema=SCHEMA, max_tokens=300)
+    out.close()
+
+    (constrained,) = engine.runners
+    assert constrained.kwargs["max_output_tokens"] == 300
 
 
 def test_the_driver_refuses_a_schema_on_a_session(monkeypatch, tmp_path):
@@ -849,19 +864,21 @@ def test_the_spec_carries_the_schema_only_when_asked(monkeypatch, tmp_path):
 
     monkeypatch.setattr(envs.StageEnv, "run", fake_run)
     monkeypatch.setattr(LiteRtLmBackend, "_ensure_env", lambda self, events=None: None)
-    for schema in (None, SCHEMA):
+    for schema, cap in ((None, None), (SCHEMA, 300)):
         backend = LiteRtLmBackend(
             model=tmp_path / "m.litertlm",
             auto_provision=False,
             declared_prompt_mode=PromptMode.RUNTIME_RENDERED,
             response_schema=schema,
+            max_output_tokens=cap,
         )
         backend.generate(["p"])
-    assert "response_schema" not in specs[0]
+    assert "response_schema" not in specs[0] and "max_output_tokens" not in specs[0]
     assert specs[1]["response_schema"] == SCHEMA
-    # The constrained spec differs from the unconstrained one by the schema
-    # alone: no output-token cap, nor anything else.
-    per_run = ("response_schema", "out", "report", "cache_dir")
+    assert specs[1]["max_output_tokens"] == 300
+    # The constrained spec differs from the unconstrained one by the schema and its cap
+    # alone.
+    per_run = ("response_schema", "max_output_tokens", "out", "report", "cache_dir")
     assert {k: v for k, v in specs[1].items() if k not in per_run} == {
         k: v for k, v in specs[0].items() if k not in per_run
     }
@@ -890,6 +907,8 @@ def test_the_section_says_what_was_measured_under_the_schema():
         "candidate": {"exact_match": {"value": 0.9}, "schema_valid": {"value": 1.0}},
         "conversion_cost": {"value": 0.01},
         "engine": {"backend": "cpu", "runtime_version": "0.20.0"},
+        "held_all": True,
+        "held": "all 8 held",
     }
     section = structured.bundle_section(_structured_manifest(measured_pass))
     assert section is not None
@@ -902,7 +921,17 @@ def test_the_section_says_what_was_measured_under_the_schema():
         "exact_match": 0.9,
         "schema_valid": 1.0,
         "conversion_cost": {"value": 0.01},
+        "held": True,
+        "observed": "all 8 held",
     }
+    # A run whose replies did not hold says so in the contract (audit 2): schema-valid
+    # replies that failed liveness leave schema_valid at 1.0.
+    not_held = structured.bundle_section(
+        _structured_manifest({**measured_pass, "held_all": False, "held": "failed liveness"})
+    )
+    assert not_held is not None
+    assert not_held["constrained_decoding"]["held"] is False
+    assert not_held["constrained_decoding"]["observed"] == "failed liveness"
     unmeasured = structured.bundle_section(
         _structured_manifest({"available": False, "reason": "why"})
     )
@@ -1432,10 +1461,25 @@ def test_agreement_compares_json_values_for_schema_rows(tmp_path, capsys, write_
 # The reason verify gives for any constrained reply the schema does not accept,
 # up to the first such reply; `k` of the 4 rows `_run_constrained` writes.
 NOT_ACCEPTED = (
-    "{k} of 4 constrained replies are not a JSON value the schema accepts, and LiteRT-LM 0.20 "
-    "reports no finish reason, so a reply cut short cannot be told apart from one the "
-    "constraint did not hold; the first: "
+    "{k} of 4 constrained replies are not a JSON value the schema accepts (unterminated JSON "
+    "included: LiteRT-LM 0.20 reports no finish reason, so a reply cut short -- at the cap of "
+    "256 output tokens or otherwise -- cannot be told apart from one the constraint did not "
+    "hold); the first: "
 )
+
+
+def _observed(manifest: dict, k: int) -> dict:
+    """The constrained record of a run whose replies did not all hold: measured, k scored wrong,
+    the status the unconstrained measurement's, and a failed check that did not decide it."""
+    assert manifest["status"] == "passed"
+    constrained = manifest["structured_output"]["constrained"]
+    assert constrained["available"] is True and constrained["applicable"] is True
+    assert constrained["not_accepted"] == {"count": k, "of": 4}
+    assert constrained["held_all"] is False
+    assert constrained["candidate"]["schema_valid"]["value"] == (4 - k) / 4
+    failed = [c for c in manifest["checks"] if c["name"] == "constrained run held the schema"]
+    assert failed and failed[0]["outcome"] == "failed"
+    return constrained
 
 
 def _runtime_candidate(tmp_path, free, held, cls=None):
@@ -1456,25 +1500,24 @@ def _run_constrained(tmp_path, capsys, write_split, backends, held, cls=None):
     return _verify(tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered")
 
 
-def test_a_constrained_reply_the_schema_rejects_fails_the_harness(
+def test_a_constrained_reply_the_schema_rejects_is_observed(
     tmp_path, capsys, write_split, backends
 ):
     code, manifest = _run_constrained(
         tmp_path, capsys, write_split, backends, lambda right: ['{"name": "x"}', *right[1:]]
     )
-    assert manifest["status"] == "failed_harness" and code == 4
-    reason = manifest["structured_output"]["constrained"]["reason"]
+    assert code == 0
+    reason = _observed(manifest, 1)["held"]
     assert reason.startswith(NOT_ACCEPTED.format(k=1))
     assert '\'{"name": "x"}\'' in reason
 
 
-def test_an_empty_constrained_reply_fails_the_harness(tmp_path, capsys, write_split, backends):
+def test_an_empty_constrained_reply_is_observed(tmp_path, capsys, write_split, backends):
     code, manifest = _run_constrained(
         tmp_path, capsys, write_split, backends, lambda right: ["", *right[1:]]
     )
-    assert manifest["status"] == "failed_harness" and code == 4
-    reason = manifest["structured_output"]["constrained"]["reason"]
-    assert reason.startswith(NOT_ACCEPTED.format(k=1))
+    assert code == 0
+    assert _observed(manifest, 1)["held"].startswith(NOT_ACCEPTED.format(k=1))
 
 
 def test_an_exception_in_the_constrained_run_keeps_its_traceback(
@@ -1490,7 +1533,7 @@ def test_an_exception_in_the_constrained_run_keeps_its_traceback(
     code, manifest = _run_constrained(
         tmp_path, capsys, write_split, backends, lambda right: right, cls=_Raising
     )
-    assert manifest["status"] == "failed_harness" and code == 4
+    assert manifest["status"] == "passed" and code == 0
     constrained = manifest["structured_output"]["constrained"]
     assert constrained["reason"] == ("the constrained run did not complete: KeyError: 'llguidance'")
     assert "KeyError" in constrained["traceback"] and "generate" in constrained["traceback"]
@@ -1682,19 +1725,19 @@ _RUNAWAY = '{"name": "N0", "tags": [' + ", ".join(['"again"'] * 400)
     ],
     ids=["rejected", "not-json", "unfinished-short", "unfinished-long", "empty"],
 )
-def test_a_non_conforming_reply_of_any_length_fails_the_harness(
+def test_a_non_conforming_reply_of_any_length_is_observed(
     tmp_path, capsys, write_split, backends, bad
 ):
-    """Nothing tells how a reply stopped, so none is the model's: the harness's, exit 4."""
+    """Nothing tells how a reply stopped, and either way it is what an application is handed:
+    unterminated JSON under a schema constraint is an observed reply, scored as wrong (audit 2)."""
     code, manifest = _run_constrained(
         tmp_path, capsys, write_split, backends, lambda right: [bad, *right[1:]]
     )
-    assert manifest["status"] == "failed_harness" and code == 4
-    constrained = manifest["structured_output"]["constrained"]
-    assert constrained["available"] is False and constrained["applicable"] is True
-    assert constrained["reason"] == NOT_ACCEPTED.format(k=1) + repr(bad[:200])
-    failed = [c for c in manifest["checks"] if c["name"] == "constrained run held the schema"]
-    assert failed and failed[0]["outcome"] == "failed"
+    assert code == 0
+    constrained = _observed(manifest, 1)
+    # A runaway or an empty reply fails liveness too, which the same record says.
+    assert constrained["held"].startswith(NOT_ACCEPTED.format(k=1) + repr(bad[:200]))
+    assert constrained["candidate"]["exact_match"]["value"] == 0.75
 
 
 def test_the_reason_counts_every_rejected_reply_and_quotes_the_first(
@@ -1707,22 +1750,21 @@ def test_the_reason_counts_every_rejected_reply_and_quotes_the_first(
         backends,
         lambda right: [right[0], "not json", _RUNAWAY, right[3]],
     )
-    assert manifest["status"] == "failed_harness" and code == 4
-    reason = manifest["structured_output"]["constrained"]["reason"]
-    assert reason == NOT_ACCEPTED.format(k=2) + repr("not json")
+    assert code == 0
+    assert _observed(manifest, 2)["held"].startswith(NOT_ACCEPTED.format(k=2) + repr("not json"))
 
 
-def test_a_rejected_reply_beside_a_conforming_one_that_fails_liveness_is_the_harness_s(
+def test_a_rejected_reply_beside_one_that_fails_liveness_reports_both(
     tmp_path, capsys, write_split, backends
 ):
-    """The rejected reply decides: its run is not known to have been constrained."""
     looping = json.dumps({"name": " ".join(["N0"] * 60), "kind": "person", "age": 0})
     code, manifest = _run_constrained(
         tmp_path, capsys, write_split, backends, lambda right: [looping, "", *right[2:]]
     )
-    assert manifest["status"] == "failed_harness" and code == 4
-    reason = manifest["structured_output"]["constrained"]["reason"]
-    assert reason == NOT_ACCEPTED.format(k=1) + repr("")
+    assert code == 0
+    held = _observed(manifest, 1)["held"]
+    assert held.startswith(NOT_ACCEPTED.format(k=1) + repr(""))
+    assert "; the constrained replies failed liveness: " in held
 
 
 def test_conforming_replies_that_repeat_are_the_model_s_failure(
@@ -1732,8 +1774,9 @@ def test_conforming_replies_that_repeat_are_the_model_s_failure(
     code, manifest = _run_constrained(
         tmp_path, capsys, write_split, backends, lambda right: [looping, *right[1:]]
     )
-    assert manifest["status"] == "failed_smoke" and code == 1
-    reason = manifest["structured_output"]["constrained"]["reason"]
+    # The model's, reported beside the unconstrained measurement; not the status.
+    assert manifest["status"] == "passed" and code == 0
+    reason = manifest["structured_output"]["constrained"]["held"]
     assert reason.startswith("the constrained replies failed liveness: no degenerate repetition")
     assert "finish reason" not in reason
 
@@ -1793,14 +1836,14 @@ def test_a_constrained_run_that_did_not_end_cleanly_fails_the_harness(
     code, manifest = _run_constrained(
         tmp_path, capsys, write_split, backends, lambda right: list(right), cls=_Unfinished
     )
-    assert manifest["status"] == "failed_harness" and code == 4
+    assert manifest["status"] == "passed" and code == 0
     constrained = manifest["structured_output"]["constrained"]
     assert constrained["available"] is False and constrained["applicable"] is True
     assert constrained["reason"].startswith(
         f"the constrained run did not complete: 4 of 4 replies came from a process that {said}"
     )
     failed = [c for c in manifest["checks"] if c["name"] == "constrained run held the schema"]
-    assert failed and failed[0]["outcome"] == "failed"
+    assert failed and failed[0]["outcome"] == "could_not_check"
 
 
 @pytest.mark.parametrize(
@@ -1819,10 +1862,10 @@ def test_conforming_replies_that_fail_liveness_are_the_model_s_failure(
     code, manifest = _run_constrained(
         tmp_path, capsys, write_split, backends, lambda right: [reply, *right[1:]]
     )
-    assert manifest["status"] == "failed_smoke" and code == 1
+    assert manifest["status"] == "passed" and code == 0
     constrained = manifest["structured_output"]["constrained"]
-    assert constrained["available"] is False
-    assert constrained["reason"].startswith(f"the constrained replies failed liveness: {check}")
+    assert constrained["available"] is True
+    assert constrained["held"].startswith(f"the constrained replies failed liveness: {check}")
     assert not any(
         c["name"] == "constrained run held the schema" and c["outcome"] == "passed"
         for c in manifest["checks"]
@@ -1846,7 +1889,7 @@ def test_the_rows_file_carries_the_constrained_replies_of_a_failed_run(
         "--dump-rows",
         str(dump),
     )
-    assert code == 4
+    assert code == 0
     body = [json.loads(x) for x in dump.read_text().splitlines()]
     body = [r for r in body if "index" in r]
     assert body[0]["constrained"]["text"] == '{"name": "N0"}'
@@ -1879,7 +1922,7 @@ def test_a_contract_with_a_repeated_key_is_refused(tmp_path, capsys, write_split
 @pytest.mark.parametrize(
     "constrained, said",
     [
-        ({"available": False, "applicable": True, "reason": "r"}, "failed — r"),
+        ({"available": False, "applicable": True, "reason": "r"}, "could not check — r"),
         (
             {"available": False, "applicable": False, "reason": "not applicable: r"},
             "not applicable — r",
@@ -1936,11 +1979,12 @@ def test_verify_refuses_plain_rows_against_a_contract_with_a_schema(
     assert any("and the held-out rows give none" in c["detail"] for c in manifest["checks"])
 
 
-def test_the_constrained_run_is_sent_as_the_unconstrained_one(
+def test_the_constrained_run_is_sent_as_the_unconstrained_one_but_capped(
     tmp_path, capsys, write_split, backends
 ):
-    """The schema is the only difference: no output-token cap the unconstrained
-    run lacks, so a long reply cannot fail on one side alone."""
+    """The schema and a cap from the data are the only differences (audit 2): a reply held
+    to a schema can run on inside a value to the runtime's limit, and no valid reply meets
+    the cap."""
     rows = [row(i) for i in range(4)]
     right = _answers(rows)
     runs: list[Any] = []
@@ -1956,4 +2000,30 @@ def test_the_constrained_run_is_sent_as_the_unconstrained_one(
     code, _ = _verify(tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered")
     assert code == 0
     unconstrained, constrained = runs
-    assert constrained == unconstrained
+    assert unconstrained.max_output_tokens is None
+    cap = constrained.max_output_tokens
+    assert constrained == replace(unconstrained, max_output_tokens=cap)
+    assert cap == constrained_token_cap(
+        [read_row_target(r) for r in rows], [json.dumps(json.loads(t)) for t in right]
+    )
+
+
+SCHEMA_ANY: dict[str, Any] = {"type": "object", "properties": {"name": {"type": "string"}}}
+
+
+def test_the_constrained_cap_leaves_every_valid_reply_room():
+    from litetune.evaluate import DEFAULT_MAX_TOKENS
+
+    short = StructuredTarget({"name": "N"}, SCHEMA_ANY)
+    # Never below the reference's own decode limit.
+    assert constrained_token_cap([short], ["{}"]) == DEFAULT_MAX_TOKENS
+    long_value = StructuredTarget({"name": "N" * 400}, SCHEMA_ANY)
+    rendered = render({"name": "N" * 400}, SCHEMA_ANY)
+    assert constrained_token_cap([short, long_value], []) == 4 * len(rendered) + 16
+    # Bytes, not characters: a token may hold one byte of a character.
+    wide = StructuredTarget({"name": "é" * 100}, SCHEMA_ANY)
+    assert (
+        constrained_token_cap([wide], []) == 4 * len(render(wide.value, SCHEMA_ANY).encode()) + 16
+    )
+    # A reference reply longer than every target counts too.
+    assert constrained_token_cap([short], ["x" * 300]) == 4 * 300 + 16

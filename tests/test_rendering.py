@@ -412,8 +412,11 @@ def _fake_litert_lm(engine: FakeEngine) -> Any:
             return types.SimpleNamespace(last_prefill_token_count=self.prefill)
 
     class Engine:
-        def __init__(self, model: str, backend: object, enable_benchmark: bool):
+        def __init__(
+            self, model: str, backend: object, enable_benchmark: bool, cache_dir: Any = "unset"
+        ):
             module.opened = (model, enable_benchmark)
+            module.cache_dir = cache_dir
 
         def __enter__(self) -> FakeEngine:
             engine.create_conversation = Conversation  # type: ignore[attr-defined]
@@ -639,6 +642,42 @@ def test_both_sides_are_asked_about_the_same_declarations(monkeypatch, tmp_path)
     assert [name for name, _ in seen] == [envs.RUNTIME.name, envs.TRAIN.name]
     assert seen[0][1]["tools"] == TOOLS
     assert seen[1][1]["tools"] == TOOLS
+
+
+def test_the_runtime_engine_writes_no_file_cache(monkeypatch, tmp_path):
+    """Not beside --model: LiteRT-LM's default CPU cache is an XNNPACK file next to the model
+    (audit 2)."""
+    seen: list[tuple[str, dict]] = []
+
+    def run(self, args, timeout=3600, **kwargs):
+        spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+        seen.append((self.name, spec))
+        Path(spec["out"]).write_text(json.dumps(rows([[1, 2]])), encoding="utf-8")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    probe = _probe(monkeypatch, tmp_path, run)
+    probe.observe(["hi"])
+
+    name, spec = seen[0]
+    assert name == envs.RUNTIME.name and spec["cache_dir"] == ":nocache"
+    # Inside a verify run, that run's own cache folder (`evaluate.cpu_engine_cache`).
+    from litetune.evaluate import cpu_engine_cache
+
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "litetune-cache"))
+    with cpu_engine_cache() as folder:
+        probe.observe(["hi"])
+    assert seen[-2][1]["cache_dir"] == str(folder)
+
+    engine = FakeEngine(bos=2)
+    fake = _fake_litert_lm(engine)
+    _run_script(
+        _RUNTIME_SCRIPT,
+        tmp_path,
+        monkeypatch,
+        {"litert_lm": fake},
+        {"model": "m.litertlm", "prompts": ["hi"], "prefill_sample": 0, "cache_dir": "/c"},
+    )
+    assert fake.cache_dir == "/c"
 
 
 @pytest.mark.parametrize(

@@ -665,7 +665,10 @@ def main():
             report["bundle_activation_error"] = f"{type(exc).__name__}: {exc}"
     else:
         kw = {"backend": L.Backend.CPU(thread_count=int(spec["threads"]))}
-    kw["cache_dir"] = ":nocache"
+    # On the CPU the verify run's cache folder, which the parent removes when the run ends
+    # (`evaluate.cpu_engine_cache`); on the GPU, and without one, no file cache: never the
+    # runtime's default, which writes it beside the model.
+    kw["cache_dir"] = (spec.get("cpu_cache_dir") if not on_gpu else None) or ":nocache"
     if lora_file:
         kw["lora_rank_config"] = L.LoraRankConfig(lora_rank=int(spec["lora_rank"]))
         report["lora"] = {"file": lora_file, "rank": int(spec["lora_rank"])}

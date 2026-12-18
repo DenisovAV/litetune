@@ -2138,7 +2138,8 @@ def test_the_backend_reaches_the_runtime_in_both_modes(tmp_path, monkeypatch):
     assert backend.describe()["backend"] == "gpu"
 
 
-def test_a_cpu_tool_path_run_hands_the_script_no_cache_directory(tmp_path, monkeypatch):
+def test_a_cpu_tool_path_run_asks_the_engine_for_no_file_cache(tmp_path, monkeypatch):
+    """Not the runtime's default, an XNNPACK cache file beside --model (audit 2)."""
     monkeypatch.setattr(sys, "platform", "darwin")
     rows_ = labelled_rows(8)
     env = CannedEnv(by_mode={"constrained": _rows(rows_, 8), "unconstrained": _rows(rows_, 8)})
@@ -2146,7 +2147,15 @@ def test_a_cpu_tool_path_run_hands_the_script_no_cache_directory(tmp_path, monke
 
     backend.generate([r["prompt"] for r in rows_])
 
-    assert [spec["cache_dir"] for spec in env.specs] == [None, None]
+    assert [spec["cache_dir"] for spec in env.specs] == [":nocache", ":nocache"]
+    # Inside a verify run, that run's own cache folder (`evaluate.cpu_engine_cache`).
+    from litetune.evaluate import cpu_engine_cache
+
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "litetune-cache"))
+    env.specs.clear()
+    with cpu_engine_cache() as folder:
+        backend.generate([r["prompt"] for r in rows_])
+    assert [spec["cache_dir"] for spec in env.specs] == [str(folder), str(folder)]
 
 
 def _reading(client="pid 4242, python3.12", gpu_time=None):

@@ -1420,3 +1420,19 @@ def test_the_vision_environment_is_provisioned_for_a_gemma4_base_only(
 
     assert env.provisioned == 1
     assert vision.provisioned == (1 if rank else 0)
+
+
+def test_a_cache_snapshot_directory_is_exported_as_its_hub_id_at_its_commit(tmp_path, run_export):
+    """No revision flag on `convert`: the snapshot directory pins one, and nothing is fetched."""
+    snap = snapshot_dir(tmp_path)
+    env = HfEnv(snap, [decoder_section(4), embedder_section()])
+
+    result = export_base(tmp_path, env, model=str(snap))
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert "resolve.py" not in env.calls
+    (plan,) = run_export.plans
+    assert plan.model == str(snap) and plan.base_model == MODEL
+    assert result.record["base_model"] == MODEL
+    assert result.record["base_model_revision"] == REVISION
+    assert result.payload is not None and result.payload["base_model_revision"] == REVISION
