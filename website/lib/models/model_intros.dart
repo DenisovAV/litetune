@@ -191,13 +191,13 @@ const Map<String, ModelIntro> kModelIntros = {
   ),
   "embeddinggemma-2": (
     text:
-        "EmbeddingGemma 2 is Google's embedding model; litetune fine-tunes its text tower and writes the weights into Google's own `embeddinggemma-2-text-270m.litertlm`, which an app uses through flutter_edge_ai's `EmbeddingModel.createDecider` to answer with the option whose centroid of examples is nearest. Fine-tuned on banking77 intent classification (77 labels) over 9,158 training rows, the float32 fine-tune's 10-shot centroid decider scored 0.9312 on 2,617 held-out rows. In that run, on LiteRT-LM 0.18.0, the int8 file cost -0.0002 (per draw 0 to -0.0011, intervals up to ±0.0021) and the int4 file, which `convert litertlm` writes by default, cost +0.0037 (per draw +0.0019 to +0.0050, intervals about ±0.004), three of its five draws resolved. litetune converts it to LiteRT-LM, and the int8 file has run on an x86 CPU, an Apple M5 Pro's CPU and GPU, and a Galaxy S25 Ultra's CPU and, compiled ahead of time, its Qualcomm SM8750 NPU, where it cost −0.0004, unresolved in 5 of 5 draws.",
+        "EmbeddingGemma 2 is Google's embedding model; litetune fine-tunes its text tower and writes the weights into Google's own `embeddinggemma-2-text-270m.litertlm`, which an app uses through flutter_edge_ai's `EmbeddingModel.createDecider` to answer with the option whose centroid of examples is nearest. Fine-tuned on banking77 intent classification (77 labels) over 9,158 training rows, the float32 fine-tune's 10-shot centroid decider scored 0.9312 on 2,617 held-out rows. In that run, on LiteRT-LM 0.18.0, the int8 file cost −0.0002 (per draw 0 to −0.0011, intervals up to ±0.0021) and the int4 file, which `convert litertlm` writes by default, cost +0.0037 (per draw +0.0019 to +0.0050, intervals about ±0.004), three of its five draws resolved. litetune converts it to LiteRT-LM, and the int8 file has run on an x86 CPU, an Apple M5 Pro's CPU and GPU, and a Galaxy S25 Ultra's CPU and, compiled ahead of time, its Qualcomm SM8750 NPU, where it cost −0.0004, unresolved in 5 of 5 draws.",
     sources: [
       "embeddinggemma-2-a-decider-fine-tuned-and-grafted-into-googles-file",
       "the-cpu-and-the-gpu-on-a-mac",
       "embeddinggemma-2-on-a-qualcomm-npu",
     ],
-    headline: "int8 (10-shot decider): -0.0002, intervals up to ±0.0021",
+    headline: "int8 (10-shot decider): −0.0002, intervals up to ±0.0021",
   ),
   "smolvla": (
     text:

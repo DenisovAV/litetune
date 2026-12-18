@@ -110,7 +110,12 @@ void main() {
       });
 
       test('every number is one its sources or its card print', () {
-        final allowed = [...sources, card].join('\n');
+        // A minus is a minus: the file writes some as `-`, some as `−`, and
+        // an intro shows them all as `−`.
+        final allowed = [
+          ...sources,
+          card,
+        ].join('\n').replaceAll(RegExp(r'(?<![\w.])-(?=\d)'), '−');
         for (final text in [intro.text, intro.headline]) {
           for (final number in numbersIn(text)) {
             expect(
