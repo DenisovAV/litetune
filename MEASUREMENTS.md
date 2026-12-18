@@ -5864,6 +5864,21 @@ Per suite, successes out of 100 (reference / fp16 / rounded / GPTQ): `libero_spa
 - **Offline**, the first 2 held-out episodes (11 chunks), mean / max |Δ|: fp16 0.000068 /
   0.00072, int4 rounded 0.115 / 2.03, int4 GPTQ 0.056 / 2.03.
 
+### ONNX int8 at `accuracy_level` 4
+
+`int8` is 8-bit `MatMulNBits` at `accuracy_level` 4, which lets ONNX Runtime quantize each
+operator's float32 input to int8 to compute it; 0.12.3 left the level unset, which computes in
+float32. Measured on a LoRA tune of `lerobot/smolvla_libero` made by litetune, not the policy
+above, converted by 0.12.3's code with only the level changed, in ONNX Runtime 1.32.0 on an x86
+CPU, with the same LIBERO protocol against that policy's float reference, 400 episodes a side:
+the float policy succeeded in 0.7850 ±0.0403 and the level-4 file in 0.7825 ±0.0404, a cost of
++0.0025 ±0.0264 *(unresolved, 29)*.
+
+One `sample_actions` call, median of 20, at 4 threads on that x86 CPU: 2.972 s at level 4, 4.009 s
+with the level unset, 2.563 s for fp32. On an Apple M5 Pro at 4 threads, for
+`lerobot/smolvla_libero` itself with int8 made by the same fold and quantizer, the median of 40
+rounds timed in turn: 1.005 s at level 4, 1.142 s unset, 0.803 s for fp32.
+
 ### The same files on a Mac: CPU and Metal GPU
 
 Offline `verify` of `lerobot/smolvla_libero`'s files on an Apple M5 Pro against the float policy
