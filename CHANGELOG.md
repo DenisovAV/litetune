@@ -6,11 +6,11 @@ Newest first. Full notes for each release are on
 ## Unreleased
 - Run `verify` again on a decision whose error-budget threshold sat just under 1: when the certification passes every row that can answer, the threshold is 0 and no in-scope answer abstains on its probability (#TBD).
 - `verify` of a decision whose calibration NLL is lowest at the bottom of the temperature grid takes temperature 1 under the rejection target and for `noul` and `score` too, rather than ending could not check (#TBD).
-- `verify` of a decision refuses calibration rows the checkpoint was trained on, compared by content with the training file its `tune.json` names, and says so when that file cannot be read (#TBD).
-- `verify` of a decision names any option the reference never answered rightly on the held-out rows (#TBD).
+- `verify` of a decision refuses calibration rows the checkpoint was trained on, compared by content with the training file its `tune.json` names, counts held-out rows it was trained on among the limitations, and says so when that file cannot be read or has changed since `tune` (#TBD).
+- `verify` of a decision names any option the reference never answered rightly on the held-out rows, abstentions counted as not answered (#TBD).
 - `verify` and its summary print a decision's threshold with the digits that tell it from 1 (#TBD).
 - `prepare` for EmbeddingGemma 2 says when its held-out split is too small for `verify`'s default conversion-cost gate to pass a file that costs nothing, and that gate, inconclusive, names the rows it needs (#TBD).
-- A decision or structured-output bundle's `contract.json` explains its prompt mode without tool declarations (#TBD).
+- A bundle without tools, a decision or structured-output one among them, explains its prompt mode in `contract.json` without tool declarations (#TBD).
 
 ## 0.12.3 — 2026-12-17
 - Convert again any SmolVLA ONNX `int8` made by 0.12.2 or earlier: `convert onnx` int8 now quantizes every weight-reading MatMul (weight-only 8-bit `MatMulNBits` after folding the exporter's transposes), where it used to quantize only the language model's layers (#204).

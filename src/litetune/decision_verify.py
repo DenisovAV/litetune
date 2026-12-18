@@ -736,20 +736,36 @@ def outcome_metrics(
 
 
 def per_option(
-    side: Answers, targets: Sequence[int], decision: Decision, none_index: int | None
+    side: Answers,
+    targets: Sequence[int],
+    decision: Decision,
+    none_index: int | None,
+    fit: calibration.Fit,
 ) -> dict[str, dict[str, int]]:
-    """Per listed option: its held-out rows, and on how many of them `side`'s top option is it."""
+    """Per listed option: its held-out rows, and on how many of them `side` answers it.
+
+    Under a threshold, what the decider gives: the top option where the row does
+    not abstain. Without one (`noul` and `score` never abstain; an uncertified
+    error budget has none, and its check has failed) the top option.
+    """
+    thresholded = fit.rule is not None and fit.abstain_below is not None
+
+    def gives(i: int, index: int) -> bool:
+        if side.choice[i] != index:
+            return False
+        return not thresholded or calibration.answers(side.top[i], False, fit.abstain_below)
+
     out: dict[str, dict[str, int]] = {}
     for index, option in enumerate(decision.ids):
         if index == none_index:
             continue
         rows = [i for i, t in enumerate(targets) if t == index]
-        out[option] = {"rows": len(rows), "correct": sum(side.choice[i] == index for i in rows)}
+        out[option] = {"rows": len(rows), "correct": sum(gives(i, index) for i in rows)}
     return out
 
 
 def unseen_options(counts: Mapping[str, Mapping[str, int]], heldout_rows: int) -> str | None:
-    """A limitation naming the options the reference never chose rightly on held-out rows.
+    """A limitation naming the options the reference never answered rightly on held-out rows.
 
     Accuracy over every row can be high while an option with few rows is never
     answered rightly, and no gate reads options one by one. No rule says how
@@ -762,19 +778,20 @@ def unseen_options(counts: Mapping[str, Mapping[str, int]], heldout_rows: int) -
     said = []
     if missed:
         said.append(
-            f"the reference never chose {', '.join(missed)} on the held-out rows whose target it "
-            "is (their count in brackets)"
+            f"options the reference never answered rightly on the held-out rows whose target "
+            f"they are, {', '.join(missed)} (their count in brackets): those rows count in the "
+            "accuracy as errors or abstentions, and nothing shows the model giving that option"
         )
     if absent:
         said.append(
             f"{', '.join(repr(o) for o in absent)} "
-            f"{'is' if len(absent) == 1 else 'are'} the target of no held-out row"
+            f"{'is' if len(absent) == 1 else 'are'} the target of no held-out row, so accuracy, "
+            "agreement and the abstain rule are measured without "
+            f"{'it' if len(absent) == 1 else 'them'}"
         )
     return (
-        f"{' and '.join(said)}, so of the {heldout_rows} held-out rows none shows the model "
-        "answering that option rightly; accuracy, agreement and the abstain rule are measured "
-        "on the other options. More rows of it, in training and in the held-out split, are what "
-        "would show it"
+        f"of the {heldout_rows} held-out rows: {'; and '.join(said)}. More rows of such an "
+        "option, in training and in the held-out split, are what would show it"
     )
 
 
@@ -1092,13 +1109,21 @@ def verify_decision(
     trained = training_rows(job.reference, decision)
     if isinstance(trained, str):
         state.limitations.append(
-            "whether the calibration rows are rows the checkpoint was trained on was not "
-            f"checked: {trained}"
+            "whether the calibration and held-out rows are rows the checkpoint was trained on "
+            f"was not checked: {trained}"
         )
     else:
-        seen = {collapse_whitespace(p) for p in trained.prompts}
-        # By row, as `prepare` keys a split: the prompt with its whitespace collapsed.
-        overlap = sum(collapse_whitespace(p) in seen for p in calib.prompts)
+        seen = {row_key(p) for p in trained.prompts}
+        overlap = sum(row_key(p) in seen for p in calib.prompts)
+        held_trained = sum(row_key(p) in seen for p in heldout.prompts)
+        if held_trained:
+            # Not refused: the held-out rows measure the conversion, both sides
+            # on the same rows; their accuracy is what these rows inflate.
+            state.limitations.append(
+                f"{held_trained} of the {len(heldout.prompts)} held-out rows are rows the "
+                f"checkpoint was trained on ({trained.path}): its accuracy on them is higher "
+                "than on new rows, and the reference's and the runtime's alike"
+            )
         if overlap:
             return refuse(
                 CALIBRATION_CHECK,
@@ -1109,7 +1134,7 @@ def verify_decision(
                 "`prepare` wrote beside the training split",
                 observed={"overlap": overlap, "training_data": str(trained.path)},
             )
-    shared = len(set(calib.prompts) & set(heldout.prompts))
+    shared = len({row_key(p) for p in calib.prompts} & {row_key(p) for p in heldout.prompts})
     if shared:
         state.limitations.append(
             f"{shared} prompt(s) appear in both the calibration and the held-out rows; a "
@@ -1507,8 +1532,12 @@ def verify_decision(
                 f"{1 - calibration.CERTIFY_DELTA:.0%} upper bound "
                 f"{calibration.upper_bound(cert.errors, cert.answered):.4f} is within the "
                 f"{calibration.ERROR_BUDGET} budget (fixed-sequence test from the median, "
-                f"temperature {'taken' if fit.temperature_note else 'fitted'} on "
-                f"{fit.temperature_rows} other rows)",
+                + (
+                    f"temperature {fit.temperature:g} in place of one fitted on the "
+                    if fit.temperature_note
+                    else "temperature fitted on "
+                )
+                + f"{fit.temperature_rows} other rows)",
                 observed=fit.as_dict().get("certification"),
             ),
             events,
@@ -1532,7 +1561,7 @@ def verify_decision(
     )
     ref_answers = answers(held_scores, fit.temperature)
     ref_metrics = outcome_metrics(ref_answers, heldout.targets, fit, none_index, decision.type)
-    ref_metrics["per_option"] = per_option(ref_answers, heldout.targets, decision, none_index)
+    ref_metrics["per_option"] = per_option(ref_answers, heldout.targets, decision, none_index, fit)
     fields["measurements"] = {"reference": ref_metrics}
     unanswered = unseen_options(ref_metrics["per_option"], len(heldout.prompts))
     if unanswered is not None:
@@ -1749,6 +1778,12 @@ def verify_decision(
     return finish("passed")
 
 
+def row_key(prompt: str) -> str:
+    """A decision row as `prepare` keys a split (`prepare.content_key`, which has no picture or
+    clip for a decision): its prompt with the whitespace collapsed."""
+    return collapse_whitespace(prompt)
+
+
 def training_rows(reference: str, decision: Decision) -> DecisionRows | str:
     """The rows the checkpoint at `reference` was trained on, or why they cannot be read.
 
@@ -1783,6 +1818,30 @@ def training_rows(reference: str, decision: Decision) -> DecisionRows | str:
         return (
             f"{report} names its training data by a relative path, {data}, and the directory "
             "tune ran in is not recorded"
+        )
+    # The digest `tune` took of the file when it trained (`checkpoint_manifest`,
+    # in `train_config.json` beside `tune.json`): a file `prepare` wrote again
+    # since then holds other rows under the same name.
+    config = report.parent / "train_config.json"
+    try:
+        recorded = json.loads(config.read_text(encoding="utf-8"))
+        then = recorded["checkpoint"]["manifest"]["data_sha256"]
+    except FileNotFoundError:
+        return f"{config} is missing, so the training file cannot be shown to be the one trained on"
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+        return (
+            f"{config} records no digest of the training data ({type(exc).__name__}: {exc}), so "
+            "the training file cannot be shown to be the one trained on"
+        )
+    try:
+        now = hash_file(Path(data))
+    except (OSError, ValueError) as exc:
+        return f"the training data {report} names could not be read: {type(exc).__name__}: {exc}"
+    if now != then:
+        return (
+            f"the training data {data} has changed since tune trained on it (sha256 "
+            f"{str(then).split(':')[-1][:16]} then, {now.split(':')[-1][:16]} now): `prepare` "
+            "wrote it again, or it was edited"
         )
     try:
         return read_decision_rows(Path(data), decision)

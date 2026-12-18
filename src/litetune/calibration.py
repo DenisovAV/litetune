@@ -411,7 +411,8 @@ class Fit:
     temperature_rows: int | None = None
     # The error budget only: what certified the threshold.
     certification: Certification | None = None
-    # The error budget only: why the temperature is not one fitted on its rows.
+    # Why the temperature is not one fitted on its rows, under any rule and for
+    # any kind: the bottom of the grid, or (error budget) a fit refused.
     temperature_note: str | None = None
 
     def as_dict(self) -> dict[str, Any]:

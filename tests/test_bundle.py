@@ -1915,3 +1915,10 @@ def test_a_structured_output_bundle_explains_its_prompt_mode_by_its_schema():
     object.__setattr__(contract, "structured_output", {"schema": {}})
     meaning = contract.prompt_mode_meaning()
     assert "JSON value the schema describes" in meaning and "no tools are declared" in meaning
+
+
+def test_a_prerendered_bundle_without_tools_does_not_mention_declarations():
+    meaning = a_contract(prompt_mode=PromptMode.PRERENDERED).prompt_mode_meaning()
+    assert "declarations" not in meaning and "--no-template" in meaning
+    tools = a_contract(prompt_mode=PromptMode.PRERENDERED, declarations_sha256="sha256:" + "0" * 64)
+    assert "renders the declarations" in tools.prompt_mode_meaning()
