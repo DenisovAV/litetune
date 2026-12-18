@@ -409,7 +409,7 @@ What each stage does differently for a decision:
   or whose calibration rows verify cannot fit on: none at all (two supplied
   groups leave none), none in scope, or, for `choice` without out-of-scope
   calibration rows, too few in scope to certify a threshold (the message names
-  the `--calibration-size` that can).
+  the `--calibration-size` that can, or says to add rows where none can).
   The prompt is pinned by golden strings that litetune's renderer tests against
   and that flutter_edge_ai's proposed renderer is to test against too
   (`tests/fixtures/decision-contract-v1.json`).
@@ -435,7 +435,7 @@ What each stage does differently for a decision:
   reference's on fewer than 95 % of rows, a float twin whose per-token scores
   differ by more than 1e-3 nats, a threshold that answers no in-scope row, and
   calibration rows the checkpoint was trained on (the training file its
-  `tune.json` names, compared row by row; when that file cannot be read, it
+  `tune.json` names, compared by content with whitespace collapsed; when that file cannot be read, it
   says so among the limitations).
   Without out-of-scope calibration rows, the threshold must keep the error on
   answered rows within 5 % with 95 % confidence: the temperature is fitted on
@@ -445,10 +445,11 @@ What each stage does differently for a decision:
   `none_option`) and moves down while the exact binomial bound stays within
   5 %. When it passes the least confident of them, every row answers unless
   its top option is the `none_option`: the threshold is 0, whose test on those
-  rows is the one just passed. Rows in which every target wins with room to
-  spare give no temperature (their NLL falls to the bottom of the grid, and
-  keeps falling below it), so under either rule, and for `noul` and `score`,
-  the temperature is then 1, the scores' own scale, and the limitations say so.
+  rows is the one just passed. When the calibration NLL is lowest at the bottom
+  of the temperature grid, as it is when every target wins with room to spare
+  and the NLL keeps falling below it, the temperature is 1, the scores' own
+  scale, under either rule and for `noul` and `score`, whatever put the minimum
+  there; the limitations say which it was.
   Where nothing can be
   certified, verify fails with "no certifiable threshold", and bundle refuses
   the manifest, as it refuses one verified before thresholds were certified;
@@ -662,7 +663,7 @@ litetune tune --model lerobot/smolvla_base --data split/split.json --output-dir 
 
 # 3. Convert: one LiteRT file per recipe (fp32, fp16, int8, int4; SmolVLA's int4
 #    by GPTQ on frames of the training episodes), or with `convert onnx` one ONNX
-#    graph per recipe (fp32, int8).
+#    graph per recipe (fp32, fp16, int8, int4).
 litetune convert litertlm --model tuned --output-dir conv --recipe fp32 --recipe int8
 #    or ONNX:  litetune convert onnx --model tuned --output-dir onnx --recipe fp32 --recipe int8
 
@@ -686,10 +687,13 @@ Before you start:
   training on a state or action wider than the base policy's `max_state_dim` or
   `max_action_dim` in its `config.json`. The policy must list at least
   one camera (a `VISUAL` input feature) in its `config.json`, or `convert` refuses it.
-- **Where to start.** `tune` has run from `lerobot/smolvla_libero` only; it has not been run
-  from `lerobot/smolvla_base`. It passes LeRobot no camera rename map and lets LeRobot take the
-  input features, cameras included, from your dataset, as LeRobot's PEFT example does; that is
-  read from LeRobot's code, not established by a run. With `HF_HUB_OFFLINE=1` set, or when the
+- **The split folder.** `prepare` writes only into a new or empty `--output-dir`, or one it
+  recorded in `.litetune-prepare-run`, never through a link below it. A folder an earlier
+  litetune prepared is refused: name a new one.
+- **Where to start.** `tune` has run from `lerobot/smolvla_libero` and from
+  `lerobot/smolvla_base`, each on LeRobot's LIBERO dataset. It passes LeRobot no camera rename
+  map and lets LeRobot take the input features, cameras included, from your dataset, as
+  LeRobot's PEFT example does. With `HF_HUB_OFFLINE=1` set, or when the
   Hub does not answer, a Hub id's base is read from the snapshot huggingface_hub's cache holds,
   and `litetune.json` records that snapshot's commit as `base_revision` and where it came from
   as `base_revision_source`.
@@ -735,7 +739,7 @@ Its conditions — what int4 costs this policy, and what runs where — are unde
 A GR00T N1.7 policy goes the same way with three differences. `convert litertlm` writes four
 graphs per recipe (`embed`, `vision`, `llm`, `head`) and `verify` chains them in place of
 GR00T's action call, both sides loading the policy from its own weights in float32; `convert
-onnx` refuses it; and `tune` uses GR00T's own defaults (batch 32, 10,000 steps unless
+onnx` writes five (`embed`, `vision`, `llm`, `head_prefix`, `head_step`); and `tune` uses GR00T's own defaults (batch 32, 10,000 steps unless
 `--epochs` says otherwise), with LoRA on the action head's attention. Its runs need Linux
 x86-64 for the closed loop as SmolVLA's do, and the policy's tokenizer,
 `nvidia/Cosmos-Reason2-2B`, is fetched from the Hub, in the closed loop at one commit both sides

@@ -167,10 +167,10 @@ writes a chunk of actions. Its data is a LeRobot dataset rather than rows
 - **tune** runs LeRobot's `lerobot-train`, full (LeRobot's default for the policy) or LoRA,
   merged into a plain LeRobot policy in `<output-dir>/policy/` (it loads with
   `SmolVLAPolicy.from_pretrained`), beside `litetune.json` and `tune.json`; `convert` and
-  `verify` take `<output-dir>` itself. It has run from `lerobot/smolvla_libero` only, not yet
-  from `lerobot/smolvla_base`.
+  `verify` take `<output-dir>` itself. It has run from `lerobot/smolvla_libero` and from
+  `lerobot/smolvla_base`.
 - **convert litertlm** writes a LiteRT file per recipe, fp32, fp16, int8 and int4;
-  **convert onnx** an ONNX graph, fp32 and int8
+  **convert onnx** an ONNX graph per recipe, the same four
   ([A VLA policy](formats.md#a-vla-policy-convert-litertlm-and-convert-onnx)).
 - **verify** compares the actions offline and, on LIBERO, the tasks completed
   in its simulator ([Robot actions](tasks.md#robot-actions-a-vla-policy)).
