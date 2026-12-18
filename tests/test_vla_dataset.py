@@ -547,7 +547,9 @@ def hub_cache(tmp_path, monkeypatch) -> Path:
 def test_the_hub_cache_root_is_read_as_huggingface_hub_reads_it(tmp_path, monkeypatch):
     for name in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"):
         monkeypatch.delenv(name, raising=False)
+    # expanduser reads HOME on POSIX and USERPROFILE on Windows.
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
     assert hub_cache_root() == tmp_path / "home" / ".cache" / "huggingface" / "hub"
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
     assert hub_cache_root() == tmp_path / "xdg" / "huggingface" / "hub"

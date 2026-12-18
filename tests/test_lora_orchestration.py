@@ -432,7 +432,7 @@ def test_a_revision_mismatch_says_to_export_from_the_adapter_s_snapshot(tmp_path
     result, out, _ = convert(tmp_path, adapter_dir)
 
     detail = refused(result, out)
-    assert "models--google--gemma-3-270m/snapshots/def456" in detail
+    assert str(Path("models--google--gemma-3-270m", "snapshots", "def456")) in detail
     assert "convert litertlm --lora-slots" in detail
 
 
