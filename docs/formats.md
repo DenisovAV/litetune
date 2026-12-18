@@ -1074,7 +1074,7 @@ The precision names stand for the VLA path's own recipes, each one file for ever
 | `fp32` | `none` | no quantization | CPU; Metal GPU, fully |
 | `fp16` | `weight_only_wf16_fc_afp32` | float16 weights for the fully connected ops; the embedding table stays float32, which the Metal GPU delegate needs | CPU; Metal GPU, fully |
 | `int8` | `dynamic_wi8_flat16_afp32` | dynamic int8, except float16 for the weights of the fully connected ops that take a 3-D input to a 2-D output, which the Metal GPU delegate refuses as dynamic int8 | CPU; Metal GPU, fully |
-| `int4` | `dynamic_wi4b32_fb8_emb8_afp32` | int4 in blocks of 32, embeddings int8, int8 channelwise for every fully connected weight whose input dimension 32 does not divide (SmolVLA's action expert is 720 wide), and int4 channelwise for one whose input is a single block of 32, which the Metal GPU delegate refuses in blocks; both lists are read off the float graph and recorded; the block-32 integers are computed by GPTQ ([below](#int4-by-gptq-for-a-vla-policy)) | CPU; Metal GPU, fully, with constant tensor sharing. In LIBERO it costs `lerobot/smolvla_libero` 0.07 of task success, a cost that resolves ([SmolVLA](limitations.md#smolvla)) |
+| `int4` | `dynamic_wi4b32_fb8_emb8_afp32` | int4 in blocks of 32, embeddings int8, int8 channelwise for every fully connected weight whose input dimension 32 does not divide (SmolVLA's action expert is 720 wide), and int4 channelwise for one whose input is a single block of 32, which the Metal GPU delegate refuses in blocks; both lists are read off the float graph and recorded; the block-32 integers are computed by GPTQ ([below](#int4-by-gptq-for-a-vla-policy)) | CPU; Metal GPU, fully, with constant tensor sharing. In LIBERO it costs `lerobot/smolvla_libero` +0.0700 ±0.0433 of task success, a cost that resolves ([SmolVLA](limitations.md#smolvla)) |
 
 A recipe name the LLM path takes (`dynamic_wi8_afp32`, say) is taken here too. `verify --model
 <output-dir>/<recipe>` runs the file on `--backend cpu`, `gpu` or `npu` through CompiledModel, with
@@ -1219,7 +1219,7 @@ a `Gather` reads, and the vision patch embedding's `Conv`.
 
 What int8 buys is size; on a CPU it is close to fp32's speed, not faster. On a LoRA tune of
 `lerobot/smolvla_libero` its weights file is 0.64 GB against fp32's 1.63 GB. In LIBERO on the CPU
-it succeeded in 0.7825 of 400 episodes, with the float policy at 0.785, a cost that does not
+it succeeded in 0.7825 of 400 episodes, with the float policy at 0.7850, a cost that does not
 resolve. On ONNX Runtime's CPU provider with 4 threads one action chunk took 2.972 s against
 fp32's 2.563 s on an x86 CPU; for `lerobot/smolvla_libero` itself on an M5 Pro Mac, 1.005 s against
 0.803 s. The int8 of 0.12.3 had `accuracy_level` unset, which turns the weights back into float32

@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:jaspr/dom.dart';
 import 'package:jaspr/jaspr.dart';
 
@@ -8,6 +10,7 @@ import '../theme/brand.dart';
 import 'embedding_models.dart';
 import 'llm_models.dart';
 import 'measured_cards.dart';
+import 'model_intros.dart';
 import 'models_page.dart';
 import 'robot_models.dart';
 
@@ -24,6 +27,67 @@ class ModelPageEntry {
 
   /// Where the page is ([MeasuredCards.pagePath]).
   String get path => MeasuredCards.pagePath(tab.path, run);
+
+  /// The share image's second line: the formats litetune converts the model
+  /// to, as its title names them.
+  String get ogFormats =>
+      '→ ${[for (final format in run.formats) format.label].join(' / ')}';
+
+  /// What the share image shows, one line each: the name, the formats, the
+  /// headline cost, the family label and the note under the rule.
+  /// `tool/og_models.py` draws exactly this, nothing else.
+  List<String> get ogLines => [
+    run.name,
+    ogFormats,
+    introOf(run).headline,
+    ModelFamily.of(run).label,
+    'conversion cost against the float $_reference',
+  ];
+
+  String get _reference => tab == ModelsTab.robots ? 'policy' : 'model';
+
+  /// The label's hue on the share image ([Brand.familyColors]).
+  String get ogHue => Brand.familyColors[ModelFamily.of(run).name]!;
+
+  /// The share image, `web/images/og/<slug>-<hash>.png`. The hash is of
+  /// everything the image is drawn from -- [ogLines], [ogHue] and the drawing
+  /// itself ([kOgDrawingSource]) -- so any change names a new file:
+  /// `firebase.json` caches images for a year, and a redrawn image under the
+  /// old name would not reach anyone who had it. `test/og_images_test.dart`
+  /// requires the file.
+  String get ogImagePath {
+    final input = [...ogLines, ogHue, kOgDrawingSource].join('\n');
+    return '/images/og/${run.slug}-${fnv1a(utf8.encode(input))}.png';
+  }
+
+  /// The image's alt text: what it says, in a sentence.
+  String get ogImageAlt =>
+      '${run.name} ${ogFormats.replaceFirst('→', 'to')}: '
+      '${introOf(run).headline}, against the float $_reference. litetune.';
+}
+
+/// The drawing every share image comes out of: FNV-1a of `tool/og_models.py`,
+/// `tool/og_fonts.py` and the fonts in `tool/fonts/`, in that order
+/// (`ogDrawingFiles`). `test/og_images_test.dart` recomputes it, so a change to
+/// the drawing fails until this is updated -- which renames every image.
+const String kOgDrawingSource = '0ac85f49';
+
+/// The files [kOgDrawingSource] is the hash of, relative to `website/`.
+const List<String> ogDrawingFiles = [
+  'tool/og_models.py',
+  'tool/og_fonts.py',
+  'tool/fonts/IBMPlexMono-Light.ttf',
+  'tool/fonts/IBMPlexMono-SemiBold.ttf',
+  'tool/fonts/IBMPlexSans[wdth,wght].ttf',
+];
+
+/// 32-bit FNV-1a of [bytes], as eight hex digits.
+String fnv1a(List<int> bytes) {
+  var hash = 0x811c9dc5;
+  for (final byte in bytes) {
+    hash = ((hash ^ byte) * 0x01000193) & 0xffffffff;
+  }
+  return hash.toRadixString(16).padLeft(8, '0');
 }
 
 /// Every model page, in the tabs' order and each tab's card order.
@@ -86,6 +150,14 @@ class ModelPage extends StatelessComponent {
   static String measuredHow(MeasuredRun run) =>
       run.how.replaceFirst('the same ', '');
 
+  /// An intro's text with each `` `x` `` as code, the way the measurements
+  /// below it show a recipe or a file name.
+  static List<Component> introComponents(String text) => [
+    for (final (i, part) in text.split('`').indexed)
+      if (part.isNotEmpty)
+        i.isOdd ? code([Component.text(part)]) : Component.text(part),
+  ];
+
   static const _newTab = {'target': '_blank', 'rel': 'noopener'};
 
   @override
@@ -106,8 +178,9 @@ class ModelPage extends StatelessComponent {
               Component.text('Models: ${entry.tab.label}'),
             ]),
           ]),
+          ModelFamily.of(run).tag(),
           h1(classes: 'model-page-title', [Component.text(heading)]),
-          p(classes: 'model-page-what', [Component.text(run.what)]),
+          p(classes: 'model-page-what', introComponents(introOf(run).text)),
           dl(classes: 'model-page-facts', [
             dt([Component.text('Checkpoint')]),
             dd(classes: 'model-page-id', [Component.text(run.hubId)]),
@@ -202,6 +275,13 @@ class ModelPage extends StatelessComponent {
       fontSize: 1.05.rem,
       margin: Margin.zero,
       raw: const {'line-height': '1.65', 'max-width': '62ch'},
+    ),
+    css('.model-page-what code').styles(
+      fontFamily: Brand.fontMono,
+      fontSize: 0.85.em,
+      color: Brand.ink,
+      backgroundColor: Brand.surface,
+      padding: Padding.symmetric(horizontal: 0.3.rem, vertical: 0.1.rem),
     ),
     css('.model-page-facts').styles(
       display: Display.grid,

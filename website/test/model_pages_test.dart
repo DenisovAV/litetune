@@ -377,6 +377,20 @@ void main() {
       }
     });
 
+    test('the intro shows code as code, not as backticks', () {
+      for (final entry in kModelPages) {
+        final what = RegExp(
+          r'<p class="model-page-what">(.*?)</p>',
+          dotAll: true,
+        ).firstMatch(pages[entry.path]!)!.group(1)!;
+        expect(what, isNot(contains('`')), reason: entry.run.slug);
+      }
+      expect(
+        pages['/models/gemma-3-270m'],
+        contains('<code>dynamic_wi8_afp32</code>'),
+      );
+    });
+
     test('link the full section and leave no bare #fragment', () {
       for (final entry in kModelPages) {
         final html = pages[entry.path]!;

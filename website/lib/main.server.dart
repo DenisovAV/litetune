@@ -98,6 +98,8 @@ Route _modelRoute(ModelPageEntry entry) {
             description: description,
             version: packageVersion,
             path: entry.path,
+            image: entry.ogImagePath,
+            imageAlt: entry.ogImageAlt,
           ),
         ],
         body: ModelPage(
@@ -333,17 +335,7 @@ class _NotFound extends StatelessComponent {
       title: NotFoundPage.title,
       lang: 'en',
       meta: const {'robots': 'noindex'},
-      head: [
-        ...fontLinks(),
-        Component.element(
-          tag: 'link',
-          attributes: const {
-            'rel': 'icon',
-            'type': 'image/svg+xml',
-            'href': '/favicon.svg',
-          },
-        ),
-      ],
+      head: [...fontLinks(), ...iconLinks()],
       body: NotFoundPage(version: packageVersion, docsTitles: docsTitles),
     );
   }

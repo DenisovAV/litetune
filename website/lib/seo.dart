@@ -8,6 +8,7 @@ import 'models/llm_models.dart';
 import 'models/measured_cards.dart';
 import 'models/model_page.dart';
 import 'models/models_page.dart';
+import 'theme/brand.dart';
 
 /// Canonical production origin. Every SEO tag points here rather than at a
 /// hosting-provider URL, so indexing settles on the custom domain.
@@ -334,11 +335,41 @@ List<Component> fontLinks() => [
   ),
 ];
 
+/// The site's icons, every page's head: the SVG, a 48x48 PNG for search
+/// results, Apple's 180x180 touch icon, and the manifest that lists them.
+/// The PNGs are drawn from the SVG by `tool/icons.py`; the manifest's colours
+/// are `Brand`'s dark background, as `theme-color` is.
+List<Component> iconLinks() => [
+  for (final attributes in kIconLinks)
+    Component.element(tag: 'link', attributes: attributes),
+];
+
+/// The attributes of each icon link, in the order the head carries them.
+const List<Map<String, String>> kIconLinks = [
+  {'rel': 'icon', 'type': 'image/svg+xml', 'href': '/favicon.svg'},
+  {
+    'rel': 'icon',
+    'type': 'image/png',
+    'sizes': '48x48',
+    'href': '/favicon-48x48.png',
+  },
+  {
+    'rel': 'apple-touch-icon',
+    'sizes': '180x180',
+    'href': '/apple-touch-icon.png',
+  },
+  {'rel': 'manifest', 'href': '/site.webmanifest'},
+];
+
 /// Builds the `<head>` tags for a page: canonical, robots, Open Graph,
 /// Twitter Card and JSON-LD.
 ///
 /// [description] describes the page. The JSON-LD block describes the
 /// application instead, with [kSummary] on every page.
+///
+/// [image] is the page's share image, 1200x630 like the site's own card
+/// ([kOgImageWidth], [kOgImageHeight]), and [imageAlt] what it says; a model
+/// page passes its own (`ModelPageEntry.ogImagePath`).
 ///
 /// [version] is the package version the page was built from; the JSON-LD
 /// gives it as `softwareVersion` when it is passed.
@@ -347,9 +378,11 @@ List<Component> seoHead({
   required String description,
   String? version,
   String path = '/',
+  String image = kOgImagePath,
+  String imageAlt = kOgImageAlt,
 }) {
   final url = '$kSiteOrigin$path';
-  final imageUrl = '$kSiteOrigin$kOgImagePath';
+  final imageUrl = '$kSiteOrigin$image';
 
   Component meta(String key, String value, {bool property = false}) {
     return Component.element(
@@ -363,18 +396,11 @@ List<Component> seoHead({
       tag: 'link',
       attributes: {'rel': 'canonical', 'href': url},
     ),
-    Component.element(
-      tag: 'link',
-      attributes: const {
-        'rel': 'icon',
-        'type': 'image/svg+xml',
-        'href': '/favicon.svg',
-      },
-    ),
+    ...iconLinks(),
     meta('robots', 'index, follow'),
     // Matches the dark default in brand.dart, so the browser chrome does not
     // flash white before the stylesheet lands.
-    meta('theme-color', '#0B0B0A'),
+    meta('theme-color', Brand.darkBackgroundHex),
     meta('og:type', 'website', property: true),
     meta('og:site_name', 'litetune', property: true),
     meta('og:locale', 'en_US', property: true),
@@ -385,12 +411,12 @@ List<Component> seoHead({
     meta('og:image:type', 'image/png', property: true),
     meta('og:image:width', '$kOgImageWidth', property: true),
     meta('og:image:height', '$kOgImageHeight', property: true),
-    meta('og:image:alt', kOgImageAlt, property: true),
+    meta('og:image:alt', imageAlt, property: true),
     meta('twitter:card', 'summary_large_image'),
     meta('twitter:title', title),
     meta('twitter:description', description),
     meta('twitter:image', imageUrl),
-    meta('twitter:image:alt', kOgImageAlt),
+    meta('twitter:image:alt', imageAlt),
     Component.element(
       tag: 'script',
       attributes: const {'type': 'application/ld+json'},
