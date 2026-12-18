@@ -691,7 +691,8 @@ Before you start:
   recorded in `.litetune-prepare-run`, never through a link below it. A folder an earlier
   litetune prepared is refused: name a new one.
 - **Where to start.** `tune` has run from `lerobot/smolvla_libero` and from
-  `lerobot/smolvla_base`, each on LeRobot's LIBERO dataset. It passes LeRobot no camera rename
+  `lerobot/smolvla_base`, each on LeRobot's LIBERO dataset
+  ([A SmolVLA tuned by litetune](../MEASUREMENTS.md#a-smolvla-tuned-by-litetune-from-lerobotsmolvla_base)). It passes LeRobot no camera rename
   map and lets LeRobot take the input features, cameras included, from your dataset, as
   LeRobot's PEFT example does. With `HF_HUB_OFFLINE=1` set, or when the
   Hub does not answer, a Hub id's base is read from the snapshot huggingface_hub's cache holds,

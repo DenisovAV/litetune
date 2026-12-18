@@ -5914,6 +5914,43 @@ the Metal GPU").
 accelerated"), on an int8 file of the LLM path's recipe (`dynamic_wi8_afp32`); the VLA recipes'
 files were not tried there. No phone, Jetson or NPU has run a VLA file.
 
+### A SmolVLA tuned by litetune from `lerobot/smolvla_base`
+
+`tune --model lerobot/smolvla_base --method lora` at the base's commit `5e8d12a6`, with
+nothing else set, so litetune's defaults for the policy: 20,000 steps at batch 64, learning rate
+0.001, rank 64 and alpha 64, seed 0; the base's `config.json` trains the action expert only and
+freezes the vision encoder. It trained on CUDA (one A100) in 9,626.7 s. The split is `prepare
+--data lerobot/libero --seed 0 --heldout-fraction 0.1` at the dataset's commit `a1aaacb7`: 40
+tasks, 1,506 training episodes, 187 held out. Unlike the policy above, this one never saw its
+held-out episodes, so the float score is a fine-tune's that litetune ran.
+
+litetune 0.12.3 converted it with `convert onnx`, one command per recipe: `int8` (8-bit
+`MatMulNBits`, `accuracy_level` unset, as 0.12.3 writes it; 641,313,281 bytes), `fp16`
+(818,201,000 bytes) and `int4` by GPTQ on 256 frames of 32 training episodes (345,382,534 bytes).
+`verify --scorer action --backend cpu` measured each against the tuned policy with the protocol
+of *Task success in LIBERO* above, both sides on the CPU of a 128-vCPU x86-64 host, the
+candidate in ONNX Runtime 1.32.0; the float reference ran once, in int8's verify, and was reused
+by the other two. All three verifies passed.
+
+| candidate | task success | cost against the reference | offline, normalised mean / max \|Δ\|, 187 episodes |
+|---|---|---|---|
+| Float reference, torch on the CPU | 0.4850 ±0.0490 | | |
+| int8 | 0.4800 ±0.0490 | +0.0050 ±0.0367 *(unresolved, 56)* | 0.0119 / 1.91 |
+| fp16 | 0.4675 ±0.0489 | +0.0175 ±0.0363 *(unresolved, 55)* | 0.00017 / 0.277 |
+| int4, GPTQ | 0.4225 ±0.0484 | +0.0625 ±0.0507 *(resolved, 107)* | 0.0967 / 2.57 |
+
+Per suite, successes out of 100 (reference / int8 / fp16 / int4): `libero_spatial` 56 / 57 / 58 /
+53, `libero_object` 55 / 53 / 53 / 48, `libero_goal` 56 / 56 / 54 / 47, `libero_10` 27 / 26 /
+22 / 21.
+
+- **int4 by GPTQ costs +0.0625, resolved; int8 and fp16 cost nothing that resolves.**
+- **For scale, litetune 0.12.0's int8**, `quantize_dynamic` with run-time activation
+  quantization, against the same tuned policy: 0.0900, a cost of +0.3950 ±0.0661 *(resolved,
+  182)*. Its float reference gave the same outcome as 0.12.3's in all 400 episodes, so the
+  pairs are the same.
+- The float policy succeeded in 0.4850, against 0.8200 for `lerobot/smolvla_libero` above; it is
+  one LoRA run from the base at litetune's defaults.
+
 ### Earlier runs
 
 Until 2026-12-11 the closed loop rendered LIBERO at LeRobot's default, 360 × 360, not the

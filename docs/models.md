@@ -168,7 +168,8 @@ writes a chunk of actions. Its data is a LeRobot dataset rather than rows
   merged into a plain LeRobot policy in `<output-dir>/policy/` (it loads with
   `SmolVLAPolicy.from_pretrained`), beside `litetune.json` and `tune.json`; `convert` and
   `verify` take `<output-dir>` itself. It has run from `lerobot/smolvla_libero` and from
-  `lerobot/smolvla_base`.
+  `lerobot/smolvla_base`
+  ([A SmolVLA tuned by litetune](../MEASUREMENTS.md#a-smolvla-tuned-by-litetune-from-lerobotsmolvla_base)).
 - **convert litertlm** writes a LiteRT file per recipe, fp32, fp16, int8 and int4;
   **convert onnx** an ONNX graph per recipe, the same four
   ([A VLA policy](formats.md#a-vla-policy-convert-litertlm-and-convert-onnx)).
