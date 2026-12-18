@@ -106,6 +106,7 @@ class ModelPage extends StatelessComponent {
               Component.text('Models: ${entry.tab.label}'),
             ]),
           ]),
+          ModelFamily.of(run).tag(),
           h1(classes: 'model-page-title', [Component.text(heading)]),
           p(classes: 'model-page-what', [Component.text(run.what)]),
           dl(classes: 'model-page-facts', [

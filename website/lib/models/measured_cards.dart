@@ -57,6 +57,74 @@ enum ModelFormat {
   final String label;
 }
 
+/// The family a card's label names, read off the card's name.
+///
+/// A label is text, coloured by [Brand.familyColors] under the label's CSS
+/// name; no vendor's logo. EmbeddingGemma and FunctionGemma are Gemmas;
+/// Nemotron 3.5 Bolt, though NVIDIA post-trained it from Gemma 4, is labelled
+/// by its own name, which is the one the card shows.
+enum ModelFamily {
+  gemma('Gemma'),
+  qwen('Qwen'),
+  lfm('LFM'),
+  nemotron('Nemotron'),
+  granite('Granite'),
+  minicpm('MiniCPM'),
+  smolvla('SmolVLA'),
+  groot('GR00T');
+
+  const ModelFamily(this.label);
+
+  /// The label's text.
+  final String label;
+
+  /// The family of [run], by the first word of its card name. Refused for a
+  /// name no family claims, so a new card cannot go out unlabelled.
+  static ModelFamily of(MeasuredRun run) {
+    final first = run.name.split(' ').first;
+    for (final (prefix, family) in const [
+      ('FunctionGemma', gemma),
+      ('EmbeddingGemma', gemma),
+      ('Gemma', gemma),
+      ('Qwen', qwen),
+      ('LFM', lfm),
+      ('Nemotron', nemotron),
+      ('Granite', granite),
+      ('MiniCPM', minicpm),
+      ('SmolVLA', smolvla),
+      ('GR00T', groot),
+    ]) {
+      if (first.startsWith(prefix)) return family;
+    }
+    throw StateError('${run.name} belongs to no ModelFamily; add one');
+  }
+
+  /// The label as a component: `<span class="family family-<name>">`.
+  Component tag() =>
+      span(classes: 'family family-$name', [Component.text(label)]);
+
+  /// The label's rules, one hue per family ([Brand.familyColors]). Shared by
+  /// the cards and the model pages.
+  static List<StyleRule> get styles => [
+    css('.family').styles(
+      fontFamily: Brand.fontMono,
+      fontSize: 0.72.rem,
+      letterSpacing: 0.04.em,
+      padding: Padding.symmetric(horizontal: 0.45.rem, vertical: 0.05.rem),
+      raw: const {
+        'border': '1px solid currentColor',
+        'border-radius': '999px',
+        'align-self': 'flex-start',
+        'line-height': '1.5',
+      },
+    ),
+    for (final family in values)
+      css(
+        '.family-${family.name}',
+      ).styles(raw: {'color': 'var(--lt-family-${family.name})'}),
+  ];
+}
+
 /// One runtime a checkpoint has run on, and the section that says so.
 typedef RanOn = ({RunTarget target, String anchor});
 
@@ -178,6 +246,7 @@ class MeasuredCards extends StatelessComponent {
 
   Component _card(MeasuredRun model) =>
       a(classes: 'measured-card', href: pagePath(page, model), [
+        ModelFamily.of(model).tag(),
         span(classes: 'measured-card-model', [Component.text(model.name)]),
         span(classes: 'measured-card-how', [Component.text(model.how)]),
         // What opening it gets you. It used to read `checkpoint`, which named
@@ -278,6 +347,7 @@ class MeasuredCards extends StatelessComponent {
   // disclosure that wants neither.
   @css
   static List<StyleRule> get styles => [
+    ...ModelFamily.styles,
     // The page's `<h2>`, drawn as the plain line it was as a `<div>`.
     css('.measured-label').styles(
       color: Brand.muted,
