@@ -87,6 +87,12 @@ for page in models models/embeddings models/robots; do
     if grep -q 'href="#' "$html"; then
       fail "${href#/}/index.html links a bare #fragment, which <base href=\"/\"> sends to /"
     fi
+    # Its own share image (tool/og_models.py), which the head names and a
+    # link preview fetches: nothing on the page shows it missing.
+    image=$(grep -o 'property="og:image" content="https://litetune.dev/images/og/[^"]*"' "$html" \
+      | sed 's|.*content="https://litetune.dev||; s/"$//' || true)
+    [ -n "$image" ] && [ -s "$BUILD_DIR$image" ] \
+      || fail "${href#/}/index.html names no share image of its own, or one the build lacks: ${image:-none}"
   done
 done
 
