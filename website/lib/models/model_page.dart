@@ -1,0 +1,230 @@
+import 'package:jaspr/dom.dart';
+import 'package:jaspr/jaspr.dart';
+
+import '../landing/sections/nav_bar.dart';
+import '../landing/sections/site_footer.dart';
+import '../repo_markdown.dart';
+import '../theme/brand.dart';
+import 'embedding_models.dart';
+import 'llm_models.dart';
+import 'measured_cards.dart';
+import 'models_page.dart';
+import 'robot_models.dart';
+
+/// One card of `/models` as a page of its own, under its tab:
+/// `/models/<slug>`, `/models/embeddings/<slug>`, `/models/robots/<slug>`.
+class ModelPageEntry {
+  const ModelPageEntry(this.tab, this.run);
+
+  /// The tab whose card this is.
+  final ModelsTab tab;
+
+  /// The run the card and the page describe.
+  final MeasuredRun run;
+
+  /// Where the page is ([MeasuredCards.pagePath]).
+  String get path => MeasuredCards.pagePath(tab.path, run);
+}
+
+/// Every model page, in the tabs' order and each tab's card order.
+final List<ModelPageEntry> kModelPages = [
+  for (final run in LlmModels.measured) ModelPageEntry(ModelsTab.llm, run),
+  for (final run in EmbeddingModels.measured)
+    ModelPageEntry(ModelsTab.embeddings, run),
+  for (final run in RobotModels.measured) ModelPageEntry(ModelsTab.robots, run),
+];
+
+/// `/models/<slug>`: what the card's panel says about a model, and under it
+/// the section of `MEASUREMENTS.md` that measured it.
+///
+/// The card carries no score, and its panel none either (`llm_models.dart`
+/// says why); this page is where a reader who followed the card finds the
+/// numbers. They are not copied here: the section is cut out of
+/// `MEASUREMENTS.md` at build time ([RepoMarkdown.section]) with every value,
+/// interval and refusal as written there, its headings carrying the ids they
+/// have on `/measurements`, so a number on this page is the number on that
+/// one by construction. A section that measured several checkpoints shows
+/// them all, as `/measurements` does: a table cut down to one row would be a
+/// second copy with its context gone.
+class ModelPage extends StatelessComponent {
+  const ModelPage({
+    required this.version,
+    required this.entry,
+    required this.heading,
+    required this.measurements,
+    super.key,
+  });
+
+  /// The package version, shown in the nav bar.
+  final String version;
+
+  /// Which model.
+  final ModelPageEntry entry;
+
+  /// The page's `<h1>`: its title without the site name (`seo.dart`'s
+  /// `modelPageHeading`).
+  final String heading;
+
+  /// `MEASUREMENTS.md`, as written.
+  final String measurements;
+
+  /// The section that measured [run], its heading an `<h2>` under the page's
+  /// `<h1>`. Its links are rewritten as on `/measurements`, where its bare
+  /// `#x` fragments point.
+  static RepoMarkdown section(MeasuredRun run, String measurements) =>
+      RepoMarkdown.section(
+        measurements,
+        source: 'MEASUREMENTS.md',
+        page: '/measurements',
+        anchor: run.anchor,
+        level: 2,
+      );
+
+  static const _newTab = {'target': '_blank', 'rel': 'noopener'};
+
+  @override
+  Component build(BuildContext context) {
+    final run = entry.run;
+    final rendered = section(run, measurements);
+    final full = '/measurements#${run.anchor}';
+    return div(classes: 'page', [
+      NavBar(version: version),
+      main_(classes: 'content', [
+        article(classes: 'model-page', [
+          p(classes: 'model-page-up', [
+            a(href: entry.tab.path, [
+              span(
+                attributes: const {'aria-hidden': 'true'},
+                [Component.text('← ')],
+              ),
+              Component.text('Models: ${entry.tab.label}'),
+            ]),
+          ]),
+          h1(classes: 'model-page-title', [Component.text(heading)]),
+          p(classes: 'model-page-what', [Component.text(run.what)]),
+          dl(classes: 'model-page-facts', [
+            dt([Component.text('Checkpoint')]),
+            dd(classes: 'model-page-id', [Component.text(run.hubId)]),
+            if (run.revision case final revision?) ...[
+              dt([Component.text('Revision')]),
+              dd(classes: 'model-page-id', [Component.text(revision)]),
+            ],
+            dt([Component.text('litetune converts it to')]),
+            dd([
+              Component.text(
+                [for (final format in run.formats) format.label].join(', '),
+              ),
+            ]),
+            if (run.runtimes.isNotEmpty) ...[
+              dt([Component.text('Where it has run')]),
+              dd([
+                for (final (i, ran) in MeasuredCards.inOrder(
+                  run.runtimes,
+                ).indexed) ...[
+                  if (i > 0) Component.text(' · '),
+                  a(href: '/measurements#${ran.anchor}', [
+                    Component.text(ran.target.label),
+                  ]),
+                ],
+              ]),
+            ],
+            dt([Component.text('Links')]),
+            dd([
+              a(
+                href: 'https://huggingface.co/${run.hubId}',
+                attributes: _newTab,
+                [Component.text('On Hugging Face')],
+              ),
+            ]),
+          ]),
+          p(classes: 'model-page-source', [
+            Component.text(
+              'Below, the section of the measurements page that measured '
+              'this checkpoint, as it is written there: ',
+            ),
+            a(href: full, [Component.text('read it in place')]),
+            Component.text(', beside every other run.'),
+          ]),
+          // See `ChangelogPage.build`: a first child that is whitespace with a
+          // newline is how jaspr recognises parsed HTML and stops indenting
+          // it, which otherwise rewrites every newline inside a `<pre>`.
+          div(classes: 'model-page-body', [
+            Component.text('\n'),
+            RawText(rendered.body),
+          ]),
+          p(classes: 'model-page-source', [
+            a(href: full, [
+              Component.text('This section on the measurements page'),
+            ]),
+            Component.text(' · '),
+            a(href: entry.tab.path, [
+              Component.text('Every card under ${entry.tab.label}'),
+            ]),
+          ]),
+        ]),
+      ]),
+      div(classes: 'content', [const SiteFooter()]),
+    ]);
+  }
+
+  @css
+  static List<StyleRule> get styles => [
+    css('.model-page').styles(
+      display: Display.flex,
+      flexDirection: FlexDirection.column,
+      gap: Gap.all(1.25.rem),
+      padding: Padding.symmetric(vertical: 3.rem),
+      raw: const {'min-width': '0'},
+    ),
+    css('.model-page-up').styles(
+      fontFamily: Brand.fontMono,
+      fontSize: 0.85.rem,
+      margin: Margin.zero,
+    ),
+    css(
+      '.model-page-up a, .model-page-source a, .model-page-facts a',
+    ).styles(color: Brand.ink, raw: const {'text-underline-offset': '3px'}),
+    css('.model-page-title').styles(
+      fontSize: 1.9.rem,
+      fontWeight: FontWeight.w600,
+      color: Brand.ink,
+      margin: Margin.zero,
+      raw: const {'line-height': '1.2'},
+    ),
+    css('.model-page-what').styles(
+      color: Brand.body,
+      fontSize: 1.05.rem,
+      margin: Margin.zero,
+      raw: const {'line-height': '1.65', 'max-width': '62ch'},
+    ),
+    css('.model-page-facts').styles(
+      display: Display.grid,
+      gap: Gap(row: 0.4.rem, column: 1.5.rem),
+      margin: Margin.zero,
+      fontSize: 0.95.rem,
+      raw: const {'grid-template-columns': 'max-content 1fr'},
+    ),
+    css('.model-page-facts dt').styles(color: Brand.muted),
+    css('.model-page-facts dd').styles(color: Brand.body, margin: Margin.zero),
+    css('.model-page-id').styles(
+      fontFamily: Brand.fontMono,
+      fontSize: 0.9.rem,
+      raw: const {'overflow-wrap': 'anywhere'},
+    ),
+    css('.model-page-source').styles(
+      color: Brand.muted,
+      fontSize: 0.9.rem,
+      margin: Margin.zero,
+      raw: const {'line-height': '1.55'},
+    ),
+    ...repoMarkdownStyles('.model-page-body'),
+    css.media(MediaQuery.screen(maxWidth: 640.px), [
+      css('.model-page').styles(padding: Padding.only(top: 1.5.rem)),
+      css('.model-page-title').styles(fontSize: 1.5.rem),
+      css(
+        '.model-page-facts',
+      ).styles(raw: const {'grid-template-columns': '1fr'}),
+      css('.model-page-facts dd').styles(margin: Margin.only(bottom: 0.4.rem)),
+    ]),
+  ];
+}

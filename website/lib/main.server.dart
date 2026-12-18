@@ -2,6 +2,7 @@
 /// the only one that renders anything: `jaspr build` runs this once and writes
 /// one HTML file per route -- `build/jaspr/index.html`,
 /// `build/jaspr/models/index.html`, `build/jaspr/models/embeddings/index.html`,
+/// one `build/jaspr/models/[embeddings/|robots/]<slug>/index.html` per card,
 /// `build/jaspr/changelog/index.html` and
 /// `build/jaspr/measurements/index.html`, `build/jaspr/docs/index.html`,
 /// `build/jaspr/docs/quickstart/index.html` (README.md's quickstart),
@@ -23,6 +24,7 @@ import 'docs/docs_page.dart';
 import 'landing/landing_page.dart';
 import 'llms_txt.dart';
 import 'measurements/measurements_page.dart';
+import 'models/model_page.dart';
 import 'models/models_page.dart';
 import 'not_found/not_found_page.dart';
 import 'project.dart';
@@ -75,6 +77,39 @@ Route _modelsRoute(ModelsTab tab, String title, String description) => Route(
     ),
   ),
 );
+
+/// One model's page (`model_page.dart`), its title and description from
+/// `seo.dart`.
+Route _modelRoute(ModelPageEntry entry) {
+  final title = modelPageTitle(entry);
+  final description = modelPageDescription(entry);
+  return Route(
+    path: entry.path,
+    builder: (context, state) => _Dated(
+      entry.path,
+      Document(
+        title: title,
+        lang: 'en',
+        meta: {'description': description},
+        head: [
+          ...fontLinks(),
+          ...seoHead(
+            title: title,
+            description: description,
+            version: packageVersion,
+            path: entry.path,
+          ),
+        ],
+        body: ModelPage(
+          version: packageVersion,
+          entry: entry,
+          heading: modelPageHeading(entry),
+          measurements: measurementsMarkdown,
+        ),
+      ),
+    ),
+  );
+}
 
 /// One docs page: `docs/<name>.md` at `/docs/<name>`, with its title and
 /// description from `seo.dart`.
@@ -157,6 +192,7 @@ void main() {
           kEmbeddingsDescription,
         ),
         _modelsRoute(ModelsTab.robots, kRobotsTitle, kRobotsDescription),
+        for (final entry in kModelPages) _modelRoute(entry),
         Route(
           path: '/changelog',
           builder: (context, state) => _Dated(

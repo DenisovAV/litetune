@@ -1,0 +1,324 @@
+// A page per card: /models/<slug>, /models/embeddings/<slug>,
+// /models/robots/<slug>. Each has a title, a description and a canonical of
+// its own, names only the formats litetune converts its model to, and shows
+// the section of MEASUREMENTS.md that measured it, cut from the file rather
+// than copied.
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:jaspr/server.dart';
+import 'package:litetune_website/measurements/measurements_page.dart';
+import 'package:litetune_website/models/embedding_models.dart';
+import 'package:litetune_website/models/llm_models.dart';
+import 'package:litetune_website/models/measured_cards.dart';
+import 'package:litetune_website/models/model_page.dart';
+import 'package:litetune_website/models/models_page.dart';
+import 'package:litetune_website/models/robot_models.dart';
+import 'package:litetune_website/seo.dart';
+import 'package:test/test.dart';
+
+Directory _root() {
+  for (final candidate in [Directory.current.parent, Directory.current]) {
+    if (File('${candidate.path}/MEASUREMENTS.md').existsSync()) {
+      return candidate;
+    }
+  }
+  throw StateError(
+    'cannot find MEASUREMENTS.md from ${Directory.current.path}',
+  );
+}
+
+Future<String> _render(Component page) async {
+  final response = await renderComponent(page, standalone: true);
+  return utf8.decode(response.body);
+}
+
+/// The text of [html] with its tags dropped and its entities read back, so a
+/// value is compared as a reader sees it.
+String _text(String html) => html
+    .replaceAll(RegExp(r'<[^>]*>'), '')
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&#39;', "'")
+    .replaceAll('&amp;', '&');
+
+void main() {
+  final root = _root();
+  final measurements = File('${root.path}/MEASUREMENTS.md').readAsStringSync();
+
+  setUpAll(Jaspr.initializeApp);
+
+  late final Map<String, String> pages;
+  late final Map<ModelsTab, String> tabs;
+  setUpAll(() async {
+    pages = {
+      for (final entry in kModelPages)
+        entry.path: await _render(
+          ModelPage(
+            version: '0.0.0',
+            entry: entry,
+            heading: modelPageHeading(entry),
+            measurements: measurements,
+          ),
+        ),
+    };
+    tabs = {
+      for (final tab in ModelsTab.values)
+        tab: await _render(ModelsPage(version: '0.0.0', tab: tab)),
+    };
+  });
+
+  group('addresses', () {
+    test('one page per card, under its tab', () {
+      expect(
+        kModelPages,
+        hasLength(
+          LlmModels.measured.length +
+              EmbeddingModels.measured.length +
+              RobotModels.measured.length,
+        ),
+      );
+      for (final entry in kModelPages) {
+        expect(entry.path, '${entry.tab.path}/${entry.run.slug}');
+      }
+      final paths = [for (final entry in kModelPages) entry.path];
+      expect(paths.toSet(), hasLength(paths.length));
+    });
+
+    test('a slug is lower case, hyphenated, and has no dot', () {
+      // jaspr refuses or writes as a file a route whose last segment has a
+      // suffix (`MeasuredRun`'s `slug`).
+      for (final entry in kModelPages) {
+        expect(entry.run.slug, matches(RegExp(r'^[a-z0-9]+(-[a-z0-9]+)*$')));
+      }
+    });
+
+    test('no language model takes the address of a tab', () {
+      final tabSegments = {
+        for (final tab in ModelsTab.values) tab.path.split('/').last,
+      };
+      for (final run in LlmModels.measured) {
+        expect(tabSegments, isNot(contains(run.slug)));
+      }
+    });
+
+    test('the robot policies are where the owner named them', () {
+      expect(
+        [
+          for (final run in RobotModels.measured)
+            MeasuredCards.pagePath(ModelsTab.robots.path, run),
+        ],
+        ['/models/robots/smolvla', '/models/robots/gr00t-n1-7'],
+      );
+    });
+  });
+
+  group('the cards', () {
+    test('each card on /models links its page', () {
+      for (final entry in kModelPages) {
+        expect(
+          tabs[entry.tab],
+          contains('class="measured-card" href="${entry.path}"'),
+          reason: entry.run.name,
+        );
+      }
+    });
+
+    test('the old #measured-<id> anchors still open on their tab', () {
+      for (final entry in kModelPages) {
+        final id = MeasuredCards.slugFor(entry.run);
+        expect(tabs[entry.tab], contains('id="$id"'), reason: entry.run.name);
+        // ... and the panel there links the page.
+        final panel = tabs[entry.tab]!.substring(
+          tabs[entry.tab]!.indexOf('id="$id"'),
+        );
+        expect(panel, contains('href="${entry.path}"'));
+      }
+    });
+
+    test('carry no score: the numbers are on the pages', () {
+      final score = RegExp(r'\d\.\d{4}|±');
+      for (final html in tabs.values) {
+        final cards = RegExp(
+          r'<a class="measured-card"[^>]*>.*?</a>',
+          dotAll: true,
+        ).allMatches(html);
+        for (final card in cards) {
+          expect(card.group(0), isNot(matches(score)));
+        }
+      }
+    });
+  });
+
+  group('formats', () {
+    // `onnx_convert.SIZES` and `size_of`: the name lower-cased, every run of
+    // other characters a hyphen, searched for each size's pattern.
+    final source = File(
+      '${root.path}/src/litetune/onnx_convert.py',
+    ).readAsStringSync();
+    final table = source.substring(
+      source.indexOf('SIZES: Final'),
+      source.indexOf('ACCEPTED: Final'),
+    );
+    final patterns = [
+      for (final m in RegExp(
+        r'Size\("[^"]+", "[^"]+", r"([^"]+)"',
+      ).allMatches(table))
+        RegExp(m.group(1)!),
+    ];
+
+    test('the ONNX path is read from onnx_convert.py', () {
+      expect(patterns, hasLength(greaterThanOrEqualTo(16)));
+    });
+
+    test('a language model names ONNX where convert onnx takes it', () {
+      for (final run in LlmModels.measured) {
+        final normalised = run.hubId.toLowerCase().replaceAll(
+          RegExp(r'[^a-z0-9]+'),
+          '-',
+        );
+        final takes = patterns.any((p) => p.hasMatch(normalised));
+        expect(
+          run.formats,
+          takes
+              ? [ModelFormat.litertLm, ModelFormat.onnx]
+              : [ModelFormat.litertLm],
+          reason: run.hubId,
+        );
+      }
+    });
+
+    test('EmbeddingGemma 2 is a .litertlm, a robot policy LiteRT and ONNX', () {
+      for (final run in EmbeddingModels.measured) {
+        expect(run.formats, [ModelFormat.litertLm]);
+      }
+      for (final run in RobotModels.measured) {
+        expect(run.formats, [ModelFormat.litert, ModelFormat.onnx]);
+      }
+    });
+
+    test('the title names exactly those formats', () {
+      for (final entry in kModelPages) {
+        final title = modelPageTitle(entry);
+        for (final format in ModelFormat.values) {
+          final named = RegExp(
+            '(^|[ ,])${RegExp.escape(format.label)}([ ,:]|\$)',
+          ).hasMatch(title);
+          expect(
+            named,
+            entry.run.formats.contains(format),
+            reason: '$title / ${format.label}',
+          );
+        }
+      }
+    });
+  });
+
+  group('titles and descriptions', () {
+    test('follow the owner\'s shape', () {
+      final qwen = kModelPages.singleWhere((e) => e.run.slug == 'qwen3-0-6b');
+      expect(
+        modelPageTitle(qwen),
+        'Qwen3 0.6B fine-tuned for LiteRT-LM and ONNX: conversion cost '
+        '— litetune',
+      );
+    });
+
+    test('each page has its own, the description within 155', () {
+      final titles = [for (final e in kModelPages) modelPageTitle(e)];
+      final descriptions = [
+        for (final e in kModelPages) modelPageDescription(e),
+      ];
+      expect(titles.toSet(), hasLength(titles.length));
+      expect(descriptions.toSet(), hasLength(descriptions.length));
+      for (final d in descriptions) {
+        expect(d.length, lessThanOrEqualTo(155), reason: d);
+      }
+      for (final text in [...titles, ...descriptions]) {
+        expect(text, isNot(matches(RegExp(r'\d\.\d{2}|\d+(\.\d+)?\s?%'))));
+      }
+    });
+
+    test('the page\'s h1 is its title without the site name', () {
+      for (final entry in kModelPages) {
+        final html = pages[entry.path]!;
+        expect(RegExp(r'<h1[\s>]').allMatches(html), hasLength(1));
+        expect(
+          html,
+          contains(
+            '>${const HtmlEscape(HtmlEscapeMode.element).convert(modelPageHeading(entry))}</h1>',
+          ),
+        );
+        expect(modelPageTitle(entry), '${modelPageHeading(entry)} — litetune');
+      }
+    });
+
+    test('the head carries them, with the page as canonical', () async {
+      final entry = kModelPages.first;
+      final html = await _render(
+        Component.fragment(
+          seoHead(
+            title: modelPageTitle(entry),
+            description: modelPageDescription(entry),
+            path: entry.path,
+          ),
+        ),
+      );
+      expect(
+        html,
+        contains('rel="canonical" href="$kSiteOrigin${entry.path}"'),
+      );
+      expect(
+        html,
+        contains('property="og:url" content="$kSiteOrigin${entry.path}"'),
+      );
+    });
+  });
+
+  group('the numbers', () {
+    test('are the section the card links, cut from MEASUREMENTS.md', () {
+      final ids = MeasurementsPage.idsIn(measurements);
+      for (final entry in kModelPages) {
+        final section = ModelPage.section(entry.run, measurements);
+        expect(section.ids.first, entry.run.anchor);
+        expect(ids, containsAll(section.ids));
+        expect(
+          pages[entry.path],
+          contains('<h2 id="${entry.run.anchor}"'),
+          reason: entry.run.name,
+        );
+        // An interval is what the page is for.
+        expect(_text(section.body), contains('±'), reason: entry.run.name);
+      }
+    });
+
+    test('read on the page exactly as on /measurements', () async {
+      final whole = _text(MeasurementsPage.renderBody(measurements));
+      for (final entry in kModelPages) {
+        final text = _text(ModelPage.section(entry.run, measurements).body);
+        for (final value in RegExp(
+          r'[+-]?\d+\.\d+ ±\d+\.\d+',
+        ).allMatches(text)) {
+          expect(whole, contains(value.group(0)), reason: entry.run.name);
+        }
+      }
+    });
+
+    test('name their checkpoint', () {
+      for (final entry in kModelPages) {
+        final text = _text(ModelPage.section(entry.run, measurements).body);
+        final name = entry.run.hubId.split('/').last.toLowerCase();
+        expect(text.toLowerCase(), contains(name), reason: entry.run.name);
+      }
+    });
+
+    test('link the full section and leave no bare #fragment', () {
+      for (final entry in kModelPages) {
+        final html = pages[entry.path]!;
+        expect(html, contains('href="/measurements#${entry.run.anchor}"'));
+        expect(html, isNot(contains('href="#')));
+      }
+    });
+  });
+}

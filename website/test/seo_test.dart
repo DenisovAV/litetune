@@ -17,6 +17,7 @@ import 'package:litetune_website/llms_txt.dart';
 import 'package:litetune_website/measurements/measurements_page.dart';
 import 'package:litetune_website/models/embedding_models.dart';
 import 'package:litetune_website/models/llm_models.dart';
+import 'package:litetune_website/models/model_page.dart';
 import 'package:litetune_website/models/models_page.dart';
 import 'package:litetune_website/not_found/not_found_page.dart';
 import 'package:litetune_website/project.dart';
@@ -46,6 +47,7 @@ final _routes = {
   ModelsTab.llm.path,
   ModelsTab.embeddings.path,
   ModelsTab.robots.path,
+  for (final entry in kModelPages) entry.path,
   '/changelog',
   '/measurements',
   '/docs',
@@ -64,8 +66,13 @@ final _sitemapRoutes = _routes.difference({
   '/404.html',
 });
 
+/// The model pages, which `test/model_pages_test.dart` checks in full.
+final _modelPaths = {for (final entry in kModelPages) entry.path};
+
 /// Every page's (title, description), as `main.server.dart` pairs them.
 final _pages = {
+  for (final entry in kModelPages)
+    entry.path: (modelPageTitle(entry), modelPageDescription(entry)),
   '/': (kLandingTitle, kLandingDescription),
   ModelsTab.llm.path: (kModelsTitle, kModelsDescription),
   ModelsTab.embeddings.path: (kEmbeddingsTitle, kEmbeddingsDescription),
@@ -165,9 +172,12 @@ void main() {
     });
 
     // What a results page shows before it cuts: about 60 characters of a
-    // title and about 155 of a description. Over that, the end is lost.
+    // title and about 155 of a description. Over that, the end is lost. A
+    // model page's title takes the owner's longer shape (`modelPageTitle`),
+    // its description the same limit (`model_pages_test.dart`).
     for (final MapEntry(key: path, value: (title, description))
         in _pages.entries) {
+      if (_modelPaths.contains(path)) continue;
       test('$path fits a results page', () {
         expect(title.length, lessThanOrEqualTo(60), reason: title);
         expect(description.length, lessThanOrEqualTo(155), reason: description);
@@ -250,6 +260,13 @@ void main() {
           readme: readme,
           titles: docsTitles,
         ),
+        for (final entry in kModelPages)
+          ModelPage(
+            version: '0.0.0',
+            entry: entry,
+            heading: modelPageHeading(entry),
+            measurements: measurements,
+          ),
         const NotFoundPage(version: '0.0.0'),
       ];
       final h1s = [
@@ -500,11 +517,13 @@ void main() {
   });
 
   group('the not-found page', () {
+    // But the model pages: each tab it links links its cards' pages.
     test('links every page the sitemap lists, and only those', () {
       final page = NotFoundPage(version: '0.0.0', docsTitles: docsTitles);
       final paths = [for (final (path, _) in page.allLinks) path];
-      expect(paths.toSet(), _sitemapRoutes);
-      expect(paths, hasLength(_sitemapRoutes.length));
+      final listed = _sitemapRoutes.difference(_modelPaths);
+      expect(paths.toSet(), listed);
+      expect(paths, hasLength(listed.length));
     });
 
     test('has one h1 and the site around it', () async {
@@ -536,6 +555,10 @@ void main() {
         expect(pageSources[entry.path], contains('website/lib/docs'));
       }
       expect(pageSources[Quickstart.path], contains('README.md'));
+      for (final path in _modelPaths) {
+        expect(pageSources[path], contains('MEASUREMENTS.md'));
+        expect(pageSources[path], contains('website/lib/models'));
+      }
       // The landing teaser counts the cards.
       expect(pageSources['/'], contains('website/lib/models'));
     });

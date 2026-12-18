@@ -57,7 +57,7 @@ sed -n '/<[Bb][Oo][Dd][Yy]/,$p' "$BUILD_DIR/index.html" \
 # its head, and an index pointing at an asset the build did not write goes out
 # as a page with no icon or no client bundle.
 # The models pages: the nav, the footer and the landing teaser link to both.
-for page in models models/embeddings; do
+for page in models models/embeddings models/robots; do
   sed -n '/<[Bb][Oo][Dd][Yy]/,$p' "$BUILD_DIR/$page/index.html" 2>/dev/null \
     | grep -c 'class="models-switch' >/dev/null \
     || fail "$page/index.html is missing or rendered no page body"
@@ -66,6 +66,28 @@ for page in models models/embeddings; do
   if grep -o 'href="#[^"]*"' "$BUILD_DIR/$page/index.html" | grep -q .; then
     fail "$page/index.html links a bare #fragment, which <base href=\"/\"> sends to /"
   fi
+done
+
+# Each card's own page (lib/models/model_page.dart): every card on a tab
+# links one, and it must exist with the section of MEASUREMENTS.md under its
+# heading -- an interval (`±`) is the marker, since the page exists to show
+# one. The tabs keep a panel per card at its old `#measured-<id>`, so the
+# links shared before the pages existed still open something.
+for page in models models/embeddings models/robots; do
+  cards=$(grep -o 'class="measured-card" href="/models/[^"#]*"' "$BUILD_DIR/$page/index.html" \
+    | sed 's/.*href="//; s/"$//' || true)
+  [ -n "$cards" ] || fail "$page/index.html has no card linking a model page"
+  panels=$(grep -o 'class="measured-modal" id="measured-[^"]*"' "$BUILD_DIR/$page/index.html" | grep -c . || true)
+  [ "$panels" = "$(printf '%s\n' "$cards" | grep -c .)" ] \
+    || fail "$page/index.html has $panels #measured- panels for $(printf '%s\n' "$cards" | grep -c .) cards"
+  for href in $cards; do
+    html="$BUILD_DIR$href/index.html"
+    sed -n '/class="model-page-body"/,$p' "$html" 2>/dev/null | grep -c '±' >/dev/null \
+      || fail "${href#/}/index.html is missing or rendered no measurements"
+    if grep -q 'href="#' "$html"; then
+      fail "${href#/}/index.html links a bare #fragment, which <base href=\"/\"> sends to /"
+    fi
+  done
 done
 
 # The docs pages, one per file in docs/ (lib/docs/docs_index.dart, which

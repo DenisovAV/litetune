@@ -6,6 +6,8 @@ import 'package:jaspr/jaspr.dart';
 import 'models/embedding_models.dart';
 import 'models/llm_models.dart';
 import 'models/measured_cards.dart';
+import 'models/model_page.dart';
+import 'models/models_page.dart';
 
 /// Canonical production origin. Every SEO tag points here rather than at a
 /// hosting-provider URL, so indexing settles on the custom domain.
@@ -161,6 +163,47 @@ final String kEmbeddingsDescription =
 const String kRobotsDescription =
     'SmolVLA and GR00T N1.7 robot policies, converted to LiteRT and ONNX, '
     'checked against the float policy offline and by task success in LIBERO.';
+
+/// A model page's `<h1>`, and its title before the site's name: the model,
+/// what litetune does to it, the formats it converts it to ([ModelFormat],
+/// none it does not) and what the page measures.
+///
+/// The shape is the owner's (2026-12-18): "Qwen3 0.6B fine-tuned for
+/// LiteRT-LM and ONNX: conversion cost". Every language-model and embedding
+/// run behind a card is a fine-tune, so the word is the run's; a robot
+/// policy's card is a checkpoint its publisher fine-tuned and litetune
+/// converted, so its page says "converted", and it measures task success in
+/// LIBERO's simulator rather than a cost on held-out rows.
+String modelPageHeading(ModelPageEntry entry) {
+  final run = entry.run;
+  final formats = _list([for (final format in run.formats) format.label]);
+  return entry.tab == ModelsTab.robots
+      ? '${run.name} converted for $formats: task success'
+      : '${run.name} fine-tuned for $formats: conversion cost';
+}
+
+/// A model page's `<title>`. Longer than the 60 characters the other titles
+/// keep to, by the shape above: a results page cuts the site's name first.
+String modelPageTitle(ModelPageEntry entry) =>
+    '${modelPageHeading(entry)} — litetune';
+
+/// A model page's description: what the section under it measured, no score.
+String modelPageDescription(ModelPageEntry entry) {
+  final name = entry.run.name;
+  final formats = _list([for (final format in entry.run.formats) format.label]);
+  return switch (entry.tab) {
+    ModelsTab.llm =>
+      '$name fine-tuned and converted for on-device use: what conversion '
+          'cost against the float model on held-out rows, with intervals.',
+    ModelsTab.embeddings =>
+      '$name fine-tuned as an on-device decider and converted: what '
+          'conversion cost against the float model on held-out rows, with '
+          'intervals.',
+    ModelsTab.robots =>
+      '$name converted by litetune to $formats: task success in LIBERO '
+          'against the float policy, with intervals.',
+  };
+}
 
 /// `/docs`, the overview: the eight pages in reading order, named by what
 /// README.md's *Docs* list names them for.

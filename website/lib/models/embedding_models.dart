@@ -36,6 +36,8 @@ class EmbeddingModels extends StatelessComponent {
   /// the CPU backend of an x86-64 Linux machine.
   static const MeasuredRun embeddingGemma2 = (
     name: 'EmbeddingGemma 2',
+    slug: 'embeddinggemma-2',
+    formats: [ModelFormat.litertLm],
     how: 'centroid decider, 2,617 held-out rows',
     what:
         "270M parameters: the text tower of Google's EmbeddingGemma 2. An app "
