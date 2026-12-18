@@ -158,7 +158,7 @@ The families it takes and what `verify` checks for a folder:
 the held-out rows and exits with its verdict ([Exit codes][reference/exit-codes]). The
 `.litertlm` is what this classifier ships, and what an app loads
 ([Load it in your app][apps/load-it-in-your-app]).
-The fifth step, `bundle`, needs `--declarations` for every model but a decision or a structured-output one: [A tool-calling model, and the bundle step][formats/a-tool-calling-model-and-the-bundle-step].
+The fifth step, `bundle`, needs `--declarations` for every model but a decision or a structured-output one, or a LoRA file (`--lora-file`): [A tool-calling model, and the bundle step][formats/a-tool-calling-model-and-the-bundle-step].
 
 While step 2 trains, `tune` prints a progress line with the time left, and a run
 that stops part way continues with the same command and `--resume`:

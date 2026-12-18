@@ -381,7 +381,7 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   `webgpu-fp32` (LFM2.5-2.6B's `cpu-fp32` alone is 10,840,506,669 bytes). `int4` is k_quant with the lm_head at int8
   (`--extra_options algo_config=k_quant_last`). In a research run outside litetune it cost
   gemma-3-270m-it less than the builder's default int4, resolved, on the CPU, CUDA and WebGPU, and
-  Qwen2.5-0.5B-Instruct no differently that 600 rows resolve. Two pairs are not built, each with its reason in the report:
+  Qwen2.5-0.5B-Instruct no difference that 600 rows resolve. Two pairs are not built, each with its reason in the report:
   `cuda-fp32`, because the builder's CUDA fp32 graph does not load (it declares KV-cache
   outputs nothing produces), and `cpu-fp16`, because onnxruntime's CPU provider fails while it
   decodes. What a recipe costs is verify's to say; none is refused for it.

@@ -183,10 +183,10 @@ checkpoint as its source, or the identity in an ONNX folder's `convert.json`, wh
 checkpoint's `config.json` must match as it did for convert. Either is taken only where
 `config.json` allows it: a `gemma3_text` checkpoint is Gemma 3 or FunctionGemma, at the size its
 shape is, and `convert litertlm` refuses any other `--base-model` for it. A `--base-model` that is
-a local folder is compared by its own `config.json` (architecture, hidden size, layers), or,
-without one, by the name its `litetune.json` records; a folder's own name is never read for a
-size, and one with neither is not compared. Without one, its
-family is not compared, and the manifest says why.
+a local folder is compared by its own `config.json` (model type, hidden size and layer count,
+where both give them), or, without one, by the name its `litetune.json` records; a folder's own
+name is never read, and one with neither is not compared. Where `verify` cannot use the
+identity convert recorded, the manifest says why in a limitation.
 
 **The prompt template has to be one the device can execute.** FunctionGemma's
 own template uses `macro` and `dictsort`; LiteRT-LM renders with MiniJinja,
