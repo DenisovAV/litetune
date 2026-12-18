@@ -98,7 +98,7 @@ class LlmModels extends StatelessComponent {
 
   /// *NVIDIA Nemotron 3.5 Bolt E2B and E4B*, which ran both on banking77 as
   /// `.litertlm` files on a Linux CPU, beside the Gemma 4 checkpoints they were
-  /// post-trained from; Gemma 4 E4B's card links it for that reason.
+  /// post-trained from; the Gemma 4 E2B and E4B cards link it for that reason.
   static const _bolt = 'nvidia-nemotron-35-bolt-e2b-and-e4b';
 
   /// *The same checkpoints as ONNX folders*: fine-tunes of
@@ -412,18 +412,14 @@ class LlmModels extends StatelessComponent {
           'because all three use the same projection names and a run scoped '
           'by name alone reaches every one of them.',
       hubId: 'google/gemma-4-E2B-it',
-      // Null although MEASUREMENTS.md names a commit: that run passed no
-      // `--revision` and the hash was read back from the cache afterwards.
-      // Showing it here in the same slot as the pinned ones would give it a
-      // parity the section it links to explicitly denies.
-      revision: null,
-      anchor: 'end-to-end-on-the-seven-projection-checkpoint',
-      runtimes: [
-        (
-          target: RunTarget.cpu,
-          anchor: 'end-to-end-on-the-seven-projection-checkpoint',
-        ),
-      ],
+      // The newest banking77 run of this checkpoint: the Bolt section's,
+      // litert-lm 0.20.0, every tune pinned with `--revision`. The card used
+      // to link *End to end, on the seven-projection checkpoint* (litetune
+      // 0.1.8, litert-lm 0.16.1), whose commit was read back from the cache
+      // rather than pinned.
+      revision: '4adf1574',
+      anchor: _bolt,
+      runtimes: [(target: RunTarget.cpu, anchor: _bolt)],
     ),
     (
       name: 'Gemma 4 E4B',
